@@ -130,12 +130,29 @@ pub(in crate::exec) fn route_wiring<'a>(
     Option<crate::exec::ec::EcWiring<'a>>,
     nv_stx_object_io::pipeline::put::StripePlan<'a>,
 ) {
+    route_wiring_auth(bed, ctx, placement, ec, None)
+}
+
+/// [`route_wiring`] whose EC wiring carries the host's stripe-descriptor authenticator `auth`, as the PUT arm passes
+/// `ExecHost::descriptor_auth` to `exec::ec::wiring` (S4.12b C2b-2).
+pub(in crate::exec) fn route_wiring_auth<'a>(
+    bed: &'a Bed,
+    ctx: &nv_stx_types::context::RequestContext,
+    placement: u64,
+    ec: bool,
+    auth: Option<Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
+) -> (
+    &'a DriveSet<XfsStore>,
+    StoreScope,
+    Option<crate::exec::ec::EcWiring<'a>>,
+    nv_stx_object_io::pipeline::put::StripePlan<'a>,
+) {
     let scopes = write_scopes(&bed.pools, ctx, CAP).unwrap();
     assert_eq!(scopes.len(), 6, "every pool takes the namespace's writes");
     let h = 0;
     let home = scopes[h].1.clone();
     let plan = ec.then(|| {
-        let w = ec_wiring(bed, ctx, &scopes, h, placement, None);
+        let w = ec_wiring_auth(bed, ctx, &scopes, h, placement, None, auth);
         assert!(w.coded.is_some(), "six pools take a 4+2 stripe");
         w
     });
@@ -163,15 +180,66 @@ pub(in crate::exec) fn ec_wiring<'a>(
     placement: u64,
     replicas: Option<u64>,
 ) -> crate::exec::ec::EcWiring<'a> {
+    ec_wiring_auth(bed, ctx, scopes, h, placement, replicas, None)
+}
+
+/// [`ec_wiring`] with the host's stripe-descriptor authenticator `auth` (S4.12b C2b-2).
+fn ec_wiring_auth<'a>(
+    bed: &'a Bed,
+    ctx: &nv_stx_types::context::RequestContext,
+    scopes: &[(DriveId, StoreScope)],
+    h: usize,
+    placement: u64,
+    replicas: Option<u64>,
+    auth: Option<Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
+) -> crate::exec::ec::EcWiring<'a> {
     let layout = crate::ec::parse_layout("4+2", true, bed.pools.len()).unwrap();
     let mut setup = crate::ec::setup(Some(layout), Some(crate::ec::tests::test_coder()))
         .unwrap()
         .unwrap();
     setup.replicas = Arc::new(FixedReplicas(replicas));
-    crate::exec::ec::wiring(&setup, &*bed.set, scopes, h, placement, |pool| {
-        let p = bed.pools.iter().find(|p| p.id == *pool)?;
-        super::super::store_scope(&p.allocations, ctx, CAP, StoreOps::RECLAIM)
-    })
+    crate::exec::ec::wiring(
+        &setup,
+        &*bed.set,
+        scopes,
+        h,
+        placement,
+        |pool| {
+            let p = bed.pools.iter().find(|p| p.id == *pool)?;
+            super::super::store_scope(&p.allocations, ctx, CAP, StoreOps::RECLAIM)
+        },
+        auth,
+    )
+}
+
+/// S4.12b C2b-2: the whole object at `key` (`len` bytes) read under `ctx` through a GET engine with the test coder,
+/// `opener` and the descriptor authenticator `auth` injected as `ExecHost` injects the host's (`None`: not injected),
+/// over all of `bed`'s pools and the rows of `md`. The bytes handed out, and the error that ended the GET early.
+#[cfg_attr(not(feature = "provider-cp-011"), allow(dead_code))]
+pub(in crate::exec) async fn read_back_as(
+    bed: &Bed,
+    md: Mem,
+    ctx: Arc<nv_stx_types::context::RequestContext>,
+    (key, len): (&[u8], u64),
+    opener: Option<Arc<dyn nv_stx_object_io::pipeline::seal::RecordOpener>>,
+    auth: Option<Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
+) -> (Vec<u8>, Option<GetError>) {
+    let engine = engine_bare(bed, md, crate::ec::tests::test_coder());
+    if let Some(o) = opener {
+        assert!(engine.set_record_opener(o));
+    }
+    if let Some(a) = auth {
+        assert!(engine.set_descriptor_auth(a));
+    }
+    read_version_as(
+        &engine,
+        ctx,
+        &put_req(len, key),
+        VersionSelector::Current,
+        None,
+        scopes_without(&bed.pools, &[]),
+    )
+    .await
 }
 
 /// S4.12 review M1: the whole object at `key` (`len` bytes) read through a GET engine with the test coder injected,
@@ -434,6 +502,18 @@ fn engine_with(
     md: Mem,
     coder: Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>,
 ) -> GetEngine<Snaps> {
+    let engine = engine_bare(bed, md, coder);
+    // S4.12b C2: a sealed stripe's tagged descriptor is checked with the test authenticator (a raw one needs none)
+    assert!(engine.set_descriptor_auth(Arc::new(TestDescriptorAuth)));
+    engine
+}
+
+/// [`engine_with`] without a descriptor authenticator (S4.12b C2b-2: the caller injects the host's, or none).
+fn engine_bare(
+    bed: &Bed,
+    md: Mem,
+    coder: Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>,
+) -> GetEngine<Snaps> {
     let slots = nv_stx_kernel::resources::buffers::HostPool::new(
         nv_stx_kernel::resources::buffers::PoolConfig {
             slots: 8,
@@ -457,8 +537,6 @@ fn engine_with(
         },
     );
     assert!(engine.set_parity_coder(coder));
-    // S4.12b C2: a sealed stripe's tagged descriptor is checked with the test authenticator (a raw one needs none)
-    assert!(engine.set_descriptor_auth(Arc::new(TestDescriptorAuth)));
     engine
 }
 
@@ -540,6 +618,18 @@ async fn read_version(
     range: Option<(usize, usize)>,
     scopes: ReadScopes,
 ) -> (Vec<u8>, Option<GetError>) {
+    read_version_as(engine, ctx(), req, version, range, scopes).await
+}
+
+/// [`read_version`] under the request context `ctx` (S4.12b C2b-2: an encrypted bucket's GET).
+async fn read_version_as(
+    engine: &GetEngine<Snaps>,
+    ctx: Arc<nv_stx_types::context::RequestContext>,
+    req: &PutRequest,
+    version: VersionSelector,
+    range: Option<(usize, usize)>,
+    scopes: ReadScopes,
+) -> (Vec<u8>, Option<GetError>) {
     let get = GetRequest {
         bucket: req.bucket,
         key: req.key.clone(),
@@ -549,7 +639,7 @@ async fn read_version(
             .into(),
     };
     let exec = ExecutionGeneration::new(1).unwrap();
-    let mut g = match engine.get(ctx(), &get, scopes, exec).await {
+    let mut g = match engine.get(ctx, &get, scopes, exec).await {
         Ok(g) => g,
         Err(e) => return (Vec::new(), Some(e)),
     };
@@ -1904,6 +1994,155 @@ async fn s43_compaction_after_deletes_returns_a_segments_space_and_survivors_rea
     }
 }
 
+/// S4.5 slice 2 (XO 16 November 2026, q134: no operator step): a pool held past high-water by partly-live segments
+/// after DELETEs compacts back below the mark and its capacity 503 clears. The S4.3 bed (five plain PUTs in one segment
+/// of pool 0, three DELETEd) on a capacity whose used bytes are the pool's bytes on disk and whose usable bytes put
+/// one more slot past the 80 % mark now, and back under it once one deleted body's bytes are gone. The placed
+/// allocation's next write (one interval on) is refused with the retryable `PF_NO_CAPACITY`; the reclaimer's scope
+/// still carries the compaction ops, its passes relocate the two survivors and reclaim the source segment, and the
+/// next write after a fresh reading is admitted. Oracles independent of the gate: the source segment's file and the
+/// pool's bytes on disk. Falsifier: with compaction off under the refusal (main's `gate.current().is_ok()`), nothing
+/// is relocated, the source stays and the write stays refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s45_a_pool_past_high_water_compacts_below_the_mark_and_its_503_clears() {
+    use super::super::placement::{
+        Capacity, PoolPlacement, RECHECK_INTERVAL, WriteRefusal, write_allocation,
+    };
+    use crate::exec::audit_sealer::AuditSealer;
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_object_io::pipeline::delete::DeleteRequest;
+    /// `usable` bytes, of which the pool root's bytes on disk are used.
+    struct OnDisk {
+        root: std::path::PathBuf,
+        usable: u64,
+    }
+    impl Capacity for OnDisk {
+        fn sizes(&self) -> Option<(u64, u64)> {
+            Some((self.usable, self.usable.saturating_sub(walk(&self.root))))
+        }
+    }
+    const BODY: usize = 300_000;
+    let bed = bed("s45-compact");
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let bodies: Vec<Vec<u8>> = (0..5u8)
+        .map(|i| {
+            body_of(BODY)
+                .iter()
+                .map(|b| b ^ i.wrapping_mul(0x5D))
+                .collect()
+        })
+        .collect();
+    let mut objects = Vec::new();
+    for (i, b) in bodies.iter().enumerate() {
+        let i = u8::try_from(i).unwrap();
+        let key = format!("s45-{i}");
+        objects.push(put_into(&bed, &md, key.as_bytes(), b, false, 0xC8 + i, 0x38 + i).await);
+    }
+    let ctx = ctx();
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    for (n, (req, _)) in objects.iter().take(3).enumerate() {
+        let tag = 0xD8 + u8::try_from(n).unwrap();
+        tokio::task::block_in_place(|| {
+            super::super::delete_commit(
+                &md,
+                &tokio::runtime::Handle::current(),
+                None,
+                &reclaim,
+                &sealer,
+                CAP,
+                &DeleteRequest {
+                    ctx: &ctx,
+                    bucket: req.bucket,
+                    key: &req.key,
+                    generation: req.generation,
+                    commit_id: CommitId::from_bytes(id16(0x67, tag)).unwrap(),
+                    handoff_event_id: OutboxEventId::from_bytes(id16(0x68, tag)).unwrap(),
+                    now_ns: 0,
+                    removed_event_id: None,
+                    versioning: None,
+                    marker_generation: None,
+                    bypass_governance: false,
+                    withdraw: &[],
+                    withdraw_ids: &[],
+                    withdraw_chunks: &[],
+                },
+            )
+        })
+        .expect("the DELETE commits");
+    }
+    let root = bed.roots[0].0.clone();
+    let bytes_before = walk(&root);
+    let slot = nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT.record_size;
+    let pct = u64::from(nv_stx_topology::placement::POOL_HIGH_WATER_PCT);
+    // past the mark by less than one deleted body: (used + slot) * 100 > usable * pct now, and not once a body is gone
+    let usable = (bytes_before + slot - u64::try_from(BODY).unwrap()) * 100 / pct;
+    let placement = PoolPlacement::new(
+        NodeId::from_bytes([1; 16]).unwrap(),
+        nv_stx_topology::placement::OpaquePoolRef::new([0x0b; 16]),
+        Box::new(OnDisk {
+            root: root.clone(),
+            usable,
+        }),
+    );
+    placement.refresh();
+    let s = ctx.scope();
+    let (tenant, namespace) = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    let allocations = &bed.pools[0].allocations;
+    let t1 = std::time::Instant::now() + RECHECK_INTERVAL;
+    let refused = write_allocation(allocations, Some(&placement), tenant, namespace, t1);
+    let Err(WriteRefusal::Refused(r)) = refused else {
+        panic!("harness: the pool is past high-water, yet its write was {refused:?}");
+    };
+    assert_eq!(r.code(), nv_stx_errors::pf::PF_NO_CAPACITY);
+    assert_eq!(
+        super::super::reclaim_scope(allocations, &ctx, CAP).map(|s| s.ops),
+        Some(nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS),
+        "the refused allocation still compacts"
+    );
+    let (mut relocated, mut unlinked) = (0, 0);
+    for _ in 0..4 {
+        let run = reclaim
+            .run_once(&md, &*bed.set, |ctx, cap| {
+                bed.pools
+                    .iter()
+                    .filter_map(|p| {
+                        Some((
+                            super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                            super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                        ))
+                    })
+                    .collect()
+            })
+            .await;
+        relocated += run.relocated_records;
+        unlinked += run.unlinked_segments;
+    }
+    assert_eq!((relocated, unlinked), (2, 1), "compacted under the refusal");
+    let bytes_after = walk(&root);
+    assert!(
+        bytes_before - bytes_after > u64::try_from(BODY).unwrap(),
+        "the pool's bytes on disk drop below the mark: {bytes_before} -> {bytes_after} (usable {usable})"
+    );
+    placement.refresh();
+    let cleared = write_allocation(
+        allocations,
+        Some(&placement),
+        tenant,
+        namespace,
+        t1 + RECHECK_INTERVAL,
+    );
+    assert!(
+        cleared.is_ok(),
+        "the 503 clears below the mark: {cleared:?}"
+    );
+    let engine = engine(&bed, md);
+    for (i, (req, _)) in objects.iter().enumerate().skip(3) {
+        reads_back(&bed, &engine, req, &bodies[i], "a surviving object").await;
+    }
+}
+
 /// S4.4 slice 1 (WP-D3-04 task 3): the CP-017 planner decides whether the reclaimer compacts. The S4.3 bed (five plain
 /// PUTs in one segment of pool 0, three DELETEd through the exec DELETE arm) under the product reclaimer's passes:
 /// - HELD: under a policy whose byte bucket is empty (burst 0), the mostly-dead segment is proposed every pass and
@@ -2444,6 +2683,15 @@ impl nv_stx_format::record::ReprRegistry for EcPlainSealedRepr {
 
 /// [`bed`] whose six stores take [`EcPlainSealedRepr`] (a `provider-cp-011` build's pools take sealed records).
 fn ec_plain_sealed_bed(tag: &str) -> Bed {
+    bed_with_repr(tag, Arc::new(EcPlainSealedRepr))
+}
+
+/// [`bed`] whose six stores take the representation registry `repr` (S4.12b C2b-2: `cp011::Cp011Repr`, as a
+/// `provider-cp-011` build's `pools::store_repr` builds them).
+pub(in crate::exec) fn bed_with_repr(
+    tag: &str,
+    repr: Arc<dyn nv_stx_format::record::ReprRegistry + Send + Sync>,
+) -> Bed {
     let Bed { roots, set, pools } = bed(tag);
     drop(set);
     let ids = Arc::new(SegIds(AtomicU64::new(1 << 32)));
@@ -2466,7 +2714,7 @@ fn ec_plain_sealed_bed(tag: &str) -> Bed {
                     first_segment_generation: 1,
                 },
                 Arc::clone(&ids) as Arc<dyn SegmentIdSource>,
-                Arc::new(EcPlainSealedRepr),
+                Arc::clone(&repr),
             )
         })
         .collect();

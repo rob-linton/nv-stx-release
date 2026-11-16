@@ -143,7 +143,7 @@ fn build_kms() -> (PathBuf, PathBuf) {
 }
 
 /// The running bed: serve stops when its stdin closes (dropped here), and the process is reaped.
-struct Bed {
+pub(in crate::exec) struct Bed {
     child: Child,
     stdin: Option<ChildStdin>,
     /// The bed's stdout, line by line (`READY`, then one answer per command).
@@ -201,24 +201,58 @@ fn id16(v: &[u8]) -> [u8; 16] {
 }
 
 /// What storage needs of the bed: its namespace, BEPs and security domain, and storage's provider for it.
-struct Fixture {
+pub(in crate::exec) struct Fixture {
     scope: NamespaceScope,
-    bep: BucketEncryptionProfileId,
+    pub(in crate::exec) bep: BucketEncryptionProfileId,
     other_bep: BucketEncryptionProfileId,
-    security_domain: SecurityDomainId,
-    keys: KeyProviderHandle,
+    pub(in crate::exec) security_domain: SecurityDomainId,
+    pub(in crate::exec) keys: KeyProviderHandle,
+    /// S4.12b C2b-2: the manifest-auth working key's lineage (a `manifest-auth` bed only).
+    pub(in crate::exec) working_id: Option<[u8; 16]>,
 }
 
 /// Starts the bed under a scratch directory named by `tag` (one per test, as tests of one binary share its pid).
 fn start_bed(tag: &str) -> (Bed, Fixture) {
+    start_bed_tagged(tag, None, None)
+}
+
+/// [`start_bed`] with the bed's genesis option (S4.12b C2b-2: `manifest-auth`, `manifest-auth-revoked`) and, with
+/// `pin`, the domain's namespace pinned to it (S4.12b C2b-2: the route harness admits one fixed namespace).
+pub(in crate::exec) fn start_bed_with(
+    option: Option<&str>,
+    pin: Option<NamespaceScope>,
+) -> (Bed, Fixture) {
+    start_bed_tagged("", option, pin)
+}
+
+fn start_bed_tagged(
+    tag: &str,
+    option: Option<&str>,
+    pin: Option<NamespaceScope>,
+) -> (Bed, Fixture) {
     let (serve, example) = build_kms();
-    let out = std::env::temp_dir().join(format!("nvstx-cp011-bed-{tag}-{}", std::process::id()));
+    let out = std::env::temp_dir().join(format!(
+        "nvstx-cp011-bed-{tag}-{}-{}{}",
+        std::process::id(),
+        option.unwrap_or("pool"),
+        if pin.is_some() { "-scoped" } else { "" }
+    ));
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(&out).unwrap();
     std::fs::set_permissions(&out, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let scope_arg = pin.map(|s| {
+        format!(
+            "scope={}:{}",
+            hex(s.tenant.as_bytes()),
+            hex(s.namespace.as_bytes())
+        )
+    });
     let mut child = Command::new(&example)
         .arg(&serve)
         .arg(&out)
+        .args(option)
+        .args(scope_arg)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -264,7 +298,18 @@ fn start_bed(tag: &str) -> (Bed, Fixture) {
         other_bep: BucketEncryptionProfileId::from_bytes(id16(&get("other_bep"))).unwrap(),
         security_domain: SecurityDomainId::from_bytes(id16(&get("security_domain"))).unwrap(),
         keys,
+        working_id: text
+            .lines()
+            .find_map(|l| l.strip_prefix("working_id="))
+            .filter(|h| !h.is_empty())
+            .map(|h| id16(&unhex(h))),
     };
+    if let Some(s) = pin {
+        assert_eq!(
+            fixture.scope, s,
+            "harness: the bed did not pin the namespace scope"
+        );
+    }
     (bed, fixture)
 }
 
@@ -1108,6 +1153,136 @@ async fn cp011_e2e_rewrap_then_retire_keeps_the_object_readable_and_the_segment_
     assert!(
         matches!(read, GetError::Integrity(Integrity::Sealed)),
         "the rewrap's read of a mismatched row: {read:?}"
+    );
+    drop(bed);
+}
+
+/// A 2+1 stripe descriptor of the bed's namespace in security domain `sd` (S4.12b C2b-2).
+fn descriptor_of(f: &Fixture, sd: [u8; 16]) -> nv_stx_format::stripe::StripeDescriptorV1 {
+    use nv_stx_format::stripe::{
+        CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, StripeDescriptorV1,
+        StripeFragment, StripeMember,
+    };
+    StripeDescriptorV1 {
+        k: 2,
+        m: 1,
+        coding_scheme: CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
+        coding_matrix_version: CODING_MATRIX_VERSION_1,
+        stripe_id: [0xE5; 16],
+        tenant_id: *f.scope.tenant.as_bytes(),
+        namespace_id: *f.scope.namespace.as_bytes(),
+        security_domain_id: sd,
+        stripe_generation: 1,
+        topology_generation: 1,
+        stripe_data_length: 10,
+        fragment_length: 5,
+        members: (0..3u8)
+            .map(|i| StripeMember {
+                record_id: [0xA0 + i; 16],
+                group_offset: u64::from(i) * 5,
+                span: 5,
+            })
+            .collect(),
+        fragments: (0..3u8)
+            .map(|i| StripeFragment {
+                fragment_index: i,
+                fragment_crc32c: u32::from(i) + 7,
+            })
+            .collect(),
+        group_sha256: [0x9C; 32],
+    }
+}
+
+/// The bed's provider, as storage's host-wide authenticator holds it.
+fn auth_of(f: &Fixture) -> crate::stripe_auth::KmsDescriptorAuth {
+    let KeyProviderHandle::Present(p) = &f.keys else {
+        panic!("harness: the bed's provider is present");
+    };
+    crate::stripe_auth::KmsDescriptorAuth::new(Arc::clone(p))
+}
+
+/// S4.12b C2b-2 (SEAM-15 manifest-auth, keys deny + allow), storage's stripe-descriptor authenticator against the real
+/// `nv-stx-kms serve`.
+/// ALLOW (a `manifest-auth` genesis): a sealed stripe's descriptor is tagged under a real mode-1 working-key lease
+/// (v2, its key the domain's working-key lineage at version 1) and checks out on read; a one-byte change is an
+/// integrity failure (the read's `IO_INTEGRITY_FAILURE`, before any byte).
+/// DENY, no lease: a descriptor of a security domain with no manifest-auth key cannot be tagged, so the write is refused
+/// (nothing to publish). DENY, revoked (a `manifest-auth-revoked` genesis): no current key, so the write is refused;
+/// and a descriptor tagged under the revoked version is an integrity failure on read, never verified.
+#[test]
+fn cp011_e2e_stripe_descriptor_tag_against_a_real_kms() {
+    use nv_stx_format::stripe::{
+        STRIPE_AUTH_TAG_LEN, StripeAuthKey, decode_stripe_descriptor_authenticated,
+        encode_stripe_descriptor_v2,
+    };
+    use nv_stx_object_io::pipeline::stripe_auth::{
+        DescriptorRefusal, check_descriptor, encode_descriptor,
+    };
+    let (bed, f) = start_bed_with(Some("manifest-auth"), None);
+    let auth = auth_of(&f);
+    let working = f
+        .working_id
+        .expect("harness: a manifest-auth bed names its working key");
+    let d = descriptor_of(&f, *f.security_domain.as_bytes());
+    let bytes = encode_descriptor(&d, true, Some(&auth)).expect("a sealed stripe is tagged");
+    let (_, tag) = decode_stripe_descriptor_authenticated(&bytes).unwrap();
+    let tag = tag.expect("a sealed stripe's descriptor is v2");
+    assert_eq!(
+        (tag.key.key_id, tag.key.key_version),
+        (working, 1),
+        "tagged under the domain's working-key lineage, version 1"
+    );
+    assert_eq!(
+        check_descriptor(&bytes, true, Some(&auth)).ok(),
+        Some(d.clone()),
+        "the tag verifies under the leased key"
+    );
+    // one tag byte changed (the tag sits just before the CRC32C), the CRC32C recomputed so the keyed check is reached
+    let mut tampered = bytes.clone();
+    let end = tampered.len() - 4;
+    tampered[end - 1] ^= 0x01;
+    let crc = nv_stx_format::crc32c::crc32c(&tampered[..end]);
+    tampered[end..].copy_from_slice(&crc.to_le_bytes());
+    assert!(
+        matches!(
+            check_descriptor(&tampered, true, Some(&auth)),
+            Err(DescriptorRefusal::Integrity(_))
+        ),
+        "a changed descriptor does not verify"
+    );
+    let other = descriptor_of(&f, [0x77; 16]);
+    assert!(
+        encode_descriptor(&other, true, Some(&auth)).is_err(),
+        "no manifest-auth key for the domain: the write is refused"
+    );
+    drop(bed);
+
+    let (bed, f) = start_bed_with(Some("manifest-auth-revoked"), None);
+    let auth = auth_of(&f);
+    let working = f
+        .working_id
+        .expect("harness: a manifest-auth bed names its working key");
+    let d = descriptor_of(&f, *f.security_domain.as_bytes());
+    assert!(
+        encode_descriptor(&d, true, Some(&auth)).is_err(),
+        "the working key is revoked: the write is refused"
+    );
+    let stale = encode_stripe_descriptor_v2(
+        &d,
+        StripeAuthKey {
+            key_id: working,
+            key_version: 1,
+        },
+        |_| Ok::<_, ()>([0x5A; STRIPE_AUTH_TAG_LEN]),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(
+            check_descriptor(&stale, true, Some(&auth)),
+            Err(DescriptorRefusal::Integrity(_))
+        ),
+        "a descriptor tagged under a revoked key is an integrity failure, never verified"
     );
     drop(bed);
 }
