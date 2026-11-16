@@ -803,35 +803,39 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         at: Instant,
         sealer: Option<Box<dyn RecordSealer + 's>>,
     ) -> Result<Self, PutRefused> {
-        let (generation, declared_len, part, metadata, expected_head) = match &admitted.target {
-            AdmittedTarget::Put {
-                generation,
-                declared_len,
-                metadata,
-                expected_head,
-            } => (
-                *generation,
-                *declared_len,
-                None,
-                metadata.clone(),
-                *expected_head,
-            ),
-            // a part stores no metadata (the version's comes at Complete)
-            AdmittedTarget::Part {
-                generation,
-                declared_len,
-                upload_id,
-                part_number,
-                checksum_alg,
-            } => (
-                *generation,
-                *declared_len,
-                Some((*upload_id, *part_number, *checksum_alg)),
-                PutMetadata::default(),
-                None,
-            ),
-            _ => return Err(internal(PutCheck::Engine)),
-        };
+        let (generation, declared_len, part, metadata, expected_head, if_none_match_any) =
+            match &admitted.target {
+                AdmittedTarget::Put {
+                    generation,
+                    declared_len,
+                    metadata,
+                    expected_head,
+                    if_none_match_any,
+                } => (
+                    *generation,
+                    *declared_len,
+                    None,
+                    metadata.clone(),
+                    *expected_head,
+                    *if_none_match_any,
+                ),
+                // a part stores no metadata (the version's comes at Complete)
+                AdmittedTarget::Part {
+                    generation,
+                    declared_len,
+                    upload_id,
+                    part_number,
+                    checksum_alg,
+                } => (
+                    *generation,
+                    *declared_len,
+                    Some((*upload_id, *part_number, *checksum_alg)),
+                    PutMetadata::default(),
+                    None,
+                    false,
+                ),
+                _ => return Err(internal(PutCheck::Engine)),
+            };
         // WP-D2-02 slice 2 (SEAM-16 §3.10 merge rule): a client never writes a binding's namespace, on every PUT, with
         // or without a bound gate: otherwise a client could forge what reads as a gate's annotation. Refused before any
         // byte is staged, as an invalid name (S3 InvalidArgument)
@@ -875,7 +879,13 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             bucket,
             key,
             len: declared_len,
-            conditional: PutCondition::None,
+            // SEAM-05 INV-IO-07: (S3 If-None-Match) PutTarget field 11, held by the publication's G3 in W6 (a part
+            // publishes no version and carries none); every early answer waits for it (`conditional` is not None)
+            conditional: if if_none_match_any {
+                PutCondition::IfNoneMatchAny
+            } else {
+                PutCondition::None
+            },
             generation,
             metadata,
             // SEAM-05 INV-IO-07: (S4.7 folder ACL slice B) the lb's PutTarget pin, held by the publication's G3 HeadIs
@@ -1048,6 +1058,18 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             Some(ingest) => ingest.set_stripe(&self.ctx, plan),
             None => Ok(false),
         }
+    }
+
+    /// S4.12b C2b-2: the manifest-auth authenticator this PUT's coded stripes' descriptors are tagged with
+    /// (`PutSession::set_descriptor_auth`); only after [`Self::set_ec`] applied. Whether it was taken.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn set_descriptor_auth(
+        &mut self,
+        auth: std::sync::Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>,
+    ) -> bool {
+        self.ingest
+            .as_mut()
+            .is_some_and(|ingest| ingest.set_descriptor_auth(auth))
     }
 
     /// S4.12 slice 1: writes this PUT as erasure-coded stripes (`PutSession::set_ec`, which applies it only to a whole

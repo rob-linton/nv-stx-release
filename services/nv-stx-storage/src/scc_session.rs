@@ -101,6 +101,14 @@ pub(crate) trait SessionResolveDeps {
     /// (S4.21) Whether the verified catalog knows `scope`'s namespace as its tenant's (matched on the whole pair, as the
     /// namespace-profile grant's live view is): `false` for an unknown namespace or another tenant's.
     fn namespace_known(&self, scope: &nv_stx_types::NamespaceScope) -> bool;
+    /// (S5.8 slice 1, SEAM-14 part I) The cluster's system-home root principal as an authority record names it, which
+    /// holds an implicit `system.infrastructure-admin` (`rbac::Grounds::ImplicitSystemRoot`; nv-stx7's ruling). `None`:
+    /// no record names one. No record on main does yet (the bootstrap root of #2402 is the first tenant's root, homed in
+    /// that tenant), so the product answers `None` and nobody holds the implicit grant until a record names the root:
+    /// fail closed, never inferred from a name or a login.
+    fn system_root(&self) -> Option<nv_stx_types::id::PrincipalId> {
+        None
+    }
     /// Runs `f` to completion on the process's runtime.
     fn block_on<F: Future>(&self, f: F) -> F::Output;
 }
@@ -251,6 +259,8 @@ fn result_body<D: SessionResolveDeps>(
 
 // S4.21: `internal.auz.evaluate`
 pub(crate) mod evaluate;
+// S5.8 slice 1, SEAM-14 part I: `internal.auz.evaluate` over the `[System]` target
+pub(crate) mod evaluate_system;
 
 #[cfg(test)]
 mod tests;

@@ -39,6 +39,9 @@ pub(crate) enum Authority {
     Node,
     /// A console (`--authority console`).
     Console,
+    /// The cluster: a node's `agent.mgmt.cluster` listener (`--authority cluster`, S4.21), reached over the node
+    /// transport.
+    Cluster,
     /// An S3 endpoint of the node's lb (SigV4).
     S3,
     /// Nothing: an offline or local effect with no route.
@@ -244,6 +247,9 @@ pub(crate) struct Command {
     /// Explicit example argv (from the command words on), printed instead of the synthesized one: for arguments that
     /// apply only together, or a command whose minimal form is not enough.
     pub(crate) examples: &'static [&'static [&'static str]],
+    /// S2.19 slice 3: the exits this command gives for its own outcomes (code, when), beyond a problem's, which every
+    /// command exits by (the document's `exit_codes`).
+    pub(crate) exits: &'static [(u8, &'static str)],
 }
 
 /// A named value form: what an argument takes.
@@ -317,6 +323,15 @@ struct Doc {
     schema: &'static str,
     transports: Vec<TransportDoc>,
     values: Vec<Value>,
+    /// S2.19 slice 2: `--output`'s modes, `agent` the default for every command.
+    output_modes: serde_json::Value,
+    /// S2.19 slice 2: the `nv-stxctl.v1` envelope's JSON Schema.
+    envelope_schema: serde_json::Value,
+    /// S2.19 slice 2: the error object's JSON Schema.
+    error_schema: serde_json::Value,
+    /// S2.19 slice 2: SEAM-20 §3.26's exit table, read from `schemas/errors/cli-exit-codes.v1.toml`, with the agent
+    /// action per code.
+    exit_codes: serde_json::Value,
     commands: Vec<CommandDoc>,
 }
 
@@ -341,6 +356,15 @@ struct CommandDoc {
     result_schema: Option<String>,
     args: Vec<ArgDoc>,
     examples: Vec<Vec<&'static str>>,
+    /// S2.19 slice 3: the command's own exits.
+    exits: Vec<ExitDoc>,
+}
+
+/// One of a command's own exits.
+#[derive(Serialize)]
+struct ExitDoc {
+    code: u8,
+    when: &'static str,
 }
 
 /// An operation as printed.
@@ -379,7 +403,7 @@ impl ArgDoc {
 }
 
 /// The options of the node and console transports (SEAM-17 §3.24.1); a profile may supply each but `--authority`.
-const NODE_OPTIONS: &[Arg] = &[
+pub(crate) const NODE_OPTIONS: &[Arg] = &[
     Arg::opt("--profile", "profile"),
     Arg::opt("--authority", "authority_node"),
     Arg::opt("--endpoint", "https_endpoint"),
@@ -388,7 +412,7 @@ const NODE_OPTIONS: &[Arg] = &[
     Arg::opt("--output", "output"),
 ];
 /// The console transport's options (S7-R8).
-const CONSOLE_OPTIONS: &[Arg] = &[
+pub(crate) const CONSOLE_OPTIONS: &[Arg] = &[
     Arg::opt("--profile", "profile"),
     Arg::req("--authority", "authority_console"),
     Arg::opt("--endpoint", "https_endpoint"),
@@ -409,7 +433,8 @@ fn transports() -> Vec<TransportDoc> {
             "agent.mgmt",
             "the node's management listener over TLS pinned by --ca-file (the node's MK certificate); --endpoint and \
              --ca-file are needed unless a profile supplies them; the token is read from --token-file or the profile's \
-             token file",
+             token file. A command of authority cluster reaches the node's agent.mgmt.cluster listener the same way \
+             (--authority cluster, its endpoint, the node's MK file until a cluster certificate exists)",
             NODE_OPTIONS,
         ),
         doc(
@@ -440,10 +465,21 @@ pub(crate) fn schema_json() -> String {
     commands.sort_by_key(|c| c.id);
     let mut values = VALUES.to_vec();
     values.sort_by_key(|v| v.name);
+    let mut agent = crate::agent::schema_members();
+    let mut take = |k: &str| {
+        agent
+            .get_mut(k)
+            .map(serde_json::Value::take)
+            .unwrap_or_default()
+    };
     let doc = Doc {
         schema: SCHEMA_ID,
         transports: transports(),
         values,
+        output_modes: take("output_modes"),
+        envelope_schema: take("envelope_schema"),
+        error_schema: take("error_schema"),
+        exit_codes: take("exit_codes"),
         commands: commands
             .into_iter()
             .map(|c| CommandDoc {
@@ -464,6 +500,11 @@ pub(crate) fn schema_json() -> String {
                 result_schema: c.result_schema(),
                 args: c.args.iter().map(ArgDoc::of).collect(),
                 examples: c.printed_examples(),
+                exits: c
+                    .exits
+                    .iter()
+                    .map(|&(code, when)| ExitDoc { code, when })
+                    .collect(),
             })
             .collect(),
     };
