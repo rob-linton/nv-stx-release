@@ -852,10 +852,18 @@ enum TopMembershipStatus {
                                                 // no release: released_by empty, release_tso and every count 0
 }
 
-// top.membership.changed (S6.23 M6b; SEAM-11 content, nv-stx3's SEAM-18 rulings of 16 November 2026): a storage
-// member's ClusterMembership entry changed by another member. Envelope: infrastructure T2 (system-scope stream,
-// partition 0), written by CP-019 in the release transaction itself. A PROVISIONAL record carries no FINAL count
-// (late_published and dropped 0). Counts only: never a bucket, object key or ack.
+// top.membership.changed (S6.23 M6b; SEAM-11 content, nv-stx3's SEAM-18 rulings of 16 November 2026, R25 for
+// DECLARED): a storage member's ClusterMembership entry changed. Envelope: infrastructure T2 (system-scope stream,
+// partition 0), written by CP-019 in the transaction that makes the change. Counts only: never a bucket, object key or
+// ack. Field rules by status:
+// - PROVISIONAL (another member released it): member, cluster_epoch >= 1, release_tso >= 1, released_by (never
+//   member) and pending_buckets; late_published and dropped are 0.
+// - FINAL (the member's return): member, the release's cluster_epoch, release_tso and released_by, plus
+//   late_published and dropped; a FINAL without a PROVISIONAL may omit the release's fields (M6b-2).
+// - DECLARED (S6.23 M9-2, a cluster administrator's declare): member and the cluster_epoch it was written at (>= 1).
+//   It names no release, so the release-only fields mean nothing here and stay unset: released_by is empty, and
+//   release_tso, pending_buckets, late_published and dropped are 0. A decoder refuses a DECLARED record that carries
+//   any of them.
 message TopMembershipChanged {
   bytes member = 1;                             // 16 B, the changed member's SEAM-02 NodeId; required
   uint64 cluster_epoch = 2;                     // the record's cluster epoch the release committed; PROVISIONAL >= 1
