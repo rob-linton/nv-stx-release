@@ -5,8 +5,10 @@
 //!
 //! - **Socket**: `/run/nv-stx/supervisor/storage/supervisor.sock`, `AF_UNIX` `SOCK_SEQPACKET`, bound through the SEAM-12
 //!   `Binder` (registry row 0x0005, role `storage`) with group `nvstx-agent`; the release's `tmpfiles.d` creates
-//!   `supervisor/storage/` (0750 `nvstx-storage:nvstx-agent`), and the `Binder` re-checks every directory from the
-//!   runtime directory down (SEAM-12 INV-NET-05). Nothing here creates a directory.
+//!   `supervisor/storage/` (2750 `nvstx-storage:nvstx-agent`), and the `Binder` re-checks every directory from the
+//!   runtime directory down (SEAM-12 INV-NET-05). Nothing here creates a directory. The setgid bit makes the socket
+//!   born with group `nvstx-agent`, so the `Binder`'s chown to it needs no membership: `nvstx-storage` is no member of
+//!   `nvstx-agent`, and a 0750 directory made that chown `EPERM` (`SocketGroupDenied`, S1.18 B2).
 //! - **Peer**: after `accept`, the `SO_PEERCRED` uid must be the `nvstx-agent` account's (`/etc/passwd`, read once at
 //!   start), judged before any byte is read; a refused connection is closed unread. The origin a dispatch carries is
 //!   trusted only because this peer is the agent.
@@ -85,6 +87,26 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
             role_binding::OP_ROLE_BINDING_REVOKE,
+        ),
+        // (S4.18 B4) the backup-policy create, relayed by CP-005 only
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            backup_policy::CP_005,
+            backup_policy::OP_BACKUP_POLICY_CREATE,
+        ),
+        // (S4.18 B3a; nv-stx's verify-ids ruling (A)) the policy's IDs, read-only and owner-checked, relayed by CP-005
+        // only (the agent relays it only inside an open verify)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            policy_get::CP_005,
+            dispatch::OPERATION_BACKUP_POLICY_GET,
+        ),
+        // (S4.18 B3a) the repository read, relayed by CP-005 only inside an open verify; a dev-gate build only
+        #[cfg(feature = "dev-gate")]
+        (
+            nv_stx_mgmt_api::scc::HOST_METHOD_REPOSITORY_GET,
+            repository_get::CP_005,
+            dispatch::OPERATION_REPOSITORY_GET,
         ),
         // WP-D3-19 task 2 (XO ruling R, 14 November 2026): the tenant and namespace limits reads and the namespace
         // change; a tenant's change is not served (no transactional tenant audit stream yet)
@@ -652,6 +674,15 @@ pub(crate) struct ProductHandler {
     /// Storage's time evaluator, fed by the product start's sampler (XO ruling TT-A1): `internal.auz.session_resolve`'s
     /// qualified time.
     time: crate::time_sampler::TimeHandle,
+    /// (S4.18 B4) Storage's own local development switch for a `DevelopmentLoopback` backup destination
+    /// ([`backup_policy::backup_development`]); never a request field.
+    backup_development: bool,
+    /// (S4.18 B3a) The exec server's repository read; `None` serves no `repository.get` (refused).
+    #[cfg(feature = "dev-gate")]
+    repository: Option<Arc<dyn repository_get::RepositoryRead>>,
+    /// (S4.18 B3a) The host's admitted authorization providers for the repository read's decision.
+    #[cfg(feature = "dev-gate")]
+    authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
     /// (S1.18 wiring) The payload digest of the bootstrap statement the product start verified
     /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
     /// statement, and every realm confirm is refused.
@@ -1078,8 +1109,33 @@ impl ProductHandler {
             rt,
             boot_epoch,
             time,
+            backup_development: false,
+            #[cfg(feature = "dev-gate")]
+            repository: None,
+            #[cfg(feature = "dev-gate")]
+            authz: None,
             statement_digest: None,
         }
+    }
+
+    /// (S4.18 B3a) This handler serving `repository.get` through `reader`, deciding with `authz`.
+    #[cfg(feature = "dev-gate")]
+    #[must_use]
+    pub(crate) fn with_repository_reader(
+        mut self,
+        reader: Arc<dyn repository_get::RepositoryRead>,
+        authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
+    ) -> Self {
+        self.repository = Some(reader);
+        self.authz = authz;
+        self
+    }
+
+    /// (S4.18 B4) This handler with storage's own development switch for a backup destination set to `on`.
+    #[must_use]
+    pub(crate) fn with_backup_development(mut self, on: bool) -> Self {
+        self.backup_development = on;
+        self
     }
 
     /// (S1.18 wiring) The verified bootstrap statement's payload digest, the realm confirm's only realm source.
@@ -1373,6 +1429,10 @@ impl MetadataHandler for ProductHandler {
             OP_PROFILE_UPDATE => self.update(&id, request),
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
             role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),
+            backup_policy::OP_BACKUP_POLICY_CREATE => self.create_backup_policy(&id, request),
+            dispatch::OPERATION_BACKUP_POLICY_GET => self.backup_policy_get(&id, request),
+            #[cfg(feature = "dev-gate")]
+            dispatch::OPERATION_REPOSITORY_GET => self.repository_get(&id, request),
             limits::OP_TENANT_LIMITS_GET | limits::OP_NAMESPACE_LIMITS_GET => {
                 self.limits_get(&id, request)
             }
@@ -1414,6 +1474,10 @@ impl MetadataHandler for ProductHandler {
 /// Binds storage's supervisor socket and serves the metadata dispatch for the life of the process (the one start line
 /// in `serve.rs`). A launch without `NVSTX_INSTANCE_TOKEN` (no agent manages this process, as on a bench bed) or a
 /// socket the `Binder` refuses serves no SCC; the start continues and the agent's dispatch finds no role session.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a backup destination switch (S4.18 B4) and the bootstrap statement digest (S1.18) are both start-time inputs of the one handler"
+)]
 pub(crate) fn start(
     authority: &crate::meta_serve::SharedAuthority,
     catalog: &nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns,
@@ -1421,14 +1485,16 @@ pub(crate) fn start(
     local: nv_stx_kernel::authority::LocalService,
     boot_epoch: Option<u32>,
     time: crate::time_sampler::TimeHandle,
+    backup_development: bool,
     statement_digest: Option<[u8; 32]>,
+    configure: impl FnOnce(ProductHandler) -> ProductHandler,
 ) {
     if boot_epoch.is_none() {
         tracing::warn!(
             "SCC profile update: no audit boot epoch (the S1 spool did not open); every update will be refused"
         );
     }
-    spawn(
+    spawn(configure(
         ProductHandler::new(
             authority.clone(),
             catalog.clone(),
@@ -1438,8 +1504,9 @@ pub(crate) fn start(
             boot_epoch,
             time,
         )
+        .with_backup_development(backup_development)
         .with_statement_digest(statement_digest),
-    );
+    ));
 }
 
 /// [`start`]'s body over an already built handler.
@@ -1478,6 +1545,10 @@ fn spawn(handler: ProductHandler) {
     }
 }
 
+pub(crate) mod backup_policy;
+pub(crate) mod policy_get;
+#[cfg(feature = "dev-gate")]
+pub(crate) mod repository_get;
 // S4.7 slice 5: the role-binding create and revoke
 mod role_binding;
 // WP-D3-19 task 2: the tenant and namespace limits operations

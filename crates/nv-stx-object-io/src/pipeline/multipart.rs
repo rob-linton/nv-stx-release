@@ -555,7 +555,7 @@ async fn commit_part_with<Md: MetadataAuthority>(
     // (the parity entries and owners `staged_manifest` stamps), so a committed part is always rebuildable; checked
     // against the part by `precheck` above (which, without `ec-provisional`, refuses any stripe)
     #[cfg(feature = "ec-provisional")]
-    let descriptor = super::publication::stripe_descriptor_row(staged)?;
+    let descriptors = super::publication::stripe::descriptor_rows(staged)?;
     if !is_part_number(u32::from(req.part_number)) {
         return Err(refuse(err::ERR_INTERNAL));
     }
@@ -739,7 +739,7 @@ async fn commit_part_with<Md: MetadataAuthority>(
         }
         // S4.12 B1: the stripe's descriptor, expected absent (a fresh EcGroupId), next to its members' rows
         #[cfg(feature = "ec-provisional")]
-        if let Some((k, v)) = &descriptor {
+        for (k, v) in &descriptors {
             txn.put_if_revision(k, v, None)?;
         }
         part_generation = generation;

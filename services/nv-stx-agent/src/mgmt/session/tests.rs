@@ -25,6 +25,9 @@ use crate::bootstrap_store::Journal;
 use crate::journal::store::Store;
 use crate::mgmt::local;
 
+// S1.6 part 3: POST /v1/system/config/apply and what GET /v1/system/config and its export show after it
+mod config_apply;
+
 /// S1.18 step 6: the cluster session check of `agent.mgmt.cluster` against a stand-in storage SCC role.
 mod cluster;
 /// S1.6 task 5 group 1: node reservations, the agent's log and the event stream (SEAM-17 owner rulings G1-R1..R9).
@@ -990,11 +993,14 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 59 = S4.2 g's GET B/metadata-indexes index status route (58 + 1)
     // 62 = S2.2 task 7b's native-dependency service-upgrade plan, view and start (59 + 3)
     // 63 = S4.2 C2's GET B/version-counts (62 + 1)
-    assert_eq!(ops.len(), 63, "the routes this host serves: {ops:?}");
+    // 64 = S5.5 slice 2's LocalOnly POST /v1/system/console-bindings/{binding_id}/credentials/renew (63 + 1)
+    // 65 = S1.6 part 3's POST /v1/system/config/apply (64 + 1)
+    assert_eq!(ops.len(), 65, "the routes this host serves: {ops:?}");
     // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
     // five; task 7b serves three)
     assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");
-    assert_eq!(local_only.len(), 4, "the LocalOnly rows: {local_only:?}");
+    // 5 = the console renew beside the unregister, the two recovery-policy rows and the node claim (S5.5 slice 2)
+    assert_eq!(local_only.len(), 5, "the LocalOnly rows: {local_only:?}");
     // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six other §3.19 rows (slice 2 made
     // GET /v1/recovery/evidence live; five stay reserved: the tally counts the class, not the stage). Each is
     // agent.recovery.local's, so a node session asking for it here gets 421 MGT_AUTHORITY_MISMATCH (SEAM-17 INV-MGT-03)
@@ -1035,7 +1041,11 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // AUZ_DEPENDENCY_UNAVAILABLE before any routing, until a cluster verifier exists (OD-MGT-27: no route answers
     // before authentication). 9 with S4.7 slice 5's role-binding create and revoke rows, the same shape; 10 since
     // S4.21: GET N/observability/racks/snapshot, ProductDispatch(RackTelemetry), the same cluster-only shape
-    assert_eq!(dispatch.len(), 10, "the ProductDispatch rows: {dispatch:?}");
+    // 11 since S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies (ProductDispatch(Backup), CP-005), the same
+    // expectations
+    // 12 with S4.18 B3a's POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify (the interim verify route,
+    // ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), the same (11 + 1)
+    assert_eq!(dispatch.len(), 12, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,

@@ -14,7 +14,8 @@
 
 use aws_lc_rs::rand::SystemRandom;
 use nv_stx_telemetry::audit::kinds::{
-    CON_BINDING_ACTIVATED, CON_BINDING_REMOVED, CON_BINDING_REQUESTED, CON_DELEGATION_UPDATED,
+    CON_BINDING_ACTIVATED, CON_BINDING_REAUTH_REQUESTED, CON_BINDING_REMOVED,
+    CON_BINDING_REQUESTED, CON_DELEGATION_UPDATED,
 };
 use nv_stx_telemetry::audit::proto::{
     self, AuditEvent, ConBindingActivated, ConBindingRemoved, ConBindingRequested,
@@ -33,6 +34,9 @@ pub(crate) const ACTION_CONSOLE_BINDINGS_CREATE: u32 = 10;
 /// `action` of `con.delegation.updated`: SEAM-17's MGT audit_code 18, `system.console_bindings.update_delegation`
 /// (nv-stx3's ruling of 8 November 2026, C1a; was 10 in C3).
 pub(crate) const ACTION_UPDATE_DELEGATION: u32 = 18;
+/// `action` of a re-authorization's `con.binding.reauth_requested` and `con.binding.activated` (S5.5 slice 2): SEAM-17's
+/// MGT audit_code 104, `system.console_bindings.credentials_renew` (the XO's number, 15 November 2026).
+pub(crate) const ACTION_CREDENTIALS_RENEW: u32 = 104;
 /// The target's `resource_kind`.
 const RESOURCE_KIND: &str = "console_binding";
 /// The actor's realm: the agent's local accounts.
@@ -202,7 +206,7 @@ fn system_event(
     occurred_unix_ns: i64,
     kind_code: u32,
     binding_id: [u8; 16],
-    details: Details,
+    details: Option<Details>,
 ) -> AuditEvent {
     let scope = TelemetryScope {
         kind: proto::ScopeKind::Node as i32,
@@ -250,9 +254,7 @@ fn system_event(
         mode: Some(proto::ModeStamp {
             mode: Some(Mode::Production(proto::Production {})),
         }),
-        details: Some(proto::AuditDetails {
-            details: Some(details),
-        }),
+        details: details.map(|d| proto::AuditDetails { details: Some(d) }),
         ..Default::default()
     }
 }
@@ -270,7 +272,7 @@ pub(crate) fn activated_event(
         occurred_unix_ns,
         CON_BINDING_ACTIVATED,
         a.binding_id,
-        Details::ConBindingActivated(ConBindingActivated {
+        Some(Details::ConBindingActivated(ConBindingActivated {
             binding_id: a.binding_id.to_vec(),
             claim_id: a.claim_id.to_vec(),
             binding_generation: a.binding_generation,
@@ -285,7 +287,7 @@ pub(crate) fn activated_event(
             key_epoch: a.key_epoch,
             alg_credential: a.alg_credential.clone(),
             alg_desired_state: a.alg_desired_state.clone(),
-        }),
+        })),
     )
 }
 
@@ -302,7 +304,7 @@ pub(crate) fn removed_event(
         occurred_unix_ns,
         CON_BINDING_REMOVED,
         r.binding_id,
-        Details::ConBindingRemoved(ConBindingRemoved {
+        Some(Details::ConBindingRemoved(ConBindingRemoved {
             binding_id: r.binding_id.to_vec(),
             claim_id: r.claim_id.to_vec(),
             binding_generation: r.binding_generation,
@@ -312,7 +314,7 @@ pub(crate) fn removed_event(
             credential_generation: 0,
             unchanged: false,
             initiator: 0,
-        }),
+        })),
     )
 }
 
@@ -330,14 +332,14 @@ pub(crate) fn delegation_updated_event(
         occurred_unix_ns,
         CON_DELEGATION_UPDATED,
         d.binding_id,
-        Details::ConDelegationUpdated(ConDelegationUpdated {
+        Some(Details::ConDelegationUpdated(ConDelegationUpdated {
             binding_id: d.binding_id.to_vec(),
             binding_generation: d.binding_generation,
             from_revision: d.from_revision,
             to_revision: d.from_revision.saturating_add(1),
             approval_groups: d.approval.clone(),
             effective_groups: d.effective.clone(),
-        }),
+        })),
     );
     ev.action = ACTION_UPDATE_DELEGATION;
     ev
@@ -414,7 +416,7 @@ pub(crate) fn unregistered_event(
         occurred_unix_ns,
         CON_BINDING_REMOVED,
         r.binding_id,
-        Details::ConBindingRemoved(ConBindingRemoved {
+        Some(Details::ConBindingRemoved(ConBindingRemoved {
             binding_id: r.binding_id.to_vec(),
             claim_id: Vec::new(),
             binding_generation: r.binding_generation,
@@ -423,7 +425,7 @@ pub(crate) fn unregistered_event(
             credential_generation: r.credential_generation,
             unchanged: r.from_state == 4,
             initiator: 1,
-        }),
+        })),
     );
     ev.action = ACTION_CONSOLE_BINDINGS_DELETE;
     // SEAM-17 OD-MGT-13: only uid 0 on agent.mgmt.local reaches the route, so the actor is node-root
@@ -567,7 +569,7 @@ pub(crate) fn storage_fault_event(
         occurred_unix_ns,
         nv_stx_telemetry::audit::kinds::MGT_DEV_FAULT,
         f.dev_session,
-        Details::MgtDevFault(proto::MgtDevFault {
+        Some(Details::MgtDevFault(proto::MgtDevFault {
             common: Some(proto::MgtCommon {
                 origin: if all {
                     proto::MgtOrigin::LocalSocket
@@ -589,7 +591,7 @@ pub(crate) fn storage_fault_event(
             max_hits: f.max_hits,
             request_id: opt(f.request_id),
             removed: f.removed,
-        }),
+        })),
     );
     ev.action = f.event_action;
     if let Some(t) = ev.target.as_mut() {
@@ -631,6 +633,71 @@ pub(crate) fn storage_fault_decoded(
     ))
     .map_err(CoreAuditError::Codec)?;
     decode(&bytes).map_err(CoreAuditError::Codec)
+}
+
+/// The `con.binding.reauth_requested` event (0x000B0023, the XO's number of 15 November 2026) of a local
+/// re-authorization of `binding_id` (S5.5 slice 2, `console renew`; SEAM-23 §3.6.3): action 104, the node-root `peer`
+/// as the actor, `request_id` as field 12, no idempotency digest (the route takes no key) and no details. A
+/// re-authorization reserves no generation, so `con.binding.requested`'s g = floor + 1 rule never describes it.
+pub(crate) fn reauth_requested_event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    binding_id: [u8; 16],
+    peer: crate::devmode::Peer,
+    request_id: [u8; 16],
+) -> AuditEvent {
+    let mut ev = system_event(
+        event_id,
+        node,
+        occurred_unix_ns,
+        CON_BINDING_REAUTH_REQUESTED,
+        binding_id,
+        None,
+    );
+    ev.action = ACTION_CREDENTIALS_RENEW;
+    // SEAM-17 OD-MGT-13: only uid 0 on agent.mgmt.local reaches the route, so the actor is node-root
+    ev.actor = Some(proto::Actor {
+        actor: Some(ActorForm::NodeRoot(proto::NodeRootActor {
+            uid: 0,
+            gid: peer.gid,
+            pid: peer.pid,
+            ..Default::default()
+        })),
+    });
+    ev.request_id = request_id.to_vec();
+    ev
+}
+
+/// The journal record of [`reauth_requested_event`], under a fresh event ID, for the renew's claim batch.
+///
+/// # Errors
+/// [`CoreAuditError`].
+pub(crate) fn reauth_requested_record(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    binding_id: [u8; 16],
+    peer: crate::devmode::Peer,
+    request_id: [u8; 16],
+) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
+    to_record(|id| reauth_requested_event(id, node, occurred_unix_ns, binding_id, peer, request_id))
+}
+
+/// The `con.binding.activated` record of a redeemed re-authorization (S5.5 slice 2): the activation's details for the
+/// same binding at `credential_generation` + 1, action 104.
+///
+/// # Errors
+/// [`CoreAuditError`].
+pub(crate) fn reauth_activated_record(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    a: &Activated,
+) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
+    to_record(|id| {
+        let mut ev = activated_event(id, node, occurred_unix_ns, a);
+        ev.action = ACTION_CREDENTIALS_RENEW;
+        ev
+    })
 }
 
 /// Draws an event ID, builds the event and encodes it as a journal record.
@@ -857,5 +924,77 @@ mod tests {
         assert_eq!(a.0, AUDIT_RECORD);
         assert!(decode(&a.2).is_ok());
         assert_ne!(a.2, b.2);
+    }
+
+    fn renew_peer() -> crate::devmode::Peer {
+        crate::devmode::Peer {
+            uid: 0,
+            gid: 0,
+            pid: 4242,
+        }
+    }
+
+    /// S5.5 slice 2: the renew's `con.binding.reauth_requested` (0x000B0023) is byte-identical to the reference golden
+    /// built from the same inputs (node-root, action 104, the request ID, no details).
+    #[test]
+    fn the_reauth_request_matches_the_reference_golden() {
+        const T0: i64 = 1_793_000_000_123_456_789;
+        let ev = reauth_requested_event(
+            eid(83),
+            id(*b"nd", 1),
+            T0 + 83,
+            id(*b"cb", 0x10),
+            renew_peer(),
+            id(*b"rq", 5),
+        );
+        assert_eq!(
+            encode(&ev).unwrap(),
+            vector("kind-con-binding-reauth-requested")
+        );
+    }
+
+    /// A re-authorization encodes with no generation reservation: PRESERVE, its record decodes as 0x000B0023 with
+    /// action 104, a node-root actor, the request ID and no details; DENY, the same event carrying a reservation's
+    /// `con.binding.requested` details is refused, and so is a `con.binding.requested` at the binding's own g (g =
+    /// floor, which the re-authorization does not raise), which is why the renew cannot record itself with that kind.
+    #[test]
+    fn a_reauthorization_encodes_with_no_generation_reservation() {
+        let node = id(*b"nd", 1);
+        let binding = id(*b"cb", 0x10);
+        let (rt, version, bytes) =
+            reauth_requested_record(node, 5, binding, renew_peer(), id(*b"rq", 5)).unwrap();
+        assert_eq!(rt, AUDIT_RECORD);
+        assert_eq!(u32::from(version), SCHEMA_VERSION);
+        let d = decode(&bytes).unwrap();
+        let ev = d.event();
+        assert_eq!(ev.kind_code, CON_BINDING_REAUTH_REQUESTED);
+        assert_eq!(ev.kind_code, 0x000B_0023);
+        assert_eq!(ev.action, ACTION_CREDENTIALS_RENEW);
+        assert_eq!(ev.request_id, id(*b"rq", 5).to_vec());
+        assert!(ev.idempotency_digest.is_empty());
+        assert!(ev.details.is_none());
+        assert_eq!(ev.target.as_ref().unwrap().resource_id, binding.to_vec());
+        assert!(matches!(
+            ev.actor.as_ref().and_then(|a| a.actor.as_ref()),
+            Some(ActorForm::NodeRoot(r)) if r.uid == 0 && r.pid == 4242
+        ));
+        // DENY: a reservation's details on the re-authorization kind
+        let mut with_details =
+            reauth_requested_event(eid(83), node, 5, binding, renew_peer(), id(*b"rq", 5));
+        with_details.details = event(eid(84), node, 5, &requested()).details;
+        assert!(encode(&with_details).is_err());
+        // DENY: con.binding.requested at g = floor (no reservation) is refused
+        assert!(matches!(
+            record(
+                node,
+                5,
+                &Requested {
+                    binding_generation: 1,
+                    binding_floor: 1,
+                    ..requested()
+                }
+            ),
+            Err(CoreAuditError::Codec(_))
+        ));
     }
 }

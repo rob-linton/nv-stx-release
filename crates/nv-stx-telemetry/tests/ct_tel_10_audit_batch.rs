@@ -12,9 +12,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use nv_stx_telemetry::audit::batch::{
-    AuditBatch, ChainStart, MAX_BATCH_BYTES, OutboxRange, SealHeader, SealedBy, SourceEvent,
-    SourceRange, VerifyFailure, decode_batch, encode_batch, events_digest, seal, seal_input,
-    source_range, verify_chain,
+    AuditBatch, ChainStart, HeadRange, MAX_BATCH_BYTES, OutboxRange, SealHeader, SealedBy,
+    SourceEvent, SourceRange, VerifyFailure, decode_batch, encode_batch, events_digest, seal,
+    seal_input, source_range, verify_chain,
 };
 use nv_stx_telemetry::audit::proto::{
     AuditStreamRef, ClockQualityStamp, ClockState, ScopeKind, StreamKind, TelemetryScope,
@@ -260,6 +260,204 @@ fn ok_after(b: &AuditBatch) -> ChainStart {
         audit_seq: b.last_audit_seq + 1,
         next_order: o.last_order + 1,
     }
+}
+
+/// (S1.18 (C)) A T2 batch header: the tenant's administrative stream, partition 0, `range` the source range given.
+fn t2_header(
+    batch_seq: u64,
+    first: u64,
+    stream_kind: StreamKind,
+    range: source_range::Range,
+    prev: [u8; 32],
+) -> SealHeader {
+    let mut h = header(batch_seq, first, (first, first), prev);
+    h.stream = AuditStreamRef {
+        scope: Some(TelemetryScope {
+            kind: ScopeKind::Tenant as i32,
+            tenant_id: vec![2; 16],
+            ..Default::default()
+        }),
+        stream_kind: stream_kind as i32,
+        partition: 0u16.to_be_bytes().to_vec(),
+    };
+    h.source_range = SourceRange { range: Some(range) };
+    h
+}
+
+fn head(first_seq: u64, last_seq: u64) -> source_range::Range {
+    source_range::Range::Head(HeadRange {
+        partition: 0,
+        first_seq,
+        last_seq,
+    })
+}
+
+/// ALLOW (S1.18 (C)): a T2 batch carries a head range equal to its audit sequence range; it round trips and a chain of
+/// two verifies from the genesis, with completeness checked against the head's `0x20` rows keyed by `seq`.
+#[test]
+fn t2_head_range_batches_round_trip_and_chain() {
+    let ev = |n: u8| vec![n; 40];
+    let b1 = seal(
+        t2_header(1, 1, StreamKind::T2, head(1, 2), [0; 32]),
+        vec![ev(1), ev(2)],
+        sha,
+    )
+    .unwrap();
+    let d1: [u8; 32] = b1.batch_digest.clone().try_into().unwrap();
+    let b2 = seal(
+        t2_header(2, 3, StreamKind::T2, head(3, 3), d1),
+        vec![ev(3)],
+        sha,
+    )
+    .unwrap();
+    for b in [&b1, &b2] {
+        assert_eq!(&decode_batch(&encode_batch(b).unwrap()).unwrap(), b);
+    }
+    let rows: Vec<(u64, Vec<u8>)> = vec![(1, ev(1)), (2, ev(2)), (3, ev(3))];
+    let src: Vec<SourceEvent<'_>> = rows
+        .iter()
+        .map(|(s, d)| SourceEvent {
+            commit_order: *s,
+            data: d,
+        })
+        .collect();
+    let ok = verify_chain(&[b1.clone(), b2], ChainStart::GENESIS, Some(&src), sha).unwrap();
+    assert_eq!((ok.batches, ok.events, ok.next.next_order), (2, 3, 4));
+    assert!(ok.completeness_checked);
+    // DENY: a second batch that skips head seq 3 never verifies
+    let b2_gap = seal(
+        t2_header(2, 4, StreamKind::T2, head(4, 4), d1),
+        vec![ev(4)],
+        sha,
+    )
+    .unwrap();
+    assert!(matches!(
+        verify_chain(&[b1, b2_gap], ChainStart::GENESIS, None, sha),
+        Err(VerifyFailure::AuditSeq { batch_seq: 2 })
+    ));
+}
+
+/// DENY (S1.18 (C)): a head range on a T1 batch and an outbox range on a T2 batch are refused, by `seal` and by
+/// `decode_batch` alike (`Invalid(source_range)`); ALLOW pair: the T1 outbox range still decodes.
+#[test]
+fn t2_source_range_members_belong_to_their_stream_kind() {
+    let ev = vec![7; 40];
+    // DENY: head range on T1
+    let e = seal(
+        t2_header(1, 1, StreamKind::T1, head(1, 1), [0; 32]),
+        vec![ev.clone()],
+        sha,
+    )
+    .unwrap_err();
+    assert_eq!(e.reason(), "Invalid(source_range)");
+    // DENY: outbox range on T2
+    let outbox = source_range::Range::Outbox(OutboxRange {
+        partition: 0,
+        first_order: 1,
+        last_order: 1,
+    });
+    let e = seal(
+        t2_header(1, 1, StreamKind::T2, outbox.clone(), [0; 32]),
+        vec![ev.clone()],
+        sha,
+    )
+    .unwrap_err();
+    assert_eq!(e.reason(), "Invalid(source_range)");
+    // the same two refusals on the decode path: a valid batch with the member swapped, encoded raw
+    let t2 = seal(
+        t2_header(1, 1, StreamKind::T2, head(1, 1), [0; 32]),
+        vec![ev.clone()],
+        sha,
+    )
+    .unwrap();
+    let mut swapped = t2.clone();
+    swapped.source_range = Some(SourceRange {
+        range: Some(outbox.clone()),
+    });
+    let raw = prost::Message::encode_to_vec(&swapped);
+    assert_eq!(
+        decode_batch(&raw).unwrap_err().reason(),
+        "Invalid(source_range)"
+    );
+    let t1 = seal(
+        t2_header(1, 1, StreamKind::T1, outbox, [0; 32]),
+        vec![ev],
+        sha,
+    )
+    .unwrap();
+    // ALLOW: T1 with its outbox range decodes
+    assert_eq!(decode_batch(&encode_batch(&t1).unwrap()).unwrap(), t1);
+    let mut t1_head = t1;
+    t1_head.source_range = Some(SourceRange {
+        range: Some(head(1, 1)),
+    });
+    let raw = prost::Message::encode_to_vec(&t1_head);
+    assert_eq!(
+        decode_batch(&raw).unwrap_err().reason(),
+        "Invalid(source_range)"
+    );
+    // ALLOW: T2 with its head range decodes
+    assert_eq!(decode_batch(&encode_batch(&t2).unwrap()).unwrap(), t2);
+}
+
+/// DENY (S1.18 (C)): a T2 head range in another partition than the stream's, or not equal to the batch's audit
+/// sequence range, is refused.
+#[test]
+fn t2_head_range_must_equal_the_stream_partition_and_audit_seq_range() {
+    let evs = vec![vec![7; 40], vec![8; 40]];
+    let ok = seal(
+        t2_header(1, 5, StreamKind::T2, head(5, 6), [0; 32]),
+        evs.clone(),
+        sha,
+    )
+    .unwrap();
+    assert_eq!(ok.last_audit_seq, 6);
+    let bad = |r: HeadRange| {
+        let mut b = ok.clone();
+        b.source_range = Some(SourceRange {
+            range: Some(source_range::Range::Head(r)),
+        });
+        decode_batch(&prost::Message::encode_to_vec(&b))
+            .unwrap_err()
+            .reason()
+    };
+    let base = HeadRange {
+        partition: 0,
+        first_seq: 5,
+        last_seq: 6,
+    };
+    assert_eq!(
+        bad(HeadRange {
+            partition: 1,
+            ..base.clone()
+        }),
+        "Invalid(source_range.head.partition)"
+    );
+    assert_eq!(
+        bad(HeadRange {
+            first_seq: 4,
+            ..base.clone()
+        }),
+        "Invalid(source_range.head.first_seq)"
+    );
+    assert_eq!(
+        bad(HeadRange {
+            last_seq: 7,
+            ..base.clone()
+        }),
+        "Invalid(source_range.head.last_seq)"
+    );
+    // the seal path refuses the same mismatch
+    assert_eq!(
+        seal(
+            t2_header(1, 5, StreamKind::T2, head(5, 5), [0; 32]),
+            evs,
+            sha
+        )
+        .unwrap_err()
+        .reason(),
+        "Invalid(source_range.head.last_seq)"
+    );
 }
 
 /// A batch over 1 MiB is refused by both encode and decode, before anything is parsed.

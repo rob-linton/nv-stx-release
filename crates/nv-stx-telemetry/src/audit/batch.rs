@@ -105,11 +105,12 @@ impl std::fmt::Debug for AuditBatch {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SourceRange {
     /// Exactly one member.
-    #[prost(oneof = "source_range::Range", tags = "1, 3")]
+    #[prost(oneof = "source_range::Range", tags = "1, 2, 3")]
     pub range: Option<source_range::Range>,
 }
 
-/// The [`SourceRange`] oneof.
+/// The [`SourceRange`] oneof. A member belongs to one stream kind: `Outbox` only to T1, `Head` only to T2, `Journal`
+/// only to J1.
 pub mod source_range {
     /// One stream's range.
     #[derive(Clone, PartialEq, ::prost::Oneof)]
@@ -117,10 +118,28 @@ pub mod source_range {
         /// T1: an outbox partition's commit orders.
         #[prost(message, tag = "1")]
         Outbox(super::OutboxRange),
-        /// J1 (S4.22 S4): the host journal's sequence numbers. Tag 3: tag 2 is T2's `head` (nv-stx6, #2394, S1.18 (C)).
+        /// T2 (S1.18 (C)): the administrative audit head's sequence numbers.
+        #[prost(message, tag = "2")]
+        Head(super::HeadRange),
+        /// J1 (S4.22 S4): the host journal's sequence numbers.
         #[prost(message, tag = "3")]
         Journal(super::JournalRange),
     }
+}
+
+/// T2: `(partition, first_seq..=last_seq)` of the administrative AuditEvent `0x20` rows (SEAM-03 Administrative
+/// domain). The head is gap-free, so the range equals the batch's audit sequence range.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HeadRange {
+    /// 1: `<= 0xFFFF`, equal to the stream's partition.
+    #[prost(uint32, tag = "1")]
+    pub partition: u32,
+    /// 2: `>= 1`, equal to `first_audit_seq`.
+    #[prost(uint64, tag = "2")]
+    pub first_seq: u64,
+    /// 3: equal to `last_audit_seq`.
+    #[prost(uint64, tag = "3")]
+    pub last_seq: u64,
 }
 
 /// J1 (S4.22 S4; SEAM-18 §3.8, the oneof's compatible addition): the host-journal sequence numbers
@@ -424,6 +443,20 @@ fn validate(b: &AuditBatch) -> Result<(), BatchError> {
                 "source_range.outbox",
             )?;
         }
+        source_range::Range::Head(h) => {
+            // SEAM-18 INV-TEL-05: (S1.18 (C)) a head range belongs to the administrative head stream T2 only, in the
+            // stream's own partition; the head is gap-free, so it is exactly the batch's audit sequence range
+            ensure(kind == StreamKind::T2, "source_range")?;
+            ensure(
+                stream_partition(stream).map(u32::from) == Some(h.partition),
+                "source_range.head.partition",
+            )?;
+            ensure(
+                h.first_seq >= 1 && h.first_seq == b.first_audit_seq,
+                "source_range.head.first_seq",
+            )?;
+            ensure(h.last_seq == b.last_audit_seq, "source_range.head.last_seq")?;
+        }
         source_range::Range::Journal(j) => {
             // a journal range belongs to the host-journal stream J1, which has no partition
             ensure(kind == StreamKind::J1, "source_range")?;
@@ -486,7 +519,8 @@ pub struct ChainStart {
     pub prev_batch_digest: [u8; 32],
     /// The `first_audit_seq` the first batch must have.
     pub audit_seq: u64,
-    /// T1: the `first_order` the first batch's range must start at (the scanned ranges leave no position unscanned).
+    /// The first position the first batch's range must start at (the scanned ranges leave no position unscanned): T1's
+    /// `first_order`, T2's `first_seq`.
     pub next_order: u64,
 }
 
@@ -500,11 +534,11 @@ impl ChainStart {
     };
 }
 
-/// One audit-class event of the source, for the T1 completeness check: its outbox position and its `data` (the exact
-/// `AuditEvent` bytes the outbox event carries).
+/// One audit-class event of the source, for the completeness check: its position and its `data` (the exact
+/// `AuditEvent` bytes the outbox event or, for T2, the administrative AuditEvent `0x20` row carries).
 #[derive(Debug, Clone, Copy)]
 pub struct SourceEvent<'a> {
-    /// Its `commit_order` in the stream's partition.
+    /// Its position in the stream's partition: T1's `commit_order`, T2's head `seq`.
     pub commit_order: u64,
     /// The event bytes.
     pub data: &'a [u8],
@@ -601,8 +635,9 @@ impl VerifyFailure {
 }
 
 /// The §3.8 reader rule over consecutive batches of one stream from `start`: each batch valid, `batch_seq` and
-/// `audit_seq` contiguous, `prev_batch_digest` the previous `batch_digest`, both digests recomputed, and for T1 the
-/// scanned ranges contiguous and, given `source` (the stream partition's audit-class outbox events), every source event
+/// `audit_seq` contiguous, `prev_batch_digest` the previous `batch_digest`, both digests recomputed, and the scanned
+/// ranges (T1 outbox orders, T2 head sequence numbers) contiguous and, given `source` (the stream partition's
+/// audit-class outbox events for T1, its administrative AuditEvent rows for T2), every source event
 /// in a batch's range present exactly once, in order, and nothing else. Signatures are counted, not checked.
 ///
 /// # Errors
@@ -651,10 +686,11 @@ pub fn verify_chain(
         if b.batch_digest != digest {
             return Err(VerifyFailure::BatchDigest { batch_seq: seq });
         }
-        // T1 ranges over outbox commit orders, J1 over journal sequence numbers: the same contiguity and completeness
-        let (first_order, last_order) = match b.source_range.as_ref().and_then(|r| r.range.as_ref())
-        {
+        // T1's outbox orders, T2's head sequence numbers or J1's journal sequence numbers: the positions scanned,
+        // contiguous from batch to batch, with the same completeness check
+        let (first, last) = match b.source_range.as_ref().and_then(|r| r.range.as_ref()) {
             Some(source_range::Range::Outbox(o)) => (o.first_order, o.last_order),
+            Some(source_range::Range::Head(h)) => (h.first_seq, h.last_seq),
             Some(source_range::Range::Journal(j)) => (j.first_seq, j.last_seq),
             None => {
                 return Err(VerifyFailure::Structure {
@@ -663,13 +699,13 @@ pub fn verify_chain(
                 });
             }
         };
-        if first_order != next.next_order {
+        if first != next.next_order {
             return Err(VerifyFailure::SourceRange { batch_seq: seq });
         }
         if let Some(src) = source {
             let want: Vec<&[u8]> = src
                 .iter()
-                .filter(|e| (first_order..=last_order).contains(&e.commit_order))
+                .filter(|e| (first..=last).contains(&e.commit_order))
                 .map(|e| e.data)
                 .collect();
             let got: Vec<&[u8]> = b.events.iter().map(Vec::as_slice).collect();
@@ -692,7 +728,7 @@ pub fn verify_chain(
             batch_seq: seq.saturating_add(1),
             prev_batch_digest: digest,
             audit_seq: b.last_audit_seq.saturating_add(1),
-            next_order: last_order.saturating_add(1),
+            next_order: last.saturating_add(1),
         };
         out.next = next;
     }
