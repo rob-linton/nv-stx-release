@@ -32,6 +32,10 @@ use std::path::{Path, PathBuf};
 pub struct Role {
     /// The role (`nv-stx-helper` `ROLE_UNITS[].role`).
     pub name: &'static str,
+    /// The one (deployment profile, target triple) the role's release may be built for, when SEAM-19 pins its host:
+    /// the console's x86_64 generic-host `mgmt-host` (§3.28.1, OD-DEP-16, D29 (4); `package-console`'s own pair).
+    /// `None`: any card release the shared checks admit.
+    pub host: Option<(&'static str, &'static str)>,
     /// The Cargo package, which is also its one binary and the release's entrypoint.
     pub package: &'static str,
     /// SEAM-19 `artifact_kind`.
@@ -56,6 +60,7 @@ pub struct Role {
 pub const ROLES: [Role; 5] = [
     Role {
         name: "kms",
+        host: None,
         package: "nv-stx-kms",
         kind: "kms-service",
         class: "kms-service",
@@ -66,6 +71,7 @@ pub const ROLES: [Role; 5] = [
     },
     Role {
         name: "storage",
+        host: None,
         package: "nv-stx-storage",
         kind: "data-service",
         class: "data-service",
@@ -76,6 +82,7 @@ pub const ROLES: [Role; 5] = [
     },
     Role {
         name: "lb",
+        host: None,
         package: "nv-stx-lb",
         kind: "data-service",
         class: "data-service",
@@ -86,6 +93,7 @@ pub const ROLES: [Role; 5] = [
     },
     Role {
         name: "verifier",
+        host: None,
         package: "nv-stx-verifier",
         kind: "management-service",
         class: "management-service",
@@ -93,6 +101,10 @@ pub const ROLES: [Role; 5] = [
     },
     Role {
         name: "console",
+        host: Some((
+            crate::package_console::DEPLOYMENT_PROFILE,
+            crate::package_console::TARGET,
+        )),
         package: "nv-stx-console",
         kind: "management-service",
         class: "management-service",
@@ -153,6 +165,20 @@ pub fn check_dist(d: &DistOutput, r: &Role, want_profile: Option<&str>) -> Findi
             "{BED_FEATURE_REFUSED}: {}: feature {feat} is bed-only or development and is never packaged for release signing",
             r.package
         ));
+    }
+    // SEAM-19 §3.28.1 INV-DEP-58 (OD-DEP-16, D29 (4)): a role pinned to one host (the console's x86_64 generic-host
+    // mgmt-host) is never released for another, as `package-console` refuses (pilot review H1)
+    if let Some((profile, target)) = r.host {
+        let got = d.record.deployment_profile.as_deref();
+        if got != Some(profile) || d.record.target != target {
+            f.err(format!(
+                "{}: a {} release is built for {profile} {target} only, not {} {}",
+                r.package,
+                r.name,
+                got.unwrap_or("bluefield (absent)"),
+                d.record.target
+            ));
+        }
     }
     f
 }

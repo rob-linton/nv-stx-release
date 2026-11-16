@@ -207,9 +207,70 @@ fn the_lb_verifier_and_console_rows_match_seam_19_and_the_shipped_units() {
     let names: Vec<&str> = ROLES.iter().map(|r| r.name).collect();
     assert_eq!(names, ["kms", "storage", "lb", "verifier", "console"]);
     let mut pkgs: Vec<&str> = ROLES.iter().map(|r| r.package).collect();
+    pkgs.sort_unstable();
     pkgs.dedup();
     assert_eq!(pkgs.len(), ROLES.len(), "one row per service package");
     assert!(role("core").is_none() && role("nv-stx-lb").is_none());
+    // only the console is pinned to a host: package-console's own pair
+    let pinned: Vec<(&str, Option<(&str, &str)>)> = ROLES
+        .iter()
+        .filter(|r| r.host.is_some())
+        .map(|r| (r.name, r.host))
+        .collect();
+    assert_eq!(
+        pinned,
+        [(
+            "console",
+            Some((
+                crate::package_console::DEPLOYMENT_PROFILE,
+                crate::package_console::TARGET
+            ))
+        )]
+    );
+}
+
+/// S5.3 T1, pilot review H1 (SEAM-19 §3.28.1 INV-DEP-58, OD-DEP-16, D29 (4)). ALLOW: a generic-host x86_64 console
+/// dist is a console release (the test above admits it signed). DENY: a console dist built for bluefield (the profile
+/// absent), for aarch64, or for generic-host aarch64 is refused before anything is written, as `package-console`
+/// refuses it.
+#[test]
+fn deny_a_console_release_for_any_host_but_the_x86_64_generic_mgmt_host() {
+    let r = role("console").unwrap();
+    let pkg = r.package;
+    let mk = |edit: &dyn Fn(&mut BuildRecord)| {
+        dist_with((pkg, pkg), inventory(pkg, json!([]), json!([])), |rec| {
+            edit(rec)
+        })
+        .dist
+    };
+    assert!(
+        check_dist(&mk(&|_| {}), r, None).ok(),
+        "generic-host x86_64"
+    );
+    for (what, edit) in [
+        (
+            "bluefield aarch64",
+            &(|rec: &mut BuildRecord| {
+                rec.deployment_profile = None;
+                rec.target = "aarch64-unknown-linux-gnu".into();
+            }) as &dyn Fn(&mut BuildRecord),
+        ),
+        ("bluefield x86_64", &|rec: &mut BuildRecord| {
+            rec.deployment_profile = None
+        }),
+        ("generic-host aarch64", &|rec: &mut BuildRecord| {
+            rec.target = "aarch64-unknown-linux-gnu".into()
+        }),
+    ] {
+        let f = check_dist(&mk(edit), r, None);
+        assert!(
+            f.errors.iter().any(|e| e.contains(
+                "a console release is built for generic-host x86_64-unknown-linux-gnu only"
+            )),
+            "{what}: {:?}",
+            f.errors
+        );
+    }
 }
 
 /// S5.3 T1. ALLOW: a clean release record of each of `nv-stx-lb`, `nv-stx-verifier` and `nv-stx-console`, produced and
