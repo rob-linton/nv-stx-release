@@ -24,14 +24,17 @@ generic = []
 # `cfg(test)`), `xtask dist` refuses it in every artifact graph (`[mint.dev-only]` key and `forbidden_feature`), and
 # `src/main.rs` refuses it in a release build (`compile_error!` without debug_assertions). Without it both flags are a
 # usage error (exit 64). WP-D0-05 PR-1 adds `--state-root <dir>` (the node identity's directory instead of
-# /var/lib/nv-stx/agent) under the same seals.
+# /var/lib/nv-stx/agent) under the same seals, and B2 adds `--bed-storage-token-file <path>` (the bed launcher's 0600
+# storage instance-token file, held on the storage SCC handle; refused when the storage account is installed).
 bed-probe-root = []
 # Per SEAM-17 §3.18.6 (OD-MGT-21 (a); WP-D1-11): DEVELOPMENT-ONLY. Compiles the card's armed-failpoint registry, so
 # `dev.faults.arm` arms a fault (in memory) instead of answering `unsupported_feature`. Off by default, in neither
 # `default` nor `generic`; adds no dependency. Such a build is `development_only = true` (per SEAM-19 §3.14):
 # `nv-stx-package`'s `is_development_only` and `nv-stx-build`'s `failpoint_feature` name `dev-failpoints`, so
-# `pack` marks it and `xtask dist` refuses it in any graph at a profile other than `dev` (INV-WS-15)
-dev-failpoints = []
+# `pack` marks it and `xtask dist` refuses it in any graph at a profile other than `dev` (INV-WS-15). S2.13 PR-3: it also
+# relays storage failpoints to nv-stx-storage over the SCC, so it enables nv-stx-mgmt-api's feature of the same name
+# (the `FaultArm`/`FaultDisarm` messages), which dist refuses alike.
+dev-failpoints = ["nv-stx-mgmt-api/dev-failpoints"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }

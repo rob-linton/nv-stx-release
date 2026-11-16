@@ -962,7 +962,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         self.sealer.is_some()
     }
 
-    /// The stream this session writes on (SEAM-04 0.14): `Some` exactly for a PUT of more records than one page.
+    /// The stream this session writes on (SEAM-04 0.14): `Some` exactly for a PUT of more records than one page, unless
+    /// it is erasure-coded (S4.12b A2: its stripes go to each pool's shared lane, `set_ec`).
     pub fn stream(&self) -> Option<StagingLeaseId> {
         self.stream
     }
@@ -1426,53 +1427,100 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     fn seal_record(
         &mut self,
         record_id: RecordId,
-        mut buf: Vec<u8>,
+        buf: Vec<u8>,
     ) -> Result<(Representation, Vec<u8>, Vec<Tlv>), NvStxError> {
-        let len = u64::try_from(buf.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
-        let before = nv_stx_format::record::RecordHeaderV1 {
-            required_features: 0,
-            optional_features: 0,
-            kind: RecordKind::DataChunk,
-            representation_version: RAW.representation_version,
-            chunking_code: RAW.chunking.code,
-            chunking_version: RAW.chunking.version,
-            checksum_code: RAW.checksum_code,
-            compression_code: RAW.compression.code,
-            compression_version: RAW.compression.version,
-            encryption_code: RAW.encryption.code,
-            encryption_version: RAW.encryption.version,
-            tenant: *self.scope.tenant.as_bytes(),
-            namespace: *self.scope.namespace.as_bytes(),
-            security_domain: *self.security_domain.as_bytes(),
-            record_id: *record_id.as_bytes(),
-            allocation_id: [0; 16],
-            allocation_generation: 0,
-            segment_generation: 0,
-            logical_length: len,
-            stored_length: len,
-            check_block_size: 0,
-            record_sequence: 0,
-            staging_lease_id: [0; 16],
-            tlvs: vec![self.profile_context.clone()],
-        };
-        let mut header = before.clone();
         let sealer = self
             .sealer
             .as_mut()
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        // SEAM-05 INV-IO-09: the record is sealed before any byte of it is written, or the PUT fails
-        sealer.seal(&mut header, &mut buf)?;
-        check_sealed(&before, &header)?;
-        let representation = Representation {
-            encryption: ReprTag {
-                code: header.encryption_code,
-                version: header.encryption_version,
-            },
-            ..RAW
-        };
-        Ok((representation, buf, header.tlvs))
+        seal_record_with(
+            sealer.as_mut(),
+            &self.scope,
+            self.security_domain,
+            &self.profile_context,
+            record_id,
+            buf,
+        )
     }
+}
 
+/// [`PutSession::seal_record`] on the session's parts (S4.12b C1: the EC writer holds them borrowed apart): seals one
+/// record's buffer in place with `sealer` under the record's own header, checks the sealer's word, and returns the
+/// record's representation, its sealed bytes and its TLVs.
+///
+/// # Errors
+/// The sealer's refusal, or `check_sealed`'s (SEAM-05 INV-IO-09: never written raw).
+pub(super) fn seal_record_with(
+    sealer: &mut (dyn RecordSealer + '_),
+    scope: &StoreScope,
+    security_domain: SecurityDomainId,
+    profile_context: &Tlv,
+    record_id: RecordId,
+    mut buf: Vec<u8>,
+) -> Result<(Representation, Vec<u8>, Vec<Tlv>), NvStxError> {
+    let len = u64::try_from(buf.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let before = data_header(
+        *scope.tenant.as_bytes(),
+        *scope.namespace.as_bytes(),
+        *security_domain.as_bytes(),
+        *record_id.as_bytes(),
+        len,
+        vec![profile_context.clone()],
+    );
+    let mut header = before.clone();
+    // SEAM-05 INV-IO-09: the record is sealed before any byte of it is written, or the PUT fails
+    sealer.seal(&mut header, &mut buf)?;
+    check_sealed(&before, &header)?;
+    let representation = Representation {
+        encryption: ReprTag {
+            code: header.encryption_code,
+            version: header.encryption_version,
+        },
+        ..RAW
+    };
+    Ok((representation, buf, header.tlvs))
+}
+
+/// The header of a raw kind-1 data record of `len` bytes as a sealer receives it (every AAD field set, the physical
+/// fields zero). S4.12b C1: a sealed stripe's rebuilt member is framed from it too, with the escrowed suite and TLVs, so
+/// the open binds the AAD its seal bound (SEAM-04 §3.11).
+pub(super) fn data_header(
+    tenant: [u8; 16],
+    namespace: [u8; 16],
+    security_domain: [u8; 16],
+    record_id: [u8; 16],
+    len: u64,
+    tlvs: Vec<Tlv>,
+) -> nv_stx_format::record::RecordHeaderV1 {
+    nv_stx_format::record::RecordHeaderV1 {
+        required_features: 0,
+        optional_features: 0,
+        kind: RecordKind::DataChunk,
+        representation_version: RAW.representation_version,
+        chunking_code: RAW.chunking.code,
+        chunking_version: RAW.chunking.version,
+        checksum_code: RAW.checksum_code,
+        compression_code: RAW.compression.code,
+        compression_version: RAW.compression.version,
+        encryption_code: RAW.encryption.code,
+        encryption_version: RAW.encryption.version,
+        tenant,
+        namespace,
+        security_domain,
+        record_id,
+        allocation_id: [0; 16],
+        allocation_generation: 0,
+        segment_generation: 0,
+        logical_length: len,
+        stored_length: len,
+        check_block_size: 0,
+        record_sequence: 0,
+        staging_lease_id: [0; 16],
+        tlvs,
+    }
+}
+
+impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// WP-M0-20 4c slice 2b: [`Self::write_pending`] for a sealed session. Each gathered record is sealed in its own
     /// buffer by the session's sealer, then the batch is written in one `write_records` call (one `fdatasync`), each
     /// record under the suite the sealer applied and with its key TLVs. A failure of any seal fails the session before
@@ -1632,6 +1680,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         #[cfg(feature = "ec-provisional")]
         let ec = ec_session::rows(
             self.ec.as_ref(),
+            self.sealer.is_some(),
             &self.scope,
             self.security_domain,
             self.record_size,

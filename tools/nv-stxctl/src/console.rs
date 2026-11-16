@@ -51,8 +51,8 @@
 //!   `GET /v1/system/enrollment-grants[/{eg}]`, the unattended enrollment grants' metadata (state, expiry, the allowed
 //!   fingerprints and delegated actions; never the signed grant or its digest). Read-only; an unknown grant is the
 //!   console's concealed 404, exit 5. The ID is checked as an `EnrollmentGrantId` before any connection.
-//! - `console dev sessions create|list|show|readiness|stop|reset|reseed` (WP-D1-04, [`dev_sessions`]): the PDK
-//!   console's `/dev/v1/sessions`.
+//! - `console dev sessions create|list|show|readiness|capabilities|state|start|stop|reset|reseed` (WP-D1-04,
+//!   [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
 //! - `console groups …` (WP-D3-29 task 5): the console's device groups ([`groups`]).
 //! - `console administrators create <login> --role <role> --password-file <path>` and
 //!   `console administrators set-role <principal_id> <role>` (WP-D1-14, S2.14): the console's administrators
@@ -85,7 +85,8 @@
 //! - Tokens follow S7-R3: `--token-file`, else the profile's `<name>.token` in the state directory, read by
 //!   [`load_bearer`] (a regular 0600 file the caller owns, never a link). An explicit `--endpoint` or `--pin` retargets,
 //!   so the profile's token is not sent unless `--token-file` names one. A token is never on argv and never printed.
-//! - `login --username <name> [--password-file <path>]` and `logout` (WP-D1-14 task 2): the node verbs' rules, run by
+//! - `login --username <name> --password-file <path>|--password-ssm <name>|--password-prompt` and `logout` (WP-D1-14
+//!   task 2; S2.19 slice 2 the sources): the node verbs' rules, run by
 //!   [`crate::remote::login`] over this console's pinned connection ([`ConsoleWire`]): `POST /v1/auth/sessions` writes
 //!   the access token to the token file (0600, atomic), and `DELETE /v1/auth/sessions/current` ends the session, after
 //!   which the token file is removed whatever the answer. A password is never an argument.
@@ -235,13 +236,13 @@ pub(crate) enum ConsoleCommand {
     GrantsShow(String),
     /// `console dev sessions …` (WP-D1-04; [`dev_sessions`]).
     DevSessions(dev_sessions::DevSessionsCommand),
-    /// `login --username <name> [--password-file <path>]` (WP-D1-14 task 2): `POST /v1/auth/sessions`; the access
-    /// token goes to the token file.
+    /// `login --username <name> --password-file <path>|--password-ssm <name>|--password-prompt` (WP-D1-14 task 2;
+    /// S2.19 slice 2 the sources): `POST /v1/auth/sessions`; the access token goes to the token file.
     Login {
         /// The console administrator's login name.
         username: String,
-        /// The 0600 file holding the password; `None` prompts on a terminal with echo off (WP-D1-14 (15)).
-        password_file: Option<PathBuf>,
+        /// Where the password comes from; the prompt only when asked for (D2).
+        password: login::PasswordSource,
     },
     /// `logout` (WP-D1-14 task 2): `DELETE /v1/auth/sessions/current`, then the token file is removed.
     Logout,
@@ -371,6 +372,8 @@ pub(crate) struct ConsoleFallback {
     pub(crate) token_file: Option<PathBuf>,
     /// The profile's `output`.
     pub(crate) output: Option<Output>,
+    /// The profile's `ssm_helper` (S2.19 slice 2): `login --password-ssm` is refused without it.
+    pub(crate) ssm_helper: Option<PathBuf>,
 }
 
 /// A pin: exactly `sha256:` and 64 lowercase hex digits (S7-R8); `None` for anything else.
@@ -425,6 +428,8 @@ pub(crate) fn parse_argv_with(
     // WP-D1-14 task 2: `login`'s own options; `--password-file` is also `administrators create`'s, and `--role` is
     // that verb's alone. The password itself never comes from argv
     let (mut username, mut password_file, mut role_flag) = (None, None, None);
+    // S2.19 slice 2: `login`'s other two password sources
+    let (mut password_ssm, mut password_prompt) = (None, false);
     // `--fingerprint` repeats for `grants create`; `--ttl` and `--out` are its own
     let (mut fingerprints, mut ttl, mut out_file) = (Vec::new(), None, None);
     // WP-D1-02: `console deploy`'s own options
@@ -462,6 +467,14 @@ pub(crate) fn parse_argv_with(
             }
             continue;
         }
+        // S2.19 slice 2 (D2): `login`'s opt-in prompt, a bare flag
+        if a == "--password-prompt" {
+            if password_prompt {
+                return Err("--password-prompt given twice".to_owned());
+            }
+            password_prompt = true;
+            continue;
+        }
         if a == "--fingerprint" {
             let v = it.next().filter(|v| !v.is_empty());
             fingerprints.push(*v.ok_or("--fingerprint needs a value")?);
@@ -475,6 +488,7 @@ pub(crate) fn parse_argv_with(
         let slot = match a {
             "--username" => &mut username,
             "--password-file" => &mut password_file,
+            "--password-ssm" => &mut password_ssm,
             // SEAM-17 INV-MGT-37: no flag carries a secret, and a refused option never echoes its value
             "--password" => return Err(login::PASSWORD_ARGUMENT.to_owned()),
             _ if a.starts_with("--password=") || a.starts_with("--password-file=") => {
@@ -558,13 +572,21 @@ pub(crate) fn parse_argv_with(
         ["login"] => {
             let Some(u) = username else {
                 return Err(format!(
-                    "login needs --username <name> (and --password-file <path>, or a terminal to prompt on); {}",
+                    "login needs --username <name> and one password source; {}",
                     login::PASSWORD_ARGUMENT
                 ));
             };
+            // S2.19 slice 2 (D2): no default source, so a missing password is exit 2 and never a prompt
             ConsoleCommand::Login {
                 username: login::username(u)?,
-                password_file: password_file.take().map(PathBuf::from),
+                password: login::password_source(
+                    "login",
+                    password_file.take(),
+                    password_ssm.take(),
+                    std::mem::take(&mut password_prompt),
+                    true,
+                    fb.ssm_helper.as_deref(),
+                )?,
             }
         }
         ["logout"] => ConsoleCommand::Logout,
@@ -760,7 +782,7 @@ pub(crate) fn parse_argv_with(
                  <dj_…>`, \
                  `console trust show|set --file <policy.json> --if-match <generation> [--timestamp \
                  <envelope.dsse.json>]`, `console dev sessions \
-                 create|list|show|readiness|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
+                 create|list|show|readiness|capabilities|state|start|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
                  record|list|show`, `console dev bundles create|list|show`, `console dev core-bootstraps \
                  record|list|show`, `console dev builds request|list|show|cancel`, `console dev runs \
                  submit|list|show|cancel`, `console dev faults create|list|show|remove`, `login --username \
@@ -817,6 +839,10 @@ pub(crate) fn parse_argv_with(
     }
     if username.is_some() && !matches!(command, ConsoleCommand::Login { .. }) {
         return Err("--username belongs to `login` only".to_owned());
+    }
+    // S2.19 slice 2: `login` took both; one left was given to another verb
+    if password_ssm.is_some() || password_prompt {
+        return Err("--password-ssm and --password-prompt belong to `login` only".to_owned());
     }
     // `groups::parse`, `devices_set::parse` and `trust::parse` take the flag; one still here belongs to none of them
     if if_match.is_some() {
@@ -1124,16 +1150,13 @@ pub(crate) fn run(
 ) -> u8 {
     // WP-D1-14 task 2: login writes the token file and logout removes it, so neither reads it as a bearer here
     match &c.command {
-        ConsoleCommand::Login {
-            username,
-            password_file,
-        } => {
-            // WP-D1-14 (15): without --password-file the password is typed on stdin, which must be a terminal
+        ConsoleCommand::Login { username, password } => {
+            // WP-D1-14 (15): with --password-prompt the password is typed on stdin, which must be a terminal
             let stdin = std::io::stdin();
             return login::run_login(
                 &ConsoleWire(c),
                 username,
-                password_file.as_deref(),
+                password,
                 stdin.as_fd(),
                 owned,
                 out,
@@ -1404,6 +1427,27 @@ mod trust;
 /// The console options that take no value (`console devices set`'s switches), which [`crate::profile::parse`] must not
 /// pair with the next argument.
 pub(crate) use devices_set::SWITCHES as VALUELESS_SWITCHES;
+
+/// The console sub-commands' usage texts (`<prefix> serves `<verb> …`, …`), which `crate::commands`'s tests hold to
+/// the command table (S2.19 slice 1a).
+#[cfg(test)]
+pub(crate) const SUB_USAGES: [&str; 15] = [
+    admins::USAGE,
+    dev_artifacts::USAGE,
+    dev_builds::USAGE,
+    dev_bundles::USAGE,
+    dev_core_bootstraps::USAGE,
+    dev_faults::USAGE,
+    dev_os_actions::USAGE,
+    dev_runs::USAGE,
+    dev_sessions::USAGE,
+    devices_desired::USAGE,
+    grant_writes::USAGE,
+    groups::USAGE,
+    jobs::USAGE,
+    profiles::USAGE,
+    sources::USAGE,
+];
 
 #[cfg(test)]
 mod tests;

@@ -61,6 +61,8 @@
 //!   one, by [`created_by`], else omitted: never an ID the delegate's own GET would conceal, SEAM-17 INV-MGT-09). An
 //!   `active` installation with no active successor reads `current: false` with no `superseded_by` and is logged at
 //!   `warn`, never refused.
+//!   An installed plugin installation's `installed` record reads `state_reason` `install_pending` while its create's
+//!   operation has not settled ([`install_pending`]; nv-stx3's ruling M1).
 //! - **The console channel** (S2.2 task 5b): the create and the update are `channel_delegable` in group
 //!   `installations`, the view in `observe`. `console::dispatch` calls [`serve`] and [`view`] as the binding's
 //!   console delegate, after SEAM-23 §3.12 checks 6-7 put the group in the binding's effective set; the operation's
@@ -120,6 +122,11 @@
 //! - **The floor at create**: a release whose manifest `security_version` is below the highest floor in scope
 //!   (floor-carrying records on the same instance, or whose staged package name equals the release's) is refused
 //!   `DEP_ROLLBACK_REFUSED`; equal to the floor is admitted. The exact revoked digest stays `DEP_ARTIFACT_REVOKED`.
+//! - **A failed write or `fdatasync`** of a route's batch (create in either form, provider or plugin; update, removal,
+//!   revoke) may have left it durable: `ERR_OUTCOME_UNKNOWN` with `reconcile` `{kind: idempotency, id: <the key's
+//!   fingerprint>}` (SEAM-20 INV-ERR-13; nv-stx's ruling (c)), never the key. Every one of these routes requires the
+//!   key and journals it in the batch, so a replay with the same key answers the stored outcome and journals nothing,
+//!   after a restart too. The view writes nothing, so it never raises it.
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -131,19 +138,20 @@ use nv_stx_config::helper::{
     self, ActivationTarget, HelperAction, HelperRequest, HostedInstance, Outcome, UnitOp,
 };
 use nv_stx_config::installation_record::{
-    self as irec, DesiredState, InstallationRecord, InstallationState, Removal, Teardown,
+    self as irec, DesiredState, InstallationRecord, InstallationState, Instance, Removal, Teardown,
 };
 use nv_stx_config::provider_run;
 use nv_stx_config::staged_artifact::StagedArtifactRecord;
-use nv_stx_errors::{ErrorCode, dep, err, ext, mgt, registry};
+use nv_stx_errors::map::problem::ProblemReconcile;
+use nv_stx_errors::{ErrorCode, dep, err, ext, idempotency, mgt, registry};
 use nv_stx_journal::frame::Frame;
 use nv_stx_mgmt_api::config::DesiredGeneration;
 use nv_stx_mgmt_api::installation::{
     CreateRefusal, DESIRED_REMOVED, DesiredChange, INSTALLATIONS_PATH, InstallationAccepted,
     InstallationCreate, InstallationPatch, InstallationRemoved, InstallationRevoked,
-    InstallationView, REVOKE_SUFFIX, RevokeRequest, STATE_REASON_PENDING_UNIT_EDGE,
-    STATE_REASON_RELEASE_KEPT, TEARDOWN_CANCEL, TEARDOWN_DRAIN, TEARDOWN_PARAM, installation_path,
-    plugin_change_warning,
+    InstallationView, REVOKE_SUFFIX, RevokeRequest, STATE_INSTALLED, STATE_REASON_INSTALL_PENDING,
+    STATE_REASON_PENDING_UNIT_EDGE, STATE_REASON_RELEASE_KEPT, TEARDOWN_CANCEL, TEARDOWN_DRAIN,
+    TEARDOWN_PARAM, installation_path, plugin_change_warning,
 };
 use nv_stx_mgmt_api::meta::Revision;
 use nv_stx_mgmt_api::operation::{
@@ -333,7 +341,9 @@ struct Started {
     operation_id: OperationId,
     owner: PrincipalId,
     node: NodeId,
-    instance: HostedInstance,
+    /// The record's key 2: a hosted provider instance, or a plugin installation's `"plugin"` (S2.7 3e B1), whose
+    /// worker queues `InstallRelease` only ([`run_plugin`]).
+    instance: Instance,
     artifact: ArtifactDigest,
     /// The generation the helper is asked to advance from (`n`); the record names `n + 1`.
     from: u64,
@@ -388,6 +398,10 @@ pub(crate) async fn create(
     body: &[u8],
 ) -> Answer {
     let refuse = |r: Refusal| Answer::Refused(r);
+    // SEAM-20 INV-ERR-13: the key's fingerprint, the reconcile identity of an unknown outcome, taken at intake
+    let Some(fp) = key_fingerprint(key) else {
+        return refuse(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID));
+    };
     let Ok(req) = serde_json::from_slice::<InstallationCreate>(body) else {
         return refuse(Refusal::problem(mgt::MGT_FIELD_INVALID));
     };
@@ -396,9 +410,34 @@ pub(crate) async fn create(
         Err(CreateRefusal::Unsupported(field)) => return refuse(unsupported(field)),
         Err(CreateRefusal::Field(field)) => return refuse(Refusal::field(field)),
     }
+    // S2.7 3e B1 (nv-stx3's SEAM-17 ruling, 15 November 2026): target_instance is required exactly when the staged
+    // release is a provider; a plugin's must be absent. The kind is the verified staged record's, never the request's
+    let kind = p
+        .install_txn(|t| Ok(t.staged.get(&req.release.artifact_digest.0).map(|r| r.kind)))
+        .ok()
+        .flatten();
+    let Some(target) = req.target_instance.as_deref() else {
+        // nv-stx3's SEAM-17 ruling: a provider names its instance, and the recovery route installs providers only
+        if kind == Some(ArtifactKind::Provider) || origin == Origin::Recovery {
+            return refuse(Refusal::field(TARGET_INSTANCE_FIELD));
+        }
+        let ask = PluginAsk {
+            owner,
+            origin,
+            action,
+            key,
+            artifact: req.release.artifact_digest,
+            expected: req.expected_generation.get(),
+        };
+        return create_plugin(p, &ask, kind, &fp);
+    };
+    // S2.7 3e B1: a plugin release takes no target_instance (it is never a hosted provider's)
+    if kind == Some(ArtifactKind::Plugin) {
+        return refuse(Refusal::field(TARGET_INSTANCE_FIELD));
+    }
     // SEAM-19 INV-DEP-36: the instance is an entry of the compiled list, never the request's text
-    let Ok(instance) = HostedInstance::from_str(&req.target_instance) else {
-        return refuse(Refusal::field("target_instance"));
+    let Ok(instance) = HostedInstance::from_str(target) else {
+        return refuse(Refusal::field(TARGET_INSTANCE_FIELD));
     };
     // S2.2 M3 (the XO's fail-closed ruling), and S2.2 task 5d-b-3 for a removal's drain: a revoke or removal drain
     // pending on the instance stops its provider before this installation journals anything, while the revoked or
@@ -438,29 +477,41 @@ pub(crate) async fn create(
             Answer::Located(status, body, location)
         }
         // the store step's only MGT_FIELD_INVALID is the release's kind (kind_refusal): name the member
-        Err(code) if code == mgt::MGT_FIELD_INVALID => refuse(Refusal::field(RELEASE_DIGEST_FIELD)),
-        Err(code) => refuse(Refusal::problem(code)),
+        Err(code) if code == mgt::MGT_FIELD_INVALID => refuse(Refusal::field(kind_field(kind))),
+        Err(code) => refuse(store_refusal(code, &fp)),
     }
 }
 
 /// The create body's member that names the release: a `validation_failed` refusal of the release's kind names it.
 pub(crate) const RELEASE_DIGEST_FIELD: &str = "release.artifact_digest";
 
-/// Why a staged release of `kind` is not installed here, or `None` for a `provider` (module doc, step 4).
+/// The create body's `target_instance`: required for a provider release, absent for a plugin release (S2.7 3e B1).
+pub(crate) const TARGET_INSTANCE_FIELD: &str = "target_instance";
+
+/// The member a kind refusal names: `target_instance` when the release is a provider or a plugin (the body's form
+/// is the other kind's), else the release itself (the kind belongs to another route).
+fn kind_field(kind: Option<ArtifactKind>) -> &'static str {
+    match kind {
+        Some(ArtifactKind::Provider | ArtifactKind::Plugin) => TARGET_INSTANCE_FIELD,
+        _ => RELEASE_DIGEST_FIELD,
+    }
+}
+
+/// Why a staged release of `kind` is not installed by the provider form of the create (a `target_instance`), or
+/// `None` for a `provider` (module doc, step 4).
 ///
 /// - `core` and the service kinds: SEAM-17 §3.14.2, "A reference from any other route fails with kind
 ///   `validation_failed`": `core` belongs to `/v1/system/upgrades` and the service kinds to
 ///   `/v1/system/service-upgrades` (SEAM-19 §3.19), so the request names the wrong release for this route.
 ///   `MGT_FIELD_INVALID`, which [`create`] answers on [`RELEASE_DIGEST_FIELD`] (as `upgrades.rs` answers a non-core
 ///   `staged_artifact_digest`).
-/// - `plugin`: SEAM-17 does give it to this route, but it is not served: the helper's `ActivateGeneration` refuses a
-///   plugin release (SEAM-16 INV-EXT-01: an installation is a provider process; `nv-stx-helper` `install.rs`), and its
-///   target is an entry of the closed provider list. Serving it needs plugin hosting, not a change here, so it keeps
-///   `DEP_HELPER_REFUSED`, the code the helper itself would answer.
+/// - `plugin` (S2.7 3e B1): installed by the plugin form only, with no `target_instance`; the provider form is
+///   `MGT_FIELD_INVALID` on [`TARGET_INSTANCE_FIELD`] ([`kind_field`]). [`create`] refuses it before the store step;
+///   this arm is the store step's own check of the same rule.
 const fn kind_refusal(kind: ArtifactKind) -> Option<ErrorCode> {
     match kind {
         ArtifactKind::Provider => None,
-        ArtifactKind::Plugin => Some(dep::DEP_HELPER_REFUSED),
+        ArtifactKind::Plugin => Some(mgt::MGT_FIELD_INVALID),
         ArtifactKind::Core
         | ArtifactKind::DataService
         | ArtifactKind::KmsService
@@ -468,6 +519,29 @@ const fn kind_refusal(kind: ArtifactKind) -> Option<ErrorCode> {
         | ArtifactKind::NativeDependency
         | ArtifactKind::ThirdPartyRuntime
         | ArtifactKind::Profile => Some(mgt::MGT_FIELD_INVALID),
+    }
+}
+
+/// The 8-byte fingerprint of the request's `Idempotency-Key` (SEAM-20 §3.22 `ReconcileRef::Idempotency`), computed
+/// once at intake with the shared helper. `None` for a key `idempotency::valid_key` refuses, which the route then
+/// answers `ERR_IDEMPOTENCY_KEY_INVALID` before anything runs (never reached after `idempotency_key`'s own check).
+fn key_fingerprint(key: &str) -> Option<[u8; 8]> {
+    idempotency::key_fingerprint_input(key.as_bytes())
+        .map(|input| idempotency::key_fingerprint(&nv_stx_package::sha256(&input)))
+}
+
+/// A store step's refusal. Rule (SEAM-20 INV-ERR-13): `ERR_OUTCOME_UNKNOWN` (the batch's write or `fdatasync` failed,
+/// so it may be durable) carries the idempotency reference of the request's key `fp`, never the key itself; the client
+/// reconciles by replaying the same key. Every other code is its plain problem.
+fn store_refusal(code: ErrorCode, fp: &[u8; 8]) -> Refusal {
+    if code == err::ERR_OUTCOME_UNKNOWN {
+        tracing::warn!(
+            idem_fp = %ProblemReconcile::idempotency(fp).id,
+            "installations: the batch's outcome is unknown; reconcile by replaying the same key"
+        );
+        Refusal::outcome_unknown(ProblemReconcile::idempotency(fp))
+    } else {
+        Refusal::problem(code)
     }
 }
 
@@ -495,6 +569,17 @@ struct Ask<'a> {
 
 /// The 202 of an operation at its first rev: status, body and `Location`.
 fn answer(op: &OperationRecord) -> Option<(u16, Vec<u8>, String)> {
+    let (_, bytes) = first_answer(op, None)?;
+    Some((
+        202,
+        bytes,
+        format!("{OPERATIONS_PATH}/{}", op.operation_id.to_text()),
+    ))
+}
+
+/// The create's answer body for operation `op` at its first rev (`running`), with `state` (a plugin create's
+/// [`STATE_INSTALLED`]; `None` for a provider's), and the installation it names.
+fn first_answer(op: &OperationRecord, state: Option<&str>) -> Option<(InstallationId, Vec<u8>)> {
     let target = op
         .target
         .strip_prefix(INSTALLATIONS_PATH)?
@@ -512,13 +597,9 @@ fn answer(op: &OperationRecord) -> Option<(u16, Vec<u8>, String)> {
         operation: Operation::from_record(&first, true).ok()?,
         warnings: vec![plugin_change_warning()],
         revision: None,
+        state: state.map(str::to_owned),
     };
-    let bytes = serde_json::to_vec(&body).ok()?;
-    Some((
-        202,
-        bytes,
-        format!("{OPERATIONS_PATH}/{}", op.operation_id.to_text()),
-    ))
+    Some((installation_id, serde_json::to_vec(&body).ok()?))
 }
 
 /// The `0x8032` records in journal order; `Err` when one does not decode (fail closed: no generation is known).
@@ -557,7 +638,7 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
             records.iter().any(|r| {
                 r.installation_id == id
                     && r.state == InstallationState::Activating
-                    && r.instance == a.instance
+                    && r.instance == Instance::Hosted(a.instance)
                     && r.artifact == a.artifact.0
                     && Some(r.generation) == a.expected.checked_add(1)
             })
@@ -569,15 +650,7 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
         };
     }
     // 2. one installation at a time on the node
-    let mut latest: Vec<&InstallationRecord> = Vec::new();
-    for r in &records {
-        latest.retain(|l| l.installation_id != r.installation_id);
-        latest.push(r);
-    }
-    if latest
-        .iter()
-        .any(|r| r.state == InstallationState::Activating)
-    {
+    if in_flight(&records, t.journal.frames()) {
         return Err(err::ERR_FAILED_PREREQUISITE);
     }
     // 2b. SEAM-16 owner ruling (5d-a opens the path): a revoked release never installs again, on any instance, whether
@@ -616,7 +689,7 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
     }
     // 4b. SEAM-16 §3.3 RevocationFloor: a release below the highest floor in its node scope (the same instance, or the
     // same package name) never installs; equal to the floor is admitted. No floor in scope reads no version
-    if let Some(floor) = scope_floor(&records, t.staged, a.instance, &rec.name) {
+    if let Some(floor) = scope_floor(&records, t.staged, a.instance.into(), &rec.name) {
         let sv = p.release_security_version(&a.artifact);
         if sv.is_none_or(|v| u64::from(v) < floor) {
             tracing::info!(
@@ -644,7 +717,7 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
     let operation_id = OperationId::generate(&mut rng).map_err(|_| err::ERR_INTERNAL)?;
     let record = InstallationRecord {
         installation_id,
-        instance: a.instance,
+        instance: a.instance.into(),
         artifact: a.artifact.0,
         generation,
         state: InstallationState::Activating,
@@ -673,7 +746,7 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
         operation_id,
         owner: a.owner,
         node,
-        instance: a.instance,
+        instance: a.instance.into(),
         artifact: a.artifact,
         from: current,
         epoch: t.mode.epoch,
@@ -712,6 +785,255 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
     Ok(Accepted::New(Box::new(Started { seq, ..started }), op))
 }
 
+/// Whether an installation is in flight on the node: one whose latest `0x8032` record is `activating` (a provider's
+/// create, until its outcome is journalled), or a plugin installation whose create operation has not settled (its
+/// `InstallRelease` pending; S2.7 3e B1). The helper drains one request at a time, so a create waits for either.
+fn in_flight(records: &[InstallationRecord], frames: &[Frame]) -> bool {
+    let mut latest: Vec<&InstallationRecord> = Vec::new();
+    for r in records {
+        latest.retain(|l| l.installation_id != r.installation_id);
+        latest.push(r);
+    }
+    latest
+        .iter()
+        .any(|r| r.state == InstallationState::Activating || install_pending(frames, r))
+}
+
+/// Whether `latest`, an installation's latest `0x8032` record, is a plugin's `installed` record whose create operation
+/// has not settled (`running`, or `awaiting_reconciliation` until the restart reconciliation answers it): its
+/// `InstallRelease` is still pending (S2.7 3e B1). A plugin installation takes no other operation (its PATCH, removal
+/// and revoke are refused before anything is journalled), so the newest operation on its path is its create's. One
+/// rule for [`in_flight`] and the view's [`STATE_REASON_INSTALL_PENDING`] (nv-stx3's SEAM-17 ruling M1).
+fn install_pending(frames: &[Frame], latest: &InstallationRecord) -> bool {
+    latest.instance.is_plugin()
+        && latest.state == InstallationState::Installed
+        && latest_op(frames, &installation_path(&latest.installation_id))
+            .is_some_and(|o| !o.state.is_terminal())
+}
+
+/// The generation of a plugin installation's record (key 4): a plugin is never activated, so it has no generation
+/// chain; every plugin installation is generation 1, and its create expects 0 (S2.7 3e B1).
+const PLUGIN_GENERATION: u64 = 1;
+
+/// The checked plugin form of a create (no `target_instance`; S2.7 3e B1).
+struct PluginAsk<'a> {
+    owner: PrincipalId,
+    origin: Origin,
+    /// The calling route's audit_code.
+    action: u32,
+    key: &'a str,
+    artifact: ArtifactDigest,
+    expected: u64,
+}
+
+/// The plugin form of `POST /v1/system/plugin-installations` (S2.7 3e B1; nv-stx3's SEAM-17 and SEAM-19 rulings of
+/// 15 November 2026): [`accept_plugin`] journals the `0x8032` version-5 `installed` record, the operation and its audit
+/// record in one batch, and the answer is `201` with state `installed`, no `target_instance`, and the installation's
+/// path as its `Location`. The worker then queues the helper's `InstallRelease` only ([`run_plugin`]): never
+/// `ActivateGeneration`, never a provider unit. `kind` is the staged release's, read by [`create`] (`None` when not
+/// staged: the store step answers that). `fp` is the key's fingerprint [`create`] took at intake: a failed write or
+/// `fdatasync` of the batch answers [`store_refusal`]'s outcome-unknown problem with it (SEAM-20 INV-ERR-13).
+fn create_plugin(
+    p: &Arc<PackageHost>,
+    a: &PluginAsk<'_>,
+    kind: Option<ArtifactKind>,
+    fp: &[u8; 8],
+) -> Answer {
+    let refuse = |r: Refusal| Answer::Refused(r);
+    match p.install_txn(|t| accept_plugin(p, t, a)) {
+        Ok(Accepted::Replay(first)) => match first_answer(&first, Some(STATE_INSTALLED)) {
+            Some((_, body)) => Answer::Replayed(201, body),
+            None => refuse(Refusal::problem(err::ERR_INTERNAL)),
+        },
+        Ok(Accepted::New(started, op)) => {
+            let body = first_answer(&op, Some(STATE_INSTALLED));
+            // durable already: the worker runs whatever the answer, and the installation is readable
+            spawn(p, *started);
+            match body {
+                Some((id, body)) => Answer::Located(201, body, installation_path(&id)),
+                None => refuse(Refusal::problem(err::ERR_INTERNAL)),
+            }
+        }
+        Err(code) if code == mgt::MGT_FIELD_INVALID => refuse(Refusal::field(kind_field(kind))),
+        Err(code) => refuse(store_refusal(code, fp)),
+    }
+}
+
+/// The store step of a plugin create (S2.7 3e B1), the provider form's steps in the same order:
+/// 1. a key this principal already used on this route replays its first answer when its batch journalled a plugin
+///    `installed` record of the same artifact and the body expects 0, and is `ERR_IDEMPOTENCY_KEY_REUSED` otherwise;
+/// 2. nothing in flight on the node ([`in_flight`]): `ERR_FAILED_PREREQUISITE`;
+/// 3. a revoked release (by its exact digest) is `DEP_ARTIFACT_REVOKED`;
+/// 4. `expected_generation` must be 0 ([`PLUGIN_GENERATION`] − 1): `DEP_GENERATION_CONFLICT` otherwise;
+/// 5. a served, eligible staged release of kind `plugin` (`ERR_CONCEALED_NOT_FOUND`, `DEP_DEV_ONLY_ARTIFACT`; a
+///    provider is `MGT_FIELD_INVALID` on `target_instance`, any other kind on the release, [`kind_refusal`]);
+/// 6. the revocation floor of its package name (a plugin has no instance scope): `DEP_ROLLBACK_REFUSED` below it;
+/// 7. one batch: the version-5 `installed` record (generation 1, no key 8), the `plugin_installation` operation
+///    (`running` until `InstallRelease` answers) and the create's `ext.installation.installed` audit record (the row's
+///    `audit_code`; never the provider create's `activating`; SEAM-17 INV-MGT-07: the `201` only after its
+///    `fdatasync`; SEAM-19 INV-DEP-09).
+fn accept_plugin(
+    p: &PackageHost,
+    t: InstallTxn<'_>,
+    a: &PluginAsk<'_>,
+) -> Result<Accepted, ErrorCode> {
+    // S6-R18b: an unreadable store is never appended to
+    if t.ops.unreadable() {
+        return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+    }
+    let records = installation_records(t.journal.frames())?;
+    // 1. SEAM-20 §3.17: the key is this principal's on this route; a replay never mints again
+    let used = t
+        .ops
+        .newest()
+        .into_iter()
+        .find(|r| {
+            r.kind == OperationKind::PluginInstallation
+                && r.initiated_by == a.owner
+                && r.idempotency_key.as_deref() == Some(a.key)
+        })
+        .cloned();
+    if let Some(first) = used {
+        let id = first
+            .target
+            .strip_prefix(INSTALLATIONS_PATH)
+            .and_then(|t| t.strip_prefix('/'))
+            .and_then(|t| InstallationId::parse_text(t).ok());
+        let same = a.expected == PLUGIN_GENERATION - 1
+            && id.is_some_and(|id| {
+                records.iter().any(|r| {
+                    r.installation_id == id
+                        && r.state == InstallationState::Installed
+                        && r.instance.is_plugin()
+                        && r.artifact == a.artifact.0
+                })
+            });
+        return if same {
+            Ok(Accepted::Replay(first))
+        } else {
+            Err(err::ERR_IDEMPOTENCY_KEY_REUSED)
+        };
+    }
+    // 2. one installation at a time on the node
+    if in_flight(&records, t.journal.frames()) {
+        return Err(err::ERR_FAILED_PREREQUISITE);
+    }
+    // 3. SEAM-16 owner ruling: a revoked release never installs again, as a plugin either
+    if revoked_floor(&records, &a.artifact.0).is_some() {
+        tracing::info!(f.artifact = %a.artifact, "installations: plugin create refused, the release was revoked");
+        return Err(dep::DEP_ARTIFACT_REVOKED);
+    }
+    // 4. a plugin is never activated: no generation chain, so the caller expects 0
+    if a.expected != PLUGIN_GENERATION - 1 {
+        return Err(dep::DEP_GENERATION_CONFLICT);
+    }
+    // 5. a served, eligible staged plugin release
+    let rec = t
+        .staged
+        .get(&a.artifact.0)
+        .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+    // SEAM-19 INV-DEP-14: a development-verified artifact is never usable outside its development epoch
+    if !eligible(rec.mode, rec.development_epoch, Some(t.mode)) {
+        return Err(dep::DEP_DEV_ONLY_ARTIFACT);
+    }
+    // nv-stx3's SEAM-17 ruling: only a plugin takes the plugin form; a provider names its instance
+    if rec.kind != ArtifactKind::Plugin {
+        return Err(kind_refusal(rec.kind).unwrap_or(mgt::MGT_FIELD_INVALID));
+    }
+    // 6. SEAM-16 §3.3 RevocationFloor: the package name's floor (a plugin record has no instance scope)
+    if let Some(floor) = scope_floor(&records, t.staged, Instance::Plugin, &rec.name) {
+        let sv = p.release_security_version(&a.artifact);
+        if sv.is_none_or(|v| u64::from(v) < floor) {
+            tracing::info!(
+                f.package = rec.name.as_str(),
+                f.security_version = sv.map(u64::from),
+                f.floor = floor,
+                "installations: plugin create refused, the release is below the revocation floor"
+            );
+            return Err(dep::DEP_ROLLBACK_REFUSED);
+        }
+    }
+    let node = t
+        .journal
+        .node_id()
+        .and_then(|n| NodeId::from_bytes(n).ok())
+        .ok_or(err::ERR_INTERNAL)?;
+    // 7. nv-stx ruling (10 November 2026): both IDs from the OS CSPRNG, inside the batch that journals them
+    let mut rng = OsEntropy(SystemRandom::new());
+    let installation_id = InstallationId::generate(&mut rng).map_err(|_| err::ERR_INTERNAL)?;
+    let operation_id = OperationId::generate(&mut rng).map_err(|_| err::ERR_INTERNAL)?;
+    // nv-stx3's ruling: the version-5 record, key 2 "plugin", state 6 installed, no key 8
+    let record = InstallationRecord {
+        installation_id,
+        instance: Instance::Plugin,
+        artifact: a.artifact.0,
+        generation: PLUGIN_GENERATION,
+        state: InstallationState::Installed,
+        dep_code: None,
+        floor: None,
+        desired: DesiredState::Enabled,
+        removal: None,
+        reason: None,
+    };
+    let op = OperationRecord {
+        operation_id,
+        kind: OperationKind::PluginInstallation,
+        state: OperationState::Running,
+        target: installation_path(&installation_id),
+        initiated_by: a.owner,
+        origin: a.origin,
+        idempotency_key: Some(a.key.to_owned()),
+        development_epoch: t.mode.epoch,
+        accepted_unix_ms: t.now_unix_ms,
+        finished_unix_ms: None,
+        error_detail_code: None,
+        rev: 1,
+    };
+    let started = Started {
+        installation_id,
+        operation_id,
+        owner: a.owner,
+        node,
+        instance: Instance::Plugin,
+        artifact: a.artifact,
+        from: PLUGIN_GENERATION - 1,
+        epoch: t.mode.epoch,
+        seq: 0,
+        action: a.action,
+        origin_flags: origin_flags(a.origin),
+    };
+    // nv-stx3's SEAM-18 allocation (16 November 2026): the create row's audit_code with its own kind,
+    // ext.installation.installed (a plugin is never activating), in this batch with the record it audits
+    let batch = vec![
+        record_entry(&record)?,
+        op_entry(&op)?,
+        audit_entry(&started, t.now_unix_ms, Change::Installed)?,
+    ];
+    // SEAM-17 INV-MGT-07: the 201 is answered only after this batch's fdatasync
+    // SEAM-19 INV-DEP-09: one change is one batch, so the record, the operation and the audit land together
+    t.journal.append_batch(&batch).map_err(|e| {
+        tracing::warn!(error = %e, "installations: the plugin installation batch was not journalled");
+        e.code(PersistPhase::Append)
+    })?;
+    let seq = t
+        .journal
+        .frames()
+        .iter()
+        .rev()
+        .find(|f| f.record_type == irec::RECORD_TYPE)
+        .map_or(0, |f| f.seq);
+    t.ops.apply(op.clone());
+    tracing::info!(
+        f.installation_id = %installation_id.to_text(),
+        f.operation_id = %operation_id.to_text(),
+        f.artifact = %a.artifact,
+        f.package = rec.name.as_str(),
+        f.journal_seq = seq,
+        "plugin installation accepted: installed; its release is installed next, never activated"
+    );
+    Ok(Accepted::New(Box::new(Started { seq, ..started }), op))
+}
+
 /// The checked head of an update (S2.2 task 5b).
 struct PatchAsk<'a> {
     owner: PrincipalId,
@@ -741,6 +1063,10 @@ enum Patched {
 /// 2. under one hold of the store and the journal ([`accept_update`]).
 fn update_installation(p: &Arc<PackageHost>, a: &PatchAsk<'_>, body: &[u8]) -> Answer {
     let refuse = |r: Refusal| Answer::Refused(r);
+    // SEAM-20 INV-ERR-13: the key's fingerprint, the reconcile identity of an unknown outcome, taken at intake
+    let Some(fp) = key_fingerprint(a.key) else {
+        return refuse(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID));
+    };
     // SEAM-17 INV-MGT-09: a malformed ID answers as an unknown one
     let Ok(id) = InstallationId::parse_text(a.id) else {
         return refuse(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
@@ -764,7 +1090,7 @@ fn update_installation(p: &Arc<PackageHost>, a: &PatchAsk<'_>, body: &[u8]) -> A
         }
         // the enable of a failed installation: its retry edge is not served (SEAM-16 owner ruling)
         Err(code) if code == err::ERR_UNSUPPORTED => refuse(unsupported("desired_state")),
-        Err(code) => refuse(Refusal::problem(code)),
+        Err(code) => refuse(store_refusal(code, &fp)),
     }
 }
 
@@ -776,6 +1102,7 @@ fn accepted_body(id: InstallationId, op: &OperationRecord, revision: u64) -> Opt
         operation: Operation::from_record(op, true).ok()?,
         warnings: vec![plugin_change_warning()],
         revision: Some(Revision::new(NonZeroU64::new(revision)?)),
+        state: None,
     })
     .ok()
 }
@@ -829,10 +1156,16 @@ pub(crate) fn created_by(frames: &[Frame], principal: PrincipalId, id: &Installa
             && r.kind == OperationKind::PluginInstallation
             && r.rev == 1
             && r.target == path
-            && batch_record(frames, at).is_some_and(|rec| {
-                rec.installation_id == *id && rec.state == InstallationState::Activating
-            })
+            && batch_record(frames, at)
+                .is_some_and(|rec| rec.installation_id == *id && create_record(&rec))
     })
+}
+
+/// Whether `rec` is the record a create's batch journals: a provider's `activating`, or (S2.7 3e B1) a plugin's
+/// `installed` (no update, removal or revoke writes either).
+fn create_record(rec: &InstallationRecord) -> bool {
+    rec.state == InstallationState::Activating
+        || (rec.instance.is_plugin() && rec.state == InstallationState::Installed)
 }
 
 /// The highest revocation floor (key 7) of the `0x8032` records that revoked release `digest`: a `revoked` record, or
@@ -862,20 +1195,22 @@ fn floor_carrying(r: &InstallationRecord) -> bool {
 }
 
 /// The highest revocation floor in the node scope of a release named `name` on `instance` (SEAM-16 §3.3, the agreed
-/// fail-closed union): every floor-carrying record whose instance is `instance`, or whose release's staged package
-/// name is `name` (a record whose release is no longer staged counts by its instance only). `None` when no floor is
-/// in scope. A floor-carrying record without key 7 (the codec refuses one) counts as `u64::MAX` (fail closed).
+/// fail-closed union): every floor-carrying record whose instance is `instance` (a hosted one: a plugin record has no
+/// instance scope, S2.7 3e B1), or whose release's staged package name is `name` (a record whose release is no longer
+/// staged counts by its instance only). `None` when no floor is in scope. A floor-carrying record without key 7 (the
+/// codec refuses one) counts as `u64::MAX` (fail closed).
 fn scope_floor(
     records: &[InstallationRecord],
     staged: &HashMap<[u8; 32], StagedArtifactRecord>,
-    instance: HostedInstance,
+    instance: Instance,
     name: &str,
 ) -> Option<u64> {
     records
         .iter()
         .filter(|r| floor_carrying(r))
         .filter(|r| {
-            r.instance == instance || staged.get(&r.artifact).is_some_and(|s| s.name == name)
+            (!instance.is_plugin() && r.instance == instance)
+                || staged.get(&r.artifact).is_some_and(|s| s.name == name)
         })
         .map(|r| r.floor.unwrap_or(u64::MAX))
         .max()
@@ -907,7 +1242,7 @@ fn patched_desired(frames: &[Frame], op: &OperationId) -> Option<(InstallationId
         return None;
     }
     let r = batch_record(frames, at)?;
-    (r.state != InstallationState::Activating).then_some((r.installation_id, r.desired))
+    (!create_record(&r)).then_some((r.installation_id, r.desired))
 }
 
 /// The newest operation record acting on `target` in the journal (the latest rev of the operation last written).
@@ -956,8 +1291,10 @@ pub(crate) use nv_stx_config::provider_run::current_installation;
 /// disabled. SEAM-16 §3.7.2 separates staged, active, failed and removed (ADMIN §1.1 L36) and §3.31.3 counts
 /// "installed but inactive" as installed (ADMIN §5 L158), so a disabled installation counts; `activating` (not yet installed),
 /// `failed`, `removed` and `revoked` do not. An instance counts once: a replaced installation never counts beside its
-/// successor. Only providers install on this node (a `plugin` release is refused at create), so this is the plugin and
-/// provider count.
+/// successor. A plugin installation (S2.7 3e B1) counts while its latest record is `installed` (its release staged,
+/// never activated: "installed but inactive"), so this is the plugin and provider count. One whose `InstallRelease` is
+/// still pending (the view's `install_pending`) counts too: nv-stx3's ruling M1 keeps the record's write order and adds
+/// the reason to the view only, so the count follows the record.
 ///
 /// # Errors
 /// A `0x8032` frame that does not decode (A1, SEAM-19 INV-DEP-62): no count, never an invented one.
@@ -970,14 +1307,29 @@ pub(crate) fn installed_count(frames: &[Frame]) -> Result<u32, provider_run::Fol
             f.payload.as_slice(),
         )
     }))?;
-    let n = nv_stx_config::bootstrap::HOSTABLE_PROVIDERS
+    let providers = nv_stx_config::bootstrap::HOSTABLE_PROVIDERS
         .iter()
         .filter(|i| {
             fold.deciding(i)
                 .is_some_and(|(_, r)| r.state == InstallationState::Active)
         })
         .count();
-    // at most HOSTABLE_PROVIDERS' length (four), so the conversion never saturates
+    // the fold decoded every frame, so this re-read cannot fail; its latest record per plugin installation decides
+    let mut plugins: Vec<(InstallationId, InstallationState)> = Vec::new();
+    for f in frames.iter().filter(|f| f.record_type == irec::RECORD_TYPE) {
+        if let Ok(r) = irec::decode(&f.payload, f.payload_version)
+            && r.instance.is_plugin()
+        {
+            plugins.retain(|(id, _)| *id != r.installation_id);
+            plugins.push((r.installation_id, r.state));
+        }
+    }
+    let n = providers.saturating_add(
+        plugins
+            .iter()
+            .filter(|(_, s)| *s == InstallationState::Installed)
+            .count(),
+    );
     Ok(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
@@ -1072,6 +1424,11 @@ fn accept_update(
     let Some((_, latest)) = records.iter().rev().find(|(_, r)| r.installation_id == id) else {
         return Err(err::ERR_CONCEALED_NOT_FOUND);
     };
+    // S2.7 3e B1 (nv-stx3's ruling): a plugin installation keeps no desired state (version 5 has no key 8; enable and
+    // disable live on the binding): unsupported_feature, nothing journalled
+    if latest.instance.is_plugin() {
+        return Err(err::ERR_UNSUPPORTED);
+    }
     // 4. SEAM-17 INV-MGT-11: a stale revision is 412, with nothing journalled
     let revision = revision_before(&records, &id, frames.len());
     if etag(revision).as_deref() != Some(a.if_match) {
@@ -1098,7 +1455,10 @@ fn accept_update(
     if change == DesiredChange::Enable {
         match latest.state {
             InstallationState::Revoked => return Err(dep::DEP_ARTIFACT_REVOKED),
-            InstallationState::Failed => return Err(err::ERR_UNSUPPORTED),
+            // a plugin's only state, refused above with every plugin installation
+            InstallationState::Failed | InstallationState::Installed => {
+                return Err(err::ERR_UNSUPPORTED);
+            }
             InstallationState::Removed => return Err(err::ERR_FAILED_PREREQUISITE),
             InstallationState::Activating | InstallationState::Active => {}
         }
@@ -1263,6 +1623,10 @@ pub(crate) fn view(
         let removed = latest.removal.is_some();
         let state_reason = if removed {
             Some(STATE_REASON_RELEASE_KEPT.to_owned())
+        } else if install_pending(frames, latest) {
+            // nv-stx3's SEAM-17 ruling M1: the record, its audit and the 201 say installed before InstallRelease has
+            // answered; the write order stays, and the view says so until the create's operation settles
+            Some(STATE_REASON_INSTALL_PENDING.to_owned())
         } else {
             pending.then(|| STATE_REASON_PENDING_UNIT_EDGE.to_owned())
         };
@@ -1294,7 +1658,8 @@ pub(crate) fn view(
         };
         let view = InstallationView {
             installation_id: id,
-            target_instance: latest.instance.as_str().to_owned(),
+            // S2.7 3e B1: a plugin installation names no hosted instance
+            target_instance: latest.instance.hosted().map(|h| h.as_str().to_owned()),
             artifact_digest: ArtifactDigest(latest.artifact),
             generation: DesiredGeneration::new(latest.generation),
             state: latest.state.name().to_owned(),
@@ -1323,14 +1688,18 @@ pub(crate) fn view(
     }
 }
 
-/// The audit details' code of an installation state (the `0x8032` key 5 table, one for one).
-const fn state_code(s: InstallationState) -> proto::InstallStateCode {
+/// The audit details' code of an installation state (the `0x8032` key 5 table, one for one; state 6 `installed` is
+/// SEAM-18's `InstallStateCode` 6 since nv-stx3's allocation of 16 November 2026). A plugin installation's removal and
+/// revoke stay refused before they reach an audit record (a later slice wires them). `None` is kept for a state with
+/// no code, so [`audit_entry`] fails closed.
+const fn state_code(s: InstallationState) -> Option<proto::InstallStateCode> {
     match s {
-        InstallationState::Activating => proto::InstallStateCode::Activating,
-        InstallationState::Active => proto::InstallStateCode::Active,
-        InstallationState::Failed => proto::InstallStateCode::Failed,
-        InstallationState::Removed => proto::InstallStateCode::Removed,
-        InstallationState::Revoked => proto::InstallStateCode::Revoked,
+        InstallationState::Activating => Some(proto::InstallStateCode::Activating),
+        InstallationState::Active => Some(proto::InstallStateCode::Active),
+        InstallationState::Failed => Some(proto::InstallStateCode::Failed),
+        InstallationState::Removed => Some(proto::InstallStateCode::Removed),
+        InstallationState::Revoked => Some(proto::InstallStateCode::Revoked),
+        InstallationState::Installed => Some(proto::InstallStateCode::Installed),
     }
 }
 
@@ -1401,6 +1770,10 @@ async fn remove_route<S: AsyncRead + Unpin>(
         Ok(k) => k,
         Err(r) => return Answer::Refused(r),
     };
+    // SEAM-20 INV-ERR-13: the key's fingerprint, the reconcile identity of an unknown outcome, taken at intake
+    let Some(fp) = key_fingerprint(&key) else {
+        return Answer::Refused(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID));
+    };
     // the row's body is none: one sent is read (so the connection stays framed) and ignored
     if let Err(r) = read_body(s, &head, MAX_BODY_BYTES).await {
         return Answer::Refused(r);
@@ -1438,7 +1811,7 @@ async fn remove_route<S: AsyncRead + Unpin>(
             reconcile_after_append(p);
             Answer::Json(200, body)
         }
-        Err(code) => Answer::Refused(Refusal::problem(code)),
+        Err(code) => Answer::Refused(store_refusal(code, &fp)),
     }
 }
 
@@ -1695,6 +2068,12 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
     if latest.state == InstallationState::Removed {
         return Err(err::ERR_CONCEALED_NOT_FOUND);
     }
+    // S2.7 3e B1: a plugin installation's removal (the version-3 record from prior state 6) is a later slice
+    // (SEAM-18's ext.installation.removed prior_state holds 6 now; nothing writes it yet): unsupported_feature, nothing
+    // journalled
+    if latest.instance.is_plugin() {
+        return Err(err::ERR_UNSUPPORTED);
+    }
     // 3. nothing pending; a provider session up from its release on its instance (the supervisor's state)
     let pending = latest.state == InstallationState::Activating
         || latest_op(frames, &target).is_some_and(|o| !o.state.is_terminal());
@@ -1706,7 +2085,10 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
         // S2.2 task 5d-b-3 (plan A4): desired enabled or disabled; a running provider is drained (or cancelled), then
         // stopped, after the commit
         InstallationState::Active => true,
-        InstallationState::Activating | InstallationState::Removed => false,
+        // installed is a plugin's only, refused above
+        InstallationState::Activating
+        | InstallationState::Removed
+        | InstallationState::Installed => false,
     };
     // S2.2 task 5d-b-3: the provider to drain is the session up on the instance of an active installation that is its
     // instance's current one (the supervisor admits only the release the instance's active link names, the current
@@ -1831,12 +2213,15 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
     // the batch's one 0x8032 frame, just committed: the removed record's seq the provider set binds the teardown to
     let seq = t.journal.frames().get(*at).map(|f| f.seq);
     // S2.2 task 5d-b-3: only a running provider is handed over; otherwise the stop set alone decides (no drain)
-    let handoff = seq.filter(|_| drains).map(|seq| RemovalHandoff {
-        instance: latest.instance,
-        seq,
-        mode: a.teardown,
-        op: drain_op.as_ref().map(|o| o.operation_id),
-    });
+    let handoff = seq
+        .filter(|_| drains)
+        .zip(latest.instance.hosted())
+        .map(|(seq, instance)| RemovalHandoff {
+            instance,
+            seq,
+            mode: a.teardown,
+            op: drain_op.as_ref().map(|o| o.operation_id),
+        });
     Ok(Removed {
         replay: false,
         body,
@@ -1888,6 +2273,10 @@ async fn revoke_route<S: AsyncRead + Unpin>(
         Ok(k) => k,
         Err(r) => return Answer::Refused(r),
     };
+    // SEAM-20 INV-ERR-13: the key's fingerprint, the reconcile identity of an unknown outcome, taken at intake
+    let Some(fp) = key_fingerprint(&key) else {
+        return Answer::Refused(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID));
+    };
     // the create's and the update's bounded body reader
     let body = match read_body(s, &head, MAX_BODY_BYTES).await {
         Ok(b) => b,
@@ -1928,7 +2317,7 @@ async fn revoke_route<S: AsyncRead + Unpin>(
             Answer::Located(202, body, location)
         }
         Ok(Revoked::Replay(body)) => Answer::Replayed(202, body),
-        Err(code) => Answer::Refused(Refusal::problem(code)),
+        Err(code) => Answer::Refused(store_refusal(code, &fp)),
     }
 }
 
@@ -2041,6 +2430,12 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
     };
     if latest.state == InstallationState::Removed {
         return Err(err::ERR_CONCEALED_NOT_FOUND);
+    }
+    // S2.7 3e B1: a plugin installation's revoke (the version-4 record from prior state 6) is a later slice (SEAM-18's
+    // InstallStateCode 6 installed exists since nv-stx3's allocation of 16 November 2026; nothing writes a plugin's
+    // revoked record yet): unsupported_feature, nothing journalled
+    if latest.instance.is_plugin() {
+        return Err(err::ERR_UNSUPPORTED);
     }
     // 3. only an active installation, with nothing pending, is revoked
     let pending = latest_op(frames, &target).is_some_and(|o| !o.state.is_terminal());
@@ -2161,11 +2556,12 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
     Ok(Revoked::New(
         body,
         format!("{OPERATIONS_PATH}/{}", operation_id.to_text()),
-        seq.map(|seq| RevokeHandoff {
-            instance: latest.instance,
-            seq,
-            mode: a.mode,
-        }),
+        seq.zip(latest.instance.hosted())
+            .map(|(seq, instance)| RevokeHandoff {
+                instance,
+                seq,
+                mode: a.mode,
+            }),
     ))
 }
 
@@ -2190,6 +2586,9 @@ fn op_entry(op: &OperationRecord) -> Result<Entry, ErrorCode> {
 enum Change<'a> {
     Activating,
     Activated,
+    /// S2.7 3e B1: a plugin create journalled the version-5 `installed` record (`ext.installation.installed`; a
+    /// plugin is never `activating`).
+    Installed,
     /// With its registered SEAM-20 code name.
     Failed(&'a str),
     /// S2.2 task 5b: the update recorded `desired` at revision `old_revision + 1` (`ext.installation.disabled` or
@@ -2214,13 +2613,14 @@ enum Change<'a> {
 
 /// The J1 audit event of `s` reaching `c` (SEAM-18 `ext.installation.*`, node stream, A1): the installation is the
 /// target; the details carry the instance, the artifact and the generation `n + 1`, and `code` when failed; a
-/// desired-state record carries the old and new revision and the desired state instead (INV-TEL-43).
+/// desired-state record carries the old and new revision and the desired state instead (INV-TEL-43). `None` when a
+/// prior state has no `InstallStateCode` ([`state_code`]): no record is written then (fail closed).
 fn audit_event(
     event_id: [u8; 16],
     s: &Started,
     occurred_unix_ns: i64,
     c: Change<'_>,
-) -> AuditEvent {
+) -> Option<AuditEvent> {
     let node = s.node.as_bytes().to_vec();
     let scope = TelemetryScope {
         kind: proto::ScopeKind::Node as i32,
@@ -2243,6 +2643,11 @@ fn audit_event(
             kinds::EXT_INSTALLATION_ACTIVATED,
             AuditOutcome::Succeeded(proto::Succeeded {}),
             Details::ExtInstallationActivated(change("")),
+        ),
+        Change::Installed => (
+            kinds::EXT_INSTALLATION_INSTALLED,
+            AuditOutcome::Succeeded(proto::Succeeded {}),
+            Details::ExtInstallationInstalled(change("")),
         ),
         Change::Failed(code) => (
             kinds::EXT_INSTALLATION_FAILED,
@@ -2286,7 +2691,7 @@ fn audit_event(
             Details::ExtInstallationRemoved(proto::ExtInstallationRemoved {
                 installation_id: s.installation_id.as_bytes().to_vec(),
                 artifact_digest: s.artifact.0.to_vec(),
-                prior_state: state_code(prior) as i32,
+                prior_state: state_code(prior)? as i32,
                 teardown: match teardown {
                     Teardown::Drain => proto::ExtTeardownMode::Drain,
                     Teardown::Cancel => proto::ExtTeardownMode::Cancel,
@@ -2301,7 +2706,7 @@ fn audit_event(
             Details::ExtInstallationRevoked(proto::ExtInstallationRevoked {
                 installation_id: s.installation_id.as_bytes().to_vec(),
                 artifact_digest: s.artifact.0.to_vec(),
-                prior_state: state_code(prior) as i32,
+                prior_state: state_code(prior)? as i32,
                 revocation_floor: floor,
                 mode: match mode {
                     Teardown::Drain => proto::ExtTeardownMode::Drain,
@@ -2310,7 +2715,7 @@ fn audit_event(
             }),
         ),
     };
-    AuditEvent {
+    Some(AuditEvent {
         schema_version: SCHEMA_VERSION,
         event_id: event_id.to_vec(),
         kind_code,
@@ -2358,7 +2763,7 @@ fn audit_event(
             mode: Some(Mode::Production(proto::Production {})),
         }),
         ..Default::default()
-    }
+    })
 }
 
 /// The `0x0100` record of [`audit_event`] under a fresh event ID (`[mint.kinds]` grants the agent 0x00A3).
@@ -2366,7 +2771,10 @@ fn audit_entry(s: &Started, now_unix_ms: u64, c: Change<'_>) -> Result<Entry, Er
     let at = super::claim_audit::unix_ns(now_unix_ms).ok_or(err::ERR_INTERNAL)?;
     let id = AuditEventId::generate(&mut OsEntropy(SystemRandom::new()))
         .map_err(|_| err::ERR_INTERNAL)?;
-    let ev = audit_event(*id.as_bytes(), s, at, c);
+    let ev = audit_event(*id.as_bytes(), s, at, c).ok_or_else(|| {
+        tracing::warn!(change = ?c, "installations: no audit code for the change's prior state; nothing journalled");
+        err::ERR_INTERNAL
+    })?;
     let bytes = encode(&ev).map_err(|e| {
         tracing::warn!(error = ?e, "installations: no audit record");
         err::ERR_INTERNAL
@@ -2375,16 +2783,129 @@ fn audit_entry(s: &Started, now_unix_ms: u64, c: Change<'_>) -> Result<Entry, Er
     Ok((AUDIT_RECORD, version, bytes))
 }
 
-/// Runs the helper steps of `s` on their own thread; a thread that cannot start fails the installation now.
+/// Runs the helper steps of `s` on their own thread: a provider's [`run`], a plugin's [`run_plugin`] (S2.7 3e B1). A
+/// thread that cannot start fails the installation now.
 fn spawn(p: &Arc<PackageHost>, s: Started) {
     let host = Arc::clone(p);
     let worker = s.clone();
+    let plugin = s.instance.is_plugin();
     let spawned = std::thread::Builder::new()
         .name("nv-stx-install".to_owned())
-        .spawn(move || run(&host, &worker));
+        .spawn(move || {
+            if plugin {
+                run_plugin(&host, &worker);
+            } else {
+                run(&host, &worker);
+            }
+        });
     if spawned.is_err() {
         tracing::error!(f.installation_id = %s.installation_id.to_text(), "installations: no worker thread");
-        finish(p, &s, Step::Refused(name(err::ERR_INTERNAL)));
+        let failed = Step::Refused(name(err::ERR_INTERNAL));
+        if plugin {
+            finish_plugin(p, &s, failed);
+        } else {
+            finish(p, &s, failed);
+        }
+    }
+}
+
+/// A plugin installation's helper step (S2.7 3e B1; nv-stx3's SEAM-17 ruling): `InstallRelease` of its release, bound
+/// to its `installed` record's seq, and nothing else. SEAM-16 INV-EXT-01: a plugin is never a provider process, so it
+/// never reaches `ActivateGeneration` (which refuses a plugin release anyway) and never gets a provider unit; the run
+/// set does not read its record (`provider_run`). The release directory `releases/<hex>/` the helper writes is kept:
+/// nothing removes a release today.
+fn run_plugin(p: &PackageHost, s: &Started) {
+    let step = ask(
+        p,
+        &s.bound(s.seq),
+        HelperAction::InstallRelease {
+            artifact: s.artifact,
+        },
+    );
+    finish_plugin(p, s, step);
+}
+
+/// Journals the outcome of a plugin installation's `InstallRelease` (S2.7 3e B1): executed, the operation's
+/// `succeeded` rev alone (the record stays `installed`, which the create journalled); refused, one batch of the
+/// version-5 `failed` record with the helper's code, the operation's `failed` rev and `ext.installation.failed`;
+/// unknown, the operation's `awaiting_reconciliation` rev alone (the next agent start asks again, [`reconcile`]).
+/// Returns whether the outcome was journalled.
+fn finish_plugin(p: &PackageHost, s: &Started, step: Step) -> bool {
+    let done = p.install_txn(|t| {
+        let prev = t
+            .ops
+            .get(&s.operation_id)
+            .filter(|r| !r.state.is_terminal())
+            .ok_or(err::ERR_FAILED_PREREQUISITE)?;
+        let (op, batch) = match &step {
+            Step::Executed => {
+                let op = ops::next(prev, OperationState::Succeeded, None, t.now_unix_ms);
+                let batch = vec![op_entry(&op)?];
+                (op, batch)
+            }
+            Step::Refused(code) => {
+                let op = ops::next(
+                    prev,
+                    OperationState::Failed,
+                    Some(code.as_str()),
+                    t.now_unix_ms,
+                );
+                let record = InstallationRecord {
+                    installation_id: s.installation_id,
+                    instance: Instance::Plugin,
+                    artifact: s.artifact.0,
+                    generation: PLUGIN_GENERATION,
+                    state: InstallationState::Failed,
+                    dep_code: Some(code.clone()),
+                    floor: None,
+                    desired: DesiredState::Enabled,
+                    removal: None,
+                    reason: None,
+                };
+                let batch = vec![
+                    record_entry(&record)?,
+                    op_entry(&op)?,
+                    audit_entry(s, t.now_unix_ms, Change::Failed(code))?,
+                ];
+                (op, batch)
+            }
+            Step::Unknown => {
+                let op = ops::next(
+                    prev,
+                    OperationState::AwaitingReconciliation,
+                    None,
+                    t.now_unix_ms,
+                );
+                let batch = vec![op_entry(&op)?];
+                (op, batch)
+            }
+        };
+        // SEAM-19 INV-DEP-09: the outcome and its operation rev land together or not at all
+        t.journal
+            .append_batch(&batch)
+            .map_err(|e| e.code(PersistPhase::Append))?;
+        t.ops.apply(op);
+        Ok(())
+    });
+    match done {
+        Ok(()) => {
+            tracing::info!(
+                f.installation_id = %s.installation_id.to_text(),
+                f.artifact = %s.artifact,
+                outcome = ?step,
+                "plugin installation settled; its release is never activated"
+            );
+            true
+        }
+        Err(code) => {
+            tracing::error!(
+                f.installation_id = %s.installation_id.to_text(),
+                f.code = code.name().unwrap_or("?"),
+                outcome = ?step,
+                "installations: the plugin outcome was not journalled; a restart asks again"
+            );
+            false
+        }
     }
 }
 
@@ -2402,8 +2923,15 @@ fn name(code: ErrorCode) -> String {
     code.name().unwrap_or("ERR_INTERNAL").to_owned()
 }
 
-/// SEAM-19 §3.17 steps 2-4 of `s`, then the provider's start (module doc).
+/// Steps 2-4 of SEAM-19 §3.17 for `s`, then the provider's start (module doc). A provider's only: a plugin's worker
+/// is [`run_plugin`].
 fn run(p: &PackageHost, s: &Started) {
+    // SEAM-16 INV-EXT-01: only a hosted provider instance is activated or started
+    let Some(instance) = s.instance.hosted() else {
+        tracing::error!(f.installation_id = %s.installation_id.to_text(),
+            "installations: a plugin installation never reaches ActivateGeneration; nothing queued");
+        return;
+    };
     // plan decision 1: the `activating` record was just appended; a first install's instance is not in the run set until
     // it is active, while an update leaves the current installation running until the new one is active
     p.reconcile_providers();
@@ -2419,7 +2947,7 @@ fn run(p: &PackageHost, s: &Started) {
             p,
             &bound,
             HelperAction::ActivateGeneration {
-                target: ActivationTarget::Installation(s.instance),
+                target: ActivationTarget::Installation(instance),
                 artifact: s.artifact,
                 generation: s.from,
             },
@@ -2427,7 +2955,7 @@ fn run(p: &PackageHost, s: &Started) {
         other => other,
     };
     if let Some(active_seq) = finish(p, s, step) {
-        start_unit(p, &s.bound(active_seq), s.instance, s.artifact);
+        start_unit(p, &s.bound(active_seq), instance, s.artifact);
     }
     p.reconcile_providers();
 }

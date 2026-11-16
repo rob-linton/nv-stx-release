@@ -100,7 +100,7 @@ fn mutation(s: &Snapshot, node: &str) -> Option<HttpOp> {
             package_id: None,
             release_id: None,
         },
-        target_instance: job.target_instance.clone()?,
+        target_instance: Some(job.target_instance.clone()?),
         expected_generation: DesiredGeneration::new(job.expected_generation?),
         desired_state: DESIRED_ACTIVE.to_owned(),
         initial_config: None,

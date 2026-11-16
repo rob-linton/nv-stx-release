@@ -86,6 +86,7 @@ pub async fn resolve_locks(
 ) -> Result<Vec<kvrpcpb::LockInfo> /* live_locks */> {
     debug!("resolving locks");
     reject_shared_locks(&locks)?;
+    crate::stats::tso_site("resolve_locks"); // nv-stx patch 0009
     let ts = pd_client.clone().get_timestamp().await?;
     let caller_start_ts = timestamp.version();
     let current_ts = ts.version();
@@ -677,6 +678,7 @@ impl LockResolver {
             Err(err) => return Err(err),
         };
 
+        crate::stats::tso_site("check_txn_status"); // nv-stx patch 0009
         let current = pd_client.clone().get_timestamp().await?;
         status.check_ttl(current);
         let res = Arc::new(status);
@@ -770,6 +772,7 @@ impl LockResolver {
             {
                 Ok(status) => return Ok(status),
                 Err(Error::TxnNotFound(txn_not_found)) => {
+                    crate::stats::tso_site("txn_not_found"); // nv-stx patch 0009
                     let current = pd_client.clone().get_timestamp().await?;
                     if lock_until_expired_ms(lock.lock_version, lock.lock_ttl, current) <= 0 {
                         warn!(

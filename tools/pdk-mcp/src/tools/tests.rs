@@ -107,6 +107,50 @@ fn each_dev_session_tool_builds_its_exact_argv() {
             &["--output", "json", "console", "dev", "sessions", "show", DS],
         ),
         (
+            "dev_sessions_readiness",
+            json!({"session_id": DS, "profile": "pdk"}),
+            &[
+                "--output",
+                "json",
+                "--profile",
+                "pdk",
+                "console",
+                "dev",
+                "sessions",
+                "readiness",
+                DS,
+            ],
+        ),
+        (
+            "dev_sessions_reset",
+            json!({"session_id": DS}),
+            &[
+                "--output", "json", "console", "dev", "sessions", "reset", DS,
+            ],
+        ),
+        (
+            "dev_sessions_start",
+            json!({"session_id": DS}),
+            &[
+                "--output", "json", "console", "dev", "sessions", "start", DS,
+            ],
+        ),
+        (
+            "dev_sessions_reseed",
+            json!({"session_id": DS, "profile": "pdk"}),
+            &[
+                "--output",
+                "json",
+                "--profile",
+                "pdk",
+                "console",
+                "dev",
+                "sessions",
+                "reseed",
+                DS,
+            ],
+        ),
+        (
             "dev_sessions_stop",
             json!({"session_id": DS, "profile": "pdk"}),
             &[
@@ -297,10 +341,18 @@ fn injected_or_malformed_arguments_are_refused() {
 }
 
 /// DENY: a session ID that is an option, reshapes the path, is another kind, upper case, the wrong length, all zeros,
-/// missing or not a string, for show and stop alike. Paired with the ALLOW of the same tools above.
+/// missing or not a string, for show, readiness, start, stop, reset and reseed alike. Paired with the ALLOW of the same
+/// tools above.
 #[test]
 fn bad_session_ids_are_refused() {
-    for name in ["dev_sessions_show", "dev_sessions_stop"] {
+    for name in [
+        "dev_sessions_show",
+        "dev_sessions_readiness",
+        "dev_sessions_start",
+        "dev_sessions_stop",
+        "dev_sessions_reset",
+        "dev_sessions_reseed",
+    ] {
         let t = find(name).unwrap();
         for id in [
             json!("-ds_0123456789abcdefghjkmnpqrs"),
@@ -338,6 +390,128 @@ fn bad_session_ids_are_refused() {
     // list takes no session ID
     let list = find("dev_sessions_list").unwrap();
     assert!(list.argv(Some(&json!({"session_id": DS}))).is_err());
+}
+
+/// ALLOW: the two card-read tools build exactly `console dev sessions capabilities|state <ds> <nd>`, `--output json`
+/// and `--profile` before the console words; they are read-only (read-only, not destructive, idempotent), their
+/// schema requires exactly `session_id` and `card`, and they are the last two tools served.
+#[test]
+fn each_card_read_tool_builds_its_exact_argv() {
+    let cases: &[(&str, Value, &[&str])] = &[
+        (
+            "dev_cards_capabilities_show",
+            json!({"session_id": DS, "card": ND1}),
+            &[
+                "--output",
+                "json",
+                "console",
+                "dev",
+                "sessions",
+                "capabilities",
+                DS,
+                ND1,
+            ],
+        ),
+        (
+            "dev_cards_state_show",
+            json!({"session_id": DS, "card": ND2, "profile": "pdk"}),
+            &[
+                "--output",
+                "json",
+                "--profile",
+                "pdk",
+                "console",
+                "dev",
+                "sessions",
+                "state",
+                DS,
+                ND2,
+            ],
+        ),
+    ];
+    for (name, args, want) in cases {
+        let (argv, wait) = find(name).unwrap().argv(Some(args)).unwrap();
+        assert_eq!(argv, *want, "{name}");
+        assert_eq!(wait, None, "{name}");
+    }
+    for name in ["dev_cards_capabilities_show", "dev_cards_state_show"] {
+        let t = find(name).unwrap();
+        assert!(!t.writes(), "{name}");
+        let l = t.listing();
+        assert_eq!(
+            l["annotations"],
+            json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}),
+            "{name}"
+        );
+        assert_eq!(l["inputSchema"]["required"], json!(["session_id", "card"]));
+        assert_eq!(
+            l["inputSchema"]["properties"]["card"]["pattern"],
+            json!(format!("^nd_{ID_DIGITS_PATTERN}"))
+        );
+        let d = l["description"].as_str().unwrap();
+        assert!(d.contains("Read-only."), "{name}");
+        assert!(d.contains("over its channel"), "{name}");
+    }
+    assert_eq!(
+        NAMES[36..],
+        ["dev_cards_capabilities_show", "dev_cards_state_show"]
+    );
+}
+
+/// DENY: a session ID or a card that is an option, reshapes the path, is the other or another kind, upper case, the
+/// wrong length, all zeros, missing or not a string, and any extra property, for both card-read tools. Paired with
+/// the ALLOW above.
+#[test]
+fn bad_card_read_arguments_are_refused() {
+    let bad_ids = |id: &str| {
+        [
+            json!(format!("-{id}")),
+            json!("--profile"),
+            json!(format!("{id}/state")),
+            json!(format!("../{id}")),
+            json!(format!("{id}?x=1")),
+            json!(format!("{id}\n")),
+            json!(id.to_uppercase()),
+            json!(&id[..id.len() - 1]),
+            json!(format!("{id}0")),
+            json!(format!("{}_00000000000000000000000000", &id[..2])),
+            json!(1),
+            json!(null),
+        ]
+    };
+    for name in ["dev_cards_capabilities_show", "dev_cards_state_show"] {
+        let t = find(name).unwrap();
+        for v in bad_ids(DS) {
+            assert!(
+                t.argv(Some(&json!({"session_id": v, "card": ND1})))
+                    .is_err(),
+                "{name} {v}"
+            );
+        }
+        for v in bad_ids(ND1) {
+            assert!(
+                t.argv(Some(&json!({"session_id": DS, "card": v}))).is_err(),
+                "{name} {v}"
+            );
+        }
+        // the kinds swapped, one missing, an extra property, no arguments
+        for args in [
+            json!({"session_id": ND1, "card": DS}),
+            json!({"session_id": DS}),
+            json!({"card": ND1}),
+            json!({"session_id": DS, "card": ND1, "seq": 1}),
+            json!({"session_id": DS, "card": ND1, "cards": [ND1]}),
+            json!({}),
+        ] {
+            assert!(t.argv(Some(&args)).is_err(), "{name} {args}");
+        }
+        assert!(t.argv(None).is_err(), "{name}");
+        assert!(
+            t.argv(Some(&json!({"session_id": DS, "card": ND1})))
+                .is_ok(),
+            "{name}"
+        );
+    }
 }
 
 /// DENY: every create bound of the CLI, each case one change to a request that passes. Paired with `create_ok`.
@@ -662,8 +836,8 @@ fn bad_dev_os_action_arguments_are_refused() {
     assert!(list.argv(None).is_err());
 }
 
-/// The 32 tool names, in `tools/list` order.
-const NAMES: [&str; 32] = [
+/// The 38 tool names, in `tools/list` order.
+const NAMES: [&str; 38] = [
     "capabilities_show",
     "operations_show",
     "backup_status",
@@ -696,10 +870,16 @@ const NAMES: [&str; 32] = [
     "dev_faults_list",
     "dev_faults_show",
     "dev_faults_remove",
+    "dev_sessions_readiness",
+    "dev_sessions_reset",
+    "dev_sessions_reseed",
+    "dev_sessions_start",
+    "dev_cards_capabilities_show",
+    "dev_cards_state_show",
 ];
 
-/// The twelve writing tools, in `tools/list` order.
-const WRITERS: [&str; 12] = [
+/// The fifteen writing tools, in `tools/list` order.
+const WRITERS: [&str; 15] = [
     "dev_sessions_create",
     "dev_sessions_stop",
     "dev_os_actions_report",
@@ -712,14 +892,17 @@ const WRITERS: [&str; 12] = [
     "dev_runs_cancel",
     "dev_faults_create",
     "dev_faults_remove",
+    "dev_sessions_reset",
+    "dev_sessions_reseed",
+    "dev_sessions_start",
 ];
 
-/// The listing is exactly 32 tools with closed schemas: 20 read-only and the twelve dev writes, which are the only ones
-/// not read-only; no tool name or word logs in, logs out, changes mode, delivers or reaches SSH.
+/// The listing is exactly 38 tools with closed schemas: 23 read-only and the fifteen dev writes, which are the only
+/// ones not read-only; no tool name or word logs in, logs out, changes mode, delivers or reaches SSH.
 #[test]
-fn listing_is_closed_and_only_the_twelve_dev_tools_write() {
-    assert_eq!((TOOLS.len(), WRITERS.len()), (32, 12));
-    assert_eq!(TOOLS.iter().filter(|t| !t.writes()).count(), 20);
+fn listing_is_closed_and_only_the_fifteen_dev_tools_write() {
+    assert_eq!((TOOLS.len(), WRITERS.len()), (38, 15));
+    assert_eq!(TOOLS.iter().filter(|t| !t.writes()).count(), 23);
     let names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
     assert_eq!(names, NAMES);
     let writers: Vec<&str> = TOOLS
@@ -773,6 +956,30 @@ fn listing_is_closed_and_only_the_twelve_dev_tools_write() {
     let stop = find("dev_sessions_stop").unwrap().listing();
     assert_eq!(stop["annotations"]["idempotentHint"], json!(true));
     assert_eq!(stop["annotations"]["destructiveHint"], json!(true));
+    // a start pins the cards' epochs in the console and sends the cards nothing; a repeat answers the active session
+    // unchanged: a write, not destructive, idempotent, and it never claims to reach a card
+    let start = find("dev_sessions_start").unwrap().listing();
+    assert_eq!(start["annotations"]["readOnlyHint"], json!(false));
+    assert_eq!(start["annotations"]["destructiveHint"], json!(false));
+    assert_eq!(start["annotations"]["idempotentHint"], json!(true));
+    let text = start["description"].as_str().unwrap();
+    assert!(text.starts_with("WRITES. Runs"), "{text}");
+    assert!(text.contains("nothing is sent to the cards"), "{text}");
+    // a reset or reseed replaces the session's workspace on its cards and drops the session's faults there
+    // (console reset_workspace relays dev.workspace.*; the card's workspace() clears the session's faults):
+    // destructive, and each call is another generation
+    for name in ["dev_sessions_reset", "dev_sessions_reseed"] {
+        let l = find(name).unwrap().listing();
+        assert_eq!(l["annotations"]["readOnlyHint"], json!(false), "{name}");
+        assert_eq!(l["annotations"]["destructiveHint"], json!(true), "{name}");
+        assert_eq!(l["annotations"]["idempotentHint"], json!(false), "{name}");
+        let text = l["description"].as_str().unwrap();
+        assert!(text.starts_with("WRITES. REACHES THE CARDS."), "{text}");
+        assert!(
+            text.contains("DROPS every fault the session armed"),
+            "{text}"
+        );
+    }
     // each report appends a record, and it destroys nothing
     let report = find("dev_os_actions_report").unwrap().listing();
     assert_eq!(report["annotations"]["readOnlyHint"], json!(false));
@@ -2182,8 +2389,8 @@ fn each_faults_tool_builds_its_exact_argv() {
             "{name}"
         );
     }
-    // every faults tool has an exact-argv case above, and they are the last four served
-    assert_eq!(NAMES[28..], FAULT_TOOLS);
+    // every faults tool has an exact-argv case above, and they are the four served before dev_sessions_readiness
+    assert_eq!(NAMES[28..32], FAULT_TOOLS);
     for name in FAULT_TOOLS {
         assert!(cases.iter().any(|(n, _, _)| *n == name), "{name}");
     }
