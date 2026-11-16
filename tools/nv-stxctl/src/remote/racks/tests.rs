@@ -425,6 +425,78 @@ fn the_snapshot_runs_over_tls_and_passes_json_through() {
     }
 }
 
+/// One `racks snapshot` at cluster authority against a server presenting `cfg`, with `ca` as the pinned MK anchor and
+/// `host` in the endpoint: the exit, stderr and the request head the server received (empty when none arrived).
+fn snapshot_against(
+    cfg: Arc<ServerConfig>,
+    ca: &Path,
+    host: &str,
+    d: &Path,
+) -> (u8, String, String) {
+    let tok = token_file(d);
+    let (port, rx) = serve(cfg, json_response(200, SNAPSHOT));
+    let ep = format!("https://{host}:{port}");
+    let argv = [
+        "--authority",
+        "cluster",
+        "--endpoint",
+        &ep,
+        "--ca-file",
+        ca.to_str().unwrap(),
+        "--token-file",
+        tok.to_str().unwrap(),
+        "racks",
+        "snapshot",
+        "--namespace",
+        NS,
+    ];
+    let Ok(Invocation::Remote(r)) = profile::parse(&argv, &no_env) else {
+        panic!("{argv:?} did not parse");
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_with(&r, &|_| true, &mut out, &mut err);
+    let head = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap_or_default();
+    (code, String::from_utf8(err).unwrap(), head)
+}
+
+/// XO order on #2734 (pilot M1, auth): DENY at cluster authority, a server whose certificate does not chain to the
+/// pinned MK anchor (another card's chain) is refused before any request is sent, so the token never leaves. ALLOW,
+/// paired: the pinned card answers 200 and receives the request with the token in the Authorization header only.
+///
+/// Not a case here: a name outside the SAN. Under `mgmt-tls-v1` the SAN is "informational, because the pin
+/// authenticates" (SEAM-13 §3.13 mgmt row, L1659), so the pinned card reached under another name is that card, and
+/// the client accepts it as the node-authority verbs do (a run on 16 Nov showed it). The cluster listener presents
+/// the node's own `mgmt` chain on main (agent `listener.rs`); when it moves to SEAM-13 L1814's `svc` leaf with SAN DNS
+/// `mgmt.{cluster_zone}` (OD-ID-23), cluster verification becomes chain-to-bundle plus a SAN check, and that case
+/// becomes a deny.
+#[test]
+fn a_server_outside_the_pinned_anchor_is_refused_at_cluster_authority_before_any_request() {
+    let d = tmp("wrongca");
+    for sub in ["a", "b", "e"] {
+        std::fs::create_dir_all(d.join(sub)).unwrap();
+    }
+    // DENY: the anchor of card A, a server of card B
+    let (_, ca_a) = card(&d.join("a"));
+    let (cfg_b, _) = card(&d.join("b"));
+    let (code, err, head) = snapshot_against(cfg_b, &ca_a, "127.0.0.1", &d);
+    assert_ne!(code, 0, "another card's chain was accepted: {err}");
+    assert!(
+        head.is_empty(),
+        "a request reached an unpinned server: {head}"
+    );
+    assert!(!err.contains(TOKEN), "the token in an error: {err}");
+    // ALLOW: the pinned card
+    let (cfg, ca) = card(&d.join("e"));
+    let (code, err, head) = snapshot_against(cfg, &ca, "127.0.0.1", &d);
+    assert_eq!(code, 0, "{err}");
+    assert!(head.starts_with("GET /v1/namespaces/"), "{head}");
+    assert!(!head.lines().next().unwrap().contains(TOKEN));
+    assert!(head.contains(&format!("Authorization: Bearer {TOKEN}\r\n")));
+    let _ = std::fs::remove_dir_all(d);
+}
+
 // ------------------------------------------------------------------------------------------------ the watch
 
 /// One step of a canned stream.
