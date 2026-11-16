@@ -118,8 +118,9 @@ fn fragment_rows(text: &str) -> Vec<Vec<String>> {
 }
 
 /// Every assignment of the §3.5 sketch is in the shipped unit with the same value. The unit adds only the release's own
-/// worker-slot oneshot (Requires=/After=, as the lb release's nv-stx-lbworker-slots.service) and `UMask=0077` (the lb
-/// unit's line); anything else would be a drift from the seam document.
+/// worker-slot oneshot (Requires=/After=, as the lb release's nv-stx-lbworker-slots.service), `UMask=0077` (the lb
+/// unit's line) and the root start step that sets the supervisor directory's setgid mode (pinned exactly by the q121
+/// test below; the docs PR brings it into the sketch); anything else would be a drift from the seam document.
 #[test]
 fn ct_dep_storage_role_unit_is_the_section_3_5_sketch() {
     let unit = unit_lines(&read(UNIT), false);
@@ -131,6 +132,9 @@ fn ct_dep_storage_role_unit_is_the_section_3_5_sketch() {
     let extra = |s: &str, k: &str| -> Vec<&str> {
         match (s, k) {
             ("Unit", "After") => vec!["nv-stx-worker-slots.service"],
+            ("Service", "ExecStartPre") => {
+                vec!["+/usr/bin/chmod", "2750", "/run/nv-stx/supervisor/storage"]
+            }
             _ => Vec::new(),
         }
     };
@@ -164,15 +168,36 @@ fn ct_dep_storage_role_unit_is_the_section_3_5_sketch() {
     assert_eq!(service_value(&unit, "UMask"), "0077");
 }
 
-/// q121: the one root step of the storage unit is the helper's `pool-readahead`, with no argument (no path or value
-/// reaches a root process from the unit text) and the `-` prefix (a refusal never blocks the start). No other
-/// `ExecStartPre=`, `ExecStartPost=` or `ExecStart=` line runs with `+` (full privileges).
+/// The storage unit has exactly two root steps, in this order:
+/// - the supervisor directory's mode, set as root before each start to the release's tmpfiles mode, which is setgid
+///   (an in-place upgrade without a reboot does not re-run tmpfiles, so the previous release's 0750 directory would
+///   stay, and nvstx-storage cannot set S_ISGID itself: chmod(2) clears it for a caller outside the file's group).
+///   No `-`: a failure stops the start;
+/// - q121: the helper's `pool-readahead`, with no argument (no path or value from configuration reaches a root
+///   process) and the `-` prefix (a refusal never blocks the start).
+///
+/// No other `ExecStartPre=`, `ExecStartPost=` or `ExecStart=` line runs with `+` (full privileges).
 #[test]
-fn q121_the_storage_units_only_root_step_is_pool_readahead_without_argument() {
+fn q121_the_storage_units_root_steps_are_the_supervisor_dir_mode_and_pool_readahead() {
     let unit = unit_lines(&read(UNIT), false);
+    let dir = "/run/nv-stx/supervisor/storage";
+    let mode = fragment_rows(&read(TMPFILES))
+        .into_iter()
+        .find(|r| r[1] == dir)
+        .map(|r| r[2].clone())
+        .expect("a tmpfiles line for the supervisor directory");
+    assert_eq!(mode, "2750", "the supervisor directory is setgid");
+    let pre: Vec<&str> = unit
+        .iter()
+        .filter(|(s, k, _)| s == "Service" && k == "ExecStartPre")
+        .map(|(_, _, v)| v.as_str())
+        .collect();
     assert_eq!(
-        tokens(&unit, "Service", "ExecStartPre"),
-        ["-+/usr/lib/nv-stx/core/bin/nv-stx-helper", "pool-readahead"]
+        pre,
+        [
+            format!("+/usr/bin/chmod {mode} {dir}").as_str(),
+            "-+/usr/lib/nv-stx/core/bin/nv-stx-helper pool-readahead",
+        ]
     );
     for (s, k, v) in &unit {
         if k.starts_with("Exec") && k != "ExecStartPre" {
@@ -286,6 +311,21 @@ fn ct_dep_storage_role_unit_paths_match_tmpfiles() {
             [r[1].clone(), r[2].clone(), r[3].clone(), r[4].clone()]
         })
         .collect();
+    // S1.6 part 3: the role's effective-configuration directory (§3.5, §3.10) is the agent's to write and, setgid, the
+    // role's group's to read; it is never one of the role's write paths
+    let config = [
+        "/var/lib/nv-stx/services/storage",
+        "2750",
+        "nvstx-agent",
+        "nvstx-storage",
+    ]
+    .map(str::to_owned);
+    assert_eq!(dirs.iter().filter(|d| **d == config).count(), 1, "{dirs:?}");
+    assert!(
+        !paths.contains(&config[0]),
+        "the role never writes its config"
+    );
+    let dirs: Vec<_> = dirs.into_iter().filter(|d| *d != config).collect();
     let want = [
         ["/srv/nv-stx/pools", "0755", "root", "root"],
         [

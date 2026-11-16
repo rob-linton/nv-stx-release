@@ -996,6 +996,8 @@ K_RB_REVOKED, ROLE_BINDINGS_REVOKE = 0x00070013, 96
 K_BINDING_CREATED, BUCKET_PLUGIN_BINDINGS_CREATE = 0x0008000C, 107
 K_TENANT_INSTALLATION_CREATED, TENANT_PLUGIN_INSTALLATIONS_CREATE = 0x0008000D, 106
 PLUGIN_BINDING = bytes.fromhex("62640000000000000000000000000019")
+# S1.6 part 3: POST /v1/system/config/apply's J1 record, action 97 = system.config.apply; no details message
+K_CONFIG_APPLIED, SYSTEM_CONFIG_APPLY = 0x00070014, 97
 # S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies' two T1 records in the create's transaction (SEAM-24
 # §3.19), action 98 (the route's SEAM-17 audit_code; 94 is dev.faults.disarm_all_at_start, 95/96 the role bindings)
 K_BAK_POLICY_CREATED, K_BAK_DESTINATION_GRANTED, BACKUP_POLICY_CREATE = 0x00090001, 0x00090002, 98
@@ -1666,6 +1668,13 @@ def goldens():
         "installation_id": INSTALLATION, "release_digest": ARTIFACT, "schema_digest": bytes(32),
         "allowed_hooks": bytes([1, 8]), "generation": 1}}
     g["kind-ext-tenant-installation-created"] = ev
+    # S1.6 part 3: a node.admin session applies the node's desired configuration document (generation 1), in the
+    # 0x8081 batch; the node's desired_config as the target, no resource ID, no details message
+    ev = base(83, K_CONFIG_APPLIED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_CONFIG_APPLY, request_id=REQ, claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "desired_config"})
+    g["kind-mgt-config-applied"] = ev
     # S4.18 B4: CP-019 creates a namespace's backup policy and its DevelopmentLoopback Destination for POST
     # /v1/namespaces/{namespace_id}/backup-policies: two T1 records in the create's own transaction, outbox partition 0;
     # actor the dispatch's principal, target the namespace, action 98, origin http-cluster
