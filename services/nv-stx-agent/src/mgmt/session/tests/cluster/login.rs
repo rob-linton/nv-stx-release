@@ -1330,3 +1330,100 @@ fn s118_wiring_another_clusters_realm_or_a_malformed_answer_attaches_nothing() {
     }
     assert_eq!(u.operations().len(), before, "nothing asked of storage");
 }
+
+/// ALLOW then DENY (S1.18; the SEAM-13 owner's ruling of 16 November 2026). The cluster the realm confirm checks is
+/// the one the verified `[identity.store]` bundle names, in a development trust domain as in production: a `dev-t1`
+/// bundle naming cluster 9 gives cluster 9 (never the node's derived development cluster, which device decisions keep),
+/// and storage's answer for cluster 9 attaches. DENY on the same fixture: a bundle naming cluster 8 while storage
+/// confirms its catalog cluster 9 is still `OtherCluster`, and the slot stays unset.
+#[test]
+fn s118_the_login_cluster_is_the_verified_bundles_in_every_trust_domain() {
+    use nv_stx_config::bootstrap::{Identity, IdentityInput, IdentityStore};
+    use nv_stx_identity::cert::bed_pki::{BedCa, LeafUsage, sign_bundle};
+    use nv_stx_identity::cert::dev_root::dev_cluster;
+    use nv_stx_identity::trust::{
+        BundleMember, Capability, Plane, TrustBundleContent, cert_spki_sha256,
+    };
+
+    let now = rustls::pki_types::UnixTime::now().as_secs();
+    let ca = BedCa::new("svc issuing CA", now - 300, now + 86_400).unwrap();
+    let dir = tmp("s118-login-cluster");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let identity_of = |domain: &str, named: ClusterId| {
+        let member = ca
+            .issue_leaf("verifier member", LeafUsage::Both, now - 300, now + 3600)
+            .unwrap()
+            .cert_der;
+        let ca_der = ca.cert_der().to_vec();
+        let (bytes, pin) = sign_bundle(&TrustBundleContent {
+            trust_domain: domain.to_owned(),
+            cluster_id: *named.as_bytes(),
+            generation: 1,
+            issued_at_ms: 1_800_000_000_000,
+            retired: Vec::new(),
+            planes: vec![(Plane::Svc, vec![ca_der])],
+            feed_signers: vec![cert_spki_sha256(&member).unwrap()],
+            members: vec![BundleMember {
+                id: [0x4d; 16],
+                node: [0x11; 16],
+                cert: member,
+                capabilities: vec![Capability::AdmissionSign, Capability::FeedSign],
+            }],
+            min_peer_bundle: 1,
+            nvidia_roots: Vec::new(),
+        })
+        .unwrap();
+        let path = dir.0.join(format!("{domain}-{}.cbor", named.as_bytes()[0]));
+        std::fs::write(&path, bytes).unwrap();
+        Identity {
+            store: IdentityInput::Set(IdentityStore {
+                root_spki_sha256: pin,
+                trust_bundle: path,
+            }),
+            feed: IdentityInput::Absent,
+        }
+    };
+
+    // ALLOW: the bundle's cluster in both trust domains; the development rule would have named another one
+    assert_ne!(
+        dev_cluster(&node(82)).unwrap(),
+        cluster(9),
+        "the fixture tells the two rules apart"
+    );
+    for domain in ["dev-t1", "prod"] {
+        assert_eq!(
+            crate::attest::agent_cluster(&identity_of(domain, cluster(9)), Some(0)),
+            Ok(cluster(9)),
+            "{domain}"
+        );
+    }
+    let u = unwired("s118-login-cluster-wire", 82, root(&phc()));
+    *u.stand.realm_answer.lock().unwrap() = Some(issue_wire::encode_realm_confirmed(
+        &REALM,
+        cluster(9).as_bytes(),
+    ));
+    let mine = crate::attest::agent_cluster(&identity_of("dev-t1", cluster(9)), Some(0)).unwrap();
+    assert_eq!(
+        realm_confirm::attach(&u.slot, &u.scc, mine, PasswordPolicy::FLOOR).unwrap(),
+        RealmId::from_bytes(REALM).unwrap()
+    );
+    assert!(u.slot.is_attached());
+
+    // DENY: a bundle naming another cluster than storage's catalog is still refused
+    let v = unwired("s118-login-cluster-deny", 83, root(&phc()));
+    *v.stand.realm_answer.lock().unwrap() = Some(issue_wire::encode_realm_confirmed(
+        &REALM,
+        cluster(9).as_bytes(),
+    ));
+    let other = crate::attest::agent_cluster(&identity_of("dev-t1", cluster(8)), Some(0)).unwrap();
+    assert_eq!(other, cluster(8));
+    assert_eq!(
+        realm_confirm::attach(&v.slot, &v.scc, other, PasswordPolicy::FLOOR)
+            .unwrap_err()
+            .0,
+        Refusal::OtherCluster
+    );
+    assert!(!v.slot.is_attached());
+    let (status, _, body) = v.login();
+    assert_eq!(status, 503, "{body}");
+}

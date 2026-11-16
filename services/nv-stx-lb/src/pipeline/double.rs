@@ -204,14 +204,78 @@ pub(crate) struct Double {
     /// (S4.7) The first `ReadPolicyState` (0-based, failed ones counted) that sees `folders` and `folders_ever`: a
     /// bucket's first folder created between two requests.
     pub(crate) folders_from: usize,
+    /// (S4.7 folder ACL slice B) From the given `ReadPolicyState` (0-based, as `folders_from`) on, these rows answer instead
+    /// of `folders`: a folder's descriptor changed between two requests (say a multipart Create and its Complete).
+    pub(crate) refolder: Option<(usize, Vec<FolderRow>)>,
     /// (S4.7) IdentityMapping subject rows: (namespace, principal, SID, its SID row's state), valid 1,000 ms onward.
     pub(crate) mappings: Vec<MappingRow>,
     /// (S4.7) Every `ReadPolicyState`'s folder prefixes, in order.
     pub(crate) folder_requests: Mutex<Vec<Vec<Vec<u8>>>>,
+    /// (S4.7 folder ACL slice C) Every `ReadPolicyState`'s field 9 (`container`), in order.
+    pub(crate) container_requests: Mutex<Vec<bool>>,
+    /// (S4.7 task 3) The object versions' `owner_principal`s `ReadPolicyState` compares with the caller's principal, as
+    /// CP-019 reads them (the double holds no version rows of its own, so a test seeds the PUT caller here).
+    pub(crate) object_owners: Vec<OwnerRow>,
+    /// (S4.7 task 3) Every `ReadPolicyState`'s `version_id`, in order.
+    pub(crate) version_requests: Mutex<Vec<Option<nv_stx_types::PublicVersionId>>>,
+    /// (S4.7 task 3, the M1 pin) The key's head now: the generation it selects for `Current` and `Null` (`None`: the
+    /// golden plan's) and who overwrote it last (`None`: the seeded owners stand). [`Double::head_now`] reads it.
+    pub(crate) head: Mutex<(
+        Option<nv_stx_types::id::InternalGenerationId>,
+        Option<[u8; 16]>,
+    )>,
+    /// (S4.7 task 3, the M1 pin) Overwrites still to land, in order: each is applied as the next plan-serving
+    /// `ResolveRead` arrives, before it is answered (another writer's PUT landing between the caller's policy read and
+    /// its ResolveRead): the head then selects the new generation, put by the given principal.
+    pub(crate) overwrites: Mutex<Vec<(nv_stx_types::id::InternalGenerationId, [u8; 16])>>,
+    /// (S4.7 task 3, the M1 pin) Every plan-serving `ResolveRead`'s `expected_selection`, in order.
+    pub(crate) expected_requests:
+        Mutex<Vec<Option<nv_stx_metadata::lb_adapter::EvaluatedSelection>>>,
+    /// (S4.7 task 3, the existence-oracle fix) The key has no head (no object) until an overwrite lands
+    /// ([`Double::overwrites`]): a head-selected policy read answers "Other" (`Some(false)`) and `NoVersion`, and a
+    /// plan-serving `ResolveRead` answers CP-019's concealed no-such-key refusal (`ERR_CONCEALED_NOT_FOUND`).
+    pub(crate) missing: Mutex<bool>,
+    /// (S4.7 task 3) Storage offers no bit 24 `meta.resolve-pin` (a storage before the pin).
+    pub(crate) no_resolve_pin: bool,
+    /// (S4.7 folder ACL slice B) Storage offers no bit 25 `exec.put-pin` (a storage before the PUT pin).
+    pub(crate) no_put_pin: bool,
+    /// (S3 If-None-Match) Storage offers no bit 26 `exec.put-if-none-match` (a storage before the PUT condition).
+    pub(crate) no_put_inm: bool,
+    /// (S4.7 task 3, the lineage pin) Heads of other keys, as they stand when their policy is read: (namespace, bucket
+    /// name, key, the generation the head selects, its writer). A policy read of such a key with no version ID, or
+    /// `null`, compares the caller with that writer and answers that generation in field 13 (a lineage source written
+    /// over after its derived output's plan was built).
+    pub(crate) key_heads: Vec<KeyHead>,
+    /// (S4.7 task 3, the lineage pin) Answer field 12 without field 13 (a storage that compared an owner and named no
+    /// generation): the lb must not decide on that owner.
+    pub(crate) omit_evaluated: bool,
+    /// (S4.7 folder ACL, the SEAM-14 owner's ruling) The key's current version, as seeded (the golden generation, its
+    /// writer the seeded owner), is a delete marker until an overwrite lands: a head-selected policy read answers
+    /// SEAM-03 field 15 beside field 13.
+    pub(crate) head_marker: bool,
 }
 
 /// (S4.7) One IdentityMapping subject row: (namespace, principal, SID, its SID row's state).
 pub(crate) type MappingRow = ([u8; 16], [u8; 16], Vec<u8>, SidRowState);
+
+/// (S4.7 task 3) One object version's owner: (namespace, bucket name, key, the version as a request names it (`None`:
+/// the current version), its `owner_principal`).
+/// (S4.7 task 3, the lineage pin) One [`Double::key_heads`] row.
+pub(crate) type KeyHead = (
+    [u8; 16],
+    Vec<u8>,
+    Vec<u8>,
+    nv_stx_types::id::InternalGenerationId,
+    [u8; 16],
+);
+
+pub(crate) type OwnerRow = (
+    [u8; 16],
+    Vec<u8>,
+    Vec<u8>,
+    Option<nv_stx_types::PublicVersionId>,
+    [u8; 16],
+);
 
 /// (S4.7) One FolderSecurity `0x40` row with its SecurityDescriptor `0x41` row.
 #[derive(Clone, Debug)]
@@ -386,6 +450,7 @@ fn resolved_plan(
     holderless: bool,
     lineage: Option<&[nv_stx_metadata::lb_adapter::LineageSource]>,
     empty: bool,
+    head: Option<nv_stx_types::id::InternalGenerationId>,
 ) -> Vec<u8> {
     let req = wire::decode_resolve_read(body).expect("harness: the lb's ResolveRead");
     let golden = if lineage.is_some() {
@@ -411,6 +476,14 @@ fn resolved_plan(
     // S4.6 slice 3a: a named version resolves to the generation its token names, as CP-019's `build_plan` selects it
     if let nv_stx_types::PublicVersionSelector::Id(t) = req.version {
         plan.generation = t.generation();
+    } else if let Some(head) = head {
+        // (S4.7 task 3) after an overwrite, `Current` and `Null` resolve to what the head selects now, the new version
+        plan.generation = head;
+        if plan.public_version.is_some() {
+            plan.public_version = Some(nv_stx_types::PublicVersionId::Versioned(
+                nv_stx_types::VersionToken::of(head),
+            ));
+        }
     }
     match metadata {
         Some(true) => {
@@ -572,8 +645,22 @@ impl Double {
             folders: Vec::new(),
             folders_ever: Vec::new(),
             folders_from: 0,
+            refolder: None,
             mappings: Vec::new(),
             folder_requests: Mutex::new(Vec::new()),
+            container_requests: Mutex::new(Vec::new()),
+            object_owners: Vec::new(),
+            version_requests: Mutex::new(Vec::new()),
+            head: Mutex::new((None, None)),
+            overwrites: Mutex::new(Vec::new()),
+            expected_requests: Mutex::new(Vec::new()),
+            missing: Mutex::new(false),
+            no_resolve_pin: false,
+            no_put_pin: false,
+            no_put_inm: false,
+            key_heads: Vec::new(),
+            omit_evaluated: false,
+            head_marker: false,
         }
     }
 
@@ -731,8 +818,36 @@ impl Double {
                         .expect("harness: the lb's ResolveRead")
                         .version,
                 );
+                // (S4.7 task 3, the M1 pin) another writer's overwrite lands first, then the pin is held to the head
+                // as CP-019's `build_plan` holds it: a mismatch serves nothing
+                self.expected_requests
+                    .lock()
+                    .unwrap()
+                    .push(asked.expected_selection);
+                {
+                    let mut queued = self.overwrites.lock().unwrap();
+                    if !queued.is_empty() {
+                        let (g, by) = queued.remove(0);
+                        *self.head.lock().unwrap() = (Some(g), Some(by));
+                        // (the existence-oracle fix) a key created: it has a head now
+                        *self.missing.lock().unwrap() = false;
+                    }
+                }
+                let missing = *self.missing.lock().unwrap();
+                let selected = if missing {
+                    nv_stx_metadata::lb_adapter::EvaluatedSelection::NoVersion
+                } else {
+                    nv_stx_metadata::lb_adapter::EvaluatedSelection::Version(self.head_now().0)
+                };
+                let by_head = !matches!(asked.version, nv_stx_types::PublicVersionSelector::Id(_));
+                let moved = by_head && asked.expected_selection.is_some_and(|e| e != selected);
                 match self.resolve_refusals.iter().find(|(i, _)| *i == n) {
                     Some((_, c)) => refusal(RESOLVE_READ, *c),
+                    None if moved => refusal(RESOLVE_READ, nv_stx_errors::md::MD_SELECTION_MOVED),
+                    // (the existence-oracle fix) no head: CP-019's concealed miss, pinned to nothing or not
+                    None if missing && by_head => {
+                        refusal(RESOLVE_READ, nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND)
+                    }
                     // S4.6 slice 2: the key's current version is a delete marker (SEAM-03's golden marker plan)
                     None if self.serves_marker => {
                         let req =
@@ -759,6 +874,7 @@ impl Double {
                         self.plan_holderless,
                         self.plan_lineage.then_some(&self.plan_sources[..]),
                         self.plan_empty,
+                        self.head.lock().unwrap().0,
                     ),
                 }
             }
@@ -1084,7 +1200,9 @@ impl Double {
     /// (S4.7) The folder half of `a`, as CP-019's `read_folders` answers it: the gate is the answered bucket's
     /// `folders_ever` in the envelope's namespace; with it open, one answer per requested prefix in request order, the
     /// nearest Present one carrying its descriptor, and the caller's own mapping (by the verified credential's principal)
-    /// only when some folder is Present. Another namespace's rows are never answered.
+    /// only when some folder is Present. Another namespace's rows are never answered. (S4.7 task 3) Beside the
+    /// caller's mapping, whether the caller owns the object: the seeded owner ([`Double::object_owners`]) of the
+    /// request's key at its `version_id`, in the same namespace, compared with the caller's principal, else none.
     fn answer_folders(
         &self,
         a: &mut PolicyStateAnswer,
@@ -1101,6 +1219,11 @@ impl Double {
             })
             .collect();
         self.folder_requests.lock().unwrap().push(prefixes.clone());
+        self.version_requests.lock().unwrap().push(req.version_id);
+        self.container_requests
+            .lock()
+            .unwrap()
+            .push(req.folder_chain.is_container());
         let name = req.bucket.clone().unwrap_or_default();
         let gate = index >= self.folders_from
             && a.bucket.is_some()
@@ -1111,13 +1234,21 @@ impl Double {
         a.bucket_has_folders = gate;
         a.folders = Vec::new();
         a.caller_mapping = None;
+        a.caller_is_owner = None;
+        a.evaluated_selection = None;
+        a.evaluated_delete_marker = false;
         if !gate {
             return;
         }
+        // (S4.7 folder ACL slice B) a folder's ACL changed between two requests: from that read on, the later rows
+        let folders = match &self.refolder {
+            Some((from, later)) if index >= *from => later,
+            _ => &self.folders,
+        };
         let rows: Vec<Option<&FolderRow>> = prefixes
             .iter()
             .map(|p| {
-                self.folders.iter().find(|r| {
+                folders.iter().find(|r| {
                     r.namespace.as_slice() == namespace && r.bucket == name && r.prefix == *p
                 })
             })
@@ -1170,7 +1301,87 @@ impl Double {
                     valid_until_ms: 0,
                 })
         });
+        // (S4.7 folder ACL slice C) a listing's container ask reads no owner and no version (fields 12-14 unanswered)
+        if req.folder_chain.is_container() {
+            return;
+        }
+        // (S4.7 task 3) the owner of the request's key at the version it names, in this namespace only, compared with
+        // the caller's principal (no mapping of the owner is consulted); a caller with no principal, or no seeded
+        // owner, answers an unknown owner
+        let seeded = self
+            .object_owners
+            .iter()
+            .find(|(ns, b, k, v, _)| {
+                ns.as_slice() == namespace
+                    && *b == name
+                    && k.as_slice() == req.folder_chain.key()
+                    && *v == req.version_id
+            })
+            .map(|r| r.4);
+        // (S4.7 task 3, the M1 pin) the current version is the head's now: after an overwrite ([`Double::overwrites`]),
+        // its writer's; and beside an answered owner of a head-selected version (no version_id, or Null), the generation
+        // compared, as CP-019's field 13 (the double's head names one generation for both)
+        let (head_generation, overwritten_by) = self.head_now();
+        let mut selected =
+            nv_stx_metadata::lb_adapter::EvaluatedSelection::Version(head_generation);
+        let mut owner = match (req.version_id, overwritten_by) {
+            (None, Some(by)) => Some(by),
+            _ => seeded,
+        };
+        // (S4.7 task 3, the existence-oracle fix) no head: no object, so the caller is "Other" and nothing is selected
+        let missing = *self.missing.lock().unwrap()
+            && !matches!(
+                req.version_id,
+                Some(nv_stx_types::PublicVersionId::Versioned(_))
+            );
+        if missing {
+            selected = nv_stx_metadata::lb_adapter::EvaluatedSelection::NoVersion;
+        }
+        // (S4.7 task 3, the lineage pin) another key's head, as it stands now, for a head-selected version
+        if let (None | Some(nv_stx_types::PublicVersionId::Null), Some(h)) = (
+            req.version_id,
+            self.key_heads.iter().find(|(ns, b, k, _, _)| {
+                ns.as_slice() == namespace && *b == name && k.as_slice() == req.folder_chain.key()
+            }),
+        ) {
+            selected = nv_stx_metadata::lb_adapter::EvaluatedSelection::Version(h.3);
+            owner = Some(h.4);
+        }
+        a.caller_is_owner = if missing {
+            principal.map(|_| false)
+        } else {
+            principal.and_then(|p| owner.map(|o| o == p))
+        };
+        a.evaluated_selection = match req.version_id {
+            Some(nv_stx_types::PublicVersionId::Versioned(_)) => None,
+            None | Some(nv_stx_types::PublicVersionId::Null) => a
+                .caller_is_owner
+                .filter(|_| !self.omit_evaluated)
+                .map(|_| selected),
+        };
+        // (S4.7 folder ACL, the SEAM-14 owner's ruling) field 15 beside the pinned version it describes: the key's
+        // seeded current version is a delete marker until an overwrite lands
+        a.evaluated_delete_marker = self.head_marker
+            && overwritten_by.is_none()
+            && matches!(
+                a.evaluated_selection,
+                Some(nv_stx_metadata::lb_adapter::EvaluatedSelection::Version(_))
+            );
     }
+
+    /// (S4.7 task 3, the M1 pin) The generation the key's head selects now, and the principal whose overwrite put it
+    /// (`None`: no overwrite; the seeded owners stand). Before any overwrite the generation is the golden plan's.
+    pub(crate) fn head_now(&self) -> (nv_stx_types::id::InternalGenerationId, Option<[u8; 16]>) {
+        let h = self.head.lock().unwrap();
+        (h.0.unwrap_or_else(golden_generation), h.1)
+    }
+}
+
+/// The generation of SEAM-03's golden `lb-read-plan`, which [`resolved_plan`] answers for an unmoved head.
+pub(crate) fn golden_generation() -> nv_stx_types::id::InternalGenerationId {
+    wire::decode_lb_read_plan(&md_golden("lb-read-plan"), 4)
+        .expect("harness: the golden plan")
+        .generation
 }
 
 /// The bucket ID the double answers for (namespace, name): distinct per bucket, never zero.
