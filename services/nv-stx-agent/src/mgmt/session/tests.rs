@@ -1059,7 +1059,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 13 with S4.21's SSE twin GET N/observability/racks/stream (RackTelemetry), the same cluster-only shape
     // 15 since S5.8 slice 1: GET S/ingress-groups/{ingress_group_id} and its /frontend-config, ProductDispatch(ProductAdmin),
     // the same cluster-only shape
-    assert_eq!(dispatch.len(), 15, "the ProductDispatch rows: {dispatch:?}");
+    // 17 with S4.18 T2-1d-3b's POST N/backups and GET N/backups/{checkpoint_id} (ProductDispatch(Backup), CP-005), the
+    // same cluster-only shape (15 + 2)
+    assert_eq!(dispatch.len(), 17, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,

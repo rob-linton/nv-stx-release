@@ -2432,6 +2432,8 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "namespaces.backup_policies.verify",
         "BackupPolicyVerifyResult",
     ),
+    ("namespaces.backups.create", "BackupCheckpointView"),
+    ("namespaces.backups.get", "BackupCheckpointView"),
     ("namespaces.limits.get", "LimitsView"),
     ("namespaces.limits.update", "LimitsWritten"),
     ("namespaces.observability.racks.read", "RacksSnapshot"),

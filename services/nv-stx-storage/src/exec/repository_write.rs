@@ -1033,5 +1033,6 @@ where
     }
 }
 
+// (S4.18 T2-1d-3b) crate-visible: the M3 e2e (`recovery_host::e2e_tests`) reuses its real-writer port
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
