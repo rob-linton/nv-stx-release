@@ -1601,7 +1601,7 @@ impl ServiceAssignments for BedConfigSource {
 
 impl crate::lb_adapter::seal::Sealed for BedConfigSource {}
 
-// SEAM-25 INV-BIL-30 OD-MD-29: (S4.20 slice 1) the catalog's assignment and producer rows, the one parser's
+// SEAM-25 INV-BIL-30: (S4.20 slice 1; SEAM-03 OD-MD-29) the catalog's assignment and producer rows, the one parser's
 impl crate::lb_adapter::MeterAcceptance for BedConfigSource {
     fn assigned_scope(
         &self,

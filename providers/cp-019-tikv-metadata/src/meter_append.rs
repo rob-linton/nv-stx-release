@@ -197,7 +197,7 @@ async fn stage<T: GuardedTxn>(
         actor_id: *req.producer_id.as_bytes(),
         idem_key: meter_idem_key_of(&fingerprint),
     };
-    // SEAM-03 CT-MD-56, SEAM-25 INV-BIL-31: a resend answers the first append's order; a changed body is refused
+    // CT-MD-56 (SEAM-03) and INV-BIL-31 (SEAM-25): a resend answers the first append's order; a changed body is refused
     if let Some(prior) = txn.get::<IdempotencyRecord>(&key).await? {
         let r = prior.record;
         if r.binding_digest.as_slice() != binding {

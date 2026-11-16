@@ -172,7 +172,7 @@ impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H> {
                 error(err::ERR_MALFORMED_MESSAGE)
             }
         })?;
-        // SEAM-03 INV-MD-61, SEAM-25 INV-BIL-30: the acceptance rule; every refusal is the same answer
+        // INV-MD-61 (SEAM-03) and INV-BIL-30 (SEAM-25): the acceptance rule; every refusal is the same answer
         if peer.role != ServiceRole::Lb {
             return Err(rejected());
         }
