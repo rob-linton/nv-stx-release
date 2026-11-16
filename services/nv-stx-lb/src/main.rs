@@ -1111,27 +1111,41 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 )
                 .await
             };
-            let stop_all = async move {
-                stop.await;
-                let _ = stop_tx.send(true);
-            };
+            // S4.20: a producer that appends sends its `final` checkpoints over the storage sessions, so on a stop it
+            // ends lb.s3 and its connections and flushes them before the sessions are stopped (GOAWAY); without one
+            // the order is unchanged (the sessions stop first and lb.s3 closes once supervision has ended)
+            let appends = metering.as_ref().is_some_and(|m| m.appends());
+            tokio::pin!(supervise);
             // the accept loop lives in this block only: its end closes lb.s3, so nothing is accepted after it
-            let h = {
-                tokio::pin!(supervise, serving, stop_all, feed_watch);
+            let ended = {
+                tokio::pin!(serving, stop, feed_watch);
                 let mut stopping = false;
                 loop {
                     tokio::select! {
-                        h = &mut supervise => break h,
+                        h = &mut supervise => break Some(h),
                         never = &mut serving => match never {},
                         never = &mut feed_watch => match never {},
-                        () = &mut stop_all, if !stopping => stopping = true,
+                        () = &mut stop, if !stopping => {
+                            if appends {
+                                break None;
+                            }
+                            stopping = true;
+                            let _ = stop_tx.send(true);
+                        }
                     }
                 }
             };
             // the producer's epoch ends gracefully with the process: every connection task ended, then one `final`
             // checkpoint per namespace seen (review HIGH: sealed while connections still ran, a late count was lost)
             let _final = serve::close(&mut connections, metering.as_deref()).await;
-            h
+            match ended {
+                Some(h) => h,
+                // SEAM-25 §3.9 rule 3: (S4.20) the final flush ran on live sessions; now they stop, as before
+                None => {
+                    let _ = stop_tx.send(true);
+                    supervise.await
+                }
+            }
         };
         #[cfg(not(feature = "provider-cp-021"))]
         let held = {

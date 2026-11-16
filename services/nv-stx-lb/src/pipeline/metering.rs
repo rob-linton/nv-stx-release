@@ -401,10 +401,9 @@ impl LbMetering {
     /// kicks a flush. `periodic`: the period task's cut, which re-arms the forced seal.
     pub(crate) fn cut(&self, fin: bool, periodic: bool) -> Vec<SealedCheckpoint> {
         let sealed = self.cut_locked(fin, periodic);
-        // S4.20: the flush runs on the runtime, never under the cut lock
-        if let Some(a) = self.appender.get()
-            && !sealed.is_empty()
-        {
+        // S4.20: the flush runs on the runtime, never under the cut lock; every cut kicks one, so a kept checkpoint is
+        // retried each period even when its namespace has gone idle
+        if let Some(a) = self.appender.get() {
             a.kick();
         }
         sealed
