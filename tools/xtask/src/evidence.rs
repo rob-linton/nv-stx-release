@@ -843,6 +843,72 @@ fn path_refusal(root: &Path, path: &str) -> Option<String> {
 /// `.json` that a run record lists as a raw file (`is_listed_raw`) is counted apart and not read as a record. Returns
 /// the findings, the number of records read and the number of listed raw files.
 pub fn collect(root: &Path, path: &str) -> Result<(Findings, usize, usize)> {
+    collect_gate(root, path, None)
+}
+
+/// The gates `cargo xtask evidence validate --gate <gate>` applies on top of validation (WP-D4-02 task 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// Every run record under the path must be able to stand for a production-gate CT
+    /// (`nv_stx_testkit::evidence::production_gate_errors`).
+    Production,
+}
+
+impl Gate {
+    /// The gate a `--gate` value names, if any.
+    pub fn parse(s: &str) -> Option<Self> {
+        (s == "production").then_some(Self::Production)
+    }
+}
+
+/// WP-D4-02 task 4: the arguments of `evidence validate` after `validate`: at most one PATH (default `evidence`) and at
+/// most one `--gate <gate>`, in either order. Anything else (an unknown flag, a second path, a repeated or missing
+/// gate) is refused, so a gate is never silently dropped and the run never fails open.
+pub fn validate_args(args: &[String]) -> Result<(Option<Gate>, String)> {
+    let mut gate = None;
+    let mut path: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--gate" {
+            let g = it.next().and_then(|g| Gate::parse(g)).ok_or_else(|| {
+                anyhow::anyhow!("evidence validate --gate needs a gate: production")
+            })?;
+            if gate.replace(g).is_some() {
+                anyhow::bail!("evidence validate: --gate given twice");
+            }
+        } else if a.starts_with('-') {
+            anyhow::bail!("evidence validate: unknown argument `{a}`");
+        } else if path.replace(a.clone()).is_some() {
+            anyhow::bail!("evidence validate: one PATH only (got a second: `{a}`)");
+        }
+    }
+    Ok((gate, path.unwrap_or_else(|| "evidence".to_owned())))
+}
+
+/// WP-D4-02 task 4: applies `gate` to one JSON value; true when it was a run record (the only kind a gate reads).
+pub fn gate_check(at: &str, v: &serde_json::Value, gate: Gate, f: &mut Findings) -> bool {
+    if v.get("schema").and_then(|s| s.as_str()) != Some(RUN_RECORD) {
+        return false;
+    }
+    match (gate, nv_stx_testkit::evidence::parse(v)) {
+        (Gate::Production, Ok(r)) => {
+            for e in nv_stx_testkit::evidence::production_gate_errors(&r) {
+                f.err(format!("{at}: production gate: {e}"));
+            }
+        }
+        (Gate::Production, Err(e)) => f.err(format!("{at}: production gate: {e}")),
+    }
+    true
+}
+
+/// `collect` with an optional gate: every run record is also checked against `gate`, and a gated path that holds
+/// no run record is an error (nothing was gated, never a pass).
+pub fn collect_gate(
+    root: &Path,
+    path: &str,
+    gate: Option<Gate>,
+) -> Result<(Findings, usize, usize)> {
+    let mut gated = 0usize;
     let exemptions = load_exemptions(root)?;
     let mut f = Findings::default();
     let listed = listed_raw_files(root, &exemptions, &mut f)?;
@@ -891,7 +957,12 @@ pub fn collect(root: &Path, path: &str) -> Result<(Findings, usize, usize)> {
                 }
                 n += 1;
                 match v {
-                    Ok(v) => validate_or_exempt(&at, &v, &data, &exemptions, &mut f),
+                    Ok(v) => {
+                        validate_or_exempt(&at, &v, &data, &exemptions, &mut f);
+                        if let Some(g) = gate {
+                            gated += usize::from(gate_check(&at, &v, g, &mut f));
+                        }
+                    }
                     Err(e) => f.err(format!("{at}: not JSON: {e}")),
                 }
             }
@@ -908,7 +979,12 @@ pub fn collect(root: &Path, path: &str) -> Result<(Findings, usize, usize)> {
                 if names {
                     n += 1;
                     match v {
-                        Ok(v) => validate_or_exempt(&at, &v, &data, &exemptions, &mut f),
+                        Ok(v) => {
+                            validate_or_exempt(&at, &v, &data, &exemptions, &mut f);
+                            if let Some(g) = gate {
+                                gated += usize::from(gate_check(&at, &v, g, &mut f));
+                            }
+                        }
                         Err(e) => f.err(format!("{at}: not JSON: {e}")),
                     }
                 } else if in_evidence {
@@ -946,12 +1022,22 @@ pub fn collect(root: &Path, path: &str) -> Result<(Findings, usize, usize)> {
         n += 1;
         crate::benchmark::validate_file(root, &rel(root, p), &read(p)?, &mut f);
     }
+    if gate.is_some() && gated == 0 {
+        f.err(format!(
+            "{path}: --gate given but no run record found; nothing was gated"
+        ));
+    }
     Ok((f, n, raw))
 }
 
 /// Entry point of `cargo xtask evidence validate <path>`: `collect`, then the summary and the report.
 pub fn run(root: &Path, path: &str) -> Result<bool> {
-    let (f, n, raw) = collect(root, path)?;
+    run_gate(root, path, None)
+}
+
+/// `cargo xtask evidence validate [--gate production] <path>`: `run` with an optional gate (WP-D4-02 task 4).
+pub fn run_gate(root: &Path, path: &str, gate: Option<Gate>) -> Result<bool> {
+    let (f, n, raw) = collect_gate(root, path, gate)?;
     #[allow(clippy::print_stdout)]
     {
         println!("evidence validate: {n} record(s), {raw} listed raw file(s) under {path}");
@@ -1043,6 +1129,421 @@ pub fn run_since(root: &Path, path: &str, rev: &str) -> Result<bool> {
     Ok(f.report("evidence validate"))
 }
 
+/// WP-D4-02 task 6: the group a run lands in when none of its `qualifies` entries names a stage work package.
+pub const NO_GATE: &str = "no gate";
+
+/// WP-D4-02 task 6: the gate a qualified work package counts for (`WP-D0-03` -> `G-D0`), from its stage code; `None`
+/// for anything that is not `WP-<M0|D0..D4>-<digits>`.
+pub fn gate_of(wp: &str) -> Option<String> {
+    let (stage, num) = wp.strip_prefix("WP-")?.split_once('-')?;
+    let known = matches!(stage, "M0" | "D0" | "D1" | "D2" | "D3" | "D4");
+    (known && !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| format!("G-{stage}"))
+}
+
+/// WP-D4-02 task 6: one NO DATA or harness-failure run, listed once per gate it qualifies for.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UnscoredRun {
+    pub gate: String,
+    pub run_id: String,
+    pub outcome: &'static str,
+    pub path: String,
+}
+
+/// What [`run_records`] returns: the parsed records with their repository paths, the run records read, the unparsed.
+pub type RunRecords = (
+    Vec<(String, nv_stx_testkit::evidence::RunRecord)>,
+    usize,
+    Vec<String>,
+);
+
+/// The published run records (`.json`, schema `RUN_RECORD`) under `path`, as `(repository path, record)`, with the
+/// count of run records read and the paths of those that do not parse (reported by the callers, never skipped). A
+/// `.json.raw` is never read: an unpublished record is not evidence. `cmd` names the caller in errors.
+pub fn run_records(root: &Path, path: &str, cmd: &str) -> Result<RunRecords> {
+    if let Some(why) = path_refusal(root, path) {
+        anyhow::bail!("{cmd}: {path}: {why}; not read");
+    }
+    let base = root.join(path);
+    if std::fs::symlink_metadata(&base).is_err() {
+        anyhow::bail!("{cmd}: {path}: does not exist; nothing listed");
+    }
+    let files = if base.is_file() {
+        vec![base.clone()]
+    } else {
+        walk_all(&base)
+    };
+    let (mut out, mut records, mut unparsed) = (Vec::new(), 0usize, Vec::new());
+    for p in &files {
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if FileKind::of(name) != FileKind::Json {
+            continue;
+        }
+        let at = rel(root, p);
+        let data = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&data) else {
+            continue; // not JSON: `evidence validate` reports it; these lists read run records only
+        };
+        if v.get("schema").and_then(|s| s.as_str()) != Some(RUN_RECORD) {
+            continue;
+        }
+        records += 1;
+        match nv_stx_testkit::evidence::parse(&v) {
+            Ok(r) => out.push((at, r)),
+            Err(_) => unparsed.push(at),
+        }
+    }
+    Ok((out, records, unparsed))
+}
+
+/// WP-D4-02 task 5: one cell of the qualification matrix (CT x profile x gate x outcome), for one run.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MatrixRow {
+    /// The CT a `ct` run covers, or the item a qualification run qualifies.
+    pub item: String,
+    /// The test level, and for a card run its card model and mode (`real-card/BlueField-3/development`).
+    pub profile: String,
+    /// [`gate_of`] the run's `qualifies` work packages, or [`NO_GATE`].
+    pub gate: String,
+    /// The recorded outcome.
+    pub outcome: String,
+    /// The run.
+    pub run_id: String,
+}
+
+/// The profile column of a run: its level, and for a run with a target, the card model and mode (`?` when absent).
+pub fn profile_of(r: &nv_stx_testkit::evidence::RunRecord) -> String {
+    let level = serde_json::to_value(r.level)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "?".to_owned());
+    match &r.target {
+        None => level,
+        Some(t) => format!(
+            "{level}/{}/{}",
+            t.card_model.as_deref().unwrap_or("?"),
+            t.mode.as_deref().unwrap_or("?")
+        ),
+    }
+}
+
+/// WP-D4-02 task 5 (§9.8.10; feeds the qualification manifest, OD-MGT-23): the rows of every run record under `path`:
+/// one per (CT or qualified item) x gate. Returns the rows (sorted by item, profile, gate, outcome, run), the run
+/// records read and the unparsed ones.
+pub fn matrix_rows(root: &Path, path: &str) -> Result<(Vec<MatrixRow>, usize, Vec<String>)> {
+    let (parsed, records, unparsed) = run_records(root, path, "evidence matrix")?;
+    let mut rows = Vec::new();
+    for (_, r) in parsed {
+        let outcome = serde_json::to_value(r.outcome)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "?".to_owned());
+        let profile = profile_of(&r);
+        let mut gates: std::collections::BTreeSet<String> =
+            r.qualifies.iter().filter_map(|w| gate_of(w)).collect();
+        if gates.is_empty() {
+            gates.insert(NO_GATE.to_owned());
+        }
+        let items: &[String] = if r.ct_ids.is_empty() {
+            &r.qualifies
+        } else {
+            &r.ct_ids
+        };
+        for item in items {
+            for gate in &gates {
+                rows.push(MatrixRow {
+                    item: item.clone(),
+                    profile: profile.clone(),
+                    gate: gate.clone(),
+                    outcome: outcome.clone(),
+                    run_id: r.run_id.clone(),
+                });
+            }
+        }
+    }
+    rows.sort();
+    Ok((rows, records, unparsed))
+}
+
+/// `cargo xtask evidence matrix [PATH]` (default `evidence/runs`): the qualification matrix as tab-separated
+/// `item profile gate outcome run_id` rows, then the outcome counts per gate. Fails (exit 1) when a run record under
+/// PATH does not parse.
+pub fn run_matrix(root: &Path, args: &[String]) -> Result<bool> {
+    let path = match args {
+        [] => "evidence/runs".to_owned(),
+        [p] if !p.starts_with('-') => p.clone(),
+        _ => anyhow::bail!("evidence matrix: usage: evidence matrix [PATH]"),
+    };
+    let (rows, records, unparsed) = matrix_rows(root, &path)?;
+    let mut per_gate: std::collections::BTreeMap<&str, std::collections::BTreeMap<&str, usize>> =
+        std::collections::BTreeMap::new();
+    #[allow(clippy::print_stdout)]
+    {
+        println!("item\tprofile\tgate\toutcome\trun_id");
+        for r in &rows {
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                r.item, r.profile, r.gate, r.outcome, r.run_id
+            );
+            *per_gate
+                .entry(&r.gate)
+                .or_default()
+                .entry(&r.outcome)
+                .or_default() += 1;
+        }
+        for (gate, counts) in &per_gate {
+            let c: Vec<String> = counts.iter().map(|(o, n)| format!("{o} {n}")).collect();
+            println!("== {gate}: {}", c.join(", "));
+        }
+        for u in &unparsed {
+            println!("UNPARSED\t{u}");
+        }
+        println!(
+            "evidence matrix: {} row(s) from {records} run record(s) under {path}; {} unparsed",
+            rows.len(),
+            unparsed.len()
+        );
+    }
+    let (links, broken) = platform_links(root)?;
+    #[allow(clippy::print_stdout)]
+    {
+        println!("== platform matrix rows ({PLATFORM_ROWS}; SEAM-26 INV-NVP-10)");
+        println!("row\tclaim\tverdict\trun");
+        for l in &links {
+            println!("{}\t{}\t{}\t{}", l.row, l.claim, l.verdict, l.run);
+        }
+        println!(
+            "evidence matrix: {} platform claim link(s); {broken} broken",
+            links.len()
+        );
+    }
+    Ok(unparsed.is_empty() && broken == 0)
+}
+
+/// Where the platform matrix row instances live (SEAM-26 §3.13; `.json.raw`, read here as rows, never as run records).
+pub const PLATFORM_ROWS: &str = "evidence/bom/matrix";
+
+/// WP-D4-02 task 5, the PlatformMatrixRow half: one evidence link of a row's claim, or a claim with none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformLink {
+    /// The row's slug (or its file name when the row does not parse).
+    pub row: String,
+    /// The claim.
+    pub claim: String,
+    /// `linked <outcome> <level>`, `unlinked`, or `broken: <why>`.
+    pub verdict: String,
+    /// The linked record's path, or `-`.
+    pub run: String,
+}
+
+/// WP-D4-02 task 5 (§9.8.10: the matrix "links physical evidence to each PlatformMatrixRow claim", SEAM-26 INV-NVP-10):
+/// every evidence link of every row under [`PLATFORM_ROWS`] resolved against the run record it names. A link is
+/// `broken` when it has no path, the file is missing or outside the tree, its sha256 is not the link's `run_record`, it
+/// is not a parsable run record, it claims `physical` for a record below card level, it backs a production row with a
+/// record not recorded in production mode, or its claim is not on the row. A claim with no link is `unlinked`, and
+/// broken on a `qualified` row. Returns the links (sorted) and the broken count.
+pub fn platform_links(root: &Path) -> Result<(Vec<PlatformLink>, usize)> {
+    let dir = root.join(PLATFORM_ROWS);
+    let mut files: Vec<std::path::PathBuf> = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.to_string_lossy().ends_with(".json.raw"))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    files.sort();
+    let mut out = Vec::new();
+    for f in &files {
+        let name = f
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("?")
+            .to_owned();
+        let row: Option<serde_json::Value> = std::fs::read(f)
+            .ok()
+            .and_then(|d| serde_json::from_slice(&d).ok())
+            .filter(|v: &serde_json::Value| {
+                v["schema"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("nv-stx.platform.matrix-row/"))
+            });
+        let Some(row) = row else {
+            out.push(PlatformLink {
+                row: name,
+                claim: "-".into(),
+                verdict: "broken: not a platform matrix row".into(),
+                run: "-".into(),
+            });
+            continue;
+        };
+        let slug = row["slug"].as_str().unwrap_or(&name).to_owned();
+        let production = row["class"].as_str() == Some("production");
+        let qualified = row["status"]["state"].as_str() == Some("qualified");
+        let claims: Vec<String> = row["claims"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|c| c.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let links = row["evidence"].as_array().cloned().unwrap_or_default();
+        for l in &links {
+            let claim = l["claim"].as_str().unwrap_or("?").to_owned();
+            let uri = l["uri"].as_str();
+            let verdict = link_verdict(root, l, &claims, production);
+            out.push(PlatformLink {
+                row: slug.clone(),
+                claim,
+                verdict,
+                run: uri.unwrap_or("-").to_owned(),
+            });
+        }
+        for c in &claims {
+            if !links
+                .iter()
+                .any(|l| l["claim"].as_str() == Some(c.as_str()))
+            {
+                out.push(PlatformLink {
+                    row: slug.clone(),
+                    claim: c.clone(),
+                    verdict: if qualified {
+                        "broken: a qualified row's claim has no evidence (INV-NVP-10)".into()
+                    } else {
+                        "unlinked".into()
+                    },
+                    run: "-".into(),
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| (&a.row, &a.claim, &a.run).cmp(&(&b.row, &b.claim, &b.run)));
+    let broken = out
+        .iter()
+        .filter(|l| l.verdict.starts_with("broken"))
+        .count();
+    Ok((out, broken))
+}
+
+/// The verdict of one evidence link (see [`platform_links`]).
+fn link_verdict(root: &Path, l: &serde_json::Value, claims: &[String], production: bool) -> String {
+    let claim = l["claim"].as_str().unwrap_or("");
+    if !claims.iter().any(|c| c == claim) {
+        return "broken: the claim is not on the row".into();
+    }
+    let Some(uri) = l["uri"].as_str() else {
+        return "broken: no uri".into();
+    };
+    if let Some(why) = path_refusal(root, uri) {
+        return format!("broken: {why}");
+    }
+    let Ok(data) = std::fs::read(root.join(uri)) else {
+        return "broken: the record is missing".into();
+    };
+    if Some(crate::util::sha256_hex(&data).as_str()) != l["run_record"].as_str() {
+        return "broken: sha256 is not the link's run_record".into();
+    }
+    let rec = serde_json::from_slice::<serde_json::Value>(&data)
+        .ok()
+        .filter(|v| v["schema"].as_str() == Some(RUN_RECORD))
+        .and_then(|v| nv_stx_testkit::evidence::parse(&v).ok());
+    let Some(r) = rec else {
+        return "broken: not a parsable run record".into();
+    };
+    use nv_stx_testkit::evidence::Level;
+    let card = matches!(r.level, Level::RealCard | Level::MultiCard);
+    let level = serde_json::to_value(r.level)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "?".into());
+    if l["physical"].as_bool() == Some(true) && !card {
+        return format!("broken: a physical link to a {level} record");
+    }
+    let mode = r.target.as_ref().and_then(|t| t.mode.as_deref());
+    if production && mode != Some("production") {
+        return "broken: a production row backed by a record not in production mode (INV-NVP-10)"
+            .into();
+    }
+    let outcome = serde_json::to_value(r.outcome)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "?".into());
+    format!("linked {outcome} {level}")
+}
+
+/// WP-D4-02 task 6 (§9.8.10: "publish NO DATA and harness-failure runs as their own list per gate"): every published
+/// run record (`.json`, schema `RUN_RECORD`) under `path` whose outcome is `NoData` or `HarnessFailure`, grouped by the
+/// gates its `qualifies` work packages name ([`NO_GATE`] when none does). Returns the runs (sorted by gate, then run
+/// id), the run records read and the paths of run records that do not parse: the list is never shorter than the
+/// records say, so an unreadable one is reported, not skipped. A `.json.raw` is never read: an unpublished record is
+/// not evidence.
+pub fn unscored_runs(root: &Path, path: &str) -> Result<(Vec<UnscoredRun>, usize, Vec<String>)> {
+    let (parsed, records, unparsed) = run_records(root, path, "evidence nodata")?;
+    let mut runs = Vec::new();
+    for (at, r) in parsed {
+        let outcome = match r.outcome {
+            nv_stx_testkit::evidence::Outcome::NoData => "NoData",
+            nv_stx_testkit::evidence::Outcome::HarnessFailure => "HarnessFailure",
+            _ => continue,
+        };
+        let mut gates: std::collections::BTreeSet<String> =
+            r.qualifies.iter().filter_map(|w| gate_of(w)).collect();
+        if gates.is_empty() {
+            gates.insert(NO_GATE.to_owned());
+        }
+        for gate in gates {
+            runs.push(UnscoredRun {
+                gate,
+                run_id: r.run_id.clone(),
+                outcome,
+                path: at.clone(),
+            });
+        }
+    }
+    runs.sort();
+    Ok((runs, records, unparsed))
+}
+
+/// `cargo xtask evidence nodata [PATH]` (default `evidence/runs`): the per-gate list of NO DATA and harness-failure
+/// runs. Fails (exit 1) when a run record under PATH does not parse.
+pub fn run_nodata(root: &Path, args: &[String]) -> Result<bool> {
+    let path = match args {
+        [] => "evidence/runs".to_owned(),
+        [p] if !p.starts_with('-') => p.clone(),
+        _ => anyhow::bail!("evidence nodata: usage: evidence nodata [PATH]"),
+    };
+    let (runs, records, unparsed) = unscored_runs(root, &path)?;
+    #[allow(clippy::print_stdout)]
+    {
+        let mut gate = "";
+        for r in &runs {
+            if r.gate != gate {
+                gate = &r.gate;
+                let n = runs.iter().filter(|x| x.gate == r.gate).count();
+                println!("== {gate}: {n} run(s)");
+            }
+            println!("  {:<15} {}  {}", r.outcome, r.run_id, r.path);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let (mut nodata, mut harness) = (0, 0);
+        for r in runs.iter().filter(|r| seen.insert(&r.path)) {
+            if r.outcome == "NoData" {
+                nodata += 1
+            } else {
+                harness += 1
+            }
+        }
+        for u in &unparsed {
+            println!("  UNPARSED        {u}");
+        }
+        println!(
+            "evidence nodata: {nodata} NoData and {harness} HarnessFailure run(s) of {records} run record(s) under {path}; {} unparsed",
+            unparsed.len()
+        );
+    }
+    Ok(unparsed.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1059,6 +1560,91 @@ mod tests {
             .join(name);
         serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
     }
+    /// WP-D4-02 task 4 DENY (XO, 15 Nov): `--gate` written after the path is honoured, never silently dropped, and the
+    /// gated run over a development record fails; every other malformed argument list is refused before anything runs.
+    #[test]
+    fn validate_args_never_drop_the_gate() {
+        let a = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let rec = "evidence/runs/dev0-wp-d0-04-t4-03-enable";
+        for order in [
+            a(&[rec, "--gate", "production"]),
+            a(&["--gate", "production", rec]),
+        ] {
+            let (gate, path) = validate_args(&order).unwrap();
+            assert_eq!(
+                (gate, path.as_str()),
+                (Some(Gate::Production), rec),
+                "{order:?}"
+            );
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let (f, _, _) = collect_gate(&root, &path, gate).unwrap();
+            assert!(!f.ok() && f.has("production gate"), "{order:?}: {f:?}");
+        }
+        assert_eq!(
+            validate_args(&a(&[])).unwrap(),
+            (None, "evidence".to_owned())
+        );
+        assert_eq!(validate_args(&a(&[rec])).unwrap(), (None, rec.to_owned()));
+        for bad in [
+            a(&[rec, "--gate"]),
+            a(&[rec, "--gate", "prod"]),
+            a(&[rec, "--gate", "production", "--gate", "production"]),
+            a(&[rec, "--gates", "production"]),
+            a(&[rec, "evidence/runs/other"]),
+            a(&["--gate", "production", rec, "x"]),
+        ] {
+            assert!(validate_args(&bad).is_err(), "{bad:?} was accepted");
+        }
+    }
+
+    /// WP-D4-02 task 4 ALLOW: a production-mode card record passes the production gate; other record kinds are not
+    /// read by it.
+    #[test]
+    fn production_gate_allow_a_production_record() {
+        let mut v = fixture("run-record.valid.json");
+        v["target"]["mode"] = serde_json::json!("production");
+        v["dev_limitations"] = serde_json::json!(["single-card"]);
+        let mut f = Findings::default();
+        assert!(gate_check("x", &v, Gate::Production, &mut f));
+        assert!(f.ok(), "{f:?}");
+        let mut m = Findings::default();
+        assert!(!gate_check(
+            "m",
+            &fixture("verification-manifest.valid.json"),
+            Gate::Production,
+            &mut m
+        ));
+        assert!(m.ok());
+        assert_eq!(Gate::parse("production"), Some(Gate::Production));
+        assert_eq!(Gate::parse("prod"), None);
+    }
+
+    /// WP-D4-02 task 4 DENY: the committed valid fixture (a development-mode fsp01 record with a dev-only DOCA) fails
+    /// the production gate, while plain validation still passes it; a committed run record (no mode recorded) fails
+    /// it through `collect_gate`; and a gated path with no run record is an error, never a pass.
+    #[test]
+    fn production_gate_deny_development_records_and_empty_paths() {
+        let v = fixture("run-record.valid.json");
+        assert!(errs(&v).ok());
+        let mut f = Findings::default();
+        assert!(gate_check("x", &v, Gate::Production, &mut f));
+        assert!(f.has("target mode `development`"), "{f:?}");
+        assert!(f.has("doca-3.5.0098-dev-only"), "{f:?}");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let rec = "evidence/runs/dev0-wp-d0-04-t4-03-enable";
+        let (plain, _, _) = collect(&root, rec).unwrap();
+        let (gated, _, _) = collect_gate(&root, rec, Some(Gate::Production)).unwrap();
+        assert!(gated.has("production gate"), "{gated:?}");
+        assert!(plain.ok() || !gated.ok());
+        let (empty, _, _) = collect_gate(
+            &root,
+            "schemas/evidence/fixtures/verification-manifest.valid.json",
+            Some(Gate::Production),
+        )
+        .unwrap();
+        assert!(empty.has("nothing was gated"), "{empty:?}");
+    }
+
     fn errs(v: &serde_json::Value) -> Findings {
         let mut f = Findings::default();
         validate_value("x", v, &mut f);
@@ -2649,5 +3235,281 @@ sha256 = "{pin}"
             .flat_map(u16::to_le_bytes)
             .collect();
         assert_eq!(record_lines(std::io::Cursor::new(utf16)).unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn wp_d4_02_task_6_gate_of_maps_stage_work_packages_only() {
+        assert_eq!(gate_of("WP-D0-03").as_deref(), Some("G-D0"));
+        assert_eq!(gate_of("WP-M0-20").as_deref(), Some("G-M0"));
+        assert_eq!(gate_of("WP-D4-02").as_deref(), Some("G-D4"));
+        for not in [
+            "WP-D5-01", "WP-D0-", "WP-D0-3a", "D0-03", "wp-d0-03", "WP-D0", "harness",
+        ] {
+            assert_eq!(gate_of(not), None, "{not}");
+        }
+    }
+
+    /// WP-D4-02 task 5, the PlatformMatrixRow half (SEAM-26 INV-NVP-10): each row's evidence link is resolved against
+    /// the run record it names. ALLOW: a physical link whose sha256 matches a card record. DENY: a sha256 mismatch, a
+    /// physical link to a generic-host record, a production row backed by a development record, a claim not on the
+    /// row, a missing record, and an unlinked claim on a qualified row are broken and fail the matrix; an unlinked
+    /// claim on a measured row is listed only.
+    #[test]
+    fn wp_d4_02_task_5_platform_rows_link_each_claim_to_the_run_record_it_names() {
+        let root = std::env::temp_dir().join(format!("nvstx-plat-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let runs = root.join("evidence/runs/x");
+        let rows = root.join(PLATFORM_ROWS);
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::create_dir_all(&rows).unwrap();
+        let card = serde_json::to_vec(&fixture("run-record.valid.json")).unwrap(); // real-card, development
+        let mut g = fixture("run-record.valid.json");
+        g["run_id"] = serde_json::json!("generic");
+        g["level"] = serde_json::json!("generic-host");
+        let generic = serde_json::to_vec(&g).unwrap();
+        std::fs::write(runs.join("card.json"), &card).unwrap();
+        std::fs::write(runs.join("generic.json"), &generic).unwrap();
+        let sha = |b: &[u8]| crate::util::sha256_hex(b);
+        let link = |claim: &str, uri: &str, run_record: &str, physical: bool| {
+            serde_json::json!({"claim": claim, "run_record": run_record, "scenarios": ["s"], "uri": uri,
+                               "date": "2026-11-15", "physical": physical})
+        };
+        let row =
+            |slug: &str, class: &str, state: &str, claims: &[&str], ev: Vec<serde_json::Value>| {
+                serde_json::to_vec(
+                    &serde_json::json!({"schema": "nv-stx.platform.matrix-row/1", "slug": slug,
+                "class": class, "status": {"state": state}, "claims": claims, "evidence": ev}),
+                )
+                .unwrap()
+            };
+        let (c, gr) = ("evidence/runs/x/card.json", "evidence/runs/x/generic.json");
+        std::fs::write(
+            rows.join("a-dev.json.raw"),
+            row(
+                "a-dev",
+                "development",
+                "measured",
+                &["ok", "bad-sha", "not-physical", "unlinked"],
+                vec![
+                    link("ok", c, &sha(&card), true),
+                    link("bad-sha", c, &sha(b"other"), true),
+                    link("not-physical", gr, &sha(&generic), true),
+                    link("off-row", c, &sha(&card), true),
+                ],
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            rows.join("b-prod.json.raw"),
+            row(
+                "b-prod",
+                "production",
+                "qualified",
+                &["p", "q"],
+                vec![link("p", c, &sha(&card), true)],
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            rows.join("c-missing.json.raw"),
+            row(
+                "c-missing",
+                "development",
+                "measured",
+                &["m"],
+                vec![link("m", "evidence/runs/x/gone.json", &sha(b""), true)],
+            ),
+        )
+        .unwrap();
+        let (links, broken) = platform_links(&root).unwrap();
+        let got: Vec<(&str, &str, &str)> = links
+            .iter()
+            .map(|l| (l.row.as_str(), l.claim.as_str(), l.verdict.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "a-dev",
+                    "bad-sha",
+                    "broken: sha256 is not the link's run_record"
+                ),
+                (
+                    "a-dev",
+                    "not-physical",
+                    "broken: a physical link to a generic-host record"
+                ),
+                ("a-dev", "off-row", "broken: the claim is not on the row"),
+                ("a-dev", "ok", "linked Pass real-card"),
+                ("a-dev", "unlinked", "unlinked"),
+                (
+                    "b-prod",
+                    "p",
+                    "broken: a production row backed by a record not in production mode (INV-NVP-10)"
+                ),
+                (
+                    "b-prod",
+                    "q",
+                    "broken: a qualified row's claim has no evidence (INV-NVP-10)"
+                ),
+                ("c-missing", "m", "broken: the record is missing"),
+            ]
+        );
+        assert_eq!(broken, 6);
+        assert!(
+            !run_matrix(&root, &[]).unwrap(),
+            "a broken link fails the matrix"
+        );
+        // ALLOW: with only the good row, the matrix passes
+        for f in ["b-prod.json.raw", "c-missing.json.raw"] {
+            std::fs::remove_file(rows.join(f)).unwrap();
+        }
+        std::fs::write(
+            rows.join("a-dev.json.raw"),
+            row(
+                "a-dev",
+                "development",
+                "measured",
+                &["ok", "unlinked"],
+                vec![link("ok", c, &sha(&card), true)],
+            ),
+        )
+        .unwrap();
+        assert_eq!(platform_links(&root).unwrap().1, 0);
+        assert!(run_matrix(&root, &[]).unwrap());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn wp_d4_02_task_5_the_matrix_has_one_row_per_item_and_gate_and_never_skips_an_unreadable_record()
+     {
+        let root = std::env::temp_dir().join(format!("nvstx-qual-matrix-{}", std::process::id()));
+        let dir = root.join("evidence/runs/x");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        // a CT run on the card (the fixture: CT-AUZ-01, real-card, BF3 B3220, development) with two CTs
+        let mut ct = fixture("run-record.valid.json");
+        ct["run_id"] = serde_json::json!("ct-run");
+        ct["ct_ids"] = serde_json::json!(["CT-AUZ-01", "CT-AUZ-02"]);
+        std::fs::write(dir.join("a.json"), serde_json::to_vec(&ct).unwrap()).unwrap();
+        // a generic-host qualification run for two work packages and one other item, NO DATA
+        let mut q = fixture("run-record.valid.json");
+        q["run_id"] = serde_json::json!("q-run");
+        q["purpose"] = serde_json::json!("qualification");
+        q["ct_ids"] = serde_json::json!([]);
+        q["qualifies"] = serde_json::json!(["WP-D0-03", "WP-D4-02", "OD-X-01"]);
+        q["level"] = serde_json::json!("generic-host");
+        q["outcome"] = serde_json::json!("NoData");
+        q.as_object_mut().unwrap().remove("target");
+        std::fs::write(dir.join("b.json"), serde_json::to_vec(&q).unwrap()).unwrap();
+        // an unpublished record is never read
+        std::fs::write(dir.join("c.json.raw"), serde_json::to_vec(&ct).unwrap()).unwrap();
+        let (rows, records, unparsed) = matrix_rows(&root, "evidence/runs").unwrap();
+        let got: Vec<(&str, &str, &str, &str)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.item.as_str(),
+                    r.profile.as_str(),
+                    r.gate.as_str(),
+                    r.outcome.as_str(),
+                )
+            })
+            .collect();
+        let card = "real-card/BF3 B3220/development";
+        assert_eq!(
+            got,
+            vec![
+                ("CT-AUZ-01", card, NO_GATE, "Pass"),
+                ("CT-AUZ-02", card, NO_GATE, "Pass"),
+                ("OD-X-01", "generic-host", "G-D0", "NoData"),
+                ("OD-X-01", "generic-host", "G-D4", "NoData"),
+                ("WP-D0-03", "generic-host", "G-D0", "NoData"),
+                ("WP-D0-03", "generic-host", "G-D4", "NoData"),
+                ("WP-D4-02", "generic-host", "G-D0", "NoData"),
+                ("WP-D4-02", "generic-host", "G-D4", "NoData"),
+            ]
+        );
+        assert_eq!((records, unparsed.len()), (2, 0));
+        assert!(run_matrix(&root, &[]).unwrap());
+        // DENY: a run record that does not parse fails the matrix, and an unknown flag is refused
+        std::fs::write(
+            dir.join("d.json"),
+            br#"{"schema": "nv-stx.evidence.run.v1", "run_id": 7}"#,
+        )
+        .unwrap();
+        assert!(!run_matrix(&root, &["evidence/runs".to_owned()]).unwrap());
+        assert!(run_matrix(&root, &["--json".to_owned()]).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn wp_d4_02_task_6_lists_nodata_and_harness_failures_per_gate_and_never_skips_an_unreadable_record()
+     {
+        let root = std::env::temp_dir().join(format!("nvstx-nodata-list-{}", std::process::id()));
+        let dir = root.join("evidence/runs/x");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = |id: &str, outcome: &str, qualifies: &[&str]| {
+            let mut v = fixture("run-record.valid.json");
+            v["run_id"] = serde_json::json!(id);
+            v["outcome"] = serde_json::json!(outcome);
+            v["qualifies"] = serde_json::json!(qualifies);
+            serde_json::to_vec_pretty(&v).unwrap()
+        };
+        std::fs::write(
+            dir.join("a.json"),
+            rec("a-nodata", "NoData", &["WP-D0-03", "WP-D4-02", "harness"]),
+        )
+        .unwrap();
+        std::fs::write(dir.join("b.json"), rec("b-pass", "Pass", &["WP-D0-03"])).unwrap();
+        std::fs::write(dir.join("c.json"), rec("c-harness", "HarnessFailure", &[])).unwrap();
+        std::fs::write(
+            dir.join("d.json.raw"),
+            rec("d-unpublished", "NoData", &["WP-D0-03"]),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("e.json"),
+            br#"{"schema": "nv-stx.evidence.run.v1", "run_id": 7}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("f.json"),
+            br#"{"schema": "nv-stx.workspace.build-record.v1"}"#,
+        )
+        .unwrap();
+        let (runs, records, unparsed) = unscored_runs(&root, "evidence/runs").unwrap();
+        let got: Vec<(&str, &str, &str)> = runs
+            .iter()
+            .map(|r| (r.gate.as_str(), r.run_id.as_str(), r.outcome))
+            .collect();
+        // ALLOW: the NoData run once per gate it qualifies for; the HarnessFailure run with no work package in NO_GATE
+        assert_eq!(
+            got,
+            vec![
+                ("G-D0", "a-nodata", "NoData"),
+                ("G-D4", "a-nodata", "NoData"),
+                (NO_GATE, "c-harness", "HarnessFailure"),
+            ]
+        );
+        // DENY: a Pass run and an unpublished `.json.raw` record are never listed; a run record that does not parse is
+        // reported, never skipped; a non-run record is not counted
+        assert_eq!(records, 4);
+        assert_eq!(unparsed, vec!["evidence/runs/x/e.json".to_owned()]);
+        assert!(
+            !run_nodata(&root, &["evidence/runs".to_owned()]).unwrap(),
+            "an unparsed record fails the list"
+        );
+        std::fs::remove_file(dir.join("e.json")).unwrap();
+        assert!(run_nodata(&root, &[]).unwrap());
+        assert!(
+            run_nodata(&root, &["--json".to_owned()]).is_err(),
+            "an unknown flag is refused"
+        );
+        assert!(
+            unscored_runs(&root, "evidence/nowhere").is_err(),
+            "a missing path lists nothing and fails"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
