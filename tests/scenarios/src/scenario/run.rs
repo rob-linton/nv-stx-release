@@ -1623,8 +1623,8 @@ mod tests {
             extra[1].clone(),
             extra[2].clone(),
         ];
-        let (_, h2) = head(&other, s.lock.unwrap().query());
-        assert_ne!(auth, authorization(&h2));
+        let (_, other_head) = head(&other, s.lock.unwrap().query());
+        assert_ne!(auth, authorization(&other_head));
         // PRESERVE: a step without lock fields sends and signs none
         let (_, plain) = head(&[], "x-nv-stx-lock-acquire");
         assert!(!plain.iter().any(|(k, _)| k.starts_with("x-nv-stx-")));
