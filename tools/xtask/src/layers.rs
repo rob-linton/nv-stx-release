@@ -378,6 +378,16 @@ const BACKUP_READ_FNS: [&str; 2] = ["mint_backup_read_context", "accept_owner_re
 /// `(package, file)` of their one product caller: storage's `repository.get` (0x0102) handler.
 const BACKUP_READ_CALLERS: &[(&str, &str)] =
     &[("nv-stx-storage", "src/scc_metadata/repository_get.rs")];
+/// S4.20 slice 1 (XO, 16 November 2026, #2725's review M1): the package that defines the LbAdapter meter scope's
+/// constructor. Feature unification compiles it, behind `mint-lb-meter`, into every graph that holds CP-019 (storage
+/// included), so the `[mint]` grant alone does not keep it in CP-019: this call-site scan does.
+const LB_METER_DEFINER: &str = "nv-stx-metadata";
+/// The constructor of the `LbAdapter` scope of one accepted `AppendMeterCheckpoint` (SEAM-03 §3.16, INV-MD-61).
+const LB_METER_FNS: [&str; 1] = ["for_lb_meter_append"];
+/// `(package, file)` of its one product caller: CP-019's adapter meter path (`MeterAppend::run`), after the
+/// acceptance rule.
+const LB_METER_CALLERS: &[(&str, &str)] =
+    &[("nv-stx-cp-019-tikv-metadata", "src/lb_adapter_meter.rs")];
 
 /// Bin targets scanned as their own package (SEAM-01 0.53): `nv-stx-helper` is a bin of the agent package, holds no
 /// mint grant and draws no ID, so its files (`src/bin/` of the agent; the agent's own bin is `src/main.rs`) are read
@@ -4665,6 +4675,7 @@ pub fn kernel_funnel_violations(
 fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> Vec<String> {
     let mut v = bootstrap_pair_violations(pkg, rel, text, test, layers);
     v.extend(backup_read_call_violations(pkg, rel, text, test));
+    v.extend(lb_meter_call_violations(pkg, rel, text, test));
     v.extend(match pkg {
         KERNEL => kernel_funnel_violations(rel, text, test, layers),
         TYPES => Vec::new(),
@@ -4696,6 +4707,35 @@ fn backup_read_call_violations(pkg: &str, rel: &str, text: &str, test: bool) -> 
                 if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
                     v.push(format!(
                         "{pkg} {rel} names {f} outside storage's repository.get handler (S4.18 B3a, INV-WS-40)"
+                    ));
+                }
+            }
+        }
+    }
+    v
+}
+
+/// S4.20 slice 1 (XO, 16 November 2026): the LbAdapter meter scope's constructor ([`LB_METER_FNS`]) is named in
+/// product code only by CP-019's adapter meter path ([`LB_METER_CALLERS`]); the package that defines it, a test target
+/// and a `#[cfg(test)]` item are not product callers. Storage, which links CP-019 and so compiles the constructor, is
+/// refused like every other package.
+fn lb_meter_call_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Vec<String> {
+    let mut v = Vec::new();
+    if pkg == LB_METER_DEFINER
+        || test
+        || is_dev_target(rel)
+        || LB_METER_CALLERS.contains(&(pkg, rel))
+    {
+        return v;
+    }
+    let code = scan_code(text);
+    let spans = cfg_test_spans(&code);
+    for f in LB_METER_FNS {
+        if let Ok(re) = Regex::new(&format!(r"\b{f}\b")) {
+            for m in re.find_iter(&code) {
+                if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
+                    v.push(format!(
+                        "{pkg} {rel} names {f} outside CP-019's adapter meter path (S4.20, SEAM-03 INV-MD-61)"
                     ));
                 }
             }
@@ -8195,6 +8235,41 @@ mod tests {
         );
         assert_eq!(
             backup_read_call_violations("nv-stx-lb", "src/pipeline/authz.rs", accept, false).len(),
+            1
+        );
+    }
+
+    /// S4.20 slice 1 (XO, 16 November 2026, #2725 M1): the LbAdapter meter scope is minted in product code only by
+    /// CP-019's adapter meter path. PRESERVE: that file, the defining package, a test target, a `#[cfg(test)]` item.
+    /// DENY: storage (which compiles the constructor through feature unification), another CP-019 file, the lb.
+    #[test]
+    fn s420_lb_meter_scope_has_one_call_site() {
+        let call = "fn f() { let _ = MetadataScope::for_lb_meter_append(scope, producer, deadline, commit); }";
+        let cp019 = "nv-stx-cp-019-tikv-metadata";
+        assert!(lb_meter_call_violations(cp019, "src/lb_adapter_meter.rs", call, false).is_empty());
+        assert!(
+            lb_meter_call_violations("nv-stx-metadata", "src/authority.rs", call, false).is_empty()
+        );
+        assert!(lb_meter_call_violations(cp019, "tests/t.rs", call, true).is_empty());
+        let in_test = format!("#[cfg(test)]\nmod t {{\n    {call}\n}}\n");
+        assert!(
+            lb_meter_call_violations("nv-stx-storage", "src/meter_log.rs", &in_test, false)
+                .is_empty()
+        );
+        assert_eq!(
+            lb_meter_call_violations("nv-stx-storage", "src/meter_log.rs", call, false).len(),
+            1
+        );
+        assert_eq!(
+            lb_meter_call_violations("nv-stx-storage", "src/meta_host.rs", call, false).len(),
+            1
+        );
+        assert_eq!(
+            lb_meter_call_violations(cp019, "src/lb_adapter.rs", call, false).len(),
+            1
+        );
+        assert_eq!(
+            lb_meter_call_violations("nv-stx-lb", "src/pipeline/metering.rs", call, false).len(),
             1
         );
     }
