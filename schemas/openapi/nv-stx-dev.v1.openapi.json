@@ -384,6 +384,7 @@
               "max_hits": {"type": "integer", "minimum": 1, "maximum": 1000000}
             }
           },
+          "selector": {"$ref": "#/components/schemas/FaultSelector"},
           "target": {
             "type": "object",
             "additionalProperties": false,
@@ -397,10 +398,21 @@
           "trigger": {"description": "Externally tagged: \"always\", or one of {\"nth\": {\"n\"}}, {\"after\": {\"ms\"}}, {\"probability\": {\"p\", \"seed\"}} where p is an exact decimal string in (0, 1] with at most 6 fraction digits and seed a RunSeed"}
         }
       },
+      "FaultSelector": {
+        "description": "A storage fault's selector (S2.13): the card's point fires only on a write to this namespace and bucket whose object key starts with key_prefix. Required when target.service is nv-stx-storage and refused for any other service (ERR_MALFORMED_MESSAGE, before anything is recorded); relayed to the card unchanged",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["bucket_id", "key_prefix", "namespace_id"],
+        "properties": {
+          "bucket_id": {"description": "SEAM-02 BucketId text form (an ID, never a bucket name)", "type": "string"},
+          "key_prefix": {"description": "1-1024 bytes of UTF-8", "type": "string", "minLength": 1},
+          "namespace_id": {"description": "SEAM-02 NamespaceId text form", "type": "string"}
+        }
+      },
       "FaultView": {
         "description": "A fault as relayed to the card and what the card answered (0xC018). state: requested before the card answers, armed (its 200), refused (its refusal, or nothing sent), unknown (no answer came back), removed (its disarm answer, or a remove of a refused fault)",
         "type": "object",
-        "required": ["action", "armed_id", "card_disarm", "cleanup", "created_at", "detail_code", "expires_at", "failpoint", "hits", "lifetime", "removed_at", "seq", "session_id", "state", "target", "trigger"],
+        "required": ["action", "armed_id", "card_disarm", "cleanup", "created_at", "detail_code", "expires_at", "failpoint", "hits", "lifetime", "removed_at", "selector", "seq", "session_id", "state", "target", "trigger"],
         "properties": {
           "action": {},
           "armed_id": {"description": "The card's armed entry ID; null unless armed", "type": ["integer", "null"]},
@@ -413,6 +425,7 @@
           "hits": {"description": "The card's hit count at the disarm", "type": ["integer", "null"]},
           "lifetime": {"type": "object", "required": ["expires_ms", "max_hits"], "properties": {"expires_ms": {"type": "integer"}, "max_hits": {"type": "integer"}}},
           "removed_at": {"type": ["string", "null"]},
+          "selector": {"description": "The create's selector; null for a fault without one", "anyOf": [{"$ref": "#/components/schemas/FaultSelector"}, {"type": "null"}]},
           "seq": {"type": "integer", "minimum": 1, "maximum": 4294967295},
           "session_id": {"type": "string"},
           "state": {"type": "string", "enum": ["requested", "armed", "refused", "unknown", "removed"]},
