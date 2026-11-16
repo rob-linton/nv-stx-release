@@ -1484,11 +1484,14 @@ fn a_plugin_removal_is_answered_only_after_its_batch_is_durable() {
     failpoint::inject(Some(Fault::AppendSyncFails));
     let (s, head, r) = delete(&h, Some(&admin), Some(PLUGIN_RM_KEY), &id);
     failpoint::inject(None);
-    // never a 200 before the batch is durable. Product finding (S2.7 3e removal, reported): the route answers the
-    // store's ERR_OUTCOME_UNKNOWN as a problem without a reconcile reference, which the SEAM-20 problem serializer
-    // refuses (INV-ERR-13), so the connection closes with no answer at all (status 0 here) instead of a 500 problem;
-    // this test asserts only the ruling's property
-    assert_ne!(s, 200, "{s} {head} {r}");
+    // never a 200 before the batch is durable. KNOWN GAP (XO MINOR, 16 Nov; MINOR-LOG): the route answers the store's
+    // ERR_OUTCOME_UNKNOWN as a problem without a reconcile reference, which the SEAM-20 problem serializer refuses
+    // (INV-ERR-13), so today the connection closes with no answer at all (status 0) instead of a 500 problem. This
+    // pins today's behaviour; the reconcile-identity fix (SEAM-20/SEAM-18 ruling owed) changes it to the problem
+    assert_eq!(
+        s, 0,
+        "today the connection closes with no answer: {s} {head} {r}"
+    );
     assert!(!head.starts_with("HTTP/1.1 2"), "{head}");
     drop(h);
     let h = install_host(&d.0, Duration::from_secs(10));
