@@ -39,6 +39,12 @@ pub const MAX_DIFF_BYTES: usize = 4 * 1024;
 pub const MAX_PERMISSIONS_BYTES: usize = 1024;
 /// Largest `reason` (field 22).
 pub const MAX_REASON_BYTES: usize = 512;
+/// Largest SSH/OS evidence body a `dev.os_action.reconciled` event names (`evidence_len`), the bound of the `0x0043`
+/// `ExternalEvidence` record that holds it (S2.12, per SEAM-17 §3.18.7: "stored bounded"): a quarter of the host
+/// journal's 64 KiB frame, so one item's batch stays far inside it and a 16-item import adds at most 256 KiB.
+pub const MAX_EVIDENCE_BYTES: usize = 16 * 1024;
+/// Largest `command` of a `dev.os_action.reconciled` event, as the development-mode text fields (SEAM-17 §3.18.2).
+pub const MAX_EVIDENCE_COMMAND_BYTES: usize = 256;
 /// Largest encoded `AuditRef` (0.15), the bound of SEAM-08 `AuditEvidence.persisted`.
 pub const MAX_AUDIT_REF_BYTES: usize = 128;
 
@@ -315,6 +321,7 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_INSTALLATION_REVOKED, &LEAF),
         (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
+        (kinds::DEV_OS_ACTION_RECONCILED, &MGT_MEMBER),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
@@ -327,7 +334,10 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_RECOVERY_RESUMED, &MGT_MEMBER),
         (kinds::MGT_RECOVERY_JOURNAL_REBUILT, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_SECURITY_PROFILE_UPDATED, &MGT_MEMBER),
+        (kinds::BAK_POLICY_CREATED, &MGT_MEMBER),
+        (kinds::BAK_DESTINATION_GRANTED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
+        (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -420,6 +430,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtInstallationRevoked(_) => kinds::EXT_INSTALLATION_REVOKED,
         Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
+        Details::DevOsActionReconciled(_) => kinds::DEV_OS_ACTION_RECONCILED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
@@ -434,7 +445,10 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtNamespaceSecurityProfileUpdated(_) => {
             kinds::MGT_NAMESPACE_SECURITY_PROFILE_UPDATED
         }
+        Details::BakPolicyCreated(_) => kinds::BAK_POLICY_CREATED,
+        Details::BakDestinationGranted(_) => kinds::BAK_DESTINATION_GRANTED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
+        Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -682,6 +696,21 @@ fn validate(ev: &AuditEvent) -> Result<(), AuditCodecError> {
             )?;
         }
         None => return Err(AuditCodecError::Invalid("source")),
+    }
+    // S2.12, per SEAM-17 §3.18.7: an imported SSH/OS action is reconciled from os or ssh at its original time, never live
+    if ev.kind_code == kinds::DEV_OS_ACTION_RECONCILED {
+        ensure(
+            matches!(
+                source.source.as_ref(),
+                Some(Source::Reconciled(r))
+                    if r.original_unix_ns > 0
+                        && matches!(
+                            proto::OriginalSource::try_from(r.original_source),
+                            Ok(proto::OriginalSource::Os | proto::OriginalSource::Ssh)
+                        )
+            ),
+            "source.reconciled",
+        )?;
     }
     let actor = ev.actor.as_ref().ok_or(Missing("actor"))?;
     match actor.actor.as_ref() {
@@ -952,6 +981,49 @@ fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
     )
 }
 
+/// `mgt.dev.fault`'s fields after the common block: an arm or disarm names one storage fault (an arm also its lifetime
+/// and hit bound, a disarm neither), a disarm-all only the count storage removed.
+fn mgt_dev_fault_ok(m: &proto::MgtDevFault) -> Result<(), AuditCodecError> {
+    match m.action {
+        1 | 2 => {
+            ensure(id16(&m.session_id), "details.session_id")?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(failpoint_name(&m.failpoint), "details.failpoint")?;
+            ensure(id16(&m.namespace_id), "details.namespace_id")?;
+            ensure(id16(&m.bucket_id), "details.bucket_id")?;
+            ensure(
+                (1..=1024).contains(&m.key_prefix_len),
+                "details.key_prefix_len",
+            )?;
+            ensure(id16(&m.request_id), "details.request_id")?;
+            ensure(m.removed == 0, "details.removed")?;
+            if m.action == 1 {
+                ensure(
+                    (1..=3_600_000).contains(&m.expires_ms),
+                    "details.expires_ms",
+                )?;
+                ensure((1..=1_000_000).contains(&m.max_hits), "details.max_hits")
+            } else {
+                ensure(m.expires_ms == 0, "details.expires_ms")?;
+                ensure(m.max_hits == 0, "details.max_hits")
+            }
+        }
+        3 => {
+            ensure(m.session_id.is_empty(), "details.session_id")?;
+            ensure(m.seq == 0, "details.seq")?;
+            ensure(m.failpoint.is_empty(), "details.failpoint")?;
+            ensure(m.namespace_id.is_empty(), "details.namespace_id")?;
+            ensure(m.bucket_id.is_empty(), "details.bucket_id")?;
+            ensure(m.key_prefix_len == 0, "details.key_prefix_len")?;
+            ensure(m.expires_ms == 0, "details.expires_ms")?;
+            ensure(m.max_hits == 0, "details.max_hits")?;
+            ensure(m.request_id.is_empty(), "details.request_id")?;
+            ensure(m.removed >= 1, "details.removed")
+        }
+        _ => Err(AuditCodecError::Invalid("details.action")),
+    }
+}
+
 /// The fields `dep.upgrade.planned` and `dep.upgrade.started` share: the common block, the 16-byte `OperationId` and
 /// the two 32-byte digests (`from_digest` all zero is the bootstrap's unknown loaded core).
 fn upgrade_ok(
@@ -980,6 +1052,27 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             &m.from_digest,
             &m.to_digest,
         ),
+        // S2.12, per SEAM-17 §3.18.7: the session, the action, the command and the body's digest, never the body
+        Details::DevOsActionReconciled(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.dev_session), "details.dev_session")?;
+            ensure((1..=2).contains(&m.action), "details.action")?;
+            ensure(
+                (1..=MAX_EVIDENCE_COMMAND_BYTES).contains(&m.command.len())
+                    && m.command.bytes().all(|c| (0x20..=0x7E).contains(&c)),
+                "details.command",
+            )?;
+            ensure(
+                m.exit_code.is_none_or(|x| i32::try_from(x).is_ok()),
+                "details.exit_code",
+            )?;
+            ensure(m.evidence_sha256.len() == 32, "details.evidence_sha256")?;
+            ensure(
+                usize::try_from(m.evidence_len)
+                    .is_ok_and(|n| (1..=MAX_EVIDENCE_BYTES).contains(&n)),
+                "details.evidence_len",
+            )
+        }
         Details::MgtClaimRenewed(m) => {
             common_ok(m.common.as_ref())?;
             ensure(id16(&m.claim_id), "details.claim_id")?;
@@ -1086,6 +1179,27 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             // the key's 8-byte fingerprint (SEAM-20 §3.16), never the key
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
         }
+        Details::BakPolicyCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers only (§3.19); never a path, secret or credential
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.generation >= 1, "details.generation")?;
+            ensure(id16(&m.repository_id), "details.repository_id")?;
+            ensure(id16(&m.dest_id), "details.dest_id")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BakDestinationGranted(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: the egress grant by its 16-byte id (§3.19), never grant material
+            ensure(id16(&m.dest_id), "details.dest_id")?;
+            ensure(id16(&m.egress_grant), "details.egress_grant")?;
+            ensure(
+                proto::BakDestinationKind::try_from(m.destination_kind)
+                    .is_ok_and(|k| k != proto::BakDestinationKind::Unspecified),
+                "details.destination_kind",
+            )?;
+            ensure(id16(&m.policy_id), "details.policy_id")
+        }
         Details::MgtNamespaceLimitsUpdated(m) => {
             common_ok(m.common.as_ref())?;
             // SEAM-18 INV-TEL-43: the old and new generations; a limits generation is appended, never skipped
@@ -1095,6 +1209,10 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             )?;
             // the key's 8-byte fingerprint (SEAM-20 §3.16), never the key
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::MgtDevFault(m) => {
+            common_ok(m.common.as_ref())?;
+            mgt_dev_fault_ok(m)
         }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;

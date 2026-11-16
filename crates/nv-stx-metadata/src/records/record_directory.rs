@@ -107,6 +107,9 @@ pub struct Placement {
     pub pool_id: Vec<u8>,
     #[prost(bytes = "vec", tag = "3")]
     pub locator: Vec<u8>,
+    /// The namespace placement-policy generation at placement (SEAM-05 INV-IO-35 reading of 16 November 2026). A
+    /// relocation, compaction or repair swap keeps it: the swap's new generation is the row's `put_if_revision`
+    /// revision and the copy's new `allocation_generation`, with the old copy released only after commit and grace.
     #[prost(uint64, tag = "4")]
     pub placement_generation: u64,
     #[prost(uint64, tag = "5")]

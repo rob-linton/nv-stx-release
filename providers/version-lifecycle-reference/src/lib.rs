@@ -2,8 +2,8 @@
 //! SEAM-16 `nv-stx.version-lifecycle.v1` class (operator directive of 3 November 2026: versioning is a provider, never
 //! core).
 //!
-//! It is linked only under nv-stx-storage's `provider-version-lifecycle` feature, which no default, generic or dist
-//! build enables. Every decision is a pure table lookup: no I/O, no state.
+//! It is linked under nv-stx-storage's `provider-version-lifecycle` feature, which `default` and `generic` (and so every
+//! dist build) enable since 15 November 2026 (XO, after #2500 closed S6.25). Every decision is a pure table lookup: no I/O, no state.
 //!
 //! | State | PUT | DELETE (no `versionId`) |
 //! |---|---|---|
