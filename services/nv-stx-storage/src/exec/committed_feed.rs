@@ -1817,7 +1817,7 @@ async fn read_page<T: GuardedTxn + Send>(
                 generation: c.generation,
             })
             .await?;
-        // SEAM-14 §3.16: the version's own owner, the principal whose request published it (never a provider's word)
+        // per SEAM-14 §3.16: the version's own owner, the principal whose request published it (never a provider's word)
         let invoker = version.as_ref().and_then(|v| {
             <[u8; 16]>::try_from(v.record.owner_principal.as_slice())
                 .ok()

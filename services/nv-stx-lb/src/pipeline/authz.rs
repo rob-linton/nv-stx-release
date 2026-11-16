@@ -1353,12 +1353,12 @@ fn windows_layer(
             depth_below(key, usize::from(prefix_len))
         }
     };
-    // SEAM-03 (the owner's condition 3): (S4.7 task 3) whether the caller owns the object is used only here, to resolve
+    // per SEAM-03 (the owner's condition 3): (S4.7 task 3) whether the caller owns the object is used only here, to resolve
     // CREATOR OWNER, and only for a version the request named validly and the read can pin (otherwise the owner is
     // unknown); never rendered, logged or carried further
     // (S4.7 folder ACL slice B) a PUT's request is chosen by what the head selected, the selection the PUT is pinned to
     let (caller_is_owner, selection) = owner_pin(w.ask, answer);
-    // SEAM-14 §3.10 L1501: (the SEAM-14 owner's ruling) SEAM-03 field 15, read only beside the pinned version it
+    // per SEAM-14 §3.10 L1501: (the SEAM-14 owner's ruling) SEAM-03 field 15, read only beside the pinned version it
     // describes
     let delete_marker =
         matches!(selection, Some(EvaluatedSelection::Version(_))) && answer.evaluated_delete_marker;
@@ -1551,10 +1551,10 @@ fn windows_lets_stand(
             WindowsRequest::Object(nv_stx_cp_018_authz::windows_get::GET_RIGHTS)
         }
         (WindowsAccess::Delete, _) => WindowsRequest::Delete,
-        // SEAM-14 §3.10 L1500: (S4.7 folder ACL slice C) FILE_LIST_DIRECTORY on the listed container (a recursive
+        // per SEAM-14 §3.10 L1500: (S4.7 folder ACL slice C) FILE_LIST_DIRECTORY on the listed container (a recursive
         // listing never reaches the layer: `list_layer` refused it)
         (WindowsAccess::List { .. }, _) => WindowsRequest::List,
-        // SEAM-14 §3.10 L1501: (S4.7 folder ACL slice B) a new key is created in its parent; an existing one is
+        // per SEAM-14 §3.10 L1501: (S4.7 folder ACL slice B) a new key is created in its parent; an existing one is
         // overwritten under its own descriptor and current owner. (The SEAM-14 owner's ruling, XO MAJOR) A key whose
         // head is a delete marker does not visibly exist: its PUT is a creation (FILE_ADD_FILE on the parent, no owner),
         // still pinned to the marker's generation, so the marker's creator gains nothing from having left it
@@ -1578,7 +1578,7 @@ fn windows_lets_stand(
             return false;
         }
     };
-    // SEAM-14 §3.10 L1501: (the SEAM-14 owner's ruling) a creation over a delete marker has no owner: the marker's
+    // per SEAM-14 §3.10 L1501: (the SEAM-14 owner's ruling) a creation over a delete marker has no owner: the marker's
     // owner never resolves CREATOR OWNER for it
     let owner = if delete_marker && matches!(w.access, WindowsAccess::Put) {
         ObjectOwner::Unknown

@@ -2,7 +2,7 @@ x-nv-stx-seam = "SEAM-04"
 x-nv-stx-seam-version = "1.0"
 
 # SEAM-04 persistence-format codes, domain 0x04 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
-# Meanings and table order: SEAM-04 §6 (ordinals 1-13 in that order). Kind and retry: SEAM-20 §3.6 PF table; effect
+# Meanings and table order: SEAM-04 §6 (ordinals 1-13 in that order; 14 appended by S4.12b R1-S). Kind and retry: SEAM-20 §3.6 PF table; effect
 # `none` for every code (§3.6: a poisoned segment is not referenced). Names, ordinals and kinds are append-only
 # (INV-ERR-03). `cargo xtask codegen` (generator `errors-registry`) validates this file (CT-ERR-01) and emits
 # crates/nv-stx-errors/src/generated/pf.rs; never edit the generated file by hand.
@@ -178,3 +178,16 @@ message        = "A storage I/O error occurred."
 status         = "active"
 since          = "0.1"
 source         = "SEAM-04 §6 (pool may go degraded); SEAM-20 §3.6"
+
+[[code]]
+name           = "PF_REPAIR_NOT_NEEDED"
+ordinal        = 14
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "pf.repair_not_needed"
+message        = "The record to be repaired still reads and verifies; nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-04 §3.18 rewrite_record (S4.12b R1-S; SEAM-04 owner ruling, 16 November 2026: refuse when the replaced copy verifies; INV-PF-20)"

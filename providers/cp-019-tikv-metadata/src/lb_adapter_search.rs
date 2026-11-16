@@ -344,7 +344,7 @@ where
                     tracing::error!(code = ?e.code(), "md.broker: search refused on malformed stored state");
                 }
             })?;
-        // SEAM-14 INV-AUZ-18 (S4.7 folder ACL slice C): hits are filtered by the product layer only, so a bucket that
+        // SEAM-14 INV-AUZ-18: (S4.7 folder ACL slice C) hits are filtered by the product layer only, so a bucket that
         // ever had a folder is not searched until per-hit folder filtering (slice D, OD-AUZ-11), fail closed. The refusal
         // comes after admission, so a denied or absent bucket still answers concealed (no folder-bucket oracle)
         if admitted.folders_ever {
@@ -796,7 +796,7 @@ pub(super) fn product_decide<G: GuardStandIns>(
     let policy_generation = nv_stx_types::generation::PolicyGeneration::new(stripe0.get())
         .ok_or_else(|| error(md::MD_VALUE_MALFORMED))?;
     let snapshot = AuthzSnapshot {
-        // SEAM-14 §3.9: role bindings grant only the bucket limits so far (see above)
+        // per SEAM-14 §3.9: role bindings grant only the bucket limits so far (see above)
         role_grants: None,
         scope: *scope,
         bucket: Some(bucket),

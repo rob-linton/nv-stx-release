@@ -234,7 +234,7 @@ async fn job_product<P: PolicySnapshot, G: GuardStandIns>(
     invoker: Option<PrincipalId>,
 ) -> Result<JobProduct, MdError> {
     use nv_stx_auth::decision::{AuthzTarget, DecisionEffect};
-    // SEAM-14 §3.16: an event whose source version named no principal has no rights to intersect
+    // per SEAM-14 §3.16: an event whose source version named no principal has no rights to intersect
     let Some(principal) = invoker else {
         return Ok(JobProduct::Denied("product_no_invoker"));
     };
@@ -312,7 +312,7 @@ async fn job_folders<P: PolicySnapshot>(
         ..JobFolders::default()
     };
     let Ok(chain) = nv_stx_metadata::lb_adapter::FolderChain::of(key) else {
-        // SEAM-14 §3.14: never decided without every candidate
+        // per SEAM-14 §3.14: never decided without every candidate
         out.too_long = true;
         return Ok((facts, out));
     };

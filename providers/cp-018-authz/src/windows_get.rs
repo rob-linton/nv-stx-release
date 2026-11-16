@@ -266,7 +266,7 @@ pub fn windows_layer_for(
             object_side(&i, folder.depth, owner, mask).map(WindowsLayer::Checked)
         }
         WindowsRequest::Delete => {
-            // SEAM-14 §3.10 L1504: DELETE on the object OR FILE_DELETE_CHILD on its parent; each side's refusal counts
+            // per SEAM-14 §3.10 L1504: DELETE on the object OR FILE_DELETE_CHILD on its parent; each side's refusal counts
             // as that side ungranted only
             let object = object_side(&i, folder.depth, owner, rights::DELETE);
             if object == Ok(AccessOutcome::Allowed) {
@@ -283,12 +283,12 @@ pub fn windows_layer_for(
                 })),
             }
         }
-        // SEAM-14 §3.10 L1501: a new key is created in its parent container; the parent's refusal (an inherit fault,
+        // per SEAM-14 §3.10 L1501: a new key is created in its parent container; the parent's refusal (an inherit fault,
         // the group rule, no token) denies, as the object side's does for an overwrite
         WindowsRequest::AddFile => {
             parent_side(&i, folder.depth, FILE_ADD_FILE).map(WindowsLayer::Checked)
         }
-        // SEAM-14 §3.10 L1500: (S4.7 folder ACL slice C) the listed container itself, `depth` levels below the folder
+        // per SEAM-14 §3.10 L1500: (S4.7 folder ACL slice C) the listed container itself, `depth` levels below the folder
         // (0: the folder is the listed prefix's own); its refusal (an inherit fault, the group rule, no token) denies
         WindowsRequest::List => {
             parent_side(&i, folder.depth, FILE_LIST_DIRECTORY).map(WindowsLayer::Checked)

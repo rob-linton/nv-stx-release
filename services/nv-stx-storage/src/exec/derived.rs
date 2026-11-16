@@ -290,7 +290,7 @@ fn folder_decision(
     if !folders.bucket_has_folders {
         return Ok(false);
     }
-    // SEAM-14 §3.14: in a bucket with folders the decision never rests on a partial ancestor set
+    // per SEAM-14 §3.14: in a bucket with folders the decision never rests on a partial ancestor set
     if folders.too_long {
         return Err(folder_denied("chain_too_long"));
     }
@@ -420,13 +420,13 @@ impl PublishGate for FolderDecisionGate {
                 bucket_policy,
             } => (*policy, *bucket_policy, false),
         };
-        // SEAM-14 §3.16: the product (and folder) decision's NsPolicy stripe 0; an absent stripe is no match
+        // per SEAM-14 §3.16: the product (and folder) decision's NsPolicy stripe 0; an absent stripe is no match
         if facts.policy_stripe0.map(|s| s.policy_generation) != Some(policy) {
             return Err(gate_conflict("policy_generation"));
         }
         // an absent bucket is answered by the publication's own bucket check after the gate
         if let Some(b) = facts.bucket {
-            // SEAM-14 §3.16: the product decision's BucketPolicy(b) generation
+            // per SEAM-14 §3.16: the product decision's BucketPolicy(b) generation
             if b.bucket_policy_generation != bucket_policy {
                 return Err(gate_conflict("bucket_policy_generation"));
             }
@@ -497,7 +497,7 @@ pub(super) async fn fresh_read<S: PolicyStateStore, G: GuardStandIns>(
         .await
         .map_err(|_| PublishFailure::Retry(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE))?;
     let fresh = authority_read(scope, p.bucket, facts)?;
-    // SEAM-14 §3.16: rights = destination grant ∩ object ACL ∩ the invoker's own product rights; the product layer first,
+    // per SEAM-14 §3.16: rights = destination grant ∩ object ACL ∩ the invoker's own product rights; the product layer first,
     // in every bucket, before anything is written
     let (policy, bucket_policy) = product_decision(&product)?;
     if policy != fresh.policy_generation.get() {
@@ -506,7 +506,7 @@ pub(super) async fn fresh_read<S: PolicyStateStore, G: GuardStandIns>(
             nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
         ));
     }
-    // SEAM-14 §3.16: the invoking principal's folder rights, composed with its product decision
+    // per SEAM-14 §3.16: the invoking principal's folder rights, composed with its product decision
     let gate = if folder_decision(&folders, &p.output.key, product_effect(&product), time)? {
         FolderDecisionGate::Decided {
             policy,
