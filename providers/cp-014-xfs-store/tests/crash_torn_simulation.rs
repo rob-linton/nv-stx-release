@@ -1642,6 +1642,11 @@ fn ct_pf_12_b5_11_a_tail_cut_inside_its_header_is_truncated_and_sealed_at_the_cu
         .find(|t| t.segment_id == seg)
         .expect("the start scan reports the torn tail");
     assert_eq!(torn.offset, cut.locator.offset);
+    // pilot review M1: a torn tail is not settled, so a restart before the kernel's seal finds it again
+    assert!(
+        !scan.scanned.contains(&seg),
+        "the torn segment stays off the replay floor"
+    );
     // the cut is inside the header, before its record_id: no directory key survives
     assert_eq!(
         st.torn_record_id(&scope(&OWNER), &seg, torn.offset)
@@ -1720,4 +1725,11 @@ fn ct_pf_12_b5_11_a_tail_cut_inside_its_header_is_truncated_and_sealed_at_the_cu
             "sealed: record {i}"
         );
     }
+    // once sealed, the next start's scan ends clean and settles the segment
+    let after = restart_scan(&pool, 0x95);
+    assert!(after.torn.iter().all(|t| t.segment_id != seg));
+    assert!(
+        after.scanned.contains(&seg),
+        "the sealed segment is settled"
+    );
 }

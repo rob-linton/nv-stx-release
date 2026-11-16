@@ -1787,10 +1787,15 @@ impl XfsStore {
             };
             // never silent: a segment with damage, quarantined records or an unverified tail is reported, and stays
             // unsettled (never on the floor) so every start reports it again until an operator acts or it is reclaimed
+            // S1.19 B5-11 (pilot review M1): a torn tail stays off the floor until the storage kernel seals it, so a
+            // restart before that pass finds it again (a sealed segment's next scan ends clean and settles)
             let unsettled = held
                 || !scan.damaged.is_empty()
                 || !scan.quarantined.is_empty()
-                || matches!(scan.end, ReplayEnd::TailUnverified { .. });
+                || matches!(
+                    scan.end,
+                    ReplayEnd::TailUnverified { .. } | ReplayEnd::Torn { .. }
+                );
             out.damaged.extend(scan.damaged.iter().map(region));
             out.quarantined.extend(scan.quarantined.iter().map(region));
             if !unsettled {
