@@ -546,6 +546,48 @@ fn host_with_records() -> Host {
     host
 }
 
+/// S4.18 T2-1e review H1: more records than one inventory part holds at the host's bound (here 4 KiB: about 52
+/// entries) are split into as many whole inventory parts as needed, all committed, instead of one oversized part the
+/// host refuses.
+#[test]
+fn allow_more_records_than_one_part_holds_split_into_inventory_parts_at_the_hosts_bound() {
+    let n: u8 = 120;
+    let mut p = page(&[frame(0x22, 8, 1)], b"");
+    let mut host_images = Vec::new();
+    for i in 0..n {
+        let r = format!("ref-{i:03}").into_bytes();
+        p.records.push(SnapshotRecord {
+            record_id: [i.wrapping_add(1); 16].to_vec(),
+            stored_length: 3,
+            record_ref: r.clone(),
+        });
+        host_images.push((r, [i.wrapping_add(1); 16], vec![i; 3]));
+    }
+    let mut host = Host::new(vec![p]);
+    host.images = host_images;
+    let r = dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE);
+    assert!(r.is_ok(), "{r:?}");
+    let stored = host.stored.borrow().clone();
+    let inv: Vec<&(String, Vec<u8>)> = stored
+        .iter()
+        .filter(|(k, _)| k.starts_with("inv/"))
+        .collect();
+    assert!(inv.len() >= 3, "{} inventory parts", inv.len());
+    let mut total = 0;
+    for (_, o) in &inv {
+        assert!(o.len() <= INLINE, "an inventory part over the host's bound");
+        let c = container::decode(o, &sha256).unwrap();
+        total += nv_stx_backup::inventory::decode_part(&c.body)
+            .unwrap()
+            .len();
+    }
+    assert_eq!(total, usize::from(n));
+    let p = Proposal::decode(host.bodies(PROPOSE_CHECKPOINT)[0].as_slice()).unwrap();
+    let p = CheckpointProposal::try_from(&p).unwrap();
+    assert_eq!(p.inventory.records, u64::from(n));
+    assert_eq!(p.inventory.parts.len(), inv.len());
+}
+
 #[test]
 fn allow_named_records_are_fetched_in_order_and_put_as_their_rec_parts_then_committed() {
     let host = host_with_records();

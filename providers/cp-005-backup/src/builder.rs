@@ -17,7 +17,7 @@
 //!    an `NXBK` kind-6 object of sequence 0. The image's SHA-256 is CP-005's own over the chunks, equal to the one the
 //!    last answer carries. CP-005 never decodes the image (SEAM-24 INV-BAK-08).
 //! 4. `PutRepositoryObject` (`0x0219`) for each snapshot part ([`snapshot_part_key`]), then each inventory part
-//!    ([`inventory_part_key`]: the fetched records' §3.10.3 entries sorted by record ID, [`PART_ENTRIES`] a part, one
+//!    ([`inventory_part_key`]: the fetched records' §3.10.3 entries sorted by record ID, as many a part as the host's bound holds, one
 //!    empty part when there is none), then the manifest ([`manifest_key`], `nv_stx_backup::manifest::body` over the
 //!    receipts the host's put answers carried). Before the manifest put, `SignManifest` (`0x021A`, S4.18 T2-1d-3a) of
 //!    its body: storage's service leaf answers the trailer, and the manifest is stored as the signed `NXBK` kind-2
@@ -42,7 +42,7 @@ use nv_stx_backup::container::{
     self, Container, ContainerHeader, ENCRYPTION_NONE, FLAG_SIGNED_TRAILER, ObjectKind,
     SIG_ALG_ECDSA_P256_SHA256, SignedTrailer, TLV_PART_MODE, Tlv,
 };
-use nv_stx_backup::inventory::{self, Entry, OP_PRESENT, PART_ENTRIES, RecObject};
+use nv_stx_backup::inventory::{self, Entry, OP_PRESENT, RecObject};
 use nv_stx_backup::proposal::{
     BackupEncryption, CheckpointKind, CheckpointProposal, CheckpointTicket, InventoryCommitment,
     ManifestReadback, ProtectionCommitment, key_dependencies_digest,
@@ -289,12 +289,19 @@ fn run(
             bound,
         )?);
     }
-    // SEAM-24 INV-BAK-01: (R-e3) the inventory is the fetched records' entries, sorted by record ID, in whole parts
+    // SEAM-24 INV-BAK-01: (R-e3) the inventory is the fetched records' entries, sorted by record ID, in whole parts;
+    // (T2-1e review H1) as many entries a part as the host's own bound holds, as the snapshot parts are packed
+    let inv_overhead = encode(&object(&t, ObjectKind::InventoryPart, Vec::new())?)?.len();
+    let per_part = bound
+        .checked_sub(inv_overhead)
+        .map(|n| (n / inventory::ENTRY_LEN).min(inventory::PART_ENTRIES_MAX))
+        .filter(|n| *n > 0)
+        .ok_or(Fail::Refused(LIMIT))?;
     let mut inv = Vec::new();
     let chunks: Vec<&[Entry]> = if entries.is_empty() {
         vec![&[]]
     } else {
-        entries.chunks(PART_ENTRIES).collect()
+        entries.chunks(per_part).collect()
     };
     for (i, part_entries) in chunks.into_iter().enumerate() {
         let part = u32::try_from(i).map_err(|_| Fail::Refused(LIMIT))?;
