@@ -356,12 +356,13 @@ fn b0_allow_a_crash_between_link_and_generation_is_finished_by_a_rerun() {
     active_at(&b, &d2, 3);
 }
 
-/// DENY: every role target but kms is reserved and refused by the request parser, before any journal read or write.
+/// DENY: every role target but kms and storage (activated since the XO's q134; its own tests below) is reserved and
+/// refused by the request parser, before any journal read or write.
 #[test]
 fn b0_deny_every_other_role_target_as_reserved() {
     let b = kms_bed();
     let d = kms_release(&b, b"{}");
-    for (n, role) in ["lb", "storage", "agent", "console", "verifier", "frontend"]
+    for (n, role) in ["lb", "agent", "console", "verifier", "frontend"]
         .into_iter()
         .enumerate()
     {
@@ -709,4 +710,132 @@ fn b1_deny_kms_activation_on_a_node_without_the_kms_account() {
     mode(&b.dir.join("etc/passwd"), 0o644);
     assert_eq!(activate(&b, &op(4), 5, &d, 0, &j), Ok(Done::Executed));
     active_at(&b, &d, 1);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Storage is an activated role (storage admission without an agent restart, PR1; the XO's q134): the storage target is
+// read and activated as kms's is. The unit, entrypoint and account are spelled out here (the storage row's
+// `packaging/storage` values), not read from the compiled row.
+
+const STORAGE_UNIT: &str = "nv-stx-storage.service";
+const STORAGE_EP: &str = "nv-stx-storage";
+const STORAGE_PW: &str =
+    "nvstx-storage:x:992:992:nv-stx storage:/var/lib/nv-stx/storage:/usr/sbin/nologin";
+
+/// A bed whose `/etc/passwd` holds the `nvstx-storage` account (a storage card) when `storage_account`.
+fn storage_bed(storage_account: bool) -> Bed {
+    let b = bed();
+    let etc = b.dir.join("etc");
+    std::fs::create_dir_all(&etc).unwrap();
+    mode(&etc, 0o755);
+    let mut text = format!("{}{}\n", crate::tests::BASE_PASSWD, crate::tests::AGENT_PW);
+    if storage_account {
+        text.push_str(STORAGE_PW);
+        text.push('\n');
+    }
+    std::fs::write(etc.join("passwd"), text).unwrap();
+    mode(&etc.join("passwd"), 0o644);
+    b
+}
+
+/// A staged and installed data-service release whose manifest lists `nv-stx-storage.service` and `bin/nv-stx-storage`.
+fn storage_release(b: &Bed) -> ArtifactDigest {
+    let mut fs = files(STORAGE_EP);
+    fs.push((
+        "units/nv-stx-storage.service",
+        b"[Unit]\nDescription=nv-stx-storage\n".to_vec(),
+        "0444",
+    ));
+    let mut v: Value =
+        serde_json::from_slice(&manifest("data-service", "data-service", STORAGE_EP, &fs)).unwrap();
+    let unit_file = fs.last().unwrap();
+    v["units"] = json!([{"unit": STORAGE_UNIT, "path": unit_file.0,
+                         "sha256": hex(&nv_stx_package::sha256(&unit_file.1))}]);
+    let m = jcs(&v).unwrap();
+    let d = stage_in(&b.state, &m, &fs);
+    install_by_hand(b, &d, &fs);
+    d
+}
+
+/// The storage role's `RoleActivation` frame at `seq`, encoded by the one codec.
+fn s_at(seq: u64, d: &ArtifactDigest, generation: u64, state: ActivationState) -> (u64, Vec<u8>) {
+    let r = RoleActivation {
+        role: ServiceRole::Storage,
+        artifact: *d,
+        generation: NonZeroU64::new(generation).unwrap(),
+        state,
+    };
+    (seq, role_activation::encode(&r).unwrap())
+}
+
+fn s_state(b: &Bed) -> (Option<String>, Option<String>) {
+    (
+        std::fs::read_link(b.state.join("roles/storage/active"))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned()),
+        std::fs::read_to_string(b.state.join("roles/storage/generation")).ok(),
+    )
+}
+
+/// ALLOW (it was refused while storage's row was `NotYet`): on a storage card, `ActivateGeneration { role: storage }`
+/// bound to storage's latest `activating` record writes `roles/storage/active` then `roles/storage/generation`, read
+/// back by the independent reader keyed by `("storage", "nv-stx-storage")`. DENY: the same request on a node without
+/// the `nvstx-storage` account, and one bound to a kms record, change nothing under `roles/`.
+#[test]
+fn storage_activation_verb_is_accepted_on_a_storage_card_only() {
+    // DENY: not a storage card
+    let b = storage_bed(false);
+    let d = storage_release(&b);
+    let j = vec![s_at(5, &d, 1, ActivationState::Activating)];
+    put(&b, &op(1), 5, json!({"role": "storage"}), &d, 0);
+    let e = run_with(&b, &j, &mut NoFailpoints).unwrap_err();
+    assert_eq!(e.code, "DEP_HELPER_REFUSED");
+    assert!(
+        e.detail
+            .contains("the nvstx-storage account of nv-stx-storage.service is not in /etc/passwd"),
+        "{}",
+        e.detail
+    );
+    assert!(!b.state.join("roles").exists());
+    // DENY: the journal_seq names kms's record, not storage's
+    let b = storage_bed(true);
+    let d = storage_release(&b);
+    put(&b, &op(2), 5, json!({"role": "storage"}), &d, 0);
+    let e = run_with(
+        &b,
+        &[at(5, &d, 1, ActivationState::Activating)],
+        &mut NoFailpoints,
+    )
+    .unwrap_err();
+    assert_eq!(e.code, "DEP_HELPER_REFUSED", "{}", e.detail);
+    assert!(
+        e.detail
+            .contains("names no RoleActivation record of role storage"),
+        "{}",
+        e.detail
+    );
+    assert_eq!(s_state(&b), (None, None));
+    // ALLOW
+    put(&b, &op(3), 5, json!({"role": "storage"}), &d, 0);
+    assert_eq!(run_with(&b, &j, &mut NoFailpoints), Ok(Done::Executed));
+    assert_eq!(result(&b, &op(3))["outcome"], "executed");
+    assert_eq!(
+        s_state(&b),
+        (
+            Some(format!("../../releases/{}", hex(&d.0))),
+            Some("1\n".to_owned())
+        )
+    );
+    assert_eq!(
+        crate::release::admitted_role_release(
+            &ReleaseRoot {
+                root: &b.host.root,
+                root_path: &b.dir,
+                state: &CARD_STATE,
+                owner_uid: b.uid,
+            },
+            ("storage", STORAGE_EP),
+        ),
+        Ok(d)
+    );
 }
