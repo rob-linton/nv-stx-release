@@ -271,3 +271,77 @@ fn s421_deny_no_assignment_another_producer_or_no_current_snapshot() {
     assert!(append(&a, &golden("append-meter-checkpoint-lb-capture")).is_ok());
     assert_eq!(metering_rows(&md).len(), 1);
 }
+
+/// S4.21 5b-1: no operator step. The start's own stand-ins (a root-signed catalog whose `assignments[]` names the lb on
+/// node 0x4C for namespace A, loaded by `catalog_source::stand_ins` as the product start does) are what the product
+/// host writes: [`catalog_assignments`] then [`ensure_until_written`] (what [`build`]'s spawned task runs) over the
+/// store, with only the TelemetryAssignment record seeded by hand. The oracle is CP-019's reader and the pinned golden.
+/// - DENY (before): no ServiceAssignment row yet, the lb is not assigned and its append is refused.
+/// - ALLOW (after): the catalog's row is ACTIVE ingress at revision 1; `RecordAcceptance` answers the lb as assigned to
+///   namespace A (and to no other tenant's scope); the golden commits.
+/// - PRESERVE: without a catalog there is nothing to write; a second run writes nothing.
+#[test]
+fn s421_5b1_the_product_host_writes_the_catalog_assignments() {
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::ServiceAssignments;
+    let w = World::new("assignw");
+    let store = w.store("assignw", true, &w.meta_ca);
+    let cfg = w.config("assignw", Some(w.root.sign_catalog(1, &doc()).unwrap()));
+    let s = source(&cfg, &store, NOW_MS).unwrap();
+    let rows = catalog_assignments(&s.stand_ins).expect("a catalog");
+    assert_eq!(rows, vec![(lb_node(), scope())]);
+    assert!(catalog_assignments(&ProductStandIns::None).is_none());
+    let md = md_store();
+    seed_assignments(&md, None, 0x4D);
+    // DENY (before): no row, not assigned, the append refused
+    let accept = Arc::new(RecordAcceptance::new(Arc::clone(&md)));
+    block(accept.refresh()).unwrap();
+    assert!(!accept.is_assigned(&lb(), &scope()));
+    assert_rejected(
+        &md,
+        Arc::clone(&accept),
+        "before the catalog rows are written",
+    );
+    // ALLOW: the host's run writes the catalog's row
+    assert_eq!(
+        block(ensure_until_written(&*md, &rows)),
+        EnsureSummary {
+            written: 1,
+            unchanged: 0
+        }
+    );
+    let key = assignment().encode().unwrap();
+    let stored = md.rows.lock().unwrap()[&key].1.clone();
+    let (id, body) =
+        nv_stx_metadata::records::service_assignment::decode_service_assignment(&key, &stored)
+            .unwrap();
+    assert_eq!(id, assignment());
+    assert_eq!(
+        (body.revision, body.state()),
+        (1, Some(AssignmentState::Active))
+    );
+    block(accept.refresh()).unwrap();
+    assert!(accept.is_assigned(&lb(), &scope()));
+    let other_tenant = NamespaceScope {
+        tenant: TenantId::from_bytes([0x12; 16]).unwrap(),
+        ..scope()
+    };
+    assert!(!accept.is_assigned(&lb(), &other_tenant));
+    let a = product(&md, accept);
+    assert_eq!(
+        wire::decode_append_meter_checkpoint_answer(
+            &append(&a, &golden("append-meter-checkpoint-lb-capture")).unwrap()
+        )
+        .unwrap(),
+        AppendMeterCheckpointResult::Committed { commit_order: 1 }
+    );
+    // PRESERVE: a second run finds the row ACTIVE and writes nothing
+    assert_eq!(
+        block(ensure_until_written(&*md, &rows)),
+        EnsureSummary {
+            written: 0,
+            unchanged: 1
+        }
+    );
+    assert_eq!(md.rows.lock().unwrap()[&key].1, stored);
+    let _ = fs::remove_dir_all(&w.dir);
+}

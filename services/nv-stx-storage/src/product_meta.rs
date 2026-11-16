@@ -33,6 +33,11 @@
 //! the same store, whose snapshot of the ServiceAssignment `0x0E` and TelemetryAssignment `0x11` records a task
 //! refreshes every [`REFRESH_EVERY`] ([`spawn_assignment_refresh`]). With no record, or no current snapshot, every
 //! append is refused (`BIL_EVIDENCE_REJECTED`); the lb sends none unless its `metering.append` is on (default off).
+//!
+//! S4.21 5b-1: with a signed catalog, [`build`] also spawns CP-019's `ensure_ingress_assignments` over the catalog's
+//! `assignments[]` ([`spawn_ingress_assignments`]): each lb row becomes an ACTIVE `ingress` ServiceAssignment row, with
+//! no operator step, retried with backoff (1 s doubling to 30 s) until one run succeeds. The start never waits for it;
+//! until it lands the reader refuses those lbs' appends (fail closed). Without a catalog nothing is written.
 // SEAM-03 INV-MD-61 OD-MD-36: the product host's stand-ins are the signed catalog or none, never a bed source
 
 use std::sync::Arc;
@@ -44,13 +49,15 @@ use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
 use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaLink, MetaTls};
 use nv_stx_cp_019_tikv_metadata::gc_safepoint::{BrokerLease, GcConfig};
-use nv_stx_cp_019_tikv_metadata::infra_assign::AssignmentStore;
+use nv_stx_cp_019_tikv_metadata::infra_assign::{
+    AssignmentStore, EnsureSummary, ensure_ingress_assignments,
+};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{AdapterPorts, LbAdapter, MeterPorts};
 use nv_stx_identity::meta_identity::{self, MetaIdentity, MetaIdentitySource};
 use nv_stx_identity::service_identity::ServiceIdentity;
 use nv_stx_metadata::authority::MetadataAuthority;
-use nv_stx_types::ServiceRole;
-use nv_stx_types::id::ClusterId;
+use nv_stx_types::id::{ClusterId, NodeId};
+use nv_stx_types::{NamespaceScope, ServiceRole};
 
 use crate::config::{MetaStore, StorageConfig};
 use crate::meta_serve::{MetaHost, SharedAuthority};
@@ -178,6 +185,67 @@ fn spawn_assignment_refresh<S: AssignmentStore + 'static>(
     });
 }
 
+/// S4.21 5b-1: the first wait after a failed [`ensure_ingress_assignments`] run, doubled per failure up to
+/// [`ENSURE_BACKOFF_CAP`].
+const ENSURE_BACKOFF_FIRST: Duration = Duration::from_secs(1);
+/// The longest wait between two [`ensure_ingress_assignments`] runs.
+const ENSURE_BACKOFF_CAP: Duration = Duration::from_secs(30);
+
+/// S4.21 5b-1: the signed catalog's `assignments[]` rows (`None` without a catalog: nothing is written).
+fn catalog_assignments(stand_ins: &ProductStandIns) -> Option<Vec<(NodeId, NamespaceScope)>> {
+    match stand_ins {
+        ProductStandIns::None => None,
+        ProductStandIns::Catalog(c) => Some(c.assignments().to_vec()),
+    }
+}
+
+/// S4.21 5b-1: runs [`ensure_ingress_assignments`] over `rows` until one run succeeds, waiting
+/// [`ENSURE_BACKOFF_FIRST`] after the first failure and doubling up to [`ENSURE_BACKOFF_CAP`]. Each failure is logged
+/// with its code and attempt (no key bytes), the success with its counts.
+pub(crate) async fn ensure_until_written<S: AssignmentStore + ?Sized>(
+    store: &S,
+    rows: &[(NodeId, NamespaceScope)],
+) -> EnsureSummary {
+    let mut wait = ENSURE_BACKOFF_FIRST;
+    let mut attempt: u32 = 1;
+    loop {
+        match ensure_ingress_assignments(store, rows).await {
+            Ok(s) => {
+                tracing::info!(
+                    written = s.written,
+                    unchanged = s.unchanged,
+                    attempt,
+                    "storage: the catalog's ingress assignments are ACTIVE ServiceAssignment rows"
+                );
+                return s;
+            }
+            Err(e) => {
+                // SEAM-03 INV-MD-19: a failed run writes no guess; the reader refuses the lbs' appends until one succeeds
+                tracing::warn!(
+                    code = %e.code(),
+                    attempt,
+                    retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                    "storage: the catalog's ingress assignments are not written yet"
+                );
+                tokio::time::sleep(wait).await;
+                wait = wait.saturating_mul(2).min(ENSURE_BACKOFF_CAP);
+                attempt = attempt.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// S4.21 5b-1: [`ensure_until_written`] over `store` on `rt`, once per process start; the start does not wait for it.
+fn spawn_ingress_assignments<S: AssignmentStore + 'static>(
+    store: Arc<S>,
+    rows: Vec<(NodeId, NamespaceScope)>,
+    rt: &tokio::runtime::Handle,
+) {
+    rt.spawn(async move {
+        let _ = ensure_until_written(&*store, &rows).await;
+    });
+}
+
 /// The identity half's result: storage's product identity, its checked meta-plane credential and the bundle's cluster.
 /// The start loads the catalog once from `service.bundle()` (step 5, [`crate::catalog_source::stand_ins`]) and hands
 /// the one [`ProductStandIns`] value to [`build`] and to the pool registration (P7b): never a second load.
@@ -259,6 +327,14 @@ pub(crate) async fn build(
     // S4.21 5a: the meter acceptance reads the assignment records through the same authority, refreshed beside the host
     let accept = Arc::new(RecordAcceptance::new(Arc::clone(&authority)));
     spawn_assignment_refresh(Arc::clone(&accept), &tokio::runtime::Handle::current());
+    // S4.21 5b-1: the catalog's assignments[] as ACTIVE ingress rows, written beside the host; start does not wait
+    if let Some(rows) = catalog_assignments(&stand_ins) {
+        spawn_ingress_assignments(
+            Arc::clone(&authority),
+            rows,
+            &tokio::runtime::Handle::current(),
+        );
+    }
     // R-A: the one place the upper-bound clock is handed out, to the adapter's credential and token checks only.
     // P3b-2 S5: one TikvAuthority for META and exec (SEAM-03: one broker instance, one MVCC lease)
     Ok(adapter(
