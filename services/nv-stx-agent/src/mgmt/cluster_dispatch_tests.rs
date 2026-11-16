@@ -756,6 +756,7 @@ fn config_outer(
             if_match,
             idempotency_key: Ok(key),
             body,
+            query: None,
         },
         &rid(),
         0,
