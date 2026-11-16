@@ -23,10 +23,16 @@
 //! - `node capabilities [<node_id>]` (ruling R24): `GET /v1/system/nodes/{node_id}/capabilities`, the development mode,
 //!   production re-entry requirements and integrations, the ID taken from readiness as for `node show`;
 //! - `system health show` (S6-R12): the node-authority health inventory, `GET /v1/system/health`;
+//! - `system diagnostics show` (S1.6 task 5): the node's diagnostics, one bounded list of what the services, roles and
+//!   health routes report plus the provider and storage SCC states, `GET /v1/system/diagnostics`;
 //! - `node reservations show [--node <node_id>]` (G1-R2): the staging budget the agent enforces and what upload sessions
 //!   hold of it, `GET /v1/system/nodes/{node_id}/reservations`, the ID taken from readiness when absent;
 //! - `node inventory show [--node <node_id>]` (G2-R1): the node's inventory report,
 //!   `GET /v1/system/nodes/{node_id}/inventory`, the ID taken from readiness when absent;
+//! - `node storage-discoveries show [--node <node_id>]` (S1.6 task 5): what storage's read-only discovery pass found,
+//!   `GET /v1/system/nodes/{node_id}/storage-discoveries`, the ID taken from readiness when absent;
+//! - `platform baseline show [--node <node_id>]` (S1.6 task 5; SEAM-26 §3.10): the admitted preset's platform
+//!   baseline, `GET /v1/system/nodes/{node_id}/platform-baseline`, the ID taken from readiness when absent;
 //! - `system support-bundle create [--output-file <path>]` (G2-R4): `POST /v1/system/support-bundles`; the bundle goes
 //!   to stdout, or with `--output-file` into a new file of mode 0600 (an existing path is refused before anything is
 //!   sent, and the file is written only after a 2xx). `--output` already names the table|json rendering, so the
@@ -67,6 +73,10 @@
 //!   /v1/system/config/apply` of the file's exact bytes (at most 61440), under `If-Match: "<generation>"` (always: the
 //!   generation `config show` reports, `0` before the first apply) and the key given (checked by the §3.14 validator)
 //!   or one the OS CSPRNG makes; the answer prints as any JSON body, and a failed apply names its key on stderr;
+//! - `config validate --file <desired.json>` (S1.6 task 5): `POST /v1/system/config/validate` of the file's exact bytes
+//!   (at most 61440; node administrators only; no side effects, so no `If-Match` and no `Idempotency-Key`); the answer
+//!   (the current generation and the redacted diff against the applied document) prints as any JSON body, and a
+//!   refused document exits by its problem;
 //! - `me show` (S0.7 WP-M0-07 task 7): the caller's own row of the role matrix, `GET /v1/me`; the table is key/value
 //!   rows PRINCIPAL, LOGIN, AUDIENCE, ROLES (comma-joined, `-` for none), RESTRICTED, SESSION and EXPIRES (the access token's);
 //! - `trust show` (S1.6 S6-R21): the package trust policy the node verifies under, `GET /v1/system/trust`
@@ -234,7 +244,10 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      node resource-policy get [--node <node_id>]\n          \
      node reservations show [--node <node_id>]\n          \
      node inventory show [--node <node_id>]\n          \
+     node storage-discoveries show [--node <node_id>]\n          \
+     platform baseline show [--node <node_id>]   (the admitted preset's platform baseline)\n          \
      system health show\n          \
+     system diagnostics show   (services, roles, health, providers and the storage SCC in one list)\n          \
      system support-bundle create [--output-file <path>]   (stdout, or a new 0600 file; an existing path is refused)\n          \
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
      system logs list [--page-size <n>] [--cursor <cursor>] [--min-level error|warn|info]\n          \
@@ -248,6 +261,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      config show\n          \
      config export\n          \
      config apply --file <desired.json> --if-match <generation> [--idempotency-key <key>]   (--if-match 0 before the first apply)\n          \
+     config validate --file <desired.json>   (no side effects)\n          \
      accounts list\n          \
      accounts create --login <login> --roles <role>[,<role>] --password-file <file> [--idempotency-key <key>]   (key generated when absent; or --password-ssm <parameter> for the file, through the profile's ssm_helper)\n          \
      accounts disable <principal_id> [--idempotency-key <key>]   (key generated when absent)\n          \
@@ -335,7 +349,18 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("node reservations show", "system.nodes.reservations.get"),
     ("node inventory show", "discovery.readiness.get"),
     ("node inventory show", "system.nodes.inventory.get"),
+    ("node storage-discoveries show", "discovery.readiness.get"),
+    (
+        "node storage-discoveries show",
+        "system.nodes.storage_discoveries.get",
+    ),
+    ("platform baseline show", "discovery.readiness.get"),
+    (
+        "platform baseline show",
+        "system.nodes.platform_baseline.get",
+    ),
     ("system health show", "discovery.system_health.get"),
+    ("system diagnostics show", "system.diagnostics.get"),
     (
         "system support-bundle create",
         "system.support_bundles.create",
@@ -376,6 +401,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("config show", "system.config.get"),
     ("config export", "system.config.export"),
     ("config apply", "system.config.apply"),
+    ("config validate", "system.config.validate"),
     ("accounts list", "system.accounts.list"),
     ("accounts create", "system.accounts.create"),
     ("accounts disable", "system.accounts.disable"),
@@ -560,6 +586,14 @@ pub(crate) enum Command {
     /// `node inventory show [--node <node_id>]` (G2-R1): `GET /v1/system/nodes/{node_id}/inventory`; `None` reads the
     /// ID from readiness. The table is [`inventory_table`]'s key/value rows.
     NodeInventory(Option<String>),
+    /// `node storage-discoveries show [--node <node_id>]` (S1.6 task 5):
+    /// `GET /v1/system/nodes/{node_id}/storage-discoveries`; `None` reads the ID from readiness. The table is
+    /// [`storage_discoveries_table`]'s rows.
+    NodeStorageDiscoveries(Option<String>),
+    /// `platform baseline show [--node <node_id>]` (S1.6 task 5; SEAM-26 §3.10):
+    /// `GET /v1/system/nodes/{node_id}/platform-baseline`; `None` reads the ID from readiness. The table is
+    /// [`platform_baseline_table`]'s key/value rows.
+    PlatformBaseline(Option<String>),
     /// `system support-bundle create [--output-file <path>]` (G2-R4): `POST /v1/system/support-bundles` with an empty
     /// body; the bundle to stdout, or into the new 0600 file `output_file`.
     SupportBundleCreate {
@@ -601,6 +635,9 @@ pub(crate) enum Command {
     },
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
+    /// `system diagnostics show` (S1.6 task 5): `GET /v1/system/diagnostics`. The table is [`diagnostics_table`]'s
+    /// rows.
+    SystemDiagnosticsShow,
     /// `system audit list [--page-size <n>] [--cursor <cursor>]` (S6m-R8): `GET /v1/system/audit` with the query words
     /// given. The table is POSITION OCCURRED KIND ACTION OUTCOME ACTOR; the next cursor goes to stderr.
     SystemAuditList {
@@ -648,6 +685,12 @@ pub(crate) enum Command {
         if_match: u64,
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
+    },
+    /// `config validate --file <desired.json>` (S1.6 task 5): `POST /v1/system/config/validate` of the file's exact
+    /// bytes; no `If-Match`, no `Idempotency-Key`.
+    ConfigValidate {
+        /// The candidate desired-config document.
+        file: PathBuf,
     },
     /// `accounts list` (S0.7 WP-M0-07 task 7): `GET /v1/system/accounts`; the table is LOGIN PRINCIPAL ROLES STATE
     /// GENERATION.
@@ -740,6 +783,10 @@ impl Command {
             Command::NodeResourcePolicy(None) => Some(Command::NodeResourcePolicy(Some(id))),
             Command::NodeReservations(None) => Some(Command::NodeReservations(Some(id))),
             Command::NodeInventory(None) => Some(Command::NodeInventory(Some(id))),
+            Command::NodeStorageDiscoveries(None) => {
+                Some(Command::NodeStorageDiscoveries(Some(id)))
+            }
+            Command::PlatformBaseline(None) => Some(Command::PlatformBaseline(Some(id))),
             _ => None,
         }
     }
@@ -1069,6 +1116,187 @@ pub(crate) fn inventory_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// The `node storage-discoveries show` table (S1.6 task 5, view v1): a header row MOUNT, ATTACHMENT, QUALIFICATION,
+/// MEDIA, DESCRIPTOR, OCCUPIED, EXCLUDED, SIZE, FREE (the exact byte integers the body carries) and FS-UUID, then one row
+/// per discovery in the body's order; the attachment carries its transport (`host-exported/rdma`), a null or empty
+/// value is `-`, a control character or a space is shown as `?`, so a value cannot add a row or a column, and a
+/// truncated report ends with a `(truncated)` line. Members the view does not know are ignored; `None` when the body
+/// is not the view, and the raw body is printed instead.
+pub(crate) fn storage_discoveries_table(body: &[u8]) -> Option<String> {
+    let v: nv_stx_mgmt_api::storage_discoveries::NodeStorageDiscoveriesView =
+        serde_json::from_slice(body).ok()?;
+    let cell = |s: &str| -> String {
+        if s.is_empty() {
+            "-".to_owned()
+        } else {
+            s.chars()
+                .map(|c| {
+                    if c.is_control() || c.is_whitespace() {
+                        '?'
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        }
+    };
+    let opt = |s: &Option<String>| cell(s.as_deref().unwrap_or_default());
+    let mut rows: Vec<Vec<String>> = vec![
+        [
+            "MOUNT",
+            "ATTACHMENT",
+            "QUALIFICATION",
+            "MEDIA",
+            "DESCRIPTOR",
+            "OCCUPIED",
+            "EXCLUDED",
+            "SIZE",
+            "FREE",
+            "FS-UUID",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    ];
+    for d in &v.discoveries {
+        let attachment = match &d.transport {
+            Some(t) => format!("{}/{t}", d.attachment),
+            None => d.attachment.clone(),
+        };
+        rows.push(vec![
+            cell(&d.mount_ref),
+            cell(&attachment),
+            cell(&d.qualification),
+            cell(&d.media_class),
+            cell(&d.descriptor),
+            if d.occupied { "yes" } else { "no" }.to_owned(),
+            opt(&d.excluded),
+            cell(&d.size_bytes),
+            cell(&d.free_bytes),
+            opt(&d.fs_uuid),
+        ]);
+    }
+    let mut w = [0usize; 10];
+    for r in &rows {
+        for (wi, c) in w.iter_mut().zip(r) {
+            *wi = (*wi).max(c.chars().count());
+        }
+    }
+    let mut s = String::new();
+    for r in rows {
+        let line: Vec<String> = r.iter().zip(w).map(|(c, wi)| format!("{c:<wi$}")).collect();
+        s.push_str(line.join("  ").trim_end());
+        s.push('\n');
+    }
+    if v.truncated {
+        s.push_str("(truncated)\n");
+    }
+    Some(s)
+}
+
+/// The `system diagnostics show` table (S1.6 task 5, view v1): a header row KIND, NAME, STATE, DETAIL, then one row per
+/// component in the body's order (sorted by kind, then name); an absent detail is `-`, a control character is shown as
+/// `?` (and a space as `?` outside DETAIL, the last column), so a value cannot add a row or a column, and a truncated
+/// view ends with a `(truncated)` line. Members the view does not know are ignored; `None` when the body is not the
+/// view, and the raw body is printed instead.
+pub(crate) fn diagnostics_table(body: &[u8]) -> Option<String> {
+    let v: nv_stx_mgmt_api::diagnostics::NodeDiagnosticsView = serde_json::from_slice(body).ok()?;
+    let cell = |s: &str, space_ok: bool| -> String {
+        if s.is_empty() {
+            "-".to_owned()
+        } else {
+            s.chars()
+                .map(|c| {
+                    if c.is_control() || (!space_ok && c.is_whitespace()) {
+                        '?'
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        }
+    };
+    let mut rows: Vec<[String; 4]> = vec![["KIND", "NAME", "STATE", "DETAIL"].map(str::to_owned)];
+    for c in &v.components {
+        rows.push([
+            cell(&c.kind, false),
+            cell(&c.name, false),
+            cell(&c.state, false),
+            cell(c.detail.as_deref().unwrap_or_default(), true),
+        ]);
+    }
+    let mut w = [0usize; 4];
+    for r in &rows {
+        for (wi, c) in w.iter_mut().zip(r) {
+            *wi = (*wi).max(c.chars().count());
+        }
+    }
+    let mut s = String::new();
+    for r in rows {
+        let line: Vec<String> = r.iter().zip(w).map(|(c, wi)| format!("{c:<wi$}")).collect();
+        s.push_str(line.join("  ").trim_end());
+        s.push('\n');
+    }
+    if v.truncated {
+        s.push_str("(truncated)\n");
+    }
+    Some(s)
+}
+
+/// The `platform baseline show` table (S1.6 task 5; SEAM-26 §3.10, view v1): key/value rows NODE, SOURCE, PRESET (the
+/// admitted preset's `<name>@<revision>`), then the preset baseline's MEMORY (the exact byte integer the body carries),
+/// RESERVED-CPUS, SERVICES (comma-separated), IDLE-MILLICORES, METHOD and EVIDENCE (the measurement's reference), then
+/// DECLARATION and COEXISTENCE-REPORT (`-` for null, as v1 always has them). An absent or null value is `-`; a control
+/// character is shown as `?`, so a value cannot add a row. Members the view does not know are ignored; `None` when the
+/// body is not the view, and the raw body is printed instead.
+pub(crate) fn platform_baseline_table(body: &[u8]) -> Option<String> {
+    let v: nv_stx_mgmt_api::platform_baseline::NodePlatformBaselineView =
+        serde_json::from_slice(body).ok()?;
+    let cell = |s: &str| -> String {
+        if s.is_empty() {
+            "-".to_owned()
+        } else {
+            s.chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect()
+        }
+    };
+    let set = |o: &Option<serde_json::Value>| {
+        if o.as_ref().is_some_and(|v| !v.is_null()) {
+            "(set)".to_owned()
+        } else {
+            "-".to_owned()
+        }
+    };
+    let b = &v.preset_baseline;
+    let m = b.measurement.as_ref();
+    let rows = [
+        ("NODE", cell(&v.node_id)),
+        ("SOURCE", cell(&v.source)),
+        ("PRESET", cell(&v.preset_id)),
+        ("MEMORY", cell(&b.memory_bytes)),
+        (
+            "RESERVED-CPUS",
+            cell(b.reserved_cpus.as_deref().unwrap_or_default()),
+        ),
+        ("SERVICES", cell(&b.services.join(","))),
+        (
+            "IDLE-MILLICORES",
+            m.map_or_else(|| "-".to_owned(), |m| m.cpu_millicores_idle.to_string()),
+        ),
+        ("METHOD", cell(m.map_or("", |m| m.method.as_str()))),
+        ("EVIDENCE", cell(m.map_or("", |m| m.evidence.as_str()))),
+        ("DECLARATION", set(&v.declaration)),
+        ("COEXISTENCE-REPORT", set(&v.coexistence_report)),
+    ];
+    let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    let mut s = String::new();
+    for (k, val) in rows {
+        s.push_str(format!("{k:<w$}  {val}").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
 /// The `node reservations show` table (G1-R2, view v1): key/value rows NODE, BUDGET (the staging budget the agent
 /// enforces), RESERVED (what open upload sessions hold of it) and SESSIONS, the byte counts as the exact integers the
 /// body carries. Members the view does not know are ignored; `None` when the body is not the view, and the raw body is
@@ -1373,8 +1601,17 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::NodeTopology(Some(id)) => Some(topology_path(id)),
         Command::NodeResourcePolicy(Some(id)) => Some(resource_policy_path(id)),
         Command::SystemHealthShow => Some(SYSTEM_HEALTH_PATH.to_owned()),
+        Command::SystemDiagnosticsShow => {
+            Some(nv_stx_mgmt_api::diagnostics::DIAGNOSTICS_PATH.to_owned())
+        }
         Command::NodeReservations(Some(id)) => Some(reservations_path(id)),
         Command::NodeInventory(Some(id)) => Some(nv_stx_mgmt_api::inventory::inventory_path(id)),
+        Command::NodeStorageDiscoveries(Some(id)) => {
+            Some(nv_stx_mgmt_api::storage_discoveries::storage_discoveries_path(id))
+        }
+        Command::PlatformBaseline(Some(id)) => Some(
+            nv_stx_mgmt_api::platform_baseline::platform_baseline_path(id),
+        ),
         Command::SystemAuditList { page_size, cursor } => Some(with_query(
             AUDIT_PATH,
             &[
@@ -1428,6 +1665,8 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::NodeResourcePolicy(None)
         | Command::NodeReservations(None)
         | Command::NodeInventory(None)
+        | Command::NodeStorageDiscoveries(None)
+        | Command::PlatformBaseline(None)
         | Command::SupportBundleCreate { .. }
         | Command::EventsWatch { .. }
         | Command::RacksWatch { .. }
@@ -1445,6 +1684,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::Search(_)
         | Command::ConfigExport
         | Command::ConfigApply { .. }
+        | Command::ConfigValidate { .. }
         | Command::ObservabilityValidate { .. }
         | Command::ObservabilityApply { .. }
         | Command::Login { .. }
@@ -1950,7 +2190,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let update = (file, if_match, key);
     // WP-D3-22 task 3: `system observability validate` takes --file; S1.7 PR-2's `plugins install` and the S0.7
     // account verbs take the key
-    let validate = matches!(words.as_slice(), ["system", "observability", "validate"]);
+    // S1.6 task 5: `config validate` takes --file only, too
+    let validate = matches!(
+        words.as_slice(),
+        ["system", "observability", "validate"] | ["config", "validate"]
+    );
     // S4.22 S1: `system observability apply` takes all three
     // S1.6 part 3: `config apply` takes all three too
     let apply = matches!(
@@ -1976,7 +2220,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     {
         return Err(
             "--if-match belongs to `trust update`, `system observability apply` and `config apply` only, --file to \
-             those and `system observability validate`, and --idempotency-key to `trust update`, `system \
+             those, `system observability validate` and `config validate`, and --idempotency-key to `trust update`, `system \
              observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start`, \
              `console register`, `upgrades plan|start`, `accounts create` and \
              `accounts disable`"
@@ -2060,6 +2304,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 key: valid_key(key)?,
             }
         }
+        // S1.6 task 5: the candidate is sent as the file's exact bytes, with no If-Match and no Idempotency-Key
+        (["config", "validate"], None) => {
+            let Some(file) = file else {
+                return Err("config validate needs --file <desired.json>".to_owned());
+            };
+            Command::ConfigValidate {
+                file: PathBuf::from(file),
+            }
+        }
         (["trust", "update"], None) => {
             // WP-D1-14: per SEAM-17 §3.24.1 the key is optional; run_with generates one when it is absent
             let (Some(file), Some(g), key) = update else {
@@ -2105,7 +2358,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["node", "inventory", "show"], None) => {
             Command::NodeInventory(node_flag.map(node_id).transpose()?)
         }
+        (["node", "storage-discoveries", "show"], None) => {
+            Command::NodeStorageDiscoveries(node_flag.map(node_id).transpose()?)
+        }
+        (["platform", "baseline", "show"], None) => {
+            Command::PlatformBaseline(node_flag.map(node_id).transpose()?)
+        }
         (["system", "health", "show"], None) => Command::SystemHealthShow,
+        (["system", "diagnostics", "show"], None) => Command::SystemDiagnosticsShow,
         (["system", "support-bundle", "create"], None) => Command::SupportBundleCreate {
             output_file: output_file.map(PathBuf::from),
         },
@@ -2485,12 +2745,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `node reservations show [--node <node_id>]`, `node inventory show [--node <node_id>]`, \
-                 `system health show`, `system support-bundle create [--output-file <path>]`, `system audit list [--page-size <n>] [--cursor <cursor>]`, \
+                 `node storage-discoveries show [--node <node_id>]`, `platform baseline show [--node <node_id>]`, \
+                 `system health show`, `system diagnostics show`, `system support-bundle create [--output-file <path>]`, `system audit list [--page-size <n>] [--cursor <cursor>]`, \
                  `system logs list [--page-size <n>] [--cursor <cursor>] [--min-level <level>]`, \
                  `events watch [--last-event-id <n>] [--max-seconds <s>]`, `system metrics`, \
                  `system observability validate --file <sinks.json>`, \
                  `system observability apply --file <sinks.json> [--if-match <generation>]`, \
-                 `system observability show`, `system observability alerts`, `config show`, `config export`, `me show`, \
+                 `system observability show`, `system observability alerts`, `config show`, `config export`, \
+                 `config validate --file <desired.json>`, `me show`, \
                  `accounts list|create|disable`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--size-min <bytes>] [--size-max <bytes>] [--count] [--facet <field>]`, \
                  `index list --tenant <id> --namespace <id> --bucket-id <id>`, \
@@ -2596,11 +2858,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 | Command::NodeResourcePolicy(_)
                 | Command::NodeReservations(_)
                 | Command::NodeInventory(_)
+                | Command::NodeStorageDiscoveries(_)
+                | Command::PlatformBaseline(_)
         )
     {
         return Err(
             "--node belongs to `node ownership list`, `node topology show`, \
-                    `node resource-policy get`, `node reservations show` and `node inventory show` only"
+                    `node resource-policy get`, `node reservations show`, `node inventory show`, \
+                    `node storage-discoveries show` and `platform baseline show` only"
                 .to_owned(),
         );
     }
@@ -3380,7 +3645,9 @@ pub(crate) fn run_paced(
         | Command::NodeTopology(None)
         | Command::NodeResourcePolicy(None)
         | Command::NodeReservations(None)
-        | Command::NodeInventory(None) => {
+        | Command::NodeInventory(None)
+        | Command::NodeStorageDiscoveries(None)
+        | Command::PlatformBaseline(None) => {
             match readiness_node(r, pin, &host, token.as_deref(), out, err) {
                 Ok(id) => match r.command.on_node(id) {
                     Some(c) => c,
@@ -3562,6 +3829,27 @@ pub(crate) fn run_paced(
                 client.config_apply_head(*if_match, &key, payload.len()),
                 true,
             )
+        }
+        // S1.6 task 5: the candidate's exact bytes within apply's bound; no secret travels (the node refuses one), so no
+        // mode check
+        Command::ConfigValidate { file } => {
+            payload = match std::fs::read(file) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: cannot read {}: {e}", file.display());
+                    return EXIT_USAGE;
+                }
+            };
+            let bound = nv_stx_mgmt_api::config::MAX_APPLY_BYTES;
+            if payload.len() > bound {
+                let _ = writeln!(
+                    err,
+                    "nv-stxctl: {} is larger than {bound} bytes",
+                    file.display()
+                );
+                return EXIT_USAGE;
+            }
+            (client.config_validate_head(payload.len()), false)
         }
         // S0.7 WP-M0-07 task 7: the password comes from its 0600 file, read here, and travels only in the body
         Command::AccountCreate {
@@ -3889,6 +4177,9 @@ pub(crate) fn run_paced(
                     Command::SystemAuditList { .. } => audit_table(&body),
                     Command::NodeReservations(_) => reservations_table(&body),
                     Command::NodeInventory(_) => inventory_table(&body),
+                    Command::NodeStorageDiscoveries(_) => storage_discoveries_table(&body),
+                    Command::PlatformBaseline(_) => platform_baseline_table(&body),
+                    Command::SystemDiagnosticsShow => diagnostics_table(&body),
                     Command::SystemLogsList { .. } => logs_table(&body),
                     Command::ConfigShow => config_table(&body),
                     Command::AccountsList => accounts_table(&body),
