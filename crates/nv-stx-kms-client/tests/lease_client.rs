@@ -322,6 +322,9 @@ enum Answer {
     },
     /// Advance the clock by `delay_ms`, then drop the connection without an answer (a lost reply).
     Drop { delay_ms: u64 },
+    /// Grant `lease_id` for `ttl_ms` as [`Answer::Grant`] does, but keep the golden grant's `leased-working-key` mode
+    /// and its working key, whatever was asked: a `SECRET_BODY` answer.
+    GrantWorkingKey { lease_id: [u8; 16], ttl_ms: u32 },
 }
 
 /// What the stub saw on one connection.
@@ -408,7 +411,7 @@ fn serve_one(
         let Some(wire::request::Body::AcquireLease(acq)) = &req.body else {
             panic!("not an AcquireLease");
         };
-        match *answer {
+        let (lease_id, ttl_ms, delay_ms, working_key) = match *answer {
             Answer::Drop { delay_ms } => {
                 clock.advance_ms(delay_ms);
                 return seen;
@@ -417,16 +420,22 @@ fn serve_one(
                 lease_id,
                 ttl_ms,
                 delay_ms,
-            } => {
+            } => (lease_id, ttl_ms, delay_ms, false),
+            Answer::GrantWorkingKey { lease_id, ttl_ms } => (lease_id, ttl_ms, 0, true),
+        };
+        {
+            {
                 clock.advance_ms(delay_ms);
                 let mut g = golden_grant();
                 g.lease_id = lease_id.to_vec();
                 // the golden key under the requested domain (for object-record, exactly `granted_key()`)
                 g.key = granted_key_in(acq.domain().unwrap()).to_bytes().to_vec();
                 g.ops = acq.ops;
-                g.mode = acq.mode;
-                // the golden grant is leased-working-key; a pool-mode grant carries no material
-                g.material = None;
+                if !working_key {
+                    g.mode = acq.mode;
+                    // the golden grant is leased-working-key; a pool-mode grant carries no material
+                    g.material = None;
+                }
                 g.ttl_ms = ttl_ms;
                 g.renew_after_ms = (ttl_ms / 2).max(1);
                 g.confirm_within_ms = 0;
@@ -445,7 +454,19 @@ fn serve_one(
                     error: None,
                     body: Some(wire::response::Body::LeaseGrant(g)),
                 };
-                write_frame(&mut tls, rh.stream_id, &Message::Response(resp));
+                let frame =
+                    encode_frame(rh.stream_id, &Message::Response(resp), DEFAULT_MAX_BODY).unwrap();
+                assert_eq!(
+                    decode_frame(frame.wire(), DEFAULT_MAX_BODY)
+                        .unwrap()
+                        .0
+                        .flags
+                        .contains(nv_stx_kms_proto::frame::Flags::SECRET_BODY),
+                    working_key,
+                    "the stub's frame carries SECRET_BODY exactly with material"
+                );
+                tls.write_all(frame.wire()).unwrap();
+                tls.flush().unwrap();
             }
         }
     }
@@ -729,6 +750,7 @@ fn allow_acquire_within_the_deadline_gives_a_live_lease() {
 
 /// S4.12b C2b-1: a mode-1 request is built for a purpose that leases a working key (ALLOW), and refused before any
 /// request for one that leases none, `key-record-verify` (DENY): public only, so no working key exists to land.
+/// ALLOW (S4.15 MV-a): the namespace-wide `metadata-value` request for `SEAL` builds too.
 #[test]
 fn leased_working_key_needs_a_purpose_with_a_working_key() {
     let mode1 = |purpose| {
@@ -748,6 +770,72 @@ fn leased_working_key_needs_a_purpose_with_a_working_key() {
     assert_eq!(
         mode1(KeyPurpose::KeyRecordVerify).err(),
         Some(KeyError::ModeNotSupported)
+    );
+    let mv = KeyDomain::new(*domain().scope(), None, KeyPurpose::MetadataValue).unwrap();
+    let r = LeaseRequest::new(
+        mv,
+        KeySelector::CurrentForWrite,
+        KeyOps::SEAL,
+        ReleaseMode::LeasedWorkingKey,
+        600_000,
+    );
+    assert!(r.is_ok());
+}
+
+/// DENY (S4.15 MV-a; SEAM-15 INV-KEY-12): a `prewrapped-pool` `AcquireLease` answered with a working-key grant in a
+/// `SECRET_BODY` frame (the stub's encoder sets the flag, checked on its own frame) is refused by the client before
+/// the body is read (`SecretBody`), and the session is then unusable; `acquire` never sends a `leased-working-key`
+/// request itself (`ModeNotSupported`, no frame). PRESERVE: the same stub answering with a pool grant without material
+/// gives a lease.
+#[test]
+fn deny_secret_body_answer_to_a_non_working_key_request() {
+    let bed = Bed::new("deny-secret-body");
+    let c = clock();
+    let server = || bed.server(&node_a(), ServiceRole::Kms);
+    let answers = [Answer::GrantWorkingKey {
+        lease_id: random16(),
+        ttl_ms: 600_000,
+    }];
+    let (seen, (got, after, local)) = with_stub(&bed, server(), &answers, &c, |cfg| {
+        let mut s = KmsSession::connect(&cfg, hello()).unwrap();
+        let mv = KeyDomain::new(*domain().scope(), None, KeyPurpose::MetadataValue).unwrap();
+        let mut lwk = LeaseRequest::new(
+            mv,
+            KeySelector::CurrentForWrite,
+            KeyOps::SEAL,
+            ReleaseMode::LeasedWorkingKey,
+            600_000,
+        )
+        .unwrap();
+        let local = s.acquire(&mut lwk, [1u8; 32], &c);
+        let got = s.acquire(&mut request(600_000), [1u8; 32], &c);
+        let after = s.acquire(&mut request(600_000), [1u8; 32], &c);
+        (got, after, local)
+    });
+    assert!(
+        matches!(local, Err(ClientError::Key(KeyError::ModeNotSupported))),
+        "{local:?}"
+    );
+    assert!(matches!(got, Err(ClientError::SecretBody)), "{got:?}");
+    assert!(matches!(after, Err(ClientError::Unusable)), "{after:?}");
+    assert_eq!(
+        seen.acquire_purposes,
+        vec![KeyPurpose::ObjectRecord],
+        "only the pool request reached the wire"
+    );
+    // PRESERVE
+    let lease_id = random16();
+    let ok = [Answer::Grant {
+        lease_id,
+        ttl_ms: 600_000,
+        delay_ms: 0,
+    }];
+    let (_, lease) = with_stub(&bed, server(), &ok, &c, |cfg| {
+        acquire_on(&cfg, &mut request(600_000), &c)
+    });
+    assert_eq!(
+        lease.unwrap().lease_id(),
+        LeaseId::from_bytes(lease_id).unwrap()
     );
 }
 
