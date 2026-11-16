@@ -293,9 +293,18 @@ mod tests {
     fn generated_rows_are_consistent() {
         assert_eq!(REGISTRY_VERSION, 1);
         assert!(!ROUTES.is_empty());
+        // the generator's SHARED_ACTIONS (tools/xtask route_registry): the racks stream takes the snapshot's read action
+        let shared = [(
+            "namespaces.observability.racks.stream",
+            "namespaces.observability.racks.read",
+        )];
         for r in ROUTES {
             let ActionSelector::Fixed(a) = r.action;
-            assert_eq!(a.0, format!("mgmt:{}", r.operation.0), "{r:?}");
+            let op = shared
+                .iter()
+                .find(|(o, _)| *o == r.operation.0)
+                .map_or(r.operation.0, |(_, s)| *s);
+            assert_eq!(a.0, format!("mgmt:{op}"), "{r:?}");
             assert!(r.authorities.node || r.authorities.cluster, "{r:?}");
             assert_eq!(r.channel_group.is_some(), r.channel_delegable, "{r:?}");
             // every row resolves to itself when its parameters are filled in
@@ -319,6 +328,7 @@ mod tests {
     fn every_audit_code_names_one_operation() {
         const UPLOAD_FAMILY: u16 = 4;
         const LOGIN_FAMILY: u16 = 8;
+        const RACKS_FAMILY: u16 = 102;
         let mut by_code: std::collections::BTreeMap<u16, Vec<&str>> =
             std::collections::BTreeMap::new();
         for r in ROUTES {
@@ -343,6 +353,18 @@ mod tests {
                     sorted,
                     ["auth.challenges.complete", "auth.sessions.create"],
                     "code 8 is the login family's alone"
+                );
+            } else if *code == RACKS_FAMILY {
+                // S4.21 (XO ruling, 15 November 2026): the racks snapshot and its SSE stream are one audited read
+                let mut sorted = ops.clone();
+                sorted.sort_unstable();
+                assert_eq!(
+                    sorted,
+                    [
+                        "namespaces.observability.racks.read",
+                        "namespaces.observability.racks.stream"
+                    ],
+                    "code 102 is the racks family's alone"
                 );
             } else {
                 assert_eq!(ops.len(), 1, "audit_code {code} is shared: {ops:?}");

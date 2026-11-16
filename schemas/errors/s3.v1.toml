@@ -593,3 +593,17 @@ message        = "The tag set is not valid: more than 10 tags, a key or value to
 status         = "active"
 since          = "1.0"
 source         = "[PROPOSED] SEAM-07 §3.23 ordinal 43 (S4.6, lane nv-stx8; the §3.23 row is owed in the daily docs PR): an x-amz-tagging tag set outside S3's bounds (at most 10 tags; key 1..=128 and value 0..=256 Unicode characters; no repeated key) or not URL-query encoded; 400 InvalidArgument by the kind's default until §3.23's catalogue lists InvalidTag, which AWS and MinIO answer (the catalogue row and the s3 override are owed in the daily docs PR)"
+
+[[code]]
+name           = "S3_FOLDER_LIST_UNSUPPORTED"
+ordinal        = 44
+kind           = "unsupported_feature"
+s3             = "InvalidRequest"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.folder_list_unsupported"
+message        = "Recursive or non-delimiter listing is not yet supported in a bucket with folder security; list with delimiter \"/\""
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 44 (S4.7 folder ACL slice C, lane nv-stx7, the XO's ruling of 16 November 2026; the §3.23 row is owed in the daily docs PR): a ListObjects, ListObjectsV2 or ListObjectVersions in a bucket whose BucketRecord.folders_ever is set, without delimiter \"/\" or with a prefix not ending in \"/\", which the product layer allowed; refused fail-closed until per-entry filtering (slice D, SEAM-14 OD-AUZ-11). 400 InvalidRequest, the §3.23 row for an unsupported combination (unsupported_feature, as S3_AUTH_FORM_UNSUPPORTED), never a bare AccessDenied"
