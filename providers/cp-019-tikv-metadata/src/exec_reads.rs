@@ -49,7 +49,6 @@ use nv_stx_types::NamespaceScope;
 use nv_stx_types::context::BucketContext;
 use nv_stx_types::generation::{EndpointGeneration, PolicyGeneration};
 use nv_stx_types::id::InternalGenerationId;
-use nv_stx_types::id::PrincipalId;
 use nv_stx_types::id::UploadId;
 use nv_stx_types::id::{BucketId, EndpointId, PrincipalId};
 use nv_stx_types::name::ObjectKey;

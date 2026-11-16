@@ -321,6 +321,9 @@ fn proposal_job(source: &[u8], (job, idempotency): ([u8; 16], [u8; 32])) -> Deri
         },
         idempotency,
         job: JobFence { job, fence: FENCE },
+        // (S4.7, SEAM-14 §3.16, merged from main) the invoking principal's product decision runs before the lineage
+        // owner read: the bucket's owner, whose PutObject the CP-018 fixture allows
+        invoker: Some(fx::p(fx::OWNER)),
     }
 }
 

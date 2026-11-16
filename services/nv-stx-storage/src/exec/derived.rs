@@ -110,11 +110,8 @@ use super::reclaim::Reclaimer;
 use super::route_put::{MdPublisher, committed_at_ns, ingest_derived, ordered_at_ns};
 use super::serve::DataPath;
 use crate::meta_serve::SharedAuthority;
-use nv_stx_auth::decision::{
-    AuthzRequest, AuthzTarget, DecisionEffect, choose_evaluator, resolve_evaluator,
-};
+use nv_stx_auth::decision::{AuthzRequest, AuthzTarget, choose_evaluator, resolve_evaluator};
 use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
-use nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders;
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{OwnerReadFacts, OwnerSource};
 use nv_stx_types::Cbe as _;
 use nv_stx_types::{PolicyGuardKey, PolicyGuardSet};
