@@ -12,14 +12,21 @@
 //!   system-scope idempotency record together. The 2xx carries the row's `AuditRef` (T2, system scope, partition 0, at
 //!   its head seq); the body is `{"node_id", "state": "declared_api", "etag"}`, rebuilt from what the idempotency record
 //!   holds, so a replay answers the same bytes.
+//! - S6.23 M9-2b (nv-stx3's R28): `metadata.cluster_membership.drain` and `.remove`, the same checks, body and
+//!   transaction (`TikvAuthority::cluster_member_admin`); the answer is `MembershipMemberChanged`
+//!   `{"node_id", "state": "draining" | "removed", "etag"}`, the state fixed by the operation, so a replay answers the
+//!   same bytes. A refusal CP-019 gave a detail (the last Active member, the member bound's tombstone count) carries it
+//!   as the problem's `detail`.
 //!
 //! Before anything is read: the chain, the fields, this instance's own admission now, and the dispatch's deadline on a
 //! synchronised kernel clock.
 
-use nv_stx_cp_019_tikv_metadata::authority::membership_declare::{MemberDeclare, MemberDeclared};
+use nv_stx_cp_019_tikv_metadata::authority::membership_declare::{
+    MemberDeclare, MemberDeclared, membership_detail,
+};
 use nv_stx_cp_019_tikv_metadata::membership_audit::DeclareAuditIds;
 use nv_stx_errors::{ErrorCode, err};
-use nv_stx_metadata::records::cluster_membership::{ClusterMembership, MemberState};
+use nv_stx_metadata::records::cluster_membership::{AdminOp, ClusterMembership, MemberState};
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, ScopeKind};
 use prost::Message as _;
 
@@ -29,6 +36,10 @@ use super::{Caller, ProductHandler, boot_epoch_of, caller_of, deadline_of};
 pub(crate) const OP_MEMBERSHIP_GET: &str = "metadata.cluster_membership.get";
 /// A cluster administrator's declare of a node.
 pub(crate) const OP_MEMBERSHIP_DECLARE: &str = "metadata.cluster_membership.declare";
+/// S6.23 M9-2b: a cluster administrator's drain of a node.
+pub(crate) const OP_MEMBERSHIP_DRAIN: &str = "metadata.cluster_membership.drain";
+/// S6.23 M9-2b: a cluster administrator's remove of a node.
+pub(crate) const OP_MEMBERSHIP_REMOVE: &str = "metadata.cluster_membership.remove";
 
 fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
     dispatch::problem_response(code, id)
@@ -118,12 +129,21 @@ pub(crate) fn view_body(record: Option<&(ClusterMembership, u64)>) -> Option<Vec
     )
 }
 
-/// The `MembershipDeclared` body of `node` at `revision`: only what the idempotency record holds, so a replay is
-/// byte-identical.
-pub(crate) fn declared_body(node: &nv_stx_types::id::NodeId, revision: u64) -> Vec<u8> {
+/// The `MembershipDeclared` (M9-2b: `MembershipMemberChanged` for a drain or remove) body of `node` at `revision`:
+/// only what the idempotency record holds and the operation fixes (its state), so a replay is byte-identical.
+pub(crate) fn declared_body(
+    op: AdminOp,
+    node: &nv_stx_types::id::NodeId,
+    revision: u64,
+) -> Vec<u8> {
+    let state = match op {
+        AdminOp::Declare => "declared_api",
+        AdminOp::Drain => "draining",
+        AdminOp::Remove => "removed",
+    };
     serde_json::json!({
         "node_id": node.to_text(),
-        "state": "declared_api",
+        "state": state,
         "etag": format!("\"r{revision}\""),
     })
     .to_string()
@@ -185,10 +205,11 @@ pub(crate) fn declare_input(
     })
 }
 
-/// The dispatch answer to CP-019's declare result: a commit or a replay is 200 with [`declared_body`], the revision as
+/// The dispatch answer to CP-019's `op` result: a commit or a replay is 200 with [`declared_body`], the revision as
 /// the ETag and the row's `AuditRef`; `MD_AMBIGUOUS_COMMIT` carries `commit` to reconcile by; any other refusal is its
-/// registered problem document.
+/// registered problem document, with CP-019's detail when it gave one (M9-2b).
 pub(crate) fn declare_answer(
+    op: AdminOp,
     result: Result<MemberDeclared, nv_stx_errors::NvStxError>,
     node: &nv_stx_types::id::NodeId,
     id: &[u8; 16],
@@ -201,11 +222,12 @@ pub(crate) fn declare_answer(
                 changed = d.changed,
                 replayed = d.replayed,
                 audit.seq = d.audit_seq,
-                "SCC membership declare: committed with its infrastructure audit row and idempotency record"
+                ?op,
+                "SCC membership: committed with its infrastructure audit row and idempotency record"
             );
             DispatchResponse {
                 status: 200,
-                body: declared_body(node, d.revision),
+                body: declared_body(op, node, d.revision),
                 etag_revision: Some(d.revision),
                 audit_ref: declare_audit_ref(&d),
             }
@@ -220,8 +242,12 @@ pub(crate) fn declare_answer(
                 .unwrap_or_else(|| problem(err::ERR_INTERNAL, id))
         }
         Err(e) => {
-            tracing::warn!(code = %e.code(), "SCC membership declare refused by CP-019");
-            problem(e.code(), id)
+            tracing::warn!(code = %e.code(), ?op, "SCC membership write refused by CP-019");
+            match membership_detail(&e) {
+                Some(detail) => dispatch::problem_response_detailed(e.code(), id, detail)
+                    .unwrap_or_else(|| problem(e.code(), id)),
+                None => problem(e.code(), id),
+            }
         }
     }
 }
@@ -280,9 +306,10 @@ impl ProductHandler {
         }
     }
 
-    /// `metadata.cluster_membership.declare` (module docs).
+    /// `metadata.cluster_membership.declare`, (M9-2b) `.drain` and `.remove` (module docs).
     pub(super) fn membership_declare(
         &self,
+        op: AdminOp,
         id: &[u8; 16],
         request: &DispatchRequest,
     ) -> DispatchResponse {
@@ -334,8 +361,8 @@ impl ProductHandler {
         };
         let result = self
             .rt
-            .block_on(self.authority.authority().declare_cluster_member(&d));
-        declare_answer(result, &input.node, id, commit)
+            .block_on(self.authority.authority().cluster_member_admin(op, &d));
+        declare_answer(op, result, &input.node, id, commit)
     }
 }
 

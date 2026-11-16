@@ -669,9 +669,10 @@ def validate_member(name, m):
         # (uint32), never a list
         member, by, st = m.get("member", b""), m.get("released_by", b""), m.get("status", 0)
         need(id16(member), "details.member")
-        need(st in (1, 2, 3), "details.status")
-        if st == 3:
-            # S6.23 M9-2: 3 DECLARED, a cluster administrator's declare: no release, so no releasing member, TSO or count
+        need(st in (1, 2, 3, 4, 5), "details.status")
+        if st in (3, 4, 5):
+            # S6.23 M9-2: 3 DECLARED, a cluster administrator's declare: no release, so no releasing member, TSO or count;
+            # (M9-2b, R28) 4 DRAINING and 5 REMOVED, an administrator's drain and remove, take the same rules
             need(m.get("cluster_epoch", 0) >= 1, "details.cluster_epoch")
             need(by == b"", "details.released_by")
             need(m.get("release_tso", 0) == 0, "details.release_tso")
@@ -965,6 +966,8 @@ K_MEMBERSHIP_CHANGED, MEMBERSHIP_RELEASE = 0x00060001, 111
 MEMBERSHIP_RECONCILE = 112
 # S6.23 M9-2: MGT action 113 `membership.declare` (the XO's register): a cluster administrator's declare of a member
 MEMBERSHIP_DECLARE = 113
+# S6.23 M9-2b: MGT actions 114 `membership.drain` and 115 `membership.remove` (the XO's register)
+MEMBERSHIP_DRAIN, MEMBERSHIP_REMOVE = 114, 115
 DELETE_OBJECT = 23  # nv_stx_s3::op::S3OperationId::DeleteObject
 DELETE_COMMIT = bytes.fromhex("636d0000000000000000000000000010")
 PUT_OBJECT = 20  # nv_stx_s3::op::S3OperationId::PutObject
@@ -1299,6 +1302,16 @@ def goldens():
               actor={"principal": {"principal_id": PRINCIPAL}}, request_id=REQ, idempotency_digest=IDEM)
     ev["details"] = {"top_membership_changed": {"member": PEER, "cluster_epoch": 1, "status": 3}}
     g["top-membership-changed-declared"] = ev
+    # S6.23 M9-2b (nv-stx3's R28): DRAINING, an administrator's POST .../members/{node_id}/drain (action 114, the epoch
+    # after the drain's bump), and REMOVED, the DELETE (action 115); as DECLARED, no release field and no count
+    ev = _copy(ev)
+    ev.update(event_id=eid(74), occurred_unix_ns=T0 + 74, action=MEMBERSHIP_DRAIN)
+    ev["details"] = {"top_membership_changed": {"member": PEER, "cluster_epoch": 2, "status": 4}}
+    g["top-membership-changed-draining"] = ev
+    ev = _copy(ev)
+    ev.update(event_id=eid(75), occurred_unix_ns=T0 + 75, action=MEMBERSHIP_REMOVE)
+    ev["details"] = {"top_membership_changed": {"member": PEER, "cluster_epoch": 2, "status": 5}}
+    g["top-membership-changed-removed"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
     ev = base(20, K_REJECTED)
     ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
@@ -2536,8 +2549,12 @@ def refusals(g):
     # carries no FINAL count and names its release in full; the releasing member is never the member
     mc, mcd = "kind-top-membership-changed", lambda e: e["details"]["top_membership_changed"]
     mutate("refuse-membership-status-zero", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=0))
-    # (S6.23 M9-2: 3 is DECLARED, so the first value the enum does not define is 4)
-    mutate("refuse-membership-status-4", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=4))
+    # (S6.23 M9-2: 3 is DECLARED; M9-2b: 4 DRAINING and 5 REMOVED, so the first value the enum does not define is 6)
+    mutate("refuse-membership-status-6", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=6))
+    # S6.23 M9-2b (R28): a DRAINING or REMOVED record names no release either
+    for st_name in ("draining", "removed"):
+        mutate(f"refuse-membership-{st_name}-released-by", f"top-membership-changed-{st_name}",
+               "Invalid(details.released_by)", lambda e: mcd(e).update(released_by=NODE))
     # S6.23 M9-2: a DECLARED record names no release: a releasing member, a TSO or a count is refused, as is epoch 0
     md_, mdd = "top-membership-changed-declared", lambda e: e["details"]["top_membership_changed"]
     mutate("refuse-membership-declared-released-by", md_, "Invalid(details.released_by)",

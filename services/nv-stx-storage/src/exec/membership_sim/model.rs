@@ -1325,6 +1325,8 @@ impl World {
             // the sim's own T (harness hook, never product config): twice the TTL, above the TTL stretched by the
             // slowest clock (900 per mille), the B2 rule at the sim's drift
             release_after: Duration::from_millis(2 * u64::from(self.lease_ms.0)),
+            // the sim drains nobody
+            pending: None,
         };
         // S6.23 M4: the window's barrier waits on the membership while this process is Joining
         if self.cfg.m4_gate {

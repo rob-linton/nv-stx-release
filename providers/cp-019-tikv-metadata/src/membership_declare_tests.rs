@@ -1,5 +1,6 @@
-//! S6.23 M9-2: the declare's pure half over the values its transaction read locked (`declare_apply`), and the read's
-//! system-administrator check. Security-relevant (authz, tenancy): each DENY has its ALLOW on the same fixture.
+//! S6.23 M9-2 (M9-2b: drain and remove): the management write's pure half over the values its transaction read locked
+//! (`admin_apply`), and the read's system-administrator check. Security-relevant (authz, tenancy): each DENY has its
+//! ALLOW on the same fixture.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 use super::*;
@@ -111,7 +112,16 @@ impl World {
     }
 
     fn apply(&self, d: &MemberDeclare<'_>) -> Result<(MemberDeclared, Writes), MdError> {
-        declare_apply(
+        self.apply_op(AdminOp::Declare, d)
+    }
+
+    fn apply_op(
+        &self,
+        op: AdminOp,
+        d: &MemberDeclare<'_>,
+    ) -> Result<(MemberDeclared, Writes), MdError> {
+        admin_apply(
+            op,
             &DeclareRead {
                 principal: (&self.pkey, self.principal.as_deref()),
                 idem: (&self.ikey, self.idem.as_deref()),
@@ -526,5 +536,331 @@ fn s623_m9_2_a_refused_write_of_the_three_refuses_the_declare_and_writes_nothing
     assert_eq!(
         w.apply(&d).map_err(|e| e.code()),
         Err(md::MD_VALUE_MALFORMED)
+    );
+}
+
+fn running(node: [u8; 16], state: MemberState, generation: u64) -> Member {
+    Member {
+        node: node.to_vec(),
+        state: state as i32,
+        instance_generation: generation,
+        protocol: 1,
+        fenced_at_generation: 0,
+    }
+}
+
+/// X Active and N in `n_state`, at epoch 4, revision 7.
+fn two(n: Member) -> ClusterMembership {
+    ClusterMembership {
+        cluster_epoch: 4,
+        protocol_floor: 1,
+        created_on_empty: false,
+        members: vec![running(X, MemberState::Active, 2), n],
+    }
+}
+
+/// The one audit event of `writes`, decoded: its action, status, cluster epoch and member.
+fn event_of(writes: &Writes) -> (u32, i32, u64, Vec<u8>) {
+    let events = of_family(writes, INFRA, 0x12);
+    assert_eq!(events.len(), 1, "exactly one infra 0x12 row");
+    let (body, _) = decode_infra_audit_event(&events[0].0, &events[0].1).unwrap();
+    let decoded = nv_stx_telemetry::audit::decode(body.as_bytes()).unwrap();
+    let ev = decoded.event();
+    let Some(Details::TopMembershipChanged(m)) =
+        ev.details.as_ref().and_then(|d| d.details.as_ref())
+    else {
+        panic!("not top.membership.changed");
+    };
+    assert!(m.released_by.is_empty() && m.release_tso == 0);
+    (ev.action, m.status, m.cluster_epoch, m.member.clone())
+}
+
+/// S6.23 M9-2b ALLOW (security pair of the DENY tests below): an Active system administrator drains N (Active, with X
+/// Active too) at the record's tag: the record goes to revision 8 with N Draining and the cluster epoch 5, one DRAINING
+/// row (action 114, epoch 5) and one `0x0B` record of the drain operation; then removes it once Drained (revision 9, a
+/// Removed tombstone, epoch kept): one REMOVED row (action 115) and a `0x0B` record of the remove. A Joining N drains
+/// too; a Fenced or DeclaredApi N is removed.
+#[test]
+fn s623_m9_2b_a_system_admin_drains_then_removes_a_node() {
+    let ids = audit_ids();
+    for n in [
+        running(N, MemberState::Active, 3),
+        running(N, MemberState::Joining, 3),
+    ] {
+        let w = World::new().with_record(&two(n.clone()), 7);
+        let (out, writes) = w.apply_op(AdminOp::Drain, &declare(7, &ids)).unwrap();
+        assert_eq!((out.revision, out.changed, out.replayed), (8, true, false));
+        assert_eq!(writes.len(), 4, "0x22, 0x12, 0x13, 0x0B");
+        let (rec, rev) =
+            decode_cluster_membership(&w.rkey, &of_family(&writes, INFRA, 0x22)[0].1).unwrap();
+        assert_eq!((rev, rec.cluster_epoch), (8, 5));
+        assert_eq!(
+            rec.member(&N).unwrap(),
+            &Member {
+                state: MemberState::Draining as i32,
+                ..n.clone()
+            }
+        );
+        assert_eq!(
+            event_of(&writes),
+            (114, TopMembershipStatus::Draining as i32, 5, N.to_vec())
+        );
+        let idem = of_family(&writes, ADMIN_DOMAIN, 0x0B);
+        let stored = decode_system_idempotency(&w.ikey, &idem[0].1).unwrap();
+        assert_eq!(
+            (stored.operation.as_str(), stored.etag_revision),
+            (DRAIN_OPERATION, Some(8))
+        );
+    }
+    let mut fenced = running(N, MemberState::Fenced, 3);
+    fenced.fenced_at_generation = 3;
+    for n in [
+        running(N, MemberState::Drained, 3),
+        fenced,
+        Member::declared_api(N),
+    ] {
+        let w = World::new().with_record(&two(n.clone()), 8);
+        let (out, writes) = w.apply_op(AdminOp::Remove, &declare(8, &ids)).unwrap();
+        assert_eq!((out.revision, out.changed), (9, true));
+        let (rec, rev) =
+            decode_cluster_membership(&w.rkey, &of_family(&writes, INFRA, 0x22)[0].1).unwrap();
+        assert_eq!((rev, rec.cluster_epoch), (9, 4));
+        let m = rec.member(&N).unwrap();
+        assert_eq!(
+            (m.member_state(), m.fenced_at_generation),
+            (MemberState::Removed, 0)
+        );
+        assert_eq!(
+            event_of(&writes),
+            (115, TopMembershipStatus::Removed as i32, 4, N.to_vec())
+        );
+        let stored =
+            decode_system_idempotency(&w.ikey, &of_family(&writes, ADMIN_DOMAIN, 0x0B)[0].1)
+                .unwrap();
+        assert_eq!(stored.operation, REMOVE_OPERATION);
+    }
+}
+
+/// S6.23 M9-2b no-ops (nv-stx's SEAM-03 condition 1c): a drain of a Draining N and a remove of a Removed N each answer
+/// the unchanged revision with no `0x22` write, and still write their `0x0B` record and one audit row.
+#[test]
+fn s623_m9_2b_a_no_op_drain_or_remove_writes_its_key_and_one_audit_row() {
+    let ids = audit_ids();
+    for (op, state, status) in [
+        (
+            AdminOp::Drain,
+            MemberState::Draining,
+            TopMembershipStatus::Draining,
+        ),
+        (
+            AdminOp::Remove,
+            MemberState::Removed,
+            TopMembershipStatus::Removed,
+        ),
+    ] {
+        let w = World::new().with_record(&two(running(N, state, 3)), 6);
+        let (out, writes) = w.apply_op(op, &declare(6, &ids)).unwrap();
+        assert_eq!((out.revision, out.changed, out.replayed), (6, false, false));
+        assert!(
+            of_family(&writes, INFRA, 0x22).is_empty(),
+            "{op:?}: no revision bump"
+        );
+        assert_eq!(event_of(&writes).1, status as i32, "{op:?}");
+        assert_eq!(of_family(&writes, ADMIN_DOMAIN, 0x0B).len(), 1, "{op:?}");
+    }
+}
+
+/// S6.23 M9-2b DENY (nothing written for any): `"r0"` on a drain or remove, with no record and over one; a stale tag;
+/// no entry for the node (`ERR_CONCEALED_NOT_FOUND`); drain from DeclaredApi, DeclaredSeeded, Drained, Fenced or Removed
+/// and remove from Active, Joining, Draining or DeclaredSeeded (`DM_ILLEGAL_TRANSITION`); a declare of a Removed node
+/// (terminal). ALLOW: the matching tag on a movable state (the test above).
+#[test]
+fn s623_m9_2b_drain_and_remove_refuse_r0_absent_and_other_states() {
+    let ids = audit_ids();
+    for op in [AdminOp::Drain, AdminOp::Remove] {
+        assert_eq!(
+            World::new()
+                .apply_op(op, &declare(0, &ids))
+                .map_err(|e| e.code())
+                .map(drop),
+            Err(err::ERR_REVISION_CONFLICT),
+            "{op:?} r0 over no record"
+        );
+        let w = World::new().with_record(&two(running(N, MemberState::Active, 3)), 7);
+        for tag in [0, 6, 8] {
+            assert_eq!(
+                w.apply_op(op, &declare(tag, &ids))
+                    .map_err(|e| e.code())
+                    .map(drop),
+                Err(err::ERR_REVISION_CONFLICT),
+                "{op:?} r{tag}"
+            );
+        }
+        let absent = ClusterMembership {
+            members: vec![running(X, MemberState::Active, 2)],
+            ..two(Member::seeded(N))
+        };
+        assert_eq!(
+            World::new()
+                .with_record(&absent, 7)
+                .apply_op(op, &declare(7, &ids))
+                .map_err(|e| e.code())
+                .map(drop),
+            Err(err::ERR_CONCEALED_NOT_FOUND),
+            "{op:?} no entry"
+        );
+    }
+    let mut fenced = running(N, MemberState::Fenced, 3);
+    fenced.fenced_at_generation = 3;
+    let refused = |op: AdminOp, n: Member| {
+        World::new()
+            .with_record(&two(n), 7)
+            .apply_op(op, &declare(7, &ids))
+            .map_err(|e| e.code())
+            .map(drop)
+    };
+    for n in [
+        Member::declared_api(N),
+        Member::seeded(N),
+        running(N, MemberState::Drained, 3),
+        fenced,
+        running(N, MemberState::Removed, 3),
+    ] {
+        assert_eq!(
+            refused(AdminOp::Drain, n.clone()),
+            Err(dm::DM_ILLEGAL_TRANSITION),
+            "drain {n:?}"
+        );
+    }
+    for n in [
+        running(N, MemberState::Active, 3),
+        running(N, MemberState::Joining, 3),
+        running(N, MemberState::Draining, 3),
+        Member::seeded(N),
+    ] {
+        assert_eq!(
+            refused(AdminOp::Remove, n.clone()),
+            Err(dm::DM_ILLEGAL_TRANSITION),
+            "remove {n:?}"
+        );
+    }
+    assert_eq!(
+        refused(AdminOp::Declare, running(N, MemberState::Removed, 3)),
+        Err(dm::DM_ILLEGAL_TRANSITION),
+        "a Removed node is never declared again"
+    );
+}
+
+/// S6.23 M9-2b, the SEAM-11 guard (R28 (e)), counted over the record this transaction read locked. DENY: draining the
+/// only Active member is `DM_ILLEGAL_TRANSITION` with the detail "the last Active member", nothing written. ALLOW: with
+/// X Active as well it drains. The race, serialised as CP-019's pessimistic lock serialises it: two drains of the last
+/// two Active members under two keys, the second over the record the first committed, pass exactly once; the second is
+/// refused with the detail and writes nothing.
+#[test]
+fn s623_m9_2b_the_last_active_member_is_never_drained() {
+    let ids = audit_ids();
+    let lone = ClusterMembership {
+        members: vec![
+            running(X, MemberState::Joining, 2),
+            running(N, MemberState::Active, 3),
+        ],
+        ..two(Member::seeded(N))
+    };
+    let e = World::new()
+        .with_record(&lone, 7)
+        .apply_op(AdminOp::Drain, &declare(7, &ids))
+        .unwrap_err();
+    assert_eq!(e.code(), dm::DM_ILLEGAL_TRANSITION);
+    assert_eq!(membership_detail(&e), Some("the last Active member"));
+    // ALLOW: another Active member exists
+    let both = two(running(N, MemberState::Active, 3));
+    let w = World::new().with_record(&both, 7);
+    let (_, writes) = w.apply_op(AdminOp::Drain, &declare(7, &ids)).unwrap();
+    // the second drain (another key, so a fresh 0x0B slot) over the committed record: X is now the last Active member
+    let (after, rev) =
+        decode_cluster_membership(&w.rkey, &of_family(&writes, INFRA, 0x22)[0].1).unwrap();
+    let mut d = declare(rev, &ids);
+    d.node = NodeId::from_bytes(X).unwrap();
+    let e = World::new()
+        .with_record(&after, rev)
+        .apply_op(AdminOp::Drain, &d)
+        .unwrap_err();
+    assert_eq!(e.code(), dm::DM_ILLEGAL_TRANSITION);
+    assert_eq!(membership_detail(&e), Some("the last Active member"));
+}
+
+/// S6.23 M9-2b DENY: a declare's key reused on a drain (another operation: the agent's digest binds it, and the stored
+/// record names it) is `ERR_IDEMPOTENCY_KEY_REUSED` with nothing written, whatever digest it carries; a drain at the
+/// audit reserve's floor is `TEL_AUDIT_RESERVE_FULL`, the revision unchanged. ALLOW: the same drain at lag 921.
+#[test]
+fn s623_m9_2b_a_reused_key_or_a_full_reserve_writes_nothing() {
+    let ids = audit_ids();
+    let w = World::new();
+    let (_, writes) = w.apply(&declare(0, &ids)).unwrap();
+    let w = w.after(&writes);
+    for digest in [DIGEST, [0xD2; 32]] {
+        let mut d = declare(1, &ids);
+        d.binding_digest = digest;
+        assert_eq!(
+            w.apply_op(AdminOp::Drain, &d)
+                .map_err(|e| e.code())
+                .map(drop),
+            Err(err::ERR_IDEMPOTENCY_KEY_REUSED)
+        );
+    }
+    let rec = two(running(N, MemberState::Active, 3));
+    let at = |next_seq: u64| {
+        let mut w = World::new().with_record(&rec, 7);
+        w.head = Some(head_at(&w.hkey, next_seq));
+        w
+    };
+    assert!(at(922).apply_op(AdminOp::Drain, &declare(7, &ids)).is_ok());
+    let w = at(923);
+    let r = w.apply_op(AdminOp::Drain, &declare(7, &ids));
+    assert_eq!(
+        r.as_ref().map_err(|e| e.code()).map(drop),
+        Err(tel::TEL_AUDIT_RESERVE_FULL)
+    );
+    let w = w.after(&r.map(|(_, w)| w).unwrap_or_default());
+    let (_, rev) = decode_cluster_membership(&w.rkey, w.record.as_deref().unwrap()).unwrap();
+    assert_eq!(rev, 7, "0x22 revision unchanged");
+    assert!(w.idem.is_none());
+}
+
+/// S6.23 M9-2b (nv-stx's SEAM-03 condition 4a): Removed tombstones count toward the 256 members. DENY: a declare over a
+/// record of 256 entries, 200 of them tombstones, is `MD_BOUND_EXCEEDED` with a detail naming the 200 tombstones, never
+/// silent, nothing written. ALLOW: at 255 entries the declare appends.
+#[test]
+fn s623_m9_2b_tombstones_count_toward_the_member_bound() {
+    let ids = audit_ids();
+    let member = |i: usize| {
+        let mut b = [0x10; 16];
+        b[..8].copy_from_slice(&(u64::try_from(i).unwrap() + 1).to_be_bytes());
+        if i < 200 {
+            running(b, MemberState::Removed, 1)
+        } else {
+            Member::declared_api(b)
+        }
+    };
+    let full = ClusterMembership {
+        members: (0..MEMBERS_MAX).map(member).collect(),
+        ..two(Member::seeded(N))
+    };
+    let e = World::new()
+        .with_record(&full, 3)
+        .apply(&declare(3, &ids))
+        .unwrap_err();
+    assert_eq!(e.code(), md::MD_BOUND_EXCEEDED);
+    assert_eq!(
+        membership_detail(&e),
+        Some("the record holds 256 members, 200 of them Removed tombstones")
+    );
+    let mut room = full.clone();
+    room.members.pop();
+    assert!(
+        World::new()
+            .with_record(&room, 3)
+            .apply(&declare(3, &ids))
+            .is_ok()
     );
 }

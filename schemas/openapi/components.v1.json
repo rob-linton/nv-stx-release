@@ -2244,6 +2244,23 @@
         "description": "The declare's body (S6.23 M9-2): the empty object; the node is the path's",
         "properties": {}
       },
+      "MembershipDrainRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The drain's body (S6.23 M9-2b): exactly the empty object; the node is the path's",
+        "properties": {}
+      },
+      "MembershipMemberChanged": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A committed (or replayed) drain or remove (S6.23 M9-2b, API-B18): the node, the state the operation names (draining for a drain, removed for a remove) and the record's ETag after it (unchanged for a no-op). Only what a replay can answer byte for byte: no cluster epoch (GET reads the record)",
+        "required": ["node_id", "state", "etag"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["draining", "removed"] },
+          "etag": { "type": "string" }
+        }
+      },
       "MembershipDeclared": {
         "type": "object",
         "additionalProperties": false,

@@ -56,7 +56,7 @@ fn request(operation: &str, if_match: Option<u64>) -> DispatchRequest {
             id: CLUSTER.to_vec(),
         }],
         if_match,
-        body: if operation == OP_DECLARE {
+        body: if operation != OP_GET {
             BODY.as_bytes().to_vec()
         } else {
             Vec::new()
@@ -64,7 +64,7 @@ fn request(operation: &str, if_match: Option<u64>) -> DispatchRequest {
         deadline_unix_ms: 1_800_000_002_000,
         authority: Some(cluster()),
         principal: Some(principal(&[])),
-        idempotency: (operation == OP_DECLARE).then(|| dispatch::IdempotencyBinding {
+        idempotency: (operation != OP_GET).then(|| dispatch::IdempotencyBinding {
             key_fingerprint: FP.to_vec(),
             binding_digest: vec![0xd1; 32],
             actor_key_digest: vec![0xa7; 32],
@@ -312,4 +312,56 @@ fn s623_m9_2_a_declare_without_its_infrastructure_row_is_outcome_unknown() {
     let stale = dispatch::problem_response(err::ERR_REVISION_CONFLICT, &RID).unwrap();
     let fwd = Fwd::answering(Forwarded::Answered(stale.clone()));
     assert_eq!(route(&request(OP_DECLARE, Some(0)), &fwd), stale);
+}
+
+/// S6.23 M9-2b (R28) ALLOW: a system principal's drain and remove reach CP-019 as `metadata.cluster_membership.drain`
+/// and `.remove` with the caller's fields unchanged, and CP-019's 200 with the infrastructure row passes through. DENY
+/// (nothing forwarded): a tenant principal, no `If-Match`, no field 9. Outcome: a 2xx without the infrastructure row is
+/// `ERR_OUTCOME_UNKNOWN` reconciled by the key fingerprint; CP-019's 409 passes through unchanged.
+#[test]
+fn s623_m9_2b_drain_and_remove_forward_to_cp019_under_the_declare_rules() {
+    assert!(serves(OP_DRAIN) && serves(OP_REMOVE));
+    for (op, inner_op) in [(OP_DRAIN, INNER_DRAIN), (OP_REMOVE, INNER_REMOVE)] {
+        let fwd = Fwd::answering(Forwarded::Answered(ok(8, infra(5))));
+        let req = request(op, Some(7));
+        let r = route(&req, &fwd);
+        assert_eq!((r.status, r.etag_revision), (200, Some(8)), "{op}");
+        let inner = fwd.seen.borrow()[0].clone();
+        assert_eq!(inner.operation, inner_op);
+        assert_eq!(
+            (
+                inner.if_match,
+                &inner.idempotency,
+                inner.principal_state_generation
+            ),
+            (Some(7), &req.idempotency, PSG)
+        );
+
+        let fwd = Fwd::answering(Forwarded::NotSent);
+        let mut tenant = request(op, Some(7));
+        tenant.principal = Some(principal(&[0x61; 16]));
+        assert_eq!(detail_code(&route(&tenant, &fwd)), "AUZ_DENIED", "{op}");
+        let r = route(&request(op, None), &fwd);
+        assert_eq!(r.status, 428, "{op}");
+        let mut no_key = request(op, Some(7));
+        no_key.idempotency = None;
+        assert_eq!(
+            detail_code(&route(&no_key, &fwd)),
+            "ERR_MALFORMED_MESSAGE",
+            "{op}"
+        );
+        assert_eq!(fwd.sent(), 0, "{op}: nothing forwarded");
+
+        let fwd = Fwd::answering(Forwarded::Answered(ok(8, Vec::new())));
+        let r = route(&request(op, Some(7)), &fwd);
+        assert_eq!(detail_code(&r), "ERR_OUTCOME_UNKNOWN", "{op}");
+        let illegal = dispatch::problem_response_detailed(
+            nv_stx_errors::dm::DM_ILLEGAL_TRANSITION,
+            &RID,
+            "the last Active member",
+        )
+        .unwrap();
+        let fwd = Fwd::answering(Forwarded::Answered(illegal.clone()));
+        assert_eq!(route(&request(op, Some(7)), &fwd), illegal, "{op}");
+    }
 }

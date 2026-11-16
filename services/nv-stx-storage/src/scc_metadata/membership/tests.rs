@@ -72,7 +72,12 @@ fn s623_m9_2_the_allowlist_names_the_membership_operations_for_cp023_only() {
         provider: name.into(),
         release_digest: [0xc2; 32],
     };
-    for op in [OP_MEMBERSHIP_GET, OP_MEMBERSHIP_DECLARE] {
+    for op in [
+        OP_MEMBERSHIP_GET,
+        OP_MEMBERSHIP_DECLARE,
+        OP_MEMBERSHIP_DRAIN,
+        OP_MEMBERSHIP_REMOVE,
+    ] {
         assert!(allowed(&provider("cp-023"), op), "{op}");
         assert!(!allowed(&provider("cp-005"), op), "{op}");
         assert!(!allowed(&Origin::Host, op), "{op}");
@@ -83,10 +88,60 @@ fn s623_m9_2_the_allowlist_names_the_membership_operations_for_cp023_only() {
         };
         assert!(!allowed(&other_method, op), "{op}");
     }
+    // no other membership operation is reachable (the release is CP-019's own, never dispatched)
     assert!(!allowed(
         &provider("cp-023"),
-        "metadata.cluster_membership.drain"
+        "metadata.cluster_membership.release"
     ));
+}
+
+/// S6.23 M9-2b: a drain's and a remove's 200 carry the same infrastructure `AuditRef` and a `MembershipMemberChanged`
+/// body whose state the operation fixes (`draining`, `removed`), the same bytes on a replay. A refusal CP-019 gave a
+/// detail (R28 (e)) renders it as the problem's `detail` with its registered code and status (409
+/// `DM_ILLEGAL_TRANSITION`); without one the registered message stays.
+#[test]
+fn s623_m9_2b_the_drain_and_remove_answers_name_their_state_and_detail() {
+    let commit = nv_stx_types::id::CommitId::from_bytes([0x13; 16]).unwrap();
+    let d = |replayed| MemberDeclared {
+        revision: 8,
+        audit_event_id: [0xae; 16],
+        audit_seq: 9,
+        replayed,
+        changed: !replayed,
+    };
+    for (op, state) in [(AdminOp::Drain, "draining"), (AdminOp::Remove, "removed")] {
+        let fresh = declare_answer(op, Ok(d(false)), &node(), &RID, commit);
+        assert_eq!((fresh.status, fresh.etag_revision), (200, Some(8)));
+        assert_eq!(dispatch::check_system_audit(&fresh), Ok(()));
+        let body: serde_json::Value = serde_json::from_slice(&fresh.body).unwrap();
+        assert_eq!(body["state"], state);
+        assert_eq!(body["etag"], "\"r8\"");
+        assert_eq!(
+            declare_answer(op, Ok(d(true)), &node(), &RID, commit),
+            fresh
+        );
+    }
+    let last = nv_stx_errors::NvStxError::builder(nv_stx_errors::dm::DM_ILLEGAL_TRANSITION)
+        .source(
+            nv_stx_cp_019_tikv_metadata::authority::membership_declare::MembershipDetail(
+                "the last Active member".into(),
+            ),
+        )
+        .build();
+    let refused = declare_answer(AdminOp::Drain, Err(last), &node(), &RID, commit);
+    assert_eq!(refused.status, 409);
+    let p: serde_json::Value = serde_json::from_slice(&refused.body).unwrap();
+    assert_eq!(p["detail_code"], "DM_ILLEGAL_TRANSITION");
+    assert_eq!(p["detail"], "the last Active member");
+    let plain = declare_answer(
+        AdminOp::Drain,
+        Err(nv_stx_errors::NvStxError::builder(nv_stx_errors::dm::DM_ILLEGAL_TRANSITION).build()),
+        &node(),
+        &RID,
+        commit,
+    );
+    let p: serde_json::Value = serde_json::from_slice(&plain.body).unwrap();
+    assert_ne!(p["detail"], "the last Active member");
 }
 
 /// ALLOW: the declare's request as CP-023 forwards it. DENY: another cluster, a tenant chain, two scopes, no If-Match,
@@ -170,7 +225,7 @@ fn s623_m9_2_the_declare_answer_carries_its_infrastructure_audit_ref() {
         replayed,
         changed: !replayed,
     };
-    let fresh = declare_answer(Ok(d(false)), &node(), &RID, commit);
+    let fresh = declare_answer(AdminOp::Declare, Ok(d(false)), &node(), &RID, commit);
     assert_eq!(fresh.status, 200);
     assert_eq!(fresh.etag_revision, Some(4));
     assert_eq!(dispatch::check_system_audit(&fresh), Ok(()));
@@ -178,10 +233,11 @@ fn s623_m9_2_the_declare_answer_carries_its_infrastructure_audit_ref() {
     assert_eq!(body["node_id"], node().to_text());
     assert_eq!(body["state"], "declared_api");
     assert_eq!(body["etag"], "\"r4\"");
-    let replay = declare_answer(Ok(d(true)), &node(), &RID, commit);
+    let replay = declare_answer(AdminOp::Declare, Ok(d(true)), &node(), &RID, commit);
     assert_eq!(replay, fresh);
 
     let ambiguous = declare_answer(
+        AdminOp::Declare,
         Err(
             nv_stx_errors::NvStxError::builder(nv_stx_errors::md::MD_AMBIGUOUS_COMMIT)
                 .reconcile(nv_stx_errors::ReconcileRef::Commit {
@@ -197,6 +253,7 @@ fn s623_m9_2_the_declare_answer_carries_its_infrastructure_audit_ref() {
     assert_eq!(p["reconcile"]["id"], commit.to_text());
     assert!(ambiguous.audit_ref.is_empty());
     let stale = declare_answer(
+        AdminOp::Declare,
         Err(nv_stx_errors::NvStxError::builder(err::ERR_REVISION_CONFLICT).build()),
         &node(),
         &RID,
@@ -229,6 +286,26 @@ fn s623_m9_2_the_membership_view_renders_each_member() {
     assert_eq!(v["members"][0]["instance_generation"], "7");
     assert_eq!(v["members"][1]["state"], "declared_api");
     assert_eq!(v["members"][0]["node_id"], node().to_text());
+    // S6.23 M9-2b (R28 (d)): the node's own Drained, and an administrator's Draining and Removed, show by name
+    for (s, name) in [
+        (MemberState::Draining, "draining"),
+        (MemberState::Drained, "drained"),
+        (MemberState::Removed, "removed"),
+    ] {
+        let mut m = Member::declared_api(NODE);
+        m.state = s as i32;
+        m.instance_generation = 7;
+        m.protocol = 1;
+        let r = ClusterMembership {
+            cluster_epoch: 3,
+            protocol_floor: 1,
+            members: vec![m],
+            ..Default::default()
+        };
+        let v: serde_json::Value =
+            serde_json::from_slice(&view_body(Some(&(r, 6))).unwrap()).unwrap();
+        assert_eq!(v["members"][0]["state"], name);
+    }
 
     let mut bad = Member::declared_api(NODE);
     bad.state = 0;

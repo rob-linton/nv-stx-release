@@ -18,6 +18,11 @@
 //!   `PUT /v1/system/membership/members/{node_id}`, run only by CP-019's `declare_cluster_member`, adds the node as
 //!   [`MemberState::DeclaredApi`] (creating the record when there is none); no other entry and no cluster-wide field
 //!   moves.
+//! - **Drain and remove** ([`drained_record`], [`removed_record`], S6.23 M9-2b): the administrator's
+//!   `POST .../members/{node_id}/drain` moves an Active or Joining entry to Draining with the cluster epoch + 1 (never
+//!   the last Active member); `DELETE .../members/{node_id}` moves a Drained, Fenced or DeclaredApi entry to a Removed
+//!   tombstone (kept: it counts toward [`MEMBERS_MAX`]), epoch unchanged. Removed is terminal for a NodeId. The node
+//!   itself then moves Draining -> Drained ([`check_own_change`]).
 //!
 //! Access: CP-019's `cluster_membership` / `put_cluster_membership`. The body has no `Record` impl, so
 //! no tenant or namespace scope reaches the family. Encoding and decoding go through [`encode_cluster_membership`] /
@@ -282,12 +287,15 @@ fn by_node(r: &ClusterMembership) -> BTreeMap<&[u8], &Member> {
 /// M8, the own-entry write rule (security): whether `writer` may replace `old` (`None`: the record is created) with
 /// `new`. CP-019's put runs it inside the CAS transaction, on the stored record it read.
 ///
-/// - Creation: every member but the writer is Declared-seeded; the writer's own entry, if present, is Declared-seeded
-///   or one of its own states ([`MemberState::own`]).
+/// - Creation: every member but the writer is Declared-seeded; the writer's own entry, if present, is Declared-seeded,
+///   Joining or Active.
 /// - Update: `cluster_epoch`, `protocol_floor` and `created_on_empty` are unchanged; every entry but the writer's is
 ///   present in both and byte-equal; the writer may add its entry or change it, to an own state only, never from
 ///   Removed, from Fenced only to Joining above the fenced entry's `instance_generation` (S6.23 M6a rejoin), never
 ///   removing it, and never lowering its `instance_generation`.
+/// - S6.23 M9-2b (the SEAM-03 owner's condition 2): only an administrator drains. The writer writes Draining only over
+///   its own Draining entry (a restart, at the same or a higher generation), Drained only over Draining or Drained,
+///   and never Joining or Active over Draining or Drained.
 ///
 /// # Errors
 /// `MD_SCOPE_VIOLATION` naming the rule broken (nothing is written).
@@ -304,7 +312,10 @@ pub fn check_own_change(
     let Some(old) = old else {
         for m in &new.members {
             if m.node.as_slice() == writer {
-                if !(own_ok(m) || m.member_state() == MemberState::DeclaredSeeded) {
+                if !matches!(
+                    m.member_state(),
+                    MemberState::DeclaredSeeded | MemberState::Joining | MemberState::Active
+                ) {
                     return Err(deny("the creator's own entry in a state it may not write"));
                 }
             } else if m.member_state() != MemberState::DeclaredSeeded {
@@ -366,7 +377,24 @@ pub fn check_own_change(
             return Err(deny("the writer lowered its own generation"));
         }
     }
-    Ok(())
+    // SEAM-03 INV-MD-16: (S6.23 M9-2b) a drain is the administrator's, with its epoch bump; the node only keeps it
+    // across a restart and finishes it, never starts or undoes it
+    let was_state = was.map(|m| m.member_state());
+    let draining = |s: Option<MemberState>| s == Some(MemberState::Draining);
+    let drained_or_draining =
+        |s: Option<MemberState>| matches!(s, Some(MemberState::Draining | MemberState::Drained));
+    match now.member_state() {
+        MemberState::Draining if !draining(was_state) => Err(deny(
+            "the writer wrote Draining over an entry that is not Draining",
+        )),
+        MemberState::Drained if !drained_or_draining(was_state) => Err(deny(
+            "the writer wrote Drained over an entry that is not Draining or Drained",
+        )),
+        MemberState::Joining | MemberState::Active if drained_or_draining(was_state) => Err(deny(
+            "the writer wrote Joining or Active over its Draining or Drained entry",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// A state whose member may hold a one-sync ack, and so may be released (S6.23 M6a): Joining, Active, Draining or
@@ -443,16 +471,32 @@ pub fn check_release(
     Ok(())
 }
 
-/// S6.23 M9-2: what a management declare of `node` does to `old` (`None`: no record yet).
+/// S6.23 M9-2b: the management operation on one node's entry (the registry rows `system.membership.members.declare`,
+/// `.drain` and `.remove`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AdminOp {
+    /// Add the node as [`MemberState::DeclaredApi`] ([`declared_record`]).
+    Declare,
+    /// Move the node's Active or Joining entry to Draining ([`drained_record`]).
+    Drain,
+    /// Move the node's Drained, Fenced or DeclaredApi entry to a Removed tombstone ([`removed_record`]).
+    Remove,
+}
+
+/// S6.23 M9-2 (M9-2b: every [`AdminOp`]): what a management operation on `node` does to `old` (`None`: no record yet).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DeclareStep {
-    /// The record to write: `old` with `node` appended as [`MemberState::DeclaredApi`], or, with no record, a new one
-    /// (cluster epoch 1, protocol floor 1, not created on empty) holding only `node`.
+pub enum AdminStep {
+    /// The record to write ([`declared_record`], [`drained_record`], [`removed_record`]).
     Write(ClusterMembership),
-    /// `node` is already DeclaredApi: nothing changes.
+    /// `node` is already in the operation's target state: nothing changes.
     Unchanged,
-    /// `node` has an entry in this other state: declaring it would move that entry, which is refused.
+    /// `node` has an entry in this other state, from which the operation does not move it: refused.
     OtherState(MemberState),
+    /// Drain and remove: there is no record, or no entry for `node` (a declare never answers it).
+    Absent,
+    /// Drain (the SEAM-11 guard, R28 (e)): `node` is the record's last Active member, so draining it would leave the
+    /// cluster with none: refused.
+    LastActive,
 }
 
 impl Member {
@@ -466,12 +510,13 @@ impl Member {
     }
 }
 
-/// S6.23 M9-2 (pure): the declare of `node` over `old` ([`DeclareStep`]). The cluster epoch is unchanged: a
-/// DeclaredApi member never ran, so it changes no allocation eligibility (M8).
+/// S6.23 M9-2 (pure): the declare of `node` over `old` ([`AdminStep`]). The cluster epoch is unchanged: a
+/// DeclaredApi member never ran, so it changes no allocation eligibility (M8). A Removed node is `OtherState`: a
+/// NodeId is never declared again (SEAM-11 §3.19: a new card gets a new NodeId).
 #[must_use]
-pub fn declared_record(old: Option<&ClusterMembership>, node: &[u8; 16]) -> DeclareStep {
+pub fn declared_record(old: Option<&ClusterMembership>, node: &[u8; 16]) -> AdminStep {
     let Some(old) = old else {
-        return DeclareStep::Write(ClusterMembership {
+        return AdminStep::Write(ClusterMembership {
             cluster_epoch: 1,
             protocol_floor: 1,
             created_on_empty: false,
@@ -479,64 +524,112 @@ pub fn declared_record(old: Option<&ClusterMembership>, node: &[u8; 16]) -> Decl
         });
     };
     match old.member(node).map(Member::member_state) {
-        Some(MemberState::DeclaredApi) => DeclareStep::Unchanged,
-        Some(s) => DeclareStep::OtherState(s),
+        Some(MemberState::DeclaredApi) => AdminStep::Unchanged,
+        Some(s) => AdminStep::OtherState(s),
         None => {
             let mut next = old.clone();
             next.members.push(Member::declared_api(*node));
-            DeclareStep::Write(next)
+            AdminStep::Write(next)
         }
     }
 }
 
-/// S6.23 M9-2, M8's management rule (security): whether a cluster administrator may replace `old` (`None`: the record
-/// is created) with `new`. CP-019's declare runs it inside its pessimistic transaction, on the stored record it read
-/// locked. The management API may only add DeclaredApi entries (drain and remove come later):
-///
-/// - Creation: cluster epoch 1, protocol floor 1, not created on empty, and every member DeclaredApi.
-/// - Update: `cluster_epoch`, `protocol_floor` and `created_on_empty` unchanged; every entry of `old` present in `new`
-///   and byte-equal (no other entry's state or generation moves); every added entry DeclaredApi.
+/// S6.23 M9-2b (pure): the drain of `node` over `old`. From Active or Joining (both may hold acks): `old` with the
+/// node's entry Draining (generation and protocol kept) and the cluster epoch + 1 (M8: a drain changes allocation
+/// eligibility). Draining is `Unchanged`; no record or no entry is `Absent`; the record's only Active member is
+/// `LastActive`; any other state (DeclaredApi, DeclaredSeeded, Drained, Fenced, Removed), or an epoch at its maximum,
+/// is `OtherState`.
+#[must_use]
+pub fn drained_record(old: Option<&ClusterMembership>, node: &[u8; 16]) -> AdminStep {
+    let Some(old) = old else {
+        return AdminStep::Absent;
+    };
+    let Some(state) = old.member(node).map(Member::member_state) else {
+        return AdminStep::Absent;
+    };
+    match state {
+        MemberState::Draining => return AdminStep::Unchanged,
+        MemberState::Active | MemberState::Joining => {}
+        s => return AdminStep::OtherState(s),
+    }
+    // SEAM-11 INV-TOP-15: (R28 (e)) the cluster keeps an Active member: its last one is never drained
+    let other_active = old
+        .members
+        .iter()
+        .any(|m| m.node.as_slice() != node.as_slice() && m.member_state() == MemberState::Active);
+    if state == MemberState::Active && !other_active {
+        return AdminStep::LastActive;
+    }
+    let Some(epoch) = old.cluster_epoch.checked_add(1) else {
+        return AdminStep::OtherState(state);
+    };
+    let mut next = old.clone();
+    next.cluster_epoch = epoch;
+    if let Some(m) = next.members.iter_mut().find(|m| m.node.as_slice() == node) {
+        m.state = MemberState::Draining as i32;
+    }
+    AdminStep::Write(next)
+}
+
+/// S6.23 M9-2b (pure): the remove of `node` over `old`. From Drained, Fenced or DeclaredApi: `old` with the node's
+/// entry a Removed tombstone (generation and protocol kept, `fenced_at_generation` 0: the body rule), the cluster
+/// epoch unchanged (eligibility already changed at Draining or Fenced; a DeclaredApi entry never had any). Removed is
+/// `Unchanged`; no record or no entry is `Absent`; Active, Joining, Draining and DeclaredSeeded (UNKNOWN: it may be a
+/// process from before the protocol) are `OtherState`.
+#[must_use]
+pub fn removed_record(old: Option<&ClusterMembership>, node: &[u8; 16]) -> AdminStep {
+    let Some(old) = old else {
+        return AdminStep::Absent;
+    };
+    match old.member(node).map(Member::member_state) {
+        None => AdminStep::Absent,
+        Some(MemberState::Removed) => AdminStep::Unchanged,
+        Some(MemberState::Drained | MemberState::Fenced | MemberState::DeclaredApi) => {
+            let mut next = old.clone();
+            if let Some(m) = next.members.iter_mut().find(|m| m.node.as_slice() == node) {
+                m.state = MemberState::Removed as i32;
+                m.fenced_at_generation = 0;
+            }
+            AdminStep::Write(next)
+        }
+        Some(s) => AdminStep::OtherState(s),
+    }
+}
+
+/// S6.23 M9-2b: the step of `op` on `node` over `old` ([`declared_record`], [`drained_record`], [`removed_record`]).
+#[must_use]
+pub fn admin_record(op: AdminOp, old: Option<&ClusterMembership>, node: &[u8; 16]) -> AdminStep {
+    match op {
+        AdminOp::Declare => declared_record(old, node),
+        AdminOp::Drain => drained_record(old, node),
+        AdminOp::Remove => removed_record(old, node),
+    }
+}
+
+/// S6.23 M9-2, M8's management rule (security; M9-2b: op-exact): whether a cluster administrator's `op` on `node` may
+/// replace `old` (`None`: the record is created) with `new`. CP-019 runs it inside its pessimistic transaction, on the
+/// stored record it read locked. `new` must be exactly, byte for byte, the record [`admin_record`] writes for `op` on
+/// `node` over `old` (as [`check_release`] checks against [`released_record`]): no other entry, generation or
+/// cluster-wide field moves, the epoch moves by exactly the operation's step, and nothing is written where the step is
+/// not a write.
 ///
 /// # Errors
 /// `MD_SCOPE_VIOLATION` naming the rule broken (nothing is written).
 pub fn check_admin_change(
     old: Option<&ClusterMembership>,
     new: &ClusterMembership,
+    op: AdminOp,
+    node: &[u8; 16],
 ) -> Result<(), MdCodecError> {
-    let deny = MdCodecError::ScopeViolation;
-    let declared_api = |m: &Member| {
-        m.member_state() == MemberState::DeclaredApi
-            && m.instance_generation == 0
-            && m.protocol == 0
-            && m.fenced_at_generation == 0
-    };
-    let Some(old) = old else {
-        if new.cluster_epoch != 1 || new.protocol_floor != 1 || new.created_on_empty {
-            return Err(deny("a record created with other cluster-wide fields"));
-        }
-        if !new.members.iter().all(declared_api) {
-            return Err(deny("a record created with a member not DeclaredApi"));
-        }
-        return Ok(());
-    };
-    if old.cluster_epoch != new.cluster_epoch
-        || old.protocol_floor != new.protocol_floor
-        || old.created_on_empty != new.created_on_empty
-    {
-        return Err(deny("a cluster-wide field changed"));
+    match admin_record(op, old, node) {
+        AdminStep::Write(w) if w == *new => Ok(()),
+        AdminStep::Write(_) => Err(MdCodecError::ScopeViolation(
+            "a management change other than its operation's one step on its node",
+        )),
+        _ => Err(MdCodecError::ScopeViolation(
+            "a management write where its operation changes nothing",
+        )),
     }
-    let (before, after) = (by_node(old), by_node(new));
-    for (node, m) in &before {
-        if after.get(node) != Some(m) {
-            return Err(deny("another member's entry changed or removed"));
-        }
-    }
-    for (node, m) in &after {
-        if !before.contains_key(node) && !declared_api(m) {
-            return Err(deny("a member added in a state other than DeclaredApi"));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -630,6 +723,11 @@ mod tests {
                 r.members[1].state = MemberState::Fenced as i32;
                 r.members[1].fenced_at_generation = 4;
             },
+            // S6.23 M9-2b (the SEAM-03 owner's condition 1b): a Removed tombstone names no fence
+            |r| {
+                r.members[1].state = MemberState::Removed as i32;
+                r.members[1].fenced_at_generation = 1;
+            },
         ] {
             let mut r = ok.clone();
             edit(&mut r);
@@ -649,6 +747,27 @@ mod tests {
             })
             .collect();
         assert!(encode_body(&full).is_ok());
+        // S6.23 M9-2b, condition 1b on the stored value: a Removed tombstone with a fence is refused by the writer, and
+        // the same bytes (built past the writer) by the reader, MD_VALUE_MALFORMED; with no fence it round-trips
+        let mut tomb = ok.clone();
+        tomb.members[1].state = MemberState::Removed as i32;
+        let v = encode_cluster_membership(&key, &tomb, 6).unwrap();
+        assert_eq!(
+            decode_cluster_membership(&key, &v).unwrap(),
+            (tomb.clone(), 6)
+        );
+        tomb.members[1].fenced_at_generation = 2;
+        assert!(matches!(
+            encode_cluster_membership(&key, &tomb, 6),
+            Err(MdCodecError::ValueMalformed(_))
+        ));
+        let (kh, _) = read_header(&key).unwrap();
+        let header = decode_value(&kh, &v, &[]).unwrap().header;
+        let forged = encode_value(&kh, &header, &prost::Message::encode_to_vec(&tomb)).unwrap();
+        assert!(matches!(
+            decode_cluster_membership(&key, &forged),
+            Err(MdCodecError::ValueMalformed(_))
+        ));
         // DENY (R4): an unknown field is refused, never stripped
         let mut bytes = encode_body(&ok).unwrap();
         bytes.extend_from_slice(&[0x28, 0x01]);
@@ -763,21 +882,39 @@ mod tests {
         let mut added = created.clone();
         added.members.push(joining(Z, 1));
         assert!(check_own_change(Some(&created), &added, &Z).is_ok());
-        // X's restart: the next generation, a newer protocol, Active, Draining, Drained, Joining again
+        // X's restart: the next generation, a newer protocol, Active, Joining again
         let mut next = created.clone();
         next.members[0] = joining(X, 2);
         next.members[0].protocol = 2;
         assert!(check_own_change(Some(&created), &next, &X).is_ok());
-        for s in [
-            MemberState::Active,
-            MemberState::Draining,
-            MemberState::Drained,
-            MemberState::Joining,
-        ] {
+        for s in [MemberState::Active, MemberState::Joining] {
             let mut moved = next.clone();
             moved.members[0].state = s as i32;
             assert!(check_own_change(Some(&next), &moved, &X).is_ok(), "{s:?}");
         }
+        // S6.23 M9-2b: over an administrator's Draining, X keeps Draining across a restart (same or a higher
+        // generation) and finishes it Drained; over Drained, it keeps Drained at a higher generation
+        let mut draining = next.clone();
+        draining.members[0].state = MemberState::Draining as i32;
+        for (state, generation) in [
+            (MemberState::Draining, 2),
+            (MemberState::Draining, 3),
+            (MemberState::Drained, 2),
+            (MemberState::Drained, 4),
+        ] {
+            let mut moved = draining.clone();
+            moved.members[0].state = state as i32;
+            moved.members[0].instance_generation = generation;
+            assert!(
+                check_own_change(Some(&draining), &moved, &X).is_ok(),
+                "{state:?} {generation}"
+            );
+        }
+        let mut drained = draining.clone();
+        drained.members[0].state = MemberState::Drained as i32;
+        let mut restarted = drained.clone();
+        restarted.members[0].instance_generation = 3;
+        assert!(check_own_change(Some(&drained), &restarted, &X).is_ok());
         assert!(check_own_change(Some(&next), &next, &Y).is_ok());
         // S6.23 M6a: a released member rejoins Joining at a new generation (a never-booted seed's fence names 0)
         let mut fenced = next.clone();
@@ -892,7 +1029,7 @@ mod tests {
     /// rules.
     #[test]
     fn s623_m9_2_a_declare_adds_one_declared_api_entry() {
-        let DeclareStep::Write(created) = declared_record(None, &Z) else {
+        let AdminStep::Write(created) = declared_record(None, &Z) else {
             panic!("no record: a write")
         };
         assert_eq!(
@@ -904,7 +1041,7 @@ mod tests {
                 members: vec![Member::declared_api(Z)],
             }
         );
-        check_admin_change(None, &created).unwrap();
+        check_admin_change(None, &created, AdminOp::Declare, &Z).unwrap();
         created.check().unwrap();
         let old = ClusterMembership {
             cluster_epoch: 3,
@@ -912,7 +1049,7 @@ mod tests {
             created_on_empty: true,
             members: vec![joining(X, 1), Member::seeded(Y)],
         };
-        let DeclareStep::Write(next) = declared_record(Some(&old), &Z) else {
+        let AdminStep::Write(next) = declared_record(Some(&old), &Z) else {
             panic!("an absent node: a write")
         };
         assert_eq!(next.members.len(), 3);
@@ -926,15 +1063,15 @@ mod tests {
             ),
             (3, 1, true)
         );
-        check_admin_change(Some(&old), &next).unwrap();
-        assert_eq!(declared_record(Some(&next), &Z), DeclareStep::Unchanged);
+        check_admin_change(Some(&old), &next, AdminOp::Declare, &Z).unwrap();
+        assert_eq!(declared_record(Some(&next), &Z), AdminStep::Unchanged);
         assert_eq!(
             declared_record(Some(&old), &X),
-            DeclareStep::OtherState(MemberState::Joining)
+            AdminStep::OtherState(MemberState::Joining)
         );
         assert_eq!(
             declared_record(Some(&old), &Y),
-            DeclareStep::OtherState(MemberState::DeclaredSeeded)
+            AdminStep::OtherState(MemberState::DeclaredSeeded)
         );
     }
 
@@ -946,7 +1083,7 @@ mod tests {
     fn s623_m9_2_the_admin_rule_adds_declared_api_entries_only() {
         let admin_denied = |old: Option<&ClusterMembership>, new: &ClusterMembership| {
             matches!(
-                check_admin_change(old, new),
+                check_admin_change(old, new, AdminOp::Declare, &Z),
                 Err(MdCodecError::ScopeViolation(_))
             )
         };
@@ -1010,7 +1147,11 @@ mod tests {
         // PRESERVE: the one admitted shape
         let mut ok = old.clone();
         ok.members.push(Member::declared_api(Z));
-        assert!(check_admin_change(Some(&old), &ok).is_ok());
+        assert!(check_admin_change(Some(&old), &ok, AdminOp::Declare, &Z).is_ok());
+        // DENY (M9-2b, op-exact): the same declare named as another node, or as a drain or remove
+        assert!(admin_denied_as(Some(&old), &ok, AdminOp::Declare, X));
+        assert!(admin_denied_as(Some(&old), &ok, AdminOp::Drain, Z));
+        assert!(admin_denied_as(Some(&old), &ok, AdminOp::Remove, Z));
         // DENY: a node declaring itself DeclaredApi through its own-entry write (M8: not an own state)
         assert!(denied(Some(&old), &ok, Z));
         assert!(denied(
@@ -1018,5 +1159,251 @@ mod tests {
             &created(1, 1, false, Member::declared_api(Z)),
             Z
         ));
+    }
+
+    fn admin_denied_as(
+        old: Option<&ClusterMembership>,
+        new: &ClusterMembership,
+        op: AdminOp,
+        node: [u8; 16],
+    ) -> bool {
+        matches!(
+            check_admin_change(old, new, op, &node),
+            Err(MdCodecError::ScopeViolation(_))
+        )
+    }
+
+    fn in_state(m: Member, s: MemberState) -> Member {
+        Member {
+            state: s as i32,
+            ..m
+        }
+    }
+
+    /// S6.23 M9-2b ALLOW (CT-MD-04 style): a drain moves an Active or Joining entry to Draining (generation and
+    /// protocol kept) with the epoch + 1 and nothing else; a remove moves a Drained, Fenced (its fence zeroed) or
+    /// DeclaredApi entry to Removed with the epoch unchanged; each write passes [`check_admin_change`] for its own op
+    /// and node and the body rules. No-ops: Draining on drain and Removed on remove are `Unchanged`.
+    #[test]
+    fn s623_m9_2b_drain_and_remove_move_one_entry() {
+        let active_x = in_state(joining(X, 2), MemberState::Active);
+        for y in [in_state(joining(Y, 4), MemberState::Active), joining(Y, 4)] {
+            let old = ClusterMembership {
+                cluster_epoch: 5,
+                protocol_floor: 1,
+                created_on_empty: false,
+                members: vec![active_x.clone(), y.clone(), Member::declared_api(Z)],
+            };
+            let AdminStep::Write(new) = drained_record(Some(&old), &Y) else {
+                panic!("drain of {y:?}: a write")
+            };
+            assert_eq!(new.cluster_epoch, 6);
+            assert_eq!(new.members[1], in_state(y.clone(), MemberState::Draining));
+            assert_eq!(new.members[0], old.members[0]);
+            assert_eq!(new.members[2], old.members[2]);
+            check_admin_change(Some(&old), &new, AdminOp::Drain, &Y).unwrap();
+            new.check().unwrap();
+            assert_eq!(drained_record(Some(&new), &Y), AdminStep::Unchanged);
+        }
+        let mut fenced = in_state(joining(Y, 4), MemberState::Fenced);
+        fenced.fenced_at_generation = 3;
+        for y in [
+            in_state(joining(Y, 4), MemberState::Drained),
+            fenced,
+            Member::declared_api(Y),
+        ] {
+            let old = record(vec![active_x.clone(), y.clone()]);
+            let AdminStep::Write(new) = removed_record(Some(&old), &Y) else {
+                panic!("remove of {y:?}: a write")
+            };
+            assert_eq!(new.cluster_epoch, old.cluster_epoch);
+            let mut want = in_state(y.clone(), MemberState::Removed);
+            want.fenced_at_generation = 0;
+            assert_eq!(new.members[1], want);
+            assert_eq!(new.members[0], old.members[0]);
+            check_admin_change(Some(&old), &new, AdminOp::Remove, &Y).unwrap();
+            new.check().unwrap();
+            assert_eq!(removed_record(Some(&new), &Y), AdminStep::Unchanged);
+        }
+    }
+
+    /// S6.23 M9-2b DENY: drain refuses DeclaredApi, DeclaredSeeded, Drained, Fenced and Removed (`OtherState`); remove
+    /// refuses Active, Joining, Draining and DeclaredSeeded; both answer `Absent` for no record or no entry; and a
+    /// declare of a Removed node is `OtherState` (Removed is terminal). Nothing is a write, so [`check_admin_change`]
+    /// refuses any `new` for them.
+    #[test]
+    fn s623_m9_2b_drain_and_remove_refuse_the_other_states() {
+        let base = |y: Member| {
+            record(vec![
+                in_state(joining(X, 2), MemberState::Active),
+                y,
+                in_state(joining(Z, 1), MemberState::Active),
+            ])
+        };
+        let mut fenced = in_state(joining(Y, 4), MemberState::Fenced);
+        fenced.fenced_at_generation = 4;
+        for y in [
+            Member::declared_api(Y),
+            Member::seeded(Y),
+            in_state(joining(Y, 4), MemberState::Drained),
+            fenced,
+            in_state(joining(Y, 4), MemberState::Removed),
+        ] {
+            let old = base(y.clone());
+            assert_eq!(
+                drained_record(Some(&old), &Y),
+                AdminStep::OtherState(y.member_state()),
+                "drain of {y:?}"
+            );
+            let mut forced = old.clone();
+            forced.members[1].state = MemberState::Draining as i32;
+            forced.cluster_epoch += 1;
+            assert!(admin_denied_as(Some(&old), &forced, AdminOp::Drain, Y));
+        }
+        for y in [
+            in_state(joining(Y, 4), MemberState::Active),
+            joining(Y, 4),
+            in_state(joining(Y, 4), MemberState::Draining),
+            Member::seeded(Y),
+        ] {
+            let old = base(y.clone());
+            assert_eq!(
+                removed_record(Some(&old), &Y),
+                AdminStep::OtherState(y.member_state()),
+                "remove of {y:?}"
+            );
+            let mut forced = old.clone();
+            forced.members[1].state = MemberState::Removed as i32;
+            assert!(admin_denied_as(Some(&old), &forced, AdminOp::Remove, Y));
+        }
+        let old = base(joining(Y, 4));
+        let other = [0x77; 16];
+        for op in [AdminOp::Drain, AdminOp::Remove] {
+            assert_eq!(admin_record(op, None, &Y), AdminStep::Absent, "{op:?}");
+            assert_eq!(
+                admin_record(op, Some(&old), &other),
+                AdminStep::Absent,
+                "{op:?}"
+            );
+        }
+        let removed = base(in_state(joining(Y, 4), MemberState::Removed));
+        assert_eq!(
+            declared_record(Some(&removed), &Y),
+            AdminStep::OtherState(MemberState::Removed)
+        );
+    }
+
+    /// S6.23 M9-2b DENY (CT-MD-04 style, security): a hand-built `new` that is not the operation's one step is
+    /// `MD_SCOPE_VIOLATION`: a drain that also moves another entry, moves the epoch by 2 or by 0, or changes the
+    /// drained entry's generation; a remove that bumps the epoch, keeps a fence or moves another entry.
+    #[test]
+    fn s623_m9_2b_a_hand_built_change_beyond_the_step_is_refused() {
+        let old = record(vec![
+            in_state(joining(X, 2), MemberState::Active),
+            in_state(joining(Y, 4), MemberState::Active),
+            joining(Z, 1),
+        ]);
+        let AdminStep::Write(ok) = drained_record(Some(&old), &Y) else {
+            panic!("a write")
+        };
+        let mut cases = Vec::new();
+        let mut c = ok.clone();
+        c.members[2].state = MemberState::Active as i32;
+        cases.push(("another entry", c));
+        let mut c = ok.clone();
+        c.cluster_epoch += 1;
+        cases.push(("epoch + 2", c));
+        let mut c = ok.clone();
+        c.cluster_epoch = old.cluster_epoch;
+        cases.push(("epoch + 0", c));
+        let mut c = ok.clone();
+        c.members[1].instance_generation = 5;
+        cases.push(("drained entry's generation", c));
+        let mut c = ok.clone();
+        c.members[0].state = MemberState::Draining as i32;
+        cases.push(("a second drain", c));
+        for (what, new) in &cases {
+            assert!(
+                admin_denied_as(Some(&old), new, AdminOp::Drain, Y),
+                "{what}"
+            );
+        }
+        let mut fenced = in_state(joining(Y, 4), MemberState::Fenced);
+        fenced.fenced_at_generation = 4;
+        let old = record(vec![in_state(joining(X, 2), MemberState::Active), fenced]);
+        let AdminStep::Write(ok) = removed_record(Some(&old), &Y) else {
+            panic!("a write")
+        };
+        let mut c = ok.clone();
+        c.cluster_epoch += 1;
+        assert!(admin_denied_as(Some(&old), &c, AdminOp::Remove, Y));
+        let mut c = ok.clone();
+        c.members[1].fenced_at_generation = 4;
+        assert!(admin_denied_as(Some(&old), &c, AdminOp::Remove, Y));
+        let mut c = ok.clone();
+        c.members[0].state = MemberState::Removed as i32;
+        assert!(admin_denied_as(Some(&old), &c, AdminOp::Remove, Y));
+        // the exact steps pass
+        assert!(check_admin_change(Some(&old), &ok, AdminOp::Remove, &Y).is_ok());
+    }
+
+    /// S6.23 M9-2b, the SEAM-11 guard (R28 (e)). DENY: draining the record's only Active member is `LastActive`
+    /// (Joining members do not count). ALLOW: with another Active member it drains. The race at the pure level: two
+    /// drains of the last two Active members, applied in either order over the record each read after the other
+    /// committed (CP-019's pessimistic lock serialises them), pass exactly once; the second is `LastActive`.
+    #[test]
+    fn s623_m9_2b_the_last_active_member_is_never_drained() {
+        let lone = record(vec![
+            in_state(joining(X, 2), MemberState::Active),
+            joining(Y, 1),
+            Member::declared_api(Z),
+        ]);
+        assert_eq!(drained_record(Some(&lone), &X), AdminStep::LastActive);
+        // a Joining member still drains while one Active member remains
+        assert!(matches!(
+            drained_record(Some(&lone), &Y),
+            AdminStep::Write(_)
+        ));
+        let two = record(vec![
+            in_state(joining(X, 2), MemberState::Active),
+            in_state(joining(Y, 4), MemberState::Active),
+        ]);
+        for (first, second) in [(X, Y), (Y, X)] {
+            let AdminStep::Write(after) = drained_record(Some(&two), &first) else {
+                panic!("the first drain passes")
+            };
+            assert_eq!(drained_record(Some(&after), &second), AdminStep::LastActive);
+        }
+    }
+
+    /// S6.23 M9-2b DENY (the SEAM-03 owner's condition 2, security): a member never starts or undoes a drain through
+    /// its own entry: Draining over Active or Joining, Draining or Drained on creation or when adding itself, Drained
+    /// over Active, Joining over Draining (a restart that would undo an administrator's drain) or Drained, Active over
+    /// Draining, and Draining over Drained are each `MD_SCOPE_VIOLATION`.
+    #[test]
+    fn s623_m9_2b_a_member_never_drains_or_undrains_itself() {
+        let at = |s: MemberState| record(vec![in_state(joining(X, 2), s), Member::seeded(Y)]);
+        for (from, to, generation) in [
+            (MemberState::Active, MemberState::Draining, 2),
+            (MemberState::Joining, MemberState::Draining, 2),
+            (MemberState::Active, MemberState::Drained, 2),
+            (MemberState::Draining, MemberState::Joining, 3),
+            (MemberState::Draining, MemberState::Active, 2),
+            (MemberState::Drained, MemberState::Joining, 3),
+            (MemberState::Drained, MemberState::Draining, 2),
+        ] {
+            let old = at(from);
+            let mut new = old.clone();
+            new.members[0].state = to as i32;
+            new.members[0].instance_generation = generation;
+            assert!(denied(Some(&old), &new, X), "{from:?} -> {to:?}");
+        }
+        for s in [MemberState::Draining, MemberState::Drained] {
+            assert!(denied(None, &at(s), X), "created {s:?}");
+            let old = record(vec![Member::seeded(Y)]);
+            let mut added = old.clone();
+            added.members.push(in_state(joining(X, 1), s));
+            assert!(denied(Some(&old), &added, X), "added {s:?}");
+        }
     }
 }

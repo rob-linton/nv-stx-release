@@ -1084,13 +1084,27 @@ impl BenchAck {
     /// S6.23 C1 (check 1 of 2): on a cluster, a node that does not hold its writer lease takes no place (checked
     /// before the lock): the PUT takes two-sync, counted ([`Self::no_lease_two_sync`]).
     pub(crate) fn admit(&self, bucket: BucketId, key: &[u8]) -> Option<Ticket> {
-        // SEAM-05 INV-IO-01: nothing is acked one-sync on a cluster without a held writer lease
-        if !self.lease_held() {
+        // SEAM-05 INV-IO-01: nothing is acked one-sync on a cluster without a held writer lease; S6.23 M9-2b: nor once
+        // this node's own membership entry is Draining (two-sync, counted with the no-lease PUTs)
+        if !self.lease_held() || self.draining() {
             self.no_lease_two_sync();
             return None;
         }
         let mut s = self.lock();
+        // S6.23 M9-2b (the SEAM-03 owner's condition 3a): read again under the state lock `pending_all` takes, so a
+        // drain pass that set the flag before its count either sees this place or this PUT sees the flag
+        if self.draining() {
+            drop(s);
+            self.no_lease_two_sync();
+            return None;
+        }
         self.place(&mut s, bucket, key)
+    }
+
+    /// S6.23 M9-2b: this node's own membership entry is Draining or Drained
+    /// ([`super::writer_lease::WriterLease::draining`]); never when no lease is set.
+    fn draining(&self) -> bool {
+        self.lease.get().is_some_and(|l| l.draining())
     }
 
     /// S6.23 C1: sets this process's writer lease (once; a second call is ignored). Set at the start, before any PUT

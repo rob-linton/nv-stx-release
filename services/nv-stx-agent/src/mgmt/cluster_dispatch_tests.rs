@@ -1560,3 +1560,109 @@ fn s623_m9_2_a_declare_answer_without_its_audit_reference_is_unknown() {
     assert_eq!(r.unwrap(), Routed::Ok(200, b"{}".to_vec(), Some(2)));
     assert_eq!(*h.calls.lock().unwrap(), 1);
 }
+
+/// S6.23 M9-2b (R28) ALLOW: a system principal's drain (`POST …/drain`, body `{}`) and remove (`DELETE`, body ignored,
+/// never parsed) are dispatched with the chain `[Cluster(the session's cluster)]`, the system actor, the stored tag and
+/// a key, the dispatch body naming the path's node; the drain's key binding differs from a declare's under the same
+/// key (operation and target are bound). DENY: a drain body other than `{}` is 422 `MGT_FIELD_INVALID`; `"r0"` on a
+/// drain or remove is 412 (no record to move), no If-Match 428, no key `ERR_IDEMPOTENCY_KEY_REQUIRED`, each with
+/// nothing built.
+#[test]
+fn s623_m9_2b_a_system_principal_drains_and_removes_its_clusters_node() {
+    let sys = system_session();
+    let member = membership_member();
+    let drain_path = format!("{member}/drain");
+    let node = member.rsplit('/').next().unwrap();
+    let declare = membership_outer(&sys, "PUT", &member, Some("\"r0\""), b"{}").unwrap();
+    for (method, path, body, op) in [
+        (
+            "POST",
+            drain_path.as_str(),
+            &b"{}"[..],
+            "system.membership.members.drain",
+        ),
+        (
+            "DELETE",
+            member.as_str(),
+            &b"not json"[..],
+            "system.membership.members.remove",
+        ),
+    ] {
+        let d = membership_outer(&sys, method, path, Some("\"r7\""), body).unwrap();
+        assert_eq!(d.operation, op);
+        assert_eq!(d.if_match, Some(7));
+        assert_eq!(d.target_chain, declare.target_chain);
+        let sent: serde_json::Value = serde_json::from_slice(&d.body).unwrap();
+        assert_eq!(sent, serde_json::json!({ "node_id": node }));
+        let (mine, theirs) = (
+            d.idempotency.as_ref().unwrap(),
+            declare.idempotency.as_ref().unwrap(),
+        );
+        assert_eq!(mine.key_fingerprint, theirs.key_fingerprint);
+        assert_ne!(
+            mine.binding_digest, theirs.binding_digest,
+            "{op}: another binding"
+        );
+        assert!(dispatch::check_request(&d).is_ok(), "{op}");
+        for tag in ["\"r0\"", "\"rx\""] {
+            assert_eq!(
+                membership_outer(&sys, method, path, Some(tag), body).unwrap_err(),
+                Refused::Code(err::ERR_REVISION_CONFLICT),
+                "{op} {tag}"
+            );
+        }
+        assert_eq!(
+            membership_outer(&sys, method, path, None, body).unwrap_err(),
+            Refused::Code(err::ERR_PRECONDITION_REQUIRED),
+            "{op}"
+        );
+        let (row, params) = nv_stx_mgmt_api::route::resolve(method, path).unwrap();
+        let no_key = outer_request(
+            &sys,
+            &RouteInput {
+                row,
+                path,
+                params: &params,
+                if_match: Ok(Some("\"r7\"")),
+                idempotency_key: Ok(None),
+                body,
+            },
+            &rid(),
+            0,
+        );
+        assert_eq!(
+            no_key.unwrap_err(),
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
+            "{op}"
+        );
+    }
+    for body in [&br#"{"force":true}"#[..], b"", b"[]", b"null"] {
+        assert_eq!(
+            membership_outer(&sys, "POST", &drain_path, Some("\"r7\""), body).unwrap_err(),
+            Refused::Code(nv_stx_errors::mgt::MGT_FIELD_INVALID),
+            "{body:?}"
+        );
+    }
+}
+
+/// S6.23 M9-2b (R17/R18 DENY, security): a tenant principal's drain or remove is `AUZ_DENIED` with nothing dispatched.
+/// ALLOW: the system principal's drain with its stored tag is dispatched once, its 200 relayed; one without its audit
+/// reference is an unknown outcome reconciled by the key.
+#[test]
+fn s623_m9_2b_only_a_system_principal_drains_or_removes() {
+    let member = membership_member();
+    let drain_path = format!("{member}/drain");
+    for (method, p) in [("POST", drain_path.as_str()), ("DELETE", member.as_str())] {
+        let (r, h) = membership_run(&session(), method, p, Some("\"r7\""), b"{}", stored());
+        assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED), "{method}");
+        assert_eq!(*h.calls.lock().unwrap(), 0, "{method}: nothing dispatched");
+    }
+    let sys = system_session();
+    let (r, h) = membership_run(&sys, "POST", &drain_path, Some("\"r7\""), b"{}", stored());
+    assert_eq!(r.unwrap(), Routed::Ok(200, b"{}".to_vec(), Some(2)));
+    assert_eq!(*h.calls.lock().unwrap(), 1);
+    let mut no_ref = stored();
+    no_ref.audit_ref.clear();
+    let (r, _) = membership_run(&sys, "DELETE", &member, Some("\"r7\""), b"", no_ref);
+    assert!(matches!(r.unwrap_err(), Refused::Unknown(_)));
+}

@@ -42,6 +42,7 @@ use std::time::Duration;
 use aws_lc_rs::digest::{Context, SHA256};
 use nv_stx_config::instance_token::{INSTANCE_TOKEN_ENV, InstanceToken};
 use nv_stx_errors::{ErrorCode, auz, err};
+use nv_stx_metadata::records::cluster_membership::AdminOp;
 use nv_stx_mgmt_api::dispatch::{self, DispatchRefusal, DispatchRequest, DispatchResponse};
 use nv_stx_mgmt_api::scc::{
     self, ARTIFACT_DIGEST_LEN, Assembled, DispatchAssembler, HOST_METHOD_METADATA_DISPATCH,
@@ -147,6 +148,17 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
             membership::OP_MEMBERSHIP_DECLARE,
+        ),
+        // S6.23 M9-2b (nv-stx3's R28, 16 November 2026): a node's drain and remove
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            membership::OP_MEMBERSHIP_DRAIN,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            membership::OP_MEMBERSHIP_REMOVE,
         ),
     ];
     const HOST: &[&str] = &[];
@@ -1451,7 +1463,16 @@ impl MetadataHandler for ProductHandler {
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
             limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
             membership::OP_MEMBERSHIP_GET => self.membership_get(&id, request),
-            membership::OP_MEMBERSHIP_DECLARE => self.membership_declare(&id, request),
+            membership::OP_MEMBERSHIP_DECLARE => {
+                self.membership_declare(AdminOp::Declare, &id, request)
+            }
+            // S6.23 M9-2b: drain and remove share the declare's checks and transaction
+            membership::OP_MEMBERSHIP_DRAIN => {
+                self.membership_declare(AdminOp::Drain, &id, request)
+            }
+            membership::OP_MEMBERSHIP_REMOVE => {
+                self.membership_declare(AdminOp::Remove, &id, request)
+            }
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_SESSION_RESOLVE => {
                 crate::scc_session::answer(self, origin, &id, request)

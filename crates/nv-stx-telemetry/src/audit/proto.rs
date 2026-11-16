@@ -1647,6 +1647,10 @@ pub enum TopMembershipStatus {
     /// (S6.23 M9-2) Written by a cluster administrator's declare of the member (DeclaredApi): no release, so no release
     /// field and no count.
     Declared = 3,
+    /// (S6.23 M9-2b, R28) Written by a cluster administrator's drain of the member: field rules as `Declared`.
+    Draining = 4,
+    /// (S6.23 M9-2b, R28) Written by a cluster administrator's remove of the member: field rules as `Declared`.
+    Removed = 5,
 }
 
 /// `TopMembershipChanged` (S6.23 M6b; SEAM-11 content): a storage member's ClusterMembership entry changed by another

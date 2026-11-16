@@ -785,6 +785,27 @@ pub fn problem_response_reconciled(
     request_id: &[u8; REQUEST_ID_LEN],
     reconcile: Option<nv_stx_errors::map::problem::ProblemReconcile>,
 ) -> Option<DispatchResponse> {
+    problem_document(code, request_id, reconcile, None)
+}
+
+/// S6.23 M9-2b: [`problem_response`] whose `detail` is `detail` instead of the code's registered message (a handler's
+/// specific reason, for example R28 (e)'s "the last Active member"; never a secret or another scope's name). `None`
+/// as [`problem_response`], and for a detail the document refuses (over 512 characters).
+#[must_use]
+pub fn problem_response_detailed(
+    code: nv_stx_errors::ErrorCode,
+    request_id: &[u8; REQUEST_ID_LEN],
+    detail: &str,
+) -> Option<DispatchResponse> {
+    problem_document(code, request_id, None, Some(detail))
+}
+
+fn problem_document(
+    code: nv_stx_errors::ErrorCode,
+    request_id: &[u8; REQUEST_ID_LEN],
+    reconcile: Option<nv_stx_errors::map::problem::ProblemReconcile>,
+    detail: Option<&str>,
+) -> Option<DispatchResponse> {
     use nv_stx_errors::map::problem::{CONCEALED_CODES, Problem, ProblemRetry, http_status_for};
     let entry = nv_stx_errors::registry::lookup(code)?;
     let rid = nv_stx_types::id::RequestId::from_bytes(*request_id).ok()?;
@@ -797,7 +818,7 @@ pub fn problem_response_reconciled(
         code: kind.to_owned(),
         // SEAM-20 INV-ERR-06: a concealed rejection never names itself
         detail_code: (!CONCEALED_CODES.contains(&entry.name())).then(|| entry.name().to_owned()),
-        detail: entry.message().to_owned(),
+        detail: detail.unwrap_or(entry.message()).to_owned(),
         request_id: rid.to_text(),
         retry: ProblemRetry {
             class: entry.retry(),

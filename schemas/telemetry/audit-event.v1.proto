@@ -872,6 +872,10 @@ enum TopMembershipStatus {
   TOP_MEMBERSHIP_STATUS_FINAL = 2;              // written at the member's return, once its pending acks are reconciled
   TOP_MEMBERSHIP_STATUS_DECLARED = 3;           // S6.23 M9-2: a cluster administrator declared the member (DeclaredApi);
                                                 // no release: released_by empty, release_tso and every count 0
+  TOP_MEMBERSHIP_STATUS_DRAINING = 4;           // S6.23 M9-2b (R28): a cluster administrator drained the member; field
+                                                // rules as DECLARED
+  TOP_MEMBERSHIP_STATUS_REMOVED = 5;            // S6.23 M9-2b (R28): a cluster administrator removed the member; field
+                                                // rules as DECLARED
 }
 
 // top.membership.changed (S6.23 M6b; SEAM-11 content, nv-stx3's SEAM-18 rulings of 16 November 2026, R25 for
@@ -886,6 +890,9 @@ enum TopMembershipStatus {
 //   It names no release, so the release-only fields mean nothing here and stay unset: released_by is empty, and
 //   release_tso, pending_buckets, late_published and dropped are 0. A decoder refuses a DECLARED record that carries
 //   any of them.
+// - DRAINING and REMOVED (S6.23 M9-2b, nv-stx3's R28: a cluster administrator's drain or remove): as DECLARED, the
+//   member and the record's cluster_epoch after the change (>= 1), every release field unset and every count 0. The
+//   member's own Draining -> Drained change writes no record.
 message TopMembershipChanged {
   bytes member = 1;                             // 16 B, the changed member's SEAM-02 NodeId; required
   uint64 cluster_epoch = 2;                     // the record's cluster epoch the release committed; PROVISIONAL >= 1

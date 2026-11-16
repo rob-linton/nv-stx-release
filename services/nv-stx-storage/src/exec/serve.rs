@@ -1578,6 +1578,11 @@ impl<S: ExecSource> ExecHost<S> {
             empty: namespaces.is_empty(),
             create: !self.product_membership,
             release_after: std::time::Duration::from_millis(self.release_after_ms),
+            // S6.23 M9-2b: the drain pass reads this process's unpublished one-sync acks
+            pending: Some({
+                let ack = Arc::clone(bench);
+                Arc::new(move || ack.pending_all())
+            }),
         };
         if spawn_renewals(lease, port, Some(join)).is_err() {
             tracing::error!(

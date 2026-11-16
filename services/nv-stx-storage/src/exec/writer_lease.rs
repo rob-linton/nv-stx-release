@@ -197,6 +197,9 @@ pub(crate) struct WriterLease {
     rejoin: AtomicBool,
     /// S6.23 M6b-2: the acks its start replay dropped (withdrawn, option R-a): the FINAL record's `dropped`.
     rejoin_dropped: AtomicU64,
+    /// S6.23 M9-2b: this process's own entry was read Draining or Drained: no new one-sync PUT is admitted
+    /// ([`Self::draining`]; set only, SeqCst: `super::membership::drain_pass`'s ordering).
+    draining: AtomicBool,
     /// S6.23 M6a: the last loss report this process emitted (tests).
     #[cfg(test)]
     last_release: Mutex<Option<super::membership::LossReport>>,
@@ -269,6 +272,7 @@ impl WriterLease {
             releases: AtomicU64::new(0),
             rejoin: AtomicBool::new(false),
             rejoin_dropped: AtomicU64::new(0),
+            draining: AtomicBool::new(false),
             #[cfg(test)]
             last_release: Mutex::new(None),
         }
@@ -446,6 +450,37 @@ impl WriterLease {
     pub(crate) fn allow_rejoin(&self, dropped: u64) {
         self.rejoin_dropped.store(dropped, Ordering::Release);
         self.rejoin.store(true, Ordering::Release);
+    }
+
+    /// S6.23 M9-2b: this process's own entry was read Draining or Drained (one INFO line at the change). Answers whether
+    /// the flag was already set (an earlier pass saw it: the product Drained rule's precondition).
+    pub(crate) fn note_draining(&self) -> bool {
+        // SEAM-05 INV-IO-01: SeqCst, read again by `BenchAck::admit` under its state lock (drain_pass's ordering)
+        let earlier = self.draining.swap(true, Ordering::SeqCst);
+        if !earlier {
+            tracing::info!(
+                generation = self.generation(),
+                "S6.23 M9-2b: this node's own cluster membership entry is Draining: its new one-sync PUTs take two-sync"
+            );
+        }
+        earlier
+    }
+
+    /// S6.23 M9-2b: whether this process's own entry was read Draining or Drained (no new one-sync PUT is admitted).
+    pub(crate) fn draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
+    /// S6.23 M9-2b: this process's own entry was read Removed while it runs: the lease is lost for good (never acks
+    /// again; the thread ends at its next pass), one WARN.
+    pub(crate) fn note_removed(&self) {
+        if !self.lost.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                generation = self.generation(),
+                "S6.23 M9-2b: this node's own cluster membership entry is Removed: its writer lease is lost for good \
+                 and it never acks one-sync again (two-sync until it restarts; a restart runs no membership)"
+            );
+        }
     }
 
     /// S6.23 M2: this process's own membership entry committed Joining at its lease generation.
@@ -677,7 +712,11 @@ pub(crate) fn renew_and_join(
             &*lease.clock,
             lease.rejoin.load(Ordering::Acquire),
         ) {
-            Ok(()) => {
+            Ok(draining) => {
+                // S6.23 M9-2b: a restart over a Draining or Drained entry admits no one-sync PUT, from its first ack on
+                if draining {
+                    lease.note_draining();
+                }
                 lease.note_joined();
                 tracing::info!(
                     generation = lease.generation(),
@@ -726,6 +765,10 @@ pub(crate) fn renew_and_join(
                     && stored.0.protocol_floor <= super::membership::MEMBERSHIP_PROTOCOL
                 {
                     super::membership::release_pass(lease, j, stored);
+                }
+                // S6.23 M9-2b: this process's own Draining, Drained or Removed entry
+                if let Some(stored) = &rec {
+                    super::membership::drain_pass(lease, j, stored, r == Renewal::Renewed);
                 }
             }
             Err(e) => {

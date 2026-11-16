@@ -542,10 +542,12 @@ pub(crate) fn outer_request(
     };
     // S6.23 M9-2 (R17): the `S/membership` rows, the only system-scope cluster rows
     let membership = MEMBERSHIP_OPERATIONS.contains(&row.operation.0);
-    // (R19 as amended) on those rows "r0" names no record yet; every other row's revisions start at 1
+    // (R19 as amended) on the declare row "r0" names no record yet; every other row's revisions start at 1 (M9-2b, R28:
+    // a drain or remove needs an existing record, so its "r0" is 412 with nothing sent)
+    let declare = row.operation.0 == MEMBERSHIP_DECLARE;
     let if_match = if_match_text
         .map(|t| {
-            if membership && t == "\"r0\"" {
+            if declare && t == "\"r0\"" {
                 Some(0)
             } else {
                 revision_of(t)
@@ -643,17 +645,37 @@ pub(crate) fn outer_request(
     })
 }
 
-/// S6.23 M9-2: the registry operations of the `/v1/system/membership*` rows (R17).
-pub(crate) const MEMBERSHIP_OPERATIONS: [&str; 2] =
-    ["system.membership.get", "system.membership.members.declare"];
+/// The declare row's registry operation.
+const MEMBERSHIP_DECLARE: &str = "system.membership.members.declare";
+/// S6.23 M9-2b: the drain row's registry operation.
+const MEMBERSHIP_DRAIN: &str = "system.membership.members.drain";
+/// S6.23 M9-2b: the remove row's registry operation.
+const MEMBERSHIP_REMOVE: &str = "system.membership.members.remove";
 
-/// S6.23 M9-2 (R17, nv-stx3, 16 November 2026): an `S/membership` row's target chain `[Cluster(the session's
-/// cluster)]` and the dispatch body: none for the GET; for the declare, the client's body must be the empty JSON object
-/// and the dispatch body names the path's node, `{"node_id":"nd_…"}` (the binding digest stays over the client's body).
+/// S6.23 M9-2 (M9-2b: drain and remove): the registry operations of the `/v1/system/membership*` rows (R17, R28).
+pub(crate) const MEMBERSHIP_OPERATIONS: [&str; 4] = [
+    "system.membership.get",
+    MEMBERSHIP_DECLARE,
+    MEMBERSHIP_DRAIN,
+    MEMBERSHIP_REMOVE,
+];
+
+/// Whether `body` is the empty JSON object.
+fn empty_object(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .is_some_and(|v| v.as_object().is_some_and(serde_json::Map::is_empty))
+}
+
+/// S6.23 M9-2 (R17, nv-stx3, 16 November 2026; M9-2b, R28): an `S/membership` row's target chain `[Cluster(the
+/// session's cluster)]` and the dispatch body: none for the GET; for a node's declare, drain or remove, the dispatch
+/// body names the path's node, `{"node_id":"nd_…"}` (the binding digest stays over the client's body). The client's
+/// declare body must be the empty JSON object, and so must its drain body; a remove's body is ignored, never parsed.
 ///
 /// # Errors
 /// `AUZ_DENIED` for a principal that is not a system principal (nothing sent); `ERR_CONCEALED_NOT_FOUND` for a node ID
-/// that does not parse; `ERR_MALFORMED_MESSAGE` for a body other than `{}`.
+/// that does not parse; `ERR_MALFORMED_MESSAGE` for a declare body other than `{}`; `MGT_FIELD_INVALID` (422) for a drain
+/// body other than `{}` (R28).
 fn membership_target(
     session: &VerifiedClusterSession,
     cluster: &nv_stx_types::id::ClusterId,
@@ -677,11 +699,18 @@ fn membership_target(
         [("node_id", n)] => {
             let node = nv_stx_types::id::NodeId::parse_text(n)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
-            let empty = serde_json::from_slice::<serde_json::Value>(input.body)
-                .ok()
-                .is_some_and(|v| v.as_object().is_some_and(serde_json::Map::is_empty));
-            if !empty {
-                return Err(Refused::Code(err::ERR_MALFORMED_MESSAGE));
+            match input.row.operation.0 {
+                MEMBERSHIP_DECLARE if !empty_object(input.body) => {
+                    return Err(Refused::Code(err::ERR_MALFORMED_MESSAGE));
+                }
+                // (R28) the drain's body is exactly {}, a field error otherwise
+                MEMBERSHIP_DRAIN if !empty_object(input.body) => {
+                    return Err(Refused::Code(nv_stx_errors::mgt::MGT_FIELD_INVALID));
+                }
+                // (R28) the remove's body is ignored, never parsed
+                MEMBERSHIP_DECLARE | MEMBERSHIP_DRAIN | MEMBERSHIP_REMOVE => {}
+                // SEAM-17 INV-MGT-34: no other membership target is built yet
+                _ => return Err(Refused::Code(err::ERR_FEATURE_PLANNED)),
             }
             serde_json::json!({ "node_id": node.to_text() })
                 .to_string()

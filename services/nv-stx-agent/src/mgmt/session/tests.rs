@@ -1047,7 +1047,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), the same (11 + 1);
     // 14 since S6.23 M9-2: GET /v1/system/membership and PUT /v1/system/membership/members/{node_id}
     // (ProductDispatch(ProductAdmin), cluster only), the same expectations (12 + 2)
-    assert_eq!(dispatch.len(), 14, "the ProductDispatch rows: {dispatch:?}");
+    // 16 since S6.23 M9-2b: POST /v1/system/membership/members/{node_id}/drain and DELETE
+    // /v1/system/membership/members/{node_id}, the same shape (14 + 2)
+    assert_eq!(dispatch.len(), 16, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,
