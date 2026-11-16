@@ -574,6 +574,8 @@ pub(super) async fn scrub_read<S: EncodedStore>(
     let data = stripe.data(store, first, None, &live).await?;
     stripe.offer_unreadable(&data, &bad);
     Ok(bad)
+}
+
 /// S4.12b C1: the read of a sealed stripe's data record. Healthy, it is read and opened as any sealed record. When that
 /// read fails recoverably, or its pool is not open here, its ciphertext is rebuilt from the stripe (each member and the
 /// result checked against the descriptor's CRC32C, as for a raw stripe), framed with the header its seal bound (the
@@ -600,7 +602,7 @@ pub(super) async fn fetch_sealed_or_rebuild<S: EncodedStore>(
         }
     }
     let data = stripe
-        .data(store, index, &win.generation, &win.live)
+        .data(store, index, Some(&win.generation), &win.live)
         .await?;
     let escrow = data
         .escrow
