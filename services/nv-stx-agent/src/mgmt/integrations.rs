@@ -77,8 +77,12 @@ pub(crate) fn dts_status(i: &DtsInputs<'_>) -> Option<IntegrationStatus> {
     if rec.state == InstallationState::Removed {
         return None;
     }
-    let journal = |v| Facet::new(v, FacetSource::Journal, None, FacetFreshness::Fresh);
-    let agent = |v| Facet::new(v, FacetSource::Agent, i.boot_now_ns, FacetFreshness::Fresh);
+    fn journal<T>(v: T) -> Facet<T> {
+        Facet::new(v, FacetSource::Journal, None, FacetFreshness::Fresh)
+    }
+    fn agent<T>(v: T, at: Option<u64>) -> Facet<T> {
+        Facet::new(v, FacetSource::Agent, at, FacetFreshness::Fresh)
+    }
     let release = hex(&rec.artifact);
     let installed = if rec.state == InstallationState::Activating {
         Installed::NotInstalled
@@ -121,14 +125,17 @@ pub(crate) fn dts_status(i: &DtsInputs<'_>) -> Option<IntegrationStatus> {
         installation: Some(InstallationRef(rec.installation_id.to_text())),
         available: journal(Availability2::Available { artifact: release }),
         installed: journal(installed),
-        running: agent(running),
+        running: agent(running, i.boot_now_ns),
         admitted: journal(admitted),
-        qualified: agent(Qualified::Unqualified {
-            reason: ReasonCode::new(NO_MATRIX_BINDING),
-        }),
+        qualified: agent(
+            Qualified::Unqualified {
+                reason: ReasonCode::new(NO_MATRIX_BINDING),
+            },
+            i.boot_now_ns,
+        ),
         healthy,
         // the adapter requests no owned resource and is granted none; nothing is claimed on its behalf
-        ownership: agent(OwnershipOk::Confirmed { refs: Vec::new() }),
+        ownership: agent(OwnershipOk::Confirmed { refs: Vec::new() }, i.boot_now_ns),
         desired: match rec.desired {
             RecordDesired::Enabled => DesiredState::Enabled,
             RecordDesired::Disabled => DesiredState::Disabled,
@@ -259,7 +266,7 @@ pub(crate) fn entry(s: &IntegrationStatus) -> IntegrationEntry {
             &[("since_boottime_ns", since_boottime_ns.to_string())],
         ),
         Running::Stopped => facet(&s.running, "stopped", Vec::new(), &[]),
-        Running::Failed { reason } => facet(&s.running, "failed", texts(&[reason.clone()]), &[]),
+        Running::Failed { reason } => facet(&s.running, "failed", vec![reason.0.clone()], &[]),
         Running::Unknown => facet(&s.running, "unknown", Vec::new(), &[]),
     };
     let admitted = match &s.admitted.value {
@@ -274,7 +281,7 @@ pub(crate) fn entry(s: &IntegrationStatus) -> IntegrationEntry {
             facet(&s.admitted, "admitted", Vec::new(), &d)
         }
         Admitted::NotAdmitted { reason } => {
-            facet(&s.admitted, "not_admitted", texts(&[reason.clone()]), &[])
+            facet(&s.admitted, "not_admitted", vec![reason.0.clone()], &[])
         }
         Admitted::Expired => facet(&s.admitted, "expired", Vec::new(), &[]),
         Admitted::Revoked => facet(&s.admitted, "revoked", Vec::new(), &[]),
@@ -287,7 +294,7 @@ pub(crate) fn entry(s: &IntegrationStatus) -> IntegrationEntry {
             &[("row", row.clone())],
         ),
         Qualified::Unqualified { reason } => {
-            facet(&s.qualified, "unqualified", texts(&[reason.clone()]), &[])
+            facet(&s.qualified, "unqualified", vec![reason.0.clone()], &[])
         }
         Qualified::DevelopmentOnly { label } => facet(
             &s.qualified,
@@ -303,7 +310,7 @@ pub(crate) fn entry(s: &IntegrationStatus) -> IntegrationEntry {
         Healthy::Healthy => facet(&s.healthy, "healthy", Vec::new(), &[]),
         Healthy::Degraded { reasons } => facet(&s.healthy, "degraded", texts(reasons), &[]),
         Healthy::Unhealthy { reason } => {
-            facet(&s.healthy, "unhealthy", texts(&[reason.clone()]), &[])
+            facet(&s.healthy, "unhealthy", vec![reason.0.clone()], &[])
         }
         Healthy::Stale { last } => {
             let d: Vec<(&str, String)> = last

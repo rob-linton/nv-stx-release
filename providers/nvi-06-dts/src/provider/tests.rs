@@ -209,7 +209,7 @@ fn reports_reach_the_host_through_integration_status() {
     assert_eq!(reply.status, "ERR_UNSUPPORTED");
 
     let export_stop = Arc::new(AtomicBool::new(false));
-    let (port, export) = fake_export(
+    let (port, export_thread) = fake_export(
         vec![metrics(100), metrics(150), metrics(7)],
         Arc::clone(&export_stop),
     );
@@ -222,11 +222,12 @@ fn reports_reach_the_host_through_integration_status() {
     .unwrap();
     let mut observer = Observer::new(INTEGRATION, Duration::from_millis(50), cfg.families.clone());
     let mut reports = Vec::new();
+    let mut export = Some(export_thread);
     for round in 0..4 {
         if round == 3 {
             // the export goes away before the fourth read
             export_stop.store(true, Ordering::SeqCst);
-            assert_eq!(export.join().unwrap(), 3);
+            assert_eq!(export.take().unwrap().join().unwrap(), 3);
         }
         let reader = {
             let (client, requester) = (client.clone(), requester.clone());
@@ -236,18 +237,16 @@ fn reports_reach_the_host_through_integration_status() {
                 (o, out)
             })
         };
-        let req = loop {
-            match host
-                .next_request(
-                    Duration::from_secs(5),
-                    Duration::from_secs(5),
-                    &[(family, METHOD_INTEGRATION_STATUS)],
-                )
-                .unwrap()
-            {
-                Incoming::Request(r) => break r,
-                other => panic!("round {round}: {other:?}"),
-            }
+        let req = match host
+            .next_request(
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                &[(family, METHOD_INTEGRATION_STATUS)],
+            )
+            .unwrap()
+        {
+            Incoming::Request(r) => r,
+            other => panic!("round {round}: {other:?}"),
         };
         assert_eq!(req.method, METHOD_INTEGRATION_STATUS);
         reports.push(ObservationReport::decode(&req.body).unwrap());
