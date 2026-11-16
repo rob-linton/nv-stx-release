@@ -1,11 +1,13 @@
 //! S1.6 part 3 through the real handler (`session::respond`): `POST /v1/system/config/apply` (SEAM-17 §3.22 interim,
-//! the `services` section only), and what `GET /v1/system/config` and `POST /v1/system/config/export` show after it.
+//! the `services` section only), and what `GET /v1/system/config` and `POST /v1/system/config/export` show after it;
+//! S1.6 task 5's side-effect-free `POST /v1/system/config/validate` of the same documents.
 //! Every DENY is paired with an ALLOW on the same host, and every refusal is checked against the journal on disk read
 //! by an independent reader (`disk_frames`): nothing is journalled.
 
 use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START};
 use nv_stx_mgmt_api::config::{
-    APPLY_PATH, CONFIG_PATH, ConfigApplied, NodeConfigExport, NodeConfigView,
+    APPLY_PATH, CONFIG_PATH, ChangeKind, ConfigApplied, ConfigValidation, MAX_CHANGES,
+    NodeConfigExport, NodeConfigView, VALIDATE_PATH,
 };
 
 use super::*;
@@ -494,4 +496,338 @@ fn a_damaged_desired_history_is_503_never_generation_zero() {
         (503, "ERR_DEPENDENCY_UNAVAILABLE".to_owned()),
         "{b}"
     );
+    // S1.6 task 5: the validate has no document to diff against either
+    let (s, _, b) = validate(&h, Some(&admin), &[], LB_DOC.as_bytes());
+    assert_eq!(
+        (s, detail(&b)),
+        (503, "ERR_DEPENDENCY_UNAVAILABLE".to_owned()),
+        "{b}"
+    );
+}
+
+/// `POST /v1/system/config/validate` with `body`, the bearer `t` and the `extra` header lines (name, value).
+fn validate(
+    h: &Arc<ClaimHost>,
+    t: Option<&str>,
+    extra: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, String, String) {
+    let mut rq = format!("POST {VALIDATE_PATH} HTTP/1.1\r\nhost: node\r\n");
+    if let Some(t) = t {
+        rq.push_str(&format!("authorization: Bearer {t}\r\n"));
+    }
+    for (n, v) in extra {
+        rq.push_str(&format!("{n}: {v}\r\n"));
+    }
+    rq.push_str(&format!(
+        "content-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    ));
+    let mut bytes = rq.into_bytes();
+    bytes.extend_from_slice(body);
+    ask(h, &bytes)
+}
+
+/// Every file under `d` (recursively) with its bytes, in path order: the journal's whole on-disk state.
+fn dir_bytes(d: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut todo = vec![d.to_path_buf()];
+    while let Some(p) = todo.pop() {
+        for e in std::fs::read_dir(&p).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                todo.push(path);
+            } else {
+                out.push((path.clone(), std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The `(path, change)` pairs of a validation answer.
+fn changes(v: &ConfigValidation) -> Vec<(&str, ChangeKind)> {
+    v.changes
+        .iter()
+        .map(|c| (c.path.as_str(), c.change))
+        .collect()
+}
+
+/// S1.6 task 5, node.admin-gated, through the real handler.
+/// - DENY: no session is 401 `AUZ_TOKEN_INVALID`; the claim's restricted (HostMaintenance) session and a full
+///   `node.read-only` session are 403 `AUZ_DENIED`; nothing is journalled.
+/// - ALLOW: the node administrator's validate of the kms document before any apply is 200, `valid: true`, generation
+///   `"0"` and every candidate field `added`, paths only: no value of the candidate appears anywhere in the answer.
+///   The journal on disk is byte-identical before and after (an `Idempotency-Key` and an `If-Match` sent with it are
+///   ignored), the applied state is unchanged, and an apply under `If-Match: "0"` and the same key then succeeds as a
+///   first apply, never a replay.
+#[test]
+fn system_config_validate_needs_node_admin_and_has_no_side_effect() {
+    let d = tmp("cfg-validate-deny");
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(165).as_bytes()).unwrap(),
+    ));
+    let h = Arc::new(
+        ClaimHost::open(Arc::clone(&j), node(165), 1_762_400_000_000)
+            .unwrap()
+            .0,
+    );
+    // DENY: the claim's restricted session, on the host that issued it (sessions are in memory)
+    let restricted = claim(&h, "admin");
+    let (status, _, body) = validate(&h, Some(&restricted), &[], KMS_DOC);
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "restricted: {body}"
+    );
+    drop(h);
+    seed_account(&j, "reader", &["node.read-only"], 0x63);
+    let h = Arc::new(
+        ClaimHost::open(Arc::clone(&j), node(165), 1_762_400_000_000)
+            .unwrap()
+            .0,
+    );
+    let reader = login(&h, "reader");
+    let (status, _, body) = validate(&h, None, &[], KMS_DOC);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    let (status, _, body) = validate(&h, Some(&reader), &[], KMS_DOC);
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "read-only: {body}"
+    );
+    assert_eq!(desired_frames(&disk_frames(&d.0)), 0, "nothing journalled");
+
+    // ALLOW: the node administrator, with a key and a stale If-Match that the route never reads
+    let admin = login(&h, "admin");
+    let store = h.desired.as_ref().unwrap();
+    let before = dir_bytes(&d.0);
+    let state = store.current();
+    let key = "cfg-validate-key-0001";
+    let (status, head, body) = validate(
+        &h,
+        Some(&admin),
+        &[("idempotency-key", key), ("if-match", "\"9\"")],
+        KMS_DOC,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("cache-control: no-store\r\n"), "{head}");
+    assert!(
+        !head.contains("etag") && !head.contains("idempotent-replayed"),
+        "{head}"
+    );
+    let v: ConfigValidation = serde_json::from_str(&body).expect("the strict decode");
+    assert!(v.valid && !v.truncated);
+    assert_eq!(v.generation.get(), 0);
+    let p = "services.kms.values";
+    let mut want: Vec<(String, ChangeKind)> = [
+        "ausk_public",
+        "client_uids",
+        "kms_local_socket",
+        "separation",
+        "state_dir",
+        "supervisor.agent_uid",
+        "supervisor.socket",
+        "tls.cert_chain",
+        "tls.client_ca",
+        "tls.key_file",
+    ]
+    .iter()
+    .map(|k| (format!("{p}.{k}"), ChangeKind::Added))
+    .collect();
+    want.sort();
+    let got: Vec<(String, ChangeKind)> = changes(&v)
+        .into_iter()
+        .map(|(p, c)| (p.to_owned(), c))
+        .collect();
+    assert_eq!(got, want);
+    // SEAM-17 INV-MGT-13: paths and kinds only, never a value of the candidate
+    for value in [
+        "/var/lib/nv-stx",
+        "/run/nv-stx",
+        "/etc/nv-stx",
+        "1001",
+        "990",
+        "dpu",
+        ".pem",
+    ] {
+        assert!(!body.contains(value), "{value} echoed: {body}");
+    }
+    // no side effect: the journal's bytes and the applied state are what they were
+    assert_eq!(dir_bytes(&d.0), before, "the journal is byte-identical");
+    assert_eq!(store.current(), state);
+    assert!(state.is_none());
+    // (this host has no footprint source, so the export, not GET /v1/system/config, reads the generation back)
+    let (status, _, body) = export(&h, &admin);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json(&body)["generation"], "0");
+    assert!(json(&body)["document"].is_null());
+    // the key was never recorded: an apply under it is a first apply (no replay), at generation "0"
+    let (status, head, body) = apply(&h, Some(&admin), Some("\"0\""), Some(key), KMS_DOC);
+    assert_eq!(status, 200, "{body}");
+    assert!(!head.contains("idempotent-replayed"), "{head}");
+    assert_eq!(body, r#"{"generation":"1","services":["kms"]}"#);
+}
+
+/// S1.6 task 5. DENY: every document `config apply` refuses, validate refuses with the same status, detail code and
+/// field path (apply's own check: a planned section 501 naming it, an ill-formed or secret-looking field 422 naming its
+/// fixed path, never the value); a body over apply's bound is 413 for both; a query is 422. Nothing is journalled.
+/// ALLOW: a good document on the same host is 200.
+#[test]
+fn system_config_validate_refuses_what_apply_refuses() {
+    let d = tmp("cfg-validate-bad");
+    let h = config_host(&d.0, 166, None);
+    claim(&h, "admin");
+    let admin = login(&h, "admin");
+    let kms = |values: &str| format!(r#"{{"services":[{{"service":"kms","values":{values}}}]}}"#);
+    let mut bad: Vec<String> = [
+        r#"{"network":{"planes":[]}}"#,
+        r#"{"services":[],"topology_tags":{}}"#,
+        r#"{"services":[],"extra":1}"#,
+        r#"{"services":[{"service":"verifier","values":{}}]}"#,
+        r#"{"services":[{"service":"lb","values":{}},{"service":"lb","values":{}}]}"#,
+        r#"{"services":[{"service":"lb","values":{"a":1,"a":2}}]}"#,
+        "not json",
+        "[]",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    bad.extend([
+        kms(r#"{"limit":0.5}"#),
+        kms(r#"{"development":{"epoch":3}}"#),
+        kms(r#"{"allow_unsigned":true}"#),
+        kms(r#"{"unseal_share":"s3cr3t-value"}"#),
+        kms(r#"{"tls":{"cert":"-----BEGIN CERTIFICATE-----s3cr3t-value"}}"#),
+        // a body over the route's bound (61440): 413 for both, before the document is read
+        kms(&format!(r#"{{"pad":"{}"}}"#, "x".repeat(62_000))),
+    ]);
+    let before = dir_bytes(&d.0);
+    for body in &bad {
+        let (vs, _, vb) = validate(&h, Some(&admin), &[], body.as_bytes());
+        let (as_, _, ab) = apply(
+            &h,
+            Some(&admin),
+            Some("\"0\""),
+            Some("cfg-validate-key-0010"),
+            body.as_bytes(),
+        );
+        assert_ne!(vs, 200, "{body}: {vb}");
+        let shape = |b: &str| {
+            let v = json(b);
+            (
+                v["code"].clone(),
+                v["detail_code"].clone(),
+                v["field_errors"].clone(),
+            )
+        };
+        assert_eq!((vs, shape(&vb)), (as_, shape(&ab)), "{body}: {vb} / {ab}");
+        assert!(!vb.contains("s3cr3t-value"), "no value echoed: {vb}");
+    }
+    // a query is refused, never ignored
+    let rq = format!(
+        "POST {VALIDATE_PATH}?dry_run=1 HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {admin}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n{LB_DOC}",
+        LB_DOC.len()
+    );
+    let (s, _, b) = ask(&h, rq.as_bytes());
+    assert_eq!(
+        (s, detail(&b)),
+        (422, "MGT_FIELD_INVALID".to_owned()),
+        "{b}"
+    );
+    assert_eq!(dir_bytes(&d.0), before, "the refusals journal nothing");
+
+    // ALLOW: the same host takes a good document
+    let (s, _, b) = validate(&h, Some(&admin), &[], LB_DOC.as_bytes());
+    assert_eq!(s, 200, "{b}");
+    let v: ConfigValidation = serde_json::from_str(&b).unwrap();
+    assert_eq!(
+        changes(&v),
+        [("services.lb.values.listen_port", ChangeKind::Added)]
+    );
+}
+
+/// S1.6 task 5: the diff against an applied document (generation 1): one changed, one added and one removed field,
+/// a role added, sorted by path and with no value; the same document is no change; a role with empty values is one
+/// field; more than [`MAX_CHANGES`] changes are cut there and `truncated`. Each validate leaves generation 1 in force.
+#[test]
+fn system_config_validate_diffs_against_the_applied_document() {
+    let d = tmp("cfg-validate-diff");
+    let h = config_host(&d.0, 167, None);
+    claim(&h, "admin");
+    let admin = login(&h, "admin");
+    let applied = br#"{"services":[{"service":"kms","values":{"keep":7,"old_name":"gone-value","port":1111,"tls":{"ca":"/ca-value"}}}]}"#;
+    let (s, _, b) = apply(
+        &h,
+        Some(&admin),
+        Some("\"0\""),
+        Some("cfg-validate-key-0020"),
+        applied,
+    );
+    assert_eq!(s, 200, "{b}");
+    let check = |body: &[u8]| {
+        let (s, _, b) = validate(&h, Some(&admin), &[], body);
+        assert_eq!(s, 200, "{b}");
+        for value in [
+            "gone-value",
+            "/ca-value",
+            "1111",
+            "2222",
+            "new-value",
+            "777",
+        ] {
+            assert!(!b.contains(value), "{value} echoed: {b}");
+        }
+        let v: ConfigValidation = serde_json::from_str(&b).unwrap();
+        assert_eq!(v.generation.get(), 1);
+        v
+    };
+    let candidate = br#"{"services":[{"service":"lb","values":{}},{"service":"kms","values":{"keep":7,"new_name":"new-value","port":2222,"tls":{"ca":"/ca-value"}}}]}"#;
+    let v = check(candidate);
+    assert!(!v.truncated);
+    assert_eq!(
+        changes(&v),
+        [
+            ("services.kms.values.new_name", ChangeKind::Added),
+            ("services.kms.values.old_name", ChangeKind::Removed),
+            ("services.kms.values.port", ChangeKind::Changed),
+            ("services.lb.values", ChangeKind::Added),
+        ]
+    );
+    // the applied document itself: no change
+    let v = check(applied);
+    assert!(v.changes.is_empty() && !v.truncated);
+    // a nested value changed is its leaf; an emptied object is one field
+    let v = check(br#"{"services":[{"service":"kms","values":{"keep":777,"old_name":"gone-value","port":1111,"tls":{}}}]}"#);
+    assert_eq!(
+        changes(&v),
+        [
+            ("services.kms.values.keep", ChangeKind::Changed),
+            ("services.kms.values.tls", ChangeKind::Added),
+            ("services.kms.values.tls.ca", ChangeKind::Removed),
+        ]
+    );
+    // the bound: 300 new keys list the first 256 by path and set truncated
+    let many: Vec<String> = (0..300).map(|i| format!(r#""k{i:03}":1"#)).collect();
+    let big = format!(
+        r#"{{"services":[{{"service":"storage","values":{{{}}}}}]}}"#,
+        many.join(",")
+    );
+    let v = check(big.as_bytes());
+    assert!(v.truncated);
+    assert_eq!(v.changes.len(), MAX_CHANGES);
+    assert_eq!(v.changes[0].path, "services.kms.values.keep");
+    assert_eq!(v.changes[0].change, ChangeKind::Removed);
+    let mut sorted = v.changes.clone();
+    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!(sorted, v.changes, "sorted by path");
+    // nothing applied by any of it
+    let (_, _, body) = get(&h, CONFIG_PATH, &admin);
+    assert_eq!(json(&body)["generation"], "1");
+    assert_eq!(desired_frames(&disk_frames(&d.0)), 1);
 }
