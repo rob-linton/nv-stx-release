@@ -1313,8 +1313,8 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
     let before = a.ports().store.snapshots();
     // DENY: the C2 methods outside the skeleton subset (OD-MD-29 (a)), refused before any read (0.22: method 1,
     // ResolveRead, is served; resolve_read_* tests cover its dispatch; SEAM-21 slice 1: method 6, LookupLimits, is
-    // served below)
-    for m in [2, 3, 7, 9] {
+    // served below; S4.21 5b-2: method 14, OwnMeterProducer, on an adapter without meter ports like method 7)
+    for m in [2, 3, 7, 9, 14] {
         match run(a.serve_meta(&lb(), m, &req)) {
             Err(ServeMetaError::Failed(e)) => {
                 assert_eq!(e.code(), err::ERR_FEATURE_DISABLED, "{m}")
@@ -1339,8 +1339,9 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
             other => panic!("method {m}: {other:?}"),
         }
     }
-    // DENY: reserved ID 5 and IDs that are not C2 methods are SEAM-08's METHOD_UNSUPPORTED, never a SEAM-20 code
-    for m in [0, 5, 14, u16::MAX] {
+    // DENY: reserved ID 5 and IDs that are not C2 methods are SEAM-08's METHOD_UNSUPPORTED, never a SEAM-20 code (15
+    // is the next free ID since S4.21 5b-2 took 14)
+    for m in [0, 5, 15, u16::MAX] {
         assert!(
             matches!(
                 run(a.serve_meta(&lb(), m, &req)),

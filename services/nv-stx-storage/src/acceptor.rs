@@ -3733,10 +3733,12 @@ fn meta_call(
         | MetaRequest::ListUploads(b)
         | MetaRequest::ListParts(b)
         // S4.20 slice 1: only with bit 14 negotiated and required (validate_meta_envelope)
-        | MetaRequest::AppendMeterCheckpoint(b) => b,
+        | MetaRequest::AppendMeterCheckpoint(b)
+        // S4.21 5b-2: likewise bit 14, and no EnvelopeScope (the adapter takes the producer's node from `peer` below)
+        | MetaRequest::OwnMeterProducer(b) => b,
     };
-    // only 1, 4, 7, 8, 10, 11, 12 and 13 pass validate_meta_envelope, so the conversion cannot fail; never an `as` cast
-    // (L1)
+    // only 1, 4, 7, 8, 10, 11, 12, 13 and 14 pass validate_meta_envelope, so the conversion cannot fail; never an `as`
+    // cast (L1)
     let method = u16::try_from(env.method).map_err(|_| {
         (
             RpcStatus::MethodUnsupported,
@@ -3800,6 +3802,15 @@ fn meta_encode(outcome: Result<(u32, Zeroizing<Vec<u8>>), MetaRefusal>) -> Zeroi
                 // S4.20 slice 1 (SEAM-08 OD-RPC-19): the meter answer under bit 14, never the PolicyStateAnswer member
                 meta::method::APPEND_METER_CHECKPOINT => (
                     Body::AppendMeterCheckpointAnswer(bytes),
+                    Some(
+                        FeatureSet::EMPTY
+                            .with(Feature::META_METER_CHECKPOINT)
+                            .into(),
+                    ),
+                ),
+                // S4.21 5b-2: the lb's own producer, under bit 14 like method 7
+                meta::method::OWN_METER_PRODUCER => (
+                    Body::OwnMeterProducerAnswer(bytes),
                     Some(
                         FeatureSet::EMPTY
                             .with(Feature::META_METER_CHECKPOINT)
@@ -5201,6 +5212,64 @@ mod tests {
         }
     }
 
+    /// S4.21 5b-2: META 14 `OwnMeterProducer` reaches the host for the verified decision's lb node with its (empty)
+    /// body, and its answer goes out in its own member under bit 14.
+    /// - ALLOW: no scope, bit 14 negotiated and required, zero body bytes: OK, `OwnMeterProducerAnswer`, `required` =
+    ///   bit 14, the host called once for `(lb node, Lb)`.
+    /// - DENY (host never called): a scope present; bit 14 not negotiated.
+    #[test]
+    fn s421_own_meter_producer_reaches_the_host_unscoped_under_bit_14() {
+        use proto::envelope::Body as Req;
+        use proto::response_envelope::Body;
+        let with14 = negotiated().with(Feature::META_METER_CHECKPOINT);
+        let own = |scoped: bool| {
+            let mut e = envelope(meta::method::OWN_METER_PRODUCER, Vec::new());
+            e.body = Some(Req::OwnMeterProducer(Vec::new()));
+            e.required = Some(
+                FeatureSet::EMPTY
+                    .with(Feature::CORE_V1)
+                    .with(Feature::META_METER_CHECKPOINT)
+                    .into(),
+            );
+            if !scoped {
+                e.scope = None;
+            }
+            e
+        };
+        let host = Recorder::ok(b"producer");
+        let r = decode(&meta_response(&host, Ok(own(false)), with14, node(0x4C)));
+        assert_eq!(r.status, RpcStatus::Ok.to_wire(), "{r:?}");
+        assert!(matches!(&r.body, Some(Body::OwnMeterProducerAnswer(b)) if b == b"producer"));
+        assert_eq!(
+            r.required.map(FeatureSet::from),
+            Some(FeatureSet::EMPTY.with(Feature::META_METER_CHECKPOINT))
+        );
+        {
+            let calls = host.calls.lock().expect("calls");
+            assert_eq!(calls.len(), 1);
+            let (peer, m, body, _) = calls.first().expect("one call");
+            assert_eq!(
+                *peer,
+                ServiceInstanceRef {
+                    node: node(0x4C),
+                    role: ServiceRole::Lb
+                }
+            );
+            assert_eq!(u32::from(*m), meta::method::OWN_METER_PRODUCER);
+            assert!(body.is_empty());
+        }
+        // DENY: a scope, or no bit 14: refused before the host
+        for (what, env, neg) in [
+            ("a scope", own(true), with14),
+            ("no bit 14 negotiated", own(false), negotiated()),
+        ] {
+            let r = decode(&meta_response(&host, Ok(env), neg, node(0x4C)));
+            assert_ne!(r.status, RpcStatus::Ok.to_wire(), "{what}");
+            assert!(r.body.is_none(), "{what}");
+        }
+        assert_eq!(host.calls.lock().expect("calls").len(), 1, "never called");
+    }
+
     /// S4.7 (SEAM-08 §3.3, shape (B)): storage holds each META answer to its kind's frame bound before it sends it, as
     /// the lb holds it on receive. ALLOW: a `PolicyStateAnswer` of the 87,903-byte worst case and one whose response
     /// is exactly 128 KiB; another kind at 64 KiB. DENY: a `PolicyStateAnswer` response of 128 KiB + 1, and another
@@ -5274,9 +5343,10 @@ mod tests {
             RpcStatus::RequiredFeatureUnknown,
             "ERR_UNSUPPORTED",
         );
-        // DENY: C2 methods the skeleton does not carry (2, 5 reserved, 14; 10 is ListObjects since XO ruling R1, 11
-        // ListBuckets since bucket ops PR2a, 12 and 13 the pilot multipart listings) are 8
-        for m in [2, 5, 14] {
+        // DENY: C2 methods the skeleton does not carry (2, 5 reserved, 15; 10 is ListObjects since XO ruling R1, 11
+        // ListBuckets since bucket ops PR2a, 12 and 13 the pilot multipart listings, 14 OwnMeterProducer since S4.21
+        // 5b-2) are 8
+        for m in [2, 5, 15] {
             refused(
                 &ask(Ok(envelope(m, b"r".to_vec())), negotiated()),
                 RpcStatus::MethodUnsupported,

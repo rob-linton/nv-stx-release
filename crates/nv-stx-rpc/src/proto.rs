@@ -350,7 +350,7 @@ pub struct Envelope {
     /// The request body.
     #[prost(
         oneof = "envelope::Body",
-        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28"
+        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29"
     )]
     pub body: Option<envelope::Body>,
 }
@@ -405,6 +405,10 @@ pub mod envelope {
         /// encoded; one frame (OD-RPC-19 (a)).
         #[prost(bytes = "vec", tag = "28")]
         AppendMeterCheckpoint(Vec<u8>),
+        /// META 14 (S4.21 5b-2; feature bit 14 `meta.meter-checkpoint`): `nvstx.md.lb.v1.OwnMeterProducerRequest`,
+        /// encoded (the empty message, zero bytes); its envelope carries no `EnvelopeScope`.
+        #[prost(bytes = "vec", tag = "29")]
+        OwnMeterProducer(Vec<u8>),
     }
 
     impl core::fmt::Debug for Body {
@@ -426,6 +430,7 @@ pub mod envelope {
                 Body::AppendMeterCheckpoint(b) => {
                     write!(f, "AppendMeterCheckpoint({} bytes)", b.len())
                 }
+                Body::OwnMeterProducer(b) => write!(f, "OwnMeterProducer({} bytes)", b.len()),
             }
         }
     }
@@ -446,7 +451,7 @@ pub struct ResponseEnvelope {
     /// The result body.
     #[prost(
         oneof = "response_envelope::Body",
-        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26"
+        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27"
     )]
     pub body: Option<response_envelope::Body>,
 }
@@ -491,6 +496,9 @@ pub mod response_envelope {
         /// META 7 (S4.20 slice 1; feature bit 14): `nvstx.md.lb.v1.AppendMeterCheckpointAnswer`, encoded.
         #[prost(bytes = "vec", tag = "26")]
         AppendMeterCheckpointAnswer(Vec<u8>),
+        /// META 14 (S4.21 5b-2; feature bit 14): `nvstx.md.lb.v1.OwnMeterProducerAnswer`, encoded.
+        #[prost(bytes = "vec", tag = "27")]
+        OwnMeterProducerAnswer(Vec<u8>),
     }
 
     impl core::fmt::Debug for Body {
@@ -509,6 +517,9 @@ pub mod response_envelope {
                 Body::ListPartsAnswer(b) => write!(f, "ListPartsAnswer({} bytes)", b.len()),
                 Body::AppendMeterCheckpointAnswer(b) => {
                     write!(f, "AppendMeterCheckpointAnswer({} bytes)", b.len())
+                }
+                Body::OwnMeterProducerAnswer(b) => {
+                    write!(f, "OwnMeterProducerAnswer({} bytes)", b.len())
                 }
             }
         }

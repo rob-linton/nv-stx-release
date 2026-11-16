@@ -81,6 +81,17 @@ impl nv_stx_cp_019_tikv_metadata::infra_assign::AssignmentStore for MdMem {
             .map(|(k, (_, v))| (k.clone(), v.clone()))
             .collect())
     }
+
+    async fn delete_if<F>(&self, key: Vec<u8>, decide: F) -> Result<(), MdError>
+    where
+        F: FnOnce(Option<&[u8]>) -> Result<bool, MdError> + Send,
+    {
+        let mut rows = self.rows.lock().unwrap();
+        if decide(rows.get(&key).map(|(_, v)| v.as_slice()))? {
+            rows.remove(&key);
+        }
+        Ok(())
+    }
 }
 
 /// The meter log's store: namespace A's NsPolicy stripe 0 at generation 4, as CP-019 stores it.
@@ -344,4 +355,77 @@ fn s421_5b1_the_product_host_writes_the_catalog_assignments() {
     );
     assert_eq!(md.rows.lock().unwrap()[&key].1, stored);
     let _ = fs::remove_dir_all(&w.dir);
+}
+
+/// S4.21 5b-2: the product meter ports serve C2 `OwnMeterProducer` (method 14) with the storage kernel's minting
+/// ([`StorageProducerIssuer`], the OS CSPRNG) and CP-019's record half over the same store. The oracle is CP-019's
+/// reader: after one refresh, `RecordAcceptance::producer_of(lb node, LbRelay, 0)` is exactly the answered id, so the
+/// lb's appends under it pass the acceptance rule.
+/// - ALLOW: the ACTIVE lb asks: a non-zero `tp_` id at index 0, generation 1, recorded in the one cluster record;
+///   asking again answers the same.
+/// - DENY: before its ServiceAssignment row exists (and with only a DRAINING row) the lb is refused with the uniform
+///   `BIL_EVIDENCE_REJECTED` and no TelemetryAssignment record is written.
+#[test]
+fn s421_5b2_the_product_ports_mint_and_record_the_lbs_own_producer() {
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::MeterAcceptance;
+    use nv_stx_metadata::records::telemetry_assignment::telemetry_assignment_prefix;
+    let req = wire::encode_own_meter_producer();
+    let telemetry = |md: &MdMem| {
+        md.rows
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.starts_with(&telemetry_assignment_prefix()))
+            .count()
+    };
+    // DENY: no row, then a DRAINING row
+    let md = md_store();
+    for state in [None, Some(AssignmentState::Draining)] {
+        if let Some(s) = state {
+            block(put_service_assignment(&*md, &assignment(), s, None)).unwrap();
+        }
+        let accept = Arc::new(RecordAcceptance::new(Arc::clone(&md)));
+        block(accept.refresh()).unwrap();
+        let a = product(&md, accept);
+        let e = block(a.own_meter_producer(&lb(), &req)).unwrap_err();
+        assert_eq!(
+            e.code(),
+            nv_stx_errors::bil::BIL_EVIDENCE_REJECTED,
+            "{state:?}"
+        );
+        assert_eq!(telemetry(&md), 0, "{state:?}: nothing recorded");
+    }
+    // ALLOW: the ACTIVE lb
+    let md = md_store();
+    block(put_service_assignment(
+        &*md,
+        &assignment(),
+        AssignmentState::Active,
+        None,
+    ))
+    .unwrap();
+    let accept = Arc::new(RecordAcceptance::new(Arc::clone(&md)));
+    block(accept.refresh()).unwrap();
+    let a = product(&md, Arc::clone(&accept));
+    let first =
+        wire::decode_own_meter_producer_answer(&block(a.own_meter_producer(&lb(), &req)).unwrap())
+            .unwrap();
+    assert_ne!(first.producer_id.as_bytes(), &[0u8; 16]);
+    assert!(first.producer_id.to_text().starts_with("tp_"));
+    assert_eq!(
+        (first.producer_index, first.assignment_generation.get()),
+        (0, 1)
+    );
+    assert_eq!(telemetry(&md), 1, "the cluster's one record");
+    let again =
+        wire::decode_own_meter_producer_answer(&block(a.own_meter_producer(&lb(), &req)).unwrap())
+            .unwrap();
+    assert_eq!(again, first);
+    // the reader now accepts that producer for (the lb's node, LbRelay, 0)
+    assert_eq!(accept.producer_of(&lb_node(), 1, 0), None, "not loaded yet");
+    block(accept.refresh()).unwrap();
+    assert_eq!(
+        accept.producer_of(&lb_node(), 1, 0),
+        Some(first.producer_id)
+    );
 }

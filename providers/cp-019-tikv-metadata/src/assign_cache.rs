@@ -224,6 +224,18 @@ impl<S: Send + Sync> crate::lb_adapter::MeterAcceptance for RecordAcceptance<S> 
     fn producer_of(&self, node: &NodeId, kind: u8, index: u16) -> Option<ProducerId> {
         self.with_current(|l| l.producers.get(&(*node.as_bytes(), kind, index)).copied())
     }
+
+    fn is_ingress_member(&self, node: &NodeId) -> bool {
+        // SEAM-03 INV-MD-61: (S4.21 5b-2) at least one ACTIVE ingress row names the node, whatever its namespace (a
+        // namespace two tenants' rows name still counts: the node is assigned either way)
+        self.with_current(|l| {
+            l.assigned
+                .range((*node.as_bytes(), [0u8; 16])..=(*node.as_bytes(), [0xFF; 16]))
+                .next()
+                .map(|_| ())
+        })
+        .is_some()
+    }
 }
 
 impl<S: Send + Sync> ServiceAssignments for RecordAcceptance<S> {

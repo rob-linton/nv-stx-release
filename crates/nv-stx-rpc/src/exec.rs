@@ -1143,6 +1143,30 @@ pub(crate) fn validate_header(
     e: &proto::Envelope,
     negotiated: FeatureSet,
 ) -> Result<(&proto::RequestIds, &proto::EnvelopeScope)> {
+    let ids = validate_header_ids(e, negotiated)?;
+    let scope = need(&e.scope, "scope")?;
+    validate_scope(scope)?;
+    validate_header_tail(e)?;
+    Ok((ids, scope))
+}
+
+/// (S4.21 5b-2) [`validate_header`] for a META method that reads only infrastructure records and so carries no
+/// `EnvelopeScope` (§3.20, as `ReadTimeState`): the same checks in the same order, with the scope refused when present.
+pub(crate) fn validate_unscoped_header(
+    e: &proto::Envelope,
+    negotiated: FeatureSet,
+) -> Result<&proto::RequestIds> {
+    let ids = validate_header_ids(e, negotiated)?;
+    // SEAM-08 INV-RPC-01: an infrastructure read binds no namespace, so a scope here is malformed, never ignored
+    if e.scope.is_some() {
+        return Err(ExecError::Unexpected { field: "scope" });
+    }
+    validate_header_tail(e)?;
+    Ok(ids)
+}
+
+/// The header checks before the scope: required features and the ids.
+fn validate_header_ids(e: &proto::Envelope, negotiated: FeatureSet) -> Result<&proto::RequestIds> {
     // SEAM-08 INV-RPC-05: a required feature outside the session's negotiated set rejects the message, never stripped
     if let Some(r) = e.required
         && !FeatureSet::from(r).is_subset_of(negotiated)
@@ -1160,8 +1184,11 @@ pub(crate) fn validate_header(
     if ids.delegation_depth != 1 {
         return Err(ExecError::DelegationDepth);
     }
-    let scope = need(&e.scope, "scope")?;
-    validate_scope(scope)?;
+    Ok(ids)
+}
+
+/// The header checks after the scope: the budget, the trace, the configuration generation and an empty `ext`.
+fn validate_header_tail(e: &proto::Envelope) -> Result<()> {
     // SEAM-08 INV-RPC-27: deadlines cross the wire only as a relative budget, never 0
     if e.budget_ms == 0 {
         return Err(ExecError::Zero { field: "budget_ms" });
@@ -1173,7 +1200,7 @@ pub(crate) fn validate_header(
     if !e.ext.is_empty() {
         return Err(ExecError::Unexpected { field: "ext" });
     }
-    Ok((ids, scope))
+    Ok(())
 }
 
 pub(crate) fn no_commit_id(ids: &proto::RequestIds) -> Result<()> {

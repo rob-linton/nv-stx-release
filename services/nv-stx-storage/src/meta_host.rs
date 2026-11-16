@@ -400,6 +400,8 @@ pub(crate) async fn build(
     .with_meter(MeterPorts {
         log: Arc::new(StorageMeterLog::new(meta.0.clone())),
         accept: Arc::new(shared.clone()),
+        // S4.21 5b-2: the bed keeps its seeded producers, so it serves no OwnMeterProducer (ERR_FEATURE_DISABLED)
+        producers: None,
     });
     let host = MetaHost::from_adapter(adapter, tokio::runtime::Handle::current());
     // S4.2: the broker's search decides a CP-018 namespace through the linked evaluator, for the configured release only

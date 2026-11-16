@@ -34,6 +34,10 @@
 //! refreshes every [`REFRESH_EVERY`] ([`spawn_assignment_refresh`]). With no record, or no current snapshot, every
 //! append is refused (`BIL_EVIDENCE_REJECTED`); the lb sends none unless its `metering.append` is on (default off).
 //!
+//! S4.21 5b-2: the same ports serve C2 `OwnMeterProducer` (method 14): an lb whose node holds an ACTIVE ingress row
+//! learns its `LbRelay` producer, which the storage kernel mints and CP-019 records in the cluster's TelemetryAssignment
+//! record on the lb's first ask ([`meter_ports`]).
+//!
 //! S4.21 5b-1: with a signed catalog, [`build`] also spawns CP-019's `ensure_ingress_assignments` over the catalog's
 //! `assignments[]` ([`spawn_ingress_assignments`]): each lb row becomes an ACTIVE `ingress` ServiceAssignment row, with
 //! no operator step, retried with backoff (1 s doubling to 30 s) until one run succeeds. The start never waits for it;
@@ -52,7 +56,9 @@ use nv_stx_cp_019_tikv_metadata::gc_safepoint::{BrokerLease, GcConfig};
 use nv_stx_cp_019_tikv_metadata::infra_assign::{
     AssignmentStore, EnsureSummary, ensure_ingress_assignments,
 };
-use nv_stx_cp_019_tikv_metadata::lb_adapter::{AdapterPorts, LbAdapter, MeterPorts};
+use nv_stx_cp_019_tikv_metadata::lb_adapter::{
+    AdapterPorts, LbAdapter, MeterPorts, ProducerRegistry, RecordProducers,
+};
 use nv_stx_identity::meta_identity::{self, MetaIdentity, MetaIdentitySource};
 use nv_stx_identity::service_identity::ServiceIdentity;
 use nv_stx_metadata::authority::MetadataAuthority;
@@ -61,7 +67,7 @@ use nv_stx_types::{NamespaceScope, ServiceRole};
 
 use crate::config::{MetaStore, StorageConfig};
 use crate::meta_serve::{MetaHost, SharedAuthority};
-use crate::meter_log::StorageMeterLog;
+use crate::meter_log::{StorageMeterLog, StorageProducerIssuer};
 use crate::product_rings::{ProductRings, SharedRings};
 use crate::stamp::ReadKernelClock;
 
@@ -158,14 +164,23 @@ pub(crate) fn adapter<P>(
 /// S4.21 5a: the product meter ports. Storage's [`StorageMeterLog`] runs each accepted append against `authority`;
 /// `accept`, CP-019's cache of the assignment records, supplies the acceptance facts. No stand-in and no
 /// `test-doubles` type is on this path.
+///
+/// S4.21 5b-2: and C2 `OwnMeterProducer` (method 14): CP-019's [`RecordProducers`] over the same `authority` (its
+/// TelemetryAssignment `0x11` records) with storage's kernel minting the lb's `ProducerId` and the cluster record's
+/// `ShardId` ([`StorageProducerIssuer`]), so a product lb learns its producer with no operator step.
 pub(crate) fn meter_ports<A, S>(authority: Arc<A>, accept: Arc<RecordAcceptance<S>>) -> MeterPorts
 where
-    A: MetadataAuthority + Send + Sync + 'static,
+    A: MetadataAuthority + AssignmentStore + Send + Sync + 'static,
     S: AssignmentStore + 'static,
 {
+    let producers: Arc<dyn ProducerRegistry> = Arc::new(RecordProducers::new(
+        Arc::clone(&authority),
+        Arc::new(StorageProducerIssuer),
+    ));
     MeterPorts {
         log: Arc::new(StorageMeterLog::new(authority)),
         accept,
+        producers: Some(producers),
     }
 }
 

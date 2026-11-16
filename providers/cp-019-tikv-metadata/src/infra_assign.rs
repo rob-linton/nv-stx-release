@@ -10,6 +10,9 @@
 //!   compare-and-set on `assignment_generation` (`expected_generation`).
 //! - [`ensure_ingress_assignments`] (slice 5b-1): the signed catalog's `assignments[]` as ACTIVE `ingress` rows, each
 //!   through [`put_service_assignment`]; storage's product META host runs it at start (`product_meta::build`).
+//! - [`delete_telemetry_assignment`] (slice 5b-2): one TelemetryAssignment record deleted at the generation its deleter
+//!   read, the convergence step of `own_producer::own_lb_producer` (the TelemetryAssignment writer's product caller,
+//!   C2 `OwnMeterProducer`); [`AssignmentStore::delete_if`] deletes nothing outside `0x11`.
 //!
 //! Each is one transaction of the store ([`AssignmentStore::read_write`]): read the key, decide, write, commit. A
 //! stored value that does not decode is refused (`MD_VALUE_MALFORMED`), never overwritten blindly; a concurrent writer
@@ -20,8 +23,8 @@
 //! have no `Record` impl), as CP-019's other infrastructure writes, MemberLease `0x21` and the time state
 //! `0x0F`/`0x16`/`0x18`, which run on `TikvAuthority` directly. No mint feature and no authority token are added: the
 //! writers are product code in every build (not behind `bed-config-source`). On a product cluster the ServiceAssignment
-//! rows come from the signed catalog (slice 5b-1, [`ensure_ingress_assignments`]); the TelemetryAssignment writer's
-//! product caller (the management authority, CP-023 at cluster authority) is a later slice.
+//! rows come from the signed catalog (slice 5b-1, [`ensure_ingress_assignments`]); the TelemetryAssignment records from
+//! an lb's first `OwnMeterProducer` ask (slice 5b-2, `own_producer`).
 // SEAM-03 INV-MD-61 OD-MD-29: the records that replace the meter acceptance's stand-in rows; written here only
 
 use core::future::Future;
@@ -75,6 +78,22 @@ pub trait AssignmentStore: Send + Sync {
         end: Vec<u8>,
         limit: u32,
     ) -> impl Future<Output = Result<ScanPairs, MdError>> + Send;
+
+    /// (S4.21 5b-2) One transaction: reads `key`, hands its stored value (`None` when absent) to `decide`, deletes the
+    /// key when `decide` answers `true` and commits. `decide`'s error rolls back with nothing deleted; a concurrent
+    /// writer of `key` fails the commit, nothing deleted. Only the TelemetryAssignment `0x11` family may be deleted
+    /// ([`delete_telemetry_assignment`], the one caller): CP-019's `TikvAuthority` refuses any other key.
+    ///
+    /// # Errors
+    /// `decide`'s; `MD_SCOPE_VIOLATION` for a key outside `0x11`; the store's failure class (`MD_CONFLICT` for a racing
+    /// writer).
+    fn delete_if<F>(
+        &self,
+        key: Vec<u8>,
+        decide: F,
+    ) -> impl Future<Output = Result<(), MdError>> + Send
+    where
+        F: FnOnce(Option<&[u8]>) -> Result<bool, MdError> + Send;
 }
 
 fn conflict() -> MdError {
@@ -243,6 +262,35 @@ pub async fn put_telemetry_assignment<S: AssignmentStore + ?Sized>(
         .await
 }
 
+/// (S4.21 5b-2) Deletes the TelemetryAssignment record `id`, in one transaction, only over the stored generation
+/// `expected_generation`: the convergence of two records created at once for one site/rack
+/// (`own_producer::own_lb_producer`), after their producers have moved to the record that stays.
+///
+/// # Errors
+/// `MD_CONFLICT` when the record is absent or its stored generation is not `expected_generation` (nothing deleted);
+/// `MD_VALUE_MALFORMED` for a stored record that does not decode (never deleted blindly); the key codec's; the store's
+/// failure class.
+pub async fn delete_telemetry_assignment<S: AssignmentStore + ?Sized>(
+    store: &S,
+    id: &TelemetryAssignmentKey,
+    expected_generation: u64,
+) -> Result<(), MdError> {
+    let key = id.encode()?;
+    let at = key.clone();
+    store
+        .delete_if(key, move |stored| {
+            let current = stored
+                .map(|v| decode_telemetry_assignment(&at, v).map(|(_, b)| b.assignment_generation))
+                .transpose()?;
+            // SEAM-03 INV-MD-16: deleted only at the generation its deleter read; producers added since are never lost
+            if current != Some(expected_generation) {
+                return Err(conflict());
+            }
+            Ok(true)
+        })
+        .await
+}
+
 /// The two infrastructure families the assignment store may touch: ServiceAssignment (0x0E) and TelemetryAssignment
 /// (0x11).
 fn assignment_prefixes() -> [Vec<u8>; 2] {
@@ -327,6 +375,56 @@ impl AssignmentStore for TikvAuthority {
         // SEAM-03 INV-MD-19: one read-only snapshot at one fresh timestamp; a failure is the store's class
         let (_, mut snap) = self.snapshot_at(None).await?;
         snap.scan(start, end, limit).await
+    }
+
+    async fn delete_if<F>(&self, key: Vec<u8>, decide: F) -> Result<(), MdError>
+    where
+        F: FnOnce(Option<&[u8]>) -> Result<bool, MdError> + Send,
+    {
+        // SEAM-03 INV-MD-02: (S4.21 5b-2) only a TelemetryAssignment record is ever deleted through this store; a
+        // ServiceAssignment row or any other key is refused before a transaction opens
+        if !key.starts_with(&telemetry_assignment_prefix()) {
+            return Err(scope_violation());
+        }
+        let active = self.gc_enter()?;
+        let mut txn = self
+            .client()
+            .begin_with_options(TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn))
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        if let Some(a) = &active {
+            a.started(txn.start_timestamp().version());
+        }
+        let stored = match txn.get(key.clone()).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(map_client_error(&e, None));
+            }
+        };
+        match decide(stored.as_deref()) {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = txn.rollback().await;
+                return Ok(());
+            }
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        }
+        if let Err(e) = txn.delete(key).await {
+            let _ = txn.rollback().await;
+            return Err(map_client_error(&e, None));
+        }
+        // a concurrent writer of the key surfaces here as MD_CONFLICT, nothing deleted
+        match txn.commit().await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(map_client_error(&e, None))
+            }
+        }
     }
 }
 

@@ -55,6 +55,17 @@ impl AssignmentStore for MemAssignments {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect())
     }
+
+    async fn delete_if<F>(&self, key: Vec<u8>, decide: F) -> Result<(), MdError>
+    where
+        F: FnOnce(Option<&[u8]>) -> Result<bool, MdError> + Send,
+    {
+        let mut rows = self.rows.lock().unwrap();
+        if decide(rows.get(&key).map(Vec::as_slice))? {
+            rows.remove(&key);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn block<F: Future>(f: F) -> F::Output {
@@ -447,6 +458,13 @@ impl AssignmentStore for Racing {
 
     async fn scan(&self, start: Vec<u8>, end: Vec<u8>, limit: u32) -> Result<ScanPairs, MdError> {
         self.inner.scan(start, end, limit).await
+    }
+
+    async fn delete_if<F>(&self, key: Vec<u8>, decide: F) -> Result<(), MdError>
+    where
+        F: FnOnce(Option<&[u8]>) -> Result<bool, MdError> + Send,
+    {
+        self.inner.delete_if(key, decide).await
     }
 }
 
