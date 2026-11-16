@@ -24,9 +24,10 @@
 //!   storage's qualified time, and only when it grants at both ends of the reading; with no qualified time and no
 //!   timeless grant, a time-limited binding makes the answer `UNAVAILABLE`. `Allow` is `ALLOW` at the stripe's
 //!   generation; anything else is `CONCEALED`, its reason in the trace only.
-//! - **Logs.** One `warn` line per decision naming its outcome, reason code and the asked `[tenant, namespace]` IDs
-//!   (S1.18 rerun 7 triage: a bed unit takes no `RUST_LOG`, so a debug line never showed); never a key, a principal ID
-//!   or a row. Only the agent's racks route asks an evaluate, so the line is off the S3 data path.
+//! - **Logs.** One line per decision naming its outcome, reason code and the asked `[tenant, namespace]` IDs: `warn`
+//!   for every refusal (S1.18 rerun 7 triage: a bed unit takes no `RUST_LOG`, so a debug line never showed), `info`
+//!   for an allow (one per served racks snapshot); never a key, a principal ID or a row. Only the agent's racks route
+//!   asks an evaluate, so the line is off the S3 data path.
 
 use std::time::Duration;
 
@@ -275,7 +276,7 @@ fn decide_on(
         return Answer::Unavailable(Unavailable::Dependency);
     };
     if granted {
-        tracing::warn!(
+        tracing::info!(
             outcome = "allow",
             f.policy_generation = policy_generation,
             f.namespace_id = %rq.namespace.to_text(),

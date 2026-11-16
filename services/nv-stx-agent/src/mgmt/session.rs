@@ -1885,9 +1885,10 @@ async fn cluster_route<S: AsyncRead + Unpin>(
             role: nv_stx_mgmt_api::discovery::ProviderRole::RackTelemetry
         }
     );
-    // S1.18 rerun 7 triage: the racks rows' resolution (the route template, never the path), gated to them only
+    // S1.18 rerun 7 triage: the racks rows' resolution (the route template, never the path), gated to them only; info,
+    // as it is written on every served snapshot (the 404 is triaged: rerun 10 passed); every refusal below stays warn
     if racks {
-        tracing::warn!(
+        tracing::info!(
             f.listener = "agent.mgmt.cluster",
             f.route = row.path_template,
             f.operation = row.operation.0,
