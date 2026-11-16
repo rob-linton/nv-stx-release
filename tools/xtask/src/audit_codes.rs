@@ -114,6 +114,8 @@ pub const CODES: &[(u32, &str)] = &[
     // 106-109 are on open PR branches or plugin-binding routes; S2.12 takes 110 (XO 15 Nov 22:1x):
     // POST /local/v1/audit/external-evidence on agent.admin.local, not a registry row
     (110, "local.audit.external_evidence.create"),
+    // 111-117 are on open PR branches; S4.18 T2-1d takes 118 (its plan, 17 November 2026)
+    (118, "namespaces.backups.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

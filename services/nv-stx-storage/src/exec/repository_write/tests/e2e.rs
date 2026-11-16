@@ -40,7 +40,7 @@ use crate::recovery_methods::{
 };
 
 /// Counts the writes reaching `inner`.
-struct Counted<S> {
+pub(crate) struct Counted<S> {
     inner: Arc<S>,
     writes: AtomicUsize,
 }
@@ -73,7 +73,7 @@ impl<S: EncodedStore> EncodedStore for Counted<S> {
 }
 
 /// The in-memory store double: refuses every write and read, so any record the path wrote would fail the test.
-struct Refuse;
+pub(crate) struct Refuse;
 
 impl EncodedStore for Refuse {
     async fn write_records(
@@ -102,16 +102,53 @@ impl EncodedStore for Refuse {
 }
 
 /// The port: real puts and readback over `md` and `store`, the rest scripted by `fake`.
-struct Real<S> {
+pub(crate) struct Real<S> {
     fake: rm::Fake,
-    md: Mem,
+    pub(crate) md: Mem,
     store: Counted<S>,
     scope: StoreScope,
     rt: tokio::runtime::Runtime,
     /// What the methods handed the writer, by key (the bytes CP-005 sent).
-    sent: Mutex<HashMap<String, Vec<u8>>>,
+    pub(crate) sent: Mutex<HashMap<String, Vec<u8>>>,
     /// Each put's (key, replayed) as the real path answered it.
-    answers: Mutex<Vec<(String, bool)>>,
+    pub(crate) answers: Mutex<Vec<(String, bool)>>,
+    /// (S4.18 T2-1d-3b) The binding of the last put (the M3 e2e reads back through it after the attempt ended).
+    pub(crate) binding: Mutex<Option<AttemptBinding>>,
+}
+
+impl<S: EncodedStore> Real<S> {
+    /// The port over `store` under WRITE scope `scope`, seeded with namespace `s`'s open ticket, policy and
+    /// Destination, the ticket scripted by [`rm::Fake::with_ticket`].
+    pub(crate) fn seeded(store: Arc<S>, scope: StoreScope, s: NamespaceScope) -> Self {
+        Self {
+            fake: rm::Fake::with_ticket(s),
+            md: seeded(&rm::ticket(s)),
+            store: Counted {
+                inner: store,
+                writes: AtomicUsize::new(0),
+            },
+            scope,
+            rt: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+            sent: Mutex::new(HashMap::new()),
+            answers: Mutex::new(Vec::new()),
+            binding: Mutex::new(None),
+        }
+    }
+}
+
+impl Real<Refuse> {
+    /// (S4.18 T2-1d-3b) [`Real::seeded`] for the home context's namespace on the store double that refuses every
+    /// write, under the home WRITE scope of a bed named `tag` (a repository object is inline: no pool is ever touched,
+    /// so the bed is not kept).
+    pub(crate) fn in_memory(tag: &str) -> Self {
+        let bed = bed(tag);
+        let (_, home, _, _) = route_wiring(&bed, &home_ctx(), 1, false);
+        Self::seeded(Arc::new(Refuse), home, *home_ctx().scope())
+    }
 }
 
 fn service() -> LocalService {
@@ -196,6 +233,7 @@ impl<S: EncodedStore> RepositoryPut for Real<S> {
             .lock()
             .unwrap()
             .insert(input.key.clone(), input.bytes.clone());
+        *self.binding.lock().unwrap() = Some(b.clone());
         let (ctx, key, rows) = self.target(b, &input.key);
         let publisher = MdPublisher(&self.md, None, None, None, None, None, Metering::Disabled);
         let mut entropy = OsEntropy::new();
@@ -382,22 +420,7 @@ fn seeded(t: &CheckpointTicket) -> Mem {
 fn open_put_propose_accepted<S: EncodedStore>(store: Arc<S>, scope: StoreScope) -> usize {
     let (leaf, ca, sealer, _) = rm::leaf();
     let s = *home_ctx().scope();
-    let real = Real {
-        fake: rm::Fake::with_ticket(s),
-        md: seeded(&rm::ticket(s)),
-        store: Counted {
-            inner: store,
-            writes: AtomicUsize::new(0),
-        },
-        scope,
-        rt: tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap(),
-        sent: Mutex::new(HashMap::new()),
-        answers: Mutex::new(Vec::new()),
-    };
+    let real = Real::seeded(store, scope, s);
     let attempts = Arc::new(OpenAttempts::default());
     attempts.kernel_opened(rm::policy(), s, NamespaceEpoch::new(1).unwrap());
     let m = StorageRecoveryMethods::new(attempts, real, RELEASE, Some(Arc::new(sealer)));

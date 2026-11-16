@@ -1104,6 +1104,150 @@ fn s418_b3a_inside_verify_the_only_metadata_operation_is_the_policy_get() {
     assert!(s.forwards.lock().unwrap().is_empty());
 }
 
+/// S4.18 T2-1d-3b (the verify binding, condition 3, extended to the backup routes). ALLOW: inside the backup create
+/// the one `metadata.backup.open`, inside the backup get the one `metadata.backup.get`, each relayed under origin
+/// `(0x0101, "cp-005", digest)`. DENY (violation, nothing relayed): the other route's inner operation, the policy get
+/// inside either, and either inner operation inside the policy create.
+#[test]
+fn s418_t21d3b_an_inner_backup_operation_is_relayed_only_inside_its_own_route() {
+    let create = row_as(ProviderRole::Backup, dispatch::OPERATION_BACKUPS_CREATE);
+    let get = row_as(ProviderRole::Backup, dispatch::OPERATION_BACKUPS_GET);
+    let policy_create = row_as(ProviderRole::Backup, "namespaces.backup_policies.create");
+    for (row, op) in [
+        (create, dispatch::OPERATION_BACKUP_OPEN),
+        (get, dispatch::OPERATION_BACKUP_GET),
+    ] {
+        let nested = metadata_of(&outer_for(row), op);
+        let (r, h, s) = run_nested(
+            row,
+            dispatch::METHOD_METADATA_DISPATCH,
+            nested.encode_to_vec(),
+            stored(),
+        );
+        assert!(r.is_ok(), "{op}: {r:?}");
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Respond(Ok(_))]
+            ),
+            "{op}"
+        );
+        let f = s.forwards.lock().unwrap();
+        let [(_, _, bytes, origin)] = f.as_slice() else {
+            panic!("{op}: {}", f.len())
+        };
+        assert_eq!(bytes, &nested.encode_to_vec(), "{op}");
+        assert_eq!(
+            (origin.provider_code, origin.provider.as_str()),
+            (0x0101, "cp-005")
+        );
+    }
+    for (row, op) in [
+        (create, dispatch::OPERATION_BACKUP_GET),
+        (create, dispatch::OPERATION_BACKUP_POLICY_GET),
+        (get, dispatch::OPERATION_BACKUP_OPEN),
+        (get, dispatch::OPERATION_BACKUP_POLICY_GET),
+        (policy_create, dispatch::OPERATION_BACKUP_OPEN),
+        (policy_create, dispatch::OPERATION_BACKUP_GET),
+    ] {
+        let (_, h, s) = run_nested(
+            row,
+            dispatch::METHOD_METADATA_DISPATCH,
+            metadata_of(&outer_for(row), op).encode_to_vec(),
+            stored(),
+        );
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Violation(_)]
+            ),
+            "{} / {op}",
+            row.operation.0
+        );
+        assert!(s.forwards.lock().unwrap().is_empty(), "{op}");
+    }
+}
+
+/// S4.18 T2-1d-3b. ALLOW: the backup create's 202 is answered with `Location` = the request path + `/` + the opened
+/// checkpoint's ID. DENY: a 202 naming no checkpoint is outcome unknown (the key fingerprint), never a 202 without
+/// its `Location`; the GET's checkpoint text that is no `CheckpointId` is the concealed not-found before any dispatch.
+#[test]
+fn s418_t21d3b_the_backup_202_names_the_checkpoint_in_location() {
+    let path = "/v1/namespaces/ns_01h00000000000000000000035/backups";
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    let ck = nv_stx_types::id::CheckpointId::from_bytes([0xC1; 16])
+        .unwrap()
+        .to_text();
+    let run = |body: String| {
+        let h = Arc::new(Handler {
+            nested: Vec::new(),
+            answer: Ok(DispatchResponse {
+                status: 202,
+                body: body.into_bytes(),
+                etag_revision: None,
+                audit_ref: vec![0xA5; 40],
+            }),
+            relayed: Mutex::new(Vec::new()),
+            calls: Mutex::new(0),
+            roles: Mutex::new(Vec::new()),
+            method: dispatch::METHOD_METADATA_DISPATCH,
+        });
+        let s = Arc::new(Storage {
+            forwards: Mutex::new(Vec::new()),
+            answer: Ok(stored()),
+        });
+        let d = ClusterDispatch::new(h as Arc<dyn RouteHandler>, s as Arc<dyn StorageScc>);
+        d.run(
+            &session(),
+            no_reresolve,
+            &RouteInput {
+                row,
+                path,
+                params: &p,
+                if_match: Ok(None),
+                idempotency_key: Ok(Some(KEY)),
+                body: br#"{"policy_id":"bp_01h00000000000000000000036"}"#,
+                query: None,
+            },
+            &rid(),
+        )
+    };
+    let body = format!(
+        r#"{{"checkpoint_id":"{ck}","seq":"1","kind":"full","barrier_ts":"7","state":"open"}}"#
+    );
+    match run(body.clone()) {
+        Ok(Routed::Located(202, b, location)) => {
+            assert_eq!(b, body.into_bytes());
+            assert_eq!(location, format!("{path}/{ck}"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        run(r#"{"state":"open"}"#.into()),
+        Err(Refused::Unknown(_))
+    ));
+    let bad = "/v1/namespaces/ns_01h00000000000000000000035/backups/ck_x";
+    let (g, gp) = nv_stx_mgmt_api::route::resolve("GET", bad).unwrap();
+    let refused = outer_request(
+        &session(),
+        &RouteInput {
+            row: g,
+            path: bad,
+            params: &gp,
+            if_match: Ok(None),
+            idempotency_key: Ok(None),
+            body: b"",
+            query: None,
+        },
+        &rid(),
+        0,
+    );
+    assert_eq!(
+        refused.err(),
+        Some(Refused::Code(err::ERR_CONCEALED_NOT_FOUND))
+    );
+}
+
 /// S4.7 slice 5: the `If-Match` rule is the row's. ALLOW: the role-binding create row (`revision: none`) dispatches
 /// with no `If-Match`, field 8 unset, and a tag the client sent anyway is not carried. DENY: the profile row still
 /// refuses a missing one (428), and several tags are refused on either row (412).
