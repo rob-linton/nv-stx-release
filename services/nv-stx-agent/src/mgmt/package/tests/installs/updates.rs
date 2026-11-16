@@ -673,6 +673,43 @@ fn the_view_shows_the_installation_and_its_revision() {
     assert_eq!(bodies[0], bodies[1]);
 }
 
+/// The SEAM-17 owner's view-only ruling (nv-stx3, 16 November 2026), items 1-3: the installation the run set selects
+/// for its instance reads `current: true`, and its view has no `superseded_by` member at all (absent, never `null`).
+/// `current` is the selection, not liveness or the desired state: no provider runs in this bed, and after a disable it
+/// is still the selected installation.
+#[test]
+fn a_current_installation_reads_current_and_names_no_successor() {
+    let d = tmp("install-view-current");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let id = installed(&h, &admin);
+    assert_eq!(helper.verbs_after(3).len(), 3);
+    drop(helper);
+    let check = |h: &Arc<ClaimHost>| {
+        let (s, _, r) = view(h, &admin, &id);
+        assert_eq!(s, 200, "{r}");
+        let v = json(&r);
+        assert_eq!(v["current"], serde_json::Value::Bool(true), "{r}");
+        assert!(
+            !v.as_object().unwrap().contains_key("superseded_by"),
+            "absent, not null: {r}"
+        );
+    };
+    check(&h);
+    let (s, _, r) = patch(
+        &h,
+        &admin,
+        Some(PATCH_KEY),
+        &id,
+        Some("\"r2\""),
+        &desired("disabled"),
+    );
+    assert_eq!(s, 202, "{r}");
+    check(&h);
+}
+
 /// SEAM-20 INV-ERR-13, nv-stx's ruling (c), on the update: the desired-state batch (record, operation, audit) lands
 /// whole and its `fdatasync` fails. DENY: no 202 and no definite failure; the answer is the outcome-unknown problem
 /// with the key's fingerprint as its reconcile reference. ALLOW, the reconcile (SEAM-18 R31): after a restart the same

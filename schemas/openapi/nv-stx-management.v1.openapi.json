@@ -698,9 +698,13 @@
       },
       "InstallationView": {
         "additionalProperties": false,
-        "description": "GET /v1/system/plugin-installations/{installation_id} (S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationView`. state is the effective state (SEAM-19 §3.17's record state, which follows the provider unit); desired_state the one the operator recorded; state_reason pending_unit_edge while the effective state has not followed it (the unit edge is a later slice), or install_pending while an installed plugin installation's create has not settled; revision the number of the installation's journal records, also the ETag \"r<revision>\"",
+        "description": "GET /v1/system/plugin-installations/{installation_id} (S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationView`. state is the effective state (SEAM-19 §3.17's record state, which follows the provider unit); desired_state the one the operator recorded; state_reason pending_unit_edge while the effective state has not followed it (the unit edge is a later slice), or install_pending while an installed plugin installation's create has not settled; revision the number of the installation's journal records, also the ETag \"r<revision>\"; current and superseded_by are derived from the run set's selection, never stored (the SEAM-17 owner's view-only ruling of 16 November 2026: a replaced installation keeps state active and reads current false)",
         "properties": {
           "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "current": {
+            "description": "Selected by this node's run set: true iff this is the installation the run set selects for its instance (its highest-generation active record). It is the selection, not liveness: a selected installation whose provider process is down is still current",
+            "type": "boolean"
+          },
           "dep_code": {
             "description": "failed only: the registered SEAM-20 code name that failed it",
             "type": "string"
@@ -733,6 +737,11 @@
             "enum": ["pending_unit_edge", "release_kept_reclaim_pending", "install_pending"],
             "type": "string"
           },
+          "superseded_by": {
+            "description": "The installation the run set selects for the same instance, present only when current is false and that installation is active; absent (never null) otherwise",
+            "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$",
+            "type": "string"
+          },
           "target_instance": {
             "description": "The hosted provider instance; absent for a plugin installation (S2.7 3e B1)",
             "pattern": "^[a-z][a-z0-9-]{0,63}$",
@@ -745,6 +754,7 @@
           "generation",
           "state",
           "desired_state",
+          "current",
           "revision"
         ],
         "type": "object"
@@ -1082,6 +1092,30 @@
         "required": ["node_id", "authority_scope", "generation", "document"],
         "type": "object"
       },
+      "NodeConfigValidation": {
+        "additionalProperties": false,
+        "description": "POST /v1/system/config/validate's answer for a valid candidate (S1.6 task 5): nv-stx-mgmt-api `config::ConfigValidation`. valid is always true (an invalid candidate is a problem); generation is the applied document's ConfigGeneration as a canonical decimal string, \"0\" before the first apply; changes is the candidate's redacted diff against the applied document, sorted by path: each field's dotted path (services.<role>.values[.<key>...]) and its change kind, never a value (INV-MGT-13); at most 256 entries, and truncated is true when the diff had more",
+        "properties": {
+          "changes": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "change": { "enum": ["added", "removed", "changed"], "type": "string" },
+                "path": { "type": "string" }
+              },
+              "required": ["path", "change"],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "truncated": { "type": "boolean" },
+          "valid": { "const": true }
+        },
+        "required": ["valid", "generation", "changes", "truncated"],
+        "type": "object"
+      },
       "NodeConfigView": {
         "additionalProperties": false,
         "description": "GET /v1/system/config (SEAM-17 §3.22; S5c view v1): nv-stx-mgmt-api `config::NodeConfigView`. generation is the applied desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; desired is always present: null while none has been applied, else the applied NodeDesiredDocument (S1.6 part 3; an unreadable journal is 503, never \"0\"); development is the projection /v1/readiness carries; verification_policy is the policy the package verifier runs under (SEAM-17 §3.11); footprint is exactly the body GET /v1/system/footprint answers. sections[] and provider_view[] are not sent in v1",
@@ -1152,6 +1186,30 @@
           }
         },
         "required": ["services"],
+        "type": "object"
+      },
+      "NodeDiagnostics": {
+        "description": "GET /v1/system/diagnostics (SEAM-17 §3.12, node-scoped and bounded; view v1, S1.6 task 5, SEAM-17 owner ruling of 16 November 2026): nv-stx-mgmt-api `diagnostics::NodeDiagnosticsView`. Facts the agent already holds and reports on its other routes, built by the same code; no SCC message, file, log or journal is read. kind service: the services list (state its word, detail the unit); role: the role list (not_assigned, ready or not_ready); health: the health inventory's components (state pass, fail or not_assigned, detail the component kind) and dependencies (detail dependency); provider: the supervised provider processes (the services list's words); scc: the storage SCC, named storage, connected or absent. A source that is not available reads one component {kind, name the source, state unavailable}. Sorted by kind then name, at most 128; truncated is present and true only when there were more. detail is at most 256 printable ASCII bytes, only text another route already publishes. observed_unix_ms is the agent's wall clock (display only), a decimal string. A response view: clients ignore members they do not know",
+        "properties": {
+          "components": {
+            "items": {
+              "properties": {
+                "detail": { "maxLength": 256, "minLength": 1, "pattern": "^[ -~]+$", "type": "string" },
+                "kind": { "enum": ["service", "role", "health", "provider", "scc"], "type": "string" },
+                "name": { "type": "string" },
+                "state": { "type": "string" }
+              },
+              "required": ["name", "kind", "state"],
+              "type": "object"
+            },
+            "maxItems": 128,
+            "type": "array"
+          },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "observed_unix_ms": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "truncated": { "const": true, "type": "boolean" }
+        },
+        "required": ["node_id", "observed_unix_ms", "components"],
         "type": "object"
       },
       "NodeInventory": {
@@ -1225,6 +1283,53 @@
           "host_class",
           "nics",
           "content_digest"
+        ],
+        "type": "object"
+      },
+      "NodePlatformBaseline": {
+        "description": "GET /v1/system/nodes/{node_id}/platform-baseline (SEAM-17 §3.12 node routes, self only; SEAM-26 §3.10, §3.26; view v1, S1.6 task 5, SEAM-26 owner ruling of 16 November 2026): nv-stx-mgmt-api `platform_baseline::NodePlatformBaselineView`. source is preset: preset_baseline is the admitted resource preset's budget.platform_baseline (SEAM-19 §3.8), held from the agent's start, and preset_id is that preset's <name>@<revision>. The preset baseline carries no revision and no ETag. declaration and coexistence_report are always present and null in v1. memory_bytes is a decimal string; reserved_cpus is the a-b,c CPU list and is absent when the preset names none; measurement is absent when the preset has none, and its evidence is the reference the preset holds (an ID or digest), never inline content. A response view: clients ignore members they do not know",
+        "properties": {
+          "coexistence_report": {
+            "description": "The last coexistence report (SEAM-26 §3.10); always null in view v1",
+            "type": ["object", "null"]
+          },
+          "declaration": {
+            "description": "An operator declaration (SEAM-26 §3.10); always null in view v1",
+            "type": ["object", "null"]
+          },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "preset_baseline": {
+            "properties": {
+              "measurement": {
+                "properties": {
+                  "cpu_millicores_idle": { "maximum": 4294967295, "minimum": 0, "type": "integer" },
+                  "evidence": { "maxLength": 256, "minLength": 1, "type": "string" },
+                  "method": { "maxLength": 256, "minLength": 1, "type": "string" }
+                },
+                "required": ["cpu_millicores_idle", "method", "evidence"],
+                "type": "object"
+              },
+              "memory_bytes": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+              "reserved_cpus": { "maxLength": 256, "type": "string" },
+              "services": {
+                "items": { "maxLength": 64, "minLength": 1, "type": "string" },
+                "maxItems": 64,
+                "type": "array"
+              }
+            },
+            "required": ["memory_bytes", "services"],
+            "type": "object"
+          },
+          "preset_id": { "maxLength": 128, "pattern": "^[a-z0-9-]+@[1-9][0-9]*$", "type": "string" },
+          "source": { "enum": ["preset"], "type": "string" }
+        },
+        "required": [
+          "node_id",
+          "source",
+          "preset_id",
+          "declaration",
+          "preset_baseline",
+          "coexistence_report"
         ],
         "type": "object"
       },
@@ -1380,6 +1485,57 @@
           }
         },
         "required": ["node_id", "services"],
+        "type": "object"
+      },
+      "NodeStorageDiscoveries": {
+        "description": "GET /v1/system/nodes/{node_id}/storage-discoveries (SEAM-17 §3.12 node routes, self only; §3.21.1 StorageDiscoveryReport; view v1, S1.6 task 5): nv-stx-mgmt-api `storage_discoveries::NodeStorageDiscoveriesView`, mapped from the report nv-stx-storage sent after one read-only SEAM-04 §3.2 discovery pass. discoveries is sorted by mount_ref, at most 64; truncated is true when the pass found more. Each discovery mirrors one SEAM-04 StorageDiscovery: fs_uuid and fs_uuid_source are null when no fs UUID was found (never guessed); transport is set for a host-exported attachment only; descriptor is the state at nv-stx/POOL.desc only (none, ours or foreign), never its bytes or IDs; excluded is the reason the device is never an enrollment candidate, or null. Every string is at most 256 bytes with no control character. observed_unix_ms, size_bytes and free_bytes are decimal strings. A response view: clients ignore members they do not know",
+        "properties": {
+          "discoveries": {
+            "items": {
+              "properties": {
+                "attachment": { "maxLength": 256, "type": "string" },
+                "descriptor": { "maxLength": 256, "type": "string" },
+                "device_id": { "maxLength": 256, "type": "string" },
+                "device_id_kind": { "maxLength": 256, "type": "string" },
+                "device_serial": { "maxLength": 256, "type": "string" },
+                "excluded": { "maxLength": 256, "type": ["string", "null"] },
+                "free_bytes": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "fs_uuid": { "maxLength": 256, "type": ["string", "null"] },
+                "fs_uuid_source": { "maxLength": 256, "type": ["string", "null"] },
+                "media_class": { "maxLength": 256, "type": "string" },
+                "mount_ref": { "maxLength": 256, "type": "string" },
+                "occupied": { "type": "boolean" },
+                "qualification": { "maxLength": 256, "type": "string" },
+                "size_bytes": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "transport": { "maxLength": 256, "type": ["string", "null"] }
+              },
+              "required": [
+                "mount_ref",
+                "fs_uuid",
+                "fs_uuid_source",
+                "device_id_kind",
+                "device_id",
+                "device_serial",
+                "attachment",
+                "transport",
+                "size_bytes",
+                "free_bytes",
+                "media_class",
+                "descriptor",
+                "occupied",
+                "qualification",
+                "excluded"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "observed_unix_ms": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "truncated": { "type": "boolean" }
+        },
+        "required": ["node_id", "observed_unix_ms", "truncated", "discoveries"],
         "type": "object"
       },
       "NodeTopology": {
@@ -4721,6 +4877,44 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/system/config/validate": {
+      "post": {
+        "operationId": "system.config.validate",
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/NodeDesiredDocument" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeConfigValidation" } }
+            },
+            "description": "The candidate is valid: the current generation and its redacted diff against the applied document"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Validate a candidate desired configuration document for this node, with no side effects (SEAM-17 §3.22; S1.6 task 5): nothing is journalled, audited or written, and If-Match and Idempotency-Key are not read. The candidate is the body POST /v1/system/config/apply takes, checked by apply's own document check. Guard order: an unrestricted node.admin session (401, 403), no query (422), the body at most 61440 bytes (413), the applied document (503 when its 0x8081 history is unreadable), then the document: an invalid one is exactly apply's answer for it (a §3.22 section other than services is 501 ERR_FEATURE_PLANNED naming it; an ill-formed or secret-looking field is 422 MGT_FIELD_INVALID naming its fixed path, never its value; canonical bytes over 61440 are ERR_LIMIT_EXCEEDED). A valid one answers the current desired generation (\"0\" before the first apply) and its redacted diff against the applied document: each changed field's dotted path (services.<role>.values[.<key>...]) and whether it is added, removed or changed, sorted by path, at most 256 entries (truncated true past that), never a value",
+        "x-nv-stx-action": "mgmt:system.config.validate",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B24",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 61440,
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
     "/v1/system/console-bindings": {
       "post": {
         "operationId": "system.console_bindings.create",
@@ -4806,6 +5000,34 @@
           "schema": { "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/system/diagnostics": {
+      "get": {
+        "operationId": "system.diagnostics.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeDiagnostics" } }
+            },
+            "description": "The node's diagnostics"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's diagnostics, node-scoped and bounded (SEAM-17 §3.12; ADMIN §1.1 L31, §3 L104; view v1, S1.6 task 5): one list of the facts the agent already reports on its other routes, built by the same code: the services list (kind service), the role list (role), the health inventory's components and dependencies (health), the supervised provider processes' states (provider) and whether the agent holds a storage SCC (scc: connected or absent; no query is sent). Sorted by kind then name, at most 128 components (truncated true when there were more). A source that is not available reads one component with state unavailable, never omitted; no source at all is 503 ERR_DEPENDENCY_UNAVAILABLE, never an empty 200. Needs an unrestricted session of an account holding node.admin or node.operator (diagnostics)",
+        "x-nv-stx-action": "mgmt:system.diagnostics.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B24",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin", "node.operator"],
+        "x-nv-stx-route-class": "Builtin"
+      }
     },
     "/v1/system/footprint": {
       "get": {
@@ -5174,6 +5396,43 @@
         }
       ]
     },
+    "/v1/system/nodes/{node_id}/platform-baseline": {
+      "get": {
+        "operationId": "system.nodes.platform_baseline.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodePlatformBaseline" } }
+            },
+            "description": "The node's platform baseline"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's platform baseline (SEAM-17 §3.12 node routes, self only, §3.20; SEAM-26 §3.10, §3.26 view v1; S1.6 task 5): source preset, the admitted resource preset's ID (<name>@<revision>) and its budget.platform_baseline as the agent admitted it at start (memory_bytes as a decimal string, reserved_cpus as an a-b,c list when the preset names any, the baseline service names, and the recorded measurement with its evidence reference when the preset has one); declaration and coexistence_report are null in v1. The preset baseline has no revision and no ETag. Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no admitted preset, or one without a platform_baseline, is 503 ERR_DEPENDENCY_UNAVAILABLE, never an empty 200",
+        "x-nv-stx-action": "mgmt:system.nodes.platform_baseline.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin", "node.operator", "node.read-only"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
     "/v1/system/nodes/{node_id}/reservations": {
       "get": {
         "operationId": "system.nodes.reservations.get",
@@ -5346,6 +5605,43 @@
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-roles": ["node.admin", "node.operator", "node.read-only"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/nodes/{node_id}/storage-discoveries": {
+      "get": {
+        "operationId": "system.nodes.storage_discoveries.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeStorageDiscoveries" } }
+            },
+            "description": "The node's storage discoveries"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's storage discoveries (SEAM-17 §3.12 node routes, self only; §3.21.1 StorageDiscoveryReport; SEAM-04 §3.2 StorageDiscovery; S1.6 task 5): the agent asks its nv-stx-storage role over the supervisor channel (StorageDiscoveryQuery, a bounded wait) and storage answers from one read-only discovery pass (SEAM-04 CT-PF-30: nothing is written, formatted or claimed). One entry per discovered mount, sorted by mount_ref, at most 64 (truncated true when the pass found more): mount_ref, fs_uuid and its source (null when none was found, never guessed), the device identity (device_id_kind, device_id in hex, device_serial), attachment and its transport, size_bytes and free_bytes (decimal strings), media_class, descriptor (the state at nv-stx/POOL.desc only: none, ours or foreign), occupied, qualification and excluded (the reason, or null); observed_unix_ms is storage's synchronised clock at the pass (\"0\" when it had none). Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no storage role launched, one that does not answer in time, a failed discovery pass or a report that breaks a field rule is 503 ERR_DEPENDENCY_UNAVAILABLE, never an empty list. No ETag",
+        "x-nv-stx-action": "mgmt:system.nodes.storage_discoveries.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       },
       "parameters": [
