@@ -1,17 +1,20 @@
-// A product build has no way to start the producer (the `metering` table is the bed's only input), so most of this
-// module is unreachable there; it is the same code, counted nowhere.
+// A product build starts the producer only from storage's `OwnMeterProducer` answer (S4.21 5b-2b, [`own`]), and only
+// with CP-021; the bed's inputs (the `metering` table, its state directory, the pinned test clock) are unreachable there.
 #![cfg_attr(not(feature = "bed-file-identity"), allow(dead_code, unused_imports))]
 //! WP-D3-20 (S4.20) task 1: the lb's `LbRelay` producer checkpoints, sealed and inspected (SEAM-25 §3.9, §9 DEV-2
-//! "sealed checkpoints inspected, not appended"; SEAM-18 §3.18). Bed build only. S4.20 slice 1: with `metering.append`
-//! on, an appender ([`append`]) replaces B1 and appends them through C2 `AppendMeterCheckpoint`; off (the default), B1
-//! holds exactly as below.
+//! "sealed checkpoints inspected, not appended"; SEAM-18 §3.18). S4.20 slice 1: with `metering.append` on, an appender
+//! ([`append`]) replaces B1 and appends them through C2 `AppendMeterCheckpoint`; off (the default), B1 holds exactly as
+//! below. S4.21 5b-2b (XO ruling (d), 17 November 2026): a product build (CP-021) installs the producer storage answers
+//! to C2 `OwnMeterProducer` and always appends ([`own`]); before the answer nothing is counted (B2 below).
 //!
 //! Owner rulings (SEAM-25 and SEAM-18 owner nv-stx3; recorded in the PR body, seam text owed to the docs PR):
 //! - B1: metering stays disabled and the lb has no `metering_enabled` input. The producer counts and seals but never
 //!   appends: each sealed checkpoint is logged, then released by `discard_unappended`, never `acknowledge`, so
 //!   INV-BIL-31 holds and the state stays `Normal`. The disabled range is a `metering-disabled` gap (§3.22.4).
-//! - B2: no producer without an installed `ProducerId`. Only the bed's `metering` table supplies one (minted by the bed
-//!   seed tool from OS entropy, never derived); without it [`LbMetering`] is never built and nothing is counted.
+//! - B2: no producer without an installed `ProducerId`. In a bed build only the `metering` table supplies one (minted by
+//!   the bed seed tool from OS entropy, never derived); in a product build only storage's `OwnMeterProducer` answer
+//!   (S4.21 5b-2b, storage mints it with the kernel's `ProducerKind`). Without it [`LbMetering`] is never built and
+//!   nothing is counted.
 //! - B3: while disabled, `ReserveFull` forces one seal per period; an add that still fails is logged (rate-limited)
 //!   and never refuses the request (`BIL_METER_RESERVE_FULL` applies only when enabled).
 //! - B4: `seq` is per (producer, epoch, namespace), from 1; an idle namespace gets no checkpoint (the counter set's).
@@ -46,7 +49,7 @@ use nv_stx_identity::names::is_dev_trust_domain;
 use nv_stx_locks::time::TimeQuality;
 use nv_stx_s3::op::S3OperationId;
 use nv_stx_telemetry::producer::next_boot_seq;
-use nv_stx_types::id::{BucketId, NamespaceId, PrincipalId};
+use nv_stx_types::id::{BucketId, NamespaceId, PrincipalId, ProducerId};
 
 use super::Stage;
 use super::clock::HeadClock;
@@ -217,6 +220,21 @@ impl LbMetering {
         state_dir: &Path,
         clock: Option<HeadClock>,
     ) -> io::Result<Self> {
+        Self::open_assigned(m.producer_id, m.producer_index, state_dir, clock)
+    }
+
+    /// (S4.21 5b-2b) The producer `producer_id` at `producer_index`, as installed: the bed's `metering` table
+    /// ([`LbMetering::open`]) or, in a product build, storage's `OwnMeterProducer` answer ([`own`]). Its epoch is taken
+    /// from the counter in `state_dir`; `clock` is the head-time producer.
+    ///
+    /// # Errors
+    /// As [`LbMetering::open`].
+    pub(crate) fn open_assigned(
+        producer_id: ProducerId,
+        producer_index: u16,
+        state_dir: &Path,
+        clock: Option<HeadClock>,
+    ) -> io::Result<Self> {
         let (boot_seq, reset_seen) = next_boot(state_dir)?;
         let mut nonce = [0u8; 4];
         SystemRandom::new()
@@ -226,7 +244,7 @@ impl LbMetering {
             boot_seq,
             boot_nonce: u32::from_be_bytes(nonce),
         };
-        Self::build(m, epoch, reset_seen, clock, None)
+        Self::build(producer_id, producer_index, epoch, reset_seen, clock, None)
     }
 
     /// Tests only: the producer for `m` at a fixed `epoch`, on the pinned clock `pinned` (no boot-seq file, no
@@ -237,12 +255,19 @@ impl LbMetering {
         epoch: ProducerEpoch,
         pinned: Pinned,
     ) -> io::Result<Self> {
-        Self::build(m, epoch, false, None, Some(pinned))
+        Self::build(
+            m.producer_id,
+            m.producer_index,
+            epoch,
+            false,
+            None,
+            Some(pinned),
+        )
     }
 
-    #[cfg(feature = "bed-file-identity")]
     fn build(
-        m: MeteringConfig,
+        producer_id: ProducerId,
+        producer_index: u16,
         epoch: ProducerEpoch,
         reset_seen: bool,
         clock: Option<HeadClock>,
@@ -250,9 +275,9 @@ impl LbMetering {
     ) -> io::Result<Self> {
         let boot_seq = epoch.boot_seq;
         let producer = Producer {
-            id: m.producer_id,
+            id: producer_id,
             kind: ProducerKind::LbRelay,
-            index: m.producer_index,
+            index: producer_index,
             epoch,
         };
         let set = MeterCounterSet::new(producer, CounterLimits::DEFAULT)
@@ -282,11 +307,12 @@ impl LbMetering {
         tracing::info!(
             scope = "node",
             producer_kind = "LbRelay",
-            producer_index = m.producer_index,
+            producer_index,
             boot_seq,
             reset_seen,
             time_quality = me.now().1,
-            "lb metering: producer started (checkpoints are sealed and inspected; appended only with metering.append)"
+            "lb metering: producer started (checkpoints are sealed and inspected; appended only once an appender is \
+             attached)"
         );
         Ok(me)
     }
@@ -295,6 +321,18 @@ impl LbMetering {
     #[cfg(test)]
     pub(crate) fn set(&self) -> &MeterCounterSet {
         &self.set
+    }
+
+    /// (S4.21 5b-2b) The SEAM-18 `ProducerId` this producer stamps on its checkpoints.
+    #[cfg_attr(
+        feature = "bed-file-identity",
+        allow(
+            dead_code,
+            reason = "a bed build installs its configured producer; only its tests ask"
+        )
+    )]
+    pub(crate) fn producer_id(&self) -> ProducerId {
+        self.set.producer().id
     }
 
     fn monotonic_ms(&self) -> u64 {
@@ -547,6 +585,8 @@ impl Drop for LbMetering {
 }
 
 pub(crate) mod append;
+pub(crate) mod own;
+pub(crate) use own::MeterSlot;
 
 // the tests build the bed's `MeteringConfig`, which a product build does not have
 #[cfg(feature = "bed-file-identity")]

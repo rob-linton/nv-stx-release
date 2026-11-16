@@ -293,9 +293,10 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     pub(crate) exec: Option<exec::ExecPool>,
     /// WP-D0-11 PR-2b: the PUT ingest and GET emit meters, and their spool writer when one is configured.
     pub(crate) stage: stage::LbStage,
-    /// WP-D3-20 task 1: the `LbRelay` producer; `None` without an installed `ProducerId` (SEAM-25 owner ruling B2), and
-    /// then nothing is counted.
-    pub(crate) metering: Option<std::sync::Arc<metering::LbMetering>>,
+    /// WP-D3-20 task 1: the `LbRelay` producer; empty without an installed `ProducerId` (SEAM-25 owner ruling B2), and
+    /// then nothing is counted. S4.21 5b-2b: a product build's is filled once storage answers `OwnMeterProducer`
+    /// (`metering::own`); nothing waits on it.
+    pub(crate) metering: metering::MeterSlot,
     /// WP RDMA R1: the direct-client RDMA writer of a cuObject GET (the provider crate's, behind a feature); `None`: a
     /// cuObject header is CP-021's `501 S3_CUOBJECT_NOT_QUALIFIED`, as before.
     pub(crate) direct: Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>>,
@@ -567,7 +568,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         .await;
         // SEAM-25 INV-BIL-24: the one counting point of an external request, at its terminal response, once per
         // RequestId whatever internal calls answering it took
-        if let Some(m) = &self.metering {
+        // S4.21 5b-2b: no producer yet (a product lb before OwnMeterProducer is answered): not counted, never waited for
+        if let Some(m) = self.metering.get() {
             m.count(&facts, answer.op, answer.stage, answer.response.status);
         }
         // T1-37 r5: 8 of a 64 MiB PUT c32 run's requests ended `transport` at the client with nothing in the lb's log.

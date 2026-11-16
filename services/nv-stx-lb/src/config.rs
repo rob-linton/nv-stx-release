@@ -217,7 +217,9 @@ struct Metering {
     /// checkpoints through C2 `AppendMeterCheckpoint` (SEAM-03 §3.16, SEAM-25 §3.9) instead of discarding them (owner
     /// ruling B1). Default **false**: appending puts a C2 write on the lb's META sessions every checkpoint period, and
     /// it stays off until a measured hot-path A/B shows its cost (later work). Without a producer assignment it is
-    /// inert (one warning at load), never a refusal.
+    /// inert (one warning at load), never a refusal. S4.21 5b-2b (XO ruling (d), 17 November 2026): a product build's
+    /// producer, the one storage answers to `OwnMeterProducer`, always appends, so there the key switches nothing (one
+    /// INFO line at load when set); it stays a bed switch.
     #[serde(default)]
     append: bool,
 }
@@ -909,7 +911,7 @@ pub(crate) struct LbConfig {
     #[cfg(feature = "bed-file-identity")]
     pub(crate) metering: Option<MeteringConfig>,
     /// S4.20: `metering.append` (every build, default false): sealed checkpoints are appended, not discarded. Inert
-    /// without a producer assignment.
+    /// without a producer assignment. S4.21 5b-2b: the bed's switch only; a product build's producer always appends.
     pub(crate) metering_append: bool,
     /// The effective-config generation.
     pub(crate) generation: u64,
@@ -1378,16 +1380,21 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         }
     };
     #[cfg(feature = "bed-file-identity")]
-    let assigned = metering.is_some();
-    // a product build has no producer assignment input (SEAM-25 owner ruling B2)
-    #[cfg(not(feature = "bed-file-identity"))]
-    let assigned = false;
-    if metering_append && !assigned {
+    if metering_append && metering.is_none() {
         // SEAM-25 INV-BIL-30: no producer without an installed assignment, so nothing is counted or appended; a
         // warning, never a refusal (XO ruling, 16 November 2026)
         tracing::warn!(
             key = "metering.append",
             "lb metering: append is on but this lb has no producer assignment; it is inert (nothing is counted or appended)"
+        );
+    }
+    // S4.21 5b-2b (XO ruling (d), 17 November 2026): a product build's producer is the one storage answers to
+    // OwnMeterProducer, and it always appends; the key switches nothing there
+    #[cfg(not(feature = "bed-file-identity"))]
+    if metering_append {
+        tracing::info!(
+            key = "metering.append",
+            "lb metering: append has no effect in a product build (the producer storage answers always appends)"
         );
     }
     let placement = v.placement.validate().map_err(placement_refused)?;

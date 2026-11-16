@@ -37,6 +37,8 @@ pub(crate) const LOOKUP_CREDENTIAL: u32 = 4;
 pub(crate) const READ_POLICY_STATE: u32 = 8;
 /// (S4.20) `AppendMeterCheckpoint`.
 pub(crate) const APPEND_METER_CHECKPOINT: u32 = 7;
+/// (S4.21 5b-2b) `OwnMeterProducer`.
+pub(crate) const OWN_METER_PRODUCER: u32 = 14;
 /// `ListObjects`: the call of an authorized ListObjectsV2 (XO ruling R1).
 pub(crate) const LIST_OBJECTS: u32 = 10;
 /// `ListBuckets`: the call of an authorized ListBuckets (bucket ops PR2a).
@@ -48,6 +50,9 @@ pub(crate) const LIST_PARTS: u32 = 13;
 
 /// One recorded `ListObjects` request: its (`start_after`, `continuation`).
 pub(crate) type ListRequest = (Vec<u8>, Option<Vec<u8>>);
+
+/// (S4.21 5b-2b) One scripted `OwnMeterProducer` answer: a producer (id bytes, index) or a refusal code.
+pub(crate) type OwnAnswer = Result<([u8; 16], u16), ErrorCode>;
 
 /// A credential's state at the double.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +129,12 @@ pub(crate) struct Double {
     /// (S4.20) Every `AppendMeterCheckpoint` request body (method 7), exactly as it arrived; each is answered
     /// `Committed` at order 1, 2, ... in arrival order.
     pub(crate) meter_bodies: Mutex<Vec<Vec<u8>>>,
+    /// (S4.21 5b-2b) What the `OwnMeterProducer` requests (method 14) answer, in order: a producer (id bytes, index)
+    /// or a refusal code; with none left, `BIL_EVIDENCE_REJECTED` (CP-019's answer to an lb not assigned yet).
+    pub(crate) own_answers: Mutex<Vec<OwnAnswer>>,
+    /// (S4.21 5b-2b) The producer IDs whose `AppendMeterCheckpoint` is answered `BIL_EVIDENCE_REJECTED` (a superseded
+    /// producer CP-019's acceptance no longer maps); the body is captured either way.
+    pub(crate) meter_refused: Mutex<Vec<[u8; 16]>>,
     /// (P5-3d-3a) Bucket IDs by name, over [`bucket_id`] (the stripe oracle's bucket IDs).
     pub(crate) ids: Vec<(Vec<u8>, [u8; 16])>,
     /// (P5-3d-3a) What the `n`th `ReadPolicyState` (0-based, failed ones counted) answers differently.
@@ -614,6 +625,8 @@ impl Double {
             short_key: false,
             seen: Mutex::new(Vec::new()),
             meter_bodies: Mutex::new(Vec::new()),
+            own_answers: Mutex::new(Vec::new()),
+            meter_refused: Mutex::new(Vec::new()),
             ids: Vec::new(),
             tweaks: Vec::new(),
             credential_generation: 1,
@@ -890,6 +903,20 @@ impl Double {
                     b.push(body.to_vec());
                     u64::try_from(b.len()).unwrap()
                 };
+                // S4.21 5b-2b: a superseded producer is refused as CP-019's acceptance refuses it
+                let req = wire::decode_append_meter_checkpoint(body)
+                    .expect("harness: the lb's AppendMeterCheckpoint");
+                if self
+                    .meter_refused
+                    .lock()
+                    .unwrap()
+                    .contains(req.producer_id.as_bytes())
+                {
+                    return refusal(
+                        APPEND_METER_CHECKPOINT,
+                        nv_stx_errors::bil::BIL_EVIDENCE_REJECTED,
+                    );
+                }
                 ok(proto::response_envelope::Body::AppendMeterCheckpointAnswer(
                     wire::encode_append_meter_checkpoint_answer(
                         &nv_stx_metadata::lb_adapter::AppendMeterCheckpointResult::Committed {
@@ -898,6 +925,33 @@ impl Double {
                     )
                     .expect("harness: an answer"),
                 ))
+            }
+            // S4.21 5b-2b: the next scripted answer; none left is CP-019's answer to an lb not assigned yet
+            OWN_METER_PRODUCER => {
+                wire::decode_own_meter_producer(body).expect("harness: the lb's OwnMeterProducer");
+                let next = {
+                    let mut q = self.own_answers.lock().unwrap();
+                    (!q.is_empty()).then(|| q.remove(0))
+                };
+                match next {
+                    Some(Ok((id, index))) => {
+                        ok(proto::response_envelope::Body::OwnMeterProducerAnswer(
+                            wire::encode_own_meter_producer_answer(
+                                &nv_stx_metadata::lb_adapter::OwnMeterProducerAnswer {
+                                    producer_id: nv_stx_types::id::ProducerId::from_bytes(id)
+                                        .unwrap(),
+                                    producer_index: index,
+                                    assignment_generation: core::num::NonZeroU64::new(1).unwrap(),
+                                },
+                            ),
+                        ))
+                    }
+                    Some(Err(code)) => refusal(OWN_METER_PRODUCER, code),
+                    None => refusal(
+                        OWN_METER_PRODUCER,
+                        nv_stx_errors::bil::BIL_EVIDENCE_REJECTED,
+                    ),
+                }
             }
             // the double holds no objects and serves no read plan: its ResolveRead answers a queued refusal, else the
             // availability failure the relay passes through (`MetaError::resolve_code`), so an authorized GET that

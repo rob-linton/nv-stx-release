@@ -1,7 +1,8 @@
 //! The lb's C2 META client (WP-D0-16 P5-3d-1; plan `PLANS/implementation/notes/WP-D0-16-P5-3d-s3-pipeline.md` §3
 //! P5-3d-1): `LookupCredential` (method 4), `ReadPolicyState` (method 8, only with feature bit 15 negotiated),
-//! `ResolveRead` (method 1), `ListObjects` (method 10) and `ListBuckets` (method 11), each one unary stream on the
-//! storage session
+//! `ResolveRead` (method 1), `ListObjects` (method 10) and `ListBuckets` (method 11), (S4.20)
+//! `AppendMeterCheckpoint` (method 7) and (S4.21 5b-2b) `OwnMeterProducer` (method 14, no envelope scope), each one
+//! unary stream on the storage session
 //! ([`crate::session::streams`]).
 //!
 //! Each call, in order, through the owners' code and never a second copy of it:
@@ -29,7 +30,8 @@ use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
     AppendMeterCheckpoint, AppendMeterCheckpointResult, CredentialAnswer, LbReadPlan, ListBuckets,
     ListBucketsAnswer, ListObjects, ListObjectsAnswer, ListParts, ListPartsAnswer, ListUploads,
-    ListUploadsAnswer, LookupCredential, PolicyStateAnswer, ReadPolicyState, ResolveRead,
+    ListUploadsAnswer, LookupCredential, OwnMeterProducerAnswer, PolicyStateAnswer,
+    ReadPolicyState, ResolveRead,
 };
 use nv_stx_rpc::exec::service;
 use nv_stx_rpc::features::{Feature, FeatureSet};
@@ -61,6 +63,69 @@ pub(crate) struct MetaHeader {
     pub(crate) trace: [u8; 32],
     /// SEAM-19 `ConfigGeneration`.
     pub(crate) config_generation: NonZeroU64,
+}
+
+/// (S4.21 5b-2b) The request header of a META call that binds no namespace: `OwnMeterProducer` (method 14), an
+/// infrastructure read whose envelope carries no `EnvelopeScope` (SEAM-08 INV-RPC-01; `validate_unscoped_header`).
+/// The other values are as in [`MetaHeader`].
+#[cfg_attr(
+    feature = "bed-file-identity",
+    allow(
+        dead_code,
+        reason = "a bed build installs its configured producer; only its tests ask"
+    )
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InfraHeader {
+    /// SEAM-02 `RequestId`.
+    pub(crate) request_id: RequestId,
+    /// The call's deadline on this node's monotonic clock.
+    pub(crate) deadline: Deadline,
+    /// SEAM-18 `TraceContext` v1.
+    pub(crate) trace: [u8; 32],
+    /// SEAM-19 `ConfigGeneration`.
+    pub(crate) config_generation: NonZeroU64,
+}
+
+/// The envelope header values of one call: a [`MetaHeader`]'s (scoped) or an [`InfraHeader`]'s (no scope).
+#[derive(Clone, Copy, Debug)]
+struct Head<'a> {
+    request_id: &'a RequestId,
+    scope: Option<&'a proto::EnvelopeScope>,
+    deadline: Deadline,
+    trace: &'a [u8; 32],
+    config_generation: NonZeroU64,
+}
+
+impl MetaHeader {
+    fn head(&self) -> Head<'_> {
+        Head {
+            request_id: &self.request_id,
+            scope: Some(&self.scope),
+            deadline: self.deadline,
+            trace: &self.trace,
+            config_generation: self.config_generation,
+        }
+    }
+}
+
+impl InfraHeader {
+    #[cfg_attr(
+        feature = "bed-file-identity",
+        allow(
+            dead_code,
+            reason = "a bed build installs its configured producer; only its tests ask"
+        )
+    )]
+    fn head(&self) -> Head<'_> {
+        Head {
+            request_id: &self.request_id,
+            scope: None,
+            deadline: self.deadline,
+            trace: &self.trace,
+            config_generation: self.config_generation,
+        }
+    }
 }
 
 /// Why a META call failed.
@@ -306,6 +371,11 @@ pub(crate) const LIST_VERSIONS_UNNEGOTIATED: &str =
 /// (S4.20) The rule an `AppendMeterCheckpoint` is refused by on a session without bit 14 `meta.meter-checkpoint`.
 pub(crate) const METER_UNNEGOTIATED: &str =
     "an AppendMeterCheckpoint needs bit 14 meta.meter-checkpoint negotiated";
+
+/// (S4.21 5b-2b) The rule an `OwnMeterProducer` is refused by on a session without bit 14 `meta.meter-checkpoint`
+/// (storage does not serve it there: never sent).
+pub(crate) const OWN_PRODUCER_UNNEGOTIATED: &str =
+    "an OwnMeterProducer needs bit 14 meta.meter-checkpoint negotiated";
 
 /// (S4.20) The rule an `AppendMeterCheckpoint` over one frame is refused by (OD-RPC-19 (a): never split, never sent).
 pub(crate) const METER_OVER_FRAME: &str =
@@ -969,6 +1039,45 @@ impl MetaClient {
         })
     }
 
+    /// C2 `OwnMeterProducer` (method 14, S4.21 5b-2b; SEAM-03 §3.16, SEAM-08 §3.20 rows owed to the docs PR): this lb's
+    /// own SEAM-18 `LbRelay` producer, which storage answers for the authenticated peer's node (minting and recording it
+    /// on the first ask). The request names nothing and its envelope carries no `EnvelopeScope`. Only on a session that
+    /// negotiated bit 14 `meta.meter-checkpoint` (declared required, as method 7): without it the call is refused here
+    /// with [`OWN_PRODUCER_UNNEGOTIATED`] and never sent. The D503 resend on another node is safe: the answer is a read
+    /// (or the one mint the record converges on).
+    ///
+    /// # Errors
+    /// [`MetaError`]; storage's refusals (`ERR_FEATURE_DISABLED`, `BIL_EVIDENCE_REJECTED`, ...) as
+    /// [`MetaError::Peer`] with their code unchanged.
+    #[cfg_attr(
+        feature = "bed-file-identity",
+        allow(
+            dead_code,
+            reason = "a bed build installs its configured producer; only its tests ask"
+        )
+    )]
+    pub(crate) async fn own_meter_producer(
+        &self,
+        h: &InfraHeader,
+    ) -> Result<OwnMeterProducerAnswer, MetaError> {
+        let body = wire::encode_own_meter_producer();
+        let bytes = self
+            .call_head(
+                h.head(),
+                method::OWN_METER_PRODUCER,
+                proto::envelope::Body::OwnMeterProducer(body),
+                FeatureSet::EMPTY.with(Feature::META_METER_CHECKPOINT),
+            )
+            .await?;
+        // SEAM-03 INV-MD-34: the answer's own shape (a non-zero 16-byte id, an index ≤ 65535, a generation ≥ 1)
+        wire::decode_own_meter_producer_answer(&bytes).map_err(|_| {
+            fail(
+                method::OWN_METER_PRODUCER,
+                malformed("the OwnMeterProducerAnswer is outside its SEAM-03 shape"),
+            )
+        })
+    }
+
     /// One unary META call: the envelope checked and sent, the answer's body handed over (module documentation, steps
     /// 2-4).
     async fn call(
@@ -990,6 +1099,17 @@ impl MetaClient {
     async fn call_needing(
         &self,
         h: &MetaHeader,
+        method: u32,
+        body: proto::envelope::Body,
+        need: FeatureSet,
+    ) -> Result<Zeroizing<Vec<u8>>, MetaError> {
+        self.call_head(h.head(), method, body, need).await
+    }
+
+    /// [`MetaClient::call_needing`] on the header values `h` (scoped or not).
+    async fn call_head(
+        &self,
+        h: Head<'_>,
         method: u32,
         body: proto::envelope::Body,
         need: FeatureSet,
@@ -1025,7 +1145,7 @@ impl MetaClient {
     async fn call_on(
         &self,
         session: Client,
-        h: &MetaHeader,
+        h: Head<'_>,
         method: u32,
         body: proto::envelope::Body,
         need: FeatureSet,
@@ -1035,7 +1155,9 @@ impl MetaClient {
         // S4.6 slice 3b review H2: a storage that did not negotiate a request's feature would ignore its fields and
         // answer another request (a head page for a versions page): refused before anything is sent
         if !need.is_subset_of(negotiated) {
-            let rule = if need.contains(Feature::META_METER_CHECKPOINT) {
+            let rule = if method == method::OWN_METER_PRODUCER {
+                OWN_PRODUCER_UNNEGOTIATED
+            } else if need.contains(Feature::META_METER_CHECKPOINT) {
                 METER_UNNEGOTIATED
             } else if need.contains(Feature::META_RESOLVE_PIN) {
                 RESOLVE_PIN_UNNEGOTIATED
@@ -1071,7 +1193,9 @@ impl MetaClient {
                 delegation_depth: 1,
                 commit_id: Vec::new(),
             }),
-            scope: Some(h.scope.clone()),
+            // SEAM-08 INV-RPC-01: every META stream binds the caller's namespace, except an infrastructure read
+            // (`InfraHeader`, method 14), which carries none
+            scope: h.scope.cloned(),
             budget_ms: budget.millis(),
             trace: h.trace.to_vec(),
             config_generation: h.config_generation.get(),
