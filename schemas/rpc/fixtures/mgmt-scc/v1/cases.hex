@@ -74,6 +74,28 @@ c2c2c2c2c2
 # why: ProductDispatchResult part 1, last, a status-200 fragment
 321b0a104142434445464748494a4b4c4d4e4f5010011801220308c801
 
+# name: storage-discovery-query
+# op: packet
+# expect: ok
+# why: StorageDiscoveryQuery request_id 7 (tag 10)
+52020807
+
+# name: storage-discovery-report
+# op: packet
+# expect: ok
+# why: StorageDiscoveryReport (tag 11): one host-exported rdma entry, occupied, truncated, request_id 7
+5ac8010aba010a102f6d6e742f6b696e6773746f6e317462122430663165326433632d346235612d363937382d383739
+362d6135623463336432653166301a047564657622056e677569642a2030303131323233333434353536363737383839
+39616162626363646465656666320e5336584e4e5330543132333435363a0d686f73742d6578706f7274656442047264
+6d614880c0ed868e1d50808ca9c8891d5a046e766d6562046f75727368017210646576656c6f706d656e742d6f6e6c79
+100118fba0f1c2b1342007
+
+# name: storage-discovery-error
+# op: packet
+# expect: ok
+# why: StorageDiscoveryReport carrying only request_id 7 and error ERR_DEPENDENCY_UNAVAILABLE
+5a1e20072a1a4552525f444550454e44454e43595f554e415641494c41424c45
+
 # name: packet-empty
 # op: packet
 # expect: reject
@@ -348,19 +370,19 @@ d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d13a02fffe420c6b6d732d61
 # op: packet
 # expect: ok
 # why: CapabilityQuery (empty, written because it is set)
-5a00
+6a00
 
 # name: capability-report-absent
 # op: packet
 # expect: ok
 # why: CapabilityReport explicit absent: no report, generation 0 (both omitted), reported_at_ms set
-52071880b0e7b9a533
+62071880b0e7b9a533
 
 # name: capability-report-observed
 # op: packet
 # expect: ok
 # why: CapabilityReport with 43 report bytes, generation 1
-52360a2b7b22736368656d61223a226e762d7374782e6666692e6361706162696c6974792d7265706f72742f31227d10
+62360a2b7b22736368656d61223a226e762d7374782e6666692e6361706162696c6974792d7265706f72742f31227d10
 011880b0e7b9a533
 
 # name: hello-ack-storage-capability
@@ -375,24 +397,24 @@ d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d13a05302e312e3042186d
 # op: capability
 # expect: ok
 # why: explicit absent with every field omitted
-5200
+6200
 
 # name: cap-observed-gen-7
 # op: capability
 # expect: ok
 # why: a report at generation 7
-52360a2b7b22736368656d61223a226e762d7374782e6666692e6361706162696c6974792d7265706f72742f31227d10
+62360a2b7b22736368656d61223a226e762d7374782e6666692e6361706162696c6974792d7265706f72742f31227d10
 071880b0e7b9a533
 
 # name: cap-report-gen-zero
 # op: capability
 # expect: reject
 # why: a report with provider_generation 0
-52340a2b7b22736368656d61223a226e762d7374782e6666692e6361706162696c6974792d7265706f72742f31227d18
+62340a2b7b22736368656d61223a226e762d7374782e6666692e6361706162696c6974792d7265706f72742f31227d18
 80b0e7b9a533
 
 # name: cap-gen-without-report
 # op: capability
 # expect: reject
 # why: provider_generation 1 with no report
-520910011880b0e7b9a533
+620910011880b0e7b9a533

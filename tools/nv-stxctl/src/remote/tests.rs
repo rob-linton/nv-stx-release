@@ -916,6 +916,24 @@ fn cli_calls_resolve_to_their_operations() {
             "node accelerators show",
             get(Command::NodeAccelerators(Some(ND.to_owned()))),
         ),
+        // S1.6 task 5: node storage-discoveries show without --node reads readiness first, then the item
+        (
+            "node storage-discoveries show",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "node storage-discoveries show",
+            get(Command::NodeStorageDiscoveries(Some(ND.to_owned()))),
+        ),
+        // S1.6 task 5: platform baseline show without --node reads readiness first, then the item
+        (
+            "platform baseline show",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "platform baseline show",
+            get(Command::PlatformBaseline(Some(ND.to_owned()))),
+        ),
         // G2-R4: the bundle's POST, the head run_with sends
         (
             "system support-bundle create",
@@ -935,6 +953,11 @@ fn cli_calls_resolve_to_their_operations() {
             events_request("h:1", None, "t", Some("7")).unwrap(),
         ),
         ("system health show", get(Command::SystemHealthShow)),
+        // S1.6 task 5: one GET, no readiness first
+        (
+            "system diagnostics show",
+            get(Command::SystemDiagnosticsShow),
+        ),
         ("system metrics", get(Command::SystemMetrics)),
         (
             "system observability validate",
@@ -965,6 +988,7 @@ fn cli_calls_resolve_to_their_operations() {
             nv_stx_mgmt_api::config::export_request("h:1", None, "t").unwrap(),
         ),
         ("config apply", client.config_apply_head(0, key, 2).unwrap()),
+        ("config validate", client.config_validate_head(2).unwrap()),
         ("accounts list", get(Command::AccountsList)),
         (
             "accounts create",
@@ -988,6 +1012,23 @@ fn cli_calls_resolve_to_their_operations() {
                 namespace: namespace_text(),
                 bucket_id: bucket_id_text(),
             }),
+        ),
+        // S4.21: the snapshot's GET; the watch builds its own head, the same one racks::watch sends
+        (
+            "racks snapshot",
+            get(Command::RacksSnapshot {
+                namespace: namespace_text(),
+            }),
+        ),
+        (
+            "racks watch",
+            get_request(
+                &super::racks::stream_path(&namespace_text()),
+                "h:1",
+                None,
+                "t",
+            )
+            .unwrap(),
         ),
         ("trust show", get(Command::TrustShow)),
         (
@@ -3474,6 +3515,121 @@ fn the_config_apply_verb() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// S1.6 task 5: `config validate --file <desired.json>`.
+/// - Parse ALLOW: --file. DENY: no --file, a stray word, --if-match, --idempotency-key or --retry on this verb.
+/// - Run ALLOW: one `POST /v1/system/config/validate` carrying the file's exact bytes, the JSON Content-Type and the
+///   session token, and no If-Match or Idempotency-Key header; a 200 prints the body unchanged and exits 0.
+/// - Run DENY: a 422 `MGT_FIELD_INVALID` exits 2 (`validation_failed`, SEAM-20 §3.26) and a 403 exits 4
+///   (`permission_denied`), as `config apply` and `system observability validate` exit; an unreadable file and one over
+///   61440 bytes are refused (exit 2) before anything is sent.
+#[test]
+fn the_config_validate_verb() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let words = ["config", "validate"];
+    assert_eq!(
+        parse(&[&words[..], &["--file", "/d.json"]].concat()),
+        Ok(Command::ConfigValidate {
+            file: PathBuf::from("/d.json")
+        })
+    );
+    assert!(USAGE.contains("config validate --file <desired.json>"));
+    assert_eq!(
+        get_target(&Command::ConfigValidate {
+            file: PathBuf::from("/d.json")
+        }),
+        None,
+        "not a GET"
+    );
+    for bad in [
+        &words[..],
+        &[&words[..], &["--file", "/d.json", "x"]].concat(),
+        &[&words[..], &["--file", "/d.json", "--if-match", "0"]].concat(),
+        &[
+            &words[..],
+            &["--file", "/d.json", "--idempotency-key", "abcdefghijklmnop"],
+        ]
+        .concat(),
+        &[&words[..], &["--file", "/d.json", "--retry"]].concat(),
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+
+    let d = tmp("cfgvalidate");
+    std::fs::create_dir_all(&d).unwrap();
+    // bytes a re-encoding would change: spacing, member order and no trailing newline
+    let doc = br#"{ "services":[{"values":{"listen_port":7480},"service":"lb"}] }"#.to_vec();
+    let file = d.join("desired.json");
+    std::fs::write(&file, &doc).unwrap();
+    let (cfg, ca) = card(&d);
+    let run_once = |status: u16, answer: &str, output: Output, f: &Path| {
+        let (port, rx) = serve_capture(Arc::clone(&cfg), status, answer.to_owned());
+        let mut r = remote(port, ca.clone());
+        r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+        r.command = Command::ConfigValidate {
+            file: f.to_path_buf(),
+        };
+        r.output = output;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&r, &mut out, &mut err);
+        let req = rx.recv_timeout(Duration::from_millis(500)).ok();
+        (code, out, req)
+    };
+
+    // ALLOW
+    let answer = r#"{"valid":true,"generation":"0","changes":[{"path":"services.lb.values.listen_port","change":"added"}],"truncated":false}"#;
+    let (code, out, req) = run_once(200, answer, Output::Json, &file);
+    assert_eq!((code, out.as_slice()), (0, answer.as_bytes()));
+    let req = req.expect("the request was sent");
+    let at = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&req[..at + 4]).unwrap();
+    assert!(
+        head.starts_with("POST /v1/system/config/validate HTTP/1.1\r\n"),
+        "{head}"
+    );
+    for line in [
+        "Content-Type: application/json".to_owned(),
+        format!("Content-Length: {}", doc.len()),
+        "Authorization: Bearer nvx1a_secretvalue".to_owned(),
+    ] {
+        assert!(head.contains(&format!("\r\n{line}\r\n")), "{line}: {head}");
+    }
+    assert!(!head.contains("Idempotency-Key"), "{head}");
+    assert!(!head.contains("If-Match"), "{head}");
+    assert_eq!(&req[at + 4..], &doc[..], "the file's exact bytes");
+
+    // DENY: the server's refusals exit by their problem
+    let invalid = "{\"type\":\"urn:nv-stx:problem:validation_failed\",\"title\":\"Validation failed\",\"status\":422,\
+\"code\":\"validation_failed\",\"detail_code\":\"MGT_FIELD_INVALID\",\"detail\":\"Invalid.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+    let (code, out, req) = run_once(422, invalid, Output::Table, &file);
+    assert_eq!(code, 2, "validation_failed exits 2");
+    assert!(req.is_some());
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("MGT_FIELD_INVALID")
+    );
+    let denied = "{\"type\":\"urn:nv-stx:problem:permission_denied\",\"title\":\"Permission denied\",\"status\":403,\
+\"code\":\"permission_denied\",\"detail_code\":\"AUZ_DENIED\",\"detail\":\"Denied.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+    let (code, _, _) = run_once(403, denied, Output::Table, &file);
+    assert_eq!(code, 4, "permission_denied exits 4");
+
+    // DENY (usage): an unreadable file and an oversized one are refused before anything is sent
+    let (code, out, req) = run_once(200, answer, Output::Table, &d.join("absent.json"));
+    assert_eq!((code, out.is_empty(), req.is_none()), (2, true, true));
+    let big = d.join("big.json");
+    std::fs::write(
+        &big,
+        vec![b' '; nv_stx_mgmt_api::config::MAX_APPLY_BYTES + 1],
+    )
+    .unwrap();
+    let (code, out, req) = run_once(200, answer, Output::Table, &big);
+    assert_eq!((code, out.is_empty(), req.is_none()), (2, true, true));
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// `system audit list [--page-size <n>] [--cursor <cursor>]` (S6m-R8) parses, its options belong to it only, values
 /// that could reshape the query are usage errors, and the table is POSITION OCCURRED KIND ACTION OUTCOME ACTOR with
 /// `-` for null and `UNREADABLE` for an unreadable record; an extra member at any level still renders the same table.
@@ -5936,6 +6092,332 @@ fn the_inventory_verb_parses_renders_and_runs() {
         Output::Table,
         vec![(401, PROBLEM.to_owned())],
         "inv-401",
+    );
+    assert_eq!((code, lines), (3, vec![item]));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+}
+
+/// A node storage-discoveries view v1 body (S1.6 task 5): two discoveries, one with a control character and a space in
+/// its serial (not shown in the table), and an unknown member.
+const SD: &str = r#"{"node_id":"nd_00000000000000000000000001","observed_unix_ms":"1800000000123","truncated":true,"discoveries":[{"mount_ref":"/mnt/kingston1tb","fs_uuid":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","fs_uuid_source":"udev","device_id_kind":"nguid","device_id":"00112233445566778899aabbccddeeff","device_serial":"S6X\u001b[2J 1","attachment":"host-exported","transport":"rdma","size_bytes":"1000204886016","free_bytes":"999000000000","media_class":"nvme","descriptor":"ours","occupied":false,"qualification":"development-only","excluded":null},{"mount_ref":"/var\u001b[2J x","fs_uuid":null,"fs_uuid_source":null,"device_id_kind":"none","device_id":"","device_serial":"","attachment":"dpu-pcie","transport":null,"size_bytes":"64000000000","free_bytes":"1","media_class":"emmc","descriptor":"none","occupied":true,"qualification":"unqualified","excluded":"root-or-os-state","later":1}],"later":2}"#;
+
+/// `node storage-discoveries show [--node <node_id>]` (S1.6 task 5). ALLOW: it parses with and without `--node`;
+/// without it the run sends readiness, then `GET /v1/system/nodes/<id>/storage-discoveries`, and prints a header row
+/// and one row per discovery (the attachment with its transport, a null as `-`, a control character or a space as `?`,
+/// the exact byte counts) and a `(truncated)` line; `--output json` prints the body unchanged. DENY: a bad `--node`, an
+/// extra word or another verb's option is a usage error; a 401 prints the raw problem and exits 3, never a table.
+#[test]
+fn the_storage_discoveries_verb_parses_renders_and_runs() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["node", "storage-discoveries", "show"]),
+        Ok(Command::NodeStorageDiscoveries(None))
+    );
+    assert_eq!(
+        parse(&["node", "storage-discoveries", "show", "--node", ND]),
+        Ok(Command::NodeStorageDiscoveries(Some(ND.to_owned())))
+    );
+    for bad in [
+        &["node", "storage-discoveries", "show", "--node", "x"][..],
+        &["node", "storage-discoveries", "show", ND],
+        &["node", "storage-discoveries"],
+        &[
+            "node",
+            "storage-discoveries",
+            "show",
+            "--output-file",
+            "/tmp/x",
+        ],
+        &["node", "storage-discoveries", "show", "--page-size", "1"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("node storage-discoveries show [--node <node_id>]"));
+    assert_eq!(
+        get_target(&Command::NodeStorageDiscoveries(Some(ND.to_owned()))),
+        Some(format!("/v1/system/nodes/{ND}/storage-discoveries"))
+    );
+    assert_eq!(get_target(&Command::NodeStorageDiscoveries(None)), None);
+    let t = storage_discoveries_table(SD.as_bytes()).unwrap();
+    let rows: Vec<Vec<&str>> = t.lines().map(|l| l.split_whitespace().collect()).collect();
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                "MOUNT",
+                "ATTACHMENT",
+                "QUALIFICATION",
+                "MEDIA",
+                "DESCRIPTOR",
+                "OCCUPIED",
+                "EXCLUDED",
+                "SIZE",
+                "FREE",
+                "FS-UUID"
+            ],
+            vec![
+                "/mnt/kingston1tb",
+                "host-exported/rdma",
+                "development-only",
+                "nvme",
+                "ours",
+                "no",
+                "-",
+                "1000204886016",
+                "999000000000",
+                "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+            ],
+            vec![
+                "/var?[2J?x",
+                "dpu-pcie",
+                "unqualified",
+                "emmc",
+                "none",
+                "yes",
+                "root-or-os-state",
+                "64000000000",
+                "1",
+                "-"
+            ],
+            vec!["(truncated)"],
+        ]
+    );
+    assert!(!t.contains("S6X"), "the serial is not a column");
+    assert_eq!(storage_discoveries_table(br#"{"x":1}"#), None);
+
+    let ready = format!(r#"{{"authority_scope":"node","node_id":"{ND}"}}"#);
+    let item = format!("GET /v1/system/nodes/{ND}/storage-discoveries HTTP/1.1");
+    let (code, out, lines) = run_seq(
+        Command::NodeStorageDiscoveries(None),
+        Output::Table,
+        vec![(200, ready), (200, SD.to_owned())],
+        "sd-table",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["GET /v1/readiness HTTP/1.1".to_owned(), item.clone()]
+    );
+    assert_eq!(out, t.into_bytes());
+    let (code, out, lines) = run_seq(
+        Command::NodeStorageDiscoveries(Some(ND.to_owned())),
+        Output::Json,
+        vec![(200, SD.to_owned())],
+        "sd-json",
+    );
+    assert_eq!((code, lines), (0, vec![item.clone()]));
+    assert_eq!(out, SD.as_bytes());
+    let (code, out, lines) = run_seq(
+        Command::NodeStorageDiscoveries(Some(ND.to_owned())),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "sd-401",
+    );
+    assert_eq!((code, lines), (3, vec![item]));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+}
+
+/// A platform baseline view v1 body (S1.6 task 5): a measurement whose method holds a control character, and an
+/// unknown member at two levels.
+const PB: &str = r#"{"node_id":"nd_00000000000000000000000001","source":"preset","preset_id":"dev-combined-bf3-b3220@2","declaration":null,"preset_baseline":{"memory_bytes":"4294967296","reserved_cpus":"0-1","services":["ovs-vswitchd","kubelet","doca-telemetry-service","dmsd"],"measurement":{"cpu_millicores_idle":350,"method":"pidstat\u001b[2J","evidence":"sha256:00ff"},"later":1},"coexistence_report":null,"later":2}"#;
+
+/// `platform baseline show [--node <node_id>]` (S1.6 task 5; SEAM-26 §3.10). ALLOW: it parses with and without
+/// `--node`; without it the run sends readiness, then `GET /v1/system/nodes/<id>/platform-baseline`, and prints the
+/// key/value rows of the preset baseline (the exact byte count, the services comma-separated, a control character as
+/// `?`, the two v1 nulls as `-`; an absent measurement as `-`); `--output json` prints the body unchanged. DENY: a bad
+/// `--node`, an extra word, a missing verb or another verb's option is a usage error; a 401 prints the raw problem and
+/// exits 3, never a table.
+#[test]
+fn the_platform_baseline_verb_parses_renders_and_runs() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["platform", "baseline", "show"]),
+        Ok(Command::PlatformBaseline(None))
+    );
+    assert_eq!(
+        parse(&["platform", "baseline", "show", "--node", ND]),
+        Ok(Command::PlatformBaseline(Some(ND.to_owned())))
+    );
+    for bad in [
+        &["platform", "baseline", "show", "--node", "x"][..],
+        &["platform", "baseline", "show", ND],
+        &["platform", "baseline"],
+        &["platform", "baseline", "declare"],
+        &["platform", "baseline", "show", "--output-file", "/tmp/x"],
+        &["platform", "baseline", "show", "--page-size", "1"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("platform baseline show [--node <node_id>]"));
+    assert_eq!(
+        get_target(&Command::PlatformBaseline(Some(ND.to_owned()))),
+        Some(format!("/v1/system/nodes/{ND}/platform-baseline"))
+    );
+    assert_eq!(get_target(&Command::PlatformBaseline(None)), None);
+    let t = platform_baseline_table(PB.as_bytes()).unwrap();
+    let rows: Vec<Vec<&str>> = t.lines().map(|l| l.split_whitespace().collect()).collect();
+    assert_eq!(
+        rows,
+        vec![
+            vec!["NODE", "nd_00000000000000000000000001"],
+            vec!["SOURCE", "preset"],
+            vec!["PRESET", "dev-combined-bf3-b3220@2"],
+            vec!["MEMORY", "4294967296"],
+            vec!["RESERVED-CPUS", "0-1"],
+            vec![
+                "SERVICES",
+                "ovs-vswitchd,kubelet,doca-telemetry-service,dmsd"
+            ],
+            vec!["IDLE-MILLICORES", "350"],
+            vec!["METHOD", "pidstat?[2J"],
+            vec!["EVIDENCE", "sha256:00ff"],
+            vec!["DECLARATION", "-"],
+            vec!["COEXISTENCE-REPORT", "-"],
+        ]
+    );
+    // the preset baseline is never shown as a declaration
+    assert!(!t.contains("(set)"), "{t}");
+    // no reserved CPUs and no measurement: their rows are `-`
+    let bare = PB
+        .replacen(r#""reserved_cpus":"0-1","#, "", 1)
+        .replacen(
+            r#","measurement":{"cpu_millicores_idle":350,"method":"pidstat\u001b[2J","evidence":"sha256:00ff"}"#,
+            "",
+            1,
+        );
+    assert!(!bare.contains("measurement") && !bare.contains("reserved_cpus"));
+    let tb = platform_baseline_table(bare.as_bytes()).unwrap();
+    for key in ["RESERVED-CPUS", "IDLE-MILLICORES", "METHOD", "EVIDENCE"] {
+        assert!(
+            tb.lines()
+                .any(|l| l.split_whitespace().collect::<Vec<_>>() == [key, "-"]),
+            "{key}: {tb}"
+        );
+    }
+    assert_eq!(platform_baseline_table(br#"{"x":1}"#), None);
+
+    let ready = format!(r#"{{"authority_scope":"node","node_id":"{ND}"}}"#);
+    let item = format!("GET /v1/system/nodes/{ND}/platform-baseline HTTP/1.1");
+    let (code, out, lines) = run_seq(
+        Command::PlatformBaseline(None),
+        Output::Table,
+        vec![(200, ready), (200, PB.to_owned())],
+        "pb-table",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["GET /v1/readiness HTTP/1.1".to_owned(), item.clone()]
+    );
+    assert_eq!(out, t.into_bytes());
+    let (code, out, lines) = run_seq(
+        Command::PlatformBaseline(Some(ND.to_owned())),
+        Output::Json,
+        vec![(200, PB.to_owned())],
+        "pb-json",
+    );
+    assert_eq!((code, lines), (0, vec![item.clone()]));
+    assert_eq!(out, PB.as_bytes());
+    let (code, out, lines) = run_seq(
+        Command::PlatformBaseline(Some(ND.to_owned())),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "pb-401",
+    );
+    assert_eq!((code, lines), (3, vec![item]));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+}
+
+/// A diagnostics view v1 body (S1.6 task 5): a detail with a space, a name with a control character, and an unknown
+/// member at two levels.
+const DIAG: &str = r#"{"node_id":"nd_00000000000000000000000001","observed_unix_ms":"1762400000123","components":[{"name":"cluster","kind":"health","state":"not_associated","detail":"dependency"},{"name":"nv-stx-provider@cp-023","kind":"provider","state":"running","later":1},{"name":"st\u001b[2Jorage","kind":"scc","state":"connected"},{"name":"nv-stx-agent","kind":"service","state":"running","detail":"nv-stx-agent.service and more"}],"later":2}"#;
+
+/// `system diagnostics show` (S1.6 task 5). ALLOW: it parses; the run sends one `GET /v1/system/diagnostics` (no
+/// readiness first) and prints KIND, NAME, STATE, DETAIL rows in the body's order (an absent detail as `-`, a control
+/// character as `?`, a space kept only in DETAIL), with a `(truncated)` line for a truncated view; `--output json`
+/// prints the body unchanged. DENY: an extra word, a missing verb, `--node` or another verb's option is a usage error;
+/// a 401 prints the raw problem and exits 3, never a table.
+#[test]
+fn the_diagnostics_verb_parses_renders_and_runs() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["system", "diagnostics", "show"]),
+        Ok(Command::SystemDiagnosticsShow)
+    );
+    for bad in [
+        &["system", "diagnostics"][..],
+        &["system", "diagnostics", "show", "x"],
+        &["system", "diagnostics", "list"],
+        &["system", "diagnostics", "show", "--node", ND],
+        &["system", "diagnostics", "show", "--page-size", "1"],
+        &["system", "diagnostics", "show", "--output-file", "/tmp/x"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("system diagnostics show"));
+    assert_eq!(
+        get_target(&Command::SystemDiagnosticsShow).as_deref(),
+        Some("/v1/system/diagnostics")
+    );
+    let t = diagnostics_table(DIAG.as_bytes()).unwrap();
+    // the first three columns hold no space; DETAIL, the last, is the rest of the line
+    let rows: Vec<Vec<String>> = t
+        .lines()
+        .map(|l| {
+            let mut w: Vec<String> = l.split_whitespace().take(3).map(str::to_owned).collect();
+            let rest = l.split_whitespace().skip(3).collect::<Vec<_>>().join(" ");
+            w.push(rest);
+            w
+        })
+        .collect();
+    let want: Vec<Vec<&str>> = vec![
+        vec!["KIND", "NAME", "STATE", "DETAIL"],
+        vec!["health", "cluster", "not_associated", "dependency"],
+        vec!["provider", "nv-stx-provider@cp-023", "running", "-"],
+        vec!["scc", "st?[2Jorage", "connected", "-"],
+        vec![
+            "service",
+            "nv-stx-agent",
+            "running",
+            "nv-stx-agent.service and more",
+        ],
+    ];
+    assert_eq!(rows, want, "{t}");
+    assert!(!t.contains("(truncated)"), "{t}");
+    let cut = DIAG.replacen(r#","later":2}"#, r#","truncated":true}"#, 1);
+    assert_ne!(cut, DIAG);
+    assert!(
+        diagnostics_table(cut.as_bytes())
+            .unwrap()
+            .ends_with("(truncated)\n")
+    );
+    assert_eq!(diagnostics_table(br#"{"x":1}"#), None);
+
+    let item = "GET /v1/system/diagnostics HTTP/1.1".to_owned();
+    let (code, out, lines) = run_seq(
+        Command::SystemDiagnosticsShow,
+        Output::Table,
+        vec![(200, DIAG.to_owned())],
+        "diag-table",
+    );
+    assert_eq!((code, lines), (0, vec![item.clone()]));
+    assert_eq!(out, t.into_bytes());
+    let (code, out, lines) = run_seq(
+        Command::SystemDiagnosticsShow,
+        Output::Json,
+        vec![(200, DIAG.to_owned())],
+        "diag-json",
+    );
+    assert_eq!((code, lines), (0, vec![item.clone()]));
+    assert_eq!(out, DIAG.as_bytes());
+    let (code, out, lines) = run_seq(
+        Command::SystemDiagnosticsShow,
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "diag-401",
     );
     assert_eq!((code, lines), (3, vec![item]));
     assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
