@@ -75,8 +75,6 @@ const T: TimeWindow = TimeWindow {
     upper_ms: 1_794_510_900_250,
 };
 
-type Reads<'a> = ExecReads<MemPolicyStore, &'a LbAdapterFixture>;
-
 fn acct(rid: u32) -> Sid {
     Sid::new([0, 0, 0, 0, 0, 5], &[21, 111, 222, 333, rid]).unwrap()
 }
@@ -335,7 +333,7 @@ fn proposal(invoker: Option<[u8; 16]>) -> DerivedOutputProposal {
 /// `fresh_read` of `p` at qualified time [`T`] with no provider admitted: the publication gate it hands on, or its
 /// refusal; and how many times it read the clock.
 fn decide(
-    reads: &Reads<'_>,
+    reads: &ExecReads<MemPolicyStore, &LbAdapterFixture>,
     p: &DerivedOutputProposal,
 ) -> (Result<FolderDecisionGate, PublishFailure>, usize) {
     decide_with(reads, None, p)
@@ -343,7 +341,7 @@ fn decide(
 
 /// [`decide`] with `authz` admitted.
 fn decide_with(
-    reads: &Reads<'_>,
+    reads: &ExecReads<MemPolicyStore, &LbAdapterFixture>,
     authz: Option<&AuthzProviders>,
     p: &DerivedOutputProposal,
 ) -> (Result<FolderDecisionGate, PublishFailure>, usize) {
@@ -390,7 +388,7 @@ const DENIED: PublishFailure = PublishFailure::Refused(ext::EXT_CAPABILITY_DENIE
 #[test]
 fn s47_folder_derived_deny_without_file_add_file_publishes_nothing() {
     let fx = owner_only();
-    let reads = Reads::new(folder_bucket(rights::FILE_READ_DATA), &fx);
+    let reads = ExecReads::new(folder_bucket(rights::FILE_READ_DATA), &fx);
     let before = reads.store().stored_keys();
     let (out, clock_reads) = decide(&reads, &proposal(Some(INVOKER)));
     assert_eq!(out.unwrap_err(), DENIED);
@@ -427,7 +425,7 @@ fn s47_folder_derived_deny_without_file_add_file_publishes_nothing() {
             .to_vec(),
         },
     );
-    let reads = Reads::new(m, &fx);
+    let reads = ExecReads::new(m, &fx);
     assert_eq!(
         decide(&reads, &proposal(Some(INVOKER))).0.unwrap_err(),
         DENIED
@@ -443,7 +441,7 @@ fn s47_folder_derived_deny_without_file_add_file_publishes_nothing() {
 #[test]
 fn s47_folder_derived_allow_with_file_add_file_publishes() {
     let fx = owner_only();
-    let reads = Reads::new(folder_bucket(rights::FILE_WRITE_DATA), &fx);
+    let reads = ExecReads::new(folder_bucket(rights::FILE_WRITE_DATA), &fx);
     let (out, clock_reads) = decide(&reads, &proposal(Some(INVOKER)));
     let gate = out.unwrap();
     assert_eq!(clock_reads, 1, "trusted time read once, for the folder");
@@ -478,7 +476,7 @@ fn s47_folder_derived_allow_with_file_add_file_publishes() {
         PublishFailure::Retry(auz::AUZ_TIME_UNTRUSTED)
     );
     // a folder bucket with no Present ancestor of the key: admitted, still gated, no clock read
-    let reads = Reads::new(seeded(seed(true, None, false)), &fx);
+    let reads = ExecReads::new(seeded(seed(true, None, false)), &fx);
     let (out, clock_reads) = decide(&reads, &proposal(Some(INVOKER)));
     assert_eq!(
         out.unwrap(),
@@ -498,7 +496,7 @@ fn s47_folder_derived_allow_with_file_add_file_publishes() {
 #[test]
 fn s47_folder_derived_deny_with_no_sid_mapping() {
     let fx = owner_only();
-    let unmapped = Reads::new(
+    let unmapped = ExecReads::new(
         seeded(seed(true, Some(rights::FILE_WRITE_DATA), false)),
         &fx,
     );
@@ -514,14 +512,14 @@ fn s47_folder_derived_deny_with_no_sid_mapping() {
         policy: (1, Some(put_grant(MEMBER))),
         ..seed(folders_ever, Some(rights::FILE_WRITE_DATA), true)
     };
-    let mapped = Reads::new(seeded(granted(true)), &pfx);
+    let mapped = ExecReads::new(seeded(granted(true)), &pfx);
     assert_eq!(
         decide_with(&mapped, Some(&authz), &proposal(Some(MEMBER)))
             .0
             .unwrap_err(),
         DENIED
     );
-    let no_folders = Reads::new(seeded(granted(false)), &pfx);
+    let no_folders = ExecReads::new(seeded(granted(false)), &pfx);
     assert!(
         decide_with(&no_folders, Some(&authz), &proposal(Some(MEMBER)))
             .0
@@ -529,7 +527,7 @@ fn s47_folder_derived_deny_with_no_sid_mapping() {
         "the product layer allows it"
     );
     // no invoker at all
-    let mapped = Reads::new(folder_bucket(rights::FILE_WRITE_DATA), &fx);
+    let mapped = ExecReads::new(folder_bucket(rights::FILE_WRITE_DATA), &fx);
     assert_eq!(decide(&mapped, &proposal(None)).0.unwrap_err(), DENIED);
     // the SID's lookup row names another subject: the mapping confers nothing
     let mut m = folder_bucket(rights::FILE_WRITE_DATA);
@@ -548,7 +546,7 @@ fn s47_folder_derived_deny_with_no_sid_mapping() {
             state: SidState::Active as u32,
         },
     );
-    let other = Reads::new(m, &fx);
+    let other = ExecReads::new(m, &fx);
     assert_eq!(
         decide(&other, &proposal(Some(INVOKER))).0.unwrap_err(),
         DENIED
@@ -568,7 +566,7 @@ fn s47_folder_derived_preserve_a_bucket_without_folders_reads_as_before() {
     let closed = seed(false, Some(rights::FILE_READ_DATA), false);
     let baseline = seeded(closed.clone());
     let before = block(read_exec_facts(&baseline, &&fx, &ns(A), Some(tid(BUCKET)))).unwrap();
-    let reads = Reads::new(seeded(closed.clone()), &fx);
+    let reads = ExecReads::new(seeded(closed.clone()), &fx);
     let (out, clock_reads) = decide(&reads, &proposal(Some(INVOKER)));
     let gate = out.unwrap();
     assert_eq!(
@@ -606,7 +604,7 @@ fn s47_folder_derived_preserve_a_bucket_without_folders_reads_as_before() {
     );
     // no output asked about: exactly the facts' reads, nothing decided
     let quiet = seeded(closed.clone());
-    let reads = Reads::new(quiet, &fx);
+    let reads = ExecReads::new(quiet, &fx);
     let (facts, _, product) = block(reads.job_facts(None, &ns(A), tid(BUCKET), None)).unwrap();
     assert_eq!(facts, before);
     assert_eq!(product, JobProduct::NotAsked);
@@ -617,7 +615,7 @@ fn s47_folder_derived_preserve_a_bucket_without_folders_reads_as_before() {
     // a failed read is retried, never decided
     let mut down = seeded(closed);
     down.set_down(true);
-    let reads = Reads::new(down, &fx);
+    let reads = ExecReads::new(down, &fx);
     assert_eq!(
         decide(&reads, &proposal(Some(INVOKER))).0.unwrap_err(),
         PublishFailure::Retry(md::MD_AUTHORITY_UNAVAILABLE)
@@ -632,7 +630,7 @@ fn s47_folder_derived_preserve_a_bucket_without_folders_reads_as_before() {
 #[test]
 fn s47_folder_derived_deny_a_first_folder_created_before_the_publication() {
     let fx = owner_only();
-    let before = Reads::new(seeded(seed(false, None, true)), &fx);
+    let before = ExecReads::new(seeded(seed(false, None, true)), &fx);
     let gate = decide(&before, &proposal(Some(INVOKER))).0.unwrap();
     assert_eq!(
         gate,
@@ -648,7 +646,7 @@ fn s47_folder_derived_deny_a_first_folder_created_before_the_publication() {
         Err(io::IO_PUBLISH_CONFLICT)
     );
     // the retry's fresh read decides with the folder read
-    let after = Reads::new(folder_bucket(rights::FILE_READ_DATA), &fx);
+    let after = ExecReads::new(folder_bucket(rights::FILE_READ_DATA), &fx);
     assert_eq!(
         decide(&after, &proposal(Some(INVOKER))).0.unwrap_err(),
         DENIED
@@ -684,7 +682,7 @@ fn s316_product_deny_a_member_without_put_object_publishes_nothing() {
         ..seed(folders_ever, Some(rights::FILE_WRITE_DATA), true)
     };
     for folders_ever in [false, true] {
-        let reads = Reads::new(seeded(not_owned(folders_ever)), &fx);
+        let reads = ExecReads::new(seeded(not_owned(folders_ever)), &fx);
         let before = reads.store().stored_keys();
         let (out, clock_reads) = decide(&reads, &proposal(Some(INVOKER)));
         assert_eq!(out.unwrap_err(), DENIED, "folders_ever {folders_ever}");
@@ -698,7 +696,7 @@ fn s316_product_deny_a_member_without_put_object_publishes_nothing() {
         }
     }
     // the folder layer alone would admit it: the same folder bucket, owned by the invoker
-    let owned = Reads::new(folder_bucket(rights::FILE_WRITE_DATA), &fx);
+    let owned = ExecReads::new(folder_bucket(rights::FILE_WRITE_DATA), &fx);
     assert!(decide(&owned, &proposal(Some(INVOKER))).0.is_ok());
     // CP-018: the bucket policy grants another member, never the invoker
     let (pfx, authz) = cp018();
@@ -707,7 +705,7 @@ fn s316_product_deny_a_member_without_put_object_publishes_nothing() {
             policy: (1, Some(put_grant(MEMBER))),
             ..not_owned(folders_ever)
         };
-        let reads = Reads::new(seeded(s), &pfx);
+        let reads = ExecReads::new(seeded(s), &pfx);
         assert_eq!(
             decide_with(&reads, Some(&authz), &proposal(Some(INVOKER)))
                 .0
@@ -715,7 +713,7 @@ fn s316_product_deny_a_member_without_put_object_publishes_nothing() {
             DENIED
         );
         // a selected provider this host has not admitted: refused, even for the bucket's owner
-        let owned = Reads::new(
+        let owned = ExecReads::new(
             seeded(seed(folders_ever, Some(rights::FILE_WRITE_DATA), true)),
             &pfx,
         );
@@ -752,13 +750,13 @@ fn s316_product_allow_the_owner_and_a_policy_granted_member_publish() {
         // the owner, owner-only and under CP-018 (beside a policy that names another member: CP-018 refuses to decide
         // on a bucket with no policy document, as nv-stx-lb hands it one, empty)
         let owned = || seed(folders_ever, Some(rights::FILE_WRITE_DATA), true);
-        let reads = Reads::new(seeded(owned()), &fx);
+        let reads = ExecReads::new(seeded(owned()), &fx);
         assert_eq!(decide(&reads, &proposal(Some(INVOKER))).0.unwrap(), gate(1));
         let s = Seed {
             policy: (1, Some(put_grant(MEMBER))),
             ..owned()
         };
-        let reads = Reads::new(seeded(s), &pfx);
+        let reads = ExecReads::new(seeded(s), &pfx);
         assert_eq!(
             decide_with(&reads, Some(&authz), &proposal(Some(INVOKER)))
                 .0
@@ -771,7 +769,7 @@ fn s316_product_allow_the_owner_and_a_policy_granted_member_publish() {
             policy: (7, Some(put_grant(INVOKER))),
             ..seed(folders_ever, Some(rights::FILE_WRITE_DATA), true)
         };
-        let reads = Reads::new(seeded(s), &pfx);
+        let reads = ExecReads::new(seeded(s), &pfx);
         let before = reads.store().stored_keys();
         assert_eq!(
             decide_with(&reads, Some(&authz), &proposal(Some(INVOKER)))
@@ -801,7 +799,7 @@ fn s316_product_pin_a_bucket_policy_change_conflicts_and_the_retry_decides_afres
             policy: (generation, Some(document)),
             ..seed(folders_ever, Some(rights::FILE_WRITE_DATA), true)
         };
-        let reads = Reads::new(seeded(at(7, put_grant(INVOKER))), &pfx);
+        let reads = ExecReads::new(seeded(at(7, put_grant(INVOKER))), &pfx);
         let gate = decide_with(&reads, Some(&authz), &proposal(Some(INVOKER)))
             .0
             .unwrap();
@@ -821,7 +819,7 @@ fn s316_product_pin_a_bucket_policy_change_conflicts_and_the_retry_decides_afres
             Err(io::IO_PUBLISH_CONFLICT)
         );
         // the retry's fresh read: the new policy no longer grants the invoker
-        let revoked = Reads::new(seeded(at(8, put_grant(MEMBER))), &pfx);
+        let revoked = ExecReads::new(seeded(at(8, put_grant(MEMBER))), &pfx);
         assert_eq!(
             decide_with(&revoked, Some(&authz), &proposal(Some(INVOKER)))
                 .0
@@ -829,7 +827,7 @@ fn s316_product_pin_a_bucket_policy_change_conflicts_and_the_retry_decides_afres
             DENIED
         );
         // or still does: admitted, pinned to the new generation
-        let kept = Reads::new(seeded(at(8, put_grant(INVOKER))), &pfx);
+        let kept = ExecReads::new(seeded(at(8, put_grant(INVOKER))), &pfx);
         let regate = decide_with(&kept, Some(&authz), &proposal(Some(INVOKER)))
             .0
             .unwrap();
