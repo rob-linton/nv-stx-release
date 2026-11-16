@@ -1626,6 +1626,45 @@ fn s623_c1_member_lease_acquire_and_renew_are_revision_cas_bound_to_a_generation
     assert!(member_lease_apply(&other, before.as_deref(), acquire(A)).is_err());
 }
 
+/// S6.23 J1a, the pure half of `bed_put_node_window`'s listing check: only the buckets a write ADDS to the row are read
+/// for update (a rewrite of the same listing, or a drop, reads none), and only an `Active` bucket record admits one.
+/// DENY: absent, `Deleting`. ALLOW: `Active`. The commit-time conflict with DeleteBucket is TiKV's (Lock write on the
+/// bucket key): scenario S42 of `tikv-pd-fit` on a real TiKV.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_j1a_a_listing_reads_only_its_added_buckets_and_admits_only_active_ones() {
+    use nv_stx_metadata::records::node_window::NodeWindow;
+    let w = |buckets: &[u8]| NodeWindow {
+        node: vec![0x58; 16],
+        s: 10,
+        mark: 5,
+        buckets: buckets.iter().map(|b| vec![*b; 16]).collect(),
+        epoch: 1,
+        seen: 0,
+        features: 0,
+    };
+    let b = |x: u8| [x; 16];
+    // a first row adds everything it lists; a later one only what the stored row lacks
+    assert_eq!(
+        node_window_adds(None, &w(&[0x30, 0x31])),
+        vec![&b(0x30)[..], &b(0x31)[..]]
+    );
+    assert_eq!(
+        node_window_adds(Some(&w(&[0x30])), &w(&[0x30, 0x31])),
+        vec![&b(0x31)[..]]
+    );
+    assert!(node_window_adds(Some(&w(&[0x30, 0x31])), &w(&[0x30, 0x31])).is_empty());
+    assert!(node_window_adds(Some(&w(&[0x30, 0x31])), &w(&[0x31])).is_empty());
+    // DENY: no bucket record, or a Deleting one; ALLOW: Active
+    let rec = |state: BucketState| BucketRecord {
+        state: state as i32,
+        ..Default::default()
+    };
+    assert!(!listing_admitted(None));
+    assert!(!listing_admitted(Some(&rec(BucketState::Deleting))));
+    assert!(listing_admitted(Some(&rec(BucketState::Active))));
+}
+
 /// S4.2 task 4 slice 1 (SEAM-03 §3.15): `Guard::RecordLive` admits a reuse pin only against a live entry at the
 /// writer's generation; every other entry is the conflict a writer answers with a fresh record.
 #[test]

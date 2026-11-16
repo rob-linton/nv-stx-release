@@ -329,25 +329,56 @@
       "NodeConfigExport": {
         "type": "object",
         "additionalProperties": false,
-        "description": "POST /v1/system/config/export (SEAM-17 §3.22 redacted document; export v1): nv-stx-mgmt-api `config::NodeConfigExport`. generation is the exported desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; document is always present and null in v1 (no document applied; the typed document arrives with apply). Never carries a secret value: certificates stay references and secret fields are replaced by their references (INV-MGT-13)",
+        "description": "POST /v1/system/config/export (SEAM-17 §3.22 redacted document; export v1): nv-stx-mgmt-api `config::NodeConfigExport`. generation is the exported desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; document is always present: null while none has been applied, else the applied NodeDesiredDocument (S1.6 part 3). Never carries a secret value: apply refuses a secret-looking key or value, and a later section's certificates stay references and secret fields are replaced by their references (INV-MGT-13)",
         "required": ["node_id", "authority_scope", "generation", "document"],
         "properties": {
           "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
           "authority_scope": { "type": "string", "enum": ["node"] },
           "generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
-          "document": { "type": "null" }
+          "document": { "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/NodeDesiredDocument" }] }
+        }
+      },
+      "NodeDesiredDocument": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The node's desired configuration document (SEAM-17 §3.22 interim, apply slice 1, S1.6 part 3): nv-stx-mgmt-api `config::DesiredDocumentView`, checked by nv-stx-config `desired_config::check_document`. The services section only; every other §3.22 section (network, roles, topology_tags, observability, certificates, resource_policy, console_channel, upgrade_policy) is refused as planned. values are inside the effective-config canonical subset (integers only, printable ASCII strings), every dotted key path a SEAM-19 §3.10 key, no key naming a share, secret, password, token or private value and no PEM block; the role's own schema checks them at its start. At most 61440 canonical bytes",
+        "required": ["services"],
+        "properties": {
+          "services": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["service", "values"],
+              "properties": {
+                "service": { "type": "string", "enum": ["kms", "storage", "lb"] },
+                "values": { "type": "object" }
+              }
+            }
+          }
+        }
+      },
+      "NodeConfigApplied": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/system/config/apply's answer (S1.6 part 3): nv-stx-mgmt-api `config::ConfigApplied`. generation is the applied document's ConfigGeneration (from \"1\") as a canonical decimal string; services the roles the document names, in document order",
+        "required": ["generation", "services"],
+        "properties": {
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "services": { "type": "array", "maxItems": 3, "items": { "type": "string", "enum": ["kms", "storage", "lb"] } }
         }
       },
       "NodeConfigView": {
         "type": "object",
         "additionalProperties": false,
-        "description": "GET /v1/system/config (SEAM-17 §3.22; S5c view v1): nv-stx-mgmt-api `config::NodeConfigView`. generation is the applied desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; desired is always present and null in v1 (no document applied; the typed document arrives with apply); development is the projection /v1/readiness carries; verification_policy is the policy the package verifier runs under (SEAM-17 §3.11); footprint is exactly the body GET /v1/system/footprint answers. sections[] and provider_view[] are not sent in v1",
+        "description": "GET /v1/system/config (SEAM-17 §3.22; S5c view v1): nv-stx-mgmt-api `config::NodeConfigView`. generation is the applied desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; desired is always present: null while none has been applied, else the applied NodeDesiredDocument (S1.6 part 3; an unreadable journal is 503, never \"0\"); development is the projection /v1/readiness carries; verification_policy is the policy the package verifier runs under (SEAM-17 §3.11); footprint is exactly the body GET /v1/system/footprint answers. sections[] and provider_view[] are not sent in v1",
         "required": ["node_id", "authority_scope", "generation", "desired", "development", "verification_policy", "footprint"],
         "properties": {
           "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
           "authority_scope": { "type": "string", "enum": ["node"] },
           "generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
-          "desired": { "type": "null" },
+          "desired": { "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/NodeDesiredDocument" }] },
           "development": {
             "type": "object",
             "additionalProperties": false,
@@ -2279,6 +2310,43 @@
         "required": ["policy_id"],
         "properties": {
           "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "BackupPolicyVerify": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify (S4.18 B3a, interim): the checkpoint sequence as a decimal string (a u64; anything else is 400) and the operator's trust anchor, the base64 DER SubjectPublicKeyInfo of an ECDSA P-256 public key (public, 124 characters; never private key material). Unknown members are refused",
+        "required": ["seq", "trust_anchor"],
+        "properties": {
+          "seq": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "trust_anchor": { "type": "string", "minLength": 124, "maxLength": 124, "pattern": "^[A-Za-z0-9+/]{122}==$" }
+        }
+      },
+      "BackupPolicyVerifyResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One checkpoint's verify result (S4.18 B3a): verified is true only when every object read verified under the trust anchor; refused names each object that did not, by its repository-relative key and reason. The result holds against the caller-supplied trust anchor only (verified_against); the route does not vouch for the anchor, and names it only by trust_anchor_sha256, the SHA-256 of its SubjectPublicKeyInfo DER (never the key)",
+        "required": ["policy_id", "seq", "verified", "objects", "refused", "trust_anchor_sha256", "verified_against"],
+        "properties": {
+          "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" },
+          "seq": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "verified": { "type": "boolean" },
+          "trust_anchor_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "verified_against": { "type": "string", "enum": ["caller_supplied_trust_anchor"] },
+          "objects": { "type": "integer", "minimum": 0, "maximum": 3 },
+          "refused": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["key", "reason"],
+              "properties": {
+                "key": { "type": "string", "maxLength": 512 },
+                "reason": { "type": "string", "maxLength": 64 }
+              }
+            }
+          }
         }
       }
     },
