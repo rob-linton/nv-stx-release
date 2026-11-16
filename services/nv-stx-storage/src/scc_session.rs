@@ -105,7 +105,7 @@ pub(crate) trait SessionResolveDeps {
     fn block_on<F: Future>(&self, f: F) -> F::Output;
     /// (S4.14) The `KmsAdminAssertion` minter (storage's `svc` leaf and its KMS client); `None`: this process mints
     /// nothing, and an evaluate asking for an assertion answers `UNAVAILABLE`.
-    fn kms_minter(&self) -> Option<&dyn evaluate::kms_assertion::KmsMinter> {
+    fn kms_minter(&self) -> Option<&dyn kms_assertion::KmsMinter> {
         None
     }
     /// (S4.14) Whether this node is in development mode, from its own state (never a request field): only then may a
@@ -261,6 +261,8 @@ fn result_body<D: SessionResolveDeps>(
 
 // S4.21: `internal.auz.evaluate`
 pub(crate) mod evaluate;
+// S4.14: the KmsAdminAssertion evaluate mints after an ALLOW that asked for one
+pub(crate) mod kms_assertion;
 
 #[cfg(test)]
 mod tests;

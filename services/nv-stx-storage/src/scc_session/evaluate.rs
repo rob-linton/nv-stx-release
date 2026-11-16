@@ -55,8 +55,7 @@ use nv_stx_types::id::{RoleBindingId, RoleId};
 use super::{SessionResolveDeps, allowed};
 
 // S4.14: the KmsAdminAssertion minted after an ALLOW that asked for one
-#[path = "kms_assertion.rs"]
-pub(crate) mod kms_assertion;
+use super::kms_assertion;
 
 /// The longest one evaluate's grant lives, whatever deadline the dispatch carries (the resolve's cap, `MAX_RESOLVE`).
 const MAX_EVALUATE: Duration = nv_stx_kernel::authority::CLUSTER_SESSION_GRANT_MAX;

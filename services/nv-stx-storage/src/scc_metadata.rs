@@ -689,7 +689,7 @@ pub(crate) struct ProductHandler {
     statement_digest: Option<[u8; 32]>,
     /// (S4.14) The `KmsAdminAssertion` minter of `internal.auz.evaluate` (storage's `svc` leaf and data-KMS client);
     /// `None`: no assertion is minted, and an evaluate asking for one answers `UNAVAILABLE`.
-    kms_minter: Option<Arc<crate::scc_session::evaluate::kms_assertion::ProductMinter>>,
+    kms_minter: Option<Arc<crate::scc_session::kms_assertion::ProductMinter>>,
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
@@ -1126,7 +1126,7 @@ impl ProductHandler {
     #[must_use]
     pub(crate) fn with_kms_minter(
         mut self,
-        minter: Option<Arc<crate::scc_session::evaluate::kms_assertion::ProductMinter>>,
+        minter: Option<Arc<crate::scc_session::kms_assertion::ProductMinter>>,
     ) -> Self {
         self.kms_minter = minter;
         self
@@ -1379,10 +1379,10 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
     fn live(&self) -> Result<Self::Live, ErrorCode> {
         Ok(session_live(&self.own, self.local))
     }
-    fn kms_minter(&self) -> Option<&dyn crate::scc_session::evaluate::kms_assertion::KmsMinter> {
+    fn kms_minter(&self) -> Option<&dyn crate::scc_session::kms_assertion::KmsMinter> {
         self.kms_minter
             .as_deref()
-            .map(|m| m as &dyn crate::scc_session::evaluate::kms_assertion::KmsMinter)
+            .map(|m| m as &dyn crate::scc_session::kms_assertion::KmsMinter)
     }
     fn development(&self) -> bool {
         // pilot shortcut 7b.3 (1): storage's own node state, never a request field

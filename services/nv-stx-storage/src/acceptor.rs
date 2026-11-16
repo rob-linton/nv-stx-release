@@ -1418,8 +1418,8 @@ impl Identity {
     pub(crate) fn kms_assertion_minter(
         &self,
         keys: nv_stx_kms_client::KeyProviderHandle,
-    ) -> Option<crate::scc_session::evaluate::kms_assertion::ProductMinter> {
-        crate::scc_session::evaluate::kms_assertion::ProductMinter::new(
+    ) -> Option<crate::scc_session::kms_assertion::ProductMinter> {
+        crate::scc_session::kms_assertion::ProductMinter::new(
             Arc::clone(&self.keystore),
             KEY_NAME,
             &self.chain,

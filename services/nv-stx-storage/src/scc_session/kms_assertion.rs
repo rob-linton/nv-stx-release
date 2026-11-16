@@ -221,5 +221,4 @@ impl KmsMinter for ProductMinter {
 }
 
 #[cfg(test)]
-#[path = "kms_assertion_tests.rs"]
 pub(crate) mod tests;

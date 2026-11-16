@@ -506,7 +506,7 @@ fn s421_a_body_over_the_cap_or_naming_another_request_is_refused_before_any_read
 
 mod s414 {
     use super::*;
-    use crate::scc_session::evaluate::kms_assertion::tests::{TestMinter, kms_verifies, scope};
+    use crate::scc_session::kms_assertion::tests::{TestMinter, kms_verifies, scope};
     use nv_stx_auth::authz_evaluate::{KmsOp, Minted, encode_request};
     use nv_stx_types::id::CredentialId;
 

@@ -246,7 +246,7 @@ struct Deps {
     /// (S4.21) The namespaces the verified catalog knows, each under its own tenant.
     known: Mutex<Vec<nv_stx_types::NamespaceScope>>,
     /// (S4.14) The assertion minter (`None`: none, as a storage with no KMS client).
-    minter: Option<std::sync::Arc<dyn evaluate::kms_assertion::KmsMinter>>,
+    minter: Option<std::sync::Arc<dyn kms_assertion::KmsMinter>>,
     /// (S4.14) This node's own development mode.
     development: bool,
 }
@@ -346,7 +346,7 @@ impl SessionResolveDeps for Deps {
     fn block_on<F: Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
     }
-    fn kms_minter(&self) -> Option<&dyn evaluate::kms_assertion::KmsMinter> {
+    fn kms_minter(&self) -> Option<&dyn kms_assertion::KmsMinter> {
         self.minter.as_deref()
     }
     fn development(&self) -> bool {
