@@ -309,9 +309,11 @@ fn ct_rpc_02_exec_bodies_truncated() {
     // 93 before SEAM-08 0.10 added the four PUT-generation cases; 97 before 0.14 added the fourteen policy-guard cases;
     // 111 before 0.14's revision 2 added dispatch-guards-count-1025; 112 before S1.14 task 3's eight principal cases;
     // 120 before S4.7's thirteen identity-mapping cases; 133 before S4.6 Object Lock slice 2's five bucket-target
-    // cases (BucketTarget.object_lock_enabled, tag 8); 138 before S4.7 WP-D3-07's twelve folder-security cases
+    // cases (BucketTarget.object_lock_enabled, tag 8); 138 before S4.7 WP-D3-07's twelve folder-security cases; 150
+    // before S4.7 folder ACL slice B's six PUT-pin cases (PutTarget.expected_head, tags 9/10); 156 before its seven
+    // Complete cases (CompleteTarget.expected_head, tags 7/8)
     assert_eq!(
-        n, 150,
+        n, 163,
         "every golden case but the two unknown-variant ones and the MAC input"
     );
 }
@@ -415,6 +417,8 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "CompleteTarget", "generation", 4),
     ("exec", "CompleteTarget", "parts", 5),
     ("exec", "CompleteTarget", "continued", 6),
+    ("exec", "CompleteTarget", "expected_generation", 7),
+    ("exec", "CompleteTarget", "expected_none", 8),
     ("exec", "CompleteParts", "parts", 1),
     ("exec", "CompleteParts", "last", 2),
     ("exec", "CompletedPart", "part_number", 1),
@@ -521,6 +525,9 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "PutTarget", "tags", 7),
     // S4.6 slice 3: the holder's writer-lock token on its own PutObject
     ("exec", "PutTarget", "lock_token", 8),
+    // S4.7 folder ACL slice B: the oneof expected_head, the folder decision's head pin (feature bit 25)
+    ("exec", "PutTarget", "expected_generation", 9),
+    ("exec", "PutTarget", "expected_none", 10),
     ("exec", "Tag", "key", 1),
     ("exec", "Tag", "value", 2),
     ("exec", "UserMetadataEntry", "name", 1),
