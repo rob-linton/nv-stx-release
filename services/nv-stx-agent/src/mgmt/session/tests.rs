@@ -1046,7 +1046,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // expectations
     // 12 with S4.18 B3a's POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify (the interim verify route,
     // ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), the same (11 + 1)
-    assert_eq!(dispatch.len(), 12, "the ProductDispatch rows: {dispatch:?}");
+    // 13 with S4.21's SSE twin GET N/observability/racks/stream (RackTelemetry), the same cluster-only shape
+    assert_eq!(dispatch.len(), 13, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,

@@ -57,7 +57,7 @@ pub(in crate::exec) mod ec_tests;
 // WP-M0-20 4c slice 2b: CP-011 sealed PUT and GET against a real KMS serve, on this module's real pools
 #[cfg(feature = "provider-cp-011")]
 #[cfg(test)]
-mod cp011_e2e;
+pub(in crate::exec) mod cp011_e2e;
 
 /// Record IDs `[tag, n, ...]`, distinct per session.
 struct Ids(u8, u8);
