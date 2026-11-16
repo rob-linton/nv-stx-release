@@ -1558,6 +1558,9 @@ fn local_hello_for(kind: SessionKind, relay: bool) -> Option<LocalHello> {
         // S4.7 folder ACL slice B: a pinned PutTarget is sent only on a session that negotiated bit 25; a folder
         // decision that needs a pin is refused on any other (pipeline::exec `ExecClient::begin_put`)
         .with(Feature::EXEC_PUT_PIN)
+        // S3 If-None-Match: a PutTarget or CompleteTarget with if_none_match_any is sent only on a session that
+        // negotiated bit 26; on any other the request is refused 501 S3_HEADER_UNSUPPORTED, as before (pipeline::exec)
+        .with(Feature::EXEC_PUT_IF_NONE_MATCH)
         // §3.3: a Complete part list over the session's request cap continues in CompleteParts EVENTs
         .with(Feature::EXEC_COMPLETE_CONTINUATION)
         // §3.14 rule 14: an unsigned PutObject's permit digest may be CRC-32C (alg 2) once storage offers it too

@@ -165,12 +165,21 @@ pub(crate) struct PutMetadata {
     /// S4.6 slice 3, `PutTarget` field 8: the holder's writer-lock token (210 bytes) the capability's io names; empty
     /// for none (zero wire bytes).
     lock_token: Vec<u8>,
+    /// (S3 If-None-Match) `PutTarget` field 11: the PutObject's `If-None-Match: *` (CP-021's `Conditions`); `false`
+    /// for none (zero wire bytes).
+    if_none_match_any: bool,
 }
 
 impl PutMetadata {
     /// S4.6 slice 3: the writer-lock token a whole PutObject presents, after `check_plaintext` (`None`: none).
     pub(crate) fn with_lock_token(mut self, token: Option<Zeroizing<Vec<u8>>>) -> PutMetadata {
         self.lock_token = token.map(|t| t.to_vec()).unwrap_or_default();
+        self
+    }
+
+    /// (S3 If-None-Match) The PutObject's `If-None-Match: *`, from its normalized `Conditions`.
+    pub(crate) fn with_if_none_match(mut self, any: bool) -> PutMetadata {
+        self.if_none_match_any = any;
         self
     }
 
@@ -211,6 +220,7 @@ impl PutMetadata {
             user_metadata,
             tags: Vec::new(),
             lock_token: Vec::new(),
+            if_none_match_any: false,
         }
     }
 
@@ -244,6 +254,8 @@ impl PutMetadata {
                 .collect(),
             // a COPY's destination write presents no lock token (owed; CP-021 refuses one on a COPY)
             lock_token: Vec::new(),
+            // nor a destination condition (CP-021 refuses one on a COPY)
+            if_none_match_any: false,
         }
     }
 }
@@ -415,6 +427,30 @@ pub(crate) fn complete_pin(
         Put::ExpectedGeneration(g) => Complete::ExpectedGeneration(g),
         Put::ExpectedNone(n) => Complete::ExpectedNone(n),
     }))
+}
+
+/// (S3 If-None-Match) The rule a PutObject or CompleteMultipartUpload with `If-None-Match: *` is refused by on a session
+/// without bit 26 `exec.put-if-none-match` (a session to an older storage, which would overwrite): never sent
+/// unconditionally instead.
+pub(crate) const PUT_INM_UNNEGOTIATED: &str =
+    "If-None-Match: * needs bit 26 exec.put-if-none-match negotiated";
+
+/// (S3 If-None-Match) `if_none_match_any` for a `PutTarget` or `CompleteTarget` on a session where bit 26 is
+/// `negotiated`. A condition the session cannot carry is `501 S3_HEADER_UNSUPPORTED`, as CP-021 answered every PUT
+/// precondition before bit 26 (SEAM-07 INV-S3-22): never a write without it.
+pub(crate) fn put_if_none_match(inm: bool, negotiated: bool) -> Result<bool, ExecFail> {
+    if inm && !negotiated {
+        // SEAM-18 INV-TEL-10: the rule only, never the key
+        tracing::warn!(
+            rule = PUT_INM_UNNEGOTIATED,
+            "a PUT's If-None-Match cannot be carried; refused, never sent unconditional"
+        );
+        return Err(fail(
+            nv_stx_errors::s3::S3_HEADER_UNSUPPORTED,
+            PUT_INM_UNNEGOTIATED,
+        ));
+    }
+    Ok(inm)
 }
 
 /// Whether `body` is a CompleteMultipartUpload Dispatch.
@@ -1730,6 +1766,11 @@ impl ExecClient {
         pin: Option<nv_stx_metadata::lb_adapter::EvaluatedSelection>,
     ) -> Result<PutStream, ExecFail> {
         let expected_head = put_pin(pin, self.negotiated(Feature::EXEC_PUT_PIN))?;
+        // S3 If-None-Match (SEAM-07 §3.11): held by storage's publication (G3), never decided here
+        let if_none_match_any = put_if_none_match(
+            metadata.if_none_match_any,
+            self.negotiated(Feature::EXEC_PUT_IF_NONE_MATCH),
+        )?;
         let route = self.take_placed(&h.request_id).unwrap_or(RouteTry::FIRST);
         let target = px::target_identity::Kind::Put(px::PutTarget {
             bucket,
@@ -1743,6 +1784,7 @@ impl ExecClient {
             // S4.6 slice 3: the token the capability's io fingerprint names; storage compares the two before opening it
             lock_token: metadata.lock_token,
             expected_head,
+            if_none_match_any,
         });
         self.begin_stream(
             h,
