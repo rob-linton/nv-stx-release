@@ -6,10 +6,10 @@
 
 use nv_stx_config::helper::{HostedInstance, MAX_GENERATION};
 use nv_stx_config::installation_record::{
-    DesiredState, InstallationRecord, InstallationState, MAX_REASON_BYTES, PAYLOAD_VERSION,
-    PAYLOAD_VERSION_DESIRED, PAYLOAD_VERSION_REMOVED, PAYLOAD_VERSION_REVOKED, RECORD_TYPE,
-    RELEASE_KEPT, REMOVABLE_PRIOR, RecordError, Removal, Teardown, decode, decode_up_to, encode,
-    reason_ok,
+    DesiredState, InstallationRecord, InstallationState, Instance, MAX_REASON_BYTES,
+    PAYLOAD_VERSION, PAYLOAD_VERSION_DESIRED, PAYLOAD_VERSION_PLUGIN, PAYLOAD_VERSION_REMOVED,
+    PAYLOAD_VERSION_REVOKED, PLUGIN_INSTANCE, PLUGIN_REMOVABLE_PRIOR, RECORD_TYPE, RELEASE_KEPT,
+    REMOVABLE_PRIOR, RecordError, Removal, Teardown, decode, decode_up_to, encode, reason_ok,
 };
 use nv_stx_types::id::{InstallationId, PrincipalId};
 
@@ -115,13 +115,22 @@ fn ct_dep_76_installation_record_preserve_covers_every_state_and_bound() {
         .filter(|v| v.kind == "accept")
         .map(|v| decode(&v.bytes, PAYLOAD_VERSION).unwrap())
         .collect();
-    for s in InstallationState::ALL {
+    // state 6 is a plugin record's only, which version 1 never holds: its accept vectors are accept-v5's
+    for s in InstallationState::ALL
+        .into_iter()
+        .filter(|s| *s != InstallationState::Installed)
+    {
         assert!(
             recs.iter().any(|r| r.state == s),
             "no accept vector for {}",
             s.name()
         );
     }
+    assert!(vectors().iter().any(|v| {
+        v.kind == "accept-v5"
+            && decode(&v.bytes, PAYLOAD_VERSION_PLUGIN)
+                .is_ok_and(|r| r.state == InstallationState::Installed)
+    }));
     // the SEAM-16 owner ruling on key 6: a registered EXT_* code is as valid as a DEP_* one
     for code in [
         "DEP_HELPER_REFUSED",
@@ -151,8 +160,9 @@ fn ct_dep_76_installation_record_deny_refuse_vectors_by_class() {
     }
     // 37: S2.2 task 5b's desired-disabled-in-v1 and desired-enabled-in-v1 (key 8 is version 2's only); 39: S2.2 task
     // 5d-a's removed-by-in-v1 and removal-in-v1 (keys 20..23 are version 3's only); 42: the SEAM-19 owner's rule (b),
-    // one vector per key (removal-key-, release-files- and teardown-in-v1); 43: key 24 (prior-state-in-v1)
-    assert_eq!(n, 43, "refuse vectors read");
+    // one vector per key (removal-key-, release-files- and teardown-in-v1); 43: key 24 (prior-state-in-v1); 47: S2.7
+    // 3e B1 (state 6 exists: state-6 is PluginState, provider-cp-023-installed; state-7; "plugin" in version 1 twice)
+    assert_eq!(n, 47, "refuse vectors read");
 }
 
 /// S2.2 task 5b, PRESERVE: payload version 2 is a record whose desired state is `disabled` (key 8 = 2) in any
@@ -229,8 +239,8 @@ fn ct_dep_76_installation_record_deny_v2_refuse_vectors_by_class() {
     }
     // 12: S2.2 task 5d-a's teardown-in-v2 and removal-in-v2 (keys 20..23 are version 3's only); 15: the SEAM-19
     // owner's rule (b), one vector per key (removed-by-, removal-key- and release-files-in-v2)
-    // 16: key 24 (prior-state-in-v2)
-    assert_eq!(n, 16, "refuse-v2 vectors read");
+    // 16: key 24 (prior-state-in-v2); 17: S2.7 3e B1's instance-plugin-in-v2 (state-6-in-v2 is PluginState now)
+    assert_eq!(n, 17, "refuse-v2 vectors read");
 }
 
 /// S2.2 task 5b, the SEAM-19 owner's two exact-shape rules, so a record has exactly one encoding. DENY: a version-1
@@ -324,7 +334,7 @@ fn ct_dep_76_installation_record_deny_unregistered_dep_code() {
 fn active() -> InstallationRecord {
     InstallationRecord {
         installation_id: InstallationId::from_bytes([9; 16]).unwrap(),
-        instance: "cp-023".parse::<HostedInstance>().unwrap(),
+        instance: Instance::Hosted("cp-023".parse::<HostedInstance>().unwrap()),
         artifact: [3; 32],
         generation: 4,
         state: InstallationState::Active,
@@ -440,8 +450,9 @@ fn ct_dep_76_installation_record_deny_encode_refuses_what_decode_refuses() {
     }
 }
 
-/// The state codes the codec writes are the ones the owner ruling fixes (1 activating, 2 active, 3 failed,
-/// 4 removed, 5 revoked; append-only, never 0), and no code outside them decodes.
+/// The state codes the codec writes are the ones the owner rulings fix (1 activating, 2 active, 3 failed,
+/// 4 removed, 5 revoked; nv-stx3's 15 November 2026 ruling appends 6 installed; append-only, never 0), and no code
+/// outside them decodes.
 #[test]
 fn ct_dep_76_installation_record_oracle_state_codes() {
     let ruling = [
@@ -450,6 +461,7 @@ fn ct_dep_76_installation_record_oracle_state_codes() {
         (3, "failed"),
         (4, "removed"),
         (5, "revoked"),
+        (6, "installed"),
     ];
     assert_eq!(InstallationState::ALL.len(), ruling.len());
     for (s, (code, name)) in InstallationState::ALL.into_iter().zip(ruling) {
@@ -458,7 +470,7 @@ fn ct_dep_76_installation_record_oracle_state_codes() {
         assert_eq!(InstallationState::from_code(u64::from(code)), Some(s));
     }
     assert_eq!(InstallationState::from_code(0), None);
-    assert_eq!(InstallationState::from_code(6), None);
+    assert_eq!(InstallationState::from_code(7), None);
 }
 
 /// S2.2 task 5d-a, PRESERVE: payload version 3 is the removal record, state `removed` with keys 20..23 (the removal's
@@ -497,8 +509,8 @@ fn ct_dep_76_installation_record_preserve_v3_removal_round_trips() {
         n += 1;
     }
     // 5: the SEAM-19 owner's rule (a) moved removed-desired-disabled to the refusals (desired-2-in-v3); 7: key 24's
-    // removed-prior-failed and removed-prior-revoked-floor
-    assert_eq!(n, 7, "accept-v3 vectors read");
+    // removed-prior-failed and removed-prior-revoked-floor; 10: S2.7 3e B1's plugin removals (prior 6, 3 and 5)
+    assert_eq!(n, 10, "accept-v3 vectors read");
     assert!(modes.contains(&Teardown::Drain) && modes.contains(&Teardown::Cancel));
     for label in ["removed-key-16-bytes", "removed-key-128-bytes"] {
         let rec = decode(&vector(label).bytes, PAYLOAD_VERSION_REMOVED).unwrap();
@@ -547,7 +559,7 @@ fn an_older_reader_refuses_v3(max: u16) -> usize {
         assert!(decode_up_to(&v.bytes, PAYLOAD_VERSION_REMOVED, PAYLOAD_VERSION_REMOVED).is_ok());
         n += 1;
     }
-    assert_eq!(n, 7);
+    assert_eq!(n, 10);
     lines
 }
 
@@ -598,7 +610,7 @@ fn ct_dep_76_installation_record_deny_v3_refuse_vectors_by_class() {
     assert_eq!(RecordError::RemovalShape.class(), "RemovalShape");
     assert_eq!(
         RecordError::RemovalShape.to_string(),
-        "0x8032 payload: payload_version 3 holds only a removal record (key 5 = 4, keys 20 to 24 with key 22 = 1, key 23 = 1 or 2 and key 24 = 2, 3 or 5, key 7 exactly with key 24 = 5, no key 8)"
+        "0x8032 payload: payload_version 3 holds only a removal record (key 5 = 4, keys 20 to 24 with key 22 = 1, key 23 = 1 or 2 and key 24 = 2, 3 or 5 (3, 5 or 6 for a plugin), key 7 exactly with key 24 = 5, no key 8)"
     );
     let mut n = 0;
     let mut shapes = 0;
@@ -611,8 +623,9 @@ fn ct_dep_76_installation_record_deny_v3_refuse_vectors_by_class() {
     }
     // (39, 26): the SEAM-19 owner's rules (a) and (c) made key 8 and every other value of keys 22 and 23 shape
     // refusals (desired-1/2/3-in-v3, release-files-*, teardown-*, three order pins); (51, 37): key 24 and key 7's
-    // shape (11 more shape lines; floor-on-removed-v3 became floor-with-prior-active, and two key-7 Rule lines)
-    assert_eq!((n, shapes), (51, 37), "refuse-v3 vectors read");
+    // shape (11 more shape lines; floor-on-removed-v3 became floor-with-prior-active, and two key-7 Rule lines); (57,
+    // 42): S2.7 3e B1's key 24 sets by key 2 (five shape lines) and plugin-instance-as-bstr-in-v3 (Rule)
+    assert_eq!((n, shapes), (57, 42), "refuse-v3 vectors read");
     // the version-1 active body, as version 3, is the shape refusal, and as version 1 the active record it is
     assert_eq!(vector("v1-active-body-in-v3").bytes, vector("active").bytes);
     // the version-1 removed body (no keys 20..23) is not a version-3 record either
@@ -977,7 +990,8 @@ fn ct_dep_76_installation_record_preserve_v4_revoked_round_trips() {
         }
         n += 1;
     }
-    assert_eq!(n, 5, "accept-v4 vectors read");
+    // 6: S2.7 3e B1's plugin-revoked-reason
+    assert_eq!(n, 6, "accept-v4 vectors read");
     let max = decode(
         &vector("revoked-reason-256-bytes").bytes,
         PAYLOAD_VERSION_REVOKED,
@@ -1026,7 +1040,8 @@ fn ct_dep_76_installation_record_deny_v4_refuse_vectors_by_class() {
         shapes += usize::from(v.arg == "RevokedShape");
         n += 1;
     }
-    assert_eq!((n, shapes), (45, 21), "refuse-v4 vectors read");
+    // (46, 22): S2.7 3e B1's plugin-state-installed-with-reason
+    assert_eq!((n, shapes), (46, 22), "refuse-v4 vectors read");
     // the version-1 revoked body, as version 4, is the shape refusal (no reason), and as version 1 a revoked record
     assert_eq!(
         vector("v1-revoked-body-in-v4").bytes,
@@ -1192,4 +1207,353 @@ fn ct_dep_76_installation_record_deny_encode_refuses_a_bad_reason() {
         );
     }
     assert!(encode(&with(&"r".repeat(MAX_REASON_BYTES))).is_ok());
+}
+
+/// S2.7 3e B1 (nv-stx3's ruling, 15 November 2026), PRESERVE: payload version 5 is a plugin installation's record, key
+/// 2 `"plugin"` and state 6 `installed` or 3 `failed`; it round-trips byte for byte, names version 5, carries no key
+/// 8, and is never a provider's (`Instance::hosted` is `None`). DENY: its bytes under versions 1 and 2 refuse `"plugin"`
+/// as an unknown instance (`Rule`), and under versions 3 and 4 are their shape refusals.
+#[test]
+fn ct_dep_76_installation_record_preserve_v5_plugin_round_trips() {
+    let mut n = 0;
+    let mut states = Vec::new();
+    for v in vectors().iter().filter(|v| v.kind == "accept-v5") {
+        let rec = decode(&v.bytes, PAYLOAD_VERSION_PLUGIN)
+            .unwrap_or_else(|e| unreachable!("{}: refused as {e}", v.label));
+        assert_eq!(u64::from(rec.state.code()), v.arg.parse::<u64>().unwrap());
+        assert_eq!(rec.instance, Instance::Plugin, "{}", v.label);
+        assert_eq!(rec.instance.as_str(), PLUGIN_INSTANCE);
+        assert_eq!(
+            rec.instance.hosted(),
+            None,
+            "{}: never a provider's",
+            v.label
+        );
+        assert!(!rec.instance.is_hosted("plugin"));
+        assert_eq!(rec.desired, DesiredState::Enabled);
+        assert!(!top_level_keys(&v.bytes).contains(&8), "{}", v.label);
+        assert_eq!(rec.payload_version(), PAYLOAD_VERSION_PLUGIN);
+        assert_eq!(encode(&rec).unwrap(), v.bytes, "{}: re-encoding", v.label);
+        // version 1 refuses "plugin" as an unknown instance; version 2 the missing key 8 first (its shape rule)
+        assert_eq!(
+            decode(&v.bytes, PAYLOAD_VERSION),
+            Err(RecordError::Rule("instance is not a hostable provider")),
+            "{}",
+            v.label
+        );
+        assert_eq!(
+            decode(&v.bytes, PAYLOAD_VERSION_DESIRED),
+            Err(RecordError::DesiredShape),
+            "{}",
+            v.label
+        );
+        assert_eq!(
+            decode(&v.bytes, PAYLOAD_VERSION_REMOVED),
+            Err(RecordError::RemovalShape)
+        );
+        assert_eq!(
+            decode(&v.bytes, PAYLOAD_VERSION_REVOKED),
+            Err(RecordError::RevokedShape)
+        );
+        states.push(rec.state);
+        n += 1;
+    }
+    assert_eq!(n, 4, "accept-v5 vectors read");
+    assert!(
+        states.contains(&InstallationState::Installed)
+            && states.contains(&InstallationState::Failed)
+    );
+    // versions 1 and 2 keep refusing "plugin" as an unknown instance, whatever else the body holds
+    for (label, version) in [
+        ("instance-plugin-in-v1", PAYLOAD_VERSION),
+        ("instance-plugin-active-in-v1", PAYLOAD_VERSION),
+        ("instance-plugin-in-v2", PAYLOAD_VERSION_DESIRED),
+    ] {
+        assert_eq!(
+            decode(&vector(label).bytes, version),
+            Err(RecordError::Rule("instance is not a hostable provider")),
+            "{label}"
+        );
+    }
+}
+
+/// S2.7 3e B1, DENY: version 5 holds only a plugin record. Key 2 anything but the tstr `"plugin"` (cp-023, cp-020,
+/// absent, a bstr, `"Plugin"`), key 8 (0, 1 or 2) or key 5 = 4 or 5 is `VersionShape` before any field rule (the order
+/// pins also break the plugin-state rule); a plugin record in state 1 or 2 is `PluginState`; the other keys' rules are
+/// `Rule`; keys 20..25 are `UnknownKey`.
+#[test]
+fn ct_dep_76_installation_record_deny_v5_refuse_vectors_by_class() {
+    assert_eq!(RecordError::VersionShape.class(), "VersionShape");
+    assert_eq!(RecordError::PluginState.class(), "PluginState");
+    assert_eq!(
+        RecordError::VersionShape.to_string(),
+        "0x8032 payload: payload_version 5 holds only a plugin installation record (key 2 = \"plugin\", key 5 = 6 or 3, no key 8)"
+    );
+    assert_eq!(
+        RecordError::PluginState.to_string(),
+        "0x8032 payload: a plugin record never takes state 1 or 2, and a provider record never state 6"
+    );
+    let mut n = 0;
+    let mut by_class = std::collections::BTreeMap::<String, usize>::new();
+    for v in vectors().iter().filter(|v| v.kind == "refuse-v5") {
+        let got = decode(&v.bytes, PAYLOAD_VERSION_PLUGIN);
+        let class = got.as_ref().map_err(RecordError::class);
+        assert_eq!(class, Err(v.arg.as_str()), "{}: got {got:?}", v.label);
+        *by_class.entry(v.arg.clone()).or_default() += 1;
+        n += 1;
+    }
+    assert_eq!(n, 31, "refuse-v5 vectors read");
+    assert_eq!(by_class.get("VersionShape"), Some(&13));
+    assert_eq!(by_class.get("PluginState"), Some(&3));
+    // the version-1 active body, as version 5, is the shape refusal
+    assert_eq!(vector("v1-active-body-in-v5").bytes, vector("active").bytes);
+    // the ruling's named lines
+    for (label, want) in [
+        ("cp-023-installed-in-v5", RecordError::VersionShape),
+        ("desired-2-in-v5", RecordError::VersionShape),
+        ("plugin-active", RecordError::PluginState),
+    ] {
+        assert_eq!(
+            decode(&vector(label).bytes, PAYLOAD_VERSION_PLUGIN),
+            Err(want),
+            "{label}"
+        );
+    }
+}
+
+/// S2.7 3e B1, DENY: state 6 is a plugin record's only, in any version: a provider record in state 6 is
+/// `PluginState` in versions 1 and 2 (the reference's `state-6`, `provider-cp-023-installed` and `state-6-in-v2`), and a
+/// provider removal from state 6 is `RemovalShape` (key 24's provider set), as is a plugin removal from active,
+/// activating or removed. PRESERVE: the plugin removal from installed, failed and revoked decodes as version 3 with key
+/// 2 `"plugin"`, and the plugin revoke as version 4; each names its version and round-trips.
+#[test]
+fn ct_dep_76_installation_record_deny_state_6_is_a_plugins_only() {
+    for (label, version) in [
+        ("state-6", PAYLOAD_VERSION),
+        ("provider-cp-023-installed", PAYLOAD_VERSION),
+        ("state-6-in-v2", PAYLOAD_VERSION_DESIRED),
+    ] {
+        assert_eq!(
+            decode(&vector(label).bytes, version),
+            Err(RecordError::PluginState),
+            "{label}"
+        );
+    }
+    for label in [
+        "prior-6",
+        "provider-cp-023-prior-installed",
+        "plugin-prior-active",
+        "plugin-prior-activating",
+        "plugin-prior-removed",
+        "plugin-prior-installed-floor",
+    ] {
+        assert_eq!(
+            decode(&vector(label).bytes, PAYLOAD_VERSION_REMOVED),
+            Err(RecordError::RemovalShape),
+            "{label}"
+        );
+    }
+    for (label, prior, floor) in [
+        (
+            "plugin-removed-prior-installed",
+            InstallationState::Installed,
+            None,
+        ),
+        (
+            "plugin-removed-prior-failed",
+            InstallationState::Failed,
+            None,
+        ),
+        (
+            "plugin-removed-prior-revoked-floor",
+            InstallationState::Revoked,
+            Some(0x0102_0304),
+        ),
+    ] {
+        let v = vector(label);
+        let rec = decode(&v.bytes, PAYLOAD_VERSION_REMOVED).unwrap();
+        assert_eq!(rec.instance, Instance::Plugin, "{label}");
+        assert_eq!(rec.removal.as_ref().unwrap().prior, prior, "{label}");
+        assert_eq!(rec.floor, floor, "{label}");
+        assert_eq!(rec.payload_version(), PAYLOAD_VERSION_REMOVED);
+        assert_eq!(encode(&rec).unwrap(), v.bytes, "{label}");
+    }
+    let v = vector("plugin-revoked-reason");
+    let rec = decode(&v.bytes, PAYLOAD_VERSION_REVOKED).unwrap();
+    assert_eq!(
+        (rec.instance, rec.state, rec.payload_version()),
+        (
+            Instance::Plugin,
+            InstallationState::Revoked,
+            PAYLOAD_VERSION_REVOKED
+        )
+    );
+    assert_eq!(encode(&rec).unwrap(), v.bytes);
+    assert_eq!(
+        PLUGIN_REMOVABLE_PRIOR,
+        [
+            InstallationState::Installed,
+            InstallationState::Failed,
+            InstallationState::Revoked
+        ]
+    );
+}
+
+/// S2.7 3e B1 (downgrade), DENY: a reader of versions 1..4, 1..3, 1..2 or 1 only refuses every version-5 record as
+/// `UnknownPayloadVersion(5)` before reading a byte, so an older core's journal store opens `ReadOnly`; the same bytes
+/// decode under this build's gate. A version 6 is refused by this build the same way.
+#[test]
+fn ct_dep_76_installation_record_deny_an_older_reader_refuses_v5() {
+    let mut lines = 0;
+    for v in vectors().iter().filter(|v| v.kind == "refuse-reader-v5") {
+        let max = v.arg.parse::<u16>().unwrap();
+        assert_eq!(
+            decode_up_to(&v.bytes, PAYLOAD_VERSION_PLUGIN, max),
+            Err(RecordError::UnknownPayloadVersion(5)),
+            "{}",
+            v.label
+        );
+        assert!(decode_up_to(&v.bytes, PAYLOAD_VERSION_PLUGIN, PAYLOAD_VERSION_PLUGIN).is_ok());
+        lines += 1;
+    }
+    assert_eq!(lines, 4);
+    for max in 1..PAYLOAD_VERSION_PLUGIN {
+        for v in vectors().iter().filter(|v| v.kind == "accept-v5") {
+            assert_eq!(
+                decode_up_to(&v.bytes, PAYLOAD_VERSION_PLUGIN, max),
+                Err(RecordError::UnknownPayloadVersion(5)),
+                "{} (reader of 1..{max})",
+                v.label
+            );
+        }
+    }
+    assert_eq!(
+        decode(&vector("plugin-installed").bytes, 6),
+        Err(RecordError::UnknownPayloadVersion(6))
+    );
+}
+
+fn plugin_installed() -> InstallationRecord {
+    InstallationRecord {
+        instance: Instance::Plugin,
+        generation: 1,
+        state: InstallationState::Installed,
+        ..active()
+    }
+}
+
+/// S2.7 3e B1: encode refuses what decode refuses for a plugin record, so no writer emits one outside the ruling's
+/// shape. DENY: a plugin record activating or active (`PluginState`), a provider record installed (`PluginState`), a
+/// plugin record with desired disabled (version 5 has no key 8, and versions 1 and 2 no "plugin"), removed without its
+/// removal or revoked without its reason (version 5 holds neither state), a plugin removal from active and a provider
+/// removal from installed. PRESERVE: the installed and failed plugin records are version 5, the removal from installed
+/// version 3, the revoke version 4, and each decodes back to itself.
+#[test]
+fn ct_dep_76_installation_record_deny_encode_refuses_a_bad_plugin_record() {
+    let removal = |prior: InstallationState| Removal {
+        by: PrincipalId::from_bytes([7; 16]).unwrap(),
+        key: "ik_install_remove_01".to_owned(),
+        teardown: Teardown::Drain,
+        prior,
+    };
+    for good in [
+        plugin_installed(),
+        InstallationRecord {
+            state: InstallationState::Failed,
+            dep_code: Some("DEP_HELPER_REFUSED".into()),
+            ..plugin_installed()
+        },
+        InstallationRecord {
+            state: InstallationState::Removed,
+            removal: Some(removal(InstallationState::Installed)),
+            ..plugin_installed()
+        },
+        InstallationRecord {
+            state: InstallationState::Revoked,
+            floor: Some(6),
+            reason: Some("credential leak".into()),
+            ..plugin_installed()
+        },
+    ] {
+        let bytes = encode(&good).unwrap();
+        let back = decode(&bytes, good.payload_version()).unwrap();
+        assert_eq!(back, good);
+        assert!(!top_level_keys(&bytes).contains(&8));
+    }
+    assert_eq!(plugin_installed().payload_version(), PAYLOAD_VERSION_PLUGIN);
+    for (what, r, want) in [
+        (
+            "plugin active",
+            InstallationRecord {
+                state: InstallationState::Active,
+                ..plugin_installed()
+            },
+            "PluginState",
+        ),
+        (
+            "plugin activating",
+            InstallationRecord {
+                state: InstallationState::Activating,
+                ..plugin_installed()
+            },
+            "PluginState",
+        ),
+        (
+            "provider installed",
+            InstallationRecord {
+                state: InstallationState::Installed,
+                ..active()
+            },
+            "PluginState",
+        ),
+        (
+            "plugin desired disabled",
+            InstallationRecord {
+                desired: DesiredState::Disabled,
+                ..plugin_installed()
+            },
+            "Rule",
+        ),
+        (
+            "plugin removed without its removal",
+            InstallationRecord {
+                state: InstallationState::Removed,
+                ..plugin_installed()
+            },
+            "Rule",
+        ),
+        (
+            "plugin revoked without its reason",
+            InstallationRecord {
+                state: InstallationState::Revoked,
+                floor: Some(6),
+                ..plugin_installed()
+            },
+            "Rule",
+        ),
+        (
+            "plugin removal from active",
+            InstallationRecord {
+                state: InstallationState::Removed,
+                removal: Some(removal(InstallationState::Active)),
+                ..plugin_installed()
+            },
+            "Rule",
+        ),
+        (
+            "provider removal from installed",
+            InstallationRecord {
+                state: InstallationState::Removed,
+                removal: Some(removal(InstallationState::Installed)),
+                ..active()
+            },
+            "Rule",
+        ),
+    ] {
+        assert_eq!(
+            encode(&r).as_ref().map_err(RecordError::class),
+            Err(want),
+            "encode accepted: {what}"
+        );
+    }
 }

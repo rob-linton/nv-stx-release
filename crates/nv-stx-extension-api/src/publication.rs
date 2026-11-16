@@ -13,7 +13,7 @@ use core::pin::Pin;
 
 use nv_stx_errors::ErrorCode;
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::BucketId;
+use nv_stx_types::id::{BucketId, PrincipalId};
 use nv_stx_types::name::ObjectKey;
 
 use crate::errors::ExtError;
@@ -100,6 +100,11 @@ pub struct DerivedOutputProposal {
     pub idempotency: [u8; 32],
     /// The job and fence it runs under.
     pub job: JobFence,
+    /// (S4.7, SEAM-14 §3.16 "invoking or explicitly delegated service principal") The principal whose request caused
+    /// the job: the source version's `owner_principal`, read by the kernel with the committed event (never provider
+    /// input); `None` when the version names none. In a bucket with folders the kernel decides the output's creation
+    /// for it, and `None` is refused there.
+    pub invoker: Option<PrincipalId>,
 }
 
 /// What a publication came to.
