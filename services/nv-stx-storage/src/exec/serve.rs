@@ -766,11 +766,14 @@ pub(crate) struct ExecHost<S: ExecSource> {
     early_cap: u32,
     /// S6.23 C1: the writer lease's settings ([`ExecHost::with_member_lease`]): this process's instance ID (the bed's
     /// `holders[]` row; `None`: one is minted at the start), `membership.lease_ttl_ms` and `membership.lease_renew_ms`.
-    #[cfg(feature = "bed-config-source")]
+    /// A product start keeps the defaults (no `[membership]` key outside the bed).
     member_lease: (Option<[u8; 16]>, u32, u32),
     /// S6.23 M6a: `membership.release_after_ms` (T, checked at load: `super::membership::check_release_after`).
-    #[cfg(feature = "bed-config-source")]
     release_after_ms: u64,
+    /// S6.23 M9-1: a product start whose ClusterMembership record names this node ([`ExecHost::with_product_membership`]):
+    /// the membership fence before the replay, then the writer lease and the join after it; never the cross-node window.
+    /// `false` (every undeclared product start, and the bed, whose window path runs the lease): none of it.
+    product_membership: bool,
     /// S4.6 Object Lock slice 2, TEST BUILDS ONLY: the qualified time a retention write evaluates against. No product
     /// configuration reaches it (the field does not exist outside `cfg(test)`); a product build has no SEAM-06 trusted
     /// time yet (OD-LK-25), so every time-dependent retention change answers `LK_TIME_UNQUALIFIED` (503).
@@ -1041,14 +1044,13 @@ impl<S: ExecSource> ExecHost<S> {
             lock_seen: super::writer_lock::LockObservations::default(),
             stamp,
             early_cap: knobs.early_cap,
-            #[cfg(feature = "bed-config-source")]
             member_lease: (
                 None,
                 super::writer_lease::DEFAULT_TTL_MS,
                 super::writer_lease::DEFAULT_RENEW_MS,
             ),
-            #[cfg(feature = "bed-config-source")]
             release_after_ms: super::membership::DEFAULT_RELEASE_AFTER_MS,
+            product_membership: false,
             #[cfg(test)]
             test_now: None,
         }
@@ -1298,6 +1300,14 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// S6.23 M9-1: the product start read a ClusterMembership record naming this node (`declared`): this host fences
+    /// its commits before its replay and runs the writer lease and the join after it (no window). Only with one-sync
+    /// on (a `bench`); `false` changes nothing.
+    pub(crate) fn with_product_membership(mut self, declared: bool) -> Self {
+        self.product_membership = declared;
+        self
+    }
+
     /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events (`one_sync_audit_reserve_events`).
     #[cfg(feature = "bed-config-source")]
     pub(crate) fn with_audit_reserve_budget(self, events: u64) -> Self {
@@ -1425,6 +1435,22 @@ impl<S: ExecSource> ExecHost<S> {
         );
     }
 
+    /// S6.23 M9-1: a declared product node's writer lease and join (required: no one-sync ack until held and joined),
+    /// rejoining over a release only when the replay left nothing unpublished, as [`Self::start_window`] decides it. No
+    /// namespaces and no window: a release by this node settles no window rows.
+    fn start_product_lease(&self, bench: &Arc<super::bench_ack::BenchAck>) {
+        let node = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes());
+        let left = self.left_unpublished.take();
+        let fenced = self.left_unpublished.fenced();
+        self.start_lease(
+            bench,
+            node.ok(),
+            &[],
+            (left.is_empty() && !fenced).then(|| self.left_unpublished.dropped()),
+            true,
+        );
+    }
+
     /// q90 Q2: this node's NodeWindow rows over the bed metadata: settled for every namespace of the bed source, set on
     /// `bench` (listing from now on) and rewritten by their own thread. A thread that cannot start leaves the rows set
     /// and settled but never rewritten, so their buckets keep waiting elsewhere (fail closed), with one ERROR line.
@@ -1450,6 +1476,7 @@ impl<S: ExecSource> ExecHost<S> {
             node.as_ref().ok().copied(),
             &namespaces,
             (left.is_empty() && !fenced).then(|| self.left_unpublished.dropped()),
+            true,
         );
         let Ok(node) = node else {
             return;
@@ -1487,17 +1514,22 @@ impl<S: ExecSource> ExecHost<S> {
     /// (S6.23 M6b-2: with the FINAL record, whose `dropped` is the count it carries).
     /// With no node identity, an instance ID that cannot be minted or a thread that cannot start, the lease stays
     /// installed and never held: every one-sync write of this process takes two-sync (fail closed), with one ERROR line.
-    #[cfg(feature = "bed-config-source")]
+    /// S6.23 M9-1: a product start ([`Self::product_membership`]) passes no namespaces, seeds nothing (it joins only the
+    /// entry the record holds for it) and keeps no holders.
     fn start_lease(
         &self,
         bench: &Arc<super::bench_ack::BenchAck>,
         node: Option<nv_stx_types::id::NodeId>,
         namespaces: &[NamespaceScope],
         rejoin: Option<u64>,
+        required: bool,
     ) {
         use super::membership::{Join, MdMembership};
         use super::writer_lease::{MdLease, WriterLease, spawn_renewals};
-        let required = true;
+        #[cfg(feature = "bed-config-source")]
+        let holders = self.source.holder_nodes();
+        #[cfg(not(feature = "bed-config-source"))]
+        let holders = Vec::new();
         let (instance, ttl_ms, renew_ms) = self.member_lease;
         let instance = instance.or_else(|| {
             use nv_stx_types::id::IdEntropy as _;
@@ -1538,8 +1570,9 @@ impl<S: ExecSource> ExecHost<S> {
                 rt: self.rt.clone(),
                 namespaces: namespaces.to_vec(),
             }),
-            holders: self.source.holder_nodes(),
+            holders,
             empty: namespaces.is_empty(),
+            create: !self.product_membership,
             release_after: std::time::Duration::from_millis(self.release_after_ms),
         };
         if spawn_renewals(lease, port, Some(join)).is_err() {
@@ -2016,9 +2049,16 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                     nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes())
             {
                 let fresh_ms = super::membership::self_fence_bound_ms(self.member_lease.1);
-                self.meta
-                    .authority()
-                    .bed_install_member_fence(node, fresh_ms);
+                self.meta.authority().install_member_fence(node, fresh_ms);
+            }
+            // S6.23 M9-1: a product node the ClusterMembership record names fences its commits the same way (no window)
+            if self.product_membership
+                && self.bench.is_some()
+                && let Ok(node) =
+                    nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes())
+            {
+                let fresh_ms = super::membership::self_fence_bound_ms(self.member_lease.1);
+                self.meta.authority().install_member_fence(node, fresh_ms);
             }
             // both run on their own thread: this one is inside the runtime, where `block_on` panics. A failed attempt is
             // retried with backoff until one succeeds (review M3, raised to HIGH): nothing is served meanwhile
@@ -2079,6 +2119,13 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                 && super::bench_ack::starts_window(b, holders)
             {
                 self.start_window(b, namespaces);
+            }
+            // S6.23 M9-1: a declared product node takes the writer lease and joins, before any PUT is served; never a
+            // window (multi-node product writes stay two-sync, `bench_ack::catalog_fallback`)
+            if self.product_membership
+                && let Some(b) = self.bench.as_ref()
+            {
+                self.start_product_lease(b);
             }
             // R4: only now do META reads (LIST, ResolveRead) stop refusing
             if let Some(b) = self.bench.as_ref() {

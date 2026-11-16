@@ -52,7 +52,6 @@ use nv_stx_errors::{NvStxError, err, lk, md};
 use nv_stx_metadata::admin_audit::{
     AdminAuditBatchKey, AdminAuditEventKey, admin_audit_batch_range, admin_audit_event_range,
 };
-#[cfg(feature = "bed-config-source")]
 use nv_stx_metadata::authority::NodeWindowKey;
 use nv_stx_metadata::authority::{
     AuditBatchKey, CommitOutcome, FAMILY_OBJECT_HEAD, FAMILY_OBJECT_VERSION, FAMILY_PLUGIN_BINDING,
@@ -71,19 +70,16 @@ use nv_stx_metadata::records::audit_batch::AuditBatchBody;
 use nv_stx_metadata::records::binding_settings::{
     BINDING_SETTINGS_CAP, LINEAGE_CAP, check_caps, check_lineage_caps,
 };
-#[cfg(feature = "bed-config-source")]
 use nv_stx_metadata::records::cluster_membership::{
     ClusterMembership, MemberState, check_own_change, check_release, cluster_membership_key,
     decode_cluster_membership, encode_cluster_membership, released_record,
 };
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::index::IndexDefinition;
-#[cfg(feature = "bed-config-source")]
 use nv_stx_metadata::records::member_lease::{
     LeaseStep, MemberLease, decode_member_lease, encode_member_lease, member_lease_key,
 };
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
-#[cfg(feature = "bed-config-source")]
 use nv_stx_metadata::records::node_window::NodeWindow;
 use nv_stx_metadata::records::outbox::OutboxEvent;
 use nv_stx_metadata::records::plugin_binding::{PLUGIN_BINDING_SCHEMA_ID, PluginBinding};
@@ -1730,12 +1726,11 @@ async fn node_window_put_in(
     Ok(revision)
 }
 
-/// BED ONLY (q90 Q2): the stored value of `row` at `key` and `revision`, owner-stamped to `scope`, read back through
+/// (q90 Q2): the stored value of `row` at `key` and `revision`, owner-stamped to `scope`, read back through
 /// [`decode_record`] before it is used (a writer never stores what the reader refuses).
 ///
 /// # Errors
 /// The key or body codec's refusal, or the reader's.
-#[cfg(feature = "bed-config-source")]
 fn node_window_value(
     scope: &NamespaceScope,
     key: &[u8],
@@ -1764,9 +1759,8 @@ fn node_window_value(
     Ok(v)
 }
 
-/// BED ONLY (S6.23 C1): what a MemberLease `0x21` acquire or renewal did ([`TikvAuthority::bed_acquire_member_lease`],
-/// [`TikvAuthority::bed_renew_member_lease`]).
-#[cfg(feature = "bed-config-source")]
+/// (S6.23 C1): what a MemberLease `0x21` acquire or renewal did ([`TikvAuthority::acquire_member_lease`],
+/// [`TikvAuthority::renew_member_lease`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MemberLeaseCas {
     /// `row` was committed at record revision `revision`. `took_over`: an acquire that replaced another generation's
@@ -1786,14 +1780,13 @@ pub enum MemberLeaseCas {
     Fenced,
 }
 
-/// BED ONLY (S6.23 C1): the pure half of a MemberLease write over the `stored` value bytes at `key`: the stored row is
+/// (S6.23 C1): the pure half of a MemberLease write over the `stored` value bytes at `key`: the stored row is
 /// decoded (owner, family and node checked; a row that does not decode is refused, never overwritten), `decide` runs
 /// on it, and a write is encoded and read back through the reader's checks before it is returned. Answers the outcome
 /// and the value to put (`None`: nothing is written).
 ///
 /// # Errors
 /// `MD_VALUE_MALFORMED` for a stored or new row the codec refuses; `MD_KEY_MALFORMED` for a bad key.
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn member_lease_apply(
     key: &[u8],
     stored: Option<&[u8]>,
@@ -1823,9 +1816,8 @@ pub(crate) fn member_lease_apply(
     }
 }
 
-/// BED ONLY (S6.23 M6a): one member's activity as a release observer reads it ([`TikvAuthority::bed_member_activity`]):
+/// (S6.23 M6a): one member's activity as a release observer reads it ([`TikvAuthority::member_activity`]):
 /// its MemberLease `0x21` row and its NodeWindow `0x1B` row in each namespace asked, each with its record revision.
-#[cfg(feature = "bed-config-source")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemberActivity {
     /// The lease row and its revision (`None`: no row).
@@ -1834,7 +1826,6 @@ pub struct MemberActivity {
     pub windows: Vec<Option<(NodeWindow, u64)>>,
 }
 
-#[cfg(feature = "bed-config-source")]
 impl MemberActivity {
     /// The revisions alone: what a release compares with what it re-reads.
     #[must_use]
@@ -1849,8 +1840,7 @@ impl MemberActivity {
     }
 }
 
-/// BED ONLY (S6.23 M6a): what [`TikvAuthority::bed_release_member`] did.
-#[cfg(feature = "bed-config-source")]
+/// S6.23 M6a: what [`TikvAuthority::release_member`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReleaseOutcome {
     /// Committed: the victim is Fenced at `cluster_epoch`; its settled window rows listed `pending_buckets` buckets.
@@ -1870,18 +1860,17 @@ pub enum ReleaseOutcome {
     NotAllowed,
 }
 
-/// BED ONLY (S6.23 M6a, the per-victim release rule decided inside the release's transaction over the values it read
+/// (S6.23 M6a, the per-victim release rule decided inside the release's transaction over the values it read
 /// locked): a member may be released when the record was `created_on_empty`, or it has a MemberLease `0x21` row (a
 /// process of the protocol held a lease, so it sees the fence), or it has no NodeWindow `0x1B` row in any bed
 /// namespace (nothing of it to settle). A member with window rows and no lease row may be a pre-protocol writer, which
 /// never sees a release: never released.
-#[cfg(feature = "bed-config-source")]
 #[must_use]
 pub fn release_allowed(created_on_empty: bool, lease_row: bool, window_rows: bool) -> bool {
     created_on_empty || lease_row || !window_rows
 }
 
-/// BED ONLY (S6.23 M6a): the pure half of [`TikvAuthority::bed_release_member`] over the values read locked: the record
+/// (S6.23 M6a): the pure half of [`TikvAuthority::release_member`] over the values read locked: the record
 /// (`(key, value)`), the victim's lease row and its window rows (`(scope, key, value)` per namespace). Refuses
 /// ([`ReleaseOutcome::Changed`]) unless the record is at `expected` and every revision equals `seen`'s, and
 /// ([`ReleaseOutcome::NotAllowed`]) unless [`release_allowed`] admits the victim over these values, then writes the
@@ -1894,7 +1883,6 @@ pub fn release_allowed(created_on_empty: bool, lease_row: bool, window_rows: boo
 /// `MD_SCOPE_VIOLATION` (the M8 release rule), `MD_VALUE_MALFORMED` (a stored value that does not decode, never
 /// overwritten), `TEL_AUDIT_RESERVE_FULL` (the infrastructure head at SEAM-18 §3.9's mutation-floor: the release writes
 /// nothing), the codec's.
-#[cfg(feature = "bed-config-source")]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn release_apply(
     record: (&[u8], Option<&[u8]>),
@@ -2000,8 +1988,7 @@ pub(crate) fn release_apply(
     ))
 }
 
-/// BED ONLY (S6.23 M6b-2): what [`rejoin_final_apply`] reads: the member's return, its counts and its record's IDs.
-#[cfg(feature = "bed-config-source")]
+/// S6.23 M6b-2: what [`rejoin_final_apply`] reads: the member's return, its counts and its record's IDs.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rejoin<'a> {
     pub(crate) node: &'a [u8; 16],
@@ -2013,7 +2000,7 @@ pub(crate) struct Rejoin<'a> {
     pub(crate) ids: &'a crate::membership_audit::ReleaseAuditIds,
 }
 
-/// BED ONLY (S6.23 M6b-2): the pure half of [`TikvAuthority::bed_rejoin_member_with_final`] over the values read
+/// (S6.23 M6b-2): the pure half of [`TikvAuthority::rejoin_member_with_final`] over the values read
 /// locked: the record (`(key, value)`), the member's lease row, the infrastructure stream's rows at the locked head
 /// `audit.head` (seq order) and whether the row at its `next_seq` exists. Unless the member's own entry is Fenced,
 /// answers [`MemberLeaseCas::Fenced`] with nothing written; then the lease row is decided by
@@ -2028,7 +2015,6 @@ pub(crate) struct Rejoin<'a> {
 ///   naming the member, nothing written.
 /// - `TEL_AUDIT_RESERVE_FULL` at the stream's mutation-floor; `MD_VALUE_MALFORMED` for a stored value that does not
 ///   decode; the codec's.
-#[cfg(feature = "bed-config-source")]
 #[allow(clippy::type_complexity)]
 pub(crate) fn rejoin_final_apply(
     record: (&[u8], Option<&[u8]>),
@@ -2082,17 +2068,16 @@ pub(crate) fn rejoin_final_apply(
     Ok((cas, Some(appended.seq), writes))
 }
 
-/// BED ONLY (S6.23 M6b-1): what [`release_apply`] appends its record over: the infrastructure AuditHead `0x13`
+/// (S6.23 M6b-1): what [`release_apply`] appends its record over: the infrastructure AuditHead `0x13`
 /// (`(key, value)`, read locked), whether the AuditEvent row at that head's `next_seq` exists (read locked too), and
 /// the caller's IDs.
-#[cfg(feature = "bed-config-source")]
 pub(crate) struct ReleaseAudit<'a> {
     pub(crate) head: (&'a [u8], Option<&'a [u8]>),
     pub(crate) row_at_next: bool,
     pub(crate) ids: &'a crate::membership_audit::ReleaseAuditIds,
 }
 
-/// BED ONLY (S6.23 M2/M8): the pure half of [`TikvAuthority::bed_put_cluster_membership`] over the `stored` value bytes
+/// (S6.23 M2/M8): the pure half of [`TikvAuthority::put_cluster_membership`] over the `stored` value bytes
 /// at `key`: the stored record is decoded (a record that does not decode is refused, never overwritten), the write is
 /// a revision CAS (`expected` `None`: the record must be absent; another revision is `MD_CONFLICT`), then `writer`'s
 /// own-entry rule ([`check_own_change`]: `MD_SCOPE_VIOLATION`), and the new value is encoded and read back through the
@@ -2101,7 +2086,6 @@ pub(crate) struct ReleaseAudit<'a> {
 /// # Errors
 /// `MD_CONFLICT`, `MD_SCOPE_VIOLATION`, `MD_VALUE_MALFORMED` (`MD_BOUND_EXCEEDED` past 256 members); nothing is
 /// written on any of them.
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn cluster_membership_apply(
     key: &[u8],
     stored: Option<&[u8]>,
@@ -2180,13 +2164,12 @@ pub struct TikvAuthority {
     /// S6.28 step 2: whether ObjectHead rows are stored in their object group (metadata layout 4), set from the
     /// recorded layout by [`TikvAuthority::check_metadata_layout`] before anything is served; layout 3 until then.
     heads_grouped: std::sync::atomic::AtomicBool,
-    /// S6.23 M6a: this process's membership fence on its write commits (a bed storage node's, set once before its start
-    /// replay, [`TikvAuthority::bed_install_member_fence`]); unset everywhere else.
-    #[cfg(feature = "bed-config-source")]
+    /// S6.23 M6a: this process's membership fence on its write commits (a storage node's that is a declared member, set once before its start
+    /// replay, [`TikvAuthority::install_member_fence`]); unset everywhere else.
     member_fence: OnceLock<MemberFence>,
 }
 
-/// BED ONLY (S6.23 M6a, review HIGH-2: a released process never commits a publication over a later DELETE): the node
+/// (S6.23 M6a, review HIGH-2: a released process never commits a publication over a later DELETE): the node
 /// whose MemberLease `0x21` row fences this process's write commits, the freshness bound `fresh_ms` (the lease's
 /// self-fence bound L) and the commit TSO of this process's last own lease write (0: none known, as in a start replay,
 /// which runs before the lease).
@@ -2213,7 +2196,6 @@ pub struct TikvAuthority {
 /// newer write is retaken at a fresh `for_update_ts` and reads the newest value, so a transaction begun before a
 /// release can still lock and read the head a later DELETE left; that retake raises `X` above the DELETE, so above the
 /// release.
-#[cfg(feature = "bed-config-source")]
 #[derive(Debug)]
 pub(crate) struct MemberFence {
     node: [u8; 16],
@@ -2222,28 +2204,25 @@ pub(crate) struct MemberFence {
     logged: std::sync::atomic::AtomicBool,
 }
 
-/// BED ONLY (S6.23 M6a): whether a commit whose fence timestamp ([`fence_ts`]) is `x_ts` must read its own lease row:
+/// (S6.23 M6a): whether a commit whose fence timestamp ([`fence_ts`]) is `x_ts` must read its own lease row:
 /// no own lease write is known (`renewed_ts` 0), or `x_ts` is `fresh_ms` or more (TSO physical milliseconds) past it. Within `fresh_ms` no
 /// release can have committed: the observer must see the row unchanged for T (`membership.release_after_ms`, above the
 /// self-fence bound plus a margin) from at or after that write's commit before its release transaction starts.
-#[cfg(feature = "bed-config-source")]
 #[must_use]
 pub fn fence_needs_read(x_ts: u64, renewed_ts: u64, fresh_ms: u64) -> bool {
     renewed_ts == 0 || (x_ts >> 18).saturating_sub(renewed_ts >> 18) >= fresh_ms
 }
 
-/// BED ONLY (S6.23 M6a): the fence timestamp `X` of a pessimistic write commit ([`MemberFence`]): its own latest
+/// (S6.23 M6a): the fence timestamp `X` of a pessimistic write commit ([`MemberFence`]): its own latest
 /// `for_update_ts`, or its start timestamp when it requested no lock (`None`; its only writes are then unlocked
 /// inserts, constraint-checked against the start timestamp). Never a TSO of its own.
-#[cfg(feature = "bed-config-source")]
 #[must_use]
 pub fn fence_ts(start_ts: u64, for_update_ts: Option<u64>) -> u64 {
     for_update_ts.map_or(start_ts, |f| f.max(start_ts))
 }
 
-/// BED ONLY (S6.23 M6a): the fence's one decision over the transaction's own timestamps: `None` admits with no read
+/// (S6.23 M6a): the fence's one decision over the transaction's own timestamps: `None` admits with no read
 /// (fresh), `Some(x)` reads the own row at `x` = [`fence_ts`]. No arm takes a TSO.
-#[cfg(feature = "bed-config-source")]
 #[must_use]
 pub fn fence_read_at(
     start_ts: u64,
@@ -2255,11 +2234,10 @@ pub fn fence_read_at(
     fence_needs_read(x, renewed_ts, fresh_ms).then_some(x)
 }
 
-/// BED ONLY (S6.23 M6a stall guard, XO 15 November 2026): [`fence_read_at`], except that a commit whose `X` was obtained
+/// (S6.23 M6a stall guard, XO 15 November 2026): [`fence_read_at`], except that a commit whose `X` was obtained
 /// `fresh_ms` or more ago on this process's monotonic clock (`x_age`, from before the request that obtained it) reads
 /// at `X` even when `X` is fresh on TiKV time: a stall between the last lock and the prewrite cannot land a commit
 /// judged fresh after a release. `fresh_ms` (L), not T − L: stricter, and no new input.
-#[cfg(feature = "bed-config-source")]
 #[must_use]
 pub fn fence_read_at_aged(
     start_ts: u64,
@@ -2274,12 +2252,25 @@ pub fn fence_read_at_aged(
     fence_read_at(start_ts, for_update_ts, renewed_ts, fresh_ms)
 }
 
-/// BED ONLY (S6.23 M6a): whether an own MemberLease row read by the fence says a release fenced this node (absent: no
+/// (S6.23 M6a): whether an own MemberLease row read by the fence says a release fenced this node (absent: no
 /// process of the protocol ever held it, so no one-sync ack of it exists to protect).
-#[cfg(feature = "bed-config-source")]
 #[must_use]
 pub fn member_row_fenced(row: Option<&MemberLease>) -> bool {
     row.is_some_and(|r| r.fenced_at_generation != 0)
+}
+
+/// S6.23 M9-1 (the SEAM-03 owner's D3-c condition, unfenced unchanged): a commit's withdraw-only decision, `decide`
+/// run only when this authority has a membership fence installed (`fenced`). With none, nothing of the write set is
+/// decoded and the answer is a refusal no fence ever consults.
+pub(crate) fn fence_write_set(
+    fenced: bool,
+    decide: impl FnOnce() -> Result<usize, &'static str>,
+) -> Result<usize, &'static str> {
+    if fenced {
+        decide()
+    } else {
+        Err("no membership fence installed")
+    }
 }
 
 /// How long after TiKV declined a one-phase commit new transactions commit in two phases (D37; XO, 7 November 2026,
@@ -2584,7 +2575,7 @@ impl TikvAuthority {
         }
     }
 
-    /// BED ONLY (S6.23 C1, the writer lease): acquires `node`'s MemberLease `0x21` row for the process `instance`, in
+    /// (S6.23 C1, the writer lease): acquires `node`'s MemberLease `0x21` row for the process `instance`, in
     /// one optimistic transaction that reads the row and writes it at the next record revision with generation =
     /// stored + 1 (1 when absent) and `renew_seq` 0 ([`member_lease_apply`] over `acquire_step`). Two processes
     /// acquiring at once never both commit (the later commit is `MD_CONFLICT`). A fenced row is never acquired
@@ -2594,8 +2585,7 @@ impl TikvAuthority {
     /// # Errors
     /// `MD_KEY_MALFORMED` for a zero node; `MD_VALUE_MALFORMED` for timing outside the rule or a stored row that does not
     /// decode (never overwritten blindly); the metadata store's (a racing writer is `MD_CONFLICT`).
-    #[cfg(feature = "bed-config-source")]
-    pub async fn bed_acquire_member_lease(
+    pub async fn acquire_member_lease(
         &self,
         node: nv_stx_types::id::NodeId,
         instance: [u8; 16],
@@ -2611,15 +2601,14 @@ impl TikvAuthority {
         .await
     }
 
-    /// BED ONLY (S6.23 C1): renews `node`'s MemberLease row held by `(instance, generation)`, whose holder last wrote
+    /// (S6.23 C1): renews `node`'s MemberLease row held by `(instance, generation)`, whose holder last wrote
     /// revision `expected` (`None` after a write whose outcome it did not learn), in one optimistic transaction: the
     /// row with `renew_seq + 1` at the next revision. Another generation or instance, no row or another revision is
     /// [`MemberLeaseCas::Conflict`] and a fenced row [`MemberLeaseCas::Fenced`], both writing nothing.
     ///
     /// # Errors
-    /// As [`Self::bed_acquire_member_lease`].
-    #[cfg(feature = "bed-config-source")]
-    pub async fn bed_renew_member_lease(
+    /// As [`Self::acquire_member_lease`].
+    pub async fn renew_member_lease(
         &self,
         node: nv_stx_types::id::NodeId,
         instance: [u8; 16],
@@ -2634,9 +2623,8 @@ impl TikvAuthority {
         .await
     }
 
-    /// The transaction of [`Self::bed_acquire_member_lease`] and [`Self::bed_renew_member_lease`]: read the row,
+    /// The transaction of [`Self::acquire_member_lease`] and [`Self::renew_member_lease`]: read the row,
     /// [`member_lease_apply`] `decide`, write and commit (or roll back with nothing written).
-    #[cfg(feature = "bed-config-source")]
     async fn member_lease_cas(
         &self,
         node: nv_stx_types::id::NodeId,
@@ -2691,15 +2679,12 @@ impl TikvAuthority {
         }
     }
 
-    /// BED ONLY (S6.23 M2): the cluster's ClusterMembership `0x22` record and its record revision, read at one fresh
+    /// (S6.23 M2): the cluster's ClusterMembership `0x22` record and its record revision, read at one fresh
     /// timestamp through the codec's checks; `None` when no record exists yet.
     ///
     /// # Errors
     /// A record that does not decode; the metadata store's.
-    #[cfg(feature = "bed-config-source")]
-    pub async fn bed_cluster_membership(
-        &self,
-    ) -> Result<Option<(ClusterMembership, u64)>, MdError> {
+    pub async fn cluster_membership(&self) -> Result<Option<(ClusterMembership, u64)>, MdError> {
         let key = cluster_membership_key()?;
         let (_, mut snap) = self.snapshot_at(None).await?;
         match PolicySnapshot::get(&mut snap, key.clone()).await? {
@@ -2708,14 +2693,13 @@ impl TikvAuthority {
         }
     }
 
-    /// BED ONLY (S6.23 M4, the joiner's Active check): the MemberLease `0x21` rows of `nodes`, in order, read at one
+    /// (S6.23 M4, the joiner's Active check): the MemberLease `0x21` rows of `nodes`, in order, read at one
     /// fresh timestamp through the codec's checks (`None` where a node has no row). A read only: the caller judges
     /// each row's liveness on its own monotonic clock (the row stores no clock reading).
     ///
     /// # Errors
     /// `MD_KEY_MALFORMED` for a zero node; a row that does not decode; the metadata store's.
-    #[cfg(feature = "bed-config-source")]
-    pub async fn bed_member_leases(
+    pub async fn member_leases(
         &self,
         nodes: &[nv_stx_types::id::NodeId],
     ) -> Result<Vec<Option<MemberLease>>, MdError> {
@@ -2731,7 +2715,7 @@ impl TikvAuthority {
         Ok(rows)
     }
 
-    /// BED ONLY (S6.23 M2/M8): writes `new` as the ClusterMembership record by `writer` (this storage node), in one
+    /// (S6.23 M2/M8): writes `new` as the ClusterMembership record by `writer` (this storage node), in one
     /// optimistic transaction that reads the record and puts it at the next record revision
     /// ([`cluster_membership_apply`]): `expected` is the revision the writer read (`None`: the record must be absent,
     /// the seed's creation), and the own-entry rule runs on the record read inside the transaction. Two writers racing
@@ -2741,8 +2725,7 @@ impl TikvAuthority {
     /// `MD_CONFLICT` (another revision, or a racing writer), `MD_SCOPE_VIOLATION` (`writer` changing what is not its
     /// own entry), `MD_VALUE_MALFORMED` (a record that breaks a rule, or a stored one that does not decode, never
     /// overwritten); the metadata store's. Nothing is written on any of them.
-    #[cfg(feature = "bed-config-source")]
-    pub async fn bed_put_cluster_membership(
+    pub async fn put_cluster_membership(
         &self,
         writer: nv_stx_types::id::NodeId,
         expected: Option<u64>,
@@ -2792,14 +2775,13 @@ impl TikvAuthority {
         }
     }
 
-    /// BED ONLY (S6.23 M6a, the release observer): each of `nodes`' [`MemberActivity`] over `namespaces`, read at one
+    /// (S6.23 M6a, the release observer): each of `nodes`' [`MemberActivity`] over `namespaces`, read at one
     /// fresh snapshot, and that snapshot's TSO (its physical part is the observer's clock: TiKV time, design rev 2 §3 M6).
     /// `nodes.len() * (1 + namespaces.len())` point reads.
     ///
     /// # Errors
     /// `MD_BOUND_EXCEEDED` past 256 nodes; a zero ID; a row that does not decode; the metadata store's.
-    #[cfg(feature = "bed-config-source")]
-    pub async fn bed_member_activity(
+    pub async fn member_activity(
         &self,
         nodes: &[nv_stx_types::id::NodeId],
         namespaces: &[NamespaceScope],
@@ -2833,7 +2815,7 @@ impl TikvAuthority {
         Ok((ts, out))
     }
 
-    /// BED ONLY (S6.23 M6a, design rev 2 §3 M6 "Permanent failure"): releases `victim` by `writer` (a joined storage
+    /// (S6.23 M6a, design rev 2 §3 M6 "Permanent failure"): releases `victim` by `writer` (a joined storage
     /// node) in ONE pessimistic transaction: the record, the victim's lease row and its window rows in `namespaces` are
     /// read locked (an absent key too), and [`release_apply`] writes, only when nothing changed since `seen` (the
     /// observation) and the record is still at `expected`: the victim's entry Fenced at its lease generation with the
@@ -2846,8 +2828,7 @@ impl TikvAuthority {
     /// # Errors
     /// As [`release_apply`] (`TEL_AUDIT_RESERVE_FULL` included: nothing written); `MD_CONFLICT` for a racing writer;
     /// the metadata store's.
-    #[cfg(feature = "bed-config-source")]
-    pub async fn bed_release_member(
+    pub async fn release_member(
         &self,
         writer: nv_stx_types::id::NodeId,
         victim: nv_stx_types::id::NodeId,
@@ -2968,16 +2949,15 @@ impl TikvAuthority {
         }
     }
 
-    /// BED ONLY (S6.23 M6a, the return of a released node): acquires `node`'s MemberLease row over the fence its release
+    /// (S6.23 M6a, the return of a released node): acquires `node`'s MemberLease row over the fence its release
     /// wrote ([`nv_stx_metadata::records::member_lease::rejoin_step`]: the next generation, unfenced), only while the
     /// node's ClusterMembership entry is Fenced (a release committed; else [`MemberLeaseCas::Fenced`], nothing written).
     /// Storage asks only from a process whose start replay left no pending ack. The entry stays Fenced until this node
     /// itself rejoins, so the record is read at a fresh snapshot before the lease transaction.
     ///
     /// # Errors
-    /// As [`Self::bed_acquire_member_lease`]; a record that does not decode.
-    #[cfg(feature = "bed-config-source")]
-    pub async fn bed_rejoin_member_lease(
+    /// As [`Self::acquire_member_lease`]; a record that does not decode.
+    pub async fn rejoin_member_lease(
         &self,
         node: nv_stx_types::id::NodeId,
         instance: [u8; 16],
@@ -2985,7 +2965,7 @@ impl TikvAuthority {
         renew_ms: u32,
     ) -> Result<MemberLeaseCas, MdError> {
         let n = *node.as_bytes();
-        let fenced = self.bed_cluster_membership().await?.is_some_and(|(r, _)| {
+        let fenced = self.cluster_membership().await?.is_some_and(|(r, _)| {
             r.member(&n)
                 .is_some_and(|m| m.member_state() == MemberState::Fenced)
         });
@@ -3000,7 +2980,7 @@ impl TikvAuthority {
         .await
     }
 
-    /// BED ONLY (S6.23 M6b-2): the return of a released node with its FINAL `top.membership.changed` record, in ONE
+    /// (S6.23 M6b-2): the return of a released node with its FINAL `top.membership.changed` record, in ONE
     /// pessimistic transaction: the ClusterMembership record, `node`'s MemberLease row, the infrastructure AuditHead
     /// `0x13` and the AuditEvent row at its `next_seq` are read locked; the stream's rows are read at the
     /// transaction's latest `for_update_ts` (the head is locked and every appender locks it first, so they are exactly
@@ -3011,9 +2991,8 @@ impl TikvAuthority {
     /// # Errors
     /// As [`rejoin_final_apply`] (`ERR_FAILED_PREREQUISITE`: no PROVISIONAL, or a FINAL already written); `MD_CONFLICT`
     /// for a racing writer; the metadata store's.
-    #[cfg(feature = "bed-config-source")]
     #[allow(clippy::too_many_arguments)]
-    pub async fn bed_rejoin_member_with_final(
+    pub async fn rejoin_member_with_final(
         &self,
         node: nv_stx_types::id::NodeId,
         instance: [u8; 16],
@@ -3121,12 +3100,11 @@ impl TikvAuthority {
         }
     }
 
-    /// BED ONLY (S6.23 M6a, review HIGH-2): from now on every write commit of this authority is fenced by `node`'s
+    /// (S6.23 M6a, review HIGH-2): from now on every write commit of this authority is fenced by `node`'s
     /// MemberLease row ([`MemberFence`]), fresh for `fresh_ms` (the lease's self-fence bound L) after each of this
     /// process's own lease writes. Storage installs it once, before its start replay publishes anything; a second call
     /// changes nothing.
-    #[cfg(feature = "bed-config-source")]
-    pub fn bed_install_member_fence(&self, node: nv_stx_types::id::NodeId, fresh_ms: u64) {
+    pub fn install_member_fence(&self, node: nv_stx_types::id::NodeId, fresh_ms: u64) {
         let _ = self.member_fence.set(MemberFence {
             node: *node.as_bytes(),
             fresh_ms,
@@ -3141,7 +3119,6 @@ impl TikvAuthority {
     /// # Errors
     /// `MD_INSTANCE_FENCED` when the own lease row is fenced (nothing is written; the caller keeps its record for M6b);
     /// a row that does not decode; the metadata store's (fail closed: the commit is not made).
-    #[cfg(feature = "bed-config-source")]
     async fn check_member_fence(
         &self,
         start_ts: u64,
@@ -3184,7 +3161,6 @@ impl TikvAuthority {
     }
 
     /// Notes the commit TSO of this process's own lease write of `node` (a fence's freshness anchor; the newest wins).
-    #[cfg(feature = "bed-config-source")]
     fn note_own_lease_write(&self, node: &nv_stx_types::id::NodeId, commit_ts: u64) {
         if let Some(f) = self.member_fence.get()
             && f.node == *node.as_bytes()
@@ -3301,7 +3277,6 @@ impl TikvAuthority {
             gc: None,
             time_writer: None,
             heads_grouped: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(feature = "bed-config-source")]
             member_fence: OnceLock::new(),
         }
     }
@@ -3863,11 +3838,10 @@ fn not_found() -> MdError {
 }
 
 impl TikvTxn<'_> {
-    /// BED ONLY (S6.23 M6b-2, the SEAM-05 owner's four conditions): whether this transaction's whole write set is a
+    /// (S6.23 M6b-2, the SEAM-05 owner's four conditions): whether this transaction's whole write set is a
     /// withdraw-only batch, decided from the decoded writes alone ([`crate::fence_exemption::withdraw_only`]) in its own
     /// ObjectIo namespace scope, with no guard key and no lease row. Read from the buffered writes, so it is called
     /// BEFORE `apply` takes them (review HIGH-1: decided after `apply`, the set was always empty and never admitted).
-    #[cfg(feature = "bed-config-source")]
     fn withdraw_only_set(&self) -> Result<usize, &'static str> {
         use crate::fence_exemption::{FencedWrite, withdraw_only};
         use nv_stx_metadata::authority::ScopePurpose;
@@ -3891,10 +3865,9 @@ impl TikvTxn<'_> {
         withdraw_only(writes, (*t.as_bytes(), *n.as_bytes()))
     }
 
-    /// BED ONLY (S6.23 M6b-2): whether a commit the membership fence refused (`e`) is still admitted: only
+    /// (S6.23 M6b-2): whether a commit the membership fence refused (`e`) is still admitted: only
     /// `MD_INSTANCE_FENCED`, and only when [`Self::withdraw_only_set`], taken before `apply`, found a withdraw-only
     /// batch (`decided`). Logged at WARN when admitted.
-    #[cfg(feature = "bed-config-source")]
     fn fenced_withdrawal(e: &MdError, decided: Result<usize, &'static str>) -> bool {
         if e.code() != md::MD_INSTANCE_FENCED {
             return false;
@@ -4993,9 +4966,11 @@ impl GuardedTxn for TikvTxn<'_> {
             Err(e) => return Err(self.abort(e).await),
         }
         let muts = self.buf.muts.len();
-        // S6.23 M6b-2 (review HIGH-1): decided from the buffered writes before `apply` takes them
-        #[cfg(feature = "bed-config-source")]
-        let withdraw_only = self.withdraw_only_set();
+        // S6.23 M6b-2 (review HIGH-1): decided from the buffered writes before `apply` takes them; M9-1: only under an
+        // installed membership fence (an unfenced commit decodes nothing of its write set)
+        let withdraw_only = fence_write_set(self.owner.member_fence.get().is_some(), || {
+            self.withdraw_only_set()
+        });
         let t = Instant::now();
         if let Err(e) = self.apply().await {
             return Err(self.abort(e).await);
@@ -5003,7 +4978,6 @@ impl GuardedTxn for TikvTxn<'_> {
         self.phases.apply_us = us_since(t);
         // S6.23 M6a (review HIGH-2): a released process commits no write; checked with every lock held, before prewrite,
         // at the transaction's own latest for_update_ts (vendored patch 0009; no TSO of its own)
-        #[cfg(feature = "bed-config-source")]
         if muts > 0
             && let Err(e) = self
                 .owner

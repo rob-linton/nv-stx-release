@@ -676,7 +676,6 @@ impl LeftUnpublished {
     }
 
     /// S6.23 M6a: whether a record the membership fence refused was kept (the start must not rejoin).
-    #[cfg(feature = "bed-config-source")]
     pub(crate) fn fenced(&self) -> bool {
         self.1.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -687,7 +686,6 @@ impl LeftUnpublished {
     }
 
     /// S6.23 M6b-2: the acks this start dropped (its FINAL record's `dropped`).
-    #[cfg(feature = "bed-config-source")]
     pub(crate) fn dropped(&self) -> u64 {
         self.2.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -700,7 +698,6 @@ impl LeftUnpublished {
     }
 
     /// The buckets noted, leaving none.
-    #[cfg(feature = "bed-config-source")]
     pub(crate) fn take(&self) -> std::collections::BTreeSet<BucketId> {
         std::mem::take(&mut *self.set())
     }
@@ -1848,7 +1845,6 @@ pub(crate) fn deadline() -> Deadline {
 ///
 /// # Errors
 /// `ERR_INTERNAL` on an entropy failure (never a substitute ID); the withdrawal's.
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn withdraw_reconciling<Md: nv_stx_metadata::authority::MetadataAuthority>(
     meta: &Md,
     rt: &tokio::runtime::Handle,
@@ -1958,7 +1954,6 @@ impl ReplayPort for MdReplay<'_> {
     fn left_fenced(&self) {
         self.left.note_fenced();
     }
-    #[cfg(feature = "bed-config-source")]
     fn withdraw_fenced(&self, job: &Job) -> Result<(), NvStxError> {
         withdraw_reconciling(self.meta.authority(), &self.rt, &self.publisher.sealer, job)
     }

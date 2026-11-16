@@ -390,7 +390,6 @@ impl PlacedTxn {
     }
 
     /// Monotonic time since the fence timestamp X was obtained (an upper bound: from `x_at`).
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     pub(crate) fn x_age(&self) -> Duration {
         self.x_at.elapsed()
     }

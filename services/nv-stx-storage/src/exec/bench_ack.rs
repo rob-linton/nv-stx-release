@@ -304,9 +304,8 @@ pub(crate) struct BenchAck {
     #[cfg(feature = "bed-config-source")]
     window: std::sync::OnceLock<Arc<super::node_window::NodeWindows>>,
     /// S6.23 C1: this process's writer lease (`super::writer_lease`), set at the start of a bed naming more than one
-    /// storage node, before any PUT is served. Unset (one storage node, or a product start, whose multi-holder
-    /// catalog takes two-sync for every PUT): every lease check passes.
-    #[cfg(feature = "bed-config-source")]
+    /// storage node, before any PUT is served; S6.23 M9-1: also at a product start whose ClusterMembership record
+    /// names this node. Unset (one storage node, or an undeclared product start): every lease check passes.
     lease: std::sync::OnceLock<Arc<super::writer_lease::WriterLease>>,
     /// S6.23 C1: eligible PUTs and Completes that found the writer lease not held at admission and took two-sync.
     no_lease_two_sync: AtomicU64,
@@ -1095,22 +1094,20 @@ impl BenchAck {
     }
 
     /// S6.23 C1: sets this process's writer lease (once; a second call is ignored). Set at the start, before any PUT
-    /// is served, on a bed naming more than one storage node.
-    #[cfg(feature = "bed-config-source")]
+    /// is served, on a bed naming more than one storage node or (S6.23 M9-1) a declared product node.
     pub(crate) fn set_lease(&self, lease: Arc<super::writer_lease::WriterLease>) {
         let _ = self.lease.set(lease);
     }
 
     /// S6.23 M4: this process's writer lease, once set (the start gates its window's barrier on it).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(any(test, feature = "bed-config-source"))]
     pub(crate) fn lease(&self) -> Option<Arc<super::writer_lease::WriterLease>> {
         self.lease.get().cloned()
     }
 
     /// S6.23 C1: whether this process may ack a one-sync write now ([`super::writer_lease::WriterLease::held_for_ack`]);
-    /// always on one storage node (no lease set) and in a build without the bed source (no cluster one-sync).
+    /// always when no lease is set (one storage node, or an undeclared product node).
     pub(crate) fn lease_held(&self) -> bool {
-        #[cfg(feature = "bed-config-source")]
         if let Some(l) = self.lease.get() {
             return l.held_for_ack();
         }
@@ -1120,7 +1117,6 @@ impl BenchAck {
     /// S6.23 C1 (check 2 of 2): an answer about to ack one-sync found the lease lapsed since its admission (counted with
     /// the lease's lapses, one WARN).
     pub(crate) fn note_ack_lapse(&self) {
-        #[cfg(feature = "bed-config-source")]
         if let Some(l) = self.lease.get() {
             l.note_ack_lapse();
         }
@@ -1291,6 +1287,19 @@ impl BenchAck {
     #[cfg(feature = "bed-config-source")]
     pub(crate) fn set_window(&self, w: Arc<super::node_window::NodeWindows>) {
         let _ = self.window.set(w);
+    }
+
+    /// S6.23 M9-1 (part 3 guard): whether this process keeps a cross-node window (NodeWindow rows). Always `false` in a
+    /// product build: the window is compiled out there, so multi-node product writes stay two-sync.
+    pub(crate) fn window_kept(&self) -> bool {
+        #[cfg(feature = "bed-config-source")]
+        {
+            self.window.get().is_some()
+        }
+        #[cfg(not(feature = "bed-config-source"))]
+        {
+            false
+        }
     }
 
     /// Whether every PUT of this process takes two-sync (S6.19's process fallback, [`Self::two_sync_process`]).

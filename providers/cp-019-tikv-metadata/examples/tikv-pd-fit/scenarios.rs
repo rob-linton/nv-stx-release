@@ -73,7 +73,7 @@
 //! - S42 (S6.23 J1; bed + test-doubles builds): a window listing committed inside a DeleteBucket transaction (after its
 //!   start, before its reads) makes it refuse or conflict, never commit `Deleting`; drained, it commits; a listing of
 //!   the `Deleting` bucket is refused.
-//! - S44 (S6.23 M6b-1; bed builds): two members race `bed_release_member` of one victim over the same observation:
+//! - S44 (S6.23 M6b-1; bed builds): two members race `release_member` of one victim over the same observation:
 //!   exactly one releases, and its PROVISIONAL `top.membership.changed` record is the one infrastructure AuditEvent
 //!   `0x12` the race wrote, at the head's `next_seq` with the head moved by one; the loser (`Changed` or `MD_CONFLICT`)
 //!   writes none.
@@ -4203,7 +4203,7 @@ async fn raw_get(raw: &TransactionClient, k: Vec<u8>) -> Result<Option<Vec<u8>>,
     v
 }
 
-/// S44 (S6.23 M6b-1, the XO's ruling q135): members X and Z race the release of Y (`bed_release_member`, both over
+/// S44 (S6.23 M6b-1, the XO's ruling q135): members X and Z race the release of Y (`release_member`, both over
 /// the same record revision and the same observation, run concurrently on this task). Exactly one answers `Released`;
 /// the other answers `Changed` (its locked read saw the winner's record) or `MD_CONFLICT`. The infrastructure stream
 /// then holds exactly one new AuditEvent `0x12`, at the head's `next_seq` before the race, naming the winner as
@@ -4273,8 +4273,8 @@ async fn s44_release_audit_race(
         };
         let (ix, iz) = (mint(0xE1)?, mint(0xE2)?);
         let got = join_all(vec![
-            auth.bed_release_member(xn, yn, 7, &seen, &[], &ix),
-            auth.bed_release_member(zn, yn, 7, &seen, &[], &iz),
+            auth.release_member(xn, yn, 7, &seen, &[], &ix),
+            auth.release_member(zn, yn, 7, &seen, &[], &iz),
         ])
         .await;
         let released: Vec<usize> = got

@@ -51,7 +51,7 @@ use nv_stx_metadata::records::cluster_membership::{ClusterMembership, MemberStat
 use nv_stx_metadata::records::member_lease::{ACK_MARGIN_MS, FAILURE_DECLARATION_MIN_MS};
 use nv_stx_types::id::NodeId;
 
-use super::node_window::{Boottime, WindowClock};
+use super::member_clock::{Boottime, WindowClock};
 
 /// The lease's default length (S6.22 §5.5: 20 s), the config key `membership.lease_ttl_ms`'s default.
 pub(crate) const DEFAULT_TTL_MS: u32 = 20_000;
@@ -85,7 +85,7 @@ pub(crate) enum LeaseCas {
     Fenced,
 }
 
-/// The two writes of this node's MemberLease row (CP-019 `bed_acquire_member_lease` / `bed_renew_member_lease` on the
+/// The two writes of this node's MemberLease row (CP-019 `acquire_member_lease` / `renew_member_lease` on the
 /// bed, [`MdLease`]; a map in the tests). Never a read or write of any other row.
 pub(crate) trait LeasePort: Send + Sync {
     /// Acquires `node`'s row for `instance` at the stored generation + 1.
@@ -111,12 +111,12 @@ pub(crate) trait LeasePort: Send + Sync {
         expected: Option<u64>,
     ) -> Result<LeaseCas, NvStxError>;
     /// S6.23 M6a: acquires `node`'s row over the fence its release wrote, only while its membership entry is Fenced
-    /// (CP-019 `bed_rejoin_member_lease`); a port without it answers [`LeaseCas::Fenced`] (no rejoin).
+    /// (CP-019 `rejoin_member_lease`); a port without it answers [`LeaseCas::Fenced`] (no rejoin).
     ///
     /// # Errors
     /// As [`Self::acquire`].
     /// S6.23 M6b-2: atomically with the FINAL `top.membership.changed` record of its release, `dropped` its start's
-    /// reconciled acks (CP-019 `bed_rejoin_member_with_final`); `ERR_FAILED_PREREQUISITE` when no PROVISIONAL record
+    /// reconciled acks (CP-019 `rejoin_member_with_final`); `ERR_FAILED_PREREQUISITE` when no PROVISIONAL record
     /// of its release exists or a FINAL already does (nothing written: the process stops for good).
     fn rejoin(
         &self,
@@ -740,7 +740,7 @@ pub(crate) fn renew_and_join(
     r
 }
 
-/// The bed's [`LeasePort`]: CP-019's bed-only MemberLease calls on the bed metadata.
+/// The [`LeasePort`] over CP-019's MemberLease calls (the bed's, and a declared product node's).
 pub(crate) struct MdLease {
     pub(crate) meta: crate::meta_serve::SharedAuthority,
     pub(crate) rt: tokio::runtime::Handle,
@@ -775,7 +775,7 @@ impl LeasePort for MdLease {
             .block_on(
                 self.meta
                     .authority()
-                    .bed_acquire_member_lease(node, instance, ttl_ms, renew_ms),
+                    .acquire_member_lease(node, instance, ttl_ms, renew_ms),
             )
             .map(cas_of)
     }
@@ -791,7 +791,7 @@ impl LeasePort for MdLease {
             .block_on(
                 self.meta
                     .authority()
-                    .bed_renew_member_lease(node, instance, generation, expected),
+                    .renew_member_lease(node, instance, generation, expected),
             )
             .map(cas_of)
     }
@@ -816,7 +816,7 @@ impl LeasePort for MdLease {
         let (cas, seq) = self.rt.block_on(
             self.meta
                 .authority()
-                .bed_rejoin_member_with_final(node, instance, ttl_ms, renew_ms, dropped, &ids),
+                .rejoin_member_with_final(node, instance, ttl_ms, renew_ms, dropped, &ids),
         )?;
         if let Some(seq) = seq {
             tracing::warn!(

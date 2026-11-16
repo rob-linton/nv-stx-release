@@ -18,7 +18,7 @@
 //! - **Not a failure declaration**: a lapsed lease only stops its node's one-sync acks. It changes no membership,
 //!   health, fencing or replica state (SEAM-11 INV-TOP-16, INV-TOP-49).
 //!
-//! Access: CP-019's bed-only `bed_acquire_member_lease` / `bed_renew_member_lease`, each one optimistic transaction
+//! Access: CP-019's `acquire_member_lease` / `renew_member_lease`, each one optimistic transaction
 //! that reads the row and writes it at the next record revision (a revision CAS, as the NodeWindow `0x1B` row's). The
 //! body has no `Record` impl, so no tenant or namespace scope reaches the family. Encoding and decoding go through
 //! [`encode_member_lease`] / [`decode_member_lease`]: the §3.5 header (infrastructure domain, no owner stamp), the key's

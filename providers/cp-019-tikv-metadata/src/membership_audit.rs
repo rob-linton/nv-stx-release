@@ -1,8 +1,8 @@
-//! BED ONLY (S6.23 M6b-1; the XO's ruling q135: "reported" is a durable SEAM-18 record; nv-stx3's SEAM-18 rulings of
+//! (S6.23 M6b-1; the XO's ruling q135: "reported" is a durable SEAM-18 record; nv-stx3's SEAM-18 rulings of
 //! 16 November 2026): the PROVISIONAL `top.membership.changed` record of a membership release, appended to the
 //! infrastructure T2 stream (AuditEvent `0x12`, AuditHead `0x13`, partition 0;
 //! `nv_stx_metadata::records::infra_audit`) inside the release's own pessimistic transaction
-//! (`TikvAuthority::bed_release_member`), so a release and its record commit together or not at all: a `Changed`,
+//! (`TikvAuthority::release_member`), so a release and its record commit together or not at all: a `Changed`,
 //! `NotAllowed`, conflicting or failed release writes neither.
 //!
 //! - **The record** ([`release_event`]): kind `top.membership.changed` (0x00060001), infrastructure stream T2 at system
@@ -19,7 +19,7 @@
 //!   the release answers `TEL_AUDIT_RESERVE_FULL` and its transaction writes nothing: no membership change without
 //!   its record.
 //! - **The FINAL** (S6.23 M6b-2, nv-stx3's rulings; [`last_release`], [`final_event`]): the released member's return
-//!   (`TikvAuthority::bed_rejoin_member_with_final`) appends, with its rejoin's lease write, the FINAL record of its
+//!   (`TikvAuthority::rejoin_member_with_final`) appends, with its rejoin's lease write, the FINAL record of its
 //!   last release: the PROVISIONAL's epoch, TSO, N and releaser repeated, written by the member itself, action 112
 //!   `membership.reconcile`, `late_published` 0 (option R-a) and `dropped`. Once per (member, epoch); a return with no
 //!   PROVISIONAL is refused whole (its lost release record must be seen).
@@ -90,6 +90,10 @@ fn system_scope() -> TelemetryScope {
 }
 
 /// The PROVISIONAL `top.membership.changed` event of `f`, unencoded.
+///
+/// S6.23 M9-1 (nv-stx3's SEAM-18 ruling R20): in a product build `pending_buckets` is 0, because the cross-node window
+/// is shut (no NodeWindow rows) and multi-node writes are two-sync, so 0 is accurate only while the window stays shut;
+/// revisit when the window opens (S6.23 M9 part 3).
 #[must_use]
 pub fn release_event_unencoded(f: &ReleaseFacts<'_>, ids: &ReleaseAuditIds) -> AuditEvent {
     AuditEvent {

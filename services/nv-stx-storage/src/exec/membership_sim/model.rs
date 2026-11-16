@@ -685,7 +685,7 @@ impl LeasePort for Port {
             },
         )
     }
-    // CP-019 `bed_rejoin_member_with_final`: only while the node's entry is Fenced; the lease row and the FINAL record
+    // CP-019 `rejoin_member_with_final`: only while the node's entry is Fenced; the lease row and the FINAL record
     // over the node's last PROVISIONAL (once per epoch, else refused whole) in one atomic step
     fn rejoin(
         &self,
@@ -835,7 +835,7 @@ impl MembershipPort for Port {
             Ok((w.now_us.load(Ordering::Acquire) / 1000, acts))
         })
     }
-    // CP-019 `bed_release_member`'s rule (`release_apply`) over the serial store: one atomic step
+    // CP-019 `release_member`'s rule (`release_apply`) over the serial store: one atomic step
     fn release(
         &self,
         writer: NodeId,
@@ -1321,6 +1321,7 @@ impl World {
             port: port.clone(),
             holders: self.holders.clone(),
             empty: self.cfg.created_on_empty,
+            create: true,
             // the sim's own T (harness hook, never product config): twice the TTL, above the TTL stretched by the
             // slowest clock (900 per mille), the B2 rule at the sim's drift
             release_after: Duration::from_millis(2 * u64::from(self.lease_ms.0)),

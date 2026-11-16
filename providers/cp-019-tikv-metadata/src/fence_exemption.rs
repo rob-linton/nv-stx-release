@@ -1,4 +1,4 @@
-//! BED ONLY (S6.23 M6b-2, option R-a; the SEAM-05 owner's ruling of 16 November 2026, four conditions): the one write
+//! (S6.23 M6b-2, option R-a; the SEAM-05 owner's ruling of 16 November 2026, four conditions): the one write
 //! set a released process may still commit through its membership fence (`TikvTxn::commit_many`, after
 //! `check_member_fence` answered `MD_INSTANCE_FENCED`): the withdrawal of its own pending acks, object-io's
 //! `withdraw_given_up_only` batch, which can never bring a key back.

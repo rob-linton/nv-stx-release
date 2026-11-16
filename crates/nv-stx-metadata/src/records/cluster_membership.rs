@@ -12,10 +12,10 @@
 //!   `MD_SCOPE_VIOLATION` with nothing written. A Fenced member writes its own entry again only to rejoin, Joining at
 //!   a new generation (S6.23 M6a, after its release).
 //! - **Release** ([`check_release`], S6.23 M6a, design rev 2 §3 M6 "Permanent failure"): the one non-own transition, run
-//!   only by CP-019's release path (`bed_release_member`): another member's entry becomes Fenced and the cluster epoch
+//!   only by CP-019's release path (`release_member`): another member's entry becomes Fenced and the cluster epoch
 //!   goes up by one, nothing else changes. Removed of another node comes later (the management API).
 //!
-//! Access: CP-019's bed-only `bed_cluster_membership` / `bed_put_cluster_membership`. The body has no `Record` impl, so
+//! Access: CP-019's `cluster_membership` / `put_cluster_membership`. The body has no `Record` impl, so
 //! no tenant or namespace scope reaches the family. Encoding and decoding go through [`encode_cluster_membership`] /
 //! [`decode_cluster_membership`]: the §3.5 header (infrastructure domain, no owner stamp), then
 //! [`super::publication::decode_body`] (wire decode, R4, [`Body::check`]).

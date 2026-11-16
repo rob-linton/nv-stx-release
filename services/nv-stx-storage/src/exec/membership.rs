@@ -46,7 +46,7 @@
 //!   the fence refused (object-io `withdraw_reconciled`: each `Abandoned` marker with its `io.object.withdrawn` record,
 //!   the node's system actor and action 112 `membership.reconcile`; CP-019 admits exactly that write set through the
 //!   fence), and the lease's rejoin commits the release's FINAL `top.membership.changed` record with it (CP-019
-//!   `bed_rejoin_member_with_final`: once per member and epoch, `dropped` = the acks withdrawn, `late_published` 0).
+//!   `rejoin_member_with_final`: once per member and epoch, `dropped` = the acks withdrawn, `late_published` 0).
 //!   A failed withdrawal, or no PROVISIONAL record to finish, keeps C1's stop-for-good.
 //!
 //! No lb in this slice.
@@ -57,7 +57,7 @@ use std::time::Duration;
 
 use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, ReleaseOutcome};
 use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
-use nv_stx_errors::{NvStxError, md, tel};
+use nv_stx_errors::{NvStxError, err, md, tel};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
 use nv_stx_metadata::records::member_lease::{
@@ -66,7 +66,7 @@ use nv_stx_metadata::records::member_lease::{
 use nv_stx_types::id::AuditEventKind;
 use nv_stx_types::id::NodeId;
 
-use super::node_window::WindowClock;
+use super::member_clock::WindowClock;
 use super::writer_lease::WriterLease;
 
 /// This binary's membership protocol (design §3 M7): written on its own entry and as the floor of a record it creates.
@@ -76,7 +76,7 @@ pub(crate) const JOIN_TRIES: u32 = 5;
 /// The first backoff after a conflict (doubled per attempt: 50, 100, 200, 400 ms).
 pub(crate) const JOIN_BACKOFF: Duration = Duration::from_millis(50);
 
-/// The two calls on the ClusterMembership record (CP-019 `bed_cluster_membership` / `bed_put_cluster_membership` on
+/// The two calls on the ClusterMembership record (CP-019 `cluster_membership` / `put_cluster_membership` on
 /// the bed, [`MdMembership`]; a map in the tests).
 pub(crate) trait MembershipPort: Send + Sync {
     /// The record and its revision; `None` when it does not exist.
@@ -108,7 +108,7 @@ pub(crate) trait MembershipPort: Send + Sync {
         Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
     }
     /// S6.23 M6a: releases `victim` by `writer` over record revision `expected`, only if its activity is still `seen`
-    /// (CP-019 `bed_release_member`). S6.23 M6b-1: the release commits its PROVISIONAL `top.membership.changed` record
+    /// (CP-019 `release_member`). S6.23 M6b-1: the release commits its PROVISIONAL `top.membership.changed` record
     /// (event `ids`) in the same transaction.
     ///
     /// # Errors
@@ -134,6 +134,9 @@ pub(crate) struct Join {
     pub(crate) holders: Vec<NodeId>,
     /// The bed source names no namespace yet (the record's `created_on_empty`).
     pub(crate) empty: bool,
+    /// S6.23 M9-1: whether this node may create the record from `holders` (a bed's seed). A product start passes
+    /// `false`: it joins only an entry the record already holds for it, and never builds a record from nothing.
+    pub(crate) create: bool,
     /// S6.23 M6a: T, how long another member must show no activity before this node releases it (the config's
     /// `membership.release_after_ms`, checked at load by [`check_release_after`]; the sim sets its own).
     pub(crate) release_after: Duration,
@@ -144,6 +147,7 @@ impl core::fmt::Debug for Join {
         f.debug_struct("Join")
             .field("holders", &self.holders.len())
             .field("empty", &self.empty)
+            .field("create", &self.create)
             .finish_non_exhaustive()
     }
 }
@@ -234,7 +238,8 @@ pub(crate) fn join_once(
 /// `MD_SCOPE_VIOLATION` with nothing written.
 ///
 /// # Errors
-/// As [`join_once`].
+/// As [`join_once`]; S6.23 M9-1: with `join.create` false (a product start), `ERR_FAILED_PREREQUISITE` with nothing
+/// written when there is no record or it holds no entry for `node`.
 pub(crate) fn join_once_as(
     join: &Join,
     node: NodeId,
@@ -263,6 +268,14 @@ pub(crate) fn join_once_as(
             })
         {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        // S6.23 M9-1: a product node joins only where the record already names it (declared); it never seeds one
+        if !join.create
+            && !stored
+                .as_ref()
+                .is_some_and(|(r, _)| r.member(node.as_bytes()).is_some())
+        {
+            return Err(NvStxError::builder(err::ERR_FAILED_PREREQUISITE).build());
         }
         let Some(new) = joined_record(
             stored.as_ref().map(|(r, _)| r),
@@ -546,7 +559,7 @@ pub(crate) const RELEASE_MARGIN_MS: u64 = 10_000;
 /// make, and which, once the member is released, sees the release.
 #[must_use]
 pub(crate) fn self_fence_bound_ms(ttl_ms: u32) -> u64 {
-    let lease = u64::try_from(super::node_window::LEASE.as_millis()).unwrap_or(u64::MAX);
+    let lease = u64::try_from(super::member_clock::LEASE.as_millis()).unwrap_or(u64::MAX);
     u64::from(ttl_ms.saturating_sub(ACK_MARGIN_MS)).max(lease)
 }
 
@@ -777,7 +790,36 @@ pub(crate) fn release_pass(lease: &WriterLease, join: &Join, stored: &(ClusterMe
     }
 }
 
-/// The bed's [`MembershipPort`]: CP-019's bed-only ClusterMembership calls on the bed metadata.
+/// S6.23 M9-1: whether the ClusterMembership record `read` answers names `node` (any entry: a declared node, or one that
+/// joined, was fenced or removed before), awaited once within `bound` at a product start. No record, a failed or late
+/// read, or no entry for `node`: `false` (membership stays off: no lease, no fence, no thread), with one INFO line
+/// saying which.
+pub(crate) async fn product_declared<F>(read: F, node: NodeId, bound: Duration) -> bool
+where
+    F: core::future::Future<Output = Result<Option<(ClusterMembership, u64)>, NvStxError>>,
+{
+    let why = match tokio::time::timeout(bound, read).await {
+        Ok(Ok(Some((r, revision)))) if r.member(node.as_bytes()).is_some() => {
+            tracing::info!(
+                revision,
+                "S6.23 M9-1: the ClusterMembership record names this node; membership is on (writer lease, join, \
+                 commit fence; no cross-node window)"
+            );
+            return true;
+        }
+        Ok(Ok(Some(_))) => "the ClusterMembership record does not name this node",
+        Ok(Ok(None)) => "no ClusterMembership record",
+        Ok(Err(_)) => "the ClusterMembership read failed",
+        Err(_) => "the ClusterMembership read did not finish in time",
+    };
+    tracing::info!(
+        why,
+        "S6.23 M9-1: membership is off for this process (no lease, no fence)"
+    );
+    false
+}
+
+/// The [`MembershipPort`] over CP-019's ClusterMembership calls (the bed's, and a declared product node's).
 pub(crate) struct MdMembership {
     pub(crate) meta: crate::meta_serve::SharedAuthority,
     pub(crate) rt: tokio::runtime::Handle,
@@ -787,8 +829,7 @@ pub(crate) struct MdMembership {
 
 impl MembershipPort for MdMembership {
     fn read(&self) -> Result<Option<(ClusterMembership, u64)>, NvStxError> {
-        self.rt
-            .block_on(self.meta.authority().bed_cluster_membership())
+        self.rt.block_on(self.meta.authority().cluster_membership())
     }
 
     fn put(
@@ -798,23 +839,22 @@ impl MembershipPort for MdMembership {
         new: &ClusterMembership,
     ) -> Result<u64, NvStxError> {
         self.rt
-            .block_on(self.meta.authority().bed_put_cluster_membership(
-                writer,
-                expected,
-                new.clone(),
-            ))
+            .block_on(
+                self.meta
+                    .authority()
+                    .put_cluster_membership(writer, expected, new.clone()),
+            )
     }
 
     fn leases(&self, nodes: &[NodeId]) -> Result<Vec<Option<MemberLease>>, NvStxError> {
-        self.rt
-            .block_on(self.meta.authority().bed_member_leases(nodes))
+        self.rt.block_on(self.meta.authority().member_leases(nodes))
     }
 
     fn activity(&self, nodes: &[NodeId]) -> Result<(u64, Vec<MemberActivity>), NvStxError> {
         let (ts, acts) = self.rt.block_on(
             self.meta
                 .authority()
-                .bed_member_activity(nodes, &self.namespaces),
+                .member_activity(nodes, &self.namespaces),
         )?;
         // the TSO's physical part: TiKV time in ms
         Ok((ts >> 18, acts))
@@ -828,7 +868,7 @@ impl MembershipPort for MdMembership {
         seen: &MemberActivity,
         ids: &ReleaseAuditIds,
     ) -> Result<ReleaseOutcome, NvStxError> {
-        self.rt.block_on(self.meta.authority().bed_release_member(
+        self.rt.block_on(self.meta.authority().release_member(
             writer,
             victim,
             expected,

@@ -26,8 +26,8 @@ pub mod audit_t2;
 pub mod authority;
 /// SEAM-24 §3.12.1 BackupCoverage: the positive "no backup can depend on a key" record, its commit check and its read.
 pub mod backup_coverage;
-/// The bed's T1 audit read of one namespace partition (WP-D0-11 (e) slice 2c-2): only with `bed-config-source`.
-#[cfg(feature = "bed-config-source")]
+/// The bed's T1 audit read of one namespace partition (WP-D0-11 (e) slice 2c-2), and the infrastructure stream read
+/// (`read_infra`) a released member's rejoin takes its FINAL record over (S6.23 M9-1: built in every build).
 pub mod bed_audit;
 /// The bed-only metadata source (SEAM-03 OD-MD-29; the XO's Q1 (b) ruling): only with the `bed-config-source` feature.
 #[cfg(feature = "bed-config-source")]
@@ -48,9 +48,8 @@ pub mod cluster_session;
 /// S4.2 task 8b: `count_bucket_versions`, the metering baseline count under a namespace snapshot lease (SEAM-03 §3.7,
 /// OD-MD-26).
 pub mod count_versions;
-/// BED ONLY (S6.23 M6b-2): the withdraw-only write set a released process may still commit through its membership
-/// fence (the SEAM-05 owner's four conditions): only with `bed-config-source`.
-#[cfg(feature = "bed-config-source")]
+/// S6.23 M6b-2: the withdraw-only write set a released process may still commit through its membership fence (the
+/// SEAM-05 owner's four conditions).
 pub mod fence_exemption;
 /// P9 9b-1: the first-tenant bootstrap's system-scope ClusterBootstrap `0x2B` latch.
 pub mod first_tenant;
@@ -58,9 +57,8 @@ pub mod first_tenant;
 pub mod gc_safepoint;
 /// S4.7 (WP-D3-07 task 2): the namespace SID realm, IdentityMapping `0x07`, owner-only (XO ruling (d)).
 pub mod identity_admin;
-/// BED ONLY (S6.23 M6b-1): a membership release's PROVISIONAL `top.membership.changed` record on the infrastructure
-/// T2 stream, appended in the release's transaction: only with `bed-config-source`.
-#[cfg(feature = "bed-config-source")]
+/// S6.23 M6b-1: a membership release's PROVISIONAL `top.membership.changed` record on the infrastructure T2 stream,
+/// appended in the release's transaction.
 pub mod membership_audit;
 /// P9 9b-3: the shared tenant-create write, a new tenant's 0x01, 0x02 and root 0x04 in the caller's transaction.
 pub mod tenant_create;

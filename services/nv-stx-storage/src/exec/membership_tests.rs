@@ -258,6 +258,7 @@ fn join(port: &Arc<Record>, holders: &[[u8; 16]], empty: bool) -> Join {
         port: Arc::clone(port) as Arc<dyn MembershipPort>,
         holders: holders.iter().copied().map(id).collect(),
         empty,
+        create: true,
         release_after: T,
     }
 }

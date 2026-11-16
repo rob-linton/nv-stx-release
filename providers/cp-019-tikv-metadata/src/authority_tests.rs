@@ -1536,13 +1536,12 @@ fn q90_node_window_pages_continue_past_a_full_page_and_fail_closed_past_the_boun
 }
 
 /// S6.23 C1 (the writer lease): `member_lease_apply` over an in-memory row, the pure half of
-/// `bed_acquire_member_lease` / `bed_renew_member_lease` (the transaction around it only reads the key, puts the bytes
+/// `acquire_member_lease` / `renew_member_lease` (the transaction around it only reads the key, puts the bytes
 /// and commits). Two processes A and B of one node. ALLOW: A acquires generation 1 at revision 1, renews at its revision;
 /// B's acquire after a restart takes generation 2 over A's row (a takeover) and renews. DENY: A's renewal after B's
 /// acquire is a Conflict and writes nothing (an old process never extends the node's lease); a fenced row stops its
 /// holder's renewal and refuses every acquire; a stored row that does not decode, or names another node, is refused and
 /// never overwritten.
-#[cfg(feature = "bed-config-source")]
 #[test]
 fn s623_c1_member_lease_acquire_and_renew_are_revision_cas_bound_to_a_generation() {
     use nv_stx_metadata::records::member_lease::{
@@ -1626,13 +1625,12 @@ fn s623_c1_member_lease_acquire_and_renew_are_revision_cas_bound_to_a_generation
     assert!(member_lease_apply(&other, before.as_deref(), acquire(A)).is_err());
 }
 
-/// S6.23 M2/M8: `cluster_membership_apply` over an in-memory record, the pure half of `bed_put_cluster_membership`
+/// S6.23 M2/M8: `cluster_membership_apply` over an in-memory record, the pure half of `put_cluster_membership`
 /// (the transaction around it only reads the key, puts the bytes and commits). ALLOW: X creates the record from the
 /// seed (its own entry Joining, Y Declared-seeded); Y joins at the next revision; a node outside the seed adds itself.
 /// DENY (race): a second creator expecting no record, and a writer at a stale revision, are `MD_CONFLICT` and write
 /// nothing. DENY (security, M8): X rewriting Y's entry (state, generation, removal) is `MD_SCOPE_VIOLATION` and writes
 /// nothing. A stored record that does not decode is refused, never overwritten.
-#[cfg(feature = "bed-config-source")]
 #[test]
 fn s623_m2_m8_cluster_membership_is_a_revision_cas_of_own_entries_only() {
     use nv_stx_metadata::records::cluster_membership::{
@@ -1712,13 +1710,12 @@ fn s623_m2_m8_cluster_membership_is_a_revision_cas_of_own_entries_only() {
     );
 }
 
-/// S6.23 M6a: `release_apply`, the pure half of `bed_release_member` (the pessimistic transaction around it reads the
+/// S6.23 M6a: `release_apply`, the pure half of `release_member` (the pessimistic transaction around it reads the
 /// keys locked, puts the bytes and commits). ALLOW: X releases Y, unchanged since the observation: the record at the next
 /// revision with Y Fenced at its lease generation and the epoch + 1, Y's lease row fenced, its window row settled and
 /// departed at `s`, the listed buckets counted. Refused, nothing written (`Changed`): the record at another revision, the
 /// lease or window row at another revision than observed, Y already Fenced. DENY (M8): a release by Y itself or by a
 /// Declared member is `MD_SCOPE_VIOLATION`.
-#[cfg(feature = "bed-config-source")]
 #[test]
 fn s623_m6a_release_apply_writes_only_over_the_observation() {
     use nv_stx_metadata::records::cluster_membership::{
@@ -1861,7 +1858,6 @@ fn s623_m6a_release_apply_writes_only_over_the_observation() {
 /// no lease row (a possible pre-protocol writer) is never released, nothing written; (3) ALLOW: a victim with a lease
 /// row (an M-aware process) is released, its window row settled. On a `created_on_empty` record the window row alone
 /// does not refuse.
-#[cfg(feature = "bed-config-source")]
 #[test]
 fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
     use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member};
@@ -2006,7 +2002,6 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
 /// mutation-floor (lag 922) or the recovery-floor refuses the whole release with `TEL_AUDIT_RESERVE_FULL` (no
 /// membership change without its record); a head that does not decode and a row already at `next_seq` are
 /// `MD_VALUE_MALFORMED`.
-#[cfg(feature = "bed-config-source")]
 #[test]
 fn s623_m6b1_a_release_and_its_provisional_record_are_one_write_set() {
     use nv_stx_errors::tel;
@@ -2198,7 +2193,6 @@ fn s623_m6b1_a_release_and_its_provisional_record_are_one_write_set() {
 /// timestamp `X` (the transaction's latest for_update_ts, every lock held) against the commit TSO of this process's
 /// own last lease write; within `fresh_ms` no read, at or past it (or with no lease write known, as in a start replay) the own row is read. A row fenced at any
 /// generation refuses; an absent row (no process of the protocol ever held it) or an unfenced one admits.
-#[cfg(feature = "bed-config-source")]
 #[test]
 fn s623_m6a_member_fence_reads_unless_fresh_on_tikv_time() {
     let ts = |ms: u64| ms << 18;
@@ -2233,7 +2227,6 @@ fn s623_m6a_member_fence_reads_unless_fresh_on_tikv_time() {
 /// S6.23 M6a stall guard (XO, 15 November 2026): a fresh `X` obtained `fresh_ms` or more ago on the monotonic clock
 /// (a stall between the last lock and the prewrite) takes the read path at `X`; a fresh `X` obtained moments ago does
 /// not, and a stale `X` reads whatever its age.
-#[cfg(feature = "bed-config-source")]
 #[test]
 fn s623_m6a_member_fence_reads_after_a_stall() {
     let ts = |ms: u64| ms << 18;
@@ -2294,7 +2287,6 @@ fn s623_m6a_member_fence_reads_after_a_stall() {
 /// (No in-process TiKV/PD double exists for `TikvAuthority`, the client's mock being `#[cfg(test)]` inside the
 /// vendored crate, so the count of TSO calls is pinned through this decision, the only input of
 /// `check_member_fence`, whose read is a pinned `snapshot_at(Some(x))`.)
-#[cfg(feature = "bed-config-source")]
 #[test]
 fn s623_m6a_member_fence_takes_no_tso_of_its_own() {
     let ts = |ms: u64| ms << 18;
@@ -2565,11 +2557,9 @@ fn s35_lineage_capability_exactly_when_field_24_on_write_and_read() {
 }
 
 /// One write of a fenced transaction's set as the tests build it: key, put body (`None`: delete), expected absent.
-#[cfg(feature = "bed-config-source")]
 type FencedSet = Vec<(Vec<u8>, Option<Vec<u8>>, bool)>;
 
 /// S6.23 M6b-2: the write-set pieces of a withdraw-only batch, encoded by the same codecs CP-019's `queue` uses.
-#[cfg(feature = "bed-config-source")]
 mod fenced_set {
     use super::*;
     use nv_stx_metadata::authority::OutboxPartitionHeadKey;
@@ -2662,7 +2652,6 @@ mod fenced_set {
 /// `Committed` marker; a delete of any key; a write in another namespace (no widening); an event of another class.
 /// The ALLOW over a real `withdraw_given_up_only` batch is storage's
 /// `s623_m6b2_a_real_withdraw_only_batch_passes_the_fence_exemption`.
-#[cfg(feature = "bed-config-source")]
 #[test]
 fn s623_m6b2_the_fence_admits_only_a_withdraw_only_write_set() {
     use crate::fence_exemption::{FencedWrite, withdraw_only};
@@ -2750,9 +2739,72 @@ fn s623_m6b2_the_fence_admits_only_a_withdraw_only_write_set() {
     }
 }
 
+/// S6.23 M9-1 (the SEAM-03 owner's D3-c conditions; runs in product builds). Unfenced unchanged: with no membership
+/// fence installed, a commit's write-set decision decodes nothing (the decision closure never runs). Strict exemption,
+/// with a fence installed, over the decision `commit_many` takes ([`fence_write_set`] then
+/// `TikvTxn::fenced_withdrawal` on the fence's refusal): DENY: a withdrawal mixed with a PUT of an ObjectHead stays
+/// refused `MD_INSTANCE_FENCED` (the commit aborts, nothing written); ALLOW: the pure withdraw-only batch passes. Any
+/// other error is never admitted.
+#[test]
+fn s623_m9_1_unfenced_commits_decode_nothing_and_the_exemption_is_strict() {
+    use crate::fence_exemption::{FencedWrite, withdraw_only};
+    use fenced_set::{event, head, marker, object_head};
+    use nv_stx_metadata::outbox::EventClass::{AuditRequired, GcHandoff};
+    use nv_stx_metadata::records::publication::MarkerOutcome::Abandoned;
+    use std::sync::atomic::AtomicUsize;
+    let s = scope(0x31, 0x32);
+    let put = |(k, v): (Vec<u8>, Vec<u8>), absent: bool| (k, Some(v), absent);
+    let decoded = AtomicUsize::new(0);
+    let decide = |set: &FencedSet| {
+        decoded.fetch_add(1, Ordering::Relaxed);
+        withdraw_only(
+            set.iter().map(|(k, v, a)| FencedWrite {
+                key: k,
+                put: v.as_deref(),
+                absent: *a,
+            }),
+            ([0x31; 16], [0x32; 16]),
+        )
+    };
+    let pure: FencedSet = vec![
+        put(marker(&s, 0xC1, Abandoned), true),
+        put(event(&s, 1, AuditRequired, 0xC1), true),
+        put(event(&s, 2, GcHandoff, 0xC1), true),
+        put(head(&s), false),
+    ];
+    let mut mixed = pure.clone();
+    mixed.push(put(object_head(&s), false));
+    let fenced = NvStxError::builder(md::MD_INSTANCE_FENCED).build();
+    // unfenced: no decode of either set, and nothing the fence could admit
+    for set in [&pure, &mixed] {
+        assert!(fence_write_set(false, || decide(set)).is_err());
+    }
+    assert_eq!(
+        decoded.load(Ordering::Relaxed),
+        0,
+        "an unfenced commit decoded its write set"
+    );
+    // fenced: DENY the mixed set, ALLOW the pure withdrawal
+    let d = fence_write_set(true, || decide(&mixed));
+    assert_eq!(d, Err("a write of another family"));
+    assert!(
+        !TikvTxn::fenced_withdrawal(&fenced, d),
+        "mixed withdraw + PUT admitted"
+    );
+    let d = fence_write_set(true, || decide(&pure));
+    assert_eq!(d, Ok(1));
+    assert!(
+        TikvTxn::fenced_withdrawal(&fenced, d),
+        "pure withdrawal refused"
+    );
+    assert_eq!(decoded.load(Ordering::Relaxed), 2);
+    // only MD_INSTANCE_FENCED is ever exempted
+    let other = NvStxError::builder(md::MD_CONFLICT).build();
+    assert!(!TikvTxn::fenced_withdrawal(&other, Ok(1)));
+}
+
 /// S6.23 M6b-2 fixtures: the record with Y Fenced (released by X at epoch 4) or Joining, Y's fenced lease row, and the
 /// encoded `top.membership.changed` rows.
-#[cfg(feature = "bed-config-source")]
 mod rejoin_fixture {
     use super::*;
     use nv_stx_metadata::records::cluster_membership::{
@@ -2819,14 +2871,13 @@ mod rejoin_fixture {
 }
 
 /// S6.23 M6b-2 (nv-stx3's SEAM-18 rulings of 16 November 2026): `rejoin_final_apply`, the pure half of
-/// `bed_rejoin_member_with_final`. ALLOW: Y, Fenced by X's release at epoch 4 whose PROVISIONAL is seq 1, rejoins at
+/// `rejoin_member_with_final`. ALLOW: Y, Fenced by X's release at epoch 4 whose PROVISIONAL is seq 1, rejoins at
 /// generation 5 and writes exactly one FINAL at seq 2 (the head to 3) in the same write set: the release's epoch, TSO,
 /// N and releaser repeated, `dropped` its reconciled count, `late_published` 0 (option R-a), action 112, written by Y
 /// itself; over a later release (a FINAL for epoch 4 and a new PROVISIONAL at epoch 6) the FINAL is epoch 6's. DENY: a
 /// second FINAL for the same (member, epoch) is refused and writes nothing; no PROVISIONAL for Y (none at all, or
 /// another member's only) refuses the rejoin whole `ERR_FAILED_PREREQUISITE`; an entry that is not Fenced answers
 /// `Fenced` and writes nothing.
-#[cfg(feature = "bed-config-source")]
 #[test]
 fn s623_m6b2_a_rejoin_writes_one_final_over_its_provisional_or_nothing() {
     use nv_stx_metadata::records::admin_audit::AdminAuditHead;

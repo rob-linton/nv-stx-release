@@ -94,8 +94,6 @@ pub(crate) const ROW_HEARTBEAT: Duration = Duration::from_secs(2);
 
 /// q90 Q4: how often the tick thread refreshes the read cache and publishes `seen`.
 pub(crate) const REFRESH: Duration = Duration::from_millis(50);
-/// q90 Q4: how long a published refresh lets reads pass from the cache, from the refresh's `t0`.
-pub(crate) const LEASE: Duration = Duration::from_millis(500);
 /// q90 Q4: what a writer waits beyond [`LEASE`] for a node that has not seen its listing (clock rate drift).
 pub(crate) const MARGIN: Duration = Duration::from_millis(500);
 /// q90 Q4: the handshake's re-read interval.
@@ -114,31 +112,7 @@ pub(crate) const ALONE_LINGER: Duration = Duration::from_secs(60);
 /// a TSO here (a carrier's stamp may predate A2), so the row's mark stays at the least value the body allows.
 pub(crate) const HELD_FLOOR: u64 = 1;
 
-/// q90 Q4 (XO plan-check F3): the clock of the read lease and the handshake. CLOCK_BOOTTIME keeps counting through a
-/// suspend or a VM pause, so a resumed node never believes a stale lease is live.
-pub(crate) trait WindowClock: Send + Sync {
-    /// The clock's reading.
-    fn now(&self) -> Duration;
-    /// Blocks the calling thread for `d`.
-    fn sleep(&self, d: Duration);
-}
-
-/// [`WindowClock`] on this node's CLOCK_BOOTTIME (as nv-stx-lb's `BoottimeClock`).
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct Boottime;
-
-impl WindowClock for Boottime {
-    fn now(&self) -> Duration {
-        let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
-        Duration::new(
-            u64::try_from(t.tv_sec).unwrap_or(0),
-            u32::try_from(t.tv_nsec).unwrap_or(0),
-        )
-    }
-    fn sleep(&self, d: Duration) {
-        std::thread::sleep(d);
-    }
-}
+pub(crate) use super::member_clock::{Boottime, LEASE, WindowClock};
 
 /// The newest raw TSO this process has seen completed (every order stamp, every row write's `S`).
 static LATEST_TSO: AtomicU64 = AtomicU64::new(0);
