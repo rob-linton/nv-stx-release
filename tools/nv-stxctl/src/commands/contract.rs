@@ -145,7 +145,7 @@ use Source::Registry;
 /// The operations with no command, each with its reason. A later slice that adds a command removes its entry: the
 /// contract fails while both exist.
 pub(super) const ALLOWLIST: &[Allow] = &[
-    // the route registry: 22
+    // the route registry: 24
     allow(
         Registry,
         "system.plugin_packages.staged.delete",
@@ -299,16 +299,18 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     allow(
         Registry,
         "system.ingress_groups.get",
-        ClusterNotServed,
+        ApiCallOnly,
         Some("slice 11"),
-        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
     ),
     allow(
         Registry,
         "system.ingress_groups.frontend_config",
-        ClusterNotServed,
+        ApiCallOnly,
         Some("slice 11"),
-        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
     ),
     allow(
         Registry,
