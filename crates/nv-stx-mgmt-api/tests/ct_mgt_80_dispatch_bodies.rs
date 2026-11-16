@@ -147,6 +147,14 @@ fn expected_request(name: &str) -> DispatchRequest {
             target_chain: vec![tenant(); 8],
             ..update()
         },
+        // S4.18 B3a: field 6, one path parameter outside the chain
+        "req-path-params" => DispatchRequest {
+            path_params: vec![nv_stx_mgmt_api::dispatch::PathParam {
+                name: "policy_id".into(),
+                value: "bp_01h00000000000000000000000".into(),
+            }],
+            ..update()
+        },
         "req-caller" => DispatchRequest {
             authority: Some(cluster()),
             principal: Some(principal(PrincipalKind::LocalUser, tenant().id)),
@@ -192,6 +200,10 @@ fn expected_request_refusal(name: &str) -> DispatchRefusal {
         "req-chain-kind-0" | "req-chain-kind-9" | "req-chain-id-15" | "req-chain-id-zero"
         | "req-chain-9" => DispatchRefusal::TargetChain,
         "req-deadline-zero" => DispatchRefusal::Deadline,
+        "req-path-param-repeated"
+        | "req-path-param-name-upper"
+        | "req-path-param-value-slash"
+        | "req-path-param-empty-value" => DispatchRefusal::PathParams,
         "req-authority-kind-0" | "req-authority-kind-4" | "req-authority-id-zero" => {
             DispatchRefusal::Authority
         }
@@ -268,8 +280,8 @@ fn ct_mgt_80_golden_fixtures() {
     let all = cases();
     let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
     // Non-vacuity: each decoder sees accepted and refused inputs.
-    assert_eq!(count("request", true), 10);
-    assert_eq!(count("request", false), 33);
+    assert_eq!(count("request", true), 11);
+    assert_eq!(count("request", false), 37);
     assert_eq!(count("response", true), 7);
     assert_eq!(count("response", false), 5);
     for c in &all {
@@ -647,6 +659,71 @@ fn kms2e_ii_a2_inner_hop_fields_reads_exactly_the_compared_fields() {
     }
     assert_eq!(
         inner_hop_fields(&enc[..enc.len() - 1]),
+        Err(DispatchRefusal::Malformed)
+    );
+}
+
+/// S4.18 B3a (the inner-hop ruling for `repository.get`): `target_chain_fields` returns every field 5 entry's raw
+/// bytes in wire order, so the agent can compare a nested request's chain with the open dispatch's byte for byte.
+/// PRESERVE: the update's `[tenant, namespace]` chain, each entry the exact encoding of its `ScopeRef`; an empty chain;
+/// other fields of every wire type skipped. DENY (a different chain is visible): another namespace, the entries
+/// swapped, an entry dropped or added. DENY (malformed): field 5 as a varint, more than `MAX_TARGET_CHAIN` entries,
+/// truncation.
+#[test]
+fn s418_b3a_target_chain_fields_reads_the_raw_chain() {
+    use nv_stx_mgmt_api::dispatch::{MAX_TARGET_CHAIN, target_chain_fields};
+    let r = update();
+    let enc = r.encode_to_vec();
+    let chain = target_chain_fields(&enc).unwrap();
+    assert_eq!(
+        chain,
+        vec![
+            tenant().encode_to_vec().as_slice(),
+            namespace().encode_to_vec().as_slice()
+        ]
+    );
+    assert!(
+        target_chain_fields(&minimal().encode_to_vec())
+            .unwrap()
+            .is_empty()
+    );
+    let mut other_ns = namespace();
+    other_ns.id = vec![0x99; 16];
+    let variants = [
+        vec![tenant(), other_ns],
+        vec![namespace(), tenant()],
+        vec![tenant()],
+        vec![tenant(), namespace(), namespace()],
+    ];
+    for v in variants {
+        let e = DispatchRequest {
+            target_chain: v,
+            ..update()
+        }
+        .encode_to_vec();
+        assert_ne!(target_chain_fields(&e).unwrap(), chain);
+    }
+    // unknown fields of each wire type are skipped: varint 12, bytes 6, fixed64 20, fixed32 21
+    let mut extra = enc.clone();
+    extra.extend_from_slice(&[12 << 3, 1, (6 << 3) | 2, 1, 0xAA, (20 << 3) | 1]);
+    extra.extend_from_slice(&[0; 8]);
+    extra.extend_from_slice(&[(21 << 3) | 5, 0, 0, 0, 0]);
+    assert_eq!(target_chain_fields(&extra).unwrap(), chain);
+    // malformed: field 5 as a varint; too many entries; truncation
+    let mut varint5 = enc.clone();
+    varint5.extend_from_slice(&[5 << 3, 1]);
+    assert_eq!(
+        target_chain_fields(&varint5),
+        Err(DispatchRefusal::Malformed)
+    );
+    let long = DispatchRequest {
+        target_chain: vec![tenant(); MAX_TARGET_CHAIN + 1],
+        ..update()
+    }
+    .encode_to_vec();
+    assert_eq!(target_chain_fields(&long), Err(DispatchRefusal::Malformed));
+    assert_eq!(
+        target_chain_fields(&enc[..enc.len() - 1]),
         Err(DispatchRefusal::Malformed)
     );
 }

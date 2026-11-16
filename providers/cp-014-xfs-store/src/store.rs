@@ -32,8 +32,8 @@ use std::sync::{Arc, Mutex};
 use nv_stx_encoded_store::receipt::{DurabilityReceipt, RECEIPT_VERSION};
 use nv_stx_encoded_store::store::{
     EncodedRecord, EncodedStore, GatherBatch, MAX_RELOCATE_RECORDS, PfError, ReadRequest,
-    RelocatedRecord, RelocationPlan, Representation, ScannedRecord, ScannedSegment, SegmentRef,
-    StoreOps, StoreScope, StoredRange, WriteBatch, WriteIo,
+    RelocatedRecord, RelocationPlan, Representation, RewriteRecord, ScannedRecord, ScannedSegment,
+    SegmentRef, StoreOps, StoreScope, StoredRange, WriteBatch, WriteIo,
 };
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::desc::{AllocationState, FlushProfile, MediaClass, Qualification};
@@ -42,11 +42,14 @@ use nv_stx_format::segment::{LaneClass, SegmentHeaderV1};
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::id::{NodeId, RecordId, StagingLeaseId};
 use nv_stx_types::repr;
+use rustix::fs::{Mode, OFlags, openat2};
+use rustix::io::Errno;
 
 use crate::data_io::{DataIo, DataIoStats, PoolIo, ReadMode};
 use crate::lane::{
     GatherRecord, Lane, LaneReceipt, ReadScratch, RecordWrite, SegmentOwner, SegmentReader,
-    allocation_dir, open_dir, read_allocation_descriptor, reclaim_segment, scan_segment,
+    allocation_dir, open_dir, read_allocation_descriptor, reclaim_segment, resolve, scan_segment,
+    segment_path,
 };
 
 /// One lane group's records in the form the batch came in (S6.27: a payload in parts stays in parts).
@@ -2171,6 +2174,156 @@ impl XfsStore {
             })
             .collect())
     }
+
+    /// `EncodedStore::rewrite_record`, synchronously (S4.12b R1-S; SEAM-04 owner ruling of 16 November 2026): a
+    /// repair's relocation of one record whose copy at `rec.replaces` is lost, from bytes the caller rebuilt.
+    ///
+    /// # Errors
+    /// The scope's refusals as for [`XfsStore::relocate_blocking`]; `PF_OWNERSHIP_MISMATCH` for a locator outside this
+    /// pool and allocation or in an unreleased stream's segment; `PF_CHECKSUM_MISMATCH` when the payload's CRC is not
+    /// `expected_payload_crc32c`; `PF_OWNERSHIP_MISMATCH` when the replaced copy's header still verifies and its kind,
+    /// representation, logical length, staging lease or TLVs differ from `rec`'s (INV-PF-20; owner ruling M2);
+    /// `PF_REPAIR_NOT_NEEDED` when the replaced copy still reads and verifies; the read's
+    /// own error when it fails for a reason other than loss; then the write's errors. Nothing is written on any
+    /// refusal before the write.
+    pub fn rewrite_record_blocking(
+        &self,
+        scope: &StoreScope,
+        rec: RewriteRecord<'_>,
+    ) -> Result<RelocatedRecord, PfError> {
+        // SEAM-04 INV-PF-09: a repair writes under the kernel's RELOCATE scope with READ and WRITE, in its own allocation
+        scope.ops.check(StoreOps::RELOCATE)?;
+        scope.ops.check(StoreOps::READ)?;
+        scope.ops.check(StoreOps::WRITE)?;
+        self.check_allocation(scope)?;
+        let alloc = *scope.allocation.as_bytes();
+        let from = rec.replaces;
+        if from.pool_id != self.cfg.pool_id || from.allocation_id != alloc {
+            return Err(mismatch());
+        }
+        // SEAM-04 INV-PF-20: the same record ID means the same bytes, so a rebuilt payload must match the caller's CRC
+        if nv_stx_format::crc32c::crc32c(rec.payload) != rec.expected_payload_crc32c {
+            return Err(NvStxError::builder(pf::PF_CHECKSUM_MISMATCH).build());
+        }
+        {
+            let streams = self.streams.lock().map_err(|_| poisoned_lock())?;
+            // an unreleased stream's segment is the writer's until its release; it is never repaired from here
+            if streams
+                .values()
+                .flatten()
+                .any(|x| x.allocation == alloc && x.segment_id == from.segment_id)
+            {
+                return Err(mismatch());
+            }
+        }
+        // nothing to repair unless the replaced copy is lost: a missing segment file (the allocation directory was
+        // just verified), an I/O error or a failed checksum; any other refusal is not loss and is returned as it is
+        let present = match openat2(
+            self.root.as_fd(),
+            segment_path(&alloc, &from.segment_id).as_str(),
+            OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+            resolve(),
+        ) {
+            Ok(_) => true,
+            Err(Errno::NOENT) => false,
+            Err(e) => return Err(NvStxError::builder(pf::PF_IO).source(e).build()),
+        };
+        if present {
+            let lost = |e: &PfError| {
+                e.code() == pf::PF_CHECKSUM_MISMATCH
+                    || e.code() == pf::PF_TORN_RECORD
+                    || e.code() == pf::PF_IO
+            };
+            let req = ReadRequest {
+                record_id: rec.record_id,
+                security_domain: rec.security_domain,
+                locator: from,
+                range: None,
+            };
+            // the prefix alone first: when the stored header still verifies (only the payload is damaged), the rebuilt
+            // record must carry exactly its non-physical fields (owner ruling M2, 16 November 2026)
+            let prefix = self.open_for_read(scope, &req).and_then(|reader| {
+                let mut scratch = ReadScratch::default();
+                reader.read_range(
+                    &from,
+                    rec.record_id.as_bytes(),
+                    0,
+                    &mut [],
+                    self.reg.as_ref(),
+                    &mut scratch,
+                )?;
+                scratch.header().cloned().ok_or_else(mismatch)
+            });
+            match prefix {
+                // SEAM-04 INV-PF-20: the same ID keeps its kind, representation, length, lease and TLVs
+                Ok(h) => {
+                    if h.kind != rec.kind
+                        || Representation::of(&h) != rec.representation
+                        || h.logical_length != rec.logical_length
+                        || h.staging_lease_id != *rec.staging_lease.as_bytes()
+                        || h.tlvs.as_slice() != rec.tlvs
+                    {
+                        return Err(mismatch());
+                    }
+                }
+                Err(e) if lost(&e) => {}
+                Err(e) => return Err(e),
+            }
+            let overflow = || NvStxError::builder(pf::PF_LENGTH_OVERFLOW).build();
+            let mut buf = vec![0u8; usize::try_from(from.span_len).map_err(|_| overflow())?];
+            match self.read_blocking(scope, req, &mut buf) {
+                Ok(_) => return Err(NvStxError::builder(pf::PF_REPAIR_NOT_NEEDED).build()),
+                Err(e) if lost(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        {
+            // the copy never lands in the lost copy's segment: end any lane still writing it (as relocate does)
+            let mut map = self.lanes.lock().map_err(|_| poisoned_lock())?;
+            let mut ended = Vec::new();
+            for (k, l) in map.iter() {
+                if k.allocation != alloc {
+                    continue;
+                }
+                let mut lane = l.lock().map_err(|_| poisoned_lock())?;
+                if lane.header().segment_id == from.segment_id {
+                    lane.close();
+                    ended.push(k.clone());
+                }
+            }
+            for k in ended {
+                map.remove(&k);
+            }
+        }
+        let writes = [nv_stx_encoded_store::store::RecordWrite {
+            record_id: rec.record_id,
+            kind: rec.kind,
+            security_domain: rec.security_domain,
+            representation: rec.representation,
+            logical_length: rec.logical_length,
+            payload: rec.payload,
+            tlvs: rec.tlvs,
+            staging_lease: rec.staging_lease,
+        }];
+        // SEAM-04 INV-PF-11: a fresh compaction-output copy, answered after its fdatasync (written from buffers, INV-PF-08)
+        let mut receipts = self.write_blocking(
+            scope,
+            WriteBatch {
+                lane: LaneClass::CompactionOutput,
+                media: rec.media,
+                records: &writes,
+                stream: None,
+                io: WriteIo::Pool,
+            },
+        )?;
+        let copy = receipts.pop().ok_or_else(mismatch)?;
+        Ok(RelocatedRecord {
+            record_id: rec.record_id,
+            from,
+            copy,
+        })
+    }
 }
 
 impl EncodedStore for XfsStore {
@@ -2193,6 +2346,14 @@ impl EncodedStore for XfsStore {
         plan: &RelocationPlan,
     ) -> Result<Vec<RelocatedRecord>, PfError> {
         self.relocate_blocking(scope, plan)
+    }
+
+    async fn rewrite_record(
+        &self,
+        scope: &StoreScope,
+        rec: RewriteRecord<'_>,
+    ) -> Result<RelocatedRecord, PfError> {
+        self.rewrite_record_blocking(scope, rec)
     }
 
     async fn release_stream(

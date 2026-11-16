@@ -3,7 +3,8 @@
 //!
 //! Absent (the default), nothing changes: every PUT is written plain, byte-identical to the base. Set, a whole-object
 //! PUT of one stripe is written as `k` data and `m` parity records on `k + m` distinct pools of this node (S4.12b A1: a
-//! body of several stripes within one page as several such stripes, each on the same `k + m` pools), and a GET
+//! body of several stripes as several such stripes, each on the same `k + m` pools; S4.12b A2: over one page too,
+//! published in chunks), and a GET
 //! rebuilds a lost record from its stripe (`nv_stx_object_io::pipeline::ec`). Coding scheme 0x8001 (software Cauchy
 //! over GF(2^8)/0x11D) is SEAM-04 `OD-PF-14 provisional`: generic-host only, replaceable at M2.
 //!
