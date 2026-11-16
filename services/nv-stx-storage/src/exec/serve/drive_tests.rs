@@ -74,6 +74,7 @@ pub(in crate::exec) fn publish_request_default<'a>(
         commit_id: CommitId::from_bytes([0x61; 16]).unwrap(),
         manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
         receipts: &[],
+        key_refs: &[],
         inline: None,
         etag: Vec::new(),
         committed_at_ns: 0,
