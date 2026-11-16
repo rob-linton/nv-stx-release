@@ -898,11 +898,24 @@ pub(crate) async fn product_prestart(
                     .await
                     .map_err(product_refused)?,
             };
+            // S4.15 MV-c (SEAM-03 §3.22): the same key provider is CP-019's metadata-value working-key source; with no
+            // `[kms]` none is wired, so an unselected namespace is unchanged and a sealed one is refused
+            #[cfg(feature = "data-path")]
+            let value_keys: Option<crate::product_meta::ValueKeys> = match &keys {
+                nv_stx_kms_client::KeyProviderHandle::Absent => None,
+                k => Some((
+                    Arc::new(k.clone()),
+                    Arc::new(crate::time_sampler::BoottimeClock),
+                )),
+            };
+            #[cfg(not(feature = "data-path"))]
+            let value_keys = None;
             let adapter = crate::product_meta::build(
                 cfg,
                 id,
                 start.catalog.clone(),
                 Arc::clone(&rings),
+                value_keys,
             )
             .await
             .map_err(|e| match e {

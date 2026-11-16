@@ -55,6 +55,7 @@ use nv_stx_kms_client::pool::{DekBatch, RewrapRequest, Rewrapped, UnwrapRequest,
 use nv_stx_kms_client::provider::{KmsProvider, ProviderHello};
 use nv_stx_kms_client::secret::{KeyImportSink, WorkingKey};
 use nv_stx_kms_client::session::{ClientError, ClientKey, HelloParams, KmsSession, LocalKmsConfig};
+use nv_stx_kms_client::working::{WorkingKeyLease, WorkingKeySource as _};
 use nv_stx_kms_client::{DataKmsStatus, KeyError, KeyProviderHandle, Unavailable};
 use nv_stx_kms_core::hierarchy::key_wrap_v1_wrap;
 use nv_stx_kms_proto::envelope::{KeyContext, WrappedDek, derive_wrap_context};
@@ -74,9 +75,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{CertificateError, Error as TlsError};
 
 use test_fixtures::{
-    AdmissionFixture, DEV, Fixture, Genesis, ManifestAuthFixture, POOL_ENTRIES, POOL_SUITE,
-    PoolFixture, ROTATED_ENTRIES, Scratch, genesis, manifest_auth_entries, pem, random16,
-    write_file,
+    AdmissionFixture, DEV, Fixture, Genesis, METADATA_VALUE_ENTRIES, ManifestAuthFixture,
+    MetadataValueFixture, POOL_ENTRIES, POOL_SUITE, PoolFixture, ROTATED_ENTRIES, Scratch, genesis,
+    manifest_auth_entries, pem, random16, write_file,
 };
 
 /// IANA code points (RFC 8446 B.4; draft-ietf-tls-ecdhe-mlkem): the only values `hybrid-kms@1` admits.
@@ -95,8 +96,20 @@ fn genesis_entries(g: Genesis) -> u64 {
     } else {
         pool
     };
-    rotated + manifest_auth_entries(g.manifest_auth, g.revoke_v1)
+    let mv = if g.metadata_value {
+        METADATA_VALUE_ENTRIES
+    } else {
+        0
+    };
+    rotated + manifest_auth_entries(g.manifest_auth, g.revoke_v1) + mv
 }
+/// (S4.15 MV-a) The development genesis in `local-software` custody with the genesis namespace's `metadata-value`
+/// domain (`src/test_fixtures.rs` `MetadataValueFixture`).
+const MV: Genesis = Genesis {
+    software: true,
+    metadata_value: true,
+    ..DEV
+};
 /// The development genesis in `local-software` custody with pool DEKs: the domain's BEP and a second namespace B
 /// (`src/test_fixtures.rs` `PoolFixture`).
 const POOL: Genesis = Genesis {
@@ -1681,4 +1694,224 @@ fn e2e_rewrap_refuses_anything_but_a_forward_move_to_an_active_version() {
         vec![Err(KeyStatus::NamespaceMismatch)],
         "namespace B rewraps nothing of namespace A"
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// S4.15 MV-a: leased working keys (`metadata-value`, mode `leased-working-key`, over the S4.12b C2b-1 mechanism)
+
+impl Bed {
+    fn mv(&self) -> MetadataValueFixture {
+        self.fixture
+            .metadata_value
+            .clone()
+            .expect("harness: a metadata-value genesis")
+    }
+}
+
+/// The digest of a leased working key, read through its release guard.
+fn working_digest(lease: &WorkingKeyLease, c: &ManualClock) -> [u8; 32] {
+    let mut sink = DigestSink::default();
+    lease.expose_to(c, &mut sink).unwrap();
+    sink.0.expect("the sink saw the key")
+}
+
+/// ALLOW (S4.15 MV-a; SEAM-15 §3.6 mode 1, SEAM-22 §3.10 row 8). Storage's real provider leases the genesis
+/// namespace's `metadata-value` working key from serve: the current version to `SEAL` (the working-key lineage's
+/// version 1, never its KEK), mode `leased-working-key`, serve's first recorded lease, the policy's 900 s TTL; its 32
+/// bytes, read only through the lease's release guard, are exactly the key genesis wrapped under the domain's KEK (the
+/// fixture's oracle). The same version by exact selection
+/// for `OPEN` gives the same key on the next entry. `Debug` of the lease names no key byte.
+#[test]
+fn e2e_storage_leases_the_metadata_value_working_key() {
+    let b = bed("e2e-mv-allow", MV);
+    let f = &b.fixture;
+    let mv = b.mv();
+    let keys = b.storage_provider();
+    let c = clock();
+    let seal = keys
+        .lease_working_key(
+            &f.scope,
+            KeyPurpose::MetadataValue,
+            KeyOps::SEAL,
+            KeySelector::CurrentForWrite,
+            [1u8; 32],
+            &c,
+        )
+        .unwrap();
+    let key = seal.key();
+    assert_eq!(*key.domain(), mv.domain);
+    assert_eq!(key.domain().security_domain(), None);
+    assert_eq!(*key.key_id(), mv.working_id, "the working key, not the KEK");
+    assert_eq!(key.version().get(), 1);
+    let lease = seal.lease();
+    assert_eq!(lease.mode(), ReleaseMode::LeasedWorkingKey);
+    assert_eq!(lease.ops(), KeyOps::SEAL);
+    assert_eq!(lease.ttl_ms(), POLICY_MAX_TTL_MS);
+    assert_eq!(lease.version_state(), VERSION_STATE_ACTIVE);
+    assert_eq!(
+        lease.stamp().commit_index(),
+        b.applied + 1,
+        "serve recorded the lease"
+    );
+    let expected = sha256(mv.working_key.as_slice());
+    assert_eq!(working_digest(&seal, &c), expected);
+    let shown = format!("{seal:?}");
+    let hex: String = mv.working_key.iter().map(|x| format!("{x:02x}")).collect();
+    assert!(
+        shown.contains("<redacted>") && !shown.contains(&hex[..8]),
+        "{shown}"
+    );
+
+    let open = keys
+        .lease_working_key(
+            &f.scope,
+            KeyPurpose::MetadataValue,
+            KeyOps::OPEN,
+            KeySelector::Exact {
+                key_id: mv.working_id,
+                version: KeyVersion::new(1).unwrap(),
+            },
+            [1u8; 32],
+            &c,
+        )
+        .unwrap();
+    assert_eq!(open.key(), seal.key());
+    assert_eq!(open.lease().stamp().commit_index(), b.applied + 2);
+    assert_eq!(working_digest(&open, &c), expected);
+}
+
+/// DENY (S4.15 MV-a). (1) The domain's KEK named by exact selection under `leased-working-key` is refused and records
+/// nothing (a KEK never leaves custody, SEAM-22 INV-KMS-03): its version is not exportable (the S4.12b C2b-1 genesis
+/// form), so row 8 refuses it, `MODE_NOT_PERMITTED`, before custody is asked. (2) A `prewrapped-pool`
+/// request on the `metadata-value` domain is `MODE_NOT_PERMITTED` (its policy admits only `leased-working-key`), and
+/// the `object-record` pool lease is granted with no material (the client's `acquire` refuses any `SECRET_BODY`).
+/// (3) Another namespace's `metadata-value` domain: on this namespace's session the client's codec refuses the request
+/// before any frame; on the provider's own session for that namespace serve refuses it. (4) The lb, even configured with an ingress purpose, is refused `metadata-value` by its own
+/// filter before any frame (SEAM-15 INV-KEY-09). PRESERVE: the working key is then still leased, at the entry after
+/// the one pool lease.
+#[test]
+fn e2e_metadata_value_working_key_refusals() {
+    let b = bed("e2e-mv-deny", MV);
+    let f = &b.fixture;
+    let mv = b.mv();
+    let c = clock();
+    let mut s = KmsSession::connect(&b.client(), b.hello(KmsClientRole::Storage)).unwrap();
+    let lwk = |domain, selector, ops| {
+        LeaseRequest::new(
+            domain,
+            selector,
+            ops,
+            ReleaseMode::LeasedWorkingKey,
+            600_000,
+        )
+        .unwrap()
+    };
+    // (1)
+    let kek = KeySelector::Exact {
+        key_id: mv.kek_id,
+        version: KeyVersion::new(1).unwrap(),
+    };
+    assert_eq!(
+        refused_working_key(s.acquire_working_key(
+            &mut lwk(mv.domain, kek, KeyOps::OPEN),
+            [1u8; 32],
+            &c,
+        )),
+        KeyStatus::ModeNotPermitted
+    );
+    // (2)
+    let mut s = KmsSession::connect(&b.client(), b.hello(KmsClientRole::Storage)).unwrap();
+    let mut pool_mv = LeaseRequest::new(
+        mv.domain,
+        KeySelector::CurrentForWrite,
+        KeyOps::SEAL,
+        ReleaseMode::PrewrappedPool,
+        600_000,
+    )
+    .unwrap();
+    assert_eq!(
+        refused(s.acquire(&mut pool_mv, [1u8; 32], &c)).0,
+        KeyStatus::ModeNotPermitted
+    );
+    // a refusal leaves the client session unusable: the next request takes a fresh one
+    let mut s = KmsSession::connect(&b.client(), b.hello(KmsClientRole::Storage)).unwrap();
+    let pool = s
+        .acquire(
+            &mut b.request(KeySelector::CurrentForWrite, 600_000),
+            [1u8; 32],
+            &c,
+        )
+        .unwrap();
+    assert_eq!(pool.mode(), ReleaseMode::PrewrappedPool);
+    assert_eq!(
+        pool.stamp().commit_index(),
+        b.applied + 1,
+        "the refusals recorded nothing"
+    );
+    // (3)
+    let other = nv_stx_types::scope::NamespaceScope {
+        tenant: f.scope.tenant,
+        namespace: nv_stx_types::id::NamespaceId::from_bytes(random16()).unwrap(),
+    };
+    let other_domain = KeyDomain::new(other, None, KeyPurpose::MetadataValue).unwrap();
+    // (3a) on this namespace's session the client's codec refuses it before any frame (the request names the
+    // session's scope, SEAM-15 §3.12.1)
+    let r = s.acquire_working_key(
+        &mut lwk(other_domain, KeySelector::CurrentForWrite, KeyOps::SEAL),
+        [1u8; 32],
+        &c,
+    );
+    assert!(
+        matches!(
+            r,
+            Err(ClientError::Frame(
+                nv_stx_kms_proto::frame::FrameError::Field("scope")
+            ))
+        ),
+        "{r:?}"
+    );
+    // (3b) storage's provider asking for it on its own session for that namespace is refused by serve (the instance
+    // is not assigned to it)
+    let keys = b.storage_provider();
+    let r = keys.lease_working_key(
+        &other,
+        KeyPurpose::MetadataValue,
+        KeyOps::SEAL,
+        KeySelector::CurrentForWrite,
+        [1u8; 32],
+        &c,
+    );
+    assert!(
+        matches!(r, Err(ClientError::Key(KeyError::AuthorityUnavailable))),
+        "{r:?}"
+    );
+    assert_eq!(
+        keys.status(),
+        DataKmsStatus::Unavailable(Unavailable::NotAdmitted),
+        "serve answered and refused the session (not unreachable)"
+    );
+    // (4)
+    let mut lb_hello = b.hello(KmsClientRole::Lb);
+    lb_hello.lb_ingress = vec![KeyPurpose::AuditSeal];
+    lb_hello.purposes = vec![KeyPurpose::AuditSeal];
+    let filter = ClientRoleFilter::new(KmsClientRole::Lb, &lb_hello.lb_ingress).unwrap();
+    assert!(
+        filter
+            .check(KeyPurpose::MetadataValue, KeyOps::OPEN)
+            .is_err(),
+        "the lb filter admits metadata-value"
+    );
+    // PRESERVE
+    let mut s = KmsSession::connect(&b.client(), b.hello(KmsClientRole::Storage)).unwrap();
+    let (granted, key) = s
+        .acquire_working_key(
+            &mut lwk(mv.domain, KeySelector::CurrentForWrite, KeyOps::SEAL),
+            [1u8; 32],
+            &c,
+        )
+        .unwrap();
+    assert_eq!(granted.stamp().commit_index(), b.applied + 2);
+    let mut sink = WorkingKeySink(None);
+    key.expose_to(&mut sink).unwrap();
+    assert_eq!(sink.0, Some((32, sha256(mv.working_key.as_slice()))));
 }
