@@ -1,7 +1,9 @@
 //! `storage.broker.local` (SEAM-12 0x0026; SEAM-03 OD-MD-09; SEAM-19 §3.9): the local socket by which nv-stx-agent's
 //! management host reaches the CP-019 broker in this process, serving the broker protocol v1
-//! (`nv_stx_metadata::broker`, never `nvrpc/1`). Only in a `bed-config-source` build with a META host: the broker
-//! answers from the same CP-019 adapter and TiKV store the META host uses (S4.2 slice c, `POST /v1/search`).
+//! (`nv_stx_metadata::broker`, never `nvrpc/1`). In every build that links CP-019 and has a META host (the product
+//! META host of `default` and `generic`, or the bed's): the broker answers from the same CP-019 adapter and TiKV store
+//! the META host uses (S4.2 slice c, `POST /v1/search`, version counts, metadata indexes). No META host, no socket: the
+//! agent's broker routes stay 503 (fail closed).
 //!
 //! - **Socket.** `<runtime_dir>/mdbroker/broker.sock`, mode 0660, in `mdbroker/` (0750, created only when absent),
 //!   never under `storage/` (SEAM-19 §3.9: `nvstx-mdadmin` grants the agent this socket only). Bound through
@@ -140,6 +142,22 @@ impl BrokerListener {
     /// The directory could not be made, the bind was refused (`bind_unix`'s [`NetError`], as text), or the thread
     /// could not start.
     pub(crate) fn start(runtime_dir: &Path, serve: Arc<dyn BrokerServe>) -> Result<Self, String> {
+        let ids = proc_ids::current().map_err(|e| format!("process ids: {e:?}"))?;
+        // the split-account rule's one uid, read once: an unreadable /etc/passwd admits only this process's own uid
+        let agent_uid = std::fs::read_to_string("/etc/passwd")
+            .ok()
+            .and_then(|text| agent_account_uid(&text, ids.euid));
+        Self::start_with(runtime_dir, serve, ids, agent_uid)
+    }
+
+    /// [`Self::start`] with the peer rule's inputs given: this process's `ids` and the split account's `agent_uid`
+    /// (tests pin them so the test's own uid is a foreign peer).
+    pub(crate) fn start_with(
+        runtime_dir: &Path,
+        serve: Arc<dyn BrokerServe>,
+        ids: ProcessIds,
+        agent_uid: Option<u32>,
+    ) -> Result<Self, String> {
         let dir = runtime_dir.join(
             Path::new(STORAGE_BROKER_SOCKET)
                 .parent()
@@ -162,11 +180,6 @@ impl BrokerListener {
             }
             Err(e) => return Err(format!("{}: {e}", dir.display())),
         };
-        let ids = proc_ids::current().map_err(|e| format!("process ids: {e:?}"))?;
-        // the split-account rule's one uid, read once: an unreadable /etc/passwd admits only this process's own uid
-        let agent_uid = std::fs::read_to_string("/etc/passwd")
-            .ok()
-            .and_then(|text| agent_account_uid(&text, ids.euid));
         tracing::info!(
             listener = "storage.broker.local",
             split_agent_account = agent_uid.is_some(),

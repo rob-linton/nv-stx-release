@@ -355,5 +355,76 @@ fn served_outcome(
 
 // S4.2, S1.17: the broker search in a CP-018 namespace through `with_cp018` and the start's `with_configured_cp018`, in
 // every build with CP-018 linked (the file gates itself on `provider-cp-018`)
+// S4.2 (XO MAJOR, 17 November 2026): storage.broker.local is served by the META host of every build that links
+// CP-019, the product's (`product_meta::serve`) as well as the bed's, so this impl is not bed-only
+impl<E, S, P, G, O, K, R, H> crate::broker::BrokerServe for MetaHost<E, S, P, G, O, K, R, H>
+where
+    E: EndpointDirectory + Send + Sync + 'static,
+    S: ServiceAssignments + Send + Sync + 'static,
+    P: PolicyStateStore + Send + Sync + 'static,
+    G: GuardStandIns + Send + Sync + 'static,
+    O: Send + Sync + 'static,
+    K: Clock + Send + Sync + 'static,
+    R: TokenRootRing + Send + Sync + 'static,
+    H: HolderDirectory + Send + Sync + 'static,
+{
+    /// S4.2 c: one broker call on the process runtime from the connection's own thread (never a runtime worker),
+    /// bounded by [`crate::broker::CALL_BOUND`] (a version count by [`crate::broker::COUNT_CALL_BOUND`]).
+    fn serve_broker(&self, role: nv_stx_types::topology::ServiceRole, body: &[u8]) -> Vec<u8> {
+        let bound = crate::broker::bound_for(body);
+        // S6.25 (q77): a search reads published heads, so it waits for every publication answered before it, as LIST
+        // and ResolveRead do (BENCH CEILING ONLY; this thread is the connection's own, never a runtime worker)
+        #[cfg(feature = "data-path")]
+        if let Err(code) = search_barrier(
+            self.bench.get().map(|b| &**b),
+            self.replayed.get().map(|r| &**r),
+        ) {
+            return crate::broker::refusal(code);
+        }
+        let served = self.rt.block_on(async {
+            tokio::time::timeout(bound, self.adapter.serve_broker(role, body)).await
+        });
+        served.unwrap_or_else(|_| {
+            tracing::warn!(bound_ms = ?bound.as_millis(), "broker call ran out of its bound");
+            crate::broker::deadline_refusal()
+        })
+    }
+}
+
+/// The longest a broker search waits for earlier answered publications: half its [`crate::broker::CALL_BOUND`], so
+/// the search itself keeps the other half.
+#[cfg(feature = "data-path")]
+const SEARCH_BARRIER: Duration = Duration::from_millis(500);
+
+/// S6.25 (q77): the gate of one broker search (`POST /v1/search`). Before the start's crash replay finished it is
+/// refused with the retryable `MD_AUTHORITY_UNAVAILABLE` (the replay may still publish answered PUTs the search would
+/// miss); then it waits for every background publication answered before it arrived, of any bucket (the request names
+/// its bucket by name, which only CP-019 resolves), at most [`SEARCH_BARRIER`] (E4: never for PUTs answered after it),
+/// and is refused the same way when that runs out. So an object a client was answered for before the search is in it.
+#[cfg(feature = "data-path")]
+fn search_barrier(
+    bench: Option<&crate::exec::bench_ack::BenchAck>,
+    replayed: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), nv_stx_errors::ErrorCode> {
+    use nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE;
+    let replay_pending = replayed.is_some_and(|r| !r.load(std::sync::atomic::Ordering::Acquire))
+        || bench.is_some_and(crate::exec::bench_ack::BenchAck::replay_pending);
+    if replay_pending {
+        tracing::warn!(
+            "OPTION (A): a broker search before the start's crash replay finished; refused as unavailable"
+        );
+        return Err(MD_AUTHORITY_UNAVAILABLE);
+    }
+    if let Some(b) = bench
+        && !b.settled_before(b.floor_epoch(), SEARCH_BARRIER)
+    {
+        tracing::warn!(
+            "BENCH CEILING: a broker search waited out the read barrier; refused as unavailable"
+        );
+        return Err(MD_AUTHORITY_UNAVAILABLE);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod search_cp018_tests;

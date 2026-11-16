@@ -475,6 +475,40 @@ pub(super) async fn owned_entry_keyed<T: GuardedTxn>(
     Ok(row.map(|r| (entry, r)))
 }
 
+/// S1.19 B5-11 (SEAM-04 §3.19 step 3, XO ruling option (a) of 16 November 2026): `true` when the RecordDirectory entry
+/// of `record` (the torn record's unverified ID) has a placement in `segment` of `allocation` at or past `cut`, the
+/// offset the start scan found torn. Such a tail is corruption, never an incomplete write: the caller alarms and keeps
+/// the bytes. Any row counts, live or retired (fail safe: a kept tail costs space, a cut one loses an answered record).
+///
+/// # Errors
+/// The metadata read's.
+pub async fn torn_tail_referenced<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    record: RecordId,
+    allocation: [u8; 16],
+    segment: [u8; 16],
+    cut: u64,
+) -> Result<bool, NvStxError> {
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let found = owned_entry_keyed(&mut txn, record, false).await;
+    let _ = txn.rollback().await;
+    Ok(found?.is_some_and(|(_, row)| {
+        row.record
+            .placements
+            .iter()
+            .any(|p| match decode_locator(&p.locator) {
+                Ok(l) => {
+                    l.allocation_id == allocation && l.segment_id == segment && l.offset >= cut
+                }
+                // a locator that does not decode cannot be ruled out: referenced
+                Err(_) => true,
+            })
+    }))
+}
+
 fn sha256(bytes: &[u8]) -> [u8; 32] {
     let d = aws_lc_rs::digest::digest(&SHA256, bytes);
     let mut out = [0u8; 32];
