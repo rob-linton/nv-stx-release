@@ -21,8 +21,9 @@ use prost::Message as _;
 
 use super::{
     CheckedHelloAck, DispatchAssembler, DispatchOrigin, HandlerRole, Hello, HostOrigin,
-    MAX_FRAGMENT_BYTES, OriginFrom, ProviderOrigin, ScBody, SccRefusal, SccTransport,
-    check_hello_ack, decode_packet, encode_packet, may_product_dispatch, split_dispatch,
+    MAX_FRAGMENT_BYTES, OriginFrom, ProviderOrigin, ReportRefusal, Role, ScBody, SccRefusal,
+    SccTransport, StorageDiscoveryQuery, StorageDiscoveryReport, check_hello_ack, check_report,
+    decode_packet, encode_packet, may_product_dispatch, split_dispatch,
 };
 use crate::dispatch::{
     DispatchRefusal, DispatchRequest, DispatchResponse, MAX_REQUEST_ENCODED_BYTES,
@@ -45,6 +46,9 @@ pub enum ProductDispatchError {
     /// The socket failed or timed out, the role closed, or it answered with another message, another request's parts,
     /// too many parts or a response that does not decode.
     Unavailable,
+    /// The role answered a storage discovery query with a report that breaks a field rule ([`check_report`]); the
+    /// session itself is still in step.
+    ReportRefused(ReportRefusal),
 }
 
 impl fmt::Display for ProductDispatchError {
@@ -54,6 +58,7 @@ impl fmt::Display for ProductDispatchError {
             Self::Refused(r) => write!(f, "the role's HelloAck was refused: {r}"),
             Self::NotOffered => f.write_str("the role did not offer the handler"),
             Self::Unavailable => f.write_str("the SCC session failed or got no dispatch result"),
+            Self::ReportRefused(r) => write!(f, "the role's discovery report was refused: {r}"),
         }
     }
 }
@@ -172,6 +177,50 @@ impl<T: SccTransport> SccSession<T> {
             from: Some(OriginFrom::Provider(origin)),
         };
         self.exchange(handler, id, &origin, encoded)
+    }
+
+    /// One storage discovery query (S1.6 task 5): `StorageDiscoveryQuery { request_id }` to the storage role, then its
+    /// one `StorageDiscoveryReport`, which must carry the same `request_id` and pass [`check_report`]. A report naming
+    /// an error is returned as it is: the caller answers it as unavailable.
+    ///
+    /// # Errors
+    /// [`ProductDispatchError::Malformed`] for a `request_id` of 0 and [`ProductDispatchError::NotOffered`] when the
+    /// session's role is not storage, both before anything is sent; [`ProductDispatchError::Unavailable`] for a socket
+    /// failure, a close or any other answer (the session is then broken); [`ProductDispatchError::ReportRefused`] for a
+    /// report that breaks a field rule.
+    pub fn storage_discovery(
+        &mut self,
+        request_id: u64,
+    ) -> Result<StorageDiscoveryReport, ProductDispatchError> {
+        if self.broken {
+            return Err(ProductDispatchError::Unavailable);
+        }
+        if request_id == 0 {
+            return Err(ProductDispatchError::Malformed(DispatchRefusal::RequestId));
+        }
+        // only nv-stx-storage runs the discovery pass (SEAM-17 §3.21.1)
+        if self.ack.role() != Role::Storage {
+            return Err(ProductDispatchError::NotOffered);
+        }
+        let query = encode_packet(ScBody::StorageDiscoveryQuery(StorageDiscoveryQuery {
+            request_id,
+        }))
+        .map_err(|_| ProductDispatchError::Unavailable)?;
+        // from the send on, a failure leaves the session in an unknown state
+        self.broken = true;
+        self.t
+            .send(&query)
+            .map_err(|_| ProductDispatchError::Unavailable)?;
+        let ScBody::StorageDiscoveryReport(report) = next(&mut self.t)? else {
+            return Err(ProductDispatchError::Unavailable);
+        };
+        // only this query's report; another one ends the session
+        if report.request_id != request_id {
+            return Err(ProductDispatchError::Unavailable);
+        }
+        self.broken = false;
+        check_report(&report).map_err(ProductDispatchError::ReportRefused)?;
+        Ok(report)
     }
 
     fn exchange(
