@@ -11,7 +11,12 @@
 //! - **Bounds.** 61,440 report bytes pass and 61,441 are refused at the role and at the agent; the largest report still
 //!   fits one SCC packet.
 //! - **Report JSON.** Each top-level rule refused alone; the well-formed report passes.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 use std::collections::VecDeque;
 

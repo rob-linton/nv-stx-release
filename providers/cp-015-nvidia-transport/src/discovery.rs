@@ -14,8 +14,6 @@
 //! - **Absent, never 0.** The report carries each engine's `observed` word (`absent`, `present`, ...) as SEAM-10 §3.12
 //!   writes it; this module adds no number to it.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use nv_stx_nvidia::report::{ReportError, read_boot_id};
 use nv_stx_nvidia::{
     AdmissionError, AdmissionPolicy, AdmittedArtifact, CapabilityReport, ContextConfig,
@@ -63,8 +61,6 @@ pub enum Discovery {
         report_json: Vec<u8>,
         /// The activation generation the report belongs to (not 0).
         provider_generation: u64,
-        /// When the report was made (Unix milliseconds; display only, 0 when the wall clock is before the epoch).
-        reported_at_ms: u64,
     },
     /// A configured source failed: unknown, never answered as absent.
     Unavailable {
@@ -80,7 +76,6 @@ impl std::fmt::Debug for Discovery {
             Self::Observed {
                 report_json,
                 provider_generation,
-                reported_at_ms,
             } => f
                 .debug_struct("Observed")
                 .field(
@@ -88,7 +83,6 @@ impl std::fmt::Debug for Discovery {
                     &format_args!("<{} bytes>", report_json.len()),
                 )
                 .field("provider_generation", provider_generation)
-                .field("reported_at_ms", reported_at_ms)
                 .finish(),
             Self::Unavailable { stage } => {
                 f.debug_struct("Unavailable").field("stage", stage).finish()
@@ -166,7 +160,6 @@ pub fn observed_from(report: &CapabilityReport, provider_generation: u64) -> Dis
     Discovery::Observed {
         report_json: json,
         provider_generation,
-        reported_at_ms: now_ms(),
     }
 }
 
@@ -178,12 +171,6 @@ fn unavailable(stage: &'static str, kind: &'static str) -> Discovery {
         "CP-015 capability discovery failed at activation; the node's accelerator report is unavailable (not absent)"
     );
     Discovery::Unavailable { stage }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// A [`NativeError`]'s kind, without its text (an OS error string may name a path).

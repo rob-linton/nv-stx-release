@@ -185,14 +185,13 @@ fn s413_cp015_results_map_to_the_scc_answers() {
         crate::capability::held_of(Discovery::Absent),
         Held::Absent { .. }
     ));
-    assert_eq!(
+    assert!(matches!(
         crate::capability::held_of(Discovery::Observed {
             report_json: b"{}".to_vec(),
             provider_generation: 1,
-            reported_at_ms: 3,
         }),
-        Held::Observed(CapabilityReport::observed(b"{}".to_vec(), 1, 3).unwrap())
-    );
+        Held::Observed(r) if r.report_json == b"{}" && r.provider_generation == 1
+    ));
     assert_eq!(
         crate::capability::held_of(Discovery::Unavailable { stage: "load" }),
         Held::Unavailable
@@ -202,7 +201,6 @@ fn s413_cp015_results_map_to_the_scc_answers() {
         crate::capability::held_of(Discovery::Observed {
             report_json: b"{}".to_vec(),
             provider_generation: 0,
-            reported_at_ms: 3,
         }),
         Held::Unavailable
     );

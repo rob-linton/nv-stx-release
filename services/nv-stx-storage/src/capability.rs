@@ -25,6 +25,13 @@ pub(crate) enum Held {
         reported_at_ms: u64,
     },
     /// The report CP-015 made at activation, within the SCC bounds.
+    #[cfg_attr(
+        not(feature = "provider-cp-015"),
+        allow(
+            dead_code,
+            reason = "a generic build links no CP-015, so only its tests hold a report"
+        )
+    )]
     Observed(CapabilityReport),
     /// A configured source failed: no answer.
     Unavailable,
@@ -80,8 +87,7 @@ pub(crate) fn held_of(d: nv_stx_cp_015_nvidia_transport::discovery::Discovery) -
         Discovery::Observed {
             report_json,
             provider_generation,
-            reported_at_ms,
-        } => match CapabilityReport::observed(report_json, provider_generation, reported_at_ms) {
+        } => match CapabilityReport::observed(report_json, provider_generation, now_ms()) {
             Ok(r) => Held::Observed(r),
             Err(e) => {
                 tracing::warn!(refusal = %e, "CP-015 capability report refused before it could be sent; unavailable");
@@ -98,6 +104,11 @@ pub(crate) fn held_of(d: nv_stx_cp_015_nvidia_transport::discovery::Discovery) -
     }
 }
 
+/// `reported_at_ms`: the producer's wall clock in Unix milliseconds (0 before the epoch).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "CapabilityReport.reported_at_ms is display only and decides nothing (R32); SEAM-06 TrustedTime is not wired to it"
+)]
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
