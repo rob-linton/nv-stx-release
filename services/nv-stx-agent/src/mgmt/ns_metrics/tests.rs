@@ -199,6 +199,39 @@ fn a_good_session_renders_namespace_a_without_b() {
     assert_eq!(lb.queries(), 1);
 }
 
+/// XO ruling on #2692 review L4: past the lb recorder's total series cap (the report's `series_dropped` > 0), a
+/// namespace the snapshot holds no series of shows "not recorded (recorder cap)", never "no data"; a namespace it holds
+/// still renders. Below the cap (`series_dropped` 0) the same namespace is absent.
+#[test]
+fn s422_slice2_past_the_recorder_cap_an_absent_namespace_is_not_recorded() {
+    let script = Script {
+        parts: pack_reports(4, 4, 3, &namespaces(4)).parts,
+        ..Script::good(4)
+    };
+    let (_lb, scc) = Lb::new(script);
+    launched(&scc);
+    let s = store(&scc, CACHE_FOR);
+    assert_eq!(
+        s.exposition(&ns(3)),
+        Some(NsExposition::NotRecorded { series_dropped: 3 })
+    );
+    assert_eq!(NOT_RECORDED, "not recorded (recorder cap)");
+    assert_eq!(s.render(&ns(3)), None, "never rendered as a series");
+    match s.exposition(&ns(1)) {
+        Some(NsExposition::Rendered(text)) => assert!(
+            text.contains(
+                "nvstx_s3_request_duration_seconds_count{op=\"GetObject\",outcome=\"ok\"} 7\n"
+            ),
+            "{text}"
+        ),
+        other => panic!("namespace A renders: {other:?}"),
+    }
+    // below the cap: absent, never 0 (INV-TEL-15)
+    let (_lb, scc) = Lb::new(Script::good(4));
+    launched(&scc);
+    assert_eq!(store(&scc, CACHE_FOR).exposition(&ns(3)), None);
+}
+
 /// A refresh after the cache window replaces the snapshot whole (a new epoch, new counts) on the same session.
 #[test]
 fn a_refresh_replaces_the_snapshot() {
