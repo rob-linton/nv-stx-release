@@ -977,6 +977,23 @@ pub fn build(inp: &Inputs<'_>, probes: &ProbeSet) -> Result<Built, String> {
             .and_then(|(_, o)| o.value())
             .map(str::to_owned)
     };
+    let target = TargetProfile {
+        part: fact(Dimension::CardPart),
+        firmware: fact(Dimension::Firmware),
+        bsp: fact(Dimension::Bsp),
+        doca: fact(Dimension::Doca),
+        kernel: fact(Dimension::Kernel),
+        glibc: fact(Dimension::Glibc),
+        ..TargetProfile::default()
+    };
+    // WP-D4-02 task 4: the labels the observed facts make mandatory (a development-only DOCA), after the fixed ones
+    let mut dev_limitations: Vec<String> =
+        DEV_LIMITATIONS.iter().map(|s| (*s).to_owned()).collect();
+    for d in nv_stx_testkit::evidence::required_dev_limitations(Some(&target)) {
+        if !dev_limitations.iter().any(|x| x == d) {
+            dev_limitations.push(d.to_owned());
+        }
+    }
     let record = RunRecord {
         schema: RUN_RECORD.to_owned(),
         run_id,
@@ -987,16 +1004,8 @@ pub fn build(inp: &Inputs<'_>, probes: &ProbeSet) -> Result<Built, String> {
         outcome,
         source_revision: rev.to_owned(),
         artifacts: Vec::new(),
-        target: Some(TargetProfile {
-            part: fact(Dimension::CardPart),
-            firmware: fact(Dimension::Firmware),
-            bsp: fact(Dimension::Bsp),
-            doca: fact(Dimension::Doca),
-            kernel: fact(Dimension::Kernel),
-            glibc: fact(Dimension::Glibc),
-            ..TargetProfile::default()
-        }),
-        dev_limitations: DEV_LIMITATIONS.iter().map(|s| (*s).to_owned()).collect(),
+        target: Some(target),
+        dev_limitations,
         labels: Vec::new(),
         topology: vec![NodeRef {
             card: inp.card.to_owned(),

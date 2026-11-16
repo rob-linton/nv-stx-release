@@ -601,6 +601,21 @@ impl Flat {
                     f.b(&format!("{p}to_digest"), &x.to_digest);
                     f.t(&format!("{p}drain_required"), x.drain_required);
                 }
+                Some(Details::DevOsActionReconciled(x)) => {
+                    let p = f.m("details.dev_os_action_reconciled");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}dev_session"), &x.dev_session);
+                    f.u(&format!("{p}action"), u64::from(x.action));
+                    f.s(&format!("{p}command"), &x.command);
+                    // an `optional` scalar is written when present, 0 included
+                    if let Some(e) = x.exit_code {
+                        f.0.push(format!("{p}exit_code={e}"));
+                    }
+                    f.b(&format!("{p}evidence_sha256"), &x.evidence_sha256);
+                    f.u(&format!("{p}evidence_len"), u64::from(x.evidence_len));
+                }
                 Some(Details::MgtTrustUpdated(x)) => {
                     let p = f.m("details.mgt_trust_updated");
                     if let Some(c) = &x.common {
@@ -703,6 +718,28 @@ impl Flat {
                     f.u(&format!("{p}encryption_kind"), u64::from(x.encryption_kind));
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
+                Some(Details::BakPolicyCreated(x)) => {
+                    let p = f.m("details.bak_policy_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.t(&format!("{p}required"), x.required);
+                    f.b(&format!("{p}repository_id"), &x.repository_id);
+                    f.b(&format!("{p}dest_id"), &x.dest_id);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::BakDestinationGranted(x)) => {
+                    let p = f.m("details.bak_destination_granted");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}dest_id"), &x.dest_id);
+                    f.b(&format!("{p}egress_grant"), &x.egress_grant);
+                    f.e(&format!("{p}destination_kind"), x.destination_kind);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                }
                 Some(Details::MgtNamespaceLimitsUpdated(x)) => {
                     let p = f.m("details.mgt_namespace_limits_updated");
                     if let Some(c) = &x.common {
@@ -711,6 +748,23 @@ impl Flat {
                     f.u(&format!("{p}from_generation"), x.from_generation);
                     f.u(&format!("{p}to_generation"), x.to_generation);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::MgtDevFault(x)) => {
+                    let p = f.m("details.mgt_dev_fault");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}action"), u64::from(x.action));
+                    f.b(&format!("{p}session_id"), &x.session_id);
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.s(&format!("{p}failpoint"), &x.failpoint);
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}bucket_id"), &x.bucket_id);
+                    f.u(&format!("{p}key_prefix_len"), u64::from(x.key_prefix_len));
+                    f.u(&format!("{p}expires_ms"), x.expires_ms);
+                    f.u(&format!("{p}max_hits"), x.max_hits);
+                    f.b(&format!("{p}request_id"), &x.request_id);
+                    f.u(&format!("{p}removed"), u64::from(x.removed));
                 }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");

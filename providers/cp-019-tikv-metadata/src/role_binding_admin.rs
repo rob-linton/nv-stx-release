@@ -67,7 +67,8 @@ pub struct BindingWritten {
 /// # Errors
 /// - `MD_SCOPE_VIOLATION`: not a self-marked `RoleBindingAdmin` scope of `idem.actor` with a subject.
 /// - `ERR_MALFORMED_MESSAGE`: `principal_state_generation` 0, or a role outside [`GRANTABLE`]; nothing is read.
-/// - `AUZ_DENIED`: the caller is not the tenant's Active root (module docs).
+/// - `AUZ_DENIED`: the caller is not the tenant's Active root (module docs), or (SEAM-14 INV-AUZ-47) the subject holds
+///   an Active binding of a role the catalogue never combines with `role` (`namespace.admin` and `namespace.key-admin`).
 /// - `AUZ_NOT_FOUND`: the subject is not a principal Active and homed in the tenant.
 /// - `ERR_IDEMPOTENCY_KEY_REUSED`; `MD_BOUND_EXCEEDED` at [`BINDINGS_MAX`]; the audit closure's refusal; `MD_CONFLICT`,
 ///   `MD_AMBIGUOUS_COMMIT` or the store's failure class. Nothing is written on any error.
@@ -263,6 +264,29 @@ fn idem_key(idem: &ProfileIdempotency) -> IdempotencyRecordKey {
     }
 }
 
+/// Whether `row`, an Active binding of `subject`, names a role the catalogue never combines with `role` (in either
+/// role's `never_combined_with`). A row of another subject, a `Revoked` row or an unknown role never conflicts.
+fn combines_against(
+    row: &NamespaceRoleBinding,
+    subject: nv_stx_types::id::PrincipalId,
+    role: RoleId,
+) -> bool {
+    let own = matches!(&row.subject, Some(Subject::PrincipalId(p)) if p.as_slice() == subject.as_bytes().as_slice());
+    if !own || row.state != RoleBindingState::Active as i32 {
+        return false;
+    }
+    let held = <[u8; 16]>::try_from(row.role_id.as_slice())
+        .ok()
+        .and_then(|b| RoleId::from_bytes(b).ok());
+    let (Some(new), Some(held)) = (
+        nv_stx_auth::catalogue::builtin_role(&role),
+        held.as_ref().and_then(nv_stx_auth::catalogue::builtin_role),
+    ) else {
+        return false;
+    };
+    new.never_combined_with.contains(&held.name) || held.never_combined_with.contains(&new.name)
+}
+
 async fn stage_create<T: BucketAdminTxn, F: ProfileAudit>(
     txn: &mut T,
     scope: &MetadataScope,
@@ -339,6 +363,18 @@ async fn stage_create<T: BucketAdminTxn, F: ProfileAudit>(
             "role binding create refused: the namespace holds the most role bindings it may"
         );
         return Err(code(md::MD_BOUND_EXCEEDED));
+    }
+    // SEAM-14 INV-AUZ-47: (S4.7, CT-AUZ-44) storage and key administrators are separate roles: a subject that holds an
+    // Active binding of a role the catalogue never combines with `role` (`never_combined_with`, either way) is refused,
+    // read from the same rows as the count above
+    if rows
+        .iter()
+        .any(|(_, v)| combines_against(&v.record, subject, role))
+    {
+        tracing::info!(
+            "role binding create refused: the subject holds a role this role is never combined with"
+        );
+        return Err(code(auz::AUZ_DENIED));
     }
     // Interim, per the SEAM-03 owner nv-stx5's ruling (2) of 14 November 2026: the binding ID is the dispatch's CommitId bytes, a
     // fresh CSPRNG Id128, stored as a RoleBindingId (kind 0x00D4); a replay recovers it from the 0x0B record. A SEAM-01
@@ -440,6 +476,7 @@ async fn write_outcome<T: BucketAdminTxn, F: ProfileAudit>(
             audit_partition: u32::from(at.partition),
             audit_commit_order: at.commit_order,
             committed_unix_ms: idem.committed_unix_ms,
+            resource_id: Vec::new(),
         },
         None,
     )?;

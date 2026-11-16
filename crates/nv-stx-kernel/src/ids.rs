@@ -385,6 +385,12 @@ impl<K: KernelIssued> IssuedBy<Storage> for K {}
 /// SecurityDescriptor `0x41` record's key, which nv-stx-storage mints for a PutFolderSecurity that creates a folder
 /// record (never taken from the request); its §3.2 cell names SEAM-14 without a kernel, and the row naming storage is
 /// owed in the same docs PR.
+///
+/// (S4.18 B4, pilot allocation, XO brief of 14 November 2026: "ids from the kernel, never the provider") And 0x0080
+/// `BackupPolicyId`, 0x0081 `RepositoryId` and 0x0049 `EgressGrantId`, which nv-stx-storage mints for a backup-policy
+/// create (the policy, its one repository and the E-11 grant its Destination `0x0E` row names; never taken from the
+/// relayed request). §3.2's BAK range row says "Management host / kernel" and 0x0049's "Extension host"; the rows
+/// naming storage's kernel are owed in the same docs PR.
 pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::PrincipalKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::CredentialKind as IdKind>::KIND_CODE,
@@ -394,6 +400,9 @@ pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::ReceiptKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::EcGroupKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::DescriptorKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::BackupPolicyKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::RepositoryKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::EgressGrantKind as IdKind>::KIND_CODE,
 ];
 
 #[cfg(feature = "object")]
@@ -428,6 +437,18 @@ impl IssuedBy<Storage> for nv_stx_types::id::EcGroupKind {}
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::DescriptorKind {}
 #[cfg(feature = "object")]
 impl IssuedBy<Storage> for nv_stx_types::id::DescriptorKind {}
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::BackupPolicyKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::BackupPolicyKind {}
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::RepositoryKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::RepositoryKind {}
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::EgressGrantKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::EgressGrantKind {}
 
 /// (P9 9b-2; nv-stx's SEAM-02 ruling on Q3 (a), 9 November 2026) The kinds the storage marker draws only under the
 /// kernel feature `bootstrap-mint`: the cluster's first TenantId 0x0001 and NamespaceId 0x0002, drawn once by the
@@ -702,7 +723,7 @@ mod tests {
         assert_eq!(got, KERNEL_ISSUED.iter().copied().collect());
         assert_eq!(Storage::PACKAGE, "nv-stx-storage");
         // (S1.14 task 3, WP-D2-04 task 2, WP-D2-05 task 2, SEAM-21 slice 2, WP-D2-03 task 1, S4.12 slice 1 and S4.7,
-        // pilot) and exactly the eight pilot kinds beyond them
+        // pilot) and S4.18 B4: exactly the eleven pilot kinds beyond them
         let pilot: BTreeSet<u16> = [
             admits::<nv_stx_types::id::PrincipalKind>(),
             admits::<nv_stx_types::id::CredentialKind>(),
@@ -712,13 +733,17 @@ mod tests {
             admits::<nv_stx_types::id::ReceiptKind>(),
             admits::<nv_stx_types::id::EcGroupKind>(),
             admits::<nv_stx_types::id::DescriptorKind>(),
+            admits::<nv_stx_types::id::BackupPolicyKind>(),
+            admits::<nv_stx_types::id::RepositoryKind>(),
+            admits::<nv_stx_types::id::EgressGrantKind>(),
         ]
         .into();
         assert_eq!(pilot, STORAGE_PILOT_ISSUED.iter().copied().collect());
         assert_eq!(
             pilot,
             [
-                0x000F, 0x0018, 0x0045, 0x00B0, 0x00D8, 0x0046, 0x000B, 0x00D7
+                0x000F, 0x0018, 0x0045, 0x00B0, 0x00D8, 0x0046, 0x000B, 0x00D7, 0x0080, 0x0081,
+                0x0049
             ]
             .into()
         );
@@ -793,10 +818,19 @@ mod tests {
         let sx = mint::<Storage, nv_stx_types::id::DescriptorKind>(&mut e).unwrap();
         assert_ne!(sx.as_bytes(), &[0u8; 16]);
         assert!(sx.to_text().starts_with("sx_"), "{}", sx.to_text());
+        // S4.18 B4: a backup-policy create's policy, repository and E-11 egress grant
+        let bp = mint::<Storage, nv_stx_types::id::BackupPolicyKind>(&mut e).unwrap();
+        assert!(bp.to_text().starts_with("bp_"), "{}", bp.to_text());
+        let br = mint::<Storage, nv_stx_types::id::RepositoryKind>(&mut e).unwrap();
+        assert!(br.to_text().starts_with("br_"), "{}", br.to_text());
+        let xg = mint::<Storage, nv_stx_types::id::EgressGrantKind>(&mut e).unwrap();
+        assert_ne!(xg.as_bytes(), &[0u8; 16]);
+        assert!(xg.to_text().starts_with("xg_"), "{}", xg.to_text());
         assert_eq!(
             STORAGE_PILOT_ISSUED,
             &[
-                0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x0046, 0x000B, 0x00D7
+                0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x0046, 0x000B, 0x00D7, 0x0080, 0x0081,
+                0x0049
             ]
         );
     }

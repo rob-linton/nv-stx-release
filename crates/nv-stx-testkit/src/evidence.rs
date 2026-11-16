@@ -648,6 +648,29 @@ pub fn hardware_label_errors(r: &RunRecord) -> Vec<String> {
     e
 }
 
+/// WP-D4-02 task 4: the `dev_limitations` a record's target makes mandatory. A `development` mode needs
+/// `development-mode`, and a development-only DOCA (the version, also inside a package version such as
+/// `1-3.5.0098-…`) needs its `doca-…-dev-only` label. `validate` refuses a record that lacks one, and `runner::assemble`
+/// adds them, so a runner-built record always carries the labels its own target implies.
+pub fn required_dev_limitations(t: Option<&TargetProfile>) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    let Some(t) = t else { return v };
+    if t.mode.as_deref() == Some("development") {
+        v.push("development-mode");
+    }
+    if let Some(d) = t.doca.as_deref() {
+        for (ver, label) in [
+            ("3.5.0098", "doca-3.5.0098-dev-only"),
+            ("3.0.0058", "doca-3.0.0058-dev-only"),
+        ] {
+            if d.contains(ver) {
+                v.push(label);
+            }
+        }
+    }
+    v
+}
+
 /// The generic-host evidence rules (SEAM-01 §3.22; D35.3, D35.4).
 ///
 /// A record at a generic-host level states the host it ran on, and a card record never carries generic-host facts,
@@ -786,6 +809,14 @@ pub fn validate(r: &RunRecord) -> Verdict {
     }
     for m in multi_node_topology_errors(r) {
         err(m);
+    }
+    // WP-D4-02 task 4: the labels the target makes mandatory
+    for d in required_dev_limitations(r.target.as_ref()) {
+        if !r.dev_limitations.iter().any(|x| x == d) {
+            err(format!(
+                "the target makes `{d}` mandatory but dev_limitations lacks it (WP-D4-02)"
+            ));
+        }
     }
 
     // A committed record carries no secrets (CPD §6 L267).
@@ -1005,9 +1036,168 @@ pub fn statistics_eligible(r: &RunRecord) -> bool {
         && validate(r).is_valid()
 }
 
+/// The registered `dev_limitations` that mark development-only evidence (WP-D4-02 task 4): a development-mode card, an
+/// unsigned development or debug build, a development-only DOCA, development KMS custody. A record carrying any of them
+/// never stands for a production-gate CT.
+pub const DEVELOPMENT_ONLY: &[&str] = &[
+    "development-mode",
+    "unsigned-development",
+    "debug-build",
+    "doca-3.0.0058-dev-only",
+    "doca-3.5.0098-dev-only",
+    "kms-custody-colocated-dev",
+];
+
+/// WP-D4-02 task 4 (D24 release gate): why a record may not stand for a production-gate CT; empty when it may. A
+/// production-gate CT needs card evidence (`real-card` or `multi-card`, never generic-host, SEAM-01 §3.22) for a CT
+/// (never a qualification record, INV-WS-48), from a target recorded in `production` mode, with no development-only
+/// dev limitation. A missing mode is unproven, so it is refused (fail closed). This is in addition to `validate` and
+/// `satisfies`, which still decide validity, outcome and the card count.
+pub fn production_gate_errors(r: &RunRecord) -> Vec<String> {
+    let mut e = Vec::new();
+    if !matches!(r.level, Level::RealCard | Level::MultiCard) {
+        e.push(format!(
+            "level {:?}: a production-gate CT needs real-card or multi-card evidence",
+            r.level
+        ));
+    }
+    if r.purpose != Purpose::Ct {
+        e.push("a qualification record never stands for a CT (INV-WS-48)".to_owned());
+    }
+    match r.target.as_ref().and_then(|t| t.mode.as_deref()) {
+        Some("production") => {}
+        Some(m) => e.push(format!("target mode `{m}`, not production")),
+        None => e.push("no target mode recorded: production mode is unproven".to_owned()),
+    }
+    for d in &r.dev_limitations {
+        if DEVELOPMENT_ONLY.contains(&d.as_str()) {
+            e.push(format!(
+                "dev limitation `{d}` marks development-only evidence"
+            ));
+        }
+    }
+    e
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WP-D4-02 task 4 DENY: a development-mode target without `development-mode`, and a dev-only DOCA (bare or inside
+    /// a package version) without its label, are invalid records.
+    #[test]
+    fn required_dev_limitations_deny_a_missing_label() {
+        let mut m = valid();
+        m["dev_limitations"] = json!(["single-card", "doca-3.5.0098-dev-only"]);
+        assert!(
+            verdict(&m)
+                .errors
+                .iter()
+                .any(|e| e.contains("`development-mode` mandatory")),
+            "{:?}",
+            verdict(&m).errors
+        );
+        for doca in ["3.5.0098", "1-3.5.0098-1.26.07.0.7.7.bf.4.16.0.14075"] {
+            let mut d = valid();
+            d["target"]["doca"] = json!(doca);
+            d["dev_limitations"] = json!(["single-card", "development-mode"]);
+            assert!(
+                verdict(&d)
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("`doca-3.5.0098-dev-only` mandatory")),
+                "{doca}: {:?}",
+                verdict(&d).errors
+            );
+        }
+        let mut o = valid();
+        o["target"]["doca"] = json!("3.0.0058");
+        assert!(
+            verdict(&o)
+                .errors
+                .iter()
+                .any(|e| e.contains("doca-3.0.0058-dev-only"))
+        );
+    }
+
+    /// WP-D4-02 task 4 ALLOW: the committed valid fixture carries every label its target implies, and a target
+    /// with no mode and no DOCA requires none.
+    #[test]
+    fn required_dev_limitations_allow_a_labelled_record() {
+        assert!(
+            verdict(&valid()).is_valid(),
+            "{:?}",
+            verdict(&valid()).errors
+        );
+        let p = parse(&valid()).unwrap();
+        assert_eq!(
+            required_dev_limitations(p.target.as_ref()),
+            ["development-mode", "doca-3.5.0098-dev-only"]
+        );
+        assert!(required_dev_limitations(None).is_empty());
+        assert!(required_dev_limitations(Some(&TargetProfile::default())).is_empty());
+    }
+
+    /// WP-D4-02 task 4 ALLOW: a production-mode card record without a development-only limitation stands for a
+    /// production-gate CT (and the development-only list is registered vocabulary, so no entry is a typo).
+    #[test]
+    fn production_gate_allow_a_production_card_record() {
+        for d in DEVELOPMENT_ONLY {
+            assert!(DEV_LIMITATIONS.contains(d), "{d} is not registered");
+        }
+        let mut r = valid();
+        r["target"]["mode"] = json!("production");
+        r["target"]["doca"] = json!("3.9.0"); // a release DOCA: no dev-only label applies
+        r["dev_limitations"] = json!(["single-card"]);
+        assert!(verdict(&r).is_valid(), "{:?}", verdict(&r).errors);
+        assert_eq!(
+            production_gate_errors(&parse(&r).unwrap()),
+            Vec::<String>::new()
+        );
+    }
+
+    /// WP-D4-02 task 4 DENY: a development-mode target, a missing mode, each development-only limitation, a
+    /// generic-host record and a qualification record are each refused for a production-gate CT; the committed
+    /// valid fixture (a development-mode fsp01 record) is refused too.
+    #[test]
+    fn production_gate_deny_development_and_unproven_records() {
+        let fixture = parse(&valid()).unwrap();
+        assert!(
+            production_gate_errors(&fixture)
+                .iter()
+                .any(|e| e.contains("target mode `development`")),
+            "{:?}",
+            production_gate_errors(&fixture)
+        );
+        let mut base = valid();
+        base["target"]["mode"] = json!("production");
+        base["dev_limitations"] = json!(["single-card"]);
+        let mut none = base.clone();
+        none["target"].as_object_mut().unwrap().remove("mode");
+        assert!(production_gate_errors(&parse(&none).unwrap())[0].contains("unproven"));
+        for d in DEVELOPMENT_ONLY {
+            let mut r = base.clone();
+            r["dev_limitations"] = json!(["single-card", d]);
+            let e = production_gate_errors(&parse(&r).unwrap());
+            assert!(e.len() == 1 && e[0].contains(d), "{d}: {e:?}");
+        }
+        let mut q = base.clone();
+        q["purpose"] = json!("qualification");
+        q["qualifies"] = json!(["WP-D4-02"]);
+        q["ct_ids"] = json!([]);
+        assert!(
+            production_gate_errors(&parse(&q).unwrap())
+                .iter()
+                .any(|e| e.contains("INV-WS-48"))
+        );
+        let mut g = base.clone();
+        g["level"] = json!("generic-host");
+        assert!(
+            production_gate_errors(&parse(&g).unwrap())
+                .iter()
+                .any(|e| e.contains("real-card or multi-card"))
+        );
+    }
     use serde_json::{Value, json};
     use std::path::Path;
 
@@ -1594,7 +1784,8 @@ mod tests {
     fn multi_card_record() -> Value {
         let mut m = valid();
         m["level"] = json!("multi-card");
-        m["dev_limitations"] = json!(["doca-3.5.0098-dev-only"]);
+        // the fixture's development-mode target and dev-only DOCA make both labels mandatory (WP-D4-02 task 4)
+        m["dev_limitations"] = json!(["doca-3.5.0098-dev-only", "development-mode"]);
         let mut node = m["topology"][0].clone();
         let mut t = m["target"].clone();
         t["node_id"] = json!("nd_a");
