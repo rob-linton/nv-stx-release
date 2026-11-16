@@ -1011,6 +1011,7 @@ pub fn build(inp: &Inputs<'_>, probes: &ProbeSet) -> Result<Built, String> {
             card: inp.card.to_owned(),
             role: ROLE.to_owned(),
             fabric: None,
+            ..Default::default()
         }],
         health_pre,
         health_post,

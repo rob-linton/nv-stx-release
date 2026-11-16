@@ -24,7 +24,8 @@ generic = []
 # `cfg(test)`), `xtask dist` refuses it in every artifact graph (`[mint.dev-only]` key and `forbidden_feature`), and
 # `src/main.rs` refuses it in a release build (`compile_error!` without debug_assertions). Without it both flags are a
 # usage error (exit 64). WP-D0-05 PR-1 adds `--state-root <dir>` (the node identity's directory instead of
-# /var/lib/nv-stx/agent) under the same seals.
+# /var/lib/nv-stx/agent) under the same seals, and B2 adds `--bed-storage-token-file <path>` (the bed launcher's 0600
+# storage instance-token file, held on the storage SCC handle; refused when the storage account is installed).
 bed-probe-root = []
 # Per SEAM-17 §3.18.6 (OD-MGT-21 (a); WP-D1-11): DEVELOPMENT-ONLY. Compiles the card's armed-failpoint registry, so
 # `dev.faults.arm` arms a fault (in memory) instead of answering `unsupported_feature`. Off by default, in neither

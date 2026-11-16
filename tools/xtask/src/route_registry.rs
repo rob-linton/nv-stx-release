@@ -44,6 +44,13 @@ const AUTH_ENTRY: (&str, &str) = ("POST", "/v1/auth/sessions");
 /// The routes a service caller reaches by its `svc` leaf over mutual TLS, never with a session (SEAM-13 §3.13.1; SEAM-17
 /// §3.21.3 the KMS relay hop): their OpenAPI `security` is `serviceClient`.
 const SERVICE_CLIENT: [(&str, &str); 1] = [("POST", "/v1/system/kms/admin-requests")];
+/// Rows whose action is another row's (operation, the operation whose `mgmt:` action it takes): one permission for two
+/// views of the same data. S4.21: the racks stream is authorized by the snapshot's read action, so a role that may read
+/// the snapshot may follow it and no second grant can split them. Mirrored in `nv-stx-mgmt-api`'s `route` test.
+pub(crate) const SHARED_ACTIONS: [(&str, &str); 1] = [(
+    "namespaces.observability.racks.stream",
+    "namespaces.observability.racks.read",
+)];
 /// The recovery family (SEAM-17 §3.19): exactly the `recovery` class's paths.
 const RECOVERY_PREFIX: &str = "/v1/recovery";
 /// The recovery socket's two pre-authentication `POST`s.
@@ -437,8 +444,15 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
                 row.path_template
             ));
         }
-        if row.action.fixed != format!("mgmt:{op}") {
-            err(format!("action {} is not mgmt:{op}", row.action.fixed));
+        let action_op = SHARED_ACTIONS
+            .iter()
+            .find(|(o, _)| *o == op)
+            .map_or(op, |(_, shared)| *shared);
+        if row.action.fixed != format!("mgmt:{action_op}") {
+            err(format!(
+                "action {} is not mgmt:{action_op}",
+                row.action.fixed
+            ));
         }
         // WP-M0-07 task 7: the role column names only roles the host knows, each once
         for (i, r) in row.roles.iter().enumerate() {
@@ -1361,6 +1375,23 @@ mod tests {
         assert!(e.contains("schema NoSuchView is not in"), "{e}");
         let e = errs(&[row("me.get", "GET", "/v1/me").replace("mgmt:me.get", "mgmt:me.put")]);
         assert!(e.contains("action mgmt:me.put is not mgmt:me.get"), "{e}");
+    }
+
+    /// S4.21 DENY: a shared-action row must take exactly the listed operation's action, never its own or a third.
+    /// ALLOW: the listed one.
+    #[test]
+    fn a_shared_action_row_takes_only_the_listed_action() {
+        let (op, shared) = SHARED_ACTIONS[0];
+        let base = row("me.get", "GET", "/v1/me").replace("me.get", op);
+        let e = errs(std::slice::from_ref(&base));
+        assert!(
+            e.contains(&format!("action mgmt:{op} is not mgmt:{shared}")),
+            "{e}"
+        );
+        let e = errs(&[base.replace(&format!("mgmt:{op}"), "mgmt:me.put")]);
+        assert!(e.contains(&format!("is not mgmt:{shared}")), "{e}");
+        let e = errs(&[base.replace(&format!("mgmt:{op}"), &format!("mgmt:{shared}"))]);
+        assert!(!e.contains("action mgmt:"), "{e}");
     }
 
     /// WP-M0-07 task 7. DENY: a role the host does not know, and a role listed twice. PRESERVE: no role at all.

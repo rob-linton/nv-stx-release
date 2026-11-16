@@ -868,6 +868,13 @@ impl Flat {
                     f.u(&format!("{p}revocation_floor"), x.revocation_floor);
                     f.e(&format!("{p}mode"), x.mode);
                 }
+                Some(Details::ExtInstallationInstalled(x)) => {
+                    let p = f.m("details.ext_installation_installed");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.s(&format!("{p}code"), &x.code);
+                }
                 Some(Details::ExtInstallationFailed(x)) => {
                     let p = f.m("details.ext_installation_failed");
                     f.s(&format!("{p}instance"), &x.instance);
