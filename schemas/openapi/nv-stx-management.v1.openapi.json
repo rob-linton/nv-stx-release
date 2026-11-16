@@ -861,6 +861,59 @@
         "required": ["namespace_id", "encryption_default", "revision"],
         "type": "object"
       },
+      "NodeCapabilities": {
+        "additionalProperties": false,
+        "description": "GET /v1/system/nodes/{node_id}/capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): nv-stx-mgmt-api `node::NodeCapabilities`. production_reentry is exactly the local development view's reentry_requirements (SEAM-17 §3.18.3, one source: nv_stx_config::devmode::reentry_states): the four requirements with met or pending once the node has entered development, [] for a node that never did",
+        "properties": {
+          "development": {
+            "additionalProperties": false,
+            "properties": {
+              "development_epoch": { "pattern": "^[1-9][0-9]*$", "type": "string" },
+              "mode": {
+                "enum": [
+                  "production",
+                  "entering_development",
+                  "development",
+                  "disabling",
+                  "production_ineligible"
+                ],
+                "type": "string"
+              }
+            },
+            "required": ["mode", "development_epoch"],
+            "type": "object"
+          },
+          "integrations": {
+            "description": "SEAM-26 §3.12 integrations[]. Empty while no NVIDIA integration provider is hostable; entries arrive with the first nvi-* integration provider, in the SEAM-26 §3.12 facet shape",
+            "items": {},
+            "type": "array"
+          },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "production_reentry": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "requirement": {
+                  "enum": [
+                    "verified_core_restored",
+                    "unsigned_artifacts_removed",
+                    "credentials_rotated",
+                    "fresh_admission"
+                  ],
+                  "type": "string"
+                },
+                "state": { "enum": ["met", "pending"], "type": "string" }
+              },
+              "required": ["requirement", "state"],
+              "type": "object"
+            },
+            "maxItems": 4,
+            "type": "array"
+          }
+        },
+        "required": ["node_id", "development", "production_reentry", "integrations"],
+        "type": "object"
+      },
       "NodeConfigApplied": {
         "additionalProperties": false,
         "description": "POST /v1/system/config/apply's answer (S1.6 part 3): nv-stx-mgmt-api `config::ConfigApplied`. generation is the applied document's ConfigGeneration (from \"1\") as a canonical decimal string; services the roles the document names, in document order",
@@ -3757,6 +3810,49 @@
         }
       ]
     },
+    "/v1/namespaces/{namespace_id}/observability/racks/stream": {
+      "get": {
+        "operationId": "namespaces.observability.racks.stream",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The namespace's racks-stream.v1 event stream (text/event-stream)"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The namespace's reliable 1 Hz rack views as server-sent events (S4.21; SEAM-18 §3.21 racks-stream.v1, [PROPOSED] event types), text/event-stream. Authorization is the snapshot's: cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt), storage's internal.auz.evaluate for the snapshot's read action mgmt:namespaces.observability.racks.read on [the caller's home tenant, the path's namespace] once per connection, CP-020 asked only on its explicit allow; a concealed namespace is the 404 of an unknown one; a cursor is never authorization. The first event is hello {schema nvstx.racks.stream.v1, baseline_epoch, scope, retained, period_ms 1000}; then every closed interval as id <cursor resuming after it>, event baseline, data the view (the ring's start as catch-up without Last-Event-ID, the entries after it with one). An expired, foreign or garbled Last-Event-ID gets event reset {reason, new_baseline_epoch, snapshot_required true} and the stream ends (take a new snapshot). ': ka' after 15 s without events. The stream ends after at most 300 s (reconnect with Last-Event-ID), on a write error, and when CP-020 stops answering (no gap event: the client reconnects, and its cursor resumes or resets). At most 8 streams per agent; another is 503 ERR_RESERVE_EXHAUSTED. 503 EXT_PROVIDER_UNAVAILABLE when CP-020's management session is down at connect. No query parameters or body are read",
+        "x-nv-stx-action": "mgmt:namespaces.observability.racks.read",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
     "/v1/namespaces/{namespace_id}/role-binding-revocations": {
       "parameters": [
         {
@@ -4664,6 +4760,42 @@
         "security": [{ "session": [] }],
         "summary": "This node's view (SEAM-17 §3.12 node routes, self only; S1.6 S6-R7 trimmed v1): core build, platform facts, development mode, roles and links. Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route",
         "x-nv-stx-action": "mgmt:system.nodes.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin", "node.operator", "node.read-only"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/nodes/{node_id}/capabilities": {
+      "get": {
+        "operationId": "system.nodes.capabilities.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeCapabilities" } }
+            },
+            "description": "The node's capabilities"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): the development mode and epoch, the production re-entry requirements (fresh_admission when the mode is production_ineligible, else none) and the NVIDIA integrations (none: no integration provider is hostable). Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no packages store is 503, never an empty list. No ETag",
+        "x-nv-stx-action": "mgmt:system.nodes.capabilities.get",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,

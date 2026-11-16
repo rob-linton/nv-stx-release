@@ -118,6 +118,11 @@
 //! - **The floor at create**: a release whose manifest `security_version` is below the highest floor in scope
 //!   (floor-carrying records on the same instance, or whose staged package name equals the release's) is refused
 //!   `DEP_ROLLBACK_REFUSED`; equal to the floor is admitted. The exact revoked digest stays `DEP_ARTIFACT_REVOKED`.
+//! - **A failed write or `fdatasync`** of a route's batch (create in either form, provider or plugin; update, removal,
+//!   revoke) may have left it durable: `ERR_OUTCOME_UNKNOWN` with `reconcile` `{kind: idempotency, id: <the key's
+//!   fingerprint>}` (SEAM-20 INV-ERR-13; nv-stx's ruling (c)), never the key. Every one of these routes requires the
+//!   key and journals it in the batch, so a replay with the same key answers the stored outcome and journals nothing,
+//!   after a restart too. The view writes nothing, so it never raises it.
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -133,7 +138,8 @@ use nv_stx_config::installation_record::{
 };
 use nv_stx_config::provider_run;
 use nv_stx_config::staged_artifact::StagedArtifactRecord;
-use nv_stx_errors::{ErrorCode, dep, err, ext, mgt, registry};
+use nv_stx_errors::map::problem::ProblemReconcile;
+use nv_stx_errors::{ErrorCode, dep, err, ext, idempotency, mgt, registry};
 use nv_stx_journal::frame::Frame;
 use nv_stx_mgmt_api::config::DesiredGeneration;
 use nv_stx_mgmt_api::installation::{
@@ -388,6 +394,10 @@ pub(crate) async fn create(
     body: &[u8],
 ) -> Answer {
     let refuse = |r: Refusal| Answer::Refused(r);
+    // SEAM-20 INV-ERR-13: the key's fingerprint, the reconcile identity of an unknown outcome, taken at intake
+    let Some(fp) = key_fingerprint(key) else {
+        return refuse(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID));
+    };
     let Ok(req) = serde_json::from_slice::<InstallationCreate>(body) else {
         return refuse(Refusal::problem(mgt::MGT_FIELD_INVALID));
     };
@@ -415,7 +425,7 @@ pub(crate) async fn create(
             artifact: req.release.artifact_digest,
             expected: req.expected_generation.get(),
         };
-        return create_plugin(p, &ask, kind);
+        return create_plugin(p, &ask, kind, &fp);
     };
     // S2.7 3e B1: a plugin release takes no target_instance (it is never a hosted provider's)
     if kind == Some(ArtifactKind::Plugin) {
@@ -464,7 +474,7 @@ pub(crate) async fn create(
         }
         // the store step's only MGT_FIELD_INVALID is the release's kind (kind_refusal): name the member
         Err(code) if code == mgt::MGT_FIELD_INVALID => refuse(Refusal::field(kind_field(kind))),
-        Err(code) => refuse(Refusal::problem(code)),
+        Err(code) => refuse(store_refusal(code, &fp)),
     }
 }
 
@@ -505,6 +515,29 @@ const fn kind_refusal(kind: ArtifactKind) -> Option<ErrorCode> {
         | ArtifactKind::NativeDependency
         | ArtifactKind::ThirdPartyRuntime
         | ArtifactKind::Profile => Some(mgt::MGT_FIELD_INVALID),
+    }
+}
+
+/// The 8-byte fingerprint of the request's `Idempotency-Key` (SEAM-20 §3.22 `ReconcileRef::Idempotency`), computed
+/// once at intake with the shared helper. `None` for a key `idempotency::valid_key` refuses, which the route then
+/// answers `ERR_IDEMPOTENCY_KEY_INVALID` before anything runs (never reached after `idempotency_key`'s own check).
+fn key_fingerprint(key: &str) -> Option<[u8; 8]> {
+    idempotency::key_fingerprint_input(key.as_bytes())
+        .map(|input| idempotency::key_fingerprint(&nv_stx_package::sha256(&input)))
+}
+
+/// A store step's refusal. Rule (SEAM-20 INV-ERR-13): `ERR_OUTCOME_UNKNOWN` (the batch's write or `fdatasync` failed,
+/// so it may be durable) carries the idempotency reference of the request's key `fp`, never the key itself; the client
+/// reconciles by replaying the same key. Every other code is its plain problem.
+fn store_refusal(code: ErrorCode, fp: &[u8; 8]) -> Refusal {
+    if code == err::ERR_OUTCOME_UNKNOWN {
+        tracing::warn!(
+            idem_fp = %ProblemReconcile::idempotency(fp).id,
+            "installations: the batch's outcome is unknown; reconcile by replaying the same key"
+        );
+        Refusal::outcome_unknown(ProblemReconcile::idempotency(fp))
+    } else {
+        Refusal::problem(code)
     }
 }
 
@@ -795,8 +828,14 @@ struct PluginAsk<'a> {
 /// record in one batch, and the answer is `201` with state `installed`, no `target_instance`, and the installation's
 /// path as its `Location`. The worker then queues the helper's `InstallRelease` only ([`run_plugin`]): never
 /// `ActivateGeneration`, never a provider unit. `kind` is the staged release's, read by [`create`] (`None` when not
-/// staged: the store step answers that).
-fn create_plugin(p: &Arc<PackageHost>, a: &PluginAsk<'_>, kind: Option<ArtifactKind>) -> Answer {
+/// staged: the store step answers that). `fp` is the key's fingerprint [`create`] took at intake: a failed write or
+/// `fdatasync` of the batch answers [`store_refusal`]'s outcome-unknown problem with it (SEAM-20 INV-ERR-13).
+fn create_plugin(
+    p: &Arc<PackageHost>,
+    a: &PluginAsk<'_>,
+    kind: Option<ArtifactKind>,
+    fp: &[u8; 8],
+) -> Answer {
     let refuse = |r: Refusal| Answer::Refused(r);
     match p.install_txn(|t| accept_plugin(p, t, a)) {
         Ok(Accepted::Replay(first)) => match first_answer(&first, Some(STATE_INSTALLED)) {
@@ -813,7 +852,7 @@ fn create_plugin(p: &Arc<PackageHost>, a: &PluginAsk<'_>, kind: Option<ArtifactK
             }
         }
         Err(code) if code == mgt::MGT_FIELD_INVALID => refuse(Refusal::field(kind_field(kind))),
-        Err(code) => refuse(Refusal::problem(code)),
+        Err(code) => refuse(store_refusal(code, fp)),
     }
 }
 
@@ -1021,6 +1060,10 @@ enum Patched {
 /// 2. under one hold of the store and the journal ([`accept_update`]).
 fn update_installation(p: &Arc<PackageHost>, a: &PatchAsk<'_>, body: &[u8]) -> Answer {
     let refuse = |r: Refusal| Answer::Refused(r);
+    // SEAM-20 INV-ERR-13: the key's fingerprint, the reconcile identity of an unknown outcome, taken at intake
+    let Some(fp) = key_fingerprint(a.key) else {
+        return refuse(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID));
+    };
     // SEAM-17 INV-MGT-09: a malformed ID answers as an unknown one
     let Ok(id) = InstallationId::parse_text(a.id) else {
         return refuse(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
@@ -1044,7 +1087,7 @@ fn update_installation(p: &Arc<PackageHost>, a: &PatchAsk<'_>, body: &[u8]) -> A
         }
         // the enable of a failed installation: its retry edge is not served (SEAM-16 owner ruling)
         Err(code) if code == err::ERR_UNSUPPORTED => refuse(unsupported("desired_state")),
-        Err(code) => refuse(Refusal::problem(code)),
+        Err(code) => refuse(store_refusal(code, &fp)),
     }
 }
 
@@ -1696,6 +1739,10 @@ async fn remove_route<S: AsyncRead + Unpin>(
         Ok(k) => k,
         Err(r) => return Answer::Refused(r),
     };
+    // SEAM-20 INV-ERR-13: the key's fingerprint, the reconcile identity of an unknown outcome, taken at intake
+    let Some(fp) = key_fingerprint(&key) else {
+        return Answer::Refused(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID));
+    };
     // the row's body is none: one sent is read (so the connection stays framed) and ignored
     if let Err(r) = read_body(s, &head, MAX_BODY_BYTES).await {
         return Answer::Refused(r);
@@ -1733,7 +1780,7 @@ async fn remove_route<S: AsyncRead + Unpin>(
             reconcile_after_append(p);
             Answer::Json(200, body)
         }
-        Err(code) => Answer::Refused(Refusal::problem(code)),
+        Err(code) => Answer::Refused(store_refusal(code, &fp)),
     }
 }
 
@@ -2193,6 +2240,10 @@ async fn revoke_route<S: AsyncRead + Unpin>(
         Ok(k) => k,
         Err(r) => return Answer::Refused(r),
     };
+    // SEAM-20 INV-ERR-13: the key's fingerprint, the reconcile identity of an unknown outcome, taken at intake
+    let Some(fp) = key_fingerprint(&key) else {
+        return Answer::Refused(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID));
+    };
     // the create's and the update's bounded body reader
     let body = match read_body(s, &head, MAX_BODY_BYTES).await {
         Ok(b) => b,
@@ -2233,7 +2284,7 @@ async fn revoke_route<S: AsyncRead + Unpin>(
             Answer::Located(202, body, location)
         }
         Ok(Revoked::Replay(body)) => Answer::Replayed(202, body),
-        Err(code) => Answer::Refused(Refusal::problem(code)),
+        Err(code) => Answer::Refused(store_refusal(code, &fp)),
     }
 }
 

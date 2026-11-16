@@ -1,6 +1,6 @@
 //! Rob q125 (14 November 2026; cargo feature `ec-provisional`): the PUT session's half of a body written as `m + 1`
 //! full copies under an EC layout. Every body the layout does not erasure-code (more than one stripe, a multipart part,
-//! a sealed or stream-lane session, a body under the cell size, fewer pools than `k + m`) is stored as `m + 1` copies
+//! a sealed or stream-lane session, a body under the cell size, fewer pools than `m + 2`) is stored as `m + 1` copies
 //! on `m + 1` distinct pools, so it survives the loss of `m` pools as a coded stripe does, and is never acknowledged as
 //! one copy. [`PutSession::set_copies`] takes the copy pools before any byte; every gathered batch is then written to
 //! every pool at once, each pool on its own writer threads ([`DynDriveIo`]), the same record (ID, representation,

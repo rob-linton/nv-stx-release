@@ -10,7 +10,13 @@
 //! 3. Two decisions: `s3:GetObject` on the source key, `s3:PutObject` on the destination key, each read, decided and
 //!    accepted on its own (SEAM-14 §3.10; MVP §7 L528 "evaluated separately"), and two authorities. (S4.7) The source
 //!    decision carries the folder ACL layer as a GetObject's does; its deny refuses the copy before anything moves.
+//!    (S4.7 folder ACL slice B) The destination decision carries it as a PutObject's does (`FILE_ADD_FILE` on the
+//!    parent for a new key, `FILE_WRITE_DATA` on the object for an overwrite), and its write is pinned to the
+//!    selection decided on (SEAM-08 `PutTarget.expected_head`); on `IO_SELECTION_MOVED` the destination is decided
+//!    and written once more, then refused 503.
 //! 4. The source's current version is resolved (C2), its bytes read under an `ObjectRead` token for that generation.
+//!    (S4.7 task 3, the M1 pin) A source decision that resolved `CREATOR OWNER` pins the generation it compared into
+//!    that ResolveRead; on `MD_SELECTION_MOVED` the source is decided and resolved once more, then refused 503.
 //! 5. The destination is written under an `ObjectStage` token and a fresh lb-minted generation, then committed with
 //!    the permit over the bytes read (their MD5 and SHA-256).
 //!
@@ -28,7 +34,7 @@ use nv_stx_kernel::authority::{
 };
 use nv_stx_kernel::ids;
 use nv_stx_locks::time::{MonotonicClock, QualifiedNow};
-use nv_stx_metadata::lb_adapter::{FolderChain, LbReadPlan};
+use nv_stx_metadata::lb_adapter::LbReadPlan;
 use nv_stx_rpc::exec::client::ResolvedHead;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_s3::adapter::{
@@ -148,12 +154,21 @@ impl<C: MonotonicClock> Pipeline<C> {
         // S4.7 (SEAM-14 §3.10 L3; pilot HIGH): the source side is a read of the source key, so the folder ACL layer
         // (FILE_READ_DATA) applies to it as to a GetObject, with the source key's own chain and nearest descriptor
         // under the same fail-closed rules; a Windows deny refuses the whole copy before anything is read or written.
-        // The destination write (PutObject, UploadPart) has no Windows layer
-        let read_side = op == S3OperationId::GetObject;
-        let (chain, too_long) = if read_side {
-            authz::folder_chain_of(key)
+        // (S4.7 folder ACL slice B) The CopyObject destination (PutObject) is decided as a PutObject is: FILE_ADD_FILE on
+        // its parent for a new key, FILE_WRITE_DATA on the object for an overwrite, and its write pinned to the
+        // selection decided on. An UploadPartCopy's part write (UploadPart) is decided as a PutObject of its key (the
+        // multipart ruling of the SEAM-14 owner; #2666 review L3), unpinned: a part publishes nothing
+        let access = match op {
+            S3OperationId::GetObject => Some(authz::WindowsAccess::Read),
+            S3OperationId::PutObject | S3OperationId::UploadPart => Some(authz::WindowsAccess::Put),
+            _ => None,
+        };
+        // S4.7 task 3: the source read reads the source key's current version (`copy_read`), so its owner is that one's;
+        // the destination write replaces its key's current version, so its owner is that one's
+        let (chain, too_long) = if access.is_some() {
+            authz::folder_ask_of(key, Ok::<_, core::convert::Infallible>(None))
         } else {
-            (FolderChain::default(), false)
+            (authz::FolderAsk::default(), false)
         };
         let parts = authz::DecideParts {
             endpoint: c.endpoint,
@@ -165,12 +180,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             restriction: c.restriction,
             version_selected: false,
             bypass_requested: false,
-            windows: read_side.then_some(authz::WindowsInputs {
-                chain: &chain,
+            windows: access.map(|access| authz::WindowsInputs {
+                ask: &chain,
                 too_long,
                 // a pre-epoch bound (never on a qualified clock) is 0, so no mapping is ever valid at it
                 lower_ms: u64::try_from(c.now.lower().as_millis()).unwrap_or(0),
                 upper_ms: u64::try_from(c.now.upper().as_millis()).unwrap_or(0),
+                access,
             }),
         };
         // SEAM-14 INV-AUZ-21: each side is read, decided and accepted on its own, in the endpoint's namespace
@@ -219,10 +235,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             .await?;
         refuse_encrypted(&src, &dst)?;
         // the source version, pinned from metadata alone (a miss is NoSuchKey with no EXEC session, as a HEAD's)
-        let plan = self
-            .copy_source_plan(&c, &src)
-            .await
-            .map_err(at(Stage::Relay))?;
+        let (src, plan) = self.pinned_source(&c, src).await?;
+        refuse_encrypted(&src, &dst)?;
         // the pilot gathers the source whole: one over the limit is 501 (CopyObject's own 5 GiB, OD-S3-20, is above it)
         if plan.logical_length > COPY_LIMIT {
             return Err((S3Error::code(err::ERR_UNSUPPORTED), Stage::Relay));
@@ -239,12 +253,43 @@ impl<C: MonotonicClock> Pipeline<C> {
         // the COPY metadata directive (SEAM-07 §3.16, the only one served) gives the destination the source version's
         // Content-Type and user metadata, read from the same pinned plan as its bytes; S4.6: and, under the default COPY
         // tagging directive (the only one served), the source version's tag set
+        // (S4.7 folder ACL slice B: built again for a second, re-decided write)
         let metadata =
-            PutMetadata::from_stored(&plan.content_type, &plan.user_metadata, &plan.tags);
-        let committed = self
-            .copy_write(&exec, &c, &dst, (dst_bucket, dst_key), &bytes, metadata)
+            || PutMetadata::from_stored(&plan.content_type, &plan.user_metadata, &plan.tags);
+        let committed = match self
+            .copy_write(&exec, &c, &dst, (dst_bucket, dst_key), &bytes, metadata())
             .await
-            .map_err(at(Stage::Relay))?;
+        {
+            // S4.7 folder ACL slice B (nv-stx's SEAM-05 ruling of 16 November 2026): storage's W6 transaction found the
+            // destination's head moved off the selection its decision was made on (nothing published). The bytes are
+            // held, so the destination is decided once more on a fresh read and written once more, pinned anew (a new
+            // generation); a refusal there, or a second move (503 by its kind, never 412), is the answer
+            Err(e)
+                if dst.decided.evaluated_selection.is_some()
+                    && e.error().code() == io::IO_SELECTION_MOVED =>
+            {
+                // SEAM-18 INV-TEL-10: the code only, never the key, principal or generation
+                tracing::info!(
+                    err.code = io::IO_SELECTION_MOVED.name(),
+                    "a pinned copy destination found the head moved; decided and written once more"
+                );
+                let again =
+                    Box::pin(self.copy_side(&c, S3OperationId::PutObject, dst_bucket, dst_key))
+                        .await?;
+                refuse_encrypted(&src, &again)?;
+                Box::pin(self.copy_write(
+                    &exec,
+                    &c,
+                    &again,
+                    (dst_bucket, dst_key),
+                    &bytes,
+                    metadata(),
+                ))
+                .await
+                .map_err(at(Stage::Relay))?
+            }
+            other => other.map_err(at(Stage::Relay))?,
+        };
         // the head's qualified time (`Copy::now`); the stored time is storage's, at most this request's duration apart
         let now = last_modified_ms(&c.now);
         let version = (!committed.public_version_id.is_empty())
@@ -286,10 +331,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             .copy_side(&c, S3OperationId::UploadPart, dst_bucket, dst_key)
             .await?;
         refuse_encrypted(&src, &dst)?;
-        let plan = self
-            .copy_source_plan(&c, &src)
-            .await
-            .map_err(at(Stage::Relay))?;
+        let (src, plan) = self.pinned_source(&c, src).await?;
+        refuse_encrypted(&src, &dst)?;
         let total = plan.logical_length;
         // per SEAM-07 §3.11, the source condition is checked against the version pinned, before any transfer
         if pc.if_match.as_ref().is_some_and(|m| !m.matches(&plan.etag)) {
@@ -431,6 +474,41 @@ impl<C: MonotonicClock> Pipeline<C> {
             policy_guards: side.decided.accepted.guard_bytes().to_vec(),
             digest_alg: nv_stx_rpc::exec::DIGEST_SHA256,
         })
+    }
+
+    /// (S4.7 task 3, the M1 pin) [`Self::copy_source_plan`] under `src`'s decision; when that decision resolved
+    /// `CREATOR OWNER` on the source's current version and CP-019 found the head moved since (`MD_SELECTION_MOVED`,
+    /// nothing served), the source side is read, decided and resolved once more (never an unpinned read), and a second
+    /// move is the answer (SlowDown 503 by its kind). Returns the side the plan was resolved under.
+    async fn pinned_source(
+        &self,
+        c: &Copy<'_, '_>,
+        src: Side,
+    ) -> Result<(Side, LbReadPlan), Failed> {
+        match self.copy_source_plan(c, &src).await {
+            Err(e)
+                if src.decided.evaluated_selection.is_some()
+                    && e.error().code() == nv_stx_errors::md::MD_SELECTION_MOVED =>
+            {
+                // SEAM-18 INV-TEL-10: the code only, never the key, principal or generation
+                tracing::info!(
+                    err.code = nv_stx_errors::md::MD_SELECTION_MOVED.name(),
+                    "a pinned copy source found the version moved; decided and resolved once more"
+                );
+                let again = Box::pin(self.copy_side(
+                    c,
+                    S3OperationId::GetObject,
+                    &c.source.bucket,
+                    &c.source.key,
+                ))
+                .await?;
+                let plan = Box::pin(self.copy_source_plan(c, &again))
+                    .await
+                    .map_err(at(Stage::Relay))?;
+                Ok((again, plan))
+            }
+            other => other.map(|p| (src, p)).map_err(at(Stage::Relay)),
+        }
     }
 
     /// The source's current version (C2), refused unless it is a released object version (the caller bounds what it
@@ -616,6 +694,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             (Some(generation), None),
             range,
         )?;
+        // S4.7 folder ACL slice B: the destination decided under a folder is written pinned to its selection
         let mut put = exec
             .begin_put(
                 &eh,
@@ -625,6 +704,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 len,
                 *generation.as_bytes(),
                 metadata,
+                dst.decided.evaluated_selection,
             )
             .await
             .map_err(exec_err)?;
