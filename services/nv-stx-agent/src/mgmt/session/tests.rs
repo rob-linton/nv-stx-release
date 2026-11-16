@@ -25,6 +25,9 @@ use crate::bootstrap_store::Journal;
 use crate::journal::store::Store;
 use crate::mgmt::local;
 
+// S1.6 part 3: POST /v1/system/config/apply and what GET /v1/system/config and its export show after it
+mod config_apply;
+
 /// S1.18 step 6: the cluster session check of `agent.mgmt.cluster` against a stand-in storage SCC role.
 mod cluster;
 /// S1.6 task 5 group 1: node reservations, the agent's log and the event stream (SEAM-17 owner rulings G1-R1..R9).
@@ -991,8 +994,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 62 = S2.2 task 7b's native-dependency service-upgrade plan, view and start (59 + 3)
     // 63 = S4.2 C2's GET B/version-counts (62 + 1)
     // 64 = S5.5 slice 2's LocalOnly POST /v1/system/console-bindings/{binding_id}/credentials/renew (63 + 1)
-    // 65 = GET /v1/system/plugin-installations, the installation list (64 + 1)
-    assert_eq!(ops.len(), 65, "the routes this host serves: {ops:?}");
+    // 65 = S1.6 part 3's POST /v1/system/config/apply (64 + 1)
+    // 66 = GET /v1/system/plugin-installations, the installation list (65 + 1)
+    assert_eq!(ops.len(), 66, "the routes this host serves: {ops:?}");
     // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
     // five; task 7b serves three)
     assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");

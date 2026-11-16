@@ -140,9 +140,14 @@ pub(crate) async fn http(
         let Some(c) = p.channel_config() else {
             return refusal(request_id, err::ERR_DEPENDENCY_UNAVAILABLE);
         };
-        let answer =
-            crate::mgmt::session::config_view(c.node, c.footprint.as_ref(), p.devmode(), Some(p))
-                .await;
+        let answer = crate::mgmt::session::config_view(
+            c.node,
+            c.footprint.as_ref(),
+            p.devmode(),
+            Some(p),
+            c.desired.as_deref(),
+        )
+        .await;
         return response(request_id, answer);
     }
     let Some(owner) = delegate_principal(binding) else {

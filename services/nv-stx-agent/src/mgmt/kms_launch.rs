@@ -226,6 +226,9 @@ pub(crate) struct KmsLauncher {
     pub(crate) units: Arc<dyn UnitState>,
     pub(crate) node: NodeId,
     pub(crate) epoch: EpochSource,
+    /// S1.6 part 3: where the role's effective configuration is written before each launch
+    /// (`super::desired_config::RoleConfig::install`); `None` writes nothing (the launch as before S1.6 part 3).
+    pub(crate) config: Option<super::desired_config::RoleConfig>,
 }
 
 /// The kms role's fold: its last record and its standing `active` record.
@@ -315,6 +318,13 @@ impl KmsLauncher {
     pub(crate) fn launch(&self, seq: u64, artifact: ArtifactDigest) -> Launched {
         // until the helper says this launch ran, no role is managed
         self.scc.release();
+        // S1.6 part 3 (SEAM-19 §3.10): the role's configuration for this release is in place before the launch; a
+        // role never starts on a configuration it was not given, so a failed write launches nothing
+        if let Some(c) = &self.config
+            && let Err(why) = c.install(KMS_ROLE, &artifact)
+        {
+            return self.not_held(why);
+        }
         let token = match InstanceToken::generate() {
             Ok(t) => t,
             Err(e) => return self.not_held(format!("no instance token: {e}")),
