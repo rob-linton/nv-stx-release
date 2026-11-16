@@ -156,6 +156,18 @@ first_stage = "DEV-0"
 meaning = "Lock-enabled CreateBucket (BucketTarget.object_lock_enabled, tag 7) and bucket ops 8/9 PUT_LOCK_CONFIG / GET_LOCK_CONFIG (S4.6 Object Lock slice 2)"
 
 [[feature]]
+bit = 24
+name = "meta.resolve-pin"
+first_stage = "DEV-0"
+meaning = "C2 ResolveReadRequest field 8 expected_generation, refused MD_SELECTION_MOVED on a moved head; nv-stx-lb uses a ReadPolicyState caller_is_owner only when it can pin it (S4.7 task 3)"
+
+[[feature]]
+bit = 25
+name = "exec.put-pin"
+first_stage = "DEV-0"
+meaning = "EXEC PutTarget oneof expected_head (fields 9 expected_generation, 10 expected_none): storage publishes only while the key's head selects that version or nothing (SEAM-05 G3 HeadIs, in the W6 transaction), else IO_SELECTION_MOVED; nv-stx-lb refuses a folder decision that needs a pin without it (S4.7 folder ACL slice B). The same pin rides CompleteTarget oneof expected_head (fields 7, 8): storage honours expected_head on PutTarget AND CompleteTarget; a storage advertising 25 honours both (they ship together)"
+
+[[feature]]
 bit = 64
 name = "conf.ext-context"
 first_stage = "C1 (reserved)"
