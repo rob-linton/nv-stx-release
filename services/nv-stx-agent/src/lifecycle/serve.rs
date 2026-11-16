@@ -926,6 +926,29 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         );
         std::sync::Arc::new(relay)
     });
+    // WP-D3-14 task 5: the officer unseal-share end writes a share only to a peer running as the KMS unit account
+    // (SEAM-22 INV-KMS-13), its uid resolved here from /etc/passwd; unresolved, every submission answers 503
+    let kms_unseal = kms_scc.as_ref().map(|scc| {
+        let account = crate::service_admission::SUPERVISED_UNITS
+            .iter()
+            .find(|u| u.role == nv_stx_types::ServiceRole::Kms)
+            .map(|u| u.account);
+        let kms_uid = account.and_then(|a| match nv_stx_net::proc_ids::read_account_uid(a) {
+            Ok(uid) => Some(uid),
+            Err(e) => {
+                tracing::warn!(
+                    account = a,
+                    refusal = %e,
+                    "KMS card: the KMS unit account's uid is unresolved; the unseal-share route answers 503"
+                );
+                None
+            }
+        });
+        std::sync::Arc::new(mgmt::kms_unseal::SupervisorUnseal::new(
+            std::sync::Arc::clone(scc),
+            kms_uid,
+        )) as std::sync::Arc<dyn mgmt::kms_unseal::KmsUnseal>
+    });
     // #2250 review M1: one storage SCC session, shared by the cluster session check and the relayed profile write.
     // Also the one storage launch-token handle (nv-stx3's condition): the storage launch below holds its token here,
     // and any later storage SCC user (a storage-faults relay) takes this same Arc
@@ -1090,11 +1113,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             .with_kms_relay(kms_relay)
             // WP-D3-14 task 5: on a KMS card, the officer unseal-share route reaches the KMS on the same supervisor
             // socket and under the same launch rule (nothing dialled without a launch the helper ran)
-            .with_kms_unseal(
-                kms_scc
-                    .clone()
-                    .map(|scc| scc as std::sync::Arc<dyn mgmt::kms_unseal::KmsUnseal>),
-            )
+            .with_kms_unseal(kms_unseal)
             // S1.18: agent.mgmt.cluster's cluster session check, asking storage's Authorization role over the SCC,
             // whose answer carries storage's qualified time (XO ruling TT-A1). Fail closed: until the storage launch
             // above holds a launch the helper ran, every cluster request answers 503 (mgmt::cluster_session module docs)

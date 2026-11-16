@@ -472,10 +472,16 @@ fn kms_standin(rt: &Path, answer: Vec<u8>) -> std::thread::JoinHandle<Vec<(u16, 
     })
 }
 
-/// The agent's own KMS end ([`SupervisorScc`]: its dial, packet and receive) behind the route, against a KMS stand-in
-/// on a real socket. ALLOW: under a held launch the stand-in receives exactly one unseal request, op `0x0121` with the
-/// share byte for byte, and its progress is the 200 answer, with no share byte in it. DENY: with no launch held nothing
-/// is dialled (503), as for the relay.
+/// This test process's effective uid: the uid of the KMS stand-in that binds the socket here.
+fn own_uid() -> u32 {
+    nv_stx_net::proc_ids::current().unwrap().euid
+}
+
+/// The agent's own KMS end ([`SupervisorUnseal`] over [`SupervisorScc`]: its dial, peer check, packet and receive)
+/// behind the route, against a KMS stand-in on a real socket, the stand-in's own uid injected as the KMS unit account's.
+/// ALLOW: under a held launch the stand-in receives exactly one unseal request, op `0x0121` with the share byte for
+/// byte, and its progress is the 200 answer, with no share byte in it. DENY: with no launch held nothing is dialled
+/// (503), as for the relay; with no resolved KMS account nothing is dialled either (503).
 #[test]
 fn unseal_share_allow_the_supervisor_socket_receives_exactly_one_unseal_request() {
     let dir = tmp("socket");
@@ -484,12 +490,15 @@ fn unseal_share_allow_the_supervisor_socket_receives_exactly_one_unseal_request(
         progress(2, 3, SealState::Sealed, UnsealRefusal::None),
     );
     let socket = dir.0.join("supervisor/kms/supervisor.sock");
-    let launched = Arc::new(SupervisorScc::launched(
-        socket.clone(),
-        InstanceToken::from_wire(&[7u8; 32]).unwrap(),
-    ));
+    let launched = |socket: PathBuf| {
+        Arc::new(SupervisorScc::launched(
+            socket,
+            InstanceToken::from_wire(&[7u8; 32]).unwrap(),
+        ))
+    };
+    let end = SupervisorUnseal::new(launched(socket.clone()), Some(own_uid()));
     let d = tmp("socket-host");
-    let h = host(&d.0, Some(launched as Arc<dyn KmsUnseal>));
+    let h = host(&d.0, Some(Arc::new(end) as Arc<dyn KmsUnseal>));
     let c = callers(&h);
     let (status, body) = ask(&h, &post(Some(&c.admin), &share()));
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
@@ -503,14 +512,59 @@ fn unseal_share_allow_the_supervisor_socket_receives_exactly_one_unseal_request(
         seen,
         vec![(nv_stx_kms_proto::admin::OP_SUBMIT_UNSEAL_SHARE, share())]
     );
-    // DENY: the same socket path with no launch held: nothing is dialled
-    let unlaunched = Arc::new(SupervisorScc::new(socket));
-    let d2 = tmp("socket-unlaunched");
-    let h = host(&d2.0, Some(unlaunched as Arc<dyn KmsUnseal>));
+    // DENY: the same socket path with no launch held, or no resolved KMS account: nothing is dialled
+    for end in [
+        SupervisorUnseal::new(
+            Arc::new(SupervisorScc::new(socket.clone())),
+            Some(own_uid()),
+        ),
+        SupervisorUnseal::new(launched(socket.clone()), None),
+    ] {
+        let d2 = tmp("socket-undialled");
+        let h = host(&d2.0, Some(Arc::new(end) as Arc<dyn KmsUnseal>));
+        let c = callers(&h);
+        let (status, body) = ask(&h, &post(Some(&c.admin), &share()));
+        assert_eq!(
+            (status, code(&body).as_str()),
+            (503, "ERR_DEPENDENCY_UNAVAILABLE")
+        );
+    }
+}
+
+/// DENY (pilot review M1; SEAM-22 INV-KMS-13): a listener on the KMS supervisor socket that is not the KMS unit account
+/// (the stand-in runs as this process, the expected KMS uid is injected as another) is connected to, judged by its
+/// sealed `SO_PEERCRED` uid and closed: it receives zero packets (any packet would be decoded and returned, or panic the
+/// stand-in), and the route answers 503 `ERR_DEPENDENCY_UNAVAILABLE` with no share byte. ALLOW: the stand-in's own uid
+/// injected is served (`unseal_share_allow_the_supervisor_socket_receives_exactly_one_unseal_request`).
+#[test]
+fn unseal_share_deny_a_supervisor_socket_peer_that_is_not_the_kms_account_receives_nothing() {
+    let dir = tmp("socket-impostor");
+    let standin = kms_standin(
+        &dir.0,
+        progress(1, 3, SealState::Sealed, UnsealRefusal::None),
+    );
+    let socket = dir.0.join("supervisor/kms/supervisor.sock");
+    let other = own_uid().wrapping_add(1).max(1);
+    assert_ne!(other, own_uid());
+    let end = SupervisorUnseal::new(
+        Arc::new(SupervisorScc::launched(
+            socket,
+            InstanceToken::from_wire(&[7u8; 32]).unwrap(),
+        )),
+        Some(other),
+    );
+    let d = tmp("socket-impostor-host");
+    let h = host(&d.0, Some(Arc::new(end) as Arc<dyn KmsUnseal>));
     let c = callers(&h);
     let (status, body) = ask(&h, &post(Some(&c.admin), &share()));
     assert_eq!(
         (status, code(&body).as_str()),
         (503, "ERR_DEPENDENCY_UNAVAILABLE")
+    );
+    assert!(!leaks(&body, &share()));
+    // the agent connected (the stand-in's accept returned) and closed without writing a packet
+    assert!(
+        standin.join().unwrap().is_empty(),
+        "the impostor received a packet"
     );
 }

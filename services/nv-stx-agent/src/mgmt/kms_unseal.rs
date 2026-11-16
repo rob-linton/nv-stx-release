@@ -22,8 +22,11 @@
 //! - **KMS end.** One fresh unseal connection per request on `<runtime>/supervisor/kms/supervisor.sock` (`AF_UNIX`
 //!   `SOCK_SEQPACKET`; the KMS judges the agent's `SO_PEERCRED` uid): its first packet, the unseal request, makes it an
 //!   unseal connection (`nv-stx-kms` `supervisor` module docs, "Mode"), answered by one `UnsealProgress` packet. It
-//!   is dialled only while the agent holds a launch it supervises (the relay's rule, `super::kms_relay`): no launch, no
-//!   connection or no answer is 503 `ERR_DEPENDENCY_UNAVAILABLE` (retryable); an answer that does not decode as the
+//!   is dialled only while the agent holds a launch it supervises (the relay's rule, `super::kms_relay`), and after the
+//!   connect, before any byte is written, the listening peer's sealed `SO_PEERCRED` uid must be the KMS unit account's
+//!   (`nvstx-kms`, resolved from `/etc/passwd` at start, [`SupervisorUnseal`]): the share goes to nothing else that could
+//!   bind the path. No launch, no resolved account, another peer uid, no connection or no answer is 503
+//!   `ERR_DEPENDENCY_UNAVAILABLE` (retryable) with nothing written; an answer that does not decode as the
 //!   progress of this op is 500 `ERR_INTERNAL`. A refusal inside the progress (an already submitted share, a set that
 //!   does not match the commitment, ...) is the KMS's and is answered 200 with its `refusal` word.
 //!
@@ -73,12 +76,48 @@ pub(crate) trait KmsUnseal: Send + Sync {
     fn submit(&self, packet: &[u8]) -> Result<Vec<u8>, UnsealError>;
 }
 
-impl KmsUnseal for SupervisorScc {
+/// The production KMS end: the KMS role's supervisor socket and launch ([`SupervisorScc`], shared with the relay) and
+/// the uid of the KMS unit account, the only peer a share is written to.
+pub(crate) struct SupervisorUnseal {
+    scc: Arc<SupervisorScc>,
+    /// The KMS unit account's uid; `None` (unresolved at start) refuses every submission before a dial.
+    kms_uid: Option<u32>,
+}
+
+impl SupervisorUnseal {
+    /// The end over `scc`, writing only to a peer running as `kms_uid`.
+    pub(crate) fn new(scc: Arc<SupervisorScc>, kms_uid: Option<u32>) -> Self {
+        Self { scc, kms_uid }
+    }
+}
+
+impl KmsUnseal for SupervisorUnseal {
     fn submit(&self, packet: &[u8]) -> Result<Vec<u8>, UnsealError> {
         // as the relay: nothing is dialled without a launch this agent supervises (fail closed)
-        let _launch = self.current().ok_or(UnsealError::Unavailable)?;
-        let conn = nv_stx_net::bind::connect_unix_seqpacket(&self.socket, UNSEAL_TIMEOUT)
+        let _launch = self.scc.current().ok_or(UnsealError::Unavailable)?;
+        let Some(expected) = self.kms_uid else {
+            tracing::warn!(
+                route = UNSEAL_SHARES_PATH,
+                "kms unseal: the KMS unit account's uid is unresolved; nothing is dialled"
+            );
+            return Err(UnsealError::Unavailable);
+        };
+        let conn = nv_stx_net::bind::connect_unix_seqpacket(&self.scc.socket, UNSEAL_TIMEOUT)
             .map_err(|_| UnsealError::Unavailable)?;
+        // SEAM-22 INV-KMS-13: an officer share is written only to the KMS unit account, judged by the listening peer's
+        // sealed SO_PEERCRED uid after the connect and before any byte (per SEAM-13 INV-ID-58's peer rule)
+        let peer = conn.peer().map_err(|_| UnsealError::Unavailable)?;
+        let ids = nv_stx_net::proc_ids::current().map_err(|_| UnsealError::Unavailable)?;
+        if let Err(why) = nv_stx_net::proc_ids::peer_uid_allowed(peer.uid(), &[expected], ids) {
+            tracing::warn!(
+                route = UNSEAL_SHARES_PATH,
+                expected_uid = expected,
+                peer_uid = peer.uid(),
+                refusal = %why,
+                "kms unseal: the supervisor socket's peer is not the KMS unit account; nothing is written"
+            );
+            return Err(UnsealError::Unavailable);
+        }
         conn.send(packet).map_err(|_| UnsealError::Unavailable)?;
         let mut buf = vec![0u8; MAX_ANSWER];
         let n = conn.recv(&mut buf).map_err(|_| UnsealError::Unavailable)?;
