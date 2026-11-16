@@ -24,7 +24,10 @@
 //!   storage's qualified time, and only when it grants at both ends of the reading; with no qualified time and no
 //!   timeless grant, a time-limited binding makes the answer `UNAVAILABLE`. `Allow` is `ALLOW` at the stripe's
 //!   generation; anything else is `CONCEALED`, its reason in the trace only.
-//! - **Logs.** One `debug` line per decision naming its outcome and reason code; never a key or a row.
+//! - **Logs.** One line per decision naming its outcome, reason code and the asked `[tenant, namespace]` IDs: `warn`
+//!   for every refusal (S1.18 rerun 7 triage: a bed unit takes no `RUST_LOG`, so a debug line never showed), `info`
+//!   for an allow (one per served racks snapshot); never a key, a principal ID or a row. Only the agent's racks route
+//!   asks an evaluate, so the line is off the S3 data path.
 
 use std::time::Duration;
 
@@ -150,9 +153,11 @@ fn decide<D: SessionResolveDeps>(deps: &D, rq: &EvaluateRequest, deadline_unix_m
         namespace: rq.namespace,
     };
     let concealed = |reason: Reason| {
-        tracing::debug!(
+        tracing::warn!(
             outcome = "concealed",
             reason = reason.as_str(),
+            f.tenant_id = %rq.tenant.to_text(),
+            f.namespace_id = %rq.namespace.to_text(),
             "SCC evaluate"
         );
         Answer::Concealed
@@ -204,9 +209,11 @@ fn decide_on(
     now: Option<&wire::ServedTime>,
 ) -> Answer {
     let concealed = |reason: Reason| {
-        tracing::debug!(
+        tracing::warn!(
             outcome = "concealed",
             reason = reason.as_str(),
+            f.tenant_id = %rq.tenant.to_text(),
+            f.namespace_id = %rq.namespace.to_text(),
             "SCC evaluate"
         );
         Answer::Concealed
@@ -224,7 +231,11 @@ fn decide_on(
     // storage re-reads the subject's 0x04 itself (SEAM-14 §3.7 L704; the SEAM-17 co-owner's ruling, item 2): a moved
     // generation or a principal no longer Active is STALE, never a decision on the session's old standing
     if p.state != PRINCIPAL_ACTIVE || p.state_generation != rq.principal_state_generation.get() {
-        tracing::debug!(outcome = "stale", "SCC evaluate");
+        tracing::warn!(
+            outcome = "stale",
+            f.namespace_id = %rq.namespace.to_text(),
+            "SCC evaluate"
+        );
         return Answer::Stale;
     }
     let target = AuthzTarget {
@@ -256,15 +267,21 @@ fn decide_on(
         allows(&all, t.lower_ms.saturating_mul(1_000_000))
             && allows(&all, t.upper_ms.saturating_mul(1_000_000))
     } else {
-        tracing::debug!(
+        tracing::warn!(
             outcome = "unavailable",
             reason = "time_untrusted",
+            f.namespace_id = %rq.namespace.to_text(),
             "SCC evaluate"
         );
         return Answer::Unavailable(Unavailable::Dependency);
     };
     if granted {
-        tracing::debug!(outcome = "allow", "SCC evaluate");
+        tracing::info!(
+            outcome = "allow",
+            f.policy_generation = policy_generation,
+            f.namespace_id = %rq.namespace.to_text(),
+            "SCC evaluate"
+        );
         Answer::Allow { policy_generation }
     } else {
         concealed(Reason::NoGrant)

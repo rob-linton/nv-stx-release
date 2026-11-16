@@ -133,6 +133,24 @@ const S3_SNI: Arg = Arg::req("--sni", "sni");
 const S3_CA: Arg = Arg::req("--ca", "path");
 const S3_CREDENTIALS: Arg = Arg::req("--credentials", "secret_file");
 const READINESS: Op = R("discovery.readiness.get");
+/// `login --username`'s three password sources, one example each (S2.19 slice 2: no default source).
+const LOGIN_EXAMPLES: &[&[&str]] = &[
+    &[
+        "login",
+        "--username",
+        "admin",
+        "--password-file",
+        "/var/tmp/nv-stxctl-example.secret",
+    ],
+    &[
+        "login",
+        "--username",
+        "admin",
+        "--password-ssm",
+        "/nottracked/example/password",
+    ],
+    &["login", "--username", "admin", "--password-prompt"],
+];
 const UPLOAD_OPS: &[Op] = &[
     R("system.plugin_packages.uploads.create"),
     R("system.plugin_packages.uploads.chunks.update"),
@@ -263,6 +281,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[READINESS, R("system.nodes.services.list")],
         &[Arg::opt_pos("node_id")],
         "A node's services.",
+    ),
+    node(
+        "node.capabilities",
+        &["node", "capabilities"],
+        &[READINESS, R("system.nodes.capabilities.get")],
+        &[Arg::opt_pos("node_id")],
+        "A node's capabilities.",
     ),
     node(
         "node.ownership.list",
@@ -429,11 +454,35 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[
             Arg::req("--login", "login"),
             Arg::req("--roles", "node_roles"),
-            Arg::req("--password-file", "secret_file"),
+            Arg::opt("--password-file", "secret_file").cond(),
+            Arg::opt("--password-ssm", "ssm_parameter").cond(),
             KEY,
         ],
-        "Creates a local account; the password only from a 0600 file.",
-    ),
+        "Creates a local account; the password only from a 0600 file or the operator host's SSM helper (one of the \
+         two is required).",
+    )
+    .ex(&[
+        &[
+            "accounts",
+            "create",
+            "--login",
+            "operator",
+            "--roles",
+            "node.read-only",
+            "--password-file",
+            "/var/tmp/nv-stxctl-example.secret",
+        ],
+        &[
+            "accounts",
+            "create",
+            "--login",
+            "operator",
+            "--roles",
+            "node.read-only",
+            "--password-ssm",
+            "/nottracked/example/password",
+        ],
+    ]),
     node(
         "accounts.disable",
         &["accounts", "disable"],
@@ -631,10 +680,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[R("auth.sessions.create")],
         &[
             Arg::req("--username", "login"),
-            Arg::opt("--password-file", "secret_file"),
+            Arg::opt("--password-file", "secret_file").cond(),
+            Arg::opt("--password-ssm", "ssm_parameter").cond(),
+            Arg::switch("--password-prompt").cond(),
         ],
-        "A local-account session; the access token goes to the token file (0600).",
-    ),
+        "A local-account session; the access token goes to the token file (0600). The password comes from exactly \
+         one of a 0600 file, the operator host's SSM helper or, only when asked for, a terminal prompt.",
+    )
+    .ex(LOGIN_EXAMPLES),
     node(
         "login.keypair",
         &["login"],
@@ -673,18 +726,25 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[R("local.node.claim")],
         &[
             Arg::req("--admin", "login"),
-            Arg::opt("--password-fd", "secret_fd"),
+            Arg::opt("--password-fd", "secret_fd").cond(),
+            Arg::switch("--password-prompt").cond(),
             SOCKET,
         ],
-        "Claims an unclaimed node and creates its first administrator (root on the card).",
-    ),
+        "Claims an unclaimed node and creates its first administrator (root on the card); the password from \
+         --password-fd, or typed twice on the terminal only with --password-prompt.",
+    )
+    .ex(&[
+        &["node", "claim", "--admin", "admin", "--password-fd", "3"],
+        &["node", "claim", "--admin", "admin", "--password-prompt"],
+    ]),
     local(
         MgmtLocal,
         "node.claim-info",
         &["node", "claim-info"],
         &[L("/local/v1/node/claim-info")],
-        &[SOCKET],
-        "Renews and prints the node's claim secret (root on the card).",
+        &[Arg::opt("--secret-out", "new_file"), SOCKET],
+        "Renews the node's claim secret (root on the card); the secret goes only to --secret-out, a new 0600 file, \
+         which every output but table requires.",
     ),
     local(
         MgmtLocal,
@@ -1018,10 +1078,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[C("POST /v1/auth/sessions")],
         &[
             Arg::req("--username", "login"),
-            Arg::opt("--password-file", "secret_file"),
+            Arg::opt("--password-file", "secret_file").cond(),
+            Arg::opt("--password-ssm", "ssm_parameter").cond(),
+            Arg::switch("--password-prompt").cond(),
         ],
-        "A console administrator's session; the access token goes to the token file (0600).",
-    ),
+        "A console administrator's session; the access token goes to the token file (0600). The password comes from \
+         exactly one of a 0600 file, the operator host's SSM helper or, only when asked for, a terminal prompt.",
+    )
+    .ex(LOGIN_EXAMPLES),
     console(
         "logout.console",
         &["logout"],
@@ -1976,7 +2040,11 @@ pub(crate) const VALUES: &[Value] = &[
         "system.upgrades.list",
     ),
     v("os_action", "inspect or restart", "restart"),
-    v("output", "table or json", "json"),
+    v(
+        "output",
+        "agent (the default: one nv-stxctl.v1 envelope), table, json (the body as received) or raw",
+        "json",
+    ),
     v("output_json", "json", "json"),
     v("package", "a package name", "hello-plugin"),
     v(
@@ -2040,6 +2108,12 @@ pub(crate) const VALUES: &[Value] = &[
         "ds_00000000000000000000000001",
     ),
     v("sid", "a Windows SID, S-1-…", "S-1-5-21-1-2-3-1013"),
+    s(
+        "ssm_parameter",
+        "an AWS SSM parameter name (1-2048 of [A-Za-z0-9_.-/], not starting with -; not a secret): the operator \
+         host's SSM helper (the profile's ssm_helper) reads the secret over a pipe; refused on the card",
+        "/nottracked/example/password",
+    ),
     v(
         "sni",
         "the endpoint's DNS name, sent as SNI and verified",
@@ -2122,6 +2196,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.nodes.get", "NodeView"),
     ("system.nodes.roles.list", "NodeRoles"),
     ("system.nodes.services.list", "NodeServices"),
+    ("system.nodes.capabilities.get", "NodeCapabilities"),
     (
         "system.nodes.resource_ownership.get",
         "NodeResourceOwnership",
