@@ -228,7 +228,11 @@ impl<S: EncodedStore> RepositoryPut for Real<S> {
     fn inline_max(&self) -> u64 {
         EngineLimits::DEFAULT.inline_max
     }
-    fn put(&self, b: &AttemptBinding, input: &PutInput) -> Result<Receipt, ErrorCode> {
+    fn put_stored(
+        &self,
+        b: &AttemptBinding,
+        input: &PutInput,
+    ) -> Result<(Receipt, bool), ErrorCode> {
         self.sent
             .lock()
             .unwrap()
@@ -266,7 +270,7 @@ impl<S: EncodedStore> RepositoryPut for Real<S> {
             .lock()
             .unwrap()
             .push((input.key.clone(), stored.replayed));
-        Ok(receipt(b, repo(), input, &stored))
+        Ok((receipt(b, repo(), input, &stored), stored.replayed))
     }
 }
 
@@ -690,4 +694,98 @@ fn v3_a_rec_part_past_the_loopback_buckets_quota_is_refused_and_still_refused_af
         Some(parts[0].clone())
     );
     assert_eq!(m.writer.read_stored(&b, &key1).unwrap(), None);
+}
+
+/// S4.18 T2-1e-1a (nv-stx7's S4, create-only): DENY a DELETE and an overwrite of a stored `rec/` part under the
+/// backup-writer context. The DELETE (object-io `delete_current`) is the concealed miss before anything is read; an
+/// overwrite through the gate is refused (S2: not the served chunk) and one straight to the real publication is
+/// `BAK_REPOSITORY_INTEGRITY`; nothing is published and the part reads back unchanged. ALLOW (the control): the same
+/// part stored first is `written`, its identical repeat answers again with nothing published.
+#[test]
+fn s4_a_stored_rec_part_is_never_deleted_or_overwritten_by_the_backup_writer() {
+    use crate::recovery_methods::fetch::tests as ft;
+    use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
+    let s = *home_ctx().scope();
+    let mut real = Real::in_memory("t21e1a-s4-create-only");
+    ft::seed(&mut real.fake, s);
+    let (m, parts) = served_in(real);
+    let key0 = nv_stx_backup::verify::data_record_key(&ft::RID, 0);
+    let first = ft::put(&m, &key0, &parts[0]).unwrap();
+    let commits = m.writer.md.markers.lock().unwrap().len();
+    assert_eq!(ft::put(&m, &key0, &parts[0]).unwrap(), first);
+    assert_eq!(m.writer.md.markers.lock().unwrap().len(), commits);
+    assert_eq!(
+        *m.writer.answers.lock().unwrap(),
+        vec![(key0.clone(), false), (key0.clone(), true)]
+    );
+    let b = m.attempts.get(&rm::attempt()).unwrap();
+
+    // DELETE under the backup-writer context the writer itself mints for this key
+    let (ctx, key, _) = m.writer.target(&b, &key0);
+    assert_eq!(
+        ctx.principal().kind,
+        nv_stx_types::principal::PrincipalKind::BackupWriter
+    );
+    let bucket = ctx.bucket().unwrap().bucket;
+    let (head, _) = m
+        .writer
+        .rt
+        .block_on(read_current(&m.writer.md, &ctx, bucket, &key))
+        .unwrap();
+    let generation =
+        InternalGenerationId::from_bytes(head.unwrap().current.as_slice().try_into().unwrap())
+            .unwrap();
+    let req = DeleteRequest {
+        ctx: &ctx,
+        bucket,
+        key: &key,
+        generation,
+        commit_id: nv_stx_types::id::CommitId::from_bytes([0xC0; 16]).unwrap(),
+        handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0xE0; 16]).unwrap(),
+        removed_event_id: None,
+        now_ns: 2_000,
+        withdraw: &[],
+        withdraw_ids: &[],
+        withdraw_chunks: &[],
+        versioning: None,
+        marker_generation: None,
+        bypass_governance: false,
+    };
+    let refused = m
+        .writer
+        .rt
+        .block_on(delete_current(&m.writer.md, &req))
+        .unwrap_err();
+    assert_eq!(refused.code(), err::ERR_CONCEALED_NOT_FOUND);
+
+    // overwrite: through the gate (other bytes are not the served chunk), then straight to the real publication
+    let other = ft::part_object_in(s, rm::REPO, 0, b"other bytes");
+    assert_eq!(
+        ft::put(&m, &key0, &other),
+        Err(bak::BAK_REPOSITORY_INTEGRITY)
+    );
+    let direct = PutInput {
+        attempt: b.attempt,
+        key: key0.clone(),
+        scope: KeyScope::Rec {
+            record_id: ft::RID,
+            part: 0,
+        },
+        sha256: crate::recovery_methods::sha256(&other),
+        bytes: other,
+    };
+    assert_eq!(
+        m.writer.put(&b, &direct),
+        Err(bak::BAK_REPOSITORY_INTEGRITY)
+    );
+
+    assert_eq!(
+        m.writer.md.markers.lock().unwrap().len(),
+        commits,
+        "nothing published"
+    );
+    assert_eq!(
+        m.writer.read_stored(&b, &key0).unwrap(),
+        Some(parts[0].clone())
+    );
 }

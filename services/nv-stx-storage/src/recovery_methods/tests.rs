@@ -143,7 +143,11 @@ impl RepositoryPut for Fake {
     fn inline_max(&self) -> u64 {
         1 << 20
     }
-    fn put(&self, binding: &AttemptBinding, input: &PutInput) -> Result<Receipt, ErrorCode> {
+    fn put_stored(
+        &self,
+        binding: &AttemptBinding,
+        input: &PutInput,
+    ) -> Result<(Receipt, bool), ErrorCode> {
         if self.fail_key.lock().unwrap().as_deref() == Some(input.key.as_str()) {
             return Err(err::ERR_NOT_AVAILABLE);
         }
@@ -165,11 +169,14 @@ impl RepositoryPut for Fake {
             etag: b"\"e\"".to_vec(),
             replayed,
         };
-        Ok(receipt(
-            binding,
-            RepositoryId::from_bytes(REPO).unwrap(),
-            input,
-            &stored,
+        Ok((
+            receipt(
+                binding,
+                RepositoryId::from_bytes(REPO).unwrap(),
+                input,
+                &stored,
+            ),
+            replayed,
         ))
     }
 }

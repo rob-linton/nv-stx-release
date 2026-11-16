@@ -117,6 +117,54 @@ pub(crate) fn sha256(b: &[u8]) -> [u8; 32] {
 }
 
 /// A digest's lowercase hex, for logs (a manifest digest; never a body or key byte).
+/// (S4.18 T2-1e, nv-stx7's S6) What one `rec/` put came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecOutcome {
+    /// A new part was published.
+    Written,
+    /// The key already held these exact bytes: nothing published, the receipt answered again.
+    IdempotentIdentical,
+    /// Refused under the named condition (S1, S2, S3, V1, V3' or `put` for the writer's own refusal).
+    Refused(&'static str),
+}
+
+impl core::fmt::Display for RecOutcome {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Written => f.write_str("written"),
+            Self::IdempotentIdentical => f.write_str("idempotent_identical"),
+            Self::Refused(c) => write!(f, "refused({c})"),
+        }
+    }
+}
+
+/// (nv-stx7's S6) The one line of a `rec/` put's outcome: the principal, the ticket (attempt and checkpoint), the
+/// repository, the record, the part and the object's SHA-256, never a byte of it. A written part's SEAM-18 audit is the
+/// backup-writer publication's own (E10 `metering.evidence` and E11 `audit.required`, in its commit transaction, from
+/// S4.18 T2-1c); a refusal publishes nothing, and no registered audit kind names a refused `rec/` part (a new kind is a
+/// new SEAM-18 code, out of this slice's scope), so a refusal is this tracing line only, at warn.
+fn rec_outcome(
+    b: &AttemptBinding,
+    repository: &[u8; 16],
+    record_id: &[u8; 16],
+    part: u32,
+    digest: &[u8; 32],
+    outcome: RecOutcome,
+) {
+    let (principal, attempt, checkpoint) = (&b.ticket.principal, &b.attempt, &b.checkpoint);
+    let (repository, record, digest) = (hex(repository), hex(record_id), hex(digest));
+    match outcome {
+        RecOutcome::Refused(_) => tracing::warn!(
+            ?principal, ?attempt, ?checkpoint, %repository, %record, part, %digest, %outcome,
+            "recovery: a rec/ part"
+        ),
+        _ => tracing::info!(
+            ?principal, ?attempt, ?checkpoint, %repository, %record, part, %digest, %outcome,
+            "recovery: a rec/ part"
+        ),
+    }
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -125,11 +173,23 @@ fn hex(b: &[u8]) -> String {
 pub(crate) trait RepositoryPut: Send + Sync {
     /// The engine's inline bound (B4), which bounds the object with 960 KiB.
     fn inline_max(&self) -> u64;
-    /// Stores `input` for the open `binding`.
+    /// Stores `input` for the open `binding`: its receipt, and whether the key already held these bytes (an
+    /// idempotent replay: nothing published).
     ///
     /// # Errors
     /// The answer's registered code.
-    fn put(&self, binding: &AttemptBinding, input: &PutInput) -> Result<Receipt, ErrorCode>;
+    fn put_stored(
+        &self,
+        binding: &AttemptBinding,
+        input: &PutInput,
+    ) -> Result<(Receipt, bool), ErrorCode>;
+    /// [`Self::put_stored`]'s receipt.
+    ///
+    /// # Errors
+    /// As [`Self::put_stored`].
+    fn put(&self, binding: &AttemptBinding, input: &PutInput) -> Result<Receipt, ErrorCode> {
+        self.put_stored(binding, input).map(|(r, _)| r)
+    }
 }
 
 /// The checkpoint's metadata and readback, as the session thread calls them (blocking; the product's is
@@ -584,7 +644,7 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
     }
 
     /// (S4.18 T2-1e) A `rec/` part of the held attempt `b` ([`fetch`] module docs): the gate, then the ordinary put,
-    /// each outcome one audit line (nv-stx7's S6: principal, ticket, destination, record, part and digest, never bytes).
+    /// each outcome one line (nv-stx7's S6), see [`rec_outcome`].
     fn put_rec(
         &self,
         b: &AttemptBinding,
@@ -597,24 +657,12 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             .as_ref()
             .map(|v| *v.repository.as_bytes())
             .ok_or(err::ERR_INTERNAL)?;
-        let digest = hex(&input.sha256);
-        let audit = |outcome: &str, condition: &str| {
-            tracing::info!(
-                principal = ?b.ticket.principal,
-                attempt = ?b.attempt,
-                checkpoint = ?b.checkpoint,
-                repository = %hex(&repository),
-                record = %hex(&record_id),
-                part,
-                digest = %digest,
-                outcome,
-                condition,
-                "recovery: a rec/ part"
-            );
+        let line = |outcome: RecOutcome| {
+            rec_outcome(b, &repository, &record_id, part, &input.sha256, outcome)
         };
         // SEAM-05 INV-IO-04: (V1) development only, a distinct refusal; the loopback destination is the put's own check
         if !self.writer.development() {
-            audit("refused", "V1");
+            line(RecOutcome::Refused("V1"));
             return Err(nv_stx_errors::bak::BAK_DESTINATION_NOT_QUALIFIED);
         }
         // SEAM-14 INV-AUZ-13: (S1, S2, C10) served to THIS attempt, part i = chunk i, the body that chunk's bytes
@@ -630,30 +678,38 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             )
         };
         if let Err((code, condition)) = gate {
-            tracing::warn!(attempt = ?b.attempt, record = %hex(&record_id), part, condition, "recovery: a rec/ part is refused before any write");
-            audit("refused", condition);
+            line(RecOutcome::Refused(condition));
             return Err(code);
         }
         // SEAM-05 INV-IO-05: (V2) the part is its own publication through the backup writer, never inside another's
-        match self.writer.put(b, input) {
-            Ok(receipt) => {
+        match self.writer.put_stored(b, input) {
+            Ok((receipt, replayed)) => {
                 let size = u64::try_from(input.bytes.len()).unwrap_or(u64::MAX);
                 b.served.lock().map_err(|_| err::ERR_INTERNAL)?.note_rec(
                     &input.key,
                     input.sha256,
                     size,
                 );
-                audit("stored", "");
+                line(if replayed {
+                    RecOutcome::IdempotentIdentical
+                } else {
+                    RecOutcome::Written
+                });
                 Ok(receipt.encode_to_vec())
             }
             Err(code) if code == nv_stx_errors::bak::BAK_REPOSITORY_INTEGRITY => {
                 // SEAM-24 INV-BAK-22: (C11, S3) an existing part with other bytes is never overwritten: refused, alarmed
                 tracing::error!(attempt = ?b.attempt, record = %hex(&record_id), part, "recovery: a rec/ part already holds other bytes; refused, never overwritten");
-                audit("refused", "S3");
+                line(RecOutcome::Refused("S3"));
+                Err(code)
+            }
+            Err(code) if code == nv_stx_errors::adm::ADM_QUOTA_EXCEEDED => {
+                // (V3') the namespace's retained rec/ total is the loopback bucket's durable E8 quota
+                line(RecOutcome::Refused("V3'"));
                 Err(code)
             }
             Err(code) => {
-                audit("refused", "put");
+                line(RecOutcome::Refused("put"));
                 Err(code)
             }
         }
