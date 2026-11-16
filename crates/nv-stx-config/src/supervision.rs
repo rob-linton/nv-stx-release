@@ -68,6 +68,10 @@ pub struct ReadinessProbe {
     pub local_socket: String,
     /// The readiness route on it.
     pub route: String,
+    /// The account the supervision tooling probes it as (`root`: the route is node-root only, SEAM-17 OD-MGT-13); the
+    /// agent's test asks the route as this identity, so a probe declared for an account the route refuses fails there
+    /// (S0.8 card row 32 C3, 16 November 2026).
+    pub run_as: String,
 }
 
 /// `core.logs`.

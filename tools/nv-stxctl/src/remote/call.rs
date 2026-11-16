@@ -18,8 +18,8 @@
 //!   the replay command (SEAM-20 §3.26). A `NotApplicable` row refuses the option.
 //! - **Refused before any connection (usage, 2):** an operation the registry does not have; a `LocalOnly` row (served
 //!   only on `agent.mgmt.local` to `node-root`) or a `Recovery` row (only on `agent.recovery.local`): neither is reachable
-//!   over the network endpoint; a row with no node authority (`--authority cluster` is not served yet); the `auth.*`
-//!   session rows, which carry a session token, and are `login` and `logout`'s (a token is never printed).
+//!   over the network endpoint; a row with no node authority (`api call` does not reach cluster authority yet); the
+//!   `auth.*` session rows, which carry a session token, and are `login` and `logout`'s (a token is never printed).
 //! - **Authority:** the node decides. The call carries the session token as every verb does; the node authorizes the
 //!   row's `mgmt:` action for the session's roles and answers a refusal as a problem document, which exits by its kind
 //!   (403 `forbidden` is 4). A `Reserved` row is callable and answers its honest `ERR_FEATURE_PLANNED`.
@@ -133,7 +133,8 @@ pub(crate) fn parse(
     }
     if !route.authorities.node {
         return Err(format!(
-            "{operation} is a cluster-authority route; --authority cluster is not served yet"
+            "{operation} is a cluster-authority route; `api call` does not reach cluster authority yet (at \
+             cluster authority nv-stxctl serves only `racks snapshot`, `racks watch` and `login`)"
         ));
     }
     // SEAM-17 INV-MGT-37: a session token is never printed; `login` writes it to the 0600 token file

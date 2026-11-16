@@ -17,9 +17,9 @@
 //! bed file's in a `bed-config-source` build, the signed catalog's (`ProductStandIns`) in a product one (P3b-2 S4).
 
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
-    ExecFacts, GetHints, HeadOrder, KeyLock, ObjectPrime, PartUploadFacts, exec_facts_of,
-    read_exec_facts, read_exec_facts_at, read_exec_facts_held, read_part_facts_at,
-    read_put_facts_at,
+    ExecFacts, GetHints, HeadOrder, JobFolders, JobProduct, KeyLock, ObjectPrime, PartUploadFacts,
+    exec_facts_of, read_exec_facts, read_exec_facts_at, read_exec_facts_held, read_job_facts,
+    read_part_facts_at, read_put_facts_at,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_errors::md;
@@ -298,16 +298,32 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
     /// bucket's context in one snapshot. No peer is involved: the namespace is the source event's, from a
     /// kernel-minted context, and the job context is built from this read alone (XO ruling, 9 November 2026).
     ///
+    /// (S4.7, SEAM-14 §3.16) With `output` (the output's key and its invoking principal), the folder layer's inputs
+    /// for creating that key, in the same snapshot (CP-019's `read_job_facts`, which reads them through
+    /// `ReadPolicyState`'s own folder read only in a bucket with folders; otherwise exactly the facts' reads), and
+    /// (SEAM-14 §3.16) the invoking principal's product decision of `s3:PutObject` on that key, its evaluator resolved
+    /// through `providers` (the host's admitted authorization providers; `None` admits none).
+    ///
     /// # Errors
     /// `ReadFailed` when the snapshot or a record read fails (the publication is retried later).
     pub(crate) async fn job_facts(
         &self,
+        providers: Option<&nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
         scope: &NamespaceScope,
         bucket: BucketId,
-    ) -> Result<ExecFacts, ReadFailed> {
-        read_exec_facts(&self.store, &self.stand_ins, scope, Some(bucket))
-            .await
-            .map_err(|e| read_failed(&e, scope))
+        output: Option<(&[u8], Option<nv_stx_types::id::PrincipalId>)>,
+    ) -> Result<(ExecFacts, JobFolders, JobProduct), ReadFailed> {
+        let output = output.map(|(key, p)| (key, p.map(|p| *p.as_bytes())));
+        read_job_facts(
+            &self.store,
+            &self.stand_ins,
+            providers,
+            scope,
+            bucket,
+            output,
+        )
+        .await
+        .map_err(|e| read_failed(&e, scope))
     }
 }
 

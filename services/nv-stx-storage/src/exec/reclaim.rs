@@ -30,14 +30,21 @@ use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
     GuardedTxn, MAX_OUTBOX_READ, MetadataAuthority, MetadataScope, OUTBOX_PARTITIONS,
-    OutboxClassPage, OutboxEventKey, TxnOptions, outbox_classes_page,
+    OutboxClassPage, OutboxEventKey, ScopePurpose, TxnOptions, outbox_classes_page,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::outbox::OutboxEvent;
+use nv_stx_object_io::pipeline::ec::ParityCoder;
+use nv_stx_object_io::pipeline::get::scrub_stripe;
 use nv_stx_object_io::pipeline::reclaim::{
     COMPACTION_OPS, LiveLeases, OUTBOX_RETENTION_NS, OrphanClock, Orphans, RECLAIM_CONSUMER,
-    TRIM_BATCH, apply_compaction, apply_sweep, consume_handoffs, plan_pass, trim_outbox,
+    REPAIR_OPS, TRIM_BATCH, apply_compaction, apply_sweep, consume_handoffs, plan_pass_from,
+    trim_outbox,
 };
+use nv_stx_object_io::pipeline::repair::{
+    Marked, RepairQueue, Repaired, mark_under_protected, repair_copy, repair_member,
+};
+use nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{CommitId, CommitKind};
 
@@ -220,6 +227,17 @@ pub(crate) struct ReclaimRun {
     pub(crate) compact_deferred: usize,
     /// Outbox events the retention trim deleted.
     pub(crate) trimmed: usize,
+    /// S4.12b R1a: lost erasure-coded data members (R1b: and parity members; R1c: and copies of copied records)
+    /// rewritten and switched to their new copies.
+    pub(crate) repaired_members: usize,
+    /// S4.12b R1e: parity members the scrub found unreadable (each offered for repair, repaired by a later pass).
+    pub(crate) scrub_bad: usize,
+    /// S4.12b R1d: queued lost members whose pool is not open (a lost pool, no spare): reported under-protected
+    /// (`nvstx_storage_underprotected_stripes`), never repaired onto another member's pool.
+    pub(crate) under_protected: usize,
+    /// S4.12b R1d-2: of those, members whose stripe now has more members lost than parity (it can no longer be
+    /// rebuilt; logged at ERROR).
+    pub(crate) unrecoverable: usize,
 }
 
 /// The namespaces CP-017's consumer and sweep visit, and the staging leases of the requests in flight.
@@ -249,6 +267,44 @@ pub(crate) struct Reclaimer {
     /// which of its allocation's proposed segments a pass compacts (most dead first, its own per-pass segment budget
     /// and byte bucket, timed by the monotonic clock; pilot review HIGH and MED). Never held across an await.
     compaction: Mutex<AllocationPlanners<[u8; 16]>>,
+    /// S4.12b R1a: the GET engine's repair queue ([`Reclaimer::set_repair_queue`]); each pass repairs the queued data
+    /// members of each allocation it holds a compaction scope for, in the same task as the sweep (so a sweep never runs
+    /// between a repair's rewrite and its row switch in this process; the switch re-reads the copy under its lock).
+    repair: std::sync::OnceLock<Arc<RepairQueue>>,
+    /// S4.12b R1e: the engine's parity coder ([`Reclaimer::set_parity_coder`]); with the repair queue, each pass scrubs
+    /// the parity of the stripes its sample names.
+    coder: std::sync::OnceLock<Arc<dyn ParityCoder>>,
+    /// S4.12b C2 with the R1 fold: the engine's manifest-auth authenticator ([`Reclaimer::set_descriptor_auth`]); the
+    /// scrub checks a sealed stripe's descriptor tag with it, and without it a sealed stripe's scrub is refused.
+    descriptor_auth: std::sync::OnceLock<Arc<dyn DescriptorAuth>>,
+    /// S4.12b R1e (XO M1): each allocation's scrub cursor, where its next pass's sample starts (object-io
+    /// `scrub_window`); in memory, so a restart starts every allocation again from its first record.
+    scrub_cursor: Mutex<HashMap<[u8; 16], usize>>,
+    /// S4.12b M3 (XO ruling option A): the kernel's scrub mint and the namespaces with pools it seeds
+    /// ([`Reclaimer::set_scrub_mint`]), so a namespace no request has noted is scrubbed too.
+    scrub_mint: std::sync::OnceLock<Box<dyn ScrubMint>>,
+}
+
+/// One namespace's scrub authority for one pass: the kernel's scrub context and the capability its store scopes name.
+pub(crate) struct ScrubSpace {
+    pub(crate) ctx: Arc<RequestContext>,
+    pub(crate) capability: [u8; 16],
+}
+
+/// What [`ScrubMint::mint`] answers.
+pub(crate) type ScrubMinted<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<ScrubSpace>> + Send + 'a>>;
+
+/// S4.12b M3 (XO ruling option A; SEAM-14 owner nv-stx7's ruling, 16 November 2026): the namespaces with pools on this
+/// node, and the read-only scrub context the kernel mints for one of them from a live view read now
+/// (`nv_stx_kernel::authority::mint_scrub_context`). Each pass mints afresh, so a revoked or retired namespace is
+/// refused and skipped, and nothing is held between passes.
+pub(crate) trait ScrubMint: Send + Sync {
+    /// The (tenant, namespace) of every allocation on an open pool.
+    fn seeds(&self) -> Vec<nv_stx_types::scope::NamespaceScope>;
+    /// The kernel's scrub context for `scope` and a fresh capability; `None` when the view is not read or the kernel
+    /// refuses the mint (logged by the port).
+    fn mint(&self, scope: nv_stx_types::scope::NamespaceScope) -> ScrubMinted<'_>;
 }
 
 fn mint() -> Result<CommitId, NvStxError> {
@@ -274,7 +330,35 @@ impl Reclaimer {
             held_warned: Mutex::new(HashMap::new()),
             clock: crate::stamp::TickStamp::new(clock, "reclaim"),
             compaction: Mutex::new(AllocationPlanners::new(CompactionPolicy::default())),
+            repair: std::sync::OnceLock::new(),
+            coder: std::sync::OnceLock::new(),
+            descriptor_auth: std::sync::OnceLock::new(),
+            scrub_cursor: Mutex::new(HashMap::new()),
+            scrub_mint: std::sync::OnceLock::new(),
         }
+    }
+
+    /// S4.12b M3: the kernel's scrub mint over this node's namespaces with pools. Set once; whether this call set it.
+    pub(crate) fn set_scrub_mint(&self, mint: Box<dyn ScrubMint>) -> bool {
+        self.scrub_mint.set(mint).is_ok()
+    }
+
+    /// S4.12b R1a: the queue the GET engine offers lost data members to (the same `Arc` as the engine's). Set once;
+    /// whether this call set it.
+    pub(crate) fn set_repair_queue(&self, queue: Arc<RepairQueue>) -> bool {
+        self.repair.set(queue).is_ok()
+    }
+
+    /// S4.12b R1e: the parity coder the scrub re-encodes a lost parity member with (the engine's). Set once; whether
+    /// this call set it.
+    pub(crate) fn set_parity_coder(&self, coder: Arc<dyn ParityCoder>) -> bool {
+        self.coder.set(coder).is_ok()
+    }
+
+    /// S4.12b C2 with the R1 fold: the authenticator the scrub checks a sealed stripe's descriptor with (the engine's,
+    /// `GetEngine::set_descriptor_auth`). Set once; whether this call set it.
+    pub(crate) fn set_descriptor_auth(&self, auth: Arc<dyn DescriptorAuth>) -> bool {
+        self.descriptor_auth.set(auth).is_ok()
     }
 
     /// Puts every allocation's planner under compaction policy `policy`, each bucket full (tests).
@@ -440,11 +524,153 @@ impl Reclaimer {
         for space in &spaces {
             run.trimmed += self.trim(md, &space.ctx, now_ns).await;
         }
-        for Space {
-            ctx,
-            capability: cap,
-            clock,
-        } in spaces
+        // S4.12b R1a (XO MAJOR, 16 November 2026): every queued data-member repair, whatever namespaces this pass has
+        // noted (a namespace that only serves GETs is never noted, and after a restart none is), under the relocation
+        // scope the kernel mints for the intent's own context and capability on the lost copy's allocation; an intent
+        // with no such scope now (no current placement gate, no open pool) is dropped with a warn, never held, and the
+        // member's next degraded GET offers it again
+        if let Some(queue) = self.repair.get() {
+            for i in queue.take_all() {
+                let allocation = i.replaces.allocation_id;
+                let pairs = scopes_of(&i.ctx, i.capability);
+                // S4.12b R1d (plan S4.12b R1): the lost member's allocation is on no open pool (a lost pool) and R1
+                // has no spare: a member is only ever repaired on its own pool, never moved onto a pool another member
+                // of the stripe uses, so the stripe stays under-protected. R1d-2 (SEAM-03 ruling, nv-stx5, 16 November
+                // 2026): the member's own row is marked UnderProtected under the reclaimer's GcPlanning scope (c); a
+                // member a scrub found (its context's ParityScrub scope never takes a second actor's write) is
+                // reported only. A stripe with more than m members marked can no longer be rebuilt: logged at ERROR
+                // and counted apart (b), never hidden among the under-protected
+                if pairs
+                    .iter()
+                    .all(|(_, rc)| *rc.allocation.as_bytes() != allocation)
+                {
+                    run.under_protected += 1;
+                    let scope = MetadataScope::for_maintenance(&i.ctx, deadline());
+                    let marked = if scope.purpose() == ScopePurpose::GcPlanning {
+                        mark_under_protected(md, &scope, &i, &mut mint).await
+                    } else {
+                        Ok(Marked::Gone)
+                    };
+                    match marked {
+                        Ok(Marked::Marked { lost, m } | Marked::Already { lost, m })
+                            if lost > m =>
+                        {
+                            run.unrecoverable += 1;
+                            tracing::error!(
+                                metric = "nvstx_storage_underprotected_stripes",
+                                stripe = ?i.stripe,
+                                member = i.member_index,
+                                lost,
+                                m,
+                                "exec: more members of an erasure-coded stripe are lost than it has parity; it can no longer be rebuilt"
+                            );
+                        }
+                        Ok(marked) => tracing::warn!(
+                            metric = "nvstx_storage_underprotected_stripes",
+                            stripe = ?i.stripe,
+                            member = i.member_index,
+                            ?marked,
+                            "exec: a lost erasure-coded member's pool is not open and there is no spare; the stripe is under-protected"
+                        ),
+                        Err(e) => tracing::warn!(
+                            code = %e.code(),
+                            stripe = ?i.stripe,
+                            member = i.member_index,
+                            "exec: a lost erasure-coded member was not marked under-protected"
+                        ),
+                    }
+                    continue;
+                }
+                let Some(rc) = pairs.into_iter().map(|(_, rc)| rc).find(|rc| {
+                    *rc.allocation.as_bytes() == allocation && rc.ops.contains(REPAIR_OPS)
+                }) else {
+                    tracing::warn!(
+                        stripe = ?i.stripe,
+                        member = i.member_index,
+                        "exec: a queued data-member repair has no relocation scope now (no current placement gate or open pool); dropped"
+                    );
+                    continue;
+                };
+                let scope = MetadataScope::for_maintenance(&i.ctx, deadline());
+                match repair_member(md, store, &scope, &rc, &i, &mut mint).await {
+                    Ok(Repaired::Switched) => run.repaired_members += 1,
+                    Ok(Repaired::NotSwitched) => {}
+                    Err(e) => {
+                        tracing::warn!(code = %e.code(), "exec: a lost data member was not repaired")
+                    }
+                }
+            }
+            // S4.12b R1c: every queued lost copy, read from the copy its GET verified (under the READ scope of that
+            // copy's allocation) and rewritten under the relocation scope of the lost copy's; the same drop rule
+            for c in queue.take_copies() {
+                let pairs = scopes_of(&c.ctx, c.capability);
+                let read = pairs
+                    .iter()
+                    .find(|(r, _)| *r.allocation.as_bytes() == c.source.allocation_id)
+                    .map(|(r, _)| r);
+                let rc = pairs.iter().map(|(_, rc)| rc).find(|rc| {
+                    *rc.allocation.as_bytes() == c.replaces.allocation_id
+                        && rc.ops.contains(REPAIR_OPS)
+                });
+                let (Some(read), Some(rc)) = (read, rc) else {
+                    tracing::warn!(
+                        record = ?c.record_id,
+                        "exec: a queued copy repair has no read or relocation scope now (no current placement gate or open pool); dropped"
+                    );
+                    continue;
+                };
+                let scope = MetadataScope::for_maintenance(&c.ctx, deadline());
+                match repair_copy(md, store, &scope, read, rc, &c, &mut mint).await {
+                    Ok(Repaired::Switched) => run.repaired_members += 1,
+                    Ok(Repaired::NotSwitched) => {}
+                    Err(e) => {
+                        tracing::warn!(code = %e.code(), "exec: a lost copy was not repaired")
+                    }
+                }
+            }
+        }
+        // S4.12b R1e: the stripes this pass has scrubbed (each once a pass, whichever pool's sample named it)
+        let mut scrubbed: Vec<nv_stx_types::id::EcGroupId> = Vec::new();
+        // S4.12b M3 (XO ruling option A, 16 November 2026): every namespace with pools that no request has noted (an
+        // archival one, a GET-only one after a restart) is scrubbed too, under the read-only context the kernel mints for
+        // it this pass from a live view read now; such a namespace is scrubbed only (no compaction, sweep or orphans:
+        // nv-stx7's condition 3, parity verify and rewrite only)
+        let mut seeded: Vec<Space> = Vec::new();
+        if let (Some(m), Some(_), Some(_)) =
+            (self.scrub_mint.get(), self.repair.get(), self.coder.get())
+        {
+            let key = |c: &RequestContext| {
+                (
+                    *c.scope().tenant.as_bytes(),
+                    *c.scope().namespace.as_bytes(),
+                )
+            };
+            for scope in m.seeds() {
+                let ns = (*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
+                if spaces.iter().chain(&seeded).any(|s| key(&s.ctx) == ns) {
+                    continue;
+                }
+                if let Some(ScrubSpace { ctx, capability }) = m.mint(scope).await {
+                    seeded.push(Space {
+                        ctx: (*ctx).clone(),
+                        capability,
+                        clock: Arc::new(OrphanClock::default()),
+                    });
+                }
+            }
+        }
+        let all = spaces
+            .into_iter()
+            .map(|s| (s, false))
+            .chain(seeded.into_iter().map(|s| (s, true)));
+        for (
+            Space {
+                ctx,
+                capability: cap,
+                clock,
+            },
+            scrub_only,
+        ) in all
         {
             // a row-less record is an orphan after the same delay, counted from this process's first sighting; C0b: none
             // in a namespace whose start scan quarantined a region (`hold_orphans`)
@@ -452,7 +678,7 @@ impl Reclaimer {
                 *ctx.scope().tenant.as_bytes(),
                 *ctx.scope().namespace.as_bytes(),
             );
-            let orphans = (!self.holds_orphans(&ns)).then_some(Orphans {
+            let orphans = (!scrub_only && !self.holds_orphans(&ns)).then_some(Orphans {
                 live: &self.live,
                 clock: &clock,
                 grace_ms: self.delay_ms,
@@ -464,11 +690,23 @@ impl Reclaimer {
                 );
                 continue;
             }
+            // S4.12b R1e: the scrub reads under the namespace's READ scope on every pool (a stripe spans pools), lending
+            // the noted context for its namespace only
+            let reads: Vec<Arc<StoreScope>> =
+                pairs.iter().map(|(r, _)| Arc::new(r.clone())).collect();
+            let origin = Arc::new(ctx.clone());
             for (read, rc) in pairs {
                 let scope = MetadataScope::for_maintenance(&ctx, deadline());
                 // S4.3 slice 2: compaction only under a scope the kernel minted with the relocation ops
-                let compact = rc.ops.contains(COMPACTION_OPS);
-                let plan = match plan_pass(
+                let compact = !scrub_only && rc.ops.contains(COMPACTION_OPS);
+                // S4.12b R1e (XO M1): the allocation's scrub cursor, advanced by each pass's sample
+                let allocation = *read.allocation.as_bytes();
+                let scrub_from = self
+                    .scrub_cursor
+                    .lock()
+                    .map(|c| c.get(&allocation).copied().unwrap_or(0))
+                    .unwrap_or(0);
+                let plan = match plan_pass_from(
                     md,
                     store,
                     &scope,
@@ -477,6 +715,7 @@ impl Reclaimer {
                     self.delay_ms,
                     orphans,
                     compact,
+                    scrub_from,
                 )
                 .await
                 {
@@ -486,6 +725,47 @@ impl Reclaimer {
                         continue;
                     }
                 };
+                if let Ok(mut c) = self.scrub_cursor.lock() {
+                    c.insert(allocation, plan.scrub_next);
+                }
+                // S4.12b R1e (XO MAJOR, 16 November 2026): the parity scrub of the stripes this pool's sample names; a
+                // parity member found unreadable is re-encoded and queued, and a later pass's drain repairs it
+                if let (Some(queue), Some(coder)) = (self.repair.get(), self.coder.get()) {
+                    for t in &plan.scrub {
+                        if scrubbed.contains(&t.stripe) {
+                            continue;
+                        }
+                        scrubbed.push(t.stripe);
+                        let scope = MetadataScope::for_maintenance(&ctx, deadline());
+                        match scrub_stripe(
+                            md,
+                            store,
+                            &scope,
+                            coder,
+                            queue,
+                            &origin,
+                            &reads,
+                            t.bucket,
+                            &t.key,
+                            t.stripe,
+                            self.descriptor_auth.get().map(|a| &**a),
+                        )
+                        .await
+                        {
+                            Ok(Some(bad)) => run.scrub_bad += bad.len(),
+                            Ok(None) => {}
+                            Err(e) => tracing::warn!(
+                                code = %e.code(),
+                                stripe = ?t.stripe,
+                                "exec: a stripe's parity scrub failed"
+                            ),
+                        }
+                    }
+                }
+                // S4.12b M3: a seeded namespace is scrubbed only
+                if scrub_only {
+                    continue;
+                }
                 // Option (A): a segment the start's replay holds keeps its bytes where they are (never a candidate)
                 let proposed: Vec<_> = plan
                     .compact
@@ -549,6 +829,8 @@ impl Reclaimer {
                 relocated_records = run.relocated_records,
                 compact_candidates = run.compact_candidates,
                 compact_deferred = run.compact_deferred,
+                under_protected = run.under_protected,
+                unrecoverable = run.unrecoverable,
                 "exec: reclaim pass"
             );
         }

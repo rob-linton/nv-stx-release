@@ -27,6 +27,23 @@ pub fn services_path(node_id: &str) -> String {
     format!("{NODES_PATH}/{node_id}/services")
 }
 
+/// `GET /v1/system/nodes/{node_id}/capabilities` (SEAM-17 §3.12 node routes; ruling R24).
+#[must_use]
+pub fn capabilities_path(node_id: &str) -> String {
+    format!("{NODES_PATH}/{node_id}/capabilities")
+}
+
+/// One production re-entry requirement and its state, as the local development view reports it (SEAM-17 §3.18.3
+/// `reentry_requirements`; `nv_stx_config::devmode::reentry_states`, one source for both views; ruling R24 as amended).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReentryState {
+    /// The requirement's SEAM-17 name (`nv_stx_config::devmode::REENTRY_REQUIREMENTS`).
+    pub requirement: String,
+    /// `met` or `pending`.
+    pub state: String,
+}
+
 /// The three roles a node can hold (MVP §3), in the order every role list reports them.
 pub const ROLES: [&str; 3] = ["lb", "storage", "kms"];
 
@@ -143,6 +160,40 @@ impl NodeServices {
         Self {
             node_id,
             services: empty_host_services(),
+        }
+    }
+}
+
+/// `GET /v1/system/nodes/{node_id}/capabilities` (SEAM-17 §3.12, §3.18; SEAM-26 §3.26; ruling R24).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeCapabilities {
+    /// This node's ID text.
+    pub node_id: String,
+    /// The development-mode projection (`production`/`1` without a development state machine).
+    pub development: DevelopmentSummary,
+    /// The production re-entry requirements with their states, exactly the local development view's
+    /// `reentry_requirements`: the four SEAM-17 §3.18.3 requirements once the node has entered development, empty
+    /// for a node that never did.
+    pub production_reentry: Vec<ReentryState>,
+    /// SEAM-26 §3.12's `integrations[]`. Empty on main: no NVIDIA integration provider is hostable. Entries arrive with
+    /// the first `nvi-*` integration provider, in the SEAM-26 §3.12 facet shape.
+    pub integrations: Vec<serde_json::Value>,
+}
+
+impl NodeCapabilities {
+    /// The zero-integration body for `node_id` in `development`'s mode with the local view's re-entry list.
+    #[must_use]
+    pub fn new(
+        node_id: String,
+        development: DevelopmentSummary,
+        production_reentry: Vec<ReentryState>,
+    ) -> Self {
+        Self {
+            node_id,
+            development,
+            production_reentry,
+            integrations: Vec::new(),
         }
     }
 }
@@ -394,5 +445,54 @@ mod tests {
         assert_eq!(ours, theirs);
         assert_eq!(roles_path("nd_x"), "/v1/system/nodes/nd_x/roles");
         assert_eq!(services_path("nd_x"), "/v1/system/nodes/nd_x/services");
+    }
+
+    /// Ruling R24 (amended): the capabilities body carries the re-entry list it is given (the local view's), each entry
+    /// `{requirement, state}`; `integrations` is empty; the body round-trips and refuses an unknown member; the path is
+    /// the item's.
+    #[test]
+    fn the_node_capabilities_wire_form() {
+        use nv_stx_config::devmode::{NodeMode, REENTRY_REQUIREMENTS};
+        for mode in NodeMode::ALL {
+            let dev = DevelopmentSummary {
+                mode: mode.as_str().to_owned(),
+                development_epoch: "3".to_owned(),
+            };
+            let reentry: Vec<ReentryState> = REENTRY_REQUIREMENTS
+                .iter()
+                .map(|r| ReentryState {
+                    requirement: (*r).to_owned(),
+                    state: "pending".to_owned(),
+                })
+                .collect();
+            let body = NodeCapabilities::new("nd_x".to_owned(), dev, reentry);
+            let v = serde_json::to_value(&body).unwrap();
+            assert_eq!(
+                v,
+                serde_json::json!({
+                    "node_id": "nd_x",
+                    "development": {"mode": mode.as_str(), "development_epoch": "3"},
+                    "production_reentry": [
+                        {"requirement": "verified_core_restored", "state": "pending"},
+                        {"requirement": "unsigned_artifacts_removed", "state": "pending"},
+                        {"requirement": "credentials_rotated", "state": "pending"},
+                        {"requirement": "fresh_admission", "state": "pending"}
+                    ],
+                    "integrations": []
+                }),
+                "{mode:?}"
+            );
+            assert_eq!(serde_json::from_value::<NodeCapabilities>(v).unwrap(), body);
+        }
+        assert!(
+            serde_json::from_str::<NodeCapabilities>(
+                r#"{"node_id":"n","development":{"mode":"production","development_epoch":"1"},"production_reentry":[],"integrations":[],"x":1}"#
+            )
+            .is_err()
+        );
+        assert_eq!(
+            capabilities_path("nd_x"),
+            "/v1/system/nodes/nd_x/capabilities"
+        );
     }
 }

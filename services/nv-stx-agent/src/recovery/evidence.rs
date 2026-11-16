@@ -125,7 +125,10 @@ fn installations(host: &ClaimHost) -> Result<Vec<InstallationEvidence>, nv_stx_e
         }
         let mut latest = std::collections::BTreeMap::new();
         for (_, r) in crate::mgmt::installations::indexed_records(t.journal.frames())? {
-            latest.insert(r.instance.as_str(), r);
+            // S2.7 3e B1: a plugin installation's record is no hosted instance's, so it is not a provider's evidence
+            if let Some(h) = r.instance.hosted() {
+                latest.insert(h.as_str(), r);
+            }
         }
         Ok(latest
             .into_values()
