@@ -1,11 +1,13 @@
-//! S4.18 T2-0: storage's `nv-stx.recovery.v1` session against CP-005's own provider code over a real unix socket (a
+//! S4.18 T2-0 and T2-1a: storage's `nv-stx.recovery.v1` session against CP-005's own provider code over a real unix socket (a
 //! temp-dir listener; storage dials it with `SO_PASSCRED`, CP-005 checks storage's account with `SO_PEERCRED`).
 //! - ALLOW: the HELLO with CP-005's real serve function (`provider::serve_one`) opens the session, and the kernel's
 //!   `BuildCheckpoint` gets CP-005's `ERR_FEATURE_PLANNED`; a provider `REQUEST` of a declared host method, outside and
 //!   inside an open `DISPATCH`, gets `ERR_FEATURE_PLANNED` from storage.
 //! - DENY: a provider whose `HELLO` credentials name another account than `provider_uid`, or that offers only another
 //!   family, gets no session and no `DISPATCH`; a `REQUEST` for an undeclared method gets `ERR_UNSUPPORTED`; without
-//!   the config nothing is dialled. CP-005's own refusal of a host with the wrong account is covered by
+//!   the config nothing is dialled. T2-1a: an idle session costs no wakeup (the poll counter), a dispatch from another
+//!   thread is sent at once with no timer, a lost provider is redialled with a bounded backoff, and the last handle's
+//!   drop joins the thread promptly, idle or in backoff. CP-005's own refusal of a host with the wrong account is covered by
 //!   `providers/cp-005-backup/tests/main_activation.rs` (`the_activated_binary_serves_the_agent_on_mgmt_and_refuses_it_on_nvpv`).
 #![allow(
     clippy::expect_used,
@@ -258,22 +260,230 @@ fn without_the_config_nothing_is_dialled_and_with_it_the_dial_runs_once() {
     // DENY (of a dial): absent config, no handle and the dial is never called, so no socket is created or connected
     let dialled = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&dialled);
-    let host = RecoveryHost::start_with(None, move |p| {
-        flag.store(true, Ordering::SeqCst);
-        HostSession::dial(p)
-    });
+    let host = RecoveryHost::start_with(
+        None,
+        move |p| {
+            flag.store(true, Ordering::SeqCst);
+            HostSession::dial(p)
+        },
+        Arc::new(PlannedMethods),
+    );
     assert!(host.is_none());
     std::thread::sleep(Duration::from_millis(50));
     assert!(!dialled.load(Ordering::SeqCst), "nothing dialled");
     // PRESERVE (the oracle can flip): with the config the same dial runs; a missing socket leaves the session absent
     let d = tmp("absent");
     let flag = Arc::clone(&dialled);
-    let host = RecoveryHost::start_with(Some(&config(&d.join("none.sock"), 1)), move |p| {
-        flag.store(true, Ordering::SeqCst);
-        HostSession::dial(p)
-    })
+    let host = RecoveryHost::start_with(
+        Some(&config(&d.join("none.sock"), 1)),
+        move |p| {
+            flag.store(true, Ordering::SeqCst);
+            HostSession::dial(p)
+        },
+        Arc::new(PlannedMethods),
+    )
     .expect("a thread");
     assert_eq!(settled(&host), SessionState::Absent, "no provider socket");
     assert!(dialled.load(Ordering::SeqCst), "dialled once");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Host methods that echo `OPEN_CHECKPOINT`'s body and refuse every other method `ERR_FEATURE_PLANNED`.
+struct Echo;
+
+impl RecoveryMethods for Echo {
+    fn handle(&self, method: u16, body: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+        if method == OPEN_CHECKPOINT {
+            Ok(body.to_vec())
+        } else {
+            Err(nv_stx_errors::err::ERR_FEATURE_PLANNED)
+        }
+    }
+}
+
+/// Waits until `host` is in `want`, within `within`.
+fn reach(host: &RecoveryHost, want: SessionState, within: Duration) {
+    let until = Instant::now() + within;
+    while host.state() != want {
+        assert!(Instant::now() < until, "never {want:?}: {:?}", host.state());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// CP-005's real `serve_one` on one accepted connection of `l`, which is then dropped (a later dial is refused).
+fn cp005_once(l: UnixListener, uid: u32) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        serve_one(&mut s, &cp005(uid));
+    })
+}
+
+/// [`cp005_once`], also handing back a second handle on the connection, to kill it.
+fn cp005_killable(
+    l: UnixListener,
+    uid: u32,
+) -> (
+    std::thread::JoinHandle<()>,
+    std::sync::mpsc::Receiver<UnixStream>,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        tx.send(s.try_clone().unwrap()).unwrap();
+        drop(tx);
+        serve_one(&mut s, &cp005(uid));
+    });
+    (t, rx)
+}
+
+#[test]
+fn an_idle_session_costs_no_wakeup_and_a_provider_request_costs_one() {
+    let d = tmp("idle");
+    let uid = own_uid(&d);
+    let sock = d.join("nvpv.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let requester = Requester::new();
+    let pr = requester.clone();
+    let provider = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut session = Cp005Like {
+            requester: pr.clone(),
+            nested: Arc::new(Mutex::new(None)),
+        };
+        nvpv::serve_session(&mut s, &cp005(uid).hello(), Some(uid), &mut session, &pr)
+    });
+    let host =
+        RecoveryHost::start_with(Some(&config(&sock, uid)), HostSession::dial, Arc::new(Echo))
+            .expect("a session thread");
+    reach(&host, SessionState::Open, WITHIN);
+    // over a second of idle after the HELLO, the session thread's poll never returned: no timer, no wakeup
+    std::thread::sleep(Duration::from_millis(1_200));
+    assert_eq!(host.wakes(), 0, "idle wakeups");
+    // ALLOW: one provider REQUEST of a declared method wakes it once, and the injected method answers it
+    let r = requester
+        .request(0, OPEN_CHECKPOINT, b"ticket?", WITHIN)
+        .expect("a RESPONSE");
+    assert_eq!(
+        (r.status.as_str(), r.body.as_slice()),
+        ("", &b"ticket?"[..])
+    );
+    assert_eq!(host.wakes(), 1, "one REQUEST, one wakeup");
+    // PRESERVE: another declared method still gets the injected refusal
+    assert_eq!(request(&requester, PROPOSE_CHECKPOINT).status, PLANNED);
+    drop(host);
+    assert!(provider.join().unwrap().is_ok());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_dispatch_from_another_thread_is_sent_at_once_on_an_idle_session() {
+    let d = tmp("prompt");
+    let uid = own_uid(&d);
+    let sock = d.join("nvpv.sock");
+    let provider = cp005_once(UnixListener::bind(&sock).unwrap(), uid);
+    let host = RecoveryHost::start(Some(&config(&sock, uid))).expect("a session thread");
+    reach(&host, SessionState::Open, WITHIN);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(host.wakes(), 0);
+    let caller = host.clone();
+    let started = Instant::now();
+    let r = std::thread::spawn(move || caller.build_checkpoint(b"", ids(11), WITHIN))
+        .join()
+        .unwrap()
+        .expect("BuildCheckpoint dispatched");
+    let took = started.elapsed();
+    assert_eq!(r.status, NO_METHOD_STATUS);
+    // the old 200 ms poll would have left up to 200 ms here; the wake byte leaves none
+    assert!(took <= Duration::from_millis(100), "round trip {took:?}");
+    assert_eq!(host.wakes(), 1, "the wake byte alone woke the thread");
+    drop(host);
+    provider.join().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_lost_provider_is_redialled_with_a_bounded_backoff_and_the_session_reopens() {
+    let d = tmp("redial");
+    let uid = own_uid(&d);
+    let sock = d.join("nvpv.sock");
+    let (first, conn) = cp005_killable(UnixListener::bind(&sock).unwrap(), uid);
+    let dials = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&dials);
+    let host = RecoveryHost::start_with(
+        Some(&config(&sock, uid)),
+        move |p| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            HostSession::dial(p)
+        },
+        Arc::new(PlannedMethods),
+    )
+    .expect("a session thread");
+    reach(&host, SessionState::Open, WITHIN);
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+    // kill the provider side: its connection is shut and its listener gone (a dial is refused)
+    conn.recv()
+        .unwrap()
+        .shutdown(std::net::Shutdown::Both)
+        .unwrap();
+    first.join().unwrap();
+    reach(&host, SessionState::Absent, WITHIN);
+    // DENY (of a storm): with no provider for 2 s, at most a few redials
+    std::thread::sleep(Duration::from_secs(2));
+    let in_window = dials.load(Ordering::SeqCst) - 1;
+    assert!((1..=3).contains(&in_window), "{in_window} redials in 2 s");
+    assert!(
+        host.build_checkpoint(b"", ids(12), WITHIN).is_err(),
+        "no session, nothing sent"
+    );
+    // ALLOW: a new provider on the same path, and the session is back
+    let _ = std::fs::remove_file(&sock);
+    let second = cp005_once(UnixListener::bind(&sock).unwrap(), uid);
+    reach(&host, SessionState::Open, Duration::from_secs(10));
+    let r = host
+        .build_checkpoint(b"", ids(13), WITHIN)
+        .expect("dispatched on the new session");
+    assert_eq!(r.status, NO_METHOD_STATUS);
+    drop(host);
+    second.join().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_last_handles_drop_joins_the_thread_promptly_idle_and_in_backoff() {
+    // idle on an open session: SHUTDOWN, CP-005 closes, the thread is joined
+    let d = tmp("drop");
+    let uid = own_uid(&d);
+    let sock = d.join("nvpv.sock");
+    let provider = cp005_once(UnixListener::bind(&sock).unwrap(), uid);
+    let host = RecoveryHost::start(Some(&config(&sock, uid))).expect("a session thread");
+    reach(&host, SessionState::Open, WITHIN);
+    std::thread::sleep(Duration::from_millis(100));
+    let started = Instant::now();
+    drop(host);
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(500), "idle drop took {took:?}");
+    provider.join().unwrap();
+    // in the backoff after a refused dial (at least 800 ms long): the wake byte ends the wait
+    let host = RecoveryHost::start(Some(&config(&d.join("none.sock"), uid))).expect("a thread");
+    reach(&host, SessionState::Absent, WITHIN);
+    std::thread::sleep(Duration::from_millis(50));
+    let started = Instant::now();
+    drop(host);
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_millis(300),
+        "backoff drop took {took:?}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The redial backoff: 1 s doubling to the 30 s cap, ±20 %.
+#[test]
+fn the_redial_backoff_doubles_from_one_second_to_thirty() {
+    assert_eq!(RECONNECT.delay(1, 0), Duration::from_millis(800));
+    assert_eq!(RECONNECT.delay(1, 400), Duration::from_millis(1_200));
+    assert_eq!(RECONNECT.ceiling(2), Duration::from_secs(2));
+    assert_eq!(RECONNECT.ceiling(5), Duration::from_secs(16));
+    assert_eq!(RECONNECT.ceiling(6), Duration::from_secs(30));
+    assert!(RECONNECT.delay(u32::MAX, u64::MAX) <= Duration::from_secs(30));
 }
