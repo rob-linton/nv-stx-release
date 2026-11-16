@@ -60,6 +60,11 @@ pub const SNAPSHOT_PAGE_MAX_ROWS: u32 = 1_000;
 /// The most key and value bytes one [`backup_snapshot_page`] answers (a hard bound, module docs).
 pub const SNAPSHOT_PAGE_MAX_BYTES: usize = 4 << 20;
 
+/// What a record row's `SnapshotRecord` adds to a page beyond its key (T2-1e review M1): the record ID (16), the
+/// reference's record ID (16) and 32-byte tag, `stored_length` (a varint, at most 10) and the protobuf field framing,
+/// rounded up. It is counted against `max_bytes` with the row's key and value.
+pub const RECORD_ENTRY_OVERHEAD: usize = 96;
+
 /// One page of a checkpoint's metadata snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotPage {
@@ -542,7 +547,14 @@ pub(crate) async fn backup_snapshot_page<S: SnapshotSource>(
             } else {
                 (std::borrow::Cow::Borrowed(v), None)
             };
-            let size = k.len().saturating_add(v.len());
+            // (T2-1e review M1) a record row also costs its `records[]` entry on the wire: its key again (inside the
+            // reference) and RECORD_ENTRY_OVERHEAD, so the answer stays under the session's max_body
+            let entry = if record.is_some() {
+                k.len().saturating_add(RECORD_ENTRY_OVERHEAD)
+            } else {
+                0
+            };
+            let size = k.len().saturating_add(v.len()).saturating_add(entry);
             // SEAM-03 INV-MD-08: (S4.18 T2-1d L3) a page never passes `max_bytes`: a row that would push it past ends
             // the page before it (it starts the next one), and a row that alone passes it can never be sent
             if bytes.saturating_add(size) > max_bytes {
