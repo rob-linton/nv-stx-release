@@ -708,6 +708,8 @@ pub(crate) fn identify(argv: &[&str], console: bool) -> Option<&'static Command>
             words.push(a);
         }
     }
+    let cluster = argv.windows(2).any(|w| w == ["--authority", "cluster"])
+        || argv.contains(&"--authority=cluster");
     commands::COMMANDS
         .iter()
         .filter(|c| words.starts_with(c.words))
@@ -722,7 +724,10 @@ pub(crate) fn identify(argv: &[&str], console: bool) -> Option<&'static Command>
                 .iter()
                 .filter(|a| a.flag.is_some_and(|f| flags.contains(&f)))
                 .count();
-            (c.words.len(), used)
+            // S4.21: a node and a cluster command can share words and options (`login`); the one whose authority
+            // the argv names wins a tie.
+            let authority = (c.authority == commands::Authority::Cluster) == cluster;
+            (c.words.len(), used, authority)
         })
 }
 
@@ -764,7 +769,8 @@ pub(crate) fn envelope_schema() -> Value {
             "ok": s(Value::from("boolean")),
             "exit": {"type": "integer", "minimum": 0, "maximum": 255},
             "command": {"type": "array", "items": {"type": "string"}},
-            "authority": {"type": ["string", "null"], "enum": ["node", "console", "s3", "none", null]},
+            // S4.21: `cluster` is the agent.mgmt.cluster authority (SEAM-17 §3.1) the racks verbs and login use
+            "authority": {"type": ["string", "null"], "enum": ["node", "cluster", "console", "s3", "none", null]},
             "endpoint": s(serde_json::json!(["string", "null"])),
             "node_id": s(serde_json::json!(["string", "null"])),
             "operation": s(serde_json::json!(["string", "null"])),
