@@ -1651,6 +1651,10 @@ async fn start_and_serve(
         },
         None => None,
     };
+    // S4.18 T2-0 (SEAM-24 §3.6): CP-005's nvpv/1 session, dialled and held on its own thread in every build (bed and
+    // product start alike); without `[recovery_provider]` nothing is dialled and no thread runs, and a refused dial or
+    // HELLO is logged, never a refused start. Held until this function returns, when its thread sends SHUTDOWN
+    let _recovery = crate::recovery_host::RecoveryHost::start(cfg.recovery_provider.as_ref());
     // step 7: READY only now, with both listeners bound (SEAM-19 §3.5 L547)
     let heartbeat = Arc::new(AtomicU64::new(0));
     let _watchdog = match watchdog_interval(|k| std::env::var(k).ok()) {
