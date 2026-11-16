@@ -2383,6 +2383,84 @@
           "publishers": { "type": "object" }
         }
       },
+      "IngressGroupView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One ingress group's network desired state (S5.8 slice 1; SEAM-12 IngressGroupNet v1, the IngressGroup 0x0B record): IDs and addresses in their text forms, codes as lowercase names. revision is the group's SEAM-11 IngressRevision (the semantic desired-state revision agents converge on) as a decimal string; etag is the quoted stored record revision, \"r<record_revision>\", which moves independently of revision",
+        "required": ["schema_version", "group_id", "endpoints", "members", "weights", "slow_start_s", "proxy_protocol", "frontends", "drain_bound_s", "revision", "etag"],
+        "properties": {
+          "schema_version": { "type": "integer", "minimum": 1 },
+          "group_id": { "type": "string", "pattern": "^ig_[0-9a-hjkmnp-tv-z]{26}$" },
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["endpoint_id", "aliases"],
+              "properties": {
+                "endpoint_id": { "type": "string" },
+                "aliases": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name", "virtual_hosted"],
+                    "properties": { "name": { "type": "string" }, "virtual_hosted": { "type": "boolean" } }
+                  }
+                }
+              }
+            }
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "node_id", "s3", "s3_proxied", "readiness_port", "weight", "desired"],
+              "properties": {
+                "name": { "type": "string" },
+                "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+                "s3": { "type": "string" },
+                "s3_proxied": { "type": ["string", "null"] },
+                "readiness_port": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                "weight": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                "desired": { "type": "string", "enum": ["serve", "drain", "remove"] }
+              }
+            }
+          },
+          "weights": { "type": "string", "enum": ["equal", "capacity"] },
+          "slow_start_s": { "type": "integer", "minimum": 0 },
+          "proxy_protocol": { "type": "string", "enum": ["off", "v2"] },
+          "frontends": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["frontend_id", "mode", "vips"],
+              "properties": {
+                "frontend_id": { "type": "string" },
+                "mode": { "type": "string", "enum": ["managed", "customer_managed"] },
+                "vips": { "type": "array", "items": { "type": "string" } }
+              }
+            }
+          },
+          "drain_bound_s": { "type": "integer", "minimum": 0 },
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "etag": { "type": "string" }
+        }
+      },
+      "FrontendConfigView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One CustomerManaged frontend's rendered HAProxy configuration (S5.8 slice 1; SEAM-12 L1183 pull, INV-NET-07 lint-clean before delivery): text the configuration, digest its SHA-256 in lowercase hex, revision the group's IngressRevision it renders, as a decimal string",
+        "required": ["frontend", "revision", "digest", "text"],
+        "properties": {
+          "frontend": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "text": { "type": "string" }
+        }
+      },
       "BackupPolicyCreate": {
         "type": "object",
         "additionalProperties": false,
