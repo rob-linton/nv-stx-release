@@ -1590,6 +1590,7 @@ const K2N3: Genesis = Genesis {
     pool: false,
     manifest_auth: false,
     rotated: false,
+    scope: None,
 };
 
 /// The canonical `nv-stx.effective-config.v1` envelope (role `kms`) around `values`, its digest computed by
