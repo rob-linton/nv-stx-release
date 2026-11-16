@@ -2429,6 +2429,31 @@
       }
     },
     {
+      "operation": "namespaces.observability.racks.stream",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/observability/racks/stream",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "rack_telemetry" },
+      "action": { "fixed": "mgmt:namespaces.observability.racks.read" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 102,
+      "openapi": {
+        "summary": "The namespace's reliable 1 Hz rack views as server-sent events (S4.21; SEAM-18 §3.21 racks-stream.v1, [PROPOSED] event types), text/event-stream. Authorization is the snapshot's: cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt), storage's internal.auz.evaluate for the snapshot's read action mgmt:namespaces.observability.racks.read on [the caller's home tenant, the path's namespace] once per connection, CP-020 asked only on its explicit allow; a concealed namespace is the 404 of an unknown one; a cursor is never authorization. The first event is hello {schema nvstx.racks.stream.v1, baseline_epoch, scope, retained, period_ms 1000}; then every closed interval as id <cursor resuming after it>, event baseline, data the view (the ring's start as catch-up without Last-Event-ID, the entries after it with one). An expired, foreign or garbled Last-Event-ID gets event reset {reason, new_baseline_epoch, snapshot_required true} and the stream ends (take a new snapshot). ': ka' after 15 s without events. The stream ends after at most 300 s (reconnect with Last-Event-ID), on a write error, and when CP-020 stops answering (no gap event: the client reconnects, and its cursor resumes or resets). At most 8 streams per agent; another is 503 ERR_RESERVE_EXHAUSTED. 503 EXT_PROVIDER_UNAVAILABLE when CP-020's management session is down at connect. No query parameters or body are read",
+        "success": { "status": 200, "description": "The namespace's racks-stream.v1 event stream (text/event-stream)" },
+        "headers": [{ "name": "Last-Event-ID", "required": false, "schema": { "type": "string" } }],
+        "problems": [401, 403, 404, 421, 500, 503]
+      }
+    },
+    {
       "operation": "namespaces.keys.list",
       "method": "GET",
       "path_template": "/v1/namespaces/{namespace_id}/keys",

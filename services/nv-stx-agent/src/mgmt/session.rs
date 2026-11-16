@@ -318,6 +318,14 @@ pub(crate) enum Answer {
     /// An accepted `GET /v1/events` (SEAM-17 owner ruling G1-R9): [`super::events::run`] writes the head and the
     /// events once the request's deadline is over.
     Stream(super::events::EventStream),
+    /// An accepted racks stream (S4.21): [`super::racks_stream::run`] writes it, as [`Answer::Stream`].
+    RacksStream(Box<super::racks_stream::RacksStream>),
+}
+
+/// An accepted stream, run by [`respond_peer`] after the request's deadline.
+pub(crate) enum Streaming {
+    Events(super::events::EventStream),
+    Racks(Box<super::racks_stream::RacksStream>),
 }
 
 /// [`respond_peer`] for a client that presented no certificate (the tests' connections).
@@ -351,7 +359,10 @@ pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
     else {
         return;
     };
-    super::events::run(s, stream, host).await;
+    match stream {
+        Streaming::Events(e) => super::events::run(s, e, host).await,
+        Streaming::Racks(r) => super::racks_stream::run(s, *r).await,
+    }
     // SEAM-12 INV-NET-18: a peer that stops reading must not hold its connection slot past the stream's bounds, so
     // the close is bounded like every write (a TLS close_notify into a full send buffer otherwise waits forever)
     let _ = tokio::time::timeout(super::listener::HEAD_TIMEOUT, s.shutdown()).await;
@@ -364,7 +375,7 @@ async fn respond_once<S: AsyncRead + AsyncWrite + Unpin>(
     host: &Arc<ClaimHost>,
     authority: Authority,
     peer: Option<&[CertificateDer<'static>]>,
-) -> Option<super::events::EventStream> {
+) -> Option<Streaming> {
     let src = source.clone();
     // minted before the route, so a batch's audit record and the answer's problem carry the one request ID; no ID
     // from the CSPRNG: closed, nothing run or rendered
@@ -385,7 +396,8 @@ async fn respond_once<S: AsyncRead + AsyncWrite + Unpin>(
         Err(r) => (Answer::Refused(r), None),
     };
     let answer = match answer {
-        Answer::Stream(stream) => return Some(stream),
+        Answer::Stream(stream) => return Some(Streaming::Events(stream)),
+        Answer::RacksStream(stream) => return Some(Streaming::Racks(stream)),
         a => a,
     };
     // only the login routes answer these (SEAM-14 §3.5.1, INV-AUZ-41): the password login, and a challenge's
@@ -444,7 +456,7 @@ async fn respond_once<S: AsyncRead + AsyncWrite + Unpin>(
         )),
         Answer::NoContent => Some(response_with(204, reason(204), "application/json", "", &[])),
         // returned to `respond` above, never rendered here
-        Answer::Refused(Refusal::Close) | Answer::Stream(_) => None,
+        Answer::Refused(Refusal::Close) | Answer::Stream(_) | Answer::RacksStream(_) => None,
         Answer::Refused(Refusal::Problem {
             code,
             status,
@@ -1899,6 +1911,16 @@ async fn cluster_route<S: AsyncRead + Unpin>(
         one_header(&head.headers, "if-match"),
         one_header(&head.headers, "idempotency-key"),
     );
+    // S4.21: the racks stream's start; two headers are sent as the empty cursor, which CP-020 resets
+    let last_event_id = match head
+        .headers
+        .all(nv_stx_mgmt_api::events::LAST_EVENT_ID)
+        .as_slice()
+    {
+        [] => None,
+        [one] => Some((*one).to_owned()),
+        _ => Some(String::new()),
+    };
     let rq = match small(s, head).await {
         Ok(rq) => rq,
         Err(r) => return Answer::Refused(r),
@@ -1966,7 +1988,17 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     }
     // S4.21: the racks routes: storage's internal.auz.evaluate first, CP-020 only on its explicit ALLOW
     if racks {
-        return racks_route(host, row, params, path, session, request, reverify).await;
+        return racks_route(
+            host,
+            row,
+            params,
+            path,
+            session,
+            request,
+            reverify,
+            last_event_id,
+        )
+        .await;
     }
     // S4.14: the key routes: storage's internal.auz.evaluate with kms_op first, CP-023 with the KMS hop only on its
     // ALLOW (never the generic cluster dispatch, which carries no hop)
@@ -2045,7 +2077,9 @@ enum NamespaceDispatch {
 }
 
 /// S4.21: one racks route of a verified cluster session ([`super::racks_dispatch`]): the path's namespace and the
-/// session only (the query and any body are never read), storage's evaluate first, CP-020 on its ALLOW.
+/// session only (the query and any body are never read), storage's evaluate first, CP-020 on its ALLOW. The stream row
+/// is authorized the same way and answered as a stream ([`super::racks_stream`]).
+#[allow(clippy::too_many_arguments)] // the snapshot's inputs plus the stream's Last-Event-ID
 async fn racks_route(
     host: &Arc<ClaimHost>,
     row: &'static nv_stx_mgmt_api::route::RouteSpec,
@@ -2054,8 +2088,15 @@ async fn racks_route(
     session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
     request: &nv_stx_types::id::RequestId,
     reverify: (Arc<super::cluster_session::ClusterVerifier>, Option<String>),
+    // the request's `Last-Event-ID` (the stream row only)
+    last_event_id: Option<String>,
 ) -> Answer {
     use super::cluster_dispatch::{Refused, Routed};
+    /// What a racks row answered: a one-shot read, or an opened stream.
+    enum Racks {
+        Routed(Routed),
+        Stream(Box<super::racks_stream::RacksStream>),
+    }
     // S4.14: the key route shares this path, with its own dispatcher
     let keys = row.operation.0 == super::keys_dispatch::OPERATION;
     let dispatcher = if keys {
@@ -2090,17 +2131,35 @@ async fn racks_route(
                 body: &[],
             };
             let (verifier, presented) = reverify;
-            let again = || verifier.reverify(presented.as_deref(), &request);
+            let reresolve = || verifier.reverify(presented.as_deref(), &request);
             match &dispatcher {
-                NamespaceDispatch::Racks(d) => d.run(&session, again, &input, &request),
-                NamespaceDispatch::Keys(d) => d.run(&session, again, &input, &request),
+                NamespaceDispatch::Keys(d) => d
+                    .run(&session, reresolve, &input, &request)
+                    .map(Racks::Routed),
+                NamespaceDispatch::Racks(d) => {
+                    // S4.21: the stream row is authorized as the snapshot is, then answered as a stream
+                    if row.operation.0 == super::racks_dispatch::STREAM_OPERATION {
+                        return super::racks_stream::open(
+                            Arc::clone(d),
+                            &session,
+                            reresolve,
+                            &input,
+                            &request,
+                            last_event_id.as_deref(),
+                        )
+                        .map(|st| Racks::Stream(Box::new(st)));
+                    }
+                    d.run(&session, reresolve, &input, &request)
+                        .map(Racks::Routed)
+                }
             }
         })
     })
     .await;
     match routed {
-        Ok(Ok(Routed::Ok(status, body, _))) => Answer::Json(status, body),
-        Ok(Ok(Routed::Problem(status, body))) => {
+        Ok(Ok(Racks::Stream(stream))) => Answer::RacksStream(stream),
+        Ok(Ok(Racks::Routed(Routed::Ok(status, body, _)))) => Answer::Json(status, body),
+        Ok(Ok(Racks::Routed(Routed::Problem(status, body)))) => {
             Answer::Text(status, "application/problem+json", body)
         }
         // a re-resolve that refused the session, or a second STALE: the 401 of its code, as the session check's own
