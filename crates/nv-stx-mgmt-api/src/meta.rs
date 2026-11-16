@@ -219,6 +219,31 @@ impl Rfc3339Millis {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The timestamp as Unix milliseconds (UTC, no leap seconds), the inverse of [`Rfc3339Millis::from_unix_millis`];
+    /// `None` before 1970-01-01T00:00:00.000Z. S2.12's evidence import reads `original_time` with it.
+    // A parsed value has year <= 9999, month 1..=12 and day 1..=31, so every intermediate is bounded by
+    // MAX_UNIX_MILLIS + 719_468 days; the divisors are non-zero constants and each subtraction is checked.
+    #[allow(clippy::arithmetic_side_effects)]
+    pub fn to_unix_millis(&self) -> Option<u64> {
+        let b = self.0.as_bytes();
+        let f = |at, n| digits(b, at, n).map(u64::from);
+        let (year, month, day) = (f(0, 4)?, f(5, 2)?, f(8, 2)?);
+        let (h, m, s, ms) = (f(11, 2)?, f(14, 2)?, f(17, 2)?, f(20, 3)?);
+        // Days-from-civil (H. Hinnant's algorithm, unsigned form; eras of 400 years from 0000-03-01).
+        let y = if month <= 2 {
+            year.checked_sub(1)?
+        } else {
+            year
+        };
+        let era = y / 400;
+        let yoe = y % 400;
+        let mp = if month > 2 { month - 3 } else { month + 9 };
+        let doy = (153 * mp + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = (era * 146_097 + doe).checked_sub(719_468)?;
+        Some(days * MILLIS_PER_DAY + h * 3_600_000 + m * 60_000 + s * 1_000 + ms)
+    }
 }
 
 impl TryFrom<String> for Rfc3339Millis {
@@ -549,6 +574,44 @@ mod tests {
             assert_eq!(Rfc3339Millis::parse(want).unwrap(), t);
         }
         assert_eq!(Rfc3339Millis::from_unix_millis(MAX_UNIX_MILLIS + 1), None);
+    }
+
+    /// S2.12: `to_unix_millis` reads the same independent (Python `datetime`) vectors back, inverts
+    /// `from_unix_millis` at every day boundary and a spread of times of day over 1970-2500, and refuses a time
+    /// before the epoch.
+    #[test]
+    fn to_unix_millis_inverts_the_independent_vectors() {
+        for (ms, text) in [
+            (0, "1970-01-01T00:00:00.000Z"),
+            (951_782_400_000, "2000-02-29T00:00:00.000Z"),
+            (1_709_164_800_000, "2024-02-29T00:00:00.000Z"),
+            (1_793_664_000_123, "2026-11-03T00:00:00.123Z"),
+            (4_107_542_400_000, "2100-03-01T00:00:00.000Z"),
+            (MAX_UNIX_MILLIS, "9999-12-31T23:59:59.999Z"),
+        ] {
+            assert_eq!(
+                Rfc3339Millis::parse(text).unwrap().to_unix_millis(),
+                Some(ms),
+                "{text}"
+            );
+        }
+        for day in 0..(530 * 366) {
+            let ms = day * MILLIS_PER_DAY + (day * 7_919_993) % MILLIS_PER_DAY;
+            let t = Rfc3339Millis::from_unix_millis(ms).unwrap();
+            assert_eq!(t.to_unix_millis(), Some(ms), "{}", t.as_str());
+        }
+        assert_eq!(
+            Rfc3339Millis::parse("1969-12-31T23:59:59.999Z")
+                .unwrap()
+                .to_unix_millis(),
+            None
+        );
+        assert_eq!(
+            Rfc3339Millis::parse("0000-01-01T00:00:00.000Z")
+                .unwrap()
+                .to_unix_millis(),
+            None
+        );
     }
 
     /// Every day boundary over 1970-2500 converts to a string the strict parser accepts and the dates are
