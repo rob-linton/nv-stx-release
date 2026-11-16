@@ -281,6 +281,7 @@ fn card_with(release: Arc<dyn StorageRelease>, observed: Observed) -> Card {
         node: NodeId::from_bytes([0x4e; 16]).unwrap(),
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
         config: None,
+        relaunch: Relaunch::with_pause(Duration::from_millis(1)),
     };
     Card {
         rt,
@@ -622,6 +623,7 @@ fn storage_token_deny_no_launch_yet_is_unavailable_and_nothing_dialled() {
         node: NodeId::from_bytes([0x4e; 16]).unwrap(),
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
         config: None,
+        relaunch: Relaunch::default(),
     };
     assert!(matches!(launcher.start(), AtStart::Unavailable(_)));
     assert!(c.requests().is_empty());
@@ -1059,12 +1061,15 @@ fn adopt_on_start_through_the_production_readers() {
 /// The start reconciles an interrupted storage activation as kms's start does (ruling 2, C2), the adopted link
 /// included: `activating` completed on disk journals `active` and launches it bound to that record; `activating` with
 /// nothing changed journals `failed` and launches nothing (no earlier record) or relaunches the adopted release bound
-/// to its record (the adopted link reads its absent `generation` file as generation 1); a link switched to the new
-/// release with no `generation` written fails closed: nothing journalled, nothing queued.
+/// to its record (the adopted link reads its absent `generation` file as generation 1); a link switched to a release
+/// that is neither (a third release C) with no `generation` written fails closed: nothing journalled, nothing queued.
+/// The link switched to the activation's own release B is finished instead
+/// (`interrupted_adoption_after_the_link_moved_is_finished_at_the_next_start`).
 #[test]
 fn reconcile_interrupted_storage_activation_at_start() {
     use ActivationState::{Activating, Active, Failed};
     const B: ArtifactDigest = ArtifactDigest([0xb2; 32]);
+    const C: ArtifactDigest = ArtifactDigest([0xc3; 32]);
     // activating{A,1} completed: active journalled at 3, launched bound to it
     let c = card_with(Arc::new(StubRelease(Ok(A))), Ok((Some(A), 1)));
     journal_records(&c.journal, &[srec(Activating, A, 1)]);
@@ -1092,8 +1097,8 @@ fn reconcile_interrupted_storage_activation_at_start() {
     );
     assert_eq!(records(&c.journal)[2], (4, srec(Failed, B, 2)));
     assert_eq!(launches(&c.requests()), [(UnitOp::Restart, 2, A)]);
-    // the adopted A, and the link switched to B with no generation written: fail closed
-    let c = card_with(Arc::new(StubRelease(Ok(B))), Ok((Some(B), 0)));
+    // the adopted A, an activation of B, and the link switched to a third release C with no generation: fail closed
+    let c = card_with(Arc::new(StubRelease(Ok(C))), Ok((Some(C), 0)));
     journal_records(&c.journal, &[srec(Active, A, 1), srec(Activating, B, 2)]);
     let (out, logs) = captured(|| c.launcher.start());
     assert_eq!(out, AtStart::Reconciled(Reconcile::FailClosed, None));
@@ -1103,6 +1108,88 @@ fn reconcile_interrupted_storage_activation_at_start() {
     );
     assert_eq!(records(&c.journal).len(), 2);
     assert!(c.requests().is_empty());
+}
+
+/// Storage admission PR2, review MAJOR: the adopted card's first activation of B was interrupted after the link moved
+/// to B and before the helper wrote the `generation` file (journal `active{A, 1}`, `activating{B, 2}`; disk: link B,
+/// no file). ALLOW: the next start, with no hand step, asks the helper's `ActivateGeneration { role: storage }` of B
+/// again (expected generation 1, bound to the `activating` record at seq 3), journals `active{B, 2}` and launches B
+/// bound to it; the SCC holds its token. Kms's launcher is not touched (its spec never adopts a link).
+/// DENY: when the helper refuses that re-run, nothing is journalled and nothing is launched; when it gives no result,
+/// nothing is journalled or launched and a launch is owed, so the relaunch ticker's next look asks again and, once
+/// the helper answers, finishes it.
+#[test]
+fn interrupted_adoption_after_the_link_moved_is_finished_at_the_next_start() {
+    use ActivationState::{Activating, Active};
+    use nv_stx_config::helper::ActivationTarget;
+    const B: ArtifactDigest = ArtifactDigest([0xb2; 32]);
+    let finish = |r: &HelperRequest| {
+        matches!(
+            &r.action,
+            HelperAction::ActivateGeneration {
+                target: ActivationTarget::Role(ServiceRole::Storage),
+                artifact,
+                generation: 1,
+            } if *artifact == B
+        ) && r.journal_seq == 3
+    };
+    // ALLOW
+    let c = card_with(Arc::new(StubRelease(Ok(B))), Ok((Some(B), 0)));
+    journal_records(&c.journal, &[srec(Active, A, 1), srec(Activating, B, 2)]);
+    assert_eq!(
+        c.launcher.start(),
+        AtStart::Reconciled(Reconcile::JournalActive, Some(Launched::Held))
+    );
+    let reqs = c.requests();
+    assert_eq!(reqs.len(), 2, "{reqs:?}");
+    assert!(finish(&reqs[0]), "{:?}", reqs[0]);
+    assert_eq!(
+        records(&c.journal),
+        [
+            (2, srec(Active, A, 1)),
+            (3, srec(Activating, B, 2)),
+            (4, srec(Active, B, 2)),
+        ]
+    );
+    assert_eq!(launches(&reqs[1..]), [(UnitOp::Restart, 4, B)]);
+    assert!(c.scc.holds_launch());
+    // DENY: the helper refuses the re-run
+    let c = card_with(Arc::new(StubRelease(Ok(B))), Ok((Some(B), 0)));
+    journal_records(&c.journal, &[srec(Active, A, 1), srec(Activating, B, 2)]);
+    c.answer(vec![Answered::Refused(
+        Some("DEP_HELPER_REFUSED".into()),
+        "roles/storage/active exists without its generation file".into(),
+    )]);
+    assert_eq!(
+        c.launcher.start(),
+        AtStart::Reconciled(Reconcile::FailClosed, None)
+    );
+    assert_eq!(c.requests().len(), 1);
+    assert_eq!(records(&c.journal).len(), 2);
+    assert!(!c.scc.holds_launch());
+    assert!(!c.launcher.launch_is_owed());
+    // no result: owed, and the ticker's next look finishes it
+    let c = card_with(Arc::new(StubRelease(Ok(B))), Ok((Some(B), 0)));
+    journal_records(&c.journal, &[srec(Active, A, 1), srec(Activating, B, 2)]);
+    c.answer(vec![Answered::NoResult("no result within the wait".into())]);
+    assert_eq!(
+        c.launcher.start(),
+        AtStart::Reconciled(Reconcile::FailClosed, None)
+    );
+    assert_eq!(records(&c.journal).len(), 2);
+    assert!(c.launcher.launch_is_owed());
+    assert_eq!(
+        c.launcher.relaunch_owed(),
+        Some(AtStart::Reconciled(
+            Reconcile::JournalActive,
+            Some(Launched::Held)
+        ))
+    );
+    let reqs = c.requests();
+    assert!(finish(&reqs[0]) && finish(&reqs[1]), "{reqs:?}");
+    assert_eq!(records(&c.journal)[2], (4, srec(Active, B, 2)));
+    assert_eq!(launches(&reqs[2..]), [(UnitOp::Restart, 4, B)]);
+    assert!(c.scc.holds_launch());
 }
 
 /// The entry point PR2's route calls: on the adopted card, `activate(B)` stops storage first (a role `Stop`, no token),
@@ -1142,4 +1229,131 @@ fn storage_activation_is_journal_first_through_the_shared_flow() {
             (4, srec(Active, B, 2)),
         ]
     );
+}
+
+/// Storage admission PR2, the first-admission check under the operation lock (`StorageLauncher::admit`). DENY: with
+/// systemd reporting nv-stx-storage.service active, or unable to say, `admit` is refused with nothing journalled and
+/// nothing queued (no `Stop`, no `ActivateGeneration`, no launch). ALLOW: with the unit not active, the same call
+/// activates (journal first) and launches, and the SCC holds the launch's token.
+#[test]
+fn storage_admit_refuses_a_running_or_unknown_unit_and_admits_an_inactive_one() {
+    use ActivationState::{Activating, Active};
+    let c = card(Err("no link".into()));
+    assert!(matches!(c.launcher.start(), AtStart::NotAdmitted(_)));
+    for state in [Some(true), None] {
+        *c.units.0.lock().unwrap() = state;
+        assert!(
+            matches!(c.launcher.admit(A), Activated::Refused(_)),
+            "{state:?}"
+        );
+        assert!(c.requests().is_empty(), "{state:?}: {:?}", c.requests());
+        assert!(records(&c.journal).is_empty(), "{state:?}");
+        assert!(!c.scc.holds_launch());
+    }
+    *c.units.0.lock().unwrap() = Some(false);
+    assert_eq!(c.launcher.admit(A), Activated::Active(Launched::Held));
+    assert_eq!(
+        records(&c.journal),
+        [(2, srec(Activating, A, 1)), (3, srec(Active, A, 1))]
+    );
+    assert_eq!(launches(&c.requests()), [(UnitOp::Restart, 3, A)]);
+    assert!(c.scc.holds_launch());
+}
+
+/// Storage admission PR2, "Retry". A launch the helper refused is sent once more (a second `restart` under a new
+/// `request_id`) and holds the token; one with no helper result holds none and owes a launch; the ticker's look
+/// (`relaunch_owed`) then reconciles and launches again once the helper answers, holds the token and owes nothing
+/// more. DENY: an owed launch while a token is held queues nothing (a held storage is never restarted), and a look with
+/// nothing owed queues nothing.
+#[test]
+fn storage_launch_retries_a_refusal_and_owes_a_launch_with_no_result() {
+    let c = card(Ok(A));
+    assert_eq!(c.launcher.start(), AtStart::Launch(Launched::Held));
+    let n = c.requests().len();
+    // refused, then retried under a new request
+    c.answer(vec![Answered::Refused(
+        Some("DEP_HELPER_REFUSED".into()),
+        "torn read".into(),
+    )]);
+    assert_eq!(c.launcher.launch_retrying(ADOPTED_SEQ, A), Launched::Held);
+    let reqs = c.requests()[n..].to_vec();
+    assert_eq!(
+        launches(&reqs),
+        [
+            (UnitOp::Restart, ADOPTED_SEQ, A),
+            (UnitOp::Restart, ADOPTED_SEQ, A)
+        ]
+    );
+    assert_ne!(reqs[0].request_id, reqs[1].request_id);
+    assert!(!c.launcher.launch_is_owed());
+    // no result: nothing held, a launch owed
+    c.answer(vec![Answered::NoResult("no result within the wait".into())]);
+    assert!(matches!(
+        c.launcher.launch_retrying(ADOPTED_SEQ, A),
+        Launched::NotHeld(_)
+    ));
+    assert!(!c.scc.holds_launch());
+    assert!(c.launcher.launch_is_owed());
+    // the ticker's look: the helper answers now, storage is launched bound to the standing record, the token held
+    let n = c.requests().len();
+    assert_eq!(
+        c.launcher.relaunch_owed(),
+        Some(AtStart::Launch(Launched::Held))
+    );
+    assert_eq!(
+        launches(&c.requests()[n..]),
+        [(UnitOp::Restart, ADOPTED_SEQ, A)]
+    );
+    assert!(c.scc.holds_launch());
+    assert!(!c.launcher.launch_is_owed());
+    // nothing owed: nothing queued
+    let n = c.requests().len();
+    assert_eq!(c.launcher.relaunch_owed(), None);
+    assert_eq!(c.requests().len(), n);
+    // owed, but a later launch holds a token: the owed relaunch is dropped and nothing is queued
+    c.answer(vec![Answered::NoResult("no result within the wait".into())]);
+    assert!(matches!(
+        c.launcher.launch_retrying(ADOPTED_SEQ, A),
+        Launched::NotHeld(_)
+    ));
+    assert_eq!(c.launcher.launch(ADOPTED_SEQ, A), Launched::Held);
+    let n = c.requests().len();
+    assert_eq!(c.launcher.relaunch_owed(), None);
+    assert_eq!(c.requests().len(), n, "a held storage was restarted");
+    assert!(!c.launcher.launch_is_owed());
+}
+
+/// Storage admission PR2: the relaunch ticker's own thread (`start_relaunches`) runs the owed relaunch without a call
+/// from the test, and stops queueing once the token is held.
+#[test]
+fn storage_relaunch_ticker_relaunches_on_its_own_thread() {
+    let Card {
+        rt: _rt,
+        helper,
+        scc,
+        launcher,
+        ..
+    } = card(Ok(A));
+    let l = Arc::new(launcher);
+    assert_eq!(l.start(), AtStart::Launch(Launched::Held));
+    *helper.answers.lock().unwrap() = vec![Answered::NoResult("no result".into())].into();
+    assert!(matches!(
+        l.launch_retrying(ADOPTED_SEQ, A),
+        Launched::NotHeld(_)
+    ));
+    assert!(!scc.holds_launch());
+    l.start_relaunches(Duration::from_millis(5));
+    let deadline = Instant::now() + BOUND;
+    while !scc.holds_launch() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(scc.holds_launch(), "the ticker did not relaunch");
+    let n = helper.seen.lock().unwrap().len();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        helper.seen.lock().unwrap().len(),
+        n,
+        "the ticker queued again while the token is held"
+    );
+    assert!(!l.launch_is_owed());
 }
