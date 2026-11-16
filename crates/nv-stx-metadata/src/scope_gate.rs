@@ -49,6 +49,13 @@
 //! (S4.7) It also gets and range-reads its own namespace's NamespaceRoleBinding `0x43` rows, read only, for a member's
 //! `namespace.key-admin` grant; no write or delete of them.
 //!
+//! (S4.20 slice 1; SEAM-03 owner nv-stx5's ruling Q2) [`ScopePurpose::LbAdapter`], the scope of the LB adapter's one
+//! write (`AppendMeterCheckpoint`, built only by `MetadataScope::for_lb_meter_append`), reaches outbox partition 0
+//! (OutboxEvent `0x70` insert-if-absent, its OutboxPartitionHead `0x71` get and compare-and-set), its own producer's
+//! Idempotency `0x0B` rows (get, insert-if-absent; another producer's are refused) and a point get of its namespace's
+//! NsPolicy stripe 0 (that exact key; `emit` refuses a policy generation of 0). Every scan, delete, overwrite, marker,
+//! other family, other partition, other stripe and unchecked operation is refused; its commit is self-marked.
+//!
 //! (S4.18 B4; SEAM-03 owner nv-stx5) [`ScopePurpose::BackupPolicyAdmin`] has the same shape with other own rows: its
 //! namespace's BackupPolicy `0xB0` rows of kind `0x01` only and its Destination `0x0E` rows, point gets and
 //! insert-if-absent writes, no range read; never `0xC0`, never another `0xB0` kind (coverage and key-dependency rows are
@@ -186,6 +193,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::NamespaceAuthzRead
             | ScopePurpose::ParityScrub
+            | ScopePurpose::LbAdapter
     )
 }
 
@@ -407,6 +415,17 @@ pub fn family_admitted(
             Put => matches!(family, FAMILY_RECORD_DIRECTORY | FAMILY_PUBLICATION_MARKER),
             Delete => false,
         },
+        // SEAM-03 INV-MD-61: (S4.20 slice 1, nv-stx5's ruling Q2) the LB adapter's one write: outbox partition 0 (event
+        // insert-if-absent, head get and compare-and-set), the scope's own producer's 0x0B rows (get,
+        // insert-if-absent) and NsPolicy stripe 0 (get only); `ScopeGate` narrows each key. No scan, no delete, no other
+        // family
+        ScopePurpose::LbAdapter => matches!(
+            (family, op),
+            (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+                | (FAMILY_POLICY_STRIPE, Get)
+        ),
         // SEAM-03 INV-MD-02: (S4.18 B4) the namespace's own BackupPolicy 0xB0 (kind 0x01 only, `ScopeGate` narrows)
         // and Destination 0x0E rows, point get and insert-if-absent; no range read, no delete; plus the same
         // idempotency record and outbox emit as NamespaceProfileAdmin
@@ -568,6 +587,17 @@ impl ScopeGate {
                 p.extend_from_slice(actor.as_bytes());
                 Some(p)
             }
+            // SEAM-03 INV-MD-61: (S4.20 slice 1) an LbAdapter meter scope's own producer only, the acceptance rule's
+            // recorded ProducerId; a scope with no producer reaches no 0x0B row
+            (ScopePurpose::LbAdapter, _) => match scope.meter_producer() {
+                Some(producer) if !header.is_empty() => {
+                    let mut p = header.clone();
+                    p.push(FAMILY_IDEMPOTENCY);
+                    p.extend_from_slice(producer.as_bytes());
+                    Some(p)
+                }
+                _ => None,
+            },
             _ => None,
         };
         let mut profile_admin = Vec::new();
@@ -611,6 +641,17 @@ impl ScopeGate {
                 };
                 authz_exact.push((FAMILY_PRINCIPAL, k.encode(scope)?));
             }
+        }
+        if scope.purpose() == ScopePurpose::LbAdapter && n.is_some() {
+            // SEAM-03 INV-MD-61: (S4.20 slice 1) the one stripe an emit's policy generation is read from, exactly
+            authz_exact.push((
+                FAMILY_POLICY_STRIPE,
+                PolicyStripeKey {
+                    scope: StripeScope::Namespace,
+                    stripe: 0,
+                }
+                .encode(scope)?,
+            ));
         }
         Ok(Self {
             purpose: scope.purpose(),
@@ -690,6 +731,31 @@ impl ScopeGate {
         if ok { Ok(()) } else { Err(violation()) }
     }
 
+    /// Under `LbAdapter` (S4.20 slice 1): `key` (of `family`, already checked to be this scope's) is one the meter
+    /// append may name: a `0x0B` row of its own producer, outbox partition 0's head or an event in it. NsPolicy stripe 0
+    /// is pinned exactly by [`Self::own_key`].
+    fn meter_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
+        if self.purpose != ScopePurpose::LbAdapter {
+            return Ok(());
+        }
+        let tail = key
+            .get(self.header.len().saturating_add(1)..)
+            .unwrap_or_default();
+        let ok = match family {
+            // SEAM-03 INV-MD-61: only the scope's own producer's idempotency records, never another producer's
+            FAMILY_IDEMPOTENCY => self
+                .profile_idem
+                .as_ref()
+                .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice())),
+            // SEAM-03 INV-MD-30: partition 0 only: its head, its events
+            FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
+            FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
+            FAMILY_POLICY_STRIPE => true,
+            _ => false,
+        };
+        if ok { Ok(()) } else { Err(violation()) }
+    }
+
     /// Under a grant purpose: `key` is a key of this scope's own namespace and names a record of family `family` (the
     /// logical family under an ObjectGroup `0xE7` key, so an object's `0x11` version qualifies) (INV-MD-02). A forged
     /// key of another namespace or family is refused before the store sees it.
@@ -740,8 +806,9 @@ impl ScopeGate {
         }
         // SEAM-03 INV-MD-02: (S4.21, nv-stx5's items 3 and 5) the stripe and the subject's 0x04 are exact keys; any
         // other stripe, principal or home is refused
-        if self.purpose == ScopePurpose::NamespaceAuthzRead
-            && matches!(family, FAMILY_POLICY_STRIPE | FAMILY_PRINCIPAL)
+        if (self.purpose == ScopePurpose::NamespaceAuthzRead
+            && matches!(family, FAMILY_POLICY_STRIPE | FAMILY_PRINCIPAL))
+            || (self.purpose == ScopePurpose::LbAdapter && family == FAMILY_POLICY_STRIPE)
         {
             let exact = self
                 .authz_exact
@@ -801,6 +868,7 @@ impl ScopeGate {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Get)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
+        self.meter_key(R::FAMILY, key)?;
         if self.purpose == ScopePurpose::FeedDelivery
             && R::FAMILY == FAMILY_OUTBOX_CONSUMER
             && !self.own_cursor(key)
@@ -901,6 +969,19 @@ impl ScopeGate {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
+        self.meter_key(R::FAMILY, key)?;
+        // SEAM-03 INV-MD-61: (S4.20 slice 1) the meter append inserts its events and its idempotency record, never
+        // overwrites; the partition head moves only by compare-and-set at the revision read (INV-MD-31)
+        if self.purpose == ScopePurpose::LbAdapter {
+            let ok = if R::FAMILY == FAMILY_OUTBOX_PARTITION_HEAD {
+                expected.is_some()
+            } else {
+                expected == Some(None)
+            };
+            if !ok {
+                return Err(violation());
+            }
+        }
         // SEAM-03 INV-MD-02: (KMS 2e, nv-stx5 condition 5) a profile version, an idempotency record and an outbox event
         // are inserted, never overwritten; the partition head moves only by compare-and-set at the revision read
         // (INV-MD-31), never by a plain put
@@ -1070,7 +1151,9 @@ impl ScopeGate {
             | ScopePurpose::NamespaceAuthzRead
             // (S1.18 (C)) both audit scopes are self-marked: an Administrative scope has no marker row
             | ScopePurpose::AdminAudit
-            | ScopePurpose::AdminAuditSeal => Err(violation()),
+            | ScopePurpose::AdminAuditSeal
+            // (S4.20 slice 1) the meter append is self-marked: its idempotency record names the scope's CommitId
+            | ScopePurpose::LbAdapter => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {
