@@ -46,7 +46,7 @@ pub(crate) enum SourcesCommand {
     Delete { po: String, revision: u64 },
 }
 
-const USAGE: &str = "console sources serves `list`, `show <po>`, `create --file <json>`, \
+pub(super) const USAGE: &str = "console sources serves `list`, `show <po>`, `create --file <json>`, \
                      `update <po> --file <json> --if-match <rev>` and `delete <po> --if-match <rev>`";
 
 fn po(s: &str) -> Result<String, String> {

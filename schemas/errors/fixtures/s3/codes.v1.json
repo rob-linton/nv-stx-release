@@ -43,6 +43,7 @@
     "S3_LOCATION_CONSTRAINT_INVALID": "0x07000028 invalid_argument no none",
     "S3_POLICY_MALFORMED": "0x07000029 invalid_argument no none",
     "S3_COPY_SOURCE_RANGE_INVALID": "0x0700002A invalid_argument no none",
-    "S3_TAG_INVALID": "0x0700002B invalid_argument no none"
+    "S3_TAG_INVALID": "0x0700002B invalid_argument no none",
+    "S3_FOLDER_LIST_UNSUPPORTED": "0x0700002C unsupported_feature no none"
   }
 }

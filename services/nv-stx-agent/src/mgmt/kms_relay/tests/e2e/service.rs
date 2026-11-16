@@ -357,3 +357,22 @@ fn l2a_e2e_an_outage_shorter_than_the_ttl_keeps_the_role_served_and_renewal_resu
     );
     assert!(readiness(&b, &d).is_empty());
 }
+
+/// Train 032314Z / 050803Z (harness): a verifier whose address is already held stops with its reason on stderr
+/// (exit 78, `serve stopped: bind …`), never silently, so the harness's NO DATA names the cause instead of an empty log.
+#[test]
+fn harness_a_held_address_stops_the_verifier_with_its_reason_on_stderr() {
+    let b = bed("held-addr");
+    let v = Verifier::new("held-addr-verifier", &b);
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = held.local_addr().unwrap().to_string();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.spawn(&addr)));
+    let msg = match r {
+        Ok(_) => panic!("the verifier bound an address another socket holds"),
+        Err(e) => e.downcast_ref::<String>().cloned().unwrap_or_default(),
+    };
+    assert!(msg.contains("exited before binding"), "{msg}");
+    assert!(msg.contains("78"), "{msg}");
+    assert!(msg.contains("serve stopped: bind"), "{msg}");
+    drop(held);
+}
