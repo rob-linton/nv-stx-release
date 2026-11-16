@@ -974,7 +974,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             scc: std::sync::Arc::clone(scc),
             journal: node.journal.clone(),
             helper: std::sync::Arc::new(mgmt::kms_launch::QueuePort::below(&runtime_dir)),
-            disk: std::sync::Arc::new(mgmt::kms_launch::CardRoles::production()),
+            disk: std::sync::Arc::new(mgmt::kms_launch::CardRoles::production(
+                mgmt::kms_launch::KMS_ROLE,
+            )),
             units: std::sync::Arc::new(mgmt::kms_launch::Systemd),
             copies: std::sync::Arc::clone(&launch_copies),
             node: node.node_id,
@@ -982,10 +984,13 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             config: Some(role_config.clone()),
         }
     });
-    // Storage launch token (SEAM-19 §3.6 interim, nv-stx3's option (B)): on a storage card (the storage unit's account
-    // installed, the helper's role_eligible signal) the agent adopts the nv-stx-storage its earlier run launched, or
-    // restarts it with a fresh instance token, and holds the token on the one storage SCC handle above, shared with the cluster verifier and dispatch; no admitted
-    // release launches nothing and the SCC stays 503. In the same thread, after the KMS launch
+    // Storage launch token (SEAM-19 §3.6, §3.7; storage an activated role since PR1 of the XO's q134): on a storage
+    // card (the storage unit's account installed, the helper's role_eligible signal) the agent reconciles storage's
+    // activation records with roles/storage (journalling a pre-existing verified link's active record when it has
+    // none), adopts the nv-stx-storage its earlier run launched, or restarts it with a fresh instance token bound to
+    // the standing active record, and holds the token on the one storage SCC handle above, shared with the cluster
+    // verifier and dispatch; no record and no admitted release launches nothing and the SCC stays 503. In the same
+    // thread, after the KMS launch
     let storage_launcher = crate::service_admission::UnitSource::Passwd(PathBuf::from(
         crate::service_admission::PASSWD,
     ))
@@ -1000,6 +1005,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             journal: node.journal.clone(),
             helper: std::sync::Arc::new(mgmt::kms_launch::QueuePort::below(&runtime_dir)),
             release: std::sync::Arc::new(mgmt::storage_launch::CardStorage::production()),
+            disk: std::sync::Arc::new(mgmt::kms_launch::CardRoles::production(
+                mgmt::storage_launch::STORAGE_ROLE.0,
+            )),
             units: std::sync::Arc::new(mgmt::kms_launch::Systemd),
             copies: std::sync::Arc::clone(&launch_copies),
             node: node.node_id,
