@@ -7517,13 +7517,13 @@ mod bed_rerun {
                 tokio::runtime::Runtime,
                 Vec<u8>,
             ) {
-                b1_route_part_and_complete_on(tag, limits, &[])
+                b1_route_part_on(tag, limits, &[])
             }
 
-            /// [`b1_route_part_and_complete`] with the pools `refused` past their 80 % high-water (S4.12 D1: the
-            /// placement tests' `Disk` fake, `PF_NO_CAPACITY`), so `write_scopes` gives the other pools only and the
-            /// arm's EC wiring plans a narrower `k' = n - m` stripe.
-            fn b1_route_part_and_complete_on(
+            /// [`b1_route_part`] with the pools `refused` past their 80 % high-water (S4.12 D1: the placement tests'
+            /// `Disk` fake, `PF_NO_CAPACITY`), so `write_scopes` gives the other pools only and the arm's EC wiring
+            /// plans a narrower `k' = n - m` stripe.
+            fn b1_route_part_on(
                 tag: &str,
                 limits: EngineLimits,
                 refused: &[usize],
@@ -7532,6 +7532,7 @@ mod bed_rerun {
                 crate::exec::audit_sealer::run_tests::Mem,
                 Vec<u8>,
                 tokio::runtime::Runtime,
+                Vec<u8>,
             ) {
                 use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
                 use nv_stx_metadata::authority::{
@@ -7719,6 +7720,20 @@ mod bed_rerun {
                 Vec<u8>,
                 tokio::runtime::Runtime,
             ) {
+                b1_route_part_and_complete_on(tag, limits, &[])
+            }
+
+            /// [`b1_route_part_on`] (the pools `refused`), then the Complete of [`b1_route_part_and_complete`].
+            fn b1_route_part_and_complete_on(
+                tag: &str,
+                limits: EngineLimits,
+                refused: &[usize],
+            ) -> (
+                crate::exec::serve::drive_tests::ec_tests::Bed,
+                crate::exec::audit_sealer::run_tests::Mem,
+                Vec<u8>,
+                tokio::runtime::Runtime,
+            ) {
                 use nv_stx_object_io::pipeline::multipart::{
                     CompleteAudit, CompleteRequest, ListedPart, complete_upload,
                 };
@@ -7726,7 +7741,7 @@ mod bed_rerun {
                 use crate::exec::audit_sealer::run_tests::ctx;
 
                 const LEN: usize = 1000;
-                let (bed, mem, body, rt, etag) = b1_route_part(tag, limits);
+                let (bed, mem, body, rt, etag) = b1_route_part_on(tag, limits, refused);
                 let c = ctx();
                 let bucket: BucketId = tid(BUCKET);
                 let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
