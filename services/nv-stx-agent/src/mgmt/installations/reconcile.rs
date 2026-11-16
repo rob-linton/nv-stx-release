@@ -118,6 +118,40 @@ pub(crate) fn reconcile_pending(p: &PackageHost) -> usize {
             latest.push((*i, r));
         }
         let mut out = Vec::new();
+        let mut plugins = Vec::new();
+        // S2.7 3e B1: a plugin installation whose create operation never settled (the agent stopped before
+        // InstallRelease answered) is asked again; its record is installed, never activating
+        for (at, rec) in latest
+            .iter()
+            .filter(|(_, r)| r.instance.is_plugin() && r.state == InstallationState::Installed)
+        {
+            let path = installation_path(&rec.installation_id);
+            let op = op_frames(frames)
+                .find(|(i, o)| {
+                    o.rev == 1
+                        && o.kind == OperationKind::PluginInstallation
+                        && o.target == path
+                        && batch_record(frames, *i).is_some_and(|b| b == **rec)
+                })
+                .and_then(|(_, o)| t.ops.get(&o.operation_id).cloned())
+                .filter(|o| !o.state.is_terminal());
+            let (Some(op), Some(seq)) = (op, frames.get(*at).map(|f| f.seq)) else {
+                continue;
+            };
+            plugins.push(Started {
+                installation_id: rec.installation_id,
+                operation_id: op.operation_id,
+                owner: op.initiated_by,
+                node,
+                instance: rec.instance,
+                artifact: ArtifactDigest(rec.artifact),
+                from: rec.generation.saturating_sub(1),
+                epoch: t.mode.epoch,
+                seq,
+                action: ACTION_PLUGIN_INSTALLATION,
+                origin_flags: origin_flags(op.origin),
+            });
+        }
         for (at, rec) in latest
             .into_iter()
             .filter(|(_, r)| r.state == InstallationState::Activating)
@@ -176,7 +210,7 @@ pub(crate) fn reconcile_pending(p: &PackageHost) -> usize {
                 previous,
             });
         }
-        Ok(out)
+        Ok((out, plugins))
     }) {
         Ok(p) => p,
         Err(code) => {
@@ -187,13 +221,45 @@ pub(crate) fn reconcile_pending(p: &PackageHost) -> usize {
             return 0;
         }
     };
+    let (pending, plugins) = pending;
     let mut settled = 0;
     for job in pending {
         if reconcile_one(p, &job) {
             settled += 1;
         }
     }
+    for s in plugins {
+        if reconcile_plugin(p, &s) {
+            settled += 1;
+        }
+    }
     settled
+}
+
+/// A plugin installation whose create operation never settled (S2.7 3e B1): its queued requests withdrawn as for an
+/// activating one, then `InstallRelease` asked again (idempotent: it verifies an installed tree and never overwrites
+/// one; never an activation), and its outcome journalled as the worker would ([`super::finish_plugin`]). No answer in
+/// time leaves it for the next start. True when the outcome was journalled.
+fn reconcile_plugin(p: &PackageHost, s: &Started) -> bool {
+    let id = s.installation_id.to_text();
+    if let Err(e) = withdraw(p, s.seq) {
+        tracing::error!(f.installation_id = %id, error = %e,
+            "installations: the helper queue could not be read; the plugin installation is not reconciled until the next start");
+        return false;
+    }
+    let step = ask(
+        p,
+        &s.bound(s.seq),
+        HelperAction::InstallRelease {
+            artifact: s.artifact,
+        },
+    );
+    tracing::warn!(f.installation_id = %id, f.artifact = %s.artifact, f.journal_seq = s.seq, outcome = ?step,
+        "installations: a plugin installation left unsettled is reconciled by its InstallRelease");
+    if step == Step::Unknown {
+        return false;
+    }
+    super::finish_plugin(p, s, step)
 }
 
 /// One installation (module doc, steps 1 and 2); true when its outcome was journalled.
@@ -256,7 +322,10 @@ fn reconcile_one(p: &PackageHost, job: &Pending) -> bool {
     };
     if let Some(active_seq) = finish(p, s, step) {
         tracing::info!(f.installation_id = %id, f.journal_seq = active_seq, "activation reconciled");
-        start_unit(p, &s.bound(active_seq), s.instance, s.artifact);
+        // an activating record is a provider's only (a plugin record is never activating)
+        if let Some(instance) = s.instance.hosted() {
+            start_unit(p, &s.bound(active_seq), instance, s.artifact);
+        }
     }
     p.reconcile_providers();
     // `finish` logs a batch it could not journal; the operation is then still unsettled, for the next start

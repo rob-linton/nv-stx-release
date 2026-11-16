@@ -541,7 +541,9 @@ fn drive_plan<'a>(
 
 /// S4.3 slice 2: the reclaimer's second store scope over `allocations`: RECLAIM, plus RELOCATE, READ and WRITE (object-io
 /// `reclaim::COMPACTION_OPS`, compaction copies live records into the same allocation) only while the allocation's write
-/// placement admits a write; plain RECLAIM otherwise, so the sweep still runs and nothing is compacted.
+/// placement admits a write, or a validated placement is refused only for being past high-water (S4.5: compaction is
+/// how such a pool drops below the mark again, `WriteGate::compacts`); plain RECLAIM otherwise, so the sweep still runs
+/// and nothing is compacted.
 fn reclaim_scope(
     allocations: &[Allocation],
     ctx: &RequestContext,
@@ -549,11 +551,15 @@ fn reclaim_scope(
 ) -> Option<StoreScope> {
     let s = ctx.scope();
     let a = allocation_of(allocations, *s.tenant.as_bytes(), *s.namespace.as_bytes())?;
+    // SEAM-14 INV-AUZ-13: (S4.12b M3, owner nv-stx7's ruling M1) a scrub context's relocation scope carries the repair ops only,
+    // never RECLAIM, so its pool refuses every unlink (sweep, orphan, compaction source) whatever the caller does
+    let scrub = ctx.operation() == nv_stx_kernel::authority::op::PARITY_SCRUB;
     // SEAM-11 INV-TOP-12: no write reaches a pool through a placement the kernel did not validate
-    let ops = if a.gate.current().is_ok() {
-        nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS
-    } else {
-        StoreOps::RECLAIM
+    let ops = match (a.gate.compacts(), scrub) {
+        (true, false) => nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS,
+        (true, true) => nv_stx_object_io::pipeline::reclaim::REPAIR_OPS,
+        (false, false) => StoreOps::RECLAIM,
+        (false, true) => StoreOps::READ,
     };
     scope_of(a, ctx, capability, ops)
 }
@@ -665,6 +671,10 @@ pub(crate) struct ExecHost<S: ExecSource> {
     span_cap: u64,
     /// S4.12 slice 1: the EC layout and its injected parity coder (`ec_layout`); `None` (the default) writes plain.
     ec: Option<crate::ec::EcSetup>,
+    /// S4.12b C2b-2: the manifest-auth stripe-descriptor authenticator over the data-KMS ([`Self::with_keys`] with a
+    /// `Present` provider and CP-011 linked); `None` otherwise, so a sealed stripe is refused (never written or read
+    /// untagged).
+    descriptor_auth: Option<Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
     /// S6.27 (`put_zero_copy`): a PUT's windows reach the record write as slices of their frames, never copied; off by
     /// default.
     put_zero_copy: bool,
@@ -928,6 +938,12 @@ impl<S: ExecSource> ExecHost<S> {
     /// WP-M0-20 task 4c: the key provider every PUT and derived output admits its key path through (`[kms]`'s
     /// `Present` handle); `Absent` without one. Set before [`Self::derived_sink`], which takes a copy.
     pub(crate) fn with_keys(mut self, keys: KeyProviderHandle) -> Self {
+        // S4.12b C2b-2: one host-wide manifest-auth authenticator over the same provider (sealed stripes only exist
+        // with CP-011 linked)
+        #[cfg(feature = "provider-cp-011")]
+        {
+            self.descriptor_auth = crate::stripe_auth::for_keys(&keys);
+        }
         self.keys = keys;
         self
     }
@@ -1009,6 +1025,7 @@ impl<S: ExecSource> ExecHost<S> {
             #[cfg(feature = "bed-config-source")]
             span_cap: super::spans::SPAN_FILE_CAP,
             ec: None,
+            descriptor_auth: None,
             put_zero_copy: false,
             idle: None,
             scrub_bytes_per_s: 0,
@@ -1204,13 +1221,17 @@ impl<S: ExecSource> ExecHost<S> {
 
     /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
     /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under the DestinationGrant `grant` names
-    /// (`None` names none: every output is refused; WP-D2-05 slice D). Build it after [`Self::with_config_limits`] and
+    /// (`None` names none: every output is refused; WP-D2-05 slice D); (S4.7) `time` is the qualified time a folder
+    /// bucket's decision reads; (SEAM-14 §3.16) `authz` the authorization providers the invoking principal's product
+    /// decision may resolve (`None`: none admitted). Build it after [`Self::with_config_limits`] and
     /// [`Self::with_content_type_index`].
     #[cfg(feature = "dev-gate")]
     pub(crate) fn derived_sink(
         &self,
         grant: Option<nv_stx_types::id::DestinationGrantId>,
         ext: super::derived::ExtensionRef,
+        time: super::derived::FolderClock,
+        authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
     ) -> Arc<super::derived::DerivedSink>
     where
         S: ExecSource<StandIns = SharedBedSource>,
@@ -1235,6 +1256,8 @@ impl<S: ExecSource> ExecHost<S> {
             stamp: self.stamp,
             ext,
             bench: self.bench.clone(),
+            time,
+            authz,
         })
     }
 
@@ -2109,6 +2132,48 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
         // S4.12 slice 1: the GET engine rebuilds a lost erasure-coded record with the injected coder
         if let Some(ec) = &self.ec {
             engine.set_parity_coder(Arc::clone(&ec.coder));
+            // S4.12b R1a: a degraded GET offers a lost data member to the queue the reclaimer's passes repair from
+            let queue = Arc::new(nv_stx_object_io::pipeline::repair::RepairQueue::new());
+            engine.set_repair_queue(Arc::clone(&queue));
+            self.reclaim.set_repair_queue(queue);
+            // S4.12b R1e: the reclaimer's parity scrub re-encodes a lost parity member with the same coder
+            self.reclaim.set_parity_coder(Arc::clone(&ec.coder));
+            // S4.12b M3: and scrubs every namespace with pools, noted by a request or not, under the kernel's scrub
+            // context (a storage with no admitted cluster mints none: only noted namespaces are scrubbed)
+            if let Some(cluster) = self.cluster {
+                let mut seeds: Vec<NamespaceScope> = Vec::new();
+                for a in pools.iter().flat_map(|p| p.allocations.iter()) {
+                    if let (Ok(tenant), Ok(namespace)) = (
+                        nv_stx_types::id::TenantId::from_bytes(a.tenant),
+                        nv_stx_types::id::NamespaceId::from_bytes(a.namespace),
+                    ) {
+                        let scope = NamespaceScope { tenant, namespace };
+                        if !seeds.contains(&scope) {
+                            seeds.push(scope);
+                        }
+                    }
+                }
+                self.reclaim.set_scrub_mint(Box::new(HostScrubMint {
+                    live: HostGrantLive {
+                        reads: ExecReads::new(self.meta.clone(), self.source.stand_ins()),
+                        local: self.service,
+                        admitted: self.admitted.clone(),
+                    },
+                    cluster,
+                    seeds,
+                }));
+            } else {
+                tracing::warn!(
+                    "exec: no admitted cluster; the parity scrub covers only noted namespaces"
+                );
+            }
+        }
+        // S4.12b C2b-2: a sealed stripe's tagged descriptor is verified under its domain's manifest-auth key; without
+        // an authenticator a sealed stripe is refused before any byte
+        if let Some(auth) = &self.descriptor_auth {
+            engine.set_descriptor_auth(Arc::clone(auth));
+            // the R1e parity scrub reads the same stripes, so it checks their descriptors with the same authenticator
+            self.reclaim.set_descriptor_auth(Arc::clone(auth));
         }
         // WP-M0-20 4c slice 2b: with CP-011 linked and a data-KMS configured, the GET engine opens an encrypted
         // bucket's records; without a provider it holds no opener and refuses them (never read as raw)
@@ -2302,6 +2367,78 @@ impl<T: GuardStandIns + Clone + Send + Sync + 'static> super::outbox_scan::Grant
                 .await
                 .map(|l| Box::new(l) as Box<dyn nv_stx_kernel::authority::LiveAuthority + Send>)
                 .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())
+        })
+    }
+}
+
+/// S4.12b M3 (XO ruling option A; SEAM-14 owner nv-stx7's ruling, 16 November 2026): the reclaimer's scrub mint over
+/// this node's namespaces with pools. Each mint reads the namespace's live view now (`ExecReads::recovery_live`, no
+/// bucket, as the committed feed's grants do) and asks the kernel for its read-only scrub context
+/// (`mint_scrub_context`) under this instance's own admission and admitted cluster, with a fresh capability; a view not
+/// read or a refused mint is logged (namespace, code) and skips the namespace this pass.
+struct HostScrubMint<T> {
+    live: HostGrantLive<T>,
+    cluster: nv_stx_types::id::ClusterId,
+    seeds: Vec<NamespaceScope>,
+}
+
+impl<T: GuardStandIns + Clone + Send + Sync + 'static> super::reclaim::ScrubMint
+    for HostScrubMint<T>
+{
+    fn seeds(&self) -> Vec<NamespaceScope> {
+        self.seeds.clone()
+    }
+
+    fn mint(&self, scope: NamespaceScope) -> super::reclaim::ScrubMinted<'_> {
+        use nv_stx_types::id::IdEntropy;
+        Box::pin(async move {
+            let local = self.live.local;
+            let live = match self
+                .live
+                .reads
+                .recovery_live(local, &*self.live.admitted, scope, &[])
+                .await
+            {
+                Ok(l) => l,
+                Err(f) => {
+                    tracing::warn!(
+                        namespace = %scope.namespace,
+                        code = %f.error.code(),
+                        "exec: no scrub context this pass (the live view was not read)"
+                    );
+                    return None;
+                }
+            };
+            let mut entropy = super::entropy::OsEntropy::new();
+            let (mut request, mut cap) = ([0u8; 16], [0u8; 16]);
+            entropy.fill(&mut request).ok()?;
+            entropy.fill(&mut cap).ok()?;
+            let request = nv_stx_types::id::RequestId::from_bytes(request).ok()?;
+            let deadline = nv_stx_errors::Deadline::after(
+                std::time::Instant::now(),
+                std::time::Duration::from_secs(10),
+            );
+            match nv_stx_kernel::authority::mint_scrub_context(
+                &live,
+                &local,
+                scope,
+                self.cluster,
+                request,
+                deadline,
+            ) {
+                Ok(ctx) => Some(super::reclaim::ScrubSpace {
+                    ctx,
+                    capability: cap,
+                }),
+                Err(e) => {
+                    tracing::warn!(
+                        namespace = %scope.namespace,
+                        error = ?e,
+                        "exec: the kernel refused this pass's scrub context"
+                    );
+                    None
+                }
+            }
         })
     }
 }
@@ -3742,9 +3879,16 @@ impl<S: ExecSource> SessionExec<S> {
         // `ec_layout`, the k + m pools of a one-stripe PUT, from the same rotation; Rob q125: and the m + 1 copy pools
         // (home first) of a PUT it does not code, with each copy pool's RECLAIM scope
         let ec = self.host.ec.as_ref().map(|e| {
-            super::ec::wiring(e, &*data.drives, &scopes, h, a.placement, |pool| {
-                data.store_scope_on(pool, &a.ctx, cap, StoreOps::RECLAIM)
-            })
+            // S4.12b C2b-2: a sealed stripe's descriptor is tagged by the host's authenticator
+            super::ec::wiring(
+                e,
+                &*data.drives,
+                &scopes,
+                h,
+                a.placement,
+                |pool| data.store_scope_on(pool, &a.ctx, cap, StoreOps::RECLAIM),
+                self.host.descriptor_auth.clone(),
+            )
         });
         let stripe = data
             .drive_writers
@@ -5703,8 +5847,11 @@ impl<S: ExecSource> SessionExec<S> {
         a: &Admitted,
         t: &px::CompleteTarget,
         list: &[px::CompletedPart],
-        generation: InternalGenerationId,
-        upload_id: UploadId,
+        (generation, upload_id, expected_head): (
+            InternalGenerationId,
+            UploadId,
+            Option<nv_stx_object_io::pipeline::engine::ExpectedHead>,
+        ),
         io: &mut dyn StreamIo,
     ) -> proto::ResponseEnvelope {
         let (Some(bucket), Ok(key)) = (
@@ -5755,11 +5902,16 @@ impl<S: ExecSource> SessionExec<S> {
         // is data-path because main's product crash replay reads carriers on every build)
         // WP-D2-02 (SEAM-16 INV-EXT-18, SEAM-05 INV-IO-01): with a bound object.pre-publish gate a Complete is never
         // answered before its publication (the gate runs on the synchronous path only), as a PUT's early answer
+        // S4.7 folder ACL slice B (SEAM-08 CompleteTarget.expected_head): a pinned Complete is never answered before its
+        // W6 transaction, which alone holds the head to the pin (SEAM-05 G3 HeadIs): it always takes two-sync
         #[cfg(feature = "bed-config-source")]
-        if self.host.bench.as_ref().is_some_and(|b| b.object_meta())
-            && self.host.pre_publish.is_none()
-        {
+        if super::complete_sync::may_try_one_sync(
+            self.host.bench.as_ref().is_some_and(|b| b.object_meta()),
+            self.host.pre_publish.is_some(),
+            expected_head.is_some(),
+        ) {
             let tmpl = CompleteRequest {
+                expected_head: None,
                 // S4.6 slice 2b: the one-sync Complete still serves only an unversioned bucket (object-io refuses
                 // a versioned one before any write), so it binds no version-lifecycle provider
                 versioning: None,
@@ -5818,6 +5970,8 @@ impl<S: ExecSource> SessionExec<S> {
             None => None,
         };
         let req = CompleteRequest {
+            // S4.7 folder ACL slice B: the Complete-time folder decision's pin, held in C7 (SEAM-05 G3 HeadIs)
+            expected_head,
             ctx: &a.ctx,
             bucket,
             key: &key,
@@ -6230,6 +6384,7 @@ impl<S: ExecSource> SessionExec<S> {
         };
         let committed_at_ns = slot.issue(order_ts);
         let req = CompleteRequest {
+            expected_head: None,
             committed_at_ns,
             ..tmpl
         };
@@ -6454,6 +6609,8 @@ pub(super) fn complete_gated_with<R>(
     complete: impl FnOnce(&CompleteRequest<'_>, &CompleteGate<'_>) -> Result<R, NvStxError>,
 ) -> Result<R, NvStxError> {
     let proposal = super::pre_publish::proposal_gate(req.ctx, None)?;
+    // S4.7 folder ACL slice B (pilot review H1): the request keeps its `expected_head`, so a gated Complete is held to
+    // its folder decision's pin exactly as an ungated one (SEAM-05 G3 `HeadIs` in C7)
     let req = &CompleteRequest {
         gate: Some(&proposal),
         ..*req
@@ -7001,9 +7158,16 @@ impl<S: ExecSource> SessionExec<S> {
                 AdmittedTarget::Complete {
                     generation,
                     upload_id,
+                    expected_head,
                 },
             ) => match collect_parts(t, io) {
-                Ok(parts) => self.complete(&admitted, t, &parts, generation, upload_id, io),
+                Ok(parts) => self.complete(
+                    &admitted,
+                    t,
+                    &parts,
+                    (generation, upload_id, expected_head),
+                    io,
+                ),
                 Err((status, c)) => code(status, c),
             },
             _ => code(RpcStatus::Failed, err::ERR_INTERNAL),
