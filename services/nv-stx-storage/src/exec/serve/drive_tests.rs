@@ -503,7 +503,7 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
         let used: u64 = walk(&root.0);
         assert!(used >= 32 << 20, "{}: {used} bytes", root.0.display());
     }
-    let sha = *ready.sha256();
+    let sha = *ready.sha256().expect("whole digest");
     let verdict = ready
         .verdict(
             CommitId::from_bytes([0x61; 16]).unwrap(),
@@ -785,7 +785,7 @@ async fn q79_a_multi_record_one_sync_body_is_rebuilt_from_its_blocks_alone() {
         placement_generation: 1,
         committed_at_ns: 1,
         logical_length: ready.logical_length(),
-        sha256: *ready.sha256(),
+        sha256: ready.sha256().copied(),
         etag: b"\"e\"".to_vec(),
         key: req.key.as_bytes().to_vec(),
         content_type: Vec::new(),
@@ -835,7 +835,7 @@ async fn q79_a_multi_record_one_sync_body_is_rebuilt_from_its_blocks_alone() {
     assert!(!m.carrier_is_object && m.records.is_empty());
     assert_eq!(m.earlier.len(), 5);
     assert_eq!(
-        (m.logical_length, hex(&m.sha256)),
+        (m.logical_length, hex(&m.sha256.expect("whole digest"))),
         (LEN as u64, SHA_ALL.to_owned())
     );
     let domain = ctx.bucket().unwrap().encryption.security_domain;
@@ -983,7 +983,7 @@ async fn q79_s3_a_flipped_earlier_record_byte_on_disk_is_loss() {
         placement_generation: 1,
         committed_at_ns: 1,
         logical_length: ready.logical_length(),
-        sha256: *ready.sha256(),
+        sha256: ready.sha256().copied(),
         etag: b"\"e\"".to_vec(),
         key: req.key.as_bytes().to_vec(),
         content_type: Vec::new(),
@@ -1306,7 +1306,7 @@ async fn e2_case_with(
                 placement_generation: 1,
                 committed_at_ns: 1,
                 logical_length: ready.logical_length(),
-                sha256: *ready.sha256(),
+                sha256: ready.sha256().copied(),
                 etag: b"\"e\"".to_vec(),
                 key: req.key.as_bytes().to_vec(),
                 content_type: Vec::new(),

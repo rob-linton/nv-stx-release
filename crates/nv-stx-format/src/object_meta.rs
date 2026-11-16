@@ -100,17 +100,35 @@
 //! locator (INV-PF-46: a CRC is never an identity), and nothing on this path is keyed. A replay checks the record ID, the
 //! locator, the logical length and the CRC against the record's rebuilt receipt and its bytes.
 //!
-//! The writer emits only v1-v4, v7, v8 and `CHUNK_LINK` v2: [`ObjectMetaV1::encode`] and [`ChunkLink::encode`] refuse a
-//! SHA-256 entry. v5, v6 and `CHUNK_LINK` v1 stay decodable, byte for byte, with their SHA-256 entries (every start
+//! The writer emitted only v1-v4, v7, v8 and `CHUNK_LINK` v2 until v9 (below; now v9 and `CHUNK_LINK` v2 only):
+//! [`ObjectMetaV1::encode`] and [`ChunkLink::encode`] refuse a SHA-256 entry. v5, v6 and `CHUNK_LINK` v1 stay decodable, byte for byte, with their SHA-256 entries (every start
 //! decodes every carrier its pools hold). An entry's form is fixed by the version: no decoder reads a CRC-form entry
 //! under a v5, v6 or v1 tag, or a SHA-256 entry under a v7, v8 or v2 tag.
 //!
-//! A decoder accepts v1 (no audit fields, no tags: an empty tag set), v2 to v8; any other version is
+//! Value layout v9 (q143 = B, the SEAM-04 owner's format ruling (i) of 16 November 2026: the whole-body SHA-256 is
+//! opt-in): every shape v2 to v8 hold, in one version. It is v2 with `version` = 9 (so it carries the audit fields), the
+//! carrier code 0, 1 or 2, every entry in the CRC form (as v7 and v8), and a `sections` byte ALWAYS right after
+//! `tag_count` (v5's precedent: an undefined bit is unsupported):
+//!
+//! | Bit | Meaning |
+//! |---|---|
+//! | 0 | the part section follows (as v3's, or v5's bit 0) |
+//! | 1 | whole SHA present: the 32 `sha256` bytes are the body's SHA-256 (a Complete's: its root page's). Clear: the bytes MUST be all zero and the value records no digest; clear with any non-zero byte is `PF_FORMAT_UNSUPPORTED` (malformed, never torn) |
+//! | 2 | v8's chain section follows (carrier code 2 only) |
+//! | 3 | v4's complete section follows (carrier code 1 only, never with bit 0) |
+//! | 4-7 | reserved, zero |
+//!
+//! The sections follow in v8's order (chain, part), then the complete section, then v2's variable parts and the records
+//! (carrier 0) or the earlier entries (carrier 2). A carrier-2 value without a chain lists 1..=15 earlier records (v7's
+//! rule), one with a chain 0..=15 (v8's). v1-v8 decode exactly as before: their 32 bytes are always a digest, zero
+//! included. Rollback rule (MINOR-LOG): once a node writes v9, it never runs a binary that cannot read v9; an older
+//! reader refuses v9 as an unknown version (INV-PF-04), so it fails closed; there is no migration or down-convert.
+//!
+//! A decoder accepts v1 (no audit fields, no tags: an empty tag set), v2 to v9; any other version is
 //! `PF_FORMAT_UNSUPPORTED`, and so is a v2 tag section or a v3 part section out of its bounds. The codec applies no
 //! tag-set dedup or order rule (the lb refuses a duplicate key; the publication applies the tag-set rule). The writer
-//! writes v8 for a chain section, v7 for earlier records, v4 for a complete section, v3 when [`ObjectMetaV1::part`] is
-//! `Some` (which needs the audit fields), v2 when [`ObjectMetaV1::audit`] is `Some`, v1 when it is `None`; a tag set
-//! needs v2.
+//! writes v9 only (q143 = B), which needs the audit fields; v1-v8 values are decoded only (the tests pin them through
+//! test-only encoders).
 
 use crate::error::FormatError;
 use crate::locator::{LOCATOR_LEN, RecordLocatorV1, decode_locator, encode_locator};
@@ -128,6 +146,9 @@ const VERSION_V6: u16 = 6;
 const VERSION_V7: u16 = 7;
 /// q79 slice 3 option (a): v6 with CRC-form entries.
 const VERSION_V8: u16 = 8;
+/// q143 = B (owner ruling of 16 November 2026, format (i)): every shape of v1-v8 with the audit fields, CRC-form entries
+/// and a `sections` byte that always follows `tag_count` and names every section and the whole-SHA flag.
+const VERSION_V9: u16 = 9;
 const STATE_COMMITTED: u8 = 1;
 /// The `CHUNK_LINK` TLV type (q79 C1; §3.9 "reserved baseline" range, after SEGMENT_BINDING 0x0009).
 pub const TLV_CHUNK_LINK: u16 = 0x000A;
@@ -138,8 +159,9 @@ const LINK_VERSION_V1: u16 = 1;
 const LINK_VERSION_V2: u16 = 2;
 
 /// q79 C10: whether `tlvs` make a record part of a chained body, the records that carry
-/// [`crate::record::REQ_CHAINED`]: a `CHUNK_LINK` TLV, or an `OBJECT_META` TLV whose value is version 6 or 8 (read from
-/// its magic and version only; the value's own rules run where it is decoded).
+/// [`crate::record::REQ_CHAINED`]: a `CHUNK_LINK` TLV, or an `OBJECT_META` TLV whose value is version 6 or 8, or version
+/// 9 with its `sections` byte's chain bit set (read from its magic, version and sections byte only; the value's own
+/// rules run where it is decoded).
 #[must_use]
 pub fn chained_tlvs(tlvs: &[crate::record::Tlv]) -> bool {
     tlvs.iter().any(|t| {
@@ -147,7 +169,12 @@ pub fn chained_tlvs(tlvs: &[crate::record::Tlv]) -> bool {
             || (t.typ == TLV_OBJECT_META
                 && t.value.get(..8) == Some(MAGIC.as_slice())
                 && (t.value.get(8..10) == Some(VERSION_V6.to_le_bytes().as_slice())
-                    || t.value.get(8..10) == Some(VERSION_V8.to_le_bytes().as_slice())))
+                    || t.value.get(8..10) == Some(VERSION_V8.to_le_bytes().as_slice())
+                    || (t.value.get(8..10) == Some(VERSION_V9.to_le_bytes().as_slice())
+                        && t
+                            .value
+                            .get(FIXED)
+                            .is_some_and(|s| s & SECTION_CHAIN != 0))))
     })
 }
 /// The most chunks of one body: one ASSEMBLY root page's entries (`manifest::MAX_PAGE_ENTRIES`).
@@ -166,6 +193,15 @@ pub const MAX_CHUNK_LINK_LEN: usize =
 const CARRIER_LAST: u8 = 2;
 /// v5's `sections` bit 0: a part section follows (the other bits are reserved, zero).
 const SECTION_PART: u8 = 1;
+/// v9's `sections` bit 1: the 32 `sha256` bytes are the body's whole SHA-256; clear, they are all zero and the value
+/// records no digest (q143 = B).
+const SECTION_WHOLE_SHA: u8 = 1 << 1;
+/// v9's `sections` bit 2: v8's chain section follows (carrier code 2 only).
+const SECTION_CHAIN: u8 = 1 << 2;
+/// v9's `sections` bit 3: v4's complete section follows (carrier code 1 only, never with a part).
+const SECTION_COMPLETE: u8 = 1 << 3;
+/// v9's defined `sections` bits; any other set bit is unsupported, never ignored.
+const SECTIONS_V9: u8 = SECTION_PART | SECTION_WHOLE_SHA | SECTION_CHAIN | SECTION_COMPLETE;
 /// The most earlier records a v5 value lists: a body of at most 16 records (object-io's `MAX_INLINE_RECORDS`) less
 /// the carrier.
 pub const MAX_EARLIER_RECORDS: usize = 15;
@@ -471,7 +507,9 @@ pub struct ObjectMetaV1 {
     pub placement_generation: u64,
     pub committed_at_ns: i64,
     pub logical_length: u64,
-    pub sha256: [u8; 32],
+    /// The body's whole SHA-256 (a Complete's: its root page's). v1-v8 always carry one (zero bytes included); v9
+    /// carries `None` as 32 zero bytes with the whole-SHA flag clear (q143 = B).
+    pub sha256: Option<[u8; 32]>,
     pub etag: Vec<u8>,
     pub key: Vec<u8>,
     pub content_type: Vec<u8>,
@@ -521,24 +559,58 @@ fn len16(n: usize, what: &'static str) -> Result<[u8; 2], FormatError> {
         .map_err(|_| FormatError::LengthOverflow(what))
 }
 
+/// Which layout [`ObjectMetaV1::encode_as`] writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// v9, the only form the writer emits (q143 = B).
+    V9,
+    /// The tests' re-encoding of stored v1-v4, v7 and v8 bytes, to pin them byte for byte; never a writer's.
+    #[cfg(test)]
+    Pre9,
+    /// The tests' re-encoding of stored v5/v6 bytes (SHA-256 entries); never a writer's.
+    #[cfg(test)]
+    Sha,
+}
+
 impl ObjectMetaV1 {
-    /// The TLV value bytes (v1-v4, v7 or v8: a carrier-2 value's entries in the CRC form).
+    /// The TLV value bytes: v9 only (q143 = B; v1-v8 are decoded only), every carrier-2 entry in the CRC form.
     ///
     /// # Errors
-    /// `LengthOverflow` for a field past its bound, a tag set without the v2 audit fields, a SHA-256 entry (v5 and v6
+    /// `LengthOverflow` for a field past its bound, no v2 audit fields (v9 carries them), a SHA-256 entry (v5 and v6
     /// are decoded only), or a value over [`MAX_OBJECT_META_LEN`] (the caller then keeps the synchronous publication);
     /// the locator codec's errors.
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
-        self.encode_as(false)
+        self.encode_as(Form::V9)
+    }
+
+    /// The tests' re-encoding of stored v1-v4, v7 and v8 bytes, to pin them byte for byte; never a writer's.
+    #[cfg(test)]
+    fn encode_v8(&self) -> Result<Vec<u8>, FormatError> {
+        self.encode_as(Form::Pre9)
     }
 
     /// The tests' re-encoding of stored v5/v6 bytes (SHA-256 entries), to pin them byte for byte; never a writer's.
     #[cfg(test)]
     fn encode_legacy(&self) -> Result<Vec<u8>, FormatError> {
-        self.encode_as(true)
+        self.encode_as(Form::Sha)
     }
 
-    fn encode_as(&self, legacy: bool) -> Result<Vec<u8>, FormatError> {
+    fn encode_as(&self, form: Form) -> Result<Vec<u8>, FormatError> {
+        #[cfg(test)]
+        let legacy = form == Form::Sha;
+        #[cfg(not(test))]
+        let legacy = false;
+        let v9 = form == Form::V9;
+        // q143 = B: v9 carries v2's audit fields; a v1 value (none) is decoded only
+        if v9 && self.audit.is_none() {
+            return Err(FormatError::LengthOverflow("OBJECT_META v9 audit fields"));
+        }
+        // q143 = B: only v9 records "no whole digest" (flag clear, zero bytes); v1-v8 always carry a digest
+        let sha256 = match (self.sha256, v9) {
+            (Some(d), _) => d,
+            (None, true) => [0; 32],
+            (None, false) => return Err(FormatError::LengthOverflow("OBJECT_META digest needs v9")),
+        };
         // a tag set rides v2 only: a v1 value has no tag section, so its tags would be lost on decode
         if !self.tags.is_empty() && self.audit.is_none() {
             return Err(FormatError::LengthOverflow("OBJECT_META tags need v2"));
@@ -609,6 +681,7 @@ impl ObjectMetaV1 {
         let mut v = Vec::with_capacity(FIXED + 256);
         v.extend_from_slice(MAGIC);
         let version = match (v6, v5, &self.part, &self.complete, &self.audit) {
+            _ if v9 => VERSION_V9,
             (true, _, _, _, _) if legacy => VERSION_V6,
             (true, _, _, _, _) => VERSION_V8,
             (false, true, _, _, _) if legacy => VERSION_V5,
@@ -638,7 +711,7 @@ impl ObjectMetaV1 {
         v.extend_from_slice(&self.placement_generation.to_le_bytes());
         v.extend_from_slice(&self.committed_at_ns.to_le_bytes());
         v.extend_from_slice(&self.logical_length.to_le_bytes());
-        v.extend_from_slice(&self.sha256);
+        v.extend_from_slice(&sha256);
         v.extend_from_slice(&len16(self.etag.len(), "etag")?);
         v.extend_from_slice(&len16(self.key.len(), "key")?);
         v.extend_from_slice(&len16(self.content_type.len(), "content type")?);
@@ -657,8 +730,22 @@ impl ObjectMetaV1 {
             v.extend_from_slice(&a.audit_event_id);
             v.extend_from_slice(&len16(self.tags.len(), "tag count")?);
         }
-        // v5: the sections byte says whether a part section follows (no longer implied by the version)
-        if carrier2 {
+        // v9: the sections byte names every section and the whole-SHA flag (q143 = B)
+        if v9 {
+            let mut sections = 0;
+            for (on, bit) in [
+                (self.part.is_some(), SECTION_PART),
+                (self.sha256.is_some(), SECTION_WHOLE_SHA),
+                (self.chain.is_some(), SECTION_CHAIN),
+                (self.complete.is_some(), SECTION_COMPLETE),
+            ] {
+                if on {
+                    sections |= bit;
+                }
+            }
+            v.push(sections);
+        } else if carrier2 {
+            // v5: the sections byte says whether a part section follows (no longer implied by the version)
             v.push(if self.part.is_some() { SECTION_PART } else { 0 });
         }
         // v6: the chain section, before the part section
@@ -712,8 +799,10 @@ impl ObjectMetaV1 {
     /// torn; SEAM-04 0.3 §3.9).
     ///
     /// # Errors
-    /// `Unsupported` for a wrong magic, a version other than 1 to 8, a carrier code its version does not allow, a v5-v8
-    /// sections bit that is not defined, a v5/v7 list of 0 or more than 15 earlier records (v6/v8: more than 15) or with
+    /// `Unsupported` for a wrong magic, a version other than 1 to 9, a carrier code its version does not allow, a v5-v9
+    /// sections bit that is not defined, a v9 sections byte naming a shape v2-v8 could not hold (a chain off carrier 2, a
+    /// Complete off carrier 1 or with a part, a carrier-2 value with no chain and no earlier record), a v9 value whose
+    /// whole-SHA flag is clear but whose `sha256` bytes are not all zero (q143 = B), a v5/v7 list of 0 or more than 15 earlier records (v6/v8: more than 15) or with
     /// a zero ID, a v6/v8 chain section out of bounds (`chunks` out of 2..=509, a zero chunk ID or `prev` ID), a wrong
     /// state, reserved bytes set, a bound
     /// broken (a v2 tag section's included: more than [`MAX_TAGS`] tags, a key of 0 or more than [`MAX_TAG_KEY`]
@@ -728,27 +817,30 @@ impl ObjectMetaV1 {
         if r.take(8)? != MAGIC {
             return Err(bad);
         }
-        // SEAM-04 INV-PF-04: v1 to v8 only; an unknown version is never read as any of them. v1-v4 decode exactly as
+        // SEAM-04 INV-PF-04: v1 to v9 only; an unknown version is never read as any of them. v1-v4 decode exactly as
         // before v5 existed (the golden test): their part section is implied by the version, v5's by its sections byte.
         // v7 and v8 are v5 and v6 with CRC-form entries (`crc`): the version alone fixes the entry form, so a CRC entry
         // is never read under v5 or v6, nor a SHA-256 entry under v7 or v8
-        let (v2, v3, v4, v5, v6, crc) = match r.u16()? {
-            VERSION_V1 => (false, false, false, false, false, false),
-            VERSION_V2 => (true, false, false, false, false, false),
-            VERSION_V3 => (true, true, false, false, false, false),
-            VERSION_V4 => (true, false, true, false, false, false),
-            VERSION_V5 => (true, false, false, true, false, false),
-            VERSION_V6 => (true, false, false, false, true, false),
-            VERSION_V7 => (true, false, false, true, false, true),
-            VERSION_V8 => (true, false, false, false, true, true),
+        // q143 = B: v9 has every shape, named by its carrier code and its sections byte (CRC-form entries only)
+        let (v2, v3, v4, v5, v6, crc, v9) = match r.u16()? {
+            VERSION_V1 => (false, false, false, false, false, false, false),
+            VERSION_V2 => (true, false, false, false, false, false, false),
+            VERSION_V3 => (true, true, false, false, false, false, false),
+            VERSION_V4 => (true, false, true, false, false, false, false),
+            VERSION_V5 => (true, false, false, true, false, false, false),
+            VERSION_V6 => (true, false, false, false, true, false, false),
+            VERSION_V7 => (true, false, false, true, false, true, false),
+            VERSION_V8 => (true, false, false, false, true, true, false),
+            VERSION_V9 => (true, false, false, false, false, true, true),
             _ => return Err(bad),
         };
-        let carrier2 = v5 || v6;
         if r.take(1)? != [STATE_COMMITTED] {
             return Err(bad);
         }
-        // SEAM-04 INV-PF-04: carrier code 2 is v5's to v8's only, and they carry nothing else; v1-v4 keep 0 and 1
-        let carrier_is_object = match (r.take(1)?, carrier2) {
+        let carrier_code = r.take(1)?;
+        let carrier2 = v5 || v6 || (v9 && carrier_code == [CARRIER_LAST]);
+        // SEAM-04 INV-PF-04: carrier code 2 is v5's to v9's only, and they carry nothing else; v1-v4 keep 0 and 1
+        let carrier_is_object = match (carrier_code, carrier2) {
             ([0], false) => false,
             ([1], false) => true,
             ([CARRIER_LAST], true) => false,
@@ -765,7 +857,7 @@ impl ObjectMetaV1 {
         let placement_generation = r.u64()?;
         let committed_at_ns = i64::from_le_bytes(r.arr::<8>()?);
         let logical_length = r.u64()?;
-        let sha256 = r.arr::<32>()?;
+        let sha_bytes = r.arr::<32>()?;
         let (etag_len, key_len, ct_len) = (r.u16()?, r.u16()?, r.u16()?);
         let (meta_count, record_count, principal_len) = (r.u16()?, r.u16()?, r.u16()?);
         if principal_len == 0
@@ -797,17 +889,44 @@ impl ObjectMetaV1 {
         } else {
             (None, 0)
         };
-        // v5 and v6: the sections byte; an undefined bit is unsupported, never ignored
-        let v5_part = if carrier2 {
+        // v5 to v8: the sections byte; an undefined bit is unsupported, never ignored
+        let (v5_part, chain_on, complete_on, whole) = if v9 {
+            // q143 = B: v9's sections byte always follows `tag_count`; an undefined bit is unsupported
+            let s = match r.take(1)? {
+                [s] if s & !SECTIONS_V9 == 0 => *s,
+                _ => return Err(bad),
+            };
+            let (part, chain, complete) = (
+                s & SECTION_PART != 0,
+                s & SECTION_CHAIN != 0,
+                s & SECTION_COMPLETE != 0,
+            );
+            // SEAM-04 INV-PF-04: v9 holds only the shapes v2-v8 could: a chain on carrier 2 only, a Complete on carrier 1
+            // only and never with a part, and a carrier-2 value without a chain lists at least one earlier record
+            if (chain && !carrier2)
+                || (complete && (!carrier_is_object || part))
+                || (carrier2 && !chain && record_count == 0)
+            {
+                return Err(bad);
+            }
+            (part, chain, complete, s & SECTION_WHOLE_SHA != 0)
+        } else if carrier2 {
             match r.take(1)? {
-                [0] => false,
-                [SECTION_PART] => true,
+                [0] => (false, v6, false, true),
+                [SECTION_PART] => (true, v6, false, true),
                 _ => return Err(bad),
             }
         } else {
-            false
+            (false, false, v4, true)
         };
-        let chain = if v6 {
+        // q143 = B: v1-v8 always carry the digest (zero bytes included); v9's flag says whether it does, and with the
+        // flag clear the bytes must be zero (any other is a malformed value, unsupported, never read as a digest)
+        let sha256 = match (whole, sha_bytes == [0; 32]) {
+            (true, _) => Some(sha_bytes),
+            (false, true) => None,
+            (false, false) => return Err(bad),
+        };
+        let chain = if chain_on {
             let c = MetaChain {
                 chunks: u32::from_le_bytes(r.arr::<4>()?),
                 final_commit_id: r.id()?,
@@ -845,7 +964,7 @@ impl ObjectMetaV1 {
         } else {
             None
         };
-        let complete = if v4 {
+        let complete = if complete_on {
             let upload_id = r.id()?;
             // SEAM-04 INV-PF-04: a zero upload, or a Complete whose carrier is not its root page, is unsupported
             if upload_id == [0; 16] || !carrier_is_object {
@@ -1000,7 +1119,7 @@ mod tests {
             placement_generation: 1,
             committed_at_ns: 1_794_000_000_000_000_000,
             logical_length: 65536,
-            sha256: [8; 32],
+            sha256: Some([8; 32]),
             etag: b"\"0123456789abcdef0123456789abcdef\"".to_vec(),
             key: b"warp/obj-1".to_vec(),
             content_type: b"application/octet-stream".to_vec(),
@@ -1031,11 +1150,11 @@ mod tests {
     #[test]
     fn the_decoder_takes_v1_and_v2_and_refuses_every_other_version() {
         let m2 = meta();
-        let v2 = m2.encode().expect("encode v2");
+        let v2 = m2.encode_v8().expect("encode v2");
         assert_eq!(ObjectMetaV1::decode(&v2).expect("decode v2"), m2);
         let mut m1 = meta();
         m1.audit = None;
-        let v1 = m1.encode().expect("encode v1");
+        let v1 = m1.encode_v8().expect("encode v1");
         assert_eq!(ObjectMetaV1::decode(&v1).expect("decode v1"), m1);
         assert_eq!(v1.get(8..10), Some(&[1u8, 0][..]));
         assert_eq!(v2.get(8..10), Some(&[2u8, 0][..]));
@@ -1080,18 +1199,18 @@ mod tests {
             request_id: [0; 16],
             audit_event_id: [1; 16],
         });
-        assert!(z.encode().is_err());
+        assert!(z.encode_v8().is_err());
         z.audit = Some(MetaAudit {
             request_id: [1; 16],
             audit_event_id: [0; 16],
         });
-        assert!(z.encode().is_err());
+        assert!(z.encode_v8().is_err());
     }
 
     #[test]
     fn object_meta_round_trips_and_refuses_every_trailing_or_missing_byte() {
         let m = meta();
-        let v = m.encode().expect("encode");
+        let v = m.encode_v8().expect("encode");
         assert_eq!(ObjectMetaV1::decode(&v).expect("decode"), m);
         // the paired negatives: one byte more, one byte less, a cleared commit mark, a reserved byte set
         let mut long = v.clone();
@@ -1114,7 +1233,7 @@ mod tests {
         assert!(ObjectMetaV1::decode(&nobody).is_err());
         let mut m0 = meta();
         m0.principal.clear();
-        assert!(m0.encode().is_err());
+        assert!(m0.encode_v8().is_err());
         // a carrier flag that disagrees with the record list (the 2-sync form lists its records)
         let mut carrier = v;
         *carrier.get_mut(11).expect("carrier byte") = 1;
@@ -1128,7 +1247,7 @@ mod tests {
         let mut m = meta();
         m.records.clear();
         m.carrier_is_object = true;
-        let v = m.encode().expect("encode");
+        let v = m.encode_v8().expect("encode");
         assert_eq!(ObjectMetaV1::decode(&v).expect("decode"), m);
         for bad in [0u8, 2] {
             let mut w = v.clone();
@@ -1136,7 +1255,7 @@ mod tests {
             assert!(ObjectMetaV1::decode(&w).is_err(), "carrier {bad}");
         }
         m.carrier_is_object = false;
-        assert!(m.encode().is_err(), "a 2-sync value must list its records");
+        assert!(m.encode_v8().is_err(), "a 2-sync value must list its records");
     }
 
     /// The tag section of `v` (a value of [`meta`] with `tags` and no metadata entries change), located from the
@@ -1187,7 +1306,7 @@ mod tests {
         let one = vec![(b"env".to_vec(), b"prod".to_vec())];
         for tags in [Vec::new(), one, ten] {
             let m = tagged(tags.clone());
-            let v = m.encode().expect("encode");
+            let v = m.encode_v8().expect("encode");
             let back = ObjectMetaV1::decode(&v).expect("decode");
             assert_eq!(back, m, "{} tags", tags.len());
             assert_eq!(back.tags, tags, "the same pairs, in the same order");
@@ -1210,13 +1329,13 @@ mod tests {
         // v1: no tag section, decodes with an empty tag set
         let mut v1 = tagged(Vec::new());
         v1.audit = None;
-        let back = ObjectMetaV1::decode(&v1.encode().expect("encode v1")).expect("decode v1");
+        let back = ObjectMetaV1::decode(&v1.encode_v8().expect("encode v1")).expect("decode v1");
         assert!(back.tags.is_empty() && back.audit.is_none());
         // tags need v2: refused at encode, never written as a v1 value that would drop them
         let mut v1_tagged = tagged(vec![(b"env".to_vec(), b"prod".to_vec())]);
         v1_tagged.audit = None;
         assert!(matches!(
-            v1_tagged.encode(),
+            v1_tagged.encode_v8(),
             Err(FormatError::LengthOverflow(_))
         ));
     }
@@ -1236,7 +1355,7 @@ mod tests {
         // 11 tags: ten valid ones encoded, an eleventh appended and the count raised
         let ten: Vec<(Vec<u8>, Vec<u8>)> =
             (0..10u8).map(|i| (vec![b'a' + i], vec![b'v'])).collect();
-        let mut v = tagged(ten.clone()).encode().expect("encode 10");
+        let mut v = tagged(ten.clone()).encode_v8().expect("encode 10");
         v.extend_from_slice(&[1, 0, 1, 0, b'z', b'v']);
         v.get_mut(FIXED - 2..FIXED)
             .expect("tag_count")
@@ -1244,7 +1363,7 @@ mod tests {
         unsupported(&v, "11 tags");
         // one tag, then its key_len set to 0 (the key's byte moved into the value, so the lengths still add up)
         let one = tagged(vec![(b"k".to_vec(), b"v".to_vec())]);
-        let base = one.encode().expect("encode 1");
+        let base = one.encode_v8().expect("encode 1");
         let at = tag_section_at(&one);
         let mut zero = base.clone();
         zero.get_mut(at..at + 4)
@@ -1257,7 +1376,7 @@ mod tests {
             (vec![b'k'], vec![b'v'; 257], "value_len 257"),
         ] {
             let mut m = tagged(vec![(b"k".to_vec(), b"v".to_vec())]);
-            let mut v = m.encode().expect("encode");
+            let mut v = m.encode_v8().expect("encode");
             let at = tag_section_at(&m);
             v.truncate(at);
             v.extend_from_slice(&u16::try_from(k.len()).expect("k").to_le_bytes());
@@ -1266,7 +1385,7 @@ mod tests {
             v.extend_from_slice(&val);
             unsupported(&v, what);
             m.tags = vec![(k, val)];
-            assert!(m.encode().is_err(), "{what} at encode");
+            assert!(m.encode_v8().is_err(), "{what} at encode");
         }
         // truncated: the count names a tag the bytes do not hold; and a byte after the section
         let mut short = base.clone();
@@ -1278,9 +1397,9 @@ mod tests {
         // the encoder's own bounds
         let mut eleven = tagged(ten);
         eleven.tags.push((b"z".to_vec(), Vec::new()));
-        assert!(eleven.encode().is_err(), "11 tags at encode");
+        assert!(eleven.encode_v8().is_err(), "11 tags at encode");
         let empty_key = tagged(vec![(Vec::new(), b"v".to_vec())]);
-        assert!(empty_key.encode().is_err(), "key_len 0 at encode");
+        assert!(empty_key.encode_v8().is_err(), "key_len 0 at encode");
     }
 
     #[test]
@@ -1289,9 +1408,9 @@ mod tests {
         m.user_metadata = (0..40u8)
             .map(|i| (vec![b'a' + i % 26; 100], vec![0; 100]))
             .collect();
-        assert!(matches!(m.encode(), Err(FormatError::LengthOverflow(_))));
+        assert!(matches!(m.encode_v8(), Err(FormatError::LengthOverflow(_))));
         m.key.clear();
-        assert!(m.encode().is_err());
+        assert!(m.encode_v8().is_err());
     }
 
     fn a_part(upload_id: [u8; 16], part_number: u32, alg: u32, checksum: Vec<u8>) -> MetaPart {
@@ -1311,7 +1430,7 @@ mod tests {
     fn mp1_a_v3_value_carries_its_part_and_out_of_bound_parts_are_unsupported() {
         let mut m = tagged(Vec::new());
         m.part = Some(a_part([0x11; 16], MAX_PART_NUMBER, 2, vec![0xC5; 4]));
-        let v = m.encode().expect("v3 encodes");
+        let v = m.encode_v8().expect("v3 encodes");
         assert_eq!(u16::from_le_bytes([v[8], v[9]]), VERSION_V3);
         assert_eq!(&v[FIXED..FIXED + 16], &[0x11; 16]);
         assert_eq!(&v[FIXED + 16..FIXED + 20], &MAX_PART_NUMBER.to_le_bytes());
@@ -1321,9 +1440,9 @@ mod tests {
         assert_eq!(ObjectMetaV1::decode(&v).expect("v3 decodes"), m);
         let mut none = m.clone();
         none.part = Some(a_part([0x11; 16], 1, 0, Vec::new()));
-        let nv = none.encode().expect("v3 with no checksum");
+        let nv = none.encode_v8().expect("v3 with no checksum");
         assert_eq!(ObjectMetaV1::decode(&nv).expect("decodes"), none);
-        let v2 = tagged(Vec::new()).encode().expect("v2");
+        let v2 = tagged(Vec::new()).encode_v8().expect("v2");
         assert_eq!(u16::from_le_bytes([v2[8], v2[9]]), VERSION_V2);
         assert_eq!(ObjectMetaV1::decode(&v2).expect("v2").part, None);
         for (upload_id, part_number, what) in [
@@ -1340,7 +1459,7 @@ mod tests {
             );
             let mut e = m.clone();
             e.part = Some(a_part(upload_id, part_number, 2, vec![0xC5; 4]));
-            assert!(e.encode().is_err(), "{what} at encode");
+            assert!(e.encode_v8().is_err(), "{what} at encode");
         }
         // a value with algorithm 0, and a value over 64 bytes
         let mut alg0 = v.clone();
@@ -1355,11 +1474,11 @@ mod tests {
         let mut e = m.clone();
         e.part = Some(a_part([0x11; 16], 1, 0, vec![1]));
         assert!(
-            e.encode().is_err(),
+            e.encode_v8().is_err(),
             "a checksum value under algorithm 0 at encode"
         );
         e.part = Some(a_part([0x11; 16], 1, 4, vec![1; MAX_PART_CHECKSUM + 1]));
-        assert!(e.encode().is_err(), "a 65-byte checksum at encode");
+        assert!(e.encode_v8().is_err(), "a 65-byte checksum at encode");
         let mut long = v.clone();
         long[FIXED + 24..FIXED + 26].copy_from_slice(&65u16.to_le_bytes());
         assert!(
@@ -1368,7 +1487,7 @@ mod tests {
         );
         let mut no_audit = m.clone();
         no_audit.audit = None;
-        assert!(no_audit.encode().is_err(), "a part needs v3's audit fields");
+        assert!(no_audit.encode_v8().is_err(), "a part needs v3's audit fields");
         let mut short = v;
         short.truncate(FIXED + 10);
         assert!(
@@ -1387,7 +1506,7 @@ mod tests {
         m.complete = Some(MetaComplete {
             upload_id: [0x11; 16],
         });
-        let v = m.encode().expect("v4 encodes");
+        let v = m.encode_v8().expect("v4 encodes");
         assert_eq!(u16::from_le_bytes([v[8], v[9]]), VERSION_V4);
         assert_eq!(&v[FIXED..FIXED + 16], &[0x11; 16]);
         assert_eq!(ObjectMetaV1::decode(&v).expect("v4 decodes"), m);
@@ -1400,11 +1519,11 @@ mod tests {
         ));
         let mut e = m.clone();
         e.complete = Some(MetaComplete { upload_id: [0; 16] });
-        assert!(e.encode().is_err(), "zero upload at encode");
+        assert!(e.encode_v8().is_err(), "zero upload at encode");
         // a carrier that is not the root page (carrier byte 0 and a record list)
         let mut listed = meta();
         listed.complete = m.complete;
-        assert!(listed.encode().is_err(), "a record list at encode");
+        assert!(listed.encode_v8().is_err(), "a record list at encode");
         let mut flag0 = v.clone();
         flag0[11] = 0;
         assert!(
@@ -1414,11 +1533,11 @@ mod tests {
         // beside a part, and without the audit fields
         let mut both = m.clone();
         both.part = Some(a_part([0x22; 16], 1, 0, Vec::new()));
-        assert!(both.encode().is_err(), "a part and a complete section");
+        assert!(both.encode_v8().is_err(), "a part and a complete section");
         let mut no_audit = m.clone();
         no_audit.audit = None;
         assert!(
-            no_audit.encode().is_err(),
+            no_audit.encode_v8().is_err(),
             "a complete section needs the audit fields"
         );
         // an unknown version is never read as any known one (5 to 8 are v5-v8 since q79, refused here by the carrier
@@ -1433,7 +1552,7 @@ mod tests {
         }
         // PRESERVE: a v2 and a v3 value decode with no complete section
         assert_eq!(
-            ObjectMetaV1::decode(&tagged(Vec::new()).encode().unwrap())
+            ObjectMetaV1::decode(&tagged(Vec::new()).encode_v8().unwrap())
                 .unwrap()
                 .complete,
             None
@@ -1475,7 +1594,7 @@ mod tests {
 
     /// `m` encoded in its entries' form: the writer's encoder for CRC entries, the tests' legacy one for SHA-256.
     fn enc(m: &ObjectMetaV1, crc: bool) -> Result<Vec<u8>, FormatError> {
-        if crc { m.encode() } else { m.encode_legacy() }
+        if crc { m.encode_v8() } else { m.encode_legacy() }
     }
 
     fn enc_link(l: &ChunkLink, crc: bool) -> Result<Vec<u8>, FormatError> {
@@ -1554,7 +1673,7 @@ mod tests {
         // PRESERVE: a value with no earlier records is still v1-v4 (the golden test pins their bytes)
         assert_eq!(
             u16::from_le_bytes(
-                tagged(Vec::new()).encode().expect("v2")[8..10]
+                tagged(Vec::new()).encode_v8().expect("v2")[8..10]
                     .try_into()
                     .expect("2")
             ),
@@ -1605,7 +1724,7 @@ mod tests {
             };
             // carrier code 2 under v2, v3 and v4 (old forms never take it)
             for version in [VERSION_V2, VERSION_V3, VERSION_V4] {
-                let mut w = tagged(Vec::new()).encode().expect("v2");
+                let mut w = tagged(Vec::new()).encode_v8().expect("v2");
                 w[8..10].copy_from_slice(&version.to_le_bytes());
                 w[11] = CARRIER_LAST;
                 unsupported(&w, "carrier 2 under an old version");
@@ -1689,14 +1808,14 @@ mod tests {
             let decoded = ObjectMetaV1::decode(&unhex(g)).expect("a v7 value decodes");
             assert_eq!(&decoded, m);
             assert_eq!(decoded.chain, None);
-            assert_eq!(hex(&m.encode().expect("v7 encodes")), g);
+            assert_eq!(hex(&m.encode_v8().expect("v7 encodes")), g);
         }
         let m = chained(4, 2, true);
         assert_eq!(
             ObjectMetaV1::decode(&unhex(V8)).expect("a v8 value decodes"),
             m
         );
-        assert_eq!(hex(&m.encode().expect("v8 encodes")), V8);
+        assert_eq!(hex(&m.encode_v8().expect("v8 encodes")), V8);
         let l = link(3, 2, true);
         assert_eq!(
             ChunkLink::decode(&unhex(LINK2)).expect("a link v2 decodes"),
@@ -1765,7 +1884,7 @@ mod tests {
                 (VERSION_V5, VERSION_V7)
             };
             let s = sha.encode_legacy().expect("legacy");
-            let c = crc.encode().expect("writer");
+            let c = crc.encode_v8().expect("writer");
             assert_eq!(ObjectMetaV1::decode(&s).expect("own form"), sha);
             assert_eq!(ObjectMetaV1::decode(&c).expect("own form"), crc);
             unsupported(&relabel(c, vs), "CRC entries under a SHA-256 tag");
@@ -2172,7 +2291,129 @@ mod tests {
             // the stored bytes decode to the value, which re-encodes to the same bytes
             let decoded = ObjectMetaV1::decode(&bytes).expect("a stored v1-v4 value decodes");
             assert_eq!(&decoded, m);
-            assert_eq!(hex(&decoded.encode().expect("re-encodes")), g);
+            assert_eq!(hex(&decoded.encode_v8().expect("re-encodes")), g);
         }
+    }
+
+    /// q143 = B: the v9 goldens. The bytes come from an independent oracle, never this encoder: a Python script that
+    /// takes the pinned v2, v3 and v4 goldens above, sets `version` 9 and inserts the `sections` byte after `tag_count`
+    /// (offset 190) per the module table (0x02 whole SHA; 0x03 with a part; 0x0A with a complete section; 0x00 with the
+    /// 32 `sha256` bytes at offset 112 zeroed), and the pinned v7 part form and v8 value, setting `version` 9 and OR-ing
+    /// the whole-SHA bit (and for v8 the chain bit) into their existing sections byte.
+    const V9_ONE_SYNC: &str = "4e56584f4d4554410900010100000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000080808080808080808080808080808080808080808080808080808080808080822000a001800010000003b0052525252525252525252525252525252a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a302000222303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a010001006131020002006b317631020000006b32";
+    const V9_ONE_SYNC_NO_SHA: &str = "4e56584f4d4554410900010100000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000000000000000000000000000000000000000000000000000000000000000000022000a001800010000003b0052525252525252525252525252525252a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a302000022303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a010001006131020002006b317631020000006b32";
+    const V9_COMPLETE: &str = "4e56584f4d4554410900010100000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000080808080808080808080808080808080808080808080808080808080808080822000a001800010000003b0052525252525252525252525252525252a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a300000a1212121212121212121212121212121222303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a010001006131";
+    const V9_PART: &str = "4e56584f4d4554410900010100000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000080808080808080808080808080808080808080808080808080808080808080822000a001800010000003b0052525252525252525252525252525252a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a30000031111111111111111111111111111111107000000020000000400c5c5c5c522303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a010001006131";
+    const V9_LAST_PART: &str = "4e56584f4d4554410900010200000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000080808080808080808080808080808080808080808080808080808080808080822000a001800010001003b0052525252525252525252525252525252a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a30100031111111111111111111111111111111103000000020000000400c5c5c5c522303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a010001006131010001006b764040404040404040404040404040404001010000001000000000010000000000010000000000000001010101010101010101010101010101020202020202020202020202020202020303030303030303030303030303030307000000cfb17b9900000100000000000000dec0";
+    const V9_CHAINED: &str = "4e56584f4d4554410900010200000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000080808080808080808080808080808080808080808080808080808080808080822000a001800010002003b0052525252525252525252525252525252a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a30100060400000061616161616161616161616161616161626262626262626262626262626262627070707070707070707070707070707001010000001000000000010000000000010000000000000001010101010101010101010101010101020202020202020202020202020202020303030303030303030303030303030307000000cfb17b9970004000000000007000a5a522303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a010001006131010001006b764040404040404040404040404040404001010000001000000000010000000000010000000000000001010101010101010101010101010101020202020202020202020202020202020303030303030303030303030303030307000000cfb17b9900000100000000000000dec04141414141414141414141414141414101010000001000000000010000000000010000000000000001010101010101010101010101010101020202020202020202020202020202020303030303030303030303030303030307000000cfb17b9901000100000000000100dec0";
+
+    /// Each v9 golden with the value it is, the flag set (and one clear).
+    fn v9_goldens() -> [(ObjectMetaV1, &'static str); 6] {
+        let [_, one_sync, part, complete] = golden_forms();
+        let mut no_sha = one_sync.clone();
+        no_sha.sha256 = None;
+        let [_, last_part] = golden_forms_of(true);
+        [
+            (one_sync, V9_ONE_SYNC),
+            (no_sha, V9_ONE_SYNC_NO_SHA),
+            (complete, V9_COMPLETE),
+            (part, V9_PART),
+            (last_part, V9_LAST_PART),
+            (chained(4, 2, true), V9_CHAINED),
+        ]
+    }
+
+    /// q143 = B ALLOW: v9 round-trips with the whole-SHA flag set and clear, for every shape the writer emits (the
+    /// 1-sync carrier with tags, a Complete, a part, a last-record carrier with a part, a chained body): the writer's
+    /// `encode` emits exactly the oracle's bytes and they decode to the value; with the flag clear the value's digest
+    /// is `None` (its 32 bytes zero), never a digest of zeros.
+    #[test]
+    fn q143_golden_v9_values_encode_and_decode_byte_for_byte() {
+        for (m, g) in v9_goldens() {
+            assert_eq!(hex(&m.encode().expect("v9 encodes")), g);
+            let decoded = ObjectMetaV1::decode(&unhex(g)).expect("a v9 value decodes");
+            assert_eq!(decoded, m);
+        }
+        let no_sha = ObjectMetaV1::decode(&unhex(V9_ONE_SYNC_NO_SHA)).expect("decodes");
+        assert_eq!(no_sha.sha256, None);
+        assert_eq!(unhex(V9_ONE_SYNC_NO_SHA)[112..144], [0u8; 32]);
+        assert_eq!(
+            ObjectMetaV1::decode(&unhex(V9_ONE_SYNC)).expect("decodes").sha256,
+            Some([8; 32])
+        );
+        // a v9 digest of all zeros is a digest (flag set), never read as absent
+        let mut zero = golden_forms()[1].clone();
+        zero.sha256 = Some([0; 32]);
+        let v = zero.encode().expect("encodes");
+        assert_eq!(v[FIXED], SECTION_WHOLE_SHA);
+        assert_eq!(ObjectMetaV1::decode(&v).expect("decodes").sha256, Some([0; 32]));
+    }
+
+    /// q143 = B DENY: a v9 value whose whole-SHA flag is clear but whose 32 `sha256` bytes are not all zero is
+    /// unsupported (malformed, never torn, never read as a digest or as absent), one non-zero byte at each position;
+    /// an undefined sections bit is unsupported; and a sections byte naming a shape v2-v8 could not hold (a chain on
+    /// carrier 1, a Complete on carrier 2 or with a part) is unsupported.
+    #[test]
+    fn q143_v9_flag_clear_with_non_zero_bytes_and_undefined_bits_are_unsupported() {
+        let unsupported = |b: &[u8], why: &str| {
+            assert!(
+                matches!(ObjectMetaV1::decode(b), Err(FormatError::Unsupported(_))),
+                "{why}"
+            );
+        };
+        let clear = unhex(V9_ONE_SYNC_NO_SHA);
+        assert!(ObjectMetaV1::decode(&clear).is_ok());
+        for at in 112..144 {
+            let mut w = clear.clone();
+            w[at] = 0x01;
+            unsupported(&w, &format!("flag clear, non-zero byte at {at}"));
+        }
+        for bit in 4..8 {
+            let mut w = unhex(V9_ONE_SYNC);
+            w[FIXED] |= 1 << bit;
+            unsupported(&w, &format!("undefined sections bit {bit}"));
+        }
+        let mut w = unhex(V9_ONE_SYNC);
+        w[FIXED] |= SECTION_CHAIN;
+        unsupported(&w, "a chain on carrier 1");
+        let mut w = unhex(V9_LAST_PART);
+        w[FIXED] |= SECTION_COMPLETE;
+        unsupported(&w, "a Complete on carrier 2");
+        let mut w = unhex(V9_PART);
+        w[FIXED] |= SECTION_COMPLETE;
+        unsupported(&w, "a Complete with a part");
+        // a v9 value relabelled v8 (or the reverse) does not account for its bytes
+        let mut w = unhex(V9_ONE_SYNC);
+        w[8] = 8;
+        assert!(ObjectMetaV1::decode(&w).is_err());
+        let mut w = unhex(V9_CHAINED);
+        w[FIXED] &= !SECTION_CHAIN;
+        assert!(ObjectMetaV1::decode(&w).is_err(), "a chained value without its chain bit");
+    }
+
+    /// q143 = B: the writer emits v9 only. PRESERVE: every form encodes as version 9, and a chained v9 carrier is
+    /// recognised as chained (`chained_tlvs`), an unchained one not. DENY: a value without the audit fields (v1's) is
+    /// refused by the writer, and the tests' pre-v9 encoder refuses a value with no digest (only v9 says "absent").
+    #[test]
+    fn q143_the_writer_emits_v9_only() {
+        for (m, _) in v9_goldens() {
+            let v = m.encode().expect("encodes");
+            assert_eq!(v[8..10], VERSION_V9.to_le_bytes());
+            let tlv = |value: Vec<u8>| crate::record::Tlv {
+                typ: TLV_OBJECT_META,
+                flags: 0,
+                value,
+            };
+            assert_eq!(chained_tlvs(&[tlv(v)]), m.chain.is_some());
+        }
+        let mut v1 = meta();
+        v1.audit = None;
+        assert!(matches!(v1.encode(), Err(FormatError::LengthOverflow(_))));
+        let mut none = golden_forms()[1].clone();
+        none.sha256 = None;
+        assert!(matches!(
+            none.encode_v8(),
+            Err(FormatError::LengthOverflow(_))
+        ));
     }
 }

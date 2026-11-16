@@ -314,7 +314,7 @@ struct Seen {
     generation: InternalGenerationId,
     commit: CommitId,
     manifest: [u8; 16],
-    digest: [u8; 32],
+    digest: Option<[u8; 32]>,
     len: u64,
     etag: Vec<u8>,
     placement: u64,
@@ -518,7 +518,7 @@ impl Publish for Pub {
             generation: req.put.generation,
             commit: req.commit_id,
             manifest: *req.manifest_id.as_bytes(),
-            digest: *req.verdict.digest(),
+            digest: req.verdict.digest().copied(),
             len: req.verdict.actual_len(),
             etag: req.etag.clone(),
             placement: req.placement_generation,
@@ -898,7 +898,7 @@ fn put_abc_inline_writes_no_record_and_publishes_its_bytes() {
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].inline.as_deref(), Some(&b"abc"[..]));
     assert!(seen[0].records.is_empty() && seen[0].leases.is_empty());
-    assert_eq!(seen[0].digest.to_vec(), pv("sha256-abc"));
+    assert_eq!(seen[0].digest.map(|d| d.to_vec()), Some(pv("sha256-abc")));
 }
 
 /// The warp-mixed fix (b): ALLOW, a PUT whose publication read an Unversioned bucket record names no version (the
@@ -967,7 +967,7 @@ fn put_abc_publishes_with_the_oracle_permit() {
     let s = &seen[0];
     assert_eq!(s.generation.as_bytes(), &raw(GEN));
     assert_eq!(s.commit.as_bytes().to_vec(), accepted.commit_id);
-    assert_eq!(s.digest.to_vec(), pv("sha256-abc"));
+    assert_eq!(s.digest.map(|d| d.to_vec()), Some(pv("sha256-abc")));
     assert_eq!(s.len, 3);
     assert_eq!(s.etag, pv("etag-abc"));
     assert_eq!(s.placement, 1, "pins.placement");
@@ -1500,7 +1500,7 @@ fn crc32c_permit_matches_the_combined_window_crcs_and_refuses_reordered_or_chang
     let seen = publisher.seen.borrow();
     assert_eq!(seen.len(), 1);
     // FIPS 180-2's SHA-256("abc"), the engine's own: an alg-2 permit never replaces what the version records
-    assert_eq!(seen[0].digest.to_vec(), unhex(SHA256_ABC));
+    assert_eq!(seen[0].digest.map(|d| d.to_vec()), Some(unhex(SHA256_ABC)));
     assert_eq!(seen[0].len, 3);
     drop(seen);
 
@@ -1868,7 +1868,7 @@ fn preserve_a_zero_length_put_publishes() {
     let c = completed(run(&fx, &mut put, &p, &publisher));
     assert_eq!(committed_put(&c).etag, pv("etag-empty"));
     let seen = publisher.seen.borrow();
-    assert_eq!(seen[0].digest.to_vec(), unhex(SHA256_EMPTY));
+    assert_eq!(seen[0].digest.map(|d| d.to_vec()), Some(unhex(SHA256_EMPTY)));
     assert_eq!(seen[0].len, 0);
     assert!(seen[0].records.is_empty());
     assert!(store.written.lock().unwrap().is_empty());
@@ -8289,7 +8289,7 @@ mod bed_rerun {
                 put: PutRequest,
                 receipt: DurabilityReceipt,
                 len: u64,
-                sha256: [u8; 32],
+                sha256: Option<[u8; 32]>,
                 etag: Vec<u8>,
                 placement: u64,
                 commit_id: CommitId,
@@ -8307,7 +8307,7 @@ mod bed_rerun {
                         put: req.put.clone(),
                         receipt: req.receipts[0].clone(),
                         len: req.verdict.actual_len(),
-                        sha256: *req.verdict.digest(),
+                        sha256: req.verdict.digest().copied(),
                         etag: req.etag.clone(),
                         placement: req.placement_generation,
                         commit_id: req.commit_id,

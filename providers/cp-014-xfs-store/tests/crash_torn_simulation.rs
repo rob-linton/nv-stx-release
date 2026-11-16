@@ -212,7 +212,7 @@ fn meta(n: u64, len: usize) -> ObjectMetaV1 {
         placement_generation: 1,
         committed_at_ns: BASE_NS + n as i64,
         logical_length: len as u64,
-        sha256: [0x15; 32],
+        sha256: Some([0x15; 32]),
         etag: b"\"e\"".to_vec(),
         key: format!("key-{n}").into_bytes(),
         content_type: b"application/octet-stream".to_vec(),

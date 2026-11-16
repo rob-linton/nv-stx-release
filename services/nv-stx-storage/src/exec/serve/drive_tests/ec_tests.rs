@@ -315,7 +315,7 @@ async fn put_fed_held(
         assert_eq!(d.members.len(), 6);
         assert_eq!(d.stripe_data_length, body.len() as u64);
         assert_eq!(d.fragment_length, body.len().div_ceil(4) as u64);
-        assert_eq!(d.group_sha256, *ready.sha256());
+        assert_eq!(d.group_sha256, *ready.sha256().expect("whole digest"));
     } else {
         // the base path: 4 MiB records, all on the home pool, no stripe
         assert!(ready.ec().is_none());
@@ -362,7 +362,7 @@ async fn publish_ready(
     req: &PutRequest,
     ready: &nv_stx_object_io::pipeline::put::PutReady,
 ) -> Mem {
-    let sha = *ready.sha256();
+    let sha = *ready.sha256().expect("whole digest");
     let commit = CommitId::from_bytes([0x61; 16]).unwrap();
     let verdict = ready.verdict(commit, [0x5A; 16], req.len, &sha).unwrap();
     // S4.12b A2: a body over one page is published in chunks of 16 records, each its own commit and manifest
@@ -1222,7 +1222,7 @@ async fn put_into_with(
         if ec { 6 } else { 1 },
         "harness: the PUT's records"
     );
-    let sha = *ready.sha256();
+    let sha = *ready.sha256().expect("whole digest");
     let commit = CommitId::from_bytes(id16(0x61, tag)).unwrap();
     let verdict = ready
         .verdict(commit, [0x5A; 16], body.len() as u64, &sha)
@@ -2879,7 +2879,7 @@ async fn put_copied_into(
     }
     let ready = s.finish().unwrap();
     let records: Vec<RecordId> = ready.receipts().iter().map(|r| r.record_id).collect();
-    let sha = *ready.sha256();
+    let sha = *ready.sha256().expect("whole digest");
     let commit = CommitId::from_bytes(id16(0x61, tag)).unwrap();
     let verdict = ready
         .verdict(commit, [0x5A; 16], body.len() as u64, &sha)
@@ -3220,7 +3220,7 @@ async fn assert_stripes(
     let rows = ready.ec().expect("acknowledged with its stripes");
     assert_eq!(rows.stripes().len(), stripes);
     let whole = sha256_of(body);
-    assert_eq!(*ready.sha256(), whole);
+    assert_eq!(*ready.sha256().expect("whole digest"), whole);
     let mut stored = 0usize;
     for (j, s) in rows.stripes().iter().enumerate() {
         assert_eq!(
@@ -4230,7 +4230,7 @@ async fn b1_commit(
     use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, commit_part};
     let ctx = ctx();
     let tag = p.tag;
-    let sha = *p.ready.sha256();
+    let sha = *p.ready.sha256().expect("whole digest");
     let commit = CommitId::from_bytes(id16(0x61, tag)).unwrap();
     let verdict = p
         .ready

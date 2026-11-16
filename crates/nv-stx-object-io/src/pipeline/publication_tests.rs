@@ -1449,7 +1449,7 @@ fn preserve_first_put_writes_the_record_set() {
     let r = v.representation.as_ref().unwrap();
     assert_eq!(hex(&r.pipeline_digest), PIPELINE_DIGEST_HEX);
     // R19: field 21 is the verdict's digest (here the test verdict's [0xAB; 32]), and the GET's resolve reports it
-    assert_eq!(v.payload_digest(), Some(*c.verdict.digest()));
+    assert_eq!(v.payload_digest(), c.verdict.digest().copied());
     assert_eq!(resolve_current(&md, &ctx).payload_sha256, Some([0xAB; 32]));
     let order = read::<ObjectVersionOrder>(
         &md,
