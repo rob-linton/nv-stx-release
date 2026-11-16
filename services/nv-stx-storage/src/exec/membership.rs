@@ -140,7 +140,13 @@ pub(crate) struct Join {
     /// S6.23 M6a: T, how long another member must show no activity before this node releases it (the config's
     /// `membership.release_after_ms`, checked at load by [`check_release_after`]; the sim sets its own).
     pub(crate) release_after: Duration,
+    /// S6.23 M9-2b: this process's one-sync acks not yet published (`BenchAck::pending_all`), read by the drain pass
+    /// ([`drain_pass`]); `None` (no count to read): this node never marks itself Drained (fail closed).
+    pub(crate) pending: Option<PendingCount>,
 }
+
+/// S6.23 M9-2b: a source of this process's unpublished one-sync acks ([`Join::pending`]).
+pub(crate) type PendingCount = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 impl core::fmt::Debug for Join {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -167,6 +173,10 @@ fn own_entry(node: NodeId, generation: u64) -> Member {
 /// none (each holder once, Declared-seeded, this node Joining, appended when the seed does not name it), else `stored`
 /// with this node's entry replaced or added. `None` when `stored` already holds this node Joining or Active at
 /// `generation` and [`MEMBERSHIP_PROTOCOL`] (nothing to write).
+///
+/// S6.23 M9-2b (the SEAM-03 owner's condition 2; design :101): over this node's own Draining or Drained entry a restart
+/// keeps the state and moves the generation and protocol in place, never back to Joining (which would undo an
+/// administrator's drain); `None` when the entry already holds `generation` and [`MEMBERSHIP_PROTOCOL`].
 pub(crate) fn joined_record(
     stored: Option<&ClusterMembership>,
     node: NodeId,
@@ -200,7 +210,13 @@ pub(crate) fn joined_record(
     if let Some(m) = stored.member(node.as_bytes())
         && m.instance_generation == generation
         && m.protocol == MEMBERSHIP_PROTOCOL
-        && matches!(m.member_state(), MemberState::Joining | MemberState::Active)
+        && matches!(
+            m.member_state(),
+            MemberState::Joining
+                | MemberState::Active
+                | MemberState::Draining
+                | MemberState::Drained
+        )
     {
         return None;
     }
@@ -210,6 +226,16 @@ pub(crate) fn joined_record(
         .iter_mut()
         .find(|m| m.node.as_slice() == node.as_bytes())
     {
+        // SEAM-11 INV-TOP-15: (M9-2b) a restart keeps an administrator's drain; only its generation moves
+        Some(m)
+            if matches!(
+                m.member_state(),
+                MemberState::Draining | MemberState::Drained
+            ) =>
+        {
+            m.instance_generation = generation;
+            m.protocol = MEMBERSHIP_PROTOCOL;
+        }
         Some(m) => *m = own,
         None => next.members.push(own),
     }
@@ -230,12 +256,15 @@ pub(crate) fn join_once(
     generation: u64,
     clock: &dyn WindowClock,
 ) -> Result<(), NvStxError> {
-    join_once_as(join, node, generation, clock, true)
+    join_once_as(join, node, generation, clock, true).map(drop)
 }
 
 /// [`join_once`] by a process that may (`rejoin`) or may not rejoin over its own Fenced entry: S6.23 M6a, a process
 /// whose start replay left a pending ack never rewrites its Fenced entry (C1's stop-for-good, M6b), refused
 /// `MD_SCOPE_VIOLATION` with nothing written.
+///
+/// S6.23 M9-2b: answers whether this node's entry is Draining or Drained (kept across the join, [`joined_record`]), so
+/// the caller sets its draining flag before its first ack.
 ///
 /// # Errors
 /// As [`join_once`]; S6.23 M9-1: with `join.create` false (a product start), `ERR_FAILED_PREREQUISITE` with nothing
@@ -246,7 +275,7 @@ pub(crate) fn join_once_as(
     generation: u64,
     clock: &dyn WindowClock,
     rejoin: bool,
-) -> Result<(), NvStxError> {
+) -> Result<bool, NvStxError> {
     let mut backoff = JOIN_BACKOFF;
     let mut last = NvStxError::builder(md::MD_CONFLICT).build();
     for attempt in 0..JOIN_TRIES {
@@ -277,6 +306,14 @@ pub(crate) fn join_once_as(
         {
             return Err(NvStxError::builder(err::ERR_FAILED_PREREQUISITE).build());
         }
+        let draining = stored.as_ref().is_some_and(|(r, _)| {
+            r.member(node.as_bytes()).is_some_and(|m| {
+                matches!(
+                    m.member_state(),
+                    MemberState::Draining | MemberState::Drained
+                )
+            })
+        });
         let Some(new) = joined_record(
             stored.as_ref().map(|(r, _)| r),
             node,
@@ -284,10 +321,10 @@ pub(crate) fn join_once_as(
             &join.holders,
             join.empty,
         ) else {
-            return Ok(());
+            return Ok(draining);
         };
         match join.port.put(node, stored.map(|(_, rev)| rev), &new) {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(draining),
             Err(e) if e.code() == md::MD_CONFLICT => {
                 tracing::debug!(
                     attempt,
@@ -542,6 +579,86 @@ pub(crate) fn activate(
     }
 }
 
+/// `stored` with this node's own entry Drained (pure): only from Draining at `generation`.
+pub(crate) fn drained_own_record(
+    stored: &ClusterMembership,
+    node: NodeId,
+    generation: u64,
+) -> Option<ClusterMembership> {
+    let mut next = stored.clone();
+    let m = next
+        .members
+        .iter_mut()
+        .find(|m| m.node.as_slice() == node.as_bytes())?;
+    if m.member_state() != MemberState::Draining || m.instance_generation != generation {
+        return None;
+    }
+    m.state = MemberState::Drained as i32;
+    Some(next)
+}
+
+/// S6.23 M9-2b (plan §3; the SEAM-03 owner's conditions 3a, 3b and 4b): this process's own entry over `stored` (the
+/// record this pass read), each pass of the `writer-lease` thread:
+///
+/// - **Draining or Drained**: the lease's draining flag is set ([`WriterLease::note_draining`]), so `BenchAck::admit`
+///   admits no new one-sync PUT (two-sync, fail closed; storage refuses nothing, keeping PUTs away is the lb's).
+/// - **The product Drained rule**: the entry is Draining at this lease's generation, this pass `renewed` the lease, the
+///   flag was already set at an earlier pass, and `join.pending` reads 0: one CAS of the own entry Draining -> Drained at
+///   the revision read (CP-019's own-entry rule allows only that), one INFO line with the node and cluster epoch, no
+///   audit row (R28 (d)). A lost CAS or an unknown outcome writes nothing more: the next pass re-reads and decides,
+///   never a blind write. Ordering (3a): the flag is stored SeqCst before this pass's `pending` read takes the BenchAck
+///   state lock, and `admit` re-reads it under that same lock after taking its place, so every one-sync ack admitted
+///   before the flag holds a place this count sees, and every later one is refused.
+/// - **Removed while running**: the lease is lost for good (never acks again, the thread ends), one WARN.
+pub(crate) fn drain_pass(
+    lease: &WriterLease,
+    join: &Join,
+    stored: &(ClusterMembership, u64),
+    renewed: bool,
+) {
+    let (rec, revision) = stored;
+    let node = lease.node();
+    let Some(m) = rec.member(node.as_bytes()) else {
+        return;
+    };
+    match m.member_state() {
+        MemberState::Removed => lease.note_removed(),
+        state @ (MemberState::Draining | MemberState::Drained) => {
+            let earlier = lease.note_draining();
+            if state != MemberState::Draining || !renewed || !earlier || !lease.joined() {
+                return;
+            }
+            // SEAM-05 INV-IO-01: Drained only once nothing this process acked one-sync is unpublished
+            let Some(pending) = join.pending.as_ref().map(|p| p()) else {
+                return;
+            };
+            if pending != 0 {
+                tracing::debug!(
+                    pending,
+                    "S6.23 M9-2b: draining; one-sync acks still unpublished"
+                );
+                return;
+            }
+            let Some(new) = drained_own_record(rec, node, lease.generation()) else {
+                return;
+            };
+            match join.port.put(node, Some(*revision), &new) {
+                Ok(_) => tracing::info!(
+                    node_id = %node.to_text(),
+                    cluster_epoch = rec.cluster_epoch,
+                    "S6.23 M9-2b: this node's own cluster membership entry is Drained (no one-sync ack unpublished)"
+                ),
+                Err(e) => tracing::debug!(
+                    code = %e.code(),
+                    "S6.23 M9-2b: the Drained CAS did not commit (or its outcome is unknown); the next pass's read \
+                     decides"
+                ),
+            }
+        }
+        _ => {}
+    }
+}
+
 /// S6.23 M6a: T's default (10 min), `membership.release_after_ms`'s.
 pub(crate) const DEFAULT_RELEASE_AFTER_MS: u64 = 600_000;
 /// The least T the config takes: SEAM-11 OD-TOP-07's minimum failure-declaration time (60 s).
@@ -791,14 +908,21 @@ pub(crate) fn release_pass(lease: &WriterLease, join: &Join, stored: &(ClusterMe
 }
 
 /// S6.23 M9-1: whether the ClusterMembership record `read` answers names `node` (any entry: a declared node, or one that
-/// joined, was fenced or removed before), awaited once within `bound` at a product start. No record, a failed or late
-/// read, or no entry for `node`: `false` (membership stays off: no lease, no fence, no thread), with one INFO line
-/// saying which.
+/// joined or was fenced before), awaited once within `bound` at a product start. No record, a failed or late read, or
+/// no entry for `node`: `false` (membership stays off: no lease, no fence, no thread), with one INFO line saying which.
+/// S6.23 M9-2b: a Removed entry is `false` too: a removed node that restarts runs no membership (as before M9), rather
+/// than a join refused on every pass.
 pub(crate) async fn product_declared<F>(read: F, node: NodeId, bound: Duration) -> bool
 where
     F: core::future::Future<Output = Result<Option<(ClusterMembership, u64)>, NvStxError>>,
 {
     let why = match tokio::time::timeout(bound, read).await {
+        Ok(Ok(Some((r, _))))
+            if r.member(node.as_bytes())
+                .is_some_and(|m| m.member_state() == MemberState::Removed) =>
+        {
+            "the ClusterMembership record names this node Removed"
+        }
         Ok(Ok(Some((r, revision)))) if r.member(node.as_bytes()).is_some() => {
             tracing::info!(
                 revision,

@@ -26,7 +26,9 @@
 //! - **The DECLARED** (S6.23 M9-2, nv-stx3's R20; [`declare_event`]): a cluster administrator's declare
 //!   (`TikvAuthority::declare_cluster_member`) appends, in the declare's own transaction, one DECLARED record: the
 //!   system principal as the actor, action 113 `membership.declare`, no release field. A refused append refuses the
-//!   declare (`TEL_AUDIT_RESERVE_FULL`, nothing written).
+//!   declare (`TEL_AUDIT_RESERVE_FULL`, nothing written). S6.23 M9-2b (nv-stx3's R28; [`admin_event`]): a drain writes
+//!   the same form with status DRAINING and action 114 `membership.drain`, a remove REMOVED and 115
+//!   `membership.remove`. The node's own Draining -> Drained CAS writes no record (as its Joining and Active CASes).
 
 use nv_stx_errors::{NvStxError, err, tel};
 use nv_stx_metadata::authority::MdError;
@@ -55,6 +57,12 @@ pub const ACTION_MEMBERSHIP_RECONCILE: u32 = 112;
 /// S6.23 M9-2: SEAM-17 MGT action code 113 `membership.declare` (granted by the XO, 16 November 2026): a cluster
 /// administrator's declare of a member, the action of its DECLARED `top.membership.changed` record.
 pub const ACTION_MEMBERSHIP_DECLARE: u32 = 113;
+/// S6.23 M9-2b: SEAM-17 MGT action code 114 `membership.drain` (granted by the XO, 16 November 2026): the action of a
+/// drain's DRAINING `top.membership.changed` record.
+pub const ACTION_MEMBERSHIP_DRAIN: u32 = 114;
+/// S6.23 M9-2b: SEAM-17 MGT action code 115 `membership.remove` (granted by the XO, 16 November 2026): the action of a
+/// remove's REMOVED `top.membership.changed` record.
+pub const ACTION_MEMBERSHIP_REMOVE: u32 = 115;
 /// S6.23 M6b-2: the system actor of the reconcile's records (the node's own system principal).
 pub const RECONCILE_ACTOR: &str = ACTOR_SERVICE;
 /// The infrastructure head's reserve budget: the T2 head's (SEAM-18 §3.9 fixes the tiers, a stream only its budget).
@@ -381,15 +389,18 @@ pub struct DeclareAuditIds {
     pub idempotency_digest: Option<[u8; 32]>,
 }
 
-/// S6.23 M9-2: the encoded DECLARED `top.membership.changed` record of `actor`'s declare of `member` (nv-stx3's R20,
-/// the XO's code 113): infrastructure T2 at system scope, partition 0; source live `storage` on this node; actor the
-/// system principal; target the declared node; action 113 `membership.declare`; details the member and the record's
-/// cluster epoch, status DECLARED, no release field and no count. Written once per committed declare under a new key,
-/// a no-op included (the INV-MGT-12 `audit_ref` of the answer).
+/// S6.23 M9-2 (M9-2b: drain and remove too): the encoded `top.membership.changed` record of `actor`'s management
+/// operation on `member` (nv-stx3's R20 and R28; the XO's codes 113, 114, 115): infrastructure T2 at system scope,
+/// partition 0; source live `storage` on this node; actor the system principal; target the node; `action` (113
+/// `membership.declare`, 114 `membership.drain`, 115 `membership.remove`); details the member and the record's cluster
+/// epoch after the operation, `status` (DECLARED, DRAINING, REMOVED), no release field and no count. Written once per
+/// committed operation under a new key, a no-op included (the INV-MGT-12 `audit_ref` of the answer).
 ///
 /// # Errors
-/// `ERR_INTERNAL` when the SEAM-18 codec refuses the event (a wiring fault): no declare without its record.
-pub fn declare_event(
+/// `ERR_INTERNAL` when the SEAM-18 codec refuses the event (a wiring fault): no change without its record.
+pub fn admin_event(
+    status: proto::TopMembershipStatus,
+    action: u32,
     member: &[u8; 16],
     actor: &[u8; 16],
     cluster_epoch: u64,
@@ -429,7 +440,7 @@ pub fn declare_event(
             resource_kind: "node".into(),
             resource_id: member.to_vec(),
         }),
-        action: ACTION_MEMBERSHIP_DECLARE,
+        action,
         outcome: Some(proto::AuditOutcome {
             outcome: Some(Outcome::Succeeded(proto::Succeeded {})),
         }),
@@ -442,7 +453,7 @@ pub fn declare_event(
             details: Some(Details::TopMembershipChanged(proto::TopMembershipChanged {
                 member: member.to_vec(),
                 cluster_epoch,
-                status: proto::TopMembershipStatus::Declared as i32,
+                status: status as i32,
                 ..Default::default()
             })),
         }),
@@ -451,7 +462,8 @@ pub fn declare_event(
     encode(&ev).map_err(|e| {
         tracing::error!(
             err.reason = e.reason(),
-            "S6.23 M9-2: the DECLARED top.membership.changed record was refused by its codec; nothing is declared"
+            action,
+            "S6.23 M9-2: the management top.membership.changed record was refused by its codec; nothing is changed"
         );
         NvStxError::builder(err::ERR_INTERNAL).build()
     })

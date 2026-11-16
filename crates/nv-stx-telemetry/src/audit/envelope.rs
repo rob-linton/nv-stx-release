@@ -972,7 +972,8 @@ fn installation_revoked_ok(r: &proto::ExtInstallationRevoked) -> Result<(), Audi
 /// (S6.23 M9-2) DECLARED (0 and any other value refused). PROVISIONAL and FINAL name the release in full: its cluster
 /// epoch, its TSO and the releasing member, never the member itself (M6b-2: a FINAL is written only over its release's
 /// PROVISIONAL, whose fields it repeats). A PROVISIONAL record carries no FINAL count. A DECLARED record (a cluster
-/// administrator's declare) names the member and the record's cluster epoch only: no releasing member, TSO or count.
+/// administrator's declare) names the member and the record's cluster epoch only: no releasing member, TSO or count;
+/// so do (S6.23 M9-2b, R28) DRAINING and REMOVED, an administrator's drain and remove.
 fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCodecError> {
     ensure(id16(&m.member), "details.member")?;
     let status = proto::TopMembershipStatus::try_from(m.status);
@@ -981,12 +982,20 @@ fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCod
             status,
             Ok(proto::TopMembershipStatus::Provisional
                 | proto::TopMembershipStatus::Final
-                | proto::TopMembershipStatus::Declared)
+                | proto::TopMembershipStatus::Declared
+                | proto::TopMembershipStatus::Draining
+                | proto::TopMembershipStatus::Removed)
         ),
         "details.status",
     )?;
-    if status == Ok(proto::TopMembershipStatus::Declared) {
-        // SEAM-18 INV-TEL-54: (S6.23 M9-2) a declare is no release: it names the member and the record's epoch only
+    if matches!(
+        status,
+        Ok(proto::TopMembershipStatus::Declared
+            | proto::TopMembershipStatus::Draining
+            | proto::TopMembershipStatus::Removed)
+    ) {
+        // SEAM-18 INV-TEL-54: (S6.23 M9-2; M9-2b, R28: drain and remove too) an administrator's change is no release: it
+        // names the member and the record's epoch only
         ensure(m.cluster_epoch >= 1, "details.cluster_epoch")?;
         ensure(m.released_by.is_empty(), "details.released_by")?;
         ensure(m.release_tso == 0, "details.release_tso")?;

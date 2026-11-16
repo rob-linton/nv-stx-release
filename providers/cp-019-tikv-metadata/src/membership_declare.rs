@@ -23,13 +23,26 @@
 //!
 //!   The `0x22`, `0x12`/`0x13` and `0x0B` writes commit together or not at all; a no-op writes `0x0B` and the audit
 //!   row, so its answer carries an `audit_ref` too.
+//!
+//! - **Drain and remove** (S6.23 M9-2b; nv-stx3's R28, the XO's audit codes 114 and 115, nv-stx's SEAM-03 conditions
+//!   of 16 November 2026; [`TikvAuthority::cluster_member_admin`], pure half [`admin_apply`]): the same transaction and
+//!   steps 1-6, with the operation's own step ([`admin_record`]): drain (`system.membership.members.drain`, status
+//!   DRAINING, action 114) moves an Active or Joining entry to Draining with the cluster epoch + 1, and refuses the last
+//!   Active member, counted over the record this transaction read locked (R28 (e)); remove
+//!   (`system.membership.members.remove`, status REMOVED, action 115) moves a Drained, Fenced or DeclaredApi entry to a
+//!   Removed tombstone. For both, `If-Match` `"r0"` (0) is `ERR_REVISION_CONFLICT` (there is no entry to move), no
+//!   entry for the node is `ERR_CONCEALED_NOT_FOUND`, any other state `DM_ILLEGAL_TRANSITION`; a node already in the
+//!   target state is a no-op (no revision bump, its `0x0B` and audit row written).
+//! - **The member bound** (nv-stx's condition 4a): Removed tombstones count toward the 256 members; a declare at the
+//!   bound is `MD_BOUND_EXCEEDED` with a [`MembershipDetail`] naming the tombstone count, nothing written.
 
-use nv_stx_errors::{NvStxError, auz, dm, err};
+use nv_stx_errors::{NvStxError, auz, dm, err, md};
 use nv_stx_metadata::authority::{FAMILY_PRINCIPAL, MdError};
 use nv_stx_metadata::key::{AdminScope, KeyBuf};
 use nv_stx_metadata::records::cluster_membership::{
-    ClusterMembership, DeclareStep, check_admin_change, cluster_membership_key, declared_record,
-    decode_cluster_membership, encode_cluster_membership,
+    AdminOp, AdminStep, ClusterMembership, MEMBERS_MAX, MemberState, admin_record,
+    check_admin_change, cluster_membership_key, decode_cluster_membership,
+    encode_cluster_membership,
 };
 use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
 use nv_stx_metadata::records::idempotency::{
@@ -39,12 +52,65 @@ use nv_stx_types::id::{CommitId, NodeId, PrincipalId};
 use tikv_client::{CheckLevel, TimestampExt, TransactionOptions};
 
 use super::{PolicySnapshot, TikvAuthority, decode_record, map_client_error};
-use crate::membership_audit::{DeclareAuditIds, Writes, declare_event, infra_append, infra_head};
+use crate::membership_audit::{
+    ACTION_MEMBERSHIP_DECLARE, ACTION_MEMBERSHIP_DRAIN, ACTION_MEMBERSHIP_REMOVE, DeclareAuditIds,
+    Writes, admin_event, infra_append, infra_head,
+};
+use nv_stx_telemetry::audit::proto::TopMembershipStatus;
 
 /// The route's registry operation (SEAM-17), recorded in the `0x0B` record.
 pub const DECLARE_OPERATION: &str = "system.membership.members.declare";
+/// S6.23 M9-2b: the drain route's registry operation, recorded in its `0x0B` record.
+pub const DRAIN_OPERATION: &str = "system.membership.members.drain";
+/// S6.23 M9-2b: the remove route's registry operation, recorded in its `0x0B` record.
+pub const REMOVE_OPERATION: &str = "system.membership.members.remove";
 
-/// One declare, as storage's SCC handler checked it (fields 4, 9 and 14 of the dispatch, the `If-Match` and the node).
+/// S6.23 M9-2b: `op`'s registry operation, audit status and MGT action code.
+#[must_use]
+pub fn op_facts(op: AdminOp) -> (&'static str, TopMembershipStatus, u32) {
+    match op {
+        AdminOp::Declare => (
+            DECLARE_OPERATION,
+            TopMembershipStatus::Declared,
+            ACTION_MEMBERSHIP_DECLARE,
+        ),
+        AdminOp::Drain => (
+            DRAIN_OPERATION,
+            TopMembershipStatus::Draining,
+            ACTION_MEMBERSHIP_DRAIN,
+        ),
+        AdminOp::Remove => (
+            REMOVE_OPERATION,
+            TopMembershipStatus::Removed,
+            ACTION_MEMBERSHIP_REMOVE,
+        ),
+    }
+}
+
+/// S6.23 M9-2b: the detail a refusal carries for its problem document (R28 (e)'s "the last Active member", nv-stx's
+/// condition 4a's tombstone count), attached as the error's in-process source; storage renders it as the problem's
+/// `detail`. Never a secret: node states and counts only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MembershipDetail(pub String);
+
+impl core::fmt::Display for MembershipDetail {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MembershipDetail {}
+
+/// The detail of `e`, if CP-019 attached one ([`MembershipDetail`]).
+#[must_use]
+pub fn membership_detail(e: &NvStxError) -> Option<&str> {
+    std::error::Error::source(e)
+        .and_then(|s| s.downcast_ref::<MembershipDetail>())
+        .map(|d| d.0.as_str())
+}
+
+/// One declare, drain or remove, as storage's SCC handler checked it (fields 4, 9 and 14 of the dispatch, the
+/// `If-Match` and the node).
 #[derive(Clone, Copy, Debug)]
 pub struct MemberDeclare<'a> {
     /// The dispatch's principal (field 4): the system principal acting.
@@ -67,7 +133,7 @@ pub struct MemberDeclare<'a> {
     pub audit: &'a DeclareAuditIds,
 }
 
-/// A committed (or replayed) declare.
+/// A committed (or replayed) declare, drain or remove.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemberDeclared {
     /// The record revision the answer names (the route's `"r<revision>"`), at least 1.
@@ -78,7 +144,7 @@ pub struct MemberDeclared {
     pub audit_seq: u64,
     /// `true`: the stored outcome of an earlier commit under the same key and digest; nothing was written now.
     pub replayed: bool,
-    /// `true`: the record changed (created, or the node appended); `false` for a no-op or a replay.
+    /// `true`: the record changed (created, the node appended, drained or removed); `false` for a no-op or a replay.
     pub changed: bool,
 }
 
@@ -140,29 +206,41 @@ pub(crate) fn system_admin_check(
     }
 }
 
-/// The pure half of [`TikvAuthority::declare_cluster_member`] over the values its transaction read locked (module
-/// docs, steps 1-6): the outcome and the writes to put (none for a replay).
+fn detailed(c: nv_stx_errors::ErrorCode, detail: String) -> MdError {
+    NvStxError::builder(c)
+        .source(MembershipDetail(detail))
+        .build()
+}
+
+/// The pure half of [`TikvAuthority::cluster_member_admin`] for `op` over the values its transaction read locked
+/// (module docs, steps 1-6): the outcome and the writes to put (none for a replay).
 ///
 /// # Errors
-/// `AUZ_DENIED`, `ERR_IDEMPOTENCY_KEY_REUSED`, `ERR_REVISION_CONFLICT`, `DM_ILLEGAL_TRANSITION`, `MD_SCOPE_VIOLATION`,
-/// `TEL_AUDIT_RESERVE_FULL`, `MD_VALUE_MALFORMED` (a stored value that does not decode, never overwritten),
-/// `MD_BOUND_EXCEEDED`; nothing is written on any of them.
-pub(crate) fn declare_apply(
+/// `AUZ_DENIED`, `ERR_IDEMPOTENCY_KEY_REUSED`, `ERR_REVISION_CONFLICT`, `ERR_CONCEALED_NOT_FOUND` (drain, remove),
+/// `DM_ILLEGAL_TRANSITION`, `MD_SCOPE_VIOLATION`, `TEL_AUDIT_RESERVE_FULL`, `MD_VALUE_MALFORMED` (a stored value that
+/// does not decode, never overwritten), `MD_BOUND_EXCEEDED`; nothing is written on any of them.
+pub(crate) fn admin_apply(
+    op: AdminOp,
     read: &DeclareRead<'_>,
     d: &MemberDeclare<'_>,
 ) -> Result<(MemberDeclared, Writes), MdError> {
+    let (operation, status, action) = op_facts(op);
     system_admin_check(
         read.principal.0,
         read.principal.1,
         &d.actor,
         d.principal_state_generation,
     )?;
-    // SEAM-17 INV-MGT-10: the replay comes before If-Match: the same key and digest answer the stored outcome
+    // SEAM-17 INV-MGT-10: the replay comes before If-Match: the same key and digest answer the stored outcome; the
+    // digest binds the operation (a declare's key on a drain is another binding), and so does the stored record
     if let Some(v) = read.idem.1 {
         let stored = decode_system_idempotency(read.idem.0, v)?;
-        if stored.binding_digest.as_slice() != d.binding_digest.as_slice() {
+        if stored.binding_digest.as_slice() != d.binding_digest.as_slice()
+            || stored.operation != operation
+        {
             tracing::info!(
-                "cluster membership declare: the key was used with another binding; refused"
+                operation,
+                "cluster membership: the key was used with another binding; refused"
             );
             return Err(code(err::ERR_IDEMPOTENCY_KEY_REUSED));
         }
@@ -190,19 +268,38 @@ pub(crate) fn declare_apply(
         .map(|v| decode_cluster_membership(read.record.0, v))
         .transpose()?;
     let rev = current.as_ref().map_or(0, |(_, r)| *r);
-    // SEAM-17 INV-MGT-11: a stale revision never applies ("r0" names no record)
-    if rev != d.if_match {
+    // SEAM-17 INV-MGT-11: a stale revision never applies ("r0" names no record, which a declare alone may create; a
+    // drain or remove always names an existing record's revision, R28)
+    if rev != d.if_match || (op != AdminOp::Declare && d.if_match == 0) {
         return Err(code(err::ERR_REVISION_CONFLICT));
     }
     let old = current.as_ref().map(|(r, _)| r);
     let node = d.node.as_bytes();
     let mut writes = Vec::new();
-    let (record, revision, changed): (ClusterMembership, u64, bool) = match declared_record(
-        old, node,
+    let (record, revision, changed): (ClusterMembership, u64, bool) = match admin_record(
+        op, old, node,
     ) {
-        DeclareStep::Write(new) => {
-            // SEAM-03 INV-MD-16: the management rule over the record this transaction read locked
-            check_admin_change(old, &new)?;
+        AdminStep::Write(new) => {
+            // SEAM-03 INV-MD-08: (condition 4a) Removed tombstones count toward the bound: refused, never silently
+            if new.members.len() > MEMBERS_MAX {
+                let tombstones = new
+                    .members
+                    .iter()
+                    .filter(|m| m.member_state() == MemberState::Removed)
+                    .count();
+                tracing::info!(
+                    tombstones,
+                    "cluster membership declare: the record is at its member bound; refused"
+                );
+                return Err(detailed(
+                    md::MD_BOUND_EXCEEDED,
+                    format!(
+                        "the record holds {MEMBERS_MAX} members, {tombstones} of them Removed tombstones"
+                    ),
+                ));
+            }
+            // SEAM-03 INV-MD-16: the management rule (op-exact) over the record this transaction read locked
+            check_admin_change(old, &new, op, node)?;
             let next = rev.checked_add(1).ok_or_else(super::malformed)?;
             let value = encode_cluster_membership(read.record.0, &new, next)?;
             // SEAM-03 INV-MD-05: a writer never stores what the reader refuses
@@ -210,24 +307,48 @@ pub(crate) fn declare_apply(
             writes.push((read.record.0.to_vec(), value));
             (new, next, true)
         }
-        DeclareStep::Unchanged => match current {
+        AdminStep::Unchanged => match current {
             Some((r, _)) => (r, rev, false),
             None => return Err(super::malformed()),
         },
-        DeclareStep::OtherState(s) => {
-            tracing::info!(state = ?s, "cluster membership declare: the node has an entry in another state; refused");
+        AdminStep::OtherState(s) => {
+            tracing::info!(operation, state = ?s, "cluster membership: the node has an entry in another state; refused");
             return Err(code(dm::DM_ILLEGAL_TRANSITION));
         }
+        AdminStep::Absent => {
+            tracing::info!(
+                operation,
+                "cluster membership: the record names no such node; refused"
+            );
+            return Err(code(err::ERR_CONCEALED_NOT_FOUND));
+        }
+        AdminStep::LastActive => {
+            tracing::info!(
+                operation,
+                "cluster membership drain: the node is the last Active member; refused"
+            );
+            return Err(detailed(
+                dm::DM_ILLEGAL_TRANSITION,
+                "the last Active member".to_owned(),
+            ));
+        }
     };
-    // SEAM-18 INV-TEL-02: the declare's record in the same writes, or no declare at all (R20, D3-b)
-    let event = declare_event(node, d.actor.as_bytes(), record.cluster_epoch, d.audit)?;
+    // SEAM-18 INV-TEL-02: the operation's record in the same writes, or no change at all (R20, D3-b, R28)
+    let event = admin_event(
+        status,
+        action,
+        node,
+        d.actor.as_bytes(),
+        record.cluster_epoch,
+        d.audit,
+    )?;
     let (appended, audit_writes) = infra_append(read.head.0, read.head.1, read.row_at_next, event)?;
     writes.extend(audit_writes);
     let idem = IdempotencyRecord {
         actor_id: d.actor.as_bytes().to_vec(),
         key_fingerprint: d.key_fingerprint.to_vec(),
         binding_digest: d.binding_digest.to_vec(),
-        operation: DECLARE_OPERATION.into(),
+        operation: operation.into(),
         status: 200,
         etag_revision: Some(revision),
         commit_id: d.commit.as_bytes().to_vec(),
@@ -279,14 +400,28 @@ impl TikvAuthority {
         }
     }
 
-    /// S6.23 M9-2 (module docs "Declare"): declares `d.node` for the cluster administrator `d.actor` in ONE pessimistic
-    /// transaction, then [`declare_apply`]. An ambiguous commit names `d.commit`; the caller reconciles by its key.
+    /// S6.23 M9-2 (module docs "Declare"): declares `d.node` for the cluster administrator `d.actor`
+    /// ([`Self::cluster_member_admin`] with [`AdminOp::Declare`]).
+    ///
+    /// # Errors
+    /// As [`Self::cluster_member_admin`].
+    pub async fn declare_cluster_member(
+        &self,
+        d: &MemberDeclare<'_>,
+    ) -> Result<MemberDeclared, MdError> {
+        self.cluster_member_admin(AdminOp::Declare, d).await
+    }
+
+    /// S6.23 M9-2 (M9-2b: every [`AdminOp`]; module docs "Declare", "Drain and remove"): runs `op` on `d.node` for the
+    /// cluster administrator `d.actor` in ONE pessimistic transaction, then [`admin_apply`]. An ambiguous commit names
+    /// `d.commit`; the caller reconciles by its key.
     ///
     /// # Errors
     /// `ERR_MALFORMED_MESSAGE` for a `principal_state_generation` of 0 (before the transaction opens); as
-    /// [`declare_apply`]; `MD_CONFLICT` for a racing writer; `MD_AMBIGUOUS_COMMIT`; the metadata store's.
-    pub async fn declare_cluster_member(
+    /// [`admin_apply`]; `MD_CONFLICT` for a racing writer; `MD_AMBIGUOUS_COMMIT`; the metadata store's.
+    pub async fn cluster_member_admin(
         &self,
+        op: AdminOp,
         d: &MemberDeclare<'_>,
     ) -> Result<MemberDeclared, MdError> {
         use nv_stx_metadata::records::infra_audit::{
@@ -343,7 +478,8 @@ impl TikvAuthority {
                 return Err(e.into());
             }
         };
-        let applied = declare_apply(
+        let applied = admin_apply(
+            op,
             &DeclareRead {
                 principal: (&pkey, p.as_deref()),
                 idem: (&ikey, i.as_deref()),

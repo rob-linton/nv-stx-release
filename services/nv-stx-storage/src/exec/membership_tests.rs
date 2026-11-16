@@ -260,6 +260,7 @@ fn join(port: &Arc<Record>, holders: &[[u8; 16]], empty: bool) -> Join {
         empty,
         create: true,
         release_after: T,
+        pending: None,
     }
 }
 
@@ -1128,4 +1129,202 @@ fn s623_m6b2_a_released_node_rejoins_with_one_final_or_stops() {
         ),
         (MemberState::Joining, 6, 0)
     );
+}
+
+/// S6.23 M9-2b: the administrator's change of `node`'s entry to `state` (epoch + `bump`), as CP-019 commits it: the
+/// next revision, outside the own-entry rule.
+fn admin_sets(store: &Record, node: [u8; 16], state: MemberState, bump: u64) {
+    let mut rec = store.rec.lock().unwrap();
+    let (mut r, rev) = rec.clone().expect("a record");
+    r.cluster_epoch += bump;
+    let m = r
+        .members
+        .iter_mut()
+        .find(|m| m.node.as_slice() == node)
+        .unwrap();
+    m.state = state as i32;
+    *rec = Some((r, rev + 1));
+}
+
+/// S6.23 M9-2b (pure, and over the own-entry rule; the SEAM-03 owner's condition 2): a restart over an
+/// administrator's Draining entry keeps it Draining at the new generation, never Joining; over Drained, Drained; at the
+/// same generation there is nothing to write. DENY: the pre-M9-2b form (Joining over Draining) is refused
+/// `MD_SCOPE_VIOLATION` with nothing written.
+#[test]
+fn s623_m9_2b_a_restart_over_an_admin_drain_stays_draining() {
+    let clock = Clock::default();
+    let store = Arc::new(Record::default());
+    join_once(&join(&store, &[X, Y], false), id(X), 3, &clock).unwrap();
+    join_once(&join(&store, &[X, Y], false), id(Y), 2, &clock).unwrap();
+    admin_sets(&store, X, MemberState::Draining, 1);
+    let (draining, rev) = store.get();
+    for (state, want) in [
+        (MemberState::Draining, MemberState::Draining),
+        (MemberState::Drained, MemberState::Drained),
+    ] {
+        let mut stored = draining.clone();
+        stored.members[0].state = state as i32;
+        let next = joined_record(Some(&stored), id(X), 6, &[], false).unwrap();
+        let x = next.member(&X).unwrap();
+        assert_eq!(
+            (x.member_state(), x.instance_generation, x.protocol),
+            (want, 6, MEMBERSHIP_PROTOCOL)
+        );
+        assert_eq!(next.cluster_epoch, stored.cluster_epoch);
+        assert!(joined_record(Some(&next), id(X), 6, &[], false).is_none());
+    }
+    // DENY: the old restart (X Joining over its Draining entry) writes nothing
+    let mut undo = draining.clone();
+    undo.members[0].state = MemberState::Joining as i32;
+    undo.members[0].instance_generation = 6;
+    let e = store.put(id(X), Some(rev), &undo).unwrap_err();
+    assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
+    assert_eq!(store.get().1, rev);
+    // ALLOW: the restart's join keeps Draining at generation 6
+    join_once(&join(&store, &[X, Y], false), id(X), 6, &clock).unwrap();
+    let x = store.get().0.member(&X).unwrap().clone();
+    assert_eq!(
+        (x.member_state(), x.instance_generation),
+        (MemberState::Draining, 6)
+    );
+}
+
+/// S6.23 M9-2b (plan §3; the SEAM-03 owner's conditions 3a and 3b). A joined X holds one admitted one-sync PUT; the
+/// administrator drains it. DENY: from the pass that reads Draining, X admits no new one-sync PUT (two-sync, counted),
+/// and it never marks itself Drained while a PUT admitted before the flag is unpublished, nor on the pass that first
+/// set the flag, nor on a pass whose renewal failed; a CAS over a stale read conflicts and writes nothing. ALLOW: the
+/// next renewed pass after the PUT finished CASes X Draining -> Drained at the revision it read, nothing else moving.
+#[test]
+fn s623_m9_2b_a_drained_node_marks_itself_only_once_nothing_is_pending() {
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (ack, lease) = bed_lease(X, &clock);
+    let mut j = join(&store, &[X, Y], false);
+    let counted = Arc::clone(&ack);
+    j.pending = Some(Arc::new(move || counted.pending_all()));
+    assert_eq!(
+        renew_and_join(&lease, &Grant(6), Some(&j)),
+        Renewal::Renewed
+    );
+    assert!(lease.joined());
+    let early = ack.admit(bucket(1), b"k").expect("ALLOW before the drain");
+    admin_sets(&store, X, MemberState::Draining, 1);
+    // the pass that reads Draining sets the flag and writes nothing
+    assert_eq!(
+        renew_and_join(&lease, &Grant(6), Some(&j)),
+        Renewal::Renewed
+    );
+    assert!(lease.draining());
+    let n = ack.no_lease_count();
+    assert!(
+        ack.admit(bucket(1), b"k2").is_none(),
+        "DENY: no new one-sync PUT"
+    );
+    assert_eq!(ack.no_lease_count(), n + 1, "counted");
+    assert_eq!(
+        ack.pending_all(),
+        1,
+        "the PUT admitted before the flag is counted"
+    );
+    let draining_rev = store.get().1;
+    // a renewed pass with the PUT still unpublished: not Drained
+    assert_eq!(
+        renew_and_join(&lease, &Grant(6), Some(&j)),
+        Renewal::Renewed
+    );
+    assert_eq!(
+        store.get().0.member(&X).unwrap().member_state(),
+        MemberState::Draining
+    );
+    ack.finish(&early);
+    assert_eq!(ack.pending_all(), 0);
+    // a CAS over a stale read conflicts and writes nothing (the next pass re-reads)
+    let stale = (store.get().0, draining_rev - 1);
+    super::membership::drain_pass(&lease, &j, &stale, true);
+    assert_eq!(store.get().1, draining_rev);
+    assert!(store.conflicts.load(Ordering::SeqCst) >= 1);
+    // a pass whose renewal failed does not mark it either
+    super::membership::drain_pass(&lease, &j, &store.get(), false);
+    assert_eq!(store.get().1, draining_rev);
+    // ALLOW: the next renewed pass, nothing pending: Drained at the next revision, every other field kept
+    let before = store.get().0;
+    assert_eq!(
+        renew_and_join(&lease, &Grant(6), Some(&j)),
+        Renewal::Renewed
+    );
+    let (after, rev) = store.get();
+    assert_eq!(rev, draining_rev + 1);
+    let mut want = before.clone();
+    want.members[0].state = MemberState::Drained as i32;
+    assert_eq!(after, want);
+    // Drained stays: later passes write nothing more
+    assert_eq!(
+        renew_and_join(&lease, &Grant(6), Some(&j)),
+        Renewal::Renewed
+    );
+    assert_eq!(store.get().1, rev);
+}
+
+/// S6.23 M9-2b: a node with no pending count to read (`Join::pending` `None`) never marks itself Drained (fail closed),
+/// and the flag is set on the very first pass after a restart over Draining, before its first one-sync ack.
+#[test]
+fn s623_m9_2b_without_a_pending_count_nothing_is_drained_and_a_restart_is_draining_at_once() {
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let c = Clock::default();
+    join_once(&join(&store, &[X, Y], false), id(X), 3, &c).unwrap();
+    join_once(&join(&store, &[X, Y], false), id(Y), 2, &c).unwrap();
+    admin_sets(&store, X, MemberState::Draining, 1);
+    let (ack, lease) = bed_lease(X, &clock);
+    let j = join(&store, &[X, Y], false);
+    assert_eq!(
+        renew_and_join(&lease, &Grant(6), Some(&j)),
+        Renewal::Renewed
+    );
+    assert!(lease.joined() && lease.draining());
+    assert!(
+        ack.admit(bucket(1), b"k").is_none(),
+        "DENY: draining from the first ack on"
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            renew_and_join(&lease, &Grant(6), Some(&j)),
+            Renewal::Renewed
+        );
+    }
+    let x = store.get().0.member(&X).unwrap().clone();
+    assert_eq!(
+        (x.member_state(), x.instance_generation),
+        (MemberState::Draining, 6)
+    );
+}
+
+/// S6.23 M9-2b (the SEAM-03 owner's condition 4b): a removed node that is still running never acks again. ALLOW: a
+/// joined X admits a one-sync PUT. DENY: once its entry is Removed, the next pass loses its lease for good (no admit,
+/// `held_for_ack` false, the thread's next pass is `Lost`), and a restart's join over the tombstone is refused
+/// `MD_SCOPE_VIOLATION` with nothing written.
+#[test]
+fn s623_m9_2b_a_removed_node_still_running_never_acks_again() {
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (ack, lease) = bed_lease(X, &clock);
+    let j = join(&store, &[X, Y], false);
+    assert_eq!(
+        renew_and_join(&lease, &Grant(6), Some(&j)),
+        Renewal::Renewed
+    );
+    assert!(ack.admit(bucket(1), b"k").is_some(), "ALLOW: joined");
+    admin_sets(&store, X, MemberState::Removed, 0);
+    assert_eq!(
+        renew_and_join(&lease, &Grant(6), Some(&j)),
+        Renewal::Renewed
+    );
+    assert!(!lease.held_for_ack());
+    assert!(ack.admit(bucket(1), b"k2").is_none());
+    assert_eq!(renew_and_join(&lease, &Grant(6), Some(&j)), Renewal::Lost);
+    assert!(!lease.held_for_ack(), "never again");
+    let rev = store.get().1;
+    let e = join_once(&j, id(X), 7, &*clock).unwrap_err();
+    assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
+    assert_eq!(store.get().1, rev);
 }

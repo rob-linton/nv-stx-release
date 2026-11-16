@@ -79,6 +79,7 @@ fn product_join(port: &Arc<Map>) -> Join {
         empty: true,
         create: false,
         release_after: Duration::from_millis(DEFAULT_RELEASE_AFTER_MS),
+        pending: None,
     }
 }
 
@@ -216,6 +217,21 @@ fn s623_m9_1_product_membership_runs_the_lease_thread_only_when_declared() {
         me,
         bound
     )));
+    // S6.23 M9-2b DENY: a record naming this node Removed (a tombstone) leaves membership off; PRESERVE: Drained and
+    // Fenced still turn it on (a drained node's restart keeps its entry)
+    for (state, on) in [
+        (MemberState::Removed, false),
+        (MemberState::Drained, true),
+        (MemberState::Fenced, true),
+    ] {
+        let mut m = declared(0x4C);
+        m.state = state as i32;
+        assert_eq!(
+            rt.block_on(product_declared(ok(Some((record(vec![m]), 3))), me, bound)),
+            on,
+            "{state:?}"
+        );
+    }
     assert!(!rt.block_on(product_declared(
         async { Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build()) },
         me,
