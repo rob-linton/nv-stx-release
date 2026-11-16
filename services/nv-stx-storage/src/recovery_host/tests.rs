@@ -1,8 +1,10 @@
 //! S4.18 T2-0 and T2-1a: storage's `nv-stx.recovery.v1` session against CP-005's own provider code over a real unix socket (a
 //! temp-dir listener; storage dials it with `SO_PASSCRED`, CP-005 checks storage's account with `SO_PEERCRED`).
 //! - ALLOW: the HELLO with CP-005's real serve function (`provider::serve_one`) opens the session, and the kernel's
-//!   `BuildCheckpoint` gets CP-005's `ERR_FEATURE_PLANNED`; a provider `REQUEST` of a declared host method, outside and
-//!   inside an open `DISPATCH`, gets `ERR_FEATURE_PLANNED` from storage.
+//!   `BuildCheckpoint` runs CP-005's checkpoint builder (S4.18 T2-1d-2), whose nested `OpenCheckpoint` storage's own
+//!   host methods refuse when the kernel opened no ticket: the `DISPATCH` answers `ERR_CONCEALED_NOT_FOUND`; an empty
+//!   `BuildCheckpoint` body is the builder's `ERR_MALFORMED_MESSAGE`. A provider `REQUEST` of a declared host method,
+//!   outside and inside an open `DISPATCH`, gets `ERR_FEATURE_PLANNED` from storage's planned methods.
 //! - DENY: a provider whose `HELLO` credentials name another account than `provider_uid`, or that offers only another
 //!   family, gets no session and no `DISPATCH`; a `REQUEST` for an undeclared method gets `ERR_UNSUPPORTED`; without
 //!   the config nothing is dialled. T2-1a: an idle session costs no wakeup (the poll counter), a dispatch from another
@@ -127,8 +129,11 @@ fn counting_provider(
     })
 }
 
+/// CP-005's builder's answer to a `BuildCheckpoint` whose body names no policy (here: the empty body).
+const BUILDER_MALFORMED: &str = "ERR_MALFORMED_MESSAGE";
+
 #[test]
-fn allow_the_session_opens_on_cp005s_own_serve_and_build_checkpoint_is_planned() {
+fn allow_the_session_opens_on_cp005s_own_serve_and_build_checkpoint_runs_the_builder() {
     let d = tmp("allow");
     let uid = own_uid(&d);
     let sock = d.join("nvpv.sock");
@@ -137,17 +142,32 @@ fn allow_the_session_opens_on_cp005s_own_serve_and_build_checkpoint_is_planned()
         let (mut s, _) = l.accept().unwrap();
         serve_one(&mut s, &cp005(uid));
     });
-    let host = RecoveryHost::start(Some(&config(&sock, uid))).expect("a session thread");
+    // storage's own host methods over its scripted port, where the kernel opened no ticket
+    let methods = crate::recovery_methods::StorageRecoveryMethods::new(
+        Arc::new(crate::exec::repository_write::OpenAttempts::default()),
+        crate::recovery_methods::tests::Fake::default(),
+        nv_stx_types::artifact::ArtifactDigest(DIGEST),
+        None,
+    );
+    let host = RecoveryHost::start_serving(Some(&config(&sock, uid)), Some(Arc::new(methods)))
+        .expect("a session thread");
     assert_eq!(
         settled(&host),
         SessionState::Open,
         "nv-stx.recovery.v1 negotiated"
     );
+    let body = nv_stx_backup::wire::BuildCheckpointRequest {
+        policy: crate::recovery_methods::tests::POLICY.to_vec(),
+        policy_generation: 1,
+        force_full: false,
+        operation_id: vec![7; 16],
+    };
     let r = host
-        .build_checkpoint(b"", ids(7), WITHIN)
+        .build_checkpoint(&prost::Message::encode_to_vec(&body), ids(7), WITHIN)
         .expect("BuildCheckpoint dispatched");
-    // CP-005 answers every nvpv DISPATCH ERR_FEATURE_PLANNED until T2-1
-    assert_eq!(r.status, NO_METHOD_STATUS);
+    // the builder's nested OpenCheckpoint is refused (the kernel opened nothing for the policy): it answers that code
+    assert_eq!(r.status, "ERR_CONCEALED_NOT_FOUND");
+    assert_eq!(host.state(), SessionState::Open, "the session survives");
     // the last handle gone: the session thread sends SHUTDOWN and CP-005's serve returns
     drop(host);
     provider.join().unwrap();
@@ -392,7 +412,7 @@ fn a_dispatch_from_another_thread_is_sent_at_once_on_an_idle_session() {
         .unwrap()
         .expect("BuildCheckpoint dispatched");
     let took = started.elapsed();
-    assert_eq!(r.status, NO_METHOD_STATUS);
+    assert_eq!(r.status, BUILDER_MALFORMED);
     // the proof is the count, not the clock: exactly one poll return, the wake byte's (no timer fired); the elapsed
     // bound is only a hang guard, 10x the expected, so a loaded builder never fails it
     assert_eq!(host.wakes(), 1, "the wake byte alone woke the thread");
@@ -460,7 +480,7 @@ fn a_lost_provider_is_redialled_with_a_bounded_backoff_and_the_session_reopens()
     let r = host
         .build_checkpoint(b"", ids(13), WITHIN)
         .expect("dispatched on the new session");
-    assert_eq!(r.status, NO_METHOD_STATUS);
+    assert_eq!(r.status, BUILDER_MALFORMED);
     drop(host);
     second.join().unwrap();
     let _ = std::fs::remove_dir_all(&d);
