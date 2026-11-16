@@ -447,10 +447,11 @@ fn a_plugin_view_says_install_pending_until_its_operation_settles() {
 /// SEAM-20 INV-ERR-13, nv-stx's ruling (c), on the plugin form of the create: its batch (the version-5 `installed`
 /// record, the operation and the `ext.installation.installed` audit record) lands whole and its `fdatasync` fails.
 /// DENY: no 201 and no definite failure; the answer is the outcome-unknown problem with the key's fingerprint as its
-/// reconcile reference. The view never raises it: on the read-only journal it is the retryable refusal (503
-/// `dependency_unavailable`, effect `none`, no reference); after a restart, with every `fdatasync` failing, it is 200
-/// `installed` and journals nothing. ALLOW, the reconcile (SEAM-18 R31): the same key replays the 201 of the batch
-/// that did land, with its installation ID, and journals nothing: one record and one `ext.installation.installed`.
+/// reconcile reference. The view never raises it: after a restart, with every `fdatasync` failing, the landed plugin
+/// installation's view is 200 `installed` with no reference and journals nothing (the read-only journal's view is
+/// `the_view_never_raises_outcome_unknown_when_the_journal_cannot_sync`, the same view path). ALLOW, the reconcile
+/// (SEAM-18 R31): the same key replays the 201 of the batch that did land, with its installation ID, and journals
+/// nothing: one record and one `ext.installation.installed`.
 #[test]
 fn a_plugin_create_whose_fdatasync_fails_is_outcome_unknown_and_its_key_reconciles_it() {
     let d = tmp("install-plugin-sync");
@@ -460,19 +461,6 @@ fn a_plugin_create_whose_fdatasync_fails_is_outcome_unknown_and_its_key_reconcil
     let b = plugin_body(&plugin(), "0");
     let (s, _, r) = with_sync_failing(|| create(&h, &admin, PLUGIN_KEY, &b));
     assert_outcome_unknown(s, &r, PLUGIN_KEY);
-    let landed = installs(&h);
-    assert_eq!(landed.len(), 1, "the unacknowledged batch is on disk");
-    let id = landed[0].installation_id.to_text();
-    // the view on the journal the failed fdatasync left read-only: retryable, never outcome-unknown
-    let (s, _, r) = super::updates::view(&h, &admin, &id);
-    let v = json(&r);
-    assert_eq!(
-        (s, v["code"].as_str(), v["effect"].as_str()),
-        (503, Some("dependency_unavailable"), Some("none")),
-        "{r}"
-    );
-    assert_ne!(v["detail_code"], "ERR_OUTCOME_UNKNOWN", "{r}");
-    assert!(v.get("reconcile").is_none(), "{r}");
     drop(h);
 
     // the restart: no helper and no reconciliation run, so nothing settles the operation meanwhile
@@ -480,9 +468,14 @@ fn a_plugin_create_whose_fdatasync_fails_is_outcome_unknown_and_its_key_reconcil
     let admin = login(&h);
     let landed = installs(&h);
     assert_eq!(
-        (landed.len(), landed[0].instance, landed[0].state),
-        (1, Instance::Plugin, InstallationState::Installed)
+        landed
+            .iter()
+            .map(|r| (r.instance, r.state))
+            .collect::<Vec<_>>(),
+        [(Instance::Plugin, InstallationState::Installed)],
+        "the unacknowledged batch is on disk"
     );
+    let id = landed[0].installation_id.to_text();
     let journalled = journal_frames(&h).len();
     let (s, _, r) = with_sync_failing(|| super::updates::view(&h, &admin, &id));
     assert_eq!(s, 200, "{r}");
