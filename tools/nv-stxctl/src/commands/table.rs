@@ -719,10 +719,41 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[
             CLUSTER,
             Arg::req("--username", "login"),
-            Arg::opt("--password-file", "secret_file"),
+            Arg::opt("--password-file", "secret_file").cond(),
+            Arg::opt("--password-ssm", "ssm_parameter").cond(),
+            Arg::switch("--password-prompt").cond(),
         ],
-        "A cluster-realm session on agent.mgmt.cluster; the access token goes to the token file (0600).",
-    ),
+        "A cluster-realm session on agent.mgmt.cluster; the access token goes to the token file (0600). The \
+         password comes from exactly one source, as for the node login (S2.19 slice 2: no default source).",
+    )
+    .ex(&[
+        &[
+            "login",
+            "--authority",
+            "cluster",
+            "--username",
+            "admin",
+            "--password-file",
+            "/var/tmp/nv-stxctl-example.secret",
+        ],
+        &[
+            "login",
+            "--authority",
+            "cluster",
+            "--username",
+            "admin",
+            "--password-ssm",
+            "/nottracked/example/password",
+        ],
+        &[
+            "login",
+            "--authority",
+            "cluster",
+            "--username",
+            "admin",
+            "--password-prompt",
+        ],
+    ]),
     // S4.21: the namespace's reliable rack view, cluster authority only (SEAM-18 L1705)
     cluster(
         "racks.snapshot",

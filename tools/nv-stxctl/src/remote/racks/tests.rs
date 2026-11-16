@@ -189,7 +189,13 @@ fn the_racks_verbs_are_served_only_at_cluster_authority() {
     for w in [
         &["racks", "snapshot", "--namespace", NS][..],
         &["racks", "watch", "--namespace", NS, "--count", "3"],
-        &["login", "--username", "admin"],
+        &[
+            "login",
+            "--username",
+            "admin",
+            "--password-file",
+            "/var/tmp/nv-stxctl-example.secret",
+        ],
     ] {
         assert!(
             matches!(cluster(w), Ok(Invocation::Remote(_))),
