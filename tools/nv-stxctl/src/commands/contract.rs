@@ -311,6 +311,20 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "system.ingress_groups.get",
+        ClusterNotServed,
+        Some("slice 11"),
+        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
+    ),
+    allow(
+        Registry,
+        "system.ingress_groups.frontend_config",
+        ClusterNotServed,
+        Some("slice 11"),
+        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
+    ),
+    allow(
+        Registry,
         "namespaces.backup_policies.create",
         ApiCallOnly,
         Some("a later slice"),
