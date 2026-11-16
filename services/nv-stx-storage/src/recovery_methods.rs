@@ -1,6 +1,8 @@
 //! S4.18 T2-1c: storage's [`RecoveryMethods`], the host side of `nv-stx.recovery.v1`'s `REQUEST`s (SEAM-24 §3.6). The
 //! kernel serves seven of the family's host methods; the other three (`Renew`, `ReadEvents`, `ReadKeysAtBarrier`) are
-//! answered `ERR_FEATURE_PLANNED` (S4.18 slice e). Every refusal before a write writes nothing.
+//! answered `ERR_FEATURE_PLANNED` (later S4.18 slices). Every refusal before a write writes nothing. Backups cover
+//! unencrypted namespaces, inline and pool-stored objects; namespaces with encrypted objects or encryption profiles are
+//! refused until slice e-2.
 //!
 //! - **`OpenCheckpoint` (0x0211)** adopts the ticket the kernel already opened (T2-1d's `POST N/backups`, builder fence
 //!   0, through `open_backup_ticket`); it never opens one. CP-005 names a policy only: the namespace is the one the
@@ -8,8 +10,8 @@
 //!   namespace's open one, read now. A policy the kernel opened nothing for, a closed ticket or one of another
 //!   namespace is the concealed `ERR_CONCEALED_NOT_FOUND`; a policy generation or builder fence other than the ticket's
 //!   is `ERR_REVISION_CONFLICT`. The adopt draws the attempt's in-memory MAC key ([`seal::AttemptMac`]) and holds the
-//!   attempt; an identical resend answers the same ticket under the same key. XO R6 (live `0x22`, non-`none`
-//!   `0xC0`/`0xC1`) is refused by the ticket open itself, before any write (CP-019 `backup_ticket` "Open" step 3), so
+//!   attempt; an identical resend answers the same ticket under the same key. XO R6 as narrowed by T2-1e-1 (a live
+//!   encrypted, keyed or striped `0x22`, a non-`none` `0xC0`, any `0xC1`) is refused by the ticket open itself, before any write (CP-019 `backup_ticket` "Open" step 3), so
 //!   no ticket of such a namespace exists to adopt and the adopt adds no second check.
 //! - **`ReadSnapshot` (0x0214)**: one page of the ticket's snapshot at its barrier (`backup_snapshot_page`), framed as
 //!   §3.10.3 SnapshotPart rows, at most [`PAGE_ROWS`] rows and [`PAGE_BYTES`] row bytes (under the session's default
@@ -458,7 +460,12 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
         if t.policy_generation != req.policy_generation || t.builder_fence != req.builder_fence {
             return Err(err::ERR_REVISION_CONFLICT);
         }
-        let answer = Ticket::from(&t).encode_to_vec();
+        // (T2-1e-1b) the answer names the object bound, which every part and FetchRecords chunk is held to
+        let answer = Ticket {
+            object_max: u32::try_from(object_bound(self.writer.inline_max())).unwrap_or(u32::MAX),
+            ..Ticket::from(&t)
+        }
+        .encode_to_vec();
         if self
             .attempts
             .get(&t.attempt)
@@ -620,6 +627,9 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             bytes,
             image_len,
             image_sha256: digest.map_or_else(Vec::new, |d| d.to_vec()),
+            // (T2-1e-1b) the entry fields A13 holds the inventory to, from the record the kernel read
+            representation: u32::from(entry.representation),
+            security_domain: entry.security_domain.to_vec(),
         }
         .encode_to_vec())
     }

@@ -519,7 +519,14 @@ pub(crate) fn sealed_body(leaf: &[u8], stored: &[u8]) -> (Vec<u8>, Option<Checkp
 fn open_adopts_the_kernels_ticket_and_a_resend_answers_the_same_under_the_same_key() {
     let m = methods(Fake::with_ticket(ns(2)), None);
     let a = m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
-    assert_eq!(Ticket::decode(&*a).unwrap(), Ticket::from(&ticket(ns(2))));
+    // (T2-1e-1b) the kernel's ticket, with the object bound the host's puts take: min(960 KiB, B4 = 1 MiB here)
+    assert_eq!(
+        Ticket::decode(&*a).unwrap(),
+        Ticket {
+            object_max: 960 * 1024,
+            ..Ticket::from(&ticket(ns(2)))
+        }
+    );
     let b = m.attempts.get(&attempt()).unwrap();
     assert_eq!((b.seq, b.ticket.scope), (1, ns(2)));
     assert_eq!(b.view.as_deref(), Some(&ticket(ns(2))));

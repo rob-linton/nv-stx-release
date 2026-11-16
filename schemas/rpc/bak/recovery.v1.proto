@@ -124,6 +124,7 @@ message Ticket {
   uint64 expires_at_tso_ms = 16;
   uint64 profile_version = 17;        // at open; A3 compares the current one
   uint64 provider_profile_generation = 18;
+  uint32 object_max = 19;             // S4.18 T2-1e-1b: OpenCheckpoint's answer only: min(960 KiB, B4); 0 not named
 }
 
 // ReadSnapshot (0x0214) request and page.
@@ -163,6 +164,8 @@ message FetchRecordsAnswer {
   bytes bytes = 3;
   uint64 image_len = 4;
   bytes image_sha256 = 5;
+  uint32 representation = 6;          // S4.18 T2-1e-1b: the inventory entry's SEAM-02 encryption code, every answer
+  bytes security_domain = 7;          // and its security domain (16 bytes), every answer
 }
 
 // PutRepositoryObject request (S4.18 T2-1c): one object under the attempt's prefix; the reply is a Receipt.

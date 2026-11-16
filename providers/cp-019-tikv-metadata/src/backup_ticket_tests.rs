@@ -4,8 +4,8 @@
 //! - open ALLOW: BackupState with the open ticket (seq 1, the barrier, the lease), Checkpoint `Open`, one audit row and
 //!   the `0x0B` record (202, naming the checkpoint) commit together and the lease stays; the next ticket's barrier
 //!   counts the events committed before it. A replay answers the first ticket, writes nothing and releases its lease.
-//! - open DENY, each with nothing written and the lease released: XO R6 (a live `0x22` row; a non-`none` `0xC0`; a
-//!   `0xC1` row) `ERR_FEATURE_PLANNED`; a second open while one is open (`Busy`); another digest under the key; a
+//! - open DENY, each with nothing written and the lease released: XO R6 as narrowed by T2-1e-1 (a live encrypted,
+//!   keyed or striped `0x22` row; a non-`none` `0xC0`; a `0xC1` row) `ERR_FEATURE_PLANNED`; a second open while one is open (`Busy`); another digest under the key; a
 //!   missing policy or another namespace's (`ERR_CONCEALED_NOT_FOUND`); a scope of another purpose or actor.
 //! - abandon: `Expired` while the lease protects T is `StillLeased`; once the lease is gone the ticket is `Abandoned`
 //!   (`BAK_SNAPSHOT_FENCED`, audit row, lease released); a closed or stale checkpoint is `NotOpen`.
@@ -338,12 +338,10 @@ fn t21b_a_second_open_while_one_is_open_is_busy_and_writes_nothing() {
     assert_eq!(leases(&mem), 1);
 }
 
-#[test]
-fn t21b_xo_r6_a_live_record_directory_row_is_planned_and_writes_nothing() {
-    let mem = seeded(A, 1);
-    let s = tscope(A);
+/// The RecordDirectory row of record `[0x22; 16]` with no payload CRC (its last encoded field is then `stripe`, tag 13).
+fn r6_entry() -> RecordDirectoryEntry {
     let tag = |code| Some(ReprTag { code, version: 1 });
-    let entry = RecordDirectoryEntry {
+    RecordDirectoryEntry {
         record_id: vec![0x22; 16],
         security_domain: vec![0x53; 16],
         representation: Some(RecordRepresentation {
@@ -368,26 +366,103 @@ fn t21b_xo_r6_a_live_record_directory_row_is_planned_and_writes_nothing() {
         protection_state: ProtectionState::Protected as i32,
         live_generation: 1,
         ..Default::default()
-    };
-    let key = RecordDirectoryKey {
+    }
+}
+
+fn r6_key(s: &MetadataScope) -> Vec<u8> {
+    RecordDirectoryKey {
         bucket: bucket(3),
         key: ObjectKey::from_wire_bytes(b"k").unwrap(),
         record: RecordId::from_bytes([0x22; 16]).unwrap(),
+    }
+    .encode(s)
+    .unwrap()
+}
+
+/// Stores `body` verbatim as a RecordDirectory row at `key` (owner stamp of `scope`), as [`plant`] does.
+fn plant_record_body(mem: &Mem, scope: &MetadataScope, key: Vec<u8>, body: &[u8]) {
+    type R = RecordDirectoryEntry;
+    let header = ValueHeader {
+        domain: <R as Record>::DOMAIN,
+        family: <R as Record>::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: <R as Record>::SCHEMA_ID,
+        schema_version: <R as Record>::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: *scope.tenant_id().unwrap().as_bytes(),
+        owner_namespace: *scope.namespace_id().unwrap().as_bytes(),
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
     };
-    plant(&mem, &s, key.encode(&s).unwrap(), &entry);
+    let (kh, _) = validate_key(&key).unwrap();
+    mem.insert_value(key, encode_value(&kh, &header, body).unwrap());
+}
+
+/// The open of namespace `A` with `row` planted is refused with nothing written and the lease released; its code.
+fn r6_refused(row: impl FnOnce(&Mem, &MetadataScope)) -> nv_stx_errors::ErrorCode {
+    let mem = seeded(A, 1);
+    let s = tscope(A);
+    row(&mem, &s);
     let before = mem.snapshot();
-    assert_eq!(
-        opened(&mem, &s, 1, 0xC1, 1).unwrap_err().code(),
-        err::ERR_FEATURE_PLANNED
-    );
+    let code = opened(&mem, &s, 1, 0xC1, 1).unwrap_err().code();
     // nothing written: no ticket, no checkpoint, no audit, no idempotency record, and the lease released
     assert_eq!(mem.snapshot(), before);
     assert_eq!(leases(&mem), 0);
-    // PRESERVE: a Retired row is no live record
-    let mut retired = entry;
+    code
+}
+
+/// S4.18 T2-1e-1 (R6 narrowed, the SEAM-24 owner's ruling R-e7). DENY at open, each with nothing written and the lease
+/// released: an encrypted `0x22` row, one that names a key, and a striped one. ALLOW: a plain `0x22` row (a pool-stored
+/// object) opens; a Retired encrypted row is no live record.
+#[test]
+fn t21e1_xo_r6_narrowed_an_encrypted_keyed_or_striped_record_row_is_planned_a_plain_one_opens() {
+    let planned = err::ERR_FEATURE_PLANNED;
+    // DENY: encrypted (a non-none 0x02xx code)
+    let mut encrypted = r6_entry();
+    encrypted
+        .representation
+        .as_mut()
+        .unwrap()
+        .encryption
+        .as_mut()
+        .unwrap()
+        .code = 0x0203;
+    let e = encrypted.clone();
+    assert_eq!(r6_refused(|m, s| plant(m, s, r6_key(s), &e)), planned);
+    // DENY: a key_ref (the record's key), even with an explicit-none representation
+    let keyed = RecordDirectoryEntry {
+        key_ref: vec![0x4B; 96],
+        ..r6_entry()
+    };
+    assert_eq!(r6_refused(|m, s| plant(m, s, r6_key(s), &keyed)), planned);
+    // DENY: striped. The body is the plain row's canonical bytes with field 13 (StripeRef {stripe_id, member_index 1})
+    // appended, its last field; a build without `ec-provisional` cannot even decode it, which refuses the open too
+    let mut striped = Vec::new();
+    r6_entry().encode_body(&mut striped).unwrap();
+    striped.extend([0x6A, 20, 0x0A, 16]);
+    striped.extend([0x5D; 16]);
+    striped.extend([0x10, 0x01]);
+    let code = r6_refused(|m, s| plant_record_body(m, s, r6_key(s), &striped));
+    assert!(
+        [planned, nv_stx_errors::md::MD_VALUE_MALFORMED].contains(&code),
+        "{code:?}"
+    );
+    // ALLOW: a plain record row opens, and the ticket is written
+    let mem = seeded(A, 1);
+    let s = tscope(A);
+    plant(&mem, &s, r6_key(&s), &r6_entry());
+    assert!(matches!(
+        opened(&mem, &s, 1, 0xC1, 1).unwrap(),
+        TicketOpen::Opened(_)
+    ));
+    assert!(state(&mem, &s, 1).open.is_some());
+    // PRESERVE: a Retired encrypted row is no live record
+    let mem = seeded(A, 1);
+    let mut retired = encrypted;
     retired.protection_state = ProtectionState::Retired as i32;
     retired.retiring_since_ts = Some(1);
-    plant(&mem, &s, key.encode(&s).unwrap(), &retired);
+    plant(&mem, &s, r6_key(&s), &retired);
     assert!(matches!(
         opened(&mem, &s, 1, 0xC1, 1).unwrap(),
         TicketOpen::Opened(_)
@@ -822,7 +897,7 @@ fn record_key(s: &MetadataScope, rid: u8) -> Vec<u8> {
 fn t21e_the_page_names_live_record_rows_without_placements_and_the_read_at_t_has_them() {
     let mem = seeded(A, 1);
     let s = tscope(A);
-    // XO R6 still refuses a live row at open: the rows land under the open ticket (the double has one timestamp)
+    // the rows land under the open ticket (the double has one timestamp)
     assert!(matches!(
         opened(&mem, &s, 1, 0xC1, 1).unwrap(),
         TicketOpen::Opened(_)
