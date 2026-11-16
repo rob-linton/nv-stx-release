@@ -267,3 +267,32 @@ fn ct_dep_kms_role_unit_paths_match_tmpfiles_and_hold_no_dev_profile_path() {
         assert!(!live.contains(banned), "{banned} is dev-combined-kms only");
     }
 }
+
+/// An in-place upgrade without a reboot does not re-run tmpfiles, so the previous release's 0750 supervisor directory
+/// would stay and kms (which accepts exactly the setgid mode) would not start. The unit's one root step sets the
+/// tmpfiles line's mode before each start; nvstx-kms cannot, since chmod(2) clears S_ISGID for a caller outside the
+/// file's group. No `-`: a failure stops the start. DENY: no other `Exec*=` line runs with full privileges.
+#[test]
+fn ct_dep_kms_role_unit_sets_its_supervisor_dir_mode_as_root_before_each_start() {
+    let unit = unit_lines(&read("systemd/nv-stx-kms.service"));
+    let dir = "/run/nv-stx/supervisor/kms";
+    let mode = fragment_rows(&read("tmpfiles.d/nv-stx-kms.conf"))
+        .into_iter()
+        .find(|r| r[1] == dir)
+        .map(|r| r[2].clone())
+        .expect("a tmpfiles line for the supervisor directory");
+    assert_eq!(mode, "2750", "the supervisor directory is setgid");
+    assert_eq!(
+        service_value(&unit, "ExecStartPre"),
+        format!("+/usr/bin/chmod {mode} {dir}")
+    );
+    for (s, k, v) in &unit {
+        if k.starts_with("Exec") && k != "ExecStartPre" {
+            assert!(
+                !v.trim_start_matches(['-', '@', ':'])
+                    .starts_with(['+', '!']),
+                "[{s}] {k}={v} runs privileged"
+            );
+        }
+    }
+}

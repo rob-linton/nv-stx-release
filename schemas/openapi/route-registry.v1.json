@@ -17,7 +17,8 @@
     "offset": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" },
     "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
     "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
-    "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" }
+    "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+    "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" }
   },
   "routes": [
     {
@@ -2240,6 +2241,65 @@
         "summary": "Revoke a role binding of this namespace, named in the body (S4.7 slice 5; SEAM-03 NamespaceRoleBinding 0x43). Cluster authority only; the tenant's root alone may call it (403 otherwise); a binding the namespace does not hold is 404. The binding is kept, Revoked, never deleted; revoking a revoked binding changes nothing. Every revoke advances the namespace policy generation. Idempotency-Key is required",
         "success": { "status": 200, "description": "The binding as recorded: its ID, state revoked and its revision" },
         "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.backup_policies.create",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/backup-policies",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.backup_policies.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 4096 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B21",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 98,
+      "request_schema": "BackupPolicyCreate",
+      "response_schema": "BackupPolicyCreated",
+      "openapi": {
+        "summary": "Create a namespace's backup policy and its destination (S4.18 B4; SEAM-24 §3.5, §3.9; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03); on agent.mgmt.cluster the cluster session check runs before routing (OD-MGT-27) and the agent relays the row to CP-005's management session. CP-005 forwards metadata.backup_policy.create to storage, which writes the 0x0E Destination and the 0xB0 BackupPolicy in one owner-checked transaction with their audit rows. Only destination kind development_loopback is accepted, and only when storage's own development gate is on (501 BAK_DESTINATION_NOT_QUALIFIED otherwise). Idempotency-Key is required; a replay answers the first result",
+        "success": { "status": 201, "description": "The policy was created; its ID, with ETag revision 1" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.backup_policies.verify",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.backup_policies.verify" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 512 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B21",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 99,
+      "non_mutating": true,
+      "request_schema": "BackupPolicyVerify",
+      "response_schema": "BackupPolicyVerifyResult",
+      "openapi": {
+        "summary": "Verify one checkpoint of a backup policy's repository against the operator's trust anchor (S4.18 B3a, interim: the XO and the SEAM-17 owners, 15 November 2026; SEAM-24 §3.10.2, §3.18.2; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Non-mutating: no Idempotency-Key and no If-Match are read, nothing is journaled, written or stored, and the answer is synchronous (never 202), Cache-Control: no-store. Owner only; a policy of another namespace, or a caller that is not its owner, gets the same 404 as a missing one. The server derives the keys ckpt/<seq>.mf and ckpt/<seq>.seal under the policy's repository, reads each (at most 256 KiB) through storage's repository.get (0x0102), and reports the result; a tampered object is a reported verify failure, not a 5xx. Retired (lifecycle retired, code kept) when the checkpoint-ID verify route lands",
+        "success": {
+          "status": 200,
+          "description": "The verify result: whether the checkpoint verified, and each refused object's key and reason",
+          "headers": [
+            { "name": "Cache-Control", "description": "no-store: the result is never cached or stored" }
+          ]
+        },
+        "problems": [400, 401, 403, 404, 413, 421, 422, 500, 501, 503]
       }
     },
     {

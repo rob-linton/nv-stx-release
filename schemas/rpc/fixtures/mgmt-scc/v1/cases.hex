@@ -105,8 +105,8 @@ c2c2c2c2c2
 # name: packet-unknown-tag
 # op: packet
 # expect: reject
-# why: only tag 7, unknown to this version: no body
-3a020801
+# why: only tag 15, unknown to this version: no body
+7a020801
 
 # name: packet-truncated
 # op: packet
@@ -307,3 +307,61 @@ d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d13a05302e312e30420263
 # why: release_version not UTF-8 (string field)
 125d080118032092212a200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f203220d1d1d1
 d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d13a02fffe420c6b6d732d61646d696e2e7631
+
+# name: fault-arm
+# op: fault_packet
+# expect: ok
+# why: FaultArm io.w6.before_commit, selector ns/bucket/fp-, max_hits 3, expires 60000 ms
+3a6e0a145a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a000000071213696f2e77362e6265666f72655f636f6d6d69741a290a
+104e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e1210424242424242424242424242424242421a0366702d200328e0d4033210
+6162636465666768696a6b6c6d6e6f70
+
+# name: fault-arm-w7
+# op: fault_packet
+# expect: ok
+# why: FaultArm io.w7.after_ack, prefix a/b/, max_hits 1
+3a690a145a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a00000007120f696f2e77372e61667465725f61636b1a2a0a104e4e4e
+4e4e4e4e4e4e4e4e4e4e4e4e4e1210424242424242424242424242424242421a04612f622f2001280132106162636465
+666768696a6b6c6d6e6f70
+
+# name: fault-disarm
+# op: fault_packet
+# expect: ok
+# why: FaultDisarm of one id (all false, omitted)
+42280a145a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a000000071a106162636465666768696a6b6c6d6e6f70
+
+# name: fault-disarm-all
+# op: fault_packet
+# expect: ok
+# why: FaultDisarm all, no id, no request_id
+42021001
+
+# name: fault-result-armed
+# op: packet
+# expect: ok
+# why: FaultResult ARMED, 0 hits (omitted)
+4a180a145a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a000000071001
+
+# name: fault-result-disarmed
+# op: packet
+# expect: ok
+# why: FaultResult DISARMED with 2 hits
+4a1a0a145a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0000000710021802
+
+# name: fault-result-not-armed
+# op: packet
+# expect: ok
+# why: FaultResult NOT_ARMED (a disarm after a restart)
+4a180a145a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a000000071004
+
+# name: fault-result-refused-unknown
+# op: packet
+# expect: ok
+# why: FaultResult REFUSED ERR_UNSUPPORTED with an empty id: the typed refusal of an unknown body
+4a131005220f4552525f554e535550504f52544544
+
+# name: fault-result-cleared
+# op: packet
+# expect: ok
+# why: FaultResult DISARMED for FaultDisarm all, 3 cleared
+4a0410022803

@@ -318,6 +318,23 @@ impl KmsScc for SupervisorScc {
     }
 }
 
+/// S2.13 PR-3 (`dev-failpoints` only): the same supervisor-socket end, on storage's socket, relays storage failpoints:
+/// one fresh session per request, held to the launch's token like the KMS relay, and nothing dialled without a launch.
+#[cfg(feature = "dev-failpoints")]
+impl crate::mgmt::console::faults::StorageFaults for SupervisorScc {
+    fn relay(
+        &self,
+        request: scc::FaultRequest,
+        audit: &mut dyn FnMut() -> bool,
+    ) -> Result<scc::FaultResult, scc::FaultRelayError> {
+        let launch = self.launch.lock().unwrap_or_else(PoisonError::into_inner);
+        let token = launch.as_ref().ok_or(scc::FaultRelayError::Unavailable)?;
+        let conn = nv_stx_net::bind::connect_unix_seqpacket(&self.socket, SCC_TIMEOUT)
+            .map_err(|_| scc::FaultRelayError::Unavailable)?;
+        scc::relay_fault(&mut Dialled(conn), token, request, audit)
+    }
+}
+
 /// The revocation knowledge the route reads ([`LeafRevocation`]: `RevocationView` behind the feed client in
 /// production, [`source::HeldFeed`]).
 pub(crate) type RelayFeed = Arc<dyn LeafRevocation + Send + Sync>;
