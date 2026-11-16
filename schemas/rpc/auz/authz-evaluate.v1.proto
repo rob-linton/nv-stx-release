@@ -19,6 +19,14 @@
 // generation read); the agent compares the echo with its own request and fails closed on any mismatch (`ERR_INTERNAL`,
 // logged), never `ALLOW`.
 //
+// The System target (S5.8 slice 1, SEAM-14 part I; nv-stx7's owner ruling of 15 November 2026), additive: AuthzTarget
+// field 3 carries the cluster ID of a [System] target (the accepting listener's cluster authority, from the verified
+// cluster session). A target with a namespace field and the system field, or with neither, is ERR_MALFORMED_MESSAGE.
+// The result echoes the request (echo field 7); a System ALLOW carries the decision's generation token, the snapshot
+// TSO (field 8) and the facts digest (field 9), and no policy_generation: no System policy stripe exists yet (nv-stx5's
+// SEAM-03 STALE ruling), so the decision is valid for its snapshot. On the System target CONCEALED is every "no" and
+// the agent renders it 403 AUZ_DENIED (the cluster's system scope always exists); DENIED stays reserved.
+//
 // The hand-written prost mirror is `nv_stx_auth::authz_evaluate` (no build.rs, no protoc). Field and enum numbers are
 // append-only and never reused.
 syntax = "proto3";
@@ -38,10 +46,12 @@ message AuthzPrincipal {
   uint64 principal_state_generation = 2;   // >= 1: the 0x04 row's state_generation the session was verified at
 }
 
-// The route's verified target chain [tenant, namespace], from the matched path only.
+// The route's verified target chain, from the matched path only: [tenant, namespace] (fields 1 and 2), or (S5.8 slice 1)
+// [System(cluster)] (field 3 alone). Exactly one kind.
 message AuthzTarget {
   bytes tenant_id = 1;                     // 16 B TenantId
   bytes namespace_id = 2;                  // 16 B NamespaceId
+  bytes system_cluster_id = 3;             // 16 B ClusterId: the [System] target; empty on a namespace target
 }
 
 enum AuthzEvaluateOutcome {
@@ -73,4 +83,7 @@ message AuthzEvaluateEcho {
   bytes tenant_id = 4;
   bytes namespace_id = 5;
   uint64 policy_generation = 6;            // the namespace's NsPolicy generation the decision read; ALLOW only (>= 1), 0 otherwise
+  bytes system_cluster_id = 7;             // the [System] target's cluster echoed; empty on a namespace answer
+  uint64 snapshot_ts = 8;                  // a System ALLOW's snapshot TSO (>= 1); 0 otherwise
+  bytes facts_digest = 9;                  // a System ALLOW's facts digest (32 B, CP-019 facts_digest); empty otherwise
 }
