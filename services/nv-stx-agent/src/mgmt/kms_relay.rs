@@ -275,6 +275,20 @@ impl SupervisorScc {
         *self.launch.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
+    /// Whether the role behind the socket is the launch carrying `token`: one fresh SCC session's `Hello`, its
+    /// `HelloAck` checked against `token` as the KMS role (`scc::check_hello_ack`, constant-time token match), then
+    /// closed. The agent's start adopts a running role only on `Ok` (`super::kms_launch`); nothing else is sent.
+    ///
+    /// # Errors
+    /// The dial failed, the role did not answer, or its `HelloAck` was refused (the text names why, never a token).
+    pub(crate) fn proves(&self, token: &InstanceToken) -> Result<(), String> {
+        let conn = nv_stx_net::bind::connect_unix_seqpacket(&self.socket, SCC_TIMEOUT)
+            .map_err(|e| format!("the supervisor socket was not reached: {e:?}"))?;
+        scc::SccSession::open(Dialled(conn), token, scc::Role::Kms)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
     /// Whether a launch is held (the tests' view of the launch state).
     #[cfg(test)]
     pub(crate) fn holds_launch(&self) -> bool {
@@ -315,6 +329,23 @@ impl KmsScc for SupervisorScc {
             .map_err(|_| RelayError::Unavailable)?;
         // the role is managed only when its HelloAck returns this launch's token (SEAM-17 §3.21.1)
         scc::relay_kms_admin(&mut Dialled(conn), &token, request)
+    }
+}
+
+/// S2.13 PR-3 (`dev-failpoints` only): the same supervisor-socket end, on storage's socket, relays storage failpoints:
+/// one fresh session per request, held to the launch's token like the KMS relay, and nothing dialled without a launch.
+#[cfg(feature = "dev-failpoints")]
+impl crate::mgmt::console::faults::StorageFaults for SupervisorScc {
+    fn relay(
+        &self,
+        request: scc::FaultRequest,
+        audit: &mut dyn FnMut() -> bool,
+    ) -> Result<scc::FaultResult, scc::FaultRelayError> {
+        let launch = self.launch.lock().unwrap_or_else(PoisonError::into_inner);
+        let token = launch.as_ref().ok_or(scc::FaultRelayError::Unavailable)?;
+        let conn = nv_stx_net::bind::connect_unix_seqpacket(&self.socket, SCC_TIMEOUT)
+            .map_err(|_| scc::FaultRelayError::Unavailable)?;
+        scc::relay_fault(&mut Dialled(conn), token, request, audit)
     }
 }
 

@@ -34,6 +34,12 @@
 //!   `over_unreadable=<decimal u64>`); then [`PackageHost::reprovision_trust`], whose answer is 200 with the
 //!   `TrustView` and `ETag: "<generation>"`, or its refusal as problem+json with its field and params.
 //!
+//! - **External evidence** (S2.12, WP-D1-12 task 5): `POST /local/v1/audit/external-evidence` imports SSH/OS evidence
+//!   after a core outage, one `0x0043` record and one `dev.os_action.reconciled` event per item ([`evidence`]). Same
+//!   order as the reprovision route: the head refusals; outside the initial pid namespace, and for a non-root peer,
+//!   403 `MGT_LOCAL_ONLY_OPERATION` before the body is read, audited `dev.mode.refused` with audit_code 110; then for
+//!   uid 0: POST only, the framing (at most [`evidence::MAX_REQUEST_BYTES`]), the `Idempotency-Key`, the body; 201.
+//!
 //! Residuals (in the PR body): the 202 carries no `0x0040` operation and the `Idempotency-Key` is required but not
 //! replayed (no `0x0042` record yet, as on the claim route), on the reprovision route too; non-root refusals are not
 //! folded per uid (the 0600 mode bounds who can reach the socket).
@@ -52,7 +58,7 @@ use nv_stx_net::bind::{BindPlan, UnixListenerHandle, bind_unix};
 use nv_stx_net::error::NetError;
 use nv_stx_net::registry::{ListenerId, ListenerSpec, ListenerTransport};
 use nv_stx_types::ArtifactDigest;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::listener::{request_id, request_line};
 use super::local::{
@@ -60,8 +66,12 @@ use super::local::{
     valid_idempotency_key,
 };
 use super::package::{CoreUpdateRefusal, PackageHost, Reprovision};
-use crate::devmode::audit::{ACTION_DISABLE, ACTION_ENABLE, ACTION_UNROUTED};
+use crate::devmode::audit::{
+    ACTION_DISABLE, ACTION_ENABLE, ACTION_REQUALIFY, ACTION_ROTATE_MK, ACTION_UNROUTED,
+};
 use crate::devmode::{DevMode, EnableRequest, Peer, Refused, printable};
+
+pub(crate) mod evidence;
 
 /// SEAM-12 listener 0x0006 `agent.admin.local`; its socket path and mode are the generated registry row's.
 pub(crate) const ADMIN_LOCAL: ListenerId = ListenerId(0x0006);
@@ -69,12 +79,19 @@ pub(crate) const ADMIN_LOCAL: ListenerId = ListenerId(0x0006);
 pub(crate) const ENABLE_PATH: &str = "/local/v1/development/enable";
 /// `development disable`.
 pub(crate) const DISABLE_PATH: &str = "/local/v1/development/disable";
-/// The SEAM-17 audit_code of `path` when it names a development route of this socket (5 enable, 6 disable), whatever
-/// the method: the one match `agent.mgmt` and `agent.mgmt.local` use to refuse and audit an attempt (WP-D1-04 task 6).
+/// `development requalify` (S5.5, WP-D4-05): `ProductionIneligible → Production` once every requirement is met.
+pub(crate) const REQUALIFY_PATH: &str = "/local/v1/development/requalify";
+/// `identity rotate-mk` (S5.5 slice 2): the SEAM-13 §3.5 `MK` recovery rotation of a `ProductionIneligible` node.
+pub(crate) const ROTATE_MK_PATH: &str = "/local/v1/identity/rotate-mk";
+/// The SEAM-17 audit_code of `path` when it names a development route of this socket (5 enable, 6 disable, 105
+/// requalify, 103 rotate-mk), whatever the method: the one match `agent.mgmt` and `agent.mgmt.local` use to refuse and audit an
+/// attempt (WP-D1-04 task 6).
 pub(crate) fn development_action(path: &str) -> Option<u32> {
     match path {
         ENABLE_PATH => Some(ACTION_ENABLE),
         DISABLE_PATH => Some(ACTION_DISABLE),
+        REQUALIFY_PATH => Some(ACTION_REQUALIFY),
+        ROTATE_MK_PATH => Some(ACTION_ROTATE_MK),
         _ => None,
     }
 }
@@ -225,6 +242,8 @@ enum Reply {
     Accepted(Vec<u8>),
     /// A reprovision: 200 with the `TrustView` and its ETag.
     Tagged(Vec<u8>, String),
+    /// An evidence import: 201 with each item's seqs and digest.
+    Created(Vec<u8>),
 }
 
 /// The enable body (SEAM-17 §3.18.2).
@@ -243,11 +262,20 @@ struct CoreUpdateBody {
     artifact: String,
 }
 
-/// The disable body.
+/// The disable body; the requalify body is the same (a reason only: every requirement is read live, never sent).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DisableBody {
     reason: String,
+}
+
+/// The `identity rotate-mk` answer: the new key epoch and the new `MK`'s `nvfp1:` fingerprint, for the out-of-band
+/// approval at the verifier (SEAM-13 §3.5), and that the agent must restart to present the new key.
+#[derive(Serialize)]
+struct RotatedMk {
+    key_epoch: u64,
+    mk_fingerprint: String,
+    restart_required: bool,
 }
 
 /// The response bytes for one request from `peer` read from `input` (`None`: close, render nothing).
@@ -260,6 +288,9 @@ pub(crate) fn respond(
     let answer = match handle(input, peer, dev, trust) {
         Ok(Reply::Accepted(body)) => {
             return Some(response(202, reason(202), "application/json", &body));
+        }
+        Ok(Reply::Created(body)) => {
+            return Some(response(201, reason(201), "application/json", &body));
         }
         Ok(Reply::Tagged(body, tag)) => {
             return Some(response_with(
@@ -344,6 +375,10 @@ fn handle(
         let rest = buf.get(head_end.saturating_add(4)..).unwrap_or_default();
         return core_update(input, rest, method, &headers, peer, dev, trust);
     }
+    if target == evidence::EVIDENCE_PATH {
+        let rest = buf.get(head_end.saturating_add(4)..).unwrap_or_default();
+        return external_evidence(input, rest, method, &headers, peer, dev, trust);
+    }
     let action = development_action(target).unwrap_or(ACTION_UNROUTED);
     // 2. a non-root peer, before its body is read: refused and audited (SEAM-19 INV-DEP-15, SEAM-17 OD-MGT-13)
     if peer.uid != 0 {
@@ -403,12 +438,39 @@ fn handle(
                 reason: b.reason,
             },
         )
-    } else {
+    } else if action == ACTION_DISABLE {
         let b: DisableBody = serde_json::from_value(value).map_err(|_| malformed())?;
         if !printable(&b.reason) {
             return Err(Answer::Problem(mgt::MGT_FIELD_INVALID, Some("reason")));
         }
         dev.disable(peer, &b.reason)
+    } else if action == ACTION_REQUALIFY {
+        let b: DisableBody = serde_json::from_value(value).map_err(|_| malformed())?;
+        if !printable(&b.reason) {
+            return Err(Answer::Problem(mgt::MGT_FIELD_INVALID, Some("reason")));
+        }
+        dev.requalify(peer, &b.reason)
+    } else if action == ACTION_ROTATE_MK {
+        let b: DisableBody = serde_json::from_value(value).map_err(|_| malformed())?;
+        if !printable(&b.reason) {
+            return Err(Answer::Problem(mgt::MGT_FIELD_INVALID, Some("reason")));
+        }
+        return match dev.rotate_mk(peer, &b.reason) {
+            Ok(f) => serde_json::to_vec(&RotatedMk {
+                key_epoch: f.key_epoch.get(),
+                mk_fingerprint: f.mk_fingerprint.display(),
+                restart_required: true,
+            })
+            .map(Reply::Accepted)
+            .map_err(|_| Answer::Problem(err::ERR_INTERNAL, None)),
+            Err(Refused::Entry { reasons, mode }) => Err(Answer::Entry(reasons, mode.as_str())),
+            Err(Refused::NotInDevelopment) => {
+                Err(Answer::Problem(mgt::MGT_DEV_MODE_REQUIRED, None))
+            }
+            Err(Refused::Code(c)) => Err(Answer::Problem(c, None)),
+        };
+    } else {
+        return Err(Answer::Problem(err::ERR_INTERNAL, None));
     };
     match outcome {
         Ok(_) => {
@@ -590,6 +652,73 @@ fn core_update(
             Err(Answer::Problem(c, None))
         }
     }
+}
+
+/// `POST /local/v1/audit/external-evidence` after the head (S2.12; module doc, "External evidence"; per SEAM-17
+/// §3.18.7, local-only and `node-root`): the reprovision route's order, then [`evidence::check`] over every item before
+/// [`evidence::import`] writes any.
+fn external_evidence(
+    input: &mut impl Read,
+    rest: &[u8],
+    method: &str,
+    headers: &Headers,
+    peer: Peer,
+    dev: &DevMode,
+    trust: &TrustRoute<'_>,
+) -> Result<Reply, Answer> {
+    let malformed = || Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    // as R27-e: outside the initial pid namespace SO_PEERCRED's uid is not this host's; then a non-root peer, before
+    // its body is read (SEAM-17 OD-MGT-13: uid 0 is node-root); both audited with the route's audit_code
+    if !trust.initial_pid_ns || peer.uid != 0 {
+        dev.refuse_peer(peer, evidence::ACTION_EXTERNAL_EVIDENCE);
+        return Err(Answer::Problem(mgt::MGT_LOCAL_ONLY_OPERATION, None));
+    }
+    // uid 0 only from here
+    if method != "POST" {
+        return Err(Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None));
+    }
+    if headers.has("transfer-encoding") || headers.has("expect") {
+        return Err(malformed());
+    }
+    let declared = match headers.all("content-length").as_slice() {
+        [one] if !one.is_empty() && one.bytes().all(|b| b.is_ascii_digit()) => one
+            .parse::<usize>()
+            .map_err(|_| Answer::Status(err::ERR_LIMIT_EXCEEDED, 413))?,
+        _ => return Err(malformed()),
+    };
+    if declared > evidence::MAX_REQUEST_BYTES {
+        return Err(Answer::Status(err::ERR_LIMIT_EXCEEDED, 413));
+    }
+    match headers.all("idempotency-key").as_slice() {
+        [] => return Err(Answer::Problem(err::ERR_IDEMPOTENCY_KEY_REQUIRED, None)),
+        [k] if valid_idempotency_key(k) => {}
+        _ => return Err(Answer::Problem(err::ERR_IDEMPOTENCY_KEY_INVALID, None)),
+    }
+    let mut body = rest.to_vec();
+    let mut chunk = [0u8; 4096];
+    while body.len() < declared {
+        let n = input.read(&mut chunk).map_err(|_| Answer::Close)?;
+        if n == 0 {
+            return Err(Answer::Close);
+        }
+        body.extend_from_slice(chunk.get(..n).ok_or(Answer::Close)?);
+    }
+    if body.len() != declared {
+        return Err(malformed());
+    }
+    // one JSON object (serde would also take the array form of a struct)
+    let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| malformed())?;
+    if !value.is_object() {
+        return Err(malformed());
+    }
+    let b: evidence::RequestBody = serde_json::from_value(value).map_err(|_| malformed())?;
+    let items = evidence::check(b, dev.node(), dev.now_ms())
+        .map_err(|(c, field, params)| Answer::Params(c, field, params))?;
+    let done = evidence::import(dev, peer, &items)
+        .map_err(|(c, field, params)| Answer::Params(c, field, params))?;
+    serde_json::to_vec(&evidence::answer(&done))
+        .map(Reply::Created)
+        .map_err(|_| Answer::Problem(err::ERR_INTERNAL, None))
 }
 
 /// The query `over_unreadable=<decimal u64>` and nothing else (R27-a).

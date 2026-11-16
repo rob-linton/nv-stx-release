@@ -47,9 +47,9 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 /// S6.25 (F) D1: the sealed read-only outbox grant and its per-page pass live in `nv_stx_types::context` (the
 /// metadata crate names them and cannot depend on the kernel), minted only here with [`SEAL`].
 pub use nv_stx_types::context::{
-    ClusterAccountLookupGrant, ClusterSessionIssueGrant, ClusterSessionReadGrant, LimitsAdminGrant,
-    NamespaceAdminOp, NamespaceAuthzReadGrant, NamespaceProfileGrant, OutboxScanGrant,
-    OutboxScanPass,
+    BackupPolicyGrant, ClusterAccountLookupGrant, ClusterSessionIssueGrant,
+    ClusterSessionReadGrant, LimitsAdminGrant, NamespaceAdminOp, NamespaceAuthzReadGrant,
+    NamespaceProfileGrant, OutboxScanGrant, OutboxScanPass,
 };
 
 /// The kernel's mint token (SEAM-02 0.27 §3.13). Crate-private: no public kernel item returns or holds one.
@@ -163,6 +163,10 @@ pub mod op {
     pub const GET_FOLDER_SECURITY: OperationCode = OperationCode(70);
     /// (S4.7) `DeleteFolderSecurity` (71): likewise.
     pub const DELETE_FOLDER_SECURITY: OperationCode = OperationCode(71);
+    /// (S4.12b M3, SEAM-14 owner nv-stx7's ruling of 16 November 2026, pilot allocation) internal, no
+    /// `S3OperationId`; SEAM-07 §3.9 row owed in the docs PR. The operation of [`super::mint_scrub_context`] only: the
+    /// lb's issuer never admits it (it is no SEAM-07 code), and `nv-stx-metadata`'s request scope refuses it.
+    pub const PARITY_SCRUB: OperationCode = OperationCode(0x7F01);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
@@ -403,6 +407,11 @@ pub fn mint_request_context(
     req: RequestParts,
 ) -> Result<Arc<RequestContext>, DomainError> {
     if req.target_scope != auth.scope {
+        return Err(DomainError::ScopeMismatch);
+    }
+    // SEAM-14 INV-AUZ-13: (S4.12b M3, owner nv-stx7's ruling L2) only `mint_scrub_context` mints the internal scrub
+    // operation; `nv-stx-metadata`'s maintenance scope tells a scrub context apart by that operation alone
+    if req.operation == op::PARITY_SCRUB {
         return Err(DomainError::ScopeMismatch);
     }
     // SEAM-14 INV-AUZ-13: a node-maintenance (node authority) session never acts at tenant or namespace scope
@@ -945,11 +954,27 @@ fn first_unserved_principal_facts() -> bool {
 }
 
 /// Kernel acceptance of an authorization decision (SEAM-14 §3.11; D36 P5-3d-3a G1), behind the feature
-/// `capabilities` like every other nv-stx-auth use in the kernel.
-#[cfg(feature = "capabilities")]
+/// `capabilities` like every other nv-stx-auth use in the kernel; (S4.18 B3a) the owner-read acceptance and the
+/// accepted type itself also behind `backup-read-mint` (nv-stx-storage's), which links nv-stx-auth without its
+/// `mint` half.
+#[cfg(any(feature = "capabilities", feature = "backup-read-mint"))]
 mod accept;
 #[cfg(feature = "capabilities")]
-pub use accept::{AcceptRefusal, AcceptedDecision, accept_decision};
+pub use accept::accept_decision;
+#[cfg(feature = "backup-read-mint")]
+pub use accept::accept_owner_read_decision;
+#[cfg(any(feature = "capabilities", feature = "backup-read-mint"))]
+pub use accept::{AcceptRefusal, AcceptedDecision};
+
+/// (S4.18 B3a) The backup read mint: the context storage's `repository.get` (0x0102) handler reads one repository
+/// object under (kernel feature `backup-read-mint`, nv-stx-storage's `dev-gate` alone).
+#[cfg(feature = "backup-read-mint")]
+mod backup_read;
+#[cfg(feature = "backup-read-mint")]
+pub use backup_read::{
+    ACTION_GET_OBJECT, ACTION_GET_OBJECT_VERSION, BackupReadTarget, backup_repository_root,
+    mint_backup_read_context,
+};
 
 #[cfg(test)]
 mod s3_input_tests;
@@ -1084,6 +1109,11 @@ pub fn revalidate(
     }
     // SEAM-14 INV-AUZ-13: a node-authority principal never acts at namespace scope
     if matches!(claim.principal.authority, AuthorityScope::Node(_)) {
+        return Err(DomainError::ScopeMismatch);
+    }
+    // SEAM-14 INV-AUZ-13: (S4.12b M3, owner nv-stx7's ruling L2) the internal scrub operation is minted only by
+    // `mint_scrub_context`, on the node that scrubs; it never crosses a hop, so a claim naming it is refused
+    if claim.operation == op::PARITY_SCRUB {
         return Err(DomainError::ScopeMismatch);
     }
     // WP-D2-05 slice 1 (SEAM-14, nv-stx7): an extension job's principal is minted only by [`mint_job_context`], on the
@@ -1248,13 +1278,93 @@ pub fn mint_recovery_context(
     Ok(Arc::new(ctx))
 }
 
+/// S4.12b M3 (XO ruling option A; SEAM-14 owner nv-stx7's ruling of 16 November 2026; kernel feature `recovery-mint`,
+/// enabled only by nv-stx-storage's data path): the context the storage reclaimer scrubs one namespace's erasure-coded
+/// parity under when no request has handed it one (an archival namespace, a GET-only one after a restart). Like
+/// [`mint_recovery_context`], every value comes from the live view or this instance's own admission, never from the
+/// caller, who names only the namespace and `cluster`, this instance's own admitted cluster. The principal is this
+/// storage instance's admitted identity (its admission's ID and generation), kind `ServiceIdentity`, authority the
+/// cluster's (never a node's, INV-AUZ-13), homed in the scope's tenant; the operation is the internal
+/// [`op::PARITY_SCRUB`], access `Read`, with no bucket, endpoint, object, range, writer fence or placement pin. It is a
+/// kernel-internal context: it never stands in for a tenant principal (no authorization, bucket policy or folder ACL
+/// decision is taken on it), and its reads never leave storage (parity verify and rewrite only).
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance whose admission names it, it holds no live
+///   admission, or the namespace is unknown to the live view or not `Active` (the view keys by tenant and namespace
+///   and answers only an active one).
+/// - `StaleGeneration`: this instance's admission is not the live one.
+// SEAM-02 INV-DM-09: a scrub context takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-13: the cluster's authority, never a node's, at namespace scope
+#[cfg(feature = "recovery-mint")]
+pub fn mint_scrub_context(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    cluster: ClusterId,
+    request_id: RequestId,
+    deadline: Deadline,
+) -> Result<Arc<RequestContext>, DomainError> {
+    if local.admission.service != local.issuer || local.issuer.role != ServiceRole::Storage {
+        return Err(DomainError::ScopeMismatch);
+    }
+    match live.admission(&local.issuer) {
+        None => return Err(DomainError::ScopeMismatch),
+        Some(a) if a != local.admission => return Err(DomainError::StaleGeneration),
+        Some(_) => {}
+    }
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    // SEAM-02 INV-DM-09: (SEAM-14 owner nv-stx7's condition 1) the principal is this instance's own admitted identity, never a record's or a
+    // request's
+    let identity = *local.admission.admission.as_bytes();
+    let principal = PrincipalContext {
+        principal: PrincipalId::from_bytes(identity)?,
+        kind: PrincipalKind::ServiceIdentity,
+        home: PrincipalHome::Tenant(scope.tenant),
+        credential: CredentialRef {
+            id: CredentialId::from_bytes(identity)?,
+            generation: CredentialGeneration::new(local.admission.generation.get())
+                .ok_or(DomainError::InvalidId)?,
+        },
+        authority: AuthorityScope::Cluster(cluster),
+    };
+    let ctx = RequestContext::mint(
+        &SEAL,
+        RequestContextParts {
+            request_id,
+            issuer: local.issuer,
+            scope,
+            endpoint: None,
+            profile: ns.profile,
+            policy_generation: ns.policy_generation,
+            storage_format: ns.storage_format,
+            principal,
+            operation: op::PARITY_SCRUB,
+            access: AccessClass::Read,
+            bucket: None,
+            object: None,
+            authorized_range: None,
+            fencing: FencingRef {
+                namespace_epoch: ns.namespace_epoch,
+                writer: None,
+                placement: None,
+            },
+            admission: local.admission,
+            deadline,
+        },
+    )?;
+    Ok(Arc::new(ctx))
+}
+
 /// The storage-instance checks every outbox-scan step starts with: `local` is a storage instance whose admission
 /// names it, admitted now at that admission (also the first-tenant bootstrap grant's check, P9 9b-2).
 #[cfg(any(
     feature = "outbox-scan-mint",
     feature = "bootstrap-mint",
     feature = "namespace-profile-mint",
-    feature = "cluster-session-mint"
+    feature = "cluster-session-mint",
+    feature = "backup-policy-mint",
+    feature = "backup-read-mint"
 ))]
 pub(crate) fn storage_admitted_now(
     live: &dyn LiveAuthority,
@@ -1348,6 +1458,49 @@ pub fn mint_namespace_profile_grant(
         local.issuer,
         deadline,
         op,
+    ))
+}
+
+/// The longest a [`BackupPolicyGrant`] lives, whatever deadline its dispatch carries: [`mint_backup_policy_grant`]
+/// cuts a later deadline to this.
+#[cfg(feature = "backup-policy-mint")]
+pub const BACKUP_POLICY_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// S4.18 B4 (SEAM-03 owner nv-stx5; kernel feature `backup-policy-mint`, enabled only by nv-stx-storage's CP-019
+/// build): the [`BackupPolicyGrant`] one relayed `metadata.backup_policy.create` dispatch writes its namespace's first
+/// BackupPolicy `0xB0` kind `0x01` and Destination `0x0E` rows under (`MetadataScope::for_backup_policy`). Its caller,
+/// storage's supervisor endpoint, mints only after the peer is the agent, the dispatch's origin is the cp-005 provider
+/// under host method 0x0101, and the operation is on CP-019's allowlist. Every value comes from the live view; the
+/// caller names only the namespace, and the deadline is the dispatch's own (never later, never past the cap). The
+/// grant names no principal; its actor is this storage instance.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not an admitted storage instance, or the namespace is unknown to the
+///   live view, owned by another tenant or not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an Active namespace; nothing else
+#[cfg(feature = "backup-policy-mint")]
+pub fn mint_backup_policy_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<BackupPolicyGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    // SEAM-14 INV-AUZ-34: the grant lives no longer than the dispatch, and never more than BACKUP_POLICY_GRANT_MAX
+    let deadline = deadline.earliest(Deadline::after(now, BACKUP_POLICY_GRANT_MAX));
+    Ok(BackupPolicyGrant::mint(
+        &SEAL,
+        scope,
+        ns.namespace_epoch,
+        local.issuer,
+        deadline,
     ))
 }
 
@@ -2687,7 +2840,11 @@ mod tests {
             )
         }
 
-        #[cfg(any(feature = "recovery-mint", feature = "outbox-scan-mint"))]
+        #[cfg(any(
+            feature = "recovery-mint",
+            feature = "outbox-scan-mint",
+            feature = "backup-policy-mint"
+        ))]
         fn storage_live() -> Live {
             let mut l = live();
             l.admissions.insert(local().issuer, local().admission);
@@ -2779,6 +2936,165 @@ mod tests {
             );
             // PRESERVE on the same fixtures: namespace 3's own bucket from namespace 3
             assert!(recover(&other_ns, &local(), 3, 21, p).is_ok());
+        }
+
+        /// S4.12b M3: the scrub mint on the same live view, for this instance's cluster.
+        #[cfg(feature = "recovery-mint")]
+        fn scrub(
+            l: &Live,
+            local: &LocalService,
+            scope: NamespaceScope,
+        ) -> Result<Arc<RequestContext>, DomainError> {
+            mint_scrub_context(
+                l,
+                local,
+                scope,
+                ClusterId::from_bytes([18; 16]).unwrap(),
+                RequestId::from_bytes([61; 16]).unwrap(),
+                deadline(),
+            )
+        }
+
+        /// S4.12b M3 ALLOW (SEAM-14 owner nv-stx7's ruling, 16 November 2026): an admitted storage instance mints a
+        /// read-only scrub context for an Active namespace: its principal is this instance's admitted identity (kind
+        /// ServiceIdentity, the cluster's authority, homed in the scope's tenant), its operation the internal
+        /// PARITY_SCRUB (no SEAM-07 code), every authority value the live view's, and it names no bucket or object.
+        #[cfg(feature = "recovery-mint")]
+        #[test]
+        fn s412b_m3_a_scrub_context_is_this_instances_own_read_only_identity() {
+            use nv_stx_metadata::authority::{MetadataScope, OP_PARITY_SCRUB, ScopePurpose};
+            // independent oracle: the pilot allocation written as a literal, and no S3 operation has it
+            assert_eq!(op::PARITY_SCRUB, OperationCode(0x7F01));
+            assert_eq!(op::PARITY_SCRUB, OP_PARITY_SCRUB);
+            assert!(nv_stx_s3::op::S3OperationId::from_code(0x7F01).is_none());
+            let ctx = scrub(&storage_live(), &local(), ns(2)).unwrap();
+            assert_eq!(*ctx.scope(), ns(2));
+            let p = ctx.principal();
+            assert_eq!(p.kind, PrincipalKind::ServiceIdentity);
+            assert_eq!(
+                *p.principal.as_bytes(),
+                *local().admission.admission.as_bytes(),
+                "the principal is this instance's admitted identity"
+            );
+            assert_eq!(p.home, PrincipalHome::Tenant(ns(2).tenant));
+            assert_eq!(
+                p.authority,
+                AuthorityScope::Cluster(ClusterId::from_bytes([18; 16]).unwrap())
+            );
+            assert_eq!(ctx.operation(), op::PARITY_SCRUB);
+            assert_eq!(ctx.access(), AccessClass::Read);
+            assert_eq!(ctx.policy_generation(), authority(2, 1).policy_generation);
+            assert_eq!(ctx.issuer(), local().issuer);
+            assert!(ctx.bucket().is_none() && ctx.object().is_none() && ctx.endpoint().is_none());
+            assert!(ctx.fencing().writer.is_none() && ctx.fencing().placement.is_none());
+            // PRESERVE: the maintenance scope the scrub reads and repairs under opens, carrying the scrub's operation
+            let m = MetadataScope::for_maintenance(&ctx, deadline());
+            assert_eq!(
+                m.purpose(),
+                ScopePurpose::ParityScrub,
+                "the restricted scrub purpose"
+            );
+            assert_eq!(m.operation(), Some(op::PARITY_SCRUB));
+            assert_eq!(m.namespace_id(), Some(ns(2).namespace));
+        }
+
+        /// S4.12b M3 DENY: another tenant's namespace, an inactive namespace (the live view answers only an Active
+        /// one), a stale admission, a storage instance not admitted now and an lb instance mint nothing; and (nv-stx7's
+        /// condition 2) the scrub context is read-only by enforcement: it opens no request scope, so no publication,
+        /// delete, bucket, principal, identity or folder-security write runs under it.
+        #[cfg(feature = "recovery-mint")]
+        #[test]
+        fn s412b_m3_a_scrub_context_is_refused_outside_the_live_view_and_never_writes() {
+            use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+            let l = storage_live();
+            let other_tenant = NamespaceScope {
+                tenant: TenantId::from_bytes([2; 16]).unwrap(),
+                namespace: ns(2).namespace,
+            };
+            assert_eq!(
+                scrub(&l, &local(), other_tenant).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "another tenant's namespace of the same ID"
+            );
+            let mut inactive = l.clone();
+            inactive.namespaces.remove(&ns(2));
+            assert_eq!(
+                scrub(&inactive, &local(), ns(2)).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "an inactive namespace"
+            );
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            assert_eq!(
+                scrub(&stale, &local(), ns(2)).unwrap_err(),
+                DomainError::StaleGeneration,
+                "a stale admission"
+            );
+            assert_eq!(
+                scrub(&live(), &local(), ns(2)).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "storage not admitted"
+            );
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            assert_eq!(
+                scrub(&lb_admitted, &lb(), ns(2)).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "an lb never mints a scrub context"
+            );
+            // the write refusal: every request scope a publication, delete or admin write opens refuses it
+            let ctx = scrub(&l, &local(), ns(2)).unwrap();
+            let violation = nv_stx_errors::md::MD_SCOPE_VIOLATION;
+            assert_eq!(
+                MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo)
+                    .unwrap_err()
+                    .code(),
+                violation,
+                "a publication or delete"
+            );
+            assert_eq!(
+                MetadataScope::for_bucket_admin(&ctx).unwrap_err().code(),
+                violation
+            );
+            assert_eq!(
+                MetadataScope::for_principal_admin(&ctx).unwrap_err().code(),
+                violation
+            );
+            assert_eq!(
+                MetadataScope::for_identity_admin(&ctx).unwrap_err().code(),
+                violation
+            );
+            assert_eq!(
+                MetadataScope::for_folder_security_admin(&ctx)
+                    .unwrap_err()
+                    .code(),
+                violation
+            );
+            // (nv-stx7's ruling L2) no other mint produces the scrub operation: a request context or a claim naming it is
+            // refused, so the maintenance scope's test of the operation is sound
+            let mut p = parts(2);
+            p.operation = op::PARITY_SCRUB;
+            assert_eq!(
+                mint_request_context(&authority(2, 1), &local(), p).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "mint_request_context never mints the scrub operation"
+            );
+            let mut c = claim();
+            c.operation = op::PARITY_SCRUB;
+            assert_eq!(
+                check(&c, &peer(), &live()).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "a claim never carries the scrub operation"
+            );
+            // PRESERVE: the same request parts and claim with their own operations still mint
+            assert!(mint_request_context(&authority(2, 1), &local(), parts(2)).is_ok());
+            assert!(check(&claim(), &peer(), &live()).is_ok());
+            // PRESERVE on the same fixtures: namespace 2's own scrub context, and a PutObject context's request scope
+            assert!(scrub(&l, &local(), ns(2)).is_ok());
+            let put = recover(&l, &local(), 2, 20, *authority(2, 1).principal()).unwrap();
+            assert!(MetadataScope::from_verified(&put, ScopePurpose::ObjectIo).is_ok());
         }
 
         /// S6.25 (F) ALLOW: an admitted storage instance mints a grant for an Active namespace; every value is the live
@@ -2989,6 +3305,74 @@ mod tests {
             )
             .unwrap();
             assert_eq!(g.deadline(), near);
+        }
+
+        /// S4.18 B4. DENY: an lb instance (admitted or not), a storage instance with no live admission, a stale
+        /// admission, an unknown namespace, another tenant's namespace and a spent deadline are each refused; a
+        /// deadline a minute away is cut to BACKUP_POLICY_GRANT_MAX. ALLOW: an admitted storage instance mints a grant
+        /// for an Active namespace at the live epoch, minted by itself, naming no principal.
+        #[cfg(feature = "backup-policy-mint")]
+        #[test]
+        fn s418_a_backup_policy_grant_is_minted_only_by_an_admitted_storage_instance() {
+            let l = storage_live();
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let refused = |live: &Live, local: &LocalService, scope, d| {
+                mint_backup_policy_grant(live, local, scope, d).unwrap_err()
+            };
+            assert_eq!(
+                refused(&lb_admitted, &lb(), ns(2), deadline()),
+                DomainError::ScopeMismatch
+            );
+            assert_eq!(
+                refused(&live(), &local(), ns(2), deadline()),
+                DomainError::ScopeMismatch
+            );
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            assert_eq!(
+                refused(&stale, &local(), ns(2), deadline()),
+                DomainError::StaleGeneration
+            );
+            assert_eq!(
+                refused(&l, &local(), ns(9), deadline()),
+                DomainError::ScopeMismatch
+            );
+            let other_tenant = NamespaceScope {
+                tenant: TenantId::from_bytes([7; 16]).unwrap(),
+                namespace: ns(2).namespace,
+            };
+            assert_eq!(
+                refused(&l, &local(), other_tenant, deadline()),
+                DomainError::ScopeMismatch
+            );
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            assert_eq!(
+                refused(&l, &local(), ns(2), spent),
+                DomainError::StaleGeneration
+            );
+            // ALLOW on the same fixtures
+            let before = Instant::now();
+            let far = Deadline::after(before, Duration::from_secs(60));
+            let g = mint_backup_policy_grant(&l, &local(), ns(2), far).unwrap();
+            assert_eq!(g.scope(), ns(2));
+            assert_eq!(
+                g.namespace_epoch(),
+                l.namespaces.get(&ns(2)).unwrap().namespace_epoch
+            );
+            assert_eq!(g.minted_by(), local().issuer);
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + BACKUP_POLICY_GRANT_MAX)
+            );
+            let near = Deadline::after(Instant::now(), Duration::from_secs(2));
+            let g = mint_backup_policy_grant(&l, &local(), ns(2), near).unwrap();
+            assert_eq!(g.deadline(), near);
+            let shown = format!("{g:?}");
+            assert!(shown.contains("namespace") && !shown.contains("minted_by"));
         }
 
         /// WP-D3-19 task 2 ALLOW: an admitted storage instance mints a limits grant for an Active namespace of the

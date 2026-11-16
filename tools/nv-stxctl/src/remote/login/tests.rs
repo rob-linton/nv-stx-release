@@ -190,8 +190,15 @@ fn token_of(d: &Path) -> PathBuf {
     crate::profile::token_path(&xdg(d), "lab").unwrap()
 }
 
-/// What `main` does outside the local verbs, the owner checked by `owned`: (exit, stdout, stderr).
+/// What `main` does outside the local verbs, the owner checked by `owned`: (exit, stdout, stderr). These tests pin the
+/// human output, so an argv without `--output` is run with `--output table` given explicitly (S2.19 slice 2: `agent` is
+/// the default, and `main`'s envelope is tested in `crate::agent`).
 fn cli(argv: &[&str], d: &Path, owned: &OwnerCheck) -> (u8, String, String) {
+    let mut argv = argv.to_vec();
+    if !argv.contains(&"--output") {
+        argv.splice(0..0, ["--output", "table"]);
+    }
+    let argv = argv.as_slice();
     let env = xdg(d);
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = match crate::profile::parse(argv, &env) {
@@ -265,19 +272,28 @@ fn login_and_logout_parse() {
         ok.command,
         Command::Login {
             username: "admin".to_owned(),
-            password_file: Some(PathBuf::from("/p")),
+            password: PasswordSource::File(PathBuf::from("/p")),
         }
     );
     assert_eq!(ok.token_file.as_deref(), Some(Path::new("/t")));
     assert_eq!(with(&["logout"]).unwrap().command, Command::Logout);
-    // WP-D1-14 (15): no --password-file parses to the terminal prompt; whether stdin is a terminal is decided at run
-    // time, before any connection (`login_off_a_terminal_without_a_password_file_is_refused_before_any_connection`)
+    // WP-D1-14 (15), S2.19 slice 2 (D2): --password-prompt parses to the terminal prompt; whether stdin is a terminal
+    // is decided at run time, before any connection
+    // (`login_off_a_terminal_without_a_password_file_is_refused_before_any_connection`)
     assert_eq!(
-        with(&["login", "--username", "admin"]).unwrap().command,
+        with(&["login", "--username", "admin", "--password-prompt"])
+            .unwrap()
+            .command,
         Command::Login {
             username: "admin".to_owned(),
-            password_file: None,
+            password: PasswordSource::Prompt,
         }
+    );
+    // S2.19 slice 2 (D2): no source is a usage error naming the flags, never a prompt
+    let e = with(&["login", "--username", "admin"]).unwrap_err();
+    assert!(
+        e.contains("--password-file") && e.contains("--password-prompt"),
+        "{e}"
     );
 
     let secret = "hunter2fake";
@@ -331,10 +347,13 @@ fn login_and_logout_parse() {
             assert!(e.contains("--password-file"), "{bad:?}: {e}");
         }
     }
-    // the --password refusal names --password-file and the terminal prompt (echo off)
+    // the --password refusal names --password-file and the terminal prompt (echo off), which S2.19 slice 2 (D2) makes
+    // the opt-in --password-prompt, and the operator host's --password-ssm
     let e = with(&["login", "--username", "a", "--password", secret]).unwrap_err();
     assert!(
-        e.contains("--password-file <path>") && e.contains("prompted on a terminal with echo off"),
+        e.contains("--password-file <path>")
+            && e.contains("--password-prompt to type it on a terminal with echo off")
+            && e.contains("--password-ssm"),
         "{e}"
     );
 }
@@ -635,28 +654,26 @@ fn a_symlinked_password_file_is_refused_before_connecting() {
     let _ = std::fs::remove_dir_all(d);
 }
 
-/// `run_login` as `run_with` calls it for `login --username admin` (no `--password-file`) under the profile in `d`, with
-/// `terminal` in the place of stdin: (exit, stdout, stderr).
+/// `run_login` as `run_with` calls it for `login --username admin --password-prompt` (S2.19 slice 2: the prompt is
+/// opt-in) under the profile in `d`, with `terminal` in the place of stdin: (exit, stdout, stderr).
 fn login_on(d: &Path, terminal: BorrowedFd<'_>) -> (u8, String, String) {
-    let crate::profile::Invocation::Remote(r) =
-        crate::profile::parse(&["login", "--username", "admin"], &xdg(d)).unwrap()
-    else {
+    let crate::profile::Invocation::Remote(r) = crate::profile::parse(
+        &["login", "--username", "admin", "--password-prompt"],
+        &xdg(d),
+    )
+    .unwrap() else {
         panic!("login is a remote invocation");
     };
-    let Command::Login {
-        username,
-        password_file,
-    } = &r.command
-    else {
+    let Command::Login { username, password } = &r.command else {
         panic!("login parses to Command::Login");
     };
-    assert!(password_file.is_none());
+    assert_eq!(password, &PasswordSource::Prompt);
     let pin = crate::remote::load_pin(&r).unwrap();
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run_login(
         &NodeWire { r: &r, pin },
         username,
-        password_file.as_deref(),
+        password,
         terminal,
         &process_owns,
         &mut out,
@@ -1040,6 +1057,122 @@ fn logout_removes_the_token_whatever_the_answer() {
     );
     assert_eq!(code, EXIT_USAGE, "{err}");
     no_connection(&l);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// An executable `<d>/ssm-helper.sh` standing in for the operator host's `ssm-secrets.py`: it answers `get <name> --out
+/// -` for the one parameter `/nottracked/lab/admin-password` with [`PASSWORD`] on stdout, writes its argv to
+/// `<d>/helper.argv`, and fails for anything else.
+fn ssm_helper(d: &Path) -> PathBuf {
+    let argv = d.join("helper.argv");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n\
+         if [ \"$1\" = get ] && [ \"$2\" = /nottracked/lab/admin-password ] && [ \"$3\" = --out ] && [ \"$4\" = - ]; \
+         then printf '%s\\n' '{PASSWORD}'; exit 0; fi\nexit 3\n",
+        argv.display()
+    );
+    file(&d.join("ssm-helper.sh"), script.as_bytes(), 0o700)
+}
+
+/// `<d>/config/nv-stxctl/config.toml` as [`profile`], plus `ssm_helper` (S2.19 slice 2).
+fn profile_with_helper(d: &Path, port: u16, ca: &Path, helper: &Path) {
+    profile(d, port, ca);
+    let p = d.join("config/nv-stxctl/config.toml");
+    let mut text = std::fs::read_to_string(&p).unwrap();
+    text.push_str(&format!("ssm_helper = \"{}\"\n", helper.display()));
+    std::fs::write(p, text).unwrap();
+}
+
+/// ALLOW (S2.19 slice 2, D3): `login --password-ssm <name>` under a profile with `ssm_helper` runs the helper as `get
+/// <name> --out -` and sends the value it printed as the password; the value is never on the helper's argv, and no
+/// output carries it or a token.
+#[test]
+fn login_with_password_ssm_sends_the_helpers_value() {
+    let d = tmp("ssm-ok");
+    let (cfg, ca) = card(&d);
+    let (port, rx) = serve(cfg, vec![Answer::Reply(201, login_ok(ACCESS))]);
+    let helper = ssm_helper(&d);
+    profile_with_helper(&d, port, &ca, &helper);
+    let (code, out, err) = cli(
+        &[
+            "login",
+            "--username",
+            "admin",
+            "--password-ssm",
+            "/nottracked/lab/admin-password",
+        ],
+        &d,
+        &process_owns,
+    );
+    assert_eq!(code, 0, "{err}");
+    no_token(&out, &err);
+    let (_, body) = next(&rx);
+    let sent: LoginRequest = serde_json::from_slice(&body).unwrap();
+    assert_eq!(sent.password.expose(), PASSWORD);
+    let argv = std::fs::read_to_string(d.join("helper.argv")).unwrap();
+    assert_eq!(argv, "get\n/nottracked/lab/admin-password\n--out\n-\n");
+    assert!(token_of(&d).exists());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// DENY (S2.19 slice 2, D3): `--password-ssm` with no `ssm_helper` in the profile (a card-side profile, or no profile)
+/// is exit 2 before any connection; a helper that fails is exit 2 before any connection, the message naming the
+/// parameter only; and a token-shaped name is refused without being echoed.
+#[test]
+fn password_ssm_without_a_helper_or_with_a_failing_one_sends_nothing() {
+    let d = tmp("ssm-deny");
+    let (_cfg, ca) = card(&d);
+    let (l, port) = silent();
+    // no helper in the profile
+    profile(&d, port, &ca);
+    let argv = [
+        "login",
+        "--username",
+        "admin",
+        "--password-ssm",
+        "/nottracked/lab/admin-password",
+    ];
+    let (code, _out, err) = cli(&argv, &d, &process_owns);
+    assert_eq!(code, EXIT_USAGE, "{err}");
+    assert!(
+        err.contains("ssm_helper") && err.contains("refused on the card"),
+        "{err}"
+    );
+    no_connection(&l);
+    // a helper that fails for this parameter
+    let helper = ssm_helper(&d);
+    profile_with_helper(&d, port, &ca, &helper);
+    let (code, out, err) = cli(
+        &[
+            "login",
+            "--username",
+            "admin",
+            "--password-ssm",
+            "/nottracked/lab/other",
+        ],
+        &d,
+        &process_owns,
+    );
+    assert_eq!(code, EXIT_USAGE, "{err}");
+    assert!(err.contains("SSM parameter /nottracked/lab/other"), "{err}");
+    no_token(&out, &err);
+    no_connection(&l);
+    // a token-shaped "name" is refused and never echoed
+    let (code, _out, err) = cli(
+        &[
+            "login",
+            "--username",
+            "admin",
+            "--password-ssm",
+            "nvx1a_hunter2fake",
+        ],
+        &d,
+        &process_owns,
+    );
+    assert_eq!(code, EXIT_USAGE, "{err}");
+    assert!(!err.contains("hunter2fake"), "{err}");
+    no_connection(&l);
+    assert!(!token_of(&d).exists());
     let _ = std::fs::remove_dir_all(d);
 }
 

@@ -22,6 +22,13 @@
 //! goes `removed`, its channel ends) so the card can register again; it erases no data. The ID is the canonical
 //! `cb_…` text only, checked before any connection. 204 (removed, or already removed) is exit 0; a problem exits by its
 //! kind and effect; no connection is 13.
+//!
+//! `sudo nv-stxctl console renew <binding_id> [--recovery] [--socket <path>]` (S5.5 slice 2; SEAM-23 §3.6.3, §3.6.4;
+//! SEAM-17 §3.17.2 "Renew credential"): `POST /v1/system/console-bindings/{binding_id}/credentials/renew` on
+//! `agent.mgmt.local`, node-root only. It re-authorizes the binding at its console with a fresh device-authorization
+//! ceremony (same `binding_generation`, `credential_generation` + 1). `--recovery` is required exactly after an MK
+//! recovery rotation (the agent refuses it otherwise, and refuses its absence then). 202 prints the user code and the
+//! card's fingerprint for the console administrator, exit 0; a problem exits by its kind and effect.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -39,9 +46,10 @@ use nv_stx_types::id::ConsoleBindingId;
 use crate::remote::{EXIT_USAGE, problem_exit};
 
 /// The usage line.
-pub(crate) const USAGE: &str = "usage: nv-stxctl node claim --admin <username> [--password-fd N] [--socket <path>]\n       \
-     nv-stxctl node claim-info [--socket <path>]\n       \
-     nv-stxctl console unregister <binding_id> [--socket <path>]";
+pub(crate) const USAGE: &str = "usage: nv-stxctl node claim --admin <username> --password-fd N|--password-prompt [--socket <path>]\n       \
+     nv-stxctl node claim-info [--secret-out <new 0600 file>] [--socket <path>]   (the file is required unless the output is table)\n       \
+     nv-stxctl console unregister <binding_id> [--socket <path>]\n       \
+     nv-stxctl console renew <binding_id> [--recovery] [--socket <path>]";
 /// The production socket (SEAM-19 §3.9).
 pub(crate) const DEFAULT_SOCKET: &str = "/run/nv-stx/agent/mgmt.sock";
 pub(crate) const EXIT_INTERNAL: u8 = 1;
@@ -56,6 +64,7 @@ const MAX_PASSWORD_READ: u64 = 257;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Claim {
     pub(crate) admin: String,
+    /// `--password-fd N`; `None` only with `--password-prompt` (S2.19 slice 2, D2: the TTY prompt is opt-in).
     pub(crate) password_fd: Option<u32>,
     pub(crate) socket: PathBuf,
 }
@@ -64,6 +73,9 @@ pub(crate) struct Claim {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ClaimInfo {
     pub(crate) socket: PathBuf,
+    /// `--secret-out <path>` (S2.19 slice 2): the new 0600 file the renewed secret goes to. Required unless the
+    /// output is `table` (a human on a terminal), so the secret never lands in the agent envelope or a JSON stdout.
+    pub(crate) secret_out: Option<PathBuf>,
 }
 
 /// `console unregister`.
@@ -80,13 +92,24 @@ pub(crate) enum Local {
     Claim(Claim),
     ClaimInfo(ClaimInfo),
     Unregister(Unregister),
+    Renew(Renew),
+}
+
+/// `console renew` (S5.5 slice 2; SEAM-23 §3.6.3, §3.6.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Renew {
+    /// The canonical `cb_…` text.
+    pub(crate) binding_id: String,
+    /// `--recovery`: after an MK recovery rotation.
+    pub(crate) recovery: bool,
+    pub(crate) socket: PathBuf,
 }
 
 /// Whether `argv` is a local command this module serves.
 pub(crate) fn is_local(argv: &[&str]) -> bool {
     matches!(
         argv,
-        ["node", "claim" | "claim-info", ..] | ["console", "unregister", ..]
+        ["node", "claim" | "claim-info", ..] | ["console", "unregister" | "renew", ..]
     )
 }
 
@@ -97,13 +120,28 @@ pub(crate) fn is_local(argv: &[&str]) -> bool {
 pub(crate) fn parse_local(argv: &[&str]) -> Result<Local, String> {
     match argv {
         ["node", "claim-info", rest @ ..] => {
-            let socket = match rest {
-                [] => PathBuf::from(DEFAULT_SOCKET),
-                ["--socket", path] if !path.is_empty() => PathBuf::from(path),
-                // SEAM-17 INV-MGT-37: no flag carries a secret, and claim-info takes no other
-                [other, ..] => return Err(format!("unexpected argument {other:?}")),
-            };
-            Ok(Local::ClaimInfo(ClaimInfo { socket }))
+            let (mut socket, mut secret_out) = (None, None);
+            let mut it = rest.iter();
+            while let Some(&flag) = it.next() {
+                let slot = match flag {
+                    "--socket" => &mut socket,
+                    // S2.19 slice 2: the renewed secret goes to a new 0600 file, never to stdout or the envelope
+                    "--secret-out" => &mut secret_out,
+                    // SEAM-17 INV-MGT-37: no flag carries a secret, and claim-info takes no other
+                    other => return Err(format!("unexpected argument {other:?}")),
+                };
+                let value = it
+                    .next()
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| format!("{flag} needs a value"))?;
+                if slot.replace(PathBuf::from(value)).is_some() {
+                    return Err(format!("{flag} given twice"));
+                }
+            }
+            Ok(Local::ClaimInfo(ClaimInfo {
+                socket: socket.unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET)),
+                secret_out,
+            }))
         }
         ["console", "unregister", id, rest @ ..] => {
             // the canonical ID only, so it can never reshape the path
@@ -120,6 +158,32 @@ pub(crate) fn parse_local(argv: &[&str]) -> Result<Local, String> {
             }))
         }
         ["console", "unregister"] => Err("console unregister needs a <binding_id>".to_owned()),
+        ["console", "renew", id, rest @ ..] => {
+            // the canonical ID only, so it can never reshape the path
+            ConsoleBindingId::parse_text(id)
+                .map_err(|_| format!("{id} is not a console-binding ID (cb_…)"))?;
+            let (mut recovery, mut socket) = (false, None);
+            let mut it = rest.iter();
+            while let Some(flag) = it.next() {
+                match *flag {
+                    "--recovery" if !recovery => recovery = true,
+                    "--socket" if socket.is_none() => {
+                        let path = it
+                            .next()
+                            .filter(|p| !p.is_empty())
+                            .ok_or_else(|| "--socket needs a value".to_owned())?;
+                        socket = Some(PathBuf::from(path));
+                    }
+                    other => return Err(format!("unexpected argument {other:?}")),
+                }
+            }
+            Ok(Local::Renew(Renew {
+                binding_id: (*id).to_owned(),
+                recovery,
+                socket: socket.unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET)),
+            }))
+        }
+        ["console", "renew"] => Err("console renew needs a <binding_id>".to_owned()),
         _ => parse_argv(argv).map(Local::Claim),
     }
 }
@@ -130,6 +194,51 @@ pub(crate) fn run_local(l: &Local, out: &mut impl Write, err: &mut impl Write) -
         Local::Claim(c) => run(c, out, err),
         Local::ClaimInfo(c) => run_claim_info(c, out, err),
         Local::Unregister(u) => run_unregister(u, out, err),
+        Local::Renew(r) => run_renew(r, out, err),
+    }
+}
+
+/// The `console renew` request bytes: `{"recovery":true}` or `{}`, no `Idempotency-Key` (the row's rule is
+/// `not_applicable`; a repeat starts a new ceremony that supersedes the last).
+pub(crate) fn renew_request(binding_id: &str, recovery: bool) -> Vec<u8> {
+    let body = if recovery {
+        r#"{"recovery":true}"#
+    } else {
+        "{}"
+    };
+    format!(
+        "POST {CONSOLE_BINDINGS_PATH}/{binding_id}/credentials/renew HTTP/1.1\r\nhost: localhost\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// Runs `console renew`: on `202` prints the answer (the user code, the verification URI and the card's `nvfp1:`
+/// fingerprint the console administrator approves with; never the device code, which the agent keeps sealed).
+pub(crate) fn run_renew(r: &Renew, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    match exchange(&r.socket, &renew_request(&r.binding_id, r.recovery)) {
+        Ok((202, body)) => {
+            let _ = out.write_all(&body);
+            let _ = writeln!(out);
+            let _ = writeln!(
+                err,
+                "console binding {}: waiting for the console administrator to approve the user code; confirm the \
+                 fingerprint out of band",
+                r.binding_id
+            );
+            0
+        }
+        Ok((status, body)) => {
+            let _ = out.write_all(&body);
+            let _ = writeln!(out);
+            let _ = writeln!(err, "HTTP {status}");
+            problem_exit(&body)
+        }
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}: {e}", r.socket.display());
+            EXIT_TRANSPORT
+        }
     }
 }
 
@@ -177,8 +286,21 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Claim, String> {
         _ => return Err("expected `node claim`".to_owned()),
     };
     let (mut admin, mut fd, mut socket) = (None, None, None);
+    let mut prompt = false;
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
+        // S2.19 slice 2 (D2): the TTY prompt only when asked for, a bare flag
+        if *flag == "--password-prompt" {
+            if prompt {
+                return Err("--password-prompt given twice".to_owned());
+            }
+            prompt = true;
+            continue;
+        }
+        // S2.19 D3: the SSM source runs on the operator host only; this verb runs on the card
+        if *flag == "--password-ssm" {
+            return Err(crate::secrets::no_helper("--password-ssm"));
+        }
         let value = it
             .next()
             .filter(|v| !v.is_empty())
@@ -200,8 +322,22 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Claim, String> {
             return Err(format!("{flag} given twice"));
         }
     }
+    let admin = admin.ok_or_else(|| "--admin <username> is required".to_owned())?;
+    match (fd, prompt) {
+        (None, false) => {
+            return Err(
+                "node claim needs its password from --password-fd N, or --password-prompt to type it twice on the \
+                 terminal; nothing is prompted for by default"
+                    .to_owned(),
+            );
+        }
+        (Some(_), true) => {
+            return Err("node claim takes --password-fd or --password-prompt, not both".to_owned());
+        }
+        _ => {}
+    }
     Ok(Claim {
-        admin: admin.ok_or_else(|| "--admin <username> is required".to_owned())?,
+        admin,
         password_fd: fd,
         socket: socket.unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET)),
     })
@@ -300,6 +436,27 @@ pub(crate) fn claim_info_request(key: &str) -> Vec<u8> {
 
 /// Runs `node claim-info`.
 pub(crate) fn run_claim_info(c: &ClaimInfo, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    // S2.19 slice 2 (plan §2 rule 6): the secret is never printed into a machine output; it goes to --secret-out,
+    // reserved before the renewal is sent, so neither an existing path nor a failed write can lose a renewed secret
+    let table = crate::agent::local_output() == crate::remote::Output::Table;
+    let reserved = match &c.secret_out {
+        Some(p) => match crate::secrets::SecretOut::create(p) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                let _ = writeln!(err, "nv-stxctl: {e}; nothing was sent");
+                return EXIT_USAGE;
+            }
+        },
+        None if table => None,
+        None => {
+            let _ = writeln!(
+                err,
+                "nv-stxctl: node claim-info renews and returns a secret: give --secret-out <path> (a new file, mode \
+                 0600), or the table output to print it on a terminal; nothing was sent"
+            );
+            return EXIT_USAGE;
+        }
+    };
     let key = match idempotency_key() {
         Ok(k) => k,
         Err(e) => {
@@ -310,10 +467,44 @@ pub(crate) fn run_claim_info(c: &ClaimInfo, out: &mut impl Write, err: &mut impl
     match exchange(&c.socket, &claim_info_request(&key)) {
         Ok((200, body)) => match serde_json::from_slice::<ClaimInfoResponse>(&body) {
             Ok(r) => {
-                let _ = writeln!(out, "claim_id {}", r.claim_id);
-                let _ = writeln!(out, "secret {}", r.secret.expose());
-                let _ = writeln!(out, "secret_generation {}", r.secret_generation);
-                let _ = writeln!(out, "spki_sha256 {}", r.spki_sha256);
+                let file = match reserved {
+                    Some(f) => {
+                        let path = f.path().display().to_string();
+                        if let Err(e) = f.write(r.secret.expose().as_bytes()) {
+                            let _ = writeln!(
+                                err,
+                                "nv-stxctl: {e}: the claim secret was renewed but not saved; run claim-info again"
+                            );
+                            return EXIT_INTERNAL;
+                        }
+                        Some(path)
+                    }
+                    None => None,
+                };
+                match (&file, table) {
+                    (Some(path), false) => {
+                        let v = serde_json::json!({
+                            "claim_id": r.claim_id,
+                            "secret_file": path,
+                            "secret_generation": r.secret_generation,
+                            "spki_sha256": r.spki_sha256,
+                        });
+                        let _ = writeln!(out, "{v}");
+                    }
+                    _ => {
+                        let _ = writeln!(out, "claim_id {}", r.claim_id);
+                        match &file {
+                            Some(path) => {
+                                let _ = writeln!(out, "secret_file {path}");
+                            }
+                            None => {
+                                let _ = writeln!(out, "secret {}", r.secret.expose());
+                            }
+                        }
+                        let _ = writeln!(out, "secret_generation {}", r.secret_generation);
+                        let _ = writeln!(out, "spki_sha256 {}", r.spki_sha256);
+                    }
+                }
                 let _ = writeln!(
                     err,
                     "claim secret renewed: it is shown only now, and every earlier secret no longer verifies"
@@ -337,6 +528,8 @@ pub(crate) fn run_claim_info(c: &ClaimInfo, out: &mut impl Write, err: &mut impl
 
 /// One request on the local socket at `socket`: the status and the body.
 pub(crate) fn exchange(socket: &Path, req: &[u8]) -> io::Result<(u16, Vec<u8>)> {
+    // S2.19 slice 2: the envelope's endpoint and key (recorded only while an envelope is being built)
+    crate::agent::seen_request(|| format!("unix:{}", socket.display()), Some(req));
     let mut s = UnixStream::connect(socket)?;
     s.set_read_timeout(Some(IO_TIMEOUT))?;
     s.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -354,6 +547,7 @@ pub(crate) fn exchange(socket: &Path, req: &[u8]) -> io::Result<(u16, Vec<u8>)> 
         .and_then(|b| std::str::from_utf8(b).ok())
         .and_then(|t| t.parse::<u16>().ok())
         .ok_or_else(bad)?;
+    crate::agent::seen_response(status, resp.get(..at).unwrap_or_default());
     Ok((
         status,
         resp.get(at.saturating_add(4)..)
@@ -384,6 +578,28 @@ pub(crate) fn run(c: &Claim, out: &mut impl Write, err: &mut impl Write) -> u8 {
     };
     match exchange(&c.socket, &request(&body, &key)) {
         Ok((201, body)) => match serde_json::from_slice::<ClaimResponse>(&body) {
+            // S2.19 slice 2: a machine output gets the same members as JSON, the session's tokens never included
+            Ok(r) if crate::agent::local_output() != crate::remote::Output::Table => {
+                let session = r.session.as_ref().map(|l| {
+                    serde_json::json!({
+                        "session_id": l.session.session_id,
+                        "restricted_host_maintenance": l.session.restricted_host_maintenance,
+                        "access_expires_at": l.session.access_expires_at.as_str(),
+                    })
+                });
+                let warnings: Vec<_> = r
+                    .warnings
+                    .iter()
+                    .map(|w| serde_json::json!({"code": w.code, "text": w.text}))
+                    .collect();
+                let v = serde_json::json!({
+                    "account_id": r.account_id,
+                    "session": session,
+                    "warnings": warnings,
+                });
+                let _ = writeln!(out, "{v}");
+                0
+            }
             Ok(r) => {
                 let _ = writeln!(out, "account_id {}", r.account_id);
                 match r.session {
@@ -432,8 +648,17 @@ mod tests {
 
     #[test]
     fn node_claim_parses_and_takes_no_secret_argument() {
-        let c = parse_argv(&["node", "claim", "--admin", "root-admin"]).unwrap();
+        // S2.19 slice 2 (D2): the terminal prompt only with --password-prompt
+        let c = parse_argv(&[
+            "node",
+            "claim",
+            "--admin",
+            "root-admin",
+            "--password-prompt",
+        ])
+        .unwrap();
         assert_eq!(c.admin, "root-admin");
+        assert_eq!(c.password_fd, None);
         assert_eq!(c.socket, PathBuf::from(DEFAULT_SOCKET));
         let c = parse_argv(&[
             "node",
@@ -455,6 +680,19 @@ mod tests {
             &["node", "claim", "--admin", "a", "--password", "x"],
             &["node", "claim", "--admin", "a", "--admin", "b"],
             &["node", "claim", "--admin", "a", "--password-fd", "x"],
+            // S2.19 slice 2: no source (never a default prompt), two sources, and the operator host's SSM source on
+            // the card
+            &["node", "claim", "--admin", "a"],
+            &[
+                "node",
+                "claim",
+                "--admin",
+                "a",
+                "--password-fd",
+                "3",
+                "--password-prompt",
+            ],
+            &["node", "claim", "--admin", "a", "--password-ssm", "/p"],
         ] {
             assert!(parse_argv(bad).is_err(), "{bad:?}");
         }
@@ -467,19 +705,37 @@ mod tests {
         assert_eq!(
             parse_local(&["node", "claim-info"]).unwrap(),
             Local::ClaimInfo(ClaimInfo {
-                socket: PathBuf::from(DEFAULT_SOCKET)
+                socket: PathBuf::from(DEFAULT_SOCKET),
+                secret_out: None,
             })
         );
         assert_eq!(
             parse_local(&["node", "claim-info", "--socket", "/tmp/s"]).unwrap(),
             Local::ClaimInfo(ClaimInfo {
-                socket: PathBuf::from("/tmp/s")
+                socket: PathBuf::from("/tmp/s"),
+                secret_out: None,
+            })
+        );
+        // S2.19 slice 2: the secret's own channel
+        assert_eq!(
+            parse_local(&["node", "claim-info", "--secret-out", "/tmp/c"]).unwrap(),
+            Local::ClaimInfo(ClaimInfo {
+                socket: PathBuf::from(DEFAULT_SOCKET),
+                secret_out: Some(PathBuf::from("/tmp/c")),
             })
         );
         for bad in [
             &["node", "claim-info", "--secret", "x"][..],
             &["node", "claim-info", "--socket"],
             &["node", "claim-info", "--socket", "/a", "--socket", "/b"],
+            &[
+                "node",
+                "claim-info",
+                "--secret-out",
+                "/a",
+                "--secret-out",
+                "/b",
+            ],
         ] {
             assert!(parse_local(bad).is_err(), "{bad:?}");
         }
@@ -488,6 +744,56 @@ mod tests {
         assert!(
             r.contains("idempotency-key: ik_X\r\n")
                 && r.ends_with("content-length: 0\r\nconnection: close\r\n\r\n")
+        );
+    }
+
+    /// S5.5 slice 2. ALLOW: `console renew <cb_…> [--recovery]` is a local verb on the default socket (or `--socket`), and
+    /// its request is exactly `POST …/credentials/renew` with `{"recovery":true}` or `{}` and no key. DENY (usage,
+    /// nothing sent): no ID, a non-canonical ID, an unknown flag, a repeated flag, an empty `--socket`.
+    #[test]
+    fn console_renew_parses_to_the_local_post() {
+        const CB: &str = "cb_00000000000000000000000001";
+        assert!(is_local(&["console", "renew", CB]));
+        assert_eq!(
+            parse_local(&["console", "renew", CB]).unwrap(),
+            Local::Renew(Renew {
+                binding_id: CB.to_owned(),
+                recovery: false,
+                socket: PathBuf::from(DEFAULT_SOCKET)
+            })
+        );
+        assert_eq!(
+            parse_local(&["console", "renew", CB, "--recovery", "--socket", "/tmp/s"]).unwrap(),
+            Local::Renew(Renew {
+                binding_id: CB.to_owned(),
+                recovery: true,
+                socket: PathBuf::from("/tmp/s")
+            })
+        );
+        for bad in [
+            &["console", "renew"][..],
+            &["console", "renew", "cb_x"],
+            &["console", "renew", "../uploads"],
+            &["console", "renew", CB, "--force"],
+            &["console", "renew", CB, "--recovery", "--recovery"],
+            &["console", "renew", CB, "--socket"],
+            &["console", "renew", CB, "--socket", ""],
+        ] {
+            assert!(parse_local(bad).is_err(), "{bad:?}");
+        }
+        let r = String::from_utf8(renew_request(CB, true)).unwrap();
+        assert_eq!(
+            r,
+            format!(
+                "POST /v1/system/console-bindings/{CB}/credentials/renew HTTP/1.1\r\nhost: localhost\r\n\
+                 content-type: application/json\r\ncontent-length: 17\r\nconnection: close\r\n\r\n\
+                 {{\"recovery\":true}}"
+            )
+        );
+        let r = String::from_utf8(renew_request(CB, false)).unwrap();
+        assert!(
+            r.ends_with("content-length: 2\r\nconnection: close\r\n\r\n{}"),
+            "{r}"
         );
     }
 

@@ -134,6 +134,10 @@ pub(crate) struct ClaimHost {
     /// until attached or when its journal history did not fold, and both routes then answer
     /// `ERR_DEPENDENCY_UNAVAILABLE`.
     pub(crate) observability: Option<Arc<super::observability_store::ObservabilityHost>>,
+    /// The applied desired configuration behind `GET /v1/system/config`, its export and `POST /v1/system/config/apply`
+    /// (S1.6 part 3), opened over the journal with the host; `None` when its `0x8081` history did not fold, and the
+    /// three routes then answer `ERR_DEPENDENCY_UNAVAILABLE` (never generation "0").
+    pub(crate) desired: Option<Arc<super::desired_config::DesiredConfigHost>>,
     /// The start of each built-in alert's current state behind `GET /v1/system/observability/alerts` (S4.22 S6), in
     /// memory only.
     pub(crate) alert_clock: super::alerts::AlertClock,
@@ -285,6 +289,13 @@ impl ClaimHost {
             Arc::clone(&journal),
             node,
         ));
+        // S1.6 part 3: the applied desired configuration, folded from its 0x8081 records; a damaged history leaves it
+        // unopened (SEAM-17 INV-MGT-04: its routes answer 503, never generation "0")
+        let desired =
+            super::desired_config::DesiredConfigHost::open(Arc::clone(&journal), wall_origin_ms)
+                .map_err(|e| tracing::error!(error = e, "desired config: the store did not open"))
+                .ok()
+                .map(Arc::new);
         let store = JournalBootstrapStore::open(journal, node, realm, wall_origin_ms)
             .map_err(|_| HostError::Store)?;
         let bootstrap = Bootstrap::new(store.clone(), realm);
@@ -328,6 +339,7 @@ impl ClaimHost {
                 footprint: None,
                 metrics: None,
                 observability: None,
+                desired,
                 alert_clock: super::alerts::AlertClock::default(),
                 ownership: None,
                 topology: None,
@@ -1344,6 +1356,16 @@ pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
     )
     .await
     {
+        // S5.5 slice 2: the console renew awaits the console's create; its journal batches are short and synchronous
+        // (the register route's pattern), so it runs here rather than on a blocking thread
+        Ok(Ok(Input::RenewCredential { id, body })) => match host.console.as_ref() {
+            // SEAM-17 INV-MGT-34: no console store on this host is an error, never a silent success
+            None => Err(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
+            Some(c) => c
+                .reauthorize(&id, &body, peer, rq)
+                .await
+                .map(Done::Accepted),
+        },
         Ok(Ok(input)) => {
             // every handler reads or writes the journal under its lock: off the async workers
             let host = Arc::clone(host);
@@ -1365,6 +1387,8 @@ pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
                     .ok_or_else(|| Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE))
                     .and_then(|c| c.unregister(&id, peer, &rq))
                     .map(|_| Done::NoContent),
+                // served above, never here
+                Input::RenewCredential { .. } => Err(Refusal::problem(err::ERR_INTERNAL)),
             })
             .await
             {
@@ -1421,6 +1445,8 @@ pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
             )
         }
         Ok(Done::NoContent) => Some(response(204, reason(204), "application/json", &[])),
+        // the console renew's 202 (the user code and fingerprint the operator approves with; never the device code)
+        Ok(Done::Accepted(body)) => Some(response(202, "Accepted", "application/json", &body)),
         Err(Refusal::Close) => None,
         Err(Refusal::Problem {
             code,
@@ -1479,10 +1505,15 @@ enum Input {
     /// `DELETE /v1/system/console-bindings/{binding_id}`: the binding ID as the path names it (checked by the
     /// handler, so a malformed one is the concealed 404 an unknown one gets).
     Unregister(String),
+    /// `POST /v1/system/console-bindings/{binding_id}/credentials/renew` (S5.5 slice 2): the binding ID as the path
+    /// names it (checked by the handler) and the body, unparsed.
+    RenewCredential { id: String, body: Vec<u8> },
 }
 
 /// A handler's answer.
 enum Done {
+    /// The console renew's `202` body.
+    Accepted(Vec<u8>),
     Claimed(Box<ClaimResponse>),
     Renewed(ClaimInfoResponse),
     /// The development-mode view's body (200).
@@ -1583,6 +1614,50 @@ async fn read_request<S: AsyncRead + Unpin>(
             }
             _ => Err(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
         };
+    }
+    // S5.5 slice 2: the console renew (SEAM-17 §3.17.2 "Renew credential"; registry row
+    // system.console_bindings.credentials_renew, LocalOnly): node-root on this socket only, a small JSON body, no key
+    if method == "POST"
+        && let Some(id) = path
+            .strip_prefix(super::console::CONSOLE_BINDINGS_ITEM_PREFIX)
+            .and_then(|r| r.strip_suffix(super::console::reauth::RENEW_SUFFIX))
+    {
+        // SEAM-17 OD-MGT-13: only uid 0 (node-root) reaches a LocalOnly route
+        if uid != 0 {
+            return Err(Refusal::problem(mgt::MGT_LOCAL_ONLY_OPERATION));
+        }
+        if headers.has("transfer-encoding") || headers.has("expect") {
+            return Err(malformed());
+        }
+        let declared = match headers.all("content-length").as_slice() {
+            [one] if !one.is_empty() && one.bytes().all(|b| b.is_ascii_digit()) => one
+                .parse::<usize>()
+                .map_err(|_| Refusal::status(err::ERR_LIMIT_EXCEEDED, 413))?,
+            _ => return Err(malformed()),
+        };
+        if declared > super::console::reauth::MAX_RENEW_BODY {
+            return Err(Refusal::status(err::ERR_LIMIT_EXCEEDED, 413));
+        }
+        let mut body: Vec<u8> = buf
+            .get(head_end.saturating_add(4)..)
+            .unwrap_or_default()
+            .to_vec();
+        let mut chunk = [0u8; 1024];
+        while body.len() < declared {
+            let n = s.read(&mut chunk).await.map_err(|_| Refusal::Close)?;
+            if n == 0 {
+                return Err(Refusal::Close);
+            }
+            body.extend_from_slice(chunk.get(..n).ok_or(Refusal::Close)?);
+        }
+        // a byte already received after the declared body (a pipelined request)
+        if body.len() != declared {
+            return Err(malformed());
+        }
+        return Ok(Input::RenewCredential {
+            id: id.to_owned(),
+            body,
+        });
     }
     // WP-D1-01 S2.1: the console unregister (SEAM-17 §3.17.2; registry row system.console_bindings.delete, LocalOnly):
     // node-root on this socket only; the network listener conceals it and the console channel refuses it
@@ -1893,6 +1968,21 @@ pub(crate) fn problem_body_reconciled(
                         }
                         "drain" => {
                             "{\"mode\":\"not_required\"} or {\"mode\":\"required\",\"deadline_s\":1 or more}"
+                                .to_owned()
+                        }
+                        // S2.12: the external-evidence import (agent.admin.local); `params.item` names the item
+                        "items" => "1-16 evidence items".to_owned(),
+                        "items.original_source" => "\"os\" or \"ssh\"".to_owned(),
+                        "items.original_time" => {
+                            "YYYY-MM-DDTHH:MM:SS.sssZ, after 1970 and at most 5 s ahead of the card's clock"
+                                .to_owned()
+                        }
+                        "items.dev_session" => "a DevSessionId (ds_...)".to_owned(),
+                        "items.card" => "this node's NodeId (nd_...)".to_owned(),
+                        "items.action" => "\"inspect\" or \"restart\"".to_owned(),
+                        "items.command" => "1-256 bytes of printable ASCII".to_owned(),
+                        "items.body" => {
+                            "1-16384 bytes of text: no control character but tab, line feed and carriage return"
                                 .to_owned()
                         }
                         // WP-D3-22 task 3: a sink-document path's rule comes from its SEAM-18 owner crate

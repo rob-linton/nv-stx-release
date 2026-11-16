@@ -293,9 +293,18 @@ mod tests {
     fn generated_rows_are_consistent() {
         assert_eq!(REGISTRY_VERSION, 1);
         assert!(!ROUTES.is_empty());
+        // the generator's SHARED_ACTIONS (tools/xtask route_registry): the racks stream takes the snapshot's read action
+        let shared = [(
+            "namespaces.observability.racks.stream",
+            "namespaces.observability.racks.read",
+        )];
         for r in ROUTES {
             let ActionSelector::Fixed(a) = r.action;
-            assert_eq!(a.0, format!("mgmt:{}", r.operation.0), "{r:?}");
+            let op = shared
+                .iter()
+                .find(|(o, _)| *o == r.operation.0)
+                .map_or(r.operation.0, |(_, s)| *s);
+            assert_eq!(a.0, format!("mgmt:{op}"), "{r:?}");
             assert!(r.authorities.node || r.authorities.cluster, "{r:?}");
             assert_eq!(r.channel_group.is_some(), r.channel_delegable, "{r:?}");
             // every row resolves to itself when its parameters are filled in
@@ -319,6 +328,7 @@ mod tests {
     fn every_audit_code_names_one_operation() {
         const UPLOAD_FAMILY: u16 = 4;
         const LOGIN_FAMILY: u16 = 8;
+        const RACKS_FAMILY: u16 = 102;
         let mut by_code: std::collections::BTreeMap<u16, Vec<&str>> =
             std::collections::BTreeMap::new();
         for r in ROUTES {
@@ -343,6 +353,18 @@ mod tests {
                     sorted,
                     ["auth.challenges.complete", "auth.sessions.create"],
                     "code 8 is the login family's alone"
+                );
+            } else if *code == RACKS_FAMILY {
+                // S4.21 (XO ruling, 15 November 2026): the racks snapshot and its SSE stream are one audited read
+                let mut sorted = ops.clone();
+                sorted.sort_unstable();
+                assert_eq!(
+                    sorted,
+                    [
+                        "namespaces.observability.racks.read",
+                        "namespaces.observability.racks.stream"
+                    ],
+                    "code 102 is the racks family's alone"
                 );
             } else {
                 assert_eq!(ops.len(), 1, "audit_code {code} is shared: {ops:?}");
@@ -402,5 +424,89 @@ mod tests {
         assert_eq!(r.body, BodyKind::Json { max_bytes: 4096 });
         assert_eq!(ps, vec![("namespace_id", "ns_01h00000000000000000000000")]);
         assert!(resolve("GET", "/v1/namespaces/ns_x/security-profile").is_none());
+    }
+
+    /// S4.18 B4: the backup-policy create row is CP-005's (`backup`), at cluster authority only, with a required
+    /// Idempotency-Key and no If-Match (a create has no prior revision).
+    #[test]
+    fn the_backup_policy_create_row_is_a_cluster_backup_dispatch() {
+        use crate::discovery::ProviderRole;
+        let (r, ps) = resolve(
+            "POST",
+            "/v1/namespaces/ns_01h00000000000000000000000/backup-policies",
+        )
+        .unwrap();
+        assert_eq!(r.operation.0, "namespaces.backup_policies.create");
+        assert_eq!(
+            r.class,
+            RouteClass::ProductDispatch {
+                role: ProviderRole::Backup
+            }
+        );
+        assert_eq!(
+            r.authorities,
+            AuthoritySet {
+                node: false,
+                cluster: true
+            }
+        );
+        assert_eq!(r.idempotency, IdempotencyRule::Required);
+        assert_eq!(r.revision, RevisionRule::None);
+        assert_eq!(r.body, BodyKind::Json { max_bytes: 4096 });
+        assert_eq!(r.audit_code, Some(98));
+        assert_eq!(ps, vec![("namespace_id", "ns_01h00000000000000000000000")]);
+        assert!(resolve("GET", "/v1/namespaces/ns_x/backup-policies").is_none());
+    }
+
+    /// S4.18 B3a (the verify route ruled 15 November 2026, conditions 1 and 2): the interim verify row is appended,
+    /// CP-005's (`backup`), cluster authority only, non-mutating (no Idempotency-Key, no If-Match, synchronous), with
+    /// audit code 99 (95-98 are taken or reserved on main and in #2458), and its operation is the one the agent lists `repository.get` under.
+    #[test]
+    fn the_backup_policy_verify_row_is_a_non_mutating_cluster_backup_dispatch() {
+        use crate::discovery::ProviderRole;
+        let (r, ps) = resolve(
+            "POST",
+            "/v1/namespaces/ns_01h00000000000000000000000/backup-policies/bp_01h00000000000000000000000/verify",
+        )
+        .unwrap();
+        assert_eq!(r.operation.0, "namespaces.backup_policies.verify");
+        assert_eq!(
+            r.operation.0,
+            crate::dispatch::OPERATION_BACKUP_POLICY_VERIFY
+        );
+        assert_eq!(
+            r.class,
+            RouteClass::ProductDispatch {
+                role: ProviderRole::Backup
+            }
+        );
+        assert_eq!(
+            r.authorities,
+            AuthoritySet {
+                node: false,
+                cluster: true
+            }
+        );
+        assert_eq!(r.idempotency, IdempotencyRule::NotApplicable);
+        assert_eq!(r.revision, RevisionRule::None);
+        assert_eq!(r.async_kind, None);
+        assert_eq!(r.body, BodyKind::Json { max_bytes: 512 });
+        assert_eq!(r.audit_code, Some(99));
+        assert_eq!(
+            ps,
+            vec![
+                ("namespace_id", "ns_01h00000000000000000000000"),
+                ("policy_id", "bp_01h00000000000000000000000")
+            ]
+        );
+        // exactly one row carries the operation (its position follows the registry's merge order)
+        assert_eq!(
+            crate::generated::routes::ROUTES
+                .iter()
+                .filter(|r| r.operation.0 == "namespaces.backup_policies.verify")
+                .count(),
+            1
+        );
+        assert!(resolve("GET", "/v1/namespaces/ns_x/backup-policies/bp_x/verify").is_none());
     }
 }

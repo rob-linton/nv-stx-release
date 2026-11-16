@@ -289,6 +289,40 @@ fn dek_batches_and_unwrapped_deks_are_redacted_moved_out_and_flagged_secret() {
     assert_eq!((kc.len(), wd), (40, &[0u8][..]));
 }
 
+/// S4.3 `RewrapEnvelopes`: the request carries the typed domain, target version and item envelopes; the answer
+/// carries wrapped DEKs and statuses only, so it is never flagged secret (its frame without `SECRET_BODY` is the
+/// golden one, and the same body with the flag is refused in the table).
+#[test]
+fn rewrap_envelopes_carry_typed_values_and_no_key_material() {
+    let Message::Request(req) = decoded("request-rewrap-envelopes") else {
+        panic!()
+    };
+    let Some(request::Body::RewrapEnvelopes(r)) = &req.body else {
+        panic!()
+    };
+    assert_eq!(r.domain().unwrap().purpose(), KeyPurpose::ObjectRecord);
+    assert_eq!(r.to_version().unwrap().get(), 2);
+    assert_eq!(r.items.len(), 2);
+    let (kc, wd) = r.items[1].parts().unwrap();
+    assert_eq!((kc.len(), wd), (40, &[0u8][..]));
+
+    let msg = decoded("response-rewrapped-envelopes");
+    assert!(!msg.carries_material());
+    let Message::Response(resp) = &msg else {
+        panic!()
+    };
+    let items = &resp.rewrapped_envelopes().unwrap().items;
+    assert_eq!(items.len(), 2);
+    assert!(matches!(
+        &items[0].outcome,
+        Some(nv_stx_kms_proto::messages::rewrapped_envelope::Outcome::WrappedDekValue(w)) if w.len() == 80
+    ));
+    assert_eq!(
+        items[1].outcome,
+        Some(nv_stx_kms_proto::messages::rewrapped_envelope::Outcome::Status(6))
+    );
+}
+
 #[test]
 fn acquire_lease_carries_the_existing_typed_values() {
     let scope = NamespaceScope {
