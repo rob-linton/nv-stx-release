@@ -15,6 +15,13 @@ nv-stx-transport = { workspace = true }
 libc = { workspace = true }
 tracing = { workspace = true }
 
+# `examples/card-ffi` (card row 34, CT-FFI-08/-09 real-card halves): the artifact digest and its JSON lines, and
+# doca-kat's delegation gate (`kat.rs` through `#[path]`); all three are already in nv-stx-nvidia's graph
+[dev-dependencies]
+aws-lc-rs  = { workspace = true }
+serde      = { workspace = true }
+serde_json = { workspace = true }
+
 [lints]
 workspace = true
 

@@ -2274,9 +2274,12 @@ dependencies = [
 name = "nv-stx-cp-015-nvidia-transport"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "libc",
  "nv-stx-nvidia",
  "nv-stx-transport",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 
