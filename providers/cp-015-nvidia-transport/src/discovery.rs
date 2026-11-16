@@ -19,10 +19,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use nv_stx_nvidia::report::{ReportError, read_boot_id};
 use nv_stx_nvidia::{
     AdmissionError, AdmissionPolicy, AdmittedArtifact, CapabilityReport, ContextConfig,
-    NativeContext, NativeError, NodeMode, QualificationManifest, ReportContext, ReportSource,
-    ServiceKind, ShimLibrary,
+    NativeContext, NativeError, QualificationManifest, ReportContext, ReportSource, ServiceKind,
+    ShimLibrary,
 };
 use nv_stx_types::id::NodeId;
+
+/// The node mode activation runs in (SEAM-10 §3.2 step 4), re-exported so the service that activates CP-015 names it
+/// without depending on nv-stx-nvidia itself.
+pub use nv_stx_nvidia::NodeMode;
 
 /// The provider name the report's `source.provider` carries.
 pub const PROVIDER: &str = "cp-015";
