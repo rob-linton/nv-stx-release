@@ -18,7 +18,9 @@
 #![allow(clippy::result_large_err)]
 
 use std::ops::Range;
+use std::sync::Arc;
 
+use crate::value_seal::{ValueSealer, as_client_error, is_sealed, open_stored};
 use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
 use nv_stx_metadata::key::{DomainClass, FAMILY_OBJECT_GROUP, KEY_FORMAT_V1};
 use nv_stx_metadata::records::deployment_gc::METADATA_LAYOUT_GROUPED;
@@ -364,26 +366,97 @@ pub(crate) async fn scan_placed<S: RawScan>(
     Ok(w.rows)
 }
 
-/// TiKV's transaction with this deployment's [`Placement`]: logical keys in and out, stored keys on the wire.
+/// S4.15 MV-c (SEAM-03 §3.22): the read choke point's opening of one stored value of logical `key`. A `0x01` value is
+/// returned as is with no key call; a `0x02` value is opened into the `0x01` value it was before sealing, or refused
+/// (never read as plaintext) when no sealer is wired or it fails to open.
+/// Boxed, and built only for a sealed value, so a plain read's future does not grow (clippy large_futures).
+fn open_one<'a>(sealer: Option<&'a ValueSealer>, key: &'a [u8], v: Value) -> Opening<'a, Value> {
+    Box::pin(async move { open_stored(sealer, key, v).await.map_err(as_client_error) })
+}
+
+/// The boxed future of an open (built only when a value read is sealed).
+type Opening<'a, T> =
+    core::pin::Pin<Box<dyn core::future::Future<Output = tikv_client::Result<T>> + Send + 'a>>;
+
+/// Whether any of `pairs` is sealed (the plain read's only cost).
+fn any_sealed(pairs: &[KvPair]) -> bool {
+    pairs.iter().any(|KvPair(_, v)| is_sealed(v))
+}
+
+/// [`open_one`] over pairs whose keys are logical.
+fn open_pairs<'a>(sealer: Option<&'a ValueSealer>, pairs: Vec<KvPair>) -> Opening<'a, Vec<KvPair>> {
+    Box::pin(async move {
+        let mut out = Vec::with_capacity(pairs.len());
+        for KvPair(k, v) in pairs {
+            let key = Vec::<u8>::from(k);
+            let v = open_stored(sealer, &key, v)
+                .await
+                .map_err(as_client_error)?;
+            out.push(KvPair(key.into(), v));
+        }
+        Ok(out)
+    })
+}
+
+/// `got` with its sealed values opened.
+async fn opened_pairs(
+    sealer: Option<&ValueSealer>,
+    got: Vec<KvPair>,
+) -> tikv_client::Result<Vec<KvPair>> {
+    if any_sealed(&got) {
+        open_pairs(sealer, got).await
+    } else {
+        Ok(got)
+    }
+}
+
+/// `got` (one value of logical `key`) opened when it is sealed.
+async fn opened_one(
+    sealer: Option<&ValueSealer>,
+    key: &[u8],
+    got: Option<Value>,
+) -> tikv_client::Result<Option<Value>> {
+    match got {
+        Some(v) if is_sealed(&v) => open_one(sealer, key, v).await.map(Some),
+        other => Ok(other),
+    }
+}
+
+/// TiKV's transaction with this deployment's [`Placement`]: logical keys in and out, stored keys on the wire. Every read
+/// opens sealed values (S4.15 MV-c) with the authority's sealer.
 pub(crate) struct PlacedTxn {
     inner: Transaction,
     place: Placement,
+    sealer: Option<Arc<ValueSealer>>,
 }
 
 impl PlacedTxn {
-    pub(crate) fn new(inner: Transaction, place: Placement) -> Self {
-        Self { inner, place }
+    pub(crate) fn new(
+        inner: Transaction,
+        place: Placement,
+        sealer: Option<Arc<ValueSealer>>,
+    ) -> Self {
+        Self {
+            inner,
+            place,
+            sealer,
+        }
     }
 
     pub(crate) async fn get(&mut self, key: Vec<u8>) -> tikv_client::Result<Option<Value>> {
-        self.inner.get(self.place.store_key(key)).await
+        let got = self.inner.get(self.place.store_key(key.clone())).await?;
+        opened_one(self.sealer.as_deref(), &key, got).await
     }
 
     pub(crate) async fn get_for_update(
         &mut self,
         key: Vec<u8>,
     ) -> tikv_client::Result<Option<Value>> {
-        self.inner.get_for_update(self.place.store_key(key)).await
+        let got = self
+            .inner
+            .get_for_update(self.place.store_key(key.clone()))
+            .await?;
+        opened_one(self.sealer.as_deref(), &key, got).await
     }
 
     pub(crate) async fn batch_get(
@@ -398,7 +471,7 @@ impl PlacedTxn {
             .await?
             .map(|kv| p.store_pair(kv))
             .collect();
-        Ok(got.into_iter())
+        Ok(opened_pairs(self.sealer.as_deref(), got).await?.into_iter())
     }
 
     pub(crate) async fn batch_get_for_update(
@@ -407,13 +480,14 @@ impl PlacedTxn {
     ) -> tikv_client::Result<Vec<KvPair>> {
         let p = self.place;
         let keys: Vec<Vec<u8>> = keys.into_iter().map(|k| p.store_key(k)).collect();
-        Ok(self
+        let got: Vec<KvPair> = self
             .inner
             .batch_get_for_update(keys)
             .await?
             .into_iter()
             .map(|kv| p.store_pair(kv))
-            .collect())
+            .collect();
+        opened_pairs(self.sealer.as_deref(), got).await
     }
 
     pub(crate) async fn scan(
@@ -421,9 +495,8 @@ impl PlacedTxn {
         range: Range<Vec<u8>>,
         limit: u32,
     ) -> tikv_client::Result<std::vec::IntoIter<KvPair>> {
-        Ok(scan_placed(&mut self.inner, self.place, range, limit)
-            .await?
-            .into_iter())
+        let got = scan_placed(&mut self.inner, self.place, range, limit).await?;
+        Ok(opened_pairs(self.sealer.as_deref(), got).await?.into_iter())
     }
 
     /// A reverse read; never of a head range under layout 4 (no caller reads heads backwards).
@@ -444,7 +517,7 @@ impl PlacedTxn {
             .await?
             .map(|kv| p.store_pair(kv))
             .collect();
-        Ok(got.into_iter())
+        Ok(opened_pairs(self.sealer.as_deref(), got).await?.into_iter())
     }
 
     pub(crate) async fn batch_mutate(&mut self, muts: Vec<Mutation>) -> tikv_client::Result<()> {
@@ -485,19 +558,25 @@ impl PlacedTxn {
     }
 }
 
-/// TiKV's snapshot with this deployment's [`Placement`].
+/// TiKV's snapshot with this deployment's [`Placement`]; every read opens sealed values (S4.15 MV-c).
 pub(crate) struct PlacedSnap {
     inner: Snapshot,
     place: Placement,
+    sealer: Option<Arc<ValueSealer>>,
 }
 
 impl PlacedSnap {
-    pub(crate) fn new(inner: Snapshot, place: Placement) -> Self {
-        Self { inner, place }
+    pub(crate) fn new(inner: Snapshot, place: Placement, sealer: Option<Arc<ValueSealer>>) -> Self {
+        Self {
+            inner,
+            place,
+            sealer,
+        }
     }
 
     pub(crate) async fn get(&mut self, key: Vec<u8>) -> tikv_client::Result<Option<Value>> {
-        self.inner.get(self.place.store_key(key)).await
+        let got = self.inner.get(self.place.store_key(key.clone())).await?;
+        opened_one(self.sealer.as_deref(), &key, got).await
     }
 
     pub(crate) async fn batch_get(
@@ -512,7 +591,7 @@ impl PlacedSnap {
             .await?
             .map(|kv| p.store_pair(kv))
             .collect();
-        Ok(got.into_iter())
+        Ok(opened_pairs(self.sealer.as_deref(), got).await?.into_iter())
     }
 
     pub(crate) async fn scan(
@@ -520,9 +599,30 @@ impl PlacedSnap {
         range: Range<Vec<u8>>,
         limit: u32,
     ) -> tikv_client::Result<std::vec::IntoIter<KvPair>> {
-        Ok(scan_placed(&mut self.inner, self.place, range, limit)
+        let got = scan_placed(&mut self.inner, self.place, range, limit).await?;
+        Ok(opened_pairs(self.sealer.as_deref(), got).await?.into_iter())
+    }
+
+    /// One reverse read of at most `limit` rows of a range that is not a head range (S4.15 MV-c: the commit's
+    /// selection read of the namespace's newest NamespaceSecurityProfile `0xC0`).
+    pub(crate) async fn scan_reverse(
+        &mut self,
+        range: Range<Vec<u8>>,
+        limit: u32,
+    ) -> tikv_client::Result<Vec<KvPair>> {
+        if self.place.head_span(&range.start, &range.end).is_some() {
+            return Err(tikv_client::Error::StringError(
+                "a reverse read of a grouped head range".to_owned(),
+            ));
+        }
+        let p = self.place;
+        let got: Vec<KvPair> = self
+            .inner
+            .scan_reverse(range, limit)
             .await?
-            .into_iter())
+            .map(|kv| p.store_pair(kv))
+            .collect();
+        opened_pairs(self.sealer.as_deref(), got).await
     }
 
     /// A LIST's head read: at most `limit` heads, walking at most [`LIST_WALK_BUDGET`] stored rows.
@@ -531,7 +631,10 @@ impl PlacedSnap {
         range: Range<Vec<u8>>,
         limit: u32,
     ) -> tikv_client::Result<Walk> {
-        walk_placed(&mut self.inner, self.place, range, limit, LIST_WALK_BUDGET).await
+        let mut w =
+            walk_placed(&mut self.inner, self.place, range, limit, LIST_WALK_BUDGET).await?;
+        w.rows = opened_pairs(self.sealer.as_deref(), w.rows).await?;
+        Ok(w)
     }
 }
 
