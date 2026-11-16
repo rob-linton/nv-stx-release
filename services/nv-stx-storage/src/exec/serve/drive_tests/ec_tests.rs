@@ -771,6 +771,7 @@ impl nv_stx_object_io::pipeline::seal::RecordOpener for NeverOpener {
         &self,
         _: &nv_stx_types::context::RequestContext,
         _: &nv_stx_format::record::RecordHeaderV1,
+        _: Option<&nv_stx_object_io::pipeline::seal::Superseding>,
         _: &mut [u8],
     ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
         panic!("an unencrypted record is never opened")
