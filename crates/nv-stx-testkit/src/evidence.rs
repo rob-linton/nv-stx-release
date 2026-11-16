@@ -714,6 +714,20 @@ pub fn validate(r: &RunRecord) -> Verdict {
     for m in hardware_label_errors(r) {
         err(m);
     }
+    // WP-D3-01 task 6 (SEAM-01 §3.20): a missing label fails validation. A record whose card clock was set from the
+    // host carries the `clock-set-from-host` limitation, so a host-set clock is never read as a synchronised one. A
+    // card limitation, so it applies to card levels (a generic-host record is labelled by `generic_host_errors`).
+    if matches!(r.level, Level::RealCard | Level::MultiCard)
+        && r.card_clock
+            .as_ref()
+            .is_some_and(|c| c.sync == "set-from-host")
+        && !r.dev_limitations.iter().any(|d| d == "clock-set-from-host")
+    {
+        err(
+            "card_clock.sync is `set-from-host` but dev_limitations lacks `clock-set-from-host`"
+                .to_owned(),
+        );
+    }
 
     // A committed record carries no secrets (CPD §6 L267).
     if !r.secrets_removed {
@@ -1475,7 +1489,7 @@ mod tests {
 
         let mut m = valid();
         m["level"] = json!("multi-card");
-        m["dev_limitations"] = json!(["doca-3.5.0098-dev-only"]);
+        m["dev_limitations"] = json!(["doca-3.5.0098-dev-only", "clock-set-from-host"]);
         let mut second = m["topology"][0].clone();
         second["card"] = json!("lab-bf3-2");
         m["topology"].as_array_mut().unwrap().push(second);
@@ -1517,6 +1531,33 @@ mod tests {
         assert!(
             has(&verdict(&dup), "level multi-card with 1 distinct card(s)"),
             "the same card listed twice is one card"
+        );
+    }
+
+    /// WP-D3-01 task 6 (SEAM-01 §3.20): a missing label fails validation. ALLOW: a host-set clock with the
+    /// `clock-set-from-host` limitation, and a synchronised clock or no card clock without it, are valid. DENY: a
+    /// host-set clock without the limitation is refused, whatever the outcome.
+    #[test]
+    fn wp_d3_01_host_set_clock_needs_its_label() {
+        let r = valid();
+        assert_eq!(r["card_clock"]["sync"], json!("set-from-host"));
+        assert!(verdict(&r).is_valid(), "{:?}", verdict(&r).errors);
+        let mut ntp = valid();
+        ntp["card_clock"]["sync"] = json!("ntp");
+        ntp["dev_limitations"] = json!(["single-card", "doca-3.5.0098-dev-only"]);
+        assert!(verdict(&ntp).is_valid(), "{:?}", verdict(&ntp).errors);
+        let mut none = ntp.clone();
+        none.as_object_mut().unwrap().remove("card_clock");
+        assert!(verdict(&none).is_valid(), "{:?}", verdict(&none).errors);
+
+        let mut bare = valid();
+        bare["dev_limitations"] = json!(["single-card", "doca-3.5.0098-dev-only"]);
+        assert!(has(&verdict(&bare), "lacks `clock-set-from-host`"));
+        bare["outcome"] = json!("NoData");
+        bare["health_post"] = json!([]);
+        assert!(
+            has(&verdict(&bare), "lacks `clock-set-from-host`"),
+            "refused whatever the outcome"
         );
     }
 
