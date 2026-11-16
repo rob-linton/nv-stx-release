@@ -297,3 +297,138 @@ fn a_namespace_level_binding_key_is_refused_in_v1_and_a_bucket_key_is_not() {
     assert!(check(&[(&zb, Some((sb, bb))), (&zh, Some((sh, bh)))]).is_err());
     assert!(check(&[(&zh, Some((sh, bh)))]).is_err());
 }
+
+/// S4.15 MV-c: the namespace seed's metadata-value selection (SEAM-03 §3.22, user-callable through the bed seed tool's
+/// `--metadata-value`), both halves: a new namespace stores the selection in its 0xC0 version 1; the confidential class
+/// is refused sealing; an existing namespace's stored selection is never changed, and a differing one is refused.
+mod metadata_value {
+    use super::support::{self, MemTxn, Stored, block_on, decode};
+    use nv_stx_cp_019_tikv_metadata::bed_source::{PolicyStripes, seed_credential_in_with};
+    use nv_stx_cp_019_tikv_metadata::namespace_profile::ProtectionRequest;
+    use nv_stx_metadata::authority::{NamespaceKey, NamespaceSecurityProfileKey};
+    use nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile;
+    use nv_stx_types::NamespaceScope;
+    use nv_stx_types::id::{NamespaceId, PrincipalId, TenantId};
+    use nv_stx_types::profile::{MetadataValueProtection, TrustClass};
+
+    fn ns(n: u8) -> NamespaceScope {
+        NamespaceScope {
+            tenant: TenantId::from_bytes([0x91; 16]).unwrap(),
+            namespace: NamespaceId::from_bytes([n; 16]).unwrap(),
+        }
+    }
+
+    fn select(p: MetadataValueProtection, c: TrustClass) -> ProtectionRequest {
+        ProtectionRequest::Select {
+            protection: p,
+            trust_class: c,
+        }
+    }
+
+    /// A fresh credential per seed (its rows are insert-if-absent), so a namespace can be seeded again.
+    fn seed(store: &mut Stored, scope: NamespaceScope, req: ProtectionRequest) -> bool {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tag = char::from(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[n % 32]);
+        let rec = support::credential(
+            scope,
+            PrincipalId::from_bytes([0x93; 16]).unwrap(),
+            [u8::try_from(0x40 + n % 32).unwrap(); 16],
+            tag,
+        );
+        let mut t = MemTxn::new(store);
+        let ok = block_on(seed_credential_in_with(
+            &mut t,
+            &rec,
+            PolicyStripes::BED_DEFAULT,
+            req,
+        ))
+        .is_ok();
+        if ok {
+            t.commit();
+        }
+        ok
+    }
+
+    fn stored(store: &Stored, scope: &NamespaceScope) -> Option<MetadataValueProtection> {
+        let k = NamespaceSecurityProfileKey { profile_version: 1 }
+            .encode_in(scope)
+            .unwrap();
+        store.get(&k).map(|v| {
+            decode::<NamespaceSecurityProfile>(&k, v)
+                .value_protection_selection()
+                .unwrap()
+        })
+    }
+
+    #[test]
+    fn allow_a_new_namespace_is_created_with_its_selection() {
+        let mut store = Stored::new();
+        let sealed = select(
+            MetadataValueProtection::Sealed,
+            TrustClass::TrustedInfrastructure,
+        );
+        assert!(seed(&mut store, ns(1), sealed));
+        assert_eq!(
+            stored(&store, &ns(1)),
+            Some(MetadataValueProtection::Sealed)
+        );
+        // the default stays explicit none
+        assert!(seed(&mut store, ns(2), ProtectionRequest::Keep));
+        assert_eq!(stored(&store, &ns(2)), Some(MetadataValueProtection::None));
+        // a second seed of the sealed namespace with the same selection keeps it
+        assert!(seed(&mut store, ns(1), sealed));
+        assert_eq!(
+            stored(&store, &ns(1)),
+            Some(MetadataValueProtection::Sealed)
+        );
+    }
+
+    #[test]
+    fn deny_sealing_under_the_confidential_class_and_a_changed_selection() {
+        let mut store = Stored::new();
+        // SEAM-03 §3.22 row 6: value-only sealing is refused for the confidential class; nothing is written
+        assert!(!seed(
+            &mut store,
+            ns(3),
+            select(
+                MetadataValueProtection::Sealed,
+                TrustClass::ConfidentialNamespace
+            )
+        ));
+        assert!(store.is_empty());
+        // immutable: an existing none namespace is never turned sealed, and a sealed one never none
+        assert!(seed(&mut store, ns(4), ProtectionRequest::Keep));
+        let before = store.clone();
+        assert!(!seed(
+            &mut store,
+            ns(4),
+            select(
+                MetadataValueProtection::Sealed,
+                TrustClass::TrustedInfrastructure
+            )
+        ));
+        assert!(seed(
+            &mut store,
+            ns(5),
+            select(
+                MetadataValueProtection::Sealed,
+                TrustClass::TrustedInfrastructure
+            )
+        ));
+        assert!(!seed(
+            &mut store,
+            ns(5),
+            select(
+                MetadataValueProtection::None,
+                TrustClass::TrustedInfrastructure
+            )
+        ));
+        assert_eq!(stored(&store, &ns(4)), Some(MetadataValueProtection::None));
+        assert_eq!(
+            stored(&store, &ns(5)),
+            Some(MetadataValueProtection::Sealed)
+        );
+        assert!(before.iter().all(|(k, v)| store.get(k) == Some(v)));
+    }
+}
