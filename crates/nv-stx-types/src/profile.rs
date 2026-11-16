@@ -16,9 +16,9 @@ use crate::repr::ReprTag;
 mod namespace;
 pub use namespace::{
     AlgId, AlgorithmCapabilities, CapabilityId, CapabilityLevel, CapabilityRequirement,
-    ChangeClass, EncryptionDefault, IMMUTABLE_FIELDS, KeyProfileSelection, NamespaceDefaults,
-    NamespaceSecurityProfile, ProviderAdmissions, REGISTERED_CAPABILITIES, SchemaVersion,
-    TransportCapabilities, TransportCapabilityId,
+    ChangeClass, EncryptionDefault, IMMUTABLE_FIELDS, KeyProfileSelection, MetadataValueProtection,
+    NamespaceDefaults, NamespaceSecurityProfile, ProviderAdmissions, REGISTERED_CAPABILITIES,
+    SchemaVersion, TransportCapabilities, TransportCapabilityId,
 };
 mod bucket;
 pub use bucket::{

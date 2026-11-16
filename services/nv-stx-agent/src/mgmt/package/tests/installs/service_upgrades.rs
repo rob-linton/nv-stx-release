@@ -323,10 +323,11 @@ fn the_service_upgrade_routes_need_an_unrestricted_node_admin() {
 
 /// SEAM-17 §3.12 and the joint ruling. DENY, each journalling and queueing nothing: `core`, `provider` and `plugin`
 /// are 422 `validation_failed` (`MGT_FIELD_INVALID` on `artifact_kind`: they have their own routes); the other service
-/// kinds (`data-service`, `kms-service`, `management-service`, `third-party-runtime`, `profile`) are 501
+/// kinds but data-service (`kms-service`, `management-service`, `third-party-runtime`, `profile`) are 501
 /// `unsupported_feature` (`ERR_UNSUPPORTED` on `artifact_kind`); a retired or unknown kind is 422 on `artifact_kind`;
-/// `native-dependency` naming a staged provider is 422 on `staged_artifact_digest`. PRESERVE: the native dependency is
-/// then planned.
+/// `native-dependency` naming a staged provider, and `data-service` (served since storage admission PR2,
+/// `super::storage_admission`) naming a staged native dependency, are 422 on `staged_artifact_digest`. PRESERVE: the
+/// native dependency is then planned.
 #[test]
 fn other_kinds_are_refused_and_nothing_is_journalled() {
     let d = tmp("su-kinds");
@@ -352,7 +353,6 @@ fn other_kinds_are_refused_and_nothing_is_journalled() {
         ));
     }
     for k in [
-        "data-service",
         "kms-service",
         "management-service",
         "third-party-runtime",
@@ -378,6 +378,13 @@ fn other_kinds_are_refused_and_nothing_is_journalled() {
     cases.push((
         "native-dependency".to_owned(),
         provider().to_string(),
+        422,
+        "MGT_FIELD_INVALID",
+        "staged_artifact_digest",
+    ));
+    cases.push((
+        "data-service".to_owned(),
+        digest.clone(),
         422,
         "MGT_FIELD_INVALID",
         "staged_artifact_digest",
