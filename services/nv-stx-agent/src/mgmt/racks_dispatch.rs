@@ -13,6 +13,8 @@
 //!   idempotency binding (a read). CP-020 has no host methods: a nested request is a protocol violation.
 //! - **Answer.** CP-020's 200 body is the snapshot as it is (a read: no `audit_ref`, no ETag). A dispatch that never
 //!   left, or left and got no answer (nothing is changed by a read), is 503 `EXT_PROVIDER_UNAVAILABLE`.
+//! - **The stream** (`.../racks/stream`, [`STREAM_OPERATION`]) takes the same authorization ([`RacksDispatch::authorize`],
+//!   the snapshot's read action), once per connection, and then sends one dispatch per tick ([`super::racks_stream`]).
 
 use std::sync::Arc;
 
@@ -35,18 +37,36 @@ use super::cluster_dispatch::{
 use super::cluster_session::StorageScc;
 use super::cluster_session::evaluate::{self, PathTarget};
 
-/// The route's operation (the registry row's, and CP-020's `RACKS_SNAPSHOT_OPERATION`).
+/// The snapshot route's operation (the registry row's, and CP-020's `RACKS_SNAPSHOT_OPERATION`).
 pub(crate) const OPERATION: &str = "namespaces.observability.racks.read";
 
-/// The agent's side of the racks routes: CP-020's management session and storage's SCC.
+/// The stream route's operation (the registry row's, and CP-020's `RACKS_STREAM_OPERATION`;
+/// [`super::racks_stream`]).
+pub(crate) const STREAM_OPERATION: &str = "namespaces.observability.racks.stream";
+
+/// The agent's side of the racks routes: CP-020's management session and storage's SCC, and the open streams.
 pub(crate) struct RacksDispatch {
     handler: Arc<dyn RouteHandler>,
     storage: Arc<dyn StorageScc>,
+    pub(crate) streams: super::racks_stream::RacksStreams,
 }
 
 impl RacksDispatch {
     pub(crate) fn new(handler: Arc<dyn RouteHandler>, storage: Arc<dyn StorageScc>) -> Self {
-        Self { handler, storage }
+        Self {
+            handler,
+            storage,
+            streams: super::racks_stream::RacksStreams::new(
+                super::racks_stream::RacksTiming::PRODUCTION,
+            ),
+        }
+    }
+
+    /// The same, with the stream's clocks `timing` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_timing(mut self, timing: super::racks_stream::RacksTiming) -> Self {
+        self.streams = super::racks_stream::RacksStreams::new(timing);
+        self
     }
 
     /// Runs `input` for the verified `session` as request `request` (module docs); `reresolve` verifies the session
@@ -62,6 +82,26 @@ impl RacksDispatch {
         input: &RouteInput<'_>,
         request: &RequestId,
     ) -> Result<Routed, Refused> {
+        // SEAM-17 INV-MGT-34: the stream is answered by `racks_stream::open`, never as a one-shot read
+        if input.row.operation.0 != OPERATION {
+            return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
+        }
+        let outer = self.authorize(session, reresolve, input, request)?;
+        self.send(&outer, input.row.path_template)
+    }
+
+    /// The authorization half of [`Self::run`] for either racks row: the evaluate on [home tenant, path namespace],
+    /// and on its explicit ALLOW the `DispatchRequest` to send (no body). Blocking.
+    ///
+    /// # Errors
+    /// As [`Self::run`], less `EXT_PROVIDER_UNAVAILABLE` (nothing is sent).
+    pub(crate) fn authorize(
+        &self,
+        session: &VerifiedClusterSession,
+        reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
+        input: &RouteInput<'_>,
+        request: &RequestId,
+    ) -> Result<DispatchRequest, Refused> {
         let row = input.row;
         // S1.18 rerun 7 triage: every refusal before the evaluate is named (the agent's sink is fixed at INFO, so a
         // debug line never shows); no token, principal ID or object key, only the reason and the route template
@@ -74,8 +114,9 @@ impl RacksDispatch {
             );
             Refused::Code(code)
         };
-        // SEAM-17 INV-MGT-34: the snapshot is the one racks row served; another is planned (501), never a no-op
-        if row.operation.0 != OPERATION {
+        // SEAM-17 INV-MGT-34: the snapshot and the stream are the racks rows served; another is planned (501), never a
+        // no-op
+        if row.operation.0 != OPERATION && row.operation.0 != STREAM_OPERATION {
             return Err(early("operation_not_served", err::ERR_FEATURE_PLANNED));
         }
         let Audience::ClusterMgmt(cluster) = session.audience else {
@@ -159,7 +200,7 @@ impl RacksDispatch {
             },
             authority,
         };
-        let outer = DispatchRequest {
+        Ok(DispatchRequest {
             request_id: request.as_bytes().to_vec(),
             operation: row.operation.0.to_owned(),
             target_chain: vec![
@@ -183,7 +224,14 @@ impl RacksDispatch {
             principal_state_generation: permit.principal_state_generation(),
             // field 13 (S4.18 B4 step 7) states a development epoch for CP-005's dev-only destinations; CP-020 reads none
             development_epoch: 0,
-        };
+        })
+    }
+
+    /// Sends one authorized `outer` to CP-020's management session and maps its answer. Blocking.
+    ///
+    /// # Errors
+    /// `EXT_PROVIDER_UNAVAILABLE` when no answer came; CP-020's refusal code.
+    pub(crate) fn send(&self, outer: &DispatchRequest, route: &str) -> Result<Routed, Refused> {
         // CP-020 has no host methods (SEAM-16 §3.19.5): a nested request is a protocol violation, nothing is relayed
         let mut no_relay = |_: &[u8; 32], _: NestedRequest<'_>| {
             tracing::warn!("racks route: CP-020 sent a nested request; session closed");
@@ -191,12 +239,12 @@ impl RacksDispatch {
         };
         match self.handler.dispatch(
             nv_stx_mgmt_api::discovery::ProviderRole::RackTelemetry,
-            &outer,
+            outer,
             &mut no_relay,
         ) {
             Ok(r) if r.status == 200 => {
                 tracing::info!(
-                    f.route = row.path_template,
+                    f.route = route,
                     f.status = r.status,
                     f.body_len = r.body.len(),
                     "racks route: CP-020 answered"
@@ -208,7 +256,7 @@ impl RacksDispatch {
                 // a concealed deny), with the problem codes its body names
                 let (code, detail_code) = problem_codes(&r.body);
                 tracing::warn!(
-                    f.route = row.path_template,
+                    f.route = route,
                     f.status = r.status,
                     f.problem_code = code.as_str(),
                     f.detail_code = detail_code.as_str(),
@@ -223,7 +271,7 @@ impl RacksDispatch {
             // a read changes nothing: an answer that never came is the provider being unavailable
             Err(failure @ (RouteFailure::NotSent | RouteFailure::Unknown)) => {
                 tracing::warn!(
-                    f.route = row.path_template,
+                    f.route = route,
                     f.failure = if matches!(failure, RouteFailure::NotSent) {
                         "not_sent (no CP-020 management session, or the send failed)"
                     } else {
