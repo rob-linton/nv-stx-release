@@ -316,6 +316,7 @@ message AuditDetails {
     ExtPackageStagedRemoved ext_package_staged_removed = 524297;      // 0x00080009, SEAM-16 (S2.2 task 5c)
     ExtInstallationRemoved ext_installation_removed = 524298;         // 0x0008000A, SEAM-16 (S2.2 task 5d-a)
     ExtInstallationRevoked ext_installation_revoked = 524299;         // 0x0008000B, SEAM-16 (the revoke writer)
+    ExtInstallationChange ext_installation_installed = 524305;        // 0x00080011, SEAM-16 (S2.7 3e B1)
     DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
     DevOsActionReconciled dev_os_action_reconciled = 655372;          // 0x000A000C, SEAM-17 (S2.12)
@@ -884,6 +885,8 @@ message IoObjectWithdrawn {
 // nv-stx-agent in the host-journal batch of the 0x8032 InstallationRecord of that state. The installation is
 // target.resource_id. No paths, no principal-supplied text. ext.installation.disabled (S2.2 task 5b) is the same shape
 // for PATCH .../{installation_id} with desired_state disabled (the record's Staged state); generation is the kept one.
+// ext.installation.installed (S2.7 3e B1) is the same shape for a plugin create's version-5 `installed` record:
+// instance "plugin" (the record's key 2), generation 1 (a plugin has no generation chain), code empty.
 message ExtInstallationChange {
   string instance = 1;                          // 1-64 B: the hosted provider instance (a SEAM-19 HOSTABLE_PROVIDERS entry, e.g. "cp-023"); [a-z][a-z0-9-]*
   bytes artifact = 2;                           // 32 B: the SEAM-19 ArtifactDigest (sha256 of the canonical manifest)
@@ -941,6 +944,7 @@ enum InstallStateCode {
   INSTALL_STATE_CODE_FAILED = 3;
   INSTALL_STATE_CODE_REMOVED = 4;
   INSTALL_STATE_CODE_REVOKED = 5;
+  INSTALL_STATE_CODE_INSTALLED = 6;             // a plugin's release is installed (S2.7 3e B1; record state 6)
 }
 
 // The ?teardown= an installation removal was asked for (S2.2 task 5d-a): closed and append-only, 0 refused.

@@ -230,7 +230,9 @@ pub(crate) struct Values {
     /// `data-path` build accepts it (every other build: unknown key, exit 78); absent is off. It needs `drive_writers`
     /// and at least k + m pools, and the start is refused until an EC coder is installed. Slice 1 limits: a PUT is
     /// erasure-coded only when its body is at most k x 4 MiB (the engine record size; 16 MiB at 4+2) and cuts into
-    /// exactly k records; larger bodies, multipart parts and early-answered PUTs are written plain.
+    /// exactly k records; larger bodies, multipart parts and early-answered PUTs are written plain. S4.12 D1: when a
+    /// pool's placement gate refuses the namespace and fewer than k + m (but at least m + 2) pools take its writes, a
+    /// PUT is coded k' + m with k' = n - m (no key: the layout's m is kept).
     #[cfg(feature = "data-path")]
     #[serde(default)]
     ec_layout: Option<String>,
