@@ -1,0 +1,478 @@
+//! `LbAdapter::append_meter_checkpoint` (C2 method 7; S4.20 slice 1), both halves, through `serve_meta`, with the
+//! sealed `MeterFixture` acceptance facts and a test `MeterLog` that runs the real `MeterAppend::run` over CP-019's
+//! in-memory authority (the bucket-admin double; never integration evidence, INV-MD-46).
+//!
+//! - ALLOW: lb node 0x4C, assigned to namespace 0x22 and recorded as producer 0x4D at index 0, appends a two-part
+//!   checkpoint: `Committed` at order 1, two `metering.evidence` rows on partition 0.
+//! - DUPLICATE: the same body again answers `Duplicate` at order 1 and writes nothing.
+//! - DENY, each `BIL_EVIDENCE_REJECTED` with nothing written and (before the log) no append: an unassigned namespace
+//!   and another member's namespace (byte-identical answers), a kind other than LbRelay, another producer ID, an index
+//!   with no producer or another producer's, a peer that is not nv-stx-lb; a part whose header differs (refused by the
+//!   transaction, nothing written).
+//! - DENY: an oversized or malformed body is `ERR_MALFORMED_MESSAGE`; an adapter without meter ports answers
+//!   `ERR_FEATURE_DISABLED` before reading the body, and says it serves no meter.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use super::*;
+use crate::bucket_admin::tests::{Mem, commit, scope};
+use crate::lb_adapter::{AdapterPorts, ServeMetaError, method};
+use crate::test_doubles::{FixtureParts, LbAdapterFixture, MemPolicyStore, MeterFixture};
+use nv_stx_billing::evidence::{self, Body, CounterCheckpoint, MeteringEvidence, SeriesDelta};
+use nv_stx_metadata::authority::{OutboxEventKey, PolicyStripeKey, Record, RecordKey, StripeScope};
+use nv_stx_metadata::families::validate_key;
+use nv_stx_metadata::lb_adapter::wire::{
+    decode_append_meter_checkpoint_answer, encode_append_meter_checkpoint,
+};
+use nv_stx_metadata::outbox::EventClass;
+use nv_stx_metadata::records::outbox::{OutboxEvent, event_type};
+use nv_stx_metadata::records::publication::PolicyStripe;
+use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
+use nv_stx_types::id::{ClusterId, TenantId};
+
+const NS: u8 = 0x22;
+const EPOCH: u64 = (5 << 32) | 0x1234_ABCD;
+const NOW_MS: i64 = 1_800_000_000_000;
+
+fn node(b: u8) -> NodeId {
+    NodeId::from_bytes([b; 16]).unwrap()
+}
+
+fn ns(n: u8) -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes([1; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([n; 16]).unwrap(),
+    }
+}
+
+fn producer(b: u8) -> ProducerId {
+    ProducerId::from_bytes([b; 16]).unwrap()
+}
+
+fn lb(b: u8) -> ServiceInstanceRef {
+    ServiceInstanceRef {
+        node: node(b),
+        role: ServiceRole::Lb,
+    }
+}
+
+/// The test's `MeterLog`: storage's half (a CommitId per call, an OutboxEventId per part) over the in-memory store.
+struct MemLog {
+    mem: Mem,
+    calls: AtomicUsize,
+    salt: AtomicU8,
+}
+
+impl MeterLog for MemLog {
+    fn append(&self, append: MeterAppend) -> MeterFuture<'_> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let salt = self.salt.fetch_add(1, Ordering::SeqCst);
+            let events: Vec<OutboxEventId> = (0..append.parts())
+                .map(|i| {
+                    let mut b = [0x0E; 16];
+                    b[0] = salt;
+                    b[1] = u8::try_from(i).unwrap();
+                    OutboxEventId::from_bytes(b).unwrap()
+                })
+                .collect();
+            append
+                .run(&self.mem, commit(0x60 + salt), &events, NOW_MS)
+                .await
+        })
+    }
+}
+
+/// NsPolicy stripe 0 of namespace `n` at generation 4, as CP-019 writes it.
+fn plant_stripe(mem: &Mem, n: u8) {
+    let s = scope(n, 1, None);
+    let key = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    }
+    .encode(&s)
+    .unwrap();
+    let header = ValueHeader {
+        domain: <PolicyStripe as Record>::DOMAIN,
+        family: <PolicyStripe as Record>::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: <PolicyStripe as Record>::SCHEMA_ID,
+        schema_version: <PolicyStripe as Record>::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: *s.tenant_id().unwrap().as_bytes(),
+        owner_namespace: *s.namespace_id().unwrap().as_bytes(),
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let mut body = Vec::new();
+    PolicyStripe {
+        policy_generation: 4,
+    }
+    .encode_body(&mut body)
+    .unwrap();
+    let (kh, _) = validate_key(&key).unwrap();
+    mem.insert_value(key, encode_value(&kh, &header, &body).unwrap());
+}
+
+/// lb 0x4C is assigned to 0x22 (producer 0x4D at index 0, producer 0x4F at index 7); lb 0x4B is assigned to 0x23
+/// (the "foreign" namespace for 0x4C); 0x24 is assigned to nobody.
+fn acceptance() -> MeterFixture {
+    MeterFixture::for_test(
+        vec![(node(0x4C), ns(NS)), (node(0x4B), ns(0x23))],
+        vec![
+            (node(0x4C), 0, producer(0x4D)),
+            (node(0x4C), 7, producer(0x4F)),
+            (node(0x4B), 0, producer(0x4E)),
+        ],
+    )
+}
+
+fn fixture() -> LbAdapterFixture {
+    LbAdapterFixture::for_test(FixtureParts {
+        endpoints: vec![],
+        assignments: vec![],
+        credentials: vec![],
+        now_ms: 1_800_000_000_000,
+        ring_key: zeroize::Zeroizing::new([0x6B; 32]),
+        principal_mirrors: vec![],
+        principal_facts: vec![],
+        tenant_mirrors: vec![],
+        namespace_owners: vec![],
+        namespace_authorities: vec![],
+        token_root: vec![],
+        token_root_active: None,
+        cluster: ClusterId::from_bytes([0xC1; 16]).unwrap(),
+        holders: vec![],
+    })
+    .unwrap()
+}
+
+type Fx<'a> = LbAdapter<
+    &'a LbAdapterFixture,
+    &'a LbAdapterFixture,
+    MemPolicyStore,
+    &'a LbAdapterFixture,
+    &'a LbAdapterFixture,
+    &'a LbAdapterFixture,
+    &'a LbAdapterFixture,
+    &'a LbAdapterFixture,
+>;
+
+fn bare(fx: &LbAdapterFixture) -> Fx<'_> {
+    LbAdapter::new(AdapterPorts {
+        endpoints: fx,
+        assignments: fx,
+        store: MemPolicyStore::default(),
+        guards: fx,
+        opener: fx,
+        clock: fx,
+        ring: fx,
+        holders: fx,
+        cluster: fx.cluster(),
+    })
+}
+
+/// An adapter with meter ports over a fresh store (both namespaces' stripe 0 planted), and its log.
+fn metered(fx: &LbAdapterFixture) -> (Fx<'_>, Arc<MemLog>) {
+    let mem = Mem::default();
+    plant_stripe(&mem, NS);
+    plant_stripe(&mem, 0x23);
+    let log = Arc::new(MemLog {
+        mem,
+        calls: AtomicUsize::new(0),
+        salt: AtomicU8::new(1),
+    });
+    let a = bare(fx).with_meter(MeterPorts {
+        log: log.clone(),
+        accept: Arc::new(acceptance()),
+    });
+    (a, log)
+}
+
+fn part(who: u8, index: u32, seq: u64, at: u32, of: u32) -> Vec<u8> {
+    evidence::encode(&MeteringEvidence {
+        schema_version: evidence::SCHEMA_VERSION,
+        body: Some(Body::Counter(CounterCheckpoint {
+            producer_id: vec![who; 16],
+            producer_kind: 1,
+            producer_index: index,
+            boot_epoch: EPOCH,
+            seq,
+            interval_start_ms: NOW_MS - 60_000,
+            interval_end_ms: NOW_MS,
+            monotonic_elapsed_ms: 60_000,
+            time_quality: 3,
+            r#final: false,
+            part: at,
+            parts: of,
+            topology_generation: 0,
+            series: vec![SeriesDelta {
+                bucket_id: vec![0x33; 16],
+                principal_id: vec![0x50; 16],
+                principal_kind: 1,
+                binding_id: Vec::new(),
+                binding_generation: 0,
+                meter_ordinal: 0x10,
+                delta: 3,
+                cumulative: 3,
+            }],
+        })),
+    })
+    .unwrap()
+}
+
+fn request(n: u8, who: u8, index: u16, parts: Vec<Vec<u8>>) -> AppendMeterCheckpoint {
+    AppendMeterCheckpoint {
+        namespace: NamespaceId::from_bytes([n; 16]).unwrap(),
+        producer_id: producer(who),
+        producer_kind: 1,
+        producer_index: index,
+        boot_epoch: EPOCH,
+        seq: 9,
+        parts,
+    }
+}
+
+/// The conforming two-part checkpoint of producer 0x4D at index 0 for namespace `n`.
+fn body(n: u8) -> Vec<u8> {
+    encode_append_meter_checkpoint(&request(
+        n,
+        0x4D,
+        0,
+        vec![part(0x4D, 0, 9, 0, 2), part(0x4D, 0, 9, 1, 2)],
+    ))
+    .unwrap()
+}
+
+fn serve(a: &Fx<'_>, peer: &ServiceInstanceRef, body: &[u8]) -> Result<Vec<u8>, NvStxError> {
+    crate::bucket_admin::tests::block_on(a.serve_meta(peer, method::APPEND_METER_CHECKPOINT, body))
+        .map(|z| z.to_vec())
+        .map_err(|e| match e {
+            ServeMetaError::Failed(e) => e,
+            ServeMetaError::MethodUnsupported => panic!("method 7 is a C2 method"),
+        })
+}
+
+fn answer(bytes: &[u8]) -> AppendMeterCheckpointResult {
+    decode_append_meter_checkpoint_answer(bytes).unwrap()
+}
+
+#[test]
+fn s420_allow_an_assigned_lb_appends_and_a_resend_is_a_duplicate() {
+    let fx = fixture();
+    let (a, log) = metered(&fx);
+    assert!(a.serves_meter());
+    assert_eq!(
+        answer(&serve(&a, &lb(0x4C), &body(NS)).unwrap()),
+        AppendMeterCheckpointResult::Committed { commit_order: 1 }
+    );
+    // the two parts, as sent, on partition 0 of the namespace, class metering.evidence
+    let s = scope(NS, 1, None);
+    for (i, order) in [(0u8, 1u64), (1, 2)] {
+        let mut id = [0x0E; 16];
+        id[0] = 1;
+        id[1] = i;
+        let ev = log
+            .mem
+            .get::<OutboxEvent>(
+                &s,
+                &OutboxEventKey {
+                    partition: 0,
+                    commit_order: order,
+                    event: OutboxEventId::from_bytes(id).unwrap(),
+                },
+            )
+            .unwrap()
+            .record;
+        assert_eq!(ev.r#type, event_type(EventClass::MeteringEvidence));
+        assert_eq!(ev.data, part(0x4D, 0, 9, u32::from(i), 2));
+    }
+    let before = log.mem.snapshot();
+    assert_eq!(
+        answer(&serve(&a, &lb(0x4C), &body(NS)).unwrap()),
+        AppendMeterCheckpointResult::Duplicate { commit_order: 1 }
+    );
+    assert_eq!(log.mem.snapshot(), before, "a duplicate writes nothing");
+    // index 7's own producer is accepted too
+    let seven = encode_append_meter_checkpoint(&AppendMeterCheckpoint {
+        seq: 10,
+        ..request(NS, 0x4F, 7, vec![part(0x4F, 7, 10, 0, 1)])
+    })
+    .unwrap();
+    assert_eq!(
+        answer(&serve(&a, &lb(0x4C), &seven).unwrap()),
+        AppendMeterCheckpointResult::Committed { commit_order: 3 }
+    );
+}
+
+#[test]
+fn s420_deny_unassigned_and_foreign_namespaces_answer_byte_identically() {
+    let fx = fixture();
+    let (a, log) = metered(&fx);
+    let before = log.mem.snapshot();
+    // 0x23 is lb 0x4B's (foreign to 0x4C); 0x24 is nobody's
+    let foreign = serve(&a, &lb(0x4C), &body(0x23)).unwrap_err();
+    let unassigned = serve(&a, &lb(0x4C), &body(0x24)).unwrap_err();
+    assert_eq!(foreign.code(), bil::BIL_EVIDENCE_REJECTED);
+    assert_eq!(format!("{foreign:?}"), format!("{unassigned:?}"));
+    assert_eq!(foreign.to_string(), unassigned.to_string());
+    assert_eq!(
+        log.calls.load(Ordering::SeqCst),
+        0,
+        "refused before the log"
+    );
+    assert_eq!(log.mem.snapshot(), before);
+    // PRESERVE: the foreign namespace's own member is accepted
+    let theirs =
+        encode_append_meter_checkpoint(&request(0x23, 0x4E, 0, vec![part(0x4E, 0, 9, 0, 1)]))
+            .unwrap();
+    assert_eq!(
+        answer(&serve(&a, &lb(0x4B), &theirs).unwrap()),
+        AppendMeterCheckpointResult::Committed { commit_order: 1 }
+    );
+}
+
+#[test]
+fn s420_deny_a_producer_that_is_not_the_peers_and_a_non_lb_peer() {
+    let fx = fixture();
+    let (a, log) = metered(&fx);
+    let deny: Vec<(&str, ServiceInstanceRef, Vec<u8>)> = vec![
+        (
+            "an index with no producer",
+            lb(0x4C),
+            encode_append_meter_checkpoint(&request(NS, 0x4D, 1, vec![part(0x4D, 1, 9, 0, 1)]))
+                .unwrap(),
+        ),
+        (
+            "another producer's index",
+            lb(0x4C),
+            encode_append_meter_checkpoint(&request(NS, 0x4D, 7, vec![part(0x4D, 7, 9, 0, 1)]))
+                .unwrap(),
+        ),
+        (
+            "another lb's producer id at the peer's index",
+            lb(0x4C),
+            encode_append_meter_checkpoint(&request(NS, 0x4E, 0, vec![part(0x4E, 0, 9, 0, 1)]))
+                .unwrap(),
+        ),
+        (
+            "a storage peer on the lb's node",
+            ServiceInstanceRef {
+                node: node(0x4C),
+                role: ServiceRole::Storage,
+            },
+            body(NS),
+        ),
+    ];
+    for (what, peer, b) in deny {
+        assert_eq!(
+            serve(&a, &peer, &b).unwrap_err().code(),
+            bil::BIL_EVIDENCE_REJECTED,
+            "{what}"
+        );
+    }
+    // a kind other than LbRelay: the writer refuses it, so the kind byte of a conforming body is changed (field 3
+    // follows the two 18-byte ID fields)
+    let mut kind = body(NS);
+    assert_eq!(&kind[36..38], &[0x18, 0x01]);
+    kind[37] = 0x02;
+    assert_eq!(
+        serve(&a, &lb(0x4C), &kind).unwrap_err().code(),
+        bil::BIL_EVIDENCE_REJECTED
+    );
+    assert_eq!(
+        log.calls.load(Ordering::SeqCst),
+        0,
+        "refused before the log"
+    );
+}
+
+#[test]
+fn s420_deny_a_part_header_mismatch_writes_nothing() {
+    let fx = fixture();
+    let (a, log) = metered(&fx);
+    let before = log.mem.snapshot();
+    for p in [
+        part(0x4D, 0, 8, 0, 1), // another seq
+        part(0x4E, 0, 9, 0, 1), // another producer
+        part(0x4D, 7, 9, 0, 1), // another index
+        part(0x4D, 0, 9, 0, 2), // another part count
+        vec![0x08, 0x01],       // not a counter checkpoint
+    ] {
+        let b = encode_append_meter_checkpoint(&request(NS, 0x4D, 0, vec![p])).unwrap();
+        assert_eq!(
+            serve(&a, &lb(0x4C), &b).unwrap_err().code(),
+            bil::BIL_EVIDENCE_REJECTED
+        );
+    }
+    assert_eq!(log.mem.snapshot(), before);
+}
+
+/// Appends field 7 entries (`parts`) to an encoded request: a repeated field may be continued at the end.
+fn with_parts(mut b: Vec<u8>, extra: &[Vec<u8>]) -> Vec<u8> {
+    for p in extra {
+        b.push(0x3A);
+        let mut n = p.len();
+        while n >= 0x80 {
+            b.push(u8::try_from(n & 0x7F).unwrap() | 0x80);
+            n >>= 7;
+        }
+        b.push(u8::try_from(n).unwrap());
+        b.extend_from_slice(p);
+    }
+    b
+}
+
+#[test]
+fn s420_deny_oversize_and_malformed_bodies() {
+    let fx = fixture();
+    let (a, log) = metered(&fx);
+    let one = body(NS);
+    let deny: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "53 parts",
+            with_parts(one.clone(), &vec![vec![0x08, 0x01]; 51]),
+        ),
+        (
+            "a part of 16 KiB + 1",
+            with_parts(one.clone(), &[vec![0xAB; 16 * 1024 + 1]]),
+        ),
+        ("not protobuf", vec![0xFF; 8]),
+        (
+            "no part",
+            encode_append_meter_checkpoint(&request(NS, 0x4D, 0, Vec::new())).unwrap(),
+        ),
+    ];
+    for (what, b) in deny {
+        assert_eq!(
+            serve(&a, &lb(0x4C), &b).unwrap_err().code(),
+            err::ERR_MALFORMED_MESSAGE,
+            "{what}"
+        );
+    }
+    // only the empty checkpoint passes the acceptance rule and reaches the log, which refuses it before any write
+    assert!(log.calls.load(Ordering::SeqCst) <= 1);
+    assert_eq!(log.mem.begins(), 0);
+}
+
+#[test]
+fn s420_deny_no_meter_ports_is_feature_disabled_before_the_body() {
+    let fx = fixture();
+    let a = bare(&fx);
+    assert!(!a.serves_meter());
+    for b in [body(NS), vec![0xFF; 4]] {
+        assert_eq!(
+            serve(&a, &lb(0x4C), &b).unwrap_err().code(),
+            err::ERR_FEATURE_DISABLED
+        );
+    }
+}

@@ -704,13 +704,13 @@ struct Window {
     copy_repair: Option<Arc<CopyRepair>>,
 }
 
-/// S4.12b R1e (XO MAJOR, 16 November 2026): the host's parity scrub of stripe `stripe` of the object `(bucket, key)`.
-/// The stripe's descriptor and member entries are read in one read-only transaction of `md` under the maintenance
-/// `scope` (SEAM-03 §3.7b serves snapshots to `ObjectIo` scopes only), rolled back before any record read; then every
-/// parity member on a pool the kernel's READ `scopes` of the context `ctx` (lent for its namespace only) reach is read
-/// whole and checked against its descriptor, and an unreadable one is re-encoded from the stripe's data and offered to
-/// `queue`, as a GET's rebuild offers it (R1b). Returns the parity member indexes found unreadable; `None` when the
-/// stripe does not check out (warned).
+/// S4.12b R1e (XO MAJOR, 16 November 2026; R1e-2, data members too): the host's scrub of stripe `stripe` of the object
+/// `(bucket, key)`. The stripe's descriptor and member entries are read in one read-only transaction of `md` under the
+/// maintenance `scope` (SEAM-03 §3.7b serves snapshots to `ObjectIo` scopes only), rolled back before any record read;
+/// then every member, data and parity, on a pool the kernel's READ `scopes` of the context `ctx` (lent for its
+/// namespace only) reach is read whole and checked against its descriptor, and an unreadable one is rebuilt or
+/// re-encoded from the stripe and offered to `queue`, as a GET's rebuild offers it (R1a, R1b). Returns the member
+/// indexes found unreadable; `None` when the stripe does not check out (warned).
 ///
 /// # Errors
 /// `IO_INTEGRITY_FAILURE` for a stripe of another namespace or with fewer than `k` usable members; metadata failures.
@@ -727,6 +727,7 @@ pub async fn scrub_stripe<A: MetadataAuthority, S: EncodedStore>(
     bucket: nv_stx_types::id::BucketId,
     key: &nv_stx_types::name::ObjectKey,
     stripe: nv_stx_types::id::EcGroupId,
+    auth: Option<&dyn super::stripe_auth::DescriptorAuth>,
 ) -> Result<Option<Vec<usize>>, NvStxError> {
     let mut txn = md
         .begin(
@@ -741,6 +742,7 @@ pub async fn scrub_stripe<A: MetadataAuthority, S: EncodedStore>(
         bucket,
         key,
         *stripe.as_bytes(),
+        auth,
     )
     .await;
     // read-only: nothing was locked or written
@@ -1491,6 +1493,10 @@ pub struct GetEngine<M> {
     /// WP-M0-20 4c slice 2b: the record opener the host injected ([`GetEngine::set_record_opener`]); without one an
     /// encrypted record's representation is refused (`ERR_UNSUPPORTED`), never read as raw.
     opener: std::sync::OnceLock<Arc<dyn RecordOpener>>,
+    /// S4.12b C2: the manifest-auth authenticator a sealed stripe's descriptor tag is checked with
+    /// ([`GetEngine::set_descriptor_auth`]); without one a sealed stripe is refused, never read unauthenticated.
+    #[cfg(feature = "ec-provisional")]
+    descriptor_auth: std::sync::OnceLock<Arc<dyn super::stripe_auth::DescriptorAuth>>,
 }
 
 impl<M> std::fmt::Debug for GetEngine<M> {
@@ -1695,6 +1701,8 @@ impl<M: SnapshotSource> GetEngine<M> {
             #[cfg(feature = "ec-provisional")]
             repair: std::sync::OnceLock::new(),
             opener: std::sync::OnceLock::new(),
+            #[cfg(feature = "ec-provisional")]
+            descriptor_auth: std::sync::OnceLock::new(),
         }
     }
 
@@ -1709,6 +1717,13 @@ impl<M: SnapshotSource> GetEngine<M> {
     /// whether this call set it.
     pub fn set_parity_coder(&self, coder: Arc<dyn super::ec::ParityCoder>) -> bool {
         self.coder.set(coder).is_ok()
+    }
+
+    /// S4.12b C2: injects the manifest-auth authenticator every GET checks a sealed stripe's descriptor tag with. Set
+    /// once; whether this call set it.
+    #[cfg(feature = "ec-provisional")]
+    pub fn set_descriptor_auth(&self, auth: Arc<dyn super::stripe_auth::DescriptorAuth>) -> bool {
+        self.descriptor_auth.set(auth).is_ok()
     }
 
     /// WP-M0-20 4c slice 2b: injects the opener every GET of an encrypted bucket's records opens them with (storage's
@@ -1956,7 +1971,8 @@ impl<M: SnapshotSource> GetEngine<M> {
             session.ended = true;
             return Ok(session);
         }
-        let opener = self.opener.get().cloned();
+        // S4.12b C3: borrowed, so a GET of unencrypted records clones no opener (cloned per sealed window only)
+        let opener = self.opener.get();
         // S4.12b R1c: the host's repair queue, with the object the GET's copies belong to
         #[cfg(feature = "ec-provisional")]
         let copy_repair = self.repair.get().map(|q| {
@@ -1975,7 +1991,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             .map(|(((p, store_scope), degraded), alternates)| {
                 // planning marks a record sealed only when the engine holds an opener (`expected_from_directory`)
                 let opener = if p.sealed {
-                    Some(opener.clone().ok_or(GetError::Internal)?)
+                    Some(Arc::clone(opener.ok_or(GetError::Internal)?))
                 } else {
                     None
                 };
@@ -2488,7 +2504,8 @@ impl<M: SnapshotSource> GetEngine<M> {
             return Err(GetError::Internal);
         }
         #[cfg(feature = "ec-provisional")]
-        let mut stripes = ec::StripeCache::default();
+        // S4.12b C3: borrowed from the engine, so a plan clones no authenticator
+        let mut stripes = ec::StripeCache::new(self.descriptor_auth.get().map(|a| &**a));
         for ((leaf, a, b, record), entry) in touched.into_iter().zip(entries) {
             let at_leaf = |e| reported(e, generation, Some(&leaf.record_id));
             let entry = entry

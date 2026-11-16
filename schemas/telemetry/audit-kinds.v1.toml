@@ -511,6 +511,25 @@ details_schema = "audit-event.v1.proto#ExtBindingConfigUpdated"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1083 (audit before acknowledgment); PCFG §4 L91 (configuration persists with its audit); SEAM-17 §3.16.6 step 10"
 
+# `installed` (S2.7 3e B1; nv-stx3's SEAM-18 allocation of 16 November 2026; 0x0008000C-0x00080010 are held by other
+# slices): the plugin form of POST /v1/system/plugin-installations journalled a plugin installation's 0x8032 version-5
+# `installed` record (state 6, InstallStateCode INSTALLED), in the same host-journal batch as that record and its
+# plugin_installation operation (A1, J1; no 201 before the batch is durable, INV-TEL-02). A plugin is never activated,
+# so its create never reuses `ext.installation.activating`, which stays the provider create's. `action` 73 =
+# `system.plugin_installations.create` (the create row's audit_code); the actor is the caller (the node.admin
+# principal); the target is the installation (resource_kind "plugin_installation", resource_id its 16-byte ID); claim
+# class RuntimeObserved. Details: ExtInstallationChange, as `activating`, with instance "plugin" (the record's key 2),
+# the artifact digest, generation 1 and no code. A refused create (4xx) writes no event; a refused InstallRelease is
+# `ext.installation.failed`.
+[[kind]]
+code           = 0x00080011
+name           = "ext.installation.installed"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtInstallationChange"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MKT §8 L269 (package lifecycle audited); SEAM-19 §3.17 (installation records)"
+
 # Management sessions (WP-D0-11 (S1.11), XO order of 7 November 2026; SEAM-14 §3.21's requested names, registered
 # code-first): the J1 records of a node management session issued by a password login (`POST /v1/auth/sessions`) and
 # revoked by its logout (`DELETE /v1/auth/sessions/current`), written by the agent before the answer. `action` is the

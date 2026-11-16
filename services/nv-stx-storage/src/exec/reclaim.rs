@@ -44,6 +44,7 @@ use nv_stx_object_io::pipeline::reclaim::{
 use nv_stx_object_io::pipeline::repair::{
     Marked, RepairQueue, Repaired, mark_under_protected, repair_copy, repair_member,
 };
+use nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{CommitId, CommitKind};
 
@@ -229,7 +230,8 @@ pub(crate) struct ReclaimRun {
     /// S4.12b R1a: lost erasure-coded data members (R1b: and parity members; R1c: and copies of copied records)
     /// rewritten and switched to their new copies.
     pub(crate) repaired_members: usize,
-    /// S4.12b R1e: parity members the scrub found unreadable (each offered for repair, repaired by a later pass).
+    /// S4.12b R1e: stripe members, data and parity (R1e-2), the scrub found unreadable (each offered for repair,
+    /// repaired by a later pass).
     pub(crate) scrub_bad: usize,
     /// S4.12b R1d: queued lost members whose pool is not open (a lost pool, no spare): reported under-protected
     /// (`nvstx_storage_underprotected_stripes`), never repaired onto another member's pool.
@@ -237,6 +239,8 @@ pub(crate) struct ReclaimRun {
     /// S4.12b R1d-2: of those, members whose stripe now has more members lost than parity (it can no longer be
     /// rebuilt; logged at ERROR).
     pub(crate) unrecoverable: usize,
+    /// S3.4 (SEAM-21 F7): expired quota reservations released (an abandoned PUT's bytes no longer counted).
+    pub(crate) quota_released: usize,
 }
 
 /// The namespaces CP-017's consumer and sweep visit, and the staging leases of the requests in flight.
@@ -273,12 +277,41 @@ pub(crate) struct Reclaimer {
     /// S4.12b R1e: the engine's parity coder ([`Reclaimer::set_parity_coder`]); with the repair queue, each pass scrubs
     /// the parity of the stripes its sample names.
     coder: std::sync::OnceLock<Arc<dyn ParityCoder>>,
+    /// S4.12b C2 with the R1 fold: the engine's manifest-auth authenticator ([`Reclaimer::set_descriptor_auth`]); the
+    /// scrub checks a sealed stripe's descriptor tag with it, and without it a sealed stripe's scrub is refused.
+    descriptor_auth: std::sync::OnceLock<Arc<dyn DescriptorAuth>>,
     /// S4.12b R1e (XO M1): each allocation's scrub cursor, where its next pass's sample starts (object-io
     /// `scrub_window`); in memory, so a restart starts every allocation again from its first record.
     scrub_cursor: Mutex<HashMap<[u8; 16], usize>>,
     /// S4.12b M3 (XO ruling option A): the kernel's scrub mint and the namespaces with pools it seeds
     /// ([`Reclaimer::set_scrub_mint`]), so a namespace no request has noted is scrubbed too.
     scrub_mint: std::sync::OnceLock<Box<dyn ScrubMint>>,
+    /// S1.19 B5-11: the torn tails the start scans found ([`Reclaimer::note_torn`]), each waiting for a pass that holds
+    /// its namespace's RECLAIM scope ([`Reclaimer::seal_torn`]).
+    torn: Mutex<Vec<TornTail>>,
+}
+
+/// S1.19 B5-11 (SEAM-04 §3.19 step 3): a torn tail the start's scan found in `segment` of `allocation` at `offset`, of
+/// namespace `ns`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TornTail {
+    pub(crate) ns: ([u8; 16], [u8; 16]),
+    pub(crate) allocation: [u8; 16],
+    pub(crate) segment: [u8; 16],
+    pub(crate) offset: u64,
+}
+
+/// What one [`Reclaimer::seal_torn`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TornRun {
+    /// Torn tails truncated and sealed by this pass.
+    pub(crate) sealed: usize,
+    /// Torn offsets a RecordDirectory entry references: corruption, alarmed, bytes kept, segment held.
+    pub(crate) referenced: usize,
+    /// Seals CP-014 refused (the bytes before the cut do not end there, another owner): alarmed, kept, held.
+    pub(crate) refused: usize,
+    /// Tails left for a later pass (no request has noted the namespace yet, or a read failed).
+    pub(crate) waiting: usize,
 }
 
 /// One namespace's scrub authority for one pass: the kernel's scrub context and the capability its store scopes name.
@@ -328,8 +361,10 @@ impl Reclaimer {
             compaction: Mutex::new(AllocationPlanners::new(CompactionPolicy::default())),
             repair: std::sync::OnceLock::new(),
             coder: std::sync::OnceLock::new(),
+            descriptor_auth: std::sync::OnceLock::new(),
             scrub_cursor: Mutex::new(HashMap::new()),
             scrub_mint: std::sync::OnceLock::new(),
+            torn: Mutex::new(Vec::new()),
         }
     }
 
@@ -348,6 +383,12 @@ impl Reclaimer {
     /// this call set it.
     pub(crate) fn set_parity_coder(&self, coder: Arc<dyn ParityCoder>) -> bool {
         self.coder.set(coder).is_ok()
+    }
+
+    /// S4.12b C2 with the R1 fold: the authenticator the scrub checks a sealed stripe's descriptor with (the engine's,
+    /// `GetEngine::set_descriptor_auth`). Set once; whether this call set it.
+    pub(crate) fn set_descriptor_auth(&self, auth: Arc<dyn DescriptorAuth>) -> bool {
+        self.descriptor_auth.set(auth).is_ok()
     }
 
     /// Puts every allocation's planner under compaction policy `policy`, each bucket full (tests).
@@ -395,6 +436,141 @@ impl Reclaimer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(ns)
+    }
+
+    /// S1.19 B5-11: a torn tail the start's scan found ([`Self::seal_torn`] seals it, or alarms). Once per tail.
+    pub(crate) fn note_torn(&self, tail: TornTail) {
+        let mut torn = self
+            .torn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !torn.contains(&tail) {
+            torn.push(tail);
+        }
+    }
+
+    /// S1.19 B5-11 (SEAM-04 §3.19 step 3, XO ruling option (a) of 16 November 2026): each torn tail the start found is
+    /// truncated and sealed at its cut, only when no RecordDirectory entry references the torn offset (object-io
+    /// `torn_tail_referenced`, keyed by the torn record's unverified ID). When one does, it is corruption: an ERROR
+    /// alarm, the bytes kept, the segment held (never reclaimed by this process). Each needs the RECLAIM store scope
+    /// and the metadata scope of a context a request of its namespace noted ([`Self::note`]; a scrub context never
+    /// carries RECLAIM), so a tail waits for the first pass after its namespace's first request. A torn record whose ID
+    /// bytes are gone (the cut inside its first 96 bytes) is looked up by nothing and sealed: by SEAM-04 INV-PF-43 a
+    /// referenced record was synced whole before its receipt, so a shorter file at its offset is filesystem damage,
+    /// not a torn write.
+    pub(crate) async fn seal_torn<M: MetadataAuthority, S: crate::drives::TornTails>(
+        &self,
+        md: &M,
+        store: &S,
+        scopes_of: impl Fn(&RequestContext, [u8; 16]) -> Vec<(StoreScope, StoreScope)>,
+    ) -> TornRun {
+        use nv_stx_encoded_store::store::StoreOps;
+        let mut run = TornRun::default();
+        let pending = std::mem::take(
+            &mut *self
+                .torn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if pending.is_empty() {
+            return run;
+        }
+        let spaces: HashMap<NamespaceKey, Space> = match self.inner.lock() {
+            Ok(inner) => inner.namespaces.clone(),
+            Err(_) => HashMap::new(),
+        };
+        let mut keep = Vec::new();
+        for t in pending {
+            let seg: String = t.segment.iter().map(|b| format!("{b:02x}")).collect();
+            let pair = spaces.get(&t.ns).and_then(|s| {
+                scopes_of(&s.ctx, s.capability)
+                    .into_iter()
+                    .find(|(_, rc)| {
+                        *rc.allocation.as_bytes() == t.allocation
+                            && rc.ops.contains(StoreOps::RECLAIM)
+                    })
+                    .map(|p| (s, p))
+            });
+            let Some((space, (read, rc))) = pair else {
+                run.waiting += 1;
+                keep.push(t);
+                continue;
+            };
+            let referenced = match store.torn_record_id(&read, &t.segment, t.offset) {
+                Ok(Some(record)) => {
+                    let scope = MetadataScope::for_maintenance(
+                        &space.ctx,
+                        Deadline::after(Instant::now(), STEP_DEADLINE),
+                    );
+                    match nv_stx_object_io::pipeline::reclaim::torn_tail_referenced(
+                        md,
+                        &scope,
+                        record,
+                        t.allocation,
+                        t.segment,
+                        t.offset,
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            tracing::warn!(segment = %seg, offset = t.offset, code = %e.code(), "exec: a torn tail's RecordDirectory check was not read; retried next pass");
+                            run.waiting += 1;
+                            keep.push(t);
+                            continue;
+                        }
+                    }
+                }
+                Ok(None) => false,
+                Err(e) => {
+                    tracing::warn!(segment = %seg, offset = t.offset, code = %e.code(), "exec: a torn tail's record ID was not read; retried next pass");
+                    run.waiting += 1;
+                    keep.push(t);
+                    continue;
+                }
+            };
+            if referenced {
+                run.referenced += 1;
+                self.hold([t.segment]);
+                tracing::error!(
+                    segment = %seg,
+                    offset = t.offset,
+                    "exec: CORRUPTION: a RecordDirectory entry references the torn tail's offset (an answered record is \
+                     not whole on disk); not truncated, the bytes are kept and the segment is never reclaimed"
+                );
+                continue;
+            }
+            match store.seal_torn_tail(&rc, &t.segment, t.offset) {
+                Ok(now) => {
+                    run.sealed += usize::from(now);
+                    tracing::warn!(
+                        segment = %seg,
+                        cut = t.offset,
+                        sealed_now = now,
+                        "exec: a torn tail (an incomplete write, never answered) was truncated at its last complete \
+                         record and the segment sealed there (SEAM-04 §3.19 step 3)"
+                    );
+                }
+                Err(e) => {
+                    run.refused += 1;
+                    self.hold([t.segment]);
+                    tracing::error!(
+                        segment = %seg,
+                        offset = t.offset,
+                        code = %e.code(),
+                        "exec: a torn tail's truncate-and-seal was refused; the bytes are kept and the segment is never \
+                         reclaimed"
+                    );
+                }
+            }
+        }
+        if !keep.is_empty() {
+            self.torn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(keep);
+        }
+        run
     }
 
     /// (PR-2) The leases of the PUTs and UploadParts in flight: each holds its own from before its first record until
@@ -512,6 +688,12 @@ impl Reclaimer {
         let now_ns = super::route_put::COMMIT_CLOCK.latest();
         for space in &spaces {
             run.trimmed += self.trim(md, &space.ctx, now_ns).await;
+        }
+        // S3.4 (SEAM-21 F7; Rob q134: no operator): each noted namespace's expired quota reservations, a killed or
+        // crashed PUT's, are released (object-io `quota::sweep_expired`; the time is the TSO's). Every PUT notes its
+        // namespace before its W1, so after a restart the first request into a namespace puts it on the next pass
+        for space in &spaces {
+            run.quota_released += self.sweep_quota(md, &space.ctx).await;
         }
         // S4.12b R1a (XO MAJOR, 16 November 2026): every queued data-member repair, whatever namespaces this pass has
         // noted (a namespace that only serves GETs is never noted, and after a restart none is), under the relocation
@@ -727,8 +909,17 @@ impl Reclaimer {
                         scrubbed.push(t.stripe);
                         let scope = MetadataScope::for_maintenance(&ctx, deadline());
                         match scrub_stripe(
-                            md, store, &scope, coder, queue, &origin, &reads, t.bucket, &t.key,
+                            md,
+                            store,
+                            &scope,
+                            coder,
+                            queue,
+                            &origin,
+                            &reads,
+                            t.bucket,
+                            &t.key,
                             t.stripe,
+                            self.descriptor_auth.get().map(|a| &**a),
                         )
                         .await
                         {
@@ -821,6 +1012,24 @@ impl Reclaimer {
     /// `PAGES_PER_PASS` transactions per partition). `now_ns` is the process's commit clock (TSO-stamped with option
     /// (A)): it never runs ahead of the commit times it stamped and lags while idle, so the trim errs late; it is never
     /// the node's wall clock. Before the clock has issued a time nothing is trimmed. Returns the events deleted.
+    /// S3.4 (SEAM-21 F7): releases `ctx`'s namespace's expired quota reservations under the maintenance scope
+    /// (object-io `quota::sweep_expired`); the count released. A failure is logged and the next pass retries.
+    pub(crate) async fn sweep_quota<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        ctx: &RequestContext,
+    ) -> usize {
+        let scope =
+            MetadataScope::for_maintenance(ctx, Deadline::after(Instant::now(), STEP_DEADLINE));
+        match nv_stx_object_io::pipeline::quota::sweep_expired(md, &scope, mint).await {
+            Ok(s) => s.released,
+            Err(e) => {
+                tracing::warn!(code = %e.code(), "exec: a namespace's expired quota reservations were not swept");
+                0
+            }
+        }
+    }
+
     pub(crate) async fn trim<M: MetadataAuthority>(
         &self,
         md: &M,
@@ -899,5 +1108,7 @@ impl Reclaimer {
     }
 }
 
+#[cfg(test)]
+mod quota_sweep_tests;
 #[cfg(test)]
 mod trim_tests;

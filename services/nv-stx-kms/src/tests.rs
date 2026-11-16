@@ -511,7 +511,7 @@ fn startup_refuses_a_missing_store_and_creates_none() {
         "nostore",
         Genesis {
             store: false,
-            ..DEV
+            ..Genesis::test_default()
         },
     );
     let e = refused(&state_dir, &f, &f.all_shares());
@@ -606,7 +606,11 @@ fn startup_refuses_an_emptied_or_deleted_store() {
 /// AuSK public key refuse startup; PRESERVE: any k shares start it.
 #[test]
 fn startup_needs_k_shares_and_the_pinned_ausk() {
-    let g = Genesis { k: 2, n: 3, ..DEV };
+    let g = Genesis {
+        k: 2,
+        n: 3,
+        ..Genesis::test_default()
+    };
     let (_s, state_dir, f) = state_only("kofn", g);
     let e = refused(&state_dir, &f, &f.shares(&[0]));
     assert!(e.contains("shares refused"), "{e}");
@@ -841,7 +845,7 @@ fn revoked_version_is_key_revoked_and_the_active_one_is_granted() {
         "revoked",
         Genesis {
             revoke_v1: true,
-            ..DEV
+            ..Genesis::test_default()
         },
         vec![own],
     );
@@ -1584,11 +1588,7 @@ fn serve_arguments() {
 const K2N3: Genesis = Genesis {
     k: 2,
     n: 3,
-    store: true,
-    revoke_v1: false,
-    software: false,
-    pool: false,
-    rotated: false,
+    ..Genesis::test_default()
 };
 
 /// The canonical `nv-stx.effective-config.v1` envelope (role `kms`) around `values`, its digest computed by

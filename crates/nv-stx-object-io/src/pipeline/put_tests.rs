@@ -237,6 +237,7 @@ fn put_req(len: u64) -> PutRequest {
         conditional: PutCondition::None,
         generation: InternalGenerationId::from_bytes([0x11; 16]).unwrap(),
         metadata: PutMetadata::default(),
+        expected_head: None,
     }
 }
 
@@ -654,34 +655,12 @@ fn publish_req<'a>(
     v: &'a PermitVerdict,
 ) -> PublishRequest<'a> {
     PublishRequest {
-        tso_ordered: false,
-        ctx,
-        put,
-        verdict: v,
         commit_id: commit(),
-        manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
         receipts: r.receipts(),
         inline: r.inline(),
         etag: b"\"e\"".to_vec(),
         committed_at_ns: 1,
-        placement_generation: 1,
-        quota: None,
-        chunks: &[],
-        audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
-        outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
-        handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
-        staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
-        answered: false,
-        committed_event_id: None,
-        metering_event_id: None,
-        gate: None,
-        job: None,
-        versioning: None,
-        retention: Default::default(),
-        writer: None,
-        ec: None,
-        copies: None,
-        release: None,
+        ..PublishRequest::test_default(ctx, put, v)
     }
 }
 
@@ -1382,34 +1361,13 @@ async fn preserve_complete_then_get_round_trip() {
             .unwrap();
         let etag = format!("\"{}\"", hex(Md5::digest(p).as_slice())).into_bytes();
         let staged = PublishRequest {
-            tso_ordered: false,
-            ctx: &ctx,
-            put: &put,
-            verdict: &v,
             commit_id,
             manifest_id: ManifestId::from_bytes([0x81 + n; 16]).unwrap(),
             receipts: ready.receipts(),
-            inline: None,
             etag: etag.clone(),
             committed_at_ns: now_ns as i64,
             placement_generation: 7,
-            quota: None,
-            chunks: &[],
-            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
-            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
-            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
-            staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
-            versioning: None,
-            retention: Default::default(),
-            writer: None,
-            ec: None,
-            copies: None,
-            release: None,
+            ..PublishRequest::test_default(&ctx, &put, &v)
         };
         commit_part(
             &md,
@@ -1441,6 +1399,8 @@ async fn preserve_complete_then_get_round_trip() {
     let out = complete_upload(
         &md,
         &CompleteRequest {
+            expected_head: None,
+            if_none_match_any: false,
             ctx: &ctx,
             bucket,
             key: &okey,
@@ -1627,34 +1587,13 @@ async fn preserve_chunked_put_round_trip_one_gib() {
     let out = publish(
         &md,
         &PublishRequest {
-            tso_ordered: false,
-            ctx: &ctx,
-            put: &put,
-            verdict: &v,
             commit_id: commit(),
             manifest_id,
             receipts: ready.receipts(),
-            inline: None,
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
-            placement_generation: 1,
-            quota: None,
             chunks: &chunks,
-            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
-            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
-            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
-            staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
-            versioning: None,
-            retention: Default::default(),
-            writer: None,
-            ec: None,
-            copies: None,
-            release: None,
+            ..PublishRequest::test_default(&ctx, &put, &v)
         },
     )
     .await
@@ -1803,34 +1742,12 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
     let chunks = chunk_ids(chunk_count(ready.receipts().len()));
     assert_eq!(chunks.len(), 2);
     let req = || PublishRequest {
-        tso_ordered: false,
-        ctx: &ctx,
-        put: &put,
-        verdict: &v,
         commit_id: commit(),
-        manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
         receipts: ready.receipts(),
-        inline: None,
         etag: b"\"e\"".to_vec(),
         committed_at_ns: 1,
-        placement_generation: 1,
-        quota: None,
         chunks: &chunks,
-        audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
-        outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
-        handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
-        staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
-        answered: false,
-        committed_event_id: None,
-        metering_event_id: None,
-        gate: None,
-        job: None,
-        versioning: None,
-        retention: Default::default(),
-        writer: None,
-        ec: None,
-        copies: None,
-        release: None,
+        ..PublishRequest::test_default(&ctx, &put, &v)
     };
     // D37 K2: a chunk's page and its records' directory entries sit in the PUT's object group
     let page = |md: &Mem, c: &ChunkIds| {
@@ -1932,34 +1849,13 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
     let out = block_on(publish(
         &md,
         &PublishRequest {
-            tso_ordered: false,
-            ctx: &ctx,
-            put: &put,
-            verdict: &v2,
             commit_id: restart_commit,
             manifest_id: ManifestId::from_bytes([0x72; 16]).unwrap(),
             receipts: again.receipts(),
-            inline: None,
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
-            placement_generation: 1,
-            quota: None,
             chunks: &restart_chunks,
-            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
-            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
-            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
-            staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
-            versioning: None,
-            retention: Default::default(),
-            writer: None,
-            ec: None,
-            copies: None,
-            release: None,
+            ..PublishRequest::test_default(&ctx, &put, &v2)
         },
     ))
     .unwrap();
@@ -2055,34 +1951,13 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
     let out = publish(
         &md,
         &PublishRequest {
-            tso_ordered: false,
-            ctx: &ctx,
-            put: &put2,
-            verdict: &v2,
             commit_id: commit2,
             manifest_id: ManifestId::from_bytes([0x72; 16]).unwrap(),
             receipts: ready2.receipts(),
-            inline: None,
             etag: b"\"e2\"".to_vec(),
             committed_at_ns: 2,
-            placement_generation: 1,
-            quota: None,
             chunks: &chunks2,
-            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
-            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
-            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
-            staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
-            versioning: None,
-            retention: Default::default(),
-            writer: None,
-            ec: None,
-            copies: None,
-            release: None,
+            ..PublishRequest::test_default(&ctx, &put2, &v2)
         },
     )
     .await
@@ -2314,34 +2189,12 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         .unwrap();
     let chunks = chunk_ids(chunk_count(ready.receipts().len()));
     let req = || PublishRequest {
-        tso_ordered: false,
-        ctx: &ctx,
-        put: &put,
-        verdict: &v,
         commit_id: commit(),
-        manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
         receipts: ready.receipts(),
-        inline: None,
         etag: b"\"e\"".to_vec(),
         committed_at_ns: 1,
-        placement_generation: 1,
-        quota: None,
         chunks: &chunks,
-        audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
-        outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
-        handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
-        staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
-        answered: false,
-        committed_event_id: None,
-        metering_event_id: None,
-        gate: None,
-        job: None,
-        versioning: None,
-        retention: Default::default(),
-        writer: None,
-        ec: None,
-        copies: None,
-        release: None,
+        ..PublishRequest::test_default(&ctx, &put, &v)
     };
     // D37 K2: the staged chunks' directory entries sit in the PUT's object group
     let state = |md: &Mem, i: usize| {

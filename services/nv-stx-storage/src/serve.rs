@@ -539,6 +539,10 @@ pub(crate) struct ProductReady {
     topology: crate::config::TopologyValues,
     /// The product META host (`None` without a meta-plane credential: META is refused, 8, and bit 15 never offered).
     meta: Option<Arc<dyn crate::acceptor::MetaServe>>,
+    /// S4.2 (XO MAJOR, 17 November 2026): the same product META host as `storage.broker.local`'s server (one broker
+    /// instance, SEAM-03 INV-MD-21); `None` without one, so no socket is bound and the agent's routes stay 503.
+    #[cfg(feature = "provider-cp-019")]
+    broker: Option<Arc<dyn crate::broker::BrokerServe>>,
     /// P3b-2 S5: the product exec server, built beside the META host only (`None` without one: EXEC is refused, 8).
     #[cfg(feature = "data-path")]
     exec: Option<ProductExec>,
@@ -859,6 +863,8 @@ pub(crate) async fn product_prestart(
     #[cfg(feature = "data-path")]
     let mut exec = None;
     #[cfg(feature = "provider-cp-019")]
+    let mut broker: Option<Arc<dyn crate::broker::BrokerServe>> = None;
+    #[cfg(feature = "provider-cp-019")]
     let meta = match &start.meta {
         None => {
             // S1.23 P6: a configured statement is claimed through the META host's store, so it needs one (78)
@@ -898,11 +904,24 @@ pub(crate) async fn product_prestart(
                     .await
                     .map_err(product_refused)?,
             };
+            // S4.15 MV-c (SEAM-03 §3.22): the same key provider is CP-019's metadata-value working-key source; with no
+            // `[kms]` none is wired, so an unselected namespace is unchanged and a sealed one is refused
+            #[cfg(feature = "data-path")]
+            let value_keys: Option<crate::product_meta::ValueKeys> = match &keys {
+                nv_stx_kms_client::KeyProviderHandle::Absent => None,
+                k => Some((
+                    Arc::new(k.clone()),
+                    Arc::new(crate::time_sampler::BoottimeClock),
+                )),
+            };
+            #[cfg(not(feature = "data-path"))]
+            let value_keys = None;
             let adapter = crate::product_meta::build(
                 cfg,
                 id,
                 start.catalog.clone(),
                 Arc::clone(&rings),
+                value_keys,
             )
             .await
             .map_err(|e| match e {
@@ -1060,6 +1079,9 @@ pub(crate) async fn product_prestart(
                     instance,
                 });
             }
+            // S4.2: storage.broker.local is served by this META host (the agent's version counts, search and
+            // metadata indexes), bound by the start before READY
+            broker = Some(Arc::clone(&host) as Arc<dyn crate::broker::BrokerServe>);
             Some(host as Arc<dyn crate::acceptor::MetaServe>)
         }
     };
@@ -1070,6 +1092,8 @@ pub(crate) async fn product_prestart(
         lb_uid,
         topology,
         meta,
+        #[cfg(feature = "provider-cp-019")]
+        broker,
         #[cfg(feature = "data-path")]
         exec,
     })
@@ -1230,21 +1254,29 @@ async fn start_and_serve(
             }
         })?;
     // TrustedTime T2b-3: the time sampler beside the MVCC threads, certifying frontiers as this node's verified identity
+    // (S4.7) its handle is the qualified time a derived output's folder decision reads
     #[cfg(feature = "bed-config-source")]
-    if let Some(b) = &bed {
-        match nv_stx_types::id::NodeId::from_bytes(b.own_node) {
-            Ok(n) => crate::time_sampler::spawn(
-                b.meta.clone(),
-                tokio::runtime::Handle::current(),
-                n,
-                node.development_epoch_active(),
-                Arc::clone(&time_status),
-            ),
-            Err(_) => tracing::error!(
-                "storage: no node identity for the time sampler; time stays unqualified"
-            ),
-        }
-    }
+    #[cfg_attr(
+        not(feature = "dev-gate"),
+        allow(unused_variables, reason = "read only by the dev-gate derived sink")
+    )]
+    let bed_time =
+        bed.as_ref()
+            .and_then(|b| match nv_stx_types::id::NodeId::from_bytes(b.own_node) {
+                Ok(n) => Some(crate::time_sampler::spawn(
+                    b.meta.clone(),
+                    tokio::runtime::Handle::current(),
+                    n,
+                    node.development_epoch_active(),
+                    Arc::clone(&time_status),
+                )),
+                Err(_) => {
+                    tracing::error!(
+                        "storage: no node identity for the time sampler; time stays unqualified"
+                    );
+                    None
+                }
+            });
     // q90 (pilot review HIGH): with one-sync off on a multi-node bed, a reader-only BenchAck, so this node's reads and
     // DeleteBucket still wait on the other nodes' windows (`exec::bench_ack::reader_only`)
     #[cfg(feature = "bed-config-source")]
@@ -1505,6 +1537,14 @@ async fn start_and_serve(
                     };
                     // WP-D2-05 slice 1: the feed publishes the observer's derived outputs, under the DestinationGrant
                     // `[dev_gate] output_grant` names (slice D)
+                    // (S4.7) a folder bucket's output is decided at the sampler's qualified time; none, unqualified
+                    let time = bed_time.clone();
+                    // SEAM-14 INV-AUZ-62: (§3.16) the invoking principal's product decision resolves the evaluator through
+                    // the release this storage admits for its broker search (`authz.cp018_provider`), and nothing else
+                    #[cfg(feature = "provider-cp-018")]
+                    let authz = cfg.cp018_provider.map(crate::meta_serve::cp018_providers);
+                    #[cfg(not(feature = "provider-cp-018"))]
+                    let authz = None;
                     let sink = host.derived_sink(
                         cfg.dev_gate_output_grant,
                         crate::exec::derived::ExtensionRef {
@@ -1512,6 +1552,11 @@ async fn start_and_serve(
                             provider_uid: g.provider_uid,
                             binding: [0u8; 16],
                         },
+                        Arc::new(move || {
+                            let (q, _) = time.as_ref()?.now().ok()?;
+                            Some(crate::exec::derived::window_of(&q))
+                        }),
+                        authz,
                     );
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d), Some(sink)),
@@ -1631,6 +1676,9 @@ async fn start_and_serve(
             cfg.rpc_tcp.as_ref().map(|t| (t, cfg.compat_profile)),
         )
     });
+    // S4.2: the product META host's broker server, taken before the acceptor consumes the product start
+    #[cfg(feature = "provider-cp-019")]
+    let product_broker = product.as_ref().and_then(|p| p.broker.clone());
     // S1.23 P3b: a product build with `[identity.store]` runs the nvrpc/1 acceptor on its product identity, admitting
     // only the nvstx-lb account's uid; without one it has no identity, so it accepts and closes (XO D2, fail closed)
     #[cfg(not(feature = "bed-file-identity"))]
@@ -1659,23 +1707,30 @@ async fn start_and_serve(
             return Err(e);
         }
     };
-    // S4.2 c (bed-config-source): storage.broker.local (SEAM-12 0x0026) beside the META host, bound before READY; a
-    // refusal stops the start like the other listeners'
-    #[cfg(feature = "bed-config-source")]
-    let broker = match &bed {
-        Some(b) => match crate::broker::BrokerListener::start(
-            &cfg.runtime_dir,
-            Arc::clone(&b.host) as Arc<dyn crate::broker::BrokerServe>,
-        ) {
-            Ok(l) => Some(l),
-            Err(e) => {
-                drop(acceptors);
-                rpc.unlink();
-                payload.file.unlink();
-                return Err(StartError::Internal(format!("broker socket: {e}")));
-            }
-        },
-        None => None,
+    // S4.2 c: storage.broker.local (SEAM-12 0x0026) beside the META host, bound before READY; a refusal stops the
+    // start like the other listeners'. The bed's META host on the bed path; (XO MAJOR, 17 November 2026) the product
+    // META host in a default or generic build, so the agent's broker routes answer in every shipped build. No META
+    // host, no socket: the agent's routes stay 503 (fail closed)
+    #[cfg(feature = "provider-cp-019")]
+    let broker = {
+        #[cfg(feature = "bed-config-source")]
+        let bed_broker = bed
+            .as_ref()
+            .map(|b| Arc::clone(&b.host) as Arc<dyn crate::broker::BrokerServe>);
+        #[cfg(not(feature = "bed-config-source"))]
+        let bed_broker: Option<Arc<dyn crate::broker::BrokerServe>> = None;
+        match bed_broker.or(product_broker) {
+            Some(serve) => match crate::broker::BrokerListener::start(&cfg.runtime_dir, serve) {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    drop(acceptors);
+                    rpc.unlink();
+                    payload.file.unlink();
+                    return Err(StartError::Internal(format!("broker socket: {e}")));
+                }
+            },
+            None => None,
+        }
     };
     // step 7: READY only now, with both listeners bound (SEAM-19 §3.5 L547)
     let heartbeat = Arc::new(AtomicU64::new(0));
@@ -1846,7 +1901,7 @@ async fn start_and_serve(
     // the rows are written through it). A process that keeps no rows does nothing
     #[cfg(feature = "bed-config-source")]
     let _ = tokio::task::spawn_blocking(crate::exec::node_window::leave_at_stop).await;
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "provider-cp-019")]
     if let Some(b) = broker {
         b.stop();
     }

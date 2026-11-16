@@ -26,11 +26,18 @@
 //!   storage's qualified time, and only when it grants at both ends of the reading; with no qualified time and no
 //!   timeless grant, a time-limited binding makes the answer `UNAVAILABLE`. `Allow` is `ALLOW` at the stripe's
 //!   generation; anything else is `CONCEALED`, its reason in the trace only.
-//! - **Logs.** One `debug` line per decision naming its outcome and reason code; never a key or a row.
+//! - **Logs.** One line per decision naming its outcome, reason code and the asked `[tenant, namespace]` IDs: `warn`
+//!   for every refusal (S1.18 rerun 7 triage: a bed unit takes no `RUST_LOG`, so a debug line never showed), `info`
+//!   for an allow (one per served racks snapshot); never a key, a principal ID or a row. Only the agent's racks route
+//!   asks an evaluate, so the line is off the S3 data path.
+//! - **(S5.8 slice 1) Fields 6 and 7, and the System target.** A dispatch carrying `path_params` or `query` is
+//!   `ERR_MALFORMED_MESSAGE` (nv-stx3's SEAM-17 ruling of 16 November 2026: the evaluate's target is in its body).
+//!   A body whose target is `[System(cluster)]` is decided by [`super::evaluate_system`]; the namespace path above is
+//!   unchanged, and a target naming both kinds, or neither, is `ERR_MALFORMED_MESSAGE`.
 
 use std::time::Duration;
 
-use nv_stx_auth::authz_evaluate::{self, Answer, EvaluateRequest, Unavailable};
+use nv_stx_auth::authz_evaluate::{self, Answer, AnyRequest, EvaluateRequest, Unavailable};
 use nv_stx_auth::cluster_session::wire;
 use nv_stx_auth::rbac::{AuthzTarget, Condition, HeldBinding, ResourceScope, evaluate_permits};
 use nv_stx_cp_019_tikv_metadata::namespace_authz::{NamespaceAuthzFacts, read_namespace_authz};
@@ -109,8 +116,20 @@ fn result_body<D: SessionResolveDeps>(
     if !request.path_params.is_empty() || !request.query.is_empty() {
         return Err(err::ERR_MALFORMED_MESSAGE);
     }
-    let rq =
-        authz_evaluate::decode_request(&request.body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    let rq = match authz_evaluate::decode_any_request(&request.body)
+        .map_err(|_| err::ERR_MALFORMED_MESSAGE)?
+    {
+        AnyRequest::Namespace(rq) => rq,
+        // SEAM-14 INV-AUZ-15: (S5.8 slice 1, part I) the [System] target, decided beside the namespace path
+        AnyRequest::System(rq) => {
+            if rq.request_id.as_slice() != request.request_id.as_slice() {
+                return Err(err::ERR_MALFORMED_MESSAGE);
+            }
+            let decided =
+                super::evaluate_system::decide(deps, origin, &rq, request.deadline_unix_ms);
+            return Ok(authz_evaluate::encode_system_result(&rq, decided));
+        }
+    };
     // the body's request is the dispatch's own: the echo the agent checks names this dispatch
     if rq.request_id.as_slice() != request.request_id.as_slice() {
         return Err(err::ERR_MALFORMED_MESSAGE);
@@ -121,7 +140,7 @@ fn result_body<D: SessionResolveDeps>(
 
 /// The deadline of one evaluate: judged on storage's qualified reading when there is one (`ERR_DEADLINE_EXCEEDED` once
 /// passed), and never more than [`MAX_EVALUATE`] away.
-fn deadline_of(
+pub(super) fn deadline_of(
     deadline_unix_ms: u64,
     now: Option<&wire::ServedTime>,
 ) -> Result<nv_stx_errors::Deadline, ErrorCode> {
@@ -157,9 +176,11 @@ fn decide<D: SessionResolveDeps>(deps: &D, rq: &EvaluateRequest, deadline_unix_m
         namespace: rq.namespace,
     };
     let concealed = |reason: Reason| {
-        tracing::debug!(
+        tracing::warn!(
             outcome = "concealed",
             reason = reason.as_str(),
+            f.tenant_id = %rq.tenant.to_text(),
+            f.namespace_id = %rq.namespace.to_text(),
             "SCC evaluate"
         );
         Answer::Concealed
@@ -211,9 +232,11 @@ fn decide_on(
     now: Option<&wire::ServedTime>,
 ) -> Answer {
     let concealed = |reason: Reason| {
-        tracing::debug!(
+        tracing::warn!(
             outcome = "concealed",
             reason = reason.as_str(),
+            f.tenant_id = %rq.tenant.to_text(),
+            f.namespace_id = %rq.namespace.to_text(),
             "SCC evaluate"
         );
         Answer::Concealed
@@ -231,7 +254,11 @@ fn decide_on(
     // storage re-reads the subject's 0x04 itself (SEAM-14 §3.7 L704; the SEAM-17 co-owner's ruling, item 2): a moved
     // generation or a principal no longer Active is STALE, never a decision on the session's old standing
     if p.state != PRINCIPAL_ACTIVE || p.state_generation != rq.principal_state_generation.get() {
-        tracing::debug!(outcome = "stale", "SCC evaluate");
+        tracing::warn!(
+            outcome = "stale",
+            f.namespace_id = %rq.namespace.to_text(),
+            "SCC evaluate"
+        );
         return Answer::Stale;
     }
     let target = AuthzTarget {
@@ -263,15 +290,21 @@ fn decide_on(
         allows(&all, t.lower_ms.saturating_mul(1_000_000))
             && allows(&all, t.upper_ms.saturating_mul(1_000_000))
     } else {
-        tracing::debug!(
+        tracing::warn!(
             outcome = "unavailable",
             reason = "time_untrusted",
+            f.namespace_id = %rq.namespace.to_text(),
             "SCC evaluate"
         );
         return Answer::Unavailable(Unavailable::Dependency);
     };
     if granted {
-        tracing::debug!(outcome = "allow", "SCC evaluate");
+        tracing::info!(
+            outcome = "allow",
+            f.policy_generation = policy_generation,
+            f.namespace_id = %rq.namespace.to_text(),
+            "SCC evaluate"
+        );
         Answer::Allow { policy_generation }
     } else {
         concealed(Reason::NoGrant)
@@ -279,7 +312,7 @@ fn decide_on(
 }
 
 /// Whether `h` depends on the time.
-fn time_limited(h: &HeldBinding) -> bool {
+pub(super) fn time_limited(h: &HeldBinding) -> bool {
     h.not_after_ns.is_some()
         || h.conditions
             .iter()

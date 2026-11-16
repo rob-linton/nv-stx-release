@@ -539,7 +539,9 @@ fn drive_plan<'a>(
 
 /// S4.3 slice 2: the reclaimer's second store scope over `allocations`: RECLAIM, plus RELOCATE, READ and WRITE (object-io
 /// `reclaim::COMPACTION_OPS`, compaction copies live records into the same allocation) only while the allocation's write
-/// placement admits a write; plain RECLAIM otherwise, so the sweep still runs and nothing is compacted.
+/// placement admits a write, or a validated placement is refused only for being past high-water (S4.5: compaction is
+/// how such a pool drops below the mark again, `WriteGate::compacts`); plain RECLAIM otherwise, so the sweep still runs
+/// and nothing is compacted.
 fn reclaim_scope(
     allocations: &[Allocation],
     ctx: &RequestContext,
@@ -551,7 +553,7 @@ fn reclaim_scope(
     // never RECLAIM, so its pool refuses every unlink (sweep, orphan, compaction source) whatever the caller does
     let scrub = ctx.operation() == nv_stx_kernel::authority::op::PARITY_SCRUB;
     // SEAM-11 INV-TOP-12: no write reaches a pool through a placement the kernel did not validate
-    let ops = match (a.gate.current().is_ok(), scrub) {
+    let ops = match (a.gate.compacts(), scrub) {
         (true, false) => nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS,
         (true, true) => nv_stx_object_io::pipeline::reclaim::REPAIR_OPS,
         (false, false) => StoreOps::RECLAIM,
@@ -667,6 +669,10 @@ pub(crate) struct ExecHost<S: ExecSource> {
     span_cap: u64,
     /// S4.12 slice 1: the EC layout and its injected parity coder (`ec_layout`); `None` (the default) writes plain.
     ec: Option<crate::ec::EcSetup>,
+    /// S4.12b C2b-2: the manifest-auth stripe-descriptor authenticator over the data-KMS ([`Self::with_keys`] with a
+    /// `Present` provider and CP-011 linked); `None` otherwise, so a sealed stripe is refused (never written or read
+    /// untagged).
+    descriptor_auth: Option<Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
     /// S6.27 (`put_zero_copy`): a PUT's windows reach the record write as slices of their frames, never copied; off by
     /// default.
     put_zero_copy: bool,
@@ -928,6 +934,12 @@ impl<S: ExecSource> ExecHost<S> {
     /// WP-M0-20 task 4c: the key provider every PUT and derived output admits its key path through (`[kms]`'s
     /// `Present` handle); `Absent` without one. Set before [`Self::derived_sink`], which takes a copy.
     pub(crate) fn with_keys(mut self, keys: KeyProviderHandle) -> Self {
+        // S4.12b C2b-2: one host-wide manifest-auth authenticator over the same provider (sealed stripes only exist
+        // with CP-011 linked)
+        #[cfg(feature = "provider-cp-011")]
+        {
+            self.descriptor_auth = crate::stripe_auth::for_keys(&keys);
+        }
         self.keys = keys;
         self
     }
@@ -1009,6 +1021,7 @@ impl<S: ExecSource> ExecHost<S> {
             #[cfg(feature = "bed-config-source")]
             span_cap: super::spans::SPAN_FILE_CAP,
             ec: None,
+            descriptor_auth: None,
             put_zero_copy: false,
             idle: None,
             data: Arc::new(OnceLock::new()),
@@ -1203,13 +1216,17 @@ impl<S: ExecSource> ExecHost<S> {
 
     /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
     /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under the DestinationGrant `grant` names
-    /// (`None` names none: every output is refused; WP-D2-05 slice D). Build it after [`Self::with_config_limits`] and
+    /// (`None` names none: every output is refused; WP-D2-05 slice D); (S4.7) `time` is the qualified time a folder
+    /// bucket's decision reads; (SEAM-14 §3.16) `authz` the authorization providers the invoking principal's product
+    /// decision may resolve (`None`: none admitted). Build it after [`Self::with_config_limits`] and
     /// [`Self::with_content_type_index`].
     #[cfg(feature = "dev-gate")]
     pub(crate) fn derived_sink(
         &self,
         grant: Option<nv_stx_types::id::DestinationGrantId>,
         ext: super::derived::ExtensionRef,
+        time: super::derived::FolderClock,
+        authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
     ) -> Arc<super::derived::DerivedSink>
     where
         S: ExecSource<StandIns = SharedBedSource>,
@@ -1234,6 +1251,8 @@ impl<S: ExecSource> ExecHost<S> {
             stamp: self.stamp,
             ext,
             bench: self.bench.clone(),
+            time,
+            authz,
         })
     }
 
@@ -1553,6 +1572,7 @@ impl<S: ExecSource> ExecHost<S> {
             // the bytes of every answered PUT this replay does not publish are kept (review H2 on 78bda90b7), and C0b: a
             // quarantined region holds every row-less record of the namespace
             hold_scan_regions(&self.reclaim, &scope, &scan);
+            note_torn_tails(&self.reclaim, &scope, a.id, &scan);
             let scan_ms = scan_started.elapsed().as_millis();
             // E3: every commit time this process issues is past every one the pool's OBJECT_META carries, whatever the
             // wall clock says after the restart (seeded before anything is served); E5: the floor's bound stands in
@@ -2121,6 +2141,13 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                     "exec: no admitted cluster; the parity scrub covers only noted namespaces"
                 );
             }
+        }
+        // S4.12b C2b-2: a sealed stripe's tagged descriptor is verified under its domain's manifest-auth key; without
+        // an authenticator a sealed stripe is refused before any byte
+        if let Some(auth) = &self.descriptor_auth {
+            engine.set_descriptor_auth(Arc::clone(auth));
+            // the R1e parity scrub reads the same stripes, so it checks their descriptors with the same authenticator
+            self.reclaim.set_descriptor_auth(Arc::clone(auth));
         }
         // WP-M0-20 4c slice 2b: with CP-011 linked and a data-KMS configured, the GET engine opens an encrypted
         // bucket's records; without a provider it holds no opener and refuses them (never read as raw)
@@ -2727,6 +2754,44 @@ pub(super) fn hold_scan_regions(
     }
 }
 
+/// S1.19 B5-11 (SEAM-04 §3.19 step 3, XO ruling option (a) of 16 November 2026): each torn tail the start's scan of
+/// allocation `allocation` of `scope` found goes to the reclaimer, which truncates and seals it once no RecordDirectory
+/// entry references it ([`Reclaimer::seal_torn`]). A tail an answered PUT's OBJECT_META locator (scanned now) names at
+/// or past the cut is corruption already: alarmed at ERROR, the segment held, never cut.
+pub(super) fn note_torn_tails(
+    reclaim: &Reclaimer,
+    scope: &NamespaceScope,
+    allocation: [u8; 16],
+    scan: &nv_stx_cp_014_xfs_store::store::ObjectMetaScan,
+) {
+    for t in &scan.torn {
+        let names = |l: &nv_stx_format::locator::RecordLocatorV1| {
+            l.allocation_id == allocation && l.segment_id == t.segment_id && l.offset >= t.offset
+        };
+        let referenced = scan.metas.iter().any(|(m, _)| {
+            m.records.iter().any(|r| names(&r.locator))
+                || m.earlier.iter().any(|r| names(&r.locator))
+        });
+        if referenced {
+            reclaim.hold([t.segment_id]);
+            tracing::error!(
+                namespace = %scope.namespace,
+                segment = %segment_hex(&t.segment_id),
+                offset = t.offset,
+                "BENCH REPLAY: CORRUPTION: an answered PUT's OBJECT_META names the torn tail's offset (an answered \
+                 record is not whole on disk); not truncated, the bytes are kept and the segment is never reclaimed"
+            );
+            continue;
+        }
+        reclaim.note_torn(super::reclaim::TornTail {
+            ns: (*scope.tenant.as_bytes(), *scope.namespace.as_bytes()),
+            allocation,
+            segment: t.segment_id,
+            offset: t.offset,
+        });
+    }
+}
+
 /// Option (A), S6.20 E5: the start's crash-replay scan of one allocation, bounded by its replay floor, with the
 /// floor's state, each torn tail and any stop on the log.
 ///
@@ -2974,7 +3039,7 @@ fn spawn_reclaimer(
         .spawn(move || {
             loop {
                 std::thread::sleep(tick);
-                rt.block_on(reclaim.run_once(meta.authority(), &*drives, |ctx, cap| {
+                let scopes_of = |ctx: &RequestContext, cap: [u8; 16]| {
                     per_pool
                         .iter()
                         .filter_map(|allocations| {
@@ -2983,8 +3048,11 @@ fn spawn_reclaimer(
                                 reclaim_scope(allocations, ctx, cap)?,
                             ))
                         })
-                        .collect()
-                }));
+                        .collect::<Vec<_>>()
+                };
+                rt.block_on(reclaim.run_once(meta.authority(), &*drives, &scopes_of));
+                // S1.19 B5-11: the start's torn tails, sealed or alarmed
+                rt.block_on(reclaim.seal_torn(meta.authority(), &*drives, &scopes_of));
             }
         });
     if spawned.is_err() {
@@ -3826,9 +3894,16 @@ impl<S: ExecSource> SessionExec<S> {
         // `ec_layout`, the k + m pools of a one-stripe PUT, from the same rotation; Rob q125: and the m + 1 copy pools
         // (home first) of a PUT it does not code, with each copy pool's RECLAIM scope
         let ec = self.host.ec.as_ref().map(|e| {
-            super::ec::wiring(e, &*data.drives, &scopes, h, a.placement, |pool| {
-                data.store_scope_on(pool, &a.ctx, cap, StoreOps::RECLAIM)
-            })
+            // S4.12b C2b-2: a sealed stripe's descriptor is tagged by the host's authenticator
+            super::ec::wiring(
+                e,
+                &*data.drives,
+                &scopes,
+                h,
+                a.placement,
+                |pool| data.store_scope_on(pool, &a.ctx, cap, StoreOps::RECLAIM),
+                self.host.descriptor_auth.as_ref(),
+            )
         });
         let stripe = data
             .drive_writers
@@ -5787,8 +5862,11 @@ impl<S: ExecSource> SessionExec<S> {
         a: &Admitted,
         t: &px::CompleteTarget,
         list: &[px::CompletedPart],
-        generation: InternalGenerationId,
-        upload_id: UploadId,
+        (generation, upload_id, expected_head): (
+            InternalGenerationId,
+            UploadId,
+            Option<nv_stx_object_io::pipeline::engine::ExpectedHead>,
+        ),
         io: &mut dyn StreamIo,
     ) -> proto::ResponseEnvelope {
         let (Some(bucket), Ok(key)) = (
@@ -5839,11 +5917,18 @@ impl<S: ExecSource> SessionExec<S> {
         // is data-path because main's product crash replay reads carriers on every build)
         // WP-D2-02 (SEAM-16 INV-EXT-18, SEAM-05 INV-IO-01): with a bound object.pre-publish gate a Complete is never
         // answered before its publication (the gate runs on the synchronous path only), as a PUT's early answer
+        // S4.7 folder ACL slice B (SEAM-08 CompleteTarget.expected_head): a pinned Complete is never answered before its
+        // W6 transaction, which alone holds the head to the pin (SEAM-05 G3 HeadIs): it always takes two-sync
         #[cfg(feature = "bed-config-source")]
-        if self.host.bench.as_ref().is_some_and(|b| b.object_meta())
-            && self.host.pre_publish.is_none()
-        {
+        // S3 If-None-Match: a conditional Complete is held to the head as a pinned one is (G3 in W6), so two-sync
+        if super::complete_sync::may_try_one_sync(
+            self.host.bench.as_ref().is_some_and(|b| b.object_meta()),
+            self.host.pre_publish.is_some(),
+            expected_head.is_some() || t.if_none_match_any,
+        ) {
             let tmpl = CompleteRequest {
+                expected_head: None,
+                if_none_match_any: false,
                 // S4.6 slice 2b: the one-sync Complete still serves only an unversioned bucket (object-io refuses
                 // a versioned one before any write), so it binds no version-lifecycle provider
                 versioning: None,
@@ -5902,6 +5987,10 @@ impl<S: ExecSource> SessionExec<S> {
             None => None,
         };
         let req = CompleteRequest {
+            // S4.7 folder ACL slice B: the Complete-time folder decision's pin, held in C7 (SEAM-05 G3 HeadIs)
+            expected_head,
+            // S3 If-None-Match (SEAM-08 CompleteTarget field 9): G3 IfNoneMatchAny in C7, a miss 412
+            if_none_match_any: t.if_none_match_any,
             ctx: &a.ctx,
             bucket,
             key: &key,
@@ -6314,6 +6403,8 @@ impl<S: ExecSource> SessionExec<S> {
         };
         let committed_at_ns = slot.issue(order_ts);
         let req = CompleteRequest {
+            expected_head: None,
+            if_none_match_any: false,
             committed_at_ns,
             ..tmpl
         };
@@ -6538,6 +6629,8 @@ pub(super) fn complete_gated_with<R>(
     complete: impl FnOnce(&CompleteRequest<'_>, &CompleteGate<'_>) -> Result<R, NvStxError>,
 ) -> Result<R, NvStxError> {
     let proposal = super::pre_publish::proposal_gate(req.ctx, None)?;
+    // S4.7 folder ACL slice B (pilot review H1): the request keeps its `expected_head`, so a gated Complete is held to
+    // its folder decision's pin exactly as an ungated one (SEAM-05 G3 `HeadIs` in C7)
     let req = &CompleteRequest {
         gate: Some(&proposal),
         ..*req
@@ -7085,9 +7178,16 @@ impl<S: ExecSource> SessionExec<S> {
                 AdmittedTarget::Complete {
                     generation,
                     upload_id,
+                    expected_head,
                 },
             ) => match collect_parts(t, io) {
-                Ok(parts) => self.complete(&admitted, t, &parts, generation, upload_id, io),
+                Ok(parts) => self.complete(
+                    &admitted,
+                    t,
+                    &parts,
+                    (generation, upload_id, expected_head),
+                    io,
+                ),
                 Err((status, c)) => code(status, c),
             },
             _ => code(RpcStatus::Failed, err::ERR_INTERNAL),

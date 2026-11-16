@@ -554,3 +554,8 @@ fn s27c_path_params_never_reach_the_evaluate() {
         Answer::Allow { .. }
     ));
 }
+
+// S5.8 slice 1 part J: a bed-seeded system principal logs in and is decided here (the seed is bed-only)
+#[cfg(feature = "bed-config-source")]
+#[path = "bed_login_tests.rs"]
+mod bed_login_tests;

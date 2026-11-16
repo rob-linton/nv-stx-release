@@ -82,7 +82,7 @@ use nv_stx_types::name::ObjectKey;
 use nv_stx_types::processing::{ReceiptRef, ReleaseState};
 
 use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
-use super::engine::{MAX_INLINE_RECORDS, PutCondition, PutMetadata, PutRequest};
+use super::engine::{ExpectedHead, MAX_INLINE_RECORDS, PutCondition, PutMetadata, PutRequest};
 use super::gc_handoff::{self, Handoff};
 use super::put::{InlineBody, PermitVerdict, RAW};
 use super::versioning::{PublicVersion, PublishDisposition, Supersede};
@@ -200,6 +200,49 @@ pub struct PublishRequest<'a> {
     /// S3.3 (WP-D2-03): the kernel's release decision on a gated publication, written into the version release row
     /// ([`ReleaseRecord`]); `None` (every ungated publication) writes `Released`, no receipts and generation 0.
     pub release: Option<&'a ReleaseRecord>,
+}
+
+#[cfg(test)]
+impl<'a> PublishRequest<'a> {
+    /// The one full literal of a request in the tests: fixed non-zero test IDs, no records, `None` and `false` for
+    /// every optional input. A test overrides only the fields it is about with `..PublishRequest::test_default(..)`,
+    /// so a new field breaks this function and nothing else.
+    pub(crate) fn test_default(
+        ctx: &'a RequestContext,
+        put: &'a PutRequest,
+        verdict: &'a PermitVerdict,
+    ) -> Self {
+        Self {
+            ctx,
+            put,
+            verdict,
+            commit_id: CommitId::from_bytes([0x61; 16]).unwrap(),
+            manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
+            receipts: &[],
+            inline: None,
+            etag: Vec::new(),
+            committed_at_ns: 0,
+            tso_ordered: false,
+            answered: false,
+            placement_generation: 1,
+            quota: None,
+            chunks: &[],
+            audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+            outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+            staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            committed_event_id: None,
+            metering_event_id: None,
+            gate: None,
+            job: None,
+            versioning: None,
+            retention: RetentionJudgement::default(),
+            writer: None,
+            ec: None,
+            copies: None,
+            release: None,
+        }
+    }
 }
 
 /// S3.3 (WP-D2-03; SEAM-05 §3.13 `ReleaseDecision`, E5): what a gated publication writes into its version release row
@@ -528,8 +571,24 @@ fn tag(t: nv_stx_types::repr::ReprTag) -> ReprTag {
 }
 
 /// `IO_PRECONDITION_FAILED` for guard G3: never retried, never a conflict (SEAM-05 §3.14).
-fn precondition_failed() -> NvStxError {
+pub(crate) fn precondition_failed() -> NvStxError {
     let b = NvStxError::builder(io::IO_PRECONDITION_FAILED).origin(ORIGIN);
+    match GuardId::new("io.g3") {
+        Some(g) => b.guard(g).build(),
+        None => b.build(),
+    }
+}
+
+/// (S4.7 folder ACL slice B) `IO_SELECTION_MOVED` for guard G3's `HeadIs` arm: never retried, never a conflict and
+/// never 412 (SEAM-05 §6 row 31, INV-IO-52).
+pub(crate) fn selection_moved() -> NvStxError {
+    // SEAM-18 INV-TEL-10: the code only; never the key, the pinned generation or the one found
+    tracing::info!(
+        code = ?io::IO_SELECTION_MOVED,
+        origin = ORIGIN,
+        "io.publish: G3 HeadIs found the head moved since the decision; nothing is published"
+    );
+    let b = NvStxError::builder(io::IO_SELECTION_MOVED).origin(ORIGIN);
     match GuardId::new("io.g3") {
         Some(g) => b.guard(g).build(),
         None => b.build(),
@@ -765,8 +824,10 @@ fn precheck_with<'c>(
     if req.verdict.is_kernel() != req.job.is_some() {
         return Err(refuse(err::ERR_INTERNAL));
     }
-    // a derived publication writes no chunk sub-manifest (its output is at most one inline page) and runs no gate
-    if req.job.is_some() && (!req.chunks.is_empty() || req.gate.is_some()) {
+    // a derived publication writes no chunk sub-manifest (its output is at most one inline page). (S4.7) It may run a
+    // gate: storage's folder decision rechecks, on this attempt's NsPolicy stripe 0, the policy generation it was
+    // decided at (SEAM-14 §3.16), as the bed PUT's permit fold does
+    if req.job.is_some() && !req.chunks.is_empty() {
         return Err(refuse(err::ERR_INTERNAL));
     }
     // SEAM-02 INV-DM-22: a generation is never 0
@@ -1769,7 +1830,7 @@ pub(crate) fn version_rows(
 /// Guard G3 on the head read for update (SEAM-05 §3.14; MVP §9 L601). `IfNoneMatchAny` holds when there is no head or
 /// no current version; `IfMatch` holds only for a current object whose stored ETag equals the bytes exactly (an
 /// absent head or a delete marker never matches; how S3 renders that is SEAM-07's).
-fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
+pub(crate) fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
     match cond {
         PutCondition::None => true,
         // S4.6 slice 3a (2a's M1): a key whose current version is a delete marker has no object, as S3 answers it, so
@@ -1791,6 +1852,17 @@ fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
                     .as_ref()
                     .is_some_and(|s| s.last_modified_ns < *at)
         }),
+    }
+}
+
+/// (S4.7 folder ACL slice B) Guard G3's `HeadIs(Selection)` arm on the head read for update: whether the head still
+/// selects what the decision saw, exactly as SEAM-03's `ReadPolicyState` selected it for the current version (the
+/// head's `current`, an object or a delete marker; empty or no head: nothing).
+pub(crate) fn head_is(pin: &ExpectedHead, head: Option<&Versioned<ObjectHead>>) -> bool {
+    let current = head.map_or(&[][..], |h| h.record.current.as_slice());
+    match pin {
+        ExpectedHead::NoVersion => current.is_empty(),
+        ExpectedHead::Version(g) => current == g.as_bytes().as_slice(),
     }
 }
 
@@ -2017,6 +2089,7 @@ async fn attempt<T: GuardedTxn + Send>(
             txn.get_fenced_lock_ahead::<BucketRecord>(&bucket_key, epoch, &ahead)
                 .await?
         }
+        // (S4.7, SEAM-14 §3.16) a derived output's gate too: its product decision pins stripe 0 in every bucket
         Some(gate) => {
             // the D36 permit-view fold: NsPolicy stripe 0 joins the fenced read's batch, at this attempt's start
             // timestamp; the gate runs on what this attempt read, before its first write (SEAM-05 INV-IO-05: kernel
@@ -2093,6 +2166,15 @@ async fn attempt<T: GuardedTxn + Send>(
     // only at the revision read here, so a concurrent head change conflicts and is re-evaluated
     if !g3_holds(&req.put.conditional, current.as_ref()) {
         return Err(precondition_failed());
+    }
+    // SEAM-05 INV-IO-07: (S4.7 folder ACL slice B) G3 HeadIs(Selection), after the client's condition (a failing
+    // If-None-Match/If-Match stays 412), on the same head read for update: a writer that moves the head after this read
+    // conflicts at commit, and the retry's re-evaluation refuses here; a miss is never a guard-key conflict (INV-IO-52),
+    // so it ends the loop and the caller abandons the candidate through its marker
+    if let Some(pin) = &req.put.expected_head
+        && !head_is(pin, current.as_ref())
+    {
+        return Err(selection_moved());
     }
     // SEAM-21 INV-ADM-02: (SEAM-05 G10/E8, owner ruling R4) the W1 decision converted on the head read above, in this
     // transaction; the ceiling is the one W1 carried, never re-read (R2)
@@ -2417,6 +2499,8 @@ async fn after_last_conflict<Md: MetadataAuthority>(
 /// # Errors
 /// - [`build`]'s errors, before any transaction is opened.
 /// - `IO_PRECONDITION_FAILED`: G3 does not hold on the current head (never retried).
+/// - `IO_SELECTION_MOVED`: (S4.7 folder ACL slice B) the client's condition held, but G3's `HeadIs` pin
+///   ([`PutRequest::expected_head`]) does not (never retried, never 412).
 /// - `IO_GENERATION_EXISTS`: another commit's version exists at the PUT's generation (never retried; logged as a
 ///   security event).
 /// - `IO_COMMIT_AMBIGUOUS` (`Effect::Unknown`, `ReconcileRef::Commit`): the store could not determine the commit; the

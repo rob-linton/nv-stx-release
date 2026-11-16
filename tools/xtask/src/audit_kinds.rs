@@ -8,7 +8,7 @@
 //! (withdrawn) code or name is never registered again. A violation fails `cargo xtask codegen` and `--check`.
 
 use crate::codegen::header_for;
-use crate::util::{read, sha256_hex};
+use crate::util::read;
 use anyhow::{Result, bail};
 use regex::Regex;
 use serde::Deserialize;
@@ -324,10 +324,10 @@ fn variant(table: &[(&str, &'static str)], key: &str) -> &'static str {
 }
 
 /// Renders `audit_kinds.rs` from a valid registry.
-pub fn render(r: &Registry, source_sha: &str) -> Result<String> {
+pub fn render(r: &Registry) -> Result<String> {
     let mut b = String::new();
-    // No seam version in the body: since SEAM-01 0.57 the stamp PR rewrites only line 1 of a generated file (its
-    // `codegen-hash` line), so a body line naming the version would stop the stamp (seam-derived.toml).
+    // No seam version in the body: a body line naming the version would be a derived line seam-derived.toml does not
+    // list, and would stop the stamp (since SEAM-01 0.57 the stamp rewrites only the listed lines).
     writeln!(
         b,
         "// The audit event-kind registry of SEAM-18 §3.6, generated from {SOURCE}."
@@ -407,7 +407,7 @@ pub fn render(r: &Registry, source_sha: &str) -> Result<String> {
         writeln!(b, "    ({}, \"{}\"),", code_lit(w.code), w.name)?;
     }
     writeln!(b, "];")?;
-    let h = header_for(NAME, VERSION, SOURCE, source_sha, &b);
+    let h = header_for(NAME, VERSION, SOURCE);
     Ok(format!("{h}\n{b}"))
 }
 
@@ -421,10 +421,7 @@ pub fn generate_from(text: &str) -> Result<Vec<(String, String)>> {
     if !e.is_empty() {
         bail!("{}", e.join("\n"));
     }
-    Ok(vec![(
-        format!("{OUT_DIR}/audit_kinds.rs"),
-        render(&r, &sha256_hex(text.as_bytes()))?,
-    )])
+    Ok(vec![(format!("{OUT_DIR}/audit_kinds.rs"), render(&r)?)])
 }
 
 /// Reads the registry from the workspace and renders the output.

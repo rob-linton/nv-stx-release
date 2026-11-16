@@ -195,6 +195,13 @@ pub fn route(
             &request, forward,
         )));
     }
+    // S5.8 slice 1 part F: the S/ingress-groups reads
+    if crate::ingress_groups::serves(&request.operation) {
+        return Ok(prost::Message::encode_to_vec(
+            &crate::ingress_groups::route(&request, forward),
+        ));
+    }
+    // SEAM-14 INV-AUZ-62: the production pre-check; the owner decision is CP-019's (security_profile module docs)
     let answer = match request.operation.as_str() {
         // SEAM-14 INV-AUZ-62: the production pre-check; the owner decision is CP-019's (security_profile module docs)
         security_profile::OPERATION => {
