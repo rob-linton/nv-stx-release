@@ -2538,6 +2538,33 @@ impl PackageHost {
         self.reconcile_upgrades(false);
     }
 
+    /// The deciding `0x8032` installation record of the provider `instance` with its journal seq (S4.28 slice 1, node
+    /// `/capabilities`): `Ok(None)` when the journal holds none. Takes the journal's lock alone.
+    ///
+    /// # Errors
+    /// Why, when the journal's lock is poisoned or a `0x8032` frame does not decode: which installation decides is
+    /// then unknown, never guessed.
+    pub(crate) fn deciding_installation(
+        &self,
+        instance: &str,
+    ) -> Result<Option<(u64, nv_stx_config::installation_record::InstallationRecord)>, &'static str>
+    {
+        let j = self
+            .journal
+            .lock()
+            .map_err(|_| "the host journal's lock is poisoned")?;
+        let fold = nv_stx_config::provider_run::fold(j.frames().iter().map(|f| {
+            (
+                f.seq,
+                f.record_type,
+                f.payload_version,
+                f.payload.as_slice(),
+            )
+        }))
+        .map_err(|_| "a 0x8032 record does not decode")?;
+        Ok(fold.deciding(instance).map(|(seq, r)| (seq, r.clone())))
+    }
+
     /// The package facts a requalification reads (S5.5, SEAM-19 §3.21 `Requalification` keys 5.1-5.3): how many
     /// staged artifacts are not signature-verified (development-verified trees still on the card), whether the running
     /// core's staged record says `verified`, and whether every active installation's artifact does. Takes the journal's

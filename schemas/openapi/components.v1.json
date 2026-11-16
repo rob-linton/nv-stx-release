@@ -774,6 +774,44 @@
           }
         }
       },
+      "IntegrationFacet": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One SEAM-26 §3.12 status facet (S4.28 slice 1): nv-stx-mgmt-api `node::IntegrationFacet`. state is the facet's value word; reasons the value's reasons; detail its other members as strings; source, the CLOCK_BOOTTIME observation time and the freshness are always present",
+        "required": ["state", "reasons", "detail", "source", "observed_boottime_ns", "freshness", "age_ms"],
+        "properties": {
+          "state": { "type": "string", "pattern": "^[a-z_]{1,32}$" },
+          "reasons": { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 256 } },
+          "detail": { "type": "object", "maxProperties": 16, "additionalProperties": { "type": "string", "maxLength": 256 } },
+          "source": { "type": "string", "enum": ["descriptor", "journal", "agent", "adapter"] },
+          "observed_boottime_ns": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "freshness": { "type": "string", "enum": ["fresh", "stale", "static", "unknown"] },
+          "age_ms": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" }
+        }
+      },
+      "IntegrationEntry": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One SEAM-26 §3.12 integrations[] entry of node /capabilities (S4.28 slice 1): nv-stx-mgmt-api `node::IntegrationEntry`. The seven facets, the desired and effective states (blocking names the effective rule's failing conjuncts), and the §3.12 lists; every u64 is a decimal string",
+        "required": ["integration", "installation", "available", "installed", "running", "admitted", "qualified", "healthy", "ownership", "desired", "effective", "blocking", "observed_config_generation", "supported_operations", "failure_reasons"],
+        "properties": {
+          "integration": { "type": "string", "pattern": "^[a-z0-9-]{3,48}$" },
+          "installation": { "type": ["string", "null"] },
+          "available": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "installed": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "running": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "admitted": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "qualified": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "healthy": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "ownership": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "desired": { "type": "string", "enum": ["enabled", "disabled"] },
+          "effective": { "type": "string", "enum": ["effective", "not_effective"] },
+          "blocking": { "type": "array", "items": { "type": "string", "enum": ["desired", "available", "installed", "running", "admitted", "qualified", "healthy", "ownership"] } },
+          "observed_config_generation": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "supported_operations": { "type": "array", "items": { "type": "string" } },
+          "failure_reasons": { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 256 } }
+        }
+      },
       "NodeCapabilities": {
         "type": "object",
         "additionalProperties": false,
@@ -805,8 +843,8 @@
           },
           "integrations": {
             "type": "array",
-            "description": "SEAM-26 §3.12 integrations[]. Empty while no NVIDIA integration provider is hostable; entries arrive with the first nvi-* integration provider, in the SEAM-26 §3.12 facet shape",
-            "items": {}
+            "description": "SEAM-26 §3.12 integrations[] (S4.28 slice 1): one entry per installed NVIDIA integration (nvi-06-dts, the read-only DTS adapter), from the agent's own state only (reading never calls the adapter or DTS); [] when none is installed, never a fabricated entry",
+            "items": { "$ref": "#/components/schemas/IntegrationEntry" }
           }
         }
       },
