@@ -376,6 +376,18 @@ impl KmsSession {
         &self.authority_id
     }
 
+    /// (S4.14 keys-list e2e; SEAM-14 owner ruling R2, 16 November 2026) The authority and the deciding member this
+    /// session's `HELLO_ACK` (or a later grant's higher stamp) named: the audience and key 13 `member` of a
+    /// `KmsAdminAssertion` storage mints. `None` before `HELLO_ACK`, or for an authority ID that is not a
+    /// `KeyAuthorityId`.
+    #[must_use]
+    pub fn key_authority(&self) -> Option<(KeyAuthorityId, nv_stx_types::id::KmsMemberId)> {
+        let authority =
+            KeyAuthorityId::from_bytes(<[u8; 16]>::try_from(self.authority_id.as_slice()).ok()?)
+                .ok()?;
+        Some((authority, self.highest_stamp?.member_id()))
+    }
+
     fn run_hello(&mut self) -> Result<(), ClientError> {
         let h = &self.hello;
         let (profile_id, profile_version) = REQUIRED_PROFILE

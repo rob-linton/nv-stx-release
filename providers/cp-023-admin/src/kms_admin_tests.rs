@@ -1,0 +1,551 @@
+//! S4.14 the KMS hop: the field gate's deny and allow cases (R1 (2), (4); R1b (3), (4)), and the relay client against
+//! a stub `agent.mgmt` relay over real TLS 1.3 (R1b (1), (2), (5), (6)): byte equality both ways on the allow, the wrong
+//! card refused by the pin, no leaf refused before any handshake.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+use std::net::{Ipv4Addr, TcpListener};
+use std::sync::Mutex;
+use std::thread;
+
+use nv_stx_identity::cert::{IssueTime, MgmtSan, issue_mgmt_chain};
+use nv_stx_identity::keystore::FileKeyStore;
+use nv_stx_identity::node::{MK_KEY_NAME, activate};
+use nv_stx_identity::tls::mgmt::{mgmt_certified_key, mgmt_crypto_provider};
+use nv_stx_kms_proto::admin::{GetKeyBody, KEY_QUERY_LIST, KeySummary, ListKeysAnswer, STATUS_OK};
+use nv_stx_mgmt_api::dispatch::ScopeRef;
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::crypto::WebPkiSupportedAlgorithms;
+use rustls::pki_types::UnixTime;
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use rustls::{DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
+
+use super::*;
+
+const TENANT: [u8; 16] = [0x0E; 16];
+const NS: [u8; 16] = [0x2A; 16];
+const ASSERTION: &[u8] = b"\x84opaque-cose-sign1";
+
+fn op_body() -> Vec<u8> {
+    GetKeyBody {
+        key_id: Vec::new(),
+        after_version: 0,
+        sub_op: KEY_QUERY_LIST,
+    }
+    .encode_body()
+    .unwrap()
+    .to_vec()
+}
+
+fn hop(op: u32) -> KmsAdminHop {
+    KmsAdminHop {
+        kms_op: op,
+        op_body: op_body(),
+        authorization_assertion: ASSERTION.to_vec(),
+    }
+}
+
+const CLUSTER: [u8; 16] = [0x09; 16];
+
+fn cluster() -> dispatch::AuthorityScope {
+    dispatch::AuthorityScope {
+        kind: dispatch::AuthorityKind::Cluster as i32,
+        id: CLUSTER.to_vec(),
+    }
+}
+
+fn request(operation: &str, kms_admin: Option<KmsAdminHop>) -> DispatchRequest {
+    DispatchRequest {
+        request_id: vec![0x31; 16],
+        operation: operation.to_owned(),
+        authority: Some(cluster()),
+        principal: Some(dispatch::PrincipalContext {
+            principal_id: vec![0xA1; 16],
+            kind: dispatch::PrincipalKind::LocalUser as i32,
+            home_tenant_id: TENANT.to_vec(),
+            credential_id: vec![0x28; 16],
+            credential_generation: 3,
+            authority: Some(cluster()),
+        }),
+        target_chain: vec![
+            ScopeRef {
+                kind: ScopeKind::Tenant as i32,
+                id: TENANT.to_vec(),
+            },
+            ScopeRef {
+                kind: ScopeKind::Namespace as i32,
+                id: NS.to_vec(),
+            },
+        ],
+        deadline_unix_ms: dispatch::DEADLINE_NO_WALL_CLOCK,
+        principal_state_generation: 3,
+        kms_admin,
+        ..DispatchRequest::default()
+    }
+}
+
+/// R1 (2) / R1b (3), (4): DENY a hop on a non-key route, a key route without one, another op, an oversized or empty
+/// body or assertion; ALLOW the key route with its own op within bounds, and a non-key route with none.
+#[test]
+fn s414_the_field_gate_refuses_every_hop_out_of_place() {
+    let code = |r: &DispatchRequest| gate(r).err();
+    assert_eq!(
+        code(&request(
+            crate::security_profile::OPERATION,
+            Some(hop(kms::OP_GET_KEY))
+        )),
+        Some(err::ERR_MALFORMED_MESSAGE)
+    );
+    assert_eq!(
+        code(&request(KEYS_LIST_OPERATION, None)),
+        Some(auz::AUZ_DENIED)
+    );
+    assert_eq!(
+        code(&request(
+            KEYS_LIST_OPERATION,
+            Some(hop(kms::OP_KEY_DESTRUCTION))
+        )),
+        Some(auz::AUZ_DENIED)
+    );
+    let mut big = hop(kms::OP_GET_KEY);
+    big.op_body = vec![0; MAX_OP_BODY + 1];
+    assert_eq!(
+        code(&request(KEYS_LIST_OPERATION, Some(big))),
+        Some(err::ERR_LIMIT_EXCEEDED)
+    );
+    let mut big = hop(kms::OP_GET_KEY);
+    big.authorization_assertion = vec![0; MAX_ASSERTION + 1];
+    assert_eq!(
+        code(&request(KEYS_LIST_OPERATION, Some(big))),
+        Some(err::ERR_LIMIT_EXCEEDED)
+    );
+    let mut empty = hop(kms::OP_GET_KEY);
+    empty.authorization_assertion.clear();
+    assert_eq!(
+        code(&request(KEYS_LIST_OPERATION, Some(empty))),
+        Some(err::ERR_LIMIT_EXCEEDED)
+    );
+    // ALLOW
+    assert!(matches!(
+        gate(&request(KEYS_LIST_OPERATION, Some(hop(kms::OP_GET_KEY)))),
+        Ok(Some(_))
+    ));
+    assert!(matches!(
+        gate(&request(crate::security_profile::OPERATION, None)),
+        Ok(None)
+    ));
+    // the bounds are SEAM-22's, held equal to the dispatch crate's copies
+    assert_eq!(
+        (MAX_OP_BODY, MAX_ASSERTION),
+        (dispatch::MAX_KMS_OP_BODY, dispatch::MAX_KMS_ASSERTION)
+    );
+    // Debug never shows the assertion
+    assert!(!format!("{:?}", hop(kms::OP_GET_KEY)).contains("opaque"));
+}
+
+/// The gate runs on the provider's route path: a hop on the security-profile route is refused before its handler
+/// (nothing forwarded), through `provider::route`.
+#[test]
+fn s414_the_provider_route_refuses_a_hop_on_another_route() {
+    struct NoForward;
+    impl crate::security_profile::MetadataForward for NoForward {
+        fn forward(&self, _: &DispatchRequest) -> crate::security_profile::Forwarded {
+            panic!("nothing is forwarded for a refused hop")
+        }
+    }
+    let r = request(
+        crate::security_profile::OPERATION,
+        Some(hop(kms::OP_GET_KEY)),
+    );
+    struct Unreached;
+    impl KmsRelay for Unreached {
+        fn post(&self, _: &[u8], _: Duration) -> Result<Vec<u8>, PostFailure> {
+            panic!("nothing is posted for a refused hop")
+        }
+    }
+    let out = crate::provider::route_with(
+        0,
+        dispatch::METHOD_ROUTE,
+        &prost::Message::encode_to_vec(&r),
+        &NoForward,
+        &Unreached,
+    )
+    .unwrap();
+    let resp = dispatch::decode_response(&out).unwrap();
+    assert!(resp.status >= 400, "refused: {}", resp.status);
+    // and a key route without its hop: refused, nothing posted
+    let out = crate::provider::route_with(
+        0,
+        dispatch::METHOD_ROUTE,
+        &prost::Message::encode_to_vec(&request(KEYS_LIST_OPERATION, None)),
+        &NoForward,
+        &Unreached,
+    )
+    .unwrap();
+    assert_eq!(dispatch::decode_response(&out).unwrap().status, 403);
+}
+
+// ---- the stub relay ------------------------------------------------------------------------------------------------
+
+/// A test card: an activated `MK` and its `mgmt` chain for 127.0.0.1.
+struct Card {
+    _dir: tempdir::Dir,
+    certified: Arc<CertifiedKey>,
+    endpoint_pin: (NodeId, NodeFingerprint),
+}
+
+mod tempdir {
+    pub(super) struct Dir(pub(super) std::path::PathBuf);
+    impl Dir {
+        pub(super) fn new(tag: &str) -> Self {
+            let d = std::env::temp_dir().join(format!(
+                "nvstx-cp023-s414-{}-{tag}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&d);
+            Self(d)
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn now_s() -> u64 {
+    UnixTime::now().as_secs()
+}
+
+fn card(tag: &str) -> Card {
+    let dir = tempdir::Dir::new(tag);
+    let store = Arc::new(FileKeyStore::create(&dir.0).unwrap());
+    let id = activate(store.as_ref()).unwrap();
+    let node_id = NodeId::from_bytes(id.node_id).unwrap();
+    let chain = issue_mgmt_chain(
+        store.as_ref(),
+        MK_KEY_NAME,
+        "mtk-1",
+        &node_id,
+        &[MgmtSan::Ip(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST))],
+        IssueTime(now_s()),
+    )
+    .unwrap();
+    let certified = mgmt_certified_key(chain.chain, store, &chain.mtk_name).unwrap();
+    Card {
+        _dir: dir,
+        certified: Arc::new(certified),
+        endpoint_pin: (node_id, id.fingerprint),
+    }
+}
+
+/// CP-023's own client leaf: a key in its own store under [`CLIENT_KEY_NAME`], with a certificate over it. The test
+/// PKI is the product issuer (`issue_mgmt_chain` on a scratch store; its fresh leaf key is then moved under the client
+/// key's name), since `bed-test-pki` is not open to this crate (INV-WS-40); the stub relay records the leaf and checks
+/// the handshake signature with it, which is all R1b (2) asks of the client half.
+fn client_leaf(tag: &str) -> (tempdir::Dir, ClientLeaf, Vec<u8>) {
+    let dir = tempdir::Dir::new(tag);
+    let store = FileKeyStore::create(&dir.0).unwrap();
+    let id = activate(&store).unwrap();
+    let node_id = NodeId::from_bytes(id.node_id).unwrap();
+    let chain = issue_mgmt_chain(
+        &store,
+        MK_KEY_NAME,
+        "mtk-1",
+        &node_id,
+        &[MgmtSan::Ip(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST))],
+        IssueTime(now_s()),
+    )
+    .unwrap();
+    store.replace(&chain.mtk_name, CLIENT_KEY_NAME).unwrap();
+    let leaf = chain.chain[0].to_vec();
+    (
+        dir,
+        ClientLeaf::new(vec![CertificateDer::from(leaf.clone())], Arc::new(store)),
+        leaf,
+    )
+}
+
+/// Records the client leaf it was shown; the handshake signature is still verified.
+#[derive(Debug)]
+struct Recorder {
+    seen: Mutex<Option<Vec<u8>>>,
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl ClientCertVerifier for Recorder {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        *self.seen.lock().unwrap() = Some(end_entity.to_vec());
+        Ok(ClientCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        Err(Error::General("TLS 1.3 only".into()))
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+#[derive(Debug)]
+struct Fixed(Arc<CertifiedKey>);
+
+impl ResolvesServerCert for Fixed {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+/// What the stub relay saw: the request path, its body and the client leaf.
+#[derive(Debug, Default)]
+struct Seen {
+    path: String,
+    body: Vec<u8>,
+    leaf: Option<Vec<u8>>,
+}
+
+/// A one-request `agent.mgmt` stand-in presenting `card`'s chain, answering `answer` with 200; what it saw comes back
+/// from the join handle.
+fn stub_relay(card: &Card, answer: Vec<u8>) -> (SocketAddr, thread::JoinHandle<Option<Seen>>) {
+    let provider = Arc::new(mgmt_crypto_provider());
+    let recorder = Arc::new(Recorder {
+        seen: Mutex::new(None),
+        algs: provider.signature_verification_algorithms,
+    });
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(Arc::clone(&recorder) as Arc<dyn ClientCertVerifier>)
+        .with_cert_resolver(Arc::new(Fixed(Arc::clone(&card.certified))));
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let cfg = Arc::new(cfg);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let h = thread::spawn(move || {
+        let (tcp, _) = listener.accept().ok()?;
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        let conn = rustls::ServerConnection::new(cfg).ok()?;
+        let mut s = rustls::StreamOwned::new(conn, tcp);
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        let total = loop {
+            let n = s.read(&mut buf).ok()?;
+            if n == 0 {
+                return None;
+            }
+            got.extend_from_slice(&buf[..n]);
+            if let Some(t) = complete(&got) {
+                break t;
+            }
+        };
+        let end = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8(got[..end].to_vec()).unwrap();
+        let path = head.split(' ').nth(1).unwrap().to_owned();
+        let body = got[end + 4..total].to_vec();
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            answer.len()
+        );
+        s.write_all(reply.as_bytes()).ok()?;
+        s.write_all(&answer).ok()?;
+        s.conn.send_close_notify();
+        let _ = s.flush();
+        Some(Seen {
+            path,
+            body,
+            leaf: recorder.seen.lock().unwrap().clone(),
+        })
+    });
+    (addr, h)
+}
+
+fn list_result() -> Vec<u8> {
+    KmsAdminResult {
+        status: STATUS_OK,
+        body: ListKeysAnswer {
+            keys: vec![KeySummary {
+                key_id: vec![0x4B; 16],
+                current_active: 2,
+                next_version: 3,
+            }],
+            more: false,
+        }
+        .encode_body()
+        .unwrap()
+        .to_vec(),
+        approval_id: Vec::new(),
+        audit_index: 9,
+        detail: String::new(),
+    }
+    .encode_body()
+    .unwrap()
+    .to_vec()
+}
+
+fn endpoint(addr: SocketAddr, pin: (NodeId, NodeFingerprint)) -> KmsEndpoint {
+    KmsEndpoint {
+        address: addr,
+        node_id: pin.0,
+        fingerprint: pin.1,
+    }
+}
+
+/// R1b (6) ALLOW: keys list end to end through the stub relay. The relay receives exactly the `KmsAdminRequest` the
+/// hop describes (the op, the op body and the assertion byte for byte, the path's namespace, the dispatch's request
+/// ID), at the constant path, from CP-023's own leaf; the dispatch answers the relay's `KmsAdminResult` byte for byte.
+#[test]
+fn s414_keys_list_through_the_stub_relay_is_byte_equal_both_ways() {
+    let c = card("allow");
+    let answer = list_result();
+    let (addr, h) = stub_relay(&c, answer.clone());
+    let (_d, leaf, leaf_der) = client_leaf("allow-leaf");
+    let relay = MtlsRelay::new(Some(endpoint(addr, c.endpoint_pin)), Some(leaf));
+    let resp = route(
+        request(KEYS_LIST_OPERATION, Some(hop(kms::OP_GET_KEY))),
+        &relay,
+    );
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, answer, "the KmsAdminResult comes back unchanged");
+    let seen = h.join().unwrap().expect("the stub relay was reached");
+    assert_eq!(seen.path, ADMIN_REQUESTS_PATH);
+    assert_eq!(seen.leaf.as_deref(), Some(leaf_der.as_slice()));
+    let sent = KmsAdminRequest::decode_body(&seen.body).unwrap();
+    assert_eq!(sent.authorization_assertion, ASSERTION);
+    assert_eq!(sent.op_body, op_body());
+    assert_eq!(sent.op, kms::OP_GET_KEY);
+    assert_eq!(sent.request_id, vec![0x31; 16]);
+    assert_eq!(
+        sent.scope,
+        Some(KmsAdminRequest::namespace_scope(&NamespaceScope {
+            tenant: TenantId::from_bytes(TENANT).unwrap(),
+            namespace: NamespaceId::from_bytes(NS).unwrap(),
+        }))
+    );
+    // the relay's bytes are exactly the request CP-023 encodes for this hop
+    let mut expected = request(KEYS_LIST_OPERATION, Some(hop(kms::OP_GET_KEY)));
+    let h = expected.kms_admin.take().unwrap();
+    let exp = KmsAdminRequest {
+        admin_version: kms::ADMIN_VERSION,
+        request_id: expected.request_id.clone(),
+        principal: principal_of(&expected),
+        authorization_assertion: h.authorization_assertion,
+        scope: namespace_of(&expected).map(|s| KmsAdminRequest::namespace_scope(&s)),
+        op: h.kms_op,
+        op_body: h.op_body,
+        approval_id: Vec::new(),
+        trace_context: Vec::new(),
+    };
+    assert_eq!(seen.body, exp.encode_body().unwrap().to_vec());
+}
+
+/// R1b (6) DENY: a server that is not the KMS card's agent (another card's mgmt chain) is refused by the pin; the
+/// route answers 503 and the stub sees no request.
+#[test]
+fn s414_a_server_that_is_not_the_kms_card_agent_is_refused() {
+    let kms_card = card("pinned");
+    let impostor = card("impostor");
+    let (addr, h) = stub_relay(&impostor, list_result());
+    let (_d, leaf, _) = client_leaf("pin-leaf");
+    let relay = MtlsRelay::new(Some(endpoint(addr, kms_card.endpoint_pin)), Some(leaf));
+    let resp = route(
+        request(KEYS_LIST_OPERATION, Some(hop(kms::OP_GET_KEY))),
+        &relay,
+    );
+    assert_eq!(resp.status, 503);
+    assert!(
+        h.join().unwrap().is_none(),
+        "no request reached the impostor"
+    );
+    // the failure is the server identity, not a transport error
+    let impostor2 = card("impostor2");
+    let (addr, _h) = stub_relay(&impostor2, list_result());
+    let (_d, leaf, _) = client_leaf("pin-leaf2");
+    let relay = MtlsRelay::new(Some(endpoint(addr, kms_card.endpoint_pin)), Some(leaf));
+    assert_eq!(
+        relay.post(b"x", Duration::from_secs(5)),
+        Err(PostFailure::ServerIdentity)
+    );
+}
+
+/// R1b (2) DENY: no client leaf is 503 before any handshake (never anonymous TLS); no endpoint record likewise.
+#[test]
+fn s414_no_leaf_or_no_endpoint_posts_nothing() {
+    let c = card("noleaf");
+    let (addr, h) = stub_relay(&c, list_result());
+    let relay = MtlsRelay::new(Some(endpoint(addr, c.endpoint_pin)), None);
+    assert_eq!(
+        relay.post(b"x", Duration::from_secs(1)),
+        Err(PostFailure::NoLeaf)
+    );
+    let resp = route(
+        request(KEYS_LIST_OPERATION, Some(hop(kms::OP_GET_KEY))),
+        &relay,
+    );
+    assert_eq!(resp.status, 503);
+    // wake the stub so its thread ends: nothing was sent to it by the client
+    drop(TcpStream::connect(addr));
+    assert!(h.join().unwrap().is_none());
+    let (_d, leaf, _) = client_leaf("noendpoint");
+    assert_eq!(
+        MtlsRelay::new(None, Some(leaf)).post(b"x", Duration::from_secs(1)),
+        Err(PostFailure::NoEndpoint)
+    );
+}
+
+/// The endpoint record: every member required, nothing else accepted.
+#[test]
+fn s414_the_endpoint_record_reads_whole() {
+    let c = card("record");
+    let d = tempdir::Dir::new("record-file");
+    std::fs::create_dir_all(&d.0).unwrap();
+    let p = d.0.join("kms-endpoint.json");
+    let (node, fp) = c.endpoint_pin;
+    std::fs::write(
+        &p,
+        format!(
+            r#"{{"node_id":"{}","mk_fingerprint":"{}","address":"127.0.0.1:7443"}}"#,
+            node.to_text(),
+            fp
+        ),
+    )
+    .unwrap();
+    let e = KmsEndpoint::from_record(&p).unwrap();
+    assert_eq!((e.node_id, e.fingerprint), (node, fp));
+    std::fs::write(
+        &p,
+        format!(
+            r#"{{"node_id":"{}","mk_fingerprint":"{}","address":"127.0.0.1:7443","path":"/x"}}"#,
+            node.to_text(),
+            fp
+        ),
+    )
+    .unwrap();
+    assert!(KmsEndpoint::from_record(&p).is_err());
+}

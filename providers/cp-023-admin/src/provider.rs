@@ -168,12 +168,58 @@ pub fn route(
     body: &[u8],
     forward: &dyn MetadataForward,
 ) -> HandlerResult {
+    route_with(family, method, body, forward, &NoKmsRelay)
+}
+
+/// (S4.14) A relay client that posts nothing: every key route answers 503 (a process with no KMS endpoint or leaf).
+#[derive(Debug)]
+pub struct NoKmsRelay;
+
+impl crate::kms_admin::KmsRelay for NoKmsRelay {
+    fn post(&self, _: &[u8], _: Duration) -> Result<Vec<u8>, crate::kms_admin::PostFailure> {
+        Err(crate::kms_admin::PostFailure::NoEndpoint)
+    }
+}
+
+/// [`route`], with (S4.14) the cluster key routes posted through `relay` (`crate::kms_admin`). The field gate runs on
+/// every routed request first: a `kms_admin` hop on any other route, or a key route without its own hop, is refused
+/// before any handler runs.
+///
+/// # Errors
+/// As [`route`].
+pub fn route_with(
+    family: u16,
+    method: u16,
+    body: &[u8],
+    forward: &dyn MetadataForward,
+    relay: &dyn crate::kms_admin::KmsRelay,
+) -> HandlerResult {
     if method != METHOD_ROUTE {
         return handle(family, method, body);
     }
     let Ok(request) = dispatch::decode_request(body) else {
         return Err("ERR_MALFORMED_MESSAGE");
     };
+    // Rule (SEAM-16 provider egress, CP-023 KMS hop): the field gate, before any handler (R1b (3), (4))
+    match crate::kms_admin::gate(&request) {
+        Err(code) => {
+            tracing::warn!(
+                provider = "cp-023",
+                code = code.name().unwrap_or("unregistered"),
+                "routed request refused by the KMS hop gate"
+            );
+            let id = <[u8; 16]>::try_from(request.request_id.as_slice()).unwrap_or([0; 16]);
+            return dispatch::problem_response(code, &id)
+                .map(|r| prost::Message::encode_to_vec(&r))
+                .ok_or("ERR_INTERNAL");
+        }
+        Ok(Some(_)) => {
+            return Ok(prost::Message::encode_to_vec(&crate::kms_admin::route(
+                request, relay,
+            )));
+        }
+        Ok(None) => {}
+    }
     // WP-D3-19 task 2: the tenant and namespace /limits routes
     if crate::limits::serves(&request.operation) {
         return Ok(prost::Message::encode_to_vec(&crate::limits::route(
@@ -235,16 +281,34 @@ const NOT_SENT: [&str; 3] = [
 ];
 
 /// CP-023's side of one agent session: [`route`] for each `DISPATCH`, forwarding through the session's [`Requester`].
-#[derive(Debug)]
 pub struct RouteSession {
     requester: Requester,
+    /// (S4.14) The KMS card's relay client for the cluster key routes.
+    relay: std::sync::Arc<dyn crate::kms_admin::KmsRelay>,
+}
+
+impl fmt::Debug for RouteSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RouteSession")
+            .field("requester", &self.requester)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RouteSession {
-    /// A session forwarding through `requester` (the one [`nvpv::serve_session`] serves).
+    /// A session forwarding through `requester` (the one [`nvpv::serve_session`] serves), posting no KMS hop.
     #[must_use]
-    pub const fn new(requester: Requester) -> Self {
-        Self { requester }
+    pub fn new(requester: Requester) -> Self {
+        Self::with_relay(requester, std::sync::Arc::new(NoKmsRelay))
+    }
+
+    /// (S4.14) [`RouteSession::new`], posting the cluster key routes through `relay`.
+    #[must_use]
+    pub fn with_relay(
+        requester: Requester,
+        relay: std::sync::Arc<dyn crate::kms_admin::KmsRelay>,
+    ) -> Self {
+        Self { requester, relay }
     }
 }
 
@@ -254,7 +318,7 @@ impl nvpv::Session for RouteSession {
             requester: &self.requester,
             family,
         };
-        route(family, method, body, &forward)
+        route_with(family, method, body, &forward, &*self.relay)
     }
 
     fn config_apply(&mut self, _family: u16, generation: u64, _body: &[u8]) {
@@ -272,6 +336,22 @@ impl nvpv::Session for RouteSession {
 /// on. `stop` is checked before and after every accept, so a caller sets it and then connects once to wake the loop.
 /// Returns the number of sessions it ran.
 pub fn serve_listener(listener: &UnixListener, cfg: &ProviderConfig, stop: &AtomicBool) -> u64 {
+    serve_listener_with(
+        listener,
+        cfg,
+        stop,
+        &(std::sync::Arc::new(NoKmsRelay) as std::sync::Arc<dyn crate::kms_admin::KmsRelay>),
+    )
+}
+
+/// (S4.14) [`serve_listener`], posting the cluster key routes through `relay` (`main` builds
+/// [`crate::kms_admin::MtlsRelay::from_env`]).
+pub fn serve_listener_with(
+    listener: &UnixListener,
+    cfg: &ProviderConfig,
+    stop: &AtomicBool,
+    relay: &std::sync::Arc<dyn crate::kms_admin::KmsRelay>,
+) -> u64 {
     let mut sessions = 0u64;
     while !stop.load(Ordering::SeqCst) {
         let mut stream = match listener.accept() {
@@ -287,7 +367,7 @@ pub fn serve_listener(listener: &UnixListener, cfg: &ProviderConfig, stop: &Atom
             break;
         }
         sessions = sessions.saturating_add(1);
-        serve_one(&mut stream, cfg);
+        serve_one_with(&mut stream, cfg, relay);
     }
     sessions
 }
@@ -295,11 +375,24 @@ pub fn serve_listener(listener: &UnixListener, cfg: &ProviderConfig, stop: &Atom
 /// Serves one `nvpv/1` session on an accepted `stream` (the body of [`serve_listener`]'s loop): this
 /// configuration's `HELLO`, the agent's uid and [`handle`]. The end, or the refusal, is logged.
 pub fn serve_one(stream: &mut UnixStream, cfg: &ProviderConfig) {
+    serve_one_with(
+        stream,
+        cfg,
+        &(std::sync::Arc::new(NoKmsRelay) as std::sync::Arc<dyn crate::kms_admin::KmsRelay>),
+    );
+}
+
+/// (S4.14) [`serve_one`], posting the cluster key routes through `relay`.
+pub fn serve_one_with(
+    stream: &mut UnixStream,
+    cfg: &ProviderConfig,
+    relay: &std::sync::Arc<dyn crate::kms_admin::KmsRelay>,
+) {
     // SEAM-16 INV-EXT-85: serve reads SO_PEERCRED only in the initial pid namespace (no PrivatePIDs, nv-stx6's
     // ruling 5) and refuses another account before sending anything
     // KMS 2e (ii-a2): routed requests, with the host method the security-profile route forwards through
     let requester = Requester::new();
-    let mut session = RouteSession::new(requester.clone());
+    let mut session = RouteSession::with_relay(requester.clone(), std::sync::Arc::clone(relay));
     match nvpv::serve_session(
         stream,
         &cfg.hello(),

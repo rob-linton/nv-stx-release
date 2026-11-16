@@ -272,6 +272,29 @@ impl KmsProvider {
         r
     }
 
+    /// (S4.14 keys-list e2e; SEAM-14 owner ruling R2) The `KeyAuthorityId` and the deciding `KmsMemberId` the KMS
+    /// named in `HELLO_ACK` on `scope`'s session (opened first if needed): the audience and member a cluster-authority
+    /// `KmsAdminAssertion` binds. Learned from the KMS only, never configured.
+    ///
+    /// # Errors
+    /// [`KeyError::AuthorityUnavailable`]: no session could be opened, or its `HELLO_ACK` named no usable authority.
+    pub fn key_authority(
+        &self,
+        scope: &NamespaceScope,
+    ) -> Result<
+        (
+            nv_stx_types::id::KeyAuthorityId,
+            nv_stx_types::id::KmsMemberId,
+        ),
+        KeyError,
+    > {
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = self.session(&mut sessions, scope)?;
+        session
+            .key_authority()
+            .ok_or(KeyError::AuthorityUnavailable)
+    }
+
     /// The data-KMS status: whether the last connect and `HELLO` succeeded.
     #[must_use]
     pub fn status(&self) -> DataKmsStatus {

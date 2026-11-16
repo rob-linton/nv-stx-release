@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 
 pub mod billing;
+// S4.14 keys-list e2e: the cluster key routes' KMS hop (field gate, bounds, the outbound mTLS relay client)
+pub mod kms_admin;
 pub mod limits;
 pub mod provider;
 pub mod role_bindings;

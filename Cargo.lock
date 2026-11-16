@@ -2383,6 +2383,8 @@ dependencies = [
  "nv-stx-billing",
  "nv-stx-errors",
  "nv-stx-extension-api",
+ "nv-stx-identity",
+ "nv-stx-kms-proto",
  "nv-stx-metadata",
  "nv-stx-mgmt-api",
  "nv-stx-provider-sdk",
@@ -2390,9 +2392,11 @@ dependencies = [
  "nv-stx-telemetry",
  "nv-stx-types",
  "prost 0.14.4",
+ "rustls",
  "serde",
  "serde_json",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

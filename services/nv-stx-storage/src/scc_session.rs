@@ -103,6 +103,16 @@ pub(crate) trait SessionResolveDeps {
     fn namespace_known(&self, scope: &nv_stx_types::NamespaceScope) -> bool;
     /// Runs `f` to completion on the process's runtime.
     fn block_on<F: Future>(&self, f: F) -> F::Output;
+    /// (S4.14) The `KmsAdminAssertion` minter (storage's `svc` leaf and its KMS client); `None`: this process mints
+    /// nothing, and an evaluate asking for an assertion answers `UNAVAILABLE`.
+    fn kms_minter(&self) -> Option<&dyn evaluate::kms_assertion::KmsMinter> {
+        None
+    }
+    /// (S4.14) Whether this node is in development mode, from its own state (never a request field): only then may a
+    /// test-clock reading stand in for qualified time when minting (R3).
+    fn development(&self) -> bool {
+        false
+    }
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this dispatch (`None`:

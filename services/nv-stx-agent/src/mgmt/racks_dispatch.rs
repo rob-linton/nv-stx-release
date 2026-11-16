@@ -183,6 +183,7 @@ impl RacksDispatch {
             principal_state_generation: permit.principal_state_generation(),
             // field 13 (S4.18 B4 step 7) states a development epoch for CP-005's dev-only destinations; CP-020 reads none
             development_epoch: 0,
+            kms_admin: None,
         };
         // CP-020 has no host methods (SEAM-16 §3.19.5): a nested request is a protocol violation, nothing is relayed
         let mut no_relay = |_: &[u8; 32], _: NestedRequest<'_>| {

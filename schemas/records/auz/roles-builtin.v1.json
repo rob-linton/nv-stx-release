@@ -10,7 +10,8 @@
       "scope_kind": "namespace",
       "system_only": false,
       "actions": [
-        "mgmt:namespaces.security_profile.update"
+        "mgmt:namespaces.security_profile.update",
+        "mgmt:namespaces.keys.list"
       ],
       "never_combined_with": [
         "namespace.admin"

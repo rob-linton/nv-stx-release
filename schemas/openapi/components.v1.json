@@ -2284,6 +2284,28 @@
           "publishers": { "type": "object" }
         }
       },
+      "KeyList": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "GET /v1/namespaces/{namespace_id}/keys (S4.14; SEAM-22 §3.19 op 0x0228 ListKeys, ListKeysAnswer): the namespace's key lineages in KeyId byte order, at most 256, with each lineage's Active version (\"0\" when it has none) and the next version it will create, both u64 as decimal strings; nothing of any key's material, wrap or provider. more is true when lineages follow the last one listed",
+        "required": ["keys", "more"],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["key_id", "current_active", "next_version"],
+              "properties": {
+                "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" },
+                "current_active": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                "next_version": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+              }
+            }
+          },
+          "more": { "type": "boolean" }
+        }
+      },
       "BackupPolicyCreate": {
         "type": "object",
         "additionalProperties": false,

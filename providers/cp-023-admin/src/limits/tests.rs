@@ -79,6 +79,7 @@ fn request(operation: &str, namespace: bool, if_match: Option<u64>) -> DispatchR
         }),
         principal_state_generation: PSG,
         development_epoch: 0,
+        kms_admin: None,
     }
 }
 

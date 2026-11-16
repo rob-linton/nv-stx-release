@@ -187,7 +187,7 @@
       "interface_class": "public-management",
       "stage": "M1",
       "state": "implemented-unqualified",
-      "operations": ["system.kms.admin_requests.create", "namespaces.security_profile.update", "namespaces.role_bindings.create", "namespaces.role_bindings.revoke"],
+      "operations": ["system.kms.admin_requests.create", "namespaces.security_profile.update", "namespaces.role_bindings.create", "namespaces.role_bindings.revoke", "namespaces.keys.list"],
       "tests": [
         "s47_5_allow_a_create_forwards_the_subject_and_role_and_answers_201",
         "s47_5_deny_refused_authorization_or_a_body_outside_the_shape_forwards_nothing",
@@ -204,10 +204,17 @@
         "the_served_document_has_every_served_row_and_no_reserved_one",
         "a_valid_cluster_token_reaches_the_security_profile_route",
         "an_untrusted_clock_is_refused_before_any_lookup",
-        "storage_unavailable_is_a_503_never_a_401"
+        "storage_unavailable_is_a_503_never_a_401",
+        "s414_allow_sends_the_hop_storage_minted_and_maps_the_list",
+        "s414_a_non_admin_principal_is_refused_and_cp023_never_asked",
+        "s414_keys_list_through_the_stub_relay_is_byte_equal_both_ways",
+        "s414_a_server_that_is_not_the_kms_card_agent_is_refused",
+        "s414_the_field_gate_refuses_every_hop_out_of_place",
+        "s414_allow_mints_the_assertion_the_kms_verifies",
+        "s414_the_product_signer_assertion_verifies_for_its_op_body_and_namespace_only"
       ],
       "requirement_refs": ["COV API-B14", "SEAM-17 §3.2 ProductDispatch", "SEAM-02 NamespaceSecurityProfile"],
-      "notes": "The KMS relay (system.kms.admin_requests.create, #2233) is served on a KMS card, so the feature is implemented-unqualified. PATCH /v1/namespaces/{namespace_id}/security-profile (namespaces.security_profile.update, KMS 2e (ii-a2)): the first ProductDispatch row, ProductDispatch(ProductAdmin) (CP-023) at cluster authority only. On agent.mgmt it is 421 MGT_AUTHORITY_MISMATCH before any handler; on agent.mgmt.cluster the cluster session check (S1.18: storage's internal.auz.session_resolve over the SCC, R-A clock) runs before routing (OD-MGT-27), and a verified session gets 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (a later piece). In production the agent has no kernel clock source and no storage launch token yet, so the check answers 503. A ProductDispatch row never makes its feature implemented and the served document omits it. encryption_default selected is refused 501 at the handler until a later slice. Planned: the dispatch, the CP-023 handler, custody and key lifecycle routes. S4.7 slice 5 adds POST /v1/namespaces/{namespace_id}/role-bindings and .../role-binding-revocations (namespaces.role_bindings.create and .revoke), ProductDispatch(ProductAdmin) at cluster authority on the same path: the tenant root grants or revokes a built-in namespace role (namespace.admin, namespace.key-admin), and CP-019 writes the 0x43 row with its NsPolicy bump, T1 audit row and idempotency record in one transaction."
+      "notes": "The KMS relay (system.kms.admin_requests.create, #2233) is served on a KMS card, so the feature is implemented-unqualified. PATCH /v1/namespaces/{namespace_id}/security-profile (namespaces.security_profile.update, KMS 2e (ii-a2)): the first ProductDispatch row, ProductDispatch(ProductAdmin) (CP-023) at cluster authority only. On agent.mgmt it is 421 MGT_AUTHORITY_MISMATCH before any handler; on agent.mgmt.cluster the cluster session check (S1.18: storage's internal.auz.session_resolve over the SCC, R-A clock) runs before routing (OD-MGT-27), and a verified session gets 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (a later piece). In production the agent has no kernel clock source and no storage launch token yet, so the check answers 503. A ProductDispatch row never makes its feature implemented and the served document omits it. encryption_default selected is refused 501 at the handler until a later slice. Planned: the dispatch, the CP-023 handler, custody and key lifecycle routes. S4.7 slice 5 adds POST /v1/namespaces/{namespace_id}/role-bindings and .../role-binding-revocations (namespaces.role_bindings.create and .revoke), ProductDispatch(ProductAdmin) at cluster authority on the same path: the tenant root grants or revokes a built-in namespace role (namespace.admin, namespace.key-admin), and CP-019 writes the 0x43 row with its NsPolicy bump, T1 audit row and idempotency record in one transaction. S4.14 adds GET /v1/namespaces/{namespace_id}/keys (namespaces.keys.list, mgmt:namespaces.keys.list held by namespace.key-admin): the agent asks internal.auz.evaluate with kms_op, storage mints the SEAM-14 KmsAdminAssertion on ALLOW, the agent sends DispatchRequest.kms_admin to CP-023, which posts the KmsAdminRequest over mTLS to the KMS card's /v1/system/kms/admin-requests and answers the KmsAdminResult unchanged; the agent maps it to KeyList."
     },
     {
       "feature_id": "API-B15",

@@ -37,6 +37,8 @@ pub(crate) mod idempotency;
 pub(crate) mod identity;
 // S4.2 g: a bucket's typed indexes through the CP-019 broker (the search's client)
 pub(crate) mod indexes;
+// S4.14: GET N/keys: storage's internal.auz.evaluate with kms_op first, then CP-023 with the KMS hop
+pub(crate) mod keys_dispatch;
 // S4.21: GET N/observability/racks/snapshot: storage's internal.auz.evaluate first, then CP-020's mgmt session
 pub(crate) mod racks_dispatch;
 // S4.2 C2: a bucket's version counts through the CP-019 broker (the search's client)

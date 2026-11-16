@@ -1925,6 +1925,11 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     if racks {
         return racks_route(host, row, params, path, session, request, reverify).await;
     }
+    // S4.14: the key routes: storage's internal.auz.evaluate with kms_op first, CP-023 with the KMS hop only on its
+    // ALLOW (never the generic cluster dispatch, which carries no hop)
+    if row.operation.0 == super::keys_dispatch::OPERATION {
+        return racks_route(host, row, params, path, session, request, reverify).await;
+    }
     // SEAM-17 INV-MGT-34: a row with no cluster handler on this host is planned (501), never a silent no-op
     // (S4.18 B4) a row is served when a hosted provider serves its role: CP-023 `product_admin`, CP-005 `backup`
     if !matches!(
@@ -1990,6 +1995,12 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     }
 }
 
+/// The dispatcher of one namespace route served on its own path (S4.21 racks, S4.14 keys).
+enum NamespaceDispatch {
+    Racks(Arc<super::racks_dispatch::RacksDispatch>),
+    Keys(Arc<super::keys_dispatch::KeysDispatch>),
+}
+
 /// S4.21: one racks route of a verified cluster session ([`super::racks_dispatch`]): the path's namespace and the
 /// session only (the query and any body are never read), storage's evaluate first, CP-020 on its ALLOW.
 async fn racks_route(
@@ -2002,7 +2013,14 @@ async fn racks_route(
     reverify: (Arc<super::cluster_session::ClusterVerifier>, Option<String>),
 ) -> Answer {
     use super::cluster_dispatch::{Refused, Routed};
-    let Some(dispatcher) = host.racks_dispatch.clone() else {
+    // S4.14: the key route shares this path, with its own dispatcher
+    let keys = row.operation.0 == super::keys_dispatch::OPERATION;
+    let dispatcher = if keys {
+        host.keys_dispatch.clone().map(NamespaceDispatch::Keys)
+    } else {
+        host.racks_dispatch.clone().map(NamespaceDispatch::Racks)
+    };
+    let Some(dispatcher) = dispatcher else {
         tracing::warn!(
             f.route = row.path_template,
             f.status = 503,
@@ -2029,12 +2047,11 @@ async fn racks_route(
                 body: &[],
             };
             let (verifier, presented) = reverify;
-            dispatcher.run(
-                &session,
-                || verifier.reverify(presented.as_deref(), &request),
-                &input,
-                &request,
-            )
+            let again = || verifier.reverify(presented.as_deref(), &request);
+            match &dispatcher {
+                NamespaceDispatch::Racks(d) => d.run(&session, again, &input, &request),
+                NamespaceDispatch::Keys(d) => d.run(&session, again, &input, &request),
+            }
         })
     })
     .await;

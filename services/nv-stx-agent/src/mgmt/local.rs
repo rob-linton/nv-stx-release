@@ -194,6 +194,9 @@ pub(crate) struct ClaimHost {
     /// The racks routes of a verified cluster session (S4.21): CP-020's management session and storage's SCC; `None`
     /// until attached, and those routes answer 503 `EXT_PROVIDER_UNAVAILABLE` after their authorization.
     pub(crate) racks_dispatch: Option<Arc<super::racks_dispatch::RacksDispatch>>,
+    /// The cluster key routes (S4.14): CP-023's management session and storage's SCC; `None` until attached, and those
+    /// routes answer 503 `EXT_PROVIDER_UNAVAILABLE`.
+    pub(crate) keys_dispatch: Option<Arc<super::keys_dispatch::KeysDispatch>>,
     /// The device attestation loop (WP-D3-17 L1), behind readiness's `device_attestation_*` reasons; `None` when
     /// `node.toml` has no `[identity]`.
     pub(crate) attester: Option<Arc<crate::attest::Attester>>,
@@ -358,6 +361,7 @@ impl ClaimHost {
                 cluster_verifier: None,
                 cluster_dispatch: None,
                 racks_dispatch: None,
+                keys_dispatch: None,
                 attester: None,
                 service_decisions: None,
                 authn: None,
@@ -632,6 +636,15 @@ impl ClaimHost {
         dispatch: Option<Arc<super::racks_dispatch::RacksDispatch>>,
     ) -> Self {
         self.racks_dispatch = dispatch;
+        self
+    }
+
+    /// The dispatch of `agent.mgmt.cluster`'s key routes (S4.14).
+    pub(crate) fn with_keys_dispatch(
+        mut self,
+        dispatch: Option<Arc<super::keys_dispatch::KeysDispatch>>,
+    ) -> Self {
+        self.keys_dispatch = dispatch;
         self
     }
 

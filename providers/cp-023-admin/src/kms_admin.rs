@@ -1,0 +1,563 @@
+//! S4.14 keys-list e2e: CP-023's cluster key routes, the KMS hop (SEAM-17 §3.21.3 path 2, OD-MGT-08; SEAM-22 §3.19;
+//! nv-stx's SEAM-17 ruling R1 and nv-stx6's SEAM-16 ruling R1b, 16 November 2026).
+//!
+//! CP-023 cannot evaluate (providers never call `internal.auz.evaluate`): the agent asks storage, and on its explicit
+//! ALLOW puts the op, its exact body and the SEAM-14 `KmsAdminAssertion` storage minted into the routed
+//! `DispatchRequest`'s field 15 ([`KmsAdminHop`]). CP-023 builds the SEAM-22 `KmsAdminRequest` from it and posts it to
+//! the KMS card's agent, `POST /v1/system/kms/admin-requests`, which relays it over the card's SCC to nv-stx-kms. The
+//! KMS verifies the assertion itself; CP-023 adds no authority.
+//!
+//! - **Field gate** ([`gate`], R1b (3)), before any route runs: one table row per key route, each naming exactly one
+//!   op ([`KEY_ROUTES`]: `namespaces.keys.list` → `0x0228`). `kms_admin` on any other operation is refused
+//!   (`ERR_MALFORMED_MESSAGE`: the host never sends it there); a key route without it, or with an op that is not its
+//!   row's, is `AUZ_DENIED` (no authorization was carried for this op).
+//! - **Bounds** (R1b (4)): the body at most `nv_stx_kms_proto::admin::MAX_OP_BODY` and the assertion at most
+//!   `MAX_ASSERTION` bytes, checked before either is copied into the request (`ERR_LIMIT_EXCEEDED`); neither is ever
+//!   parsed here. The assertion moves into the request and the request's encoding is a zeroizing buffer; both are
+//!   dropped (and wiped) once the POST is written. `Debug` shows lengths only; nothing here logs a body, an assertion, a
+//!   principal or a key.
+//! - **Egress** ([`MtlsRelay`], R1b (1), (2), (5)). Rule (SEAM-16 provider egress, CP-023 KMS hop): CP-023 dials only
+//!   the KMS card's `agent.mgmt` endpoint it resolves itself ([`KmsEndpoint`], never from the request, the op body, a
+//!   header or the dispatch), at the constant path [`ADMIN_REQUESTS_PATH`], over TLS 1.3 only: no redirect is followed
+//!   (any status but 200 is an answer, never a new target) and there is no plaintext fallback. The server must present
+//!   the `mgmt` profile chain of exactly that card (SEAM-13 `mgmt-tls-v1`: the endpoint record's `NodeId` and `MK`
+//!   fingerprint pin), and CP-023 presents its own `plugin-worker/q/cp-023` leaf from its own credential store
+//!   ([`ClientLeaf`]), never anything carried in a dispatch. No leaf is `ERR_DEPENDENCY_UNAVAILABLE` (503), never an
+//!   anonymous handshake. The dispatch's deadline bounds the whole POST (at most [`POST_CAP`]); a passed deadline, an
+//!   unreachable or misidentified card, or a non-200 relay answer is `ERR_DEPENDENCY_UNAVAILABLE` (503, retryable).
+//! - **Answer**: the relay's 200 body is the `KmsAdminResult`, returned as the dispatch's 200 body byte for byte, a KMS
+//!   refusal (`KMS_NOT_LEADER` with its hint included) unchanged; the agent renders it.
+//!
+//! **Endpoint source** (interim, reported): main holds no cluster inventory or endpoint record naming a KMS card's
+//! `agent.mgmt` address and identity that a provider can read (SEAM-11/SEAM-12 own those; CP-023 never reads TiKV).
+//! The smallest real source is the record the agent writes for this unit: a JSON file named by
+//! [`ENV_KMS_ENDPOINT_RECORD`] holding `{node_id, mk_fingerprint, address}` ([`KmsEndpoint::from_record`]). Without
+//! it the key routes answer 503; nothing falls back to another source.
+
+use std::fmt;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nv_stx_errors::{ErrorCode, auz, err};
+use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
+use nv_stx_identity::node::NodeFingerprint;
+use nv_stx_identity::tls::mgmt::{KeyStoreTlsKey, MgmtPin, mgmt_client_config_with_leaf};
+use nv_stx_kms_proto::admin::{
+    self as kms, KmsAdminRequest, KmsAdminResult, MAX_ASSERTION, MAX_OP_BODY,
+};
+use nv_stx_kms_proto::messages::Body as _;
+use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, KmsAdminHop, ScopeKind};
+use nv_stx_types::id::{NamespaceId, NodeId, TenantId};
+use nv_stx_types::scope::NamespaceScope;
+use rustls::pki_types::{CertificateDer, ServerName};
+use zeroize::Zeroizing;
+
+/// The key-list route's operation (the registry row's).
+pub const KEYS_LIST_OPERATION: &str = "namespaces.keys.list";
+
+/// R1b (3): one row per cluster key route, each naming exactly one SEAM-22 §3.19 op.
+pub const KEY_ROUTES: &[(&str, u32)] = &[(KEYS_LIST_OPERATION, kms::OP_GET_KEY)];
+
+/// The relay route on the KMS card's `agent.mgmt` (SEAM-17 §3.21.3; the agent's `kms_relay::ADMIN_REQUESTS_PATH`).
+pub const ADMIN_REQUESTS_PATH: &str = "/v1/system/kms/admin-requests";
+
+/// The environment variable naming the KMS card's endpoint record (module docs, "Endpoint source").
+pub const ENV_KMS_ENDPOINT_RECORD: &str = "NVSTX_CP023_KMS_ENDPOINT_RECORD";
+/// The environment variable naming CP-023's credential directory: `keys/` (a SEAM-13 `FileKeyStore` holding
+/// [`CLIENT_KEY_NAME`]) and `service_cert_chain.pem` (its `svc` chain, leaf first).
+pub const ENV_CREDENTIAL_DIR: &str = "NVSTX_CP023_CREDENTIAL_DIR";
+/// CP-023's `svc` leaf key in its key store.
+pub const CLIENT_KEY_NAME: &str = "cp-023-service";
+
+/// The longest one POST may take, whatever deadline the dispatch carries (inside the agent's dispatch budget).
+pub const POST_CAP: Duration = Duration::from_secs(8);
+/// The largest relay answer read (head and body).
+const MAX_ANSWER: usize = 64 << 10;
+/// The largest endpoint record read.
+const MAX_RECORD: u64 = 4096;
+
+/// The op of `operation`'s key route, if it is one.
+#[must_use]
+pub fn key_op_of(operation: &str) -> Option<u32> {
+    KEY_ROUTES
+        .iter()
+        .find(|(o, _)| *o == operation)
+        .map(|(_, op)| *op)
+}
+
+/// Whether `operation` is a key route this module serves.
+#[must_use]
+pub fn serves(operation: &str) -> bool {
+    key_op_of(operation).is_some()
+}
+
+/// The field gate (module docs, R1b (3) and (4)) for one routed request: `Ok(None)` for a route that is no key route
+/// and carries no hop, `Ok(Some(hop))` for a key route carrying its own op within bounds.
+///
+/// # Errors
+/// The code to refuse with: `ERR_MALFORMED_MESSAGE` (a hop on another route), `AUZ_DENIED` (a key route without a hop,
+/// or with another op), `ERR_LIMIT_EXCEEDED` (a body or an assertion over its bound, or empty).
+pub fn gate(request: &DispatchRequest) -> Result<Option<&KmsAdminHop>, ErrorCode> {
+    let hop = request.kms_admin.as_ref();
+    match (key_op_of(&request.operation), hop) {
+        (None, None) => Ok(None),
+        // Rule (SEAM-16 provider egress, CP-023 KMS hop): field 15 rides only on a key route
+        (None, Some(_)) => Err(err::ERR_MALFORMED_MESSAGE),
+        // Rule (SEAM-16 provider egress, CP-023 KMS hop): a key route never posts without the agent's hop
+        (Some(_), None) => Err(auz::AUZ_DENIED),
+        (Some(op), Some(h)) => {
+            // Rule (SEAM-16 provider egress, CP-023 KMS hop): the hop's op is exactly the route's
+            if h.kms_op != op {
+                return Err(auz::AUZ_DENIED);
+            }
+            // Rule (SEAM-16 provider egress, CP-023 KMS hop): bounded before anything is copied
+            if !(1..=MAX_OP_BODY).contains(&h.op_body.len())
+                || !(1..=MAX_ASSERTION).contains(&h.authorization_assertion.len())
+            {
+                return Err(err::ERR_LIMIT_EXCEEDED);
+            }
+            Ok(Some(h))
+        }
+    }
+}
+
+/// The KMS card's `agent.mgmt` endpoint: its address and the identity its server certificate must carry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KmsEndpoint {
+    /// The `agent.mgmt` listener's address.
+    pub address: SocketAddr,
+    /// The card's `NodeId` and `MK` fingerprint (SEAM-13 `mgmt-tls-v1` pin).
+    pub node_id: NodeId,
+    /// `NodeFingerprint` display form (`nvfp1:…`).
+    pub fingerprint: NodeFingerprint,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EndpointRecord {
+    node_id: String,
+    mk_fingerprint: String,
+    address: String,
+}
+
+impl KmsEndpoint {
+    /// The record at `path` (module docs, "Endpoint source"): at most 4 KiB of JSON, every member required.
+    ///
+    /// # Errors
+    /// The reason, never the record's contents.
+    pub fn from_record(path: &Path) -> Result<Self, &'static str> {
+        let f = std::fs::File::open(path).map_err(|_| "unreadable")?;
+        let mut b = Vec::new();
+        f.take(MAX_RECORD + 1)
+            .read_to_end(&mut b)
+            .map_err(|_| "unreadable")?;
+        if b.len() as u64 > MAX_RECORD {
+            return Err("too large");
+        }
+        let r: EndpointRecord = serde_json::from_slice(&b).map_err(|_| "not a record")?;
+        Ok(Self {
+            address: r.address.parse().map_err(|_| "address")?,
+            node_id: NodeId::parse_text(&r.node_id).map_err(|_| "node_id")?,
+            fingerprint: NodeFingerprint::parse_display(&r.mk_fingerprint)
+                .map_err(|_| "mk_fingerprint")?,
+        })
+    }
+
+    fn pin(&self) -> MgmtPin {
+        MgmtPin {
+            node_id: self.node_id,
+            fingerprint: self.fingerprint,
+        }
+    }
+}
+
+/// CP-023's own client leaf: its `svc` chain and the key in its own store (never carried in a dispatch).
+pub struct ClientLeaf {
+    chain: Vec<CertificateDer<'static>>,
+    store: Arc<dyn ServiceKeyStore + Send + Sync>,
+}
+
+impl fmt::Debug for ClientLeaf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientLeaf")
+            .field("chain_len", &self.chain.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClientLeaf {
+    /// The leaf over `store`'s [`CLIENT_KEY_NAME`] with `chain` (DER, leaf first).
+    #[must_use]
+    pub fn new(
+        chain: Vec<CertificateDer<'static>>,
+        store: Arc<dyn ServiceKeyStore + Send + Sync>,
+    ) -> Self {
+        Self { chain, store }
+    }
+
+    /// The leaf in credential directory `dir` (`keys/`, `service_cert_chain.pem`).
+    ///
+    /// # Errors
+    /// The reason, when the store or the chain is missing or unreadable.
+    pub fn load(dir: &Path) -> Result<Self, &'static str> {
+        let store = FileKeyStore::open(dir.join("keys")).map_err(|_| "key store")?;
+        store
+            .public_key_spki(CLIENT_KEY_NAME)
+            .map_err(|_| "client key")?;
+        let pem = std::fs::read(dir.join("service_cert_chain.pem")).map_err(|_| "chain")?;
+        let chain = nv_stx_identity::cert::pem_certificates(&pem).map_err(|_| "chain")?;
+        if chain.is_empty() {
+            return Err("chain");
+        }
+        Ok(Self::new(chain, Arc::new(store)))
+    }
+}
+
+/// Why a POST did not answer (logged by its name only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostFailure {
+    /// No client leaf (R1b (2)): never an anonymous handshake.
+    NoLeaf,
+    /// No KMS card endpoint resolved.
+    NoEndpoint,
+    /// The dispatch's deadline had passed.
+    Deadline,
+    /// The card could not be reached, or the exchange broke or timed out.
+    Unreachable,
+    /// The server is not the KMS card's agent (the handshake's pin check refused it).
+    ServerIdentity,
+    /// The relay answered a status other than 200 (redirects included: never followed).
+    Status(u16),
+    /// The answer is not an HTTP/1.1 response with a `KmsAdminResult` body.
+    Malformed,
+}
+
+impl PostFailure {
+    /// The log form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoLeaf => "no_client_leaf",
+            Self::NoEndpoint => "no_kms_endpoint",
+            Self::Deadline => "deadline",
+            Self::Unreachable => "unreachable",
+            Self::ServerIdentity => "server_identity",
+            Self::Status(_) => "relay_status",
+            Self::Malformed => "malformed_answer",
+        }
+    }
+}
+
+/// The one POST of an encoded `KmsAdminRequest` to the KMS card's relay; the relay's 200 body.
+pub trait KmsRelay: Send + Sync {
+    /// Posts `body` within `budget`.
+    ///
+    /// # Errors
+    /// [`PostFailure`].
+    fn post(&self, body: &[u8], budget: Duration) -> Result<Vec<u8>, PostFailure>;
+}
+
+/// The product relay client (module docs, "Egress").
+pub struct MtlsRelay {
+    endpoint: Option<KmsEndpoint>,
+    leaf: Option<ClientLeaf>,
+}
+
+impl fmt::Debug for MtlsRelay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MtlsRelay")
+            .field("endpoint", &self.endpoint.as_ref().map(|e| e.address))
+            .field("leaf", &self.leaf.is_some())
+            .finish()
+    }
+}
+
+impl MtlsRelay {
+    /// A client for `endpoint` presenting `leaf` (either may be absent: every POST then fails closed).
+    #[must_use]
+    pub const fn new(endpoint: Option<KmsEndpoint>, leaf: Option<ClientLeaf>) -> Self {
+        Self { endpoint, leaf }
+    }
+
+    /// The client the process environment names ([`ENV_KMS_ENDPOINT_RECORD`], [`ENV_CREDENTIAL_DIR`]); a missing or
+    /// unreadable source is logged by name and leaves that half absent.
+    #[must_use]
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
+        let endpoint = get(ENV_KMS_ENDPOINT_RECORD).and_then(|p| {
+            KmsEndpoint::from_record(&PathBuf::from(p))
+                .map_err(|why| {
+                    tracing::warn!(
+                        provider = "cp-023",
+                        reason = why,
+                        "KMS endpoint record refused; key routes answer 503"
+                    );
+                })
+                .ok()
+        });
+        let leaf = get(ENV_CREDENTIAL_DIR).and_then(|d| {
+            ClientLeaf::load(&PathBuf::from(d))
+                .map_err(|why| {
+                    tracing::warn!(
+                        provider = "cp-023",
+                        reason = why,
+                        "client leaf not loaded; key routes answer 503"
+                    );
+                })
+                .ok()
+        });
+        Self::new(endpoint, leaf)
+    }
+}
+
+impl KmsRelay for MtlsRelay {
+    fn post(&self, body: &[u8], budget: Duration) -> Result<Vec<u8>, PostFailure> {
+        // Rule (SEAM-16 provider egress, CP-023 KMS hop): no leaf, no handshake (never anonymous TLS)
+        let leaf = self.leaf.as_ref().ok_or(PostFailure::NoLeaf)?;
+        let endpoint = self.endpoint.as_ref().ok_or(PostFailure::NoEndpoint)?;
+        let started = Instant::now();
+        let key = KeyStoreTlsKey::new(Arc::clone(&leaf.store), CLIENT_KEY_NAME)
+            .map_err(|_| PostFailure::NoLeaf)?;
+        // Rule (SEAM-16 provider egress, CP-023 KMS hop): the server is that card's agent, by its mgmt pin
+        let tls = mgmt_client_config_with_leaf(endpoint.pin(), leaf.chain.clone(), key)
+            .map_err(|_| PostFailure::NoLeaf)?;
+        let tcp = TcpStream::connect_timeout(&endpoint.address, budget)
+            .map_err(|_| PostFailure::Unreachable)?;
+        let left = budget
+            .checked_sub(started.elapsed())
+            .filter(|d| !d.is_zero())
+            .ok_or(PostFailure::Deadline)?;
+        tcp.set_read_timeout(Some(left))
+            .and_then(|()| tcp.set_write_timeout(Some(left)))
+            .map_err(|_| PostFailure::Unreachable)?;
+        let conn = rustls::ClientConnection::new(
+            Arc::new(tls),
+            ServerName::IpAddress(endpoint.address.ip().into()),
+        )
+        .map_err(|_| PostFailure::Unreachable)?;
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+        post_over(&mut stream, &endpoint.address, body, started, budget)
+    }
+}
+
+/// One HTTP/1.1 POST of `body` to [`ADMIN_REQUESTS_PATH`] on `stream`, `Connection: close`; the 200 body.
+fn post_over(
+    stream: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    authority: &SocketAddr,
+    body: &[u8],
+    started: Instant,
+    budget: Duration,
+) -> Result<Vec<u8>, PostFailure> {
+    let head = format!(
+        "POST {ADMIN_REQUESTS_PATH} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/octet-stream\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let io = |e: std::io::Error| match e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()) {
+        Some(rustls::Error::InvalidCertificate(_)) => PostFailure::ServerIdentity,
+        _ => PostFailure::Unreachable,
+    };
+    stream.write_all(head.as_bytes()).map_err(io)?;
+    stream.write_all(body).map_err(io)?;
+    stream.flush().map_err(io)?;
+    let mut answer = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        if started.elapsed() > budget {
+            return Err(PostFailure::Deadline);
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                answer.extend_from_slice(buf.get(..n).ok_or(PostFailure::Malformed)?);
+                if answer.len() > MAX_ANSWER {
+                    return Err(PostFailure::Malformed);
+                }
+                if let Some(done) = complete(&answer) {
+                    answer.truncate(done);
+                    break;
+                }
+            }
+            // a peer that closes without close_notify after a complete answer still answered
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(io(e)),
+        }
+    }
+    parse_answer(&answer)
+}
+
+/// The end of a complete response in `b` (head and `Content-Length` body), if it is complete.
+fn complete(b: &[u8]) -> Option<usize> {
+    let end = b
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")?
+        .checked_add(4)?;
+    let len = content_length(b.get(..end)?)?;
+    let total = end.checked_add(len)?;
+    (b.len() >= total).then_some(total)
+}
+
+fn content_length(head: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(head).ok()?;
+    text.split("\r\n").find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| v.trim().parse().ok())
+            .flatten()
+    })
+}
+
+/// A complete response's 200 body (module docs: any other status, a redirect included, is an answer, never followed).
+fn parse_answer(b: &[u8]) -> Result<Vec<u8>, PostFailure> {
+    let end = b
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or(PostFailure::Malformed)?;
+    let head = std::str::from_utf8(b.get(..end).ok_or(PostFailure::Malformed)?)
+        .map_err(|_| PostFailure::Malformed)?;
+    let status: u16 = head
+        .strip_prefix("HTTP/1.1 ")
+        .and_then(|r| r.get(..3))
+        .and_then(|s| s.parse().ok())
+        .ok_or(PostFailure::Malformed)?;
+    if status != 200 {
+        return Err(PostFailure::Status(status));
+    }
+    let len = content_length(head.as_bytes()).ok_or(PostFailure::Malformed)?;
+    let start = end.checked_add(4).ok_or(PostFailure::Malformed)?;
+    b.get(start..start.checked_add(len).ok_or(PostFailure::Malformed)?)
+        .map(<[u8]>::to_vec)
+        .ok_or(PostFailure::Malformed)
+}
+
+/// The request's namespace: its target chain `[tenant, namespace]`.
+fn namespace_of(request: &DispatchRequest) -> Option<NamespaceScope> {
+    let [t, n] = request.target_chain.as_slice() else {
+        return None;
+    };
+    (t.kind == ScopeKind::Tenant as i32 && n.kind == ScopeKind::Namespace as i32).then_some(())?;
+    Some(NamespaceScope {
+        tenant: TenantId::from_bytes(<[u8; 16]>::try_from(t.id.as_slice()).ok()?).ok()?,
+        namespace: NamespaceId::from_bytes(<[u8; 16]>::try_from(n.id.as_slice()).ok()?).ok()?,
+    })
+}
+
+/// The relay's statement of the caller in the `KmsAdminRequest` (never an authorization: the KMS reads the assertion).
+fn principal_of(request: &DispatchRequest) -> Option<kms::PrincipalContext> {
+    let p = request.principal.as_ref()?;
+    let a = p.authority.as_ref()?;
+    Some(kms::PrincipalContext {
+        principal_id: p.principal_id.clone(),
+        roles: Vec::new(),
+        session_id: p.credential_id.clone(),
+        authority: Some(kms::AuthorityScope {
+            kind: u32::try_from(a.kind).ok()?,
+            id: a.id.clone(),
+        }),
+    })
+}
+
+/// The POST's budget: [`POST_CAP`]. CP-023 reads no wall clock (SEAM-06: no untrusted time), and the agent sends
+/// `DEADLINE_NO_WALL_CLOCK` (XO ruling TT-A1), so the cap alone bounds the hop, inside the `DISPATCH`'s own budget. A
+/// dispatch that names a wall-clock deadline is refused, never guessed against.
+fn budget_of(deadline_unix_ms: u64) -> Option<Duration> {
+    (deadline_unix_ms == dispatch::DEADLINE_NO_WALL_CLOCK).then_some(POST_CAP)
+}
+
+fn problem(code: ErrorCode, request: &DispatchRequest) -> DispatchResponse {
+    let id = <[u8; 16]>::try_from(request.request_id.as_slice()).unwrap_or([0; 16]);
+    dispatch::problem_response(code, &id).unwrap_or(DispatchResponse {
+        status: 500,
+        body: Vec::new(),
+        etag_revision: None,
+        audit_ref: Vec::new(),
+    })
+}
+
+/// One key route (the request already passed [`gate`] with `Some`): build the `KmsAdminRequest`, post it through
+/// `relay`, and answer the `KmsAdminResult` unchanged (module docs).
+#[must_use]
+pub fn route(mut request: DispatchRequest, relay: &dyn KmsRelay) -> DispatchResponse {
+    let Some(mut hop) = request.kms_admin.take() else {
+        return problem(auz::AUZ_DENIED, &request);
+    };
+    let (Some(scope), Some(principal)) = (namespace_of(&request), principal_of(&request)) else {
+        return problem(err::ERR_MALFORMED_MESSAGE, &request);
+    };
+    let Some(budget) = budget_of(request.deadline_unix_ms) else {
+        tracing::warn!(
+            provider = "cp-023",
+            reason = PostFailure::Deadline.as_str(),
+            "KMS hop not posted"
+        );
+        return problem(err::ERR_DEPENDENCY_UNAVAILABLE, &request);
+    };
+    let mut msg = KmsAdminRequest {
+        admin_version: kms::ADMIN_VERSION,
+        request_id: request.request_id.clone(),
+        principal: Some(principal),
+        // moved, never copied: the hop keeps no second copy of the assertion
+        authorization_assertion: std::mem::take(&mut hop.authorization_assertion),
+        scope: Some(KmsAdminRequest::namespace_scope(&scope)),
+        op: hop.kms_op,
+        op_body: std::mem::take(&mut hop.op_body),
+        approval_id: Vec::new(),
+        trace_context: Vec::new(),
+    };
+    let encoded = msg.encode_body();
+    // Rule (SEAM-16 provider egress, CP-023 KMS hop): the assertion is wiped as soon as the POST body exists
+    zeroize::Zeroize::zeroize(&mut msg.authorization_assertion);
+    drop(msg);
+    let body: Zeroizing<Vec<u8>> = match encoded {
+        Ok(b) => b,
+        Err(_) => return problem(err::ERR_MALFORMED_MESSAGE, &request),
+    };
+    let answer = relay.post(&body, budget);
+    drop(body);
+    match answer {
+        Ok(result) => {
+            // the KMS's answer, unchanged (a refusal included); only its shape is checked, never its meaning
+            if KmsAdminResult::decode_body(&result).is_err() {
+                tracing::warn!(
+                    provider = "cp-023",
+                    reason = PostFailure::Malformed.as_str(),
+                    "KMS hop answer refused"
+                );
+                return problem(err::ERR_DEPENDENCY_UNAVAILABLE, &request);
+            }
+            tracing::info!(
+                provider = "cp-023",
+                op = hop.kms_op,
+                result_len = result.len(),
+                "KMS hop answered"
+            );
+            DispatchResponse {
+                status: 200,
+                body: result,
+                etag_revision: None,
+                audit_ref: Vec::new(),
+            }
+        }
+        Err(why) => {
+            let status = if let PostFailure::Status(s) = why {
+                s
+            } else {
+                0
+            };
+            tracing::warn!(
+                provider = "cp-023",
+                reason = why.as_str(),
+                status,
+                "KMS hop failed; 503"
+            );
+            problem(err::ERR_DEPENDENCY_UNAVAILABLE, &request)
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "kms_admin_tests.rs"]
+mod tests;
