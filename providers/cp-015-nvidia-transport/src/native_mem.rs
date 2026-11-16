@@ -6,7 +6,8 @@
 //! `native_mem`"). A [`NativeSlot`] holds a [`DeviceWindow`], in practice a kernel slot exposed to a device (the
 //! kernel's `ExposedSlot`: `Registered` in its buffer ledger, no CPU view; nv-stx-storage joins the two), inside the
 //! `Arc` that nv-stx-nvidia's
-//! `Region` holds. nv-stx-nvidia drops its last clone of that `Arc` only after a reaped `QUIESCED` completion and a
+//! `Region` holds. `DeviceWindow` is sealed (only the kernel's `ExposedSlot` and nv-stx-transport's `HeapWindow`
+//! implement it), so the `unsafe impl` below cannot be broken by a safe-code window. nv-stx-nvidia drops its last clone of that `Arc` only after a reaped `QUIESCED` completion and a
 //! successful deregistration; an unproven completion moves it to the context's quarantine, which never drops it. So the
 //! window, and with it the kernel slot, comes back to its pool only when no device can reach it any more: never while
 //! DMA on it may be live.
@@ -129,8 +130,10 @@ unsafe impl<W: DeviceWindow> Send for NativeSlot<W> {}
 // address stays valid until the last `Arc` clone drops.
 unsafe impl<W: DeviceWindow> Sync for NativeSlot<W> {}
 
-// SAFETY: ownership: (RegistrableMemory's contract) the window is owned by this NativeSlot, which the `Arc` the Region
-// holds owns: an exposed kernel slot is `Registered` in its ledger, so no grant hands it out, and it returns to its pool
+// SAFETY: ownership: (RegistrableMemory's contract) `DeviceWindow` is sealed (nv-stx-transport `device`): its only
+// implementations are the kernel's `ExposedSlot` and the transport's `HeapWindow`, each an owned heap block that never
+// moves and gives no CPU view, so no safe-code implementation can move, free or read the window under this impl. The
+// window is owned by this NativeSlot, which the `Arc` the Region holds owns: an exposed kernel slot is `Registered` in its ledger, so no grant hands it out, and it returns to its pool
 // only when this NativeSlot (the last `Arc` clone) drops; bounds: `as_ptr()..as_ptr() + len()` is exactly the window,
 // one heap range that never moves; aliasing: its bytes are accessed only through the Region it is registered as (an
 // exposed slot and a NativeSlot give no CPU view; the kernel zeroes the window only after the last reference), and it

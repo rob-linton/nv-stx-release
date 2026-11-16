@@ -1082,7 +1082,9 @@ impl ExposedSlot {
 
     /// The window's length in bytes (the pool's `slot_bytes`).
     pub fn len(&self) -> usize {
-        self.core.window().len()
+        // from the pool's shape, never a slice over the window (a device may be writing it); it fit `usize` when
+        // the pool was built
+        usize::try_from(self.core.pool.cfg.slot_bytes).unwrap_or(usize::MAX)
     }
 
     /// Whether the window is empty (never, for a slot of a built pool).
@@ -1102,6 +1104,9 @@ impl nv_stx_transport::device::DeviceWindow for ExposedSlot {
     fn window(&mut self) -> std::ptr::NonNull<[u8]> {
         self.device_window()
     }
+
+    // the trait's seal (nv-stx-transport `device`): never called, it takes and keeps nothing
+    fn sealed(&self, _seal: &nv_stx_buffer_seal::BufferSeal) {}
 }
 
 impl LeaseCore {

@@ -1,89 +1,60 @@
-//! `native_mem` off card (S4.13 slice 4): a [`NativeSlot`] over a heap test window that records its drop (its slot
-//! would return to its pool). The reap tests drive nv-stx-nvidia's own completion decision (`lifecycle::classify`,
-//! `reap_action`) and quarantine type, the ones its `Engine` applies to every task's memory holders (engine.rs), with a
-//! real `NativeSlot` as the holder. SIMULATED: no shim and no device; CT-FFI-08/-09 on real DOCA engines stay owed to a
-//! card run.
+//! `native_mem` off card (S4.13 slice 4): a [`NativeSlot`] over nv-stx-transport's [`HeapWindow`] (an owned, page-
+//! aligned heap window; `DeviceWindow` is sealed, so a test cannot bring its own), whose drop (its slot would return to
+//! its pool) is observed through a `Weak`. The reap tests drive nv-stx-nvidia's own completion decision
+//! (`lifecycle::classify`, `reap_action`) and quarantine type, the ones its `Engine` applies to every task's memory
+//! holders (engine.rs), with a real `NativeSlot` as the holder. SIMULATED: no shim and no device; CT-FFI-08/-09 on real
+//! DOCA engines stay owed to a card run.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Weak;
 
 use nv_stx_nvidia::lifecycle::{
     CF_QUIESCED, Quarantine, ReapAction, StdSync, classify, reap_action,
 };
+use nv_stx_transport::device::HeapWindow;
 
-/// A heap block holding a window of `pages` pages at a page-aligned offset (plus `skew` bytes), that records its drop.
-struct TestWindow {
-    block: Vec<u8>,
-    off: usize,
-    len: usize,
-    dropped: Arc<AtomicBool>,
-}
-
-impl TestWindow {
-    fn new(pages: usize, skew: usize, dropped: Arc<AtomicBool>) -> Self {
-        let page = page_size();
-        let block = vec![0u8; (pages + 1) * page + skew];
-        let off = block.as_ptr().align_offset(page) + skew;
-        Self {
-            block,
-            off,
-            len: pages * page,
-            dropped,
-        }
-    }
-}
-
-impl DeviceWindow for TestWindow {
-    fn window(&mut self) -> NonNull<[u8]> {
-        NonNull::from(&mut self.block[self.off..self.off + self.len])
-    }
-}
-
-impl Drop for TestWindow {
-    fn drop(&mut self) {
-        self.dropped.store(true, Ordering::SeqCst);
-    }
+/// A window of `pages` pages at a page-aligned address plus `skew` bytes.
+fn window(pages: usize, skew: usize) -> HeapWindow {
+    let page = page_size();
+    HeapWindow::new(pages * page, page, skew).unwrap()
 }
 
 /// ALLOW: a page-aligned window of whole pages is registrable at its own address and length, and it is dropped (its
 /// slot would return to its pool) only when the last `Arc` clone goes.
 #[test]
 fn a_page_aligned_window_is_registrable_and_lives_until_the_last_clone() {
-    let dropped = Arc::new(AtomicBool::new(false));
-    let w = TestWindow::new(2, 0, dropped.clone());
-    let expect = (w.block.as_ptr() as usize + w.off, w.len);
+    let mut w = window(2, 0);
+    let expect = w.window();
     let slot = NativeSlot::new(w).unwrap();
     assert_eq!(
-        (
-            slot.as_ptr().as_ptr() as usize,
-            RegistrableMemory::len(&*slot)
-        ),
-        expect
+        (slot.as_ptr(), RegistrableMemory::len(&*slot)),
+        (expect.cast::<u8>(), expect.len())
     );
+    let gone: Weak<NativeSlot<HeapWindow>> = Arc::downgrade(&slot);
     let held = Arc::clone(&slot) as Arc<dyn RegistrableMemory>;
     drop(slot);
-    assert!(!dropped.load(Ordering::SeqCst), "a clone still holds it");
+    assert_eq!(gone.strong_count(), 1, "a clone still holds it");
     drop(held);
-    assert!(dropped.load(Ordering::SeqCst));
+    assert_eq!(gone.strong_count(), 0, "dropped with the last clone");
 }
 
-/// DENY: a window that does not start on a page, or is not a whole number of pages, is refused and dropped.
+/// DENY: a window that does not start on a page, or is not a whole, nonzero number of pages, is refused (and, taken by
+/// value, dropped: never registered).
 #[test]
 fn an_unaligned_window_is_refused() {
     let page = page_size();
     for (pages, skew) in [(1, 64), (0, 0)] {
-        let dropped = Arc::new(AtomicBool::new(false));
-        let w = TestWindow::new(pages, skew, dropped.clone());
         assert_eq!(
-            NativeSlot::new(w).err(),
+            NativeSlot::new(window(pages, skew)).err(),
             Some(NativeSlotError::NotPageAligned { page })
         );
-        assert!(
-            dropped.load(Ordering::SeqCst),
-            "the refused window is dropped"
-        );
     }
+    let odd = HeapWindow::new(page + 512, page, 0).unwrap();
+    assert_eq!(
+        NativeSlot::new(odd).err(),
+        Some(NativeSlotError::NotPageAligned { page })
+    );
 }
 
 /// What the engine does with a task's memory holders when the task's completion is reaped (engine.rs: `reap_action`;
@@ -109,13 +80,13 @@ fn reap(
 fn deny_without_quiesced_the_window_never_returns_allow_with_quiesced() {
     let q = Quarantine::<StdSync, Box<dyn Send + 'static>>::default();
     for (flags, returns) in [(0, false), (CF_QUIESCED, true)] {
-        let dropped = Arc::new(AtomicBool::new(false));
-        let slot = NativeSlot::new(TestWindow::new(1, 0, dropped.clone())).unwrap();
+        let slot = NativeSlot::new(window(1, 0)).unwrap();
+        let gone = Arc::downgrade(&slot);
         let region_ref = Arc::clone(&slot) as Arc<dyn RegistrableMemory>;
         let task_ref = slot as Arc<dyn RegistrableMemory>;
         reap(0, flags, vec![task_ref], &q);
         drop(region_ref); // the Region is dropped (deregistered)
-        assert_eq!(dropped.load(Ordering::SeqCst), returns, "flags {flags:#x}");
+        assert_eq!(gone.strong_count() == 0, returns, "flags {flags:#x}");
     }
     assert_eq!(q.len(), 1);
     assert_eq!(q.bytes(), page_size() as u64);
@@ -127,10 +98,10 @@ fn deny_without_quiesced_the_window_never_returns_allow_with_quiesced() {
 fn a_failure_returns_the_window_only_with_quiesced() {
     let q = Quarantine::<StdSync, Box<dyn Send + 'static>>::default();
     for (flags, returns) in [(0, false), (CF_QUIESCED, true)] {
-        let dropped = Arc::new(AtomicBool::new(false));
-        let slot = NativeSlot::new(TestWindow::new(1, 0, dropped.clone())).unwrap();
+        let slot = NativeSlot::new(window(1, 0)).unwrap();
+        let gone = Arc::downgrade(&slot);
         reap(-9, flags, vec![slot as Arc<dyn RegistrableMemory>], &q);
-        assert_eq!(dropped.load(Ordering::SeqCst), returns, "flags {flags:#x}");
+        assert_eq!(gone.strong_count() == 0, returns, "flags {flags:#x}");
     }
     assert_eq!(q.len(), 1);
 }
