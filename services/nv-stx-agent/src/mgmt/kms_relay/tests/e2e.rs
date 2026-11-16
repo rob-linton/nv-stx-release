@@ -185,17 +185,47 @@ fn read_run_file(path: &Path, verifier: &mut Proc, log: &Path) -> Run {
                 feed_cluster: unhex(&get("feed_cluster_id")).try_into().unwrap(),
             };
         }
-        assert!(
-            verifier.alive(),
-            "harness: the verifier exited before binding (NO DATA):\n{}",
-            std::fs::read_to_string(log).unwrap_or_default()
-        );
+        if let Ok(Some(status)) = verifier.0.try_wait() {
+            panic!(
+                "harness: the verifier exited before binding ({status}) (NO DATA):\n{}",
+                std::fs::read_to_string(log).unwrap_or_default()
+            );
+        }
         assert!(
             start.elapsed() < WAIT,
             "harness: the verifier wrote no run file (NO DATA)"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// A free `127.0.0.1` port below the kernel's ephemeral range, as `IP:PORT`.
+///
+/// The e2e cases stop the verifier and start it again on the address it first bound. A port the kernel handed out for
+/// `:0` is ephemeral: once the first verifier exits, any other socket of the parallel suite can take it as its own local
+/// port, and the restart's bind then fails (train 032314Z and 050803Z under union load: "exited before binding"). A port
+/// below `ip_local_port_range` is never handed out implicitly, so only another explicit bind can hold it; the probe
+/// below skips one that is bound, and the start points are spread by pid across the separate test processes.
+fn restartable_listen() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<u32>().ok())
+        .unwrap_or(32_768)
+        .clamp(12_000, 61_000);
+    let (base, span) = (10_000_u32, low - 10_000);
+    let seed = std::process::id().wrapping_mul(2_654_435_761);
+    for _ in 0..span {
+        let port = base + (seed.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % span);
+        let Ok(port) = u16::try_from(port) else {
+            continue;
+        };
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return format!("127.0.0.1:{port}");
+        }
+    }
+    panic!("harness: no free port below the ephemeral range (NO DATA)");
 }
 
 /// One verifier, its development root and the node's association (the bed's `MK` pin), in `dir`.
@@ -238,8 +268,15 @@ impl Verifier {
         self.spawn_with(listen, &[])
     }
 
-    /// [`Verifier::spawn`] with `extra` arguments.
+    /// [`Verifier::spawn`] with `extra` arguments. A `127.0.0.1:0` start is given a free port below the kernel's
+    /// ephemeral range ([`restartable_listen`]), so a restart on the same address can always bind it again.
     fn spawn_with(&self, listen: &str, extra: &[&str]) -> (Proc, Run) {
+        let listen = if listen == "127.0.0.1:0" {
+            restartable_listen()
+        } else {
+            listen.to_owned()
+        };
+        let listen = listen.as_str();
         let run_file = self.dir.0.join("serve.run");
         let _ = std::fs::remove_file(&run_file);
         let mut p = Proc(

@@ -1,5 +1,4 @@
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 
 fn v(s: &[&str]) -> Vec<String> {
     s.iter().map(|x| (*x).to_owned()).collect()
@@ -38,15 +37,26 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 /// An executable `/bin/sh` stub that appends its argv to `<dir>/<name>.argv` and runs `body`.
+///
+/// The executable is written by a child `install`, never through a file descriptor of this process: a sibling test
+/// thread that forks while this process holds the stub open for writing keeps that descriptor until its exec, and an
+/// exec of the stub in that window fails with ETXTBSY (seen as FeatureNotInstalled on aarch64 main, 15 Nov).
 fn stub(dir: &Path, name: &str, body: &str) -> String {
     let p = dir.join(name);
+    let src = dir.join(format!("{name}.src"));
     let log = dir.join(format!("{name}.argv"));
     std::fs::write(
-        &p,
+        &src,
         format!("#!/bin/sh\necho \"$*\" >> '{}'\n{body}\n", log.display()),
     )
     .unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let st = std::process::Command::new("install")
+        .args(["-m", "0755"])
+        .arg(&src)
+        .arg(&p)
+        .status()
+        .unwrap();
+    assert!(st.success(), "install {} failed: {st}", p.display());
     p.display().to_string()
 }
 
@@ -188,15 +198,11 @@ fn the_pinned_fingerprint_needs_exactly_one_key() {
     assert_eq!(pinned_fingerprint(&a).unwrap(), fp);
     // DENY: two keys for the host, or none
     a.tools.ssh_keygen = stub(&d, "two", "printf 'card ssh-ed25519 A\\ncard ssh-rsa B\\n'");
-    assert_eq!(
-        pinned_fingerprint(&a).unwrap_err().kind,
-        ErrorKind::ValidationFailed
-    );
+    let e = pinned_fingerprint(&a).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::ValidationFailed, "{}", e.detail);
     a.tools.ssh_keygen = stub(&d, "none", "exit 1");
-    assert_eq!(
-        pinned_fingerprint(&a).unwrap_err().kind,
-        ErrorKind::ValidationFailed
-    );
+    let e = pinned_fingerprint(&a).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::ValidationFailed, "{}", e.detail);
 }
 
 #[test]

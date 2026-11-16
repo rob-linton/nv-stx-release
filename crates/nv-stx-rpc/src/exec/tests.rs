@@ -760,6 +760,195 @@ fn put_target_lock_token_both_halves() {
     );
 }
 
+/// S4.7 folder ACL slice B: `PutTarget` oneof `expected_head` (fields 9 `expected_generation`, 10 `expected_none`).
+/// ALLOW: no pin, a 16-byte non-zero generation and `expected_none = true` validate as a PUT; no pin adds no wire byte
+/// (a bucket with no folder sends exactly the bytes it sent before the fields), and each member is its own tag. DENY:
+/// a generation of 0, 15 or 17 bytes or all zeros is `BadId` (PROTOCOL_VIOLATION), as field 4 is, and
+/// `expected_none = false` is refused (it names nothing). `Debug` names the pin's kind, never the generation.
+#[test]
+fn s47_folder_put_pin_fields_both_halves() {
+    use crate::proto::exec::put_target::ExpectedHead;
+    use prost::Message as _;
+    fn put_with(pin: Option<ExpectedHead>) -> Envelope {
+        let mut e = put();
+        match dmut(&mut e).target.as_mut().and_then(|t| t.kind.as_mut()) {
+            Some(target_identity::Kind::Put(p)) => p.expected_head = pin,
+            _ => panic!("the test dispatch carries a Put target"),
+        }
+        e
+    }
+    for (what, pin) in [
+        ("no pin", None),
+        (
+            "a generation",
+            Some(ExpectedHead::ExpectedGeneration(vec![0x7E; 16])),
+        ),
+        ("no version", Some(ExpectedHead::ExpectedNone(true))),
+    ] {
+        assert!(
+            matches!(
+                validate_envelope(&put_with(pin), negotiated()),
+                Ok(ExecRequest::Dispatch(_, TargetKind::Put))
+            ),
+            "ALLOW {what}"
+        );
+    }
+    for (what, bad) in [
+        ("empty", Vec::new()),
+        ("15 bytes", vec![0x7E; 15]),
+        ("17 bytes", vec![0x7E; 17]),
+        ("all zeros", vec![0; 16]),
+    ] {
+        let r = validate_envelope(
+            &put_with(Some(ExpectedHead::ExpectedGeneration(bad))),
+            negotiated(),
+        )
+        .expect_err(what);
+        assert_eq!(
+            r,
+            ExecError::BadId {
+                field: "target.expected_generation"
+            },
+            "DENY {what}"
+        );
+        assert_eq!(r.status(), RpcStatus::ProtocolViolation, "{what}");
+    }
+    let r = validate_envelope(
+        &put_with(Some(ExpectedHead::ExpectedNone(false))),
+        negotiated(),
+    )
+    .expect_err("expected_none = false");
+    assert_eq!(
+        r,
+        ExecError::Inconsistent {
+            rule: "target.expected_none is true when present"
+        }
+    );
+    // the wire: no pin is zero bytes; a generation is tag 9 (0x4A), "none" tag 10 (0x50) with value 1
+    let bare = PutTarget {
+        bucket: vec![0x66; 16],
+        generation: vec![0x5A; 16],
+        ..PutTarget::default()
+    };
+    let generation = PutTarget {
+        expected_head: Some(ExpectedHead::ExpectedGeneration(vec![0x7E; 16])),
+        ..bare.clone()
+    };
+    let none = PutTarget {
+        expected_head: Some(ExpectedHead::ExpectedNone(true)),
+        ..bare.clone()
+    };
+    let mut want = bare.encode_to_vec();
+    want.extend_from_slice(&[0x4A, 16]);
+    want.extend_from_slice(&[0x7E; 16]);
+    assert_eq!(generation.encode_to_vec(), want);
+    let mut want = bare.encode_to_vec();
+    want.extend_from_slice(&[0x50, 0x01]);
+    assert_eq!(none.encode_to_vec(), want);
+    assert_eq!(
+        PutTarget::decode(generation.encode_to_vec().as_slice()).unwrap(),
+        generation
+    );
+    let d = format!("{generation:?}");
+    assert!(
+        d.contains("expected_head: \"generation\"") && !d.contains("126, 126"),
+        "{d}"
+    );
+    assert!(format!("{bare:?}").contains("expected_head: \"none\""));
+}
+
+/// S4.7 folder ACL slice B (SEAM-08 `CompleteTarget` oneof `expected_head`, fields 7 and 8, PutTarget's decode rules).
+/// ALLOW: no pin, a 16-byte generation, `expected_none = true` dispatch as `TargetKind::Complete`. DENY: a generation
+/// that is empty, 15 or 17 bytes or all zero is `BadId` (`PROTOCOL_VIOLATION`); `expected_none = false` is refused.
+/// The wire: no pin is zero bytes; a generation is tag 7 (0x3A), "none" tag 8 (0x40) with value 1.
+#[test]
+fn s47_folder_put_complete_pin_fields_both_halves() {
+    use crate::proto::exec::complete_target::ExpectedHead;
+    use prost::Message as _;
+    let bare = CompleteTarget {
+        bucket: vec![0x66; 16],
+        key: b"k".to_vec(),
+        upload_id: vec![0xAB; 16],
+        generation: vec![0x5B; 16],
+        parts: vec![CompletedPart {
+            part_number: 1,
+            etag: b"\"a\"".to_vec(),
+            ..Default::default()
+        }],
+        continued: false,
+        expected_head: None,
+    };
+    let with = |pin: Option<ExpectedHead>| {
+        with_target(target_identity::Kind::Complete(CompleteTarget {
+            expected_head: pin,
+            ..bare.clone()
+        }))
+    };
+    for (what, pin) in [
+        ("no pin", None),
+        (
+            "a generation",
+            Some(ExpectedHead::ExpectedGeneration(vec![0x7E; 16])),
+        ),
+        ("no version", Some(ExpectedHead::ExpectedNone(true))),
+    ] {
+        assert!(
+            matches!(
+                validate_envelope(&with(pin), negotiated()),
+                Ok(ExecRequest::Dispatch(_, TargetKind::Complete))
+            ),
+            "ALLOW {what}"
+        );
+    }
+    for (what, bad) in [
+        ("empty", Vec::new()),
+        ("15 bytes", vec![0x7E; 15]),
+        ("17 bytes", vec![0x7E; 17]),
+        ("all zeros", vec![0; 16]),
+    ] {
+        let r = validate_envelope(
+            &with(Some(ExpectedHead::ExpectedGeneration(bad))),
+            negotiated(),
+        )
+        .expect_err(what);
+        assert_eq!(
+            r,
+            ExecError::BadId {
+                field: "target.expected_generation"
+            },
+            "DENY {what}"
+        );
+        assert_eq!(r.status(), RpcStatus::ProtocolViolation, "{what}");
+    }
+    let r = validate_envelope(&with(Some(ExpectedHead::ExpectedNone(false))), negotiated())
+        .expect_err("expected_none = false");
+    assert_eq!(
+        r,
+        ExecError::Inconsistent {
+            rule: "target.expected_none is true when present"
+        }
+    );
+    let generation = CompleteTarget {
+        expected_head: Some(ExpectedHead::ExpectedGeneration(vec![0x7E; 16])),
+        ..bare.clone()
+    };
+    let none = CompleteTarget {
+        expected_head: Some(ExpectedHead::ExpectedNone(true)),
+        ..bare.clone()
+    };
+    let mut want = bare.encode_to_vec();
+    want.extend_from_slice(&[0x3A, 16]);
+    want.extend_from_slice(&[0x7E; 16]);
+    assert_eq!(generation.encode_to_vec(), want);
+    let mut want = bare.encode_to_vec();
+    want.extend_from_slice(&[0x40, 0x01]);
+    assert_eq!(none.encode_to_vec(), want);
+    assert_eq!(
+        CompleteTarget::decode(generation.encode_to_vec().as_slice()).unwrap(),
+        generation
+    );
+}
+
 /// PILOT (XO ruling R2, 6 November 2026): the unary key DELETE is `TargetIdentity` field 3. PRESERVE: a resolved
 /// generation validates as `TargetKind::Delete`, and its `Completed` (the removed generation, the DELETE's own commit,
 /// no ETag) passes with no `Accepted` commit to compare. DENY: a zero generation, a release token, any `Accepted`, an
@@ -1414,6 +1603,7 @@ fn complete_target_both_halves() {
             generation,
             parts,
             continued: false,
+            expected_head: None,
         }))
     };
     let ok = vec![cp(1, b"\"a\""), cp(2, b"\"b\""), cp(10_000, b"\"c\"")];
@@ -1532,6 +1722,7 @@ fn a_continued_complete_needs_bit_17_and_an_ordered_list() {
         generation: vec![0x5B; 16],
         parts: vec![cp(1), cp(2)],
         continued: true,
+        expected_head: None,
     }));
     let with_17 = negotiated().with(Feature::EXEC_COMPLETE_CONTINUATION);
     let mut e = continued.clone();

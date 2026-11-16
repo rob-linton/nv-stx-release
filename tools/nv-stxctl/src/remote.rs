@@ -271,7 +271,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      login --subject <subject> --key-file <path>   (ref-keypair: a 0600 file you own holding a PEM PKCS#8 Ed25519 key; node authority)\n          \
      logout   (node or console authority)\n          \
      profile list\n          \
-     profile show [<name>]";
+     profile show [<name>]\n          \
+     schema   (every command, its arguments, transport and operations as one JSON document; no endpoint)";
 /// The operations collection (SEAM-17 §3.4; S6-R17).
 const OPERATIONS_PATH: &str = "/v1/operations";
 /// The longest `api get` path, query included (S6-R5).

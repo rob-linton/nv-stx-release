@@ -330,6 +330,8 @@ struct Seen {
     /// S6.22 A2: the request's head-order flag, and whether it carried no condition (no head-age guard).
     tso_ordered: bool,
     unconditional: bool,
+    /// S4.7 folder ACL slice B: the G3 `HeadIs` pin the publication was asked to hold.
+    expected_head: Option<nv_stx_object_io::pipeline::engine::ExpectedHead>,
 }
 
 /// One marker read: the scope, bucket, key and generation it was made under, and the commit it asked about.
@@ -535,6 +537,7 @@ impl Publish for Pub {
                 req.put.conditional,
                 nv_stx_object_io::pipeline::engine::PutCondition::None
             ),
+            expected_head: req.put.expected_head,
         });
         let ok = |commit_id| PublishOutcome {
             generation: req.put.generation,
@@ -1037,6 +1040,77 @@ fn deny_generation_exists_abandons() {
         io::IO_GENERATION_EXISTS,
     );
     assert_eq!((outcome, state), (Outcome::Resolved, PutState::Abandoned));
+}
+
+/// S4.7 folder ACL slice B: a PUT whose `PutTarget` carries `pin`, admitted and accepted as [`open`]'s standard stream.
+fn open_pinned<'s>(
+    fx: &mut Fx,
+    store: &'s MemStore,
+    pin: nv_stx_rpc::proto::exec::put_target::ExpectedHead,
+) -> Put<'s> {
+    let g = reserve_write(fx, A, 1);
+    let mut env = put_with(A, &lb_put_claim(A), v("token-put-stage-a"), GEN, Some(3), g);
+    let Some(nv_stx_rpc::proto::envelope::Body::Dispatch(d)) = env.body.as_mut() else {
+        unreachable!("put_with builds a Dispatch")
+    };
+    let Some(px::target_identity::Kind::Put(t)) = d.target.as_mut().and_then(|t| t.kind.as_mut())
+    else {
+        unreachable!("put_with targets a PUT")
+    };
+    t.expected_head = Some(pin);
+    let a = admitted(fx.admit(&env, fx.at(1)));
+    accept(fx, a, store, Seq(0xC1))
+}
+
+/// S4.7 folder ACL slice B (SEAM-05 G3 `HeadIs`, the carriage half; the guard itself is object-io's):
+/// - ALLOW: the lb's pin (a generation, or "no version") reaches the publication unchanged, and an unpinned PUT asks
+///   for none (the bucket with no folder, unchanged);
+/// - DENY: a publication refusing `IO_SELECTION_MOVED` gives no `Completed`: 23 `FAILED` with that code (never 22, never
+///   412's code), the candidate abandoned and the publisher called once (never retried by the exec server).
+#[test]
+fn s47_folder_put_the_pin_reaches_the_publication_and_a_moved_head_abandons() {
+    use nv_stx_object_io::pipeline::engine::ExpectedHead;
+    use nv_stx_rpc::proto::exec::put_target::ExpectedHead as Wire;
+    for (wire, want) in [
+        (
+            Wire::ExpectedGeneration(vec![0x7E; 16]),
+            ExpectedHead::Version(InternalGenerationId::from_bytes([0x7E; 16]).unwrap()),
+        ),
+        (Wire::ExpectedNone(true), ExpectedHead::NoVersion),
+    ] {
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let publisher = Pub::new(Then::Commit);
+        let mut put = open_pinned(&mut fx, &store, wire);
+        send(&fx, &mut put, b"abc");
+        completed(run(&fx, &mut put, &permit_abc(), &publisher));
+        assert_eq!(
+            publisher.seen.borrow()[0].expected_head,
+            Some(want),
+            "ALLOW: the pin reaches G3"
+        );
+    }
+    let (_fx, publisher, a, _, _, _) = published_after(Then::Commit);
+    completed(a);
+    assert_eq!(publisher.seen.borrow()[0].expected_head, None, "no pin");
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Fail(io::IO_SELECTION_MOVED));
+    let mut put = open_pinned(&mut fx, &store, Wire::ExpectedNone(true));
+    send(&fx, &mut put, b"abc");
+    let a = run(&fx, &mut put, &permit_abc(), &publisher);
+    refused(
+        a,
+        PutCheck::Publish,
+        RpcStatus::Failed,
+        io::IO_SELECTION_MOVED,
+    );
+    assert_eq!(publisher.count(), 1, "never retried by the exec server");
+    assert_eq!(
+        (put.outcome(), put.state()),
+        (Outcome::Resolved, PutState::Abandoned),
+        "DENY: abandoned, nothing published"
+    );
 }
 
 #[track_caller]
@@ -6759,6 +6833,7 @@ mod bed_rerun {
                     .block_on(complete_upload(
                         &mem,
                         &CompleteRequest {
+                            expected_head: None,
                             ctx: &c,
                             bucket,
                             key: &key,
@@ -7430,9 +7505,9 @@ mod bed_rerun {
             /// through the REAL `route_put_with` (`exec::ec::limits`) at `limits`, on six real CP-014 pools (`tag`)
             /// with the PUT arm's own wiring (`route_wiring`, EC wiring and stripe plan built, as serve.rs builds them
             /// for PUT and UploadPart alike), set up and committed two-sync as `c7_*` drives a part (REAL `MdPublisher`
-            /// over the in-memory store); then CompleteMultipartUpload over that one part (`complete_upload`, which
-            /// references the part's manifest unchanged). Returns the pools, the metadata rows and the part's body.
-            fn b1_route_part_and_complete(
+            /// over the in-memory store), its upload `Initiated`. Returns the pools, the metadata rows, the part's body,
+            /// the runtime and the part's ETag (as `PartStaged` answered it).
+            fn b1_route_part(
                 tag: &str,
                 limits: EngineLimits,
             ) -> (
@@ -7440,6 +7515,7 @@ mod bed_rerun {
                 crate::exec::audit_sealer::run_tests::Mem,
                 Vec<u8>,
                 tokio::runtime::Runtime,
+                Vec<u8>,
             ) {
                 b1_route_part_and_complete_on(tag, limits, &[])
             }
@@ -7466,10 +7542,7 @@ mod bed_rerun {
                 use nv_stx_metadata::records::multipart::UploadState;
                 use nv_stx_metadata::records::policy_state::Versioning;
                 use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
-                use nv_stx_object_io::pipeline::multipart::{
-                    CompleteAudit, CompleteRequest, ListedPart, UploadRequest, complete_upload,
-                    create_upload,
-                };
+                use nv_stx_object_io::pipeline::multipart::{UploadRequest, create_upload};
 
                 use crate::exec::audit_sealer::run_tests::{Mem, ctx};
                 use crate::exec::serve::drive_tests::ec_tests::{
@@ -7632,15 +7705,41 @@ mod bed_rerun {
                 let Some(px::outcome::Kind::PartStaged(staged)) = staged else {
                     panic!("the part is acknowledged PartStaged: {staged:?}");
                 };
+                (bed, mem, body, rt, staged.etag)
+            }
+
+            /// [`b1_route_part`], then CompleteMultipartUpload over that one part (`complete_upload`, which references the
+            /// part's manifest unchanged). Returns the pools, the metadata rows and the part's body.
+            fn b1_route_part_and_complete(
+                tag: &str,
+                limits: EngineLimits,
+            ) -> (
+                crate::exec::serve::drive_tests::ec_tests::Bed,
+                crate::exec::audit_sealer::run_tests::Mem,
+                Vec<u8>,
+                tokio::runtime::Runtime,
+            ) {
+                use nv_stx_object_io::pipeline::multipart::{
+                    CompleteAudit, CompleteRequest, ListedPart, complete_upload,
+                };
+
+                use crate::exec::audit_sealer::run_tests::ctx;
+
+                const LEN: usize = 1000;
+                let (bed, mem, body, rt, etag) = b1_route_part(tag, limits);
+                let c = ctx();
+                let bucket: BucketId = tid(BUCKET);
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
                 let parts = [ListedPart {
                     part_number: 2,
-                    etag: &staged.etag,
+                    etag: &etag,
                     checksum_alg: 0,
                     checksum: &[],
                 }];
                 let completed = rt.block_on(complete_upload(
                     &mem,
                     &CompleteRequest {
+                        expected_head: None,
                         ctx: &c,
                         bucket,
                         key: &key,
@@ -7670,6 +7769,130 @@ mod bed_rerun {
                     LEN as u64
                 );
                 (bed, mem, body, rt)
+            }
+
+            /// S4.7 folder ACL slice B (nv-stx's SEAM-08 ruling of 16 November 2026), the bed arm: a Complete carrying
+            /// `CompleteTarget.expected_head` never takes the one-sync early answer, and its two-sync publication holds
+            /// the head to the pin.
+            /// - Routing: `complete_sync::may_try_one_sync` (the bed arm's gate in `SessionExec::complete`) refuses
+            ///   every pinned Complete and keeps an unpinned one's early path as before; `complete_early` itself
+            ///   answers a pinned request `TwoSync` without planning or writing a carrier; the bed arm passes the pin
+            ///   to the gate (pinned in the source: the arm has no in-process serve harness, as `c8a_*` notes).
+            /// - DENY: over a part staged through the REAL `route_put_with`, a Complete pinned to a version while the
+            ///   key has no head (the head moved off it) is `IO_SELECTION_MOVED`: no head, no version and the upload
+            ///   still `Initiated` (nothing published, the upload open for the client's retry).
+            /// - ALLOW: the same Complete pinned to "no version" (the head unchanged) commits and the head selects it.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn s47_folder_put_a_pinned_complete_never_answers_early_and_a_moved_head_publishes_nothing()
+             {
+                use nv_stx_metadata::records::multipart::{MultipartUpload, UploadState};
+                use nv_stx_metadata::records::publication::{ObjectHead, ObjectVersion};
+                use nv_stx_object_io::pipeline::engine::ExpectedHead;
+                use nv_stx_object_io::pipeline::multipart::{
+                    CompleteAudit, CompleteRequest, ListedPart, complete_upload,
+                };
+
+                use crate::exec::audit_sealer::run_tests::ctx;
+                use crate::exec::complete_sync::may_try_one_sync;
+
+                // routing: pinned never; unpinned exactly as before (the switch on, no gate)
+                for (object_meta, gate, pinned, one_sync) in [
+                    (true, false, true, false),
+                    (true, true, true, false),
+                    (false, false, true, false),
+                    (true, false, false, true),
+                    (true, true, false, false),
+                    (false, false, false, false),
+                ] {
+                    assert_eq!(
+                        may_try_one_sync(object_meta, gate, pinned),
+                        one_sync,
+                        "object_meta {object_meta}, gate {gate}, pinned {pinned}"
+                    );
+                }
+                let src = include_str!("serve.rs");
+                let arm = src
+                    .split("    fn complete(\n")
+                    .nth(1)
+                    .expect("SessionExec::complete");
+                let gate = arm
+                    .find("may_try_one_sync(")
+                    .expect("the bed arm asks may_try_one_sync");
+                assert!(
+                    arm[gate..].starts_with(
+                        "may_try_one_sync(\n            self.host.bench.as_ref().is_some_and(|b| b.object_meta()),\n            self.host.pre_publish.is_some(),\n            expected_head.is_some(),\n        )"
+                    ),
+                    "the bed arm passes the Complete's pin to the gate"
+                );
+                assert!(
+                    gate < arm
+                        .find("self.complete_one_sync(")
+                        .expect("the one-sync call"),
+                    "gated before the one-sync arm"
+                );
+
+                let (_bed, mem, _body, rt, etag) = b1_route_part("s47-pin", RECORD_PATH);
+                let c = ctx();
+                let bucket: BucketId = tid(BUCKET);
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                let parts = [ListedPart {
+                    part_number: 2,
+                    etag: &etag,
+                    checksum_alg: 0,
+                    checksum: &[],
+                }];
+                let req = |commit: u8, pin| CompleteRequest {
+                    expected_head: Some(pin),
+                    ctx: &c,
+                    bucket,
+                    key: &key,
+                    upload_id: nv_stx_types::id::UploadId::from_bytes(raw(UPLOAD)).unwrap(),
+                    generation: InternalGenerationId::from_bytes(raw(0x75)).unwrap(),
+                    commit_id: tid(commit),
+                    manifest_id: tid(0x77),
+                    parts: &parts,
+                    committed_at_ns: 2,
+                    placement_generation: 1,
+                    handoff_event_id: tid(0x78),
+                    committed_event_id: None,
+                    audit: CompleteAudit {
+                        audit_event_id: tid(0x79),
+                        outbox_event_id: tid(0x7A),
+                    },
+                    metadata: None,
+                    gated: None,
+                    gate: None,
+                    release: None,
+                    versioning: None,
+                    retention_time: None,
+                };
+                let initiated = |mem: &crate::exec::audit_sealer::run_tests::Mem| {
+                    mem.rows_of::<MultipartUpload>()
+                        .iter()
+                        .all(|u| u.upload_state().ok() == Some(UploadState::Initiated))
+                };
+                // DENY: the decision saw a version; the head selects none
+                let moved =
+                    ExpectedHead::Version(InternalGenerationId::from_bytes(raw(0x99)).unwrap());
+                let e = rt
+                    .block_on(complete_upload(&mem, &req(0x76, moved)))
+                    .expect_err("a moved head publishes nothing");
+                assert_eq!(e.code(), io::IO_SELECTION_MOVED);
+                assert!(mem.rows_of::<ObjectHead>().is_empty(), "no head");
+                assert!(mem.rows_of::<ObjectVersion>().is_empty(), "no version");
+                assert!(initiated(&mem), "the upload stays open");
+                // ALLOW: the head still selects nothing, as decided
+                let out = rt
+                    .block_on(complete_upload(&mem, &req(0x7B, ExpectedHead::NoVersion)))
+                    .expect("an unmoved head commits");
+                assert_eq!(
+                    out.generation,
+                    InternalGenerationId::from_bytes(raw(0x75)).unwrap()
+                );
+                let heads = mem.rows_of::<ObjectHead>();
+                assert_eq!(heads.len(), 1);
+                assert_eq!(heads[0].current, raw(0x75).to_vec());
             }
 
             /// S4.12 B1 test (1), through the REAL `route_put_with` ([`b1_route_part_and_complete`] at the record path,
