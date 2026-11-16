@@ -472,15 +472,6 @@ pub(super) async fn fetch_sealed_or_rebuild<S: EncodedStore>(
                 Some(&win.expected.facts().record_id),
             )
         })?;
-    // S4.12b R1g: the stored ciphertext (checked against the descriptor by the rebuild) is offered with its escrowed
-    // header; the repair rewrites it as it was written, and the open below is the read's own check
-    if own_read_failed {
-        stripe.offer_repair(
-            index,
-            data.frags.get(index).ok_or(GetError::Internal)?,
-            Some(escrow),
-        );
-    }
     let mut bytes = data.frags.get(index).ok_or(GetError::Internal)?.clone();
     let mut header = super::super::put::data_header(
         stripe.tenant,
@@ -494,6 +485,17 @@ pub(super) async fn fetch_sealed_or_rebuild<S: EncodedStore>(
     header.encryption_version = escrow.encryption_version;
     let out = super::open_sealed(pool, &win, &header, &mut bytes);
     super::wipe(&mut bytes);
+    // S4.12b R1g (XO MAJOR, 16 November 2026; SEAM-15 INV-KEY-28, verify before act): the stored ciphertext (checked
+    // against the descriptor by the rebuild) is offered with its escrowed header only once that header has opened it:
+    // a tampered escrow never yields a repair that would rewrite a member which never opens and switch its row back as
+    // if the stripe were whole
+    if own_read_failed && out.is_ok() {
+        stripe.offer_repair(
+            index,
+            data.frags.get(index).ok_or(GetError::Internal)?,
+            Some(escrow),
+        );
+    }
     out
 }
 
@@ -505,7 +507,8 @@ impl EcStripe {
     /// sealed stripe's data member is offered with its own sealed header from `escrow` (its parity's escrow entry,
     /// the one naming its record ID): the suite and the sealing and IN_AAD TLVs its seal bound, never a sibling's; only
     /// the kind and staging lease (one PUT wrote every data member with them, outside the seal) are a sibling's. A
-    /// sealed stripe's parity member, or a sealed member with no matching escrow entry, is not offered (logged).
+    /// sealed stripe's parity member, or a sealed member with no matching escrow entry, is not offered (logged); a sealed
+    /// member is offered only by its own window, after its escrow-framed header has opened it (verify before act).
     fn offer_repair(&self, index: usize, bytes: &[u8], escrow: Option<&EscrowEntry>) {
         let Some(queue) = &self.repair else {
             return;
@@ -725,7 +728,7 @@ impl EcStripe {
             m = self.m,
             "io.get: an erasure-coded record rebuilt from its stripe"
         );
-        self.offer_unreadable(&out, &unreadable, escrow.as_deref());
+        self.offer_unreadable(&out, &unreadable);
         let out = Arc::new(Rebuilt { frags: out, escrow });
         *self.rebuilt.lock().map_err(|_| GetError::Internal)? = Some(Arc::clone(&out));
         Ok(out)
@@ -735,19 +738,16 @@ impl EcStripe {
     /// a parity member with its parity re-encoded from the `k` data fragments by the stripe's coder (the PUT's), each
     /// checked against its descriptor CRC32C here (and again by the repair); a coder refusal or a mismatch offers
     /// nothing (logged), never guessed bytes (SEAM-16 INV-EXT-39).
-    fn offer_unreadable(
-        &self,
-        data: &[Vec<u8>],
-        unreadable: &[usize],
-        escrow: Option<&[EscrowEntry]>,
-    ) {
+    fn offer_unreadable(&self, data: &[Vec<u8>], unreadable: &[usize]) {
         if self.repair.is_none() || unreadable.is_empty() {
             return;
         }
         let k = usize::from(self.k);
-        for &i in unreadable.iter().filter(|&&i| i < k) {
+        // S4.12b R1g (XO MAJOR): a sealed data member another member's rebuild found unreadable is never offered here,
+        // where no open has checked its escrowed header; its own window's verified open offers it
+        for &i in unreadable.iter().filter(|&&i| i < k && !self.sealed) {
             if let Some(bytes) = data.get(i) {
-                self.offer_repair(i, bytes, escrow.and_then(|e| e.get(i)));
+                self.offer_repair(i, bytes, None);
             }
         }
         if unreadable.iter().all(|&i| i < k) {

@@ -5183,3 +5183,150 @@ async fn s412b_r1g_a_sealed_data_member_is_repaired_with_its_escrowed_header() {
     assert!(get.set_record_opener(Arc::new(AadXorOpener)));
     reads_exact(&get, &req, &body, &bed.pools, &[0]).await;
 }
+
+/// S4.12b R1g (XO MAJOR): an opener that refuses the one record `0` (its escrow-framed header does not authenticate:
+/// a tampered escrow entry) and opens every other as [`AadXorOpener`] does.
+struct TamperedFor([u8; 16]);
+
+impl nv_stx_object_io::pipeline::seal::RecordOpener for TamperedFor {
+    fn open(
+        &self,
+        ctx: &nv_stx_types::context::RequestContext,
+        header: &nv_stx_format::record::RecordHeaderV1,
+        buf: &mut [u8],
+    ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
+        if header.record_id == self.0 {
+            buf.fill(0);
+            return Err(nv_stx_object_io::pipeline::seal::OpenError::Authentication);
+        }
+        AadXorOpener.open(ctx, header, buf)
+    }
+}
+
+/// Flips one byte of the record header (past its magic) of the one record on the pool under `root`: its header no
+/// longer verifies, so nothing of it can be compared with a rewrite.
+fn corrupt_header(root: &Root) {
+    use std::os::unix::fs::FileExt;
+    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            if e.metadata().unwrap().is_dir() {
+                files(&e.path(), out);
+            } else if e.metadata().unwrap().len() > 1 << 20 {
+                out.push(e.path());
+            }
+        }
+    }
+    let mut segs = Vec::new();
+    files(&root.0, &mut segs);
+    assert_eq!(segs.len(), 1, "{}: {segs:?}", root.0.display());
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&segs[0])
+        .unwrap();
+    let at = 4096 + 40;
+    let mut b = [0u8; 1];
+    f.read_exact_at(&mut b, at).unwrap();
+    f.write_all_at(&[b[0] ^ 0x5A], at).unwrap();
+    f.sync_all().unwrap();
+}
+
+/// S4.12b R1g DENY (XO MAJOR, 16 November 2026; SEAM-15 INV-KEY-28, verify before act). Sealed data member 1's header is
+/// unreadable (so no rewrite can be compared with it) and its escrow entry is tampered (its escrow-framed header does
+/// not authenticate: modelled by an opener that refuses that one record). A GET rebuilds member 1's ciphertext but its
+/// open fails, so it releases nothing, and NO repair is offered: the queue stays empty, and the reclaimer's pass
+/// switches no row (member 1's row still names its old copy). PRESERVE: the other members still open (the GET fails on
+/// member 1 alone).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1g_a_tampered_escrow_offers_no_repair_and_switches_no_row() {
+    use crate::exec::audit_sealer::run_tests::{ctx_for_format, tid};
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+    let bed = ec_plain_sealed_bed("r1g-tampered");
+    let enc = ctx_for_format(
+        *ctx().scope(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::encrypted(nv_stx_types::ReprTag {
+                code: 0x0202,
+                version: 1,
+            })
+            .unwrap(),
+            security_domain: tid(0x0F),
+        },
+        nv_stx_format::ec_fragment::STORAGE_FORMAT_V2,
+    );
+    let body = body();
+    let key = b"r1g-tampered";
+    let req = put_req(LEN as u64, key);
+    let limits = ec_limits(LEN as u64, 4, &EngineLimits::DEFAULT).unwrap();
+    let scopes = write_scopes(&bed.pools, &enc, CAP).unwrap();
+    let w = ec_wiring(&bed, &enc, &scopes, 0, 1, None);
+    let mut s = PutSession::begin_sealed(
+        &enc,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x42; 16]).unwrap(),
+        Box::new(AadXorSealer),
+    )
+    .unwrap();
+    assert!(s.set_ec(&enc, w.coded.unwrap()).unwrap());
+    let mut rids = EcIds(Ids(0xC9, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    let md = publish_ready(&enc, &req, &ready).await;
+    let member = |md: &Mem, i: u32| {
+        md.rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == i))
+            .expect("the stripe's member")
+    };
+    let before = member(&md, 1);
+    let target = <[u8; 16]>::try_from(before.record_id.as_slice()).unwrap();
+    corrupt_header(&bed.roots[1]);
+
+    let queue = Arc::new(RepairQueue::new());
+    let get = {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        engine(&bed, m)
+    };
+    assert!(get.set_record_opener(Arc::new(TamperedFor(target))));
+    assert!(get.set_repair_queue(Arc::clone(&queue)));
+    let (got, e) = read(&get, &req, None, scopes_without(&bed.pools, &[])).await;
+    assert!(
+        got.len() < body.len() && e.is_some(),
+        "the GET releases no whole body: {e:?}"
+    );
+    assert!(
+        queue.is_empty(),
+        "no repair is offered from an unverified escrow"
+    );
+
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    let run = reclaim
+        .run_once(&md, &*bed.set, |ctx, cap| {
+            bed.pools
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                        super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                    ))
+                })
+                .collect()
+        })
+        .await;
+    assert_eq!(run.repaired_members, 0, "{run:?}");
+    assert_eq!(
+        member(&md, 1),
+        before,
+        "no row switch: member 1 still names its old copy"
+    );
+}
