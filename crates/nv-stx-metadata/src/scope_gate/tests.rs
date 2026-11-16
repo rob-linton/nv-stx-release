@@ -1224,7 +1224,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
 }
 
 /// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
-const EVERY_PURPOSE: [ScopePurpose; 26] = [
+const EVERY_PURPOSE: [ScopePurpose; 27] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
@@ -1251,6 +1251,7 @@ const EVERY_PURPOSE: [ScopePurpose; 26] = [
     ScopePurpose::BackupPolicyAdmin,
     ScopePurpose::LimitsAdmin,
     ScopePurpose::NamespaceAuthzRead,
+    ScopePurpose::ParityScrub,
 ];
 const fn listed(p: ScopePurpose) -> bool {
     match p {
@@ -1279,7 +1280,8 @@ const fn listed(p: ScopePurpose) -> bool {
         | ScopePurpose::RoleBindingAdmin
         | ScopePurpose::BackupPolicyAdmin
         | ScopePurpose::LimitsAdmin
-        | ScopePurpose::NamespaceAuthzRead => true,
+        | ScopePurpose::NamespaceAuthzRead
+        | ScopePurpose::ParityScrub => true,
     }
 }
 
@@ -1297,7 +1299,8 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
         let s = scope(p, 2);
         let g = ScopeGate::new(&s).unwrap();
         let (old, new) = (g.unchecked().is_ok(), g.scan(fam).is_ok());
-        if p == ScopePurpose::NamespaceProfileAdmin {
+        // (S4.12b M3) ParityScrub reads every family of its namespace by range, and refuses the unchecked operations
+        if p == ScopePurpose::NamespaceProfileAdmin || p == ScopePurpose::ParityScrub {
             assert!(!old && new, "{p:?}: unchecked {old}, scan {new}");
         } else {
             assert_eq!(old, new, "{p:?}: unchecked {old}, scan {new}");
