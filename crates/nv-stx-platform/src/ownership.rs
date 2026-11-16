@@ -1,7 +1,8 @@
 //! The per-node resource-ownership registry and `OwnershipGuard` (SEAM-26 §3.5, §3.8, §3.9; WP-D0-04 task 8).
 //!
 //! The smallest slice, for the generic core with zero adapters:
-//! - the generic kinds only (`WritableDisk`, `StorageController`, `ClockServo`, SEAM-26's generic-host table);
+//! - the generic kinds (`WritableDisk`, `StorageController`, `ClockServo`, SEAM-26's generic-host table), and the
+//!   `bluefield`-profile `NetworkFunction`, `SubFunction` and `QueueAllocation` for CP-015's device claims (§3.8);
 //! - [`Registry`], a pure state machine over [`ResourceOwnershipRecord`]s: assignment (a second owner of an assigned
 //!   resource is a conflict, §3.9 row 1), delegation by the owner only (nv-stx never self-delegates), and a record
 //!   generation that moves on every change; and the §3.5/§3.7 transitions: revocation (`Active` → `Revoking`, then
@@ -23,7 +24,9 @@
 use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLock};
 
-/// The resource kinds of the generic core (SEAM-26 §3.3; the BlueField-only kinds have no subject here).
+/// The resource kinds the registry holds (SEAM-26 §3.3): the generic core's three, and the `bluefield`-profile
+/// function and queue kinds CP-015 claims at device open (§3.8, §3.31: no subject on a generic host). The other
+/// BlueField kinds have no subject here yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PlatformResourceKind {
     /// A data disk a storage pool may claim.
@@ -32,6 +35,12 @@ pub enum PlatformResourceKind {
     StorageController,
     /// The host's time servo (chrony, ntpsec, linuxptp).
     ClockServo,
+    /// One PF or VF (`fn/<bdf>`; `bluefield` profile).
+    NetworkFunction,
+    /// One SF (`sf/<bdf>/<sfnum>`; `bluefield` profile).
+    SubFunction,
+    /// The NIC or RDMA queue budget on one function (`q/<fn-or-sf>/<qclass>`; `bluefield` profile).
+    QueueAllocation,
 }
 
 impl PlatformResourceKind {
@@ -41,6 +50,21 @@ impl PlatformResourceKind {
             Self::WritableDisk => "writable-disk",
             Self::StorageController => "storage-controller",
             Self::ClockServo => "clock-servo",
+            Self::NetworkFunction => "network-function",
+            Self::SubFunction => "sub-function",
+            Self::QueueAllocation => "queue-allocation",
+        }
+    }
+
+    /// The SEAM-26 §3.2 registry code, equal to `nv_stx_types::platform::PlatformResourceKind::code` of the same kind.
+    pub const fn code(self) -> u16 {
+        match self {
+            Self::NetworkFunction => 0x0020,
+            Self::SubFunction => 0x0021,
+            Self::QueueAllocation => 0x0022,
+            Self::WritableDisk => 0x0030,
+            Self::StorageController => 0x0031,
+            Self::ClockServo => 0x0040,
         }
     }
 }
@@ -931,6 +955,32 @@ mod tests {
             "storage-controller"
         );
         assert_eq!(PlatformResourceKind::ClockServo.name(), "clock-servo");
+        assert_eq!(
+            PlatformResourceKind::NetworkFunction.name(),
+            "network-function"
+        );
+        assert_eq!(PlatformResourceKind::SubFunction.name(), "sub-function");
+        assert_eq!(
+            PlatformResourceKind::QueueAllocation.name(),
+            "queue-allocation"
+        );
+    }
+
+    /// The codes are the SEAM-26 §3.2 registry's (the table's values, written out here; CP-015's claim tests hold them
+    /// against `nv_stx_types::platform::PlatformResourceKind` as a second source).
+    #[test]
+    fn the_kind_codes_are_the_registry_codes() {
+        use PlatformResourceKind as K;
+        let got = [
+            K::NetworkFunction,
+            K::SubFunction,
+            K::QueueAllocation,
+            K::WritableDisk,
+            K::StorageController,
+            K::ClockServo,
+        ]
+        .map(K::code);
+        assert_eq!(got, [0x0020, 0x0021, 0x0022, 0x0030, 0x0031, 0x0040]);
     }
 
     /// The snapshot: records sorted by (kind name, resource) as byte strings, not by the enum's order, with the

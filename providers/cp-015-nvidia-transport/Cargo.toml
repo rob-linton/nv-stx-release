@@ -8,6 +8,13 @@ publish.workspace = true
 
 [dependencies]
 nv-stx-nvidia = { workspace = true }
+# S4.13 slice 5 (SEAM-26 §3.8): the OwnershipGuard checked before a device open (L5 -> L2), and the §3.2 selector
+# grammar and kind registry (SEAM-02 §3.7a types; L5 -> L0)
+nv-stx-platform = { workspace = true }
+nv-stx-types    = { workspace = true }
+
+[dev-dependencies]
+aws-lc-rs = { workspace = true }   # tests/live_claim.rs: SHA-256 of the admitted null-shim copy, as nv-stx-nvidia's live tests
 
 [lints]
 workspace = true
