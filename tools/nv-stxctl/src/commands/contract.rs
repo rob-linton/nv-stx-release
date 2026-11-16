@@ -145,7 +145,7 @@ use Source::Registry;
 /// The operations with no command, each with its reason. A later slice that adds a command removes its entry: the
 /// contract fails while both exist.
 pub(super) const ALLOWLIST: &[Allow] = &[
-    // the route registry: 24
+    // the route registry: 22
     allow(
         Registry,
         "system.plugin_packages.staged.delete",

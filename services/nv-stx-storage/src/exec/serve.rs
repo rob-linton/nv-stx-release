@@ -3860,7 +3860,7 @@ impl<S: ExecSource> SessionExec<S> {
                 h,
                 a.placement,
                 |pool| data.store_scope_on(pool, &a.ctx, cap, StoreOps::RECLAIM),
-                self.host.descriptor_auth.clone(),
+                self.host.descriptor_auth.as_ref(),
             )
         });
         let stripe = data

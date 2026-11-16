@@ -108,15 +108,16 @@ fn unusable(stripe: &[u8], why: &'static str) {
 }
 
 /// The stripes one plan has read, so the records of one stripe share it.
-pub(super) struct StripeCache(
+pub(super) struct StripeCache<'a>(
     Vec<Arc<EcStripe>>,
-    /// S4.12b C2: the engine's manifest-auth authenticator, a sealed stripe's descriptor tag is checked with.
-    Option<Arc<dyn DescriptorAuth>>,
+    /// S4.12b C2: the engine's manifest-auth authenticator, a sealed stripe's descriptor tag is checked with; (C3)
+    /// borrowed from the engine, never cloned per plan.
+    Option<&'a dyn DescriptorAuth>,
 );
 
-impl StripeCache {
+impl<'a> StripeCache<'a> {
     /// An empty cache whose sealed stripes' descriptors are checked with `auth`.
-    pub(super) fn new(auth: Option<Arc<dyn DescriptorAuth>>) -> Self {
+    pub(super) fn new(auth: Option<&'a dyn DescriptorAuth>) -> Self {
         Self(Vec::new(), auth)
     }
 
@@ -159,7 +160,7 @@ impl StripeCache {
                     repair,
                     raw,
                     Some(sealed),
-                    self.1.as_deref(),
+                    self.1,
                 )
                 .await?;
                 if let Some(s) = &s {
