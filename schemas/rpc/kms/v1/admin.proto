@@ -105,6 +105,8 @@ message RetireKeyBody {
 message RewrapCensus {
   uint64 outstanding = 1;                 // records whose current envelope is still under the version
   uint64 snapshot_commit_ts = 2;          // the one MD snapshot the census read, non-zero
+  uint64 census_at_ms = 3;                // storage's qualified time (lower bound) at that snapshot, non-zero
+  uint64 oldest_open_staging_ms = 4;      // creation time of the oldest StagingLease open at it; 0 when none
 }
 
 // Op 0x0220 GenerateKey / RotateKey (§3.7 "Generate / Rotate": the lineage's next version becomes Active and the
@@ -142,6 +144,7 @@ message KeyVersionInfo {
   uint64 version = 1;                     // non-zero
   uint32 state = 2;                       // §3.7: 1 Active, 2 DecryptOnly, 3 Retired, 4 Revoked, 5 DestroyPending,
                                           // 6 Destroyed
+  uint64 decrypt_only_since_ms = 3;       // KMS qualified time of Active -> DecryptOnly; 0 when none recorded
 }
 
 // Version numbers and states only: no material, wrap or provider reference.

@@ -383,6 +383,7 @@ fn version_rec() -> KeyVersionRecord {
         export_permitted: true,
         backup_coverage: None,
         destroy: None,
+        decrypt_only_since_ms: None,
     }
 }
 fn principal(b: u8) -> PrincipalId {
@@ -486,10 +487,10 @@ fn common_refusals<R: Record + Debug>(bytes: &[u8]) {
         RecordError::StructCode(u16::from_be_bytes([b[0], b[1]]))
     );
     let mut b = bytes.to_vec();
-    b[3] = 2;
+    b[3] = 0x7f;
     assert_eq!(
         R::from_record_bytes(&b).unwrap_err(),
-        RecordError::SchemaVersion(2)
+        RecordError::SchemaVersion(0x7f)
     );
     for n in 0..bytes.len() {
         assert!(
@@ -700,14 +701,18 @@ fn version_record_codec() {
             code: 4,
         },
     );
-    // the trailing `destroy` tag: 0x01 must be followed by a DestroyIntent; 0x02 is no tag.
-    let last = bytes.len() - 1;
+    // the `destroy` tag, then the trailing `decrypt_only_since_ms` tag (schema 2): 0x01 must be followed by its value;
+    // 0x02 is no tag.
+    let destroy_tag = bytes.len() - 2;
     refused_at::<KeyVersionRecord>(
         &bytes,
-        last,
+        destroy_tag,
         &[1],
         RecordError::Invalid("destroy.requester"),
     );
+    refused_at::<KeyVersionRecord>(&bytes, destroy_tag, &[2], RecordError::Malformed);
+    let last = bytes.len() - 1;
+    refused_at::<KeyVersionRecord>(&bytes, last, &[1], RecordError::Malformed);
     refused_at::<KeyVersionRecord>(&bytes, last, &[2], RecordError::Malformed);
     let mut bad = version_rec();
     bad.wrap_alg = 0x0102;
@@ -723,14 +728,97 @@ fn version_record_codec() {
     );
 }
 
+/// `decrypt_only_since_ms` (schema 2, S4.3 C1): the trailing option, a schema-1 value read with no stop time, and the
+/// refusals.
+#[test]
+fn version_record_decrypt_only_since() {
+    let mut rec = version_rec();
+    rec.state = KeyVersionState::DecryptOnly;
+    rec.decrypt_only_since_ms = Some(0x0102_0304_0506_0708);
+    let bytes = round_trip(&rec);
+    assert_eq!(&bytes[2..4], &[0, 2], "schema 2");
+    assert_eq!(
+        &bytes[bytes.len() - 9..],
+        &[1, 1, 2, 3, 4, 5, 6, 7, 8],
+        "the tag, then the u64"
+    );
+    common_refusals::<KeyVersionRecord>(&bytes);
+    // ALLOW: a schema-1 value (no trailing field) still decodes, with no stop time
+    let mut v1 = version_rec();
+    v1.state = KeyVersionState::DecryptOnly;
+    let mut old = v1.to_record_bytes().unwrap();
+    old.pop();
+    old[3] = 1;
+    assert_eq!(KeyVersionRecord::from_record_bytes(&old).unwrap(), v1);
+    // DENY: a schema-1 header over schema-2 bytes leaves the field as trailing bytes
+    let mut mislabelled = bytes.clone();
+    mislabelled[3] = 1;
+    assert_eq!(
+        KeyVersionRecord::from_record_bytes(&mislabelled).unwrap_err(),
+        RecordError::Malformed
+    );
+    // DENY: a stop at 0, and a stop on a version that is still Active
+    let mut zero = bytes.clone();
+    let n = zero.len();
+    zero[n - 8..].copy_from_slice(&[0; 8]);
+    assert_eq!(
+        KeyVersionRecord::from_record_bytes(&zero).unwrap_err(),
+        RecordError::Invalid("decrypt_only_since_ms")
+    );
+    let mut active = rec.clone();
+    active.state = KeyVersionState::Active;
+    assert_eq!(
+        active.to_record_bytes().unwrap_err(),
+        RecordError::Invalid("decrypt_only_since_ms")
+    );
+}
+
+/// A `KeyVersionRecord` sealed in the store before schema 2 (S4.3 C1): its value authenticates under the schema-1
+/// context and opens with no stop time (ALLOW); a schema-2 value opens with its stop (ALLOW); bytes whose header
+/// names another schema than the context that sealed them are refused as corrupt (DENY), both ways.
+#[test]
+fn a_schema_1_version_value_in_the_store_still_opens() {
+    use crate::hierarchy::store_seal;
+    use crate::state::store::{open_value_with, value_context_at};
+    let key = b"kms.f14 schema test key".to_vec();
+    let keys = sek();
+    let seal = |schema: u16, plain: &[u8]| {
+        let ctx = value_context_at::<KeyVersionRecord>(&authority(), &key, schema);
+        store_seal(&[0x3c; KEY_LEN], 1, &ctx, plain, &SystemRandom::new()).unwrap()
+    };
+    let open = |value: &[u8]| {
+        open_value_with::<KeyVersionRecord>(&authority(), keys.as_ref(), &key, value)
+    };
+    let mut legacy = version_rec();
+    legacy.state = KeyVersionState::DecryptOnly;
+    let mut v1 = legacy.to_record_bytes().unwrap();
+    v1.pop();
+    v1[3] = 1;
+    assert_eq!(open(&seal(1, &v1)).unwrap(), legacy);
+    let mut current = legacy.clone();
+    current.decrypt_only_since_ms = Some(T0 as u64);
+    let v2 = current.to_record_bytes().unwrap();
+    assert_eq!(open(&seal(2, &v2)).unwrap(), current);
+    assert_eq!(
+        open(&seal(2, &v1)).unwrap_err(),
+        StoreError::Corrupt { family: 0x14 }
+    );
+    assert_eq!(
+        open(&seal(1, &v2)).unwrap_err(),
+        StoreError::Corrupt { family: 0x14 }
+    );
+}
+
 /// The `DestroyIntent` bytes (WP-D3-14 task 6 slice 2): the layout spelled from the `records::DestroyIntent`
 /// documentation, the round trip of both stages, and every refusal.
 #[test]
 fn destroy_intent_codec() {
-    let start = version_rec().to_record_bytes().unwrap().len();
+    // the intent starts where the plain record's trailing `decrypt_only_since_ms` tag stood
+    let start = version_rec().to_record_bytes().unwrap().len() - 1;
     let bytes = round_trip(&cooling_rec());
     common_refusals::<KeyVersionRecord>(&bytes);
     assert_eq!(bytes[start - 1], 1, "the Option tag");
+    assert_eq!(bytes[bytes.len() - 1], 0, "no decrypt_only_since_ms");
     let mut want = Vec::new();
     want.extend_from_slice(&[0xa0; 16]); // requester
     want.extend_from_slice(&[0, 2]); // reason key_compromised
@@ -743,7 +831,7 @@ fn destroy_intent_codec() {
     want.extend_from_slice(&[0, 2]); // stage Cooling
     want.extend_from_slice(&[0, 4]); // prior Revoked
     want.extend_from_slice(&(T0 + 1500).to_be_bytes()); // requested_at
-    assert_eq!(&bytes[start..], want.as_slice());
+    assert_eq!(&bytes[start..bytes.len() - 1], want.as_slice());
 
     // ALLOW: an intent awaiting approvals on a Retired version, no approvers yet.
     let mut awaiting = version_rec();
@@ -756,7 +844,11 @@ fn destroy_intent_codec() {
         stage: DestroyStage::AwaitingApprovals,
     });
     let aw = round_trip(&awaiting);
-    assert_eq!(&aw[aw.len() - 2..], &[0, 1], "stage AwaitingApprovals");
+    assert_eq!(
+        &aw[aw.len() - 3..aw.len() - 1],
+        &[0, 1],
+        "stage AwaitingApprovals"
+    );
 
     // DENY at decode: unknown codes, out-of-range values, a non-canonical approver set, the requester approving.
     let i = start;

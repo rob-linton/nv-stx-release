@@ -50,9 +50,10 @@ use nv_stx_types::id::{ClusterId, KeyAuthorityId, KmsMemberId, NodeId};
 use nv_stx_types::principal::AuthorityScope;
 
 use crate::admin::handlers::{
-    AdminAction, AdminContext, AdminRefusal, AdminRole, DestroyOp, GetKeyOp, KeyVersionTarget,
-    ListKeysOp, OP_GET_KEY, OP_KEY_DESTRUCTION, OP_REGISTER_SECURITY_DOMAIN, OP_RETIRE_KEY,
-    OP_REVOKE_KEY, OP_ROTATE_KEY, RetireOp, RevokeOp, RotateOp, VerifiedAdminRequest,
+    AdminAction, AdminContext, AdminRefusal, AdminRole, CompleteCensus, DestroyOp, GetKeyOp,
+    KeyVersionTarget, ListKeysOp, OP_GET_KEY, OP_KEY_DESTRUCTION, OP_REGISTER_SECURITY_DOMAIN,
+    OP_RETIRE_KEY, OP_REVOKE_KEY, OP_ROTATE_KEY, RetireOp, RevokeOp, RotateOp,
+    VerifiedAdminRequest,
 };
 use crate::destroy::{DestroyReason, KeyRetentionClearanceView};
 use crate::state::EntryContext;
@@ -261,7 +262,16 @@ pub fn verify_admin_request(
             RetireOp {
                 key: KeyVersionTarget { key_id, version },
                 // S4.3: storage's census, bound by the storage-signed assertion's op_digest (absent: not complete)
-                campaign_complete: body.campaign_complete(),
+                census: body.campaign_complete().then(|| {
+                    let c = body
+                        .census
+                        .as_ref()
+                        .map_or((0, 0), |c| (c.census_at_ms, c.oldest_open_staging_ms));
+                    CompleteCensus {
+                        census_at_ms: c.0,
+                        oldest_open_staging_ms: (c.1 != 0).then_some(c.1),
+                    }
+                }),
             }
             .into()
         }

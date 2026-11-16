@@ -586,6 +586,14 @@ pub struct RewrapCensus {
     /// The MD snapshot the census read, non-zero.
     #[prost(uint64, tag = "2")]
     pub snapshot_commit_ts: u64,
+    /// Storage's qualified trusted time (Unix ms, the interval's lower bound) when it opened that snapshot, non-zero.
+    #[prost(uint64, tag = "3")]
+    pub census_at_ms: u64,
+    /// The creation time (Unix ms) of the oldest `StagingLease` still open in the namespace at that snapshot; 0 when
+    /// none was open. A PUT that took a DEK under the version before its lease ran out can still seal under it while
+    /// its staging lease is open.
+    #[prost(uint64, tag = "4")]
+    pub oldest_open_staging_ms: u64,
 }
 
 /// `RetireKeyBody`: op `0x0223`'s `op_body` (SEAM-22 §3.7 "Retire": `DecryptOnly` → `Retired`; one other key admin's
@@ -619,12 +627,14 @@ impl RetireKeyBody {
         ))
     }
 
-    /// The census proves the campaign complete: present, read at a real snapshot, nothing outstanding.
+    /// The census proves the campaign complete: present, read at a real snapshot and time, nothing outstanding.
+    /// Whether it was read late enough after the version stopped issuing is the KMS's check
+    /// ([`RewrapCensus::census_at_ms`], [`RewrapCensus::oldest_open_staging_ms`]).
     #[must_use]
     pub fn campaign_complete(&self) -> bool {
         self.census
             .as_ref()
-            .is_some_and(|c| c.outstanding == 0 && c.snapshot_commit_ts != 0)
+            .is_some_and(|c| c.outstanding == 0 && c.snapshot_commit_ts != 0 && c.census_at_ms != 0)
     }
 }
 
@@ -633,11 +643,11 @@ impl Body for RetireKeyBody {
         self.key()?;
         // SEAM-22 INV-KMS-34: an unknown step is refused before anything is issued
         ensure(self.sub_op == RETIRE_SUB_OP_RETIRE, "sub_op")?;
-        // a census read at no snapshot is malformed, not "incomplete"
+        // a census read at no snapshot or no time is malformed, not "incomplete"
         ensure(
             self.census
                 .as_ref()
-                .is_none_or(|c| c.snapshot_commit_ts != 0),
+                .is_none_or(|c| c.snapshot_commit_ts != 0 && c.census_at_ms != 0),
             "census",
         )
     }
@@ -786,6 +796,10 @@ pub struct KeyVersionInfo {
     /// 6 `Destroyed`.
     #[prost(uint32, tag = "2")]
     pub state: u32,
+    /// When it stopped issuing (Unix ms, the KMS's qualified time of its `Active` → `DecryptOnly` transition); 0 when
+    /// the KMS recorded none.
+    #[prost(uint64, tag = "3")]
+    pub decrypt_only_since_ms: u64,
 }
 
 /// `GetKeyAnswer`: the `KmsAdminResult.body` of a successful op `0x0228` `GetKey`. It carries version numbers and

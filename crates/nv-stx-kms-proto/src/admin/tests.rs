@@ -289,7 +289,8 @@ fn a_revoke_request_decodes_and_its_body_is_strict() {
 }
 
 /// Op 0x0223: a request carrying a `RetireKeyBody` decodes and the body round trips. Strict: a zero key or version,
-/// sub-ops 1 and 2 (`RecoverKey`, `ReinstateKey`, not carried) and a census read at no snapshot are refused. Only a
+/// sub-ops 1 and 2 (`RecoverKey`, `ReinstateKey`, not carried) and a census read at no snapshot or no time are
+/// refused. Only a
 /// present census with nothing outstanding proves the campaign complete: an absent one never reads as zero.
 #[test]
 fn a_retire_request_decodes_and_only_a_present_empty_census_is_complete() {
@@ -297,6 +298,8 @@ fn a_retire_request_decodes_and_only_a_present_empty_census_is_complete() {
         Some(RewrapCensus {
             outstanding,
             snapshot_commit_ts: 7,
+            census_at_ms: 1_793_577_600_000,
+            oldest_open_staging_ms: 0,
         })
     };
     let good = RetireKeyBody {
@@ -365,6 +368,20 @@ fn a_retire_request_decodes_and_only_a_present_empty_census_is_complete() {
                 census: Some(RewrapCensus {
                     outstanding: 0,
                     snapshot_commit_ts: 0,
+                    census_at_ms: 1_793_577_600_000,
+                    oldest_open_staging_ms: 0,
+                }),
+                ..good.clone()
+            },
+            "census",
+        ),
+        (
+            RetireKeyBody {
+                census: Some(RewrapCensus {
+                    outstanding: 0,
+                    snapshot_commit_ts: 7,
+                    census_at_ms: 0,
+                    oldest_open_staging_ms: 0,
                 }),
                 ..good.clone()
             },
@@ -433,7 +450,11 @@ fn full_answer() -> GetKeyAnswer {
         current_active: u64::MAX - 1,
         next_version: u64::MAX,
         versions: (first..first.checked_add(n).unwrap())
-            .map(|version| KeyVersionInfo { version, state: 6 })
+            .map(|version| KeyVersionInfo {
+                version,
+                state: 6,
+                decrypt_only_since_ms: 0,
+            })
             .collect(),
         more: true,
     }
@@ -620,6 +641,7 @@ fn the_get_key_answer_is_strict() {
                 a.versions.push(KeyVersionInfo {
                     version: u64::MAX - 1,
                     state: 1,
+                    decrypt_only_since_ms: 0,
                 })
             },
             "versions",

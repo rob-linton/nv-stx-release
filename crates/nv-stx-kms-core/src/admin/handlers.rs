@@ -30,7 +30,7 @@ use nv_stx_kms_proto::admin::{
 };
 use nv_stx_kms_proto::frame::FrameError;
 use nv_stx_kms_proto::keyref::{KeyRef, KeyVersion};
-use nv_stx_locks::UnixMillis;
+use nv_stx_locks::{QualifiedNow, UnixMillis};
 use nv_stx_types::id::{KeyId, KmsBackupId, PrincipalId};
 use nv_stx_types::scope::NamespaceScope;
 
@@ -42,7 +42,7 @@ use crate::destroy::{
     DestroyFacts, DestroyPhase, DestroyReason, DestroyRefusal, KeyRetentionClearanceView, evaluate,
     evaluate_except_approvals,
 };
-use crate::policy::{KeyVersionState, RevocationSeq};
+use crate::policy::{KeyVersionState, LEASE_TTL_CEILING_MS, RevocationSeq};
 use crate::state::records::{
     DestroyIntent, DestroyStage, KeyMaterialRef, KeyVersionRecord, RevocationReason,
 };
@@ -289,14 +289,63 @@ pub struct RevokeOp {
 pub const OP_RETIRE_KEY: u16 = 0x0223;
 
 /// One op `0x0223` retire request (SEAM-22 §3.7 "Retire": `DecryptOnly` → `Retired`; one other key admin's approval
-/// unless the rewrap campaign is complete). `campaign_complete` is storage's census of the exact version, bound to the
-/// request by the storage-signed assertion's `op_digest` (S4.3): present and nothing outstanding.
+/// unless the rewrap campaign is complete). `census` is storage's census of the exact version, bound to the request
+/// by the storage-signed assertion's `op_digest` (S4.3), present only when it found nothing outstanding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetireOp {
     /// The version to retire, resolved only under the caller's namespace.
     pub key: KeyVersionTarget,
-    /// Storage's census found no record whose current envelope is still under the version.
-    pub campaign_complete: bool,
+    /// Storage's census that found no record whose current envelope is still under the version; `None` when there
+    /// is none or it found one.
+    pub census: Option<CompleteCensus>,
+}
+
+/// When storage's complete census was read (S4.3 C1; `RewrapCensus` fields 3 and 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompleteCensus {
+    /// Storage's qualified time (lower bound, Unix ms) at the census snapshot.
+    pub census_at_ms: u64,
+    /// Creation time (Unix ms) of the oldest `StagingLease` open at that snapshot; `None` when none was.
+    pub oldest_open_staging_ms: Option<u64>,
+}
+
+/// The drift margin on top of [`LEASE_TTL_CEILING_MS`] before a stopped version counts as quiet (S4.3 C1).
+pub const RETIRE_DRIFT_MARGIN_MS: u64 = 1_000;
+
+/// A complete census proves the version can no longer be sealed under (S4.3 C1, SEAM-22 owner ruling of 16 Nov
+/// 2026). Since `DecryptOnly` the KMS grants no write lease under it, but a lease granted while it was `Active` lasts
+/// up to [`LEASE_TTL_CEILING_MS`], and a PUT that took a DEK under it may seal while its staging lease is open. So:
+/// the version has a recorded stop `s`; the census and the KMS's own time are both at or after
+/// `s + ceiling + margin`, and the census is not in the KMS's future; and no staging lease created before
+/// `s + ceiling` was still open at the census.
+#[must_use]
+pub fn issuance_stopped(
+    decrypt_only_since_ms: Option<u64>,
+    census: &CompleteCensus,
+    now: &QualifiedNow,
+) -> bool {
+    let Some(since) = decrypt_only_since_ms else {
+        return false;
+    };
+    let ceiling = u64::from(LEASE_TTL_CEILING_MS);
+    let (Some(staging_floor), Some(quiet)) = (
+        since.checked_add(ceiling),
+        since.checked_add(ceiling + RETIRE_DRIFT_MARGIN_MS),
+    ) else {
+        return false;
+    };
+    let (Ok(lower), Ok(upper)) = (
+        u64::try_from(now.lower().as_millis()),
+        u64::try_from(now.upper().as_millis()),
+    ) else {
+        return false;
+    };
+    census.census_at_ms >= quiet
+        && lower >= quiet
+        && census.census_at_ms <= upper
+        && census
+            .oldest_open_staging_ms
+            .is_none_or(|created| created >= staging_floor)
 }
 
 /// The §3.19 op code of `GenerateKey` / `RotateKey` (the rotate step only).
@@ -334,8 +383,9 @@ pub struct KeyView {
     pub current_active: Option<KeyVersion>,
     /// The next version it will create.
     pub next_version: KeyVersion,
-    /// Its versions above the asked one, ascending, at most [`GET_KEY_MAX_VERSIONS`].
-    pub versions: Vec<(KeyVersion, KeyVersionState)>,
+    /// Its versions above the asked one, ascending, at most [`GET_KEY_MAX_VERSIONS`], each with its state and the
+    /// time it stopped issuing (`KeyVersionRecord::decrypt_only_since_ms`).
+    pub versions: Vec<(KeyVersion, KeyVersionState, Option<u64>)>,
     /// Versions above the last one listed exist.
     pub more: bool,
 }
@@ -360,9 +410,10 @@ impl KeyView {
             versions: self
                 .versions
                 .iter()
-                .map(|(v, s)| KeyVersionInfo {
+                .map(|(v, s, since)| KeyVersionInfo {
                     version: v.get(),
                     state: state(*s),
+                    decrypt_only_since_ms: since.unwrap_or(0),
                 })
                 .collect(),
             more: self.more,
@@ -961,7 +1012,7 @@ pub fn handle_get_key(
         versions: read
             .versions
             .iter()
-            .map(|r| (r.key.version(), r.state))
+            .map(|r| (r.key.version(), r.state, r.decrypt_only_since_ms))
             .collect(),
         more: read.more,
     })
@@ -1150,15 +1201,21 @@ pub fn handle_retire(store: &Store, verified: VerifiedAdminRequest) -> Result<()
     }
     // SEAM-22 §3.7: no complete campaign, no retire (the approval path is not carried): checked before the version is
     // read, so it tells nothing about the key
-    if !op.campaign_complete {
+    let Some(census) = op.census else {
         return Err(refuse(AdminRefusal::ApprovalRequired));
-    }
+    };
+    // S4.3 C1: a census read before the version could still be sealed under proves nothing; checked on the version
+    // record inside the retiring transaction
+    let now = ctx.entry.now;
+    let quiet = move |since: Option<u64>| issuance_stopped(since, &census, &now);
     match store.retire_admitted::<AdminRefusal>(
         &ctx.entry,
         &ctx.scope,
         &op.key.key_id,
         op.key.version,
         &nonce,
+        quiet,
+        AdminRefusal::ApprovalRequired,
     ) {
         Ok(()) => Ok(()),
         Err(AdminRefusal::NonceUnavailable) => Err(AdminRefusal::NonceUnavailable),

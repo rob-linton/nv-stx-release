@@ -1677,7 +1677,11 @@ fn binary_get_key_over_scc_reads_the_lineage_and_hides_another_namespace() {
     assert_eq!(r.status, STATUS_OK, "{r:?}");
     assert!(r.audit_index > GENESIS_ENTRIES, "{r:?}");
     let all = GetKeyAnswer::decode_body(&r.body).unwrap();
-    let info = |version, state| KeyVersionInfo { version, state };
+    let info = |version, state| KeyVersionInfo {
+        version,
+        state,
+        decrypt_only_since_ms: 0,
+    };
     assert_eq!(
         all,
         GetKeyAnswer {

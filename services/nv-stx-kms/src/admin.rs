@@ -881,6 +881,7 @@ mod tests {
             export_permitted: true,
             backup_coverage: None,
             destroy: None,
+            decrypt_only_since_ms: None,
         };
         let none = NamespaceRoots::default();
         let next = kref(5, 2);
