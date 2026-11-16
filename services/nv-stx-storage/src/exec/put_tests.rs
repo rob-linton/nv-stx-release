@@ -5458,8 +5458,10 @@ mod bed_rerun {
                 let v = crash.store.metas.lock().unwrap()[0].1.clone();
                 let m = ObjectMetaV1::decode(&v).unwrap();
                 assert_eq!(m.tags, tags, "harness: the product wrote the set");
-                // the tag section, by offset (the module table): after the metadata entries, ending the value
+                // the tag section, by offset (the module table): after the metadata entries, ending the value;
+                // the `+ 1` is v9's `sections` byte, always right after `tag_count`
                 let at = FIXED
+                    + 1
                     + m.etag.len()
                     + m.key.len()
                     + m.content_type.len()
@@ -5786,7 +5788,9 @@ mod bed_rerun {
                 let v = crash.store.metas.lock().unwrap()[0].1.clone();
                 let m = ObjectMetaV1::decode(&v).unwrap();
                 assert_eq!(m.tags, tags, "harness: the product wrote the set");
+                // `+ 1`: v9's `sections` byte, always right after `tag_count`
                 let at = FIXED
+                    + 1
                     + m.etag.len()
                     + m.key.len()
                     + m.content_type.len()
