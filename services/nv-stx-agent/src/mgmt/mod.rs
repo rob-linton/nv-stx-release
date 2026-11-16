@@ -47,6 +47,8 @@ pub(crate) mod installations;
 pub(crate) mod kms_launch;
 // WP-M0-20 task 4c slice 2d: POST /v1/system/kms/admin-requests, the KMS card's SCC relay (SEAM-17 §3.21.3)
 pub(crate) mod kms_relay;
+// WP-D3-14 task 5: POST /v1/system/kms/unseal-shares, one officer share to this KMS card's sealed nv-stx-kms
+pub(crate) mod kms_unseal;
 pub(crate) mod listener;
 pub(crate) mod local;
 // Storage launch token: the storage card launches nv-stx-storage and holds each launch's instance token (SEAM-19 §3.7)

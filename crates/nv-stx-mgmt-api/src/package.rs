@@ -455,6 +455,24 @@ impl UploadClient<'_> {
         )
     }
 
+    /// The head of `POST /v1/system/kms/unseal-shares` (`system.kms.unseal_shares.create`, WP-D3-14 task 5) with a
+    /// share body of `len` bytes (`application/octet-stream`); the share follows it, sent by the caller from its own
+    /// zeroizing buffer, so this head never holds a share byte. No Idempotency-Key: the row's is not applicable.
+    ///
+    /// # Errors
+    /// A [`RequestError`] when the host or the bearer cannot be put in a request head.
+    pub fn unseal_share_head(&self, len: usize) -> Result<String, RequestError> {
+        let len = len.to_string();
+        self.head(
+            "POST",
+            crate::kms::UNSEAL_SHARES_PATH,
+            &[
+                ("Content-Type", crate::kms::SHARE_CONTENT_TYPE),
+                ("Content-Length", &len),
+            ],
+        )
+    }
+
     /// The head of `POST /v1/system/support-bundles` (owner ruling G2-R4) with an empty body: no Idempotency-Key, since
     /// the bundle changes no state.
     ///

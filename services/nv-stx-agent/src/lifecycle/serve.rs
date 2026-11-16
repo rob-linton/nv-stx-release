@@ -1088,6 +1088,13 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 mgmt::search::UnixBrokerClient::under(&runtime_dir),
             )))
             .with_kms_relay(kms_relay)
+            // WP-D3-14 task 5: on a KMS card, the officer unseal-share route reaches the KMS on the same supervisor
+            // socket and under the same launch rule (nothing dialled without a launch the helper ran)
+            .with_kms_unseal(
+                kms_scc
+                    .clone()
+                    .map(|scc| scc as std::sync::Arc<dyn mgmt::kms_unseal::KmsUnseal>),
+            )
             // S1.18: agent.mgmt.cluster's cluster session check, asking storage's Authorization role over the SCC,
             // whose answer carries storage's qualified time (XO ruling TT-A1). Fail closed: until the storage launch
             // above holds a launch the helper ran, every cluster request answers 503 (mgmt::cluster_session module docs)

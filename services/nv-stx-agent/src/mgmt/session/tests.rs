@@ -955,7 +955,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         );
         // The KMS relay hop (SEAM-17 §3.21.3) is served on a KMS card only, to CP-023's svc leaf (its own tests are
         // crate::mgmt::kms_relay's); this host runs no KMS role, so the route is absent here (checked below)
-        if (method, path) == ("POST", crate::mgmt::kms_relay::ADMIN_REQUESTS_PATH) {
+        // WP-D3-14 task 5: so is the officer unseal-share route (its own tests are crate::mgmt::kms_unseal's)
+        if (method, path) == ("POST", crate::mgmt::kms_relay::ADMIN_REQUESTS_PATH)
+            || (method, path) == ("POST", nv_stx_mgmt_api::kms::UNSEAL_SHARES_PATH)
+        {
             kms_card_only.push((method.to_owned(), path.to_owned()));
             continue;
         }
@@ -1005,9 +1008,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // GET /v1/recovery/evidence live; five stay reserved: the tally counts the class, not the stage). Each is
     // agent.recovery.local's, so a node session asking for it here gets 421 MGT_AUTHORITY_MISMATCH (SEAM-17 INV-MGT-03)
     assert_eq!(recovery.len(), 9, "the Recovery rows: {recovery:?}");
-    // 1 KMS-card-only row (WP-M0-20 task 4c slice 2d): absent on this host, the concealed 404 for a verified caller, a
-    // status its document lists
-    assert_eq!(kms_card_only.len(), 1, "{kms_card_only:?}");
+    // 2 KMS-card-only rows (WP-M0-20 task 4c slice 2d's relay, WP-D3-14 task 5's unseal share): absent on this host,
+    // the concealed 404 for a verified caller (the administrator, so the share route's node.admin gate passes), a status
+    // its document lists
+    assert_eq!(kms_card_only.len(), 2, "{kms_card_only:?}");
     for (method, path) in &kms_card_only {
         let req = format!(
             "{method} {path} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\ncontent-length: 0\r\n\r\n"

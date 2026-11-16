@@ -40,6 +40,9 @@ serde = { workspace = true }
 # `termios` (isatty, tcgetattr, tcsetattr; ECHO off, then restored), so nv-stxctl stays forbid(unsafe_code). [library]
 # and already in this package's graph (nv-stx-identity → nv-stx-net); linux_raw backend, no libc; no new crate
 rustix = { workspace = true, features = ["termios"] }
+# WP-D3-14 task 5, `keys unseal-share submit` (SEAM-22 INV-KMS-13): the officer share read from `--share-fd` is held only
+# in a `Zeroizing` buffer, wiped once sent. [library] and already in the graph through nv-stx-identity; no new crate
+zeroize = { workspace = true }
 
 [dev-dependencies]
 # Tests only: rustix `pty` (openpt, grantpt, unlockpt, ptsname) opens a real pseudo-terminal for the prompt's echo tests

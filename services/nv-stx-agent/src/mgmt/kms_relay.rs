@@ -243,7 +243,8 @@ pub(crate) trait KmsScc: Send + Sync {
 /// lock and drops the guard before it dials: a relay waiting on the role never blocks another relay or a launch
 /// changing the token (nv-stx7's review L1 on #2233).
 pub(crate) struct SupervisorScc {
-    socket: PathBuf,
+    /// The socket (also the unseal end's, `super::kms_unseal`).
+    pub(super) socket: PathBuf,
     launch: Mutex<Option<Arc<InstanceToken>>>,
 }
 
@@ -281,8 +282,9 @@ impl SupervisorScc {
         self.current().is_some()
     }
 
-    /// The current launch's token, cloned under the lock; the guard is dropped on return.
-    fn current(&self) -> Option<Arc<InstanceToken>> {
+    /// The current launch's token, cloned under the lock; the guard is dropped on return (also the unseal end's gate,
+    /// `super::kms_unseal`).
+    pub(super) fn current(&self) -> Option<Arc<InstanceToken>> {
         self.launch
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

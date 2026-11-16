@@ -102,6 +102,10 @@ bytes = { workspace = true }
 # issue messages), as nv-stx-identity's nvid/1 codec writes them. Already [library] in dependency-policy.toml and in the
 # agent's graph through nv-stx-identity; no crate enters the lock file
 prost = { workspace = true }
+# WP-D3-14 task 5 (SEAM-22 INV-KMS-13): the officer unseal share the agent relays to its KMS lives only in `Zeroizing`
+# buffers (the body read, the request packet). [library] in dependency-policy.toml and already in the agent's graph
+# through nv-stx-kms-proto and nv-stx-identity; no crate enters the lock file
+zeroize = { workspace = true }
 
 [dev-dependencies]
 # S1.18 slice 1: the supervisor's tests drive CP-023's own nvpv/1 serve loop on a thread as the provider. A dev edge

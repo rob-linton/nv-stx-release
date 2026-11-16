@@ -455,6 +455,7 @@ fn no_argument_takes_a_secret_value() {
         "--key-file",
         "--token-file",
         "--credentials",
+        "--share-fd",
     ];
     let forbidden = [
         "--password",
@@ -462,6 +463,7 @@ fn no_argument_takes_a_secret_value() {
         "--secret",
         "--key",
         "--private-key",
+        "--share",
     ];
     let secret = |v: Option<&str>| VALUES.iter().any(|x| Some(x.name) == v && x.secret_source);
     let mut bad = Vec::new();

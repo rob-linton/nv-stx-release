@@ -187,7 +187,7 @@
       "interface_class": "public-management",
       "stage": "M1",
       "state": "implemented-unqualified",
-      "operations": ["system.kms.admin_requests.create", "namespaces.security_profile.update", "namespaces.role_bindings.create", "namespaces.role_bindings.revoke"],
+      "operations": ["system.kms.admin_requests.create", "system.kms.unseal_shares.create", "namespaces.security_profile.update", "namespaces.role_bindings.create", "namespaces.role_bindings.revoke"],
       "tests": [
         "s47_5_allow_a_create_forwards_the_subject_and_role_and_answers_201",
         "s47_5_deny_refused_authorization_or_a_body_outside_the_shape_forwards_nothing",
@@ -195,6 +195,12 @@
         "s47_5_the_root_grants_key_admin_and_the_member_then_updates_the_profile",
         "s47_5_the_root_revokes_once_and_nobody_else_does",
         "ct_mgt_68_kms_relay_allow_cp023_relays_unchanged",
+        "unseal_share_deny_without_a_session_or_the_admin_role_sends_nothing",
+        "unseal_share_allow_an_admin_share_reaches_the_kms_once_and_the_answer_is_its_progress",
+        "unseal_share_allow_the_supervisor_socket_receives_exactly_one_unseal_request",
+        "unseal_share_off_a_kms_card_is_an_absent_route",
+        "the_unseal_share_run_sends_the_share_as_the_body_and_prints_only_the_progress",
+        "the_unseal_share_verb_takes_a_descriptor_and_refuses_a_share_on_argv",
         "ct_mgt_68_kms_relay_deny_other_callers_before_the_body",
         "binary_agent_relay_carries_the_request_and_the_result_unchanged",
         "ct_mgt_35_every_documented_operation_is_routed",
@@ -207,7 +213,7 @@
         "storage_unavailable_is_a_503_never_a_401"
       ],
       "requirement_refs": ["COV API-B14", "SEAM-17 §3.2 ProductDispatch", "SEAM-02 NamespaceSecurityProfile"],
-      "notes": "The KMS relay (system.kms.admin_requests.create, #2233) is served on a KMS card, so the feature is implemented-unqualified. PATCH /v1/namespaces/{namespace_id}/security-profile (namespaces.security_profile.update, KMS 2e (ii-a2)): the first ProductDispatch row, ProductDispatch(ProductAdmin) (CP-023) at cluster authority only. On agent.mgmt it is 421 MGT_AUTHORITY_MISMATCH before any handler; on agent.mgmt.cluster the cluster session check (S1.18: storage's internal.auz.session_resolve over the SCC, R-A clock) runs before routing (OD-MGT-27), and a verified session gets 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (a later piece). In production the agent has no kernel clock source and no storage launch token yet, so the check answers 503. A ProductDispatch row never makes its feature implemented and the served document omits it. encryption_default selected is refused 501 at the handler until a later slice. Planned: the dispatch, the CP-023 handler, custody and key lifecycle routes. S4.7 slice 5 adds POST /v1/namespaces/{namespace_id}/role-bindings and .../role-binding-revocations (namespaces.role_bindings.create and .revoke), ProductDispatch(ProductAdmin) at cluster authority on the same path: the tenant root grants or revokes a built-in namespace role (namespace.admin, namespace.key-admin), and CP-019 writes the 0x43 row with its NsPolicy bump, T1 audit row and idempotency record in one transaction."
+      "notes": "The KMS relay (system.kms.admin_requests.create, #2233) is served on a KMS card, so the feature is implemented-unqualified. POST /v1/system/kms/unseal-shares (system.kms.unseal_shares.create, WP-D3-14 task 5) is the officer unseal-share route of a KMS card: an unrestricted node.admin session (no session 401, the restricted claim session or another role 403, before the body), the raw share as application/octet-stream of at most 64 bytes (413 above it before a byte is read, 400 empty), sent to the card's own nv-stx-kms as one SubmitUnsealShare packet on the supervisor socket (only while the agent holds a launch it supervises; else 503) and answered with the KMS's progress as UnsealProgressView JSON, never the share; off a KMS card the route is absent (404 for an administrator). `nv-stxctl keys unseal-share submit --share-fd N` reads exactly 33 raw bytes from the descriptor (never argv), sends them from a zeroizing buffer and prints the progress. Not audited yet (audit_code null, as the relay). PATCH /v1/namespaces/{namespace_id}/security-profile (namespaces.security_profile.update, KMS 2e (ii-a2)): the first ProductDispatch row, ProductDispatch(ProductAdmin) (CP-023) at cluster authority only. On agent.mgmt it is 421 MGT_AUTHORITY_MISMATCH before any handler; on agent.mgmt.cluster the cluster session check (S1.18: storage's internal.auz.session_resolve over the SCC, R-A clock) runs before routing (OD-MGT-27), and a verified session gets 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (a later piece). In production the agent has no kernel clock source and no storage launch token yet, so the check answers 503. A ProductDispatch row never makes its feature implemented and the served document omits it. encryption_default selected is refused 501 at the handler until a later slice. Planned: the dispatch, the CP-023 handler, custody and key lifecycle routes. S4.7 slice 5 adds POST /v1/namespaces/{namespace_id}/role-bindings and .../role-binding-revocations (namespaces.role_bindings.create and .revoke), ProductDispatch(ProductAdmin) at cluster authority on the same path: the tenant root grants or revokes a built-in namespace role (namespace.admin, namespace.key-admin), and CP-019 writes the 0x43 row with its NsPolicy bump, T1 audit row and idempotency record in one transaction."
     },
     {
       "feature_id": "API-B15",

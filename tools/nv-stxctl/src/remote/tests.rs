@@ -16,6 +16,9 @@ use rustls::{ServerConfig, ServerConnection};
 
 use super::*;
 
+/// WP-D3-14 task 5: `keys unseal-share submit --share-fd N`.
+mod unseal;
+
 #[derive(Debug)]
 struct Fixed(Arc<CertifiedKey>);
 impl ResolvesServerCert for Fixed {
@@ -949,6 +952,11 @@ fn cli_calls_resolve_to_their_operations() {
             client
                 .account_disable(PR, "ik_accounts000000000000001")
                 .unwrap(),
+        ),
+        // WP-D3-14 task 5: the head unseal::run sends before the share
+        (
+            "keys unseal-share submit",
+            client.unseal_share_head(33).unwrap(),
         ),
         ("me show", get(Command::MeShow)),
         ("search", client.search_head(2).unwrap()),
