@@ -73,6 +73,13 @@ pub(crate) const STATUS_STARTED: &str = "agent.mgmt serving (local password logi
 /// `/var/lib/nv-stx/agent`.
 #[cfg(feature = "bed-probe-root")]
 pub(crate) const STATE_ROOT_FLAG: &str = "--state-root";
+/// The test-only bed storage-token flag (sealed feature `bed-probe-root`): a bench host has no helper or systemd to
+/// launch storage with a fresh instance token, so the bed launcher hands the agent the token it started storage with.
+#[cfg(feature = "bed-probe-root")]
+pub(crate) const BED_STORAGE_TOKEN_FLAG: &str = "--bed-storage-token-file";
+/// The largest bed storage-token file read: 64 hex characters plus a newline, with room to spare.
+#[cfg(any(test, feature = "bed-probe-root"))]
+pub(crate) const BED_STORAGE_TOKEN_MAX_BYTES: u64 = 128;
 
 /// What argv asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +117,9 @@ pub(crate) struct ServeArgs {
     /// The node identity's state root (test-only): [`crate::mgmt::identity::PRODUCTION_STATE_ROOT`] unless given.
     #[cfg(feature = "bed-probe-root")]
     pub(crate) state_root: Option<PathBuf>,
+    /// The bed's storage launch-token file (test-only): the token held on the storage SCC handle at start.
+    #[cfg(feature = "bed-probe-root")]
+    pub(crate) bed_storage_token_file: Option<PathBuf>,
 }
 
 /// A usage error (exit 64).
@@ -141,7 +151,8 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Com
     }
     let mut config = None;
     #[cfg(feature = "bed-probe-root")]
-    let (mut probe_root, mut preset_dir, mut state_root) = (None, None, None);
+    let (mut probe_root, mut preset_dir, mut state_root, mut bed_storage_token_file) =
+        (None, None, None, None);
     let mut it = args.into_iter();
     while let Some(flag) = it.next() {
         let slot: &mut Option<PathBuf> = match flag.to_str() {
@@ -152,6 +163,8 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Com
             Some(PRESET_DIR_FLAG) => &mut preset_dir,
             #[cfg(feature = "bed-probe-root")]
             Some(STATE_ROOT_FLAG) => &mut state_root,
+            #[cfg(feature = "bed-probe-root")]
+            Some(BED_STORAGE_TOKEN_FLAG) => &mut bed_storage_token_file,
             _ => return Err(Usage(format!("unexpected argument {flag:?}"))),
         };
         let value = it
@@ -171,6 +184,8 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Com
         preset_dir,
         #[cfg(feature = "bed-probe-root")]
         state_root,
+        #[cfg(feature = "bed-probe-root")]
+        bed_storage_token_file,
     }))
 }
 
@@ -998,6 +1013,33 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             "storage launch: the storage account is not installed; storage is not launched here"
         );
     }
+    // bed only (sealed feature `bed-probe-root`): a bench host has no helper or systemd, so the bed launcher starts
+    // storage with a token and hands the agent the same token in a 0600 file; never both that and a real launch
+    #[cfg(feature = "bed-probe-root")]
+    if let Some(path) = a.bed_storage_token_file.as_deref() {
+        if storage_launcher.is_some() {
+            return terminal(
+                Some(&notifier),
+                exit::CONFIG,
+                None,
+                &format!(
+                    "{BED_STORAGE_TOKEN_FLAG} {}: the storage account is installed, so the agent launches storage \
+                     itself; a bed token file and a real storage launch are never both used",
+                    path.display()
+                ),
+            );
+        }
+        match bed_storage_token(path) {
+            Ok(token) => {
+                storage_scc.hold(token);
+                tracing::info!(
+                    path = %path.display(),
+                    "bed: storage launch token held from file (bed-probe-root)"
+                );
+            }
+            Err(e) => return terminal(Some(&notifier), exit::CONFIG, None, &e),
+        }
+    }
     if kms_launcher.is_some() || storage_launcher.is_some() {
         let spawned = std::thread::Builder::new()
             .name("role-launch".into())
@@ -1508,6 +1550,65 @@ pub(crate) fn run_role_launches<K, S>(
 fn note_reload() {
     tracing::info!("SIGHUP: reload is not supported yet; still running");
     note("SIGHUP: reload is not supported yet; still running");
+}
+
+/// The bed storage launch token from `path` (test-only, `--bed-storage-token-file`): a regular file, never a symlink,
+/// owned by this process's effective uid, with no group or other permission bits, at most
+/// [`BED_STORAGE_TOKEN_MAX_BYTES`], holding 64 lowercase hex characters and an optional trailing newline.
+///
+/// # Errors
+/// One line naming the path and the reason, never a byte of the file.
+#[cfg(any(test, feature = "bed-probe-root"))]
+pub(crate) fn bed_storage_token(
+    path: &std::path::Path,
+) -> Result<nv_stx_config::instance_token::InstanceToken, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let refuse = |why: &dyn Display| format!("bed storage token file {}: {why}", path.display());
+    let lstat = std::fs::symlink_metadata(path).map_err(|e| refuse(&e.kind()))?;
+    if lstat.file_type().is_symlink() {
+        return Err(refuse(&"is a symlink"));
+    }
+    // O_NOFOLLOW and O_NONBLOCK: a path swapped for a symlink or a FIFO after the lstat neither follows nor blocks
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+                .bits()
+                .cast_signed(),
+        )
+        .open(path)
+        .map_err(|e| refuse(&e.kind()))?;
+    let meta = file.metadata().map_err(|e| refuse(&e.kind()))?;
+    if !meta.file_type().is_file() {
+        return Err(refuse(&"is not a regular file"));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(refuse(&format_args!(
+            "mode {:o} has group or other bits (0600 or tighter only)",
+            meta.mode() & 0o7777
+        )));
+    }
+    let ids = nv_stx_net::proc_ids::current().map_err(|e| refuse(&e))?;
+    nv_stx_net::proc_ids::owner_rule(meta.uid(), ids).map_err(|e| refuse(&e))?;
+    if meta.len() > BED_STORAGE_TOKEN_MAX_BYTES {
+        return Err(refuse(&format_args!(
+            "{} bytes, more than {BED_STORAGE_TOKEN_MAX_BYTES}",
+            meta.len()
+        )));
+    }
+    let mut raw = Vec::new();
+    file.take(BED_STORAGE_TOKEN_MAX_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| refuse(&e.kind()))?;
+    if !u64::try_from(raw.len()).is_ok_and(|n| n <= BED_STORAGE_TOKEN_MAX_BYTES) {
+        return Err(refuse(&format_args!(
+            "more than {BED_STORAGE_TOKEN_MAX_BYTES} bytes"
+        )));
+    }
+    let text = raw.strip_suffix(b"\n").unwrap_or(&raw);
+    let text = std::str::from_utf8(text).map_err(|_| refuse(&"is not UTF-8"))?;
+    nv_stx_config::instance_token::InstanceToken::from_env_value(text).map_err(|e| refuse(&e))
 }
 
 /// One `tracing` event and one stderr line per terminal outcome (and, for a refusal under systemd, `STATUS=`);
