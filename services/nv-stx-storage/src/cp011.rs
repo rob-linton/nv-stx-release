@@ -576,5 +576,7 @@ fn wall_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+pub(crate) mod retire_census;
+
 #[cfg(test)]
 pub(crate) mod tests;
