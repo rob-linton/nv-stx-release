@@ -298,6 +298,34 @@ pub(crate) async fn barrier_at<P: PolicySnapshot>(
     })
 }
 
+/// (S4.18 T2-1c-2) `policy`'s open ticket now, as the kernel's view, read in one fresh snapshot under a `BackupTicket`
+/// scope (its own namespace only); `None` when the policy has no BackupState row or no open ticket. Read-only: the
+/// adopt of `OpenCheckpoint` writes nothing.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for another purpose; `MD_VALUE_MALFORMED` for a stored ticket the kernel view refuses;
+/// `MD_DEADLINE`; the store's class.
+pub(crate) async fn policy_open_ticket<S: SnapshotSource>(
+    src: &S,
+    scope: &MetadataScope,
+    policy: BackupPolicyId,
+) -> Result<Option<nv_stx_backup::proposal::CheckpointTicket>, MdError> {
+    let (t, n) = ticket_ns(scope)?;
+    within(scope.deadline())?;
+    let (_, mut snap) = src.raw_snapshot(None).await?;
+    let key = BackupStateKey { policy }.encode(scope)?;
+    let Some(v) = snap.get(key.clone()).await? else {
+        return Ok(None);
+    };
+    // SEAM-03 INV-MD-05: the row decodes under the scope's own key, so its owner is this tenant and namespace
+    decode_record::<BackupState>(&key, &v)?
+        .record
+        .open
+        .as_ref()
+        .map(|o| crate::backup_accept::ticket_view(&t, &n, policy, o))
+        .transpose()
+}
+
 /// The open ticket of `policy`, read in one fresh snapshot: it must be `checkpoint`'s (module docs "The ticket").
 pub(crate) async fn open_ticket<S: SnapshotSource>(
     src: &S,
@@ -474,5 +502,17 @@ impl TikvAuthority {
         checkpoint: CheckpointId,
     ) -> Result<Recount, MdError> {
         backup_recount(self, scope, policy, checkpoint).await
+    }
+
+    /// (S4.18 T2-1c-2) `policy`'s open ticket now ([`policy_open_ticket`]).
+    ///
+    /// # Errors
+    /// As [`policy_open_ticket`].
+    pub async fn backup_open_ticket(
+        &self,
+        scope: &MetadataScope,
+        policy: BackupPolicyId,
+    ) -> Result<Option<nv_stx_backup::proposal::CheckpointTicket>, MdError> {
+        policy_open_ticket(self, scope, policy).await
     }
 }

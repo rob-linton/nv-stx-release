@@ -1159,6 +1159,36 @@ impl MetadataScope {
         scope
     }
 
+    /// (S4.18 T2-1c-2; SEAM-03 owner nv-stx5, 17 November 2026) The `BackupTicket` scope (purpose 35) of a kernel-minted
+    /// [`BackupPolicyGrant`] (consumed: one grant, one scope): the namespace's backup grant, the same live-view checks
+    /// and deadline cap as a policy create, so no second grant type exists for the ticket. The grant's tenant,
+    /// namespace, epoch and deadline, no principal, `commit` its reconcile identity (self-marked), and `actor` the
+    /// ticket open's caller (`None` for an adopt, a snapshot read, an acceptance or an abandon, which write no `0x0B`
+    /// row). The store admits under it only what [`ScopePurpose::BackupTicket`] names ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_backup_ticket(
+        grant: BackupPolicyGrant,
+        commit: CommitId,
+        actor: Option<PrincipalId>,
+    ) -> Self {
+        let s = grant.scope();
+        let mut scope = Self::build(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline(),
+            },
+            ScopePurpose::BackupTicket,
+            None,
+        );
+        scope.self_marked = Some(commit);
+        scope.profile_actor = actor;
+        scope
+    }
+
     /// (S4.18 B4) A test `BackupPolicyAdmin` scope that no kernel minted, as [`MetadataScope::for_backup_policy`]
     /// builds one from a grant. `test-doubles` only, like [`MetadataScope::for_test`].
     // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)

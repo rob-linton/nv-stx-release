@@ -265,6 +265,46 @@ fn deny_a_closed_ticket_or_a_binding_set_publishes_nothing() {
     assert!(none_published(&md, &ctx));
 }
 
+/// S4.18 T2-1c-2 (nv-stx's SEAM-05 ruling, condition 5): DENY: a repository key whose current version is a delete
+/// marker is `BAK_REPOSITORY_INTEGRITY` and nothing is published, though G3's `IfNoneMatchAny` alone admits it.
+/// PRESERVE: the same put-if-absent over the same marker without a backup ticket (an S3 `If-None-Match: *`) still writes.
+#[test]
+fn deny_a_delete_marker_at_a_repository_key_is_integrity_and_publishes_nothing() {
+    let ctx = context();
+    let marked = || {
+        let md = Mem::default();
+        seed_backup_rows(&md, &ctx);
+        let k = head_key().encode(&scope(&ctx)).unwrap();
+        let h = ObjectHead {
+            current: vec![0x22; 16],
+            current_kind: EntryKind::DeleteMarker as i32,
+            last_version_seq: 1,
+            summary: Some(HeadSummary {
+                storage_class: 1,
+                ..HeadSummary::default()
+            }),
+            head_revision: 1,
+            last_commit_id: vec![0x23; 16],
+            ..ObjectHead::default()
+        };
+        md.0.lock().unwrap().rows.insert(k, (body(&h), 1));
+        md
+    };
+    let md = marked();
+    let b = ScriptBackup::default();
+    let e = publish_backup(&md, &ctx, &backup_case(0x11, 0x61), &b).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::bak::BAK_REPOSITORY_INTEGRITY);
+    assert_eq!(counts(&md).1, 0, "no commit");
+    assert!(none_published(&md, &ctx));
+    // PRESERVE: the same backup put at the same key without the marker commits, so the marker alone refuses it
+    let md = Mem::default();
+    seed_backup_rows(&md, &ctx);
+    let b = ScriptBackup::default();
+    publish_backup(&md, &ctx, &backup_case(0x11, 0x61), &b).unwrap();
+    assert_eq!(counts(&md).1, 1);
+    assert!(!none_published(&md, &ctx));
+}
+
 /// RACE: the ticket is closed between the attempt's locked read and its commit; the double scripts the conflict CP-019's
 /// lock gives and applies the close at that commit. The retry reads the ticket again, closed, and refuses.
 #[test]

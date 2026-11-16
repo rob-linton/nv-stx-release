@@ -131,6 +131,8 @@ pub(crate) struct AttemptBinding {
     pub(crate) seq: u64,
     /// The attempt's receipt MAC (ruling R4: the kernel issues `binding_mac`).
     pub(crate) mac: Arc<dyn ReceiptMac + Send + Sync>,
+    /// (T2-1c-2) The ticket as `OpenCheckpoint` adopted it (`None` only in a test binding made without one).
+    pub(crate) view: Option<Arc<nv_stx_backup::proposal::CheckpointTicket>>,
 }
 
 impl core::fmt::Debug for AttemptBinding {
@@ -172,30 +174,61 @@ impl AttemptBinding {
             attempt,
             seq,
             mac,
+            view: None,
         })
+    }
+
+    /// This binding holding the adopted ticket `view`.
+    #[must_use]
+    pub(crate) fn with_view(mut self, view: nv_stx_backup::proposal::CheckpointTicket) -> Self {
+        self.view = Some(Arc::new(view));
+        self
     }
 }
 
-/// The attempts the kernel holds open, by attempt ID (at most one per policy: the BackupState row's `open`).
+/// The attempts the kernel holds open, by attempt ID (at most one per policy: the BackupState row's `open`), and
+/// (T2-1c-2) the tickets the kernel opened for CP-005 to adopt, by policy: the namespace and epoch each was opened in
+/// (CP-005 names a policy, never a namespace; the `POST N/backups` of T2-1d records it here when it opens the ticket).
 #[derive(Debug, Default)]
-pub(crate) struct OpenAttempts(Mutex<HashMap<[u8; 16], AttemptBinding>>);
+pub(crate) struct OpenAttempts {
+    held: Mutex<HashMap<[u8; 16], AttemptBinding>>,
+    opened: Mutex<HashMap<[u8; 16], (NamespaceScope, NamespaceEpoch)>>,
+}
 
 impl OpenAttempts {
     /// Holds `b` open (`OpenCheckpoint`).
     pub(crate) fn insert(&self, b: AttemptBinding) {
-        if let Ok(mut m) = self.0.lock() {
+        if let Ok(mut m) = self.held.lock() {
             m.insert(*b.attempt.as_bytes(), b);
         }
     }
     /// Forgets `attempt` (accepted, rejected or abandoned).
     pub(crate) fn remove(&self, attempt: &BackupAttemptId) {
-        if let Ok(mut m) = self.0.lock() {
+        if let Ok(mut m) = self.held.lock() {
             m.remove(attempt.as_bytes());
         }
     }
     /// The open attempt `attempt`, if held.
     pub(crate) fn get(&self, attempt: &BackupAttemptId) -> Option<AttemptBinding> {
-        self.0.lock().ok()?.get(attempt.as_bytes()).cloned()
+        self.held.lock().ok()?.get(attempt.as_bytes()).cloned()
+    }
+    /// The kernel opened `policy`'s ticket in `scope` at `epoch` (T2-1d's POST).
+    pub(crate) fn kernel_opened(
+        &self,
+        policy: BackupPolicyId,
+        scope: NamespaceScope,
+        epoch: NamespaceEpoch,
+    ) {
+        if let Ok(mut m) = self.opened.lock() {
+            m.insert(*policy.as_bytes(), (scope, epoch));
+        }
+    }
+    /// Where the kernel opened `policy`'s ticket, if it did.
+    pub(crate) fn opened(
+        &self,
+        policy: &BackupPolicyId,
+    ) -> Option<(NamespaceScope, NamespaceEpoch)> {
+        self.opened.lock().ok()?.get(policy.as_bytes()).copied()
     }
 }
 
@@ -458,6 +491,8 @@ async fn read_current<Md: MetadataAuthority>(
 /// One repository object, ready to publish under a minted context.
 pub(crate) struct Prepared<'a> {
     pub(crate) ctx: &'a RequestContext,
+    /// The bucket key: the repository root, then the repository-relative key ([`bucket_key`]).
+    pub(crate) key: &'a ObjectKey,
     pub(crate) rows: &'a TicketRows,
     pub(crate) input: &'a PutInput,
     pub(crate) quota: Option<QuotaCommit>,
@@ -493,7 +528,7 @@ where
 {
     let mint = |e: DomainError| NvStxError::from(e).code();
     let bucket = p.ctx.bucket().map(|b| b.bucket).ok_or(err::ERR_INTERNAL)?;
-    let key = ObjectKey::from_wire_bytes(p.input.key.as_bytes()).map_err(|_| err::ERR_INTERNAL)?;
+    let key = p.key.clone();
     let len = u64::try_from(p.input.bytes.len()).map_err(|_| err::ERR_LIMIT_EXCEEDED)?;
     let generation = ids::mint::<Storage, InternalGenerationKind>(entropy).map_err(mint)?;
     let commit_id = ids::mint::<Storage, CommitKind>(entropy).map_err(mint)?;
@@ -632,6 +667,45 @@ pub(crate) fn receipt(
     }
 }
 
+/// The bucket key of repository-relative `rel_key` in `repository` under `profile`'s prefix (SEAM-24 §3.10.1).
+///
+/// # Errors
+/// `ERR_LIMIT_EXCEEDED` for a key the object key bound refuses.
+pub(crate) fn bucket_key(
+    profile: &DestinationProfile,
+    repository: nv_stx_types::id::RepositoryId,
+    rel_key: &str,
+) -> Result<ObjectKey, ErrorCode> {
+    let full = format!(
+        "{}{rel_key}",
+        nv_stx_backup::destination::repository_root(profile, repository)
+    );
+    ObjectKey::from_wire_bytes(full.as_bytes()).map_err(|_| err::ERR_LIMIT_EXCEEDED)
+}
+
+/// The stored bytes of a key's current version (`read_stored`): an object version at the head's current generation
+/// carrying its payload inline; anything else is `None` (nothing the kernel could read back).
+pub(crate) fn stored_bytes(
+    head: Option<&ObjectHead>,
+    version: Option<ObjectVersion>,
+) -> Option<Vec<u8>> {
+    let head = head.filter(|h| h.current_kind == EntryKind::Object as i32)?;
+    version
+        .filter(|v| v.generation == head.current && v.kind == EntryKind::Object as i32)
+        .map(|v| v.inline_payload)
+        .filter(|b| !b.is_empty())
+}
+
+/// One repository object's write target (module docs steps 3-4).
+pub(crate) struct Target {
+    pub(crate) ctx: Arc<RequestContext>,
+    pub(crate) bucket: BucketId,
+    /// The bucket key under the repository root.
+    pub(crate) key: ObjectKey,
+    pub(crate) view: nv_stx_cp_019_tikv_metadata::lb_adapter::backup_read::BackupWriteView,
+    pub(crate) entropy: OsEntropy,
+}
+
 /// A context the kernel refused to mint, as the answer's code.
 fn mint_refused(e: DomainError) -> ErrorCode {
     match e {
@@ -656,6 +730,13 @@ pub(crate) struct RepositoryWriter<S, G> {
     pub(crate) metering: Metering,
     /// Storage's own development switch (`backup_development`): a `DevelopmentLoopback` only then.
     pub(crate) development: bool,
+    /// (T2-1c-2) This instance's admission now, for the live view a ticket scope's grant is minted on.
+    pub(crate) admitted: Arc<dyn super::bench_replay::AdmittedNow>,
+    /// (T2-1c-2) This storage's admitted cluster: the authority an adopted ticket acts under (`None` refuses the adopt).
+    pub(crate) cluster: Option<nv_stx_types::id::ClusterId>,
+    /// (T2-1c-2) The node and S1 boot the `bak.checkpoint.*` audit rows name.
+    pub(crate) node: [u8; 16],
+    pub(crate) boot_epoch: u32,
 }
 
 impl<S, G> core::fmt::Debug for RepositoryWriter<S, G> {
@@ -669,15 +750,16 @@ where
     S: nv_stx_cp_019_tikv_metadata::lb_adapter::PolicyStateStore,
     G: nv_stx_cp_019_tikv_metadata::lb_adapter::GuardStandIns,
 {
-    /// Module docs steps 3-6 for a checked `input` of the open `binding`: the encoded [`Receipt`].
+    /// Module docs steps 3-4 for `rel_key` of the open `binding`: the Destination's bucket and the bucket key under the
+    /// repository root, and the minted write context.
     ///
     /// # Errors
     /// The answer's registered code.
-    pub(crate) async fn put(
+    pub(crate) async fn target(
         &self,
         binding: &AttemptBinding,
-        input: &PutInput,
-    ) -> Result<Receipt, ErrorCode> {
+        rel_key: &str,
+    ) -> Result<Target, ErrorCode> {
         let scope = binding.ticket.scope;
         let profile = std::cell::RefCell::new(None);
         let view = self
@@ -690,11 +772,17 @@ where
             })
             .await
             .map_err(|_| nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE)?;
-        if let Some(Err(code)) = profile.into_inner() {
-            return Err(code);
-        }
+        let profile = match profile.into_inner() {
+            Some(Err(code)) => return Err(code),
+            Some(Ok(p)) => p,
+            None => return Err(err::ERR_CONCEALED_NOT_FOUND),
+        };
         let view = view.ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
-        let (Some(ns), Some(context)) = (view.facts.namespace, view.facts.bucket) else {
+        // SEAM-24 INV-BAK-07: (T2-1c-2) every repository object lies under its own repository's root
+        // `<prefix>/nvstx-bak/v1/<repository_id>/` (§3.10.1), the one the B3a reader reads under
+        let key = bucket_key(&profile, view.repository, rel_key)?;
+        let (Some(ns), Some(context)) = (view.facts.namespace.clone(), view.facts.bucket.clone())
+        else {
             return Err(err::ERR_CONCEALED_NOT_FOUND);
         };
         let bucket = context.bucket;
@@ -726,6 +814,51 @@ where
             Deadline::after(Instant::now(), PUBLISH_DEADLINE),
         )
         .map_err(mint_refused)?;
+        Ok(Target {
+            ctx,
+            bucket,
+            key,
+            view,
+            entropy,
+        })
+    }
+
+    /// The bytes now stored at `rel_key` of the open `binding`, read back by the kernel itself (SEAM-24 §3.8 A9; the
+    /// review's L4/L5): the current version's inline payload (ObjectVersion field 22), from the same head compare read
+    /// the put-if-absent answer takes, under the same write-only context; never CP-005's copy. `None` when the key
+    /// holds no current object version, or one that is not inline (a repository object always is: B4).
+    ///
+    /// # Errors
+    /// The answer's registered code.
+    pub(crate) async fn read_stored(
+        &self,
+        binding: &AttemptBinding,
+        rel_key: &str,
+    ) -> Result<Option<Vec<u8>>, ErrorCode> {
+        let t = self.target(binding, rel_key).await?;
+        let (head, version) = read_current(self.meta.authority(), &t.ctx, t.bucket, &t.key)
+            .await
+            .map_err(|e| e.code())?;
+        Ok(stored_bytes(head.as_ref(), version))
+    }
+
+    /// Module docs steps 3-6 for a checked `input` of the open `binding`: the encoded [`Receipt`].
+    ///
+    /// # Errors
+    /// The answer's registered code.
+    pub(crate) async fn put(
+        &self,
+        binding: &AttemptBinding,
+        input: &PutInput,
+    ) -> Result<Receipt, ErrorCode> {
+        let scope = binding.ticket.scope;
+        let Target {
+            ctx,
+            bucket,
+            key,
+            view,
+            mut entropy,
+        } = self.target(binding, &input.key).await?;
         // SEAM-15 INV-KEY-01: a selected encryption with no key consumer refuses, never plaintext
         let encrypted = ctx.bucket().is_some_and(|b| {
             !matches!(
@@ -784,6 +917,7 @@ where
             &self.limits,
             Prepared {
                 ctx: &ctx,
+                key: &key,
                 rows: &rows,
                 input,
                 quota,

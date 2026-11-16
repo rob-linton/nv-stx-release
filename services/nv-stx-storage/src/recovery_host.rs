@@ -7,7 +7,8 @@
 //! `SCM_CREDENTIALS`, as nv-stx-agent proves its providers), and then owns the [`HostSession`]:
 //! - it answers CP-005's `REQUEST`s. A method in the family's `host_methods[]`
 //!   ([`nv_stx_backup::recovery_family::HOST_METHODS`]) goes to the [`RecoveryMethods`] the start was given
-//!   ([`PlannedMethods`], every one `ERR_FEATURE_PLANNED`, until T2-1c serves them); any other method is answered
+//!   (T2-1c-2: storage's `crate::recovery_methods` over its exec server; [`PlannedMethods`], every one
+//!   `ERR_FEATURE_PLANNED`, in a start that builds no exec server); any other method is answered
 //!   `ERR_UNSUPPORTED` by `HostSession::next_request` and logged. SEAM-16 §3.19.5 names that status `EXT_UNSUPPORTED`,
 //!   which `ext.v1.toml` does not register, so the registered `ERR_UNSUPPORTED` stays and the gap stays open;
 //! - it sends the kernel's `BuildCheckpoint` `DISPATCH`es, which a [`RecoveryHost`] handle queues (bounded), and
@@ -176,10 +177,21 @@ fn drain(wake: &UnixStream) {
 }
 
 impl RecoveryHost {
-    /// Starts the session thread for `cfg` with [`PlannedMethods`]; `None` (and nothing dialled, no thread) when `cfg`
-    /// is `None` or the thread cannot be spawned (logged).
+    /// Starts the session thread for `cfg` with [`PlannedMethods`] (tests).
+    #[cfg(test)]
     pub(crate) fn start(cfg: Option<&RecoveryProviderConfig>) -> Option<Self> {
-        Self::start_with(cfg, HostSession::dial, Arc::new(PlannedMethods))
+        Self::start_serving(cfg, None)
+    }
+
+    /// Starts the session thread for `cfg` serving `methods` (S4.18 T2-1c-2: storage's own, over its exec server;
+    /// [`PlannedMethods`] in a start without one); `None` (and nothing dialled, no thread) when `cfg` is `None` or the
+    /// thread cannot be spawned (logged).
+    pub(crate) fn start_serving(
+        cfg: Option<&RecoveryProviderConfig>,
+        methods: Option<Arc<dyn RecoveryMethods>>,
+    ) -> Option<Self> {
+        let methods = methods.unwrap_or_else(|| Arc::new(PlannedMethods));
+        Self::start_with(cfg, HostSession::dial, methods)
     }
 
     /// [`RecoveryHost::start`] with the dial and the host methods injected (the real dial is `HostSession::dial`, the

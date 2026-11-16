@@ -1085,6 +1085,37 @@ fn product_exec_inputs(
     Ok((instance, service, digest))
 }
 
+/// S4.18 T2-1c-2: the recovery host methods with `[recovery_provider]` and an exec server (`exec`, with storage's seal
+/// signer); `None` (every method planned) otherwise.
+#[cfg(any(
+    feature = "bed-config-source",
+    all(feature = "data-path", not(feature = "bed-file-identity"))
+))]
+fn recovery_methods<S: crate::exec::source::ExecSource>(
+    cfg: &StorageConfig,
+    exec: Option<(
+        Arc<crate::exec::serve::ExecHost<S>>,
+        Option<crate::recovery_methods::seal::BackupSealer>,
+    )>,
+) -> Option<Arc<dyn crate::recovery_host::RecoveryMethods>> {
+    let rp = cfg.recovery_provider.as_ref()?;
+    let (host, sealer) = exec?;
+    Some(host.recovery_methods(
+        crate::scc_metadata::backup_policy::backup_development(cfg),
+        rp.release_digest,
+        sealer,
+    ))
+}
+
+/// See the exec-server form: a start that builds no exec server serves no recovery host method.
+#[cfg(not(any(
+    feature = "bed-config-source",
+    all(feature = "data-path", not(feature = "bed-file-identity"))
+)))]
+fn recovery_methods(_: &StorageConfig) -> Option<Arc<dyn crate::recovery_host::RecoveryMethods>> {
+    None
+}
+
 async fn start_and_serve(
     cfg: &StorageConfig,
     read: Option<tokio::runtime::Handle>,
@@ -1573,6 +1604,21 @@ async fn start_and_serve(
         .as_ref()
         .map(|p| p.start.identity.feed_state())
         .unwrap_or_default();
+    // S4.18 T2-1c-2: CP-005's host methods over this start's exec server and storage's own svc leaf (taken before the
+    // identity moves into the acceptor); a start without an exec server keeps every method planned
+    let recovery_methods = recovery_methods(
+        cfg,
+        #[cfg(feature = "bed-config-source")]
+        exec_host
+            .as_ref()
+            .map(|h| (Arc::clone(h), ident.backup_seal_key())),
+        #[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+        product.as_ref().and_then(|p| {
+            p.exec
+                .as_ref()
+                .map(|e| (Arc::clone(&e.host), p.start.identity.backup_seal_key()))
+        }),
+    );
     // the accept threads run before READY, so a peer that connects at READY is served
     #[cfg(feature = "bed-file-identity")]
     #[cfg_attr(not(feature = "bed-config-source"), allow(clippy::map_identity))]
@@ -1654,7 +1700,10 @@ async fn start_and_serve(
     // S4.18 T2-0 (SEAM-24 §3.6): CP-005's nvpv/1 session, dialled and held on its own thread in every build (bed and
     // product start alike); without `[recovery_provider]` nothing is dialled and no thread runs, and a refused dial or
     // HELLO is logged, never a refused start. Held until this function returns, when its thread sends SHUTDOWN
-    let _recovery = crate::recovery_host::RecoveryHost::start(cfg.recovery_provider.as_ref());
+    let _recovery = crate::recovery_host::RecoveryHost::start_serving(
+        cfg.recovery_provider.as_ref(),
+        recovery_methods,
+    );
     // step 7: READY only now, with both listeners bound (SEAM-19 §3.5 L547)
     let heartbeat = Arc::new(AtomicU64::new(0));
     let _watchdog = match watchdog_interval(|k| std::env::var(k).ok()) {

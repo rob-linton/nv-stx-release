@@ -543,6 +543,51 @@ fn open_attempts_hold_and_forget_by_attempt() {
     assert!(held.get(&attempt()).is_none());
 }
 
+/// T2-1c-2: the bucket key is the repository root (`<prefix>/nvstx-bak/v1/<repository_id>/`, the B3a reader's) and
+/// then the relative key; another repository is another root.
+#[test]
+fn a_repository_object_lies_under_its_repositorys_root() {
+    let p = nv_stx_backup::destination_codec::decode(&profile_bytes(true)).unwrap();
+    let repo = RepositoryId::from_bytes([0xB2; 16]).unwrap();
+    let k = bucket_key(&p, repo, "ckpt/0000000000000002.mf").unwrap();
+    let want = format!("loopback/nvstx-bak/v1/{repo}/ckpt/0000000000000002.mf");
+    assert_eq!(k.as_bytes(), want.as_bytes());
+    let other = bucket_key(
+        &p,
+        RepositoryId::from_bytes([0xB3; 16]).unwrap(),
+        "ckpt/0000000000000002.mf",
+    )
+    .unwrap();
+    assert_ne!(other, k);
+}
+
+/// T2-1c-2 (A9's readback): ALLOW: the current object version's inline bytes. DENY (`None`): no head, a delete marker,
+/// a version of another generation, a non-inline version.
+#[test]
+fn the_kernels_readback_is_the_current_inline_object_only() {
+    let g = [0x61; 16];
+    let mut v = version(g, 2, sha(b"mf"));
+    v.inline_payload = b"mf".to_vec();
+    assert_eq!(
+        stored_bytes(Some(&head(EntryKind::Object, g)), Some(v.clone())),
+        Some(b"mf".to_vec())
+    );
+    assert_eq!(stored_bytes(None, Some(v.clone())), None);
+    assert_eq!(
+        stored_bytes(Some(&head(EntryKind::DeleteMarker, g)), Some(v.clone())),
+        None
+    );
+    assert_eq!(
+        stored_bytes(Some(&head(EntryKind::Object, [0x62; 16])), Some(v.clone())),
+        None
+    );
+    v.inline_payload.clear();
+    assert_eq!(
+        stored_bytes(Some(&head(EntryKind::Object, g)), Some(v)),
+        None
+    );
+}
+
 #[test]
 fn a_moved_epoch_is_stale_and_any_other_mint_refusal_is_concealed() {
     assert_eq!(

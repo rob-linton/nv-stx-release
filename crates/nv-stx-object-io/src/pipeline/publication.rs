@@ -1815,6 +1815,11 @@ pub(crate) fn version_rows(
     })
 }
 
+/// Whether `head`'s current version is a delete marker (an empty `current` is no version at all).
+fn current_is_delete_marker(head: &Versioned<ObjectHead>) -> bool {
+    !head.record.current.is_empty() && head.record.current_kind == EntryKind::DeleteMarker as i32
+}
+
 /// Guard G3 on the head read for update (SEAM-05 §3.14; MVP §9 L601). `IfNoneMatchAny` holds when there is no head or
 /// no current version; `IfMatch` holds only for a current object whose stored ETag equals the bytes exactly (an
 /// absent head or a delete marker never matches; how S3 renders that is SEAM-07's).
@@ -2183,6 +2188,15 @@ async fn attempt<T: GuardedTxn + Send>(
     // only at the revision read here, so a concurrent head change conflicts and is re-evaluated
     if !g3_holds(&req.put.conditional, current.as_ref()) {
         return Err(precondition_failed());
+    }
+    // SEAM-24 INV-BAK-22: (S4.18 T2-1c-2; nv-stx's SEAM-05 ruling, condition 5) a repository key whose current version
+    // is a delete marker is an integrity failure, never silently recreated: G3's IfNoneMatchAny alone would write there
+    if req.backup.is_some() && current.as_ref().is_some_and(current_is_delete_marker) {
+        return Err(
+            NvStxError::builder(nv_stx_errors::bak::BAK_REPOSITORY_INTEGRITY)
+                .origin(ORIGIN)
+                .build(),
+        );
     }
     // SEAM-21 INV-ADM-02: (SEAM-05 G10/E8, owner ruling R4) the W1 decision converted on the head read above, in this
     // transaction; the ceiling is the one W1 carried, never re-read (R2)

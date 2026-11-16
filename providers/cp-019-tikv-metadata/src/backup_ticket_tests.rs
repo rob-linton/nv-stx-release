@@ -657,3 +657,49 @@ fn t21b_a_lease_fenced_under_an_open_ticket_fails_the_page() {
     ));
     assert_eq!(r.unwrap_err().code(), md::MD_LEASE_FENCED);
 }
+
+/// S4.18 T2-1c-2: the adopt read of `OpenCheckpoint`. ALLOW: the policy's open ticket, as the kernel's view. DENY:
+/// before any open and after the abandon (`None`), under another namespace's scope (its own absent row, never A's) and
+/// under a scope of another purpose (`MD_SCOPE_VIOLATION`); the read writes nothing.
+#[test]
+fn t21c2_the_open_ticket_read_answers_the_policys_open_ticket_only_in_its_namespace() {
+    let mem = seeded(A, 1);
+    let s = tscope_as(A, None);
+    let read =
+        |s: &MetadataScope| block_on(crate::backup_snapshot::policy_open_ticket(&mem, s, pid(1)));
+    assert_eq!(read(&s).unwrap(), None);
+    assert!(matches!(
+        opened(&mem, &tscope(A), 1, 0xC1, 1).unwrap(),
+        TicketOpen::Opened(_)
+    ));
+    let before = mem.snapshot();
+    let t = read(&s).unwrap().unwrap();
+    assert_eq!(t.checkpoint_id, ck(0xC1));
+    assert_eq!(
+        t.attempt,
+        BackupAttemptId::from_bytes([0xC1 ^ 0xFF; 16]).unwrap()
+    );
+    assert_eq!(t.namespace, NamespaceId::from_bytes([A; 16]).unwrap());
+    assert_eq!(t.seq, 1);
+    assert_eq!(read(&tscope_as(B, None)).unwrap(), None);
+    assert_eq!(
+        read(&scope(A, 1, None)).unwrap_err().code(),
+        md::MD_SCOPE_VIOLATION
+    );
+    assert_eq!(mem.snapshot(), before);
+    let lease: [u8; 16] = state(&mem, &s, 1)
+        .open
+        .unwrap()
+        .snapshot_lease
+        .try_into()
+        .unwrap();
+    mem.rows
+        .lock()
+        .unwrap()
+        .remove(&dg::lease_key(&lease).unwrap());
+    assert!(matches!(
+        abandoned(&mem, &s, 1, 0xC1, AbandonCause::Expired).unwrap(),
+        TicketClose::Abandoned { .. }
+    ));
+    assert_eq!(read(&s).unwrap(), None);
+}
