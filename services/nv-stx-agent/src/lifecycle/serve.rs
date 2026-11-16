@@ -504,7 +504,22 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // WP-D0-04 task 8: the ownership registry host with zero adapters, loaded with the M0 platform baseline (the
     // platform's clock servo). Its guard is what the helper's ProvisionPool/MountPool will be checked against; the
     // claim host serves its snapshot at GET /v1/system/nodes/{node_id}/resource-ownership (SEAM-26 §3.26)
-    let ownership = std::sync::Arc::new(RegistryGuard::new(Registry::with_records(m0_baseline())));
+    //
+    // S4.13 slice 5b: the registry is in memory until the 0x80A0 journal carries it, and storage applies only a newer
+    // registry_generation (SEAM-26 §3.6), so this run's generation starts at the realtime clock's milliseconds: above
+    // every earlier run's, unless the clock was stepped back across the restart (then storage keeps its held view until
+    // this run's generation passes it). It orders views only; it is never a time decision.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "S4.13 slice 5b: a per-run floor that orders ownership views only, never a SEAM-06 time decision"
+    )]
+    let started = std::time::SystemTime::now();
+    let generation_floor = started
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let ownership = std::sync::Arc::new(RegistryGuard::new(
+        Registry::with_records(m0_baseline()).with_generation_floor(generation_floor),
+    ));
     // node.toml's label and [topology] tags (SEAM-11 §3.6), served as declared at
     // GET /v1/system/nodes/{node_id}/topology, with the admitted facts' deployment profile
     let topology = mgmt::local::NodeTopologySource {

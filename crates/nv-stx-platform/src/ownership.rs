@@ -273,6 +273,19 @@ impl Registry {
         r
     }
 
+    /// Starts the generation at `floor` when it is below it; every later change still moves it by one.
+    ///
+    /// The registry lives in process memory until the `0x80A0` host-journal codec carries it (module docs), so a
+    /// restarted agent would begin again at its baseline count while a role still holds a view from the previous run,
+    /// and a role applies only a newer `registry_generation` (SEAM-26 §3.6). A floor above every earlier run's
+    /// generation (the caller's choice: the agent seeds it from the realtime clock at start) keeps a new run's views
+    /// newer than any the roles hold.
+    #[must_use]
+    pub fn with_generation_floor(mut self, floor: u64) -> Self {
+        self.generation = self.generation.max(floor);
+        self
+    }
+
     /// The registry generation.
     pub const fn generation(&self) -> u64 {
         self.generation
@@ -809,6 +822,29 @@ mod tests {
 
     fn guard() -> RegistryGuard {
         RegistryGuard::new(Registry::with_records(m0_baseline()))
+    }
+
+    /// S4.13 slice 5b (review HIGH): a registry started with a floor above an earlier run's generation reports a
+    /// generation above it from the start and every change moves it on by one, so a role holding the earlier run's view
+    /// takes the new run's views as newer; a floor below the loaded count changes nothing.
+    #[test]
+    fn a_generation_floor_keeps_a_new_runs_views_newer_than_an_earlier_runs() {
+        let k = PlatformResourceKind::NetworkFunction;
+        let fn0 = id("fn/0000:03:00.0");
+        // the earlier run: baseline, then a change
+        let mut earlier = Registry::with_records(m0_baseline());
+        earlier.assign(k, &fn0, OwnerId::PLATFORM_OS).unwrap();
+        let held = earlier.generation();
+        // the new run, seeded above it
+        let mut new_run = Registry::with_records(m0_baseline()).with_generation_floor(held + 1_000);
+        assert!(new_run.generation() > held);
+        let start = new_run.generation();
+        new_run.assign(k, &fn0, OwnerId::PLATFORM_OS).unwrap();
+        assert_eq!(new_run.generation(), start + 1);
+        // a floor below the loaded count is ignored
+        let base = Registry::with_records(m0_baseline());
+        let count = base.generation();
+        assert_eq!(base.with_generation_floor(0).generation(), count);
     }
 
     /// S4.13 slice 5 (§3.5): a first grant takes the next delegation id at version 1, continuing after the ids loaded;
