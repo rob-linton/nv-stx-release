@@ -621,6 +621,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     );
     #[cfg(not(feature = "bed-probe-root"))]
     let runtime_dir = PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR);
+    // S2.13 PR-3 (dev-failpoints only): storage failpoints are relayed over storage's supervisor socket. Like the KMS
+    // relay's, the end holds no launch token until the role supervisor launches nv-stx-storage (WP-D3-14 task 0), so
+    // until then nothing is dialled and a storage arm answers ERR_DEPENDENCY_UNAVAILABLE
+    #[cfg(feature = "dev-failpoints")]
+    if let Some(dm) = devmode.as_ref() {
+        dm.attach_storage_faults(std::sync::Arc::new(mgmt::kms_relay::SupervisorScc::new(
+            runtime_dir.join("supervisor/storage/supervisor.sock"),
+        )));
+    }
     // S1.18 slice 1, WP-D3-21 slice 3: one provider supervisor per hosted instance (CP-023 on its nvpv.sock, CP-020's
     // management session on its mgmt.sock), each on its own thread, only when node.toml's interim [providers] names
     // it; nothing hosted never touches the instance's socket path. A bed's provider account is the owner of its state
@@ -738,7 +747,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         );
     }
     // S4.22 S2a: CP-006 on its nvpv.sock, like CP-023; its state feeds /services and the observability view
-    let [cp023_status, cp020_status, cp006_status] = provider_set.statuses();
+    // S4.18 B4: CP-005's management session is supervised for the backup routes; /services does not list it yet
+    let [cp023_status, cp020_status, cp006_status, _cp005_status] = provider_set.statuses();
     // WP-D3-07 slice 4d (SEAM-19 §3.6): the helper's UnitControl requests of this start, one at a time on their own
     // thread: Start for each hosted provider whose admitted release resolves, Stop for each one not hosted that is
     // installed. Under the persisted development epoch; nothing without the mode state (fail closed). The merged rule
@@ -1067,15 +1077,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // bootstrap statement (mgmt::realm_confirm, retried until it does; 503 until then), for the trust bundle's cluster
     let product_login = mgmt::realm_confirm::start(
         !cluster_listeners.is_empty(),
-        crate::attest::agent_cluster(
-            &identity,
-            {
-                use nv_stx_identity::floors::FloorStore as _;
-                let f = node.floors.load().ok();
-                f.map(|f| f.trust_bundle_generation.map_or(0, |g| g.get()))
-            },
-            &node.node_id,
-        ),
+        crate::attest::agent_cluster(&identity, {
+            use nv_stx_identity::floors::FloorStore as _;
+            let f = node.floors.load().ok();
+            f.map(|f| f.trust_bundle_generation.map_or(0, |g| g.get()))
+        }),
         std::sync::Arc::clone(&storage_scc)
             as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
         *claim_host.password_policy(),
@@ -1101,14 +1107,20 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>))
             // KMS 2e (ii-a2): the verified session's ProductDispatch routes, to CP-023's supervised session, its
             // nested metadata.dispatch relayed over the same storage SCC
-            .with_cluster_dispatch(Some(std::sync::Arc::new(
+            // S4.18 B4 step 7: field 13 states this node's development epoch from its own mode state (0 in production)
+            .with_cluster_dispatch(Some(std::sync::Arc::new({
+                let mode = devmode.clone();
                 mgmt::cluster_dispatch::ClusterDispatch::new(
                     std::sync::Arc::clone(&provider_set)
                         as std::sync::Arc<dyn mgmt::cluster_dispatch::RouteHandler>,
                     std::sync::Arc::clone(&storage_scc)
                         as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
-                ),
-            )))
+                )
+                .with_development(std::sync::Arc::new(move || {
+                    let s = mode.as_deref()?.state();
+                    (s.mode == nv_stx_config::devmode::NodeMode::Development).then_some(s.epoch)
+                }))
+            })))
             // S4.21: the racks routes: storage's internal.auz.evaluate over the same SCC first, then CP-020's
             // supervised management session, only on its explicit ALLOW
             .with_racks_dispatch(Some(std::sync::Arc::new(

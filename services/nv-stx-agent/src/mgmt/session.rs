@@ -2015,11 +2015,11 @@ async fn cluster_route<S: AsyncRead + Unpin>(
         return racks_route(host, row, params, path, session, request, reverify).await;
     }
     // SEAM-17 INV-MGT-34: a row with no cluster handler on this host is planned (501), never a silent no-op
+    // (S4.18 B4) a row is served when a hosted provider serves its role: CP-023 `product_admin`, CP-005 `backup`
     if !matches!(
         row.class,
-        route::RouteClass::ProductDispatch {
-            role: nv_stx_mgmt_api::discovery::ProviderRole::ProductAdmin
-        }
+        route::RouteClass::ProductDispatch { role }
+            if super::cluster_dispatch::instance_of(role).is_some()
     ) {
         return Answer::Refused(Refusal::problem(err::ERR_FEATURE_PLANNED));
     }
