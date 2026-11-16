@@ -1703,3 +1703,111 @@ fn s47_5_a_grant_builds_only_its_own_operations_scope() {
     assert_eq!(r.purpose(), ScopePurpose::RoleBindingAdmin);
     assert_eq!(r.binding_subject(), Some(&actor));
 }
+
+/// (S1.6 task 5) A fake read-only discovery: the records it was built with, or a failed pass; counts its passes.
+struct FakeDiscover {
+    pass: Option<Vec<nv_stx_encoded_store::pool::StorageDiscovery>>,
+    passes: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::pools::Discover for FakeDiscover {
+    fn discover(
+        &self,
+    ) -> Result<Vec<nv_stx_encoded_store::pool::StorageDiscovery>, nv_stx_errors::NvStxError> {
+        self.passes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.pass
+            .clone()
+            .ok_or_else(|| nv_stx_errors::NvStxError::builder(err::ERR_INTERNAL).build())
+    }
+}
+
+fn fake_discovery(mount: &str) -> nv_stx_encoded_store::pool::StorageDiscovery {
+    use nv_stx_encoded_store::pool::{
+        Attachment, DescriptorPresence, DeviceIdKind, DeviceIdentity, MediaClass, StorageDiscovery,
+    };
+    StorageDiscovery {
+        mount_ref: mount.to_owned(),
+        fs_uuid: None,
+        device: DeviceIdentity {
+            kind: DeviceIdKind::None,
+            id: Vec::new(),
+            serial: String::new(),
+        },
+        attachment: Attachment::Unknown,
+        size_bytes: 10,
+        free_bytes: 5,
+        media_class: MediaClass::Nvme,
+        descriptor: DescriptorPresence::None,
+        occupied: false,
+        qualification: Attachment::Unknown.discovery_qualification(),
+        excluded: None,
+    }
+}
+
+/// (S1.6 task 5) ALLOW: after Hello, a StorageDiscoveryQuery runs one read-only discovery pass and is answered by one
+/// report carrying its request_id and the pass's records, sorted; no dispatch handler runs. DENY: a query before
+/// Hello or with request_id 0 closes the session unanswered with no pass; a failed pass, or no discovery source, is an
+/// error report, never an empty list.
+#[test]
+fn the_discovery_query_is_answered_by_one_report() {
+    use nv_stx_mgmt_api::scc::StorageDiscoveryQuery;
+    let (l, h) = (launch(), Recorder::default());
+    let d = FakeDiscover {
+        pass: Some(vec![fake_discovery("/mnt/b"), fake_discovery("/mnt/a")]),
+        passes: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let query = |id| {
+        packet(ScBody::StorageDiscoveryQuery(StorageDiscoveryQuery {
+            request_id: id,
+        }))
+    };
+    let mut s = opened(&l, &h).with_discovery(Some(&d as &dyn crate::pools::Discover));
+    let Next::Answer(a) = s.on_packet(&query(7)) else {
+        panic!("closed")
+    };
+    let [ScBody::StorageDiscoveryReport(r)] = a.as_slice() else {
+        panic!("{a:?}")
+    };
+    assert_eq!(
+        (r.request_id, r.error.as_str(), r.truncated),
+        (7, "", false)
+    );
+    assert_eq!(
+        r.discoveries
+            .iter()
+            .map(|e| e.mount_ref.as_str())
+            .collect::<Vec<_>>(),
+        ["/mnt/a", "/mnt/b"]
+    );
+    assert_eq!(r.discoveries[0].attachment, "unknown");
+    assert_eq!(d.passes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(h.count(), 0);
+
+    // Deny: before Hello, or with request_id 0, the session closes and no pass runs
+    let mut s = Session::new(&l, &h).with_discovery(Some(&d as &dyn crate::pools::Discover));
+    assert!(matches!(s.on_packet(&query(7)), Next::Close(_)));
+    let mut s = opened(&l, &h).with_discovery(Some(&d as &dyn crate::pools::Discover));
+    assert!(matches!(s.on_packet(&query(0)), Next::Close(_)));
+    assert_eq!(d.passes.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // a failed pass and a missing source answer error reports
+    let failing = FakeDiscover {
+        pass: None,
+        passes: std::sync::atomic::AtomicUsize::new(0),
+    };
+    for mut s in [
+        opened(&l, &h).with_discovery(Some(&failing as &dyn crate::pools::Discover)),
+        opened(&l, &h),
+    ] {
+        let Next::Answer(a) = s.on_packet(&query(8)) else {
+            panic!("closed")
+        };
+        let [ScBody::StorageDiscoveryReport(r)] = a.as_slice() else {
+            panic!("{a:?}")
+        };
+        assert_eq!(r.request_id, 8);
+        assert!(!r.error.is_empty() && r.discoveries.is_empty());
+    }
+    assert_eq!(failing.passes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

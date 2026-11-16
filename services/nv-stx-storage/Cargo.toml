@@ -22,9 +22,9 @@ provider-cp-018 = ["dep:nv-stx-cp-018-authz"]
 # (S4.18 B4) `backup-policy-mint`: the grant one cp-005-origin backup-policy create writes under (`scc_metadata`); granted
 # to this package in SEAM-01 [kernel-features]
 provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata", "nv-stx-kernel/namespace-profile-mint", "nv-stx-kernel/cluster-session-mint", "nv-stx-kernel/bucket-binding-mint", "nv-stx-kernel/installation-admin-mint", "nv-stx-kernel/backup-policy-mint"]
-default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path", "first-tenant", "provider-version-lifecycle"]
+default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "provider-cp-011", "data-path", "first-tenant", "provider-version-lifecycle"]
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build; no NVIDIA code (CP-015)
-generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path", "first-tenant", "provider-version-lifecycle"]
+generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "provider-cp-011", "data-path", "first-tenant", "provider-version-lifecycle"]
 # P9 9b-2: the first-tenant driver (`src/first_tenant.rs`) and the kernel's `bootstrap-mint` funnel, granted to this
 # crate alone in SEAM-01 `[kernel-features]`; it needs CP-019's latch
 first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
@@ -51,8 +51,9 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 data-path = ["provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-cp-014-xfs-store?/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts"]
 # WP-M0-20 task 4c slice 2b (zero-plugin core): CP-011 crypto at rest. The PUT seals and the GET opens an encrypted
 # bucket's records with CP-011's software AES-256-GCM engine under DEKs from the configured data-KMS (SEAM-15 §3.8,
-# SEAM-04 §3.10-§3.11; `src/cp011.rs`). In neither `default` nor `generic`: a build without it refuses every PUT to an
-# encrypted bucket with nothing written and reads no encrypted record, as before. No other crate names CP-011.
+# SEAM-04 §3.10-§3.11; `src/cp011.rs`). S4.12b C3 (XO, 15 November 2026): in `default` and `generic`, so every shipped
+# build seals; linked as an rlib (software engine, no `doca`) until SEAM-16 OD-EXT-03 selects cdylib. A build without it
+# refuses every PUT to an encrypted bucket with nothing written and reads no encrypted record. No other crate names CP-011.
 provider-cp-011 = ["data-path", "dep:nv-stx-cp-011-crypto-at-rest"]
 # D35 item 4 (SEAM-10 §3.24; SEAM-01 §3.3 [fabric-providers]): the non-NVIDIA RDMA provider. In neither `default`
 # nor `generic`; with the null-backend fabric shim only, it cannot register on any host.

@@ -30,10 +30,16 @@ mod config_apply;
 
 /// S1.18 step 6: the cluster session check of `agent.mgmt.cluster` against a stand-in storage SCC role.
 mod cluster;
+/// S1.6 task 5: the node diagnostics, the facts the other routes report in one bounded list (SEAM-17 §3.12).
+mod diagnostics;
+/// S1.6 task 5: the node storage discoveries over the storage SCC.
+mod discoveries;
 /// S1.6 task 5 group 1: node reservations, the agent's log and the event stream (SEAM-17 owner rulings G1-R1..R9).
 mod g1;
 /// S1.6 task 5 group 2: the node inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5).
 mod g2;
+/// S1.6 task 5: the node platform baseline from the admitted preset (SEAM-26 §3.10).
+mod platform_baseline;
 
 const PW: &str = "correct horse battery staple";
 const SOURCE: [u8; 5] = [4, 192, 0, 2, 7];
@@ -996,7 +1002,11 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 64 = S5.5 slice 2's LocalOnly POST /v1/system/console-bindings/{binding_id}/credentials/renew (63 + 1)
     // 65 = S1.6 part 3's POST /v1/system/config/apply (64 + 1)
     // 66 = S1.6 task 5's GET /v1/system/nodes/{node_id}/capabilities (65 + 1, ruling R24)
-    assert_eq!(ops.len(), 66, "the routes this host serves: {ops:?}");
+    // 67 = S1.6 task 5's POST /v1/system/config/validate (66 + 1)
+    // 68 = S1.6 task 5's GET /v1/system/nodes/{node_id}/storage-discoveries (67 + 1)
+    // 69 = S1.6 task 5's GET /v1/system/nodes/{node_id}/platform-baseline (68 + 1)
+    // 70 = S1.6 task 5's GET /v1/system/diagnostics (69 + 1)
+    assert_eq!(ops.len(), 70, "the routes this host serves: {ops:?}");
     // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
     // five; task 7b serves three)
     assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");
@@ -5666,6 +5676,36 @@ fn version_counts_answer_503_without_a_broker_or_for_an_answer_of_the_wrong_kind
     let h2 = Arc::new(ClaimHost::open(j, node(63), 1_762_400_000_000).unwrap().0);
     let (status, _, body) = ask_counts(&h2);
     assert_eq!(status, 503, "{body}");
+}
+
+/// S4.2 (XO MAJOR, 17 November 2026): storage down. The agent's real broker client, attached as the product start
+/// attaches it (`UnixBrokerClient::under(runtime_dir)`), finds no `mdbroker/broker.sock` under the runtime directory:
+/// the version count is 503 `ERR_DEPENDENCY_UNAVAILABLE`, never a zero count (fail closed). Storage's side of the
+/// socket, served by the product META host, is `storage`'s `the_product_meta_host_serves_a_version_count_over_the_broker_socket`.
+#[test]
+fn version_counts_answer_503_when_storage_is_down() {
+    let d = tmp("counts-storage-down");
+    let run = tmp("counts-storage-down-run");
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(64).as_bytes()).unwrap(),
+    ));
+    let h = Arc::new(
+        ClaimHost::open(j, node(64), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_broker(Some(Arc::new(
+                crate::mgmt::search::UnixBrokerClient::under(&run.0),
+            ))),
+    );
+    assert!(!run.0.join("mdbroker/broker.sock").exists());
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", &counts_target(), Some(&format!("Bearer {token}"))),
+    );
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("ERR_DEPENDENCY_UNAVAILABLE"), "{body}");
 }
 
 /// S4.22 step 2: an `smaps_rollup` with both readings.

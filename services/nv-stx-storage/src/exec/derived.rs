@@ -877,6 +877,7 @@ impl DerivedSink {
             nv_stx_kernel::resources::metering::Metering::Disabled,
         );
         // boxed: the scope this publish holds grew past clippy's large_futures bound with the binding and limits scope fields
+        // boxed: CP-019's commit future grew with the metadata-value selection read (S4.15 MV-c; clippy large_futures)
         match Box::pin(publisher.publish(&req)).await {
             Ok(out) if out.generation == generation => Ok(PublishedVersion {
                 generation: *generation.as_bytes(),
