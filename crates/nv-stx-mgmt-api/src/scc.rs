@@ -156,6 +156,9 @@ pub struct ProviderOrigin {
 
 /// SEAM-16 §3.19.5 host method `metadata.dispatch` (#2224): the `provider_code` of a forwarded CP-023 `REQUEST`.
 pub const HOST_METHOD_METADATA_DISPATCH: u32 = 0x0101;
+/// (S4.18 B3a) SEAM-16 §3.19.5 host method `repository.get`: the `provider_code` of a forwarded CP-005 repository read
+/// ([`crate::dispatch::METHOD_REPOSITORY_GET`]); storage's allowlist keys on it with the provider and operation.
+pub const HOST_METHOD_REPOSITORY_GET: u32 = 0x0102;
 /// Longest `ProviderOrigin.provider`, in bytes.
 pub const MAX_PROVIDER_NAME_BYTES: usize = 64;
 

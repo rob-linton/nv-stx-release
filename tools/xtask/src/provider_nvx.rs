@@ -224,8 +224,28 @@ pub fn read_provider_dist(dir: &Path, bin: &str) -> Result<ProviderDist> {
 /// Every reason `d` cannot become `pkg`'s provider release (empty when it can). `want_profile` is the
 /// `--deployment-profile` flag: a must-match check of the record's profile, never its source.
 pub fn check_dist(d: &ProviderDist, pkg: &str, bin: &str, want_profile: Option<&str>) -> Findings {
+    let mut f = check_release_dist(&d.dist, pkg, bin, want_profile, "a provider release");
+    if d.dist.record.unsafe_inventory.sha256 != sha256_hex(&d.inventory) {
+        f.err(format!(
+            "{bin}: unsafe_inventory.sha256 does not match unsafe-inventory.json"
+        ));
+    }
+    f
+}
+
+/// The record checks every release-signed single-binary `.nvx` shares (`package-provider`, `package-service`): `d`
+/// is a clean, non-development `card` release build of exactly `pkg`/`bin` that binds its binary and SBOM, with
+/// every `NEEDED` in the base set, a server triple and the profile `want_profile` names (if any). `what` names the
+/// release in the messages.
+pub fn check_release_dist(
+    d: &DistOutput,
+    pkg: &str,
+    bin: &str,
+    want_profile: Option<&str>,
+    what: &str,
+) -> Findings {
     let mut f = Findings::default();
-    let r = &d.dist.record;
+    let r = &d.record;
     for e in build_record_errors(r) {
         f.err(format!("{bin}: build record: {e}"));
     }
@@ -243,7 +263,7 @@ pub fn check_dist(d: &ProviderDist, pkg: &str, bin: &str, want_profile: Option<&
     // SEAM-19 INV-DEP-11: a release-signed provider is a clean, non-development release build
     if r.profile != "release" || r.source.dirty {
         f.err(format!(
-            "{bin}: a provider release takes clean release builds only (profile {}, dirty {})",
+            "{bin}: {what} takes clean release builds only (profile {}, dirty {})",
             r.profile, r.source.dirty
         ));
     }
@@ -259,25 +279,20 @@ pub fn check_dist(d: &ProviderDist, pkg: &str, bin: &str, want_profile: Option<&
         ));
     }
     // SEAM-19 INV-DEP-51: the record binds exactly these bytes
-    if r.binary.sha256 != sha256_hex(&d.dist.binary) {
+    if r.binary.sha256 != sha256_hex(&d.binary) {
         f.err(format!(
             "{bin}: binary.sha256 does not match the binary in the dist directory"
         ));
     }
-    if r.sbom.sha256 != sha256_hex(&d.dist.sbom) {
+    if r.sbom.sha256 != sha256_hex(&d.sbom) {
         f.err(format!("{bin}: sbom.sha256 does not match sbom.cdx.json"));
-    }
-    if r.unsafe_inventory.sha256 != sha256_hex(&d.inventory) {
-        f.err(format!(
-            "{bin}: unsafe_inventory.sha256 does not match unsafe-inventory.json"
-        ));
     }
     // SEAM-16 INV-EXT-10: native dependencies are declared, never inferred; this release declares none, so every
     // NEEDED is V8's base set
     for n in &r.binary.needed {
         if !NEEDED_ALLOW.contains(&n.as_str()) {
             f.err(format!(
-                "{bin}: NEEDED {n} is outside the base set; a provider release here declares no native dependency"
+                "{bin}: NEEDED {n} is outside the base set; {what} here declares no native dependency"
             ));
         }
     }
@@ -717,4 +732,4 @@ pub fn run_verify(o: &VerifyOpts) -> Result<bool> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
