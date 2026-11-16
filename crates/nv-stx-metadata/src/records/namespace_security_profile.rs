@@ -12,6 +12,12 @@
 //! The tenant and namespace are the value header's (INV-MD-05). [`NamespaceSecurityProfile::encryption_default`] turns
 //! a checked body into the SEAM-02 [`EncryptionDefault`] and, for a selected default, the security domain the namespace
 //! registered with its key authority (KmsAdmin 0x0201), which SEAM-02 keeps beside the profile, not inside it.
+//!
+//! (S4.15 MV-b; owner rulings of nv-stx, SEAM-02, and nv-stx5, SEAM-03, 16 November 2026) Field 16
+//! `metadata_value_protection` selects whether the namespace's record bodies are sealed:
+//! [`NamespaceSecurityProfile::value_protection_selection`]. Every profile written since carries it explicitly (1 or
+//! 2); a body without it is a profile written before the field and reads as none; 0 and any other value are refused.
+//! Absent, it is not written, so the bytes of every earlier profile are unchanged.
 
 use std::str::FromStr;
 
@@ -20,6 +26,7 @@ use crate::error::MdCodecError;
 use nv_stx_types::id::{KeyAuthorityId, PackageId, ReleaseId, SecurityDomainId};
 use nv_stx_types::profile::{
     CanonicalSettings, EncryptedProfile, EncryptionDefault, KeyAuthorityRef,
+    MetadataValueProtection,
 };
 use nv_stx_types::repr::ENCRYPTION_AES_256_GCM;
 use nv_stx_types::{ArtifactDigest, PayloadSuite, ProfileId, ProfileRef, ProviderRef, ReprTag};
@@ -46,6 +53,12 @@ pub struct NamespaceSecurityProfile {
     /// Required.
     #[prost(message, optional, tag = "12")]
     pub defaults: Option<NamespaceDefaults>,
+    /// (S4.15 MV-b) SEAM-02 `MetadataValueProtection` code: 1 none, 2 sealed; 0 and every other value refused. Every
+    /// profile written since the field carries it; absent only on a profile written before it (read as none). Field
+    /// 16, the first number after the full v1's 1..=15; written only when present, so a pre-field body re-encodes to
+    /// its own bytes.
+    #[prost(uint32, optional, tag = "16")]
+    pub metadata_value_protection: Option<u32>,
 }
 
 /// The defaults for buckets created afterwards (SEAM-02 §3.9 `defaults`); compression and dedup are reserved.
@@ -292,25 +305,57 @@ impl NamespaceSecurityProfile {
         }
     }
 
-    /// The body for `profile_version` with `default` (part (ii)'s route and the namespace-creation write).
-    #[must_use]
-    pub fn new(profile_version: u64, encryption: Option<EncryptionDefaultBody>) -> Self {
-        Self {
-            profile_version,
-            defaults: Some(NamespaceDefaults { encryption }),
+    /// The namespace's metadata-value protection (S4.15 MV-b): whether its record bodies are written sealed. Reads
+    /// decide from each value's own header byte, never from this. Use this, never prost's generated
+    /// `metadata_value_protection()` getter, which reads an absent field as 0.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for a present code other than 1 or 2 (0 included): refused, never read as none.
+    pub fn value_protection_selection(&self) -> Result<MetadataValueProtection, MdCodecError> {
+        match self.metadata_value_protection {
+            // per SEAM-02 explicit-none rule (owner ruling 16 Nov): absent only on profiles written before the field; SEAM-05 INV-IO-08
+            None => Ok(MetadataValueProtection::None),
+            Some(c) => u8::try_from(c)
+                .ok()
+                .and_then(|c| MetadataValueProtection::from_code(c).ok())
+                .ok_or_else(|| bad("metadata_value_protection is not 1 (none) or 2 (sealed)")),
         }
     }
 
-    /// The explicit-`none` version 1 a new namespace is created with (SEAM-03 §3.6 L688).
+    /// The body for `profile_version` with `encryption` and `protection`, always written explicitly (part (ii)'s
+    /// route and the namespace-creation write; S4.15 MV-b: never absent on a new profile).
     #[must_use]
-    pub fn initial_none() -> Self {
+    pub fn new(
+        profile_version: u64,
+        encryption: Option<EncryptionDefaultBody>,
+        protection: MetadataValueProtection,
+    ) -> Self {
+        Self {
+            profile_version,
+            defaults: Some(NamespaceDefaults { encryption }),
+            metadata_value_protection: Some(u32::from(protection.code())),
+        }
+    }
+
+    /// Version 1 of a new namespace: explicit `none` encryption default and the namespace's `protection`, fixed from
+    /// then on (SEAM-03 §3.6 L688).
+    #[must_use]
+    pub fn initial(protection: MetadataValueProtection) -> Self {
         Self::new(
             1,
             Some(EncryptionDefaultBody {
                 kind: ENCRYPTION_KIND_NONE,
                 ..EncryptionDefaultBody::default()
             }),
+            protection,
         )
+    }
+
+    /// The explicit-`none` version 1 a new namespace is created with (SEAM-03 §3.6 L688): no encryption default and
+    /// explicit metadata-value protection none (`0x01`).
+    #[must_use]
+    pub fn initial_none() -> Self {
+        Self::initial(MetadataValueProtection::None)
     }
 }
 
@@ -320,6 +365,7 @@ impl Body for NamespaceSecurityProfile {
         if self.profile_version == 0 {
             return Err(bad("profile_version is 0"));
         }
+        self.value_protection_selection()?;
         self.encryption_default().map(|_| ())
     }
 }
