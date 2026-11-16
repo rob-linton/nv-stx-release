@@ -52,6 +52,8 @@ const NODE: [u8; 16] = [0x0E; 16];
 pub(crate) const MF: &str = "ckpt/0000000000000001.mf";
 pub(crate) const SNAP: &str = "snap/0000000000000001/00000000.sp";
 pub(crate) const INV: &str = "inv/0000000000000001/00000000.iv";
+/// The A-commit's start TSO the scripted CP-019 answers (above the ticket's barrier ts 7).
+pub(crate) const COMMIT_TS: u64 = (1_794_182_400_000 << 18) | 5;
 
 fn ns(n: u8) -> NamespaceScope {
     NamespaceScope {
@@ -196,7 +198,11 @@ impl CheckpointPort for Fake {
         };
         if let Some(d) = *self.accepted.lock().unwrap() {
             return Ok(if Some(d) == k.readback_commitment() {
-                CheckpointAccept::Replayed { manifest_digest: d }
+                // CP-019 answers the stored Checkpoint's ts
+                CheckpointAccept::Replayed {
+                    manifest_digest: d,
+                    accepted_commit_ts: COMMIT_TS,
+                }
             } else {
                 CheckpointAccept::Refused(STALE)
             });
@@ -237,6 +243,7 @@ impl CheckpointPort for Fake {
                 CheckpointAccept::Accepted {
                     manifest_digest: d,
                     audit,
+                    accepted_commit_ts: COMMIT_TS,
                 }
             }
             Err(refusal) if ends_attempt(refusal.code) => {
@@ -572,10 +579,13 @@ fn propose_accepts_and_seals_with_the_storage_leaf_and_a_resend_replays_the_same
     let (leaf, ca, sealer, _) = leaf();
     let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
     let p = build(&m, |_| {});
+    let held = m.attempts.get(&attempt()).unwrap();
     let out = propose(&m, &p).unwrap();
     let a = Acceptance::decode(&*out).unwrap();
     assert_eq!(a.checkpoint_id, CK.to_vec());
     assert_eq!((a.seq, a.barrier_ts), (1, 7));
+    // SEAM-24 INV-BAK-04: the seal signs the ts CP-019's A-commit answered (its start TSO), never 0
+    assert_eq!(a.accepted_commit_ts, COMMIT_TS);
     let read = manifest_read(&m.writer.stored.lock().unwrap()[MF]).unwrap();
     assert_eq!(
         a.manifest_digest,
@@ -605,6 +615,25 @@ fn propose_accepts_and_seals_with_the_storage_leaf_and_a_resend_replays_the_same
     assert_eq!(
         m.writer.writes().iter().filter(|w| *w == "accept").count(),
         1
+    );
+    // the resend that reaches CP-019 (its kept answer gone, the attempt still held: a seal that failed after the
+    // commit) gets `Replayed`, and its seal signs the same ts
+    m.answered.lock().unwrap().clear();
+    m.attempts.insert(held);
+    let again = Acceptance::decode(&*propose(&m, &p).unwrap()).unwrap();
+    assert_eq!(
+        (again.accepted_commit_ts, &again.manifest_digest),
+        (COMMIT_TS, &a.manifest_digest)
+    );
+    assert!(verifies(
+        &leaf,
+        &manifest::seal_signing_input(&again),
+        &again.signature
+    ));
+    assert_eq!(
+        m.writer.writes().iter().filter(|w| *w == "accept").count(),
+        1,
+        "nothing accepted twice"
     );
 }
 

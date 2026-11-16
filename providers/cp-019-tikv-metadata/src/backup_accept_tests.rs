@@ -96,25 +96,33 @@ fn t21b3_allow_accept_writes_the_a_commit_coverage_and_one_audit_and_releases_th
     let (mem, s) = ready(0xC1);
     assert_eq!(leases(&mem), 1);
     let k = kernel(&mem, &s, vec![KEY], |_| {});
+    let barrier_ts = state(&mem, &s, 1).open.unwrap().barrier.unwrap().barrier_ts;
     let seen = Mutex::new(Vec::new());
     let CheckpointAccept::Accepted {
         manifest_digest,
         audit,
+        accepted_commit_ts,
     } = accepted(&mem, &s, &k, &seen).unwrap()
     else {
         panic!("not accepted");
     };
     assert_eq!(audit.partition, 0);
+    // SEAM-24 INV-BAK-04: (the owner's ruling) the A-commit's start TSO, above the barrier, in both rows
+    assert!(
+        accepted_commit_ts > barrier_ts,
+        "{accepted_commit_ts} > {barrier_ts}"
+    );
     let st = state(&mem, &s, 1);
     assert!(st.open.is_none(), "the ticket is closed");
     let a = st.accepted.unwrap();
     assert_eq!(
-        (a.seq, a.manifest_digest.as_slice()),
-        (1, &manifest_digest[..])
+        (a.seq, a.manifest_digest.as_slice(), a.accepted_commit_ts),
+        (1, &manifest_digest[..], accepted_commit_ts)
     );
     let c = checkpoint_row(&mem, &s, 0xC1);
     assert_eq!(c.state, CheckpointState::Accepted as i32);
     assert_eq!(c.manifest_digest.as_deref(), Some(&manifest_digest[..]));
+    assert_eq!(c.accepted_commit_ts, Some(a.accepted_commit_ts));
     // the receipts' sizes: manifest 101 + snapshot part 102 + inventory part 103
     assert_eq!((c.bytes, c.code.as_str()), (Some(306), ""));
     let cov = mem
@@ -150,7 +158,10 @@ fn t21b3_allow_accept_writes_the_a_commit_coverage_and_one_audit_and_releases_th
     let before = mem.snapshot();
     assert_eq!(
         accepted(&mem, &s, &k, &seen).unwrap(),
-        CheckpointAccept::Replayed { manifest_digest }
+        CheckpointAccept::Replayed {
+            manifest_digest,
+            accepted_commit_ts
+        }
     );
     assert_eq!(mem.snapshot(), before);
     // DENY: another digest for the accepted checkpoint is refused, never a second Accepted

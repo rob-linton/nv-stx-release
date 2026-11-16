@@ -398,11 +398,16 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             read,
             mac: &*b.mac,
         };
-        let manifest_digest = match self.writer.accept(&b, &p, &k)? {
+        let (manifest_digest, accepted_commit_ts) = match self.writer.accept(&b, &p, &k)? {
             CheckpointAccept::Accepted {
-                manifest_digest, ..
+                manifest_digest,
+                accepted_commit_ts,
+                ..
             }
-            | CheckpointAccept::Replayed { manifest_digest } => manifest_digest,
+            | CheckpointAccept::Replayed {
+                manifest_digest,
+                accepted_commit_ts,
+            } => (manifest_digest, accepted_commit_ts),
             CheckpointAccept::Rejected { refusal, .. } => {
                 tracing::warn!(attempt = ?b.attempt, check = ?refusal.check, code = refusal.code.name(), "recovery: a checkpoint is rejected; the attempt ends");
                 self.attempts.remove(&b.attempt);
@@ -419,8 +424,9 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             seq: p.seq,
             barrier_ts,
             manifest_digest: manifest_digest.to_vec(),
-            // CP-019's accept answers no commit timestamp in T2-1: 0, the same in every answer of the checkpoint
-            accepted_commit_ts: 0,
+            // SEAM-24 INV-BAK-04: the A-commit's start TSO as CP-019 stored it (the owner's ruling, 17 November 2026);
+            // `Replayed` answers the stored one, so a resend past the kept answers signs the same value
+            accepted_commit_ts,
             ..Acceptance::default()
         })?;
         let answer = sealed.encode_to_vec();

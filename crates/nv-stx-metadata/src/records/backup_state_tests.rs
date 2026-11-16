@@ -36,6 +36,7 @@ fn accepted() -> AcceptedRefBody {
         seq: 1,
         barrier: Some(barrier(1_000, vec![3, 0, 7, 1])),
         manifest_digest: vec![0xD9; 32],
+        accepted_commit_ts: 1_500,
     }
 }
 
@@ -89,6 +90,7 @@ fn checkpoint(state: CheckpointState) -> Checkpoint {
             String::new()
         },
         bytes: acc.then_some(4_096),
+        accepted_commit_ts: acc.then_some(2_500),
     }
 }
 
@@ -130,10 +132,30 @@ fn t21b_state_rules_are_refused() {
         encode_body(&s)
     };
     type Edit<'a> = &'a dyn Fn(&mut BackupState);
-    let cases: [(&str, Edit<'_>); 10] = [
+    let cases: [(&str, Edit<'_>); 12] = [
         ("zero policy", &|s| s.policy_id = vec![0; 16]),
         ("accepted seq 0", &|s| {
             s.accepted.as_mut().unwrap().seq = 0;
+        }),
+        // the A-commit's start TSO is never 0, in the state's ref and in the ticket's prev alike
+        ("accepted commit ts 0", &|s| {
+            s.accepted.as_mut().unwrap().accepted_commit_ts = 0;
+            s.open
+                .as_mut()
+                .unwrap()
+                .prev
+                .as_mut()
+                .unwrap()
+                .accepted_commit_ts = 0;
+        }),
+        ("prev commit ts differs", &|s| {
+            s.open
+                .as_mut()
+                .unwrap()
+                .prev
+                .as_mut()
+                .unwrap()
+                .accepted_commit_ts = 1_501;
         }),
         ("short digest", &|s| {
             s.accepted.as_mut().unwrap().manifest_digest = vec![1; 31];
@@ -192,6 +214,14 @@ fn t21b_checkpoint_rules_are_refused() {
     unknown.state = 9;
     let mut digest_open = checkpoint(CheckpointState::Open);
     digest_open.manifest_digest = Some(vec![1; 32]);
+    let mut no_ts = checkpoint(CheckpointState::Accepted);
+    no_ts.accepted_commit_ts = None;
+    let mut zero_ts = checkpoint(CheckpointState::Accepted);
+    zero_ts.accepted_commit_ts = Some(0);
+    let mut ts_open = checkpoint(CheckpointState::Open);
+    ts_open.accepted_commit_ts = Some(2_500);
+    let mut ts_rejected = checkpoint(CheckpointState::Rejected);
+    ts_rejected.accepted_commit_ts = Some(2_500);
     for (what, c) in [
         ("accepted without digest", no_digest),
         ("open with code", open_code),
@@ -199,6 +229,10 @@ fn t21b_checkpoint_rules_are_refused() {
         ("abandoned without code", uncoded),
         ("unknown state", unknown),
         ("open with digest", digest_open),
+        ("accepted without commit ts", no_ts),
+        ("accepted with commit ts 0", zero_ts),
+        ("open with commit ts", ts_open),
+        ("rejected with commit ts", ts_rejected),
     ] {
         assert!(encode_body(&c).is_err(), "{what}");
     }

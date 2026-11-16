@@ -67,6 +67,9 @@ pub struct AcceptedRefBody {
     /// The manifest commitment, 32 bytes.
     #[prost(bytes = "vec", tag = "3")]
     pub manifest_digest: Vec<u8>,
+    /// The A-commit transaction's start TSO, ≥ 1 (the SEAM-24 owner's ruling of 17 November 2026).
+    #[prost(uint64, tag = "4")]
+    pub accepted_commit_ts: u64,
 }
 
 /// SEAM-24 §3.7.2 `CheckpointTicket`, less its tenant and namespace (the value header's).
@@ -171,6 +174,9 @@ pub struct Checkpoint {
     /// The repository bytes the checkpoint wrote: present exactly when `Accepted`.
     #[prost(uint64, optional, tag = "11")]
     pub bytes: Option<u64>,
+    /// The A-commit transaction's start TSO, ≥ 1: present exactly when `Accepted`.
+    #[prost(uint64, optional, tag = "12")]
+    pub accepted_commit_ts: Option<u64>,
 }
 
 impl BarrierBody {
@@ -204,6 +210,10 @@ impl AcceptedRefBody {
             return Err(bad("accepted seq is 0"));
         }
         barrier(self.barrier.as_ref())?;
+        // SEAM-24 INV-BAK-04: the A-commit's start TSO, never 0 (the owner's ruling: never 0 or a wall clock)
+        if self.accepted_commit_ts == 0 {
+            return Err(bad("accepted accepted_commit_ts is 0"));
+        }
         digest(
             &self.manifest_digest,
             "accepted manifest_digest is not 32 bytes",
@@ -309,10 +319,16 @@ impl Body for Checkpoint {
             CheckpointState::Rejected | CheckpointState::Abandoned
         );
         // SEAM-24 INV-BAK-01: a digest and bytes exist only for an accepted checkpoint, a code only for a refused one
-        if self.manifest_digest.is_some() != accepted || self.bytes.is_some() != accepted {
+        if self.manifest_digest.is_some() != accepted
+            || self.bytes.is_some() != accepted
+            || self.accepted_commit_ts.is_some() != accepted
+        {
             return Err(bad(
-                "checkpoint digest and bytes present exactly when Accepted",
+                "checkpoint digest, bytes and accepted_commit_ts present exactly when Accepted",
             ));
+        }
+        if self.accepted_commit_ts == Some(0) {
+            return Err(bad("checkpoint accepted_commit_ts is 0"));
         }
         if let Some(d) = &self.manifest_digest {
             digest(d, "checkpoint manifest_digest is not 32 bytes")?;

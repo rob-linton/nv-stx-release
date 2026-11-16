@@ -407,6 +407,11 @@ fn open_put_propose_accepted<S: EncodedStore>(store: Arc<S>, scope: StoreScope) 
     let a = Acceptance::decode(&*out).unwrap();
     assert_eq!(a.checkpoint_id, rm::CK.to_vec());
     assert_eq!(a.chain, vec![leaf.clone(), ca]);
+    assert_eq!(
+        a.accepted_commit_ts,
+        rm::COMMIT_TS,
+        "the A-commit's ts, sealed"
+    );
     assert!(rm::verifies(
         &leaf,
         &manifest::seal_signing_input(&a),

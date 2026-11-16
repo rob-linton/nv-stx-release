@@ -429,6 +429,7 @@ async fn stage<T: GuardedTxn, F: TicketAudit>(
             state: CheckpointState::Open as i32,
             code: String::new(),
             bytes: None,
+            accepted_commit_ts: None,
         },
         None,
     )?;

@@ -203,6 +203,9 @@ pub(crate) struct MemTxn<'a> {
     mem: &'a Mem,
     scope: MetadataScope,
     writes: Vec<Write>,
+    /// The transaction's start ts: a test TSO drawn at begin, as TiKV's is from PD (S4.18 T2-1c-2: the A-commit
+    /// stores it as `accepted_commit_ts`, above the ticket's barrier).
+    start: u64,
 }
 
 impl MemTxn<'_> {
@@ -300,7 +303,7 @@ impl MemTxn<'_> {
 
 impl GuardedTxn for MemTxn<'_> {
     fn start_ts(&self) -> u64 {
-        1
+        self.start
     }
     async fn get<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
         self.read(k, false)
@@ -491,6 +494,7 @@ impl MetadataAuthority for Mem {
             mem: self,
             scope: scope.clone(),
             writes: Vec::new(),
+            start: crate::test_doubles::mem_tso(),
         })
     }
 

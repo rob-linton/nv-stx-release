@@ -60,8 +60,9 @@ def barrier(ts, orders):
     return f_varint(1, ts) + f_varint(2, len(orders)) + f_packed(3, orders)
 
 
-def accepted(seq, b, digest):
-    return f_varint(1, seq) + f_msg(2, b) + f_bytes(3, digest)
+def accepted(seq, b, digest, commit_ts):
+    # field 4: the A-commit transaction's start TSO, >= 1 (SEAM-24 owner's ruling, 17 November 2026)
+    return f_varint(1, seq) + f_msg(2, b) + f_bytes(3, digest) + f_varint(4, commit_ts)
 
 
 POLICY, REPO, LEASE = bytes([0xB1] * 16), bytes([0xB2] * 16), bytes([0x5E] * 16)
@@ -80,7 +81,7 @@ def ticket(prev):
 
 def state_open():
     # accepted seq 1 and an open ticket for seq 2 whose prev is that accepted checkpoint, builder fence 4
-    acc = accepted(1, B1, DIGEST)
+    acc = accepted(1, B1, DIGEST, 1_500)
     return f_bytes(1, POLICY) + f_msg(2, acc) + f_msg(3, ticket(acc)) + f_varint(4, 4)
 
 
@@ -89,7 +90,7 @@ def state_first():
     return f_bytes(1, POLICY)
 
 
-def checkpoint(state, digest=None, code="", nbytes=None):
+def checkpoint(state, digest=None, code="", nbytes=None, commit_ts=None):
     out = (f_bytes(1, CK) + f_bytes(2, BT) + f_bytes(3, POLICY) + f_varint(4, 2) + f_varint(5, 1) + f_varint(6, 2)
            + f_msg(7, B2))
     if digest is not None:
@@ -97,13 +98,15 @@ def checkpoint(state, digest=None, code="", nbytes=None):
     out += f_varint(9, state) + f_bytes(10, code.encode())
     if nbytes is not None:
         out += f_present_varint(11, nbytes)
+    if commit_ts is not None:
+        out += f_present_varint(12, commit_ts)
     return out
 
 
 FIXTURES = {
     "state-open.hex": state_open(),
     "state-first.hex": state_first(),
-    "checkpoint-accepted.hex": checkpoint(2, DIGEST, "", 4_096),
+    "checkpoint-accepted.hex": checkpoint(2, DIGEST, "", 4_096, 2_500),
     "checkpoint-rejected.hex": checkpoint(3, None, "BAK_CHECKPOINT_NOT_DURABLE"),
 }
 

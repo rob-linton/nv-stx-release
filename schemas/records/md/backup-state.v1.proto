@@ -22,6 +22,7 @@ message AcceptedRefBody {
   uint64 seq = 1;                  // >= 1
   BarrierBody barrier = 2;         // required
   bytes manifest_digest = 3;       // the manifest commitment, 32 B
+  uint64 accepted_commit_ts = 4;   // the A-commit transaction's start TSO, >= 1 (SEAM-24 owner's ruling, 17 Nov 2026)
 }
 
 // SEAM-24 §3.7.2 CheckpointTicket, less its tenant and namespace (the value header's).
@@ -73,4 +74,5 @@ message Checkpoint {
   CheckpointState state = 9;       // never UNSPECIFIED
   string code = 10;                // a SEAM-20 code name [A-Z][A-Z0-9_]{0,63}, present exactly when REJECTED or ABANDONED
   optional uint64 bytes = 11;      // the repository bytes written, present exactly when ACCEPTED
+  optional uint64 accepted_commit_ts = 12;  // the A-commit transaction's start TSO, >= 1, present exactly when ACCEPTED
 }

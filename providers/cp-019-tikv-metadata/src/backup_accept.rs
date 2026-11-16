@@ -112,9 +112,15 @@ pub enum CheckpointAccept {
     Accepted {
         manifest_digest: [u8; 32],
         audit: OutboxPosition,
+        /// The A-commit transaction's start TSO, written to both rows (the SEAM-24 owner's ruling, 17 November 2026).
+        accepted_commit_ts: u64,
     },
-    /// The checkpoint was already accepted with this digest; nothing was written.
-    Replayed { manifest_digest: [u8; 32] },
+    /// The checkpoint was already accepted with this digest; nothing was written. `accepted_commit_ts` is the stored
+    /// Checkpoint's, so every answer of the checkpoint carries the same one.
+    Replayed {
+        manifest_digest: [u8; 32],
+        accepted_commit_ts: u64,
+    },
     /// The refusal ended the attempt: `Rejected` is recorded and the lease released.
     Rejected {
         refusal: BakRefusal,
@@ -342,12 +348,18 @@ where
     let facts = match verdict {
         Ok(digest) => {
             let bytes = repository_bytes(p)?;
-            // SEAM-24 INV-BAK-04: Accepted, the state's accepted ref and the key coverage commit together
+            // SEAM-24 INV-BAK-04: (the owner's ruling, 17 November 2026) accepted_commit_ts is this transaction's start
+            // TSO: a lower bound of its commit ts, above the barrier, unique and increasing per namespace because every
+            // A-commit compare-and-sets the one BackupState row; never 0 or a wall clock
+            if start == 0 {
+                return Err(malformed("the A-commit transaction has no start ts"));
+            }
             let next = BackupState {
                 accepted: Some(AcceptedRefBody {
                     seq: open.seq,
                     barrier: open.barrier.clone(),
                     manifest_digest: digest.to_vec(),
+                    accepted_commit_ts: start,
                 }),
                 open: None,
                 ..state
@@ -356,6 +368,7 @@ where
             c.state = CheckpointState::Accepted as i32;
             c.manifest_digest = Some(digest.to_vec());
             c.bytes = Some(bytes);
+            c.accepted_commit_ts = Some(start);
             txn.put_if_revision(&ck, &c, Some(row.revision))?;
             cover(txn, *n, &policy, p, req.key_provider, open.seq)
                 .await
@@ -408,6 +421,7 @@ where
         Ok(manifest_digest) => CheckpointAccept::Accepted {
             manifest_digest,
             audit,
+            accepted_commit_ts: start,
         },
         Err(refusal) => CheckpointAccept::Rejected { refusal, audit },
     };
@@ -421,13 +435,17 @@ fn closed<C: CheckpointAcceptance>(
     acceptance: &C,
 ) -> CheckpointAccept {
     // SEAM-24 INV-BAK-04: idempotent by (checkpoint_id, manifest_digest): the same attempt, the same commitment
-    match acceptance.readback_commitment() {
-        Some(d)
+    match (acceptance.readback_commitment(), c.accepted_commit_ts) {
+        (Some(d), Some(accepted_commit_ts))
             if c.state == CheckpointState::Accepted as i32
                 && c.attempt.as_slice() == p.attempt.as_bytes()
                 && c.manifest_digest.as_deref() == Some(d.as_slice()) =>
         {
-            CheckpointAccept::Replayed { manifest_digest: d }
+            // SEAM-24 INV-BAK-04: the stored A-commit's ts, so a resend's seal signs the first answer's value
+            CheckpointAccept::Replayed {
+                manifest_digest: d,
+                accepted_commit_ts,
+            }
         }
         _ => CheckpointAccept::Refused(STALE),
     }
