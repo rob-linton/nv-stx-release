@@ -35,7 +35,7 @@
 //! write).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,7 @@ use nv_stx_errors::{ErrorCode, auz};
 use nv_stx_mgmt_api::dispatch::{DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse};
 use nv_stx_mgmt_api::scc::{
     HandlerRole, ProductDispatchError, ProviderOrigin, Role, SccSession, SccTransport,
+    StorageDiscoveryReport,
 };
 use nv_stx_types::id::RequestId;
 
@@ -262,6 +263,16 @@ pub(crate) trait StorageScc: Send + Sync {
         encoded: &[u8],
         origin: ProviderOrigin,
     ) -> Result<DispatchResponse, SccFailure>;
+
+    /// (S1.6 task 5) One read-only storage discovery pass: the `StorageDiscoveryReport` that answered the query,
+    /// checked (`nv_stx_mgmt_api::scc::check_report`); a report naming an error is returned as it is. A source that
+    /// cannot ask answers [`SccFailure::NotSent`].
+    ///
+    /// # Errors
+    /// [`SccFailure`].
+    fn storage_discovery(&self) -> Result<StorageDiscoveryReport, SccFailure> {
+        Err(SccFailure::NotSent)
+    }
 }
 
 /// Opens one SCC session to the storage role.
@@ -299,6 +310,8 @@ pub(crate) struct SupervisorStorageScc {
     /// S4.13 slice 1: one capability query at a time on its own fresh session (storage serves at most two agent
     /// connections, one of them `shared`), waited for at most `lock_wait`.
     capability_gate: Mutex<()>,
+    /// (S1.6 task 5) The next storage discovery query's `request_id`, from 1.
+    discovery_ids: AtomicU64,
 }
 
 /// One place in the queue, given back on drop.
@@ -330,6 +343,7 @@ impl SupervisorStorageScc {
             queued: AtomicUsize::new(0),
             lock_wait: SCC_TIMEOUT,
             capability_gate: Mutex::new(()),
+            discovery_ids: AtomicU64::new(1),
         }
     }
 
@@ -379,12 +393,12 @@ impl SupervisorStorageScc {
 
     /// Runs `exchange` on the shared session (opening one if there is none, or it broke, or it was checked against
     /// another launch), after a place in the bounded queue.
-    fn on_session(
+    fn on_session<R>(
         &self,
         exchange: impl FnOnce(
             &mut SccSession<Box<dyn SccTransport + Send>>,
-        ) -> Result<DispatchResponse, ProductDispatchError>,
-    ) -> Result<DispatchResponse, SccFailure> {
+        ) -> Result<R, ProductDispatchError>,
+    ) -> Result<R, SccFailure> {
         // #2250 review M1: a bounded queue, never an unbounded pile-up behind one slow exchange
         if self.queued.fetch_add(1, Ordering::SeqCst) >= MAX_SCC_QUEUE {
             self.queued.fetch_sub(1, Ordering::SeqCst);
@@ -460,6 +474,12 @@ impl StorageScc for SupervisorStorageScc {
         origin: ProviderOrigin,
     ) -> Result<DispatchResponse, SccFailure> {
         self.on_session(|s| s.forward(handler, id, encoded, origin))
+    }
+
+    fn storage_discovery(&self) -> Result<StorageDiscoveryReport, SccFailure> {
+        // never 0: the counter starts at 1, and a wrapped one skips 0
+        let id = self.discovery_ids.fetch_add(1, Ordering::Relaxed).max(1);
+        self.on_session(|s| s.storage_discovery(id))
     }
 }
 

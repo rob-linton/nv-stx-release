@@ -150,6 +150,11 @@ pub(crate) struct ClaimHost {
     /// The platform resource-ownership registry behind `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-26
     /// §3.26); `None` until attached, and the route answers 503, never an empty list.
     pub(crate) ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
+    /// The admitted preset's ID and `budget.platform_baseline`, taken once at start, behind
+    /// `GET /v1/system/nodes/{node_id}/platform-baseline` (SEAM-26 §3.10, §3.26; S1.6 task 5); `None` until attached or
+    /// when the preset has no baseline, and the route answers 503, never an empty 200.
+    pub(crate) platform_baseline:
+        Option<nv_stx_mgmt_api::platform_baseline::AdmittedPresetBaseline>,
     /// node.toml's label and `[topology]` tags behind `GET /v1/system/nodes/{node_id}/topology` (SEAM-11 §3.6); `None`
     /// until attached, and the route answers 503, never invented tags.
     pub(crate) topology: Option<NodeTopologySource>,
@@ -203,6 +208,9 @@ pub(crate) struct ClaimHost {
     /// S4.13 slice 1: storage's held accelerator capability answer behind `GET /v1/system/nodes/{node_id}/accelerators`
     /// (the storage SCC); `None` until attached, and that route answers 503.
     pub(crate) accelerators: Option<Arc<dyn super::accelerators::StorageCapability>>,
+    /// The storage role's SCC behind node `GET /v1/system/nodes/{node_id}/storage-discoveries` (S1.6 task 5): the
+    /// agent's one storage SCC handle; `None` until attached, and the route answers 503 `ERR_DEPENDENCY_UNAVAILABLE`.
+    pub(crate) storage_scc: Option<Arc<dyn super::cluster_session::StorageScc>>,
     /// The device attestation loop (WP-D3-17 L1), behind readiness's `device_attestation_*` reasons; `None` when
     /// `node.toml` has no `[identity]`.
     pub(crate) attester: Option<Arc<crate::attest::Attester>>,
@@ -351,6 +359,7 @@ impl ClaimHost {
                 desired,
                 alert_clock: super::alerts::AlertClock::default(),
                 ownership: None,
+                platform_baseline: None,
                 topology: None,
                 resource_policy: None,
                 inventory: None,
@@ -368,6 +377,7 @@ impl ClaimHost {
                 cluster_dispatch: None,
                 racks_dispatch: None,
                 accelerators: None,
+                storage_scc: None,
                 attester: None,
                 service_decisions: None,
                 authn: None,
@@ -469,6 +479,15 @@ impl ClaimHost {
         ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
     ) -> Self {
         self.ownership = ownership;
+        self
+    }
+
+    /// The host with the admitted preset's platform baseline (SEAM-26 §3.10; S1.6 task 5), taken once at start.
+    pub(crate) fn with_platform_baseline(
+        mut self,
+        baseline: Option<nv_stx_mgmt_api::platform_baseline::AdmittedPresetBaseline>,
+    ) -> Self {
+        self.platform_baseline = baseline;
         self
     }
 
@@ -651,6 +670,15 @@ impl ClaimHost {
         source: Option<Arc<dyn super::accelerators::StorageCapability>>,
     ) -> Self {
         self.accelerators = source;
+        self
+    }
+
+    /// The storage role's SCC behind node `/storage-discoveries` (S1.6 task 5).
+    pub(crate) fn with_storage_scc(
+        mut self,
+        scc: Option<Arc<dyn super::cluster_session::StorageScc>>,
+    ) -> Self {
+        self.storage_scc = scc;
         self
     }
 
@@ -925,7 +953,12 @@ impl ClaimHost {
 
     /// The display wall time of session-clock instant `mono_ms` (no trusted time, SEAM-06).
     pub(crate) fn wall(&self, mono_ms: u64) -> Result<Rfc3339Millis, ()> {
-        Rfc3339Millis::from_unix_millis(self.wall_origin_ms.saturating_add(mono_ms)).ok_or(())
+        Rfc3339Millis::from_unix_millis(self.wall_unix_ms(mono_ms)).ok_or(())
+    }
+
+    /// The display wall time of session-clock instant `mono_ms`, Unix milliseconds (no trusted time, SEAM-06).
+    pub(crate) fn wall_unix_ms(&self, mono_ms: u64) -> u64 {
+        self.wall_origin_ms.saturating_add(mono_ms)
     }
 
     /// Consumes the claim for `admin` (SEAM-17 §3.10.5) and issues the restricted session. The hash runs here, on the

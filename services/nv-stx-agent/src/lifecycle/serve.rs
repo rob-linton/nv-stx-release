@@ -349,6 +349,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             inventory,
             preset_dropins,
             identity,
+            platform_baseline,
         },
         platform,
     ) = match preflight(&a) {
@@ -575,6 +576,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         // G2-R3: the startup inventory facts, served at GET /v1/system/nodes/{node_id}/inventory
         .with_inventory(inventory_facts)
         .with_ownership(Some(std::sync::Arc::clone(&ownership)))
+        // S1.6 task 5: the admitted preset's platform baseline (SEAM-26 §3.10), served at
+        // GET /v1/system/nodes/{node_id}/platform-baseline
+        .with_platform_baseline(platform_baseline)
         .with_topology(Some(topology))
         // node.toml's [resources] with its defaults applied (SEAM-19 §3.10), the preset and budgets this agent
         // applies, served at GET /v1/system/nodes/{node_id}/resource-policy
@@ -1146,6 +1150,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             )))
             // S1.18 issuer: the product realm's login (mgmt::cluster_login::ProductLogin over this storage SCC), late-bound
             .with_product_login_slot(product_login)
+            // S1.6 task 5: node /storage-discoveries asks storage's read-only discovery over the same storage SCC
+            // (503 until the storage launch above holds a launch the helper ran)
+            .with_storage_scc(Some(std::sync::Arc::clone(&storage_scc)
+                as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>))
             // KMS 2e (ii-a2): the verified session's ProductDispatch routes, to CP-023's supervised session, its
             // nested metadata.dispatch relayed over the same storage SCC
             // S4.18 B4 step 7: field 13 states this node's development epoch from its own mode state (0 in production)
@@ -1387,6 +1395,20 @@ pub(crate) fn preflight(
     preset::fit(&resolved.preset, &prober, &loaded.config.providers.hosted)?;
     // S1.4 (a), SEAM-19 §3.8 "Render outputs" (1): only a preset the fit check admitted renders its units' drop-ins
     let preset_dropins = std::sync::Arc::new(resolved.preset.dropins());
+    // S1.6 task 5 (SEAM-26 §3.10): the admitted preset's baseline, taken once here and never re-read per request; a
+    // preset without a budget has none, and GET .../platform-baseline answers 503 (it gates nothing at start)
+    let platform_baseline =
+        nv_stx_mgmt_api::platform_baseline::AdmittedPresetBaseline::from_preset(&resolved.preset);
+    match &platform_baseline {
+        Some(b) => tracing::info!(
+            preset = %b.preset_id,
+            "agent: the admitted preset's platform baseline is held for GET .../platform-baseline"
+        ),
+        None => tracing::warn!(
+            preset = %resolved.preset.id,
+            "agent: the admitted preset has no budget.platform_baseline; GET .../platform-baseline answers 503"
+        ),
+    }
     // owner ruling G2-R3: the inventory's two extra facts, read once here beside the snapshot by the same prober and
     // held; a missing one leaves the inventory route at 503 and never stops the start (it gates nothing)
     // SEAM-11 INV-TOP-43: nothing is probed at request time
@@ -1419,6 +1441,7 @@ pub(crate) fn preflight(
             inventory,
             preset_dropins,
             identity: loaded.config.identity,
+            platform_baseline,
         },
         platform,
     ))
@@ -1476,6 +1499,10 @@ pub(crate) struct Binds {
     pub(crate) preset_dropins: crate::mgmt::unit_requests::PresetDropins,
     /// node.toml's `[identity]` (S4.17): the KMS relay's trust inputs, each absent, set or refused (never fatal).
     pub(crate) identity: nv_stx_config::bootstrap::Identity,
+    /// S1.6 task 5: the admitted preset's ID and `budget.platform_baseline`, served at
+    /// `GET /v1/system/nodes/{node_id}/platform-baseline`; `None` when the preset has no budget (the route's 503).
+    pub(crate) platform_baseline:
+        Option<nv_stx_mgmt_api::platform_baseline::AdmittedPresetBaseline>,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the
