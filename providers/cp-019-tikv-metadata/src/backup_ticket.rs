@@ -210,7 +210,12 @@ fn id16(b: &[u8], why: &'static str) -> Result<[u8; 16], MdError> {
 }
 
 /// Releases `lease`, logging a failure: the row expires after [`TICKET_LEASE_TTL`] and is swept.
-async fn release<A: ReaderLeases>(a: &A, t: &TenantId, n: &NamespaceId, lease: &NamespaceLease) {
+pub(crate) async fn release<A: ReaderLeases>(
+    a: &A,
+    t: &TenantId,
+    n: &NamespaceId,
+    lease: &NamespaceLease,
+) {
     if let Err(e) = a.release_reader(t, n, lease).await {
         tracing::warn!(code = %e.code(), "cp-019: a backup ticket's lease was not released; it expires");
     }

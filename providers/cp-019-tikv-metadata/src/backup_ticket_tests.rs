@@ -13,6 +13,10 @@
 //!   ticket, another namespace's scope and a foreign resume point are refused.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+// S4.18 T2-1b-3: the ACCEPT transaction, over this double and its open tickets
+#[path = "backup_accept_tests.rs"]
+mod accept;
+
 use super::namespace_profile::{actor, idem, selected};
 use super::*;
 use crate::backup_snapshot::{

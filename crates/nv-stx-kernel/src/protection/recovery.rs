@@ -86,14 +86,20 @@ pub fn accept_checkpoint(
     };
     validate(p, &i)?;
     // A9 passed, so the kernel's own read is present and its body is the one the proposal commits to
-    let read = session.manifest.ok_or(BakRefusal {
+    readback_commitment(session).ok_or(BakRefusal {
         check: nv_stx_backup::proposal::Check::A9,
         code: nv_stx_backup::proposal::BakCode::CheckpointNotDurable,
-    })?;
-    Ok(manifest::commitment(
-        &manifest::strip(&read.body),
-        session.sha256,
-    ))
+    })
+}
+
+/// The manifest commitment of the kernel's own readback (`None`: nothing was read). CP-019's acceptance transaction
+/// compares it with an `Accepted` Checkpoint's stored digest to answer a resend after a commit whose result was lost.
+// SEAM-24 INV-BAK-04: acceptance is idempotent by (checkpoint_id, manifest_digest), the digest of the kernel's own read
+#[must_use]
+pub fn readback_commitment(session: &SessionFacts<'_>) -> Option<[u8; 32]> {
+    session
+        .manifest
+        .map(|read| manifest::commitment(&manifest::strip(&read.body), session.sha256))
 }
 
 #[cfg(test)]

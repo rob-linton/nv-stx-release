@@ -57,6 +57,8 @@ pub mod identity_admin;
 /// P9 9b-3: the shared tenant-create write, a new tenant's 0x01, 0x02 and root 0x04 in the caller's transaction.
 pub mod tenant_create;
 
+/// S4.18 T2-1b-3: a checkpoint's ACCEPT transaction (the kernel decides; CP-019 reads and writes in one commit).
+pub mod backup_accept;
 /// S4.18 B4: a namespace's BackupPolicy `0xB0` kind `0x01` and its Destination `0x0E`, under the kernel-minted grant
 /// scope.
 pub mod backup_policy;

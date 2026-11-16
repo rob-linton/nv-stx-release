@@ -246,6 +246,9 @@ fn t21b_allow_the_all_good_full_is_accepted_and_answers_the_commitment() {
     let rebuilt = manifest::body(md.state.open.as_ref().unwrap(), &p, 0);
     assert_eq!(digest, manifest::commitment(&rebuilt, &sha));
     assert_ne!(digest, read.sha256);
+    // a resend's idempotence key is the same commitment, taken from the kernel's read alone
+    assert_eq!(readback_commitment(&session(Some(&read))), Some(digest));
+    assert_eq!(readback_commitment(&session(None)), None);
     // the advisory created_tso is not committed to
     let (p2, md2, read2) = fx(0x7777);
     assert_eq!(

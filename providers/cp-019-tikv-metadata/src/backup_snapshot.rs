@@ -163,7 +163,24 @@ pub(crate) async fn probe<P: PolicySnapshot>(
             profile_version: 0,
         });
     }
-    let (lo, hi) = family_range(&h, FAMILY_NAMESPACE_SECURITY_PROFILE)?;
+    let (encrypted, version) = profiles(snap, &h, deadline).await?;
+    let (lo, hi) = family_range(&h, FAMILY_BUCKET_ENCRYPTION_PROFILE)?;
+    let bucket_profile = walk(snap, lo, hi, deadline, |_, _| Ok(false))
+        .await?
+        .is_some();
+    Ok(Probe {
+        planned: encrypted || bucket_profile,
+        profile_version: version,
+    })
+}
+
+/// The `0xC0` versions of namespace header `h`: whether one is not `none` (the walk stops there) and the highest seen.
+async fn profiles<P: PolicySnapshot>(
+    snap: &mut P,
+    h: &ScopeHeader,
+    deadline: Deadline,
+) -> Result<(bool, u64), MdError> {
+    let (lo, hi) = family_range(h, FAMILY_NAMESPACE_SECURITY_PROFILE)?;
     let (mut encrypted, mut version) = (false, 0u64);
     walk(snap, lo, hi, deadline, |k, v| {
         let p = decode_record::<NamespaceSecurityProfile>(k, v)?.record;
@@ -176,14 +193,40 @@ pub(crate) async fn probe<P: PolicySnapshot>(
         Ok(!encrypted)
     })
     .await?;
-    let (lo, hi) = family_range(&h, FAMILY_BUCKET_ENCRYPTION_PROFILE)?;
-    let bucket_profile = walk(snap, lo, hi, deadline, |_, _| Ok(false))
-        .await?
-        .is_some();
-    Ok(Probe {
-        planned: encrypted || bucket_profile,
-        profile_version: version,
-    })
+    Ok((encrypted, version))
+}
+
+/// (T2-1b-3, A3) The namespace's NamespaceSecurityProfile version at `at` (0: none recorded). A version added after
+/// the ticket's `T` is higher than every one at `T`, so the walk's stop at a non-`none` version still reads it.
+pub(crate) async fn profile_version_at<S: SnapshotSource>(
+    src: &S,
+    t: &TenantId,
+    n: &NamespaceId,
+    at: u64,
+    deadline: Deadline,
+) -> Result<u64, MdError> {
+    let (_, mut snap) = src.raw_snapshot(Some(at)).await?;
+    let h = ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?;
+    Ok(profiles(&mut snap, &h, deadline).await?.1)
+}
+
+/// (T2-1b-3, A13) The recount at `ticket`'s `T`, its lease checked to protect `T` before and after the reads
+/// (`MD_LEASE_FENCED` otherwise). `T` is fixed, so the count is the same whenever it is taken under the lease.
+pub(crate) async fn recount_at<S: SnapshotSource>(
+    src: &S,
+    t: &TenantId,
+    n: &NamespaceId,
+    ticket: &TicketBody,
+    deadline: Deadline,
+) -> Result<Recount, MdError> {
+    let (at, lease) = leased(src, t, n, ticket).await?;
+    let (_, mut snap) = src.raw_snapshot(Some(at)).await?;
+    let h = ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?;
+    let r = live_records(&mut snap, &h, deadline, false).await?;
+    if leased_ts(src, t, n, &lease).await? != at {
+        return Err(fenced());
+    }
+    Ok(r)
 }
 
 /// The live RecordDirectory `0x22` rows of namespace header `h` (top level and in object groups); with `first`, it
@@ -398,13 +441,7 @@ pub(crate) async fn backup_recount<S: SnapshotSource>(
     let deadline = scope.deadline();
     within(deadline)?;
     let ticket = open_ticket(src, scope, policy, checkpoint).await?;
-    let (at, lease) = leased(src, &t, &n, &ticket).await?;
-    let (_, mut snap) = src.raw_snapshot(Some(at)).await?;
-    let h = ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?;
-    let r = live_records(&mut snap, &h, deadline, false).await?;
-    if leased_ts(src, &t, &n, &lease).await? != at {
-        return Err(fenced());
-    }
+    let r = recount_at(src, &t, &n, &ticket, deadline).await?;
     within(deadline)?;
     Ok(r)
 }

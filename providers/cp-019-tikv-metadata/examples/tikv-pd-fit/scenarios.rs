@@ -4196,6 +4196,8 @@ use {
 ///   `MD_LEASE_FENCED`, and A's resume key under B is `MD_SCOPE_VIOLATION`.
 /// - `expiry`: an `Expired` abandon while the ticket's lease protects `T` is `StillLeased`; past its
 ///   `expires_at_tso_ms` it is `Abandoned` (`BAK_SNAPSHOT_FENCED`), the open ticket is cleared and the lease row gone.
+/// - `concurrent-accept` (T2-1b-3): two accepts of one ticket at once give exactly one `Accepted`
+///   ([`s43_concurrent_accept`]).
 ///
 /// Every ticket still open at the end is abandoned (its lease released), pass or fail.
 #[cfg(feature = "test-doubles")]
@@ -4657,6 +4659,153 @@ async fn s43_cases(
         ));
     }
     eprintln!("tikv-pd-fit: s43 expiry: pass");
+
+    // concurrent-accept (T2-1b-3): two accepts of one ticket at once
+    s43_renew(auth).await?;
+    Box::pin(s43_concurrent_accept(auth, raw, ns_a, open)).await
+}
+
+/// S43 `concurrent-accept` (S4.18 T2-1b-3): a fresh policy of `ns` with its Destination (written raw) opens a ticket;
+/// two accepts of its all-good proposal run at once. Exactly one answers `Accepted`; the other is `Replayed` (it read
+/// the committed `Accepted`) or `MD_CONFLICT`. The Checkpoint is `Accepted`, BackupState holds `accepted.seq == 1` and
+/// no open ticket, and the ticket's lease row is gone.
+#[cfg(feature = "test-doubles")]
+async fn s43_concurrent_accept(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+    ns: NamespaceId,
+    open: &mut Vec<(NamespaceId, BackupPolicyId, CheckpointId)>,
+) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::backup_accept::{
+        AcceptRequest, CheckpointAccept, ticket_view,
+    };
+    use nv_stx_cp_019_tikv_metadata::test_doubles::backup_accept::{
+        Kernel, profile_bytes, proposal, readback,
+    };
+    use nv_stx_cp_019_tikv_metadata::test_doubles::backup_read::destination;
+    use nv_stx_metadata::authority::{
+        BackupPolicyKey, BackupStateKey, CheckpointKey, DestinationKey,
+    };
+    use nv_stx_metadata::records::backup_policy::{BackupPolicy, ENCRYPTION_NONE, STATE_ACTIVE};
+    use nv_stx_metadata::records::backup_state::{BackupState, Checkpoint, CheckpointState};
+    use nv_stx_metadata::records::deployment_gc as dg;
+    let code = |e: &MdError| format!("{:?}", e.code());
+    let s = s43_scope(ns)?;
+    let tenant = ids(TenantId::from_bytes([1; 16]), "tenant")?;
+    let dest = run_bytes(0x0D)?;
+    let policy = ids(BackupPolicyId::from_bytes(run_bytes(0xB1)?), "policy")?;
+    let rec = BackupPolicy {
+        policy_id: policy.as_bytes().to_vec(),
+        generation: 1,
+        dest_id: dest.to_vec(),
+        egress_grant: vec![0x49; 16],
+        repository_id: run_bytes(0xB2)?.to_vec(),
+        interval_s: 3600,
+        verify_every_s: 86_400,
+        state: STATE_ACTIVE,
+        required: false,
+        backup_encryption: ENCRYPTION_NONE,
+    };
+    let pkey = BackupPolicyKey { policy }
+        .encode(&s)
+        .map_err(|e| code(&e))?;
+    let pval = s43_value(&s, &pkey, &rec)?;
+    raw_write(raw, pkey, Some(pval)).await?;
+    let dkey = DestinationKey { dest_id: dest }
+        .encode(&s)
+        .map_err(|e| code(&e))?;
+    let dval = s43_value(&s, &dkey, &destination(dest, profile_bytes()))?;
+    raw_write(raw, dkey, Some(dval)).await?;
+    let (ck, r) = s43_open(auth, ns, policy).await?;
+    match r {
+        Ok(TicketOpen::Opened(o)) if !o.replayed => {}
+        other => {
+            return Err(format!(
+                "concurrent-accept open: {:?}",
+                other.map_err(|e| e.code())
+            ));
+        }
+    }
+    open.push((ns, policy, ck));
+    let skey = BackupStateKey { policy }.encode(&s).map_err(|e| code(&e))?;
+    let ticket = s43_read::<BackupState>(raw, &skey, None)
+        .await?
+        .and_then(|(st, _)| st.open)
+        .ok_or("concurrent-accept: no open ticket")?;
+    let t = ticket_view(&tenant, &ns, policy, &ticket).map_err(|e| code(&e))?;
+    // the recount at T is 0: XO R6 opened the ticket only with no live 0x22 row
+    let p = proposal(&t, 0, vec![]);
+    let k = Kernel {
+        read: Some(readback(&t, &p)),
+        proposal: p,
+        tenant,
+        namespace: ns,
+    };
+    let one = || {
+        let k = &k;
+        async move {
+            let s = s43_scope(ns)?;
+            let (draft, _) = s43_draft(&s)?;
+            let req = AcceptRequest {
+                proposal: &k.proposal,
+                key_provider: b"kms-1",
+            };
+            Ok::<_, String>(
+                auth.accept_backup_checkpoint(&s, req, k, move |_| Ok(draft))
+                    .await,
+            )
+        }
+    };
+    let mut accepted = 0;
+    for g in join_all(vec![one(), one()]).await {
+        match g? {
+            Ok(CheckpointAccept::Accepted { .. }) => accepted += 1,
+            Ok(CheckpointAccept::Replayed { .. }) => {}
+            Err(e) if e.code() == md::MD_CONFLICT => {}
+            other => {
+                return Err(format!(
+                    "concurrent-accept: {:?}",
+                    other.map_err(|e| e.code())
+                ));
+            }
+        }
+    }
+    if accepted != 1 {
+        return Err(format!("concurrent-accept: {accepted} answered Accepted"));
+    }
+    open.retain(|o| o.2 != ck);
+    let ckey = CheckpointKey { checkpoint: ck }
+        .encode(&s)
+        .map_err(|e| code(&e))?;
+    let row = s43_read::<Checkpoint>(raw, &ckey, None)
+        .await?
+        .ok_or("concurrent-accept: no Checkpoint row")?
+        .0;
+    let st = s43_read::<BackupState>(raw, &skey, None)
+        .await?
+        .ok_or("concurrent-accept: no BackupState")?
+        .0;
+    let lease_id =
+        <[u8; 16]>::try_from(ticket.snapshot_lease.as_slice()).map_err(|_| "lease id")?;
+    let lkey = dg::lease_key(&lease_id).map_err(|e| format!("{e}"))?;
+    let mut snap = raw.snapshot(
+        raw.current_timestamp().await.map_err(|e| e.to_string())?,
+        TransactionOptions::new_optimistic().read_only(),
+    );
+    let lease_left = snap.get(lkey).await.map_err(|e| e.to_string())?.is_some();
+    if row.state != CheckpointState::Accepted as i32
+        || st.open.is_some()
+        || st.accepted.as_ref().map(|a| a.seq) != Some(1)
+        || lease_left
+    {
+        return Err(format!(
+            "concurrent-accept: checkpoint state {}, open {}, accepted {:?}, lease row left {lease_left}",
+            row.state,
+            st.open.is_some(),
+            st.accepted.map(|a| a.seq)
+        ));
+    }
+    eprintln!("tikv-pd-fit: s43 concurrent-accept: pass");
     Ok(())
 }
 
