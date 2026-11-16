@@ -1104,6 +1104,277 @@ fn a_replaced_installations_desired_state_never_moves_the_instance_generation() 
     drop(helper);
 }
 
+/// The XO's probable MAJOR (16 November 2026, field reads on fsp01-bf3: six cp-023 installations read `active`): the
+/// outcome of removing the current installation after a reinstall and an update, all through the real create and
+/// DELETE handlers. cp-023 is installed (generation 1), installed again from the same digest (2), then updated to
+/// another release (3); the current (3) is removed. Expected: the feature reads not installed (the provider set over
+/// the journal leaves CP-023 `not_installed`, the input of `feature_not_installed` in `session::host_facts`; readiness
+/// counts 0).
+///
+/// The view (the SEAM-17 owner's view-only ruling, nv-stx3, 16 November 2026): a replaced installation keeps its
+/// record's truth (`state: active`, `desired_state: enabled`) and says it is not the one the run set selects. While
+/// generation 3 stands, generations 1 and 2 read `current: false` with `superseded_by` = generation 3, and generation 3
+/// reads `current: true` with no `superseded_by`. After generation 3's removal the run set's selection
+/// (`current_installation`: the instance's highest-generation `active` record) is still generation 3, whose `removed`
+/// record decides that cp-023 does not run; so generation 3 still reads `current: true` (with `state: removed`), and
+/// generations 1 and 2 read `current: false` with no `superseded_by` (the selected installation is no longer active).
+#[test]
+fn removing_the_current_installation_after_a_reinstall_shows_the_replaced_ones_not_current() {
+    let d = tmp("install-remove-after-reinstall");
+    stage(&d.0);
+    let other = stage_provider(
+        &d.0,
+        br#"{"artifact_kind":"provider","name":"nv-stx-cp-023-admin","release":"q"}"#,
+        "nv-stx-fixture",
+        "0.4.0",
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let mut ids = Vec::new();
+    for (key, digest, expected) in [
+        ("ik_install_create_0001", provider(), "0"),
+        ("ik_install_create_0002", provider(), "1"),
+        ("ik_install_create_0003", other, "2"),
+    ] {
+        let (s, _, r) = create(&h, &admin, key, &body(&digest, "cp-023", expected));
+        assert_eq!(s, 202, "{r}");
+        let v = json(&r);
+        let op = v["operation"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+        ids.push(v["installation_id"].as_str().unwrap().to_owned());
+    }
+    // harness: every activation's provider-socket Start is answered before the helper goes
+    assert_eq!(helper.verbs_after(9).len(), 9);
+    drop(helper);
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let dir = d.0.clone();
+    let set = ProviderSet::new(
+        Providers {
+            hosted: vec![CP023.instance.to_owned()],
+        },
+        Box::new(move |spec| SupervisorConfig::bed(&dir, 0, spec)),
+    );
+    set.reconcile(&p.journal);
+    // the oracle's sanity: before the removal cp-023 is installed (supervised; no provider answers in the bed)
+    assert_ne!(
+        set.statuses()[0].get(),
+        crate::mgmt::providers::ProviderState::NotInstalled
+    );
+    let current = ids.last().unwrap().clone();
+    // the view before the removal: generations 1 and 2 are superseded by 3, which is current
+    let views = |h: &Arc<ClaimHost>| -> Vec<serde_json::Value> {
+        ids.iter()
+            .map(|id| {
+                let (s, _, r) = view(h, &admin, id);
+                assert_eq!(s, 200, "{r}");
+                json(&r)
+            })
+            .collect()
+    };
+    for (i, v) in views(&h).iter().enumerate() {
+        assert_eq!(v["generation"], (i + 1).to_string(), "{v}");
+        if i < 2 {
+            assert_eq!(
+                (&v["state"], &v["desired_state"]),
+                (&"active".into(), &"enabled".into()),
+                "a replaced installation keeps its record's truth: {v}"
+            );
+            assert_eq!(v["current"], false, "{v}");
+            assert_eq!(v["superseded_by"], current.as_str(), "{v}");
+        } else {
+            assert_eq!(v["current"], true, "{v}");
+            assert!(v.get("superseded_by").is_none(), "absent, not null: {v}");
+        }
+    }
+    let (s, _, r) = delete(&h, Some(&admin), Some(RM_KEY), &current);
+    assert_eq!(s, 200, "{r}");
+    // the feature: not installed
+    set.reconcile(&p.journal);
+    assert_eq!(
+        set.statuses()[0].get(),
+        crate::mgmt::providers::ProviderState::NotInstalled,
+        "cp-023 still installed after its current installation was removed"
+    );
+    assert_eq!(runs_cp023(&p), None);
+    let (s, _, b) = ask(&h, request("GET", "/v1/readiness", Some(&admin), "", b""));
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(json(&b)["installed_count"], 0, "{b}");
+    // the run set's selection after the removal: still generation 3 (its removed record decides cp-023 does not run)
+    assert_eq!(
+        crate::mgmt::installations::current_installation(&installs(&h), CP023.instance)
+            .map(|(id, g)| (id.to_text(), g)),
+        Some((current.clone(), 3))
+    );
+    let after = views(&h);
+    // generation 3: removed, and still the selected one
+    assert_eq!(after[2]["state"], "removed", "{}", after[2]);
+    assert_eq!(after[2]["current"], true, "{}", after[2]);
+    assert!(after[2].get("superseded_by").is_none(), "{}", after[2]);
+    // generations 1 and 2: the record's truth, not current, and no active installation supersedes them
+    for v in &after[..2] {
+        assert_eq!(
+            (&v["state"], &v["desired_state"]),
+            (&"active".into(), &"enabled".into()),
+            "{v}"
+        );
+        assert_eq!(
+            v["current"], false,
+            "a replaced installation reads current after the current one was removed: {v}"
+        );
+        assert!(v.get("superseded_by").is_none(), "absent, not null: {v}");
+    }
+}
+
+/// The SEAM-17 owner's view-only ruling (nv-stx3, 16 November 2026), item 4. cp-023 is installed (generation 1) and
+/// installed again from the same digest (2), with a provider session up from that digest (the provider set's fixed
+/// status). DENY: DELETE of the replaced generation 1, whose digest equals the running release's, is journal-only:
+/// the normal 200 with no operation, one batch of the removal record and its audit record only, no teardown handed
+/// to the provider set, no helper request, the run set still bound to generation 2's `active` record, and the provider
+/// session untouched.
+#[test]
+fn removing_a_replaced_installation_from_the_running_digest_takes_no_drain() {
+    let d = tmp("install-remove-replaced-running");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let helper = FakeHelper::start(&d.0, executes);
+    let (first, _) = installed_with_op(&h, &admin);
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_create_0002",
+        &body(&provider(), "cp-023", "1"),
+    );
+    assert_eq!(s, 202, "{r}");
+    let v = json(&r);
+    let op = v["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    let second = v["installation_id"].as_str().unwrap().to_owned();
+    // harness: both activations' provider-socket Starts are answered, and their workers' closing reconciles have run
+    // before the fixed set is attached (a reconcile would put a bed supervisor over the fixed status)
+    assert_eq!(helper.verbs_after(6).len(), 6);
+    std::thread::sleep(Duration::from_millis(300));
+    let set = fixed_providers(
+        &d.0,
+        [
+            ProviderStatus::running_from(provider().0),
+            ProviderStatus::not_installed(),
+        ],
+    );
+    p.set_providers(Arc::clone(&set));
+    let runs_before = runs_cp023(&p);
+    assert!(
+        matches!(runs_before, Some(RunSource::Journal { .. })),
+        "{runs_before:?}"
+    );
+    // the oracle's sanity: the session is up from the digest both installations name
+    assert_eq!(set.running_release(CP023.instance), Some(provider().0));
+    let before = journal_frames(&h).len();
+    let (s, _, r) = delete(&h, Some(&admin), Some(RM_KEY), &first);
+    assert_eq!(s, 200, "{r}");
+    let v = json(&r);
+    assert_eq!(
+        (v["state"].as_str(), v["prior_state"].as_str()),
+        (Some("removed"), Some("active")),
+        "{r}"
+    );
+    assert!(
+        v.get("operation").is_none(),
+        "a replaced installation's removal created a drain operation: {r}"
+    );
+    let frames = journal_frames(&h);
+    assert_eq!(
+        frames.len(),
+        before + 2,
+        "the removal record and its audit only"
+    );
+    assert_eq!(
+        [frames[before].record_type, frames[before + 1].record_type],
+        [
+            nv_stx_config::installation_record::RECORD_TYPE,
+            crate::journal::store::AUDIT_RECORD
+        ]
+    );
+    assert_eq!(set.pending_removal(CP023.instance), None, "no teardown");
+    assert_eq!(runs_cp023(&p), runs_before, "the run set is untouched");
+    assert_eq!(
+        set.running_release(CP023.instance),
+        Some(provider().0),
+        "the provider session is untouched"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(helper.verbs().len(), 6, "no helper request");
+    // generation 2 is still the current one
+    let (s, _, r) = view(&h, &admin, &second);
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(json(&r)["current"], true, "{r}");
+    drop(helper);
+}
+
+/// The ALLOW half of [`removing_a_replaced_installation_from_the_running_digest_takes_no_drain`]: the same two
+/// installations and running session, and DELETE of the current generation 2 still drains as before: the 200 carries
+/// its `running` drain operation, the batch holds the removal record, the operation and the audit record, and the
+/// teardown (`drain`, bound to the removal record's seq) is handed to the provider set.
+#[test]
+fn removing_the_current_installation_from_the_running_digest_still_drains() {
+    let d = tmp("install-remove-current-running");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let helper = FakeHelper::start(&d.0, executes);
+    installed_with_op(&h, &admin);
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_create_0002",
+        &body(&provider(), "cp-023", "1"),
+    );
+    assert_eq!(s, 202, "{r}");
+    let v = json(&r);
+    let op = v["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    let second = v["installation_id"].as_str().unwrap().to_owned();
+    // harness: as in the DENY half, the workers' closing reconciles have run before the fixed set is attached
+    assert_eq!(helper.verbs_after(6).len(), 6);
+    std::thread::sleep(Duration::from_millis(300));
+    drop(helper);
+    let set = fixed_providers(
+        &d.0,
+        [
+            ProviderStatus::running_from(provider().0),
+            ProviderStatus::not_installed(),
+        ],
+    );
+    p.set_providers(Arc::clone(&set));
+    assert_eq!(set.running_release(CP023.instance), Some(provider().0));
+    let before = journal_frames(&h).len();
+    let (s, _, r) = delete(&h, Some(&admin), Some(RM_KEY), &second);
+    assert_eq!(s, 200, "{r}");
+    let v = json(&r);
+    assert_eq!(v["operation"]["state"], "running", "{r}");
+    let frames = journal_frames(&h);
+    assert_eq!(frames.len(), before + 3);
+    assert_eq!(
+        [
+            frames[before].record_type,
+            frames[before + 1].record_type,
+            frames[before + 2].record_type
+        ],
+        [
+            nv_stx_config::installation_record::RECORD_TYPE,
+            nv_stx_mgmt_api::operation::RECORD_TYPE,
+            crate::journal::store::AUDIT_RECORD
+        ]
+    );
+    assert_eq!(
+        set.pending_removal(CP023.instance),
+        Some((frames[before].seq, Teardown::Drain))
+    );
+}
+
 /// S2.2 task 5c fix 2 (nv-stx6's 5c-1, "mapped"). DENY: once the installation is removed (its record no longer pins
 /// the digest), a provider session still up from the release makes the staged removal 409 `EXT_PACKAGE_REFERENCED`,
 /// with nothing journalled and the tree kept. ALLOW: with no provider running from it (a restart), it is the 204.
