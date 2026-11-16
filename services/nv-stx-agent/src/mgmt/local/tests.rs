@@ -613,7 +613,7 @@ fn shipped_profile() -> nv_stx_config::supervision::SupervisionProfile {
 
 /// ALLOW (S0.8 card row 32 C3, XO MAJOR of 16 November 2026: the shipped profile named `GET /v1/readiness` on this
 /// socket, which answered 404 on fsp01): every route the shipped supervision profile names on this socket is served by
-/// its router. The readiness probe answers 200 to uid 0 and to a non-root peer, with the zero-plugin host
+/// its router. The readiness probe answers 200 to uid 0 (the supervision tooling's peer), with the zero-plugin host
 /// management-ready (SEAM-17 INV-MGT-02) and the body `GET /v1/readiness` builds (`session::readiness_body`, `as_of`
 /// aside); the read writes nothing.
 #[test]
@@ -636,16 +636,29 @@ fn every_route_the_shipped_supervision_profile_names_is_served_here() {
         v.as_object_mut().unwrap().remove("as_of");
         v
     };
-    for uid in [0, 1000] {
-        let (status, body) = ask(&h, uid, request.as_bytes());
-        assert_eq!(status, 200, "uid {uid}: {body}");
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["management"]["ready"], true, "{body}");
-        let want =
-            serde_json::to_value(super::super::session::readiness_body(&h).unwrap()).unwrap();
-        assert_eq!(strip(v), strip(want));
-    }
+    let (status, body) = ask(&h, 0, request.as_bytes());
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["management"]["ready"], true, "{body}");
+    let want = serde_json::to_value(super::super::session::readiness_body(&h).unwrap()).unwrap();
+    assert_eq!(strip(v), strip(want));
     assert_eq!(c.frames().len(), before, "a read writes nothing");
+}
+
+/// DENY (SEAM-17 OD-MGT-13: `/local/v1/*` is node-root only; the TLS readiness needs a session): a non-root peer on
+/// the readiness probe gets 403 `MGT_LOCAL_ONLY_OPERATION` and no readiness body.
+#[test]
+fn the_readiness_probe_is_node_root_only() {
+    let d = tmp("readiness-root");
+    std::fs::create_dir_all(&d.0).unwrap();
+    let (h, _) = host(&d.0);
+    let request = format!("GET {READINESS_PATH} HTTP/1.1\r\nhost: localhost\r\n\r\n");
+    let (status, body) = ask(&h, 1000, request.as_bytes());
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(detail(&body), "MGT_LOCAL_ONLY_OPERATION");
+    assert!(!body.contains("management"), "{body}");
+    // PRESERVE
+    assert_eq!(ask(&h, 0, request.as_bytes()).0, 200);
 }
 
 /// DENY: the readiness probe takes only a bodiless GET: another method is the concealed 404, a body is malformed.

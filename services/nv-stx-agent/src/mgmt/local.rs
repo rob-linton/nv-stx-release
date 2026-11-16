@@ -2,7 +2,7 @@
 //! routes, `POST /local/v1/node/claim`, `POST /local/v1/node/claim-info` (no body: renews the claim secret and returns
 //! it once with the `MK` SPKI SHA-256, its J1 `mgt.claim.renewed` record in the renewal's batch) and (S1.8 task 2)
 //! `GET /local/v1/development`, the read-only development-mode view, `GET /local/v1/readiness` (the supervision
-//! profile's readiness probe, any peer; the body of `GET /v1/readiness`), and (WP-D1-01 S2.1) the console unregister
+//! profile's readiness probe, uid 0; the body of `GET /v1/readiness`), and (WP-D1-01 S2.1) the console unregister
 //! `DELETE /v1/system/console-bindings/{binding_id}` ([`super::console::ConsoleHost::unregister`]; a non-root peer gets
 //! 403 `MGT_LOCAL_ONLY_OPERATION`, not audited, as on the status route). All are local-only: the TLS listeners have no
 //! such route. A non-root peer on the status route gets 403 `MGT_LOCAL_ONLY_OPERATION` and is not audited (no MGT
@@ -90,8 +90,8 @@ pub(crate) const PRODUCTION_RUNTIME_DIR: &str = "/run/nv-stx";
 pub(crate) const DEVELOPMENT_STATUS_PATH: &str = "/local/v1/development";
 /// `GET /local/v1/readiness` (S0.8 WP-M0-08 task 7, card row 32's C3 finding): the readiness probe the shipped
 /// supervision profile names (`core.readiness`, SEAM-19 §3.7), the body `GET /v1/readiness` answers on `agent.mgmt`
-/// (`session::readiness_body`, one builder). Any peer that can open this socket reads it, as `discovery.readiness.get`
-/// is anonymous on the TLS listener.
+/// (`session::readiness_body`, one builder). Node-root only, as every `/local/v1/*` route (SEAM-17 OD-MGT-13): the
+/// supervision tooling that reads the profile runs as root.
 pub(crate) const READINESS_PATH: &str = "/local/v1/readiness";
 /// The factor bit of a uid-0 peer on this socket (SEAM-14 §3.6 `FactorSet` bit 3, `local_peer`).
 const FACTOR_LOCAL_PEER: u16 = 1 << 3;
@@ -1595,8 +1595,13 @@ async fn read_request<S: AsyncRead + Unpin>(
         }
         return Ok(Input::DevelopmentStatus);
     }
-    // the readiness probe the supervision profile names (SEAM-19 §3.7 `core.readiness`): any peer, a bodiless GET only
+    // the readiness probe the supervision profile names (SEAM-19 §3.7 `core.readiness`): a bodiless GET from uid 0
     if target == READINESS_PATH {
+        // SEAM-17 OD-MGT-13: `/local/v1/*` is node-root only (group membership does not authenticate here), and the
+        // TLS `GET /v1/readiness` needs a session; a non-root peer is refused before anything else is checked
+        if uid != 0 {
+            return Err(Refusal::problem(mgt::MGT_LOCAL_ONLY_OPERATION));
+        }
         if method != "GET" {
             return Err(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
         }
