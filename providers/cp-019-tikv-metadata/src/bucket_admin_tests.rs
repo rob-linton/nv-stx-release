@@ -2213,6 +2213,12 @@ mod namespace_profile;
 #[path = "backup_policy_tests.rs"]
 mod backup_policy;
 
+// S4.18 T2-1b: the checkpoint ticket's open and abandon, its snapshot page and recount (the double gains a snapshot
+// source and reader leases there); reuses the profile tests' actor and idempotency facts
+#[cfg(test)]
+#[path = "backup_ticket_tests.rs"]
+mod backup_ticket;
+
 // The folder-security unit half reuses it too (S4.7, WP-D3-07)
 #[cfg(test)]
 #[path = "folder_admin_tests.rs"]

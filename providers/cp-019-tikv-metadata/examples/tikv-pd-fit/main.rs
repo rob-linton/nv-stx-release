@@ -1013,6 +1013,8 @@ mod tests {
             if cfg!(feature = "bed-config-source") {
                 want.push("s42_listing_vs_delete_bucket");
             }
+            // S43 (S4.18 T2-1b) needs the GC test timings (test-doubles)
+            want.push("s43_backup_ticket");
             assert_eq!(nb, want.as_slice());
         }
         assert_eq!(head["not_built"], serde_json::json!(nb));

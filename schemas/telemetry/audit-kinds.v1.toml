@@ -1289,6 +1289,42 @@ details_schema = "audit-event.v1.proto#BakDestinationGranted"
 owner_seam     = "SEAM-24"
 arch_source    = "MVP §16 L1091 (administrator actions audited); SEAM-24 §3.19 (bak.destination.granted)"
 
+# S4.18 T2-1b (SEAM-24 §3.8 A-commit step 1; nv-stx3's R35 ruling): a checkpoint accepted, written by CP-019 in the
+# acceptance transaction that records Checkpoint{Accepted} and BackupState.accepted. Details the checkpoint, the
+# policy, its seq and kind, the barrier's TSO and vector digest, the manifest digest, the bytes written and the lag at
+# acceptance; identifiers and numbers only, never a path, name, key or address.
+[[kind]]
+code           = 0x00090003
+name           = "bak.checkpoint.accepted"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakCheckpointAccepted"
+owner_seam     = "SEAM-24"
+arch_source    = "SEAM-24 §3.8 (checkpoint acceptance); MVP §16 L1091"
+
+# S4.18 T2-1b (SEAM-24 §3.8; nv-stx3's R35 ruling): a checkpoint proposal rejected, written by CP-019 in the transaction
+# that records Checkpoint{Rejected, code}; pins, lease and frontier unchanged. Details the checkpoint, the policy, its
+# seq, the attempt and the SEAM-20 code; identifiers and numbers only.
+[[kind]]
+code           = 0x00090004
+name           = "bak.checkpoint.rejected"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakCheckpointRejected"
+owner_seam     = "SEAM-24"
+arch_source    = "SEAM-24 §3.8 (checkpoint rejection); SEAM-24 §3.3 (checkpoint states); MVP §16 L1091"
+
+# S4.18 T2-1b (SEAM-24 §3.3; nv-stx3's R35 ruling): an open checkpoint ticket abandoned, written by CP-019 in the
+# transaction that records the old ticket Abandoned. The same details as bak.checkpoint.rejected.
+[[kind]]
+code           = 0x00090005
+name           = "bak.checkpoint.abandoned"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakCheckpointAbandoned"
+owner_seam     = "SEAM-24"
+arch_source    = "SEAM-24 §3.3 (checkpoint states); SEAM-24 §3.19 (bak.checkpoint.abandoned); MVP §16 L1091"
+
 # S5.5 slice 2 (the XO's number, 15 November 2026): node-root asked the card to re-authorize an established binding at
 # its console (`POST /v1/system/console-bindings/{binding_id}/credentials/renew`, SEAM-17 audit code 104
 # `system.console_bindings.credentials_renew`; `sudo nv-stxctl console renew [--recovery]`, SEAM-23 §3.6.3, §3.6.4),

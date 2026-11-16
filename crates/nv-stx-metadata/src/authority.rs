@@ -353,14 +353,15 @@ pub enum ScopePurpose {
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]), and the reclaimer's retire, sweep, compaction and outbox trim refuse
     /// it outright.
     ParityScrub = 31,
-    /// (S4.18 T2-1b; SEAM-03 owner nv-stx5's ledger, 32 held, so 33) CP-019's backup ticket and acceptance
+    /// (S4.18 T2-1b; SEAM-03 owner nv-stx5's ledger, XO renumber of 16 November 2026: 32 and 34 held, 33 is nv-stx8's
+    /// RetireCensus, so 35) CP-019's backup ticket and acceptance
     /// transactions for one namespace (`backup_ticket`, `backup_accept`; the test constructor
     /// [`MetadataScope::for_test_backup_ticket`]; the kernel-minted product constructor arrives with T2-1c's storage
     /// methods): its own namespace's BackupRecord `0xB0` rows of kinds `0x01` (point get), `0x03` and `0x04` (point get,
     /// insert-if-absent or compare-and-set) and `0x0C` (point get, compare-and-set), its Destination `0x0E` rows (point
     /// get), its actor's Idempotency `0x0B` rows and outbox partition 0 as `emit` writes it; every other family, kind,
     /// range read, plain overwrite, delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked.
-    BackupTicket = 33,
+    BackupTicket = 35,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its

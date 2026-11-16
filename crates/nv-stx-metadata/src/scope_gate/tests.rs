@@ -1756,6 +1756,6 @@ mod admin_audit;
 #[path = "tests_namespace_authz.rs"]
 mod namespace_authz;
 
-// (S4.18 T2-1b) the BackupTicket scope (purpose 33)
+// (S4.18 T2-1b) the BackupTicket scope (purpose 35)
 #[path = "tests_backup_ticket.rs"]
 mod backup_ticket;

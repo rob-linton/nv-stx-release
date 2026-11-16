@@ -301,6 +301,9 @@ message AuditDetails {
     MgtNamespaceSecurityProfileUpdated mgt_namespace_security_profile_updated = 458769;  // 0x00070011, SEAM-17 (KMS 2e)
     BakPolicyCreated bak_policy_created = 589825;                     // 0x00090001, SEAM-24 (S4.18 B4)
     BakDestinationGranted bak_destination_granted = 589826;           // 0x00090002, SEAM-24 (S4.18 B4)
+    BakCheckpointAccepted bak_checkpoint_accepted = 589827;           // 0x00090003, SEAM-24 (S4.18 T2-1b)
+    BakCheckpointRejected bak_checkpoint_rejected = 589828;           // 0x00090004, SEAM-24 (S4.18 T2-1b)
+    BakCheckpointAbandoned bak_checkpoint_abandoned = 589829;         // 0x00090005, SEAM-24 (S4.18 T2-1b)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
@@ -462,6 +465,40 @@ message BakDestinationGranted {
   bytes egress_grant = 3;                       // 16 B: the SEAM-12 EgressGrant id, never grant material
   BakDestinationKind destination_kind = 4;      // never UNSPECIFIED
   bytes policy_id = 5;                          // 16 B: the BackupPolicyId that names it, never all zero
+}
+
+// bak.checkpoint.accepted (S4.18 T2-1b; SEAM-24 §3.8 A-commit step 1; nv-stx3's R35 ruling): CP-019 accepted a
+// checkpoint, in the acceptance transaction (T1). Identifiers and numbers only: never a path, name, key or address.
+message BakCheckpointAccepted {
+  bytes checkpoint_id = 1;                      // 16 B CheckpointId, never all zero
+  bytes policy_id = 2;                          // 16 B BackupPolicyId, never all zero
+  uint64 seq = 3;                               // >= 1
+  uint32 kind = 4;                              // SEAM-24 checkpoint kind: 1 Full, 2 Incremental; 0 invalid
+  uint64 barrier_ts = 5;                        // the barrier's PD TSO, >= 1
+  bytes vector_digest = 6;                      // 32 B: the barrier vector digest
+  bytes manifest_digest = 7;                    // 32 B: the manifest commitment
+  uint64 bytes = 8;                             // the repository bytes written
+  uint64 lag_ms = 9;                            // the lag at acceptance, PD TSO physical ms
+}
+
+// bak.checkpoint.rejected (S4.18 T2-1b; SEAM-24 §3.8; nv-stx3's R35 ruling): CP-019 rejected a checkpoint proposal, in
+// the transaction that records Checkpoint{Rejected, code} (T1). Identifiers and numbers only.
+message BakCheckpointRejected {
+  bytes checkpoint_id = 1;                      // 16 B CheckpointId, never all zero
+  bytes policy_id = 2;                          // 16 B BackupPolicyId, never all zero
+  uint64 seq = 3;                               // >= 1
+  uint32 attempt = 4;                           // >= 1
+  string code = 5;                              // a SEAM-20 code name [A-Z][A-Z0-9_]{0,63}
+}
+
+// bak.checkpoint.abandoned (S4.18 T2-1b; SEAM-24 §3.3; nv-stx3's R35 ruling): an open ticket abandoned, in the
+// transaction that records the old ticket Abandoned (T1). The same fields as BakCheckpointRejected.
+message BakCheckpointAbandoned {
+  bytes checkpoint_id = 1;                      // 16 B CheckpointId, never all zero
+  bytes policy_id = 2;                          // 16 B BackupPolicyId, never all zero
+  uint64 seq = 3;                               // >= 1
+  uint32 attempt = 4;                           // >= 1
+  string code = 5;                              // a SEAM-20 code name [A-Z][A-Z0-9_]{0,63}
 }
 
 // mgt.namespace.limits_updated (WP-D3-19 task 2; SEAM-18 owner ruling of 14 November 2026): a namespace's configured

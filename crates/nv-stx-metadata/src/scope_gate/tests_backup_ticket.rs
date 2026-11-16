@@ -1,4 +1,4 @@
-//! S4.18 T2-1b: the `BackupTicket` scope (purpose 33). One deny and one allow per rule: its own namespace's `0xB0`
+//! S4.18 T2-1b: the `BackupTicket` scope (purpose 35). One deny and one allow per rule: its own namespace's `0xB0`
 //! kinds `0x03`, `0x04` and `0x0C` read and written by insert-if-absent or compare-and-set only, `0x01` and `0x0E` read
 //! only, never another `0xB0` kind or another namespace's row; its own actor's `0x0B` rows and partition 0 inserted;
 //! no range read, delete, plain put, marker, other family or domain.

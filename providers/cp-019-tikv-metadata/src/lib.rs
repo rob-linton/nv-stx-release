@@ -60,6 +60,11 @@ pub mod tenant_create;
 /// S4.18 B4: a namespace's BackupPolicy `0xB0` kind `0x01` and its Destination `0x0E`, under the kernel-minted grant
 /// scope.
 pub mod backup_policy;
+/// S4.18 T2-1b: a checkpoint's snapshot page and recount at its barrier timestamp.
+pub mod backup_snapshot;
+/// S4.18 T2-1b: a checkpoint ticket opened (BackupReader lease, barrier, BackupState and Checkpoint `0xB0`) and
+/// abandoned.
+pub mod backup_ticket;
 /// S4.7 (WP-D3-07): a bucket's FolderSecurity `0x40` and SecurityDescriptor `0x41` records, owner-only.
 pub mod folder_admin;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
