@@ -12921,6 +12921,7 @@ fn s421_product_wiring_no_answer_no_metering_and_s3_still_served() {
             p.config_generation,
             None,
             dir,
+            true,
             OWN_FAST,
         );
         own_until("two asks", || dd.calls(double::OWN_METER_PRODUCER) >= 2).await;
@@ -12937,6 +12938,62 @@ fn s421_product_wiring_no_answer_no_metering_and_s3_still_served() {
     let asks: Vec<_> = report.meta.iter().filter(|s| s.method == 14).collect();
     assert!(asks.len() >= 2);
     assert!(asks.iter().all(|s| s.refused.is_none()), "{asks:?}");
+}
+
+/// S4.21 5b-2b, the S4.20 gate (XO, 17 November 2026; `metering.append` off, the default): the product wiring still
+/// asks method 14 and installs the answered producer, which counts the owner's HeadBucket (its cut seals one checkpoint
+/// of namespace A), but sends no method 7: the checkpoint is sealed, inspected and discarded (owner ruling B1).
+#[test]
+fn s421_product_wiring_with_append_off_counts_but_never_appends() {
+    let d = Arc::new(world());
+    d.own_answers.lock().unwrap().push(Ok(([0x5D; 16], 2)));
+    let (mut c, storage) = case("p-own-off");
+    c.inputs = c.inputs.with_meter_checkpoint();
+    let mut sc = script(&storage, &d);
+    sc.meter_checkpoint = true;
+    let dir = own_dir("off");
+    let ((status, id, appends, sealed), _, _) =
+        with_streams(&c, storage, sc, async move |client| {
+            let mut p = pipeline(directory(NAME), true, client);
+            p.metering = super::metering::own::start(
+                p.meta.clone(),
+                p.endpoints.clone(),
+                p.config_generation,
+                None,
+                dir,
+                false,
+                OWN_FAST,
+            );
+            own_until("the producer", || p.metering.get().is_some()).await;
+            let m = p.metering.get().unwrap();
+            let status = own_head(&p).await;
+            let sealed = m.cut(false, true);
+            // a flush, were one attached, runs on the runtime: give it the chance
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            (
+                status,
+                *m.producer_id().as_bytes(),
+                m.appends(),
+                sealed
+                    .iter()
+                    .map(|s| (s.namespace, s.series))
+                    .collect::<Vec<_>>(),
+            )
+        });
+    assert_eq!(status, 200);
+    assert_eq!(id, [0x5D; 16], "the answered producer");
+    assert!(!appends, "no appender with metering.append off");
+    assert_eq!(
+        sealed,
+        vec![(NamespaceId::from_bytes(A).unwrap(), 1)],
+        "the request was counted"
+    );
+    assert_eq!(
+        d.calls(double::OWN_METER_PRODUCER),
+        1,
+        "asked once, answered"
+    );
+    assert_eq!(d.calls(double::APPEND_METER_CHECKPOINT), 0, "no method 7");
 }
 
 /// S4.21 5b-2b end to end over the product wiring: method 14 refused once (not assigned yet), then answered producer
@@ -12967,6 +13024,7 @@ fn s421_product_wiring_appends_with_the_answered_producer_and_switches_on_lastin
             p.config_generation,
             None,
             dir,
+            true,
             OWN_FAST,
         );
         own_until("the first producer", || p.metering.get().is_some()).await;

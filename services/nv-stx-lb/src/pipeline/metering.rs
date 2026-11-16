@@ -5,7 +5,8 @@
 //! "sealed checkpoints inspected, not appended"; SEAM-18 §3.18). S4.20 slice 1: with `metering.append` on, an appender
 //! ([`append`]) replaces B1 and appends them through C2 `AppendMeterCheckpoint`; off (the default), B1 holds exactly as
 //! below. S4.21 5b-2b (XO ruling (d), 17 November 2026): a product build (CP-021) installs the producer storage answers
-//! to C2 `OwnMeterProducer` and always appends ([`own`]); before the answer nothing is counted (B2 below).
+//! to C2 `OwnMeterProducer` ([`own`]); before the answer nothing is counted (B2 below). It honours `metering.append`
+//! exactly as the bed's producer does (the S4.20 gate, XO, 17 November 2026: default off until the A/B).
 //!
 //! Owner rulings (SEAM-25 and SEAM-18 owner nv-stx3; recorded in the PR body, seam text owed to the docs PR):
 //! - B1: metering stays disabled and the lb has no `metering_enabled` input. The producer counts and seals but never

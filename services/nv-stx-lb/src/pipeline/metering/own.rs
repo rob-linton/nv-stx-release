@@ -18,11 +18,14 @@
 //!    [`Timing::first`] doubling to [`Timing::max`] (1 s to 30 s in the product) until it is answered.
 //!    `BIL_EVIDENCE_REJECTED` (this lb holds no ACTIVE ingress assignment yet) and every transient failure are asked
 //!    again; a storage that does not serve the method (bit 14 not negotiated, so it is never sent, or
-//!    `ERR_FEATURE_DISABLED`) ends the task with one WARN: metering is not available and the lb keeps serving;
-//! 2. builds the [`LbMetering`] of the answered `producer_id` and `producer_index` (kind `LbRelay`), attaches the
-//!    appender (C2 `AppendMeterCheckpoint`, method 7) and its period task, and installs it in the [`MeterSlot`] the
-//!    pipeline counts through;
-//! 3. watches the producer's appends: once they are refused `BIL_EVIDENCE_REJECTED` for longer than CP-019's record
+//!    `ERR_FEATURE_DISABLED`) is one session's answer (the asks rotate over the META sessions; a rolling upgrade): one
+//!    WARN, then asked again at the backoff cap, and the task never ends while the slot is open;
+//! 2. builds the [`LbMetering`] of the answered `producer_id` and `producer_index` (kind `LbRelay`) with its period
+//!    task, and installs it in the [`MeterSlot`] the pipeline counts through. The S4.20 gate (XO, 17 November 2026,
+//!    measure first): only with `metering.append` on (default off, as in the bed) is the appender (C2
+//!    `AppendMeterCheckpoint`, method 7) attached; off, its checkpoints are sealed, inspected and discarded (owner
+//!    ruling B1) and the task ends here;
+//! 3. with appends on, watches them: once they are refused `BIL_EVIDENCE_REJECTED` for longer than CP-019's record
 //!    cache window ([`LbMetering::refused_long`]; the 5b-2a review's MED: an answered id can be superseded when two
 //!    storage nodes race on the first create), it asks again, within the same backoff. A different id replaces the
 //!    producer; the same id keeps it (its appends go on being retried each cut).
@@ -117,8 +120,9 @@ impl Backoff {
 /// Why one ask failed, as the asker acts on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AskError {
-    /// Storage does not serve `OwnMeterProducer`: bit 14 `meta.meter-checkpoint` is not negotiated (never sent), or it
-    /// answered `ERR_FEATURE_DISABLED`. Metering is not available; never asked again.
+    /// The storage this ask reached does not serve `OwnMeterProducer`: bit 14 `meta.meter-checkpoint` is not negotiated
+    /// on its session (never sent), or it answered `ERR_FEATURE_DISABLED`. That session only: asked again at the
+    /// backoff cap (another storage may serve it), one WARN per process.
     Unavailable(&'static str),
     /// `BIL_EVIDENCE_REJECTED`: this lb is not assigned (yet); asked again.
     NotAssigned,
@@ -278,6 +282,8 @@ pub(crate) async fn run(
     timing: Timing,
 ) {
     let mut backoff = Backoff::new(timing);
+    // one WARN per process for a storage that does not serve method 14
+    let mut warned_unavailable = false;
     loop {
         // 1. ask until answered
         let mut attempts: u64 = 0;
@@ -289,16 +295,22 @@ pub(crate) async fn run(
             match source.ask().await {
                 Ok(a) => break a,
                 Err(AskError::Unavailable(why)) => {
-                    // SEAM-25 INV-BIL-30: no producer is installed without an answer; the lb serves on, uncounted
-                    tracing::warn!(
-                        scope = "node",
-                        producer_kind = "LbRelay",
-                        why,
-                        metering = slot.get().is_some(),
-                        "lb metering: storage does not serve OwnMeterProducer; metering is not available from it \
-                         and the lb serves without a new producer (asked no more)"
-                    );
-                    return;
+                    // SEAM-25 INV-BIL-30: no producer is installed without an answer; the lb serves on, uncounted.
+                    // The asks rotate over the META sessions, so this is one storage's answer (a rolling upgrade):
+                    // asked again at the cap, never given up while the slot is open (pilot review MED, q134)
+                    if !warned_unavailable {
+                        warned_unavailable = true;
+                        tracing::warn!(
+                            scope = "node",
+                            producer_kind = "LbRelay",
+                            why,
+                            metering = slot.get().is_some(),
+                            retry_ms = u64::try_from(timing.max.as_millis()).unwrap_or(u64::MAX),
+                            "lb metering: a storage does not serve OwnMeterProducer; asked again at the backoff cap \
+                             (another storage may serve it)"
+                        );
+                    }
+                    tokio::time::sleep(timing.max).await;
                 }
                 Err(e) => {
                     let wait = backoff.next();
@@ -386,7 +398,11 @@ pub(crate) async fn run(
                 }
             }
         }
-        // 3. watch its appends until they are refused for longer than the cache window
+        // 3. watch its appends until they are refused for longer than the cache window; a producer that does not
+        // append (the S4.20 gate: `metering.append` off) is never refused, so there is nothing to watch
+        if !slot.get().is_some_and(|m| m.appends()) {
+            return;
+        }
         loop {
             tokio::time::sleep(timing.watch).await;
             if slot.is_closed() {
@@ -411,8 +427,9 @@ pub(crate) async fn run(
 }
 
 /// The product wiring (XO ruling (d), 17 November 2026): an empty [`MeterSlot`] for the pipeline, and the asker on the
-/// current runtime over `meta`, whose producers append through `meta` (scoped by `endpoints`), keep their epoch counter
-/// in `state_dir` and read `clock`. Without a current runtime, the slot stays empty (an ERROR line).
+/// current runtime over `meta`, whose producers keep their epoch counter in `state_dir`, read `clock` and, only with
+/// `append` (`metering.append`, the S4.20 gate), append through `meta` (scoped by `endpoints`). Without a current
+/// runtime, the slot stays empty (an ERROR line).
 #[cfg(feature = "provider-cp-021")]
 pub(crate) fn start(
     meta: crate::meta::MetaClient,
@@ -420,6 +437,7 @@ pub(crate) fn start(
     config_generation: NonZeroU64,
     clock: Option<super::HeadClock>,
     state_dir: PathBuf,
+    append: bool,
     timing: Timing,
 ) -> MeterSlot {
     let slot = MeterSlot::default();
@@ -449,14 +467,17 @@ pub(crate) fn start(
             &state_dir,
             clock,
         )?);
-        // the appender before the first cut, then the period task (as the bed's `metering.append`)
-        m.attach(Arc::clone(&sink), on.clone());
+        // S4.20 gate: with `metering.append`, the appender before the first cut (as the bed's); off, owner ruling B1
+        if append {
+            m.attach(Arc::clone(&sink), on.clone());
+        }
         m.spawn_period(period)?;
         Ok(m)
     });
     tracing::info!(
         scope = "node",
         producer_kind = "LbRelay",
+        append,
         "lb metering: asking storage for this lb's producer (OwnMeterProducer); nothing is counted until it answers"
     );
     handle.spawn(run(source, slot.clone(), make, timing));

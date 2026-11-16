@@ -1829,7 +1829,7 @@ fn s421_own_meter_producer_goes_out_unscoped_on_bit_14_and_decodes() {
 }
 
 /// DENY (S4.21 5b-2b): storage did not offer bit 14, so method 14 is refused here and never sent; the asker's source
-/// reads it as "metering not available" (it asks no more).
+/// reads it as "not available on this session" (asked again at the backoff cap).
 #[cfg(feature = "provider-cp-021")]
 #[test]
 fn s421_own_meter_producer_without_bit_14_is_never_sent() {
@@ -1847,8 +1847,8 @@ fn s421_own_meter_producer_without_bit_14_is_never_sent() {
 }
 
 /// (S4.21 5b-2b) Storage's refusals reach the asker classified: `ERR_FEATURE_DISABLED` (a storage without the
-/// producer registry, the bed's) is "not available", `BIL_EVIDENCE_REJECTED` (not assigned yet) is asked again, and the
-/// client hands back the peer's code unchanged.
+/// producer registry, the bed's) is "not available on this session", `BIL_EVIDENCE_REJECTED` (not assigned yet) is
+/// asked again, and the client hands back the peer's code unchanged.
 #[cfg(feature = "provider-cp-021")]
 #[test]
 fn s421_own_meter_producer_refusals_are_classified() {

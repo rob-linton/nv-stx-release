@@ -128,6 +128,18 @@ fn maker(dir: PathBuf, sink: Arc<Sink>) -> Make {
     })
 }
 
+/// [`maker`] with `metering.append` off (the S4.20 gate's default): no appender.
+fn maker_no_append(dir: PathBuf) -> Make {
+    Box::new(move |a: &OwnMeterProducerAnswer| {
+        Ok(Arc::new(LbMetering::open_assigned(
+            a.producer_id,
+            a.producer_index,
+            &dir,
+            None,
+        )?))
+    })
+}
+
 /// One counted request (an authenticated 200 GetObject) of namespace 0x21.
 fn count_one(m: &LbMetering) {
     m.count(
@@ -265,26 +277,67 @@ fn refused_then_answered_starts_metering_with_the_answered_producer() {
     });
 }
 
-/// DENY: a storage that does not serve method 14 (bit 14 not negotiated, or `ERR_FEATURE_DISABLED`) ends the asker
-/// after one ask: no producer, nothing counted, never asked again.
+/// Pilot review MED (q134): a storage that does not serve method 14 (bit 14 not negotiated on its session, or
+/// `ERR_FEATURE_DISABLED`) is that session's answer only, since the asks rotate over the META sessions (a rolling
+/// upgrade). DENY: while every ask reaches such a storage, no producer is installed, nothing is counted, and the asker
+/// keeps asking at the backoff cap (it never ends while the slot is open). ALLOW: first ask unavailable, a later ask
+/// answered: metering starts with the answered producer.
 #[test]
-fn a_storage_without_method_14_means_no_metering_and_one_ask() {
+fn a_storage_without_method_14_is_one_sessions_answer_and_metering_starts_later() {
     crate::session::harness::rt().block_on(async {
-        let source = Source::new(
-            vec![Err(AskError::Unavailable("not negotiated"))],
-            Some(Ok(answer(0x5E, 0))),
+        // every ask unavailable: no producer, still asking, at the cap
+        let none = Source::new(
+            Vec::new(),
+            Some(Err(AskError::Unavailable("not negotiated"))),
         );
         let slot = MeterSlot::default();
         let task = tokio::spawn(run(
-            Arc::clone(&source) as Arc<dyn ProducerSource>,
+            Arc::clone(&none) as Arc<dyn ProducerSource>,
             slot.clone(),
-            maker(state_dir("unavailable"), Arc::new(Sink::default())),
+            maker(state_dir("unavail-all"), Arc::new(Sink::default())),
             FAST,
         ));
+        until("three asks", || none.asked().len() >= 3).await;
+        assert!(
+            !task.is_finished(),
+            "the asker never gives up while the slot is open"
+        );
+        assert!(slot.get().is_none(), "no producer");
+        for g in gaps(&none.asked()) {
+            assert!(g >= FAST.max, "asked again at the cap, after {g:?}");
+        }
+        // the slot closes (the orderly end): the asker ends at its next ask
+        let _ = slot.close();
         until("the asker's end", || task.is_finished()).await;
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(source.asked().len(), 1, "asked once only");
-        assert!(slot.get().is_none());
+
+        // unavailable on the first session, answered on a later one
+        let a = answer(0x5E, 2);
+        let source = Source::new(
+            vec![
+                Err(AskError::Unavailable("not negotiated")),
+                Err(AskError::Unavailable(
+                    "storage answered ERR_FEATURE_DISABLED",
+                )),
+                Ok(a),
+            ],
+            None,
+        );
+        let slot = MeterSlot::default();
+        let sink = Arc::new(Sink::default());
+        let task = tokio::spawn(run(
+            Arc::clone(&source) as Arc<dyn ProducerSource>,
+            slot.clone(),
+            maker(state_dir("unavail-then"), Arc::clone(&sink)),
+            FAST,
+        ));
+        until("the producer", || slot.get().is_some()).await;
+        assert_eq!(source.asked().len(), 3);
+        let m = slot.get().unwrap();
+        assert_eq!(m.producer_id(), a.producer_id);
+        let f = one_checkpoint(&m).await;
+        assert_eq!(f.committed, 1);
+        assert_eq!(*sink.seen.lock().unwrap(), vec![(a.producer_id, 2)]);
+        task.abort();
     });
 }
 
@@ -410,5 +463,42 @@ fn a_closed_slot_takes_no_producer() {
         let other = make(&answer(0x66, 0)).unwrap();
         assert!(slot.install(other).is_err(), "refused after close");
         assert!(Arc::ptr_eq(&slot.get().unwrap(), &m));
+    });
+}
+
+/// The S4.20 gate (XO, 17 November 2026; `metering.append` off, the default): the answered producer is installed and
+/// counts, its checkpoints are sealed and discarded (owner ruling B1), and with nothing appended there is nothing to
+/// refuse: the asker ends after the install and never asks again.
+#[test]
+fn with_append_off_the_producer_counts_and_the_asker_ends() {
+    crate::session::harness::rt().block_on(async {
+        let a = answer(0x67, 5);
+        let source = Source::new(
+            vec![Err(AskError::NotAssigned), Ok(a)],
+            Some(Ok(answer(0x68, 0))),
+        );
+        let slot = MeterSlot::default();
+        let task = tokio::spawn(run(
+            Arc::clone(&source) as Arc<dyn ProducerSource>,
+            slot.clone(),
+            maker_no_append(state_dir("off")),
+            FAST,
+        ));
+        until("the asker's end", || task.is_finished()).await;
+        let m = slot.get().expect("installed");
+        assert_eq!(m.producer_id(), a.producer_id);
+        assert!(!m.appends());
+        count_one(&m);
+        let sealed = m.cut(false, true);
+        assert_eq!(sealed.len(), 1, "counted");
+        assert!(
+            m.set()
+                .unappended(NamespaceId::from_bytes([0x21; 16]).unwrap())
+                .is_empty(),
+            "discarded unappended (B1)"
+        );
+        assert_eq!(m.flush().await, super::super::append::Flushed::default());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(source.asked().len(), 2, "never asked again");
     });
 }
