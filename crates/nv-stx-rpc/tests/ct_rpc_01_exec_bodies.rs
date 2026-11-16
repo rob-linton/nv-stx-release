@@ -312,9 +312,10 @@ fn ct_rpc_02_exec_bodies_truncated() {
     // 120 before S4.7's thirteen identity-mapping cases; 133 before S4.6 Object Lock slice 2's five bucket-target
     // cases (BucketTarget.object_lock_enabled, tag 8); 138 before S4.7 WP-D3-07's twelve folder-security cases; 150
     // before S4.7 folder ACL slice B's six PUT-pin cases (PutTarget.expected_head, tags 9/10); 156 before its seven
-    // Complete cases (CompleteTarget.expected_head, tags 7/8)
+    // Complete cases (CompleteTarget.expected_head, tags 7/8); 163 before S3 If-None-Match's three cases
+    // (PutTarget.if_none_match_any tag 11, CompleteTarget.if_none_match_any tag 9)
     assert_eq!(
-        n, 163,
+        n, 166,
         "every golden case but the two unknown-variant ones and the MAC input"
     );
 }
@@ -420,6 +421,7 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "CompleteTarget", "continued", 6),
     ("exec", "CompleteTarget", "expected_generation", 7),
     ("exec", "CompleteTarget", "expected_none", 8),
+    ("exec", "CompleteTarget", "if_none_match_any", 9),
     ("exec", "CompleteParts", "parts", 1),
     ("exec", "CompleteParts", "last", 2),
     ("exec", "CompletedPart", "part_number", 1),
@@ -529,6 +531,7 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     // S4.7 folder ACL slice B: the oneof expected_head, the folder decision's head pin (feature bit 25)
     ("exec", "PutTarget", "expected_generation", 9),
     ("exec", "PutTarget", "expected_none", 10),
+    ("exec", "PutTarget", "if_none_match_any", 11),
     ("exec", "Tag", "key", 1),
     ("exec", "Tag", "value", 2),
     ("exec", "UserMetadataEntry", "name", 1),

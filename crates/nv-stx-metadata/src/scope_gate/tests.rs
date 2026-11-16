@@ -151,6 +151,16 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
             deadline(),
         );
     }
+    // (S5.8 slice 1) the two system-level read scopes, as their product constructors build them
+    if purpose == ScopePurpose::RoleBindingRead {
+        return MetadataScope::for_test_role_binding_read(
+            nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+            deadline(),
+        );
+    }
+    if purpose == ScopePurpose::IngressGroups {
+        return MetadataScope::for_test_ingress_groups(deadline());
+    }
     let consumer = (purpose == ScopePurpose::FeedDelivery).then_some(OWN);
     MetadataScope::for_grant_test(tenant(), ns(n), purpose, consumer, deadline())
 }
@@ -1236,7 +1246,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
 }
 
 /// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
-const EVERY_PURPOSE: [ScopePurpose; 27] = [
+const EVERY_PURPOSE: [ScopePurpose; 29] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
@@ -1263,6 +1273,8 @@ const EVERY_PURPOSE: [ScopePurpose; 27] = [
     ScopePurpose::BackupPolicyAdmin,
     ScopePurpose::LimitsAdmin,
     ScopePurpose::NamespaceAuthzRead,
+    ScopePurpose::RoleBindingRead,
+    ScopePurpose::IngressGroups,
     ScopePurpose::ParityScrub,
 ];
 const fn listed(p: ScopePurpose) -> bool {
@@ -1293,6 +1305,8 @@ const fn listed(p: ScopePurpose) -> bool {
         | ScopePurpose::BackupPolicyAdmin
         | ScopePurpose::LimitsAdmin
         | ScopePurpose::NamespaceAuthzRead
+        | ScopePurpose::RoleBindingRead
+        | ScopePurpose::IngressGroups
         | ScopePurpose::ParityScrub => true,
     }
 }
@@ -1325,8 +1339,8 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
     // WP-D3-19 task 2's LimitsAdmin, which refuses both too; 21 since the S1.18 issuer: ClusterAccountLookup and
     // ClusterSessionIssue refuse both operations too; 22 since S4.21: NamespaceAuthzRead refuses both too; 24 since
     // S1.18 (C): AdminAudit and AdminAuditSeal refuse both too; 25 since S4.18 B4: BackupPolicyAdmin refuses both as
-    // well
-    assert_eq!(same, 25);
+    // well; 27 since S5.8 slice 1: RoleBindingRead and IngressGroups refuse both too
+    assert_eq!(same, 27);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
     let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
@@ -1769,3 +1783,6 @@ mod namespace_authz;
 // (S4.20 slice 1) the LbAdapter meter-append scope (purpose 2)
 #[path = "tests_lb_meter.rs"]
 mod lb_meter;
+// (S5.8 slice 1) the IngressGroups (32) and RoleBindingRead (25) scopes
+#[path = "tests_s58_reads.rs"]
+mod s58_reads;

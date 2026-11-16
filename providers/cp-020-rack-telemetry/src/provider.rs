@@ -13,8 +13,10 @@
 //!   the management session with the local nv-stx-agent, the only peer accepted there ([`ENV_AGENT_UID`]). Its
 //!   `HELLO` offers only `nv-stx.mgmt-handler.v1` ([`MGMT_FAMILY`]). S4.21: a routed `DISPATCH` for
 //!   [`RACKS_SNAPSHOT_OPERATION`] answers the scope's `nvstx.racks.snapshot.v1` ([`mgmt_handle`]), the scope taken from
-//!   the agent's target chain only, after storage's `internal.auz.evaluate` allowed it; every other management
-//!   `DISPATCH` is [`NO_METHOD_STATUS`] (the stream and sessions routes are later slices, SEAM-17 §3.20).
+//!   the agent's target chain only, after storage's `internal.auz.evaluate` allowed it; one for
+//!   [`RACKS_STREAM_OPERATION`] answers one page of the scope's ring after the body's cursor
+//!   ([`ProviderState::racks_stream_page`]), which the agent writes as SSE; every other management `DISPATCH` is
+//!   [`NO_METHOD_STATUS`] (the sessions routes are a later slice, SEAM-17 §3.20).
 //!
 //! The two uids must differ, so no one account can hold both sessions; the `mgmt` listener is required, like `nvpv`,
 //! because CP-020 declares `nv-stx.mgmt-handler.v1` (a missing one is exit 69).
@@ -359,6 +361,64 @@ impl ProviderState {
         })
     }
 
+    /// One page of the racks stream for `scope` from `cursor` at `now` (S4.21 stream; SEAM-18 §3.21 `racks-stream.v1`):
+    /// [`Baseline::resume`] after closing every interval due by `now`, as JSON the agent turns into SSE events.
+    ///
+    /// - Resumed: `{"outcome":"resumed", baseline_epoch, retained: {from_seq, to_seq}|null, entries: [{seq, cursor,
+    ///   view}], more, next_cursor}`. Each entry's `cursor` resumes AFTER it (its SSE `id:`, what a client's
+    ///   `Last-Event-ID` should be): the next entry's own seq on this page, and `next_cursor` for the last one, so a
+    ///   cursor never names an interval skipped while idle.
+    /// - Reset: `{"outcome":"reset", reason, baseline_epoch, snapshot_required: true}` (`baseline_epoch` is this
+    ///   baseline's, the epoch a new snapshot will carry).
+    pub fn racks_stream_page(
+        &mut self,
+        scope: &Scope,
+        cursor: Option<&str>,
+        now: Instant,
+    ) -> Value {
+        self.baseline.close_due(now);
+        let epoch = format!("{:016x}", self.baseline.epoch());
+        // SEAM-18 INV-TEL-27: the scope is the caller's; the cursor only resumes within it
+        match self.baseline.resume(scope, cursor) {
+            Resume::Resumed {
+                retained,
+                entries,
+                next_cursor,
+                more,
+            } => {
+                let items: Vec<Value> = entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let after = entries.get(i.saturating_add(1)).map_or_else(
+                            || next_cursor.clone(),
+                            |n| self.baseline.cursor(scope, n.seq),
+                        );
+                        json!({"seq": v.seq.to_string(), "cursor": after, "view": v.to_json()})
+                    })
+                    .collect();
+                json!({
+                    "outcome": "resumed",
+                    "baseline_epoch": epoch,
+                    "retained": retained.map(|(f, t): (u64, u64)| json!({
+                        "from_seq": f.to_string(),
+                        "to_seq": t.to_string(),
+                    })),
+                    "entries": items,
+                    "more": more,
+                    "next_cursor": next_cursor,
+                })
+            }
+            // SEAM-18 INV-TEL-26: an expired, foreign or garbled cursor is a typed reset, never a silent restart
+            Resume::Reset(reason) => json!({
+                "outcome": "reset",
+                "reason": reason.as_str(),
+                "baseline_epoch": epoch,
+                "snapshot_required": true,
+            }),
+        }
+    }
+
     fn checkpoint(&mut self, body: &[u8], now: Instant) -> HandlerResult {
         match self.baseline.ingest(body, now) {
             Ok(_) => Ok(Vec::new()),
@@ -626,10 +686,17 @@ pub const RACKS_SNAPSHOT_OPERATION: &str = "namespaces.observability.racks.read"
 /// The snapshot document's `schema` (SEAM-18 §3.21 `racks-snapshot.v1`, [PROPOSED] shape).
 pub const SNAPSHOT_SCHEMA: &str = "nvstx.racks.snapshot.v1";
 
+/// The second routed operation (S4.21 stream): `GET /v1/namespaces/{namespace_id}/observability/racks/stream`. The
+/// agent dispatches it once per tick with the cursor it holds and writes the page as SSE events
+/// ([`ProviderState::racks_stream_page`]).
+pub const RACKS_STREAM_OPERATION: &str = "namespaces.observability.racks.stream";
+
 /// Answers one management `DISPATCH` (family index 0, `nv-stx.mgmt-handler.v1`, the only family offered there):
 /// method `METHOD_ROUTE` whose body is a checked `DispatchRequest` for [`RACKS_SNAPSHOT_OPERATION`] answers the encoded
-/// 200 `DispatchResponse` of [`ProviderState::racks_snapshot`]; a route body that does not decode, or a target chain
-/// that is not exactly `[tenant, namespace]`, is [`INVALID_STATUS`]; any other method or operation
+/// 200 `DispatchResponse` of [`ProviderState::racks_snapshot`], and one for [`RACKS_STREAM_OPERATION`] that of
+/// [`ProviderState::racks_stream_page`] (its body exactly `{"cursor": "c1..." | null}`); a route body that does not
+/// decode, a stream body of any other shape, or a target chain that is not exactly `[tenant, namespace]`, is
+/// [`INVALID_STATUS`]; any other method or operation
 /// [`NO_METHOD_STATUS`]. The scope is the target chain's, which the agent builds from the matched path after storage's
 /// `internal.auz.evaluate` allowed it (S4.21): never the request's body.
 ///
@@ -648,22 +715,36 @@ pub fn mgmt_handle(
     let Ok(request) = nv_stx_mgmt_api::dispatch::decode_request(body) else {
         return Err(INVALID_STATUS);
     };
-    if request.operation != RACKS_SNAPSHOT_OPERATION {
-        return Err(NO_METHOD_STATUS);
-    }
+    let stream = match request.operation.as_str() {
+        RACKS_SNAPSHOT_OPERATION => false,
+        RACKS_STREAM_OPERATION => true,
+        _ => return Err(NO_METHOD_STATUS),
+    };
     // SEAM-18 INV-TEL-09: the scope is the host's target chain only; a body naming another scope is never read
     let Some(scope) = chain_scope(&request.target_chain) else {
         tracing::warn!(
             provider = "cp-020",
-            "racks snapshot: a target chain that is not [tenant, namespace]; refused"
+            "racks route: a target chain that is not [tenant, namespace]; refused"
         );
         return Err(INVALID_STATUS);
+    };
+    // the stream's body is exactly {"cursor": "c1..." | null}; the snapshot's body is never read
+    let cursor = if stream {
+        let Some(c) = parse_stream_body(&request.body) else {
+            return Err(INVALID_STATUS);
+        };
+        Some(c)
+    } else {
+        None
     };
     let doc = {
         let mut st = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.racks_snapshot(&scope, now)
+        match cursor {
+            Some(c) => st.racks_stream_page(&scope, c.as_deref(), now),
+            None => st.racks_snapshot(&scope, now),
+        }
     };
     let body = serde_json::to_vec(&doc).map_err(|_| "ERR_INTERNAL")?;
     Ok(prost::Message::encode_to_vec(
@@ -674,6 +755,21 @@ pub fn mgmt_handle(
             audit_ref: Vec::new(),
         },
     ))
+}
+
+/// The stream route's body: exactly the one key `cursor`, a string or `null` (`Some(None)`: from the oldest
+/// retained entry). Any other key, a missing key, another type or bytes that are not one JSON object: `None`.
+fn parse_stream_body(body: &[u8]) -> Option<Option<String>> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let obj = v.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    match obj.get("cursor")? {
+        Value::Null => Some(None),
+        Value::String(s) => Some(Some(s.clone())),
+        _ => None,
+    }
 }
 
 /// The scope of a target chain that is exactly `[Tenant, Namespace]` with non-zero IDs.

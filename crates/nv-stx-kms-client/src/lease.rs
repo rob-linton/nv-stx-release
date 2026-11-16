@@ -12,9 +12,14 @@
 use core::time::Duration;
 
 use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef};
-use nv_stx_kms_proto::lease_types::{AuthorityStamp, KeySelector};
+use nv_stx_kms_proto::lease_types::AuthorityStamp;
 use nv_stx_kms_proto::messages::working_key_len;
-use nv_stx_kms_proto::registry::{KeyOps, ReleaseMode};
+
+/// (S4.12b C2b-2) The lease-request vocabulary a consumer that links only this crate needs to build a
+/// [`LeaseRequest`] (storage's manifest-auth working-key lease).
+pub use nv_stx_kms_proto::keyref::KeyVersion;
+pub use nv_stx_kms_proto::lease_types::KeySelector;
+pub use nv_stx_kms_proto::registry::{KeyOps, ReleaseMode};
 use nv_stx_locks::MonotonicClock;
 use nv_stx_types::id::{KeyRequestId, LeaseId};
 

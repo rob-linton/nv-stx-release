@@ -306,6 +306,9 @@ pub(crate) struct Script {
     /// (S4.7 folder ACL slice B) Storage offers bit 25 `exec.put-pin`, as every storage of slice B does; off, it is an
     /// older storage that would drop a PutTarget pin as an unknown field and publish unpinned.
     pub(crate) put_pin: bool,
+    /// (S3 If-None-Match) Storage offers bit 26 `exec.put-if-none-match`; off, it is an older storage that would drop
+    /// `PutTarget.if_none_match_any` as an unknown field and overwrite.
+    pub(crate) put_if_none_match: bool,
     /// (S5.6-3a slice 1c) The `instance.id` HELLO_ACK asserts (normally [`STORAGE_INSTANCE`]).
     pub(crate) instance_id: [u8; 16],
     /// (S4.20) Storage offers feature bit 14 `meta.meter-checkpoint`, as a META host with meter ports does; off, it is
@@ -360,6 +363,7 @@ impl Script {
             delete_version: true,
             object_lock: true,
             put_pin: true,
+            put_if_none_match: true,
             instance_id: STORAGE_INSTANCE,
             meter_checkpoint: false,
         }
@@ -452,6 +456,9 @@ fn storage_hello(s: &Script) -> LocalHello {
     }
     if s.put_pin {
         supported = supported.with(Feature::EXEC_PUT_PIN);
+    }
+    if s.put_if_none_match {
+        supported = supported.with(Feature::EXEC_PUT_IF_NONE_MATCH);
     }
     if s.exec_offer {
         supported = supported.with(Feature::EXEC_COMPLETE_CONTINUATION);
