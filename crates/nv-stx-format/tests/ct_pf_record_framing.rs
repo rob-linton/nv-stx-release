@@ -405,6 +405,28 @@ fn ct_pf_12_torn_and_corrupt_records_are_never_complete() {
     }
 }
 
+/// S1.19 B5-11 (SEAM-04 §3.19 "Torn tail as absent"): `torn_record_id` reads the decoded header's `record_id` at
+/// `RECORD_ID_OFFSET` of the reference prefix, from every cut that still holds its 16 bytes, and nothing from a cut
+/// before them, a buffer without the magic, or a zero ID.
+#[test]
+fn ct_pf_12_torn_record_id_is_the_headers_record_id_while_its_bytes_are_whole() {
+    let p = valid_prefix();
+    let d = decode_record_prefix(&p.bytes, &V1Codes, DecodeOptions::default()).unwrap();
+    let id = d.header.record_id;
+    assert_ne!(id, [0; 16]);
+    assert_eq!(torn_record_id(&p.bytes), Some(id), "the whole prefix");
+    for cut in 0..p.bytes.len() {
+        let want = (cut >= RECORD_ID_OFFSET + 16).then_some(id);
+        assert_eq!(torn_record_id(&p.bytes[..cut]), want, "cut at {cut}");
+    }
+    let mut no_magic = p.bytes.clone();
+    no_magic[0] ^= 0xFF;
+    assert_eq!(torn_record_id(&no_magic), None);
+    let mut zero = p.bytes.clone();
+    zero[RECORD_ID_OFFSET..RECORD_ID_OFFSET + 16].fill(0);
+    assert_eq!(torn_record_id(&zero), None);
+}
+
 /// D36 WP-D0-15 S4a: the caller-buffer variants are the same codec. Over every record-prefix fixture (positive and
 /// negative), the `_into` decoder with a warm scratch returns exactly what `decode_record_prefix` returns, and
 /// re-encoding through a reused buffer reproduces the reference bytes.

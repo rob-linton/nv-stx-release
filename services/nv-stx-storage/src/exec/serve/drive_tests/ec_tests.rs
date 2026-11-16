@@ -5846,6 +5846,86 @@ async fn s412b_r1e_a_corrupt_parity_member_no_get_reads_is_found_by_the_scrub_an
     reads_exact(&get, &req, &body, &bed.pools, &[0, 1]).await;
 }
 
+/// S4.12b R1e-2 (XO MAJOR, 16 November 2026: the scrub read parity only, so a lost DATA member of a record no request
+/// reads stayed one member short until a second fault; MVP §11 L812).
+/// - DENY: an intact record: the reclaimer's pass scrubs its stripe and finds and queues nothing.
+/// - Then data member 1 of the 4+2 stripe is corrupt on disk, every parity member reads, and no GET touches the record.
+///   The first pass scrubs the stripe, finds member 1 unreadable and queues it with its rebuilt bytes; the next pass
+///   repairs it on its own pool in another segment under the same record ID and placement generation (SEAM-04
+///   INV-PF-20). The object then reads back exact with members 0 and 4 lost, which needs the repaired member 1.
+/// - ALLOW (a lost parity member still repairs): `s412b_r1e_a_corrupt_parity_member_no_get_reads_is_found_by_the_scrub_and_repaired`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1e2_a_lost_data_member_no_request_reads_is_found_by_the_scrub_and_repaired() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+
+    let bed = bed("r1e2-scrub");
+    let body = body();
+    let (md, req) = put(&bed, b"r1e2-scrub", &body, true).await;
+    let member = |md: &Mem, i: u32| {
+        md.rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == i))
+            .expect("the stripe's member")
+    };
+    let copy = |md: &Mem| {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let queue = Arc::new(RepairQueue::new());
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    assert!(reclaim.set_parity_coder(crate::ec::tests::test_coder()));
+    reclaim.note(&ctx(), CAP);
+    let scopes = |ctx: &nv_stx_types::context::RequestContext,
+                  cap: [u8; 16]|
+     -> Vec<(StoreScope, StoreScope)> {
+        bed.pools
+            .iter()
+            .filter_map(|p| {
+                Some((
+                    super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                    super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                ))
+            })
+            .collect()
+    };
+
+    // DENY: an intact record queues nothing
+    let intact = reclaim.run_once(&md, &*bed.set, scopes).await;
+    assert_eq!(intact.scrub_bad, 0, "an intact stripe: {intact:?}");
+    assert_eq!(intact.repaired_members, 0, "{intact:?}");
+    assert!(queue.is_empty(), "an intact record queues nothing");
+
+    let before = member(&md, 1);
+    corrupt(&bed.roots[1]);
+    let first = reclaim.run_once(&md, &*bed.set, scopes).await;
+    assert_eq!(
+        first.scrub_bad, 1,
+        "the scrub found data member 1: {first:?}"
+    );
+    assert_eq!(queue.len(), 1, "and queued it");
+    let second = reclaim.run_once(&md, &*bed.set, scopes).await;
+    assert_eq!(second.repaired_members, 1, "{second:?}");
+    assert!(queue.is_empty());
+    let after = member(&md, 1);
+    let (old, new) = (
+        decode_locator(&before.placements[0].locator).unwrap(),
+        decode_locator(&after.placements[0].locator).unwrap(),
+    );
+    assert_eq!(after.record_id, before.record_id, "the same record");
+    assert_eq!(new.pool_id, old.pool_id, "on its own pool");
+    assert_ne!(new.segment_id, old.segment_id, "in another segment");
+    assert_eq!(
+        after.placements[0].placement_generation, before.placements[0].placement_generation,
+        "the placement generation is kept"
+    );
+    let get = engine(&bed, copy(&md));
+    reads_exact(&get, &req, &body, &bed.pools, &[0, 4]).await;
+}
+
 /// S4.12b R1e (XO MAJOR M2, 16 November 2026; SEAM-04 INV-PF-06, SEAM-03 INV-MD-07). The scrub is namespace-bound.
 /// Parity member 4 is corrupt, so a scrub that reaches the stripe finds it.
 /// - DENY: the scrub under another namespace's context (same tenant), even holding the owner's READ store scopes,
