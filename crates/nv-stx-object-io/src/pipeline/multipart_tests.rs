@@ -653,6 +653,7 @@ fn complete_event(
         md,
         &CompleteRequest {
             expected_head: None,
+            if_none_match_any: false,
             ctx,
             bucket: bucket_ctx().bucket,
             key: &k,
@@ -1045,6 +1046,16 @@ fn complete_bound(
     ctx: &RequestContext,
     p: Option<&dyn VersionPolicy>,
 ) -> Result<CompleteOutcome, NvStxError> {
+    complete_bound_with(md, ctx, p, false)
+}
+
+/// [`complete_bound`] carrying S3 `If-None-Match: *` as `if_none_match_any`.
+fn complete_bound_with(
+    md: &Mem,
+    ctx: &RequestContext,
+    p: Option<&dyn VersionPolicy>,
+    if_none_match_any: bool,
+) -> Result<CompleteOutcome, NvStxError> {
     let k = key(KEY);
     let listed: Vec<ListedPart<'_>> = [(1, E1), (2, E2)]
         .iter()
@@ -1059,6 +1070,7 @@ fn complete_bound(
         md,
         &CompleteRequest {
             expected_head: None,
+            if_none_match_any,
             ctx,
             bucket: bucket_ctx().bucket,
             key: &k,
@@ -1257,6 +1269,50 @@ fn an_enabled_complete_publishes_a_versioned_version_and_keeps_the_null_one() {
     assert!(v.provider_attachment.is_empty());
     assert!(version_exists(&md, &ctx, NULL_PUT));
     assert_eq!(handoffs(&md, &ctx).len(), before);
+}
+
+/// S3 `If-None-Match: *` on CompleteMultipartUpload (`CompleteRequest.if_none_match_any`, SEAM-05 G3 after R3).
+/// ALLOW: a key with no head completes. DENY: over a current object version it is `IO_PRECONDITION_FAILED`: nothing is
+/// written and the upload stays `Initiated`. ALLOW: once a DELETE made a marker current, the same conditional Complete
+/// publishes over it (a current delete marker counts as absent, as on a PUT).
+#[test]
+fn if_none_match_any_complete_writes_only_over_an_absent_key_or_a_current_delete_marker() {
+    use crate::pipeline::delete::tests::delete_with;
+    use crate::pipeline::versioning::tests::Aws;
+    const MARKER: u8 = 0x5E;
+    let p = Aws { attachment: false };
+    let ctx = context();
+    // ALLOW: no head
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    complete_bound_with(&md, &ctx, None, true).unwrap();
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+    assert_eq!(
+        head_and_assembly(&md, &ctx).0.current,
+        vec![COMPLETE_GEN; 16]
+    );
+    // DENY: a current version
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put_bound(&md, &ctx, NULL_PUT, 0x61, None);
+    two_parts(&md, &ctx);
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    let before = rows(&md);
+    let e = complete_bound_with(&md, &ctx, Some(&p), true).unwrap_err();
+    assert_eq!(e.code(), io::IO_PRECONDITION_FAILED);
+    assert_eq!(rows(&md), before, "nothing written");
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    assert!(!version_exists(&md, &ctx, COMPLETE_GEN));
+    // ALLOW: a current delete marker is absent
+    delete_with(&md, &ctx, NULL_PUT, Some(&p), Some(MARKER)).unwrap();
+    complete_bound_with(&md, &ctx, Some(&p), true).unwrap();
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+    let (head, _) = head_and_assembly(&md, &ctx);
+    assert_eq!(head.current, vec![COMPLETE_GEN; 16]);
+    assert!(
+        version_exists(&md, &ctx, NULL_PUT),
+        "the old version stays noncurrent"
+    );
 }
 
 /// ALLOW (S4.6 slice 2b): on a Suspended bucket, Complete publishes the `null` version: it replaces the key's old null
@@ -2014,6 +2070,7 @@ fn gated_req<'a>(
 ) -> CompleteRequest<'a> {
     CompleteRequest {
         expected_head: None,
+        if_none_match_any: false,
         versioning: None,
         retention_time: None,
         ctx,
@@ -2370,6 +2427,7 @@ fn complete_req<'a>(
 ) -> CompleteRequest<'a> {
     CompleteRequest {
         expected_head: None,
+        if_none_match_any: false,
         versioning: None,
         ctx,
         bucket: bucket_ctx().bucket,
