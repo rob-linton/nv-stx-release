@@ -140,7 +140,7 @@ pub(in crate::exec) fn route_wiring_auth<'a>(
     ctx: &nv_stx_types::context::RequestContext,
     placement: u64,
     ec: bool,
-    auth: Option<Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
+    auth: Option<&'a Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
 ) -> (
     &'a DriveSet<XfsStore>,
     StoreScope,
@@ -191,7 +191,7 @@ fn ec_wiring_auth<'a>(
     h: usize,
     placement: u64,
     replicas: Option<u64>,
-    auth: Option<Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
+    auth: Option<&'a Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
 ) -> crate::exec::ec::EcWiring<'a> {
     let layout = crate::ec::parse_layout("4+2", true, bed.pools.len()).unwrap();
     let mut setup = crate::ec::setup(Some(layout), Some(crate::ec::tests::test_coder()))
@@ -454,34 +454,15 @@ async fn publish_ready(
     publish(
         &md,
         &PublishRequest {
-            tso_ordered: false,
-            ctx,
-            put: req,
-            verdict: &verdict,
             commit_id: commit,
-            manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
             receipts: ready.receipts(),
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
-            placement_generation: 1,
             chunks: &chunks,
-            audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
-            outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
-            handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
-            staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
-            versioning: None,
-            writer: None,
-            quota: None,
-            retention: Default::default(),
             ec: ready.ec(),
             copies: ready.copies(),
-            release: None,
+            ..publish_request_default(ctx, req, &verdict)
         },
     )
     .await
@@ -512,6 +493,15 @@ fn engine_bare(
     md: Mem,
     coder: Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>,
 ) -> GetEngine<Snaps> {
+    engine_on(bed, Snaps(md, None), coder)
+}
+
+/// [`engine_bare`] over the snapshot source `snaps` (S4.12b C3: one with a probe).
+fn engine_on(
+    bed: &Bed,
+    snaps: Snaps,
+    coder: Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>,
+) -> GetEngine<Snaps> {
     let slots = nv_stx_kernel::resources::buffers::HostPool::new(
         nv_stx_kernel::resources::buffers::PoolConfig {
             slots: 8,
@@ -521,7 +511,7 @@ fn engine_bare(
     )
     .unwrap();
     let engine = GetEngine::start(
-        Snaps(md),
+        snaps,
         Arc::clone(&bed.set),
         slots,
         ReadConfig {
@@ -771,6 +761,86 @@ async fn s412_a_4_2_stripe_reads_back_with_any_two_pools_lost_and_refuses_a_thir
     }
 }
 
+/// S4.12b C3: an opener a GET of unencrypted records never calls.
+struct NeverOpener;
+
+impl nv_stx_object_io::pipeline::seal::RecordOpener for NeverOpener {
+    fn open(
+        &self,
+        _: &nv_stx_types::context::RequestContext,
+        _: &nv_stx_format::record::RecordHeaderV1,
+        _: &mut [u8],
+    ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
+        panic!("an unencrypted record is never opened")
+    }
+}
+
+/// S4.12b C3 (XO check, 15 November 2026: CP-011 in every shipped build leaves an unencrypted request's path as it
+/// was). On a keyed node the GET engine holds an opener and a stripe-descriptor authenticator; an unencrypted 4+2 GET
+/// clones neither. A probe in the metadata snapshot runs on every read of the GET's plan (the stripe descriptor's
+/// included, read while the plan's stripe cache is alive) and records both strong counts: each stays at 2, this test's
+/// reference and the engine's. Never vacuous: the probe ran, and the GET reads the body back whole and degraded.
+/// The PUT half: [`crate::exec::route_put::descriptor_auth_for`] clones the host's authenticator for a sealed coded
+/// session only (DENY: an unencrypted PUT, coded or not, takes none and the count is unchanged; ALLOW: a sealed coded
+/// one takes exactly one).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c3_an_unencrypted_request_on_a_keyed_node_clones_no_opener_or_authenticator() {
+    use crate::exec::route_put::descriptor_auth_for;
+    use nv_stx_object_io::pipeline::seal::RecordOpener;
+    use nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth;
+    let auth: Arc<dyn DescriptorAuth> = Arc::new(TestDescriptorAuth);
+    let opener: Arc<dyn RecordOpener> = Arc::new(NeverOpener);
+    // PUT: the session's authenticator, by its (coded, sealed) answer
+    for (coded, sealed) in [(false, false), (true, false), (false, true)] {
+        let took = descriptor_auth_for(coded, sealed, Some(&auth));
+        assert!(took.is_none(), "coded {coded} sealed {sealed}: none taken");
+        assert_eq!(
+            Arc::strong_count(&auth),
+            1,
+            "coded {coded} sealed {sealed}: no clone"
+        );
+    }
+    let took = descriptor_auth_for(true, true, Some(&auth)).expect("a sealed coded PUT takes it");
+    assert_eq!(Arc::strong_count(&auth), 2, "exactly one clone");
+    drop(took);
+    assert!(
+        descriptor_auth_for(true, true, None).is_none(),
+        "no host authenticator: none"
+    );
+    // GET: an unencrypted 4+2 object on an engine holding both
+    let bed = bed("ec-c3-keyed");
+    let body = body();
+    let (md, req) = put(&bed, b"ec-c3-keyed", &body, true).await;
+    let seen = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+    let probe: super::SnapProbe = {
+        let (a, o, seen) = (
+            Arc::downgrade(&auth),
+            Arc::downgrade(&opener),
+            Arc::clone(&seen),
+        );
+        Arc::new(move || {
+            seen.lock()
+                .unwrap()
+                .push((a.strong_count(), o.strong_count()));
+        })
+    };
+    let engine = engine_on(&bed, Snaps(md, Some(probe)), crate::ec::tests::test_coder());
+    assert!(engine.set_descriptor_auth(Arc::clone(&auth)));
+    assert!(engine.set_record_opener(Arc::clone(&opener)));
+    reads_exact(&engine, &req, &body, &bed.pools, &[]).await;
+    reads_exact(&engine, &req, &body, &bed.pools, &[0, 4]).await;
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.len() >= 2,
+        "harness: NO DATA, the probe ran {} times",
+        seen.len()
+    );
+    assert!(
+        seen.iter().all(|&c| c == (2, 2)),
+        "an unencrypted GET cloned the opener or the authenticator: {seen:?}"
+    );
+}
+
 /// Flips one byte inside the first read window of the one record on the pool under `root` (its segment file is the
 /// only file over 1 MiB there).
 fn corrupt(root: &Root) {
@@ -863,7 +933,7 @@ fn truncate_segments(root: &Root) {
 fn engine_as_storage(bed: &Bed, md: Mem) -> GetEngine<Snaps> {
     let slots = nv_stx_kernel::resources::buffers::HostPool::new(crate::pools::GET_POOL).unwrap();
     let engine = GetEngine::start(
-        Snaps(md),
+        Snaps(md, None),
         Arc::clone(&bed.set),
         slots,
         crate::pools::GET_READ,
@@ -1094,6 +1164,7 @@ impl nv_stx_object_io::pipeline::get::HeldRead for HeldRows {
         snapshot_scope(scope, None, std::time::Instant::now()).map(|scope| Snap {
             scope,
             rows: self.0,
+            probe: None,
         })
     }
 }
@@ -1320,34 +1391,20 @@ async fn put_into_with(
     publish(
         md,
         &PublishRequest {
-            tso_ordered: false,
-            ctx: &ctx,
-            put: &req,
-            verdict: &verdict,
             commit_id: commit,
             manifest_id: ManifestId::from_bytes(id16(0x71, tag)).unwrap(),
             receipts: ready.receipts(),
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: i64::from(tag),
-            placement_generation: 1,
-            chunks: &[],
             audit_event_id: AuditEventId::from_bytes(id16(0xA3, tag)).unwrap(),
             outbox_event_id: OutboxEventId::from_bytes(id16(0x22, tag)).unwrap(),
             handoff_event_id: OutboxEventId::from_bytes(id16(0x23, tag)).unwrap(),
             staged_event_id: Some(OutboxEventId::from_bytes(id16(0x24, tag)).unwrap()),
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
             versioning,
-            writer: None,
-            quota: None,
-            retention: Default::default(),
             ec: ready.ec(),
             copies: ready.copies(),
-            release: None,
+            ..publish_request_default(&ctx, &req, &verdict)
         },
     )
     .await
@@ -1984,6 +2041,155 @@ async fn s43_compaction_after_deletes_returns_a_segments_space_and_survivors_rea
     assert!(
         bytes_after < bytes_before,
         "the pool's bytes on disk shrink: {bytes_before} -> {bytes_after}"
+    );
+    let engine = engine(&bed, md);
+    for (i, (req, _)) in objects.iter().enumerate().skip(3) {
+        reads_back(&bed, &engine, req, &bodies[i], "a surviving object").await;
+    }
+}
+
+/// S4.5 slice 2 (XO 16 November 2026, q134: no operator step): a pool held past high-water by partly-live segments
+/// after DELETEs compacts back below the mark and its capacity 503 clears. The S4.3 bed (five plain PUTs in one segment
+/// of pool 0, three DELETEd) on a capacity whose used bytes are the pool's bytes on disk and whose usable bytes put
+/// one more slot past the 80 % mark now, and back under it once one deleted body's bytes are gone. The placed
+/// allocation's next write (one interval on) is refused with the retryable `PF_NO_CAPACITY`; the reclaimer's scope
+/// still carries the compaction ops, its passes relocate the two survivors and reclaim the source segment, and the
+/// next write after a fresh reading is admitted. Oracles independent of the gate: the source segment's file and the
+/// pool's bytes on disk. Falsifier: with compaction off under the refusal (main's `gate.current().is_ok()`), nothing
+/// is relocated, the source stays and the write stays refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s45_a_pool_past_high_water_compacts_below_the_mark_and_its_503_clears() {
+    use super::super::placement::{
+        Capacity, PoolPlacement, RECHECK_INTERVAL, WriteRefusal, write_allocation,
+    };
+    use crate::exec::audit_sealer::AuditSealer;
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_object_io::pipeline::delete::DeleteRequest;
+    /// `usable` bytes, of which the pool root's bytes on disk are used.
+    struct OnDisk {
+        root: std::path::PathBuf,
+        usable: u64,
+    }
+    impl Capacity for OnDisk {
+        fn sizes(&self) -> Option<(u64, u64)> {
+            Some((self.usable, self.usable.saturating_sub(walk(&self.root))))
+        }
+    }
+    const BODY: usize = 300_000;
+    let bed = bed("s45-compact");
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let bodies: Vec<Vec<u8>> = (0..5u8)
+        .map(|i| {
+            body_of(BODY)
+                .iter()
+                .map(|b| b ^ i.wrapping_mul(0x5D))
+                .collect()
+        })
+        .collect();
+    let mut objects = Vec::new();
+    for (i, b) in bodies.iter().enumerate() {
+        let i = u8::try_from(i).unwrap();
+        let key = format!("s45-{i}");
+        objects.push(put_into(&bed, &md, key.as_bytes(), b, false, 0xC8 + i, 0x38 + i).await);
+    }
+    let ctx = ctx();
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    for (n, (req, _)) in objects.iter().take(3).enumerate() {
+        let tag = 0xD8 + u8::try_from(n).unwrap();
+        tokio::task::block_in_place(|| {
+            super::super::delete_commit(
+                &md,
+                &tokio::runtime::Handle::current(),
+                None,
+                &reclaim,
+                &sealer,
+                CAP,
+                &DeleteRequest {
+                    ctx: &ctx,
+                    bucket: req.bucket,
+                    key: &req.key,
+                    generation: req.generation,
+                    commit_id: CommitId::from_bytes(id16(0x67, tag)).unwrap(),
+                    handoff_event_id: OutboxEventId::from_bytes(id16(0x68, tag)).unwrap(),
+                    now_ns: 0,
+                    removed_event_id: None,
+                    versioning: None,
+                    marker_generation: None,
+                    bypass_governance: false,
+                    withdraw: &[],
+                    withdraw_ids: &[],
+                    withdraw_chunks: &[],
+                },
+            )
+        })
+        .expect("the DELETE commits");
+    }
+    let root = bed.roots[0].0.clone();
+    let bytes_before = walk(&root);
+    let slot = nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT.record_size;
+    let pct = u64::from(nv_stx_topology::placement::POOL_HIGH_WATER_PCT);
+    // past the mark by less than one deleted body: (used + slot) * 100 > usable * pct now, and not once a body is gone
+    let usable = (bytes_before + slot - u64::try_from(BODY).unwrap()) * 100 / pct;
+    let placement = PoolPlacement::new(
+        NodeId::from_bytes([1; 16]).unwrap(),
+        nv_stx_topology::placement::OpaquePoolRef::new([0x0b; 16]),
+        Box::new(OnDisk {
+            root: root.clone(),
+            usable,
+        }),
+    );
+    placement.refresh();
+    let s = ctx.scope();
+    let (tenant, namespace) = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    let allocations = &bed.pools[0].allocations;
+    let t1 = std::time::Instant::now() + RECHECK_INTERVAL;
+    let refused = write_allocation(allocations, Some(&placement), tenant, namespace, t1);
+    let Err(WriteRefusal::Refused(r)) = refused else {
+        panic!("harness: the pool is past high-water, yet its write was {refused:?}");
+    };
+    assert_eq!(r.code(), nv_stx_errors::pf::PF_NO_CAPACITY);
+    assert_eq!(
+        super::super::reclaim_scope(allocations, &ctx, CAP).map(|s| s.ops),
+        Some(nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS),
+        "the refused allocation still compacts"
+    );
+    let (mut relocated, mut unlinked) = (0, 0);
+    for _ in 0..4 {
+        let run = reclaim
+            .run_once(&md, &*bed.set, |ctx, cap| {
+                bed.pools
+                    .iter()
+                    .filter_map(|p| {
+                        Some((
+                            super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                            super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                        ))
+                    })
+                    .collect()
+            })
+            .await;
+        relocated += run.relocated_records;
+        unlinked += run.unlinked_segments;
+    }
+    assert_eq!((relocated, unlinked), (2, 1), "compacted under the refusal");
+    let bytes_after = walk(&root);
+    assert!(
+        bytes_before - bytes_after > u64::try_from(BODY).unwrap(),
+        "the pool's bytes on disk drop below the mark: {bytes_before} -> {bytes_after} (usable {usable})"
+    );
+    placement.refresh();
+    let cleared = write_allocation(
+        allocations,
+        Some(&placement),
+        tenant,
+        namespace,
+        t1 + RECHECK_INTERVAL,
+    );
+    assert!(
+        cleared.is_ok(),
+        "the 503 clears below the mark: {cleared:?}"
     );
     let engine = engine(&bed, md);
     for (i, (req, _)) in objects.iter().enumerate().skip(3) {
@@ -2986,34 +3192,18 @@ async fn put_copied_into(
     publish(
         md,
         &PublishRequest {
-            tso_ordered: false,
-            ctx: &ctx,
-            put: &req,
-            verdict: &verdict,
             commit_id: commit,
             manifest_id: ManifestId::from_bytes(id16(0x71, tag)).unwrap(),
             receipts: ready.receipts(),
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: i64::from(tag),
-            placement_generation: 1,
-            chunks: &[],
             audit_event_id: AuditEventId::from_bytes(id16(0xA3, tag)).unwrap(),
             outbox_event_id: OutboxEventId::from_bytes(id16(0x22, tag)).unwrap(),
             handoff_event_id: OutboxEventId::from_bytes(id16(0x23, tag)).unwrap(),
             staged_event_id: Some(OutboxEventId::from_bytes(id16(0x24, tag)).unwrap()),
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
-            versioning: None,
-            writer: None,
-            quota: None,
-            retention: Default::default(),
-            ec: None,
             copies: ready.copies(),
-            release: None,
+            ..publish_request_default(&ctx, &req, &verdict)
         },
     )
     .await
@@ -3796,7 +3986,7 @@ fn counting_engine(bed: &Bed, md: Mem) -> (GetEngine<Snaps>, Arc<CountingStore>)
     )
     .unwrap();
     let engine = GetEngine::start(
-        Snaps(md),
+        Snaps(md, None),
         Arc::clone(&store),
         slots,
         ReadConfig {
@@ -4079,9 +4269,12 @@ async fn s412b_a2_5_2_spans_chunks_at_a_scaled_record_size_and_reads_with_every_
 /// are rebuilt from members 1, 2, 3 and parity 0, read one after another (`EcStripe::data`). The range spans data members
 /// 0 and 1, so the GET streams its windows through the read stages with readahead (a one-window GET reads in place on
 /// the caller's task instead). The read of member 2 is held at the store; the GET is dropped (its task aborted, so its
-/// session's `live` is cleared); the held read is let go. DENY: no member read reaches the store after the drop (before the fix the rebuild went on to member 3 and the
-/// parity: wasted disk reads and coder work for bytes nobody reads, competing with live GETs). ALLOW: the same GET
-/// not dropped reads back exact, with the same members.
+/// session's `live` is cleared); the held read is let go. DENY: no member read whose `live` check comes after the drop
+/// reaches the store (before the fix the rebuild went on to member 3 and the parity: wasted disk reads and coder work for
+/// bytes nobody reads, competing with live GETs). A read whose check passed just BEFORE the drop is still issued after
+/// it: the check precedes the member buffer's allocation (about 100 us apart on b1, flake triage of 16 Nov:
+/// records/s412b-a3-flake), so the test lets such reads land, with member 2 still held, before it takes the drop's
+/// snapshot. ALLOW: the same GET not dropped reads back exact, with the same members.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s412b_a3_a_dropped_get_mid_rebuild_issues_no_member_read_after_the_drop() {
     let bed = bed("s412b-a3-drop");
@@ -4104,7 +4297,7 @@ async fn s412b_a3_a_dropped_get_mid_rebuild_issues_no_member_read_after_the_drop
     )
     .unwrap();
     let engine = Arc::new(GetEngine::start(
-        Snaps(md),
+        Snaps(md, None),
         Arc::clone(&store),
         slots,
         ReadConfig {
@@ -4152,6 +4345,9 @@ async fn s412b_a3_a_dropped_get_mid_rebuild_issues_no_member_read_after_the_drop
         release.add_permits(64);
         panic!("the GET's task could not be dropped while its member read was held");
     }
+    // a read whose `live` check passed before the drop is issued within ~100 us of it (flake triage, 16 Nov); with member
+    // 2 still held, let those land so they count before the drop, not after it
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let before = store.take(&[data[4]]);
     assert!(
         before.contains(&id(&data[6])),
@@ -4164,7 +4360,7 @@ async fn s412b_a3_a_dropped_get_mid_rebuild_issues_no_member_read_after_the_drop
     let after = store.take(&[data[4]]);
     assert!(
         after.is_empty(),
-        "DENY: a dropped GET's rebuild issued member reads after the drop: {:?}",
+        "DENY: a dropped GET's rebuild issued member reads it decided after the drop: {:?}",
         after.iter().map(|i| i[1]).collect::<Vec<_>>()
     );
 }
@@ -4336,34 +4532,18 @@ async fn b1_commit(
         .verdict(commit, [0x5A; 16], p.req.len, &sha)
         .unwrap();
     let staged = PublishRequest {
-        tso_ordered: false,
-        ctx: &ctx,
-        put: &p.req,
-        verdict: &verdict,
         commit_id: commit,
         manifest_id: ManifestId::from_bytes(id16(0x71, tag)).unwrap(),
         receipts: p.ready.receipts(),
-        inline: None,
         etag: b1_etag(tag),
         committed_at_ns: i64::from(tag),
-        placement_generation: 1,
-        chunks: &[],
         audit_event_id: AuditEventId::from_bytes(id16(0xA3, tag)).unwrap(),
         outbox_event_id: OutboxEventId::from_bytes(id16(0x22, tag)).unwrap(),
         handoff_event_id: OutboxEventId::from_bytes(id16(0x23, tag)).unwrap(),
         staged_event_id: None,
-        answered: false,
-        committed_event_id: None,
-        metering_event_id: None,
-        gate: None,
-        job: None,
-        versioning: None,
-        writer: None,
-        quota: None,
-        retention: Default::default(),
         ec: p.ready.ec(),
         copies: p.ready.copies(),
-        release: None,
+        ..publish_request_default(&ctx, &p.req, &verdict)
     };
     commit_part(
         md,
@@ -4401,6 +4581,7 @@ async fn b1_complete(md: &Mem, key: &[u8], n: u8, parts: &[(u16, u8)]) -> u64 {
         md,
         &CompleteRequest {
             expected_head: None,
+            if_none_match_any: false,
             ctx: &c,
             bucket: bucket(),
             key: &ObjectKey::from_wire_bytes(key).unwrap(),
@@ -5437,6 +5618,86 @@ async fn s412b_r1e_a_corrupt_parity_member_no_get_reads_is_found_by_the_scrub_an
     );
     let get = engine(&bed, copy(&md));
     reads_exact(&get, &req, &body, &bed.pools, &[0, 1]).await;
+}
+
+/// S4.12b R1e-2 (XO MAJOR, 16 November 2026: the scrub read parity only, so a lost DATA member of a record no request
+/// reads stayed one member short until a second fault; MVP §11 L812).
+/// - DENY: an intact record: the reclaimer's pass scrubs its stripe and finds and queues nothing.
+/// - Then data member 1 of the 4+2 stripe is corrupt on disk, every parity member reads, and no GET touches the record.
+///   The first pass scrubs the stripe, finds member 1 unreadable and queues it with its rebuilt bytes; the next pass
+///   repairs it on its own pool in another segment under the same record ID and placement generation (SEAM-04
+///   INV-PF-20). The object then reads back exact with members 0 and 4 lost, which needs the repaired member 1.
+/// - ALLOW (a lost parity member still repairs): `s412b_r1e_a_corrupt_parity_member_no_get_reads_is_found_by_the_scrub_and_repaired`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1e2_a_lost_data_member_no_request_reads_is_found_by_the_scrub_and_repaired() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+
+    let bed = bed("r1e2-scrub");
+    let body = body();
+    let (md, req) = put(&bed, b"r1e2-scrub", &body, true).await;
+    let member = |md: &Mem, i: u32| {
+        md.rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == i))
+            .expect("the stripe's member")
+    };
+    let copy = |md: &Mem| {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let queue = Arc::new(RepairQueue::new());
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    assert!(reclaim.set_parity_coder(crate::ec::tests::test_coder()));
+    reclaim.note(&ctx(), CAP);
+    let scopes = |ctx: &nv_stx_types::context::RequestContext,
+                  cap: [u8; 16]|
+     -> Vec<(StoreScope, StoreScope)> {
+        bed.pools
+            .iter()
+            .filter_map(|p| {
+                Some((
+                    super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                    super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                ))
+            })
+            .collect()
+    };
+
+    // DENY: an intact record queues nothing
+    let intact = reclaim.run_once(&md, &*bed.set, scopes).await;
+    assert_eq!(intact.scrub_bad, 0, "an intact stripe: {intact:?}");
+    assert_eq!(intact.repaired_members, 0, "{intact:?}");
+    assert!(queue.is_empty(), "an intact record queues nothing");
+
+    let before = member(&md, 1);
+    corrupt(&bed.roots[1]);
+    let first = reclaim.run_once(&md, &*bed.set, scopes).await;
+    assert_eq!(
+        first.scrub_bad, 1,
+        "the scrub found data member 1: {first:?}"
+    );
+    assert_eq!(queue.len(), 1, "and queued it");
+    let second = reclaim.run_once(&md, &*bed.set, scopes).await;
+    assert_eq!(second.repaired_members, 1, "{second:?}");
+    assert!(queue.is_empty());
+    let after = member(&md, 1);
+    let (old, new) = (
+        decode_locator(&before.placements[0].locator).unwrap(),
+        decode_locator(&after.placements[0].locator).unwrap(),
+    );
+    assert_eq!(after.record_id, before.record_id, "the same record");
+    assert_eq!(new.pool_id, old.pool_id, "on its own pool");
+    assert_ne!(new.segment_id, old.segment_id, "in another segment");
+    assert_eq!(
+        after.placements[0].placement_generation, before.placements[0].placement_generation,
+        "the placement generation is kept"
+    );
+    let get = engine(&bed, copy(&md));
+    reads_exact(&get, &req, &body, &bed.pools, &[0, 4]).await;
 }
 
 /// S4.12b R1e (XO MAJOR M2, 16 November 2026; SEAM-04 INV-PF-06, SEAM-03 INV-MD-07). The scrub is namespace-bound.

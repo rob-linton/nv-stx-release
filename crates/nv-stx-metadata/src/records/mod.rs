@@ -100,3 +100,6 @@ pub mod cluster_bootstrap;
 // S4.7 S1 (WP-D3-07): SEAM-14 §3.9 role bindings, administrative RoleBinding 0x06 and NamespaceRoleBinding 0x43
 // (schemas 0x0E02/0x0E01, the SEAM-03 owner's ruling of 14 November 2026).
 pub mod role_binding;
+// S5.8 slice 1: the infrastructure IngressGroup 0x0B body, SEAM-12 §3.9 `IngressGroupNet` schema 1 plus SEAM-11's
+// revision (schema 0x0340, the SEAM-03 owner nv-stx5's ruling of 15 November 2026), read only under IngressGroups.
+pub mod ingress_group;

@@ -36,8 +36,9 @@
 //!    answer carries one new WRAPPED_DEK value or status per item (never `SECRET_BODY`: no DEK leaves the KMS). Nothing
 //!    is written for it.
 //!
-//! **Material.** An `AcquireLease` grant carries none, except in mode 1 (`leased-working-key`, S4.12b C2b-1): the
-//! version's working key, unwrapped through CP-022 under its domain's KEK before the lease record commits. Pool DEKs
+//! **Material.** An `AcquireLease` grant carries none, except in mode 1 (`leased-working-key`, S4.12b C2b-1; S4.15
+//! `metadata-value` too): the version's working key, unwrapped through CP-022 under its domain's KEK before the lease
+//! record commits. Pool DEKs
 //! leave only as above; every DEK the server holds sits in a locked slot until it is copied into a wiped frame buffer.
 //! Nothing is committed through consensus and no K1 audit record is written: `audit_ref` names the entry's audit
 //! index.
@@ -68,7 +69,7 @@ use nv_stx_kms_core::policy::{
     UnwrapItem, decide_lease,
 };
 use nv_stx_kms_core::seal::unseal::UnsealedStore;
-use nv_stx_kms_core::state::records::KeyMaterialRef;
+use nv_stx_kms_core::state::records::{KeyClass, KeyMaterialRef};
 use nv_stx_kms_core::state::store::{NamespaceRoots, StoreView, WithFirstUseBep};
 use nv_stx_kms_core::state::{EntryContext, Store, StoreError, ViewContext};
 use nv_stx_kms_proto::envelope::WrappedDek;
@@ -790,6 +791,16 @@ impl Session<'_> {
         let kek_ref = working.wrapped_under.ok_or(KeyStatus::KeyUnavailable)?;
         // SEAM-22 INV-KMS-04: a working key is wrapped under its own domain's (namespace, domain, purpose) KEK
         if kek_ref.domain() != key.domain() || kek_ref.authority() != key.authority() {
+            return Err(KeyStatus::KeyUnavailable);
+        }
+        // SEAM-22 INV-KMS-03: a KEK never leaves custody; only a version of a working-key lineage whose parent is that
+        // KEK's lineage is released (S4.15 MV-a: a KEK version selected exactly in mode 1 releases nothing)
+        let lineage = view
+            .lineage(scope, key.key_id())
+            .ok()
+            .flatten()
+            .ok_or(KeyStatus::KeyUnavailable)?;
+        if lineage.class != KeyClass::WorkingKey || lineage.parent != Some(*kek_ref.key_id()) {
             return Err(KeyStatus::KeyUnavailable);
         }
         let KeyMaterialRef::Software { blob } = &working.material else {
