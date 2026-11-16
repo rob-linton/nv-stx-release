@@ -5,8 +5,9 @@
 //!   an optional `default_profile = "<name>"` and `[profiles.<name>]` tables, `<name>` matching
 //!   `[a-z0-9][a-z0-9_-]{0,31}`. Members: `authority` (`node`, `console` or `cluster`, required), `endpoint` (an https
 //!   URL, required), `ca_file` (required for `node`, refused for `console`), `pin` (`sha256:<64 lowercase hex>`, the
-//!   console's TLS anchor hash: required for `console`, refused otherwise; S7-R9) and `output` (`table` or `json`,
-//!   optional).
+//!   console's TLS anchor hash: required for `console`, refused otherwise; S7-R9), `output` (`agent`, `table`,
+//!   `json` or `raw`, optional; S2.19 slice 2: `agent` when absent) and `ssm_helper` (an absolute path to the operator
+//!   host's `ssm-secrets.py`, optional; S2.19 slice 2, the source of `--password-ssm <name>`).
 //! - Parsing is strict (S7-R1): an unknown key, member or version, a bad name or a non-https endpoint is a usage error
 //!   naming the key, never its value. The file never holds a token: a key named like a token or a secret is refused.
 //!   A missing file is no error until a profile is asked for.
@@ -80,6 +81,9 @@ pub(crate) struct Profile {
     /// The console's TLS anchor hash (`pin`), console profiles only.
     pub(crate) pin: Option<[u8; 32]>,
     pub(crate) output: Option<Output>,
+    /// S2.19 slice 2 (D3): the absolute path of the operator host's `ssm-secrets.py`, which `--password-ssm <name>`
+    /// runs as `get <name> --out -`; absent on the card, where that flag is refused.
+    pub(crate) ssm_helper: Option<PathBuf>,
 }
 
 /// The profile file.
@@ -144,7 +148,7 @@ fn parse_profile(name: &str, v: &toml::Value) -> Result<Profile, String> {
         .as_table()
         .ok_or_else(|| format!("profiles.{name} must be a table"))?;
     let (mut authority, mut endpoint, mut ca_file, mut output) = (None, None, None, None);
-    let mut pin = None;
+    let (mut pin, mut ssm_helper) = (None, None);
     for (m, val) in t {
         if secret_like(m) {
             return Err(secret_refused(&at(m)));
@@ -183,11 +187,19 @@ fn parse_profile(name: &str, v: &toml::Value) -> Result<Profile, String> {
                 })?);
             }
             "output" => {
-                output = Some(match text()? {
-                    "table" => Output::Table,
-                    "json" => Output::Json,
-                    _ => return Err(format!("{} must be table or json", at(m))),
-                });
+                output = Some(
+                    remote::output(text()?)
+                        .map_err(|_| format!("{} must be agent, table, json or raw", at(m)))?,
+                );
+            }
+            // S2.19 slice 2 (D3): the operator host's SSM helper, for `--password-ssm <name>`; a card-side profile
+            // has none, so the flag is refused there before anything is sent
+            "ssm_helper" => {
+                let p = text()?;
+                if !std::path::Path::new(p).is_absolute() {
+                    return Err(format!("{} must be an absolute path", at(m)));
+                }
+                ssm_helper = Some(PathBuf::from(p));
             }
             _ => {
                 return Err(format!(
@@ -226,6 +238,7 @@ fn parse_profile(name: &str, v: &toml::Value) -> Result<Profile, String> {
         ca_file,
         pin,
         output,
+        ssm_helper,
     })
 }
 
@@ -382,8 +395,9 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
         let slot = match a {
             "--profile" => &mut profile_flag,
             "--authority" => &mut authority_flag,
-            // WP-D1-14: `trust update`'s `--retry` is one token; the word after it is never its value
-            "--retry" => {
+            // WP-D1-14: `trust update`'s `--retry` is one token; the word after it is never its value (nor after
+            // `login`'s `--password-prompt`, S2.19 slice 2)
+            "--retry" | "--password-prompt" => {
                 rest.push(a);
                 opts.push((a, None));
                 continue;
@@ -571,6 +585,7 @@ fn remote_fallback(
                 ca_file: p.ca_file.clone(),
                 token_file,
                 output: p.output,
+                ssm_helper: p.ssm_helper.clone(),
             }
         }
     })
@@ -603,6 +618,7 @@ fn console_invocation(
                 pin: p.pin,
                 token_file,
                 output: p.output,
+                ssm_helper: p.ssm_helper.clone(),
             }
         }
     };
@@ -632,9 +648,26 @@ fn columns<const N: usize>(rows: &[[&str; N]]) -> String {
 
 /// An `output` value as the file spells it.
 fn output_text(o: Output) -> &'static str {
-    match o {
-        Output::Table => "table",
-        Output::Json => "json",
+    o.as_str()
+}
+
+impl Invocation {
+    /// The output mode the invocation resolved: the flag, else the profile's `output`, else `agent` (S2.19 D1).
+    pub(crate) fn output(&self) -> Output {
+        match self {
+            Self::Remote(r) => r.output,
+            Self::Console(c) => c.output,
+            Self::List { output, .. } | Self::Show { output, .. } => *output,
+        }
+    }
+
+    /// The same invocation printing as `o` (S2.19 slice 2: `main` runs an `agent` or `raw` invocation as `json`).
+    pub(crate) fn set_output(&mut self, o: Output) {
+        match self {
+            Self::Remote(r) => r.output = o,
+            Self::Console(c) => c.output = o,
+            Self::List { output, .. } | Self::Show { output, .. } => *output = o,
+        }
     }
 }
 
@@ -662,7 +695,7 @@ pub(crate) fn list(config: &Config, output: Output) -> String {
         })
         .collect();
     match output {
-        Output::Json => {
+        Output::Json | Output::Agent | Output::Raw => {
             let mut s = serde_json::to_string(&List { profiles: rows }).unwrap_or_default();
             s.push('\n');
             s
@@ -715,7 +748,7 @@ pub(crate) fn show(
         token_present: present,
     };
     match output {
-        Output::Json => {
+        Output::Json | Output::Agent | Output::Raw => {
             let mut s = serde_json::to_string(&v).unwrap_or_default();
             s.push('\n');
             s
