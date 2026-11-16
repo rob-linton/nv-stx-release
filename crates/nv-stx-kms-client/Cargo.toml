@@ -26,6 +26,12 @@ aws-lc-rs = { workspace = true }
 # secret); all its unsafe stays there, so this crate stays forbid(unsafe_code). L2 -> L1, downward; no `inherited-fd`
 nv-stx-secret-mem = { workspace = true }
 
+[features]
+# SEAM-15 `TestKeyProvider` rule: `working::test_provider::TestWorkingKeys`, an in-process working-key source for unit
+# tests of its consumers (S4.15 CP-019 metadata-value sealing); enabled only as a dev-dependency feature, never in a
+# release build
+test-provider = []
+
 [dev-dependencies]
 # the arena's test hooks (dev-dependency only, never a normal edge): the smaps check of the client arena's address range
 nv-stx-secret-mem = { workspace = true, features = ["test-hooks"] }
