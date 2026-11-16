@@ -1095,3 +1095,207 @@ fn s419b_an_audited_get_is_relayed_as_a_read_and_an_audited_mutation_needs_its_k
     );
     assert_eq!(*h.calls.lock().unwrap(), 1);
 }
+
+/// S6.23 M9-2: the system membership routes.
+const MEMBERSHIP: &str = "/v1/system/membership";
+
+fn membership_member() -> String {
+    format!(
+        "/v1/system/membership/members/{}",
+        nv_stx_types::id::NodeId::from_bytes([0x4E; 16]).unwrap()
+    )
+}
+
+fn system_session() -> VerifiedClusterSession {
+    let mut s = session();
+    s.principal_home = PrincipalHome::System;
+    s
+}
+
+/// The membership route `method path` as `session` sends it with `if_match`, `key` and `body`, CP-023 answering
+/// `answer` with no nested request.
+fn membership_run(
+    session: &VerifiedClusterSession,
+    method: &str,
+    path: &str,
+    if_match: Option<&str>,
+    body: &[u8],
+    answer: DispatchResponse,
+) -> (Result<Routed, Refused>, Arc<Handler>) {
+    let (row, params) = nv_stx_mgmt_api::route::resolve(method, path).unwrap();
+    let input = RouteInput {
+        row,
+        path,
+        params: &params,
+        if_match: Ok(if_match),
+        idempotency_key: Ok(Some(KEY)),
+        body,
+    };
+    let h = Arc::new(Handler {
+        nested: Vec::new(),
+        answer: Ok(answer),
+        relayed: Mutex::new(Vec::new()),
+        calls: Mutex::new(0),
+        roles: Mutex::new(Vec::new()),
+        method: dispatch::METHOD_METADATA_DISPATCH,
+    });
+    let s = Arc::new(Storage {
+        forwards: Mutex::new(Vec::new()),
+        answer: Ok(stored()),
+    });
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(session, &input, &rid()), h)
+}
+
+fn membership_outer(
+    session: &VerifiedClusterSession,
+    method: &str,
+    path: &str,
+    if_match: Option<&str>,
+    body: &[u8],
+) -> Result<DispatchRequest, Refused> {
+    let (row, params) = nv_stx_mgmt_api::route::resolve(method, path).unwrap();
+    outer_request(
+        session,
+        &RouteInput {
+            row,
+            path,
+            params: &params,
+            if_match: Ok(if_match),
+            idempotency_key: Ok(Some(KEY)),
+            body,
+        },
+        &rid(),
+        0,
+    )
+}
+
+/// R17 ALLOW: a system principal's membership GET and declare are dispatched with the chain `[Cluster(the session's
+/// cluster)]` and the system actor scope; `"r0"` is If-Match 0 on these rows only; the declare's body is the node the
+/// path names, never the client's; the declare is a keyed mutation. DENY: a declare body other than `{}`, no If-Match
+/// (428), and `"r0"` on a tenant row (it is no revision there).
+#[test]
+fn s623_m9_2_a_system_principal_targets_its_own_cluster() {
+    let sys = system_session();
+    let get = membership_outer(&sys, "GET", MEMBERSHIP, None, b"").unwrap();
+    assert_eq!(get.operation, "system.membership.get");
+    assert_eq!(get.target_chain.len(), 1);
+    assert_eq!(
+        (get.target_chain[0].kind, get.target_chain[0].id.as_slice()),
+        (ScopeKind::Cluster as i32, CLUSTER.as_slice())
+    );
+    assert!(get.body.is_empty() && get.if_match.is_none() && get.idempotency.is_none());
+    assert_eq!(
+        get.principal.as_ref().unwrap().to_domain().unwrap().home,
+        PrincipalHome::System
+    );
+    assert!(dispatch::check_request(&get).is_ok());
+
+    let path = membership_member();
+    let d = membership_outer(&sys, "PUT", &path, Some("\"r0\""), b"{}").unwrap();
+    assert_eq!(d.operation, "system.membership.members.declare");
+    assert_eq!(d.if_match, Some(0));
+    assert_eq!(d.target_chain, get.target_chain);
+    let body: serde_json::Value = serde_json::from_slice(&d.body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({ "node_id": path.rsplit('/').next().unwrap() })
+    );
+    assert!(d.idempotency.is_some());
+    assert_eq!(d.principal_state_generation, PSG);
+    assert!(dispatch::check_request(&d).is_ok());
+    let d3 = membership_outer(&sys, "PUT", &path, Some("\"r3\""), b" { } ").unwrap();
+    assert_eq!((d3.if_match, d3.body), (Some(3), d.body.clone()));
+
+    for body in [&br#"{"node_id":"nd_x"}"#[..], b"", b"[]", b"null"] {
+        assert_eq!(
+            membership_outer(&sys, "PUT", &path, Some("\"r0\""), body).unwrap_err(),
+            Refused::Code(err::ERR_MALFORMED_MESSAGE),
+            "{body:?}"
+        );
+    }
+    assert_eq!(
+        membership_outer(&sys, "PUT", &path, None, b"{}").unwrap_err(),
+        Refused::Code(err::ERR_PRECONDITION_REQUIRED)
+    );
+    assert_eq!(
+        membership_outer(
+            &sys,
+            "PUT",
+            "/v1/system/membership/members/nd_not-a-node",
+            Some("\"r0\""),
+            b"{}"
+        )
+        .unwrap_err(),
+        Refused::Code(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    let p = params();
+    assert_eq!(
+        outer_request(
+            &session(),
+            &input(&p, Ok(Some("\"r0\"")), Ok(Some(KEY)), BODY),
+            &rid(),
+            0
+        )
+        .unwrap_err(),
+        Refused::Code(err::ERR_REVISION_CONFLICT),
+        "\"r0\" is a revision on the membership rows only"
+    );
+}
+
+/// R17/R18 DENY: a tenant principal on either membership route is `AUZ_DENIED` with nothing dispatched. PIN (R17):
+/// the system-principal refusal opens for the membership rows only: a system principal on a namespace row and on a
+/// tenant row is still `AUZ_DENIED` with nothing dispatched. ALLOW: the system principal's GET is dispatched once.
+#[test]
+fn s623_m9_2_only_the_membership_rows_take_a_system_principal() {
+    let path = membership_member();
+    for (method, p, tag) in [
+        ("GET", MEMBERSHIP, None),
+        ("PUT", path.as_str(), Some("\"r0\"")),
+    ] {
+        let (r, h) = membership_run(&session(), method, p, tag, b"{}", stored());
+        assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED), "{p}");
+        assert_eq!(*h.calls.lock().unwrap(), 0, "{p}: nothing dispatched");
+    }
+    let sys = system_session();
+    let tenant_limits = format!(
+        "/v1/tenants/{}/limits",
+        TenantId::from_bytes(TENANT).unwrap()
+    );
+    for (method, p, tag) in [
+        ("PATCH", PATH, Some("\"r1\"")),
+        (
+            "GET",
+            "/v1/namespaces/ns_01h00000000000000000000035/limits",
+            None,
+        ),
+        ("GET", tenant_limits.as_str(), None),
+    ] {
+        let (r, h) = membership_run(&sys, method, p, tag, BODY, stored());
+        assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED), "{p}");
+        assert_eq!(*h.calls.lock().unwrap(), 0, "{p}: nothing dispatched");
+    }
+    let (r, h) = membership_run(&sys, "GET", MEMBERSHIP, None, b"", view());
+    assert_eq!(
+        r.unwrap(),
+        Routed::Ok(200, br#"{"etag":"\"r1\""}"#.to_vec(), Some(1))
+    );
+    assert_eq!(*h.calls.lock().unwrap(), 1);
+}
+
+/// A declare's 2xx without its audit reference is an unknown outcome reconciled by the key; with one it is relayed.
+#[test]
+fn s623_m9_2_a_declare_answer_without_its_audit_reference_is_unknown() {
+    let path = membership_member();
+    let sys = system_session();
+    let mut no_ref = stored();
+    no_ref.audit_ref.clear();
+    let (r, _) = membership_run(&sys, "PUT", &path, Some("\"r0\""), b"{}", no_ref);
+    assert!(matches!(r.unwrap_err(), Refused::Unknown(_)));
+    let (r, h) = membership_run(&sys, "PUT", &path, Some("\"r0\""), b"{}", stored());
+    assert_eq!(r.unwrap(), Routed::Ok(200, b"{}".to_vec(), Some(2)));
+    assert_eq!(*h.calls.lock().unwrap(), 1);
+}

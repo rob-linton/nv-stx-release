@@ -1038,8 +1038,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // before authentication). 9 with S4.7 slice 5's role-binding create and revoke rows, the same shape; 10 since
     // S4.21: GET N/observability/racks/snapshot, ProductDispatch(RackTelemetry), the same cluster-only shape
     // 11 since S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies (ProductDispatch(Backup), CP-005), the same
-    // expectations
-    assert_eq!(dispatch.len(), 11, "the ProductDispatch rows: {dispatch:?}");
+    // expectations; 13 since S6.23 M9-2: GET /v1/system/membership and PUT /v1/system/membership/members/{node_id}
+    // (ProductDispatch(ProductAdmin), cluster only), the same expectations
+    assert_eq!(dispatch.len(), 13, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,

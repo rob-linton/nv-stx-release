@@ -2333,6 +2333,57 @@
         "success": { "status": 200, "description": "The namespace's racks-snapshot.v1 document" },
         "problems": [401, 403, 404, 421, 500, 503]
       }
+    },
+    {
+      "operation": "system.membership.get",
+      "method": "GET",
+      "path_template": "/v1/system/membership",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:system.membership.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B18",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "MembershipView",
+      "openapi": {
+        "summary": "The cluster's storage membership (S6.23 M9-2; SEAM-11 S/membership; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.cluster_membership.get; owner rulings R17-R21 of 16 November 2026). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The target chain is the session's cluster; only a system principal dispatches (a tenant principal is 403 AUZ_DENIED with nothing sent), and CP-019 serves only an Active system principal at its session's principal state generation (interim, R18: the SEAM-14 cluster-admin role ruling is owed). The ClusterMembership record's cluster_epoch, protocol_floor and members; with no record yet, no members and etag \"r0\" (no ETag header). The ETag is \"r<record revision>\"",
+        "success": { "status": 200, "description": "The cluster's membership" },
+        "problems": [401, 403, 404, 421, 500, 503]
+      }
+    },
+    {
+      "operation": "system.membership.members.declare",
+      "method": "PUT",
+      "path_template": "/v1/system/membership/members/{node_id}",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:system.membership.members.declare" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 64 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B18",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 113,
+      "request_schema": "MembershipDeclareRequest",
+      "response_schema": "MembershipDeclared",
+      "openapi": {
+        "summary": "Declare a storage node a member of the cluster (S6.23 M9-2; SEAM-11 S/membership; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.cluster_membership.declare; owner rulings R17-R21 of 16 November 2026, R19 as amended). Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt); only a system principal dispatches, and CP-019 checks it is Active at its session's principal state generation in the write's own transaction (interim, R18). The body is {}. Idempotency-Key is required: the same key and body answer the stored outcome, whatever If-Match says; another body is 409 ERR_IDEMPOTENCY_KEY_REUSED. If-Match is required (428): \"r0\" names no record, and the first declare creates it (cluster epoch 1, protocol floor 1); a stale tag is 412 with nothing written. The node is added as declared_api; one already declared_api answers its unchanged revision (no revision bump); a node in any other state is 409 DM_ILLEGAL_TRANSITION. Each committed declare, a no-op included, appends one top.membership.changed record (action 113 membership.declare) to the infrastructure audit stream and writes its idempotency record in the same transaction; at the audit reserve's floor the declare is 503 TEL_AUDIT_RESERVE_FULL and nothing is written. Drain and remove are later",
+        "success": { "status": 200, "description": "The declared node, its state and the record's ETag" },
+        "problems": [400, 401, 403, 404, 409, 412, 413, 421, 428, 500, 501, 503]
+      }
     }
   ]
 }

@@ -1599,6 +1599,9 @@ pub enum TopMembershipStatus {
     Provisional = 1,
     /// Written at the member's return, once its pending acks are reconciled.
     Final = 2,
+    /// (S6.23 M9-2) Written by a cluster administrator's declare of the member (DeclaredApi): no release, so no release
+    /// field and no count.
+    Declared = 3,
 }
 
 /// `TopMembershipChanged` (S6.23 M6b; SEAM-11 content): a storage member's ClusterMembership entry changed by another

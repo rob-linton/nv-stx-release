@@ -79,6 +79,8 @@ enum ScopeKind {
   SCOPE_KIND_UNSPECIFIED = 0;
   SCOPE_KIND_TENANT = 1;
   SCOPE_KIND_NAMESPACE = 2;
+  // 3 (Bucket) and 4 (System) are taken on other branches (nv-stx3's R21, 16 November 2026); never reused
+  SCOPE_KIND_CLUSTER = 5;                       // S6.23 M9-2: the session's cluster (S/membership), 16-byte ClusterId
 }
 
 // An authority (SEAM-02 AuthorityScope).

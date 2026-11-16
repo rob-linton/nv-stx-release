@@ -641,7 +641,15 @@ def validate_member(name, m):
         # (uint32), never a list
         member, by, st = m.get("member", b""), m.get("released_by", b""), m.get("status", 0)
         need(id16(member), "details.member")
-        need(st in (1, 2), "details.status")
+        need(st in (1, 2, 3), "details.status")
+        if st == 3:
+            # S6.23 M9-2: 3 DECLARED, a cluster administrator's declare: no release, so no releasing member, TSO or count
+            need(m.get("cluster_epoch", 0) >= 1, "details.cluster_epoch")
+            need(by == b"", "details.released_by")
+            need(m.get("release_tso", 0) == 0, "details.release_tso")
+            need(m.get("pending_buckets", 0) == 0 and m.get("late_published", 0) == 0 and m.get("dropped", 0) == 0,
+                 "details.final_counts")
+            return
         need(id16(by) and by != member, "details.released_by")
         need(m.get("cluster_epoch", 0) >= 1, "details.cluster_epoch")
         need(m.get("release_tso", 0) >= 1, "details.release_tso")
@@ -927,6 +935,8 @@ K_MEMBERSHIP_CHANGED, MEMBERSHIP_RELEASE = 0x00060001, 111
 # S6.23 M6b-2: MGT action 112 `membership.reconcile` (the XO's register): a returning released node's FINAL record and
 # the io.object.withdrawn records of its start's reconcile (its own system actor, never a DELETE's action)
 MEMBERSHIP_RECONCILE = 112
+# S6.23 M9-2: MGT action 113 `membership.declare` (the XO's register): a cluster administrator's declare of a member
+MEMBERSHIP_DECLARE = 113
 DELETE_OBJECT = 23  # nv_stx_s3::op::S3OperationId::DeleteObject
 DELETE_COMMIT = bytes.fromhex("636d0000000000000000000000000010")
 PUT_OBJECT = 20  # nv_stx_s3::op::S3OperationId::PutObject
@@ -1249,6 +1259,15 @@ def goldens():
               source={"live": {"node_id": PEER, "service": "storage", "boot_epoch": 0}})
     ev["details"]["top_membership_changed"].update(status=2, late_published=0, dropped=3)
     g["top-membership-changed-final"] = ev
+    # S6.23 M9-2: DECLARED, a cluster administrator's PUT /v1/system/membership/members/{node_id}, written by CP-019 on
+    # storage in the declare's own transaction: the system principal as the actor, the request and its idempotency
+    # digest, action 113 membership.declare (the XO's register); no release, so no releasing member, TSO or count
+    ev = _copy(ev)
+    ev.update(event_id=eid(73), occurred_unix_ns=T0 + 73, action=MEMBERSHIP_DECLARE,
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}}, request_id=REQ, idempotency_digest=IDEM)
+    ev["details"] = {"top_membership_changed": {"member": PEER, "cluster_epoch": 1, "status": 3}}
+    g["top-membership-changed-declared"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
     ev = base(20, K_REJECTED)
     ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
@@ -2439,7 +2458,20 @@ def refusals(g):
     # carries no FINAL count and names its release in full; the releasing member is never the member
     mc, mcd = "kind-top-membership-changed", lambda e: e["details"]["top_membership_changed"]
     mutate("refuse-membership-status-zero", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=0))
-    mutate("refuse-membership-status-3", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=3))
+    # (S6.23 M9-2: 3 is DECLARED, so the first value the enum does not define is 4)
+    mutate("refuse-membership-status-4", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=4))
+    # S6.23 M9-2: a DECLARED record names no release: a releasing member, a TSO or a count is refused, as is epoch 0
+    md_, mdd = "top-membership-changed-declared", lambda e: e["details"]["top_membership_changed"]
+    mutate("refuse-membership-declared-released-by", md_, "Invalid(details.released_by)",
+           lambda e: mdd(e).update(released_by=NODE))
+    mutate("refuse-membership-declared-release-tso", md_, "Invalid(details.release_tso)",
+           lambda e: mdd(e).update(release_tso=1))
+    mutate("refuse-membership-declared-pending-buckets", md_, "Invalid(details.final_counts)",
+           lambda e: mdd(e).update(pending_buckets=1))
+    mutate("refuse-membership-declared-dropped", md_, "Invalid(details.final_counts)",
+           lambda e: mdd(e).update(dropped=1))
+    mutate("refuse-membership-declared-epoch-zero", md_, "Invalid(details.cluster_epoch)",
+           lambda e: mdd(e).update(cluster_epoch=0))
     mutate("refuse-membership-provisional-dropped", mc, "Invalid(details.final_counts)",
            lambda e: mcd(e).update(dropped=1))
     mutate("refuse-membership-provisional-late-published", mc, "Invalid(details.final_counts)",

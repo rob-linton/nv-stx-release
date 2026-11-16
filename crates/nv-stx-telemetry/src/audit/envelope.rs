@@ -943,20 +943,33 @@ fn installation_revoked_ok(r: &proto::ExtInstallationRevoked) -> Result<(), Audi
     )
 }
 
-/// `top.membership.changed` (S6.23 M6b; nv-stx3's rulings of 16 November 2026): the status is PROVISIONAL or FINAL
-/// (0 and any other value refused). Both name the release in full: its cluster epoch, its TSO and the releasing member,
-/// never the member itself (M6b-2: a FINAL is written only over its release's PROVISIONAL, whose fields it repeats). A
-/// PROVISIONAL record carries no FINAL count.
+/// `top.membership.changed` (S6.23 M6b; nv-stx3's rulings of 16 November 2026): the status is PROVISIONAL, FINAL or
+/// (S6.23 M9-2) DECLARED (0 and any other value refused). PROVISIONAL and FINAL name the release in full: its cluster
+/// epoch, its TSO and the releasing member, never the member itself (M6b-2: a FINAL is written only over its release's
+/// PROVISIONAL, whose fields it repeats). A PROVISIONAL record carries no FINAL count. A DECLARED record (a cluster
+/// administrator's declare) names the member and the record's cluster epoch only: no releasing member, TSO or count.
 fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCodecError> {
     ensure(id16(&m.member), "details.member")?;
     let status = proto::TopMembershipStatus::try_from(m.status);
     ensure(
         matches!(
             status,
-            Ok(proto::TopMembershipStatus::Provisional | proto::TopMembershipStatus::Final)
+            Ok(proto::TopMembershipStatus::Provisional
+                | proto::TopMembershipStatus::Final
+                | proto::TopMembershipStatus::Declared)
         ),
         "details.status",
     )?;
+    if status == Ok(proto::TopMembershipStatus::Declared) {
+        // SEAM-18 INV-TEL-54: (S6.23 M9-2) a declare is no release: it names the member and the record's epoch only
+        ensure(m.cluster_epoch >= 1, "details.cluster_epoch")?;
+        ensure(m.released_by.is_empty(), "details.released_by")?;
+        ensure(m.release_tso == 0, "details.release_tso")?;
+        return ensure(
+            m.pending_buckets == 0 && m.late_published == 0 && m.dropped == 0,
+            "details.final_counts",
+        );
+    }
     ensure(
         id16(&m.released_by) && m.released_by != m.member,
         "details.released_by",

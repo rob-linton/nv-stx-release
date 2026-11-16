@@ -10,6 +10,8 @@
 
 pub mod billing;
 pub mod limits;
+/// S6.23 M9-2: the cluster-membership routes' handlers (`S/membership`, GET and declare).
+pub mod membership;
 pub mod provider;
 pub mod role_bindings;
 pub mod security_profile;

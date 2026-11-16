@@ -115,11 +115,15 @@ pub const CODES: &[(u32, &str)] = &[
     // S6.23 M6b-2 (the XO's register, 16 November 2026): a released member's return, the action of its FINAL
     // top.membership.changed record and of the io.object.withdrawn records of its start's reconcile.
     (112, "membership.reconcile"),
+    // S6.23 M9-2 (granted by the XO, 16 November 2026): a cluster administrator's declare of a member, the action of
+    // its DECLARED top.membership.changed record and of the registry row system.membership.members.declare
+    (113, "membership.declare"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
 /// - 4 `package.upload`: the upload session's four routes are one audited action (SEAM-17 §3.2 table row 4).
 /// - 8 `auth.sessions.create`: completing a login challenge creates the session, the same audited action.
+/// - 113 `membership.declare` (S6.23 M9-2, XO OK, 16 November 2026): the route of CP-019's declare action.
 pub const ROUTE_FAMILIES: &[(u32, &[&str])] = &[
     (
         4,
@@ -131,6 +135,7 @@ pub const ROUTE_FAMILIES: &[(u32, &[&str])] = &[
         ],
     ),
     (8, &["auth.sessions.create", "auth.challenges.complete"]),
+    (113, &["system.membership.members.declare"]),
 ];
 
 /// Every rule `codes`, `families`, the registry's `(audit_code, operation)` rows and the constants'

@@ -23,6 +23,10 @@
 //!   last release: the PROVISIONAL's epoch, TSO, N and releaser repeated, written by the member itself, action 112
 //!   `membership.reconcile`, `late_published` 0 (option R-a) and `dropped`. Once per (member, epoch); a return with no
 //!   PROVISIONAL is refused whole (its lost release record must be seen).
+//! - **The DECLARED** (S6.23 M9-2, nv-stx3's R20; [`declare_event`]): a cluster administrator's declare
+//!   (`TikvAuthority::declare_cluster_member`) appends, in the declare's own transaction, one DECLARED record: the
+//!   system principal as the actor, action 113 `membership.declare`, no release field. A refused append refuses the
+//!   declare (`TEL_AUDIT_RESERVE_FULL`, nothing written).
 
 use nv_stx_errors::{NvStxError, err, tel};
 use nv_stx_metadata::authority::MdError;
@@ -48,6 +52,9 @@ pub const ACTION_MEMBERSHIP_RELEASE: u32 = 111;
 /// S6.23 M6b-2: SEAM-17 MGT action code 112 `membership.reconcile` (the XO's register, 16 November 2026): a returning
 /// released member's FINAL record, and the `io.object.withdrawn` records of its start's reconcile.
 pub const ACTION_MEMBERSHIP_RECONCILE: u32 = 112;
+/// S6.23 M9-2: SEAM-17 MGT action code 113 `membership.declare` (granted by the XO, 16 November 2026): a cluster
+/// administrator's declare of a member, the action of its DECLARED `top.membership.changed` record.
+pub const ACTION_MEMBERSHIP_DECLARE: u32 = 113;
 /// S6.23 M6b-2: the system actor of the reconcile's records (the node's own system principal).
 pub const RECONCILE_ACTOR: &str = ACTOR_SERVICE;
 /// The infrastructure head's reserve budget: the T2 head's (SEAM-18 §3.9 fixes the tiers, a stream only its budget).
@@ -352,6 +359,99 @@ pub fn final_event(
         tracing::error!(
             err.reason = e.reason(),
             "S6.23 M6b-2: the FINAL top.membership.changed record was refused by its codec; no rejoin"
+        );
+        NvStxError::builder(err::ERR_INTERNAL).build()
+    })
+}
+
+/// S6.23 M9-2: what the declare's caller (storage's SCC handler) mints and knows for its DECLARED record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeclareAuditIds {
+    /// The SEAM-18 `event_id` (`ids::mint::<Storage, AuditEventKind>`).
+    pub event_id: AuditEventId,
+    /// `occurred_unix_ns`, at least 1 (advisory; the order is the stream's seq).
+    pub occurred_ns: i64,
+    /// The source: this storage node.
+    pub node: [u8; 16],
+    /// This storage process's audit boot epoch (the S1 spool's boot, at least 1).
+    pub boot_epoch: u32,
+    /// The dispatch's SEAM-02 `RequestId`.
+    pub request_id: [u8; 16],
+    /// The dispatch's `actor_key_digest` (SEAM-18 `idempotency_digest`), copied verbatim; `None` leaves it unset.
+    pub idempotency_digest: Option<[u8; 32]>,
+}
+
+/// S6.23 M9-2: the encoded DECLARED `top.membership.changed` record of `actor`'s declare of `member` (nv-stx3's R20,
+/// the XO's code 113): infrastructure T2 at system scope, partition 0; source live `storage` on this node; actor the
+/// system principal; target the declared node; action 113 `membership.declare`; details the member and the record's
+/// cluster epoch, status DECLARED, no release field and no count. Written once per committed declare under a new key,
+/// a no-op included (the INV-MGT-12 `audit_ref` of the answer).
+///
+/// # Errors
+/// `ERR_INTERNAL` when the SEAM-18 codec refuses the event (a wiring fault): no declare without its record.
+pub fn declare_event(
+    member: &[u8; 16],
+    actor: &[u8; 16],
+    cluster_epoch: u64,
+    ids: &DeclareAuditIds,
+) -> Result<Vec<u8>, MdError> {
+    let ev = AuditEvent {
+        schema_version: nv_stx_telemetry::audit::SCHEMA_VERSION,
+        event_id: ids.event_id.as_bytes().to_vec(),
+        kind_code: TOP_MEMBERSHIP_CHANGED,
+        stream: Some(proto::AuditStreamRef {
+            scope: Some(system_scope()),
+            stream_kind: proto::StreamKind::T2 as i32,
+            partition: INFRA_AUDIT_PARTITION.to_be_bytes().to_vec(),
+        }),
+        occurred_unix_ns: ids.occurred_ns,
+        clock: Some(proto::ClockQualityStamp {
+            state: proto::ClockState::Unqualified as i32,
+            uncertainty_ns: None,
+            policy_generation: 0,
+        }),
+        source: Some(proto::AuditSource {
+            source: Some(Source::Live(proto::LiveSource {
+                node_id: ids.node.to_vec(),
+                service: SOURCE_SERVICE.into(),
+                boot_epoch: u64::from(ids.boot_epoch),
+                console_id: Vec::new(),
+            })),
+        }),
+        actor: Some(proto::Actor {
+            actor: Some(ActorForm::Principal(proto::PrincipalActor {
+                principal_id: actor.to_vec(),
+                ..Default::default()
+            })),
+        }),
+        target: Some(proto::AuditTarget {
+            scope: Some(system_scope()),
+            resource_kind: "node".into(),
+            resource_id: member.to_vec(),
+        }),
+        action: ACTION_MEMBERSHIP_DECLARE,
+        outcome: Some(proto::AuditOutcome {
+            outcome: Some(Outcome::Succeeded(proto::Succeeded {})),
+        }),
+        request_id: ids.request_id.to_vec(),
+        idempotency_digest: ids.idempotency_digest.map_or_else(Vec::new, |d| d.to_vec()),
+        mode: Some(proto::ModeStamp {
+            mode: Some(Mode::Production(proto::Production {})),
+        }),
+        details: Some(AuditDetails {
+            details: Some(Details::TopMembershipChanged(proto::TopMembershipChanged {
+                member: member.to_vec(),
+                cluster_epoch,
+                status: proto::TopMembershipStatus::Declared as i32,
+                ..Default::default()
+            })),
+        }),
+        ..Default::default()
+    };
+    encode(&ev).map_err(|e| {
+        tracing::error!(
+            err.reason = e.reason(),
+            "S6.23 M9-2: the DECLARED top.membership.changed record was refused by its codec; nothing is declared"
         );
         NvStxError::builder(err::ERR_INTERNAL).build()
     })

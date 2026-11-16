@@ -848,6 +848,8 @@ enum TopMembershipStatus {
   TOP_MEMBERSHIP_STATUS_UNSPECIFIED = 0;
   TOP_MEMBERSHIP_STATUS_PROVISIONAL = 1;        // written at the release: what may be lost is not known yet
   TOP_MEMBERSHIP_STATUS_FINAL = 2;              // written at the member's return, once its pending acks are reconciled
+  TOP_MEMBERSHIP_STATUS_DECLARED = 3;           // S6.23 M9-2: a cluster administrator declared the member (DeclaredApi);
+                                                // no release: released_by empty, release_tso and every count 0
 }
 
 // top.membership.changed (S6.23 M6b; SEAM-11 content, nv-stx3's SEAM-18 rulings of 16 November 2026): a storage

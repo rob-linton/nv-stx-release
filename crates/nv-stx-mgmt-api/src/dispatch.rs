@@ -357,6 +357,10 @@ pub enum ScopeKind {
     Tenant = 1,
     /// A namespace (`ns_`).
     Namespace = 2,
+    // 3 (Bucket, #2685) and 4 (System, #2675) are taken on other branches (nv-stx3's R21, 16 November 2026): the
+    // second to land takes every landed value, and none is ever reused
+    /// (S6.23 M9-2) The session's cluster (`cl_`): the `S/membership` rows' one-element chain (R17).
+    Cluster = 5,
 }
 
 /// The handler's answer, handler → host (`nvstx.mgmt.dispatch.v1.DispatchResponse`).
@@ -492,7 +496,7 @@ pub fn check_request(r: &DispatchRequest) -> Result<(), DispatchRefusal> {
     let scope_ok = |s: &ScopeRef| {
         matches!(
             ScopeKind::try_from(s.kind),
-            Ok(ScopeKind::Tenant | ScopeKind::Namespace)
+            Ok(ScopeKind::Tenant | ScopeKind::Namespace | ScopeKind::Cluster)
         ) && id_ok(&s.id)
     };
     if r.target_chain.len() > MAX_TARGET_CHAIN || !r.target_chain.iter().all(scope_ok) {
@@ -823,6 +827,48 @@ pub fn check_route_audit(
     if scope.kind != TelScope::Namespace as i32
         || scope.tenant_id.as_slice() != tenant
         || scope.namespace_id.as_slice() != namespace
+    {
+        return Err(AuditRefusal::Scope);
+    }
+    Ok(())
+}
+
+/// (S6.23 M9-2; nv-stx3's R20, 16 November 2026) The INV-MGT-12 check of a system-scope cluster route's committed 2xx
+/// (`S/membership`): the answer carries a SEAM-18 `AuditRef` of tier T2 at a head position (seq at least 1) whose
+/// stream is the infrastructure stream: system scope, partition 0. CP-019 appends that record in the change's own
+/// transaction, so any other answer is `ERR_OUTCOME_UNKNOWN`, never the 2xx. A non-2xx answer is not checked.
+///
+/// # Errors
+/// The first rule broken.
+pub fn check_system_audit(r: &DispatchResponse) -> Result<(), AuditRefusal> {
+    use nv_stx_telemetry::audit::proto::{
+        AuditRef, ScopeKind as TelScope, StreamKind, audit_ref::Position,
+    };
+    if !(200..300).contains(&r.status) {
+        return Ok(());
+    }
+    if r.audit_ref.is_empty() {
+        return Err(AuditRefusal::Missing);
+    }
+    if r.audit_ref.len() > MAX_AUDIT_REF_BYTES {
+        return Err(AuditRefusal::Malformed);
+    }
+    let a = AuditRef::decode(r.audit_ref.as_slice()).map_err(|_| AuditRefusal::Malformed)?;
+    let (Some(stream), true, Some(position)) = (&a.stream, id_ok(&a.event_id), &a.position) else {
+        return Err(AuditRefusal::Malformed);
+    };
+    if stream.stream_kind != StreamKind::T2 as i32
+        || !matches!(position, Position::Head(h) if h.seq >= 1)
+    {
+        return Err(AuditRefusal::Tier);
+    }
+    let Some(scope) = &stream.scope else {
+        return Err(AuditRefusal::Malformed);
+    };
+    if scope.kind != TelScope::System as i32
+        || !scope.tenant_id.is_empty()
+        || !scope.namespace_id.is_empty()
+        || stream.partition.as_slice() != [0, 0]
     {
         return Err(AuditRefusal::Scope);
     }

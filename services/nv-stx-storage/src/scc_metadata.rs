@@ -123,6 +123,17 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             limits::OP_TENANT_USAGE_GET,
         ),
+        // S6.23 M9-2 (nv-stx3's rulings R17-R21, 16 November 2026): the cluster membership read and a node's declare
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            membership::OP_MEMBERSHIP_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            membership::OP_MEMBERSHIP_DECLARE,
+        ),
     ];
     const HOST: &[&str] = &[];
     match origin {
@@ -1343,6 +1354,8 @@ impl MetadataHandler for ProductHandler {
             limits::OP_NAMESPACE_LIMITS_UPDATE => self.limits_update(&id, request),
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
             limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
+            membership::OP_MEMBERSHIP_GET => self.membership_get(&id, request),
+            membership::OP_MEMBERSHIP_DECLARE => self.membership_declare(&id, request),
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_SESSION_RESOLVE => {
                 crate::scc_session::answer(self, origin, &id, request)
@@ -1453,6 +1466,8 @@ pub(crate) mod backup_policy;
 mod role_binding;
 // WP-D3-19 task 2: the tenant and namespace limits operations
 mod limits;
+// S6.23 M9-2: the cluster membership read and declare
+mod membership;
 
 #[cfg(test)]
 mod tests;

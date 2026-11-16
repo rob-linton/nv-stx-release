@@ -14,6 +14,10 @@
 //! - **Release** ([`check_release`], S6.23 M6a, design rev 2 §3 M6 "Permanent failure"): the one non-own transition, run
 //!   only by CP-019's release path (`release_member`): another member's entry becomes Fenced and the cluster epoch
 //!   goes up by one, nothing else changes. Removed of another node comes later (the management API).
+//! - **Declare** ([`declared_record`], [`check_admin_change`], S6.23 M9-2): a cluster administrator's
+//!   `PUT /v1/system/membership/members/{node_id}`, run only by CP-019's `declare_cluster_member`, adds the node as
+//!   [`MemberState::DeclaredApi`] (creating the record when there is none); no other entry and no cluster-wide field
+//!   moves.
 //!
 //! Access: CP-019's `cluster_membership` / `put_cluster_membership`. The body has no `Record` impl, so
 //! no tenant or namespace scope reaches the family. Encoding and decoding go through [`encode_cluster_membership`] /
@@ -439,6 +443,102 @@ pub fn check_release(
     Ok(())
 }
 
+/// S6.23 M9-2: what a management declare of `node` does to `old` (`None`: no record yet).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeclareStep {
+    /// The record to write: `old` with `node` appended as [`MemberState::DeclaredApi`], or, with no record, a new one
+    /// (cluster epoch 1, protocol floor 1, not created on empty) holding only `node`.
+    Write(ClusterMembership),
+    /// `node` is already DeclaredApi: nothing changes.
+    Unchanged,
+    /// `node` has an entry in this other state: declaring it would move that entry, which is refused.
+    OtherState(MemberState),
+}
+
+impl Member {
+    /// A DeclaredApi entry for `node` (the management API's form: never ran, no generation, no protocol).
+    #[must_use]
+    pub fn declared_api(node: [u8; 16]) -> Self {
+        Self {
+            state: MemberState::DeclaredApi as i32,
+            ..Self::seeded(node)
+        }
+    }
+}
+
+/// S6.23 M9-2 (pure): the declare of `node` over `old` ([`DeclareStep`]). The cluster epoch is unchanged: a
+/// DeclaredApi member never ran, so it changes no allocation eligibility (M8).
+#[must_use]
+pub fn declared_record(old: Option<&ClusterMembership>, node: &[u8; 16]) -> DeclareStep {
+    let Some(old) = old else {
+        return DeclareStep::Write(ClusterMembership {
+            cluster_epoch: 1,
+            protocol_floor: 1,
+            created_on_empty: false,
+            members: vec![Member::declared_api(*node)],
+        });
+    };
+    match old.member(node).map(Member::member_state) {
+        Some(MemberState::DeclaredApi) => DeclareStep::Unchanged,
+        Some(s) => DeclareStep::OtherState(s),
+        None => {
+            let mut next = old.clone();
+            next.members.push(Member::declared_api(*node));
+            DeclareStep::Write(next)
+        }
+    }
+}
+
+/// S6.23 M9-2, M8's management rule (security): whether a cluster administrator may replace `old` (`None`: the record
+/// is created) with `new`. CP-019's declare runs it inside its pessimistic transaction, on the stored record it read
+/// locked. The management API may only add DeclaredApi entries (drain and remove come later):
+///
+/// - Creation: cluster epoch 1, protocol floor 1, not created on empty, and every member DeclaredApi.
+/// - Update: `cluster_epoch`, `protocol_floor` and `created_on_empty` unchanged; every entry of `old` present in `new`
+///   and byte-equal (no other entry's state or generation moves); every added entry DeclaredApi.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` naming the rule broken (nothing is written).
+pub fn check_admin_change(
+    old: Option<&ClusterMembership>,
+    new: &ClusterMembership,
+) -> Result<(), MdCodecError> {
+    let deny = MdCodecError::ScopeViolation;
+    let declared_api = |m: &Member| {
+        m.member_state() == MemberState::DeclaredApi
+            && m.instance_generation == 0
+            && m.protocol == 0
+            && m.fenced_at_generation == 0
+    };
+    let Some(old) = old else {
+        if new.cluster_epoch != 1 || new.protocol_floor != 1 || new.created_on_empty {
+            return Err(deny("a record created with other cluster-wide fields"));
+        }
+        if !new.members.iter().all(declared_api) {
+            return Err(deny("a record created with a member not DeclaredApi"));
+        }
+        return Ok(());
+    };
+    if old.cluster_epoch != new.cluster_epoch
+        || old.protocol_floor != new.protocol_floor
+        || old.created_on_empty != new.created_on_empty
+    {
+        return Err(deny("a cluster-wide field changed"));
+    }
+    let (before, after) = (by_node(old), by_node(new));
+    for (node, m) in &before {
+        if after.get(node) != Some(m) {
+            return Err(deny("another member's entry changed or removed"));
+        }
+    }
+    for (node, m) in &after {
+        if !before.contains_key(node) && !declared_api(m) {
+            return Err(deny("a member added in a state other than DeclaredApi"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
@@ -784,5 +884,139 @@ mod tests {
         }
         // DENY: the release form through the own-entry rule
         assert!(denied(Some(&old), &ok, X));
+    }
+
+    /// S6.23 M9-2 ALLOW: with no record, a declare creates one (epoch 1, floor 1, not created on empty) holding only
+    /// the node as DeclaredApi; over a record it appends the node and nothing else moves; a node already DeclaredApi is
+    /// `Unchanged`; one in any other state is `OtherState`. Every `Write` passes [`check_admin_change`] and the body
+    /// rules.
+    #[test]
+    fn s623_m9_2_a_declare_adds_one_declared_api_entry() {
+        let DeclareStep::Write(created) = declared_record(None, &Z) else {
+            panic!("no record: a write")
+        };
+        assert_eq!(
+            created,
+            ClusterMembership {
+                cluster_epoch: 1,
+                protocol_floor: 1,
+                created_on_empty: false,
+                members: vec![Member::declared_api(Z)],
+            }
+        );
+        check_admin_change(None, &created).unwrap();
+        created.check().unwrap();
+        let old = ClusterMembership {
+            cluster_epoch: 3,
+            protocol_floor: 1,
+            created_on_empty: true,
+            members: vec![joining(X, 1), Member::seeded(Y)],
+        };
+        let DeclareStep::Write(next) = declared_record(Some(&old), &Z) else {
+            panic!("an absent node: a write")
+        };
+        assert_eq!(next.members.len(), 3);
+        assert_eq!(&next.members[..2], &old.members[..]);
+        assert_eq!(next.members[2], Member::declared_api(Z));
+        assert_eq!(
+            (
+                next.cluster_epoch,
+                next.protocol_floor,
+                next.created_on_empty
+            ),
+            (3, 1, true)
+        );
+        check_admin_change(Some(&old), &next).unwrap();
+        assert_eq!(declared_record(Some(&next), &Z), DeclareStep::Unchanged);
+        assert_eq!(
+            declared_record(Some(&old), &X),
+            DeclareStep::OtherState(MemberState::Joining)
+        );
+        assert_eq!(
+            declared_record(Some(&old), &Y),
+            DeclareStep::OtherState(MemberState::DeclaredSeeded)
+        );
+    }
+
+    /// S6.23 M9-2 DENY (security): the management rule refuses a change to another entry's state or generation, an
+    /// entry's removal, a cluster-wide field's change, an added entry that is not DeclaredApi (or carries a generation),
+    /// and a created record with other cluster-wide fields or a non-DeclaredApi member. A node writing DeclaredApi on its
+    /// own entry is refused by the own-entry rule (DeclaredApi is not an own state, M8).
+    #[test]
+    fn s623_m9_2_the_admin_rule_adds_declared_api_entries_only() {
+        let admin_denied = |old: Option<&ClusterMembership>, new: &ClusterMembership| {
+            matches!(
+                check_admin_change(old, new),
+                Err(MdCodecError::ScopeViolation(_))
+            )
+        };
+        let old = ClusterMembership {
+            cluster_epoch: 3,
+            protocol_floor: 1,
+            created_on_empty: false,
+            members: vec![joining(X, 2), joining(Y, 4)],
+        };
+        let mut other_state = old.clone();
+        other_state.members[1].state = MemberState::Fenced as i32;
+        let mut other_generation = old.clone();
+        other_generation.members[0].instance_generation = 3;
+        let mut removed = old.clone();
+        removed.members.pop();
+        let mut epoch = old.clone();
+        epoch.cluster_epoch = 4;
+        let mut floor = old.clone();
+        floor.protocol_floor = 2;
+        let mut empty = old.clone();
+        empty.created_on_empty = true;
+        let mut added_joining = old.clone();
+        added_joining.members.push(joining(Z, 1));
+        let mut added_seeded = old.clone();
+        added_seeded.members.push(Member::seeded(Z));
+        let mut added_with_generation = old.clone();
+        added_with_generation.members.push(Member {
+            instance_generation: 1,
+            ..Member::declared_api(Z)
+        });
+        for (what, new) in [
+            ("another entry's state", &other_state),
+            ("another entry's generation", &other_generation),
+            ("an entry removed", &removed),
+            ("the cluster epoch", &epoch),
+            ("the protocol floor", &floor),
+            ("created_on_empty", &empty),
+            ("an added Joining entry", &added_joining),
+            ("an added Declared-seeded entry", &added_seeded),
+            ("an added entry with a generation", &added_with_generation),
+        ] {
+            assert!(admin_denied(Some(&old), new), "{what}");
+        }
+        let created = |epoch: u64, floor: u32, on_empty: bool, m: Member| ClusterMembership {
+            cluster_epoch: epoch,
+            protocol_floor: floor,
+            created_on_empty: on_empty,
+            members: vec![m],
+        };
+        for (what, new) in [
+            ("epoch 2", created(2, 1, false, Member::declared_api(Z))),
+            ("floor 2", created(1, 2, false, Member::declared_api(Z))),
+            (
+                "created on empty",
+                created(1, 1, true, Member::declared_api(Z)),
+            ),
+            ("a seeded member", created(1, 1, false, Member::seeded(Z))),
+        ] {
+            assert!(admin_denied(None, &new), "creation with {what}");
+        }
+        // PRESERVE: the one admitted shape
+        let mut ok = old.clone();
+        ok.members.push(Member::declared_api(Z));
+        assert!(check_admin_change(Some(&old), &ok).is_ok());
+        // DENY: a node declaring itself DeclaredApi through its own-entry write (M8: not an own state)
+        assert!(denied(Some(&old), &ok, Z));
+        assert!(denied(
+            None,
+            &created(1, 1, false, Member::declared_api(Z)),
+            Z
+        ));
     }
 }

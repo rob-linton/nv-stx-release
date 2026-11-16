@@ -5142,6 +5142,11 @@ impl crate::bucket_admin::BucketAdminTxn for TikvTxn<'_> {
     }
 }
 
+/// S6.23 M9-2: the cluster-membership management route's CP-019 half (`S/membership` GET and declare), a child module
+/// so its pessimistic transaction runs on this authority's own client.
+#[path = "membership_declare.rs"]
+pub mod membership_declare;
+
 #[cfg(test)]
 #[path = "authority_tests.rs"]
 mod tests;
