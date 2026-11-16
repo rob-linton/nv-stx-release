@@ -1111,8 +1111,9 @@ pub(crate) struct DecideParts<'a> {
     pub(crate) restriction: Option<&'a CredentialRestrictionView>,
     /// (S4.6 slice 3a) The request names a version (`versionId`): a GET or HEAD of it is `s3:GetObjectVersion`.
     pub(crate) version_selected: bool,
-    /// (S4.6 Object Lock slice 2) A PutObjectRetention carrying `x-amz-bypass-governance-retention: true`, as CP-021
-    /// read it once (`retention::bypass_governance`); false for every other request.
+    /// (S4.6 Object Lock slice 2) A PutObjectRetention, or (S4.6) a DELETE naming a version, carrying
+    /// `x-amz-bypass-governance-retention: true`, as CP-021 read it once (`retention::bypass_governance`); false for
+    /// every other request.
     pub(crate) bypass_requested: bool,
     /// (S4.7) A GetObject's or HeadObject's Windows-layer inputs; `None` for every other request (no layer applies).
     pub(crate) windows: Option<WindowsInputs<'a>>,
@@ -1436,19 +1437,22 @@ pub(crate) fn decide(
     let accepted =
         accept_decision(&input, accept_guards, &target, &action, accept_of).map_err(accept_code)?;
     // S4.6 Object Lock slice 2 (the SEAM-14 owner's Q2 conditions): the bypass is a second decision, only when asked
-    let bypass_governance =
-        if parts.bypass_requested && parts.op == S3OperationId::PutObjectRetention {
-            governance_bypass_allowed(
-                evaluator.as_ref(),
-                parts.restriction,
-                &input,
-                &req,
-                &snap,
-                &decision,
-            )
-        } else {
-            None
-        };
+    // (S4.6, SEAM-06 §3.14.2) and for a DELETE naming a version, the same helper on the same snapshot (condition 6)
+    let bypass_governance = if parts.bypass_requested
+        && (parts.op == S3OperationId::PutObjectRetention
+            || (parts.op == S3OperationId::DeleteObject && parts.version_selected))
+    {
+        governance_bypass_allowed(
+            evaluator.as_ref(),
+            parts.restriction,
+            &input,
+            &req,
+            &snap,
+            &decision,
+        )
+    } else {
+        None
+    };
     Ok(Decided {
         bypass_governance,
         accepted,

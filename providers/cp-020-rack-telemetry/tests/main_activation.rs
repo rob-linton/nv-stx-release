@@ -130,7 +130,9 @@ fn fail(mut child: Child, what: String) -> ! {
     );
 }
 
-/// The agent's session on `mgmt`: the exclusive handshake, one dispatch answered `ERR_FEATURE_PLANNED`, shutdown.
+/// The agent's session on `mgmt`: the exclusive handshake; a method CP-020 does not serve answered
+/// `ERR_FEATURE_PLANNED`, a route body that does not decode `ERR_MALFORMED_MESSAGE`, and (S4.21) the routed racks
+/// snapshot answered 200 from the process's own baseline, which `main` shares between its two sessions; shutdown.
 fn agent_session(path: &Path, uid: u32, child: Child) -> Child {
     // SEAM-16 INV-EXT-80: an account check needs a stream dialled with SO_PASSCRED
     let dialled = HostSession::dial(path).expect("connect mgmt.sock");
@@ -145,9 +147,40 @@ fn agent_session(path: &Path, uid: u32, child: Child) -> Child {
     assert!(s.accepts(0), "the mgmt family is negotiated");
     let ids = DispatchIds::new(ReconcileRef::Operation { operation_id: 3 }, [0x3C; 32]).unwrap();
     let reply = s
-        .dispatch(0, 1, b"{}", Duration::from_secs(5), &ids)
+        .dispatch(0, 2, b"{}", Duration::from_secs(5), &ids)
         .expect("dispatch");
     assert_eq!(reply.status, "ERR_FEATURE_PLANNED");
+    let reply = s
+        .dispatch(0, 1, b"{}", Duration::from_secs(5), &ids)
+        .expect("dispatch");
+    assert_eq!(reply.status, "ERR_MALFORMED_MESSAGE");
+    // S4.21: the routed snapshot of one namespace
+    use nv_stx_mgmt_api::dispatch::{DispatchRequest, ScopeKind, ScopeRef};
+    let route = prost::Message::encode_to_vec(&DispatchRequest {
+        request_id: vec![0x16; 16],
+        operation: "namespaces.observability.racks.read".to_owned(),
+        target_chain: vec![
+            ScopeRef {
+                kind: ScopeKind::Tenant as i32,
+                id: vec![0x02; 16],
+            },
+            ScopeRef {
+                kind: ScopeKind::Namespace as i32,
+                id: vec![0x0b; 16],
+            },
+        ],
+        deadline_unix_ms: nv_stx_mgmt_api::dispatch::DEADLINE_NO_WALL_CLOCK,
+        ..Default::default()
+    });
+    let reply = s
+        .dispatch(0, 1, &route, Duration::from_secs(5), &ids)
+        .expect("dispatch");
+    assert_eq!(reply.status, "", "the routed snapshot is served");
+    let answer =
+        nv_stx_mgmt_api::dispatch::decode_response(&reply.body).expect("a DispatchResponse");
+    assert_eq!(answer.status, 200);
+    let doc: serde_json::Value = serde_json::from_slice(&answer.body).expect("JSON");
+    assert_eq!(doc["schema"], "nvstx.racks.snapshot.v1");
     s.shutdown(Duration::from_secs(5)).expect("shutdown");
     child
 }

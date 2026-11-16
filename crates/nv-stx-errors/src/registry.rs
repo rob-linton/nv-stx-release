@@ -468,7 +468,8 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/pf/codes.v1.json"),
                 "PF_",
                 0x04,
-                13,
+                // the 13 rows of the SEAM-04 §6 table, and PF_REPAIR_NOT_NEEDED (S4.12b R1-S, ordinal 14)
+                14,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/dep/codes.v1.json"),
@@ -522,9 +523,9 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/adm/codes.v1.json"),
                 "ADM_",
                 0x15,
-                // ordinals 6 and 8, (SEAM-21 slice 1, bucket limits) 14, 15 and 19, and (slice 2, quota
-                // enforcement) 1 and 12
-                7,
+                // ordinals 6 and 8, (SEAM-21 slice 1, bucket limits) 14, 15 and 19, (slice 2, quota
+                // enforcement) 1 and 12, and (WP-D3-19, tenant/namespace limits) 3
+                8,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/con/codes.v1.json"),

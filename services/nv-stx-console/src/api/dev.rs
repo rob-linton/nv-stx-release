@@ -55,10 +55,18 @@
 //!   `con.dev_session.fault` audit record (audit codes 91 and 92: ds, seq, failpoint and card, never a payload) are
 //!   durable before the request goes out. Needs the session's `faults` operation. A production console serves none of
 //!   these (the `pdk` role check below).
+//! - `POST /dev/v1/sessions/{ds}/deployments`, `GET …/deployments`, `GET …/deployments/{dj}` (console session;
+//!   [`create_deployment`]; S2.6, WP-D1-06 task 6 slice 1): SEAM-17 §3.18.5 `D/deployments` for `artifact_kind` `core`
+//!   only (another kind is `ERR_UNSUPPORTED`, nothing recorded). A deployment is the ordinary `S/deployment-jobs`
+//!   `core_upgrade` job of the artifact on one of the session's pinned cards (another card is `CON_TARGET_MISMATCH`),
+//!   built and recorded by the same rules with its `con.job.created` record, under the request's `Idempotency-Key`
+//!   (scoped to the session), and linked to the session: its ID is the job's `dj_…`, and only this session's list and
+//!   item show it. Needs the session's `deployments` operation. Activation is the job's own `/v1/system/upgrades` plan
+//!   and start; nothing here changes the card's mode or epoch.
 //!
 //! Operations (SEAM-17 §3.18.5 "permitted_operations"): creating a build needs `builds`, recording an artifact needs
-//! `artifacts` and submitting a run needs `runs` in the session's list (else `CON_ACTION_NOT_DELEGATED`); every write
-//! needs a live session.
+//! `artifacts`, submitting a run needs `runs` and creating a deployment needs `deployments` in the session's list (else
+//! `CON_ACTION_NOT_DELEGATED`); every write needs a live session.
 //!
 //! - `POST /dev/v1/sessions/{ds}/start` (WP-D1-01 T6b; nv-stx3's rulings, 8 November 2026): the caller must own
 //!   the session (another administrator's, a dead or an unknown one is the concealed 404). A `created` session pins,
@@ -84,7 +92,10 @@
 //!   ready) from the registry and the card's live HELLO.
 //! - `POST /dev/v1/sessions/{ds}/reset` and `…/reseed` ([`reset_workspace`], WP-D1-04 task 5): the creator asks for
 //!   a new disposable workspace; the session's workspace generation goes up by one and nothing else changes (pins,
-//!   binding, floors, registry). The card side is `pending` until `dev.workspace.reset|reseed` is carried.
+//!   binding, floors, registry). For an active session it then sends `dev.workspace.reset|reseed` to each pinned
+//!   card over its live channel; the card replaces the workspace and drops the session's armed faults, and its answer
+//!   is stored as `applied`, `refused` or `unknown`. A created session's card, or one with no live channel, stays
+//!   `pending`.
 //! - Planned rows ([`planned`]; nv-stx3's rulings of 10 November 2026, INV-MGT-34, and (a) on #1798): every operation
 //!   `schemas/openapi/nv-stx-dev.v1.openapi.json` marks with `x-nv-stx-stage` ([`planned_rows`] reads the list from
 //!   the document; the `debug-sessions` family is retired, not planned) answers `ERR_FEATURE_PLANNED` (501
@@ -93,7 +104,7 @@
 //!   stays the concealed 404.
 //!
 //! Only the `pdk` role serves `/dev/v1` (SEAM-23 role table; OD-CON-25 (a)); any other role answers the concealed
-//! 404. Interim (PR body): `reset`/`reseed` reach no card yet; no `ssh_recovery` scope, `If-Match` or `Idempotency-Key`;
+//! 404. Interim (PR body): no `ssh_recovery` scope, `If-Match` or `Idempotency-Key`;
 //! expiry reads the system clock. Every session write is on the C1 chain in its own batch: the create
 //! (`con.dev_session.created`, audit code 62), `start` and the fence, and stop, OS actions, builds, build cancels,
 //! artifacts, bundles and core bootstraps (one `con.dev_session.operation` kind, audit codes 63-69; nv-stx3's ruling,
@@ -103,11 +114,12 @@
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::{Arc, LazyLock};
 
+use aws_lc_rs::digest::{SHA256, digest};
 use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::{ErrorCode, auz, con, err};
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
-use nv_stx_types::ArtifactDigest;
-use nv_stx_types::id::{DevSessionId, NodeId};
+use nv_stx_types::id::{DeploymentJobId, DevSessionId, NodeId};
+use nv_stx_types::{ArtifactDigest, ArtifactKind, DomainError};
 use serde::{Deserialize, Serialize};
 
 use nv_stx_console_proto::envelope::{
@@ -124,7 +136,8 @@ use nv_stx_telemetry::audit::proto::audit_details::Details;
 use nv_stx_telemetry::audit::proto::{ConDevSessionCreated, ConDevSessionInvalidated};
 
 use super::enroll::{Items, json, now_ms, parse, store_answer, valid_action};
-use super::{Answer, Console, audit, entropy};
+use super::rollout::{code_name, hex};
+use super::{Answer, Console, audit, entropy, jobs};
 use crate::store::{
     BootstrapVerification, BuildProfile, BuildState, BundleState, CardWorkspace,
     CardWorkspaceOutcome, CoreBootstrap, DevArtifact, DevBuild, DevBundle, DevFault, DevRun,
@@ -160,6 +173,8 @@ const OP_ARTIFACTS: &str = "artifacts";
 const OP_BUNDLES: &str = "bundles";
 const OP_CORE_BOOTSTRAPS: &str = "core_bootstraps";
 const OP_RUNS: &str = "runs";
+/// The permitted-operation name of `D/deployments` (S2.6; the SEAM-17 §3.18.5 family row).
+const OP_DEPLOYMENTS: &str = "deployments";
 /// Runs per session.
 const MAX_RUNS: usize = 256;
 /// A run's heartbeat timeout (WP-D1-09 task 8: M0's 15 s default) and run cap (D2: a 10-minute default), and the
@@ -2194,6 +2209,9 @@ fn wire_arm(seq: NonZeroU32, r: &FaultRequest) -> Option<wire::DevFaultArm> {
             FaultCleanup::Auto => wire::FaultCleanup::Auto,
             FaultCleanup::OnSessionStop => wire::FaultCleanup::OnSessionStop,
         },
+        // S2.13 PR-3: D/faults does not take a storage selector yet, so a storage point is refused at the card
+        // (ERR_MALFORMED_MESSAGE) until it does
+        selector: None,
         critical_keys: Vec::new(),
     };
     arm.validate().ok().map(|()| arm)
@@ -3303,4 +3321,225 @@ pub(crate) fn core_bootstraps(ds: &str, one: Option<u32>, console: &Console) -> 
         Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }
+}
+
+/// A `D/deployments` path under `/dev/v1/sessions/{ds}`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DeploymentPath<'a> {
+    /// `…/deployments`.
+    Collection(&'a str),
+    /// `…/deployments/{deployment_id}`: one non-empty segment (the handler conceals a malformed `dj_…`).
+    Item(&'a str, &'a str),
+}
+
+/// Parses a `D/deployments` target, or `None`.
+pub(crate) fn deployment_path(target: &str) -> Option<DeploymentPath<'_>> {
+    let rest = target.strip_prefix(DEV_SESSIONS_PATH)?.strip_prefix('/')?;
+    let (ds, rest) = rest.split_once("/deployments")?;
+    if ds.is_empty() || ds.contains('/') {
+        return None;
+    }
+    match rest {
+        "" => Some(DeploymentPath::Collection(ds)),
+        r => r
+            .strip_prefix('/')
+            .filter(|dj| !dj.is_empty() && !dj.contains('/'))
+            .map(|dj| DeploymentPath::Item(ds, dj)),
+    }
+}
+
+/// `POST D/deployments`. Unknown members (a `mode` or a `development_epoch` among them) are refused: a deployment
+/// never changes the card's mode or epoch (SEAM-23 INV-CON-29).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeploymentRequest {
+    artifact_digest: String,
+    artifact_kind: String,
+    target: String,
+}
+
+/// The `S/deployment-jobs` create body a core deployment runs (SEAM-23 §3.19): the ordinary `core_upgrade` job of the
+/// artifact on the one target, one card at a time (INV-CON-27), with the default drain.
+fn core_job_body(r: &DeploymentRequest) -> Vec<u8> {
+    serde_json::json!({
+        "artifact": r.artifact_digest,
+        "targets": {"devices": [r.target]},
+        "action": "core_upgrade",
+        "rollout": {"group_size": 1},
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// The job's `Idempotency-Key` for the client's `key` in the session `ds`: scoped to the session, so a key reused in
+/// another session or on `S/deployment-jobs` never replays this session's job (the profile steps' derivation).
+fn deployment_key(ds: &str, key: &str) -> String {
+    let d = digest(
+        &SHA256,
+        format!("nv-stx/con/dev-deployment/v1\0{ds}\0{key}").as_bytes(),
+    );
+    format!("ik_{}", hex(d.as_ref().get(..20).unwrap_or_default()))
+}
+
+/// The session's own checks of a deployment to `target` (S2.6): a live session (else the concealed 404) that permits
+/// `deployments` (`CON_ACTION_NOT_DELEGATED`) and pinned the card (target confinement, SEAM-23 §3.20.1:
+/// `CON_TARGET_MISMATCH`), as `D/runs` checks its cards.
+fn deployment_gate(e: &Enrollment, ds: &str, target: &str, now: u64) -> Result<(), ErrorCode> {
+    let Some(x) = e.session(ds).filter(|x| live(x, now)) else {
+        return Err(err::ERR_CONCEALED_NOT_FOUND);
+    };
+    if !permits(x, OP_DEPLOYMENTS) {
+        return Err(con::CON_ACTION_NOT_DELEGATED);
+    }
+    if !x.cards.iter().any(|n| n == target) {
+        return Err(con::CON_TARGET_MISMATCH);
+    }
+    Ok(())
+}
+
+/// `POST /dev/v1/sessions/{ds}/deployments` under `key` (S2.6, WP-D1-06 task 6 slice 1; SEAM-17 §3.18.5 `D/deployments`):
+/// a `core` artifact onto one of the session's cards through the ordinary `S/deployment-jobs` `core_upgrade` job, the
+/// same rules and the same records ([`super::jobs::prepare`], [`super::jobs::records`]); the job is linked to the
+/// session. Activation happens only through that job's `/v1/system/upgrades` plan and start on the card
+/// ([`super::rollout::upgrade`]); nothing here changes a mode or an epoch, and an upload or a lost channel is never
+/// activation. Order, each refusal with nothing recorded:
+/// 1. the `pdk` role (else the concealed 404);
+/// 2. the body: `artifact_digest` canonical, `target` a canonical `nd_…`, a SEAM-02 `artifact_kind`, no other member
+///    (`ERR_MALFORMED_MESSAGE`); a kind other than `core` is `ERR_UNSUPPORTED` (profiles come later);
+/// 3. [`deployment_gate`];
+/// 4. the administrator's `console:jobs.run` ([`super::jobs::rights`]);
+/// 5. the replay: the same key and body answer the same job, another body under the key is
+///    `ERR_IDEMPOTENCY_KEY_REUSED` (SEAM-20 INV-ERR-14, as `S/deployment-jobs`);
+/// 6. every `S/deployment-jobs` rule (a cached artifact of another kind is `MGT_FIELD_INVALID`, SEAM-23 INV-CON-31,
+///    SEAM-17 INV-MGT-16; the card's `core_upgrade` delegation; an unverified artifact is recorded `failed`);
+/// 7. one batch under the store lock: [`deployment_gate`] again, the replay again, then the job, its rollout and its
+///    C1 `con.job.created` record (audit code 61).
+pub(crate) async fn create_deployment(
+    ds: &str,
+    key: String,
+    body: &[u8],
+    session: &VerifiedSession,
+    console: &Arc<Console>,
+) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let Some(req) = parse::<DeploymentRequest>(body).filter(|r| {
+        canonical_artifact_digest(&r.artifact_digest)
+            && NodeId::parse_text(&r.target).is_ok_and(|n| n.to_text() == r.target)
+    }) else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    match req.artifact_kind.parse::<ArtifactKind>() {
+        Ok(ArtifactKind::Core) => {}
+        Ok(_) | Err(DomainError::UnsupportedSchema) => {
+            tracing::info!(
+                f.dev_session_id = %ds,
+                f.artifact_kind = %req.artifact_kind,
+                "console: development deployment of a kind not served yet; nothing recorded"
+            );
+            return Answer::Problem(err::ERR_UNSUPPORTED, None);
+        }
+        Err(_) => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
+    }
+    let (c, ds, principal, body) = (
+        Arc::clone(console),
+        ds.to_owned(),
+        session.principal_id.to_text(),
+        body.to_vec(),
+    );
+    let console_session = Some(*session.session_id.as_bytes());
+    super::audit::blocking(move || {
+        deployment_blocking(&c, &ds, &req, &principal, console_session, &key, &body)
+    })
+    .await
+    .unwrap_or(Answer::Problem(err::ERR_INTERNAL, None))
+}
+
+/// [`create_deployment`] from step 3, blocking.
+fn deployment_blocking(
+    c: &Console,
+    ds: &str,
+    req: &DeploymentRequest,
+    principal: &str,
+    console_session: Option<[u8; 16]>,
+    key: &str,
+    body: &[u8],
+) -> Answer {
+    let now = now_ms();
+    match c.store.read(|e| deployment_gate(e, ds, &req.target, now)) {
+        Ok(Ok(())) => {}
+        Ok(Err(code)) => return Answer::Problem(code, None),
+        Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+    if let Err(code) = jobs::rights(c, principal) {
+        return Answer::Problem(code, None);
+    }
+    let job_key = deployment_key(ds, key);
+    let request_sha = hex(digest(&SHA256, body).as_ref());
+    match c
+        .store
+        .read(|e| jobs::replayed(e, principal, &job_key, &request_sha))
+    {
+        Ok(Ok(Some(dj))) => return jobs::answer_dev_job(201, c, ds, &dj),
+        Ok(Err(code)) => return Answer::Problem(code, None),
+        Ok(Ok(None)) => {}
+        Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+    let mut p = match jobs::prepare(c, principal, &job_key, &core_job_body(req)) {
+        Ok(p) => p,
+        Err(r) => {
+            tracing::info!(
+                f.dev_session_id = %ds,
+                f.artifact = %req.artifact_digest,
+                f.node_id = %req.target,
+                f.code = %code_name(r.code),
+                "console: development deployment refused by the deployment-job rules; nothing recorded"
+            );
+            return r.answer();
+        }
+    };
+    // the replay compares this request's own bytes, and the job belongs to the session
+    p.job.request_sha256 = request_sha;
+    p.job.dev_session = Some(ds.to_owned());
+    let written = c.store.transact(|e: &Enrollment| {
+        // re-checked under the store lock: a session stopped or narrowed since the read records nothing
+        deployment_gate(e, ds, &req.target, now)?;
+        // a concurrent create under the same key won: answer its job
+        if let Some(dj) = jobs::replayed(e, principal, &job_key, &p.job.request_sha256)? {
+            return Ok((Vec::new(), dj));
+        }
+        // SEAM-18 INV-TEL-02: the job's con.job.created record rides the job's batch
+        Ok((jobs::records(e, c, &p, console_session)?, p.job.id.clone()))
+    });
+    match written {
+        Ok(dj) => {
+            tracing::info!(
+                f.dev_session_id = %ds,
+                f.deployment_job_id = %dj,
+                f.node_id = %req.target,
+                f.artifact = %req.artifact_digest,
+                f.state = %p.job.state,
+                "console: development core deployment recorded"
+            );
+            jobs::answer_dev_job(201, c, ds, &dj)
+        }
+        Err(e) => store_answer(e, |code| Answer::Problem(code, None)),
+    }
+}
+
+/// `GET /dev/v1/sessions/{ds}/deployments`: the session's deployments only.
+pub(crate) fn deployments(ds: &str, console: &Console) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    jobs::dev_list(console, ds)
+}
+
+/// `GET /dev/v1/sessions/{ds}/deployments/{dj}`: a job the session created; anything else is the concealed 404.
+pub(crate) fn deployment(ds: &str, dj: &str, console: &Console) -> Answer {
+    if !pdk(console) || DeploymentJobId::parse_text(dj).is_err() {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    jobs::answer_dev_job(200, console, ds, dj)
 }

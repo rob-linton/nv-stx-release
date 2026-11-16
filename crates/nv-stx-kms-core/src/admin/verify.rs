@@ -19,9 +19,12 @@
 //! 4. the SEAM-14 §3.20.1 payload checks against this request's op, `op_body`, authority, scope and approval, on
 //!    trusted time, with the caller's replay cache ([`AdminRefusal::Assertion`]);
 //! 5. the op body (`KeyDestructionBody` for 0x0225, `RevokeKeyBody` for 0x0222, `RotateKeyBody` for 0x0220,
-//!    `GetKeyBody` for 0x0228), decoded only after the assertion that binds its bytes verified
-//!    ([`AdminRefusal::Request`]). All four are cluster ops reached through CP-023's `N/keys` routes, so steps 2 and 4
-//!    are the same for each: a `storage` leaf, `namespace.key-admin`.
+//!    `GetKeyBody` for 0x0228, `RegisterSecurityDomainBody` for 0x0201), decoded only after the assertion that binds
+//!    its bytes verified ([`AdminRefusal::Request`]). All five are cluster ops (CP-023's `N/keys` routes; 0x0201 is
+//!    CP-023's internal namespace/bucket call), so step 2 is the same for each: a `storage` leaf. Step 4's role is
+//!    `namespace.key-admin`, except that op 0x0201 also accepts [`KEY_DOMAIN_REGISTRAR_ROLE`] (the CP-023 service
+//!    principal under a namespace key-policy grant, OD-KMS-24 interim (a)), and an assertion bound to another op is
+//!    `AUZ_DENIED` for it ([`AdminRefusal::Denied`]).
 //!
 //! The context's principal, roles and namespace come from the verified assertion (its scope equals the request's,
 //! step 4); the relay's `principal` field is never read for authorization. The destruction facts the store cannot yet
@@ -37,8 +40,8 @@ use nv_stx_identity::signing::{
     LeafRevocation, SignerAuthority, SignerEnv, SignerRefusal, verify_authz_assertion,
 };
 use nv_stx_kms_proto::admin::{
-    AdminScope, Body, DestroySubOp, GetKeyBody, KeyDestructionBody, RetireKeyBody, RevokeKeyBody,
-    RotateKeyBody, decode_request,
+    AdminScope, Body, DestroySubOp, GetKeyBody, KeyDestructionBody, RegisterSecurityDomainBody,
+    RetireKeyBody, RevokeKeyBody, RotateKeyBody, decode_request,
 };
 use nv_stx_kms_proto::admin::{KEY_QUERY_GET, KEY_QUERY_LIST, REASON_BILLING, REASON_LICENSING};
 use nv_stx_kms_proto::frame::FrameError;
@@ -48,17 +51,22 @@ use nv_stx_types::principal::AuthorityScope;
 
 use crate::admin::handlers::{
     AdminAction, AdminContext, AdminRefusal, AdminRole, DestroyOp, GetKeyOp, KeyVersionTarget,
-    ListKeysOp, OP_GET_KEY, OP_KEY_DESTRUCTION, OP_RETIRE_KEY, OP_REVOKE_KEY, OP_ROTATE_KEY,
-    RetireOp, RevokeOp, RotateOp, VerifiedAdminRequest,
+    ListKeysOp, OP_GET_KEY, OP_KEY_DESTRUCTION, OP_REGISTER_SECURITY_DOMAIN, OP_RETIRE_KEY,
+    OP_REVOKE_KEY, OP_ROTATE_KEY, RetireOp, RevokeOp, RotateOp, VerifiedAdminRequest,
 };
 use crate::destroy::{DestroyReason, KeyRetentionClearanceView};
 use crate::state::EntryContext;
 use crate::state::codec::Code;
 use crate::state::records::RevocationReason;
-use crate::state::store::AdmittedNonce;
+use crate::state::store::{AdmittedNonce, SecurityDomainRegistration};
 
 /// The SEAM-14 role op 0x0225 needs (§3.19 op table "key-admin"; §3.20.1 "Roles": `namespace.key-admin`).
 pub const KEY_ADMIN_ROLE: &str = "namespace.key-admin";
+
+/// The SEAM-14 role naming the CP-023 service principal under a namespace key-policy grant (SEAM-22 §3.19 row
+/// 0x0201, OD-KMS-24 interim (a); [PROPOSED], WP-M0-20 task 4c slice 2c, for the SEAM-14 §3.9/§3.20.1 docs PR). It
+/// authorizes op 0x0201 only: for every other op the assertion must still name [`KEY_ADMIN_ROLE`].
+pub const KEY_DOMAIN_REGISTRAR_ROLE: &str = "namespace.key-domain-registrar";
 
 /// Slice 2's stand-in facts (see [`AdminContext`]'s fields): what the store cannot supply yet, carried into the
 /// context unchanged. The listener fills them; none of them is an authorization.
@@ -135,6 +143,7 @@ fn role(name: &str) -> Option<AdminRole> {
         AdminRole::NamespaceKeyAdmin,
         AdminRole::SystemKmsAdmin,
         AdminRole::ReadOnly,
+        AdminRole::KeyDomainRegistrar,
     ]
     .into_iter()
     .find(|r| r.name() == name)
@@ -199,6 +208,14 @@ pub fn verify_admin_request(
     // unreplayed, and naming the op's role. `op_digest` is checked over `op_body` exactly as received, never over a
     // re-encoding of the decoded body: the protobuf `KeyDestructionBody` (not §3.19's "DM-CBE"; SEAM-22 owner
     // decision, 9 Nov 2026) is decoded only in step 5, after these bytes are bound
+    // SEAM-22 INV-KMS-22: op 0x0201 is the one op the CP-023 service principal's grant role authorizes (§3.19 row
+    // 0x0201, OD-KMS-24 interim (a)); a key admin may register too. Every other op needs `namespace.key-admin`.
+    let register = req.op_code() == OP_REGISTER_SECURITY_DOMAIN;
+    let required_role = if register && a.roles.contains(KEY_DOMAIN_REGISTRAR_ROLE) {
+        KEY_DOMAIN_REGISTRAR_ROLE
+    } else {
+        KEY_ADMIN_ROLE
+    };
     let expected = Expected {
         authority_id: &env.authority_id,
         member: env.member,
@@ -207,9 +224,14 @@ pub fn verify_admin_request(
         authority: AuthorityScope::Cluster(env.cluster),
         scope: AssertionScope::Namespace(ns),
         approval_id,
-        required_role: KEY_ADMIN_ROLE,
+        required_role,
     };
-    check_payload(&a, &expected, now_ms, replay).map_err(AdminRefusal::Assertion)?;
+    check_payload(&a, &expected, now_ms, replay).map_err(|e| match e {
+        // an assertion for another op authorizes no registration: the caller holds no grant for op 0x0201
+        // (WP-M0-20 task 4c slice 2c interface: AUZ_DENIED); before the nonce step, so nothing is admitted
+        AssertionRefusal::OpMismatch if register => AdminRefusal::Denied,
+        e => AdminRefusal::Assertion(e),
+    })?;
     // SEAM-14 OD-AUZ-27: (owner decision, 9 Nov 2026, amended) from here the nonce is admitted, and handle_destroy
     // persists it whatever it answers; a refusal below (step 5) writes nothing, but the cache already holds it
     let nonce = AdmittedNonce {
@@ -265,6 +287,17 @@ pub fn verify_admin_request(
                 // the decoder refuses every other step
                 _ => return Err(request(FrameError::Field("sub_op"))),
             }
+        }
+        OP_REGISTER_SECURITY_DOMAIN => {
+            let body = RegisterSecurityDomainBody::decode_body(&req.op_body).map_err(request)?;
+            let (suite_code, suite_version) = body.suite().map_err(request)?;
+            SecurityDomainRegistration {
+                security_domain: body.security_domain().map_err(request)?,
+                bep: body.bep().map_err(request)?,
+                suite_code,
+                suite_version,
+            }
+            .into()
         }
         _ => return Err(request(FrameError::Method(req.op))),
     };

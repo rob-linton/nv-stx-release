@@ -3,7 +3,8 @@
 //! `audit::proto` and `otlp::proto` messages are.
 //!
 //! - **`CONFIG_APPLY`** (host → CP-006): [`ExportConfig`], the node's export sinks pinned to the S1 generation. Only
-//!   sinks that carry no audit travel ([`SinkSet::export_sinks`]); the provider re-checks them with
+//!   sinks that carry no audit travel in `sinks` ([`SinkSet::export_sinks`]); since S4.22 S4 the sinks of the set's
+//!   `AuditSinkGrant`s travel apart, in `audit_sinks`, and nowhere else. The provider re-checks both lists with
 //!   [`SinkSet::configure`] ([`decode_config`]), so a sink set reaches an exporter only after `configure` passed on
 //!   both sides. Endpoints are class S3 (§3.2): they cross only this channel, to the trusted provider, and no `Debug`
 //!   here prints one.
@@ -60,9 +61,12 @@ pub struct SinkEntry {
 #[derive(Clone, PartialEq, ::prost::Message)]
 #[prost(skip_debug)]
 pub struct ExportConfig {
-    /// In document order.
+    /// The sinks that carry no audit, in document order.
     #[prost(message, repeated, tag = "1")]
     pub sinks: Vec<SinkEntry>,
+    /// S4.22 S4: the R2 audit sinks (each passed S2, so each has an `AuditSinkGrant`), in document order.
+    #[prost(message, repeated, tag = "2")]
+    pub audit_sinks: Vec<SinkEntry>,
 }
 
 // SEAM-18 INV-TEL-10: an endpoint URL is class S3 (§3.2); these Debug forms leave it out
@@ -80,6 +84,7 @@ impl std::fmt::Debug for ExportConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExportConfig")
             .field("sinks", &self.sinks)
+            .field("audit_sinks", &self.audit_sinks)
             .finish()
     }
 }
@@ -231,7 +236,8 @@ pub enum BodyError {
     Malformed,
     /// The sink list failed [`SinkSet::configure`] (never applied).
     Sinks(SinkRefusal),
-    /// A carried sink carries the audit plane, which this method never configures.
+    /// A sink of the export list carries the audit plane, or a sink of the audit list (S4.22 S4) does not get an
+    /// `AuditSinkGrant`.
     AuditSink,
     /// A family name the registry does not have, or does not export at system scope.
     UnknownFamily,
@@ -260,14 +266,29 @@ pub fn decode_request(body: &[u8]) -> Result<SnapshotRequest, BodyError> {
 /// keeps no grant of an earlier one (fail closed).
 #[must_use]
 pub fn empty_config() -> Vec<u8> {
-    ExportConfig { sinks: Vec::new() }.encode_to_vec()
+    ExportConfig {
+        sinks: Vec::new(),
+        audit_sinks: Vec::new(),
+    }
+    .encode_to_vec()
 }
 
-/// The `CONFIG_APPLY` body of `set`: its sinks that carry no audit, in document order.
+/// The `CONFIG_APPLY` body of `set`: its sinks that carry no audit in `sinks`, and (S4.22 S4) the sinks of its
+/// `AuditSinkGrant`s in `audit_sinks`, each list in document order.
 #[must_use]
 pub fn encode_config(set: &SinkSet) -> Vec<u8> {
     ExportConfig {
         sinks: set.export_sinks().map(entry).collect(),
+        audit_sinks: set
+            .audit_grants()
+            .map(|g| SinkEntry {
+                name: g.name().to_owned(),
+                kind: g.kind().as_str().to_owned(),
+                endpoint: g.endpoint().to_owned(),
+                planes: vec![super::sink::Plane::Audit.as_str().to_owned()],
+                audit_ack: super::sink::AuditAck::Durable.as_str().to_owned(),
+            })
+            .collect(),
     }
     .encode_to_vec()
 }
@@ -282,20 +303,20 @@ fn entry(s: &ConfiguredSink) -> SinkEntry {
     }
 }
 
-/// Reads a `CONFIG_APPLY` body back into a [`SinkSet`] for the system scope, through [`SinkSet::configure`].
+/// Reads a `CONFIG_APPLY` body back into a [`SinkSet`] for the system scope, through [`SinkSet::configure`] over both
+/// lists (export sinks first, then audit sinks).
 ///
 /// # Errors
-/// [`BodyError::Malformed`], [`BodyError::Sinks`] with the refusal, or [`BodyError::AuditSink`] when a sink carries
-/// audit (audit delivery is S4's and never travels in this body).
+/// [`BodyError::Malformed`], [`BodyError::Sinks`] with the refusal, or [`BodyError::AuditSink`] when a sink of the
+/// export list carries audit or a sink of the audit list gets no `AuditSinkGrant`.
 pub fn decode_config(body: &[u8]) -> Result<SinkSet, BodyError> {
     let c = ExportConfig::decode(body).map_err(|_| BodyError::Malformed)?;
-    let planes: Vec<Vec<&str>> = c
-        .sinks
+    let all: Vec<&SinkEntry> = c.sinks.iter().chain(&c.audit_sinks).collect();
+    let planes: Vec<Vec<&str>> = all
         .iter()
         .map(|s| s.planes.iter().map(String::as_str).collect())
         .collect();
-    let specs: Vec<SinkSpec<'_>> = c
-        .sinks
+    let specs: Vec<SinkSpec<'_>> = all
         .iter()
         .zip(&planes)
         .map(|(s, p)| SinkSpec {
@@ -308,7 +329,20 @@ pub fn decode_config(body: &[u8]) -> Result<SinkSet, BodyError> {
         .collect();
     // SEAM-18 INV-TEL-06: the provider re-runs the configuration-time gate; a set that fails it is never applied
     let set = SinkSet::configure(ScopeKind::System, &specs).map_err(BodyError::Sinks)?;
-    if set.audit_grants().next().is_some() {
+    // SEAM-18 INV-TEL-06: audit travels only in the audit list, and every sink there holds an AuditSinkGrant
+    if c.sinks.iter().any(|s| {
+        s.planes
+            .iter()
+            .any(|p| p == super::sink::Plane::Audit.as_str())
+    }) {
+        return Err(BodyError::AuditSink);
+    }
+    let granted: Vec<&str> = set.audit_grants().map(|g| g.name()).collect();
+    if granted.len() != c.audit_sinks.len()
+        || c.audit_sinks
+            .iter()
+            .any(|s| !granted.contains(&s.name.as_str()))
+    {
         return Err(BodyError::AuditSink);
     }
     Ok(set)
@@ -566,17 +600,57 @@ mod tests {
             back.export_sinks().next().unwrap().endpoint(),
             "https://10.0.0.5:4318"
         );
+        // S4.22 S4: the audit sink travels in the audit list and comes back as an AuditSinkGrant
+        let grants: Vec<&str> = back.audit_grants().map(|g| g.name()).collect();
+        assert_eq!(grants, ["worm"]);
+        let worm = || SinkEntry {
+            name: "worm".into(),
+            kind: "worm_s3".into(),
+            endpoint: "https://worm.example:8443/a".into(),
+            planes: vec!["audit".into()],
+            audit_ack: "durable".into(),
+        };
+        // DENY: an audit sink in the export list
         let audit = ExportConfig {
-            sinks: vec![SinkEntry {
-                name: "worm".into(),
-                kind: "worm_s3".into(),
-                endpoint: "https://worm.example:8443/a".into(),
-                planes: vec!["audit".into()],
-                audit_ack: "durable".into(),
-            }],
+            sinks: vec![worm()],
+            audit_sinks: Vec::new(),
         }
         .encode_to_vec();
         assert!(matches!(decode_config(&audit), Err(BodyError::AuditSink)));
+        // DENY: a sink in the audit list that gets no grant (an OTLP metrics sink)
+        let otel = SinkEntry {
+            name: "otel".into(),
+            kind: "otlp".into(),
+            endpoint: "https://10.0.0.5:4318".into(),
+            planes: vec!["metrics".into()],
+            audit_ack: "none".into(),
+        };
+        let smuggled = ExportConfig {
+            sinks: Vec::new(),
+            audit_sinks: vec![otel.clone()],
+        }
+        .encode_to_vec();
+        assert!(matches!(
+            decode_config(&smuggled),
+            Err(BodyError::AuditSink)
+        ));
+        // DENY: an unqualified audit sink in the audit list is refused by configure itself
+        let mut unqualified = worm();
+        unqualified.kind = "otlp".into();
+        unqualified.audit_ack = "none".into();
+        let unq = ExportConfig {
+            sinks: Vec::new(),
+            audit_sinks: vec![unqualified],
+        }
+        .encode_to_vec();
+        assert!(matches!(decode_config(&unq), Err(BodyError::Sinks(_))));
+        // ALLOW: the audit list alone
+        let ok = ExportConfig {
+            sinks: vec![otel],
+            audit_sinks: vec![worm()],
+        }
+        .encode_to_vec();
+        assert_eq!(decode_config(&ok).unwrap().audit_grants().count(), 1);
         let bad = ExportConfig {
             sinks: vec![SinkEntry {
                 name: "otel".into(),
@@ -585,6 +659,7 @@ mod tests {
                 planes: vec!["metrics".into()],
                 audit_ack: "none".into(),
             }],
+            audit_sinks: Vec::new(),
         }
         .encode_to_vec();
         assert!(matches!(decode_config(&bad), Err(BodyError::Sinks(_))));

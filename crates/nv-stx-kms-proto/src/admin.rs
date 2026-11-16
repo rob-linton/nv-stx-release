@@ -3,6 +3,7 @@
 //!
 //! WP-D3-14 task 6 slice 3a: the §3.19 envelope ([`KmsAdminRequest`], [`KmsAdminResult`]) and the op `0x0225` body
 //! ([`KeyDestructionBody`]), written by hand from `schemas/rpc/kms/v1/admin.proto` as `messages` is from session.proto.
+//! WP-M0-20 task 4c slice 2c adds op `0x0201` ([`RegisterSecurityDomainBody`], [`RegisterSecurityDomainResult`]).
 //! Every message implements [`Body`], so decoding is strict in the same way (`messages` module docs, steps 1-4): fields
 //! in ascending order and singular, a body that re-encodes to the same bytes, then the field rules here in field order.
 //! [`decode_request`] refuses a request above [`MAX_REQUEST`] bytes before it decodes anything.
@@ -34,8 +35,8 @@ use core::fmt;
 
 use nv_stx_types::error::DomainError;
 use nv_stx_types::id::{
-    ClusterId, CredentialId, KeyId, KmsApprovalId, KmsMemberId, NamespaceId, NodeId, PrincipalId,
-    TenantId,
+    BucketEncryptionProfileId, ClusterId, CredentialId, KeyId, KmsApprovalId, KmsMemberId,
+    NamespaceId, NodeId, PrincipalId, SecurityDomainId, TenantId,
 };
 use nv_stx_types::scope::NamespaceScope as DmNamespaceScope;
 use zeroize::Zeroizing;
@@ -61,6 +62,12 @@ pub const OP_RETIRE_KEY: u32 = 0x0223;
 /// rotate step only ([`ROTATE_SUB_OP_ROTATE`]). With [`OP_KEY_DESTRUCTION`], [`OP_REVOKE_KEY`] and [`OP_GET_KEY`], the
 /// ops this version carries.
 pub const OP_ROTATE_KEY: u32 = 0x0220;
+/// The op code of `EnsureKeyDomain` / `RegisterSecurityDomain` (§3.19 op table row 0x0201: namespace scope, the CP-023
+/// service principal under a namespace key-policy grant or a key admin, OD-KMS-24 interim (a)); its body is
+/// [`RegisterSecurityDomainBody`], its answer [`RegisterSecurityDomainResult`] (WP-M0-20 task 4c slice 2c).
+pub const OP_REGISTER_SECURITY_DOMAIN: u32 = 0x0201;
+/// The `ReprTag` code of the record encryption suite `none` (SEAM-02 §3.11): never a registered default.
+pub const SUITE_NONE: u32 = 0x0201;
 /// The op code of `ListKeys` / `GetKey` (§3.19 op table: namespace scope, key-admin, read-only, no state change), told
 /// apart by `GetKeyBody.sub_op`: [`KEY_QUERY_GET`] (answered with [`GetKeyAnswer`]) or [`KEY_QUERY_LIST`] (answered
 /// with [`ListKeysAnswer`]).
@@ -320,7 +327,12 @@ impl Body for KmsAdminRequest {
         self.scope_typed()?;
         if !matches!(
             self.op,
-            OP_KEY_DESTRUCTION | OP_REVOKE_KEY | OP_RETIRE_KEY | OP_ROTATE_KEY | OP_GET_KEY
+            OP_KEY_DESTRUCTION
+                | OP_REVOKE_KEY
+                | OP_RETIRE_KEY
+                | OP_ROTATE_KEY
+                | OP_GET_KEY
+                | OP_REGISTER_SECURITY_DOMAIN
         ) {
             return Err(FrameError::Method(self.op));
         }
@@ -818,6 +830,109 @@ impl Body for GetKeyAnswer {
                 }),
             "versions",
         )
+    }
+}
+
+/// `RegisterSecurityDomainBody`: op `0x0201`'s `op_body` (SEAM-22 §3.19 row 0x0201 `EnsureKeyDomain` /
+/// `RegisterSecurityDomain`; WP-M0-20 task 4c slice 2c, XO rulings of 13 Nov 2026, option (B)).
+///
+/// One KMS state transaction: the namespace's key domain (idempotent), the security domain added to it if absent, the
+/// suite recorded as that security domain's registered default, and, when `bep_id` is present, the BEP projection.
+/// Without `bep_id` the KMS creates each bucket's BEP at its first lease, pinned to the registered default.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RegisterSecurityDomainBody {
+    /// 16-byte SEAM-02 `SecurityDomainId`, non-zero, required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub security_domain_id: Vec<u8>,
+    /// 16-byte SEAM-02 `BucketEncryptionProfileId`, non-zero, or absent.
+    #[prost(bytes = "vec", tag = "2")]
+    pub bep_id: Vec<u8>,
+    /// The record encryption suite (`ReprTag.code`): an encryption-family code, never `0x0000` or `none` (`0x0201`).
+    #[prost(uint32, tag = "3")]
+    pub suite_code: u32,
+    /// The suite's version (`ReprTag.version`), at most `0xFFFF`.
+    #[prost(uint32, tag = "4")]
+    pub suite_version: u32,
+}
+
+impl RegisterSecurityDomainBody {
+    /// The typed security domain.
+    ///
+    /// # Errors
+    /// `Field("security_domain_id")` for an absent, zero or wrong-length ID.
+    pub fn security_domain(&self) -> Result<SecurityDomainId, FrameError> {
+        id16(
+            &self.security_domain_id,
+            SecurityDomainId::from_bytes,
+            "security_domain_id",
+        )
+    }
+
+    /// The typed BEP, `None` when absent.
+    ///
+    /// # Errors
+    /// `Field("bep_id")` for a present but zero or wrong-length ID.
+    pub fn bep(&self) -> Result<Option<BucketEncryptionProfileId>, FrameError> {
+        if self.bep_id.is_empty() {
+            return Ok(None);
+        }
+        id16(
+            &self.bep_id,
+            BucketEncryptionProfileId::from_bytes,
+            "bep_id",
+        )
+        .map(Some)
+    }
+
+    /// The suite as `(code, version)`.
+    ///
+    /// # Errors
+    /// `Field("suite_code")` for a code above `0xFFFF`, `0x0000`, `none` or outside the encryption family;
+    /// `Field("suite_version")` for a version above `0xFFFF`.
+    pub fn suite(&self) -> Result<(u16, u16), FrameError> {
+        let code = u16::try_from(self.suite_code).map_err(|_| field("suite_code"))?;
+        // SEAM-15 INV-KEY-01: `none` is never a registered default (a `none` bucket makes no key call); SEAM-02
+        // INV-DM-14: 0x0000 is invalid in every family; a code of another family is no record encryption suite
+        let encryption_family = code >> 8 == 0x02 && code != 0x0200;
+        ensure(
+            encryption_family && u32::from(code) != SUITE_NONE,
+            "suite_code",
+        )?;
+        let version = u16::try_from(self.suite_version).map_err(|_| field("suite_version"))?;
+        Ok((code, version))
+    }
+}
+
+impl Body for RegisterSecurityDomainBody {
+    fn check(&self) -> Result<(), FrameError> {
+        self.security_domain()?;
+        self.bep()?;
+        self.suite().map(|_| ())
+    }
+}
+
+/// `RegisterSecurityDomainResult`: the `KmsAdminResult.body` of a successful op `0x0201`. Every field false is an
+/// idempotent replay: nothing changed.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct RegisterSecurityDomainResult {
+    /// The namespace's key domain was created by this request.
+    #[prost(bool, tag = "1")]
+    pub domain_created: bool,
+    /// The security domain was added to the key domain by this request.
+    #[prost(bool, tag = "2")]
+    pub security_domain_added: bool,
+    /// The BEP projection was written by this request.
+    #[prost(bool, tag = "3")]
+    pub bep_created: bool,
+    /// The security domain's default suite was recorded by this request.
+    #[prost(bool, tag = "4")]
+    pub default_recorded: bool,
+}
+
+impl Body for RegisterSecurityDomainResult {
+    fn check(&self) -> Result<(), FrameError> {
+        // four independent flags: every combination is a well-formed answer
+        Ok(())
     }
 }
 

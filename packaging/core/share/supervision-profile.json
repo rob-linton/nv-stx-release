@@ -13,7 +13,7 @@
                  "nv-stx-tikv.service", "nv-stx-pd.service", "nv-stx-provider@.service", "nv-stx-provider@.socket",
                  "nv-stx-provider-mgmt@.socket", "nv-stx-frontend.service", "nvstx-worker@.service",
                  "nvstx-lbworker@.service"],
-  "state_file": "/run/nv-stx/agent/supervision-state.json",
+  "state_file": "/var/lib/nv-stx/agent/supervision-state.json",
   "forbidden": ["kill processes outside nvstx.slice", "copy or install packages over SSH",
                 "edit files under /var/lib/nv-stx", "change development mode except through nv-stxctl"]
 }

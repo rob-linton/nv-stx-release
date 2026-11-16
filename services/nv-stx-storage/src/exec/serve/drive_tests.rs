@@ -725,22 +725,25 @@ fn walk(dir: &std::path::Path) -> u64 {
 /// q79 slice 3 (operator ruling q117: the acceptance bar is recovery from the data blocks alone). A one-sync PutObject
 /// of six records striped over two real CP-014 pools (batches of four: records 1-4 on one pool, 5 on the other) holds
 /// its last record until the five earlier ones are durable,
-/// then writes it with the OBJECT_META v5 that lists them (ID, locator, SHA-256). The process then "crashes": every
-/// store is dropped and nothing is published, so no metadata row exists. Reopened from disk, the scan of the pools finds
-/// the one carrier; each earlier record, read back by the locator its entry names on whichever pool holds it, hashes to
-/// its entry's digest, and the records joined in order are the body, whose digest is the one the carrier recorded. The
-/// oracles are the body itself and Python `hashlib` digests of it, never a value the product computed.
+/// then writes it with the OBJECT_META that lists them (ID, locator, and since q79 slice 3 option (a) each record's
+/// logical length and whole-payload CRC-32C: v7). The process then "crashes": every store is dropped and nothing is
+/// published, so no metadata row exists. Reopened from disk, the scan of the pools finds the one carrier; each earlier
+/// record, read back by the locator its entry names on whichever pool holds it, has its entry's length and CRC-32C, and
+/// the records joined in order are the body, whose digest is the one the carrier recorded. The oracles are the body
+/// itself, CRC-32C/ISCSI literals of its records from a Python bit-loop and a Python `hashlib` digest of it, never a
+/// value the product computed.
 #[cfg(feature = "data-path")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn q79_a_multi_record_one_sync_body_is_rebuilt_from_its_blocks_alone() {
-    use nv_stx_format::object_meta::{MetaAudit, MetaEarlierRecord, ObjectMetaV1, TLV_OBJECT_META};
-    /// `hashlib.sha256(b[k*4096:(k+1)*4096])` for the body below, k = 0..5, and of the whole body.
-    const SHA: [&str; 5] = [
-        "d67c656e01756650d77717b0839985a056ec28ffe174601d690fc407a2ceffca",
-        "2e13fb740c07993dfd4f3d696f66b037abfa0b5a3dec47da8bd6ea84201b9013",
-        "9f54e7ab01fe50508a6abf926e74a3a062417a3240bcca406cf7e9ac7e123d31",
-        "bd0d6f36f0ca99d07eb313dacbda6b598a3e8ff33565bcb878b86b2d0232619c",
-        "ebac248ce23a2c9c796860cd8b16293a2d3fa1f84597f94b7f40605f7c95a9d8",
+    use nv_stx_format::object_meta::{EntryCheck, MetaAudit, ObjectMetaV1, TLV_OBJECT_META};
+    /// Python: the reflected CRC-32C (poly 0x82F63B78, init and xorout 0xFFFFFFFF, bit loop) of `b[k*4096:(k+1)*4096]`
+    /// for the body below, k = 0..5 (the same script reproduces the pre-slice-3 `hashlib` literals of these records).
+    const CRC: [u32; 5] = [
+        0x7190_77FC,
+        0x157A_98F2,
+        0x18D4_0C5C,
+        0xAD7C_933E,
+        0x0E95_70EF,
     ];
     const SHA_ALL: &str = "c1eb350d1f38825ae32fa469da2d85ed7a4ab60a3aa8435b503acc65b2b5585d";
     const RS: usize = 4096;
@@ -809,16 +812,9 @@ async fn q79_a_multi_record_one_sync_body_is_rebuilt_from_its_blocks_alone() {
         5,
         "every earlier record is durable first"
     );
-    let earlier: Vec<MetaEarlierRecord> = ready
-        .receipts()
-        .iter()
-        .zip(held.earlier_sha256())
-        .map(|(r, sha256)| MetaEarlierRecord {
-            record_id: *r.record_id.as_bytes(),
-            locator: r.locator,
-            sha256: *sha256,
-        })
-        .collect();
+    // the entries `put`'s `object_meta_value` writes: the held ones, each from its receipt
+    let earlier = held.earlier().to_vec();
+    assert_eq!(earlier.len(), ready.receipts().len());
     let meta = ObjectMetaV1 {
         bucket: *req.bucket.as_bytes(),
         generation: *req.generation.as_bytes(),
@@ -907,7 +903,14 @@ async fn q79_a_multi_record_one_sync_body_is_rebuilt_from_its_blocks_alone() {
     let mut on = std::collections::BTreeSet::new();
     for (k, e) in m.earlier.iter().enumerate() {
         on.insert(e.locator.pool_id);
-        assert_eq!(hex(&e.sha256), SHA[k], "entry {k}'s digest");
+        assert_eq!(
+            e.check,
+            EntryCheck::Crc {
+                logical_length: RS as u64,
+                payload_crc32c: CRC[k]
+            },
+            "entry {k}'s length and CRC-32C"
+        );
         let bytes = read_at(e.record_id, e.locator).await;
         assert_eq!(
             bytes,
@@ -941,6 +944,148 @@ async fn q79_a_multi_record_one_sync_body_is_rebuilt_from_its_blocks_alone() {
         .to_vec();
     rebuilt.extend_from_slice(&tail);
     assert_eq!(rebuilt, body, "the body rebuilt from its blocks alone");
+}
+
+/// q79 slice 3 option (a), ruling condition 2 on a real pool. A one-sync PutObject of three records on one real CP-014
+/// pool holds its last record and writes it with the v7 carrier listing the two earlier ones (length and whole-payload
+/// CRC-32C from their receipts). After the "crash" (every store dropped, nothing published) the pool is reopened.
+/// ALLOW: the scan finds the carrier and the replay's own reader (`serve::read_earlier`) checks both earlier records.
+/// DENY: one payload byte of the second record is flipped in its segment file on disk (found by its bytes, so no
+/// offset is assumed); after another reopen the scan still lists the carrier (the record's prefix is intact, so the
+/// later carrier is still replayed), and the same reader refuses the body `IO_INTEGRITY_FAILURE`, the code the replay
+/// turns into loss with the carrier held (`bench_replay_tests`'
+/// `q79_a_corrupted_earlier_record_holds_the_carrier_and_never_publishes_a_short_object`). On disk the flip fails the
+/// record's block CRCs, which its locator's prefix CRC pins, before the entry is compared; a flip that passes the
+/// store's frame checks cannot be made here without rewriting the prefix and so the locator, and is the unit case
+/// "frame-valid" there, which only the entry's CRC refuses.
+#[cfg(feature = "data-path")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q79_s3_a_flipped_earlier_record_byte_on_disk_is_loss() {
+    use nv_stx_format::object_meta::{EntryCheck, MetaAudit, ObjectMetaV1};
+    const RS: usize = 4096;
+    const LEN: usize = 2 * RS + 100;
+    let ids = Arc::new(SegIds(AtomicU64::new(0)));
+    let (p0, a0) = ([0x96; 16], [0xA6; 16]);
+    let (root0, s0) = real_pool("q79s3-flip", p0, a0, &ids);
+    let set = Arc::new(DriveSet::new(vec![s0], DriveConfig::GENERIC).unwrap());
+    let pools = vec![PoolData {
+        id: p0,
+        allocations: vec![allocation(a0)],
+        placement: None,
+    }];
+    set.bind_allocation(a0, p0).unwrap();
+    let ctx = ctx();
+    let scopes = write_scopes(&pools, &ctx, CAP).unwrap();
+    let home = scopes[0].1.clone();
+    // python: bytes((i % 251) ^ ((i >> 12) & 0xff) for i in range(LEN)): each 4 KiB record's bytes differ
+    let body: Vec<u8> = (0..LEN)
+        .map(|i| (i % 251) as u8 ^ ((i >> 12) & 0xff) as u8)
+        .collect();
+    let req = put_req(LEN as u64, b"q79-s3-flip");
+    let limits = EngineLimits {
+        record_size: RS as u64,
+        ..EngineLimits::DEFAULT
+    };
+    let mut s = PutSession::begin(
+        &ctx,
+        &*set,
+        home,
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x44; 16]).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        s.defer_last_record(),
+        "a three-record body holds its last record"
+    );
+    let mut rids = Ids(0xF0, 0);
+    for w in body.chunks(5000) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let (mut ready, held) = s.finish_deferred().unwrap();
+    let held = held.expect("the last record is held");
+    let earlier = held.earlier().to_vec();
+    assert_eq!(earlier.len(), 2, "two earlier records");
+    assert!(
+        earlier
+            .iter()
+            .all(|e| matches!(e.check, EntryCheck::Crc { logical_length, .. } if logical_length == RS as u64)),
+        "CRC entries of the records' lengths: {earlier:?}"
+    );
+    let meta = ObjectMetaV1 {
+        bucket: *req.bucket.as_bytes(),
+        generation: *req.generation.as_bytes(),
+        commit_id: [0x63; 16],
+        manifest_id: [0x73; 16],
+        policy_generation: 1,
+        placement_generation: 1,
+        committed_at_ns: 1,
+        logical_length: ready.logical_length(),
+        sha256: *ready.sha256(),
+        etag: b"\"e\"".to_vec(),
+        key: req.key.as_bytes().to_vec(),
+        content_type: Vec::new(),
+        principal: vec![0x16; 59],
+        user_metadata: Vec::new(),
+        tags: Vec::new(),
+        records: Vec::new(),
+        carrier_is_object: false,
+        audit: Some(MetaAudit {
+            request_id: [0x27; 16],
+            audit_event_id: [0x28; 16],
+        }),
+        part: None,
+        complete: None,
+        earlier,
+        chain: None,
+    };
+    let value = meta.encode().unwrap();
+    assert_eq!(value.get(8..10), Some(&[7u8, 0][..]), "the writer's v7");
+    let carrier_id = RecordId::from_bytes([0xF9; 16]).unwrap();
+    let r = held.write(carrier_id, Some(value)).await.unwrap();
+    ready.push_deferred_receipt(r).unwrap();
+    // the crash: every store is closed and nothing was published
+    drop(held);
+    drop(set);
+    // the restart: the carrier's earlier records through the replay's own reader
+    let replay = || {
+        let st = open_store(&root0.0, p0, &ids, 1 << 26);
+        let read = store_scope_only(&pools[0], &ctx);
+        let mut found = st.scan_object_meta_blocking(&read).unwrap();
+        assert_eq!(found.len(), 1, "one carrier on the pool: {found:?}");
+        let (m, carrier) = found.pop().unwrap();
+        assert_eq!(carrier.record_id, carrier_id);
+        let node: Vec<(&XfsStore, &[Allocation])> = vec![(&st, pools[0].allocations.as_slice())];
+        super::read_earlier(&node, CAP, &m.earlier, &carrier)
+    };
+    let checked = replay().expect("ALLOW: the intact records check");
+    assert_eq!(checked.len(), 2);
+    // one payload byte of the second record, flipped where its bytes sit in its segment file
+    let rec = &body[RS..2 * RS];
+    let mut flipped = 0;
+    let mut stack = vec![root0.0.clone()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let mut bytes = std::fs::read(&p).unwrap();
+            if let Some(at) = bytes.windows(RS).position(|w| w == rec) {
+                bytes[at + 1000] ^= 0x01;
+                std::fs::write(&p, &bytes).unwrap();
+                flipped += 1;
+            }
+        }
+    }
+    assert_eq!(
+        flipped, 1,
+        "harness: the record's bytes sit once on the pool"
+    );
+    let e = replay().expect_err("DENY: a flipped earlier record is never checked whole");
+    assert_eq!(e.code(), nv_stx_errors::io::IO_INTEGRITY_FAILURE);
 }
 
 /// C0b (XO ruling, 13 November 2026; the rollback MED of q79 C0 #2204). A carrier the start's scan quarantines (one
@@ -1065,7 +1210,8 @@ enum E2Left {
 /// real CP-014 pools, with `fault` injected before step `step` (0..8: the eight 1 MiB writes; 8: the deferred finish;
 /// 9: the carrier write; 10: none). Every store is then dropped (the crash: nothing was published), both pools are
 /// reopened from disk and scanned for carriers, and a carrier found is read back with the replay's own reader
-/// (`serve::read_earlier`: every earlier record whole, its SHA-256 equal to its entry) and joined to the body. Returns
+/// (`serve::read_earlier`: every earlier record whole, its length and CRC-32C equal to its v7/v8 entry) and joined to the
+/// body. Returns
 /// whether the PUT was answered (its carrier write returned a receipt), whether it failed before writing its carrier,
 /// whether the armed point fired, and what the pools hold.
 #[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
@@ -1092,9 +1238,7 @@ async fn e2_case_with(
     part: bool,
 ) -> (bool, bool, bool, E2Left) {
     use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
-    use nv_stx_format::object_meta::{
-        MetaAudit, MetaChain, MetaEarlierRecord, MetaPart, ObjectMetaV1,
-    };
+    use nv_stx_format::object_meta::{MetaAudit, MetaChain, MetaPart, ObjectMetaV1};
     let chained = chunks.is_some();
     let ids = Arc::new(SegIds(AtomicU64::new(0)));
     let [hi, lo] = case.to_be_bytes();
@@ -1189,15 +1333,9 @@ async fn e2_case_with(
             // a chained body's v6 lists only its final chunk's earlier records (as `put`'s `object_meta_value`)
             let chain = held.chain().cloned();
             let start = chain.as_ref().map_or(0, |c| (c.chunks as usize - 1) * 16);
-            let earlier: Vec<MetaEarlierRecord> = ready.receipts()[start..]
-                .iter()
-                .zip(held.earlier_sha256())
-                .map(|(r, sha256)| MetaEarlierRecord {
-                    record_id: *r.record_id.as_bytes(),
-                    locator: r.locator,
-                    sha256: *sha256,
-                })
-                .collect();
+            // q79 slice 3 option (a): the held v7/v8 entries, each from its receipt
+            let earlier = held.earlier().to_vec();
+            assert_eq!(earlier.len(), ready.receipts().len() - start);
             let meta = ObjectMetaV1 {
                 bucket: *req.bucket.as_bytes(),
                 generation: *req.generation.as_bytes(),
@@ -1272,7 +1410,8 @@ async fn e2_case_with(
         return (answered, failed_early, fired, E2Left::Absent);
     };
     assert_eq!(carrier.record_id, carrier_id, "case {case}");
-    // the replay's own reader: every earlier record on whichever pool its locator names, whole, with its own digest
+    // the replay's own reader: every earlier record on whichever pool its locator names, whole, with its entry's length
+    // and CRC-32C
     let node: Vec<(&XfsStore, &[Allocation])> = stores
         .iter()
         .zip(&pools)

@@ -189,10 +189,12 @@ pub struct PublishRequest<'a> {
     /// its fingerprint matched the capability's io; `None` for a PUT that presented no token. `Some` declares
     /// SEAM-03 `Guard::WriterLockHeld` in place of `Guard::NoWriterLock`, in the same lock request (SEAM-06 §3.9).
     pub writer: Option<HeldWriter>,
-    /// S4.12 slice 1: an erasure-coded PUT's stripe ([`super::put::PutReady::ec`]): its StripeDescriptor `0x25` row and
-    /// its parity records' RecordDirectory `0x22` and RecordOwner `0x2B` rows commit in the version transaction, and
-    /// every data record's entry names the stripe. `None` for every other publication; `Some` without the cargo
-    /// feature `ec-provisional`, with chunks, inline or for a part is `ERR_INTERNAL` before any transaction.
+    /// S4.12 slice 1: an erasure-coded PUT's stripes ([`super::put::PutReady::ec`]; S4.12b A1: one per `k` data records):
+    /// each stripe's StripeDescriptor `0x25` row and its parity records' RecordDirectory `0x22` and RecordOwner `0x2B`
+    /// rows commit in the version transaction (one page of records) or, S4.12b A2, with `chunks`, in the transaction of
+    /// the chunk that holds the stripe's last data record; every data record's entry names its own stripe. `None` for
+    /// every other publication; `Some` without the cargo feature `ec-provisional`, inline, under a job or for a part is
+    /// `ERR_INTERNAL` before any transaction.
     pub ec: Option<&'a super::ec::EcRows>,
     /// Rob q125: a PUT or part written as `m + 1` full copies under an EC layout ([`super::put::PutReady::copies`]):
     /// each record's RecordDirectory `0x22` entry gets one `Placement` per copy, its receipt's first and then its
@@ -1073,10 +1075,11 @@ pub(crate) fn staged_manifest(req: &PublishRequest<'_>) -> Result<StagedManifest
     leaf_manifest(req, req.manifest_id, req.receipts)
 }
 
-/// S4.12 slice 1: the stripe rows of an erasure-coded PUT's publication.
+/// S4.12 slice 1: the stripe rows of an erasure-coded PUT's publication (S4.12b: crate-visible, so a part commit
+/// writes its stripes' rows with the same builders).
 #[cfg(feature = "ec-provisional")]
 #[path = "publication_ec.rs"]
-mod stripe;
+pub(crate) mod stripe;
 
 /// D37 K2: the RecordOwner `0x2B` intent of one record of `req`: its object, generation and staging lease, so the
 /// segment sweep, holding only the record ID, finds the record's grouped `0x22` entry.
@@ -1275,6 +1278,13 @@ struct Chunk {
     ids: ChunkIds,
     manifest: StagedManifest,
     entry: PartEntry,
+    /// S4.12b A2: the StripeDescriptor `0x25` rows of the stripes whose last data record is in this chunk (their parity
+    /// entries and owners are in `manifest`); empty for a PUT that is not erasure-coded.
+    #[cfg(feature = "ec-provisional")]
+    stripes: Vec<(
+        nv_stx_metadata::authority::StripeDescriptorKey,
+        nv_stx_metadata::records::record_directory::StripeDescriptorBody,
+    )>,
 }
 
 /// The chunks of a chunked PUT (pure): [`MAX_INLINE_RECORDS`] receipts each, in object order, each a root leaf page of
@@ -1283,12 +1293,28 @@ struct Chunk {
 fn chunks_of(req: &PublishRequest<'_>) -> Result<Vec<Chunk>, NvStxError> {
     let mut out = Vec::with_capacity(req.chunks.len());
     let mut offset = 0u64;
-    for (ids, receipts) in req
+    let width = MAX_INLINE_RECORDS as usize;
+    for (index, (ids, receipts)) in req
         .chunks
         .iter()
-        .zip(req.receipts.chunks(MAX_INLINE_RECORDS as usize))
+        .zip(req.receipts.chunks(width))
+        .enumerate()
     {
-        let manifest = leaf_manifest(req, ids.manifest_id, receipts)?;
+        #[cfg_attr(not(feature = "ec-provisional"), allow(unused_mut))]
+        let mut manifest = leaf_manifest(req, ids.manifest_id, receipts)?;
+        // S4.12b A2: the chunk's data entries name their stripes, and the stripes that close in it (their last data
+        // record is one of its records) commit their parity rows and descriptors with it (SEAM-05 INV-IO-04: at most the
+        // chunk's 16 records' stripes per transaction). The page bytes hold no stripe, so its root digest is unchanged
+        #[cfg(feature = "ec-provisional")]
+        let stripes = {
+            let first = index
+                .checked_mul(width)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+            stripe::stamp_records(req, first, &mut manifest)?;
+            stripe::descriptor_rows_closing(req, first, first.saturating_add(receipts.len()))?
+        };
+        #[cfg(not(feature = "ec-provisional"))]
+        let _ = index;
         let mut len = 0u64;
         for r in receipts {
             // SEAM-05 INV-IO-40: checked u64
@@ -1317,6 +1343,8 @@ fn chunks_of(req: &PublishRequest<'_>) -> Result<Vec<Chunk>, NvStxError> {
             ids: *ids,
             manifest,
             entry,
+            #[cfg(feature = "ec-provisional")]
+            stripes,
         });
         offset = end;
     }
@@ -1380,7 +1408,8 @@ fn chunk_failed(req: &PublishRequest<'_>, index: usize, e: &NvStxError) -> NvStx
 }
 
 /// Stages a chunked PUT's chunks, one CP-019 transaction each (the chunk's page and its at most 16 RecordDirectory
-/// entries, every row expected absent, and the chunk's own marker), then returns the ASSEMBLY root over them. Each
+/// entries, every row expected absent, and the chunk's own marker; S4.12b A2: for an erasure-coded PUT also the parity
+/// entries, owners and descriptors of the stripes closing in the chunk), then returns the ASSEMBLY root over them. Each
 /// transaction's key count is bounded by the chunk width, never by the object's size (INV-IO-04). Until the version
 /// transaction commits, the staged chunks are unreferenced staging: nothing reaches them from a head or version
 /// (INV-IO-02); their reclaim is CP-017's (a gap in the pilot, as for an abandoned upload's parts).
@@ -1477,6 +1506,14 @@ async fn stage_chunks<Md: MetadataAuthority>(
         }
         // D37 K2: the chunk's RecordOwner intents commit with its directory entries
         for (k, v) in &c.manifest.owners {
+            if wrote.is_ok() {
+                wrote = txn.put_if_revision(k, v, None);
+            }
+        }
+        // S4.12b A2: the descriptors of the stripes closing in this chunk, expected absent (fresh EcGroupIds), next to
+        // their parity rows
+        #[cfg(feature = "ec-provisional")]
+        for (k, v) in &c.stripes {
             if wrote.is_ok() {
                 wrote = txn.put_if_revision(k, v, None);
             }
@@ -2126,9 +2163,9 @@ async fn attempt<T: GuardedTxn + Send>(
     for (k, v) in &set.owners {
         txn.put_if_revision(k, v, None)?;
     }
-    // S4.12 slice 1: the stripe's descriptor, expected absent (a fresh EcGroupId), next to its members' rows
+    // S4.12 slice 1: each stripe's descriptor, expected absent (a fresh EcGroupId), next to its members' rows
     #[cfg(feature = "ec-provisional")]
-    if let Some((k, v)) = stripe::descriptor_row(req)? {
+    for (k, v) in stripe::descriptor_rows(req)? {
         txn.put_if_revision(&k, &v, None)?;
     }
     let evidence = capture(req, current.as_ref(), metered, metering)?;

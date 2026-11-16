@@ -1,0 +1,181 @@
+//! S4.21: the agent's `internal.auz.evaluate` client (nv-stx7's SEAM-14 owner ruling of 15 November 2026; the SEAM-17
+//! co-owner's ruling of 14 November 2026, item 3), next to the session resolve it follows.
+//!
+//! - **Request.** Built only from the verified cluster session (its principal and the `state_generation` it was
+//!   verified at) and the route's [`PathTarget`] (the matched path's `[tenant, namespace]`): no body or query field of
+//!   the HTTP request reaches it. One `ProductDispatch(Authorization)` over the shared storage SCC session, under the
+//!   agent's own (host) origin, deadline `DEADLINE_NO_WALL_CLOCK` (storage caps it at 5 s; each SCC send and receive is
+//!   bounded on the monotonic clock). Its request ID is derived per attempt ([`evaluate_id`]), since the shared session
+//!   refuses an ID it has seen.
+//! - **Answer.** Decoded whole, then its echo compared with the request sent: a mismatch is `ERR_INTERNAL`, logged at
+//!   error, never an allow. No SCC answer, a non-200 answer or a body that does not decode is
+//!   `AUZ_DEPENDENCY_UNAVAILABLE` (503); `UNAVAILABLE` keeps its code (`MD_QUORUM_UNAVAILABLE` or
+//!   `AUZ_DEPENDENCY_UNAVAILABLE`).
+//! - **STALE.** The principal's generation moved: [`authorize`] re-resolves the cluster session once (the caller's
+//!   closure) and asks once more; a second `STALE` is 401 `AUZ_TOKEN_INVALID`. Never a loop.
+//! - **Permission.** Only an explicit `ALLOW` whose echo matched yields a [`Permit`], which has no other constructor;
+//!   `CONCEALED` is [`Refused::Concealed`], which the route renders as an unknown namespace.
+
+use nv_stx_auth::authz_evaluate::{self, Answer, EvaluateRequest};
+use nv_stx_auth::cluster_session::VerifiedClusterSession;
+use nv_stx_errors::{ErrorCode, auz, err, md};
+use nv_stx_mgmt_api::dispatch::{DEADLINE_NO_WALL_CLOCK, DispatchRequest};
+use nv_stx_mgmt_api::scc::HandlerRole;
+use nv_stx_types::action::ActionId;
+use nv_stx_types::id::{NamespaceId, RequestId, TenantId};
+
+use super::StorageScc;
+
+/// The route's verified target chain: from the matched path only, never a body or query field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PathTarget {
+    pub(crate) tenant: TenantId,
+    pub(crate) namespace: NamespaceId,
+}
+
+/// Permission for one request: storage's explicit `ALLOW`, its echo checked. No constructor outside this module.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Permit {
+    policy_generation: u64,
+    principal_state_generation: u64,
+}
+
+impl Permit {
+    /// The namespace policy generation the decision read.
+    pub(crate) const fn policy_generation(&self) -> u64 {
+        self.policy_generation
+    }
+
+    /// The principal's state generation the ALLOW answered for: the session's, or the re-resolved one's after a
+    /// `STALE` (the routed dispatch's field 14).
+    pub(crate) const fn principal_state_generation(&self) -> u64 {
+        self.principal_state_generation
+    }
+}
+
+/// Why no [`Permit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// Rendered byte for byte as an unknown namespace.
+    Concealed,
+    /// A refusal with its code: `AUZ_TOKEN_INVALID` (401) after a second `STALE` or a failed re-resolve's own code,
+    /// `AUZ_DEPENDENCY_UNAVAILABLE` / `MD_QUORUM_UNAVAILABLE` (503), `ERR_INTERNAL` (an answer for another request).
+    Code(ErrorCode),
+}
+
+/// The request ID of evaluate attempt `attempt` (0 or 1) of HTTP request `request`: the first 16 bytes of
+/// SHA-256("nv-stx/agent/authz-evaluate/v1" 0x00 ‖ attempt ‖ request ID), never all zero (as `resolve_id`).
+pub(crate) fn evaluate_id(request: &RequestId, attempt: u8) -> [u8; 16] {
+    let mut input = b"nv-stx/agent/authz-evaluate/v1\x00".to_vec();
+    input.push(attempt);
+    input.extend_from_slice(request.as_bytes());
+    let digest = nv_stx_package::sha256(&input);
+    match digest.first_chunk::<16>() {
+        Some(id) if *id != [0; 16] => *id,
+        _ => *request.as_bytes(),
+    }
+}
+
+/// One evaluate dispatch for `session` asking `action` on `target`; the checked answer.
+///
+/// # Errors
+/// `AUZ_DEPENDENCY_UNAVAILABLE` (no answer, a non-200 answer, a body that does not decode); `ERR_INTERNAL` (the echo
+/// does not repeat the request).
+pub(crate) fn evaluate_once(
+    scc: &dyn StorageScc,
+    request: &RequestId,
+    attempt: u8,
+    session: &VerifiedClusterSession,
+    action: &ActionId,
+    target: PathTarget,
+) -> Result<Answer, ErrorCode> {
+    let rq = EvaluateRequest {
+        request_id: evaluate_id(request, attempt),
+        // SEAM-14 INV-AUZ-15: (nv-stx7's ruling, item 2) the principal from the verified session, the target from the
+        // matched path; nothing from the HTTP request's body or query
+        principal: session.principal_id,
+        principal_state_generation: session.principal_state_generation,
+        action: action.clone(),
+        tenant: target.tenant,
+        namespace: target.namespace,
+    };
+    let dispatch = DispatchRequest {
+        request_id: rq.request_id.to_vec(),
+        operation: authz_evaluate::OP_EVALUATE.to_owned(),
+        body: authz_evaluate::encode_request(&rq),
+        deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
+        ..DispatchRequest::default()
+    };
+    let answer = scc
+        .dispatch(HandlerRole::Authorization, &dispatch)
+        .map_err(|e| {
+            tracing::warn!(error = %e, "authz evaluate: storage is unavailable over the SCC");
+            auz::AUZ_DEPENDENCY_UNAVAILABLE
+        })?;
+    if answer.status != 200 {
+        tracing::warn!(
+            status = answer.status,
+            "authz evaluate: storage refused the evaluate"
+        );
+        return Err(auz::AUZ_DEPENDENCY_UNAVAILABLE);
+    }
+    let decoded = authz_evaluate::decode_result(&answer.body).map_err(|e| {
+        tracing::warn!(error = %e, "authz evaluate: storage's answer is malformed");
+        auz::AUZ_DEPENDENCY_UNAVAILABLE
+    })?;
+    // SEAM-14 INV-AUZ-15: (nv-stx7's ruling, item 3) an answer whose echo is not this request is never acted on
+    decoded.checked(&rq).map_err(|e| {
+        tracing::error!(error = %e, action = %rq.action.as_str(), "authz evaluate: answer for another request; refused");
+        err::ERR_INTERNAL
+    })
+}
+
+/// [`evaluate_once`], and on `STALE` one re-resolve (`reresolve`) and one more ask (module docs). Only an explicit
+/// `ALLOW` is a [`Permit`].
+///
+/// # Errors
+/// [`Refused`].
+pub(crate) fn authorize(
+    scc: &dyn StorageScc,
+    request: &RequestId,
+    session: &VerifiedClusterSession,
+    reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
+    action: &ActionId,
+    target: PathTarget,
+) -> Result<Permit, Refused> {
+    let once = |attempt: u8, s: &VerifiedClusterSession| {
+        evaluate_once(scc, request, attempt, s, action, target).map_err(Refused::Code)
+    };
+    let (answer, generation) = match once(0, session)? {
+        Answer::Stale => {
+            // nv-stx7's ruling: STALE is not a 503; one re-resolve, one more ask, never a loop
+            let again = reresolve().map_err(Refused::Code)?;
+            match once(1, &again)? {
+                Answer::Stale => {
+                    tracing::info!("authz evaluate: the principal moved twice; 401");
+                    return Err(Refused::Code(auz::AUZ_TOKEN_INVALID));
+                }
+                a => (a, again.principal_state_generation.get()),
+            }
+        }
+        a => (a, session.principal_state_generation.get()),
+    };
+    match answer {
+        // SEAM-14 INV-AUZ-22: only an explicit allow grants (the SEAM-17 co-owner's item 3)
+        Answer::Allow { policy_generation } => Ok(Permit {
+            policy_generation,
+            principal_state_generation: generation,
+        }),
+        Answer::Concealed => Err(Refused::Concealed),
+        Answer::Unavailable(u) => Err(Refused::Code(if u == authz_evaluate::Unavailable::Quorum {
+            md::MD_QUORUM_UNAVAILABLE
+        } else {
+            auz::AUZ_DEPENDENCY_UNAVAILABLE
+        })),
+        Answer::Stale => Err(Refused::Code(auz::AUZ_TOKEN_INVALID)),
+    }
+}
+
+#[cfg(test)]
+#[path = "evaluate_tests.rs"]
+mod tests;
