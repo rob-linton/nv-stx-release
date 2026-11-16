@@ -454,34 +454,15 @@ async fn publish_ready(
     publish(
         &md,
         &PublishRequest {
-            tso_ordered: false,
-            ctx,
-            put: req,
-            verdict: &verdict,
             commit_id: commit,
-            manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
             receipts: ready.receipts(),
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
-            placement_generation: 1,
             chunks: &chunks,
-            audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
-            outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
-            handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
-            staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
-            versioning: None,
-            writer: None,
-            quota: None,
-            retention: Default::default(),
             ec: ready.ec(),
             copies: ready.copies(),
-            release: None,
+            ..publish_request_default(ctx, req, &verdict)
         },
     )
     .await
@@ -1320,34 +1301,20 @@ async fn put_into_with(
     publish(
         md,
         &PublishRequest {
-            tso_ordered: false,
-            ctx: &ctx,
-            put: &req,
-            verdict: &verdict,
             commit_id: commit,
             manifest_id: ManifestId::from_bytes(id16(0x71, tag)).unwrap(),
             receipts: ready.receipts(),
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: i64::from(tag),
-            placement_generation: 1,
-            chunks: &[],
             audit_event_id: AuditEventId::from_bytes(id16(0xA3, tag)).unwrap(),
             outbox_event_id: OutboxEventId::from_bytes(id16(0x22, tag)).unwrap(),
             handoff_event_id: OutboxEventId::from_bytes(id16(0x23, tag)).unwrap(),
             staged_event_id: Some(OutboxEventId::from_bytes(id16(0x24, tag)).unwrap()),
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
             versioning,
-            writer: None,
-            quota: None,
-            retention: Default::default(),
             ec: ready.ec(),
             copies: ready.copies(),
-            release: None,
+            ..publish_request_default(&ctx, &req, &verdict)
         },
     )
     .await
@@ -3135,34 +3102,18 @@ async fn put_copied_into(
     publish(
         md,
         &PublishRequest {
-            tso_ordered: false,
-            ctx: &ctx,
-            put: &req,
-            verdict: &verdict,
             commit_id: commit,
             manifest_id: ManifestId::from_bytes(id16(0x71, tag)).unwrap(),
             receipts: ready.receipts(),
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: i64::from(tag),
-            placement_generation: 1,
-            chunks: &[],
             audit_event_id: AuditEventId::from_bytes(id16(0xA3, tag)).unwrap(),
             outbox_event_id: OutboxEventId::from_bytes(id16(0x22, tag)).unwrap(),
             handoff_event_id: OutboxEventId::from_bytes(id16(0x23, tag)).unwrap(),
             staged_event_id: Some(OutboxEventId::from_bytes(id16(0x24, tag)).unwrap()),
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
-            versioning: None,
-            writer: None,
-            quota: None,
-            retention: Default::default(),
-            ec: None,
             copies: ready.copies(),
-            release: None,
+            ..publish_request_default(&ctx, &req, &verdict)
         },
     )
     .await
@@ -4228,9 +4179,12 @@ async fn s412b_a2_5_2_spans_chunks_at_a_scaled_record_size_and_reads_with_every_
 /// are rebuilt from members 1, 2, 3 and parity 0, read one after another (`EcStripe::data`). The range spans data members
 /// 0 and 1, so the GET streams its windows through the read stages with readahead (a one-window GET reads in place on
 /// the caller's task instead). The read of member 2 is held at the store; the GET is dropped (its task aborted, so its
-/// session's `live` is cleared); the held read is let go. DENY: no member read reaches the store after the drop (before the fix the rebuild went on to member 3 and the
-/// parity: wasted disk reads and coder work for bytes nobody reads, competing with live GETs). ALLOW: the same GET
-/// not dropped reads back exact, with the same members.
+/// session's `live` is cleared); the held read is let go. DENY: no member read whose `live` check comes after the drop
+/// reaches the store (before the fix the rebuild went on to member 3 and the parity: wasted disk reads and coder work for
+/// bytes nobody reads, competing with live GETs). A read whose check passed just BEFORE the drop is still issued after
+/// it: the check precedes the member buffer's allocation (about 100 us apart on b1, flake triage of 16 Nov:
+/// records/s412b-a3-flake), so the test lets such reads land, with member 2 still held, before it takes the drop's
+/// snapshot. ALLOW: the same GET not dropped reads back exact, with the same members.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s412b_a3_a_dropped_get_mid_rebuild_issues_no_member_read_after_the_drop() {
     let bed = bed("s412b-a3-drop");
@@ -4301,6 +4255,9 @@ async fn s412b_a3_a_dropped_get_mid_rebuild_issues_no_member_read_after_the_drop
         release.add_permits(64);
         panic!("the GET's task could not be dropped while its member read was held");
     }
+    // a read whose `live` check passed before the drop is issued within ~100 us of it (flake triage, 16 Nov); with member
+    // 2 still held, let those land so they count before the drop, not after it
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let before = store.take(&[data[4]]);
     assert!(
         before.contains(&id(&data[6])),
@@ -4313,7 +4270,7 @@ async fn s412b_a3_a_dropped_get_mid_rebuild_issues_no_member_read_after_the_drop
     let after = store.take(&[data[4]]);
     assert!(
         after.is_empty(),
-        "DENY: a dropped GET's rebuild issued member reads after the drop: {:?}",
+        "DENY: a dropped GET's rebuild issued member reads it decided after the drop: {:?}",
         after.iter().map(|i| i[1]).collect::<Vec<_>>()
     );
 }
@@ -4485,34 +4442,18 @@ async fn b1_commit(
         .verdict(commit, [0x5A; 16], p.req.len, &sha)
         .unwrap();
     let staged = PublishRequest {
-        tso_ordered: false,
-        ctx: &ctx,
-        put: &p.req,
-        verdict: &verdict,
         commit_id: commit,
         manifest_id: ManifestId::from_bytes(id16(0x71, tag)).unwrap(),
         receipts: p.ready.receipts(),
-        inline: None,
         etag: b1_etag(tag),
         committed_at_ns: i64::from(tag),
-        placement_generation: 1,
-        chunks: &[],
         audit_event_id: AuditEventId::from_bytes(id16(0xA3, tag)).unwrap(),
         outbox_event_id: OutboxEventId::from_bytes(id16(0x22, tag)).unwrap(),
         handoff_event_id: OutboxEventId::from_bytes(id16(0x23, tag)).unwrap(),
         staged_event_id: None,
-        answered: false,
-        committed_event_id: None,
-        metering_event_id: None,
-        gate: None,
-        job: None,
-        versioning: None,
-        writer: None,
-        quota: None,
-        retention: Default::default(),
         ec: p.ready.ec(),
         copies: p.ready.copies(),
-        release: None,
+        ..publish_request_default(&ctx, &p.req, &verdict)
     };
     commit_part(
         md,
@@ -4550,6 +4491,7 @@ async fn b1_complete(md: &Mem, key: &[u8], n: u8, parts: &[(u16, u8)]) -> u64 {
         md,
         &CompleteRequest {
             expected_head: None,
+            if_none_match_any: false,
             ctx: &c,
             bucket: bucket(),
             key: &ObjectKey::from_wire_bytes(key).unwrap(),

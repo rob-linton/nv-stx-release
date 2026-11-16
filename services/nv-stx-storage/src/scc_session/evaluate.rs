@@ -28,10 +28,14 @@
 //!   for every refusal (S1.18 rerun 7 triage: a bed unit takes no `RUST_LOG`, so a debug line never showed), `info`
 //!   for an allow (one per served racks snapshot); never a key, a principal ID or a row. Only the agent's racks route
 //!   asks an evaluate, so the line is off the S3 data path.
+//! - **(S5.8 slice 1) Fields 6 and 7, and the System target.** A dispatch carrying `path_params` or `query` is
+//!   `ERR_MALFORMED_MESSAGE` (nv-stx3's SEAM-17 ruling of 16 November 2026: the evaluate's target is in its body).
+//!   A body whose target is `[System(cluster)]` is decided by [`super::evaluate_system`]; the namespace path above is
+//!   unchanged, and a target naming both kinds, or neither, is `ERR_MALFORMED_MESSAGE`.
 
 use std::time::Duration;
 
-use nv_stx_auth::authz_evaluate::{self, Answer, EvaluateRequest, Unavailable};
+use nv_stx_auth::authz_evaluate::{self, Answer, AnyRequest, EvaluateRequest, Unavailable};
 use nv_stx_auth::cluster_session::wire;
 use nv_stx_auth::rbac::{AuthzTarget, Condition, HeldBinding, ResourceScope, evaluate_permits};
 use nv_stx_cp_019_tikv_metadata::namespace_authz::{NamespaceAuthzFacts, read_namespace_authz};
@@ -105,8 +109,25 @@ fn result_body<D: SessionResolveDeps>(
     if !allowed(origin, &request.operation) {
         return Err(auz::AUZ_DENIED);
     }
-    let rq =
-        authz_evaluate::decode_request(&request.body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    // (S5.8 slice 1; nv-stx3's SEAM-17 ruling of 16 November 2026) the evaluate's target is its body's, never a path
+    // or query parameter of the dispatch
+    if !request.path_params.is_empty() || !request.query.is_empty() {
+        return Err(err::ERR_MALFORMED_MESSAGE);
+    }
+    let rq = match authz_evaluate::decode_any_request(&request.body)
+        .map_err(|_| err::ERR_MALFORMED_MESSAGE)?
+    {
+        AnyRequest::Namespace(rq) => rq,
+        // SEAM-14 INV-AUZ-15: (S5.8 slice 1, part I) the [System] target, decided beside the namespace path
+        AnyRequest::System(rq) => {
+            if rq.request_id.as_slice() != request.request_id.as_slice() {
+                return Err(err::ERR_MALFORMED_MESSAGE);
+            }
+            let decided =
+                super::evaluate_system::decide(deps, origin, &rq, request.deadline_unix_ms);
+            return Ok(authz_evaluate::encode_system_result(&rq, decided));
+        }
+    };
     // the body's request is the dispatch's own: the echo the agent checks names this dispatch
     if rq.request_id.as_slice() != request.request_id.as_slice() {
         return Err(err::ERR_MALFORMED_MESSAGE);
@@ -117,7 +138,7 @@ fn result_body<D: SessionResolveDeps>(
 
 /// The deadline of one evaluate: judged on storage's qualified reading when there is one (`ERR_DEADLINE_EXCEEDED` once
 /// passed), and never more than [`MAX_EVALUATE`] away.
-fn deadline_of(
+pub(super) fn deadline_of(
     deadline_unix_ms: u64,
     now: Option<&wire::ServedTime>,
 ) -> Result<nv_stx_errors::Deadline, ErrorCode> {
@@ -289,7 +310,7 @@ fn decide_on(
 }
 
 /// Whether `h` depends on the time.
-fn time_limited(h: &HeldBinding) -> bool {
+pub(super) fn time_limited(h: &HeldBinding) -> bool {
     h.not_after_ns.is_some()
         || h.conditions
             .iter()

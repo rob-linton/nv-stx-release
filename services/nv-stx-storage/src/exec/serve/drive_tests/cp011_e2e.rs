@@ -49,7 +49,10 @@ use nv_stx_types::scope::NamespaceScope;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::Value;
 
-use super::{CAP, Ids, PoolData, Root, SegIds, Snaps, put_req, read_scopes, walk, write_scopes};
+use super::{
+    CAP, Ids, PoolData, Root, SegIds, Snaps, publish_request_default, put_req, read_scopes, walk,
+    write_scopes,
+};
 use crate::cp011::{Cp011Opener, Cp011Repr, Cp011Sealer};
 use crate::drives::{DriveConfig, DriveSet};
 use crate::exec::audit_sealer::run_tests::{Mem, ctx_for};
@@ -527,34 +530,18 @@ async fn put_publish(
             retention: nv_stx_object_io::pipeline::publication::RetentionJudgement::InTransaction(
                 None,
             ),
-            tso_ordered: false,
-            ctx,
-            put: &req,
-            verdict: &verdict,
             commit_id: commit,
             manifest_id: ManifestId::from_bytes([0x71 + n; 16]).unwrap(),
             receipts: ready.receipts(),
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
-            placement_generation: 1,
-            chunks: &[],
             audit_event_id: AuditEventId::from_bytes([0xA3 + n; 16]).unwrap(),
             outbox_event_id: OutboxEventId::from_bytes([0x22 + 4 * n; 16]).unwrap(),
             handoff_event_id: OutboxEventId::from_bytes([0x23 + 4 * n; 16]).unwrap(),
             staged_event_id: Some(OutboxEventId::from_bytes([0x24 + 4 * n; 16]).unwrap()),
             // an answered-at-ack publication and a kernel release decision are other slices' paths; this one is neither
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
-            versioning: None,
-            writer: None,
-            quota: None,
-            ec: None,
-            copies: None,
-            release: None,
+            ..publish_request_default(ctx, &req, &verdict)
         },
     )
     .await

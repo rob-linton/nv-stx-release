@@ -19,6 +19,8 @@ pub mod endpoint;
 pub mod error;
 mod generated;
 pub mod haproxy;
+// S5.8 slice 1 (WP-D4-08 task 1): an ingress group's network desired state and its frontend model
+pub mod ingress;
 pub mod plane;
 pub mod proc_ids;
 pub mod registry;
