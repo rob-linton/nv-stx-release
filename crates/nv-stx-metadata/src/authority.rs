@@ -354,15 +354,16 @@ pub enum ScopePurpose {
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]), and the reclaimer's retire, sweep, compaction and outbox trim refuse
     /// it outright.
     ParityScrub = 31,
-    /// (S4.21 cluster logout; the SEAM-03 co-owner nv-stx5's conditions of 16 November 2026; 19-31 are allocated, so
-    /// 32) One `internal.auz.session_revoke` dispatch's write under a kernel-minted [`ClusterSessionRevokeGrant`]
+    /// (S4.21 cluster logout; the SEAM-03 co-owner nv-stx5's conditions of 16 November 2026; 19-31 are allocated on
+    /// main, and open PRs claim 32 (`IngressGroups`, PR/s58-frontend-config) and 33 (`BackupTicket`, `RetireCensus`), so
+    /// 34) One `internal.auz.session_revoke` dispatch's write under a kernel-minted [`ClusterSessionRevokeGrant`]
     /// ([`MetadataScope::for_cluster_session_revoke`]): a point get of the CredentialHashIndex `0x29` row, a point get
     /// (CP-019 takes it for update) of the Session `0x28` row, and a compare-and-set of that `0x28` row at the revision
     /// read (system scope) only; every insert, plain put, delete, range read, marker, `0x29` write, other family or
     /// namespace key is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its commit is self-marked with the dispatch's
     /// CommitId, which the row never records (field 24 is the issue's identity): an undetermined revoke is settled by
     /// re-reading the row's state.
-    ClusterSessionRevoke = 32,
+    ClusterSessionRevoke = 34,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
