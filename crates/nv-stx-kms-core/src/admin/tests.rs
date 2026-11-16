@@ -2151,10 +2151,7 @@ impl Bed {
     ) -> Option<(crate::state::records::KeyLineageRecord, KeyVersionRecord)> {
         use crate::policy::StateView as _;
         let view = self.view_now();
-        let v = view.current_version(
-            &pool_domain(scope, sd),
-            crate::state::records::KeyClass::Kek,
-        )?;
+        let v = view.current_version(&pool_domain(scope, sd))?;
         let lineage = view.lineage(&scope, v.key.key_id()).unwrap().unwrap();
         let rec = view
             .version_record(&scope, v.key.key_id(), v.key.version())

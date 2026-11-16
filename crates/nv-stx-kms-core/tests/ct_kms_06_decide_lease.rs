@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nv_stx_kms_core::policy::{
-    AuditIndex, AuditReserveTier, BepView, DenyDetail, DenyRow, DomainState, DomainView, KeyClass,
+    AuditIndex, AuditReserveTier, BepView, DenyDetail, DenyRow, DomainState, DomainView,
     KeyVersionState, LeaseDecision, LeaseKind, LeaseProposal, LeaseRecord, LeaseState, PolicyView,
     PoolInfo, Recipient, RestorePhase, RevocationSeq, RewrapGrant, RewrapItem, RewrapRefusal,
     RewrapStep, SessionFacts, StateView, UnwrapGrant, UnwrapItem, UnwrapRefusal, UnwrapStep,
@@ -172,9 +172,6 @@ struct TestState {
     domains: BTreeMap<NamespaceScope, DomainView>,
     policies: Vec<(KeyDomain, PolicyView)>,
     current: Vec<(KeyDomain, VersionView)>,
-    /// (S4.15 MV-a) A domain's current working-key version, beside its KEK in `current`: what `current_version`
-    /// answers for class `WorkingKey` when it has an entry for the domain.
-    current_working: Vec<(KeyDomain, VersionView)>,
     versions: Vec<(NamespaceScope, VersionView)>,
     leases: Vec<(NamespaceScope, LeaseRecord)>,
     assigned: bool,
@@ -228,7 +225,6 @@ fn baseline() -> TestState {
         domains,
         policies: vec![(*obj.domain(), policy_view())],
         current: vec![(*obj.domain(), version_view(obj, KeyVersionState::Active))],
-        current_working: Vec::new(),
         versions: vec![(a, version_view(obj, KeyVersionState::Active))],
         leases: Vec::new(),
         assigned: true,
@@ -278,13 +274,10 @@ impl StateView for TestState {
             .find(|(d, _)| d == domain)
             .map(|(_, p)| p.clone())
     }
-    fn current_version(&self, domain: &KeyDomain, class: KeyClass) -> Option<VersionView> {
-        // a working-key entry answers for its class; otherwise one version per domain, whatever its class
-        let working = (class == KeyClass::WorkingKey)
-            .then(|| self.current_working.iter().find(|(d, _)| d == domain))
-            .flatten();
-        working
-            .or_else(|| self.current.iter().find(|(d, _)| d == domain))
+    fn current_version(&self, domain: &KeyDomain) -> Option<VersionView> {
+        self.current
+            .iter()
+            .find(|(d, _)| d == domain)
             .map(|(_, v)| *v)
     }
     fn version(&self, scope: &NamespaceScope, kid: KeyId, v: KeyVersion) -> Option<VersionView> {
@@ -2105,11 +2098,12 @@ fn ct_kms_06_rewrap_source_and_target_versions() {
 
 // ---- S4.15 MV-a: the metadata-value working key -----------------------------------------------------------------
 
-/// S4.15 MV-a (SEAM-22 §3.10 rows 4, 6, 8). A `metadata-value` domain holds a KEK and a working-key lineage. ALLOW: a
-/// storage `leased-working-key` proposal for the current version is granted on the working key, never the KEK.
-/// DENY: an admitted lb declaring `lb` (configured with an ingress purpose, and listed by the policy) is refused at row 4
-/// (SEAM-15 INV-KEY-09: `metadata-value` is never an lb purpose); a `prewrapped-pool` proposal on the domain is refused
-/// at row 8 (its policy admits only `leased-working-key`).
+/// S4.15 MV-a (SEAM-22 §3.10 rows 4, 6, 8). A `metadata-value` domain holds a KEK and a working-key lineage below it,
+/// so its current version is the working key's (the store's S4.12b C2b-1 rule). ALLOW: a storage `leased-working-key`
+/// proposal for the current version is granted on the working key, never the KEK. DENY: an admitted lb declaring `lb`
+/// (configured with an ingress purpose, and listed by the policy) is refused at row 4 (SEAM-15 INV-KEY-09:
+/// `metadata-value` is never an lb purpose); a `prewrapped-pool` proposal on the domain is refused at row 8 (its policy
+/// admits only `leased-working-key`).
 #[test]
 fn ct_kms_06_metadata_value_working_key_by_class_and_role() {
     let a = scope_a();
@@ -2139,8 +2133,6 @@ fn ct_kms_06_metadata_value_working_key_by_class_and_role() {
         },
     ));
     v.current
-        .push((mv, version_view(kek, KeyVersionState::Active)));
-    v.current_working
         .push((mv, version_view(wk, KeyVersionState::Active)));
     v.versions
         .push((a, version_view(kek, KeyVersionState::Active)));

@@ -1224,10 +1224,7 @@ fn store_write_rules() {
         view.version(&scope(), key_id(), v1).unwrap().state,
         KeyVersionState::DecryptOnly
     );
-    assert_eq!(
-        view.current_version(&kdomain(), KeyClass::Kek).unwrap().key,
-        v2
-    );
+    assert_eq!(view.current_version(&kdomain()).unwrap().key, v2);
     drop(view);
     // DENY: a revoke needs a reason; reinstatement is not in this slice.
     assert_eq!(
@@ -1473,7 +1470,7 @@ fn decide_lease_over_the_store_grants_then_refuses_after_a_persisted_revoke() {
         )
     );
     assert!(
-        view.current_version(&kdomain(), KeyClass::Kek).is_none(),
+        view.current_version(&kdomain()).is_none(),
         "a revoked version is no longer current"
     );
     assert!(view.fault().is_none());
@@ -2208,9 +2205,10 @@ fn deleted_or_emptied_store_is_refused_and_only_genesis_creates() {
     drop(open_only(&dir).unwrap());
 }
 
-/// S4.15 MV-a step 1 (owner ruling, SEAM-22): one lineage per (key domain, class). ALLOW: a working-key lineage beside
-/// its domain's KEK lineage, its parent that KEK; each class's current version is its own lineage's. DENY: a second
-/// lineage of the same class in the domain (KEK or working key) is still `Conflict`; a working key whose parent KEK is
+/// S4.15 MV-a over the S4.12b C2b-1 lineage rule (SEAM-22 §3.4: a key domain holds its KEK lineage and at most one
+/// working-key lineage below it). ALLOW: a working-key lineage beside its domain's KEK lineage, its parent that KEK;
+/// once it has a version, the domain's current version is the working key's while the KEK stays `Active` in its own
+/// lineage. DENY: a second lineage of either class in the domain is still `Conflict`; a working key whose parent KEK is
 /// of another key domain is refused (`NotFound("parent")`).
 #[test]
 fn one_lineage_per_key_domain_and_class() {
@@ -2277,16 +2275,10 @@ fn one_lineage_per_key_domain_and_class() {
         )
         .unwrap();
     let view = store.view(view_ctx(entry(34, T0))).unwrap();
-    assert_eq!(
-        view.current_version(&kdomain(), KeyClass::Kek).unwrap().key,
-        kek
-    );
-    assert_eq!(
-        view.current_version(&kdomain(), KeyClass::WorkingKey)
-            .unwrap()
-            .key,
-        wk
-    );
-    assert!(view.current_version(&mv, KeyClass::WorkingKey).is_none());
+    assert_eq!(view.current_version(&kdomain()).unwrap().key, wk);
+    let kek_lineage = view.lineage(&scope(), kek.key_id()).unwrap().unwrap();
+    assert_eq!(kek_lineage.class, KeyClass::Kek);
+    assert_eq!(kek_lineage.current_active, Some(kek.version()));
+    assert!(view.current_version(&mv).is_none());
     assert!(view.fault().is_none());
 }

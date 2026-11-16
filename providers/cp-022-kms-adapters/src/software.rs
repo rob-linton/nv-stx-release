@@ -19,7 +19,7 @@ use nv_stx_kms_core::custody::{
     NamespaceScope, PoolDek, PoolKek, ProviderClass, ProviderCredentialRef, ProviderOperation,
     ProviderResult, ProviderSession, SecretArena, SecretSlot, WorkingKeyWrapContext, WrapContext,
     key_wrap_v1_unwrap_into, key_wrap_v1_wrap, kwp_ctx_v1_unwrap, kwp_ctx_v1_unwrap_into,
-    kwp_ctx_v1_wrap,
+    kwp_ctx_v1_wrap, working_key_len,
 };
 
 /// Default locked memory per namespace session: one page of [`KEY_LEN`]-byte slots (KEKs plus unwrapped secrets).
@@ -295,18 +295,22 @@ impl SoftwareSession {
         })
     }
 
-    /// One working key opened under its KEK with `kms-kwp-ctx-v1` and its 0x0302 context, straight into a slot of this
-    /// session's arena (S4.15 MV-a). A failure wipes the slot.
+    /// One working key unwrapped under the KEK with `kms-kwp-ctx-v1` and its `NXK1` 0x0302 context, straight into a
+    /// slot of its own one-slot locked arena of exactly the purpose's length (a MAC working key is 48 bytes, wider
+    /// than the session arena's slots).
     fn unwrap_working_key(
         &self,
         k: &PoolKek<'_>,
-        working: KeyRef,
         ctx: &WorkingKeyWrapContext,
         blob: &[u8],
     ) -> Result<ProviderResult, CustodyError> {
+        let len = working_key_len(k.kek.domain().purpose()).ok_or(CustodyError::BadSecretLength)?;
         let kek = self.open_pool_kek(k)?;
-        let mut secret = self.arena.alloc()?;
-        // SEAM-15 OD-KEY-23: the KWP key schedule derived from the KEK lives in aws-lc's memory for the call
+        // SEAM-22 INV-KMS-31: the working key lives in a locked, non-dumpable arena (no unlocked fallback)
+        let arena = SecretArena::new(len, len)?;
+        let mut secret = arena.alloc()?;
+        // SEAM-15 OD-KEY-23: the KWP key schedule derived from the KEK lives in aws-lc's memory for the call; a
+        // failure wipes the slot (no partial key bytes, OD-KEY-02 C4)
         let opened = kek
             .expose(|kk| {
                 let kk =
@@ -317,11 +321,11 @@ impl SoftwareSession {
                     .map_err(|_| CustodyError::UnwrapFailed)
             })
             .ok_or(CustodyError::BadSecretLength)??;
-        if opened != KEY_LEN {
+        if opened != len {
             return Err(CustodyError::UnwrapFailed);
         }
-        Ok(ProviderResult::WorkingKey {
-            key: working,
+        Ok(ProviderResult::Unwrapped {
+            wrapping: k.kek,
             secret,
         })
     }
@@ -406,6 +410,9 @@ impl ProviderSession for SoftwareSession {
             ProviderOperation::UnwrapPoolDek(k, wrap_ctx, wrapped) => {
                 self.unwrap_pool_dek(&k, &wrap_ctx, wrapped)
             }
+            ProviderOperation::UnwrapWorkingKey(k, ctx, blob) => {
+                self.unwrap_working_key(&k, &ctx, blob)
+            }
             ProviderOperation::RewrapPoolDek {
                 source,
                 source_ctx,
@@ -413,12 +420,6 @@ impl ProviderSession for SoftwareSession {
                 target,
                 target_ctx,
             } => self.rewrap_pool_dek(&source, &source_ctx, wrapped, &target, &target_ctx),
-            ProviderOperation::UnwrapWorkingKey {
-                kek,
-                working,
-                ctx,
-                blob,
-            } => self.unwrap_working_key(&kek, working, &ctx, blob),
             _ => Err(CustodyError::Unsupported),
         }
     }

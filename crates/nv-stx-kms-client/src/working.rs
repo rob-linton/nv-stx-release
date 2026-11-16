@@ -1,8 +1,10 @@
-//! Leased working keys (SEAM-15 §3.6 mode 1 `leased-working-key`; S4.15 MV-a): the client side of a `metadata-value`
-//! (or `audit-seal`) lease, whose grant carries the purpose's 32-byte working key in a `SECRET_BODY` frame.
+//! Leased working keys (SEAM-15 §3.6 mode 1 `leased-working-key`; S4.15 MV-a): the provider-level port of a
+//! `metadata-value` (or `audit-seal`) lease, whose grant carries the purpose's 32-byte working key in a `SECRET_BODY`
+//! frame. The lease itself is [`crate::session::KmsSession::acquire_working_key`] (S4.12b C2b-1); this module adds the
+//! per-namespace provider call, the release guard and the test double.
 //!
-//! The key lands in a slot of the provider's locked, non-dumpable arena ([`crate::secret::DekArena`]) straight from
-//! the wiped frame buffer and is held by a [`WorkingKeyLease`]: not `Clone`, redacted `Debug`, no byte accessor. Its
+//! The key lands in its own locked, non-dumpable slot ([`crate::secret::WorkingKey`]) straight from the wiped frame
+//! buffer and is held by a [`WorkingKeyLease`]: not `Clone`, redacted `Debug`, no byte accessor. Its
 //! one way out is [`WorkingKeyLease::expose_to`], behind the lease's release guard: the `local_deadline`
 //! (SEAM-15 INV-KEY-07, INV-KEY-30) read on the caller's monotonic clock, as CP-011 takes its DEKs
 //! (`DekBatch::next_write_key`). No `KeyUseEpoch` exists in this crate yet (revocation notices are not consumed on
@@ -22,27 +24,25 @@ use nv_stx_types::scope::NamespaceScope;
 
 use crate::KeyError;
 use crate::lease::{Lease, MonoInstant};
-use crate::secret::{KeyImportSink, SecretSlot};
+use crate::secret::{KeyImportSink, WorkingKey};
 use crate::session::ClientError;
-
-/// Working-key length of the purposes this client leases a working key for (SEAM-15 §3.4 Size column).
-pub const WORKING_KEY_LEN: usize = 32;
 
 /// The TTL a working-key lease asks for; the KMS clamps it to the policy's `max_ttl_ms` (900 s in development).
 pub const WORKING_KEY_TTL_MS: u32 = 900_000;
 
-/// Whether this client leases `purpose`'s working key (SEAM-15 §3.6 mode 1): `metadata-value` and `audit-seal`, the
-/// namespace-wide purposes whose consumer holds a 32-byte working key. Every other purpose is pool or public-only here.
+/// Whether a [`WorkingKeySource`] leases `purpose`'s working key: `metadata-value` and `audit-seal`, the namespace-wide
+/// purposes whose consumer holds a 32-byte working key per namespace. A session-level mode-1 lease
+/// ([`crate::session::KmsSession::acquire_working_key`]) admits every purpose with a working key; this port is narrower.
 #[must_use]
 pub const fn leases_working_key(purpose: KeyPurpose) -> bool {
     matches!(purpose, KeyPurpose::MetadataValue | KeyPurpose::AuditSeal)
 }
 
 /// A granted working key and its lease. Not `Clone`; `Debug` names the lease and never the key; the key is wiped when
-/// this drops (its arena slot is zeroized on release).
+/// this drops ([`WorkingKey`] zeroizes its slot).
 pub struct WorkingKeyLease {
     lease: Lease,
-    slot: SecretSlot,
+    key: WorkingKey,
 }
 
 impl core::fmt::Debug for WorkingKeyLease {
@@ -56,8 +56,8 @@ impl core::fmt::Debug for WorkingKeyLease {
 }
 
 impl WorkingKeyLease {
-    pub(crate) fn new(lease: Lease, slot: SecretSlot) -> WorkingKeyLease {
-        WorkingKeyLease { lease, slot }
+    pub(crate) fn new(lease: Lease, key: WorkingKey) -> WorkingKeyLease {
+        WorkingKeyLease { lease, key }
     }
 
     /// The lease (its `KeyRef`, operations, TTL and `local_deadline`).
@@ -93,9 +93,7 @@ impl WorkingKeyLease {
     ) -> Result<(), KeyError> {
         // SEAM-15 INV-KEY-28: the release guard runs before any key byte leaves the slot (deadline only: module docs)
         self.lease.check_live_on(clock)?;
-        self.slot
-            .expose(|b| sink.import(b))
-            .ok_or(KeyError::SecretMemory)
+        self.key.expose_to(sink)
     }
 }
 
@@ -133,8 +131,8 @@ pub(crate) fn working_domain(
 
 /// An in-process [`WorkingKeySource`] for unit tests (feature `test-provider`, and this crate's own tests; a consumer
 /// enables it on its dev-dependency only, so it never reaches a release build: SEAM-15
-/// `TestKeyProvider` rule). Each (scope, purpose) gets one fresh random working key at version 1 from the OS-backed
-/// generator, held in a locked arena; leases run [`WORKING_KEY_TTL_MS`] from the clock's reading. A scope it was not
+/// `TestKeyProvider` rule). Each (scope, purpose) gets one fresh random working key of the purpose's length at version
+/// 1 from the OS-backed generator, held in a locked slot, and each lease a [`WorkingKey`] copied slot to slot; leases run [`WORKING_KEY_TTL_MS`] from the clock's reading. A scope it was not
 /// given refuses ([`KeyError::AuthorityUnavailable`]), as an unassigned namespace would.
 #[cfg(any(test, feature = "test-provider"))]
 pub mod test_provider {
@@ -145,7 +143,7 @@ pub mod test_provider {
     use aws_lc_rs::rand::{SecureRandom, SystemRandom};
     use nv_stx_kms_proto::keyref::{KeyRef, KeyVersion};
     use nv_stx_kms_proto::lease_types::{AuthorityStamp, KeySelector};
-    use nv_stx_kms_proto::messages::TRACE_CONTEXT_LEN;
+    use nv_stx_kms_proto::messages::{TRACE_CONTEXT_LEN, working_key_len};
     use nv_stx_kms_proto::registry::{KeyOps, KeyPurpose, ReleaseMode};
     use nv_stx_locks::MonotonicClock;
     use nv_stx_types::id::{KeyAuthorityId, KeyId, KmsMemberId, LeaseId};
@@ -154,15 +152,14 @@ pub mod test_provider {
     use super::{WORKING_KEY_TTL_MS, WorkingKeyLease, WorkingKeySource, working_domain};
     use crate::KeyError;
     use crate::lease::{GrantFacts, Lease, MonoInstant};
-    use crate::secret::DekArena;
+    use crate::secret::{SecretSlot, land_working_key, working_key_slot};
     use crate::session::ClientError;
 
     /// The in-process working-key authority of a test.
     pub struct TestWorkingKeys {
         authority: KeyAuthorityId,
         scopes: Vec<NamespaceScope>,
-        arena: DekArena,
-        keys: Mutex<BTreeMap<(NamespaceScope, u16), (KeyId, crate::secret::SecretSlot)>>,
+        keys: Mutex<BTreeMap<(NamespaceScope, u16), (KeyId, SecretSlot)>>,
         calls: AtomicUsize,
     }
 
@@ -184,17 +181,15 @@ pub mod test_provider {
     }
 
     impl TestWorkingKeys {
-        /// An authority serving working keys for `scopes` only, with room for 64 keys.
+        /// An authority serving working keys for `scopes` only.
         ///
         /// # Errors
-        /// [`KeyError::SecretMemory`] when the locked arena cannot be built; [`KeyError::RequestIdUnavailable`] when
-        /// the random source fails.
+        /// [`KeyError::RequestIdUnavailable`] when the random source fails.
         pub fn new(scopes: &[NamespaceScope]) -> Result<TestWorkingKeys, KeyError> {
             Ok(TestWorkingKeys {
                 authority: KeyAuthorityId::from_bytes(random16()?)
                     .map_err(|_| KeyError::RequestIdUnavailable)?,
                 scopes: scopes.to_vec(),
-                arena: DekArena::new(64).map_err(|_| KeyError::SecretMemory)?,
                 keys: Mutex::new(BTreeMap::new()),
                 calls: AtomicUsize::new(0),
             })
@@ -226,13 +221,13 @@ pub mod test_provider {
                 return Err(ClientError::Key(KeyError::AuthorityUnavailable));
             }
             let v1 = KeyVersion::new(1).map_err(|_| ClientError::Unexpected("version"))?;
+            let len =
+                working_key_len(purpose).ok_or(ClientError::Key(KeyError::ModeNotSupported))?;
             let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
             let entry = match keys.entry((*scope, purpose.code())) {
                 std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
                 std::collections::btree_map::Entry::Vacant(v) => {
-                    let mut slot = self
-                        .arena
-                        .alloc()
+                    let mut slot = working_key_slot(len)
                         .map_err(|_| ClientError::Key(KeyError::SecretMemory))?;
                     slot.fill(|b| SystemRandom::new().fill(b))
                         .ok_or(ClientError::Key(KeyError::SecretMemory))?
@@ -249,13 +244,12 @@ pub mod test_provider {
                 // another namespace's or an unknown version reads as missing (KEY_UNAVAILABLE)
                 return Err(ClientError::Key(KeyError::AuthorityUnavailable));
             }
-            let mut copy = self
-                .arena
-                .alloc()
-                .map_err(|_| ClientError::Key(KeyError::SecretMemory))?;
-            entry
+            // the lease's own locked slot, filled slot to slot (as the session lands a granted key)
+            let slot =
+                working_key_slot(len).map_err(|_| ClientError::Key(KeyError::SecretMemory))?;
+            let copy = entry
                 .1
-                .expose(|src| copy.fill(|dst| dst.copy_from_slice(src)))
+                .expose(|src| land_working_key(slot, src))
                 .flatten()
                 .ok_or(ClientError::Key(KeyError::SecretMemory))?;
             drop(keys);
@@ -353,7 +347,11 @@ mod tests {
         assert_eq!(lease.key().version().get(), 1);
         let mut sealed = Keep::default();
         lease.expose_to(&clock, &mut sealed).unwrap();
-        assert_eq!(sealed.0.len(), WORKING_KEY_LEN);
+        assert_eq!(
+            sealed.0.len(),
+            32,
+            "the metadata-value working key is 32 bytes"
+        );
         let shown = format!("{lease:?}");
         assert!(shown.contains("<redacted>"), "{shown}");
         let hex: String = sealed.0.iter().map(|b| format!("{b:02x}")).collect();

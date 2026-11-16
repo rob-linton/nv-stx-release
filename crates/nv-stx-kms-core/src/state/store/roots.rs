@@ -486,7 +486,7 @@ impl Store {
     ///
     /// # Errors
     /// As [`Store::add_genesis_kek_version`]; `Invalid("class")` when `key_id` is not a working-key lineage;
-    /// `NotFound("parent")` when its KEK has no `Active` software version wrapped under the NRK.
+    /// `Invalid("purpose")` when its purpose's working key is not 32 bytes; `NotFound("parent")` when its KEK has no `Active` software version wrapped under the NRK.
     pub fn add_genesis_working_key_version(
         &self,
         e: &super::EntryContext,
@@ -523,6 +523,11 @@ impl Store {
         let (KeyClass::WorkingKey, Some(parent)) = (lineage.class, lineage.parent) else {
             return Err(StoreError::Invalid("class"));
         };
+        // the working key is exactly its purpose's length (SEAM-15 §3.4 Size column), the length the serve path unwraps
+        // it into; this genesis helper makes 32-byte keys only (a 48-byte manifest-auth key is not made here)
+        if crate::custody::working_key_len(lineage.domain.purpose()) != Some(KEY_LEN) {
+            return Err(StoreError::Invalid("purpose"));
+        }
         let pkey = super::lineage_key(scope, &parent);
         let parent_lineage: crate::state::records::KeyLineageRecord =
             match open(Family::Lineage, pkey.clone())? {

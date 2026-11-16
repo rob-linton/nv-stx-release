@@ -100,6 +100,7 @@ const REVOKED: Genesis = Genesis {
     revoke_v1: true,
     software: false,
     pool: false,
+    manifest_auth: false,
     rotated: false,
     metadata_value: false,
 };
@@ -2132,6 +2133,7 @@ const POOL: Genesis = Genesis {
     revoke_v1: false,
     software: true,
     pool: true,
+    manifest_auth: false,
     rotated: false,
     metadata_value: false,
 };
@@ -2627,7 +2629,7 @@ fn provisioned_in(
         view.policy_record(key_domain)
             .unwrap()
             .map(|p| p.policy_generation.get()),
-        view.current_version(key_domain, nv_stx_kms_core::policy::KeyClass::Kek)
+        view.current_version(key_domain)
             .map(|v| (*v.key.key_id(), v.key.version().get())),
     )
 }

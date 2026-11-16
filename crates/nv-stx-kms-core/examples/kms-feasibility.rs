@@ -3417,8 +3417,7 @@ impl StateView for DevView {
             pool_max_batch: 0,
         })
     }
-    fn current_version(&self, domain: &KeyDomain, _class: KeyClass) -> Option<VersionView> {
-        // the in-memory key state holds one lineage, so the class names nothing more
+    fn current_version(&self, domain: &KeyDomain) -> Option<VersionView> {
         if *domain != self.domain {
             return None;
         }
@@ -5989,7 +5988,7 @@ mod tests {
         let policy = view.policy(&domain).unwrap();
         assert_eq!(policy.modes, vec![ReleaseMode::PrewrappedPool]);
         assert_eq!(policy.max_ttl_ms, DEV_MAX_TTL_MS);
-        let current = view.current_version(&domain, KeyClass::Kek).unwrap();
+        let current = view.current_version(&domain).unwrap();
         assert_eq!(current.key.key_id().as_bytes(), &key.0);
         assert_eq!(current.key.version().get(), 1);
         assert_eq!(current.state, KeyVersionState::Active);
@@ -6014,9 +6013,8 @@ mod tests {
             mv_policy.allowed_roles,
             vec![(KmsClientRole::Storage, KeyOps::SEAL.union(KeyOps::OPEN))]
         );
-        let kek = view.current_version(&mv, KeyClass::Kek).unwrap();
-        let wk = view.current_version(&mv, KeyClass::WorkingKey).unwrap();
-        assert_ne!(kek.key.key_id(), wk.key.key_id());
+        // the domain's current version is its working key's (a KEK lineage and one working-key lineage below it)
+        let wk = view.current_version(&mv).unwrap();
         assert_eq!(
             (wk.key.version().get(), wk.state),
             (1, KeyVersionState::Active)
@@ -6025,9 +6023,16 @@ mod tests {
             .version_record(&scope, wk.key.key_id(), wk.key.version())
             .unwrap()
             .unwrap();
-        assert_eq!(wk_rec.wrapped_under, Some(kek.key));
+        let kek = wk_rec.wrapped_under.unwrap();
+        assert_ne!(kek.key_id(), wk.key.key_id());
+        assert_eq!(kek.domain(), &mv);
+        let kek_lineage = view.lineage(&scope, kek.key_id()).unwrap().unwrap();
+        assert_eq!(
+            (kek_lineage.class, kek_lineage.current_active),
+            (KeyClass::Kek, Some(kek.version()))
+        );
         let kek_rec = view
-            .version_record(&scope, kek.key.key_id(), kek.key.version())
+            .version_record(&scope, kek.key_id(), kek.version())
             .unwrap()
             .unwrap();
         let (nrk_ref, nrk) = s.roots.nrk_slot(&scope).unwrap();
@@ -6043,14 +6048,14 @@ mod tests {
                 let n: &[u8; KEY_LEN] = n.try_into().unwrap();
                 kwp_ctx_v1_unwrap(
                     n,
-                    &nv_stx_kms_core::custody::kek_wrap_context(&kek.key, nrk_ref),
+                    &nv_stx_kms_core::custody::kek_wrap_context(&kek, nrk_ref),
                     kek_blob,
                 )
                 .unwrap()
             })
             .unwrap();
         let k: &[u8; KEY_LEN] = kek_bytes.as_slice().try_into().unwrap();
-        let wctx = nv_stx_kms_core::custody::working_key_wrap_context(&wk.key, &kek.key);
+        let wctx = nv_stx_kms_core::custody::working_key_wrap_context(&wk.key, &kek);
         assert_eq!(kwp_ctx_v1_unwrap(k, &wctx, wk_blob).unwrap().len(), KEY_LEN);
         assert!(kwp_ctx_v1_unwrap(k, &wctx, kek_blob).is_err());
         assert!(view.fault().is_none());

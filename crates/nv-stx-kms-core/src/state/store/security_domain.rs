@@ -214,8 +214,8 @@ impl<V: StateView + ?Sized> StateView for WithFirstUseBep<'_, V> {
     fn policy(&self, domain: &KeyDomain) -> Option<PolicyView> {
         self.view.policy(domain)
     }
-    fn current_version(&self, domain: &KeyDomain, class: KeyClass) -> Option<VersionView> {
-        self.view.current_version(domain, class)
+    fn current_version(&self, domain: &KeyDomain) -> Option<VersionView> {
+        self.view.current_version(domain)
     }
     fn version(
         &self,

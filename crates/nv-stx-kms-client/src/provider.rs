@@ -318,8 +318,9 @@ impl KmsProvider {
         r
     }
 
-    /// A leased working key of `purpose` in `scope` (S4.15 MV-a; [`crate::working::WorkingKeySource`]), landed in this
-    /// provider's locked arena. A failed call drops the scope's session, as every other call does.
+    /// A leased working key of `purpose` in `scope` (S4.15 MV-a; [`crate::working::WorkingKeySource`]), through the
+    /// scope's session's [`KmsSession::acquire_working_key`]: the key lands in its own locked slot. A failed call drops
+    /// the scope's session, as every other call does.
     ///
     /// # Errors
     /// [`KeyError::ModeNotSupported`] for a purpose without a leased working key (no session is opened);
@@ -342,16 +343,16 @@ impl KmsProvider {
             crate::working::WORKING_KEY_TTL_MS,
         )
         .map_err(ClientError::Key)?;
-        let arena = self.arena()?;
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         let session = self
             .session(&mut sessions, scope)
             .map_err(ClientError::Key)?;
-        let r = session.acquire_working_key(&mut req, trace_context, clock, arena);
+        // the S4.12b C2b-1 mode-1 lease: the key lands in its own locked slot of the purpose's length
+        let r = session.acquire_working_key(&mut req, trace_context, clock);
         if r.is_err() {
             sessions.remove(scope);
         }
-        r
+        r.map(|(lease, key)| WorkingKeyLease::new(lease, key))
     }
 
     fn session<'a>(

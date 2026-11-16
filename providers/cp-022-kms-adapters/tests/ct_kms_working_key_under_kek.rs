@@ -1,15 +1,16 @@
-//! S4.15 MV-a: a `metadata-value` working key opened through custody (`ProviderOperation::UnwrapWorkingKey`). Its
-//! persistence form is `kms-kwp-ctx-v1(KEK, WorkingKeyWrapContext, working key)` (SEAM-22 §3.4, 0x0302) under a KEK
-//! whose own form is `kms-kwp-ctx-v1(NRK, KekWrapContext, KEK)`; the contexts and the wraps here are built by the test
-//! from the raw constructions, field by field (the oracle), not by the code under test.
+//! S4.15 MV-a: a `metadata-value` working key opened through custody (`ProviderOperation::UnwrapWorkingKey`, the
+//! mode-1 operation of S4.12b C2b-1, here for the 32-byte `metadata-value` key). Its persistence form is
+//! `kms-kwp-ctx-v1(KEK, WorkingKeyWrapContext, working key)` (SEAM-22 §3.4, 0x0302) under a KEK whose own form is
+//! `kms-kwp-ctx-v1(NRK, KekWrapContext, KEK)`; the contexts and the wraps here are built by the test from the raw
+//! constructions, field by field (the oracle), not by the code under test.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
 use nv_stx_cp_022_kms_adapters::software::LocalSoftwareProvider;
 use nv_stx_kms_core::custody::{
     CustodyError, CustodyProviderId, Id16, KEY_LEN, KekWrapContext, KeyAuthorityId, KeyDomain,
     KeyId, KeyPurpose, KeyRef, KeyVersion, NamespaceId, NamespaceScope, NamespaceSession, PoolKek,
-    ProviderCredentialRef, ProviderOperation, ProviderResult, SecretArena, SecretSlot,
-    SecurityDomainId, TenantId, WorkingKeyWrapContext, kwp_ctx_v1_wrap,
+    ProviderCredentialRef, ProviderOperation, ProviderResult, SecretArena, SecretSlot, TenantId,
+    WorkingKeyWrapContext, kwp_ctx_v1_wrap,
 };
 
 fn id16(tag: u8, b: u8) -> [u8; 16] {
@@ -73,40 +74,35 @@ const NRK: [u8; KEY_LEN] = [0x3c; KEY_LEN];
 const KEK: [u8; KEY_LEN] = [0x4d; KEY_LEN];
 const WK: [u8; KEY_LEN] = [0x77; KEY_LEN];
 
+/// Opens a working key in `s`'s session under `kek` (lent from `kek_blob` under the NRK `nrk`) with `ctx`.
 fn unwrap_wk(
     s: NamespaceScope,
     kek: KeyRef,
     kek_blob: &[u8],
     nrk: &SecretSlot,
-    working: KeyRef,
     ctx: WorkingKeyWrapContext,
     blob: &[u8],
 ) -> Result<Vec<u8>, CustodyError> {
-    let root = mv_ref(s, 0x90, 1);
     let lent = PoolKek {
         kek,
-        root,
+        root: mv_ref(s, 0x90, 1),
         nrk,
         kek_blob,
         kek_ctx: kek_ctx(&kek, 1),
     };
-    match open(s).execute(ProviderOperation::UnwrapWorkingKey {
-        kek: lent,
-        working,
-        ctx,
-        blob,
-    })? {
-        ProviderResult::WorkingKey { key, secret } => {
-            assert_eq!(key, working);
+    match open(s).execute(ProviderOperation::UnwrapWorkingKey(lent, ctx, blob))? {
+        ProviderResult::Unwrapped { wrapping, secret } => {
+            assert_eq!(wrapping, kek);
             Ok(secret.expose(<[u8]>::to_vec).unwrap())
         }
         other => panic!("{other:?}"),
     }
 }
 
-/// ALLOW: the working key opens to exactly its 32 bytes in a locked slot. DENY: a context naming another working-key
-/// version, a working key of another key domain or namespace, and a tampered blob are refused (the first three before
-/// the provider sees them), and nothing opens.
+/// ALLOW: the `metadata-value` working key opens to exactly its 32 bytes (the purpose's working-key length) in a
+/// locked slot. DENY: a context naming another working-key version (the 0x0302 context is the unwrap's AAD, so it does
+/// not authenticate), a context of another key domain, a context of another namespace, and a tampered blob are
+/// refused, and nothing opens.
 #[test]
 fn a_working_key_opens_only_under_its_own_kek_and_context() {
     let arena = SecretArena::new(4096, KEY_LEN).unwrap();
@@ -118,81 +114,33 @@ fn a_working_key_opens_only_under_its_own_kek_and_context() {
     let kek_blob = kwp_ctx_v1_wrap(&NRK, &kek_ctx(&kek, 1), &KEK).unwrap();
     let blob = kwp_ctx_v1_wrap(&KEK, &wk_ctx(&working, &kek), &WK).unwrap();
     // ALLOW
-    let got = unwrap_wk(
-        a,
-        kek,
-        &kek_blob,
-        &nrk,
-        working,
-        wk_ctx(&working, &kek),
-        &blob,
-    )
-    .unwrap();
+    let got = unwrap_wk(a, kek, &kek_blob, &nrk, wk_ctx(&working, &kek), &blob).unwrap();
     assert_eq!(got.as_slice(), &WK);
     // DENY: the context names another working-key version
     let v2 = mv_ref(a, 0x12, 2);
     assert_eq!(
-        unwrap_wk(a, kek, &kek_blob, &nrk, working, wk_ctx(&v2, &kek), &blob),
+        unwrap_wk(a, kek, &kek_blob, &nrk, wk_ctx(&v2, &kek), &blob),
+        Err(CustodyError::UnwrapFailed)
+    );
+    // DENY: a context of another key domain (object-record) under the metadata-value KEK
+    let mut other_domain = wk_ctx(&working, &kek);
+    other_domain.purpose = KeyPurpose::ObjectRecord.code();
+    other_domain.security_domain_id = Id16(id16(0x05, 1));
+    assert_eq!(
+        unwrap_wk(a, kek, &kek_blob, &nrk, other_domain, &blob),
         Err(CustodyError::ContextMismatch)
     );
-    // DENY: a working key of another key domain (object-record) under the metadata-value KEK
-    let other_domain = KeyRef::new(
-        *working.authority(),
-        KeyDomain::new(
-            a,
-            Some(SecurityDomainId::from_bytes(id16(0x05, 1)).unwrap()),
-            KeyPurpose::ObjectRecord,
-        )
-        .unwrap(),
-        *working.key_id(),
-        working.version(),
-    );
+    // DENY: another namespace's working-key context in this namespace's session
+    let foreign = mv_ref(scope(2), 0x12, 1);
     assert_eq!(
-        unwrap_wk(
-            a,
-            kek,
-            &kek_blob,
-            &nrk,
-            other_domain,
-            wk_ctx(&working, &kek),
-            &blob
-        ),
-        Err(CustodyError::DomainMismatch)
-    );
-    // DENY: another namespace's working key in this namespace's session
-    let b = scope(2);
-    let foreign = mv_ref(b, 0x12, 1);
-    let lent = PoolKek {
-        kek,
-        root: mv_ref(a, 0x90, 1),
-        nrk: &nrk,
-        kek_blob: &kek_blob,
-        kek_ctx: kek_ctx(&kek, 1),
-    };
-    assert_eq!(
-        open(a)
-            .execute(ProviderOperation::UnwrapWorkingKey {
-                kek: lent,
-                working: foreign,
-                ctx: wk_ctx(&foreign, &kek),
-                blob: &blob,
-            })
-            .map(|_| ()),
+        unwrap_wk(a, kek, &kek_blob, &nrk, wk_ctx(&foreign, &kek), &blob),
         Err(CustodyError::NamespaceMismatch)
     );
     // DENY: a tampered blob does not authenticate
     let mut tampered = blob.clone();
     *tampered.last_mut().unwrap() ^= 1;
     assert_eq!(
-        unwrap_wk(
-            a,
-            kek,
-            &kek_blob,
-            &nrk,
-            working,
-            wk_ctx(&working, &kek),
-            &tampered
-        ),
+        unwrap_wk(a, kek, &kek_blob, &nrk, wk_ctx(&working, &kek), &tampered),
         Err(CustodyError::UnwrapFailed)
     );
 }

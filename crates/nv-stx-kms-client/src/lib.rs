@@ -71,9 +71,10 @@ pub enum KeyError {
     LeaseExpired,
     /// A grant's authority stamp or revocation sequence is lower than one already seen (SEAM-15 INV-KEY-08).
     StaleAuthority,
-    /// The release mode would deliver a working key this client does not lease (only `metadata-value` and
-    /// `audit-seal` working keys land in its locked arena, through [`working::WorkingKeySource`]; SEAM-15
-    /// INV-KEY-12), or a call that does not read material was asked for one.
+    /// The release mode would deliver a working key where none can land: a purpose without one (`key-record-verify`),
+    /// a call that does not read material ([`session::KmsSession::acquire`]; only
+    /// [`session::KmsSession::acquire_working_key`] lands one in a locked slot, SEAM-15 INV-KEY-12), or a
+    /// [`working::WorkingKeySource`] purpose other than `metadata-value` and `audit-seal`.
     ModeNotSupported,
     /// The OS random source could not mint a request ID: no request is made.
     RequestIdUnavailable,

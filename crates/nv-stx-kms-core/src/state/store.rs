@@ -1744,13 +1744,15 @@ impl Store {
         })
     }
 
-    /// `CreateLineage`: one lineage per (key domain, class), so the domain's current version of each class is
-    /// unambiguous (S4.15 owner ruling, nv-stx7 for SEAM-22: a `metadata-value` domain holds its KEK lineage and the
-    /// working-key lineage wrapped under it). A working key's parent is a KEK lineage of the same key domain.
+    /// `CreateLineage`: one lineage per key domain, except that a domain's KEK lineage may have one working-key
+    /// lineage below it (SEAM-22 §3.4: a working key is per (namespace, domain, purpose) and wrapped under that
+    /// purpose's KEK). The domain's current version is unambiguous: the working key's when the domain has one
+    /// (a mode-1 lease releases it), otherwise the KEK's.
     ///
     /// # Errors
-    /// `NotFound("domain")` or `NotFound("parent")`; `Invalid`; `AlreadyExists("lineage")`; `Conflict` when the
-    /// domain already has a lineage of that class.
+    /// `NotFound("domain")` or `NotFound("parent")` (a working key's parent must be its own domain's KEK lineage);
+    /// `Invalid`; `AlreadyExists("lineage")`; `Conflict` when the domain already has a lineage other than its KEK
+    /// under a new working key.
     pub fn create_lineage(&self, e: &EntryContext, c: &LineageCreate) -> Result<(), StoreError> {
         self.write(e, |txn| self.create_lineage_in(txn, e, c))
     }
@@ -1788,15 +1790,14 @@ impl Store {
                 break;
             }
             let other: KeyLineageRecord = self.open_value(k.value(), v.value())?;
-            if other.domain == c.domain && other.class == c.class {
-                return Err(StoreError::Conflict("one lineage per key domain"));
-            }
-            // SEAM-22 INV-KMS-04: a working key is wrapped only under a KEK of its own namespace, domain and purpose
-            if Some(other.key_id) == c.parent
+            let parent = other.domain == c.domain
                 && other.class == KeyClass::Kek
-                && other.domain == c.domain
-            {
+                && c.class == KeyClass::WorkingKey
+                && Some(other.key_id) == c.parent;
+            if parent {
                 parent_ok = true;
+            } else if other.domain == c.domain {
+                return Err(StoreError::Conflict("one lineage per key domain"));
             }
         }
         if !parent_ok {
@@ -3100,31 +3101,35 @@ impl StoreView<'_> {
         Ok(last.max(self.store.revocation_floor_in(&meta)?))
     }
 
-    fn current_version_of(
-        &self,
-        domain: &KeyDomain,
-        class: KeyClass,
-    ) -> Result<Option<VersionView>, StoreError> {
+    fn current_version_of(&self, domain: &KeyDomain) -> Result<Option<VersionView>, StoreError> {
         let scope = domain.scope();
         let prefix = lineage_prefix(scope);
         let t = self.read_table(Family::Lineage)?;
+        let mut found: Option<KeyLineageRecord> = None;
         for item in t.range(prefix.as_slice()..).map_err(io)? {
             let (k, v) = item.map_err(io)?;
             if !k.value().starts_with(&prefix) {
                 break;
             }
             let lineage: KeyLineageRecord = self.store.open_value(k.value(), v.value())?;
-            // One lineage per (key domain, class) (Store::create_lineage), so the first match is the only one.
-            if lineage.domain == *domain && lineage.class == class {
-                return match lineage.current_active {
-                    None => Ok(None),
-                    Some(cur) => Ok(self
-                        .version_record(scope, &lineage.key_id, cur)?
-                        .map(|r| version_view(&r))),
-                };
+            // A domain has one lineage, or its KEK and one working key below it (Store::create_lineage): the
+            // working key's lineage is the domain's current one.
+            if lineage.domain == *domain {
+                let working = lineage.class == KeyClass::WorkingKey;
+                if found.is_none() || working {
+                    found = Some(lineage);
+                }
+                if working {
+                    break;
+                }
             }
         }
-        Ok(None)
+        match found.and_then(|l| l.current_active.map(|cur| (l.key_id, cur))) {
+            None => Ok(None),
+            Some((key_id, cur)) => Ok(self
+                .version_record(scope, &key_id, cur)?
+                .map(|r| version_view(&r))),
+        }
     }
 
     fn lb_purposes(&self, scope: &NamespaceScope) -> Result<Vec<KeyPurpose>, StoreError> {
@@ -3209,8 +3214,8 @@ impl StateView for StoreView<'_> {
         })
     }
 
-    fn current_version(&self, domain: &KeyDomain, class: KeyClass) -> Option<VersionView> {
-        self.note(self.current_version_of(domain, class), None)
+    fn current_version(&self, domain: &KeyDomain) -> Option<VersionView> {
+        self.note(self.current_version_of(domain), None)
     }
 
     fn version(

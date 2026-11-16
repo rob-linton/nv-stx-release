@@ -86,6 +86,48 @@ impl SingleUseDek {
     }
 }
 
+/// A leased working key (SEAM-15 §3.9 `WorkingKey`, mode 1 `leased-working-key`): exactly its purpose's length
+/// (48 bytes for `manifest-auth`) in its own locked, non-dumpable one-slot arena, taken before the request was sent;
+/// `!Clone`, redacted `Debug`, zeroized on drop. Its bytes reach only a [`KeyImportSink`]; there is no `as_bytes()`.
+/// It is usable only while its [`crate::lease::Lease`] is live: the caller drops it when the lease ends.
+pub struct WorkingKey {
+    slot: SecretSlot,
+}
+
+impl core::fmt::Debug for WorkingKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-15 INV-KEY-27: never a key byte
+        f.write_str("WorkingKey(<redacted>)")
+    }
+}
+
+impl WorkingKey {
+    /// Lends the key's bytes to `sink`, read in place from the locked slot.
+    ///
+    /// # Errors
+    /// [`crate::KeyError::SecretMemory`] if the slot cannot be read.
+    pub fn expose_to(&self, sink: &mut dyn KeyImportSink) -> Result<(), crate::KeyError> {
+        self.slot
+            .expose(|b| sink.import(b))
+            .ok_or(crate::KeyError::SecretMemory)
+    }
+}
+
+/// A locked slot of exactly `len` bytes for one working key, in its own arena (the DEK arena's slots are 32 bytes).
+pub(crate) fn working_key_slot(len: usize) -> Result<SecretSlot, ArenaError> {
+    SecretArena::new(len, len)?.alloc()
+}
+
+/// Copies a received working key into its slot; `None` if the length differs from the slot's.
+pub(crate) fn land_working_key(mut slot: SecretSlot, key: &[u8]) -> Option<WorkingKey> {
+    if slot.expose(<[u8]>::len)? != key.len() {
+        return None;
+    }
+    // SEAM-15 INV-KEY-12: the key's resting place is the locked, non-dumpable slot
+    slot.fill(|b| b.copy_from_slice(key))?;
+    Some(WorkingKey { slot })
+}
+
 /// Copies a received DEK into a slot of the arena. The source is a view of the wiped frame buffer (SEAM-15 §3.12.3
 /// `SECRET_BODY`), never a plain heap copy of this crate's.
 pub(crate) fn land(mut slot: SecretSlot, dek: &[u8]) -> Option<SecretSlot> {

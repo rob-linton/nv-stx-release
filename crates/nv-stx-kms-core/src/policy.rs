@@ -34,8 +34,6 @@ use nv_stx_types::profile::ProfileRef;
 use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::ServiceRole;
 
-pub use crate::state::records::KeyClass;
-
 /// Authority-wide revocation sequence (SEAM-22 §3.11; a KMS-private scalar, SEAM-02 §3.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RevocationSeq(pub u64);
@@ -373,9 +371,8 @@ pub trait StateView {
     fn domain(&self, scope: &NamespaceScope) -> Option<DomainView>;
     /// The key policy of (namespace, security domain, purpose).
     fn policy(&self, domain: &KeyDomain) -> Option<PolicyView>;
-    /// The current `Active` version of a key domain's lineage of `class` (one lineage per key domain and class:
-    /// `WorkingKey` for a `leased-working-key` selection, `Kek` otherwise).
-    fn current_version(&self, domain: &KeyDomain, class: KeyClass) -> Option<VersionView>;
+    /// The current `Active` version of a key domain.
+    fn current_version(&self, domain: &KeyDomain) -> Option<VersionView>;
     /// A key version, looked up **only within `scope`** (row 6: no cross-namespace disclosure).
     fn version(
         &self,
@@ -786,15 +783,7 @@ fn decide<V: StateView + ?Sized>(view: &V, p: &LeaseProposal) -> Result<LeaseDec
     // Row 6: the selected version, looked up only within this namespace (another namespace's key reads as missing).
     let version = match (&prior, p.selector) {
         (Some(lease), _) => view.version(&scope, *lease.key.key_id(), lease.key.version()),
-        // a leased working key is the domain's working-key lineage; every other mode acts on its KEK
-        (None, KeySelector::CurrentForWrite) => view.current_version(
-            &p.domain,
-            if p.mode == ReleaseMode::LeasedWorkingKey {
-                KeyClass::WorkingKey
-            } else {
-                KeyClass::Kek
-            },
-        ),
+        (None, KeySelector::CurrentForWrite) => view.current_version(&p.domain),
         (None, KeySelector::Exact { key_id, version }) => view.version(&scope, key_id, version),
     }
     .ok_or(refuse(KeyStatus::KeyUnavailable, DenyRow::KeyVersion))?;

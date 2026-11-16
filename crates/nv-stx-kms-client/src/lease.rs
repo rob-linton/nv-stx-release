@@ -13,6 +13,7 @@ use core::time::Duration;
 
 use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef};
 use nv_stx_kms_proto::lease_types::{AuthorityStamp, KeySelector};
+use nv_stx_kms_proto::messages::working_key_len;
 use nv_stx_kms_proto::registry::{KeyOps, ReleaseMode};
 use nv_stx_locks::MonotonicClock;
 use nv_stx_types::id::{KeyRequestId, LeaseId};
@@ -82,9 +83,10 @@ impl LeaseRequest {
     /// request, whose deadline anchor stays its first send.
     ///
     /// # Errors
-    /// [`KeyError::ModeNotSupported`] for [`ReleaseMode::LeasedWorkingKey`] on a purpose whose working key this client
-    /// does not lease ([`crate::working::leases_working_key`]: only `metadata-value` and `audit-seal` land in its arena;
-    /// SEAM-15 INV-KEY-12). [`KeyError::RequestIdUnavailable`] if the random source fails.
+    /// [`KeyError::ModeNotSupported`] for [`ReleaseMode::LeasedWorkingKey`] on a purpose that leases no working key
+    /// (`key-record-verify`, public only). A mode-1 request is sent only by
+    /// [`crate::session::KmsSession::acquire_working_key`], which lands the key in a locked slot (SEAM-15 INV-KEY-12).
+    /// [`KeyError::RequestIdUnavailable`] if the random source fails.
     pub fn new(
         domain: KeyDomain,
         selector: KeySelector,
@@ -92,9 +94,7 @@ impl LeaseRequest {
         mode: ReleaseMode,
         requested_ttl_ms: u32,
     ) -> Result<LeaseRequest, KeyError> {
-        if mode == ReleaseMode::LeasedWorkingKey
-            && !crate::working::leases_working_key(domain.purpose())
-        {
+        if mode == ReleaseMode::LeasedWorkingKey && working_key_len(domain.purpose()).is_none() {
             return Err(KeyError::ModeNotSupported);
         }
         // SEAM-15 INV-KEY-07: a fresh ID per request; a caller-chosen ID could repeat across two requests, and a
