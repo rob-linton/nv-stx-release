@@ -62,8 +62,8 @@ const DELEGATION_LAST: u64 = 2;
 const DEV_CAPABILITIES_LAST: u64 = 3;
 /// The `dev.state.snapshot` answer's highest key.
 const DEV_STATE_LAST: u64 = 8;
-/// The `dev.faults.arm` request body's highest key.
-const DEV_FAULT_ARM_LAST: u64 = 7;
+/// The `dev.faults.arm` request body's highest key (8: the storage selector, S2.13 PR-3).
+const DEV_FAULT_ARM_LAST: u64 = 8;
 /// The `dev.faults.arm` answer's highest key.
 const DEV_FAULT_ARMED_LAST: u64 = 3;
 /// The `dev.faults.disarm` request body's highest key.
@@ -1999,8 +1999,37 @@ pub struct DevFaultArm {
     pub lifetime: FaultLifetime,
     /// Key 7.
     pub cleanup: FaultCleanup,
+    /// Key 8 (S2.13 PR-3): whose writes a storage failpoint may catch; required for a point of process
+    /// `nv-stx-storage` and absent otherwise (the card's check).
+    pub selector: Option<FaultSelector>,
     /// Key 0.
     pub critical_keys: Vec<u64>,
+}
+
+/// The longest [`FaultSelector::key_prefix`], in bytes.
+pub const MAX_FAULT_KEY_PREFIX: usize = 1024;
+
+/// A storage fault's `selector` (key 8; S2.13 PR-3, nv-stx's SEAM-05 §3.29 condition 3): the namespace and bucket the
+/// write must be in and its object key's prefix (1..=[`MAX_FAULT_KEY_PREFIX`] bytes). `Debug` prints the prefix's
+/// length only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FaultSelector {
+    /// Key 1.
+    pub namespace_id: nv_stx_types::id::NamespaceId,
+    /// Key 2.
+    pub bucket_id: nv_stx_types::id::BucketId,
+    /// Key 3.
+    pub key_prefix: Vec<u8>,
+}
+
+impl core::fmt::Debug for FaultSelector {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FaultSelector")
+            .field("namespace_id", &self.namespace_id)
+            .field("bucket_id", &self.bucket_id)
+            .field("key_prefix_len", &self.key_prefix.len())
+            .finish()
+    }
 }
 
 /// Refuses an entry of a fault's nested map outside keys `1..=last` (an unknown key there is refused, never ignored).
@@ -2175,6 +2204,13 @@ impl DevFaultArm {
         if !self.trigger.within_bounds() {
             return Err(BodyError::Rule("key 5 trigger argument is out of bounds"));
         }
+        if self
+            .selector
+            .as_ref()
+            .is_some_and(|s| !(1..=MAX_FAULT_KEY_PREFIX).contains(&s.key_prefix.len()))
+        {
+            return Err(BodyError::Rule("key 8.3 key_prefix is not 1-1024 bytes"));
+        }
         Ok(())
     }
 
@@ -2211,25 +2247,32 @@ impl DevFaultArm {
         if let Some(i) = &self.target.instance {
             target.push((u(3), DValue::Text(i.clone())));
         }
-        encode_body(
-            vec![
-                (u(1), u(u64::from(self.seq.get()))),
-                (u(2), DValue::Text(self.failpoint.clone())),
-                (u(3), DValue::Map(target)),
-                (u(4), self.action.value()),
-                (u(5), self.trigger.value()),
-                (
-                    u(6),
-                    DValue::Map(vec![
-                        (u(1), u(self.lifetime.max_hits)),
-                        (u(2), u(self.lifetime.expires_ms)),
-                    ]),
-                ),
-                (u(7), u(self.cleanup.code())),
-            ],
-            &self.critical_keys,
-            DEV_FAULT_ARM_LAST,
-        )
+        let mut fields = vec![
+            (u(1), u(u64::from(self.seq.get()))),
+            (u(2), DValue::Text(self.failpoint.clone())),
+            (u(3), DValue::Map(target)),
+            (u(4), self.action.value()),
+            (u(5), self.trigger.value()),
+            (
+                u(6),
+                DValue::Map(vec![
+                    (u(1), u(self.lifetime.max_hits)),
+                    (u(2), u(self.lifetime.expires_ms)),
+                ]),
+            ),
+            (u(7), u(self.cleanup.code())),
+        ];
+        if let Some(s) = &self.selector {
+            fields.push((
+                u(8),
+                DValue::Map(vec![
+                    (u(1), bytes(s.namespace_id.as_bytes())),
+                    (u(2), bytes(s.bucket_id.as_bytes())),
+                    (u(3), bytes(&s.key_prefix)),
+                ]),
+            ));
+        }
+        encode_body(fields, &self.critical_keys, DEV_FAULT_ARM_LAST)
     }
 
     /// Decode a `dev.faults.arm` request body.
@@ -2297,10 +2340,36 @@ impl DevFaultArm {
                 "key 7 cleanup is not a uint",
             )?)
             .ok_or(BodyError::Rule("key 7 cleanup is not 1-2"))?,
+            selector: b.get(8).map(FaultSelector::decode).transpose()?,
             critical_keys: b.critical.clone(),
         };
         r.check_shape()?;
         Ok(r)
+    }
+}
+
+impl FaultSelector {
+    /// Key 8's map: exactly keys 1-3, two 16-byte IDs and the prefix bytes (its length is `check_shape`'s).
+    fn decode(v: &DValue) -> Res<Self> {
+        const NS: &str = "key 8.1 namespace_id is not a 16-byte ID";
+        const BK: &str = "key 8.2 bucket_id is not a 16-byte ID";
+        let s = strict_map(v, 3, "key 8 selector is not a map")?;
+        let DValue::Bytes(prefix) = need(s, 3, "key 8.3 key_prefix is missing")? else {
+            return Err(BodyError::Rule("key 8.3 key_prefix is not bytes"));
+        };
+        Ok(Self {
+            namespace_id: nv_stx_types::id::NamespaceId::from_bytes(id16(
+                need(s, 1, "key 8.1 namespace_id is missing")?,
+                NS,
+            )?)
+            .map_err(|_| BodyError::Rule(NS))?,
+            bucket_id: nv_stx_types::id::BucketId::from_bytes(id16(
+                need(s, 2, "key 8.2 bucket_id is missing")?,
+                BK,
+            )?)
+            .map_err(|_| BodyError::Rule(BK))?,
+            key_prefix: prefix.clone(),
+        })
     }
 }
 
