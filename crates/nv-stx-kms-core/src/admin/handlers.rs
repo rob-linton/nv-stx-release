@@ -307,10 +307,13 @@ pub struct CompleteCensus {
     pub census_at_ms: u64,
     /// Creation time (Unix ms) of the oldest `StagingLease` open at that snapshot; `None` when none was.
     pub oldest_open_staging_ms: Option<u64>,
+    /// The same instant's qualified upper bound (Unix ms).
+    pub census_until_ms: u64,
 }
 
 pub use nv_stx_kms_proto::retire::{
     CLOCK_RATE_SLACK_MS, RETIRE_DRIFT_MARGIN_MS, RETIRE_QUIET_AFTER_MS, RETIRE_SNAPSHOT_HOLD_MS,
+    TSO_TRUSTED_SKEW_MS,
 };
 
 /// A complete census proves the version can no longer be sealed under (S4.3 C1, SEAM-22 owner ruling of 16 Nov
@@ -319,8 +322,9 @@ pub use nv_stx_kms_proto::retire::{
 /// publication guard allows (`nv_stx_kms_proto::retire`). So: the version has a recorded stop `s`; the census and the
 /// KMS's own time are both at or after `s + RETIRE_QUIET_AFTER_MS`, and the census is not in the KMS's future; no
 /// staging lease created before `s + ceiling` was still open at the census; and (R-S43C1-e) the KMS's own time is at
-/// least `RETIRE_SNAPSHOT_HOLD_MS` + the clock-rate slack past the census, so no read snapshot opened before the
-/// census is still alive.
+/// least `RETIRE_SNAPSHOT_HOLD_MS` + `TSO_TRUSTED_SKEW_MS` past the census's qualified UPPER bound, so no read
+/// snapshot opened before the census is still alive. `TSO_TRUSTED_SKEW_MS` is an assumption: PD's TSO physical clock
+/// within 1 s of trusted time (no SEAM-06 bound covers PD; MINOR-LOG 16 Nov 2026).
 #[must_use]
 pub fn issuance_stopped(
     decrypt_only_since_ms: Option<u64>,
@@ -345,12 +349,13 @@ pub fn issuance_stopped(
     };
     // R-S43C1-e: every read snapshot opened before the census has ended
     let Some(snapshots_ended) = census
-        .census_at_ms
-        .checked_add(RETIRE_SNAPSHOT_HOLD_MS + CLOCK_RATE_SLACK_MS)
+        .census_until_ms
+        .checked_add(RETIRE_SNAPSHOT_HOLD_MS + TSO_TRUSTED_SKEW_MS)
     else {
         return false;
     };
-    census.census_at_ms >= quiet
+    census.census_until_ms >= census.census_at_ms
+        && census.census_at_ms >= quiet
         && lower >= quiet
         && lower >= snapshots_ended
         && census.census_at_ms <= upper

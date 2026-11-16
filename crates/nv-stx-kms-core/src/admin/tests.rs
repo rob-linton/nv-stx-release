@@ -1781,13 +1781,14 @@ const STOP: u64 = (T0 + WIDTH) as u64;
 const QUIET: i64 = T0 + WIDTH + RETIRE_QUIET_AFTER_MS as i64;
 /// A census read at `QUIET` takes effect once every snapshot opened before it has ended (R-S43C1-e): the KMS's time for
 /// the allowed retires.
-const RETIRE_AT: i64 = QUIET + (RETIRE_SNAPSHOT_HOLD_MS + CLOCK_RATE_SLACK_MS) as i64;
+const RETIRE_AT: i64 = QUIET + (RETIRE_SNAPSHOT_HOLD_MS + TSO_TRUSTED_SKEW_MS) as i64;
 
 /// A complete census read at `at` (Unix ms), with the oldest open staging lease created at `staging`.
 fn census_at(at: i64, staging: Option<i64>) -> Option<CompleteCensus> {
     Some(CompleteCensus {
         census_at_ms: u64::try_from(at).unwrap(),
         oldest_open_staging_ms: staging.map(|t| u64::try_from(t).unwrap()),
+        census_until_ms: u64::try_from(at).unwrap(),
     })
 }
 
@@ -1834,6 +1835,22 @@ fn inproc_retire_deny_a_census_before_the_version_went_quiet_then_allow() {
             RETIRE_AT,
             census_at(RETIRE_AT + 60_000, None),
             "census in the KMS's future",
+        ),
+        (
+            RETIRE_AT,
+            census_at(QUIET, None).map(|c| CompleteCensus {
+                census_until_ms: c.census_at_ms + 5_000,
+                ..c
+            }),
+            "the census's upper bound 5 s later: the hold counts from it",
+        ),
+        (
+            RETIRE_AT,
+            census_at(QUIET, None).map(|c| CompleteCensus {
+                census_until_ms: c.census_at_ms - 1,
+                ..c
+            }),
+            "an upper bound below the lower one",
         ),
     ] {
         let ctx = bed.ctx(requester(), 3, now);

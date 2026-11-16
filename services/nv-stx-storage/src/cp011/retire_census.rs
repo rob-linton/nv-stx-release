@@ -174,6 +174,11 @@ pub(super) async fn census_within<S: SnapshotSource, P: CensusPins>(
         tracing::warn!("storage: retirement census: no positive qualified time; refused");
         return Err(refused(lk::LK_TIME_UNQUALIFIED));
     };
+    // R-S43C1-e: the same reading's upper bound, from which the KMS waits out the snapshot hold (the snapshot opens
+    // right after; that latency is inside `retire::TSO_TRUSTED_SKEW_MS`)
+    let census_until_ms = u64::try_from(now.upper().as_millis())
+        .unwrap_or(0)
+        .max(census_at_ms);
     let scope = MetadataScope::for_retire_census(grant);
     let mut snap = snaps.open_snapshot(&scope).await?;
     let snapshot_commit_ts = snap.read_ts().store_version();
@@ -241,6 +246,7 @@ pub(super) async fn census_within<S: SnapshotSource, P: CensusPins>(
         snapshot_commit_ts,
         census_at_ms,
         oldest_open_staging_ms,
+        census_until_ms,
     })
 }
 

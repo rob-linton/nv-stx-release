@@ -685,6 +685,7 @@ async fn s43c1_census_allows_zero_when_nothing_is_under_v() {
             snapshot_commit_ts: SNAP_TS,
             census_at_ms: u64::try_from(NOW_MS).unwrap(),
             oldest_open_staging_ms: 0,
+            census_until_ms: u64::try_from(NOW_MS + 5).unwrap(),
         }
     );
     assert_eq!(store.opens.load(Ordering::SeqCst), 1, "one snapshot");

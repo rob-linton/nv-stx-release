@@ -33,6 +33,13 @@ pub const ISSUANCE_SLACK_MS: u64 = KMS_CALL_DEADLINE_MAX_MS + CLOCK_RATE_SLACK_M
 /// it equals `nv_stx_metadata::authority::MAX_SNAPSHOT_HOLD`, which CP-019's census pin check uses.
 pub const RETIRE_SNAPSHOT_HOLD_MS: u64 = 300_000;
 
+/// The allowance between PD's TSO physical clock (which orders the census snapshot against other snapshots, and
+/// times CP-019's broker leases) and trusted time, plus a snapshot's TSO-to-open latency (R-S43C1-e note). No SEAM-06
+/// bound covers PD's clock, so this is an ASSUMPTION: PD TSO physical time within 1 s of trusted time (MINOR-LOG,
+/// 16 Nov 2026). The census's own time uncertainty is not in it: storage reports the census's qualified upper bound
+/// (`RewrapCensus.census_until_ms`) and the KMS waits from that.
+pub const TSO_TRUSTED_SKEW_MS: u64 = 1_000;
+
 /// The drift margin on top of the rest.
 pub const RETIRE_DRIFT_MARGIN_MS: u64 = 1_000;
 
