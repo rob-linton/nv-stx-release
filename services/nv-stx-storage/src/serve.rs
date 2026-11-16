@@ -1008,6 +1008,18 @@ pub(crate) async fn product_prestart(
                         .bootstrap
                         .as_ref()
                         .map(crate::product_start::Checked::digest),
+                    // (S4.18 B3a) a dev-gate build serves CP-005's repository read through this exec server, deciding
+                    // with the configured CP-018 release only (none admitted: a namespace selecting it is refused)
+                    |h| {
+                        #[cfg(all(feature = "dev-gate", feature = "provider-cp-018"))]
+                        let h = h.with_repository_reader(
+                            e.repository_reader(),
+                            cfg.cp018_provider.map(crate::meta_serve::cp018_providers),
+                        );
+                        #[cfg(all(feature = "dev-gate", not(feature = "provider-cp-018")))]
+                        let h = h.with_repository_reader(e.repository_reader(), None);
+                        h
+                    },
                 );
                 // option (A): the META host's object reads wait for this server's start-time crash replay
                 host.set_replay_gate(e.replay_gate());
@@ -1071,24 +1083,6 @@ fn product_exec_inputs(
         )
     })?;
     Ok((instance, service, digest))
-}
-
-/// (S3.5 slice 4) The authorization providers the derived writer's owner-read check may resolve a namespace's
-/// selection to: the broker's own (`meta_serve::cp018_providers` for the configured `authz.cp018_provider` release),
-/// or none, so a namespace that selects a provider fails closed and only an explicit no-provider selection decides.
-#[cfg(feature = "dev-gate")]
-fn derived_authz_providers(
-    cfg: &StorageConfig,
-) -> Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders> {
-    #[cfg(feature = "provider-cp-018")]
-    {
-        cfg.cp018_provider.map(crate::meta_serve::cp018_providers)
-    }
-    #[cfg(not(feature = "provider-cp-018"))]
-    {
-        let _ = cfg;
-        None
-    }
 }
 
 async fn start_and_serve(
@@ -1210,21 +1204,29 @@ async fn start_and_serve(
             }
         })?;
     // TrustedTime T2b-3: the time sampler beside the MVCC threads, certifying frontiers as this node's verified identity
+    // (S4.7) its handle is the qualified time a derived output's folder decision reads
     #[cfg(feature = "bed-config-source")]
-    if let Some(b) = &bed {
-        match nv_stx_types::id::NodeId::from_bytes(b.own_node) {
-            Ok(n) => crate::time_sampler::spawn(
-                b.meta.clone(),
-                tokio::runtime::Handle::current(),
-                n,
-                node.development_epoch_active(),
-                Arc::clone(&time_status),
-            ),
-            Err(_) => tracing::error!(
-                "storage: no node identity for the time sampler; time stays unqualified"
-            ),
-        }
-    }
+    #[cfg_attr(
+        not(feature = "dev-gate"),
+        allow(unused_variables, reason = "read only by the dev-gate derived sink")
+    )]
+    let bed_time =
+        bed.as_ref()
+            .and_then(|b| match nv_stx_types::id::NodeId::from_bytes(b.own_node) {
+                Ok(n) => Some(crate::time_sampler::spawn(
+                    b.meta.clone(),
+                    tokio::runtime::Handle::current(),
+                    n,
+                    node.development_epoch_active(),
+                    Arc::clone(&time_status),
+                )),
+                Err(_) => {
+                    tracing::error!(
+                        "storage: no node identity for the time sampler; time stays unqualified"
+                    );
+                    None
+                }
+            });
     // q90 (pilot review HIGH): with one-sync off on a multi-node bed, a reader-only BenchAck, so this node's reads and
     // DeleteBucket still wait on the other nodes' windows (`exec::bench_ack::reader_only`)
     #[cfg(feature = "bed-config-source")]
@@ -1485,6 +1487,14 @@ async fn start_and_serve(
                     };
                     // WP-D2-05 slice 1: the feed publishes the observer's derived outputs, under the DestinationGrant
                     // `[dev_gate] output_grant` names (slice D)
+                    // (S4.7) a folder bucket's output is decided at the sampler's qualified time; none, unqualified
+                    let time = bed_time.clone();
+                    // SEAM-14 INV-AUZ-62: (§3.16) the invoking principal's product decision resolves the evaluator through
+                    // the release this storage admits for its broker search (`authz.cp018_provider`), and nothing else
+                    #[cfg(feature = "provider-cp-018")]
+                    let authz = cfg.cp018_provider.map(crate::meta_serve::cp018_providers);
+                    #[cfg(not(feature = "provider-cp-018"))]
+                    let authz = None;
                     let sink = host.derived_sink(
                         cfg.dev_gate_output_grant,
                         crate::exec::derived::ExtensionRef {
@@ -1502,9 +1512,13 @@ async fn start_and_serve(
                                 owner,
                             )
                         }),
-                        // S3.5 slice 4: the owner-read check resolves a namespace's selection through the same
-                        // admitted providers as the broker's search (the linked CP-018, its configured release only)
-                        derived_authz_providers(cfg),
+                        Arc::new(move || {
+                            let (q, _) = time.as_ref()?.now().ok()?;
+                            Some(crate::exec::derived::window_of(&q))
+                        }),
+                        // S3.5 slice 4 and SEAM-14 §3.16: the owner-read check and the invoking principal's product
+                        // decision both resolve through the admitted providers of the broker's search
+                        authz,
                     );
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d), Some(sink)),

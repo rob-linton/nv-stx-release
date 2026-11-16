@@ -1625,11 +1625,9 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
 /// stripped or downgraded.
 pub const KNOWN_CAPS: &[u16] = &[BINDING_SETTINGS_CAP, LINEAGE_CAP];
 
-/// BED ONLY (q90 Q3): one NodeWindow scan page ([`TikvAuthority::bed_node_windows`]).
-#[cfg(feature = "bed-config-source")]
+/// q90 Q3: one NodeWindow scan page (`TikvAuthority::bed_node_windows`; S6.23 J1b, DeleteBucket's window scan).
 pub const NODE_WINDOW_PAGE: u32 = 256;
-/// BED ONLY (q90 Q3): the most NodeWindow rows one namespace answers (16 pages); past it the read fails closed.
-#[cfg(feature = "bed-config-source")]
+/// q90 Q3: the most NodeWindow rows one namespace answers (16 pages); past it the read fails closed.
 pub const NODE_WINDOW_MAX: usize = 4096;
 
 /// BED ONLY (q90 Q3): decodes one scanned page into `out` and answers where the next page starts: `None` for a short
@@ -1663,8 +1661,35 @@ fn node_window_page(
     })
 }
 
+/// BED ONLY (S6.23 J1a): the buckets `row` lists that the `stored` row does not (`None`: no stored row), each a
+/// listing this write adds.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn node_window_adds<'r>(
+    stored: Option<&NodeWindow>,
+    row: &'r NodeWindow,
+) -> Vec<&'r [u8]> {
+    row.buckets
+        .iter()
+        .map(Vec::as_slice)
+        .filter(|b| !stored.is_some_and(|s| s.buckets.iter().any(|x| x.as_slice() == *b)))
+        .collect()
+}
+
+/// BED ONLY (S6.23 J1a): whether the bucket record read for update admits a new listing of its bucket: only an `Active`
+/// one (absent, `Deleting` or any other state refuses).
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn listing_admitted(rec: Option<&BucketRecord>) -> bool {
+    rec.is_some_and(|r| r.state == BucketState::Active as i32)
+}
+
 /// BED ONLY (q90 Q2): the CAS half of [`TikvAuthority::bed_put_node_window`] inside `txn`: the stored revision of `key`
 /// must be `expected`, and the row is put at the next revision.
+///
+/// S6.23 J1a (DeleteBucket against a listing): each bucket the write adds to the row has its BucketRecord read for
+/// update in the same transaction and must be `Active`, else `ERR_CONCEALED_NOT_FOUND` and nothing is written. The read
+/// for update leaves a Lock write on the bucket key at this commit and the row is never put there, so a DeleteBucket
+/// that began before this commit conflicts at its prewrite of that key (`MD_CONFLICT`), and one that committed first
+/// left the bucket `Deleting` or conflicts this commit: a listing never lands beside a DeleteBucket that missed it.
 #[cfg(feature = "bed-config-source")]
 async fn node_window_put_in(
     txn: &mut Transaction,
@@ -1673,16 +1698,39 @@ async fn node_window_put_in(
     row: &NodeWindow,
     expected: Option<u64>,
 ) -> Result<u64, MdError> {
-    let current = match txn
+    use nv_stx_metadata::authority::{BucketRecordKey, NamespaceKey as _};
+    let stored = match txn
         .get(key.to_vec())
         .await
         .map_err(|e| map_client_error(&e, None))?
     {
         None => None,
-        Some(v) => Some(decode_record::<NodeWindow>(key, &v)?.revision),
+        Some(v) => Some(decode_record::<NodeWindow>(key, &v)?),
     };
     // SEAM-03 INV-MD-16: the row is written only over the state its writer read
-    let revision = next_revision(current, expected.map_or(Expect::Absent, Expect::Revision))?;
+    let revision = next_revision(
+        stored.as_ref().map(|s| s.revision),
+        expected.map_or(Expect::Absent, Expect::Revision),
+    )?;
+    for b in node_window_adds(stored.as_ref().map(|s| &s.record), row) {
+        let bucket = <[u8; 16]>::try_from(b)
+            .ok()
+            .and_then(|b| BucketId::from_bytes(b).ok())
+            .ok_or_else(malformed)?;
+        let bk = BucketRecordKey { bucket }.encode_in(scope)?;
+        // SEAM-03 INV-MD-16: read for update, never put, so DeleteBucket's write of this key conflicts with the listing
+        let rec = match txn
+            .get_for_update(bk.clone())
+            .await
+            .map_err(|e| map_client_error(&e, None))?
+        {
+            None => None,
+            Some(v) => Some(decode_record::<BucketRecord>(&bk, &v)?.record),
+        };
+        if !listing_admitted(rec.as_ref()) {
+            return Err(NvStxError::builder(err::ERR_CONCEALED_NOT_FOUND).build());
+        }
+    }
     let value = node_window_value(scope, key, row, revision)?;
     txn.put(key.to_vec(), value)
         .await
@@ -2116,8 +2164,12 @@ impl TikvAuthority {
     /// writer's commit racing it, is `MD_CONFLICT` and writes nothing, so two processes claiming one node never
     /// overwrite each other's listing silently. Returns the new revision.
     ///
+    /// S6.23 J1a: a write that adds a bucket to the row reads that bucket's record for update and refuses unless it is
+    /// `Active` ([`node_window_put_in`]).
+    ///
     /// # Errors
-    /// `MD_CONFLICT`; `MD_VALUE_MALFORMED` for a row its body rules refuse; the metadata store's.
+    /// `MD_CONFLICT`; `ERR_CONCEALED_NOT_FOUND` for an added bucket that is not `Active` in the namespace;
+    /// `MD_VALUE_MALFORMED` for a row its body rules refuse; the metadata store's.
     #[cfg(feature = "bed-config-source")]
     pub async fn bed_put_node_window(
         &self,
@@ -4338,6 +4390,25 @@ impl crate::bucket_admin::BucketAdminTxn for TikvTxn<'_> {
         let body = decode::<NamespaceSecurityProfile>(&self.scope, &k, &v)?.record;
         NamespaceSecurityProfileKey::decode_under(&self.scope, &k)?;
         Ok(Some(body))
+    }
+
+    async fn node_windows_fresh(&mut self) -> Result<crate::lb_adapter::ScanPairs, MdError> {
+        // S6.25 (F) D3: the bucket-admin window scan is outside every grant scope's set
+        self.gate.unchecked()?;
+        // S6.23 J1b: one fresh snapshot, taken after the caller's lock on the bucket record (bucket_admin::scan_windows),
+        // never this transaction's start timestamp; both bounds from the codec under this transaction's own scope, one
+        // namespace's 0x1B range (SEAM-03 INV-MD-07), paged and bounded (INV-MD-08)
+        let (_, mut snap) = self.owner.snapshot_at(None).await?;
+        let mut out = Vec::new();
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let r = crate::bucket_admin::node_window_bounds(&self.scope, after.as_deref())?;
+            let page = PolicySnapshot::scan(&mut snap, r.start, r.end, NODE_WINDOW_PAGE).await?;
+            match crate::bucket_admin::window_page_into(page, &mut out)? {
+                Some(next) => after = Some(next),
+                None => return Ok(out),
+            }
+        }
     }
 }
 

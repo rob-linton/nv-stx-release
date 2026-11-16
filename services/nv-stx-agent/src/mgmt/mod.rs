@@ -29,6 +29,8 @@ pub(crate) mod console_seal;
 pub(crate) mod core_audit;
 // WP-D1-04 task 3: HELLO key 20.2 from the data-stack role units
 pub(crate) mod data_stack;
+// S1.6 part 3: POST /v1/system/config/apply, the 0x8081 NodeDesiredConfig record and the role configuration files
+pub(crate) mod desired_config;
 // GET /v1/events: the audit records as server-sent events (SEAM-17 owner rulings G1-R6..R9)
 pub(crate) mod events;
 pub(crate) mod idempotency;
@@ -45,6 +47,8 @@ pub(crate) mod installations;
 pub(crate) mod kms_launch;
 // WP-M0-20 task 4c slice 2d: POST /v1/system/kms/admin-requests, the KMS card's SCC relay (SEAM-17 §3.21.3)
 pub(crate) mod kms_relay;
+// Ruling R14 (SEAM-19 §3.11 step 8): the agent's copy of each role launch's token, so its restart adopts the role
+pub(crate) mod launch_copy;
 pub(crate) mod listener;
 pub(crate) mod local;
 // Storage launch token: the storage card launches nv-stx-storage and holds each launch's instance token (SEAM-19 §3.7)

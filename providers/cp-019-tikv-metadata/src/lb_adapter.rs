@@ -84,6 +84,10 @@ mod role_bindings;
 mod search;
 pub use resolve::{LAYOUT_V1, PLAN_TTL_MS, TOKEN_LIFETIME_MS};
 
+/// (S4.18 B3a) Storage's `repository.get` reads (D1, D2): the Destination, the naming policy, the owner and the
+/// owner's GetObject decision in one snapshot; a read beside the adapter, not an adapter operation.
+#[path = "lb_adapter_backup_read.rs"]
+pub mod backup_read;
 /// Storage's exec reads (SEAM-03 0.30 §3.16 item (g); D9 E3): a read beside the adapter, in every build, sharing its
 /// value path; not an adapter operation.
 #[path = "exec_reads.rs"]
@@ -1305,9 +1309,19 @@ where
         request: &[u8],
     ) -> Result<Vec<u8>, NvStxError> {
         let (store, stand_ins) = (&self.ports.store, &self.ports.guards);
-        // SEAM-03 INV-MD-34: the fixed shape is checked before any read
-        let req = wire::decode_read_policy_state(request)
-            .map_err(|_| error(err::ERR_MALFORMED_MESSAGE))?;
+        // SEAM-03 INV-MD-34: the fixed shape is checked before any read; (S4.7 folder ACL slice C, the SEAM-03 owner's
+        // ruling) a container ask outside its own rules is MD_KEY_MALFORMED, also before any read
+        let req = wire::decode_read_policy_state(request).map_err(|e| {
+            if e.is_key_malformed() {
+                tracing::debug!(
+                    code = ?md::MD_KEY_MALFORMED,
+                    "md.lb_adapter: a container ask outside its rules; nothing read"
+                );
+                error(md::MD_KEY_MALFORMED)
+            } else {
+                error(err::ERR_MALFORMED_MESSAGE)
+            }
+        })?;
         // SEAM-03 INV-MD-61: the acceptance rule of skeleton item (c), with its one uniform answer
         if peer.role != ServiceRole::Lb {
             return Err(not_assigned());
@@ -1420,12 +1434,34 @@ where
             // SEAM-03 INV-MD-34: (S4.7) the gate: folders and identity rows are read only for an answered bucket whose
             // record says it has had a folder, and only when the request names prefixes; otherwise the read set is
             // exactly the one before S4.7
-            let (folders, caller_mapping) = match (&bucket, folders_ever) {
+            // (S4.7 task 3) and whether the caller owns the version the request names, beside a Present folder
+            // (S4.7 task 3, the M1 pin) and what the head selected for that comparison, when it selected
+            let folders::FolderReads {
+                folders,
+                caller_mapping,
+                caller_is_owner,
+                evaluated_selection,
+                evaluated_delete_marker,
+            } = match (&bucket, folders_ever) {
                 (Some(ctx), true) if !prefixes.is_empty() => {
-                    folders::read_folders(&mut snap, &scope, ctx.bucket, &prefixes, credential)
-                        .await?
+                    // SEAM-03 INV-MD-34: (S4.7 folder ACL slice C, the SEAM-03 owner's ruling) a listing's container
+                    // ask reads no owner and no version
+                    let object = (!req.folder_chain.is_container()).then(|| folders::OwnerAsk {
+                        key: req.folder_chain.key(),
+                        version: req.version_id,
+                        versioning: bucket_versioning,
+                    });
+                    folders::read_folders(
+                        &mut snap,
+                        &scope,
+                        ctx.bucket,
+                        &prefixes,
+                        folders::FolderCaller::Credential(credential),
+                        object,
+                    )
+                    .await?
                 }
-                _ => (Vec::new(), None),
+                _ => folders::FolderReads::default(),
             };
             let bucket_has_folders = bucket.is_some() && folders_ever;
             // SEAM-14 INV-AUZ-16: (S4.7 slice 3, §3.9) a non-owner caller's own namespace role bindings, in this snapshot
@@ -1448,6 +1484,9 @@ where
                 folders,
                 caller_mapping,
                 role_bindings,
+                caller_is_owner,
+                evaluated_selection,
+                evaluated_delete_marker,
             };
             // SEAM-03 INV-MD-34: the adapter checks its own answer; a refusal here is malformed stored state, for
             // example a guard record of a kind that exists by construction found absent
@@ -2105,7 +2144,7 @@ async fn read_bucket_by_id<P: PolicySnapshot>(
     snap: &mut P,
     scope: &NamespaceScope,
     id: BucketId,
-) -> Result<Option<(AssembledBucket, BucketPolicyState)>, MdError> {
+) -> Result<Option<(AssembledBucket, BucketPolicyState, bool)>, MdError> {
     // SEAM-03 INV-MD-05: an ID of another namespace is simply not under this namespace's key; the same answer as none
     let Some(record) =
         read_record::<BucketRecord, _>(snap, BucketRecordKey { bucket: id }.encode_in(scope)?)
@@ -2120,7 +2159,7 @@ async fn read_bucket_by_id<P: PolicySnapshot>(
     let found = read_bucket(snap, scope, &record.name, name_key).await?;
     Ok(found
         .filter(|(b, _, _, _)| b.context.bucket == id)
-        .map(|(b, p, _versioning, _folders)| (b, p)))
+        .map(|(b, p, _versioning, folders_ever)| (b, p, folders_ever)))
 }
 
 /// The encoded answer. A failure here is an answer the authority should never have produced (its restriction lists

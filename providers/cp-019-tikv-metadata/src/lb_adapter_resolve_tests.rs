@@ -524,6 +524,7 @@ fn req_with(c: LbVerifiedContext, key: &[u8], version: PublicVersionSelector) ->
         range: None,
         window_pages: 1,
         lineage_aware: false,
+        expected_selection: None,
     }
 }
 
@@ -869,12 +870,14 @@ fn s35_allow_a_derived_versions_plan_carries_its_released_sources() {
                     bucket_name: b"bed-goal1".to_vec(),
                     key: b"src/a.jpg".to_vec(),
                     version_id: None,
+                    generation: gen_(0x81),
                 },
                 LineageSource {
                     bucket: BucketId::from_bytes(SRC_BUCKET).unwrap(),
                     bucket_name: b"raw-photos".to_vec(),
                     key: b"raw/b.tif".to_vec(),
                     version_id: Some(PublicVersionId::Versioned(VersionToken::of(gen_(0x82)))),
+                    generation: gen_(0x82),
                 },
             ],
             "{selector:?}"
@@ -899,6 +902,46 @@ fn s35_allow_a_derived_versions_plan_carries_its_released_sources() {
     let ad = adapter(&fx, store_with(&[object(a())]));
     let p = ask(&ad, &lb(), &aware(PublicVersionSelector::Current)).unwrap();
     assert!(p.lineage_sources.is_empty(), "PRESERVE an ordinary version");
+}
+
+/// S4.7 task 3, the lineage pin (graded MAJOR by the XO): every `LineageSource` carries the exact generation its
+/// DerivedArtifact row names, the version found Released in the plan's snapshot, whichever public form it is read
+/// under: the current source (no version ID, so the lb's policy read selects it through the head, which may have moved
+/// by then), a noncurrent `null` source, and a Versioned one. The lb holds a source policy read's field 13 to it.
+#[test]
+fn s47_creator_owner_lineage_the_plans_source_carries_the_rows_generation() {
+    let fx = fixture();
+    for null in [false, true] {
+        let mut srcs = sources();
+        if null {
+            srcs[1].public_kind = PublicVersionKind::Null;
+        }
+        let ad = adapter(
+            &fx,
+            derived_store(Some(lineage_row(ARTIFACT, &srcs)), &srcs),
+        );
+        let p = ask(&ad, &lb(), &aware(PublicVersionSelector::Current)).unwrap();
+        let got: Vec<_> = p
+            .lineage_sources
+            .iter()
+            .map(|s| (s.version_id, s.generation))
+            .collect();
+        let second = if null {
+            PublicVersionId::Null
+        } else {
+            PublicVersionId::Versioned(VersionToken::of(gen_(0x82)))
+        };
+        assert_eq!(
+            got,
+            vec![(None, gen_(0x81)), (Some(second), gen_(0x82))],
+            "the row's generations, current and noncurrent (null: {null})"
+        );
+        // and the plan carries it on the wire: the strict decode reads the same generations back
+        let w = aware(PublicVersionSelector::Current).window_pages;
+        let bytes = wire::encode_lb_read_plan(&p, w).unwrap();
+        let back = wire::decode_lb_read_plan(&bytes, w).unwrap();
+        assert_eq!(back.lineage_sources, p.lineage_sources);
+    }
 }
 
 /// S3.5 slice 3b-i, DENY (security-relevant, SEAM-16 INV-EXT-27/28): each failure of the lineage in the plan's snapshot
@@ -1804,6 +1847,7 @@ fn deny_m9_a_named_namespace_stripe_with_no_record_is_malformed_as_read_policy_s
             guard_keys: vec![PolicyGuardKey::NsPolicy { stripe }],
             bucket: None,
             folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
+            version_id: None,
         })
         .unwrap();
         run(ad.read_policy_state(&lb(), &bytes))
@@ -2905,4 +2949,166 @@ fn s35_a_plan_encoded_past_the_meta_1_bound_is_refused_never_truncated() {
     let e = super::bounded_plan(vec![0x5A; LB_READ_PLAN_ENCODED_MAX + 1]).unwrap_err();
     assert_eq!(e.code(), nv_stx_errors::md::MD_BOUND_EXCEEDED);
     assert_eq!(e.kind(), nv_stx_errors::ErrorKind::LimitExceeded);
+}
+
+/// S4.7 task 3, the M1 pin (request field 8 `expected_generation`; graded MAJOR by the orchestrator, shape agreed with
+/// the SEAM-03 owners), security-relevant (CREATOR OWNER).
+/// ALLOW: a pin equal to the generation this snapshot's head selects is served exactly as the unpinned read (the same
+/// generation, length, ETag and pages), for `Current` and for `Null` (the never-versioned bucket's current version),
+/// with the same store round trips: the pin costs none.
+/// DENY: a pin the head no longer selects (a writer moved it after the policy read) is `MD_SELECTION_MOVED`, and nothing
+/// of the version the head now selects is read: with that version's row malformed, the unpinned read is refused on
+/// it while the pinned one is refused for the move alone, before the row; with the version's rows gone it is the same.
+/// The pinned older version is never served (it is not even looked up).
+/// PRESERVE: a request without the field behaves as before it.
+#[test]
+fn s47_creator_owner_pin_a_matching_generation_serves_and_a_moved_head_refuses_unread() {
+    let fx = fixture();
+    let pinned = |r: ResolveRead, g: u8| ResolveRead {
+        expected_selection: Some(EvaluatedSelection::Version(gen_(g))),
+        ..r
+    };
+    let null_req = || {
+        req_with(
+            ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+            KEY,
+            PublicVersionSelector::Null,
+        )
+    };
+    let mut null = object(a());
+    null.public_kind = PublicVersionKind::Null;
+    let null_store = || {
+        with_bucket_record(
+            store_with(core::slice::from_ref(&null)),
+            Versioning::Unversioned,
+        )
+    };
+    for (what, store, base) in [
+        ("current", store_with(&[object(a())]), req()),
+        ("null", null_store(), null_req()),
+    ] {
+        let ad = adapter(&fx, store);
+        let before = ask(&ad, &lb(), &base).unwrap();
+        let unpinned_trips = ad.ports().store.trips();
+        let p = ask(&ad, &lb(), &pinned(base.clone(), 0x77)).unwrap();
+        let pinned_trips = ad.ports().store.trips() - unpinned_trips;
+        assert_eq!(
+            (
+                p.generation,
+                p.logical_length,
+                &p.etag,
+                &p.pages,
+                p.public_version
+            ),
+            (
+                before.generation,
+                before.logical_length,
+                &before.etag,
+                &before.pages,
+                before.public_version
+            ),
+            "{what}: the pinned read serves what the unpinned one does"
+        );
+        assert_eq!(p.generation, gen_(0x77), "{what}");
+        assert_eq!(
+            pinned_trips, unpinned_trips,
+            "{what}: the pin costs no round trip"
+        );
+        // DENY: the head moved past the pin (0x76 was evaluated, 0x77 is selected now)
+        assert_eq!(
+            ask(&ad, &lb(), &pinned(base.clone(), 0x76)).err(),
+            Some(md::MD_SELECTION_MOVED),
+            "{what}: a moved head serves nothing"
+        );
+    }
+    // DENY, nothing read: the row of the version the head now selects is malformed, so reading it would refuse on it
+    let version_key = ObjectVersionKey {
+        bucket: bucket(),
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: gen_(0x77),
+    }
+    .encode_in(&a())
+    .unwrap();
+    let mut m = store_with(&[object(a())]);
+    m.insert(version_key.clone(), vec![0xFF; 12]);
+    let ad = adapter(&fx, m);
+    let read_it = ask(&ad, &lb(), &req()).err();
+    assert!(
+        read_it.is_some() && read_it != Some(md::MD_SELECTION_MOVED),
+        "the unpinned read reads the row and refuses on it: {read_it:?}"
+    );
+    assert_eq!(
+        ask(&ad, &lb(), &pinned(req(), 0x76)).err(),
+        Some(md::MD_SELECTION_MOVED),
+        "the pinned read is refused before that row is read"
+    );
+    // and with the version's rows gone, the move is still the answer (never the concealed miss of a read made)
+    let mut m = store_with(&[object(a())]);
+    m.remove(&version_key);
+    let ad = adapter(&fx, m);
+    assert_eq!(
+        ask(&ad, &lb(), &pinned(req(), 0x76)).err(),
+        Some(md::MD_SELECTION_MOVED)
+    );
+    // PRESERVE: no field, as before (the shape refuses a pin beside a named version before any read)
+    assert_eq!(req().expected_selection, None);
+    for pin in [
+        EvaluatedSelection::Version(gen_(0x77)),
+        EvaluatedSelection::NoVersion,
+    ] {
+        let named = ResolveRead {
+            expected_selection: Some(pin),
+            ..req_with(
+                ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+                KEY,
+                PublicVersionSelector::Id(VersionToken::of(gen_(0x77))),
+            )
+        };
+        assert!(wire::encode_resolve_read(&named).is_err(), "{pin:?}");
+    }
+}
+
+/// S4.7 task 3, the existence-oracle fix (request field 9 `expected_none`; ruled by the SEAM-03 and SEAM-14 owners,
+/// graded MAJOR by the XO), security-relevant (CREATOR OWNER on a missing key decides as "Other").
+/// ALLOW: pinned to nothing and still nothing (no head), the answer is exactly the unpinned read's no-such-key refusal.
+/// DENY: pinned to nothing but a key created since (the head now selects a version) is `MD_SELECTION_MOVED`, serving
+/// nothing; pinned to a version but the key deleted since (no head) is `MD_SELECTION_MOVED` too, never the miss.
+#[test]
+fn s47_creator_owner_pin_no_version_matches_only_a_missing_key() {
+    let fx = fixture();
+    let none = ResolveRead {
+        expected_selection: Some(EvaluatedSelection::NoVersion),
+        ..req()
+    };
+    let ad = adapter(&fx, store_with(&[]));
+    let unpinned = ask(&ad, &lb(), &req()).err();
+    assert!(
+        unpinned.is_some() && unpinned != Some(md::MD_SELECTION_MOVED),
+        "no head: the no-such-key answer {unpinned:?}"
+    );
+    assert_eq!(
+        ask(&ad, &lb(), &none).err(),
+        unpinned,
+        "ALLOW: still nothing, the same answer"
+    );
+    assert_eq!(
+        ask(
+            &ad,
+            &lb(),
+            &ResolveRead {
+                expected_selection: Some(EvaluatedSelection::Version(gen_(0x77))),
+                ..req()
+            }
+        )
+        .err(),
+        Some(md::MD_SELECTION_MOVED),
+        "DENY: the version evaluated is gone"
+    );
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    assert!(ask(&ad, &lb(), &req()).is_ok(), "the key now exists");
+    assert_eq!(
+        ask(&ad, &lb(), &none).err(),
+        Some(md::MD_SELECTION_MOVED),
+        "DENY: a key created since serves nothing"
+    );
 }
