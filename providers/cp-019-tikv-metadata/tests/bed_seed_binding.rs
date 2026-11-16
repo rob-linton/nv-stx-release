@@ -387,7 +387,7 @@ mod metadata_value {
     #[test]
     fn deny_sealing_under_the_confidential_class_and_a_changed_selection() {
         let mut store = Stored::new();
-        // SEAM-03 §3.22 row 6: value-only sealing is refused for the confidential class; nothing is written
+        // per SEAM-03 §3.22 row 6: value-only sealing is refused for the confidential class; nothing is written
         assert!(!seed(
             &mut store,
             ns(3),

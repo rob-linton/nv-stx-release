@@ -455,7 +455,7 @@ pub async fn open_stored(
         return Ok(bytes);
     }
     match sealer {
-        // SEAM-03 §3.22 (nv-stx5 ruling (b)): a sealed value with no sealer is refused, never read as plaintext
+        // per SEAM-03 §3.22 (nv-stx5 ruling (b)): a sealed value with no sealer is refused, never read as plaintext
         None => Err(SealError::NotWired),
         Some(s) => s.open_value(key, &bytes).await,
     }

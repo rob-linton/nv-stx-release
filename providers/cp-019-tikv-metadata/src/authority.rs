@@ -2460,8 +2460,8 @@ impl TikvAuthority {
             .await
             .map_err(|e| map_client_error(&e, None))?;
         let Some(tikv_client::KvPair(k, v)) = rows.into_iter().next() else {
-            // per SEAM-02 explicit-none rule: a namespace with no profile row predates KMS slice 2e and is plaintext;
-            // SEAM-05 INV-IO-08. Not cached: its first profile may still be written
+            // per SEAM-02 explicit-none rule and SEAM-05 INV-IO-08: a namespace with no profile row predates KMS slice
+            // 2e and is plaintext. Not cached: its first profile may still be written
             return Ok(nv_stx_types::profile::MetadataValueProtection::None);
         };
         let k = Vec::<u8>::from(k);
