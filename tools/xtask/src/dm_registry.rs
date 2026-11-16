@@ -7,7 +7,7 @@
 //! violation fails `cargo xtask codegen` and `--check`.
 
 use crate::codegen::header_for;
-use crate::util::{read, sha256_hex};
+use crate::util::read;
 use anyhow::{Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -185,7 +185,7 @@ pub(crate) fn kind_marker(name: &str) -> String {
 }
 
 /// Renders `id_kinds.rs` from a valid registry.
-pub fn render(r: &Registry, source_sha: &str) -> Result<String> {
+pub fn render(r: &Registry) -> Result<String> {
     let mut b = String::new();
     writeln!(
         b,
@@ -245,7 +245,7 @@ pub fn render(r: &Registry, source_sha: &str) -> Result<String> {
         )?;
     }
     writeln!(b, "];")?;
-    let h = header_for(NAME, VERSION, SOURCE, source_sha, &b);
+    let h = header_for(NAME, VERSION, SOURCE);
     Ok(format!("{h}\n{b}"))
 }
 
@@ -260,10 +260,7 @@ pub fn generate_from(text: &str) -> Result<Vec<(String, String)>> {
         bail!("{}", e.join("\n"));
     }
     let _ = &r.description;
-    Ok(vec![(
-        format!("{OUT_DIR}/id_kinds.rs"),
-        render(&r, &sha256_hex(text.as_bytes()))?,
-    )])
+    Ok(vec![(format!("{OUT_DIR}/id_kinds.rs"), render(&r)?)])
 }
 
 /// Reads the registry from the workspace and renders the output.
