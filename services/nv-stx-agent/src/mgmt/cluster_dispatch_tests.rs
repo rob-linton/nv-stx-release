@@ -496,6 +496,7 @@ fn create_outer(
             if_match: Ok(if_match),
             idempotency_key: Ok(Some(KEY)),
             body: b"{}",
+            query: None,
         },
         &rid(),
         0,
