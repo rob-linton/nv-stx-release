@@ -1,0 +1,438 @@
+//! S5.8 slice 1, SEAM-14 part I: `internal.auz.evaluate` over the `[System]` target through the SCC session
+//! (`scc_metadata::Session::on_packet`), over the same in-memory store (the real `ScopeGate` before every read) and a
+//! real kernel-minted `RoleBindingReadGrant`. Security-relevant (who reads the cluster's infrastructure), so every
+//! deny has its allow (nv-stx7's ruling, assurance 1):
+//!
+//! - ALLOW: the system-home root, implicitly (no binding); a planted Active System `0x06` binding of
+//!   `system.infrastructure-admin`. Each ALLOW carries the snapshot TSO and CP-019's facts digest of the rows read.
+//! - DENY (`CONCEALED`): a tenant-home principal, the tenant root included (named as the root, and holding an Active
+//!   System binding); a system principal that is neither root nor bound; a Revoked binding; another principal's
+//!   binding; another action; another cluster's System target (nothing read).
+//! - Refused (`ERR_MALFORMED_MESSAGE`, nothing read): a target naming both kinds, or neither; a dispatch carrying
+//!   `path_params` or `query` (System and namespace alike).
+//! - STALE: a moved principal generation. UNAVAILABLE: quorum loss.
+
+use super::*;
+use nv_stx_auth::authz_evaluate::{
+    AuthzEvaluateRequest, AuthzTargetWire, SystemAnswer, SystemEvaluateRequest, Unavailable,
+    decode_system_result, encode_request, encode_system_request,
+};
+use nv_stx_auth::catalogue::{ROLE_NAMESPACE_ADMIN, ROLE_SYSTEM_INFRASTRUCTURE_ADMIN};
+use nv_stx_cp_019_tikv_metadata::system_authz::facts_digest;
+use nv_stx_kernel::authority::DispatchOriginRef;
+use nv_stx_metadata::authority::RoleBindingKey;
+use nv_stx_metadata::records::role_binding::{
+    BindingScope, BindingScopeKind, RoleBinding, RoleBindingState, binding_subject::Subject,
+};
+use nv_stx_mgmt_api::dispatch::PathParam;
+use nv_stx_types::generation::PrincipalStateGeneration;
+use nv_stx_types::id::RoleBindingId;
+
+const READ: &str = "mgmt:system.ingress_groups.read";
+const RACKS: &str = "mgmt:namespaces.observability.racks.read";
+const GEN: u64 = 4;
+const OTHER_PID: [u8; 16] = [0xB2; 16];
+
+fn pid() -> PrincipalId {
+    PrincipalId::from_bytes(PID).unwrap()
+}
+
+fn srq(rid: [u8; 16], action: &str, generation: u64) -> SystemEvaluateRequest {
+    SystemEvaluateRequest {
+        request_id: rid,
+        principal: pid(),
+        principal_state_generation: PrincipalStateGeneration::new(generation).unwrap(),
+        action: action.parse().unwrap(),
+        cluster: ClusterId::from_bytes(CLUSTER).unwrap(),
+    }
+}
+
+impl Deps {
+    /// The System evaluate grant's own scope for the subject, to encode the seed keys exactly as the read will.
+    fn system_scope(&self) -> MetadataScope {
+        let live = AdmissionLive {
+            local: self.local,
+            admission: Some(self.local.admission),
+        };
+        let g = nv_stx_kernel::authority::mint_system_authz_read_grant(
+            &live,
+            &self.local,
+            DispatchOriginRef::Host,
+            pid(),
+            nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(5)),
+        )
+        .unwrap();
+        MetadataScope::for_role_binding_read(g)
+    }
+    fn put_system<R: Record>(&self, k: &R::Key, r: &R) {
+        let key = k.encode(&self.system_scope()).unwrap();
+        let mut body = Vec::new();
+        r.encode_body(&mut body).unwrap();
+        self.store.rows.lock().unwrap().insert(key, body);
+    }
+    /// The subject's `0x04`, homed in `home` (`None`: the system), Active at `generation`.
+    fn system_subject(&self, home: Option<[u8; 16]>, generation: u64) {
+        let p = PrincipalRecord {
+            principal_id: PID.to_vec(),
+            kind: 1,
+            home_tenant_id: home.map(|h| h.to_vec()).unwrap_or_default(),
+            state: PRINCIPAL_ACTIVE,
+            state_generation: generation,
+        };
+        let key = PrincipalKey {
+            home: home.map(|h| TenantId::from_bytes(h).unwrap()),
+            principal: pid(),
+        };
+        match home {
+            None => self.put_system(&key, &p),
+            // harness: the System grant's scope reaches no tenant-home key, so a tenant-home row is laid under the
+            // cluster-session scope (the store's key bytes are the same family and home either way)
+            Some(_) => self.put(&key, &p),
+        }
+    }
+    /// A System-scope `0x06` binding `id` of `who` to `role` in `state`.
+    fn system_bind(&self, id: u8, who: [u8; 16], role: [u8; 16], state: RoleBindingState) {
+        let b = RoleBinding {
+            binding_id: vec![id; 16],
+            subject: Some(Subject::PrincipalId(who.to_vec())),
+            role_id: role.to_vec(),
+            scope: Some(BindingScope {
+                kind: BindingScopeKind::System as i32,
+                tenant_id: Vec::new(),
+                namespace_id: Vec::new(),
+                bucket_id: Vec::new(),
+                prefix: Vec::new(),
+            }),
+            conditions: Vec::new(),
+            delegable: false,
+            granted_by: vec![0x5A; 16],
+            generation: 1,
+            state: state as i32,
+            not_after_ns: None,
+        };
+        self.put_system(
+            &RoleBindingKey {
+                binding: RoleBindingId::from_bytes([id; 16]).unwrap(),
+            },
+            &b,
+        );
+    }
+    fn make_root(&self) {
+        *self.system_root.lock().unwrap() = Some(pid());
+    }
+}
+
+/// One evaluate dispatch of `body` under `rid` from `origin`, with `edit` applied to the dispatch.
+fn dispatch(
+    s: &mut Session<'_, Deps>,
+    origin: &DispatchOrigin,
+    rid: [u8; 16],
+    body: Vec<u8>,
+    edit: impl FnOnce(&mut DispatchRequest),
+) -> DispatchResponse {
+    let mut req = request(OP_EVALUATE, rid, body);
+    edit(&mut req);
+    let mut out = Vec::new();
+    for p in split_dispatch(
+        &rid,
+        HandlerRole::Authorization,
+        origin,
+        &req.encode_to_vec(),
+    ) {
+        match s.on_packet(&encode_packet(p).unwrap()) {
+            Next::Answer(a) => out.extend(a),
+            Next::Close(why) => panic!("closed: {why}"),
+        }
+    }
+    let mut enc = Vec::new();
+    for b in &out {
+        let ScBody::ProductDispatchResult(r) = b else {
+            panic!("not a result: {b:?}")
+        };
+        enc.extend_from_slice(&r.fragment);
+    }
+    decode_response(&enc).unwrap()
+}
+
+/// The System answer to `r` from a fresh session over `d`, echo checked.
+fn ask(d: &Deps, r: &SystemEvaluateRequest) -> SystemAnswer {
+    let l = launch();
+    let mut s = opened(&l, d);
+    let resp = dispatch(
+        &mut s,
+        &host(),
+        r.request_id,
+        encode_system_request(r),
+        |_| {},
+    );
+    assert_eq!(resp.status, 200, "{:?}", detail_code(&resp));
+    decode_system_result(&resp.body)
+        .unwrap()
+        .checked(r)
+        .unwrap()
+}
+
+/// A store with the subject Active at [`GEN`] at the system home.
+fn system_deps() -> Deps {
+    let d = Deps::new();
+    d.system_subject(None, GEN);
+    d
+}
+
+/// ALLOW: the system-home root holds the read implicitly with no binding; the answer carries the store's snapshot TSO
+/// and the digest of what was read (no binding, the subject at revision 1). DENY on the same store: the same principal
+/// when no record names it the root (the product's answer today) is CONCEALED.
+#[test]
+fn s58_i_allow_the_system_root_implicitly_and_deny_it_unnamed() {
+    let d = system_deps();
+    let r = srq(fresh(), READ, GEN);
+    assert_eq!(ask(&d, &r), SystemAnswer::Concealed);
+    d.make_root();
+    assert_eq!(
+        ask(&d, &r),
+        SystemAnswer::Allow {
+            snapshot_ts: 1,
+            facts_digest: facts_digest(&[], Some(1)),
+        }
+    );
+}
+
+/// ALLOW: a planted Active System `0x06` binding of `system.infrastructure-admin`; its digest names the binding. DENY:
+/// the same binding Revoked; another principal's Active binding; a namespace role bound at System.
+#[test]
+fn s58_i_allow_an_active_system_binding_and_deny_a_revoked_or_foreign_one() {
+    let d = system_deps();
+    d.system_bind(
+        0x31,
+        PID,
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        RoleBindingState::Active,
+    );
+    let r = srq(fresh(), READ, GEN);
+    let id = [0x31u8; 16];
+    assert_eq!(
+        ask(&d, &r),
+        SystemAnswer::Allow {
+            snapshot_ts: 1,
+            facts_digest: facts_digest(&[(&id[..], 1)], Some(1)),
+        }
+    );
+    let d = system_deps();
+    d.system_bind(
+        0x31,
+        PID,
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        RoleBindingState::Revoked,
+    );
+    assert_eq!(ask(&d, &r), SystemAnswer::Concealed);
+    let d = system_deps();
+    d.system_bind(
+        0x32,
+        OTHER_PID,
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        RoleBindingState::Active,
+    );
+    assert_eq!(ask(&d, &r), SystemAnswer::Concealed);
+    let d = system_deps();
+    d.system_bind(0x33, PID, ROLE_NAMESPACE_ADMIN, RoleBindingState::Active);
+    assert_eq!(ask(&d, &r), SystemAnswer::Concealed);
+}
+
+/// DENY (INV-AUZ-17): a tenant-home principal (its 0x04 under its tenant, none at the system home) is CONCEALED even
+/// named as the root (the tenant root is its tenant's, never the system's) and holding an Active System binding of
+/// `system.infrastructure-admin`. ALLOW beside it: the same binding for the system-home subject.
+#[test]
+fn s58_i_deny_a_tenant_home_principal_the_tenant_root_included() {
+    let d = Deps::new();
+    d.system_subject(Some(TENANT), GEN);
+    d.system_bind(
+        0x34,
+        PID,
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        RoleBindingState::Active,
+    );
+    d.make_root();
+    let r = srq(fresh(), READ, GEN);
+    assert_eq!(ask(&d, &r), SystemAnswer::Concealed);
+    d.system_subject(None, GEN);
+    assert!(matches!(ask(&d, &r), SystemAnswer::Allow { .. }));
+}
+
+/// DENY: another action on the System target (a namespace action, an unknown System one) is CONCEALED for the root
+/// with an Active binding; ALLOW: the ruled action on the same store.
+#[test]
+fn s58_i_deny_another_action() {
+    let d = system_deps();
+    d.system_bind(
+        0x35,
+        PID,
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        RoleBindingState::Active,
+    );
+    d.make_root();
+    for a in [RACKS, "mgmt:system.ingress_groups.update"] {
+        assert_eq!(
+            ask(&d, &srq(fresh(), a, GEN)),
+            SystemAnswer::Concealed,
+            "{a}"
+        );
+    }
+    assert!(matches!(
+        ask(&d, &srq(fresh(), READ, GEN)),
+        SystemAnswer::Allow { .. }
+    ));
+}
+
+/// STALE: the subject's generation moved (the request names an older one). UNAVAILABLE: quorum loss keeps
+/// `MD_QUORUM_UNAVAILABLE`. CONCEALED with nothing read: another cluster's System target. UNAVAILABLE with nothing
+/// read: no verified cluster.
+#[test]
+fn s58_i_stale_unavailable_and_another_cluster() {
+    let d = system_deps();
+    d.make_root();
+    assert_eq!(ask(&d, &srq(fresh(), READ, GEN - 1)), SystemAnswer::Stale);
+    let d = system_deps();
+    d.make_root();
+    d.store.unreachable.store(true, Ordering::SeqCst);
+    assert_eq!(
+        ask(&d, &srq(fresh(), READ, GEN)),
+        SystemAnswer::Unavailable(Unavailable::Quorum)
+    );
+    let d = system_deps();
+    d.make_root();
+    let other = SystemEvaluateRequest {
+        cluster: ClusterId::from_bytes([0x0A; 16]).unwrap(),
+        ..srq(fresh(), READ, GEN)
+    };
+    assert_eq!(ask(&d, &other), SystemAnswer::Concealed);
+    assert_eq!(d.counts(), (0, 0, 0));
+    let mut d = system_deps();
+    d.make_root();
+    d.cluster = None;
+    assert_eq!(
+        ask(&d, &srq(fresh(), READ, GEN)),
+        SystemAnswer::Unavailable(Unavailable::Dependency)
+    );
+    assert_eq!(d.counts(), (0, 0, 0));
+}
+
+/// Refused (`ERR_MALFORMED_MESSAGE`, nothing read): a target naming the namespace pair and the system scope, the
+/// tenant alone with the system scope, neither kind. ALLOW beside them: the System body alone.
+#[test]
+fn s58_i_a_target_naming_both_kinds_or_neither_is_malformed() {
+    let d = system_deps();
+    d.make_root();
+    let rid = fresh();
+    let base = || {
+        AuthzEvaluateRequest::decode(encode_system_request(&srq(rid, READ, GEN)).as_slice())
+            .unwrap()
+    };
+    let with = |t: AuthzTargetWire| {
+        AuthzEvaluateRequest {
+            target: Some(t),
+            ..base()
+        }
+        .encode_to_vec()
+    };
+    for (why, body) in [
+        (
+            "both",
+            with(AuthzTargetWire {
+                tenant_id: TENANT.to_vec(),
+                namespace_id: vec![0x2A; 16],
+                system_cluster_id: CLUSTER.to_vec(),
+            }),
+        ),
+        (
+            "tenant and system",
+            with(AuthzTargetWire {
+                tenant_id: TENANT.to_vec(),
+                namespace_id: Vec::new(),
+                system_cluster_id: CLUSTER.to_vec(),
+            }),
+        ),
+        ("neither", with(AuthzTargetWire::default())),
+    ] {
+        let l = launch();
+        let mut s = opened(&l, &d);
+        let resp = dispatch(&mut s, &host(), rid, body, |_| {});
+        assert_eq!(detail_code(&resp), "ERR_MALFORMED_MESSAGE", "{why}");
+    }
+    assert_eq!(d.counts(), (0, 0, 0));
+    assert!(matches!(
+        ask(&d, &srq(rid, READ, GEN)),
+        SystemAnswer::Allow { .. }
+    ));
+}
+
+/// Refused (`ERR_MALFORMED_MESSAGE`, nothing read; nv-stx3's SEAM-17 ruling of 16 November 2026): an evaluate dispatch
+/// carrying `path_params` or `query`, on the System and the namespace target alike.
+#[test]
+fn s58_i_an_evaluate_carrying_path_params_or_query_is_refused() {
+    let d = system_deps();
+    d.make_root();
+    let p = PathParam {
+        name: "ingress_group_id".into(),
+        value: "x".into(),
+    };
+    let ns_body = |rid| {
+        encode_request(&nv_stx_auth::authz_evaluate::EvaluateRequest {
+            request_id: rid,
+            principal: pid(),
+            principal_state_generation: PrincipalStateGeneration::new(GEN).unwrap(),
+            action: RACKS.parse().unwrap(),
+            tenant: TenantId::from_bytes(TENANT).unwrap(),
+            namespace: nv_stx_types::id::NamespaceId::from_bytes([0x2A; 16]).unwrap(),
+        })
+    };
+    for path in [true, false] {
+        for system in [true, false] {
+            let rid = fresh();
+            let body = if system {
+                encode_system_request(&srq(rid, READ, GEN))
+            } else {
+                ns_body(rid)
+            };
+            let l = launch();
+            let mut s = opened(&l, &d);
+            let resp = dispatch(&mut s, &host(), rid, body, |r| {
+                if path {
+                    r.path_params = vec![p.clone()];
+                } else {
+                    r.query = vec![p.clone()];
+                }
+            });
+            assert_eq!(
+                detail_code(&resp),
+                "ERR_MALFORMED_MESSAGE",
+                "path {path} system {system}"
+            );
+        }
+    }
+    assert_eq!(d.counts(), (0, 0, 0));
+}
+
+/// Refused: a provider origin (CP-023 included) never reaches the System decision: the allowlist answers `AUZ_DENIED`
+/// before any grant or read. ALLOW: the host origin on the same store.
+#[test]
+fn s58_i_a_provider_origin_is_refused_before_anything_is_read() {
+    let d = system_deps();
+    d.make_root();
+    let r = srq(fresh(), READ, GEN);
+    let l = launch();
+    let mut s = opened(&l, &d);
+    let resp = dispatch(
+        &mut s,
+        &provider(
+            nv_stx_mgmt_api::scc::HOST_METHOD_METADATA_DISPATCH,
+            "cp-023",
+        ),
+        r.request_id,
+        encode_system_request(&r),
+        |_| {},
+    );
+    assert_ne!(resp.status, 200);
+    assert_eq!(detail_code(&resp), "AUZ_DENIED");
+    assert_eq!(d.counts(), (0, 0, 0));
+    assert!(matches!(ask(&d, &r), SystemAnswer::Allow { .. }));
+}

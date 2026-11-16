@@ -1173,8 +1173,8 @@ impl Drop for LeaseCore {
             return;
         };
         if !released {
-            // SEAM-09 INV-TR-03, INV-TR-35: the ledger refused the release: a device may still reach this memory, or
-            // its state is unknown. It is neither zeroed nor freed, and the slot stays out of every grant for the life
+            // SEAM-09 INV-TR-03: (with INV-TR-35) the ledger refused the release: a device may still reach this memory,
+            // or its state is unknown. It is neither zeroed nor freed, and the slot stays out of every grant for the life
             // of the process (S4.13 slice 4: the old drop zeroed it and freed the block here)
             m.hold_forever();
             self.pool.quarantined.fetch_add(1, Ordering::Relaxed);
