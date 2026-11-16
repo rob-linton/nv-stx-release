@@ -355,6 +355,19 @@ impl SupervisorStorageScc {
         *self.launch.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
+    /// Whether the storage role behind the socket is the launch carrying `token`: one fresh SCC session's `Hello`, its
+    /// `HelloAck` checked against `token` as the storage role (`check_hello_ack`, constant-time token match), then
+    /// closed. The agent's start adopts a running storage only on `Ok` (`super::storage_launch`); nothing else is sent.
+    ///
+    /// # Errors
+    /// The dial failed, storage did not answer, or its `HelloAck` was refused (the text names why, never a token).
+    pub(crate) fn proves(&self, token: &InstanceToken) -> Result<(), String> {
+        let t = (self.dial)().map_err(|e| format!("the supervisor socket was not reached: {e}"))?;
+        SccSession::open(t, token, Role::Storage)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
     /// Whether a launch is held (the tests' view of the launch state).
     #[cfg(test)]
     pub(crate) fn holds_launch(&self) -> bool {
