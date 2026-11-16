@@ -29,7 +29,8 @@ use nv_stx_backup::receipt::{ObjectReceipt, ReceiptScope, mac_input};
 use nv_stx_backup::recovery_family::{
     FETCH_RECORDS, HOST_METHODS, READ_EVENTS, READ_KEYS_AT_BARRIER, RENEW,
 };
-use nv_stx_backup::wire::PutRepositoryObjectRequest;
+use nv_stx_backup::verify::{RepositoryReport, TrailerCrypto, TrustAnchor, seal_key, verify_seal};
+use nv_stx_backup::wire::{PutRepositoryObjectRequest, SignManifestAnswer};
 use nv_stx_cp_019_tikv_metadata::backup_accept::STALE;
 use nv_stx_cp_019_tikv_metadata::test_doubles::backup_accept::{RELEASE, proposal};
 use nv_stx_identity::cert::bed_pki::{BedCa, LeafUsage};
@@ -409,6 +410,31 @@ pub(crate) fn verifies(leaf: &[u8], input: &[u8], sig: &[u8]) -> bool {
         .is_ok()
 }
 
+/// The verifier's crypto (CP-005's and nv-stxctl's is the same aws-lc-rs).
+struct Crypto;
+
+impl TrailerCrypto for Crypto {
+    fn sha256(&self, b: &[u8]) -> [u8; 32] {
+        sha256(b)
+    }
+    fn verify_es256(&self, point: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, point)
+            .verify(msg, sig)
+            .is_ok()
+    }
+}
+
+/// (S4.18 T2-1d-3a) The stored seal of seq 1 as the verify reads it: an `NXBK` kind-8 container whose trailer verifies
+/// under `leaf` as the trust anchor; its body (the answered acceptance bytes) and the checkpoint it names.
+pub(crate) fn sealed_body(leaf: &[u8], stored: &[u8]) -> (Vec<u8>, Option<CheckpointId>) {
+    let c = container::decode(stored, &sha256).unwrap();
+    assert_eq!(c.header.kind, ObjectKind::Seal);
+    let anchor = TrustAnchor::from_spki_der(&leaf_spki(leaf).unwrap()).unwrap();
+    let mut r = RepositoryReport::default();
+    let ck = verify_seal(&mut r, &seal_key(1), stored, &anchor, &Crypto);
+    (c.body, ck)
+}
+
 // ---- OpenCheckpoint ------------------------------------------------------------------------------------------------
 
 #[test]
@@ -587,6 +613,156 @@ fn put_reaches_the_writer_only_for_the_open_attempts_own_prefix() {
     assert_eq!(m.writer.writes(), vec![format!("put {SNAP}")]);
 }
 
+// ---- SignManifest (0x021A) -----------------------------------------------------------------------------------------
+
+/// A manifest body naming the ticket of `ns(2)` (sequence 1, checkpoint `CK`, repository `REPO`).
+fn mf_body() -> nv_stx_backup::wire::Manifest {
+    let t = ticket(ns(2));
+    manifest::body(&t, &proposal(&t, 0, Vec::new()), 0)
+}
+
+fn sign_body(attempt: [u8; 16], body: &[u8]) -> Vec<u8> {
+    SignManifestRequest {
+        attempt: attempt.to_vec(),
+        manifest_body: body.to_vec(),
+    }
+    .encode_to_vec()
+}
+
+/// The commitment storage signs for `m` (the manifest digest an acceptance carries).
+fn commitment_of(m: &nv_stx_backup::wire::Manifest) -> [u8; 32] {
+    manifest::commitment(&manifest::strip(m), &sha256)
+}
+
+/// nv-stx6's SEAM-16 conditions 7a-7d. ALLOW: the held attempt's manifest is signed by the storage leaf over
+/// `"nv-stx backup-manifest v1"` ‖ its commitment, with the chain `[leaf, CA]`; (7a) an identical retry answers the
+/// byte-identical trailer. DENY: (7b) a second, different manifest for the attempt is `BAK_PROPOSAL_STALE`
+/// (`ERR_REVISION_CONFLICT`); (7c) the signature verifies only under the domain tag (the bare commitment and the seal
+/// tag fail); (7d) a non-canonical body is refused and records nothing.
+#[test]
+fn sign_manifest_signs_the_held_attempts_manifest_once_under_the_domain_tag() {
+    let (leaf, ca, sealer, _) = leaf();
+    let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+    m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
+    let body = mf_body().encode_to_vec();
+    // (7d) DENY first: a field the decode drops, then a repeated field out of order; nothing is recorded by them
+    let mut trailing = body.clone();
+    trailing.extend_from_slice(&[0xF8, 0x07, 0x01]);
+    assert_eq!(
+        m.handle(SIGN_MANIFEST, &sign_body(ATTEMPT, &trailing)),
+        Err(err::ERR_MALFORMED_MESSAGE)
+    );
+    let mut reordered = mf_body();
+    reordered.seq = 0;
+    let reordered = [reordered.encode_to_vec(), vec![0x18, 0x01]].concat();
+    assert_eq!(
+        m.handle(SIGN_MANIFEST, &sign_body(ATTEMPT, &reordered)),
+        Err(err::ERR_MALFORMED_MESSAGE)
+    );
+    // ALLOW
+    let out = m.handle(SIGN_MANIFEST, &sign_body(ATTEMPT, &body)).unwrap();
+    let a = SignManifestAnswer::decode(&*out).unwrap();
+    assert_eq!(a.alg, u32::from(SIG_ALG_ECDSA_P256_SHA256));
+    assert_eq!(
+        a.signer_spki_sha256,
+        leaf_spki_sha256(&leaf).unwrap().to_vec()
+    );
+    assert_eq!(a.chain, vec![leaf.clone(), ca]);
+    let digest = commitment_of(&mf_body());
+    assert!(verifies(
+        &leaf,
+        &manifest::manifest_signing_input(&digest),
+        &a.signature
+    ));
+    // (7c) only under the domain tag
+    assert!(!verifies(&leaf, &digest, &a.signature));
+    assert!(!verifies(
+        &leaf,
+        &[b"nv-stx backup-seal v1".as_slice(), digest.as_slice()].concat(),
+        &a.signature
+    ));
+    // (7a) an identical retry: the byte-identical answer, no second signature (ECDSA would differ)
+    assert_eq!(
+        m.handle(SIGN_MANIFEST, &sign_body(ATTEMPT, &body)).unwrap(),
+        out
+    );
+    // (7b) another manifest for the same attempt (another advisory created_tso, even) is stale
+    let mut other = mf_body();
+    other.created_tso = 9;
+    assert_eq!(
+        m.handle(SIGN_MANIFEST, &sign_body(ATTEMPT, &other.encode_to_vec())),
+        Err(err::ERR_REVISION_CONFLICT)
+    );
+    assert_eq!(
+        m.handle(SIGN_MANIFEST, &sign_body(ATTEMPT, &body)).unwrap(),
+        out,
+        "the recorded answer stays"
+    );
+    assert!(m.writer.writes().is_empty(), "signing writes nothing");
+}
+
+/// DENY (the brief's allow/deny pair): an attempt not held, another attempt's manifest, a manifest naming another
+/// sequence, CheckpointId, tenant, namespace or repository than the held ticket, an oversized body and a storage
+/// without its leaf key are each refused, and none signs; PRESERVE: the held attempt's own manifest then signs.
+#[test]
+fn sign_manifest_refuses_anything_but_the_held_attempts_own_manifest() {
+    let (leaf, _, sealer, _) = leaf();
+    let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+    let body = mf_body().encode_to_vec();
+    // not held yet (no OpenCheckpoint): concealed
+    assert_eq!(
+        m.handle(SIGN_MANIFEST, &sign_body(ATTEMPT, &body)),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
+    // another attempt: concealed
+    assert_eq!(
+        m.handle(SIGN_MANIFEST, &sign_body([0xBB; 16], &body)),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    // a manifest naming another ticket than the held one: concealed
+    let edits: [fn(&mut nv_stx_backup::wire::Manifest); 5] = [
+        |b| b.seq = 2,
+        |b| b.checkpoint_id = vec![0xC5; 16],
+        |b| b.tenant = vec![9; 16],
+        |b| b.namespace = vec![3; 16],
+        |b| b.repository = vec![0xB3; 16],
+    ];
+    for (i, edit) in edits.iter().enumerate() {
+        let mut b = mf_body();
+        edit(&mut b);
+        assert_eq!(
+            m.handle(SIGN_MANIFEST, &sign_body(ATTEMPT, &b.encode_to_vec())),
+            Err(err::ERR_CONCEALED_NOT_FOUND),
+            "edit {i}"
+        );
+    }
+    // over the object bound (min(960 KiB, B4)): refused before any decode
+    assert_eq!(
+        m.handle(
+            SIGN_MANIFEST,
+            &sign_body(ATTEMPT, &vec![0u8; 960 * 1024 + 1])
+        ),
+        Err(err::ERR_LIMIT_EXCEEDED)
+    );
+    // nothing was recorded by a refusal: the held attempt's own manifest signs
+    let a =
+        SignManifestAnswer::decode(&*m.handle(SIGN_MANIFEST, &sign_body(ATTEMPT, &body)).unwrap())
+            .unwrap();
+    assert!(verifies(
+        &leaf,
+        &manifest::manifest_signing_input(&commitment_of(&mf_body())),
+        &a.signature
+    ));
+    // no key: refused, never unsigned
+    let m = methods(Fake::with_ticket(ns(2)), None);
+    m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
+    assert_eq!(
+        m.handle(SIGN_MANIFEST, &sign_body(ATTEMPT, &body)),
+        Err(err::ERR_FEATURE_NOT_INSTALLED)
+    );
+}
+
 // ---- ProposeCheckpoint ---------------------------------------------------------------------------------------------
 
 #[test]
@@ -625,11 +801,17 @@ fn propose_accepts_and_seals_with_the_storage_leaf_and_a_resend_replays_the_same
         m.attempts.get(&attempt()).is_none(),
         "accepted: the attempt ends"
     );
-    // S4.18 T2-1d M2 ALLOW: the kernel stored the seal (the answer's bytes) before answering; it names this attempt's
-    // checkpoint and sequence
+    // S4.18 T2-1d M2 ALLOW: the kernel stored the seal before answering; it names this attempt's checkpoint and
+    // sequence. (T2-1d-3a) It is an NXBK kind-8 container whose body is the answered acceptance and whose trailer
+    // verifies under the leaf (verify_seal, the verify job's own reader)
     let stored = m.writer.stored.lock().unwrap()[SEAL].clone();
-    assert_eq!(stored, out);
-    let sealed = Acceptance::decode(&*stored).unwrap();
+    let (body, ck) = sealed_body(&leaf, &stored);
+    assert_eq!(body, out);
+    assert_eq!(ck, Some(CheckpointId::from_bytes(CK).unwrap()));
+    // PRESERVE of the oracle: another key as the anchor refuses the same seal
+    let (other, ..) = self::leaf();
+    assert_eq!(sealed_body(&other, &stored).1, None);
+    let sealed = Acceptance::decode(&*body).unwrap();
     assert_eq!((sealed.checkpoint_id.as_slice(), sealed.seq), (&CK[..], 1));
     assert_eq!(
         m.writer.writes().last().map(String::as_str),
@@ -702,7 +884,8 @@ fn a_failed_seal_put_answers_its_code_and_keeps_the_attempt_for_the_resend() {
     assert!(!m.writer.stored.lock().unwrap().contains_key(SEAL));
     *m.writer.fail_key.lock().unwrap() = None;
     let out = propose(&m, &p).unwrap();
-    assert_eq!(m.writer.stored.lock().unwrap()[SEAL], out);
+    let stored = m.writer.stored.lock().unwrap()[SEAL].clone();
+    assert_eq!(container::decode(&stored, &sha256).unwrap().body, out);
     assert!(m.attempts.get(&attempt()).is_none());
     assert_eq!(
         m.writer.writes().iter().filter(|w| *w == "accept").count(),

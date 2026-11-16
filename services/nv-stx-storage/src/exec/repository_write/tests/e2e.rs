@@ -487,9 +487,12 @@ fn open_put_propose_accepted<S: EncodedStore>(store: Arc<S>, scope: StoreScope) 
         (rm::SEAL.to_string(), false)
     );
     assert_eq!(w.md.markers.lock().unwrap().len(), commits + 1, "the seal");
+    // (S4.18 T2-1d-3a) an NXBK kind-8 container: its body is the answer, its trailer verifies under the leaf
     let stored = w.read_stored(&b, rm::SEAL).unwrap().unwrap();
-    assert_eq!(stored, out);
-    let sealed = Acceptance::decode(&*stored).unwrap();
+    let (body, ck) = rm::sealed_body(&leaf, &stored);
+    assert_eq!(body, out);
+    assert_eq!(ck, Some(b.checkpoint));
+    let sealed = Acceptance::decode(&*body).unwrap();
     assert_eq!(
         (sealed.checkpoint_id.as_slice(), sealed.seq),
         (b.checkpoint.as_bytes().as_slice(), b.seq)
@@ -499,7 +502,7 @@ fn open_put_propose_accepted<S: EncodedStore>(store: Arc<S>, scope: StoreScope) 
     assert_eq!(w.fake.writes().iter().filter(|x| *x == "accept").count(), 1);
     assert_eq!(w.md.markers.lock().unwrap().len(), commits + 1);
     // the same seal put again (the kernel's resend path) replays through the real publisher: put-if-absent idempotence
-    let seal = PutInput::seal(&b, out.clone());
+    let seal = PutInput::seal(&b, stored.clone());
     w.put(&b, &seal).unwrap();
     assert_eq!(
         *w.answers.lock().unwrap().last().unwrap(),

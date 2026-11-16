@@ -10,12 +10,15 @@
 
 use std::cell::RefCell;
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use nv_stx_backup::destination::DurabilityClass;
 use nv_stx_backup::proposal::{
     AcceptanceInputs, BackupState, ManifestRead, PolicyView, Recount, SyncScope, validate,
 };
 use nv_stx_backup::receipt::{ReceiptMac, ReceiptScope, mac_input};
 use nv_stx_backup::snapshot::push_row;
+use nv_stx_backup::verify::{P256_SPKI_PREFIX, TrustAnchor, verify_object};
 use nv_stx_backup::wire::{Barrier, Encryption, Manifest};
 
 use super::*;
@@ -115,12 +118,14 @@ enum Fault {
     NoAnswer(RequestError),
 }
 
-/// A scripted host: answers in the order storage's `recovery_methods` does, records every call, stores every put.
+/// A scripted host: answers in the order storage's `recovery_methods` does, records every call, stores every put, and
+/// signs a manifest with its own ES256 key (standing in for storage's service leaf) over the domain-tagged input.
 struct Host {
     pages: Vec<SnapshotPage>,
     fault: Option<(u16, usize, Fault)>,
     calls: RefCell<Vec<(u16, Vec<u8>)>>,
     stored: RefCell<Vec<(String, Vec<u8>)>>,
+    leaf: EcdsaKeyPair,
 }
 
 impl Host {
@@ -130,7 +135,12 @@ impl Host {
             fault: None,
             calls: RefCell::default(),
             stored: RefCell::default(),
+            leaf: EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap(),
         }
+    }
+    /// The leaf's DER SubjectPublicKeyInfo (the operator's trust anchor in the verify).
+    fn leaf_spki(&self) -> Vec<u8> {
+        [P256_SPKI_PREFIX.as_slice(), self.leaf.public_key().as_ref()].concat()
     }
     fn failing(mut self, method: u16, nth: usize, f: Fault) -> Self {
         self.fault = Some((method, nth, f));
@@ -191,6 +201,26 @@ impl RecoveryCalls for Host {
                 }
                 .encode_to_vec())
             }
+            SIGN_MANIFEST => {
+                let r = SignManifestRequest::decode(body).unwrap();
+                assert_eq!(r.attempt, ATTEMPT.to_vec());
+                let m = Manifest::decode(r.manifest_body.as_slice()).unwrap();
+                let digest = manifest::commitment(&manifest::strip(&m), &sha256);
+                let sig = self
+                    .leaf
+                    .sign(
+                        &SystemRandom::new(),
+                        &manifest::manifest_signing_input(&digest),
+                    )
+                    .unwrap();
+                ok(SignManifestAnswer {
+                    alg: u32::from(SIG_ALG_ECDSA_P256_SHA256),
+                    signer_spki_sha256: sha256(&self.leaf_spki()).to_vec(),
+                    signature: sig.as_ref().to_vec(),
+                    chain: vec![b"leaf DER".to_vec(), b"CA DER".to_vec()],
+                }
+                .encode_to_vec())
+            }
             PROPOSE_CHECKPOINT => ok(ACCEPTANCE.to_vec()),
             ABANDON_CHECKPOINT => ok(Vec::new()),
             m => panic!("unexpected host method {m:#06x}"),
@@ -226,6 +256,7 @@ fn allow_the_exact_sequence_whole_parts_within_the_bound_and_the_hosts_acceptanc
             PUT_REPOSITORY_OBJECT,
             PUT_REPOSITORY_OBJECT,
             PUT_REPOSITORY_OBJECT,
+            SIGN_MANIFEST,
             PUT_REPOSITORY_OBJECT,
             PROPOSE_CHECKPOINT,
         ]
@@ -281,6 +312,17 @@ fn allow_the_exact_sequence_whole_parts_within_the_bound_and_the_hosts_acceptanc
     assert_eq!(p.manifest.key, mf_key);
     let c = container::decode(&mf_bytes, &sha256).unwrap();
     assert_eq!(c.header.kind, ObjectKind::Manifest);
+    // S4.18 T2-1d-3a: the manifest put carries the trailer storage's leaf answered for exactly the body SignManifest
+    // carried, and it verifies against the leaf as the trust anchor (the placeholder trailer is gone)
+    let signed = SignManifestRequest::decode(&*host.bodies(SIGN_MANIFEST)[0]).unwrap();
+    assert_eq!(signed.manifest_body, c.body);
+    let anchor = TrustAnchor::from_spki_der(&host.leaf_spki()).unwrap();
+    let v = verify_object(&mf_bytes, &anchor, &crate::trust_anchor::AwsLc).unwrap();
+    assert!(v.signed);
+    // PRESERVE of the oracle: another key as the anchor refuses the same bytes
+    let other = Host::new(Vec::new());
+    let wrong = TrustAnchor::from_spki_der(&other.leaf_spki()).unwrap();
+    assert!(verify_object(&mf_bytes, &wrong, &crate::trust_anchor::AwsLc).is_err());
     let read = ManifestRead {
         sha256: sha256(&mf_bytes),
         body: Manifest::decode(c.body.as_slice()).unwrap(),
@@ -382,6 +424,29 @@ fn deny_a_put_refusal_abandons_and_proposes_nothing() {
             .count(),
         2,
         "no put after the refused one"
+    );
+}
+
+/// S4.18 T2-1d-3a DENY: a `SignManifest` refusal (storage without its leaf key) abandons the attempt; no manifest is
+/// put (never an unsigned or placeholder-signed one) and nothing is proposed.
+#[test]
+fn deny_a_sign_manifest_refusal_abandons_with_no_manifest_put() {
+    let (_, pages) = five_frames();
+    let host =
+        Host::new(pages).failing(SIGN_MANIFEST, 0, Fault::Status("ERR_FEATURE_NOT_INSTALLED"));
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Err("ERR_FEATURE_NOT_INSTALLED")
+    );
+    let methods = host.methods();
+    assert_eq!(methods.last(), Some(&ABANDON_CHECKPOINT));
+    assert!(!methods.contains(&PROPOSE_CHECKPOINT));
+    assert!(
+        host.stored
+            .borrow()
+            .iter()
+            .all(|(k, _)| !k.ends_with(".mf")),
+        "no manifest put"
     );
 }
 

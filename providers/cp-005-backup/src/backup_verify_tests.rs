@@ -126,9 +126,24 @@ fn object(kind: ObjectKind, seq: u64, signer: Option<&EcdsaKeyPair>) -> Vec<u8> 
         required_caps: Vec::new(),
         ext: Vec::new(),
     };
-    let body = b"checkpoint body".to_vec();
+    // (S4.18 T2-1d-3a) a manifest signs its domain-tagged input: its body is a manifest naming this scope and seq
+    let body = if kind == ObjectKind::Manifest {
+        use prost::Message as _;
+        nv_stx_backup::wire::Manifest {
+            repository: REPO.to_vec(),
+            checkpoint_id: ck().as_bytes().to_vec(),
+            seq,
+            kind: 1,
+            tenant: TENANT.to_vec(),
+            namespace: NS.to_vec(),
+            ..nv_stx_backup::wire::Manifest::default()
+        }
+        .encode_to_vec()
+    } else {
+        b"checkpoint body".to_vec()
+    };
     let trailer = signer.map(|kp| {
-        let input = container::signing_input(&header, &body).unwrap();
+        let input = container::signing_input(&header, &body, &|b| AwsLc.sha256(b)).unwrap();
         let sig = kp.sign(&SystemRandom::new(), &input).unwrap();
         SignedTrailer {
             alg: SIG_ALG_ECDSA_P256_SHA256,
@@ -149,8 +164,35 @@ fn ck() -> CheckpointId {
     CheckpointId::from_bytes([0xC5; 16]).unwrap()
 }
 
-/// The seal the storage kernel stores for `SEQ`: the acceptance of [`ck`], signed by `kp` over the seal signing input.
+/// The seal the storage kernel stores for `SEQ` (S4.18 T2-1d-3a): an `NXBK` kind-8 container whose body is the
+/// acceptance of [`ck`] and whose trailer is `kp`'s signature over the seal signing input.
 fn seal(kp: &EcdsaKeyPair) -> Vec<u8> {
+    let body = acceptance(kp);
+    let a = <nv_stx_backup::wire::Acceptance as prost::Message>::decode(body.as_slice()).unwrap();
+    let c = Container {
+        header: ContainerHeader {
+            kind: ObjectKind::Seal,
+            flags: FLAG_SIGNED_TRAILER,
+            tenant: TenantId::from_bytes(TENANT).unwrap(),
+            namespace: NamespaceId::from_bytes(NS).unwrap(),
+            subject: Id128::from_bytes(REPO).unwrap(),
+            checkpoint_seq: SEQ,
+            encryption_code: ENCRYPTION_NONE,
+            required_caps: Vec::new(),
+            ext: Vec::new(),
+        },
+        body,
+        trailer: Some(SignedTrailer {
+            alg: SIG_ALG_ECDSA_P256_SHA256,
+            signer_spki_sha256: AwsLc.sha256(&spki(kp)),
+            signature: a.signature,
+        }),
+    };
+    container::encode(&c, &|b| AwsLc.sha256(b)).unwrap()
+}
+
+/// The acceptance of [`ck`] at `SEQ`, signed by `kp` over the seal signing input.
+fn acceptance(kp: &EcdsaKeyPair) -> Vec<u8> {
     use prost::Message as _;
     let mut a = nv_stx_backup::wire::Acceptance {
         checkpoint_id: ck().as_bytes().to_vec(),

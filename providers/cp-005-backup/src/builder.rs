@@ -10,9 +10,10 @@
 //!    whole and in order, into parts whose stored `NXBK` kind-4 object is at most [`part_bound`]: a frame that does not
 //!    fit starts the next part, and a single frame over the bound is refused (`ERR_LIMIT_EXCEEDED`) before anything is
 //!    put. CP-005 reads only the frame lengths, never a row's bytes.
-//! 3. `PutRepositoryObject` (`0x0219`) for each snapshot part ([`snapshot_key`]), then the inventory part
-//!    ([`inventory_key`]), then the manifest ([`manifest_key`], `nv_stx_backup::manifest::body` over the receipts the
-//!    host's put answers carried).
+//! 3. `PutRepositoryObject` (`0x0219`) for each snapshot part ([`snapshot_part_key`]), then the inventory part
+//!    ([`inventory_part_key`]), then the manifest ([`manifest_key`], `nv_stx_backup::manifest::body` over the receipts
+//!    the host's put answers carried). Before the manifest put, `SignManifest` (`0x021A`, S4.18 T2-1d-3a) of its body:
+//!    storage's service leaf answers the trailer, and the manifest is stored as the signed `NXBK` kind-2 container.
 //! 4. `ProposeCheckpoint` (`0x0217`): the host's `CheckpointAcceptance` bytes are the `DISPATCH`'s answer, verbatim.
 //!
 //! CP-005 never puts the `.seal`: the kernel stores it after acceptance. Any refusal after the ticket is open (the
@@ -36,11 +37,13 @@ use nv_stx_backup::proposal::{
 use nv_stx_backup::receipt::ObjectReceipt;
 use nv_stx_backup::recovery_family::{
     ABANDON_CHECKPOINT, BUILD_CHECKPOINT, OPEN_CHECKPOINT, PROPOSE_CHECKPOINT,
-    PUT_REPOSITORY_OBJECT, READ_SNAPSHOT,
+    PUT_REPOSITORY_OBJECT, READ_SNAPSHOT, SIGN_MANIFEST,
 };
+use nv_stx_backup::verify::{inventory_part_key, manifest_key, snapshot_part_key};
 use nv_stx_backup::wire::{
     AbandonCheckpointRequest, BuildCheckpointRequest, OpenCheckpointRequest, Proposal,
-    PutRepositoryObjectRequest, ReadSnapshotRequest, Receipt, SnapshotPage, Ticket,
+    PutRepositoryObjectRequest, ReadSnapshotRequest, Receipt, SignManifestAnswer,
+    SignManifestRequest, SnapshotPage, Ticket,
 };
 use nv_stx_backup::{manifest, snapshot};
 use nv_stx_provider_sdk::nvpv::{self, HandlerResult, Reply, RequestError, Requester};
@@ -103,32 +106,6 @@ impl RecoveryCalls for HostCalls<'_> {
 #[must_use]
 pub fn part_bound(inline_max: usize) -> usize {
     inline_max.min(OBJECT_MAX)
-}
-
-fn hex16(b: &[u8; 16]) -> String {
-    use std::fmt::Write as _;
-    b.iter().fold(String::with_capacity(32), |mut s, x| {
-        let _ = write!(s, "{x:02x}");
-        s
-    })
-}
-
-/// `snap/<seq:016x>-<checkpoint_id:032x>/<part:08x>.sp` (the SEAM-24 owner's per-attempt layout, 17 November 2026).
-#[must_use]
-pub fn snapshot_key(seq: u64, checkpoint: &[u8; 16], part: u32) -> String {
-    format!("snap/{seq:016x}-{}/{part:08x}.sp", hex16(checkpoint))
-}
-
-/// `inv/<seq:016x>-<checkpoint_id:032x>/<part:08x>.iv`.
-#[must_use]
-pub fn inventory_key(seq: u64, checkpoint: &[u8; 16], part: u32) -> String {
-    format!("inv/{seq:016x}-{}/{part:08x}.iv", hex16(checkpoint))
-}
-
-/// `ckpt/<seq:016x>-<checkpoint_id:032x>.mf`.
-#[must_use]
-pub fn manifest_key(seq: u64, checkpoint: &[u8; 16]) -> String {
-    format!("ckpt/{seq:016x}-{}.mf", hex16(checkpoint))
 }
 
 fn sha256(b: &[u8]) -> [u8; 32] {
@@ -277,20 +254,27 @@ fn run(
     let overhead = encode(&object(&t, ObjectKind::SnapshotPart, Vec::new())?)?.len();
     let frames_max = bound.checked_sub(overhead).ok_or(Fail::Refused(LIMIT))?;
     let parts = read_parts(&t, host, frames_max)?;
-    let ck = t.checkpoint_id.as_bytes();
+    let ck = &t.checkpoint_id;
     let mut snapshot_parts = Vec::with_capacity(parts.len());
     for (i, frames) in parts.into_iter().enumerate() {
         let part = u32::try_from(i).map_err(|_| Fail::Refused(LIMIT))?;
         let bytes = encode(&object(&t, ObjectKind::SnapshotPart, frames)?)?;
-        snapshot_parts.push(put(host, &t, snapshot_key(t.seq, ck, part), bytes, bound)?);
+        snapshot_parts.push(put(
+            host,
+            &t,
+            snapshot_part_key(t.seq, ck, part),
+            bytes,
+            bound,
+        )?);
     }
     // T2-1: no RecordDirectory row (checked while packing), so the inventory has no entry
     let inv_bytes = encode(&object(&t, ObjectKind::InventoryPart, Vec::new())?)?;
-    let inv = put(host, &t, inventory_key(t.seq, ck, 0), inv_bytes, bound)?;
+    let inv = put(host, &t, inventory_part_key(t.seq, ck, 0), inv_bytes, bound)?;
     let mut p = proposal(&t, release, snapshot_parts, inv)?;
     // created_tso is advisory and CP-005 reads no TSO: 0
     let body = manifest::body(&t, &p, 0).encode_to_vec();
-    let mf_bytes = encode(&manifest_object(&t, body)?)?;
+    let trailer = sign_manifest(host, &t, &body)?;
+    let mf_bytes = encode(&manifest_object(&t, body, trailer)?)?;
     let mf = put(host, &t, manifest_key(t.seq, ck), mf_bytes, bound)?;
     let others = p.snapshot_parts.len() + p.inventory.parts.len();
     p.manifest_readback = ManifestReadback {
@@ -401,20 +385,44 @@ fn object(t: &CheckpointTicket, kind: ObjectKind, body: Vec<u8>) -> Result<Conta
     })
 }
 
-/// The manifest object (`NXBK` kind 2, which must carry a signed trailer).
-///
-/// TODO(S4.18 T2-1d, SEAM-24 owner ruling owed): storage's service leaf signs the manifest (OD-BAK-04 (a)), but no
-/// host method returns that signature yet, so the trailer is a placeholder no trust anchor verifies (a zero signer
-/// digest and a one-byte signature): the kernel's A9 reads the body and never the trailer, and a verify job refuses it.
-fn manifest_object(t: &CheckpointTicket, body: Vec<u8>) -> Result<Container, Fail> {
+/// The manifest object (`NXBK` kind 2) with the signed `trailer` storage answered for its `body`.
+fn manifest_object(
+    t: &CheckpointTicket,
+    body: Vec<u8>,
+    trailer: SignedTrailer,
+) -> Result<Container, Fail> {
     let mut c = object(t, ObjectKind::Manifest, body)?;
     c.header.flags = FLAG_SIGNED_TRAILER;
-    c.trailer = Some(SignedTrailer {
-        alg: SIG_ALG_ECDSA_P256_SHA256,
-        signer_spki_sha256: [0; 32],
-        signature: vec![0],
-    });
+    c.trailer = Some(trailer);
     Ok(c)
+}
+
+/// `SignManifest` (`0x021A`) of `body` for `t`'s attempt: the signed trailer storage's service leaf made over
+/// `"nv-stx backup-manifest v1"` ‖ the body's commitment (S4.18 T2-1d-3a; the SEAM-24 owner's ruling, OD-BAK-04 (a)).
+/// CP-005 never signs and holds no key: a refusal (no key included) abandons the attempt, never an unsigned manifest.
+fn sign_manifest(
+    host: &dyn RecoveryCalls,
+    t: &CheckpointTicket,
+    body: &[u8],
+) -> Result<SignedTrailer, Fail> {
+    let req = SignManifestRequest {
+        attempt: t.attempt.as_bytes().to_vec(),
+        manifest_body: body.to_vec(),
+    };
+    let answer = call_ok(host, SIGN_MANIFEST, &req.encode_to_vec())?;
+    let a = SignManifestAnswer::decode(answer.as_slice()).map_err(|_| Fail::Refused(MALFORMED))?;
+    // SEAM-24 INV-BAK-09: only the one algorithm a verifier knows, a 32-byte signer digest and a signature
+    let alg = u16::try_from(a.alg).map_err(|_| Fail::Refused(MALFORMED))?;
+    let signer_spki_sha256 = <[u8; 32]>::try_from(a.signer_spki_sha256.as_slice())
+        .map_err(|_| Fail::Refused(MALFORMED))?;
+    if alg != SIG_ALG_ECDSA_P256_SHA256 || a.signature.is_empty() {
+        return Err(Fail::Refused(MALFORMED));
+    }
+    Ok(SignedTrailer {
+        alg,
+        signer_spki_sha256,
+        signature: a.signature,
+    })
 }
 
 fn encode(c: &Container) -> Result<Vec<u8>, Fail> {

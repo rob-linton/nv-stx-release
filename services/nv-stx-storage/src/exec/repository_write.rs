@@ -139,7 +139,13 @@ pub(crate) struct AttemptBinding {
     pub(crate) mac: Arc<dyn ReceiptMac + Send + Sync>,
     /// (T2-1c-2) The ticket as `OpenCheckpoint` adopted it (`None` only in a test binding made without one).
     pub(crate) view: Option<Arc<nv_stx_backup::proposal::CheckpointTicket>>,
+    /// (S4.18 T2-1d-3a, nv-stx6's condition 3) The one manifest this attempt signed: the SHA-256 of its body and the
+    /// `SignManifest` answer, shared by every clone of the binding, so a retry answers the same trailer.
+    pub(crate) signed_manifest: Arc<Mutex<Option<SignedManifest>>>,
 }
+
+/// The manifest an attempt signed: the SHA-256 of its body and the `SignManifest` answer.
+pub(crate) type SignedManifest = ([u8; 32], Vec<u8>);
 
 impl core::fmt::Debug for AttemptBinding {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -181,6 +187,7 @@ impl AttemptBinding {
             seq,
             mac,
             view: None,
+            signed_manifest: Arc::default(),
         })
     }
 

@@ -205,6 +205,11 @@ fn provider_requests_declared_are_planned_and_undeclared_are_unsupported() {
             "{m:#06x}"
         );
     }
+    // (S4.18 T2-1d-3a) SignManifest is a declared host method too
+    assert_eq!(
+        request(&requester, nv_stx_backup::recovery_family::SIGN_MANIFEST).status,
+        PLANNED
+    );
     // ALLOW: a declared host method inside the open BuildCheckpoint (CP-005 opens its ticket itself)
     let r = host
         .build_checkpoint(b"", ids(8), WITHIN)
@@ -223,6 +228,92 @@ fn provider_requests_declared_are_planned_and_undeclared_are_unsupported() {
         provider.join().unwrap().is_ok(),
         "the provider's session ended cleanly"
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Host methods that count what reaches them and answer every method with its own number.
+#[derive(Default)]
+struct Counting(Mutex<Vec<u16>>);
+
+impl RecoveryMethods for Counting {
+    fn handle(&self, method: u16, _body: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+        self.0.lock().unwrap().push(method);
+        Ok(method.to_be_bytes().to_vec())
+    }
+}
+
+/// S4.18 T2-1d-3a, nv-stx6's SEAM-16 condition 7e (the gate 0x0219 uses): ALLOW the holding CP-005 session's
+/// `SignManifest` (`0x021A`, now in the family's `host_methods[]`) reaches storage's host methods; DENY another
+/// provider binding (a provider under another account than `provider_uid`) gets no session, so its `SignManifest`
+/// never reaches them.
+#[test]
+fn sign_manifest_reaches_storage_only_from_the_holding_cp005_session() {
+    use nv_stx_backup::recovery_family::SIGN_MANIFEST;
+    // DENY: another provider binding
+    let d = tmp("sm-deny");
+    let uid = own_uid(&d);
+    let sock = d.join("nvpv.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let requester = Requester::new();
+    let pr = requester.clone();
+    let provider = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut session = Cp005Like {
+            requester: pr.clone(),
+            nested: Arc::default(),
+        };
+        nvpv::serve_session(&mut s, &cp005(uid).hello(), Some(uid), &mut session, &pr)
+    });
+    let counted = Arc::new(Counting::default());
+    let host = RecoveryHost::start_with(
+        Some(&config(&sock, uid.wrapping_add(1))),
+        HostSession::dial,
+        Arc::clone(&counted) as Arc<dyn RecoveryMethods>,
+    )
+    .expect("a thread");
+    assert_eq!(settled(&host), SessionState::Absent, "refused at HELLO");
+    let _ = provider.join().unwrap();
+    assert!(
+        requester
+            .request(0, SIGN_MANIFEST, b"", Duration::from_millis(100))
+            .is_err()
+    );
+    assert!(
+        counted.0.lock().unwrap().is_empty(),
+        "nothing reached storage"
+    );
+    drop(host);
+    let _ = std::fs::remove_dir_all(&d);
+    // ALLOW: the holding CP-005 session
+    let d = tmp("sm-allow");
+    let sock = d.join("nvpv.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let requester = Requester::new();
+    let pr = requester.clone();
+    let provider = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut session = Cp005Like {
+            requester: pr.clone(),
+            nested: Arc::default(),
+        };
+        nvpv::serve_session(&mut s, &cp005(uid).hello(), Some(uid), &mut session, &pr)
+    });
+    let counted = Arc::new(Counting::default());
+    let host = RecoveryHost::start_with(
+        Some(&config(&sock, uid)),
+        HostSession::dial,
+        Arc::clone(&counted) as Arc<dyn RecoveryMethods>,
+    )
+    .expect("a thread");
+    assert_eq!(settled(&host), SessionState::Open);
+    let r = request(&requester, SIGN_MANIFEST);
+    assert_eq!(
+        (r.status.as_str(), r.body),
+        ("", SIGN_MANIFEST.to_be_bytes().to_vec())
+    );
+    assert_eq!(*counted.0.lock().unwrap(), vec![SIGN_MANIFEST]);
+    drop(host);
+    assert!(provider.join().unwrap().is_ok());
     let _ = std::fs::remove_dir_all(&d);
 }
 

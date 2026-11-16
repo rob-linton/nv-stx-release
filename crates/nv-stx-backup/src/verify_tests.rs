@@ -57,11 +57,37 @@ fn header(kind: ObjectKind, flags: u16) -> ContainerHeader {
     }
 }
 
+/// The body of a signed `kind` at the test header: a manifest naming its scope and sequence, a seal's acceptance of
+/// checkpoint 0xC9.., any other kind opaque bytes.
+fn body_of(kind: ObjectKind) -> Vec<u8> {
+    use prost::Message as _;
+    match kind {
+        ObjectKind::Manifest => crate::wire::Manifest {
+            repository: vec![0x33; 16],
+            checkpoint_id: vec![0xC9; 16],
+            seq: 9,
+            kind: 1,
+            tenant: vec![0x11; 16],
+            namespace: vec![0x22; 16],
+            ..crate::wire::Manifest::default()
+        }
+        .encode_to_vec(),
+        ObjectKind::Seal => crate::wire::Acceptance {
+            checkpoint_id: vec![0xC9; 16],
+            seq: 9,
+            manifest_digest: vec![0x4D; 32],
+            ..crate::wire::Acceptance::default()
+        }
+        .encode_to_vec(),
+        _ => b"manifest body".to_vec(),
+    }
+}
+
 /// A container of `kind` signed by `signer`, its trailer naming the SPKI `named`.
 fn signed(kind: ObjectKind, signer: &EcdsaKeyPair, named: &[u8]) -> Container {
     let h = header(kind, FLAG_SIGNED_TRAILER);
-    let body = b"manifest body".to_vec();
-    let input = container::signing_input(&h, &body).unwrap();
+    let body = body_of(kind);
+    let input = container::signing_input(&h, &body, &|b| AwsLc.sha256(b)).unwrap();
     let sig = signer
         .sign(&aws_lc_rs::rand::SystemRandom::new(), &input)
         .unwrap();
@@ -89,7 +115,7 @@ fn a_manifest_or_seal_signed_by_the_anchor_verifies() {
         assert_eq!(v.kind, kind);
         assert!(v.signed);
         assert_eq!(v.checkpoint_seq, 9);
-        assert_eq!(v.body_len, 13);
+        assert_eq!(v.body_len, body_of(kind).len());
     }
     let seg = Container {
         header: header(ObjectKind::Segment, 0),
@@ -119,11 +145,21 @@ fn a_bad_signature_wrong_anchor_or_missing_trailer_is_refused() {
         verify_object(&bytes(&forged), &a, &AwsLc),
         Err(Refused::BadSignature)
     );
+    // a body changed after signing (another checkpoint, still canonical and in scope)
     let mut c = signed(ObjectKind::Manifest, &op, &der);
-    c.body[0] ^= 0x01;
+    let mut m = <crate::wire::Manifest as prost::Message>::decode(c.body.as_slice()).unwrap();
+    m.checkpoint_id[0] ^= 0x01;
+    c.body = prost::Message::encode_to_vec(&m);
     assert_eq!(
         verify_object(&bytes(&c), &a, &AwsLc),
         Err(Refused::BadSignature)
+    );
+    // (S4.18 T2-1d-3a) a header relabelled to another namespace, re-sealed: the signed body names the old one
+    let mut c = signed(ObjectKind::Manifest, &op, &der);
+    c.header.namespace = NamespaceId::from_bytes([0x99; 16]).unwrap();
+    assert_eq!(
+        verify_object(&bytes(&c), &a, &AwsLc),
+        Err(Refused::Container(ContainerError::BodyMismatch))
     );
     let theirs = signed(ObjectKind::Manifest, &other, &spki(&other));
     assert_eq!(
@@ -361,10 +397,45 @@ fn keys_map_to_their_kinds_and_sequences() {
     );
 }
 
-/// The seal the storage kernel stores: the acceptance of checkpoint `ck` at `seq`, signed by `signer` over the seal
-/// signing input, naming `named`'s SPKI.
+/// The seal the storage kernel stores (S4.18 T2-1d-3a): an `NXBK` kind-8 container at `seq` whose body is the
+/// acceptance of checkpoint `ck`, signed by `signer` over the seal signing input, its trailer naming `named`'s SPKI.
 fn acceptance(seq: u64, ck: [u8; 16], signer: &EcdsaKeyPair, named: &[u8]) -> Vec<u8> {
     use prost::Message as _;
+    let a = signed_acceptance(seq, ck, signer, named);
+    let mut h = header(ObjectKind::Seal, FLAG_SIGNED_TRAILER);
+    h.checkpoint_seq = seq;
+    bytes(&Container {
+        header: h,
+        body: a.encode_to_vec(),
+        trailer: Some(SignedTrailer {
+            alg: SIG_ALG_ECDSA_P256_SHA256,
+            signer_spki_sha256: AwsLc.sha256(named),
+            signature: a.signature,
+        }),
+    })
+}
+
+/// A kind-8 container at seq 9 naming the anchor `named` whose body is no acceptance (its trailer cannot have been
+/// made over a seal input).
+fn no_acceptance(named: &[u8]) -> Vec<u8> {
+    bytes(&Container {
+        header: header(ObjectKind::Seal, FLAG_SIGNED_TRAILER),
+        body: b"not an acceptance \xff\xff".to_vec(),
+        trailer: Some(SignedTrailer {
+            alg: SIG_ALG_ECDSA_P256_SHA256,
+            signer_spki_sha256: AwsLc.sha256(named),
+            signature: vec![0x30; 70],
+        }),
+    })
+}
+
+/// The acceptance of checkpoint `ck` at `seq`, its signature by `signer` over the seal signing input.
+fn signed_acceptance(
+    seq: u64,
+    ck: [u8; 16],
+    signer: &EcdsaKeyPair,
+    named: &[u8],
+) -> crate::wire::Acceptance {
     let mut a = crate::wire::Acceptance {
         checkpoint_id: ck.to_vec(),
         seq,
@@ -382,12 +453,13 @@ fn acceptance(seq: u64, ck: [u8; 16], signer: &EcdsaKeyPair, named: &[u8]) -> Ve
         .unwrap()
         .as_ref()
         .to_vec();
-    a.encode_to_vec()
+    a
 }
 
 /// S4.18 T2-1d (M1): ALLOW: the stored seal of seq 9 verifies under the anchor and names the checkpoint whose manifest
 /// key the reader derives. DENY: another sequence's key, another key's signature naming the anchor, a seal naming
-/// another signer, a tampered acceptance and bytes that are no acceptance are each refused by key, and name nothing.
+/// another signer, a tampered acceptance, a container whose body is no acceptance and the bare acceptance bytes of
+/// before (no container) are each refused by key, and name nothing. (S4.18 T2-1d-3a: the seal decodes as kind 8.)
 #[test]
 fn the_seal_names_the_accepted_checkpoint_and_only_the_anchors_seal_verifies() {
     let op = key();
@@ -436,8 +508,14 @@ fn the_seal_names_the_accepted_checkpoint_and_only_the_anchors_seal_verifies() {
         ),
         (
             key9.clone(),
-            b"not an acceptance \xff\xff".to_vec(),
+            no_acceptance(&der),
             ObjectRefused::SealInvalid,
+        ),
+        // (S4.18 T2-1d-3a) the bare acceptance protobuf of before is no NXBK container
+        (
+            key9.clone(),
+            prost::Message::encode_to_vec(&signed_acceptance(9, [0xC9; 16], &op, &der)),
+            ObjectRefused::Object(Refused::Container(ContainerError::ObjectDigest)),
         ),
         (
             manifest_key(9, &CheckpointId::from_bytes([0xC9; 16]).unwrap()),

@@ -6,7 +6,8 @@
 //!   manifest (kind 2) or a seal (kind 8) must carry the signed trailer.
 //! - A signed object verifies only against the operator-supplied [`TrustAnchor`]: the trailer's signer digest must be
 //!   the SHA-256 of the anchor's DER SubjectPublicKeyInfo, and the ES256 signature must verify under the anchor's key
-//!   over [`container::signing_input`]. A key the object names or carries is never trusted (never trust-on-first-use).
+//!   over [`container::signing_input`] (for a manifest and a seal, the domain-tagged input of
+//!   [`crate::manifest`]). A key the object names or carries is never trusted (never trust-on-first-use).
 //! - Every refusal is SEAM-24 §6.1 `BAK_REPOSITORY_INTEGRITY`; the caller raises it.
 //!
 //! The crate stays free of crypto (as `container`): the caller supplies SHA-256 and the ES256 check as a
@@ -127,6 +128,15 @@ pub fn verify_object(
     anchor: &TrustAnchor,
     crypto: &dyn TrailerCrypto,
 ) -> Result<Verified, Refused> {
+    verify_container(bytes, anchor, crypto).map(|(v, _)| v)
+}
+
+/// [`verify_object`], also handing back the decoded container.
+fn verify_container(
+    bytes: &[u8],
+    anchor: &TrustAnchor,
+    crypto: &dyn TrailerCrypto,
+) -> Result<(Verified, Container), Refused> {
     let sha = |b: &[u8]| crypto.sha256(b);
     // SEAM-24 INV-BAK-22: digest, CRC and every field rule; a manifest or seal must be signed
     let c: Container = container::decode(bytes, &sha).map_err(Refused::Container)?;
@@ -137,14 +147,16 @@ pub fn verify_object(
             if crypto.sha256(anchor.spki_der()) != t.signer_spki_sha256 {
                 return Err(Refused::NotTheAnchor);
             }
-            let input = container::signing_input(&c.header, &c.body).map_err(Refused::Container)?;
+            // (S4.18 T2-1d-3a) a manifest or seal verifies only over its domain-tagged input (container::signing_input)
+            let input =
+                container::signing_input(&c.header, &c.body, &sha).map_err(Refused::Container)?;
             if !crypto.verify_es256(anchor.point(), &input, &t.signature) {
                 return Err(Refused::BadSignature);
             }
             true
         }
     };
-    Ok(Verified {
+    let v = Verified {
         kind: c.header.kind,
         tenant: c.header.tenant,
         namespace: c.header.namespace,
@@ -153,7 +165,8 @@ pub fn verify_object(
         encryption_code: c.header.encryption_code,
         signed,
         body_len: c.body.len(),
-    })
+    };
+    Ok((v, c))
 }
 
 /// The repository a verify job reads: the tenant, namespace and repository ID every object of it must name (SEAM-24
@@ -355,10 +368,12 @@ pub fn verify_repository_object(
 }
 
 /// Verifies the seal read under `key` (`ckpt/<seq:016x>.seal`, [`seal_key`]) and adds it to `report`: the stored seal
-/// is the signed `CheckpointAcceptance` the storage kernel wrote after acceptance (S4.18 T2-1d). It must decode, name a
-/// checkpoint and the key's sequence, and be signed by the trust anchor over
-/// [`crate::manifest::seal_signing_input`] (its `signer_spki_sha256` the anchor's, never a key the seal carries).
-/// Returns the sealed checkpoint, whose manifest ([`manifest_key`]) the reader verifies next; `None` when refused.
+/// is the `NXBK` kind-8 container the storage kernel wrote after acceptance (S4.18 T2-1d-3a; SEAM-24 §3.10.1: every
+/// repository object is a container), whose body is the `CheckpointAcceptance` and whose trailer is signed by the trust
+/// anchor over [`crate::manifest::seal_signing_input`] of it ([`verify_object`]: its signer digest the anchor's, never a
+/// key the seal carries). The container must be kind 8 at the key's sequence, and its acceptance must name a
+/// checkpoint. Returns the sealed checkpoint, whose manifest ([`manifest_key`]) the reader verifies next; `None` when
+/// refused.
 pub fn verify_seal(
     report: &mut RepositoryReport,
     key: &str,
@@ -366,34 +381,11 @@ pub fn verify_seal(
     anchor: &TrustAnchor,
     crypto: &dyn TrailerCrypto,
 ) -> Option<CheckpointId> {
-    use prost::Message as _;
     report.objects = report.objects.saturating_add(1);
-    let decoded = crate::wire::Acceptance::decode(bytes).ok().and_then(|a| {
-        let ck = CheckpointId::from_bytes(<[u8; 16]>::try_from(a.checkpoint_id.as_slice()).ok()?)
-            .ok()?;
-        Some((a, ck))
-    });
-    let refused = match (key_kind(key), decoded) {
-        (Some((ObjectKind::Seal, Some(seq), None)), Some((a, ck))) => {
-            // SEAM-24 INV-BAK-24: only the operator-supplied anchor is trusted, never a key the seal names or carries
-            if a.seq != seq {
-                Err(ObjectRefused::SeqMismatch)
-            } else if a.signer_spki_sha256.as_slice() != crypto.sha256(anchor.spki_der()).as_slice()
-            {
-                Err(ObjectRefused::Object(Refused::NotTheAnchor))
-            } else if !crypto.verify_es256(
-                anchor.point(),
-                &crate::manifest::seal_signing_input(&a),
-                &a.signature,
-            ) {
-                Err(ObjectRefused::Object(Refused::BadSignature))
-            } else {
-                Ok(ck)
-            }
-        }
-        (Some((ObjectKind::Seal, ..)), None) => Err(ObjectRefused::SealInvalid),
-        (Some(_), _) => Err(ObjectRefused::KindMismatch),
-        (None, _) => Err(ObjectRefused::UnknownKey),
+    let refused = match key_kind(key) {
+        Some((ObjectKind::Seal, Some(seq), None)) => sealed_checkpoint(bytes, seq, anchor, crypto),
+        Some(_) => Err(ObjectRefused::KindMismatch),
+        None => Err(ObjectRefused::UnknownKey),
     };
     match refused {
         Ok(ck) => {
@@ -406,6 +398,38 @@ pub fn verify_seal(
             None
         }
     }
+}
+
+/// The checkpoint the seal `bytes` at sequence `seq` names, once its container verified under `anchor` ([`verify_seal`]).
+fn sealed_checkpoint(
+    bytes: &[u8],
+    seq: u64,
+    anchor: &TrustAnchor,
+    crypto: &dyn TrailerCrypto,
+) -> Result<CheckpointId, ObjectRefused> {
+    use prost::Message as _;
+    // SEAM-24 INV-BAK-24: only the operator-supplied anchor is trusted, over the seal's domain-tagged input
+    let (v, c) = match verify_container(bytes, anchor, crypto) {
+        Ok(vc) => vc,
+        // a body that is not one canonical acceptance (of the header's sequence) is no seal
+        Err(Refused::Container(ContainerError::BodyMismatch)) => {
+            return Err(ObjectRefused::SealInvalid);
+        }
+        Err(r) => return Err(ObjectRefused::Object(r)),
+    };
+    if v.kind != ObjectKind::Seal {
+        return Err(ObjectRefused::KindMismatch);
+    }
+    if v.checkpoint_seq != seq {
+        return Err(ObjectRefused::SeqMismatch);
+    }
+    let a = crate::wire::Acceptance::decode(c.body.as_slice())
+        .map_err(|_| ObjectRefused::SealInvalid)?;
+    let ck = <[u8; 16]>::try_from(a.checkpoint_id.as_slice())
+        .ok()
+        .and_then(|b| CheckpointId::from_bytes(b).ok())
+        .ok_or(ObjectRefused::SealInvalid)?;
+    Ok(ck)
 }
 
 #[cfg(test)]
