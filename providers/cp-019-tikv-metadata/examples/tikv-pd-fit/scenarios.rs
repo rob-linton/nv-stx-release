@@ -2637,7 +2637,15 @@ pub(crate) fn connect_and_run(
             match (connect().await, connect().await) {
                 // boxed: every scenario's scope is held across its awaits, so the whole run is a large future
                 (Ok(client), Ok(raw)) => {
-                    Box::pin(run(&TikvAuthority::new(client), &raw, probe)).await
+                    let mut out = Box::pin(run(&TikvAuthority::new(client), &raw, probe)).await;
+                    // S-MV (S4.15 MV-c): three authorities of their own (no sealer, a sealer, a failing sealer)
+                    if std::env::var("NV_STX_FIT_ONLY").is_err() {
+                        out.push((
+                            "s_mv_metadata_value_sealing",
+                            Box::pin(s_mv_metadata_value_sealing(pd, tls, &raw)).await,
+                        ));
+                    }
+                    out
                 }
                 (Err(e), _) | (_, Err(e)) => {
                     vec![("connect", Err(format!("TransactionClient: {e}")))]
@@ -2654,6 +2662,272 @@ pub(crate) fn connect_and_run(
                 )]
             })
     })
+}
+
+/// CLOCK_BOOTTIME stand-in of the S-MV authorities' lease deadlines (monotonic, from this process's first reading).
+struct MvClock(Instant);
+
+impl nv_stx_locks::MonotonicClock for MvClock {
+    fn boottime_ns(&self) -> u64 {
+        u64::try_from(self.0.elapsed().as_nanos())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1_000_000_000)
+    }
+}
+
+/// The raw `(key, value)` pairs of namespace `(tenant, namespace)` at one fresh timestamp (at most 10,000).
+async fn namespace_pairs(
+    raw: &TransactionClient,
+    tenant: [u8; 16],
+    namespace: [u8; 16],
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+    let mut lo = vec![0x01, 0x30];
+    lo.extend_from_slice(&tenant);
+    lo.extend_from_slice(&namespace);
+    let hi = nv_stx_metadata::key::strinc(&lo).map_err(|e| e.to_string())?;
+    let ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+    let mut snap = raw.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+    Ok(snap
+        .scan(lo..hi, 10_000)
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
+        .collect())
+}
+
+/// S-MV (S4.15 MV-c; SEAM-03 §3.22, SEAM-15 INV-KEY-01), real TiKV, three authorities over their own clients: `plain`
+/// (no key source wired), `sealed` (an in-process `TestWorkingKeys` source) and `failing` (a source that serves no
+/// namespace). Namespace C selects `Sealed` on its NamespaceSecurityProfile 0xC0 after one value was published in it;
+/// namespace U has no selection.
+/// - ALLOW (c): U's put/get/list through `plain` (nothing wired) and through `sealed` with zero key calls; C's value
+///   from before the selection reads through `sealed` with zero key calls (0x01, decided by its own header byte).
+/// - ALLOW: C's put/get/list through `sealed`; read raw, every value C stored after the selection is 0x02 and carries
+///   no plaintext generation bytes (DENY half: a sealed namespace never writes 0x01).
+/// - DENY: C read and written through `plain` (no sealer) and written through `failing` (no lease) are refused
+///   (`MD_AUTHORITY_UNAVAILABLE`), and nothing is stored; a sealed head copied raw under another key fails to open
+///   (`MD_VALUE_MALFORMED`).
+async fn s_mv_metadata_value_sealing(
+    pd: &str,
+    tls: &nv_stx_cp_019_tikv_metadata::client::MetaTls,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_kms_client::working::WorkingKeySource;
+    use nv_stx_kms_client::working::test_provider::TestWorkingKeys;
+    use nv_stx_metadata::authority::{NamespaceKey as _, NamespaceSecurityProfileKey, ScopedRange};
+    use nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile;
+    use nv_stx_types::NamespaceScope;
+    use nv_stx_types::profile::MetadataValueProtection;
+    use std::sync::Arc;
+
+    let connect = || async {
+        let cfg = nv_stx_cp_019_tikv_metadata::client::client_config(tls, Duration::from_secs(10));
+        TransactionClient::new_with_config(vec![pd.to_owned()], cfg)
+            .await
+            .map_err(|e| format!("connect: {e}"))
+    };
+    let (t, cn, un) = (1u8, 0x5Cu8, 0x5Du8);
+    let (c, u) = (scope(t, cn)?, scope(t, un)?);
+    let ns_of = |n: u8| -> Result<NamespaceScope, String> {
+        Ok(NamespaceScope {
+            tenant: ids(TenantId::from_bytes([t; 16]), "tenant")?,
+            namespace: ids(NamespaceId::from_bytes([n; 16]), "namespace")?,
+        })
+    };
+    let (c_ns, u_ns) = (ns_of(cn)?, ns_of(un)?);
+    let bucket = ids(BucketId::from_bytes(run_bytes(0xB5)?), "bucket")?;
+    let keys = Arc::new(TestWorkingKeys::new(&[c_ns, u_ns]).map_err(|e| format!("{e:?}"))?);
+    let none = Arc::new(TestWorkingKeys::new(&[]).map_err(|e| format!("{e:?}"))?);
+    let clock = Arc::new(MvClock(Instant::now()));
+    let src: Arc<dyn WorkingKeySource> = keys.clone();
+    let plain = TikvAuthority::new(connect().await?);
+    let sealed = TikvAuthority::new(connect().await?)
+        .with_value_keys(src, clock.clone())
+        .map_err(|e| format!("with_value_keys: {:?}", e.code()))?;
+    let failing = TikvAuthority::new(connect().await?)
+        .with_value_keys(none, clock)
+        .map_err(|e| format!("with_value_keys: {:?}", e.code()))?;
+    // LIST: the heads of `bucket` under `s`, their keys in key order
+    async fn heads(
+        auth: &TikvAuthority,
+        s: &MetadataScope,
+        bucket: BucketId,
+    ) -> Result<Vec<String>, String> {
+        let mut tx = auth
+            .begin(s, TxnOptions::publication(s.deadline()))
+            .await
+            .map_err(|e| format!("begin: {:?}", e.code()))?;
+        let got = tx.scan(&ScopedRange::<ObjectHead>::lead(&bucket), 64).await;
+        let _ = tx.rollback().await;
+        got.map_err(|e| format!("scan: {:?}", e.code()))
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|(k, _)| String::from_utf8_lossy(k.key.as_bytes()).into_owned())
+                    .collect()
+            })
+    }
+    let (g0, g1, g2, g3) = (
+        generation(0x70)?,
+        generation(0x71)?,
+        generation(0x72)?,
+        generation(0x73)?,
+    );
+    let (c0, c1, c2, c3) = (
+        run_bytes(0xD0)?,
+        run_bytes(0xD1)?,
+        run_bytes(0xD2)?,
+        run_bytes(0xD3)?,
+    );
+
+    // C's value from before its selection (plaintext, as every namespace was until it selected)
+    step_ok(
+        publish(&plain, &c, bucket, "mv-pre", &g0, &c0, None).await,
+        "C pre publish",
+    )?;
+    // C selects sealing: its 0xC0 version 1, as the bed seed's --metadata-value sealed writes it
+    let pk = NamespaceSecurityProfileKey { profile_version: 1 }
+        .encode_in(&c_ns)
+        .map_err(|e| format!("0xC0 key: {:?}", e.code()))?;
+    let pv = nv_stx_cp_019_tikv_metadata::record_value::encode_owned(
+        &c_ns,
+        &pk,
+        &NamespaceSecurityProfile::initial(MetadataValueProtection::Sealed),
+    )
+    .map_err(|e| format!("0xC0 value: {:?}", e.code()))?;
+    raw_write(raw, pk, Some(pv)).await?;
+
+    // ALLOW (c): U, no selection: put/get/list with no key source wired, and with one wired but never called
+    step_ok(
+        publish(&plain, &u, bucket, "mv-u1", &g1, &c1, None).await,
+        "U plain publish",
+    )?;
+    same(
+        resolve(&plain, &u, bucket, "mv-u1").await?,
+        &g1,
+        "U plain resolve",
+    )?;
+    step_ok(
+        publish(&sealed, &u, bucket, "mv-u2", &g2, &c2, None).await,
+        "U sealed publish",
+    )?;
+    same(
+        resolve(&sealed, &u, bucket, "mv-u2").await?,
+        &g2,
+        "U sealed resolve",
+    )?;
+    let listed = heads(&sealed, &u, bucket).await?;
+    if listed != ["mv-u1", "mv-u2"] {
+        return Err(format!("U list: {listed:?}"));
+    }
+    if heads(&plain, &u, bucket).await? != listed {
+        return Err("U list differs between the authorities".into());
+    }
+    // ALLOW: C's value from before the selection reads by its own header byte, with no key call
+    same(
+        resolve(&sealed, &c, bucket, "mv-pre").await?,
+        &g0,
+        "C pre resolve",
+    )?;
+    if keys.calls() != 0 {
+        return Err(format!(
+            "{} key calls on unselected or plaintext paths",
+            keys.calls()
+        ));
+    }
+    let before: std::collections::BTreeSet<Vec<u8>> = namespace_pairs(raw, [t; 16], [cn; 16])
+        .await?
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+
+    // ALLOW: C's sealed put/get/list
+    step_ok(
+        publish(&sealed, &c, bucket, "mv-c1", &g3, &c3, None).await,
+        "C sealed publish",
+    )?;
+    same(
+        resolve(&sealed, &c, bucket, "mv-c1").await?,
+        &g3,
+        "C sealed resolve",
+    )?;
+    match head_revision(&sealed, &c, bucket, "mv-c1").await? {
+        Some(1) => {}
+        r => return Err(format!("C head revision {r:?}")),
+    }
+    let listed = heads(&sealed, &c, bucket).await?;
+    if listed != ["mv-c1", "mv-pre"] {
+        return Err(format!("C list: {listed:?}"));
+    }
+    if keys.calls() == 0 {
+        return Err("C's sealed path made no key call".into());
+    }
+    // DENY half: every value C stored after its selection is 0x02, with no plaintext generation bytes in it
+    let after = namespace_pairs(raw, [t; 16], [cn; 16]).await?;
+    let fresh: Vec<&(Vec<u8>, Vec<u8>)> =
+        after.iter().filter(|(k, _)| !before.contains(k)).collect();
+    if fresh.is_empty() {
+        return Err("C stored nothing new".into());
+    }
+    for (k, v) in &fresh {
+        let family = validate_key(k).map_err(|e| e.to_string())?.0.record_family;
+        if v.get(5) != Some(&0x02) {
+            return Err(format!(
+                "C stored a value of family {family:#04x} as {:?}",
+                v.get(5)
+            ));
+        }
+        if v.windows(16).any(|w| w == g3.as_bytes()) {
+            return Err(format!(
+                "C's family {family:#04x} value carries the plaintext generation"
+            ));
+        }
+    }
+
+    // DENY: no sealer wired: C's sealed value is refused on read, and a write to C is refused (nothing stored)
+    match resolve(&plain, &c, bucket, "mv-c1").await? {
+        Err(e) if e.code() == md::MD_AUTHORITY_UNAVAILABLE => {}
+        r => return Err(format!("C read with no sealer: {r:?}")),
+    }
+    let (g4, c4) = (generation(0x74)?, run_bytes(0xD4)?);
+    expect_code(
+        publish(&plain, &c, bucket, "mv-c2", &g4, &c4, None).await,
+        md::MD_AUTHORITY_UNAVAILABLE,
+    )?;
+    // DENY: the working-key lease fails: the write is refused, never stored as 0x01
+    expect_code(
+        publish(&failing, &c, bucket, "mv-c2", &g4, &c4, None).await,
+        md::MD_AUTHORITY_UNAVAILABLE,
+    )?;
+    if heads(&sealed, &c, bucket).await? != ["mv-c1", "mv-pre"] {
+        return Err("a refused write to C left a head".into());
+    }
+    // DENY: C's sealed head copied raw under another key fails to open
+    let hk = |k: &str| -> Result<Vec<u8>, String> {
+        ObjectHeadKey {
+            bucket,
+            key: key(k)?,
+        }
+        .encode(&c)
+        .map_err(|e| format!("head key: {:?}", e.code()))
+    };
+    let (src_k, dst_k) = (hk("mv-c1")?, hk("mv-copy")?);
+    let src_v = after
+        .iter()
+        .find(|(k, _)| *k == src_k)
+        .map(|(_, v)| v.clone())
+        .ok_or("C's head is not stored under its key")?;
+    raw_write(raw, dst_k, Some(src_v)).await?;
+    let mut tx = sealed
+        .begin(&c, TxnOptions::publication(c.deadline()))
+        .await
+        .map_err(|e| format!("begin: {:?}", e.code()))?;
+    let got: Result<Option<Versioned<ObjectHead>>, MdError> = tx
+        .get(&ObjectHeadKey {
+            bucket,
+            key: key("mv-copy")?,
+        })
+        .await;
+    let _ = tx.rollback().await;
+    expect_code(got, md::MD_VALUE_MALFORMED)
 }
 
 /// Every key of the namespace `(tenant, namespace)`, read raw at one fresh timestamp (at most 10,000).
