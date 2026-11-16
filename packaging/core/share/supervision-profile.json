@@ -4,7 +4,8 @@
     "unit": "nv-stx-agent.service",
     "executable": "/usr/lib/nv-stx/core/bin/nv-stx-agent",
     "user": "nvstx-agent",
-    "readiness": { "local_socket": "/run/nv-stx/agent/mgmt.sock", "route": "GET /local/v1/readiness" },
+    "readiness": { "local_socket": "/run/nv-stx/agent/mgmt.sock", "route": "GET /local/v1/readiness",
+                   "run_as": "root" },
     "logs": { "journald_unit": "nv-stx-agent.service", "dir": "/var/lib/nv-stx/agent/log" },
     "restart": ["systemctl", "restart", "nv-stx-agent.service"],
     "start_limit": { "interval_s": 300, "burst": 10 }

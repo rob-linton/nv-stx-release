@@ -627,6 +627,14 @@ fn every_route_the_shipped_supervision_profile_names_is_served_here() {
     );
     let (method, path) = probe.route.split_once(' ').unwrap();
     assert_eq!((method, path), ("GET", READINESS_PATH));
+    // The identity the profile's probe runs as is the peer asked as: a probe declared for an account this root-only
+    // route refuses would be the same 404-class defect, so any account but `root` (uid 0) fails here.
+    let probe_uid: u32 = match probe.run_as.as_str() {
+        "root" => 0,
+        other => {
+            panic!("the profile's probe runs as {other:?}, which the node-root-only route refuses")
+        }
+    };
     let d = tmp("profile-routes");
     std::fs::create_dir_all(&d.0).unwrap();
     let (h, c) = dev_host(&d.0);
@@ -636,7 +644,7 @@ fn every_route_the_shipped_supervision_profile_names_is_served_here() {
         v.as_object_mut().unwrap().remove("as_of");
         v
     };
-    let (status, body) = ask(&h, 0, request.as_bytes());
+    let (status, body) = ask(&h, probe_uid, request.as_bytes());
     assert_eq!(status, 200, "{body}");
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["management"]["ready"], true, "{body}");
