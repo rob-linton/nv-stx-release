@@ -22,7 +22,8 @@
 //!
 //! **The document.** One JSON object, at most [`MAX_FILE_LEN`] bytes, unknown keys refused at every level:
 //! `schema` (exactly [`SCHEMA`]), `trust_domain`, `cluster`, and the optional row lists `endpoints[]`, `assignments[]`,
-//! `namespaces[]`, `holders[]`, `pools[]` and the bed-only ring rows. Each `endpoints[]` row is `endpoint`,
+//! `namespaces[]`, `holders[]`, `pools[]`, the bed-only ring rows and (S4.20) the bed-only `producers[]` rows
+//! `{node, kind: "lb-relay", index, producer_id}`, which the product door refuses too. Each `endpoints[]` row is `endpoint`,
 //! `generation`, `tenant`, `namespace` and, optionally, `front`.
 //!
 //! **`endpoints[].front`** (S1.23 P11, the lb's half of the endpoint row): the S3 front end's binding of an SNI alias
@@ -52,7 +53,7 @@ use nv_stx_types::generation::{
 };
 use nv_stx_types::id::{
     ClusterId, EndpointId, InstanceId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId,
-    TenantId,
+    ProducerId, TenantId,
 };
 use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::profile::TrustClass;
@@ -150,6 +151,21 @@ struct File {
     holders: Vec<HolderRow>,
     #[serde(default)]
     pools: Vec<PoolRow>,
+    /// (S4.20 slice 1, bed only) The producer stand-in of `AppendMeterCheckpoint`'s acceptance rule; the product door
+    /// refuses a document that has any.
+    #[serde(default)]
+    producers: Vec<ProducerRow>,
+}
+
+/// One `producers[]` row (S4.20 slice 1; SEAM-03 owner's ruling Q3): the SEAM-18 `ProducerId` the assignment records
+/// will map `(node, kind, index)` to, a bed-only stand-in until they exist (OD-MD-29). Every key required, no default.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProducerRow {
+    node: String,
+    kind: String,
+    index: u64,
+    producer_id: String,
 }
 
 /// One `pools[]` row (SEAM-03 0.28): every key required, no default (a missing key is a shape refusal).
@@ -468,7 +484,12 @@ pub struct Catalog {
     namespaces: Vec<NamespaceFacts>,
     holders: Vec<(NodeId, InstanceRef)>,
     pools: Vec<CatalogPoolRow>,
+    /// (S4.20 slice 1, bed only) `(node, producer kind code, index, producer)`; always empty from the product door.
+    producers: Vec<(NodeId, u8, u16, ProducerId)>,
 }
+
+/// The `producers[].kind` value of a SEAM-18 `LbRelay` producer, the one kind `AppendMeterCheckpoint` accepts.
+pub const PRODUCER_KIND_LB_RELAY_NAME: &str = "lb-relay";
 
 impl fmt::Debug for Catalog {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -479,6 +500,7 @@ impl fmt::Debug for Catalog {
             .field("namespaces", &self.namespaces.len())
             .field("holders", &self.holders.len())
             .field("pools", &self.pools.len())
+            .field("producers", &self.producers.len())
             .finish_non_exhaustive()
     }
 }
@@ -589,6 +611,35 @@ fn authority_of(r: &NamespaceAuthorityRow) -> Result<NamespaceAuthorityStandIn, 
             gen0("namespaces[].namespace_authority.storage_provider_profile_generation")
         })?,
     })
+}
+
+/// The `producers[]` rows: a canonical node, the kind `lb-relay` (SEAM-18 `LbRelay`, code 1, the only kind
+/// `AppendMeterCheckpoint` accepts), an index of 0..=65535 and a canonical `tp_` ID; no `(node, kind, index)` and no
+/// producer listed twice (SEAM-18: one ProducerId per producer).
+fn producers_of(rows: &[ProducerRow]) -> Result<Vec<(NodeId, u8, u16, ProducerId)>, DocumentError> {
+    let producers = rows
+        .iter()
+        .map(|r| {
+            if r.kind != PRODUCER_KIND_LB_RELAY_NAME {
+                return Err(field("producers[].kind", "is not lb-relay"));
+            }
+            Ok((
+                parse_id::<NodeId>(&r.node, "producers[].node")?,
+                crate::lb_adapter::PRODUCER_KIND_LB_RELAY,
+                u16::try_from(r.index).map_err(|_| field("producers[].index", "is above 65535"))?,
+                parse_id::<ProducerId>(&r.producer_id, "producers[].producer_id")?,
+            ))
+        })
+        .collect::<Result<Vec<_>, DocumentError>>()?;
+    let slots: Vec<_> = producers.iter().map(|(n, k, i, _)| (*n, *k, *i)).collect();
+    let ids: Vec<_> = producers.iter().map(|(.., p)| *p).collect();
+    if duplicate(&slots) || duplicate(&ids) {
+        return Err(field(
+            "producers[]",
+            "lists a producer slot or a producer twice",
+        ));
+    }
+    Ok(producers)
 }
 
 fn duplicate<T: PartialEq>(items: &[T]) -> bool {
@@ -844,6 +895,14 @@ impl Catalog {
                 "ring members are not read from a signed catalog (SEAM-13 §3.19 delivery)",
             ));
         }
+        // SEAM-03 INV-MD-61 OD-MD-29: (S4.20, owner ruling Q3) the producer rows are a bed-only stand-in; a product
+        // ProducerId comes from SEAM-18's assignment records, never from a catalog row
+        if !catalog.producers.is_empty() {
+            return Err(field(
+                "producers",
+                "is a bed-only stand-in, never read from a signed catalog (SEAM-18 assignment records)",
+            ));
+        }
         catalog.generation = Some(generation);
         Ok(catalog)
     }
@@ -1001,6 +1060,7 @@ impl Catalog {
         }
         // (0.28) the pool rows, after the holders they must name
         let pools = pools_of(&file.pools, &holders)?;
+        let producers = producers_of(&file.producers)?;
         let rings = RingRows {
             token_root: file.token_root,
             token_root_active: file.token_root_active,
@@ -1018,9 +1078,34 @@ impl Catalog {
                 namespaces,
                 holders,
                 pools,
+                producers,
             },
             rings,
         ))
+    }
+
+    /// (S4.20 slice 1, bed only) The `ProducerId` the document's `producers[]` rows name for `(node, kind, index)`, or
+    /// `None` when no row does (always `None` from the product door, which refuses the rows). `kind` is the SEAM-18
+    /// `ProducerKind` code; only `LbRelay` (1) rows exist.
+    // SEAM-25 INV-BIL-30 OD-MD-29: an exact row, never a guess, a hash or a fallback
+    pub fn producer_of(&self, node: &NodeId, kind: u8, index: u16) -> Option<ProducerId> {
+        self.producers
+            .iter()
+            .find(|(n, k, i, _)| n == node && *k == kind && *i == index)
+            .map(|(.., p)| *p)
+    }
+
+    /// (S4.20 slice 1) The one scope `node` holds a ServiceAssignment for whose namespace is `namespace`, or `None`
+    /// when it holds none (or, never expected, two of different tenants: refused rather than chosen).
+    // SEAM-03 INV-MD-61 OD-MD-29: the same rows `is_assigned` answers from
+    pub fn assigned_scope(&self, node: &NodeId, namespace: &NamespaceId) -> Option<NamespaceScope> {
+        let mut found = self
+            .assignments
+            .iter()
+            .filter(|(n, s)| n == node && s.namespace == *namespace)
+            .map(|(_, s)| *s);
+        let first = found.next()?;
+        found.all(|s| s == first).then_some(first)
     }
 
     /// The trust domain the document names (checked against the caller's gate at load).
