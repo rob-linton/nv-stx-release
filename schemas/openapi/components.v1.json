@@ -602,8 +602,8 @@
       "InstallationView": {
         "type": "object",
         "additionalProperties": false,
-        "description": "GET /v1/system/plugin-installations/{installation_id} (S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationView`. state is the effective state (SEAM-19 §3.17's record state, which follows the provider unit); desired_state the one the operator recorded; state_reason pending_unit_edge while the effective state has not followed it (the unit edge is a later slice), or install_pending while an installed plugin installation's create has not settled; revision the number of the installation's journal records, also the ETag \"r<revision>\"",
-        "required": ["installation_id", "artifact_digest", "generation", "state", "desired_state", "revision"],
+        "description": "GET /v1/system/plugin-installations/{installation_id} (S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationView`. state is the effective state (SEAM-19 §3.17's record state, which follows the provider unit); desired_state the one the operator recorded; state_reason pending_unit_edge while the effective state has not followed it (the unit edge is a later slice), or install_pending while an installed plugin installation's create has not settled; revision the number of the installation's journal records, also the ETag \"r<revision>\"; current and superseded_by are derived from the run set's selection, never stored (the SEAM-17 owner's view-only ruling of 16 November 2026: a replaced installation keeps state active and reads current false)",
+        "required": ["installation_id", "artifact_digest", "generation", "state", "desired_state", "current", "revision"],
         "properties": {
           "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
           "target_instance": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$", "description": "The hosted provider instance; absent for a plugin installation (S2.7 3e B1)" },
@@ -611,6 +611,8 @@
           "generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
           "state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked", "installed"], "description": "installed: staged release, never activated (plugin; S2.7 3e B1)" },
           "desired_state": { "type": "string", "enum": ["enabled", "disabled", "removed"], "description": "removed once the installation is removed (S2.2 task 5d-a)" },
+          "current": { "type": "boolean", "description": "Selected by this node's run set: true iff this is the installation the run set selects for its instance (its highest-generation active record). It is the selection, not liveness: a selected installation whose provider process is down is still current" },
+          "superseded_by": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "description": "The installation the run set selects for the same instance, present only when current is false and that installation is active; absent (never null) otherwise" },
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
           "dep_code": { "type": "string", "description": "failed only: the registered SEAM-20 code name that failed it" },
           "state_reason": { "type": "string", "enum": ["pending_unit_edge", "release_kept_reclaim_pending", "install_pending"], "description": "pending_unit_edge while the effective state has not followed the desired one; release_kept_reclaim_pending for a removed installation whose release directory and active link are kept until a later slice reclaims them (S2.2 task 5d-a); install_pending for an installed plugin installation while its create's operation has not settled (the helper's InstallRelease has not answered; S2.7 3e B1), absent once it succeeded" },
