@@ -1629,7 +1629,8 @@ impl TikvAuthority {
             .await
             .map_err(|e| map_client_error(&e, None))?;
         // S6.28 step 2: the populate re-reads the GET's own keys (a head among them) through the head placement
-        let mut txn = crate::head_place::PlacedTxn::new(txn, self.placement());
+        // S4.15 MV-c: sealed values are opened before they are cached (the entry serves `0x01` values only)
+        let mut txn = crate::head_place::PlacedTxn::new(txn, self.placement(), self.sealer());
         let ts = txn.start_timestamp().version();
         if let Some(a) = &active {
             a.started(ts);

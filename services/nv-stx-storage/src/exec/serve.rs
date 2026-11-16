@@ -1572,6 +1572,7 @@ impl<S: ExecSource> ExecHost<S> {
             // the bytes of every answered PUT this replay does not publish are kept (review H2 on 78bda90b7), and C0b: a
             // quarantined region holds every row-less record of the namespace
             hold_scan_regions(&self.reclaim, &scope, &scan);
+            note_torn_tails(&self.reclaim, &scope, a.id, &scan);
             let scan_ms = scan_started.elapsed().as_millis();
             // E3: every commit time this process issues is past every one the pool's OBJECT_META carries, whatever the
             // wall clock says after the restart (seeded before anything is served); E5: the floor's bound stands in
@@ -2753,6 +2754,44 @@ pub(super) fn hold_scan_regions(
     }
 }
 
+/// S1.19 B5-11 (SEAM-04 §3.19 step 3, XO ruling option (a) of 16 November 2026): each torn tail the start's scan of
+/// allocation `allocation` of `scope` found goes to the reclaimer, which truncates and seals it once no RecordDirectory
+/// entry references it ([`Reclaimer::seal_torn`]). A tail an answered PUT's OBJECT_META locator (scanned now) names at
+/// or past the cut is corruption already: alarmed at ERROR, the segment held, never cut.
+pub(super) fn note_torn_tails(
+    reclaim: &Reclaimer,
+    scope: &NamespaceScope,
+    allocation: [u8; 16],
+    scan: &nv_stx_cp_014_xfs_store::store::ObjectMetaScan,
+) {
+    for t in &scan.torn {
+        let names = |l: &nv_stx_format::locator::RecordLocatorV1| {
+            l.allocation_id == allocation && l.segment_id == t.segment_id && l.offset >= t.offset
+        };
+        let referenced = scan.metas.iter().any(|(m, _)| {
+            m.records.iter().any(|r| names(&r.locator))
+                || m.earlier.iter().any(|r| names(&r.locator))
+        });
+        if referenced {
+            reclaim.hold([t.segment_id]);
+            tracing::error!(
+                namespace = %scope.namespace,
+                segment = %segment_hex(&t.segment_id),
+                offset = t.offset,
+                "BENCH REPLAY: CORRUPTION: an answered PUT's OBJECT_META names the torn tail's offset (an answered \
+                 record is not whole on disk); not truncated, the bytes are kept and the segment is never reclaimed"
+            );
+            continue;
+        }
+        reclaim.note_torn(super::reclaim::TornTail {
+            ns: (*scope.tenant.as_bytes(), *scope.namespace.as_bytes()),
+            allocation,
+            segment: t.segment_id,
+            offset: t.offset,
+        });
+    }
+}
+
 /// Option (A), S6.20 E5: the start's crash-replay scan of one allocation, bounded by its replay floor, with the
 /// floor's state, each torn tail and any stop on the log.
 ///
@@ -3000,7 +3039,7 @@ fn spawn_reclaimer(
         .spawn(move || {
             loop {
                 std::thread::sleep(tick);
-                rt.block_on(reclaim.run_once(meta.authority(), &*drives, |ctx, cap| {
+                let scopes_of = |ctx: &RequestContext, cap: [u8; 16]| {
                     per_pool
                         .iter()
                         .filter_map(|allocations| {
@@ -3009,8 +3048,11 @@ fn spawn_reclaimer(
                                 reclaim_scope(allocations, ctx, cap)?,
                             ))
                         })
-                        .collect()
-                }));
+                        .collect::<Vec<_>>()
+                };
+                rt.block_on(reclaim.run_once(meta.authority(), &*drives, &scopes_of));
+                // S1.19 B5-11: the start's torn tails, sealed or alarmed
+                rt.block_on(reclaim.seal_torn(meta.authority(), &*drives, &scopes_of));
             }
         });
     if spawned.is_err() {
@@ -3860,7 +3902,7 @@ impl<S: ExecSource> SessionExec<S> {
                 h,
                 a.placement,
                 |pool| data.store_scope_on(pool, &a.ctx, cap, StoreOps::RECLAIM),
-                self.host.descriptor_auth.clone(),
+                self.host.descriptor_auth.as_ref(),
             )
         });
         let stripe = data
