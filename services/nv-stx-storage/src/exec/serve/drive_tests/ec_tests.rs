@@ -454,34 +454,15 @@ async fn publish_ready(
     publish(
         &md,
         &PublishRequest {
-            tso_ordered: false,
-            ctx,
-            put: req,
-            verdict: &verdict,
             commit_id: commit,
-            manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
             receipts: ready.receipts(),
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
-            placement_generation: 1,
             chunks: &chunks,
-            audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
-            outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
-            handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
-            staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
-            versioning: None,
-            writer: None,
-            quota: None,
-            retention: Default::default(),
             ec: ready.ec(),
             copies: ready.copies(),
-            release: None,
+            ..publish_request_default(ctx, req, &verdict)
         },
     )
     .await
@@ -1320,34 +1301,20 @@ async fn put_into_with(
     publish(
         md,
         &PublishRequest {
-            tso_ordered: false,
-            ctx: &ctx,
-            put: &req,
-            verdict: &verdict,
             commit_id: commit,
             manifest_id: ManifestId::from_bytes(id16(0x71, tag)).unwrap(),
             receipts: ready.receipts(),
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: i64::from(tag),
-            placement_generation: 1,
-            chunks: &[],
             audit_event_id: AuditEventId::from_bytes(id16(0xA3, tag)).unwrap(),
             outbox_event_id: OutboxEventId::from_bytes(id16(0x22, tag)).unwrap(),
             handoff_event_id: OutboxEventId::from_bytes(id16(0x23, tag)).unwrap(),
             staged_event_id: Some(OutboxEventId::from_bytes(id16(0x24, tag)).unwrap()),
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
             versioning,
-            writer: None,
-            quota: None,
-            retention: Default::default(),
             ec: ready.ec(),
             copies: ready.copies(),
-            release: None,
+            ..publish_request_default(&ctx, &req, &verdict)
         },
     )
     .await
@@ -1984,6 +1951,155 @@ async fn s43_compaction_after_deletes_returns_a_segments_space_and_survivors_rea
     assert!(
         bytes_after < bytes_before,
         "the pool's bytes on disk shrink: {bytes_before} -> {bytes_after}"
+    );
+    let engine = engine(&bed, md);
+    for (i, (req, _)) in objects.iter().enumerate().skip(3) {
+        reads_back(&bed, &engine, req, &bodies[i], "a surviving object").await;
+    }
+}
+
+/// S4.5 slice 2 (XO 16 November 2026, q134: no operator step): a pool held past high-water by partly-live segments
+/// after DELETEs compacts back below the mark and its capacity 503 clears. The S4.3 bed (five plain PUTs in one segment
+/// of pool 0, three DELETEd) on a capacity whose used bytes are the pool's bytes on disk and whose usable bytes put
+/// one more slot past the 80 % mark now, and back under it once one deleted body's bytes are gone. The placed
+/// allocation's next write (one interval on) is refused with the retryable `PF_NO_CAPACITY`; the reclaimer's scope
+/// still carries the compaction ops, its passes relocate the two survivors and reclaim the source segment, and the
+/// next write after a fresh reading is admitted. Oracles independent of the gate: the source segment's file and the
+/// pool's bytes on disk. Falsifier: with compaction off under the refusal (main's `gate.current().is_ok()`), nothing
+/// is relocated, the source stays and the write stays refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s45_a_pool_past_high_water_compacts_below_the_mark_and_its_503_clears() {
+    use super::super::placement::{
+        Capacity, PoolPlacement, RECHECK_INTERVAL, WriteRefusal, write_allocation,
+    };
+    use crate::exec::audit_sealer::AuditSealer;
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_object_io::pipeline::delete::DeleteRequest;
+    /// `usable` bytes, of which the pool root's bytes on disk are used.
+    struct OnDisk {
+        root: std::path::PathBuf,
+        usable: u64,
+    }
+    impl Capacity for OnDisk {
+        fn sizes(&self) -> Option<(u64, u64)> {
+            Some((self.usable, self.usable.saturating_sub(walk(&self.root))))
+        }
+    }
+    const BODY: usize = 300_000;
+    let bed = bed("s45-compact");
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let bodies: Vec<Vec<u8>> = (0..5u8)
+        .map(|i| {
+            body_of(BODY)
+                .iter()
+                .map(|b| b ^ i.wrapping_mul(0x5D))
+                .collect()
+        })
+        .collect();
+    let mut objects = Vec::new();
+    for (i, b) in bodies.iter().enumerate() {
+        let i = u8::try_from(i).unwrap();
+        let key = format!("s45-{i}");
+        objects.push(put_into(&bed, &md, key.as_bytes(), b, false, 0xC8 + i, 0x38 + i).await);
+    }
+    let ctx = ctx();
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    for (n, (req, _)) in objects.iter().take(3).enumerate() {
+        let tag = 0xD8 + u8::try_from(n).unwrap();
+        tokio::task::block_in_place(|| {
+            super::super::delete_commit(
+                &md,
+                &tokio::runtime::Handle::current(),
+                None,
+                &reclaim,
+                &sealer,
+                CAP,
+                &DeleteRequest {
+                    ctx: &ctx,
+                    bucket: req.bucket,
+                    key: &req.key,
+                    generation: req.generation,
+                    commit_id: CommitId::from_bytes(id16(0x67, tag)).unwrap(),
+                    handoff_event_id: OutboxEventId::from_bytes(id16(0x68, tag)).unwrap(),
+                    now_ns: 0,
+                    removed_event_id: None,
+                    versioning: None,
+                    marker_generation: None,
+                    bypass_governance: false,
+                    withdraw: &[],
+                    withdraw_ids: &[],
+                    withdraw_chunks: &[],
+                },
+            )
+        })
+        .expect("the DELETE commits");
+    }
+    let root = bed.roots[0].0.clone();
+    let bytes_before = walk(&root);
+    let slot = nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT.record_size;
+    let pct = u64::from(nv_stx_topology::placement::POOL_HIGH_WATER_PCT);
+    // past the mark by less than one deleted body: (used + slot) * 100 > usable * pct now, and not once a body is gone
+    let usable = (bytes_before + slot - u64::try_from(BODY).unwrap()) * 100 / pct;
+    let placement = PoolPlacement::new(
+        NodeId::from_bytes([1; 16]).unwrap(),
+        nv_stx_topology::placement::OpaquePoolRef::new([0x0b; 16]),
+        Box::new(OnDisk {
+            root: root.clone(),
+            usable,
+        }),
+    );
+    placement.refresh();
+    let s = ctx.scope();
+    let (tenant, namespace) = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    let allocations = &bed.pools[0].allocations;
+    let t1 = std::time::Instant::now() + RECHECK_INTERVAL;
+    let refused = write_allocation(allocations, Some(&placement), tenant, namespace, t1);
+    let Err(WriteRefusal::Refused(r)) = refused else {
+        panic!("harness: the pool is past high-water, yet its write was {refused:?}");
+    };
+    assert_eq!(r.code(), nv_stx_errors::pf::PF_NO_CAPACITY);
+    assert_eq!(
+        super::super::reclaim_scope(allocations, &ctx, CAP).map(|s| s.ops),
+        Some(nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS),
+        "the refused allocation still compacts"
+    );
+    let (mut relocated, mut unlinked) = (0, 0);
+    for _ in 0..4 {
+        let run = reclaim
+            .run_once(&md, &*bed.set, |ctx, cap| {
+                bed.pools
+                    .iter()
+                    .filter_map(|p| {
+                        Some((
+                            super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                            super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                        ))
+                    })
+                    .collect()
+            })
+            .await;
+        relocated += run.relocated_records;
+        unlinked += run.unlinked_segments;
+    }
+    assert_eq!((relocated, unlinked), (2, 1), "compacted under the refusal");
+    let bytes_after = walk(&root);
+    assert!(
+        bytes_before - bytes_after > u64::try_from(BODY).unwrap(),
+        "the pool's bytes on disk drop below the mark: {bytes_before} -> {bytes_after} (usable {usable})"
+    );
+    placement.refresh();
+    let cleared = write_allocation(
+        allocations,
+        Some(&placement),
+        tenant,
+        namespace,
+        t1 + RECHECK_INTERVAL,
+    );
+    assert!(
+        cleared.is_ok(),
+        "the 503 clears below the mark: {cleared:?}"
     );
     let engine = engine(&bed, md);
     for (i, (req, _)) in objects.iter().enumerate().skip(3) {
@@ -2986,34 +3102,18 @@ async fn put_copied_into(
     publish(
         md,
         &PublishRequest {
-            tso_ordered: false,
-            ctx: &ctx,
-            put: &req,
-            verdict: &verdict,
             commit_id: commit,
             manifest_id: ManifestId::from_bytes(id16(0x71, tag)).unwrap(),
             receipts: ready.receipts(),
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: i64::from(tag),
-            placement_generation: 1,
-            chunks: &[],
             audit_event_id: AuditEventId::from_bytes(id16(0xA3, tag)).unwrap(),
             outbox_event_id: OutboxEventId::from_bytes(id16(0x22, tag)).unwrap(),
             handoff_event_id: OutboxEventId::from_bytes(id16(0x23, tag)).unwrap(),
             staged_event_id: Some(OutboxEventId::from_bytes(id16(0x24, tag)).unwrap()),
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
-            versioning: None,
-            writer: None,
-            quota: None,
-            retention: Default::default(),
-            ec: None,
             copies: ready.copies(),
-            release: None,
+            ..publish_request_default(&ctx, &req, &verdict)
         },
     )
     .await
@@ -4336,34 +4436,18 @@ async fn b1_commit(
         .verdict(commit, [0x5A; 16], p.req.len, &sha)
         .unwrap();
     let staged = PublishRequest {
-        tso_ordered: false,
-        ctx: &ctx,
-        put: &p.req,
-        verdict: &verdict,
         commit_id: commit,
         manifest_id: ManifestId::from_bytes(id16(0x71, tag)).unwrap(),
         receipts: p.ready.receipts(),
-        inline: None,
         etag: b1_etag(tag),
         committed_at_ns: i64::from(tag),
-        placement_generation: 1,
-        chunks: &[],
         audit_event_id: AuditEventId::from_bytes(id16(0xA3, tag)).unwrap(),
         outbox_event_id: OutboxEventId::from_bytes(id16(0x22, tag)).unwrap(),
         handoff_event_id: OutboxEventId::from_bytes(id16(0x23, tag)).unwrap(),
         staged_event_id: None,
-        answered: false,
-        committed_event_id: None,
-        metering_event_id: None,
-        gate: None,
-        job: None,
-        versioning: None,
-        writer: None,
-        quota: None,
-        retention: Default::default(),
         ec: p.ready.ec(),
         copies: p.ready.copies(),
-        release: None,
+        ..publish_request_default(&ctx, &p.req, &verdict)
     };
     commit_part(
         md,
@@ -4401,6 +4485,7 @@ async fn b1_complete(md: &Mem, key: &[u8], n: u8, parts: &[(u16, u8)]) -> u64 {
         md,
         &CompleteRequest {
             expected_head: None,
+            if_none_match_any: false,
             ctx: &c,
             bucket: bucket(),
             key: &ObjectKey::from_wire_bytes(key).unwrap(),

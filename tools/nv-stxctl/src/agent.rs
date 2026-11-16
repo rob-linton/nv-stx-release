@@ -105,7 +105,8 @@ thread_local! {
     static LOCAL_OUTPUT: Cell<Output> = const { Cell::new(Output::Table) };
 }
 
-/// The output mode of the running local verb: `table` unless `main` set another.
+/// The output mode of the running command: `table` unless `main` set another. A local verb prints by it; a remote verb
+/// runs as `json` under `agent`, and only `system observability apply` asks (S2.19 slice 3: declarative under `agent`).
 pub(crate) fn local_output() -> Output {
     LOCAL_OUTPUT.with(Cell::get)
 }
@@ -384,8 +385,14 @@ fn error_parts(exit: u8, stdout: &[u8], message: Option<String>, seen: &Seen) ->
         .map(str::to_owned)
         .or_else(|| seen.error_code.clone());
     let entry = detail_code.as_deref().and_then(registry::lookup_name);
+    let state = member("state");
     let (kind, effect, class) = match (exit, entry) {
         (17, _) => ("accepted".to_owned(), Some("none"), None),
+        // S2.19 slice 3: a waited operation that ended cancelled is `cancelled` (retry `no`, kinds.v1.toml), not a
+        // transport failure, though both exit 13
+        (13, None) if state.as_deref() == Some("cancelled") => {
+            ("cancelled".to_owned(), Some("none"), Some("no"))
+        }
         (12, e) => (
             e.map_or_else(|| exit_kind(12), |e| e.kind().public_code().to_owned()),
             Some("unknown"),
@@ -412,7 +419,7 @@ fn error_parts(exit: u8, stdout: &[u8], message: Option<String>, seen: &Seen) ->
         operation_id: (exit == 17).then(|| member("id")).flatten(),
         request_id: None,
         http_status: seen.http_status,
-        state: member("state"),
+        state,
         problem: None,
     }
 }

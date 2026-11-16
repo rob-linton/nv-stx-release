@@ -94,7 +94,7 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::name::ObjectKey;
 
-use super::engine::{ExpectedHead, MAX_INLINE_RECORDS, PutMetadata};
+use super::engine::{ExpectedHead, MAX_INLINE_RECORDS, PutCondition, PutMetadata};
 use super::gc_handoff::{self, Handoff};
 use super::publication::{
     GateFacts, PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, Pacer as _, PublishGate,
@@ -1272,6 +1272,10 @@ pub struct CompleteRequest<'a> {
     /// folder decision was made on. Guard G3's `HeadIs` arm holds the head read for update in C7 to it; a miss is
     /// `IO_SELECTION_MOVED` and nothing is published. `None`: no pin (a bucket with no folder).
     pub expected_head: Option<ExpectedHead>,
+    /// S3 `If-None-Match: *` on the Complete (SEAM-08 `CompleteTarget.if_none_match_any`): SEAM-05 guard G3 on the head
+    /// read for update in C7, as a PUT publication checks it; a miss is `IO_PRECONDITION_FAILED` (412) and nothing is
+    /// published. `false`: unconditional.
+    pub if_none_match_any: bool,
 }
 
 /// (WP-D2-02) What an `object.pre-publish` gate is shown for a CompleteMultipartUpload, read before the commit
@@ -1826,6 +1830,13 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         let existing = txn.get_for_update::<ObjectVersion>(&version_key).await?;
         // SEAM-05 INV-IO-54: the token-bound generation names no committed version (E2 expected absent)
         version_absent(ctx, req.generation, req.commit_id, existing.as_ref())?;
+        // SEAM-05 INV-IO-07: (S3 If-None-Match) G3 on the head read for update, after the replay check (R3 before G3, as
+        // a PUT: an own committed attempt reconciles, never fails its own precondition); a miss is never retried
+        if req.if_none_match_any
+            && !super::publication::g3_holds(&PutCondition::IfNoneMatchAny, current.as_ref())
+        {
+            return Err(super::publication::precondition_failed());
+        }
         // SEAM-21 INV-ADM-02: (owner ruling R7, F8) on a limited bucket the assembled length, net of the version it
         // replaces (the bucket is unversioned, checked above), is charged here, W1 and E8 in this one transaction; a
         // Complete that does not fit is ADM_QUOTA_EXCEEDED and nothing commits, so multipart never bypasses the limit

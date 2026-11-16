@@ -1048,7 +1048,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), the same (11 + 1)
     // 13 with S4.21's SSE twin GET N/observability/racks/stream (RackTelemetry), the same cluster-only shape
     // 14 since S4.21 tasks 3-4: POST N/observability/racks/sessions, the same shape
-    assert_eq!(dispatch.len(), 14, "the ProductDispatch rows: {dispatch:?}");
+    // 16 since S5.8 slice 1: GET S/ingress-groups/{ingress_group_id} and its /frontend-config, ProductDispatch(ProductAdmin),
+    // the same cluster-only shape
+    assert_eq!(dispatch.len(), 16, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,
