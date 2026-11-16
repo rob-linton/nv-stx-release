@@ -545,7 +545,9 @@ fn drive_plan<'a>(
 
 /// S4.3 slice 2: the reclaimer's second store scope over `allocations`: RECLAIM, plus RELOCATE, READ and WRITE (object-io
 /// `reclaim::COMPACTION_OPS`, compaction copies live records into the same allocation) only while the allocation's write
-/// placement admits a write; plain RECLAIM otherwise, so the sweep still runs and nothing is compacted.
+/// placement admits a write, or a validated placement is refused only for being past high-water (S4.5: compaction is
+/// how such a pool drops below the mark again, `WriteGate::compacts`); plain RECLAIM otherwise, so the sweep still runs
+/// and nothing is compacted.
 fn reclaim_scope(
     allocations: &[Allocation],
     ctx: &RequestContext,
@@ -557,7 +559,7 @@ fn reclaim_scope(
     // never RECLAIM, so its pool refuses every unlink (sweep, orphan, compaction source) whatever the caller does
     let scrub = ctx.operation() == nv_stx_kernel::authority::op::PARITY_SCRUB;
     // SEAM-11 INV-TOP-12: no write reaches a pool through a placement the kernel did not validate
-    let ops = match (a.gate.current().is_ok(), scrub) {
+    let ops = match (a.gate.compacts(), scrub) {
         (true, false) => nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS,
         (true, true) => nv_stx_object_io::pipeline::reclaim::REPAIR_OPS,
         (false, false) => StoreOps::RECLAIM,
@@ -673,6 +675,10 @@ pub(crate) struct ExecHost<S: ExecSource> {
     span_cap: u64,
     /// S4.12 slice 1: the EC layout and its injected parity coder (`ec_layout`); `None` (the default) writes plain.
     ec: Option<crate::ec::EcSetup>,
+    /// S4.12b C2b-2: the manifest-auth stripe-descriptor authenticator over the data-KMS ([`Self::with_keys`] with a
+    /// `Present` provider and CP-011 linked); `None` otherwise, so a sealed stripe is refused (never written or read
+    /// untagged).
+    descriptor_auth: Option<Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
     /// S6.27 (`put_zero_copy`): a PUT's windows reach the record write as slices of their frames, never copied; off by
     /// default.
     put_zero_copy: bool,
@@ -934,6 +940,12 @@ impl<S: ExecSource> ExecHost<S> {
     /// WP-M0-20 task 4c: the key provider every PUT and derived output admits its key path through (`[kms]`'s
     /// `Present` handle); `Absent` without one. Set before [`Self::derived_sink`], which takes a copy.
     pub(crate) fn with_keys(mut self, keys: KeyProviderHandle) -> Self {
+        // S4.12b C2b-2: one host-wide manifest-auth authenticator over the same provider (sealed stripes only exist
+        // with CP-011 linked)
+        #[cfg(feature = "provider-cp-011")]
+        {
+            self.descriptor_auth = crate::stripe_auth::for_keys(&keys);
+        }
         self.keys = keys;
         self
     }
@@ -1015,6 +1027,7 @@ impl<S: ExecSource> ExecHost<S> {
             #[cfg(feature = "bed-config-source")]
             span_cap: super::spans::SPAN_FILE_CAP,
             ec: None,
+            descriptor_auth: None,
             put_zero_copy: false,
             idle: None,
             data: Arc::new(OnceLock::new()),
@@ -2142,6 +2155,13 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                     "exec: no admitted cluster; the parity scrub covers only noted namespaces"
                 );
             }
+        }
+        // S4.12b C2b-2: a sealed stripe's tagged descriptor is verified under its domain's manifest-auth key; without
+        // an authenticator a sealed stripe is refused before any byte
+        if let Some(auth) = &self.descriptor_auth {
+            engine.set_descriptor_auth(Arc::clone(auth));
+            // the R1e parity scrub reads the same stripes, so it checks their descriptors with the same authenticator
+            self.reclaim.set_descriptor_auth(Arc::clone(auth));
         }
         // WP-M0-20 4c slice 2b: with CP-011 linked and a data-KMS configured, the GET engine opens an encrypted
         // bucket's records; without a provider it holds no opener and refuses them (never read as raw)
@@ -3847,9 +3867,16 @@ impl<S: ExecSource> SessionExec<S> {
         // `ec_layout`, the k + m pools of a one-stripe PUT, from the same rotation; Rob q125: and the m + 1 copy pools
         // (home first) of a PUT it does not code, with each copy pool's RECLAIM scope
         let ec = self.host.ec.as_ref().map(|e| {
-            super::ec::wiring(e, &*data.drives, &scopes, h, a.placement, |pool| {
-                data.store_scope_on(pool, &a.ctx, cap, StoreOps::RECLAIM)
-            })
+            // S4.12b C2b-2: a sealed stripe's descriptor is tagged by the host's authenticator
+            super::ec::wiring(
+                e,
+                &*data.drives,
+                &scopes,
+                h,
+                a.placement,
+                |pool| data.store_scope_on(pool, &a.ctx, cap, StoreOps::RECLAIM),
+                self.host.descriptor_auth.clone(),
+            )
         });
         let stripe = data
             .drive_writers

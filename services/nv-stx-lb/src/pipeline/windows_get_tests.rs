@@ -2640,6 +2640,151 @@ fn s47_folder_put_create_multipart_upload_is_refused_early() {
     assert_authorized(&a[1], "A's Create");
 }
 
+/// (The SEAM-14 owner's ListParts ruling) A ListParts of `own/dir/k` takes the decision a PutObject of that key gets.
+/// - DENY: under a folder that grants the owner only FILE_READ_DATA (no FILE_ADD_FILE for the new key), the owner's
+///   ListParts is 403 `AccessDenied` before any ListParts reaches the metadata adapter;
+/// - ALLOW: the folder grants FILE_ADD_FILE: the same ListParts is served, with one ListParts call;
+/// - PRESERVE: in a bucket that never had a folder, a ListParts is served as before.
+#[test]
+fn s47_folder_list_parts_is_decided_as_a_put_of_its_key() {
+    let parts = || {
+        signed_query_at(
+            "GET",
+            NAME,
+            "/own/dir/k",
+            "uploadId=up_0123456789abcdefghjkmnpqrs",
+            &[],
+            OWNER_KEY,
+            SECRET,
+            0,
+        )
+    };
+    let (a, d) = one(
+        "p-s47lp-deny",
+        missing_key(put_world(sd(&[(ALLOW, OI | CI, READ, user())]), Vec::new())),
+        parts(),
+    );
+    assert_refused(&a, 403, "AccessDenied", "ListParts without FILE_ADD_FILE");
+    assert_eq!(a.code.error(), Some(auz::AUZ_DENIED));
+    assert_eq!(
+        d.calls(double::LIST_PARTS),
+        0,
+        "refused before any ListParts"
+    );
+
+    let (a, d) = one(
+        "p-s47lp-allow",
+        missing_key(put_world(sd(&[(ALLOW, CI, WRITE, user())]), Vec::new())),
+        parts(),
+    );
+    assert_eq!(
+        (a.response.status, a.stage),
+        (200, Stage::Served),
+        "ListParts under FILE_ADD_FILE"
+    );
+    assert_eq!(d.calls(double::LIST_PARTS), 1);
+
+    let (a, d) = one("p-s47lp-plain", world(), parts());
+    assert_eq!(
+        (a.response.status, a.stage),
+        (200, Stage::Served),
+        "PRESERVE: a bucket that never had a folder"
+    );
+    assert_eq!(d.calls(double::LIST_PARTS), 1);
+}
+
+/// DENY then ALLOW (S4.7 folder ACL; the SEAM-14 owner's multipart ruling, #2666 review L3): an UploadPart, an
+/// UploadPartCopy's part write and an AbortMultipartUpload of `own/dir/k` each take the decision a PutObject of that key
+/// gets. B, whom the folder refuses the key's write (CREATOR OWNER of A's version), is 403 on each with no part staged
+/// and no Abort dispatched (never a part A's Complete would publish, never A's upload aborted); where the folder grants
+/// B the write, each is dispatched to storage.
+#[test]
+fn s47_folder_upload_part_part_copy_and_abort_are_decided_as_a_put_of_their_key() {
+    const UPLOAD: &str = "uploadId=up_0123456789abcdefghjkmnpqrs";
+    let part = || {
+        (
+            signed_query_at(
+                "PUT",
+                NAME,
+                "/own/dir/k",
+                &format!("partNumber=1&{UPLOAD}"),
+                &[("content-length", "5")],
+                OTHER_KEY,
+                OTHER_SECRET,
+                0,
+            ),
+            b"hello".to_vec(),
+        )
+    };
+    let part_copy = || {
+        (
+            part_copy_head(OTHER_KEY, OTHER_SECRET, "/own/src", "/own/dir/k", None),
+            Vec::new(),
+        )
+    };
+    let abort = || {
+        (
+            signed_query_at(
+                "DELETE",
+                NAME,
+                "/own/dir/k",
+                UPLOAD,
+                &[],
+                OTHER_KEY,
+                OTHER_SECRET,
+                0,
+            ),
+            Vec::new(),
+        )
+    };
+    // the first Dispatch each sends: the part, the copy's source read (both decisions precede it; the scripted storage
+    // ends the read, so the copy stops there), the Abort
+    for (what, req, first) in [
+        ("UploadPart", part(), MpuSeen::Part),
+        ("UploadPartCopy", part_copy(), MpuSeen::Other),
+        (
+            "AbortMultipartUpload",
+            abort(),
+            MpuSeen::Upload(nv_stx_rpc::proto::exec::UPLOAD_OP_ABORT),
+        ),
+    ] {
+        // B's bucket policy also grants the Abort (put_world's grants Get and Put only), so each 403 here is the folder's
+        let world = |ace| {
+            let mut d = put_world(sd(&[ace]), vec![put_by(None, OWNER)]);
+            let doc = String::from_utf8(d.policy_document.take().unwrap()).unwrap();
+            d.policy_document = Some(
+                doc.replace(
+                    r#""s3:PutObject""#,
+                    r#""s3:PutObject","s3:AbortMultipartUpload""#,
+                )
+                .into_bytes(),
+            );
+            d
+        };
+        let (a, seen, _) = mpu_run(
+            &format!("p-s47mpu-l3-deny-{what}"),
+            world((ALLOW, OI, WRITE, creator_owner())),
+            Vec::new(),
+            vec![req.clone()],
+        );
+        assert_refused(&a[0], 403, "AccessDenied", &format!("B's {what}"));
+        assert_eq!(a[0].code.error(), Some(auz::AUZ_DENIED), "{what}");
+        assert!(
+            seen.is_empty(),
+            "DENY {what}: nothing dispatched (no part staged, no read, no Abort): {seen:?}"
+        );
+
+        let (a, seen, _) = mpu_run(
+            &format!("p-s47mpu-l3-allow-{what}"),
+            world((ALLOW, OI, WRITE, acct(2002))),
+            Vec::new(),
+            vec![req],
+        );
+        assert_ne!(a[0].response.status, 403, "ALLOW {what}");
+        assert_eq!(seen, vec![first], "ALLOW {what}: dispatched");
+    }
+}
+
 /// `d` whose key `own/dir/k` has a delete marker as its current version (SEAM-03 field 15 beside field 13), put by the
 /// seeded owner, until an overwrite lands.
 fn marker_head(mut d: Double) -> Double {
