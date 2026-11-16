@@ -300,6 +300,20 @@ message CompleteTarget {
                                               // continued, its first chunk (1 or more parts)
   bool continued = 6;                         // the list continues in CompleteParts EVENTs, the last marked and sent
                                               // with END_STREAM (§3.3); only with feature bit 17 enabled
+  // S4.7 folder ACL slice B (nv-stx's SEAM-08 ruling of 16 November 2026): the selection nv-stx-lb's fresh
+  // Complete-time folder decision was made on (never the Create's), held as PutTarget.expected_head is: SEAM-05 G3
+  // HeadIs(Selection) in Complete's W6 transaction, a miss IO_SELECTION_MOVED with nothing published; a pinned
+  // Complete never takes an early (pre-W6) answer. Absent: no pin (byte-identical to before). Same decode rules as
+  // PutTarget's. Sent only on a session that negotiated feature bit 25 exec.put-pin. Storage honours expected_head on
+  // PutTarget AND CompleteTarget; a storage advertising 25 honours both (they ship together).
+  oneof expected_head {
+    bytes expected_generation = 7;            // the head selected this version: exactly 16 bytes, not all zero
+    bool expected_none = 8;                   // the head selected nothing (no head, no current version); true only
+  }
+  // S3 If-None-Match: the Complete's `If-None-Match: *`, held as PutTarget.if_none_match_any is (SEAM-05 G3
+  // IfNoneMatchAny in Complete's W6 transaction; a conditional Complete never takes an early, pre-W6 answer). Sent true
+  // only on a session that negotiated feature bit 26 exec.put-if-none-match.
+  bool if_none_match_any = 9;
 }
 
 // §3.3 continuation chunk of a CompleteTarget part list (StreamEvent member 8), lb to worker.
@@ -376,6 +390,23 @@ message PutTarget {
   bytes lock_token = 8;                       // S4.6 slice 3: the holder's SEAM-06 §3.8 writer-lock token, exactly 210
                                               // bytes, or empty for none (secret class: Debug shows the length); the
                                               // capability's io IoCapabilityFields (0x0501) names its lock_token_fp
+  // S4.7 folder ACL slice B (nv-stx's SEAM-08 ruling of 16 November 2026; the §3.10 row is owed in the docs PR): the
+  // selection nv-stx-lb's folder decision was made on, which storage holds the publication to (SEAM-05 G3
+  // HeadIs(Selection), checked in the W6 transaction; a miss is IO_SELECTION_MOVED and nothing is published). Absent:
+  // no pin (a bucket with no folder, byte-identical to before). Sent only on a session that negotiated feature bit 25
+  // exec.put-pin; a storage without it would drop the unknown field and publish unpinned. Storage honours
+  // expected_head on PutTarget AND CompleteTarget; a storage advertising 25 honours both (they ship together).
+  oneof expected_head {
+    bytes expected_generation = 9;            // the head selected this version: exactly 16 bytes, not all zero
+    bool expected_none = 10;                  // the head selected nothing (no head, no current version); true only
+  }
+  // S3 If-None-Match (SEAM-07 §3.11): the PutObject's `If-None-Match: *` (create only if absent). Storage publishes only
+  // when the key has no current object (a current delete marker is none), checked in the W6 transaction (SEAM-05 G3
+  // IfNoneMatchAny); otherwise IO_PRECONDITION_FAILED (412) and nothing is published. false: unconditional (zero wire
+  // bytes, byte-identical to before). Sent true only on a session that negotiated feature bit 26
+  // exec.put-if-none-match; a storage without it would drop the unknown field and overwrite. Storage honours it on
+  // PutTarget AND CompleteTarget; a storage advertising 26 honours both.
+  bool if_none_match_any = 11;
 }
 
 // S4.6 (pilot): one S3 tag; the wire shape of SEAM-03's ObjectTags Tag and md-lb-adapter Tag.

@@ -489,15 +489,22 @@ pub struct NormalizedOperation {
     /// SEAM-02 capability compact codes the receiver must support (tag 13).
     pub required_capabilities: Vec<u16>,
     /// The request's preconditions (tag 9, §3.11). Not on the v1 wire (`UnsupportedField`): whoever relays the
-    /// operation evaluates them against the version it pinned and clears them first.
+    /// operation evaluates them against the version it pinned, or hands them to the publication that checks them,
+    /// and clears them first.
     pub conditions: Conditions,
 }
 
-/// The preconditions of a request (§3.9 `Conditions`, pilot subset: `If-Match` on GET and HEAD).
+/// The preconditions of a request (§3.9 `Conditions`, pilot subset: `If-Match` on GET and HEAD; `If-None-Match: *` on
+/// PutObject and CompleteMultipartUpload).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Conditions {
     /// `If-Match`; `None`: no precondition.
     pub if_match: Option<IfMatch>,
+    /// `If-None-Match: *` on a PutObject or CompleteMultipartUpload (§3.11: create only if absent): the write publishes
+    /// only when the key has no current object (a current delete marker is no object). Checked inside the publication
+    /// transaction (SEAM-05 guard G3), never at the relay; nv-stx-lb carries it in SEAM-08 `PutTarget` and
+    /// `CompleteTarget` field `if_none_match_any`.
+    pub if_none_match_any: bool,
 }
 
 /// An `If-Match` value (RFC 9110 §13.1.1).

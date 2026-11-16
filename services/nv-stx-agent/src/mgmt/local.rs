@@ -1,7 +1,8 @@
 //! `agent.mgmt.local` (SEAM-12 0x0002; SEAM-17 §3.10.4, §3.10.5; WP-D0-05 S1.5 PR-2): the uid-0 Unix socket and its
 //! routes, `POST /local/v1/node/claim`, `POST /local/v1/node/claim-info` (no body: renews the claim secret and returns
 //! it once with the `MK` SPKI SHA-256, its J1 `mgt.claim.renewed` record in the renewal's batch) and (S1.8 task 2)
-//! `GET /local/v1/development`, the read-only development-mode view, and (WP-D1-01 S2.1) the console unregister
+//! `GET /local/v1/development`, the read-only development-mode view, `GET /local/v1/readiness` (the supervision
+//! profile's readiness probe, uid 0; the body of `GET /v1/readiness`), and (WP-D1-01 S2.1) the console unregister
 //! `DELETE /v1/system/console-bindings/{binding_id}` ([`super::console::ConsoleHost::unregister`]; a non-root peer gets
 //! 403 `MGT_LOCAL_ONLY_OPERATION`, not audited, as on the status route). All are local-only: the TLS listeners have no
 //! such route. A non-root peer on the status route gets 403 `MGT_LOCAL_ONLY_OPERATION` and is not audited (no MGT
@@ -87,6 +88,11 @@ pub(crate) const SOCKET: &str = "agent/mgmt.sock";
 pub(crate) const PRODUCTION_RUNTIME_DIR: &str = "/run/nv-stx";
 /// `nv-stxctl development status` (SEAM-17 §3.18.2): uid 0 only, read-only.
 pub(crate) const DEVELOPMENT_STATUS_PATH: &str = "/local/v1/development";
+/// `GET /local/v1/readiness` (S0.8 WP-M0-08 task 7, card row 32's C3 finding): the readiness probe the shipped
+/// supervision profile names (`core.readiness`, SEAM-19 §3.7), the body `GET /v1/readiness` answers on `agent.mgmt`
+/// (`session::readiness_body`, one builder). Node-root only, as every `/local/v1/*` route (SEAM-17 OD-MGT-13): the
+/// supervision tooling that reads the profile runs as root.
+pub(crate) const READINESS_PATH: &str = "/local/v1/readiness";
 /// The factor bit of a uid-0 peer on this socket (SEAM-14 §3.6 `FactorSet` bit 3, `local_peer`).
 const FACTOR_LOCAL_PEER: u16 = 1 << 3;
 
@@ -134,6 +140,10 @@ pub(crate) struct ClaimHost {
     /// until attached or when its journal history did not fold, and both routes then answer
     /// `ERR_DEPENDENCY_UNAVAILABLE`.
     pub(crate) observability: Option<Arc<super::observability_store::ObservabilityHost>>,
+    /// The applied desired configuration behind `GET /v1/system/config`, its export and `POST /v1/system/config/apply`
+    /// (S1.6 part 3), opened over the journal with the host; `None` when its `0x8081` history did not fold, and the
+    /// three routes then answer `ERR_DEPENDENCY_UNAVAILABLE` (never generation "0").
+    pub(crate) desired: Option<Arc<super::desired_config::DesiredConfigHost>>,
     /// The start of each built-in alert's current state behind `GET /v1/system/observability/alerts` (S4.22 S6), in
     /// memory only.
     pub(crate) alert_clock: super::alerts::AlertClock,
@@ -285,6 +295,13 @@ impl ClaimHost {
             Arc::clone(&journal),
             node,
         ));
+        // S1.6 part 3: the applied desired configuration, folded from its 0x8081 records; a damaged history leaves it
+        // unopened (SEAM-17 INV-MGT-04: its routes answer 503, never generation "0")
+        let desired =
+            super::desired_config::DesiredConfigHost::open(Arc::clone(&journal), wall_origin_ms)
+                .map_err(|e| tracing::error!(error = e, "desired config: the store did not open"))
+                .ok()
+                .map(Arc::new);
         let store = JournalBootstrapStore::open(journal, node, realm, wall_origin_ms)
             .map_err(|_| HostError::Store)?;
         let bootstrap = Bootstrap::new(store.clone(), realm);
@@ -328,6 +345,7 @@ impl ClaimHost {
                 footprint: None,
                 metrics: None,
                 observability: None,
+                desired,
                 alert_clock: super::alerts::AlertClock::default(),
                 ownership: None,
                 topology: None,
@@ -1363,6 +1381,10 @@ pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
                     .map(|r| Done::Claimed(Box::new(r))),
                 Input::ClaimInfo => host.renew(&rq).map(Done::Renewed),
                 Input::DevelopmentStatus => development_status(&host).map(Done::View),
+                Input::Readiness => super::session::readiness_body(&host)
+                    .and_then(|b| serde_json::to_vec(&b).ok())
+                    .map(Done::View)
+                    .ok_or_else(|| Refusal::problem(err::ERR_INTERNAL)),
                 Input::RecoveryPolicyGet => host.recovery.get().map(Done::Policy),
                 Input::RecoveryPolicySet { if_match, body } => host
                     .recovery
@@ -1483,6 +1505,8 @@ enum Input {
     ClaimInfo,
     /// `GET /local/v1/development`.
     DevelopmentStatus,
+    /// `GET /local/v1/readiness`.
+    Readiness,
     /// `GET /local/v1/recovery/policy`.
     RecoveryPolicyGet,
     /// `POST /local/v1/recovery/policy`: its If-Match values and its body, unparsed (the handler checks If-Match first).
@@ -1570,6 +1594,25 @@ async fn read_request<S: AsyncRead + Unpin>(
             return Err(malformed());
         }
         return Ok(Input::DevelopmentStatus);
+    }
+    // the readiness probe the supervision profile names (SEAM-19 §3.7 `core.readiness`): a bodiless GET from uid 0
+    if target == READINESS_PATH {
+        // SEAM-17 OD-MGT-13: `/local/v1/*` is node-root only (group membership does not authenticate here), and the
+        // TLS `GET /v1/readiness` needs a session; a non-root peer is refused before anything else is checked
+        if uid != 0 {
+            return Err(Refusal::problem(mgt::MGT_LOCAL_ONLY_OPERATION));
+        }
+        if method != "GET" {
+            return Err(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+        }
+        if headers.has("transfer-encoding")
+            || headers.has("expect")
+            || !matches!(headers.all("content-length").as_slice(), [] | ["0"])
+            || buf.len() != head_end.saturating_add(4)
+        {
+            return Err(malformed());
+        }
+        return Ok(Input::Readiness);
     }
     // the recovery policy routes (SEAM-17 §3.10.4, §3.19: LocalOnly, node-root on this socket); logic in crate::recovery
     if target == nv_stx_mgmt_api::recovery::LOCAL_RECOVERY_POLICY_PATH {
@@ -1956,6 +1999,21 @@ pub(crate) fn problem_body_reconciled(
                         }
                         "drain" => {
                             "{\"mode\":\"not_required\"} or {\"mode\":\"required\",\"deadline_s\":1 or more}"
+                                .to_owned()
+                        }
+                        // S2.12: the external-evidence import (agent.admin.local); `params.item` names the item
+                        "items" => "1-16 evidence items".to_owned(),
+                        "items.original_source" => "\"os\" or \"ssh\"".to_owned(),
+                        "items.original_time" => {
+                            "YYYY-MM-DDTHH:MM:SS.sssZ, after 1970 and at most 5 s ahead of the card's clock"
+                                .to_owned()
+                        }
+                        "items.dev_session" => "a DevSessionId (ds_...)".to_owned(),
+                        "items.card" => "this node's NodeId (nd_...)".to_owned(),
+                        "items.action" => "\"inspect\" or \"restart\"".to_owned(),
+                        "items.command" => "1-256 bytes of printable ASCII".to_owned(),
+                        "items.body" => {
+                            "1-16384 bytes of text: no control character but tab, line feed and carriage return"
                                 .to_owned()
                         }
                         // WP-D3-22 task 3: a sink-document path's rule comes from its SEAM-18 owner crate

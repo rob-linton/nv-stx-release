@@ -57,7 +57,7 @@ impl ConsoleEnd {
                 package_id: None,
                 release_id: None,
             },
-            target_instance: "cp-023".to_owned(),
+            target_instance: Some("cp-023".to_owned()),
             expected_generation: DesiredGeneration::new(0),
             desired_state: DESIRED_ACTIVE.to_owned(),
             initial_config: None,

@@ -79,6 +79,7 @@ fn proposal(bucket: BucketId, key: &[u8], body: usize) -> DerivedOutputProposal 
             job: [0x6A; 16],
             fence: FENCE,
         },
+        invoker: None,
     }
 }
 

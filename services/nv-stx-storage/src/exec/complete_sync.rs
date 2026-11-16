@@ -68,6 +68,19 @@ pub(crate) fn one_sync_membership(holders: Option<usize>, cross_node: bool) -> b
     false
 }
 
+/// S4.7 folder ACL slice B (nv-stx's SEAM-08 ruling of 16 November 2026): whether the bed's Complete arm may try the
+/// one-sync path at all: with the bench object-meta switch on (`object_meta`), no `object.pre-publish` gate bound
+/// (`pre_publish_bound`, WP-D2-02), and no folder pin (`pinned`: `CompleteTarget.expected_head` carried). A pinned
+/// Complete is never answered before its W6 transaction, which alone holds the head to the pin (SEAM-05 G3 `HeadIs`):
+/// it always takes two-sync. An unpinned Complete keeps today's early path unchanged.
+#[cfg_attr(
+    not(feature = "bed-config-source"),
+    allow(dead_code, reason = "the one-sync Complete arm is bed-only")
+)]
+pub(crate) fn may_try_one_sync(object_meta: bool, pre_publish_bound: bool, pinned: bool) -> bool {
+    object_meta && !pre_publish_bound && !pinned
+}
+
 /// SEAM-21 INV-ADM-02 (#1743 over q87 MP2b): whether a Complete into `key`'s bucket may take the one-sync path. A
 /// limited bucket's Complete is charged in its own transaction (`multipart::complete_upload`, R7), which the one-sync
 /// publication never runs, and is answered only after that charge. So only a bucket read as unlimited (fresh in
@@ -162,6 +175,11 @@ pub(crate) fn complete_early(
     req: &CompleteRequest<'_>,
     ids: EarlyIds,
 ) -> EarlyComplete {
+    // S4.7 folder ACL slice B: a pinned Complete is never answered here (`may_try_one_sync` keeps it off this arm; this
+    // holds the rule where it would matter): nothing is planned or written, and it takes two-sync
+    if req.expected_head.is_some() || req.if_none_match_any {
+        return EarlyComplete::TwoSync;
+    }
     let (root_page, logical_length, etag) = match ports.plan(req) {
         Err(e) => return EarlyComplete::Answer(Err(e)),
         // S3's repeated Complete: the generation the first one published, nothing written
@@ -263,6 +281,7 @@ pub(crate) fn complete_early(
             conditional: PutCondition::None,
             generation: req.generation,
             metadata: PutMetadata::default(),
+            expected_head: None,
         },
         verdict,
         ready,

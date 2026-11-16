@@ -601,6 +601,30 @@ pub(crate) struct FaultTarget {
     pub(crate) instance: Option<String>,
 }
 
+/// A storage fault's `selector` (S2.13 PR-3; the card's `dev.faults.arm` key 8): the write's namespace and bucket, by
+/// SEAM-02 ID text (never a name: the console holds no name map), and its object key's prefix (1-1024 bytes, as
+/// sent). Required for a `nv-stx-storage` target, refused for any other. `Debug` prints the prefix's length only:
+/// the prefix is tenant object-key data and never reaches a log or an audit record (nv-stx3's SEAM-18 condition).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FaultSelector {
+    /// `ns_…`.
+    pub(crate) namespace_id: String,
+    /// `bk_…`.
+    pub(crate) bucket_id: String,
+    pub(crate) key_prefix: String,
+}
+
+impl core::fmt::Debug for FaultSelector {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FaultSelector")
+            .field("namespace_id", &self.namespace_id)
+            .field("bucket_id", &self.bucket_id)
+            .field("key_prefix_len", &self.key_prefix.len())
+            .finish()
+    }
+}
+
 /// A `probability` trigger: `p` is the exact decimal text as sent, never a float; `seed` a u64 as a decimal string
 /// (as a run's seed).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -668,6 +692,10 @@ pub(crate) struct DevFault {
     pub(crate) trigger: FaultTrigger,
     pub(crate) lifetime: FaultLifetime,
     pub(crate) cleanup: FaultCleanup,
+    /// A storage fault's selector (S2.13 PR-3). Left out of the JSON when absent, so a record without one encodes as
+    /// before and a record written before this key decodes with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) selector: Option<FaultSelector>,
     pub(crate) state: FaultState,
     /// The administrator who created it, `pr_…`.
     pub(crate) requested_by: String,

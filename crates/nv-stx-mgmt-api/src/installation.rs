@@ -8,7 +8,10 @@
 //! - `desired_state` must be `"active"`; anything else is `unsupported_feature`.
 //! - `expected_generation` is a canonical decimal string, the installation generation `n` the caller expects current.
 //! - `target_instance` is checked here for its shape only; the agent admits only an entry of SEAM-19's closed
-//!   `HOSTABLE_PROVIDERS` list.
+//!   `HOSTABLE_PROVIDERS` list. It is required exactly when the staged release is a `provider` (S2.7 3e B1, nv-stx3's
+//!   SEAM-17 ruling of 15 November 2026): a `plugin` release names none, and the agent refuses one that does
+//!   (`validation_failed` naming `target_instance`). A plugin create answers `201` with [`InstallationAccepted::state`]
+//!   [`STATE_INSTALLED`].
 //!
 //! `POST …/{installation_id}/revoke` takes [`RevokeRequest`] (its `reason` checked by the `0x8032` key 25 rule of
 //! `nv-stx-config`, this crate's L1 same-layer edge) and answers [`InstallationRevoked`].
@@ -69,8 +72,16 @@ pub struct InstallationRelease {
 pub struct InstallationCreate {
     /// The release to install.
     pub release: InstallationRelease,
-    /// The hosted provider instance, e.g. `cp-023`.
-    pub target_instance: String,
+    /// The hosted provider instance, e.g. `cp-023`: required exactly when the release is a `provider` (S2.7 3e B1,
+    /// nv-stx3's SEAM-17 ruling of 15 November 2026). A `plugin` release names none: present, it is `validation_failed`
+    /// naming `target_instance` (the agent decides, from the staged release's kind; [`Self::check`] checks the shape
+    /// when it is present). A JSON `null` is present, not absent: it does not read.
+    #[serde(
+        default,
+        deserialize_with = "present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target_instance: Option<String>,
     /// The installation generation `n` the caller expects current; the activation writes `n + 1`.
     pub expected_generation: DesiredGeneration,
     /// Must be [`DESIRED_ACTIVE`].
@@ -81,6 +92,12 @@ pub struct InstallationCreate {
     /// Refused when present (`unsupported_feature`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<serde_json::Value>,
+}
+
+/// A member that, when present, is a string: absent is `None` (the field's `default`), and `null` or any other type
+/// does not read.
+fn present_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 /// Why a well-formed body is refused, in the order [`InstallationCreate::check`] tests.
@@ -113,13 +130,15 @@ impl InstallationCreate {
         if self.desired_state != DESIRED_ACTIVE {
             return Err(CreateRefusal::Unsupported("desired_state"));
         }
-        let t = self.target_instance.as_bytes();
-        let shaped = t.len() <= MAX_INSTANCE_BYTES
-            && t.first().is_some_and(u8::is_ascii_lowercase)
-            && t.iter()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
-        if !shaped {
-            return Err(CreateRefusal::Field("target_instance"));
+        // S2.7 3e B1: absent is the plugin form; whether the release's kind allows absence is the agent's check
+        if let Some(t) = self.target_instance.as_deref().map(str::as_bytes) {
+            let shaped = t.len() <= MAX_INSTANCE_BYTES
+                && t.first().is_some_and(u8::is_ascii_lowercase)
+                && t.iter()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+            if !shaped {
+                return Err(CreateRefusal::Field("target_instance"));
+            }
         }
         if self.expected_generation.get() >= MAX_EXPECTED_GENERATION_EXCLUSIVE {
             return Err(CreateRefusal::Field("expected_generation"));
@@ -212,7 +231,15 @@ pub struct InstallationAccepted {
     /// next `If-Match` ([`Revision::etag`]). Absent on a create's answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
+    /// A plugin create's only (S2.7 3e B1): [`STATE_INSTALLED`], the state its `201` answers with (the release staged,
+    /// never activated). Absent on a provider create's `202` and on the PATCH's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
+
+/// The effective state of a plugin installation whose release is staged and never activated (S2.7 3e B1; the `0x8032`
+/// record's state 6): a plugin create answers `201` with it.
+pub const STATE_INSTALLED: &str = "installed";
 
 /// [`InstallationView::state_reason`] while the desired state is recorded and the effective state has not followed
 /// it: the provider unit edge is not served yet (S2.2 task 5b records the desired state only; SEAM-16 owner ruling).
@@ -222,6 +249,12 @@ pub const STATE_REASON_PENDING_UNIT_EDGE: &str = "pending_unit_edge";
 /// 5d-a): its release directory and active link are kept, their reclaim pending (a later slice reclaims them); the
 /// `0x8032` removal record says the same (key 22).
 pub const STATE_REASON_RELEASE_KEPT: &str = "release_kept_reclaim_pending";
+
+/// [`InstallationView::state_reason`] of a plugin installation whose `installed` record is journalled while its
+/// create's operation has not settled: the helper's `InstallRelease` has not answered yet (S2.7 3e B1; nv-stx3's
+/// SEAM-17 ruling M1 of 16 November 2026: the write order stays, the view says the release is still pending). Absent
+/// once the operation succeeded; a `failed` record supersedes the `installed` one.
+pub const STATE_REASON_INSTALL_PENDING: &str = "install_pending";
 
 /// The `?teardown=` query word of `DELETE …/{installation_id}` (SEAM-17 §3.14.3).
 pub const TEARDOWN_PARAM: &str = "teardown";
@@ -370,14 +403,15 @@ pub struct InstallationRevoked {
 pub struct InstallationView {
     /// The installation.
     pub installation_id: InstallationId,
-    /// The hosted provider instance, e.g. `cp-023`.
-    pub target_instance: String,
+    /// The hosted provider instance, e.g. `cp-023`; absent for a plugin installation (S2.7 3e B1), which has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_instance: Option<String>,
     /// The installed release (`sha256:<64 lowercase hex>`).
     pub artifact_digest: ArtifactDigest,
     /// The installation generation, a canonical decimal string.
     pub generation: DesiredGeneration,
-    /// The effective state: `activating`, `active`, `failed`, `removed` or `revoked` (SEAM-19 §3.17's record state;
-    /// it follows the provider unit, never the desired state alone).
+    /// The effective state: `activating`, `active`, `failed`, `removed`, `revoked` or (a plugin installation's)
+    /// [`STATE_INSTALLED`] (SEAM-19 §3.17's record state; it follows the provider unit, never the desired state alone).
     pub state: String,
     /// The desired state the operator recorded: [`DESIRED_ENABLED`] or [`DESIRED_DISABLED`]; [`DESIRED_REMOVED`] once
     /// the installation is removed (S2.2 task 5d-a).
@@ -387,8 +421,10 @@ pub struct InstallationView {
     /// `failed` only: the registered SEAM-20 code name that failed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dep_code: Option<String>,
-    /// Why `state` does not yet reflect `desired_state` ([`STATE_REASON_PENDING_UNIT_EDGE`]), or, for a removed
-    /// installation, that its release files are kept ([`STATE_REASON_RELEASE_KEPT`]); absent otherwise.
+    /// Why `state` does not yet reflect `desired_state` ([`STATE_REASON_PENDING_UNIT_EDGE`]), for a removed
+    /// installation that its release files are kept ([`STATE_REASON_RELEASE_KEPT`]), or for an `installed` plugin
+    /// installation that its create's `InstallRelease` has not settled ([`STATE_REASON_INSTALL_PENDING`]); absent
+    /// otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_reason: Option<String>,
     /// A revoked installation's revocation floor (`0x8032` key 7, kept by its removal too); absent otherwise.
@@ -471,9 +507,24 @@ mod tests {
                 "{state}"
             );
         }
+        // S2.7 3e B1. ALLOW: no target_instance is the plugin form; its shape is checked only when present
+        let mut v: serde_json::Value = serde_json::from_str(&body("")).unwrap();
+        v.as_object_mut().unwrap().remove("target_instance");
+        let plugin: InstallationCreate = serde_json::from_value(v).unwrap();
+        assert_eq!(plugin.target_instance, None);
+        assert_eq!(plugin.check(), Ok(()));
+        assert!(
+            !serde_json::to_string(&plugin)
+                .unwrap()
+                .contains("target_instance")
+        );
+        // DENY: a null target_instance is present, never absence's second spelling: it does not read
+        let mut v: serde_json::Value = serde_json::from_str(&body("")).unwrap();
+        v["target_instance"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<InstallationCreate>(v).is_err());
         for inst in ["", "CP-023", "../x", "cp/023", "1cp", &"a".repeat(65)] {
             let mut r = ok.clone();
-            r.target_instance = inst.to_owned();
+            r.target_instance = Some(inst.to_owned());
             assert_eq!(
                 r.check(),
                 Err(CreateRefusal::Field("target_instance")),
