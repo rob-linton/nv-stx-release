@@ -140,6 +140,28 @@ def fault_result(fid=FID, state=1, hits=0, code=b"", cleared=0):
     return f_msg(9, f_bytes(1, fid) + f_varint(2, state) + f_varint(3, hits) + f_bytes(4, code) + f_varint(5, cleared))
 
 
+def storage_discovery_query(rid=7):
+    return f_msg(10, f_varint(1, rid))
+
+
+def storage_discovery_entry():
+    """One StorageDiscoveryEntry, fields 1..15 in tag order (an empty `excluded` is omitted)."""
+    return (f_bytes(1, b"/mnt/kingston1tb") + f_bytes(2, b"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0")
+            + f_bytes(3, b"udev") + f_bytes(4, b"nguid") + f_bytes(5, b"00112233445566778899aabbccddeeff")
+            + f_bytes(6, b"S6XNNS0T123456") + f_bytes(7, b"host-exported") + f_bytes(8, b"rdma")
+            + f_varint(9, 1000204886016) + f_varint(10, 999000000000) + f_bytes(11, b"nvme")
+            + f_bytes(12, b"ours") + f_varint(13, 1) + f_bytes(14, b"development-only") + f_bytes(15, b""))
+
+
+def storage_discovery_report(rid=7):
+    return f_msg(11, f_msg(1, storage_discovery_entry()) + f_varint(2, 1) + f_varint(3, 1800000000123)
+                 + f_varint(4, rid))
+
+
+def storage_discovery_error(rid=7):
+    return f_msg(11, f_varint(4, rid) + f_bytes(5, b"ERR_DEPENDENCY_UNAVAILABLE"))
+
+
 CASES = [
     # name, op, expect, why, bytes
     ("hello-v1-0", "packet", "ok", "Hello protocol 1.0 (minor 0 omitted)", hello()),
@@ -160,6 +182,14 @@ CASES = [
      product_dispatch(origin=b"-")),
     ("product-dispatch-result", "packet", "ok", "ProductDispatchResult part 1, last, a status-200 fragment",
      product_dispatch_result(part=1)),
+    ("storage-discovery-query", "packet", "ok", "StorageDiscoveryQuery request_id 7 (tag 10)",
+     storage_discovery_query()),
+    ("storage-discovery-report", "packet", "ok",
+     "StorageDiscoveryReport (tag 11): one host-exported rdma entry, occupied, truncated, request_id 7",
+     storage_discovery_report()),
+    ("storage-discovery-error", "packet", "ok",
+     "StorageDiscoveryReport carrying only request_id 7 and error ERR_DEPENDENCY_UNAVAILABLE",
+     storage_discovery_error()),
     ("packet-empty", "packet", "reject", "zero bytes: no body", b""),
     ("packet-unknown-tag", "packet", "reject", "only tag 15, unknown to this version: no body", f_msg(15, b"\x08\x01")),
     ("packet-truncated", "packet", "reject", "Hello's length prefix 5 with 2 bytes left",
