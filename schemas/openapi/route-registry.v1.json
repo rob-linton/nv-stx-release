@@ -321,6 +321,41 @@
       }
     },
     {
+      "operation": "system.config.apply",
+      "method": "POST",
+      "path_template": "/v1/system/config/apply",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.config.apply" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 61440 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B24",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 97,
+      "request_schema": "NodeDesiredDocument",
+      "response_schema": "NodeConfigApplied",
+      "openapi": {
+        "summary": "Apply this node's desired configuration document (SEAM-17 §3.22 interim, apply slice 1, S1.6 part 3): the services section only, each entry a role the helper launches (kms, storage, lb; each at most once) and its values (integers only, printable ASCII strings, SEAM-19 §3.10 keys: no mode, epoch, unsigned or debug key; no key naming a share, secret, password, token or private value and no PEM block), at most 61440 canonical bytes. Every other §3.22 section is 501 ERR_FEATURE_PLANNED naming it; an ill-formed field is 422 MGT_FIELD_INVALID naming its fixed path, never its value. Guard order: an unrestricted node.admin session (401, 403), Idempotency-Key (400), no query (422), at most one If-Match, the body at most 61440 bytes (413), a replay of the key (the first answer; another body is 409), If-Match on the current generation, \"<generation>\" and \"0\" before the first apply (missing 428, stale 412), the document, then one fdatasynced batch of the next generation's 0x8081 NodeDesiredConfig record and its J1 mgt.config.applied audit record (action 97). The agent writes each named role's effective configuration (services/<role>/current.json) before it next launches that role; nothing is converged at once",
+        "success": {
+          "status": 200,
+          "description": "The generation now in force and the roles the document names (or the replay of the same key and body, with Idempotent-Replayed: true)",
+          "headers": [
+            {
+              "name": "ETag",
+              "description": "the quoted decimal generation now in force, `\"<generation>\"`"
+            }
+          ]
+        },
+        "problems": [400, 401, 403, 409, 412, 413, 422, 428, 500, 501, 503]
+      }
+    },
+    {
       "operation": "system.nodes.get",
       "method": "GET",
       "path_template": "/v1/system/nodes/{node_id}",
