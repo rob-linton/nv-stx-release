@@ -2003,7 +2003,8 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     // S4.14: the key routes: storage's internal.auz.evaluate with kms_op first, CP-023 with the KMS hop only on its
     // ALLOW (never the generic cluster dispatch, which carries no hop)
     if row.operation.0 == super::keys_dispatch::OPERATION {
-        return racks_route(host, row, params, path, session, request, reverify).await;
+        // the key row is never a stream: no Last-Event-ID
+        return racks_route(host, row, params, path, session, request, reverify, None).await;
     }
     // SEAM-17 INV-MGT-34: a row with no cluster handler on this host is planned (501), never a silent no-op
     // (S4.18 B4) a row is served when a hosted provider serves its role: CP-023 `product_admin`, CP-005 `backup`
