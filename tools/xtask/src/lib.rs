@@ -80,8 +80,11 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     (§3.21, INV-WS-58)
   codegen [--check]                 regenerate / verify committed generated code (§3.17)
   consumers SYMBOL                  tests and reverse dependencies for a verification manifest
+  consumers --since REV             the regression consumers a branch must rerun (§3.21)
   coverage-check                    API coverage manifest drift (rules owned by SEAM-17)
-  evidence validate PATH            validate build records and verification manifests (§3.20)
+  evidence validate PATH [--since REV]
+                                    validate build records and verification manifests (§3.20); with --since,
+                                    a manifest must rerun every consumer `consumers --since REV` lists (WP-D3-01)
   dist -p PKG [--bin BIN] [--target T] [--profile release|dev] --builder-kind KIND [--builder-image ID]
        [--source-revision REV] [--artifact-class card|ws] [--deployment-profile bluefield|generic-host]
        [--features F] [--no-default-features] [-j N]
@@ -230,7 +233,17 @@ pub fn run(args: &[String]) -> Result<bool> {
         },
         Some("coverage-check") => coverage::run(&root),
         Some("evidence") if args.get(1).map(String::as_str) == Some("validate") => {
-            evidence::run(&root, args.get(2).map_or("evidence", String::as_str))
+            let path = args.get(2).map_or("evidence", String::as_str);
+            match (args.get(3).map(String::as_str), args.get(4)) {
+                (None, _) => evidence::run(&root, path),
+                (Some("--since"), Some(rev)) if args.len() == 5 => {
+                    evidence::run_since(&root, path, rev)
+                }
+                (Some("--since"), _) => bail!("evidence validate PATH --since needs one REV"),
+                (Some(other), _) => {
+                    bail!("evidence validate PATH: unknown argument {other:?}\n{USAGE}")
+                }
+            }
         }
         Some("dist") => {
             let Some(package) = flag(args, "-p") else {

@@ -959,6 +959,90 @@ pub fn run(root: &Path, path: &str) -> Result<bool> {
     Ok(f.report("evidence validate"))
 }
 
+/// Outcomes of a consumer run that carry data: a run that ended `NoData`, `HarnessFailure` or `Unsupported` reran
+/// nothing (SEAM-01 INV-WS-25), so it never stands for a rerun.
+const RERUN_OUTCOMES: &[&str] = &["Pass", "ProductFailure"];
+
+/// The regression consumers (`consumers --since` entries, `{id, rerun, ...}`) that `m` does not rerun: none of its
+/// `consumer_runs` with a data-bearing outcome ([`RERUN_OUTCOMES`]) names the consumer's `id` or its `rerun` command.
+/// Returns each missing consumer's `(id, rerun)`.
+pub fn missing_consumers(
+    required: &[serde_json::Value],
+    m: &VerificationManifest,
+) -> Vec<(String, String)> {
+    let field = |c: &serde_json::Value, k: &str| c[k].as_str().unwrap_or_default().to_owned();
+    required
+        .iter()
+        .map(|c| (field(c, "id"), field(c, "rerun")))
+        .filter(|(id, rerun)| {
+            !m.consumer_runs.iter().any(|r| {
+                RERUN_OUTCOMES.contains(&r.outcome.as_str())
+                    && (r.test == *id || (!rerun.is_empty() && r.test == *rerun))
+            })
+        })
+        .collect()
+}
+
+/// Entry point of `cargo xtask evidence validate <path> --since <rev>` (WP-D3-01, the plan's falsification row:
+/// "removing a consumer from the manifest must fail the gate"): `run`'s checks, plus every verification manifest under
+/// `path` must rerun each regression consumer `cargo xtask consumers --since <rev>` lists (SEAM-01 INV-WS-27). The
+/// required set comes from the branch's own diff, not from the manifest's `modified_files`, so a manifest cannot
+/// narrow it. A path holding no verification manifest is an error, never a pass.
+pub fn run_since(root: &Path, path: &str, rev: &str) -> Result<bool> {
+    let (mut f, n, raw) = collect(root, path)?;
+    let required = crate::consumers::since(root, rev)?.consumers;
+    let mut manifests = 0usize;
+    let base = root.join(path);
+    if path_refusal(root, path).is_none() && std::fs::symlink_metadata(&base).is_ok() {
+        let files = if base.is_file() {
+            vec![base.clone()]
+        } else {
+            walk_all(&base)
+        };
+        for p in files
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        {
+            let at = rel(root, p);
+            let Some(v) = std::fs::read(p)
+                .ok()
+                .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
+            else {
+                continue;
+            };
+            if v.get("schema").and_then(|s| s.as_str()) != Some(VERIFICATION_MANIFEST) {
+                continue;
+            }
+            // a manifest that does not parse is already an error from `collect`
+            let Ok(m) = serde_json::from_value::<VerificationManifest>(v) else {
+                continue;
+            };
+            manifests += 1;
+            // SEAM-01 INV-WS-27: a change reruns every regression consumer its diff reaches
+            for (id, rerun) in missing_consumers(&required, &m) {
+                f.err(format!(
+                    "INV-WS-27: {at}: regression consumer `{id}` is reached by the changes since {rev} but no \
+                     consumer run with data names it (nor `{rerun}`); rerun it and record the run"
+                ));
+            }
+        }
+    }
+    if manifests == 0 {
+        f.err(format!(
+            "evidence validate --since: no verification manifest under {path}; nothing checked against {rev}"
+        ));
+    }
+    #[allow(clippy::print_stdout)]
+    {
+        println!(
+            "evidence validate: {n} record(s), {raw} listed raw file(s) under {path}; {manifests} manifest(s) checked \
+             against {} regression consumer(s) since {rev}",
+            required.len()
+        );
+    }
+    Ok(f.report("evidence validate"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -979,6 +1063,68 @@ mod tests {
         let mut f = Findings::default();
         validate_value("x", v, &mut f);
         f
+    }
+
+    /// WP-D3-01's falsification row against the committed registry (the oracle `consumers --since` uses): a change to
+    /// CP-007's own source reaches the `cp-007-validator` consumer, and a manifest passes only while it reruns it.
+    #[test]
+    fn wp_d3_01_a_manifest_must_rerun_every_consumer_the_diff_reaches() {
+        let root = crate::root();
+        let ws =
+            crate::workspace::Workspace::load(&root).expect("workspace metadata loads (harness)");
+        let reg =
+            crate::consumers::load_registry(&ws, &root).expect("the committed registry is valid");
+        let files = vec!["plugins/cp-007-validator/src/main.rs".to_owned()];
+        let (pkgs, _) = crate::consumers::packages_of(&ws, &root, &files);
+        let required = crate::consumers::for_changes(&ws, &root, &reg, &pkgs, &files);
+        let rerun = required
+            .iter()
+            .find(|c| c["id"] == "cp-007-validator")
+            .and_then(|c| c["rerun"].as_str())
+            .expect("the diff reaches cp-007-validator")
+            .to_owned();
+        let manifest = |runs: serde_json::Value| -> VerificationManifest {
+            let mut v = fixture("verification-manifest.valid.json");
+            v["consumer_runs"] = runs;
+            serde_json::from_value(v).expect("a valid manifest")
+        };
+        let run = |test: &str, outcome: &str| serde_json::json!({"test": test, "run_id": "r", "outcome": outcome});
+
+        // ALLOW: the full set, named by ID or by its rerun command; a product failure is a rerun with data
+        for runs in [
+            serde_json::json!([
+                run("cargo test -p xtask", "Pass"),
+                run("cp-007-validator", "Pass")
+            ]),
+            serde_json::json!([run(&rerun, "Pass")]),
+            serde_json::json!([run("cp-007-validator", "ProductFailure")]),
+        ] {
+            assert_eq!(
+                missing_consumers(&required, &manifest(runs.clone())),
+                vec![],
+                "{runs}"
+            );
+        }
+        // DENY: the consumer dropped from the manifest fails the gate, and so does a run that carried no data
+        let want = vec![("cp-007-validator".to_owned(), rerun.clone())];
+        for runs in [
+            serde_json::json!([run("cargo test -p xtask", "Pass")]),
+            serde_json::json!([]),
+            serde_json::json!([run("cp-007-validator", "NoData")]),
+            serde_json::json!([run("cp-007-validator", "HarnessFailure")]),
+            serde_json::json!([run("cp-007-validato", "Pass")]),
+        ] {
+            assert_eq!(
+                missing_consumers(&required, &manifest(runs.clone())),
+                want,
+                "{runs}"
+            );
+        }
+        // a diff that reaches no consumer requires nothing
+        assert_eq!(
+            missing_consumers(&[], &manifest(serde_json::json!([]))),
+            vec![]
+        );
     }
 
     #[test]
