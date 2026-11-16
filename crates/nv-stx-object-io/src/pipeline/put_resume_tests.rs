@@ -42,6 +42,7 @@ fn case() -> Case {
 
 fn req(c: &Case) -> PublishRequest<'_> {
     PublishRequest {
+        lease_guard: None,
         tso_ordered: false,
         ctx: &c.ctx,
         put: &c.put,

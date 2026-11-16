@@ -750,6 +750,14 @@ impl GivenUp {
         }
     }
 
+    /// S4.3 C2 (R-S43C1-b): whether no answered write is noted (kept unpublished for a later start, not withdrawn).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
     /// S6.23 (review M4): whether any answered PUT of `bucket` is noted (kept unpublished, not withdrawn): the bucket
     /// holds an acknowledged object its DeleteBucket must not drop.
     pub(crate) fn holds_bucket(&self, bucket: BucketId) -> bool {

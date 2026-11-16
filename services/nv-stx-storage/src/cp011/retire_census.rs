@@ -26,7 +26,10 @@
 //!   `oldest_open_staging_ms = 1` (an unknown age, which the KMS treats as older than any stop); none reports 0.
 //!   Multi-node one-sync (M9 part 3) needs a TiKV-visible marker of an acknowledged, unpublished write, which is a real
 //!   `0x24` writer; until then this clause sees only what is in TiKV.
-//! - **Fail closed.** [`retire_census`] refuses every census until [`PUBLICATION_GUARD_IN_PLACE`] is true.
+//! - **Pending one-sync writes (S4.3 C2).** The census is refused (`ERR_FAILED_PREREQUISITE`) while this node's
+//!   acknowledged, unpublished one-sync writes may hold a record under v, read after the snapshot opened through
+//!   [`PendingPublications`]; an unknown key (after a restart, before the start's replay settled it) counts as v.
+//! - **Fail closed.** [`retire_census`] refused every census until [`PUBLICATION_GUARD_IN_PLACE`] (slice C2) was true.
 //!
 //! Read only: the census holds a snapshot source and no transaction. It logs counts only.
 #![cfg_attr(
@@ -60,12 +63,15 @@ const _: () = assert!(
         == nv_stx_kms_client::retire::RETIRE_SNAPSHOT_HOLD_MS as u128
 );
 
-/// nv-stx5's ruling R-S43C1-b: before any key version may retire, a publication guard must refuse, inside the
-/// publication transaction, a record sealed under a DEK lease past its deadline, on PUT, UploadPart,
-/// CompleteMultipartUpload, CopyObject and UploadPartCopy; and the census must be refused while the node's pending
-/// one-sync set holds an acknowledged, unpublished record under the version. That is S4.3 slice C2, which flips this
-/// const. Until then [`retire_census`] refuses every census: "publication guard not in place".
-pub(crate) const PUBLICATION_GUARD_IN_PLACE: bool = false;
+/// nv-stx5's ruling R-S43C1-b, as R-S43C1-c (nv-stx5 and nv-stx7) finalised it: before any key version may retire, a
+/// publication guard must refuse, inside the publication transaction, a record sealed under a DEK lease whose local
+/// deadline + G has passed, on the single-request publications (PUT, a CopyObject destination, UploadPart and so
+/// UploadPartCopy; CompleteMultipartUpload is not guarded), with its commit bounded by D; and the census must be
+/// refused while the node's pending one-sync set holds an acknowledged, unpublished record under the version. S4.3
+/// slice C2 put both in place: object-io `pipeline::lease_guard` (storage passing `retire::PUBLISH_GRACE_MS` and
+/// `retire::PUBLICATION_COMMIT_MAX_MS`, `exec::put::lease_guard`) and [`PendingPublications`] here. A complete census
+/// now passes this stage; while false, [`retire_census`] refused every census ("publication guard not in place").
+pub(crate) const PUBLICATION_GUARD_IN_PLACE: bool = true;
 
 /// The static origin of every census refusal (operator audience only).
 const ORIGIN: &str = "nv-stx-storage/cp011.retire_census";
@@ -103,19 +109,21 @@ impl CensusPins for SnapshotPins {
     }
 }
 
-/// `RetireKey`'s census of `v`, refused until the publication guard exists: [`census_counts`], then the refusal
-/// "publication guard not in place" (`ERR_FEATURE_DISABLED`) while [`PUBLICATION_GUARD_IN_PLACE`] is false.
+/// `RetireKey`'s census of `v`: [`census_counts`] (the pending one-sync blocker included), then the guard stage, which
+/// refuses "publication guard not in place" (`ERR_FEATURE_DISABLED`) only while [`PUBLICATION_GUARD_IN_PLACE`] is
+/// false (since slice C2 it is true, so a complete census is returned).
 ///
 /// # Errors
 /// [`census_counts`]' refusals; `ERR_FEATURE_DISABLED` for every complete census while the guard is not in place.
-pub(crate) async fn retire_census<S: SnapshotSource, P: CensusPins>(
+pub(crate) async fn retire_census<S: SnapshotSource, P: CensusPins, Q: PendingPublications>(
     snaps: &S,
     grant: RetireCensusGrant,
     now: &QualifiedNow,
     pins: &P,
+    pending: &Q,
     v: &KeyRef,
 ) -> Result<RewrapCensus, NvStxError> {
-    let census = census_counts(snaps, grant, now, pins, v).await?;
+    let census = census_counts(snaps, grant, now, pins, pending, v).await?;
     // R-S43C1-b: no version retires before the publication guard and the pending one-sync blocker exist (slice C2)
     if !PUBLICATION_GUARD_IN_PLACE {
         tracing::warn!(
@@ -139,22 +147,24 @@ pub(crate) async fn retire_census<S: SnapshotSource, P: CensusPins>(
 /// - `MD_VALUE_MALFORMED`: a directory or `0x26` `key_ref` that is not a valid `KeyRef`.
 /// - `ERR_FAILED_PREREQUISITE`: a pin of the namespace is older than the snapshot; the pin read's error.
 /// - The snapshot's: its open, a page, a cursor, its deadline (`MD_DEADLINE`) or a malformed row.
-pub(crate) async fn census_counts<S: SnapshotSource, P: CensusPins>(
+pub(crate) async fn census_counts<S: SnapshotSource, P: CensusPins, Q: PendingPublications>(
     snaps: &S,
     grant: RetireCensusGrant,
     now: &QualifiedNow,
     pins: &P,
+    pending: &Q,
     v: &KeyRef,
 ) -> Result<RewrapCensus, NvStxError> {
-    census_within(snaps, grant, now, pins, v, CENSUS_MAX_ROWS).await
+    census_within(snaps, grant, now, pins, pending, v, CENSUS_MAX_ROWS).await
 }
 
 /// [`census_counts`] under a row bound of `max_rows` (tests run it with a small one).
-pub(super) async fn census_within<S: SnapshotSource, P: CensusPins>(
+pub(super) async fn census_within<S: SnapshotSource, P: CensusPins, Q: PendingPublications>(
     snaps: &S,
     grant: RetireCensusGrant,
     now: &QualifiedNow,
     pins: &P,
+    pending: &Q,
     v: &KeyRef,
     max_rows: u64,
 ) -> Result<RewrapCensus, NvStxError> {
@@ -228,6 +238,14 @@ pub(super) async fn census_within<S: SnapshotSource, P: CensusPins>(
     if pins.blocks(&mut snap).await? {
         tracing::warn!(
             "storage: retirement census: a pin of the namespace is older than the census snapshot; refused"
+        );
+        return Err(refused(err::ERR_FAILED_PREREQUISITE));
+    }
+    // R-S43C1-b: read after the snapshot opened, so an answered write that commits after the snapshot is still pending
+    // here; one that may be under v (or whose key is unknown) refuses the census
+    if pending.pending_under(v) {
+        tracing::warn!(
+            "storage: retirement census: an acknowledged, unpublished one-sync write may be under the key; refused"
         );
         return Err(refused(err::ERR_FAILED_PREREQUISITE));
     }
@@ -350,6 +368,21 @@ async fn unknown_key<Sn: ReadSnapshot>(
     } else {
         Under::No
     })
+}
+
+/// S4.3 C2 (SEAM-03 ruling R-S43C1-b): this node's acknowledged, unpublished one-sync writes, as the census reads
+/// them (read only). The product's is the exec host's `BenchAck`.
+pub(crate) trait PendingPublications: Sync {
+    /// Whether any of them may hold a record sealed under `v`: a record whose DEK lease is `v`'s, or a sealed record of
+    /// `v`'s namespace whose key is unknown (after a restart, before the start's replay settled it). Unknown is
+    /// "under v", never "not under v".
+    fn pending_under(&self, v: &KeyRef) -> bool;
+}
+
+impl PendingPublications for crate::exec::bench_ack::BenchAck {
+    fn pending_under(&self, v: &KeyRef) -> bool {
+        self.pending_sealed_under(&v.to_bytes(), v.domain().scope())
+    }
 }
 
 #[cfg(test)]
