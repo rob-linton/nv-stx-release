@@ -54,7 +54,7 @@ const PROFILES: [&str; 2] = ["dev", "release"];
 /// The options of `request`; each takes a value, as `profile::parse`'s option scan assumes.
 pub(crate) const FLAGS: [&str; 2] = ["--build-package", "--build-profile"];
 
-const USAGE: &str = "console dev builds serves `request <ds> --build-package <p> --build-profile dev|release`, \
+pub(super) const USAGE: &str = "console dev builds serves `request <ds> --build-package <p> --build-profile dev|release`, \
                      `list <ds>`, `show <ds> <seq>` and `cancel <ds> <seq>`";
 
 /// A `console dev builds` command.

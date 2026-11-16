@@ -2080,6 +2080,18 @@ fn observed_target(plan: &RunPlan, x: &Execution) -> Option<TargetProfile> {
     Some(t)
 }
 
+/// The plan's `dev_limitations` plus any its observed target makes mandatory (WP-D4-02 task 4,
+/// `evidence::required_dev_limitations`), in plan order, each once.
+fn with_required_limitations(plan: &[String], target: Option<&TargetProfile>) -> Vec<String> {
+    let mut v = plan.to_vec();
+    for d in crate::evidence::required_dev_limitations(target) {
+        if !v.iter().any(|x| x == d) {
+            v.push(d.to_owned());
+        }
+    }
+    v
+}
+
 /// SEAM-01 §3.20 outcome for an execution (WP-M0-03 part C plan, table C.2). The record still has
 /// `secrets_removed = false`: only `publish` sets it, after its scan.
 pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
@@ -2271,7 +2283,10 @@ pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
         source_revision: plan.source_revision.clone(),
         artifacts: x.artifacts.clone(),
         target: observed_target(plan, x),
-        dev_limitations: dev_limitations(plan, x),
+        dev_limitations: with_required_limitations(
+            &dev_limitations(plan, x),
+            observed_target(plan, x).as_ref(),
+        ),
         labels: x
             .guard
             .as_ref()
@@ -2310,6 +2325,22 @@ pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WP-D4-02 task 4: `assemble` adds the labels the observed target makes mandatory, once each, after the plan's.
+    #[test]
+    fn assemble_adds_the_labels_the_target_implies() {
+        let t = TargetProfile {
+            mode: Some("development".into()),
+            doca: Some("3.5.0098".into()),
+            ..TargetProfile::default()
+        };
+        let plan = vec!["single-card".to_owned(), "development-mode".to_owned()];
+        assert_eq!(
+            with_required_limitations(&plan, Some(&t)),
+            ["single-card", "development-mode", "doca-3.5.0098-dev-only"]
+        );
+        assert_eq!(with_required_limitations(&plan, None), plan);
+    }
     use crate::evidence::validate;
     use std::collections::VecDeque;
     use std::sync::Mutex;
