@@ -495,7 +495,7 @@ pub(super) async fn fetch_or_rebuild<S: EncodedStore>(
         .await?;
     let bytes = data.frags.get(index).ok_or(GetError::Internal)?;
     if own_read_failed {
-        stripe.offer_repair(index, bytes);
+        stripe.offer_repair(index, bytes, None);
     }
     serve_rebuilt(pool, win, bytes)
 }
@@ -590,14 +590,19 @@ pub(super) async fn fetch_sealed_or_rebuild<S: EncodedStore>(
     let Some((stripe, index)) = win.ec.clone() else {
         return super::fetch_sealed(store, pool, win).await;
     };
+    // S4.12b R1g: as the raw read's, only a member whose own read failed is offered for repair
+    let mut own_read_failed = false;
     if !win.degraded {
         match super::fetch_sealed(store, pool, win.clone()).await {
             Ok(s) => return Ok(s),
-            Err(e) if recoverable(&e) => tracing::warn!(
-                stripe = ?stripe.stripe_id,
-                member = index,
-                "io.get: a sealed erasure-coded record's read failed; it is rebuilt from its stripe"
-            ),
+            Err(e) if recoverable(&e) => {
+                own_read_failed = true;
+                tracing::warn!(
+                    stripe = ?stripe.stripe_id,
+                    member = index,
+                    "io.get: a sealed erasure-coded record's read failed; it is rebuilt from its stripe"
+                );
+            }
             Err(e) => return Err(e),
         }
     }
@@ -628,6 +633,17 @@ pub(super) async fn fetch_sealed_or_rebuild<S: EncodedStore>(
     header.encryption_version = escrow.encryption_version;
     let out = super::open_sealed(pool, &win, &header, &mut bytes);
     super::wipe(&mut bytes);
+    // S4.12b R1g (XO MAJOR, 16 November 2026; SEAM-15 INV-KEY-28, verify before act): the stored ciphertext (checked
+    // against the descriptor by the rebuild) is offered with its escrowed header only once that header has opened it:
+    // a tampered escrow never yields a repair that would rewrite a member which never opens and switch its row back as
+    // if the stripe were whole
+    if own_read_failed && out.is_ok() {
+        stripe.offer_repair(
+            index,
+            data.frags.get(index).ok_or(GetError::Internal)?,
+            Some(escrow),
+        );
+    }
     out
 }
 
@@ -635,24 +651,41 @@ impl EcStripe {
     /// S4.12b R1a: offers the rebuilt data member `index` (its bytes checked against the descriptor CRC32C by the
     /// rebuild), or since R1b a re-encoded parity member (the PUT wrote both with the same non-physical header fields),
     /// to the host's repair queue, with a verified sibling's header fields; nothing without a queue or a
-    /// sibling (logged), and never more than once per member while queued ([`RepairQueue::offer`]).
-    fn offer_repair(&self, index: usize, bytes: &[u8]) {
+    /// sibling (logged), and never more than once per member while queued ([`RepairQueue::offer`]). S4.12b R1g: a
+    /// sealed stripe's data member is offered with its own sealed header from `escrow` (its parity's escrow entry,
+    /// the one naming its record ID): the suite and the sealing and IN_AAD TLVs its seal bound, never a sibling's; only
+    /// the kind and staging lease (one PUT wrote every data member with them, outside the seal) are a sibling's. A
+    /// sealed stripe's parity member, or a sealed member with no matching escrow entry, is not offered (logged); a sealed
+    /// member is offered only by its own window, after its escrow-framed header has opened it (verify before act).
+    fn offer_repair(&self, index: usize, bytes: &[u8], escrow: Option<&EscrowEntry>) {
         let Some(queue) = &self.repair else {
             return;
         };
-        // S4.12b C1 merge: a sealed member's header is its own (its escrowed suite and TLVs), never a sibling's, so R1a
-        // repairs raw stripes only; a sealed stripe's member is not offered (logged) until sealed repair is built
-        if self.sealed {
-            tracing::warn!(
-                stripe = ?self.stripe_id,
-                member = index,
-                "io.get: a sealed stripe's lost data member is not offered for repair (raw stripes only)"
-            );
-            return;
-        }
         let (Some(member), Ok(member_index)) = (self.members.get(index), u32::try_from(index))
         else {
             return;
+        };
+        // SEAM-15 INV-KEY-28: a sealed member's header is its own escrowed one, never a sibling's
+        let sealed = if self.sealed {
+            if index >= usize::from(self.k) {
+                tracing::warn!(
+                    stripe = ?self.stripe_id,
+                    member = index,
+                    "io.get: a sealed stripe's lost parity member is not offered for repair (data members only)"
+                );
+                return;
+            }
+            let Some(e) = escrow.filter(|e| e.record_id == *member.req.record_id.as_bytes()) else {
+                tracing::warn!(
+                    stripe = ?self.stripe_id,
+                    member = index,
+                    "io.get: a sealed stripe's lost data member has no escrow entry naming it; it is not offered for repair"
+                );
+                return;
+            };
+            Some(e)
+        } else {
+            None
         };
         // the lost member's own READ scope names the capability the host mints the repair's scopes under
         let (Some(ctx), Some(capability)) = (
@@ -673,6 +706,17 @@ impl EcStripe {
             );
             return;
         };
+        let (representation, tlvs) = match sealed {
+            Some(e) => {
+                let mut r = s.representation;
+                r.encryption = nv_stx_types::ReprTag {
+                    code: e.encryption_code,
+                    version: e.encryption_version,
+                };
+                (r, e.tlvs.clone())
+            }
+            None => (s.representation, s.tlvs),
+        };
         let offered = queue.offer(RepairIntent {
             ctx: Arc::clone(ctx),
             capability,
@@ -686,9 +730,9 @@ impl EcStripe {
             crc: member.crc,
             payload: bytes.to_vec(),
             kind: s.kind,
-            representation: s.representation,
+            representation,
             staging_lease: s.staging_lease,
-            tlvs: s.tlvs,
+            tlvs,
         });
         if offered {
             tracing::warn!(
@@ -852,9 +896,11 @@ impl EcStripe {
             return;
         }
         let k = usize::from(self.k);
-        for &i in unreadable.iter().filter(|&&i| i < k) {
+        // S4.12b R1g (XO MAJOR): a sealed data member another member's rebuild found unreadable is never offered here,
+        // where no open has checked its escrowed header; its own window's verified open offers it
+        for &i in unreadable.iter().filter(|&&i| i < k && !self.sealed) {
             if let Some(bytes) = data.get(i) {
-                self.offer_repair(i, bytes);
+                self.offer_repair(i, bytes, None);
             }
         }
         if unreadable.iter().all(|&i| i < k) {
@@ -903,7 +949,7 @@ impl EcStripe {
                 );
                 continue;
             }
-            self.offer_repair(i, bytes);
+            self.offer_repair(i, bytes, None);
         }
     }
 }
