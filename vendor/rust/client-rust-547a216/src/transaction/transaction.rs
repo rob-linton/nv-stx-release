@@ -817,7 +817,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.timestamp.clone()
     }
 
-    /// nv-stx patch 0009: the transaction's latest `for_update_ts`, the highest timestamp any of its pessimistic lock
+    /// nv-stx patch 0010: the transaction's latest `for_update_ts`, the highest timestamp any of its pessimistic lock
     /// requests was sent with (pushed before each request, so a failed one's included; the first request's is the
     /// start timestamp, patch 0005). `None` for an optimistic transaction or one that has requested no lock. Every lock
     /// the transaction holds was taken at a `for_update_ts` at or below it, and it is a PD timestamp (or the start
@@ -959,7 +959,10 @@ impl<PdC: PdClient> Transaction<PdC> {
         // pushed first, so every later request (the caller's retry included) takes a fresh timestamp, as upstream.
         let for_update_ts = match &self.options.kind {
             TransactionKind::Pessimistic(t) if t.version() == 0 => self.timestamp.clone(),
-            _ => self.rpc.clone().get_timestamp().await?,
+            _ => {
+                crate::stats::tso_site("lock_for_update"); // nv-stx patch 0009
+                self.rpc.clone().get_timestamp().await?
+            }
         };
         self.options.push_for_update_ts(for_update_ts.clone());
         let request = new_pessimistic_lock_request(
@@ -1756,6 +1759,7 @@ impl<PdC: PdClient> Committer<PdC> {
             self.start_version.version()
         );
         let primary_key = self.primary_key.clone().into_iter();
+        crate::stats::tso_site("commit_ts"); // nv-stx patch 0009
         let commit_version = self.rpc.clone().get_timestamp().await?;
         let req = new_commit_request(
             primary_key,

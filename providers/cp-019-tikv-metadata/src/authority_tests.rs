@@ -2280,7 +2280,7 @@ fn s623_m6a_member_fence_reads_after_a_stall() {
 }
 
 /// S6.23 M6a (XO, 15 November 2026: TSO is ~22 % of a c1 PUT on arm64), the fence takes no TSO of its own: its `X` is
-/// the transaction's own latest `for_update_ts` (vendored patch 0009), the start timestamp when it locked nothing.
+/// the transaction's own latest `for_update_ts` (vendored patch 0010), the start timestamp when it locked nothing.
 /// A fresh pessimistic commit admits with no read at all (`None`: no snapshot, so no timestamp); a stale one reads at
 /// exactly that `X`, never a newer one. DENY: a transaction begun before a release whose head lock lost to the later
 /// DELETE is retaken at a fresh `for_update_ts`, which raises `X` past the release, so it reads and is refused.

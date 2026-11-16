@@ -6500,6 +6500,7 @@ async fn s11_resolve_read(
             range: None,
             window_pages: 1,
             lineage_aware: true,
+            expected_selection: None,
         })
     };
     // PRESERVE: A's endpoint
@@ -6866,6 +6867,7 @@ async fn s10_bed_seed_lookup_credential(
         guard_keys: vec![PolicyGuardKey::Credential { credential: cred }],
         bucket: None,
         folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
+        version_id: None,
     };
     let req = encode_read_policy_state(&rps).map_err(|e| format!("request: {e:?}"))?;
     let got = adapter
@@ -7169,6 +7171,7 @@ async fn s12_bed_seed_bucket_policy_state(
             guard_keys: keys,
             bucket: bucket_name,
             folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
+            version_id: None,
         })
     };
     // PRESERVE: E's endpoint
@@ -7774,6 +7777,7 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
             guard_keys: keys,
             bucket: bucket_name,
             folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
+            version_id: None,
         })
     };
     let (adapter, peer) = (&adapter, &peer);

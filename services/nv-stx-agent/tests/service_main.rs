@@ -142,7 +142,12 @@ fn the_test_flags_without_the_feature_exit_64() {
     healthy();
     let d = tmp("nofeat");
     let config = put(&d, "node.toml", NODE_TOML.as_bytes());
-    for flag in ["--probe-root", "--preset-dir", "--state-root"] {
+    for flag in [
+        "--probe-root",
+        "--preset-dir",
+        "--state-root",
+        "--bed-storage-token-file",
+    ] {
         let (code, err) = run(
             &[
                 "--config",

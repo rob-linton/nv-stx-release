@@ -290,6 +290,7 @@ fn pipeline_clocked(
         gate: None,
         stage: super::stage::LbStage::default(),
         metering: None,
+        s3_metrics: Arc::new(super::s3_metrics::S3RequestMetrics::new()),
         warns: &super::warn_gate::PRE_AUTH,
         probe: Probe::default(),
     }
@@ -301,6 +302,8 @@ fn script(s: &StorageId, d: &Arc<Double>) -> Script {
     sc.policy_state = true;
     // S4.6 slice 3b: a storage before slice 3b offers no bit 21
     sc.list_versions = !d.no_list_versions;
+    // S4.7 task 3: a storage before the ResolveRead pin offers no bit 24
+    sc.resolve_pin = !d.no_resolve_pin;
     sc.responder = Some(Arc::new(
         move |seen: &crate::session::tests::acceptor::MetaSeen, _| {
             d.record_envelope(&seen.request_id, &seen.trace);
@@ -6355,6 +6358,8 @@ struct PutSeen {
     /// S4.6 slice 3: `PutTarget.lock_token` and the `Dispatch` capability's bytes, as storage received them.
     lock_token: Vec<u8>,
     capability: Vec<u8>,
+    /// (S4.7 folder ACL slice B) `PutTarget.expected_head` (fields 9/10) as storage received it.
+    expected_head: Option<nv_stx_rpc::proto::exec::put_target::ExpectedHead>,
 }
 
 /// [`script`], also answering the EXEC service as storage answers a PutObject refused at step 6 (`nv-stx-storage`
@@ -6362,7 +6367,9 @@ struct PutSeen {
 /// `n`th PutObject `Dispatch` gets the `n`th of `refusals` (status, code) as its RESPONSE before `Accepted`; past the end
 /// of `refusals`, `ERR_UNSUPPORTED`. A refusal other than step 6's stands for "storage admitted the decision and ended
 /// the request" (this harness cannot stream `Accepted`, so a served PUT is the bed bench's evidence). Each Dispatch is
-/// recorded in `seen`. META requests go to the double.
+/// recorded in `seen`. META requests go to the double. (S4.7 folder ACL slice B) Storage offers bit 25 `exec.put-pin`
+/// unless the double says otherwise (`Double::no_put_pin`), and each PutObject `Dispatch` first lands the next queued
+/// overwrite (`Double::overwrites`: another writer's PUT landing while this one is in flight).
 fn put_script(
     s: &StorageId,
     d: &Arc<Double>,
@@ -6374,6 +6381,7 @@ fn put_script(
     let d = Arc::clone(d);
     let mut sc = Script::meta(s, Vec::new());
     sc.policy_state = true;
+    sc.put_pin = !d.no_put_pin;
     sc.responder = Some(Arc::new(
         move |m: &crate::session::tests::acceptor::MetaSeen, _| {
             let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
@@ -6418,7 +6426,16 @@ fn put_script(
                             .collect(),
                         lock_token: t.lock_token.clone(),
                         capability: x.capability.clone(),
+                        expected_head: t.expected_head.clone(),
                     });
+                    {
+                        let mut queued = d.overwrites.lock().unwrap();
+                        if !queued.is_empty() {
+                            let (g, by) = queued.remove(0);
+                            *d.head.lock().unwrap() = (Some(g), Some(by));
+                            *d.missing.lock().unwrap() = false;
+                        }
+                    }
                     let (status, code) = refusals
                         .get(n)
                         .copied()
@@ -6579,6 +6596,7 @@ fn ais_l1_the_probe_and_the_alternate_reserve_explicitly_and_a_second_decline_is
                         5,
                         [0x11; 16],
                         super::exec::PutMetadata::default(),
+                        None,
                     )
                     .await;
                 begun.err()
@@ -11505,6 +11523,8 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
     let mut sc = Script::meta(s, Vec::new());
     sc.policy_state = true;
     sc.reserve_inline = true;
+    // S4.7 task 3: a storage before the ResolveRead pin offers no bit 24
+    sc.resolve_pin = !d.no_resolve_pin;
     let read_of = |m: &crate::session::tests::acceptor::MetaSeen| {
         let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
         let target = match &e.body {
@@ -12775,6 +12795,208 @@ fn b3_a_full_reserve_never_refuses_a_request() {
     assert_eq!((b.response.status, b.stage), (200, Stage::Served));
 }
 
+// ---- S4.22 task 2 slice 1a: per-namespace S3 request metrics (SEAM-18 §3.11) ---------------------------------------
+
+/// The owner's bucket in namespace B in [`answers_measured`].
+const B_BUCKET: &str = "bee";
+
+/// The alias of namespace B in [`two_namespaces`].
+fn alias_b() -> String {
+    format!("x.{NAME}")
+}
+
+/// A directory binding [`NAME`] to namespace A and [`alias_b`] to namespace B.
+fn two_namespaces() -> EndpointDirectory {
+    let a = endpoint_file(NAME, A);
+    let b = endpoint_file(&alias_b(), B);
+    let table = &b[b.find("[[endpoint]]").expect("a table")..];
+    let d = EndpointDirectory::parse(&format!("{a}\n{table}")).expect("two endpoints load");
+    assert_eq!(d.len(), 2, "harness: two endpoints");
+    d
+}
+
+/// `reqs` (SNI, head) answered in order on one pipeline over [`two_namespaces`], with an EXEC pool whose storage serves
+/// a GET ([`get_serving_script`]) and namespace B also holds the owner's bucket [`B_BUCKET`] (a valid S3 name, unlike
+/// the fixture's `b`); the answers and the pipeline's S3 request metric snapshot after the last.
+fn answers_measured(
+    tag: &str,
+    reqs: Vec<(String, Vec<u8>)>,
+) -> (Vec<Answer>, super::s3_metrics::Snapshot) {
+    let mut w = world().serving_plan();
+    w.buckets.push((B, B_BUCKET.as_bytes().to_vec(), OWNER));
+    let d = Arc::new(w);
+    let (c, storage) = case(tag);
+    let sc = get_serving_script(&storage, &d);
+    let ((a, snap), held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(two_namespaces(), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            assert!(p.exec.is_some(), "harness: an EXEC pool");
+            let mut out = Vec::new();
+            for (sni, head) in reqs {
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(
+                        &facts(&sni),
+                        &head,
+                        Root::unsampled(mint()),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+            }
+            (out, p.s3_metrics.snapshot())
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    (a, snap)
+}
+
+/// Every sample of `n`'s one family as ((op, outcome), count, sum).
+fn measured(n: &super::s3_metrics::NamespaceSnapshot) -> Vec<((String, String), u64, f64)> {
+    assert_eq!(n.families.len(), 1);
+    n.families[0]
+        .samples
+        .iter()
+        .map(|s| {
+            assert_eq!(s.scope, n.scope(), "every sample in its namespace's scope");
+            let label = |k: &str| {
+                s.labels
+                    .iter()
+                    .find(|(x, _)| *x == k)
+                    .map(|(_, v)| v.clone())
+                    .unwrap()
+            };
+            match &s.value {
+                nv_stx_telemetry::export::prometheus::Value::Histogram { buckets, sum } => {
+                    ((label("op"), label("outcome")), buckets.iter().sum(), *sum)
+                }
+                other => panic!("{other:?}"),
+            }
+        })
+        .collect()
+}
+
+/// S4.22 task 2 slice 1a through `Pipeline::answer`: the owner's served GetObject in namespace A is A's
+/// `{op=GetObject,outcome=ok}` with `_count` 1 and a positive sum; namespace B's HeadBucket moves only B; another
+/// member's HeadBucket refused at authorization (403, namespace verified) is A's `denied`. Not recorded: a wrong
+/// signature (403 before SigV4 verified: no namespace) and an SNI no endpoint binds (421). A's snapshot renders under
+/// `Namespace(A)` with no B sample, and B's family is refused there.
+#[test]
+fn s422_requests_are_recorded_per_namespace_with_op_and_outcome() {
+    use nv_stx_telemetry::export::prometheus::{ExportScope, RenderError, render};
+    let (a, snap) = answers_measured(
+        "p-s3-metrics",
+        vec![
+            (NAME.to_owned(), get_own()),
+            (
+                alias_b(),
+                signed_at(
+                    "HEAD",
+                    &alias_b(),
+                    &format!("/{B_BUCKET}"),
+                    &[],
+                    FOREIGN_KEY,
+                    SECRET,
+                    0,
+                ),
+            ),
+            (
+                NAME.to_owned(),
+                signed_at("GET", NAME, "/own/k", &[], OWNER_KEY, "not-the-secret", 0),
+            ),
+            (
+                NAME.to_owned(),
+                signed_at("HEAD", NAME, "/own", &[], OTHER_KEY, OTHER_SECRET, 0),
+            ),
+            ("nowhere.invalid".to_owned(), get_own()),
+        ],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage, a[0].op),
+        (200, Stage::Served, Some(S3OperationId::GetObject)),
+        "harness: the owner's GET is served: {:?}",
+        a[0].code.name()
+    );
+    assert_eq!(
+        (a[1].response.status, a[1].op),
+        (200, Some(S3OperationId::HeadBucket)),
+        "harness: B's HeadBucket is served: {:?} {:?}",
+        a[1].stage,
+        a[1].code.name()
+    );
+    assert_eq!(
+        (a[2].response.status, a[2].stage),
+        (403, Stage::Authn),
+        "harness: the wrong signature is refused before SigV4 verified"
+    );
+    assert_eq!(
+        (a[3].response.status, a[3].stage),
+        (403, Stage::Authz),
+        "harness: the member's HeadBucket is refused after it verified"
+    );
+    assert_eq!((a[4].response.status, a[4].stage), (421, Stage::Endpoint));
+
+    let ns_a = NamespaceId::from_bytes(A).unwrap();
+    let ns_b = NamespaceId::from_bytes(B).unwrap();
+    let held: Vec<NamespaceId> = snap.namespaces.iter().map(|n| n.namespace).collect();
+    assert_eq!(held, vec![ns_a, ns_b], "only the two verified namespaces");
+    assert_ne!(snap.epoch, 0, "the snapshot carries its epoch");
+
+    // A: the served GET (ok) and the member's refusal (denied); the wrong signature and the 421 nowhere
+    let mut got_a = measured(&snap.namespaces[0]);
+    got_a.sort_by(|x, y| x.0.cmp(&y.0));
+    let keys_a: Vec<_> = got_a.iter().map(|x| (x.0.clone(), x.1)).collect();
+    assert_eq!(
+        keys_a,
+        vec![
+            (("GetObject".to_owned(), "ok".to_owned()), 1),
+            (("HeadBucket".to_owned(), "denied".to_owned()), 1),
+        ]
+    );
+    assert!(
+        got_a.iter().all(|x| x.2 > 0.0),
+        "each sum is the request's positive duration: {got_a:?}"
+    );
+    // B: its HeadBucket only
+    let got_b = measured(&snap.namespaces[1]);
+    assert_eq!(got_b.len(), 1, "{got_b:?}");
+    assert_eq!(
+        (got_b[0].0.clone(), got_b[0].1),
+        (("HeadBucket".to_owned(), "ok".to_owned()), 1)
+    );
+
+    // A's exposition: rendered under A only, holding A's series and none of B's
+    let scope_a = ExportScope::Namespace(ns_a.to_text());
+    assert_eq!(snap.namespaces[0].scope(), scope_a);
+    let text = render(&scope_a, &snap.namespaces[0].families).unwrap();
+    assert!(
+        text.contains(
+            "nvstx_s3_request_duration_seconds_count{op=\"GetObject\",outcome=\"ok\"} 1\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "nvstx_s3_request_duration_seconds_count{op=\"HeadBucket\",outcome=\"denied\"} 1\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        !text.contains("op=\"HeadBucket\",outcome=\"ok\""),
+        "no B series: {text}"
+    );
+    // DENY: B's family under A's scope is refused as a whole
+    assert_eq!(
+        render(&scope_a, &snap.namespaces[1].families),
+        Err(RenderError::ForeignScope {
+            metric: nv_stx_telemetry::metric::metrics::S3_REQUEST_DURATION_SECONDS.name
+        })
+    );
+}
+
 // ---- S3.5 slice 3a: lineage versions fail closed on every lb read path (SEAM-16 INV-EXT-27) -----------------------
 
 /// DENY the refusal: `EXT_LINEAGE_DENIED` rendered 403, with the S3 code `AccessDenied` where there is a body.
@@ -12900,18 +13122,30 @@ const THEIRS: &[u8] = b"theirs";
 /// The denied source's key: never in any answer.
 const SECRET_SOURCE_KEY: &str = "hidden/src-raw.tif";
 
-/// One lineage source in bucket `name` of namespace A (its id the double's), at `key`, current or `version`.
+/// One lineage source in bucket `name` of namespace A (its id the double's), at `key`, current or `version`; its
+/// generation (S4.7 task 3, the lineage pin) is the named version's own, else [`current_source_generation`].
 fn lineage_source(
     name: &[u8],
     key: &str,
     version: Option<nv_stx_types::version::PublicVersionId>,
 ) -> nv_stx_metadata::lb_adapter::LineageSource {
+    let generation = match version {
+        Some(nv_stx_types::version::PublicVersionId::Versioned(t)) => t.generation(),
+        _ => current_source_generation(),
+    };
     nv_stx_metadata::lb_adapter::LineageSource {
         bucket: nv_stx_types::id::BucketId::from_bytes(double::bucket_id(&A, name)).unwrap(),
         bucket_name: name.to_vec(),
         key: key.as_bytes().to_vec(),
         version_id: version,
+        generation,
     }
+}
+
+/// (S4.7 task 3, the lineage pin) The generation a current (or `null`) lineage source carries: the version the plan's
+/// snapshot found Released.
+fn current_source_generation() -> nv_stx_types::id::InternalGenerationId {
+    nv_stx_types::id::InternalGenerationId::from_bytes([0x44; 16]).unwrap()
 }
 
 /// A named version of a source (its generation's `Versioned` id).

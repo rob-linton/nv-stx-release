@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -609,6 +609,9 @@ pub mod audit_details {
         /// 0x0008000B `ext.installation.revoked` (SEAM-16; the revoke writer).
         #[prost(message, tag = "524299")]
         ExtInstallationRevoked(super::ExtInstallationRevoked),
+        /// 0x00080011 `ext.installation.installed` (SEAM-16; S2.7 3e B1, a plugin create).
+        #[prost(message, tag = "524305")]
+        ExtInstallationInstalled(super::ExtInstallationChange),
         /// 0x000A0009 `dep.upgrade.planned` (SEAM-19).
         #[prost(message, tag = "655369")]
         DepUpgradePlanned(super::DepUpgradePlanned),
@@ -1753,8 +1756,9 @@ pub struct IoPublicationSuperseded {
     pub unadmitted: u32,
 }
 
-/// `ExtInstallationChange` (SEAM-16): the one details shape of `ext.installation.activating`, `.activated` and
-/// `.failed`. The installation is the envelope's target. No paths, no principal-supplied text.
+/// `ExtInstallationChange` (SEAM-16): the one details shape of `ext.installation.activating`, `.activated`,
+/// `.failed` and (S2.7 3e B1) `.installed`, a plugin create's (instance `"plugin"`, generation 1). The installation is
+/// the envelope's target. No paths, no principal-supplied text.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ExtInstallationChange {
     /// 1-64 bytes, `[a-z][a-z0-9-]*`: the hosted provider instance (a SEAM-19 `HOSTABLE_PROVIDERS` entry).
@@ -1865,6 +1869,8 @@ pub enum InstallStateCode {
     Removed = 4,
     /// 5: revoked.
     Revoked = 5,
+    /// 6: installed (S2.7 3e B1): a plugin installation's release is installed; never a provider's state.
+    Installed = 6,
 }
 
 /// `ExtTeardownMode` (S2.2 task 5d-a): the `?teardown=` an installation removal was asked for; closed and

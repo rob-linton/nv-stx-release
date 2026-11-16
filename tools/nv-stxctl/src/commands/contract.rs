@@ -146,7 +146,7 @@ use Source::Registry;
 /// The operations with no command, each with its reason. A later slice that adds a command removes its entry: the
 /// contract fails while both exist.
 pub(super) const ALLOWLIST: &[Allow] = &[
-    // the route registry: 22
+    // the route registry: 24
     allow(
         Registry,
         "system.plugin_packages.staged.delete",
@@ -300,6 +300,13 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
          slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.observability.racks.stream",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; an SSE stream, its nv-stxctl command comes in a later slice",
     ),
     allow(
         Registry,

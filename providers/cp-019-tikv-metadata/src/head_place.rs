@@ -525,7 +525,7 @@ impl PlacedTxn {
         self.inner.start_timestamp()
     }
 
-    /// The transaction's latest `for_update_ts` (vendored patch 0009; `None` before its first lock request).
+    /// The transaction's latest `for_update_ts` (vendored patch 0010; `None` before its first lock request).
     pub(crate) fn for_update_timestamp(&self) -> Option<Timestamp> {
         self.inner.for_update_timestamp()
     }

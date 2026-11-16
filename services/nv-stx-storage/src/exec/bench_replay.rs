@@ -1620,6 +1620,7 @@ fn replay_one(
                         // would have published it
                         tags: m.tags,
                     },
+                    expected_head: None,
                 },
                 verdict,
                 ready,

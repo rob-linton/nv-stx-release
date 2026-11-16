@@ -2175,7 +2175,7 @@ pub struct TikvAuthority {
 /// which runs before the lease).
 ///
 /// The check (`TikvTxn::commit_many`, after every lock of the transaction is held and before its prewrite): `X` is the
-/// transaction's own latest `for_update_ts` ([`fence_ts`]; vendored patch 0009), no TSO of its own (the XO, 15
+/// transaction's own latest `for_update_ts` ([`fence_ts`]; vendored patch 0010), no TSO of its own (the XO, 15
 /// November 2026: TSO is already ~22 % of a c1 PUT on arm64); unless [`fence_needs_read`] says `X` is within
 /// `fresh_ms` of that lease write and was obtained less than `fresh_ms` ago on the monotonic clock
 /// ([`fence_read_at_aged`]), the own row is read at `X`; a fenced row ([`MemberLease::fenced_at_generation`]
@@ -4977,7 +4977,7 @@ impl GuardedTxn for TikvTxn<'_> {
         }
         self.phases.apply_us = us_since(t);
         // S6.23 M6a (review HIGH-2): a released process commits no write; checked with every lock held, before prewrite,
-        // at the transaction's own latest for_update_ts (vendored patch 0009; no TSO of its own)
+        // at the transaction's own latest for_update_ts (vendored patch 0010; no TSO of its own)
         if muts > 0
             && let Err(e) = self
                 .owner
