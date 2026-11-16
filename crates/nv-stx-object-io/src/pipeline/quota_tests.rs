@@ -346,6 +346,47 @@ fn refused_puts_release_once_and_a_released_reservation_fences() {
     assert_eq!(shard(&md, &ctx, b), after);
 }
 
+/// S3.4 / SEAM-21 F7 (red on main 69e449945): a PUT killed after its W1 (SIGKILL, crash, client gone: no release, no
+/// publish) and a restart (nothing in memory, only the store) leave its 60 bytes in the shard's `reserved`, so a later
+/// 60-byte PUT is refused `ADM_QUOTA_EXCEEDED` though nothing is stored. The record must carry an expiry past the PUT's
+/// deadline, or nothing can ever tell it from a live one and only an operator could clear it.
+#[test]
+fn f7_an_abandoned_reservation_carries_an_expiry_past_its_puts_deadline() {
+    let (md, ctx, b) = limited(100);
+    let c = Case::new(0x11, 0x61, &[60]);
+    w1(&md, &ctx, &c, RES, 0, false).unwrap();
+    // the PUT dies here, unreleased; a restart keeps only the store
+    assert_eq!(shard(&md, &ctx, b), Some((0, 60)));
+    let other = case_at(0x12, b"other", 60);
+    assert_eq!(
+        w1(&md, &ctx, &other, [0x52; 16], 0, false)
+            .unwrap_err()
+            .code(),
+        adm::ADM_QUOTA_EXCEEDED,
+        "the abandoned bytes still count"
+    );
+    let r = read::<QuotaReservation>(
+        &md,
+        &ctx,
+        &QuotaReservationKey {
+            bucket: b,
+            reservation: ReservationId::from_bytes(RES).unwrap(),
+        },
+    )
+    .unwrap()
+    .record;
+    let remaining = ctx
+        .deadline()
+        .remaining(std::time::Instant::now())
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap());
+    assert!(
+        r.expires_tso_ms >= r.created_tso_ms + remaining,
+        "an expiry no earlier than the PUT's deadline: created {} expires {}",
+        r.created_tso_ms,
+        r.expires_tso_ms
+    );
+}
+
 /// Crash + replay counts once: an in-process admission published (committed = L); the replay of the same commit is
 /// refused before E8 (its version exists) and the shard stays at L. Under the limit, local and durable admissions both
 /// commit and Σ committed = Σ lengths.
