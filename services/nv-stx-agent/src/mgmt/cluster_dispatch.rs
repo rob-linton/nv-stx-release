@@ -787,11 +787,13 @@ fn tenant_target(
         tracing::info!("cluster dispatch: a system principal on a tenant route; refused");
         // (S2.7 task 3; SEAM-14 owner nv-stx7's ruling) a create route's resource is the tenant's: a system principal
         // sees it as absent, never as a forbidden one
-        return Err(Refused::Code(if row.revision == RevisionRule::Create {
-            err::ERR_CONCEALED_NOT_FOUND
-        } else {
-            auz::AUZ_DENIED
-        }));
+        return Err(Refused::Code(
+            if input.row.revision == RevisionRule::Create {
+                err::ERR_CONCEALED_NOT_FOUND
+            } else {
+                auz::AUZ_DENIED
+            },
+        ));
     };
     // the chain is the namespace's; (S4.18 B3a, B5) the verify and get rows' `{policy_id}` rides as field 6: a text that is no
     // BackupPolicyId is the concealed not-found here, and a policy of another namespace is the handler's
@@ -816,11 +818,13 @@ fn tenant_target(
         [("tenant_id", t)] => {
             if TenantId::parse_text(t).ok() != Some(tenant) {
                 tracing::info!("cluster dispatch: a tenant route for another tenant; refused");
-                return Err(Refused::Code(if row.revision == RevisionRule::Create {
-                    err::ERR_CONCEALED_NOT_FOUND
-                } else {
-                    auz::AUZ_DENIED
-                }));
+                return Err(Refused::Code(
+                    if input.row.revision == RevisionRule::Create {
+                        err::ERR_CONCEALED_NOT_FOUND
+                    } else {
+                        auz::AUZ_DENIED
+                    },
+                ));
             }
             (
                 vec![ScopeRef {
