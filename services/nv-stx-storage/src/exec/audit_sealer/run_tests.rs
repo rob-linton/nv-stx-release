@@ -231,7 +231,13 @@ pub(crate) struct Mem {
     /// the oracle that two seals of one partition overlapped.
     clashes: AtomicUsize,
     next_txn: std::sync::atomic::AtomicU64,
+    /// S6.23 M6b-2: the last committed transaction's write set as CP-019 buffers it: (key, put body or `None` for a
+    /// delete, expected absent), its own marker included (the outbox partition head is not modelled).
+    pub(crate) last_writes: Mutex<Vec<BufferedWrite>>,
 }
+
+/// One buffered write of [`Mem::last_writes`]: (key, put body or `None` for a delete, expected absent).
+pub(crate) type BufferedWrite = (Vec<u8>, Option<Vec<u8>>, bool);
 
 /// The double's pacing (concurrency tests only). `yields`: a locking read and a commit are each pending once before
 /// they finish, and a commit once more after it applied (so a dropped future can stop between the store's commit and
@@ -935,6 +941,20 @@ impl MemTxn<'_> {
                 marker.is_some() || self.scope.self_marked_commit().is_some(),
                 "a sealing commit carries its marker"
             );
+            {
+                let absent = |k: &[u8]| self.reads.iter().any(|(r, rev)| r == k && rev.is_none());
+                let mut set: Vec<_> = self
+                    .writes
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone(), absent(k)))
+                    .collect();
+                if let Some(m) = &marker {
+                    let mut body = Vec::new();
+                    m.body().encode_body(&mut body)?;
+                    set.push((m.key().encode(&self.scope)?, Some(body), true));
+                }
+                *self.mem.last_writes.lock().unwrap() = set;
+            }
             self.mem.markers.lock().unwrap().extend(marker);
             self.mem.types.lock().unwrap().extend(self.typed);
             let mut outbox = self.mem.outbox.lock().unwrap();

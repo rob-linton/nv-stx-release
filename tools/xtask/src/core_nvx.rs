@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 
 /// The `signing-request.json` schema (read by `tools/signing/nvx-sign.py`).
 pub const REQUEST_SCHEMA: &str = "nv-stx.signing-request.v1";
-/// The in-toto build type the verifier admits (`nv-stx-package` step 11).
-pub const BUILD_TYPE: &str = "https://nv-stx.invalid/build/xtask-dist/v1";
+/// The in-toto build type the verifier admits for a `cargo xtask dist` build (`nv-stx-package` step 11).
+pub const BUILD_TYPE: &str = nv_stx_package::BUILD_TYPE_XTASK_DIST;
 /// The configless descriptor (SEAM-16 INV-EXT-45 form), as `nv_stx_package::assemble` uses.
 const CONFIG_PATH: &str = "share/config.schema.json";
 const CONFIGLESS_SCHEMA: &[u8] = br#"{"additionalProperties":false,"type":"object"}"#;
@@ -222,13 +222,26 @@ pub fn provenance(
     revision: &str,
     ids: &Identities,
 ) -> Result<Vec<u8>> {
-    let st = json!({
+    provenance_as(artifact, digest_hex, revision, ids, BUILD_TYPE, None)
+}
+
+/// [`provenance`] with the given `buildType` and, when given, the build's resolved parameters as
+/// `buildDefinition.internalParameters` (SLSA provenance v1; step 11 reads neither beyond the type).
+pub fn provenance_as(
+    artifact: &str,
+    digest_hex: &str,
+    revision: &str,
+    ids: &Identities,
+    build_type: &str,
+    internal: Option<&Value>,
+) -> Result<Vec<u8>> {
+    let mut st = json!({
         "_type": "https://in-toto.io/Statement/v1",
         "subject": [{"name": artifact, "digest": {"sha256": digest_hex}}],
         "predicateType": "https://slsa.dev/provenance/v1",
         "predicate": {
             "buildDefinition": {
-                "buildType": BUILD_TYPE,
+                "buildType": build_type,
                 "externalParameters": {
                     "source_repository": ids.source_repository,
                     "source_revision": revision
@@ -237,6 +250,9 @@ pub fn provenance(
             "runDetails": {"builder": {"id": ids.builder_id}}
         }
     });
+    if let Some(p) = internal {
+        st["predicate"]["buildDefinition"]["internalParameters"] = p.clone();
+    }
     jcs(&st).map_err(|e| anyhow::anyhow!("provenance: {e}"))
 }
 
@@ -283,6 +299,22 @@ pub fn write_unsigned(
     ids: &Identities,
     tool: &str,
 ) -> Result<String> {
+    write_unsigned_as(out, name, template, files, ids, tool, BUILD_TYPE, None)
+}
+
+/// [`write_unsigned`] whose provenance names `build_type` and, when given, the build's resolved parameters
+/// ([`provenance_as`]; `package-native-dep`'s native CMake build).
+#[allow(clippy::too_many_arguments)] // the request writer's inputs, each one named
+pub fn write_unsigned_as(
+    out: &Path,
+    name: &str,
+    template: ArtifactManifest,
+    files: &[PackFile],
+    ids: &Identities,
+    tool: &str,
+    build_type: &str,
+    internal: Option<&Value>,
+) -> Result<String> {
     let sources: Vec<&dyn FileSource> =
         files.iter().map(|(_, _, b)| b as &dyn FileSource).collect();
     let wf = files
@@ -299,7 +331,14 @@ pub fn write_unsigned(
     let hex = digest
         .strip_prefix("sha256:")
         .context("artifact digest form")?;
-    let prov = provenance(name, hex, &w.manifest().build.source_revision, ids)?;
+    let prov = provenance_as(
+        name,
+        hex,
+        &w.manifest().build.source_revision,
+        ids,
+        build_type,
+        internal,
+    )?;
     let mut buf = Vec::new();
     w.write_to(&mut buf, &[])
         .map_err(|e| anyhow::anyhow!("{tool} .nvx: {e}"))?;

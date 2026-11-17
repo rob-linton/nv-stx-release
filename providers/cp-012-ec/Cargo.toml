@@ -20,6 +20,10 @@ doca = ["dep:nv-stx-nvidia"]
 # never linked by a core crate: `cargo rustc -p nv-stx-cp-012-ec --release --lib --features cabi-export --crate-type
 # cdylib` writes `libnv_stx_cp_012_ec.so`, which nv-stx-storage loads (pinned by sha256) only when `ec_layout` is set.
 cabi-export = ["dep:nv-stx-provider-abi"]
+# The SIMD kernels (`src/simd/`) are always compiled and selected at run time; this feature makes the best available
+# one the engine's ACTIVE kernel. Default off: the XO's gate of 17 November 2026 (a C7 A/B win, main vs SIMD, MinIO
+# paired) comes before it is turned on.
+simd-active = []
 
 [lints]
 workspace = true
@@ -30,7 +34,7 @@ seams-consumed = ["SEAM-04", "SEAM-10", "SEAM-16"]
 layer          = "provider"
 role           = "provider"
 unsafe-policy  = "restricted"
-unsafe-modules = ["cabi_export"]
+unsafe-modules = ["cabi_export", "simd"]
 targets        = ["card"]
 owner          = "codecs"
 cp             = "CP-012"
