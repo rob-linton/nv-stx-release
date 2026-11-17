@@ -3636,7 +3636,7 @@ fn the_required_gate_scenario_passes_against_a_required_gate() {
     assert!(log.iter().all(|q| q.if_match.is_none()));
     for (q, prefix) in log.iter().zip(["s33-install-", "s33-bind-"]) {
         let k = q.idempotency_key.as_deref().unwrap();
-        // SEAM-20 §3.16: 16-128 of [A-Za-z0-9._~-]
+        // SEAM-20 INV-ERR-24: §3.16 key is 16-128 of [A-Za-z0-9._~-]
         assert!(
             k.starts_with(prefix) && (16..=128).contains(&k.len()),
             "{k}"
