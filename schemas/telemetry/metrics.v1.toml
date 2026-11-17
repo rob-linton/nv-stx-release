@@ -382,6 +382,28 @@ key = "media"
 domain = "interned:media"
 bound = 32
 
+# SEAM-04 rows (owner SEAM-04): background scrub of sealed segments (S4.4 slice 2, WP-D3-04 task 1)
+
+[[metric]]
+name = "nvstx_pf_scrub_bytes_total"
+type = "counter"
+unit = "bytes"
+labels = []
+scope = "sys"
+owner_seam = "SEAM-04"
+source_service = "storage"
+basis = "Scrub reads and verifies sealed segments under a byte rate (SEAM-04 §3.19 step 3; CT-PF-19)"
+
+[[metric]]
+name = "nvstx_pf_scrub_corrupt_records_total"
+type = "counter"
+unit = "count"
+labels = []
+scope = "sys"
+owner_seam = "SEAM-04"
+source_service = "storage"
+basis = "A record or seal index scrub found corrupt; its segment is held from compaction and reclaim (CT-PF-19)"
+
 # SEAM-03 §3.24 rows (owner SEAM-03)
 
 [[metric]]
