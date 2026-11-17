@@ -57,6 +57,16 @@ fn key_of(key_ref: &[u8; KEY_REF_V1_LEN]) -> Option<([u8; 16], u64)> {
     probe.key_of_ref().filter(|(_, v)| *v != 0)
 }
 
+/// Whether `key_ref` is a SEAM-15 `KeyRef v1` (struct `0x1501`, schema version 1) owned by exactly `scope`: tenant at
+/// 20..36 and namespace at 36..52 (crates/nv-stx-kms-proto/src/keyref.rs table). The clearance names only the KeyRef,
+/// so every check must have run in the KeyRef's own namespace.
+fn owned_by(key_ref: &[u8; KEY_REF_V1_LEN], scope: &NamespaceScope) -> bool {
+    key_ref[0..2] == [0x15, 0x01]
+        && key_ref[2..4] == [0x00, 0x01]
+        && key_ref[20..36] == *scope.tenant.as_bytes()
+        && key_ref[36..52] == *scope.namespace.as_bytes()
+}
+
 /// A `KeyRetentionClearance` for exactly `key_ref` in `scope`, every read in `snap` (one SEAM-03 snapshot), stamped
 /// with the snapshot's read timestamp and `issued_by`. `deadline` bounds the walks.
 ///
@@ -74,6 +84,14 @@ pub async fn key_retention_clearance<P: PolicySnapshot>(
         tracing::warn!("cp-019: a key clearance snapshot has no read timestamp; no clearance");
         return Err(ClearanceRefusal::Uncertain);
     };
+    // SEAM-06 INV-LK-45: a clearance computed in another namespace than the KeyRef's would clear a key whose own
+    // namespace's records were never read (pilot-review H1)
+    if !owned_by(key_ref, scope) {
+        tracing::warn!(
+            "cp-019: a key clearance KeyRef is not owned by the checked namespace; no clearance"
+        );
+        return Err(ClearanceRefusal::Uncertain);
+    }
     let Some((key_id, key_version)) = key_of(key_ref) else {
         tracing::warn!("cp-019: a key clearance KeyRef names no key version; no clearance");
         return Err(ClearanceRefusal::Uncertain);

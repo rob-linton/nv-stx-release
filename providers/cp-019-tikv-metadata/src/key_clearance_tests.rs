@@ -37,9 +37,13 @@ fn ns() -> NamespaceScope {
 
 const KEY_ID: [u8; 16] = [0x4B; 16];
 
-/// A SEAM-15 `KeyRef v1` naming `KEY_ID` at `version` (key ID at 72..88, version big-endian at 88..96).
+/// A SEAM-15 `KeyRef v1` of `ns()` naming `KEY_ID` at `version` (struct `0x1501` v1, tenant at 20..36, namespace at
+/// 36..52, key ID at 72..88, version big-endian at 88..96).
 fn key_ref(version: u64) -> [u8; KEY_REF_V1_LEN] {
     let mut k = [0x0Fu8; KEY_REF_V1_LEN];
+    k[0..4].copy_from_slice(&[0x15, 0x01, 0x00, 0x01]);
+    k[20..36].copy_from_slice(ns().tenant.as_bytes());
+    k[36..52].copy_from_slice(ns().namespace.as_bytes());
     k[72..88].copy_from_slice(&KEY_ID);
     k[88..96].copy_from_slice(&version.to_be_bytes());
     k
@@ -208,6 +212,28 @@ fn a_thinned_dependency_row_issues_the_clearance() {
     assert_eq!(c.computed_at_commit_ts, at);
     assert_eq!(c.issued_by, issuer());
     assert_eq!(c.checked_protection_generation_watermark, 0);
+}
+
+/// DENY (pilot-review H1): the same clean store, but the KeyRef belongs to another namespace or tenant, or is not a
+/// `KeyRef v1`: the checks ran in the wrong namespace, so no clearance.
+#[test]
+fn a_key_ref_of_another_namespace_refuses_with_uncertain() {
+    let mut m = store();
+    put_dependency(&mut m, 3);
+    m.remove(&dep_key(3));
+    assert!(
+        clear(&m, &key_ref(3)).0.is_ok(),
+        "the clean store clears its own KeyRef"
+    );
+    for (at, byte) in [(36usize, 0xA2u8), (20, 0x12), (0, 0x16), (3, 0x02)] {
+        let mut other = key_ref(3);
+        other[at] = byte;
+        assert_eq!(
+            clear(&m, &other).0,
+            Err(ClearanceRefusal::Uncertain),
+            "byte {at} changed"
+        );
+    }
 }
 
 /// DENY: a namespace without a coverage row cannot trust an empty `0x0B` range.
