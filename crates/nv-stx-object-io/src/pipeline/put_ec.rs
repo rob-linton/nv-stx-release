@@ -261,6 +261,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             staging_lease,
             sealer,
             scope,
+            key_refs,
             ..
         } = self;
         let Some(s) = ec.as_mut() else {
@@ -298,6 +299,11 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                         record_id,
                         p,
                     )?;
+                    // S4.3 PR-B (SEAM-03 §3.6.3 L809): a sealed data member's creation envelope key, for its directory
+                    // entry, as a flat sealed PUT records it (`PutSession::seal_record`); parity members are raw
+                    if let Some(k) = sealer.last_key_ref() {
+                        key_refs.push((record_id, k));
+                    }
                     sealed.push(SealedMember {
                         record_id,
                         representation,
@@ -548,16 +554,24 @@ fn self_len(n: usize) -> Result<u64, NvStxError> {
     u64::try_from(n).map_err(|_| refuse(err::ERR_INTERNAL))
 }
 
+/// q143 = B: the data members of one stripe of `s` (its `k`), for the session's whole-digest bound
+/// (`PutSession::keep_bound`).
+pub(super) fn data_members(s: &EcState<'_>) -> u64 {
+    u64::from(s.k)
+}
+
 /// The stripes' rows for [`PutSession::finish`]: `None` without an EC plan; with one, every planned stripe written,
 /// each with its SEAM-04 §3.12 descriptor (its owner the session's scope and security domain; its group digest its own
-/// data's SHA-256, or for a one-stripe body the engine's own SHA-256 of the body) and its parity receipts.
+/// data's SHA-256, or for a one-stripe body the engine's own SHA-256 of the body) and its parity receipts. q143 = B: a
+/// one-stripe body is within the session's whole-digest bound, so it always has that digest; `None` there is a wiring
+/// fault (`ERR_INTERNAL`), never a zero group digest.
 pub(super) fn rows(
     ec: Option<&EcState<'_>>,
     sealed: bool,
     scope: &StoreScope,
     security_domain: SecurityDomainId,
     record_size: u64,
-    sha256: &[u8; 32],
+    sha256: Option<&[u8; 32]>,
     logical_length: u64,
 ) -> Result<Option<EcRows>, NvStxError> {
     let Some(s) = ec else {
@@ -573,7 +587,7 @@ pub(super) fn rows(
     for w in &s.written {
         let group_sha256 = match (w.group_sha256, s.stripes) {
             (Some(g), _) => g,
-            (None, 1) => *sha256,
+            (None, 1) => *sha256.ok_or_else(|| refuse(err::ERR_INTERNAL))?,
             (None, _) => return Err(refuse(err::ERR_INTERNAL)),
         };
         total = total

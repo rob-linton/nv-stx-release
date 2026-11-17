@@ -95,13 +95,15 @@ dev-worker = ["dev-gate", "nv-stx-extension/local-launch", "nv-stx-extension/web
 bench-ack-before-publish = ["bed-config-source"]
 # S6.20 E3 (SEAM-05 §3.29, owner condition (a) of 9 November 2026): the `io.w7.after_ack` failpoint (src/exec/failpoint.rs),
 # compiled only with this feature AND `bed-config-source` (its code sits in bed-only modules), armed only through the bed
-# fault path (`NVSTX_BED_FAILPOINTS`). Names nothing and is named by no other entry, so neither release set reaches it
+# fault path (`NVSTX_BED_FAILPOINTS`). S3.7 (WP-D2-07 task 3): it also forwards nv-stx-extension's `dev-failpoints`,
+# the worker supervisor's `ext.hook.timeout` and `ext.worker.kill` (armed through the same bed fault path, `dev-worker`
+# builds only). It forwards nothing else and is named by no other entry, so neither release set reaches it
 # (`dev_failpoints_is_never_in_a_release_set` in src/main.rs); `xtask dist` refuses it by name in every artifact graph
 # (`nv_stx_build::graph::forbidden_feature`). S2.13 PR-3 (the SEAM-17/19 owner's ruling of 13 November 2026): it also
 # compiles the SCC-armed failpoint registry (`exec::failpoint::DevFaults`, armed by the agent's `FaultArm`, offered as
 # `dev.faults.v1`), and enables only nv-stx-mgmt-api's own `dev-failpoints` (the SCC decoder for tags 7 and 8), a
 # feature of the same name that dist refuses alike.
-dev-failpoints = ["nv-stx-mgmt-api/dev-failpoints"]
+dev-failpoints = ["nv-stx-extension/dev-failpoints", "nv-stx-mgmt-api/dev-failpoints"]
 # q79 slice 5 (E2): CP-014's torn-tail and fdatasync fault points (its `failpoints` feature) for the storage tests that
 # crash a multi-record one-sync PUT at each record and fdatasync boundary (src/exec/serve/drive_tests.rs). Tests only:
 # the `failpoint` prefix makes a build development_only, and `xtask dist` refuses it in every release graph

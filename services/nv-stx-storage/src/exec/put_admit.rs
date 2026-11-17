@@ -125,14 +125,18 @@ pub(crate) fn supervised(w: &crate::config::DevWorkerConfig) -> std::io::Result<
             Some(g) => launcher.with_grants(g),
             None => launcher,
         };
-        let s = Arc::new(SupervisedGate::new(launcher, key));
+        // S3.7: `ext.hook.timeout` and `ext.worker.kill` from the bed fault path (a `dev-failpoints` build only)
+        let s = Arc::new(
+            super::failpoint::ExtArms::from_env().apply(SupervisedGate::new(launcher, key)),
+        );
         return Ok(Supervised {
             gate: s.clone(),
             observe: s,
         });
     }
     let launcher = LocalDevLauncher::new(w.exe.clone(), w.scratch.clone())?;
-    let s = Arc::new(SupervisedGate::new(launcher, key));
+    let s =
+        Arc::new(super::failpoint::ExtArms::from_env().apply(SupervisedGate::new(launcher, key)));
     Ok(Supervised {
         gate: s.clone(),
         observe: s,
@@ -318,6 +322,8 @@ fn run_view_bound(
             package,
             mode: "sync",
             outcome,
+            // S3.7 gap 1: the bucket's own binding's generation on the bound path, unknown (null) otherwise
+            binding_generation: binding.map(|b| b.generation),
         },
         answer.is_ok(),
     );
