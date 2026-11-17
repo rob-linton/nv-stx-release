@@ -1,6 +1,6 @@
 //! The node's accelerator capability report over the SCC (S4.13 slice 1, WP-D3-13 task 1; SEAM-17 §3.21.1; the
-//! SEAM-17/19 owner's rulings R32 and R32a): `CapabilityQuery` (tag 13), agent → nv-stx-storage, answered by
-//! `CapabilityReport` (tag 12), storage → agent.
+//! SEAM-17/19 owner's rulings R32 and R32a): `CapabilityQuery` (tag 15), agent → nv-stx-storage, answered by
+//! `CapabilityReport` (tag 14), storage → agent.
 //!
 //! - **Answer.** Storage answers from what it holds: the SEAM-10 §3.12 report CP-015 produced once at provider
 //!   activation. A query never re-runs discovery and never touches hardware (R32a rule 1).

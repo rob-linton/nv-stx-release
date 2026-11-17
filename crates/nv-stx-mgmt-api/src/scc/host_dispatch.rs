@@ -90,9 +90,10 @@ pub fn product_dispatch<T: SccTransport + ?Sized>(
 /// answer could be read as the next request's. [`SccSession::broken`] says so, and every later call fails
 /// [`ProductDispatchError::Unavailable`] without sending; the owner drops it and opens another.
 pub struct SccSession<T> {
-    t: T,
-    ack: CheckedHelloAck,
-    broken: bool,
+    // pub(super): the namespace metrics pull (`super::ns_metrics`) runs on the same session
+    pub(super) t: T,
+    pub(super) ack: CheckedHelloAck,
+    pub(super) broken: bool,
 }
 
 impl<T> fmt::Debug for SccSession<T> {
