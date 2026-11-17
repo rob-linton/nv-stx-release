@@ -559,7 +559,9 @@ fn reclaim_scope(
     let a = allocation_of(allocations, *s.tenant.as_bytes(), *s.namespace.as_bytes())?;
     // SEAM-14 INV-AUZ-13: (S4.12b M3, owner nv-stx7's ruling M1) a scrub context's relocation scope carries the repair ops only,
     // never RECLAIM, so its pool refuses every unlink (sweep, orphan, compaction source) whatever the caller does
-    let scrub = ctx.operation() == nv_stx_kernel::authority::op::PARITY_SCRUB;
+    // (S4.12b part (b)) likewise a scrub-open context, should one ever reach here
+    let scrub = ctx.operation() == nv_stx_kernel::authority::op::PARITY_SCRUB
+        || ctx.operation() == nv_stx_kernel::authority::op::SCRUB_OPEN;
     // SEAM-11 INV-TOP-12: no write reaches a pool through a placement the kernel did not validate
     let ops = match (a.gate.compacts(), scrub) {
         (true, false) => nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS,
@@ -2311,7 +2313,12 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
         // bucket's records; without a provider it holds no opener and refuses them (never read as raw)
         #[cfg(feature = "provider-cp-011")]
         if matches!(self.keys, KeyProviderHandle::Present(_)) {
-            engine.set_record_opener(Arc::new(crate::cp011::Cp011Opener::new(self.keys.clone())));
+            let opener: Arc<dyn nv_stx_object_io::pipeline::seal::RecordOpener> =
+                Arc::new(crate::cp011::Cp011Opener::new(self.keys.clone()));
+            engine.set_record_opener(Arc::clone(&opener));
+            // S4.12b part (b): the parity scrub verifies a sealed stripe's lost data member with the same opener, under
+            // the kernel's scrub-open context only (never a request's)
+            self.reclaim.set_record_opener(opener);
         }
         let _ = self.data.set(DataPath {
             engine,
@@ -2567,6 +2574,63 @@ impl<T: GuardStandIns + Clone + Send + Sync + 'static> super::reclaim::ScrubMint
                         namespace = %scope.namespace,
                         error = ?e,
                         "exec: the kernel refused this pass's scrub context"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
+    /// S4.12b part (b) (SEAM-14/SEAM-15 owner nv-stx7's conditions 1-3): the kernel's scrub-open context for one
+    /// stripe of `bucket`, from the namespace's live view with that bucket read now (`ExecReads::recovery_live`), under
+    /// this instance's own admission and admitted cluster, with a fresh request ID and a 10 s deadline; a view not read or
+    /// a refused mint is logged (namespace, code) and the stripe's sealed members stay unverifiable this pass.
+    fn mint_open(
+        &self,
+        scope: NamespaceScope,
+        bucket: nv_stx_types::id::BucketId,
+    ) -> nv_stx_object_io::pipeline::scrub_open::MintedOpen<'_, Arc<RequestContext>> {
+        use nv_stx_types::id::IdEntropy;
+        Box::pin(async move {
+            let local = self.live.local;
+            let live = match self
+                .live
+                .reads
+                .recovery_live(local, &*self.live.admitted, scope, &[bucket])
+                .await
+            {
+                Ok(l) => l,
+                Err(f) => {
+                    tracing::warn!(
+                        namespace = %scope.namespace,
+                        code = %f.error.code(),
+                        "exec: no scrub-open context for a stripe (the live view was not read)"
+                    );
+                    return None;
+                }
+            };
+            let mut request = [0u8; 16];
+            super::entropy::OsEntropy::new().fill(&mut request).ok()?;
+            let request = nv_stx_types::id::RequestId::from_bytes(request).ok()?;
+            let deadline = nv_stx_errors::Deadline::after(
+                std::time::Instant::now(),
+                std::time::Duration::from_secs(10),
+            );
+            match nv_stx_kernel::authority::mint_scrub_open_context(
+                &live,
+                &local,
+                scope,
+                self.cluster,
+                bucket,
+                request,
+                deadline,
+            ) {
+                Ok(ctx) => Some(ctx),
+                Err(e) => {
+                    tracing::warn!(
+                        namespace = %scope.namespace,
+                        error = ?e,
+                        "exec: the kernel refused a stripe's scrub-open context"
                     );
                     None
                 }
