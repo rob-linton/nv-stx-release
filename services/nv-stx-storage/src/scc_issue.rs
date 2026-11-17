@@ -32,12 +32,23 @@
 //!   the realm and the catalog's cluster. No verified statement, no catalog, an absent row, a row not Active or failing
 //!   its body checks: `AUZ_DEPENDENCY_UNAVAILABLE` (503) and a `warn!` naming the reason; nothing is created or
 //!   defaulted, and the agent retries.
+//! - **Revoke** (`internal.auz.session_revoke`; S4.21 cluster logout, the SEAM-03 co-owner nv-stx5's and the SEAM-14
+//!   owner nv-stx7's conditions of 16 November 2026). The body is the presented access token's hash and the agent's
+//!   verified session ID only, canonical (an unknown field, a token included, is `ERR_MALFORMED_MESSAGE` before
+//!   anything else). After the time read, under one kernel-minted `ClusterSessionRevokeGrant` and a fresh CommitId (the
+//!   commit's self-mark, never written to the row), CP-019's `cluster_issue::session_revoke`: `REVOKED` (this request's
+//!   compare-and-set committed), `ALREADY_REVOKED` (a logout already revoked it: nothing written; also an undetermined
+//!   commit whose re-read found it revoked, which logs one `warn!` naming the session ID only, since that revoke may be
+//!   this request's and unaudited), or `REFUSED` (one answer for every other cause). A store failure is
+//!   `AUZ_DEPENDENCY_UNAVAILABLE` (503).
 //! - **Logs.** Never the login, the verifier, the token hash or the minted session ID: a refusal logs its code only.
 
-use nv_stx_auth::cluster_session::issue_wire::{self, FoundAccount, IssueAsk, IssuedSession};
+use nv_stx_auth::cluster_session::issue_wire::{
+    self, FoundAccount, IssueAsk, IssuedSession, Revoked,
+};
 use nv_stx_cp_019_tikv_metadata::cluster_issue::{
-    AccountFound, Issue, IssueRequest, RealmConfirm, account_lookup, realm_confirm, replay,
-    session_issue,
+    AccountFound, Issue, IssueRequest, RealmConfirm, Revoke, RevokeRequest, account_lookup,
+    realm_confirm, replay, session_issue, session_revoke,
 };
 use nv_stx_errors::{ErrorCode, auz, err, md};
 use nv_stx_metadata::authority::MetadataScope;
@@ -48,13 +59,20 @@ use nv_stx_types::id::{CommitId, CredentialId, PrincipalId, TenantId};
 use zeroize::Zeroizing;
 
 use crate::scc_session::{
-    OP_ACCOUNT_LOOKUP, OP_REALM_CONFIRM, OP_SESSION_ISSUE, SessionResolveDeps, allowed, deadline_of,
+    OP_ACCOUNT_LOOKUP, OP_REALM_CONFIRM, OP_SESSION_ISSUE, OP_SESSION_REVOKE, SessionResolveDeps,
+    allowed, deadline_of,
 };
 
 /// What one issue needs beyond the verifier's deps: the two IDs storage mints for it.
 pub(crate) trait IssueDeps: SessionResolveDeps {
     /// A fresh session CredentialId and a fresh CommitId (`None`: the entropy source failed; never a substitute).
     fn mint_issue_ids(&self) -> Option<(CredentialId, CommitId)>;
+}
+
+/// (S4.21) What a session revoke needs beyond the verifier's deps: the CommitId its commit is self-marked with.
+pub(crate) trait RevokeDeps: SessionResolveDeps {
+    /// A fresh CommitId (`None`: the entropy source failed; never a substitute).
+    fn mint_revoke_commit(&self) -> Option<CommitId>;
 }
 
 /// What a realm confirm needs beyond the verifier's deps: the product start's verified bootstrap statement.
@@ -373,6 +391,74 @@ fn issue_body<D: IssueDeps>(
         }
     };
     answer.map(Issued::Body)
+}
+
+/// The answer to an admitted `internal.auz.session_revoke` (module docs, "Revoke").
+pub(crate) fn answer_revoke<D: RevokeDeps>(
+    deps: &D,
+    origin: &Origin,
+    id: &[u8; 16],
+    request: &DispatchRequest,
+) -> DispatchResponse {
+    match revoke_body(deps, origin, request) {
+        Ok(body) => ok(body),
+        Err(code) => refusal("session_revoke", code, id),
+    }
+}
+
+fn revoke_body<D: RevokeDeps>(
+    deps: &D,
+    origin: &Origin,
+    request: &DispatchRequest,
+) -> Result<Vec<u8>, ErrorCode> {
+    // SEAM-14 INV-AUZ-34: the agent's own logout alone (the allowlist refused every other origin already)
+    if !allowed(origin, OP_SESSION_REVOKE) || request.operation != OP_SESSION_REVOKE {
+        return Err(auz::AUZ_DENIED);
+    }
+    // SEAM-14 INV-AUZ-42: (nv-stx5's condition 5) the hash and the session only; a token or any other field is refused
+    let ask =
+        issue_wire::decode_revoke_request(&request.body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    // SEAM-14 OD-AUZ-05: (XO ruling TT-A1) storage's qualified time, read once, before any grant, read or write
+    let now = deps.time().ok_or(auz::AUZ_TIME_UNTRUSTED)?;
+    let deadline = deadline_of(request.deadline_unix_ms, &now)?;
+    let live = deps.live()?;
+    let session_id =
+        CredentialId::from_bytes(ask.session_id).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    // SEAM-03 INV-MD-02: one kernel-minted revoke grant per dispatch, never cached
+    let grant =
+        nv_stx_kernel::authority::mint_cluster_session_revoke_grant(&live, deps.local(), deadline)
+            .map_err(grant_refused)?;
+    let Some(commit) = deps.mint_revoke_commit() else {
+        return Err(err::ERR_INTERNAL);
+    };
+    let scope = MetadataScope::for_cluster_session_revoke(grant, commit);
+    let req = RevokeRequest {
+        token_hash: ask.token_hash,
+        session_id,
+        now_ms: now.lower_ms,
+    };
+    let outcome = match deps.block_on(session_revoke(deps.authority(), &scope, &req)) {
+        Ok(Revoke::Revoked) => Revoked::Revoked,
+        Ok(Revoke::AlreadyRevoked) => Revoked::AlreadyRevoked,
+        // SEAM-18 INV-TEL-02: (the XO's reconciliation of 16 November 2026) an undetermined commit that a re-read found
+        // revoked is answered as already revoked, so the agent writes no audit and never acknowledges without one; the
+        // revoke may have been this request's, so it may be unaudited (MINOR-LOG.md)
+        Ok(Revoke::RevokedUnconfirmed) => {
+            tracing::warn!(
+                op = "session_revoke",
+                f.session_id = %session_id.to_text(),
+                "SCC session revoke: the commit's outcome was unknown and the session reads revoked; the revoke may \
+                 have been this request's and may be unaudited; answered as already revoked"
+            );
+            Revoked::AlreadyRevoked
+        }
+        Ok(Revoke::Refused) => Revoked::Refused,
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "SCC session revoke: the store did not revoke");
+            return Err(auz::AUZ_DEPENDENCY_UNAVAILABLE);
+        }
+    };
+    Ok(issue_wire::encode_revoke_result(outcome))
 }
 
 /// The `ISSUED` body of a stored session (`REFUSED` for a row outside the wire's rule, which the issue's own build and

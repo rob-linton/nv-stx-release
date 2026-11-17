@@ -42,10 +42,14 @@ pub(crate) mod broker_dispatch;
 // S4.21: GET N/observability/racks/snapshot: storage's internal.auz.evaluate first, then CP-020's mgmt session
 pub(crate) mod racks_dispatch;
 pub(crate) mod racks_stream;
+// S4.21 tasks 3-4: POST N/observability/racks/sessions: the per-start ticket issuer key and the ticket encoding
+pub(crate) mod racks_ticket;
 // S4.2 C2: a bucket's version counts through the CP-019 broker (the search's client)
 pub(crate) mod version_counts;
 // WP-D0-07 S1.7 PR-2: POST /v1/system/plugin-installations, SEAM-19 §3.17 steps 1-4 through the helper
 pub(crate) mod installations;
+// S4.28 slice 1: node /capabilities integrations[] from the agent's own state (SEAM-26 §3.12; no vendor call)
+pub(crate) mod integrations;
 // KMS launch token slice (b): the KMS card launches nv-stx-kms and holds each launch's instance token (SEAM-19 §3.7)
 pub(crate) mod kms_launch;
 // WP-M0-20 task 4c slice 2d: POST /v1/system/kms/admin-requests, the KMS card's SCC relay (SEAM-17 §3.21.3)
@@ -60,6 +64,8 @@ pub(crate) mod role_launch;
 pub(crate) mod storage_launch;
 // GET /v1/system/nodes/{node_id}/inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5)
 pub(crate) mod inventory;
+// S4.13 slice 1: GET /v1/system/nodes/{node_id}/accelerators, storage's capability answer over the SCC (R32/R32a)
+pub(crate) mod accelerators;
 // GET /v1/system/logs: the agent's own nvstx.log.v1 file (SEAM-17 owner rulings G1-R3..R5)
 pub(crate) mod log_read;
 // S4.22 step 2: GET /v1/system/metrics, the system-scope exposition
