@@ -83,8 +83,10 @@ dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate", "nv-stx-kernel/backup-re
 # WP-D1-07 task 2 t2b (bed only): put.admit on a plugin worker that storage's worker supervisor starts and replaces
 # (`nv_stx_extension::supervisor`), launched by the local-development launch (SEAM-16 §3.21, never isolation evidence).
 # Implies dev-gate, so bed-config-source; in neither default nor generic, and check-layers allows
-# nv-stx-extension/local-launch here only through a bed feature outside every release set.
-dev-worker = ["dev-gate", "nv-stx-extension/local-launch"]
+# nv-stx-extension/local-launch here only through a bed feature outside every release set. S4.23 piece B: it also
+# enables the broker's `webhook-egress`, so the worker unit's binding reaches the operator's webhook destinations
+# (`[dev_worker] capabilities`, `webhook_destination`).
+dev-worker = ["dev-gate", "nv-stx-extension/local-launch", "nv-stx-extension/webhook-egress"]
 # BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO 8 November 2026; small-put-parity proposal §4 item 1): an eligible whole
 # PutObject is answered once its records are durable and its permit verdict (with the SEAM-14 re-run) passed, and its
 # unchanged publication then runs in the background. Implies bed-config-source. In neither `default` nor `generic`, and
@@ -229,6 +231,10 @@ rustls = { workspace = true }
 # src/catalog_source/tests.rs builds a run-scoped P-384 cluster root and its signed trust bundle (the bed CA is P-256
 # and cannot sign a bundle); dev edge only, [library], already in the graph through nv-stx-identity
 rcgen = { workspace = true }
+# S3.5 pre-key item 6: the derived-output e2e test (`exec::serve::lineage_e2e_tests`) runs CP-019's pinned real TiKV/PD
+# harness, whose artifact checks read the extracted binaries' ELF facts (`examples/tikv-pd-fit/verify.rs`); dev edge
+# only, [tool] (never a normal edge of this crate, INV-WS-38), as on CP-019's own dev edge
+object = { workspace = true }
 # S4.12 slice 2: the export shim of the test fixture library `examples/ec_fixture_other_family.rs` (a provider of another
 # family, which storage's loading of `nv-stx.ec.v1` must refuse); dev edge only, std only, already in the graph through
 # nv-stx-extension's loader
