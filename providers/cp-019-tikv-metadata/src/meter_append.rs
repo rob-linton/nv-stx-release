@@ -17,8 +17,31 @@
 //!   event per part is emitted on partition 0 (consecutive commit orders), the `0x0B` record naming the first part's
 //!   order is inserted if absent, and the commit is self-marked (the scope's CommitId, no marker row). All of it
 //!   commits together or not at all; two first appends of one checkpoint race on the `0x0B` insert (`MD_CONFLICT`).
-//! - **Retention.** These `0x0B` rows grow one per checkpoint and nothing trims them yet (MINOR-LOG row of 16 November
-//!   2026): a bound is owed before any product enable.
+//! - **Retention (S4.21 task 5; XO M2 on #2861, SEAM-03 co-owner nv-stx's conditions (a)-(f) of 17 November 2026).**
+//!   At most one `0x0B` row is kept per `(producer, boot_epoch, namespace)`. When an append of seq N > 1 commits (never
+//!   on a `Duplicate`, never for seq 1), the same transaction point-reads the producer's row of `(boot_epoch, N − 1)`,
+//!   keyed as the insert is (the scope's verified producer as the actor, [`checkpoint_digest`] of the request's boot
+//!   epoch and N − 1), and deletes it if present. Absent is a no-op. A stored row that does not decode as an
+//!   `IdempotencyRecord` of that producer under `METER_CHECKPOINT_OPERATION` is `MD_SCOPE_VIOLATION` and the whole
+//!   transaction, N's events and row included, does not commit. No request field names the deleted key: only seq and
+//!   boot epoch feed the derivation, and the actor is the scope's. The store's gate admits the delete only in this shape
+//!   (`nv_stx_metadata::scope_gate::ScopeGate::delete`).
+//!   - **Premise (SEAM-25 producer order, rule 1; the lb appender, #2732, is not on main).** A billing producer sends a
+//!     `(producer, boot_epoch, namespace)`'s checkpoints in seq order and sends N + 1 only after N's append was answered
+//!     `Committed` or `Duplicate`; a restart starts a new boot epoch and never resends the old one's checkpoints. So
+//!     once N + 1 arrives, N − 1 is never resent, and a resend of N still finds N's row (`Duplicate`). Rule 1 is pinned
+//!     by an appender test on #2732, and its SEAM-25 text goes to the daily docs PR.
+//!   - **Stale by one (XO ruling (A), 17 November 2026).** A request the broker accepts late (its deadline starts at
+//!     acceptance) can still arrive after its own resend committed and the next seq deleted its row. So an append of
+//!     M whose own row is absent first point-reads the producer's row of `(boot_epoch, M + 1)` under the same guard;
+//!     present, the answer is `Duplicate` and nothing is written. M's own first commit order went with its row, so
+//!     that `Duplicate` carries M + 1's (non-zero, after M's on partition 0); the producer only acknowledges on it.
+//!     If rule 1 were broken (M + 1 sent before M was answered), this would answer a never-committed M `Duplicate`.
+//!   - **Stale by two or more.** A request accepted after M + 2 committed finds neither row and is counted again, not
+//!     answered `Duplicate`: until the intake's `seq ≤ last_applied_seq` drop exists (SEAM-25 §3.11, not built), it
+//!     would append a second evidence event unseen (MINOR-LOG, 17 November 2026).
+//!   - **Residual.** One row per `(producer, boot_epoch, namespace)` stays when a producer process ends: it grows with
+//!     lb restarts, not traffic, until the intake runner trims by its cursor.
 
 use aws_lc_rs::digest;
 use nv_stx_billing::evidence::{self, Body};
@@ -193,8 +216,14 @@ async fn stage<T: GuardedTxn>(
 ) -> Result<AppendMeterCheckpointResult, MdError> {
     let fingerprint = checkpoint_digest(req.boot_epoch, req.seq);
     let binding = binding_digest(req);
+    // SEAM-03 INV-MD-61: the rows' actor is the scope's producer, the acceptance rule's verified identity
+    // (`append_meter_checkpoint` already refused a request naming another), never the request's field alone
+    let actor = *scope
+        .meter_producer()
+        .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?
+        .as_bytes();
     let key = IdempotencyRecordKey {
-        actor_id: *req.producer_id.as_bytes(),
+        actor_id: actor,
         idem_key: meter_idem_key_of(&fingerprint),
     };
     // CT-MD-56 (SEAM-03) and INV-BIL-31 (SEAM-25): a resend answers the first append's order; a changed body is refused
@@ -210,6 +239,27 @@ async fn stage<T: GuardedTxn>(
             commit_order: r.audit_commit_order,
         });
     }
+    // SEAM-03 INV-MD-61: (S4.21 task 5, XO ruling (A)) the stale-by-one guard: a late append of M after M + 1
+    // committed (and deleted M's row) finds M + 1's own row and is a duplicate, never a second count of M
+    if let Some(next) = req.seq.checked_add(1)
+        && let Some((_, r)) = guarded_meter_row(txn, actor, req.boot_epoch, next).await?
+    {
+        if r.audit_partition != 0 {
+            return Err(malformed("meter idempotency record names no outcome"));
+        }
+        // M's own first commit order went with its row; M + 1's (non-zero, after M's on partition 0) stands in
+        return Ok(AppendMeterCheckpointResult::Duplicate {
+            commit_order: r.audit_commit_order,
+        });
+    }
+    // the retention bound's guarded read, before anything is written: a refusal leaves nothing staged; seq 1 has no
+    // predecessor (and seq 0 is never a checkpoint)
+    let prior = match req.seq.checked_sub(1).filter(|p| *p > 0) {
+        Some(prev) => guarded_meter_row(txn, actor, req.boot_epoch, prev)
+            .await?
+            .map(|(k, _)| k),
+        None => None,
+    };
     // SEAM-03 INV-MD-16 OD-MD-36: an event's policy generation is NsPolicy stripe 0's; a structural key, so absent is
     // malformed state, never a default
     let policy_generation = txn
@@ -253,7 +303,7 @@ async fn stage<T: GuardedTxn>(
     txn.put_if_revision(
         &key,
         &IdempotencyRecord {
-            actor_id: req.producer_id.as_bytes().to_vec(),
+            actor_id: actor.to_vec(),
             key_fingerprint: fingerprint.to_vec(),
             binding_digest: binding.to_vec(),
             operation: METER_CHECKPOINT_OPERATION.to_owned(),
@@ -268,9 +318,61 @@ async fn stage<T: GuardedTxn>(
         },
         None,
     )?;
+    // SEAM-03 INV-MD-61: (S4.21 task 5) the retention bound: N − 1's own row goes in N's commit, a point delete of the
+    // derived key the guarded read found (the gate admits it only beside this insert)
+    if let Some(k) = prior {
+        txn.delete::<IdempotencyRecord>(&k)?;
+    }
     Ok(AppendMeterCheckpointResult::Committed {
         commit_order: first.commit_order,
     })
+}
+
+/// The guarded read of a neighbour checkpoint's row (module docs "Retention"): `actor`'s `0x0B` row of
+/// `(boot_epoch, seq)` in the scope's own namespace, with its key, when it is present and is `actor`'s meter checkpoint
+/// row; `None` when absent. Used for N − 1 (the retention bound's delete) and N + 1 (the stale-by-one guard).
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for a stored row that does not decode as an `IdempotencyRecord` (the store's value or owner
+/// check refused it) or whose actor is not `actor` or whose operation is not `METER_CHECKPOINT_OPERATION`; the store's
+/// failure class otherwise.
+async fn guarded_meter_row<T: GuardedTxn>(
+    txn: &mut T,
+    actor: [u8; 16],
+    boot_epoch: u64,
+    seq: u64,
+) -> Result<Option<(IdempotencyRecordKey, IdempotencyRecord)>, MdError> {
+    // SEAM-03 INV-MD-61: the key is derived here from the scope's producer, the request's boot epoch and a seq beside
+    // the request's; no request field names a key, and the scope builds it under its own namespace
+    let key = IdempotencyRecordKey {
+        actor_id: actor,
+        idem_key: meter_idem_key_of(&checkpoint_digest(boot_epoch, seq)),
+    };
+    let stored = match txn.get::<IdempotencyRecord>(&key).await {
+        Ok(s) => s,
+        // a row the decoder refuses (another body under the derived key, or another owner) is not this producer's
+        Err(e) if e.code() == md::MD_VALUE_MALFORMED || e.code() == md::MD_OWNERSHIP_MISMATCH => {
+            tracing::warn!(
+                seq,
+                code = %e.code(),
+                "md.lb_adapter: meter retention refused an undecodable neighbour checkpoint row"
+            );
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        Err(e) => return Err(e),
+    };
+    let Some(row) = stored else {
+        return Ok(None);
+    };
+    if row.record.actor_id.as_slice() != actor || row.record.operation != METER_CHECKPOINT_OPERATION
+    {
+        tracing::warn!(
+            seq,
+            "md.lb_adapter: meter retention refused a neighbour row of another actor or operation"
+        );
+        return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+    }
+    Ok(Some((key, row.record)))
 }
 
 #[cfg(test)]

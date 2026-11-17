@@ -55,6 +55,14 @@
 //! Idempotency `0x0B` rows (get, insert-if-absent; another producer's are refused) and a point get of its namespace's
 //! NsPolicy stripe 0 (that exact key; `emit` refuses a policy generation of 0). Every scan, delete, overwrite, marker,
 //! other family, other partition, other stripe and unchecked operation is refused; its commit is self-marked.
+//! (S4.21 task 5; SEAM-03 co-owner nv-stx's conditions (a)-(c) of 17 November 2026) The one delete it makes is the
+//! retention bound's guarded point delete of one of its own producer's `0x0B` rows ([`ScopeGate::delete`]): the key
+//! must be exactly a row this transaction point-read under the scope's own namespace and producer, whose stored body
+//! names that producer and `METER_CHECKPOINT_OPERATION`, in a transaction that has already inserted another meter row
+//! of the same producer. A delete of any other `0x0B` key (another producer's, another namespace's, a prefix, a row not
+//! read, absent, of another operation or actor, or the row this transaction inserted) and every delete of another
+//! family stay refused. The gate cannot see which checkpoint a key names: that the key is `(boot_epoch, seq − 1)` of
+//! the request is CP-019 `meter_append::stage`'s derivation.
 //!
 //! (S4.18 B4; SEAM-03 owner nv-stx5) [`ScopePurpose::BackupPolicyAdmin`] has the same shape with other own rows: its
 //! namespace's BackupPolicy `0xB0` rows of kind `0x01` only and its Destination `0x0E` rows, point gets and
@@ -191,6 +199,8 @@ use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
 use crate::records::cluster_session::{
     ClusterSessionRecord, KIND_ACCESS_TOKEN, REVOKE_LOGOUT, STATE_ACTIVE, STATE_REVOKED,
 };
+use crate::records::idempotency::IdempotencyRecord;
+use crate::records::idempotency::METER_CHECKPOINT_OPERATION;
 use crate::records::ingress_group::FAMILY_INGRESS_GROUP;
 use crate::records::outbox::OutboxConsumer;
 use crate::records::role_binding::{
@@ -470,11 +480,12 @@ pub fn family_admitted(
         ),
         // SEAM-03 INV-MD-61: (S4.20 slice 1, nv-stx5's ruling Q2) the LB adapter's one write: outbox partition 0 (event
         // insert-if-absent, head get and compare-and-set), the scope's own producer's 0x0B rows (get,
-        // insert-if-absent) and NsPolicy stripe 0 (get only); `ScopeGate` narrows each key. No scan, no delete, no other
-        // family
+        // insert-if-absent) and NsPolicy stripe 0 (get only); `ScopeGate` narrows each key. No scan, no other family.
+        // (S4.21 task 5, nv-stx's conditions (b), (c)) a 0x0B delete is admitted here and narrowed by
+        // `ScopeGate::delete` to the guarded point delete of the retention bound; no other delete
         ScopePurpose::LbAdapter => matches!(
             (family, op),
-            (FAMILY_IDEMPOTENCY, Get | Put)
+            (FAMILY_IDEMPOTENCY, Get | Put | Delete)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
                 | (FAMILY_POLICY_STRIPE, Get)
@@ -573,6 +584,15 @@ pub struct ScopeGate {
     /// Whether the scope is the system administrative scope (Administrative, no tenant, no namespace): the only scope a
     /// `ClusterSessionRevoke` gate admits a key under (S4.21), whatever scope a test double built.
     system_admin: bool,
+    /// `LbAdapter` (S4.20 slice 1): the scope's own producer, the acceptance rule's recorded ProducerId (`None`: a
+    /// scope with no producer, which reaches no `0x0B` row).
+    meter_producer: Option<[u8; 16]>,
+    /// `LbAdapter` (S4.21 task 5): each own `0x0B` row this transaction point-read, with its body (`None`: absent or
+    /// not decodable), the base the retention bound's guarded delete must match.
+    meter_rows: Vec<(Vec<u8>, Option<IdempotencyRecord>)>,
+    /// `LbAdapter` (S4.21 task 5): the key of the own producer's meter `0x0B` row this transaction inserted, if any:
+    /// a delete is admitted only beside that insert (the Committed path of an append).
+    meter_inserted: Option<Vec<u8>>,
 }
 
 /// A `0x28` row a revoke read: its value and revision (`None`: absent).
@@ -776,6 +796,11 @@ impl ScopeGate {
             system_admin: scope.domain() == DomainClass::Administrative
                 && t.is_none()
                 && n.is_none(),
+            meter_producer: (scope.purpose() == ScopePurpose::LbAdapter)
+                .then(|| scope.meter_producer().map(|p| *p.as_bytes()))
+                .flatten(),
+            meter_rows: Vec::new(),
+            meter_inserted: None,
         })
     }
 
@@ -1017,6 +1042,16 @@ impl ScopeGate {
     /// After a point read of `R` at `key` answered `got`: a `FeedDelivery` gate remembers each own cursor row's value,
     /// the base its compare-and-set must move forward from.
     pub fn read<R: Record>(&mut self, key: &[u8], got: Option<&Versioned<R>>) {
+        // (S4.21 task 5) an LbAdapter gate remembers each 0x0B row it point-read: the retention bound's delete base
+        if self.purpose == ScopePurpose::LbAdapter
+            && R::DOMAIN == DomainClass::Namespace
+            && R::FAMILY == FAMILY_IDEMPOTENCY
+        {
+            let seen = got.and_then(|v| idempotency_of(&v.record));
+            self.meter_rows.retain(|(k, _)| k.as_slice() != key);
+            self.meter_rows.push((key.to_vec(), seen));
+            return;
+        }
         // (S4.21 cluster logout) a ClusterSessionRevoke gate remembers each 0x28 row it point-read: the revoke's base
         if self.purpose == ScopePurpose::ClusterSessionRevoke && R::FAMILY == FAMILY_SESSION {
             let seen = got.and_then(|v| session_of(&v.record).map(|s| (s, v.revision)));
@@ -1123,6 +1158,13 @@ impl ScopeGate {
             };
             if !ok {
                 return Err(violation());
+            }
+            // (S4.21 task 5) the append's own meter row: the one write a retention-bound delete may stand beside
+            if R::DOMAIN == DomainClass::Namespace
+                && R::FAMILY == FAMILY_IDEMPOTENCY
+                && idempotency_of(v).is_some_and(|r| self.own_meter_row(&r))
+            {
+                self.meter_inserted = Some(key.to_vec());
             }
         }
         // SEAM-03 INV-MD-02: (KMS 2e, nv-stx5 condition 5) a profile version, an idempotency record and an outbox event
@@ -1280,12 +1322,42 @@ impl ScopeGate {
     /// Before a delete of `R` at `key`.
     ///
     /// # Errors
-    /// `MD_SCOPE_VIOLATION` outside the purpose's set.
+    /// `MD_SCOPE_VIOLATION` outside the purpose's set; under `LbAdapter`, any delete but the retention bound's guarded
+    /// one ([`Self::meter_prunes`]).
     pub fn delete<R: Record>(&mut self, key: &[u8]) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Delete)?;
         self.own_key(R::FAMILY, key)?;
+        // SEAM-03 INV-MD-61: (S4.21 task 5, nv-stx's conditions (b), (c)) the meter scope deletes only one own meter
+        // 0x0B row, read in this transaction, beside its own append's insert
+        if self.purpose == ScopePurpose::LbAdapter && !self.meter_prunes(R::FAMILY, key) {
+            return Err(violation());
+        }
         self.wrote = true;
         Ok(())
+    }
+
+    /// Whether `r` is a meter checkpoint row of this `LbAdapter` scope's own producer.
+    fn own_meter_row(&self, r: &IdempotencyRecord) -> bool {
+        self.meter_producer
+            .is_some_and(|p| r.actor_id.as_slice() == p.as_slice())
+            && r.operation == METER_CHECKPOINT_OPERATION
+    }
+
+    /// Under `LbAdapter` (S4.21 task 5): whether a delete of `family` at `key` (already checked to be this scope's
+    /// namespace) is the retention bound's guarded point delete: an Idempotency `0x0B` key of the scope's own producer
+    /// ([`Self::meter_key`]) that this transaction point-read, whose stored body names that producer and
+    /// `METER_CHECKPOINT_OPERATION`, in a transaction that already inserted another own meter row. A prefix or other
+    /// unread key, an absent row, another actor's or operation's row and the row just inserted are all refused.
+    fn meter_prunes(&self, family: u8, key: &[u8]) -> bool {
+        family == FAMILY_IDEMPOTENCY
+            && self.meter_key(family, key).is_ok()
+            && self.meter_inserted.as_deref().is_some_and(|k| k != key)
+            && self
+                .meter_rows
+                .iter()
+                .find(|(k, _)| k.as_slice() == key)
+                .and_then(|(_, seen)| seen.as_ref())
+                .is_some_and(|r| self.own_meter_row(r))
     }
 
     /// Before an operation that names no family the gate can check (`lock_ahead`, `guard`, a fenced read).
@@ -1474,6 +1546,18 @@ fn cursor_of<R: Record>(v: &R) -> Option<OutboxConsumer> {
     let mut body = Vec::new();
     v.encode_body(&mut body).ok()?;
     <OutboxConsumer as Record>::decode_body(&body, <OutboxConsumer as Record>::SCHEMA_VERSION).ok()
+}
+
+/// The body of a namespace Idempotency `0x0B` record, through its own codec (`None` for any other record, the
+/// infrastructure IngressGroup `0x0B` included, or a body that fails it).
+fn idempotency_of<R: Record>(v: &R) -> Option<IdempotencyRecord> {
+    if R::DOMAIN != DomainClass::Namespace || R::FAMILY != FAMILY_IDEMPOTENCY {
+        return None;
+    }
+    let mut body = Vec::new();
+    v.encode_body(&mut body).ok()?;
+    <IdempotencyRecord as Record>::decode_body(&body, <IdempotencyRecord as Record>::SCHEMA_VERSION)
+        .ok()
 }
 
 /// The body of a `0x28` record, through its own codec (`None` for any other record or a body that fails it).
