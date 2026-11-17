@@ -2640,6 +2640,7 @@ pub(crate) fn connect_and_run(
         let all = async {
             match (connect().await, connect().await) {
                 // boxed: every scenario's scope is held across its awaits, so the whole run is a large future
+                // (and the scenarios' future holds every transaction it opens; clippy large_futures)
                 (Ok(client), Ok(raw)) => {
                     let mut out = Box::pin(run(&TikvAuthority::new(client), &raw, probe)).await;
                     // S-MV (S4.15 MV-c): three authorities of their own (no sealer, a sealer, a failing sealer)
@@ -3412,7 +3413,10 @@ pub(crate) async fn run(
         s16_shared_lock_waiters(auth, &a, bucket).await,
     ));
     out.push(("s20_insert_race", s20_insert_race(auth, &a, bucket).await));
-    out.push(("s21_abandon_race", s21_abandon_race(auth, &a, bucket).await));
+    out.push((
+        "s21_abandon_race",
+        Box::pin(s21_abandon_race(auth, &a, bucket)).await,
+    ));
     out.push((
         "s22_writer_lock_ahead",
         s22_writer_lock_ahead(auth, raw, &a, bucket).await,

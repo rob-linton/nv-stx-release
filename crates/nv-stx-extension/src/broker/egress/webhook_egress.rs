@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_net::egress::{
@@ -291,6 +291,7 @@ impl Egress for WebhookEgress {
         destination: &str,
         delivery_id: &str,
         body: &[u8],
+        deadline: Instant,
     ) -> Result<u16, ExtError> {
         if profile != PROFILE_HTTPS_WEBHOOK_V1 {
             return Err(ExtError::CapabilityDenied);
@@ -323,22 +324,25 @@ impl Egress for WebhookEgress {
             ExtError::DependencyUnavailable
         };
         // SEAM-12 INV-NET-28: the only dial is egress::connect under the grant, every resolved address judged first
-        let tcp = match egress::connect(
+        let tcp = match egress::connect_until(
             &grant,
             &d.target,
             self.net.policy.as_ref(),
             self.net.resolver.as_ref(),
             now_s.saturating_mul(1000),
+            deadline,
         ) {
             Ok((tcp, _permit)) => tcp,
             Err(NetError::EgressDenied { reason }) => return Err(fail(reason.as_str())),
             Err(_) => return Err(fail("dial")),
         };
-        if tcp.set_read_timeout(Some(self.net.io_timeout)).is_err()
-            || tcp.set_write_timeout(Some(self.net.io_timeout)).is_err()
-        {
-            return Err(fail("socket"));
-        }
+        // the handshake, the request and the answer share what is left before `deadline`: every socket read and write
+        // re-arms its timeout to that (at most `io_timeout`), so a peer's pace cannot carry the call past it
+        let tcp = Bounded {
+            tcp,
+            deadline,
+            io: self.net.io_timeout,
+        };
         let server_name = grant
             .server_identity
             .server_name_for(&grant.destination)
@@ -380,6 +384,45 @@ impl Egress for WebhookEgress {
             "broker egress: delivered to the destination"
         );
         Ok(status)
+    }
+}
+
+/// A dialled connection whose every read and write waits at most what is left before `deadline`, and at most `io`;
+/// past `deadline` each is `TimedOut` at once (S4.23 piece B, review M1 of piece A: the bound is on the whole exchange,
+/// however rustls splits it into socket calls).
+struct Bounded {
+    tcp: std::net::TcpStream,
+    deadline: Instant,
+    io: Duration,
+}
+
+impl Bounded {
+    fn wait(&self) -> std::io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(left.min(self.io))
+    }
+}
+
+impl Read for Bounded {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let w = self.wait()?;
+        self.tcp.set_read_timeout(Some(w))?;
+        self.tcp.read(b)
+    }
+}
+
+impl Write for Bounded {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let w = self.wait()?;
+        self.tcp.set_write_timeout(Some(w))?;
+        self.tcp.write(b)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
     }
 }
 
