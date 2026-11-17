@@ -78,6 +78,8 @@
 //! run goes on. A dry run is never `Pass`: when nothing else decided the outcome it is `HarnessFailure` (NO DATA
 //! weight), its `harness_failure` saying it was a dry run and no fault fired, and the record has no `fault_injection`.
 //! A product failure, an unsupported step, an unhealthy probe or a failed precheck in a dry run keeps its own outcome.
+//! Whatever the outcome, a dry run's record carries the registered label [`FAULT_DRY_RUN_LABEL`] (XO, 17 Nov 2026),
+//! so the record itself, not only `steps.json.raw`, says that no fault fired.
 //! Under `class = "tier-b"` a `mgmt` path filled at run time is checked again ([`super::tier_b_path_refusal`]); a
 //! refused one sends nothing (`HarnessFailure`). The driver never undoes a fault on its own: a scenario restores what
 //! it faults with a later fault step (`start` after `stop`), and a run stopped between the two leaves the target as
@@ -113,6 +115,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncWriteExt, BufStream};
 use tokio::net::TcpStream;
+
+/// The run label of a `--dry-run-faults` record (registered in the testkit's `LABELS`).
+pub const FAULT_DRY_RUN_LABEL: &str = "fault-dry-run";
 
 /// The block a PUT body is generated and written in.
 const BLOCK: usize = 1 << 20;
@@ -1610,7 +1615,12 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
         artifacts: Vec::new(),
         target: None,
         dev_limitations: opts.dev_limitations.clone(),
-        labels: Vec::new(),
+        // XO 17 Nov 2026 (#2902 M2, MAJOR): a dry run says so in the record itself, whatever its outcome
+        labels: if opts.dry_run_faults {
+            vec![FAULT_DRY_RUN_LABEL.to_owned()]
+        } else {
+            Vec::new()
+        },
         topology: vec![NodeRef {
             card: "s3-endpoint".to_owned(),
             role: "s3-endpoint".to_owned(),

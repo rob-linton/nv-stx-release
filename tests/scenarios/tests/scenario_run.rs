@@ -2082,6 +2082,10 @@ fn a_matching_precheck_fires_the_fault_and_records_it() {
         &tier_b_opts(&binding, Some(&ctl), false),
     ));
     assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    assert!(
+        o.record.labels.is_empty(),
+        "a real run is not labelled a dry run"
+    );
     // precheck, action, postcheck for the stop, then for the start
     assert_eq!(
         ctl.log(),
@@ -2209,6 +2213,8 @@ fn a_dry_run_fires_nothing_and_is_labelled_never_a_pass() {
         &tier_b_opts(&binding, Some(&ctl), true),
     ));
     assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    // XO 17 Nov (#2902 M2): the record itself says it was a dry run
+    assert_eq!(o.record.labels, [run::FAULT_DRY_RUN_LABEL]);
     assert!(
         o.record
             .harness_failure
@@ -2445,7 +2451,41 @@ fn the_cli_binds_the_fault_controller_and_dry_runs_the_example() {
         serde_json::from_slice(&std::fs::read(dir.join("dry").join(run::STEPS_RAW)).unwrap())
             .unwrap();
     assert_eq!(raw["fault_dry_run"], true);
+    let rec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("dry").join(run::RECORD_FILE)).unwrap())
+            .unwrap();
+    assert_eq!(rec["labels"], serde_json::json!(["fault-dry-run"]));
     assert_eq!(stub.log.lock().unwrap().len(), 2);
+    // DENY (XO 17 Nov, #2902 M2 MAJOR): a misspelt --dry-run-faults is refused before anything runs; the controller
+    // is never called (not even `status`) and nothing reaches the endpoints
+    let before = (ctl.log().len(), stub.log.lock().unwrap().len());
+    for typo in ["--dry-run-fault", "--dryrun-faults", "--dry-run-faults=1"] {
+        let o = cli(
+            &sc_file,
+            "typo",
+            &with(&["--fault-controller", ctl_path, typo]),
+        );
+        assert_eq!(o.status.code(), Some(2), "{typo}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains(&format!("unknown flag `{typo}`")),
+            "{typo}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(!dir.join("typo").exists(), "{typo}: no record written");
+    }
+    // a stray value is refused without being echoed (it could be a credential)
+    let o = cli(
+        &sc_file,
+        "typo",
+        &with(&["--fault-controller", ctl_path, "s3cr3t-value"]),
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("s3cr3t-value"));
+    assert_eq!(
+        (ctl.log().len(), stub.log.lock().unwrap().len()),
+        before,
+        "the refused runs called no controller and sent nothing"
+    );
     // DENY: a fault scenario without --fault-controller, --dry-run-faults without it, and --fault-controller for a
     // scenario with no fault step are usage errors; nothing runs
     let before = (ctl.log().len(), stub.log.lock().unwrap().len());

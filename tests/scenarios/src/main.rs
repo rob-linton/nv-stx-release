@@ -378,6 +378,57 @@ fn blob_name(n: &str) -> String {
     }
 }
 
+/// `scenario run`'s flags that take a value (the next argument).
+const SCENARIO_VALUE_FLAGS: &[&str] = &[
+    "--endpoint",
+    "--host",
+    "--ca",
+    "--creds",
+    "--bucket",
+    "--out",
+    "--region",
+    "--level",
+    "--dev-limitation",
+    "--source-revision",
+    "--step-timeout-s",
+    "--actor",
+    "--mgmt",
+    "--mgmt-actor",
+    "--var",
+    "--probes",
+    "--fault-controller",
+];
+/// `scenario run`'s flags that take no value.
+const SCENARIO_SWITCHES: &[&str] = &["--dry-run-faults"];
+
+/// Why `scenario run`'s arguments after `<scenario.toml>` are refused, if they are: an argument that is not a known
+/// flag, a value flag without its value, or a switch given a value. Nothing has run when this refuses.
+fn scenario_args_refusal(rest: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i].as_str();
+        if SCENARIO_SWITCHES.contains(&a) {
+            i += 1;
+        } else if SCENARIO_VALUE_FLAGS.contains(&a) {
+            if rest.get(i + 1).is_none() {
+                return Some(format!("{a} needs a value"));
+            }
+            i += 2;
+        } else if a.starts_with("--") && a.len() <= 64 {
+            return Some(format!(
+                "unknown flag `{a}`: refused, nothing ran (a fault-injection driver fails closed)"
+            ));
+        } else {
+            // a stray value is not echoed: it could be a credential typed in the wrong place
+            return Some(format!(
+                "unexpected argument at position {} after <scenario.toml>: refused, nothing ran",
+                i + 1
+            ));
+        }
+    }
+    None
+}
+
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
         .position(|a| a == name)
@@ -654,7 +705,9 @@ const SCENARIO_USAGE: &str = "nv-stx-scenarios scenario run <scenario.toml> --en
      ...) before and after the scenario; any that is not healthy makes the run NoData\n       \
      fault steps (class = \"tier-b\") need --fault-controller <path>: the external lab fault controller, run as \
      `<path> status|<action> <controller> <target>` (argv, no shell, bounded by --step-timeout-s); \
-     [--dry-run-faults] runs every precheck and fires nothing (the run is then HarnessFailure, never Pass)";
+     [--dry-run-faults] runs every precheck and fires nothing (the run is then HarnessFailure, never Pass, and its \
+     record is labelled fault-dry-run)\n       \
+     any other argument is refused before anything runs (exit 2)";
 
 /// `scenario run` (WP-D1-09 task 1): runs one `scenario.toml` against an S3 endpoint and writes its run record and
 /// `steps.json.raw` into `--out`. Exit 0 Pass, 1 ProductFailure, 2 usage, 3 NoData or HarnessFailure, 4 Unsupported;
@@ -684,6 +737,12 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
     ) else {
         return usage("expected `scenario run <scenario.toml>`");
     };
+    // XO 17 Nov 2026 (#2902 M2, MAJOR): a fault-injection driver fails closed on an argument it does not know (a
+    // mistyped `--dry-run-faults` must never let real faults fire); checked before the scenario is read or anything
+    // is sent
+    if let Some(e) = scenario_args_refusal(&args[4..]) {
+        return usage(&e);
+    }
     /// The single endpoint, or one per declared `[[actor]]`.
     enum Bound {
         Single(run::Endpoint),
