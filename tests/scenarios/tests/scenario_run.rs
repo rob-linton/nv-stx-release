@@ -1440,7 +1440,7 @@ fn mgmt_route(d: &MgmtStub, q: &MgmtReq, bearer_ok: bool) -> (u16, Option<serde_
     if (q.method.as_str(), q.target.as_str()) == ("GET", "/v1/health") {
         return (200, Some(json!({ "status": "pass" })));
     }
-    // SEAM-17 §3.11 readiness, for the management-only example `dep/agent-cycle-dry-run`
+    // SEAM-17 INV-MGT-02: §3.11 readiness, for the management-only example `dep/agent-cycle-dry-run`
     if (q.method.as_str(), q.target.as_str()) == ("GET", "/v1/readiness") {
         return (200, Some(json!({ "management_ready": true })));
     }
