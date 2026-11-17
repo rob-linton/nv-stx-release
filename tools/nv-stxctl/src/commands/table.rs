@@ -1965,6 +1965,37 @@ pub(crate) const COMMANDS: &[Command] = &[
         "One core-bootstrap record.",
     ),
     console(
+        "console.dev.deployments.create",
+        &["console", "dev", "deployments", "create"],
+        &[D("dev.sessions.deployments.create")],
+        &[DS, Arg::pos("digest"), Arg::req("--target", "node_id"), KEY],
+        "Deploys a core artifact to one of the session's cards (a core_upgrade deployment job).",
+    )
+    .ex(&[&[
+        "console",
+        "dev",
+        "deployments",
+        "create",
+        "ds_00000000000000000000000001",
+        "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        "--target",
+        "nd_00000000000000000000000001",
+    ]]),
+    console(
+        "console.dev.deployments.list",
+        &["console", "dev", "deployments", "list"],
+        &[D("dev.sessions.deployments.list")],
+        &[DS],
+        "A session's deployments.",
+    ),
+    console(
+        "console.dev.deployments.show",
+        &["console", "dev", "deployments", "show"],
+        &[D("dev.sessions.deployments.get")],
+        &[DS, Arg::pos("job_id")],
+        "One deployment of a session.",
+    ),
+    console(
         "console.dev.builds.request",
         &["console", "dev", "builds", "request"],
         &[D("dev.sessions.builds.create")],
