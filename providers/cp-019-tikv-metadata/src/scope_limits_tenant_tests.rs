@@ -9,9 +9,12 @@
 //!   saw exactly the actor's own locked bindings.
 //! - DENY: the tenant's Active root (a tenant-home principal, no system-home `0x04`), `AUZ_DENIED` before the decision
 //!   is asked; a binding revoked after the range read (the locked row is the one decided on), `AUZ_DENIED`; a principal
-//!   moved since its session (the decision's `AUZ_TOKEN_INVALID`); a `system.infrastructure-admin` binding only and
+//!   moved since its session (the decision's `AUZ_POLICY_CHANGED`, nv-stx7's ruling F; its retry at the new generation
+//!   commits, or is `AUZ_DENIED` once the binding is revoked); a `system.infrastructure-admin` binding only and
 //!   another principal's super-admin binding, `AUZ_DENIED`; a stale `If-Match`, `ERR_REVISION_CONFLICT`; a namespace
-//!   target or another actor's scope, `MD_SCOPE_VIOLATION` before any transaction.
+//!   target or another actor's scope, `MD_SCOPE_VIOLATION` before any transaction; an unknown or suspended tenant,
+//!   `ERR_CONCEALED_NOT_FOUND` (review M1); a System row that does not stand, `AUZ_DEPENDENCY_UNAVAILABLE` with the
+//!   decision never asked (ruling D (c)); another actor's same Idempotency-Key never replays the first actor's outcome.
 //! - `append_admin_audit` admits the tenant target's `LimitsAdmin` scope and refuses a namespace target's and another
 //!   purpose's, before anything is read.
 #![allow(
@@ -183,17 +186,24 @@ fn super_admin_store() -> Mem {
     mem
 }
 
-/// The test's SEAM-14 oracle in place of storage's `decide_on` (whose own tests hold its rules): the subject Active at
-/// its session's generation, else `AUZ_TOKEN_INVALID`; an Active System binding of its own to `system.super-admin`, else
-/// `AUZ_DENIED`. It records the facts it was given.
+/// The test's SEAM-14 oracle in place of storage's `decide_timed` (whose own tests hold its rules): the subject Active
+/// at its session's generation, else `AUZ_POLICY_CHANGED` (nv-stx7's ruling F); an Active System binding of its own to
+/// `system.super-admin`, else `AUZ_DENIED`. It records the facts it was given.
 fn oracle(
     seen: &RefCell<Option<SystemAuthzFacts>>,
+) -> impl FnOnce(&SystemAuthzFacts) -> Result<(), ErrorCode> + '_ {
+    oracle_at(seen, GEN)
+}
+/// [`oracle`] for a session verified at `psg`.
+fn oracle_at(
+    seen: &RefCell<Option<SystemAuthzFacts>>,
+    psg: u64,
 ) -> impl FnOnce(&SystemAuthzFacts) -> Result<(), ErrorCode> + '_ {
     move |f| {
         *seen.borrow_mut() = Some(f.clone());
         let p = f.principal.as_ref().ok_or(auz::AUZ_DENIED)?;
-        if p.record.state != PRINCIPAL_ACTIVE || p.record.state_generation != GEN {
-            return Err(auz::AUZ_TOKEN_INVALID);
+        if p.record.state != PRINCIPAL_ACTIVE || p.record.state_generation != psg {
+            return Err(auz::AUZ_POLICY_CHANGED);
         }
         let granted = f.bindings.iter().any(|b| {
             b.record.state == RoleBindingState::Active as i32
@@ -395,8 +405,9 @@ fn s42b_a_binding_revoked_between_the_read_and_the_write_is_refused() {
     put(&mem, ACTOR, 0, &idem(ACTOR, 11, 0xD1), &RefCell::new(None)).unwrap();
 }
 
-/// DENY: a principal moved since its session (the decision's `AUZ_TOKEN_INVALID`), a `system.infrastructure-admin`
-/// binding only, and an empty System scope (`AUZ_DENIED`); each writes nothing.
+/// DENY: a principal moved since its session (the decision's `AUZ_POLICY_CHANGED`, nv-stx7's ruling F; it was
+/// `AUZ_TOKEN_INVALID` before the ruling), a `system.infrastructure-admin` binding only, and an empty System scope
+/// (`AUZ_DENIED`); each writes nothing.
 #[test]
 fn s42b_no_super_admin_binding_or_a_moved_principal_is_refused() {
     let mem = super_admin_store();
@@ -410,7 +421,7 @@ fn s42b_no_super_admin_binding_or_a_moved_principal_is_refused() {
             &idem(ACTOR, 12, 0xD1),
             &RefCell::new(None)
         )),
-        auz::AUZ_TOKEN_INVALID
+        auz::AUZ_POLICY_CHANGED
     );
     assert_eq!(mem.snapshot(), before);
 
@@ -531,6 +542,305 @@ fn s42b_only_a_tenant_target_scope_of_the_actor_reaches_the_write() {
     ));
     assert_eq!(code(r), err::ERR_MALFORMED_MESSAGE);
     assert_eq!(mem.begins(), 0, "every refusal came before a transaction");
+}
+
+/// [`put`] for `key`'s session generation, with `decide` as the decision.
+fn put_deciding<D>(
+    mem: &Mem,
+    who: [u8; 16],
+    expected: u64,
+    key: &ProfileIdempotency,
+    decide: D,
+) -> Result<TenantLimitsWritten, MdError>
+where
+    D: FnOnce(&SystemAuthzFacts) -> Result<(), ErrorCode>,
+{
+    let s = tenant_scope(who);
+    let registry = DimensionRegistry::production();
+    block_on(put_tenant_limits(
+        mem,
+        &PutScopeLimitsRequest {
+            scope: &s,
+            expected_generation: expected,
+            patch: &bytes(1 << 40),
+            registry: &registry,
+            idem: key,
+        },
+        decide,
+        audit,
+    ))
+}
+fn idem_record(mem: &Mem, who: [u8; 16], fp: u64) -> Option<IdempotencyRecord> {
+    mem.get::<AdminIdempotencyRecord>(
+        &tenant_scope(who),
+        &AdminIdempotencyKey {
+            actor_id: who,
+            idem_key: idem_key_of(&fp.to_be_bytes()),
+        },
+    )
+    .map(|v| v.record.0)
+}
+
+/// Review M1: the tenant must exist and be Active. DENY with `ERR_CONCEALED_NOT_FOUND` (the namespace route's code for
+/// an unknown or inactive namespace) and nothing written: a super administrator's change of an unknown tenant ID, and of
+/// a suspended tenant. A principal that is no super administrator learns nothing of the tenant: it is `AUZ_DENIED`
+/// first. PRESERVE: the Active tenant's change commits.
+#[test]
+fn s42b_m1_an_unknown_or_inactive_tenant_is_not_found_and_nothing_is_written() {
+    use nv_stx_metadata::records::tenant_record::TENANT_SUSPENDED;
+    // no TenantRecord at all: an unknown tenant ID
+    let mem = Mem::default();
+    plant_system_principal(&mem, ACTOR, GEN);
+    plant_binding(
+        &mem,
+        BINDING,
+        ACTOR,
+        SUPER_ADMIN,
+        RoleBindingState::Active,
+        1,
+    );
+    let before = mem.snapshot();
+    assert_eq!(
+        code(put(
+            &mem,
+            ACTOR,
+            0,
+            &idem(ACTOR, 60, 0xD1),
+            &RefCell::new(None)
+        )),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(mem.snapshot(), before, "no 0x09, no T2 event, no 0x0B");
+    assert_eq!((doc_generation(&mem), t2_events(&mem)), (0, 0));
+    assert!(idem_record(&mem, ACTOR, 60).is_none());
+    // not a super administrator: the deny, never the tenant's absence
+    assert_eq!(
+        code(put_deciding(
+            &mem,
+            ACTOR,
+            0,
+            &idem(ACTOR, 61, 0xD1),
+            |_: &SystemAuthzFacts| Err(auz::AUZ_DENIED)
+        )),
+        auz::AUZ_DENIED
+    );
+    // a suspended tenant
+    let mem = Mem::default();
+    owner_rows(
+        &mem,
+        pid(OTHER),
+        TENANT_SUSPENDED,
+        pid(OTHER),
+        PRINCIPAL_ACTIVE,
+        GEN,
+    );
+    plant_system_principal(&mem, ACTOR, GEN);
+    plant_binding(
+        &mem,
+        BINDING,
+        ACTOR,
+        SUPER_ADMIN,
+        RoleBindingState::Active,
+        1,
+    );
+    let before = mem.snapshot();
+    assert_eq!(
+        code(put(
+            &mem,
+            ACTOR,
+            0,
+            &idem(ACTOR, 62, 0xD1),
+            &RefCell::new(None)
+        )),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(mem.snapshot(), before);
+    // PRESERVE: the Active tenant
+    let mem = super_admin_store();
+    put(&mem, ACTOR, 0, &idem(ACTOR, 63, 0xD1), &RefCell::new(None)).unwrap();
+    assert_eq!(doc_generation(&mem), 1);
+}
+
+/// nv-stx7's ruling F: the principal's generation bumped after its session was validated and inside the write's
+/// transaction (the locked `0x04` read sees the bump while unlocked reads are frozen) is `AUZ_POLICY_CHANGED`, nothing
+/// written. The retry, on a session verified at the new generation, is decided fresh: it commits while the binding
+/// stands, and is `AUZ_DENIED` once the move came with the binding's revocation.
+#[test]
+fn s42b_f_a_generation_bump_inside_the_transaction_is_policy_changed_and_the_retry_is_decided_fresh()
+ {
+    let mem = super_admin_store();
+    mem.freeze();
+    plant_system_principal(&mem, ACTOR, GEN + 1);
+    let before = mem.snapshot();
+    let seen = RefCell::new(None);
+    assert_eq!(
+        code(put_deciding(
+            &mem,
+            ACTOR,
+            0,
+            &idem(ACTOR, 70, 0xD1),
+            oracle_at(&seen, GEN)
+        )),
+        auz::AUZ_POLICY_CHANGED
+    );
+    assert_eq!(
+        seen.borrow()
+            .as_ref()
+            .unwrap()
+            .principal
+            .as_ref()
+            .unwrap()
+            .record
+            .state_generation,
+        GEN + 1,
+        "decided on the locked row"
+    );
+    assert_eq!(mem.snapshot(), before);
+    mem.thaw();
+    // the retry at the new generation passes
+    let mut again = idem(ACTOR, 71, 0xD1);
+    again.principal_state_generation = GEN + 1;
+    let w = put_deciding(
+        &mem,
+        ACTOR,
+        0,
+        &again,
+        oracle_at(&RefCell::new(None), GEN + 1),
+    )
+    .unwrap();
+    assert_eq!((w.generation, w.replayed), (1, false));
+    // a bump that came with the binding's revocation: the retry is denied for that reason
+    plant_system_principal(&mem, ACTOR, GEN + 2);
+    plant_binding(
+        &mem,
+        BINDING,
+        ACTOR,
+        SUPER_ADMIN,
+        RoleBindingState::Revoked,
+        2,
+    );
+    let mut third = idem(ACTOR, 72, 0xD1);
+    third.principal_state_generation = GEN + 2;
+    let before = mem.snapshot();
+    assert_eq!(
+        code(put_deciding(
+            &mem,
+            ACTOR,
+            1,
+            &third,
+            oracle_at(&RefCell::new(None), GEN + 2)
+        )),
+        auz::AUZ_DENIED
+    );
+    assert_eq!(mem.snapshot(), before);
+}
+
+/// nv-stx3's ruling I: an Idempotency-Key replayed under a DIFFERENT actor never matches the first actor's
+/// AdminIdempotency `0x0B` entry (the record is keyed by its actor). Two super administrators send the same key
+/// fingerprint and binding digest: the second is not answered the first's outcome; at the first's `If-Match` it is a
+/// revision conflict, at the current one it commits its own generation, T2 event and record, and the first actor's
+/// record is untouched. The first actor's own replay still answers its stored outcome.
+#[test]
+fn s42b_i_another_actors_same_idempotency_key_never_replays_the_first() {
+    const SECOND: [u8; 16] = [0x7C; 16];
+    let mem = super_admin_store();
+    plant_system_principal(&mem, SECOND, GEN);
+    plant_binding(
+        &mem,
+        [0xB4; 16],
+        SECOND,
+        SUPER_ADMIN,
+        RoleBindingState::Active,
+        1,
+    );
+    let first = put(&mem, ACTOR, 0, &idem(ACTOR, 80, 0xD1), &RefCell::new(None)).unwrap();
+    assert_eq!((first.generation, first.audit_seq), (1, 1));
+    // the same key and digest under SECOND, at ACTOR's If-Match: not a replay, a revision conflict
+    let before = mem.snapshot();
+    assert_eq!(
+        code(put(
+            &mem,
+            SECOND,
+            0,
+            &idem(SECOND, 80, 0xD1),
+            &RefCell::new(None)
+        )),
+        err::ERR_REVISION_CONFLICT
+    );
+    assert_eq!(mem.snapshot(), before);
+    // at the current If-Match: its own commit
+    let second = put(
+        &mem,
+        SECOND,
+        1,
+        &idem(SECOND, 80, 0xD1),
+        &RefCell::new(None),
+    )
+    .unwrap();
+    assert_eq!(
+        (second.generation, second.audit_seq, second.replayed),
+        (2, 2, false)
+    );
+    assert_eq!(t2_events(&mem), 2);
+    let a = idem_record(&mem, ACTOR, 80).unwrap();
+    let b = idem_record(&mem, SECOND, 80).unwrap();
+    assert_eq!((a.etag_revision, a.audit_commit_order), (Some(1), 1));
+    assert_eq!((b.etag_revision, b.audit_commit_order), (Some(2), 2));
+    assert_eq!(b.actor_id, SECOND.to_vec());
+    // ACTOR's replay still answers its own first outcome
+    let r = put(&mem, ACTOR, 0, &idem(ACTOR, 80, 0xD1), &RefCell::new(None)).unwrap();
+    assert_eq!((r.generation, r.audit_seq, r.replayed), (1, 1, true));
+}
+
+/// nv-stx7's ruling D (c): a System read that fails or stops short is never decided on. A System `0x06` row stored
+/// under another binding's key fails the read: `AUZ_DEPENDENCY_UNAVAILABLE`, the decision never asked, nothing
+/// written. The mapping keeps `MD_QUORUM_UNAVAILABLE` on quorum loss and turns the scan bound and a malformed row into
+/// `AUZ_DEPENDENCY_UNAVAILABLE`, never an allow or a deny.
+#[test]
+fn s42b_d_a_system_read_that_does_not_stand_is_never_decided_on() {
+    let mem = super_admin_store();
+    let stray = RoleBinding {
+        binding_id: BINDING.to_vec(),
+        subject: Some(Subject::PrincipalId(ACTOR.to_vec())),
+        role_id: SUPER_ADMIN.to_vec(),
+        scope: Some(BindingScope {
+            kind: BindingScopeKind::System as i32,
+            tenant_id: Vec::new(),
+            namespace_id: Vec::new(),
+            bucket_id: Vec::new(),
+            prefix: Vec::new(),
+        }),
+        conditions: Vec::new(),
+        delegable: false,
+        granted_by: OTHER.to_vec(),
+        generation: 1,
+        state: RoleBindingState::Active as i32,
+        not_after_ns: None,
+    };
+    let key = RoleBindingKey {
+        binding: RoleBindingId::from_bytes([0xB9; 16]).unwrap(),
+    }
+    .encode(&tenant_scope(ACTOR))
+    .unwrap();
+    plant_system(&mem, key, &stray, 1);
+    let before = mem.snapshot();
+    let seen = RefCell::new(None);
+    assert_eq!(
+        code(put(&mem, ACTOR, 0, &idem(ACTOR, 90, 0xD1), &seen)),
+        auz::AUZ_DEPENDENCY_UNAVAILABLE
+    );
+    assert!(seen.borrow().is_none(), "no decision on a partial read");
+    assert_eq!(mem.snapshot(), before);
+    for (from, to) in [
+        (md::MD_QUORUM_UNAVAILABLE, md::MD_QUORUM_UNAVAILABLE),
+        (md::MD_BOUND_EXCEEDED, auz::AUZ_DEPENDENCY_UNAVAILABLE),
+        (md::MD_VALUE_MALFORMED, auz::AUZ_DEPENDENCY_UNAVAILABLE),
+    ] {
+        assert_eq!(
+            super::system_rows_unread(NvStxError::builder(from).build()).code(),
+            to
+        );
+    }
 }
 
 /// `append_admin_audit`: ALLOW under a tenant target's `LimitsAdmin` scope (seq 1); DENY under a namespace target's

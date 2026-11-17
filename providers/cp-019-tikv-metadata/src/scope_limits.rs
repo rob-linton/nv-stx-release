@@ -10,12 +10,13 @@
 //! - **Reads.** [`read_scope_limits`] answers either target's document (generation 0: none), to the tenant's Active
 //!   root only: the same owner check runs first in the read's transaction (XO ruling of 14 November 2026, fail closed;
 //!   a `limits.get` role for other principals is SEAM-14's to rule when they exist).
-//! - **Who may set (SEAM-21 §3.5, SEAM-14 §3.11.1 rule 3, OD-AUZ-30).** With no authorization provider the only
-//!   tenant administrator is the tenant's root, and no super-administrator session reaches a cluster route yet, so
-//!   the writer decides the role itself and never takes it from the request: the security-profile route's owner check
-//!   (`namespace_profile::owner_check`) runs first in the transaction (the Active tenant's `root_principal` is the
-//!   actor, Active at the session's `principal_state_generation`; every failure is `AUZ_DENIED`), and the change is
-//!   then judged as [`AdminRole::TenantAdministrator`]'s.
+//! - **Who may set (SEAM-21 §3.5, SEAM-14 §3.11.1 rule 3, OD-AUZ-30).** The writer decides the role itself and never
+//!   takes it from the request. A NAMESPACE's limits: with no authorization provider the only tenant administrator is
+//!   the tenant's root, so the security-profile route's owner check (`namespace_profile::owner_check`) runs first in
+//!   the transaction (the Active tenant's `root_principal` is the actor, Active at the session's
+//!   `principal_state_generation`; every failure is `AUZ_DENIED`), and the change is then judged as
+//!   [`AdminRole::TenantAdministrator`]'s. A TENANT's limits: only a super administrator, decided on the System rows
+//!   the write locks ("Tenant writes" below), the change judged as [`AdminRole::SuperAdministrator`]'s.
 //! - **Namespace writes (XO ruling R(1), 14 November 2026).** [`put_namespace_limits`] runs as the security-profile
 //!   route does, in ONE transaction: after the owner check the actor's `0x0B` record for the key fingerprint is read (same digest: the
 //!   stored outcome is answered and nothing is written; another digest: `ERR_IDEMPOTENCY_KEY_REUSED`). Absent, the
@@ -35,13 +36,18 @@
 //!      read again FOR UPDATE: the facts handed to the caller's SEAM-14 decision are those locked rows, so a binding
 //!      revoked after the range read is decided on as revoked, and one revoked after the locking read conflicts with
 //!      this commit. Only the decision's `Ok` is a super administrator; a tenant-home principal (its tenant's root
-//!      included) has no system-home `0x04` and is refused before anything else is read.
+//!      included) has no system-home `0x04` and is refused before anything else is read. A failed or partial read of
+//!      those rows (a store failure, the scan bound, a row that does not decode) is never decided on: it answers
+//!      `AUZ_DEPENDENCY_UNAVAILABLE`, or `MD_QUORUM_UNAVAILABLE` on quorum loss (nv-stx7's SEAM-14 ruling D (c)).
 //!   2. The actor's AdminIdempotency `0x0B` record (same digest: the stored outcome, nothing written; another digest:
-//!      `ERR_IDEMPOTENCY_KEY_REUSED`).
-//!   3. The tenant's `0x09` read for update and compared with `If-Match` (`ERR_REVISION_CONFLICT`), the change checked
+//!      `ERR_IDEMPOTENCY_KEY_REUSED`). The record is the actor's own key, so another actor's same Idempotency-Key never
+//!      matches it.
+//!   3. The tenant's TenantRecord `0x01` by its exact key, read for update: absent or not `Active` is
+//!      `ERR_CONCEALED_NOT_FOUND`, as the namespace route answers an unknown or inactive namespace (review M1).
+//!   4. The tenant's `0x09` read for update and compared with `If-Match` (`ERR_REVISION_CONFLICT`), the change checked
 //!      by SEAM-21's `check_scope_patch` (CT-ADM-04's validation, #2317) as the super administrator's, and written at
 //!      the next generation.
-//!   4. The change's T2 administrative audit event appended by [`append_admin_audit`] (its reserve refusal,
+//!   5. The change's T2 administrative audit event appended by [`append_admin_audit`] (its reserve refusal,
 //!      `TEL_AUDIT_RESERVE_FULL`, writes nothing), then the outcome's `0x0B` record naming the event's head seq.
 //!
 //!   All of it commits together or none of it does (SEAM-17 INV-MGT-12).
@@ -58,7 +64,7 @@ use nv_stx_metadata::admin_audit::{T2_PARTITION, is_tenant_limits_admin};
 use nv_stx_metadata::authority::{
     AdminIdempotencyKey, AdminIdempotencyRecord, GuardedTxn as _, IdempotencyRecordKey,
     LimitsConfigKey, MAX_SCAN_READ, MdError, MetadataAuthority, MetadataScope, OutboxPosition,
-    PrincipalKey, ScopePurpose, ScopedRange, TxnOptions,
+    PrincipalKey, ScopePurpose, ScopedRange, TenantRecordKey, TxnOptions,
 };
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::key::AdminScope;
@@ -70,6 +76,7 @@ use nv_stx_metadata::records::role_binding::{
     BindingBody as _, RoleBinding, admin_scope_of as role_binding_scope_of,
     binding_subject::Subject,
 };
+use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
 use nv_stx_types::id::PrincipalId;
 
 use crate::audit_t2::{AdminAuditDraft, append_admin_audit};
@@ -464,6 +471,20 @@ async fn locked_system_facts<T: BucketAdminTxn>(
     })
 }
 
+/// A failed or partial read of the System rows (nv-stx7's ruling D (c)): never an allow and never a deny, but
+/// `MD_QUORUM_UNAVAILABLE` on quorum loss (SEAM-14 §6) and `AUZ_DEPENDENCY_UNAVAILABLE` for anything else (a store
+/// failure, the scan bound, a row that does not decode or sits outside its key).
+fn system_rows_unread(e: MdError) -> MdError {
+    if e.code() == md::MD_QUORUM_UNAVAILABLE {
+        return e;
+    }
+    tracing::warn!(
+        code = %e.code(),
+        "tenant limits: the System rows were not read whole; no decision"
+    );
+    refuse(auz::AUZ_DEPENDENCY_UNAVAILABLE)
+}
+
 async fn stage_put_tenant<T, D, F>(
     txn: &mut T,
     req: &PutScopeLimitsRequest<'_>,
@@ -477,14 +498,20 @@ where
 {
     let scope = req.scope;
     let idem = req.idem;
-    // (1) SEAM-21 INV-ADM-19: the role first, from the locked System rows, never from the request
-    let facts = locked_system_facts(txn, idem.actor).await?;
-    // SEAM-14 INV-AUZ-17: a principal with no system-home 0x04 (a tenant-home one, its tenant's root included) is never
-    // a super administrator, whatever the caller's decision says
+    // (1) SEAM-21 INV-ADM-19: the role first, from the locked System rows, never from the request; a read that failed
+    // or stopped short is never decided on (nv-stx7's ruling D (c))
+    let facts = locked_system_facts(txn, idem.actor)
+        .await
+        .map_err(system_rows_unread)?;
+    // a principal with no system-home 0x04 (a tenant-home one, its tenant's root included) is never a super
+    // administrator, whatever the caller's decision says
     if facts.principal.is_none() {
         tracing::info!("tenant limits: the actor has no system-home principal; refused");
         return Err(refuse(auz::AUZ_DENIED));
     }
+    // SEAM-14 INV-AUZ-16/17/59: decided on the rows this transaction read and LOCKED, the snapshot that commits: only
+    // the actor's own Active, unexpired System-scope bindings grant (trusted time only), its system-home 0x04 must be
+    // Active at the session's generation (else AUZ_POLICY_CHANGED), and a tenant-home principal never passes
     if let Err(code) = super_admin(&facts) {
         tracing::info!(code = %code, "tenant limits: the system decision refused the actor");
         return Err(refuse(code));
@@ -513,7 +540,25 @@ where
             replayed: true,
         });
     }
-    // (3) the document, locked, at the caller's If-Match
+    // (3) review M1: the tenant exists and is Active, its 0x01 by exact key and locked, so a concurrent suspension or
+    // deletion conflicts with this commit; absent or not Active is the namespace route's concealed not-found
+    let tenant = scope
+        .tenant_id()
+        .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+    let t = txn
+        .get_for_update::<TenantRecord>(&TenantRecordKey { tenant })
+        .await?;
+    if !t.as_ref().is_some_and(|t| {
+        t.record.state == TENANT_ACTIVE
+            && t.record.tenant_id.as_slice() == tenant.as_bytes().as_slice()
+    }) {
+        tracing::info!(
+            present = t.is_some(),
+            "tenant limits: the tenant is unknown or not Active; refused"
+        );
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    }
+    // (4) the document, locked, at the caller's If-Match
     let key = target_key(scope)?;
     let current = txn.get_for_update::<LimitsConfigDocument>(&key).await?;
     let stored = current
@@ -549,7 +594,7 @@ where
     // SEAM-03 INV-MD-38: the body's own rules before it is queued
     doc.check()?;
     txn.put_if_revision(&key, &doc, current.map(|v| v.revision))?;
-    // (4) SEAM-18 INV-TEL-02: the change's T2 event commits with it or not at all (SEAM-17 INV-MGT-12)
+    // (5) SEAM-18 INV-TEL-02: the change's T2 event commits with it or not at all (SEAM-17 INV-MGT-12)
     let (draft, audit_event_id) = audit(stored, next)?;
     let at = append_admin_audit(txn, scope, draft).await?;
     // SEAM-20 INV-ERR-24: the outcome's record, inserted if absent in the same transaction
@@ -593,10 +638,13 @@ where
 /// - `ERR_MALFORMED_MESSAGE`: `principal_state_generation` is 0; `ADM_LIMIT_ENCODING_INVALID`: an empty or doubled
 ///   change; both before anything is read.
 /// - `super_admin`'s code (`AUZ_DENIED` for any principal that is not a super administrator, the tenant's root
-///   included; `AUZ_TOKEN_INVALID` for a principal moved since its session; a dependency code) before the document
-///   or the idempotency record is read; `MD_BOUND_EXCEEDED` for a System scope at the scan bound.
+///   included; `AUZ_POLICY_CHANGED` for a principal moved since its session; `AUZ_TIME_UNTRUSTED` for a time-limited
+///   binding with no trusted time; a dependency code) before the document or the idempotency record is read.
+/// - `AUZ_DEPENDENCY_UNAVAILABLE` (or `MD_QUORUM_UNAVAILABLE` on quorum loss) when the System rows were not read whole
+///   (a store failure, the scan bound, a row that does not decode): never decided on.
+/// - `ERR_CONCEALED_NOT_FOUND`: the tenant is unknown or not `Active` (after the decision and the replay check).
 /// - `ERR_IDEMPOTENCY_KEY_REUSED`, `ERR_REVISION_CONFLICT`, SEAM-21 §3.5's refusals, `TEL_AUDIT_RESERVE_FULL`, the
-///   store's failure class, `MD_CONFLICT` (a binding or principal changed after its locking read) or
+///   store's failure class, `MD_CONFLICT` (a binding, principal or tenant changed after its locking read) or
 ///   `MD_AMBIGUOUS_COMMIT`. Every refusal writes nothing.
 pub async fn put_tenant_limits<A, D, F>(
     authority: &A,
