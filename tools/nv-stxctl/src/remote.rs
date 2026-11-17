@@ -179,7 +179,7 @@
 
 mod declarative;
 pub(crate) mod idem;
-mod import_dir;
+pub(crate) mod import_dir;
 pub(crate) mod upload;
 
 pub(crate) mod login;
