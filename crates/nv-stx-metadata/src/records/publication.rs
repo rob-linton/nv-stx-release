@@ -195,8 +195,10 @@ pub struct ObjectHead {
     /// last unversioned DELETE that left this head without a current version, so a late publication of an answered
     /// one-sync PUT is ordered against it (G3 `HeadOlderThan`/`HeadOrderedBefore`). Non-zero only while `current` is
     /// empty; the PUT publication that sets `current` writes 0. 0 (absent: every head an older binary wrote) is no
-    /// stamp. An older binary's [`decode_body`] refuses a stamped head `MD_VALUE_MALFORMED` (R4: an unknown field is
-    /// never stripped); the same head with the field stripped passes its rules.
+    /// stamp. A stamped head's value header requires `md.cleared_at` ([`Self::required_caps`]; the SEAM-03 owner's
+    /// ruling), so an older binary refuses it `MD_UNKNOWN_REQUIRED_CAPABILITY` before its body is decoded; a stamp is
+    /// written only once every cluster member advertises that capability (`NodeMdCapabilities`). The same head with
+    /// the field stripped passes the older rules.
     #[prost(uint64, tag = "10")]
     pub cleared_at_tso: u64,
 }
@@ -548,6 +550,8 @@ impl Body for ObjectVersion {
 
 /// ObjectVersion's `lineage_ref` field number (S3.5 slice 2).
 const LINEAGE_REF_FIELD: u64 = 24;
+/// ObjectHead's `cleared_at_tso` field number (S6.23).
+const CLEARED_AT_TSO_FIELD: u64 = 10;
 
 /// Whether the encoded ObjectVersion `body` carries field 24 `lineage_ref`, found by walking its top-level fields
 /// without decoding them (an inline payload is skipped by its length, never copied). For the value-header rule
@@ -556,6 +560,23 @@ const LINEAGE_REF_FIELD: u64 = 24;
 /// # Errors
 /// `MD_VALUE_MALFORMED` for bytes that are not a sequence of protobuf fields.
 pub fn lineage_field_present(body: &[u8]) -> Result<bool, MdCodecError> {
+    field_present(body, LINEAGE_REF_FIELD, 2)
+}
+
+/// S6.23: whether the encoded ObjectHead `body` carries a non-zero field 10 `cleared_at_tso`, found by walking its
+/// top-level fields as [`lineage_field_present`] does. For the value-header rule
+/// (`binding_settings::check_cleared_at_caps`) on every store write and read, before or without a typed decode.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for bytes that are not a sequence of protobuf fields.
+pub fn cleared_at_field_present(body: &[u8]) -> Result<bool, MdCodecError> {
+    field_present(body, CLEARED_AT_TSO_FIELD, 0)
+}
+
+/// Whether top-level field `field`, of protobuf wire type `wire` (2 length-delimited, 0 varint), is present with a
+/// non-empty value (a length > 0, or a varint != 0: proto3 never encodes a default, so either is the field's presence).
+/// The field under another wire type is not counted (the typed decode refuses it).
+fn field_present(body: &[u8], field: u64, wire: u64) -> Result<bool, MdCodecError> {
     fn varint(b: &[u8], at: &mut usize) -> Result<u64, MdCodecError> {
         let mut v = 0u64;
         for shift in (0..64).step_by(7) {
@@ -574,14 +595,16 @@ pub fn lineage_field_present(body: &[u8]) -> Result<bool, MdCodecError> {
         let key = varint(body, &mut at)?;
         let skip = match key & 7 {
             0 => {
-                varint(body, &mut at)?;
+                if varint(body, &mut at)? != 0 && key == (field << 3) | wire {
+                    found = true;
+                }
                 0
             }
             1 => 8,
             2 => {
                 let n = usize::try_from(varint(body, &mut at)?)
                     .map_err(|_| bad("body does not decode"))?;
-                if key >> 3 == LINEAGE_REF_FIELD && n > 0 {
+                if key == (field << 3) | wire && n > 0 {
                     found = true;
                 }
                 n
@@ -595,6 +618,18 @@ pub fn lineage_field_present(body: &[u8]) -> Result<bool, MdCodecError> {
             .ok_or_else(|| bad("body does not decode"))?;
     }
     Ok(found)
+}
+
+impl ObjectHead {
+    /// S6.23: the SEAM-02 §3.12 capability codes this head's value header must name (INV-MD-39): `md.cleared_at`
+    /// exactly when field 10 `cleared_at_tso` is non-zero, none otherwise (an unstamped head's header is unchanged).
+    pub fn required_caps(&self) -> Vec<u16> {
+        if self.cleared_at_tso == 0 {
+            Vec::new()
+        } else {
+            vec![super::binding_settings::CLEARED_AT_CAP]
+        }
+    }
 }
 
 impl ObjectVersion {

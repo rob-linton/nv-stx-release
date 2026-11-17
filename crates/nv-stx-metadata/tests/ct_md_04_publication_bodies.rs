@@ -1201,23 +1201,31 @@ struct OldObjectHead {
     payload_inline: bool,
 }
 
-impl Body for OldObjectHead {
-    const SCHEMA_ID: u16 = 0x0301;
-    fn check(&self) -> Result<(), MdCodecError> {
-        ObjectHead {
-            current: self.current.clone(),
-            current_kind: self.current_kind,
-            last_version_seq: self.last_version_seq,
-            null_version: self.null_version.clone(),
-            manifest_root: self.manifest_root.clone(),
-            summary: self.summary.clone(),
-            head_revision: self.head_revision,
-            last_commit_id: self.last_commit_id.clone(),
-            payload_inline: self.payload_inline,
-            cleared_at_tso: 0,
-        }
-        .check()
+/// The pre-S6.23 binary's reader of a head body: `decode_body`'s rules (wire decode, R4: one encoding, an unknown field
+/// refused, never stripped; then the body rules) over [`OldObjectHead`]. Not a `Body` impl: it claims no `schema_id`
+/// of its own (md_registry's uniqueness scan).
+fn old_reader(bytes: &[u8]) -> Result<OldObjectHead, MdCodecError> {
+    let old = OldObjectHead::decode(bytes)
+        .map_err(|_| MdCodecError::ValueMalformed("body does not decode"))?;
+    if old.encode_to_vec() != bytes {
+        return Err(MdCodecError::ValueMalformed(
+            "body is not in canonical form",
+        ));
     }
+    ObjectHead {
+        current: old.current.clone(),
+        current_kind: old.current_kind,
+        last_version_seq: old.last_version_seq,
+        null_version: old.null_version.clone(),
+        manifest_root: old.manifest_root.clone(),
+        summary: old.summary.clone(),
+        head_revision: old.head_revision,
+        last_commit_id: old.last_commit_id.clone(),
+        payload_inline: old.payload_inline,
+        cleared_at_tso: 0,
+    }
+    .check()?;
+    Ok(old)
 }
 
 /// An emptied head (an unversioned DELETE's) carrying `stamp`.
@@ -1240,20 +1248,35 @@ fn emptied(stamp: u64) -> ObjectHead {
 ///   (`encode_body`) and at the reader (`decode_body` of its raw wire bytes); stamp 0 on it stays valid.
 /// - Old readers: the stamped emptied head's bytes with field 10 stripped decode under the pre-S6.23 shape and pass its
 ///   rules, and LIST (`list::visible`) skips the head, as it skips every emptied head. The unstripped bytes are refused
-///   `MD_VALUE_MALFORMED` by that older reader (R4: an unknown field is never stripped): a stamped head is unreadable
-///   to a binary from before this field, never misread.
+///   at the body level by that older reader (R4: an unknown field is never stripped); at the value level the stamped
+///   head's header requires `md.cleared_at`, so the older binary answers `MD_UNKNOWN_REQUIRED_CAPABILITY` before it
+///   decodes the body (CP-019 `s623_cleared_at_capability_exactly_when_stamped_on_write_and_read`): a stamped head is
+///   unreadable to a binary from before this field, never misread.
+/// - The capability: a stamp requires `md.cleared_at` (0x0006), a zero stamp requires nothing; the field walker the
+///   store's header rule uses finds exactly the non-zero stamp.
 #[test]
 fn s623_cleared_at_tso_only_on_an_emptied_head_and_old_readers() {
+    use nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP;
+    use nv_stx_metadata::records::publication::cleared_at_field_present;
     let stamped = emptied((1_793_664_000_000 << 18) | 5);
     let bytes = encode_body(&stamped).unwrap();
     assert_eq!(decode_body::<ObjectHead>(&bytes).unwrap(), stamped);
     assert!(encode_body(&emptied(0)).is_ok());
+    assert_eq!(stamped.required_caps(), vec![CLEARED_AT_CAP]);
+    assert!(emptied(0).required_caps().is_empty());
+    assert!(head_object().required_caps().is_empty());
+    assert!(cleared_at_field_present(&bytes).unwrap());
+    assert!(!cleared_at_field_present(&encode_body(&emptied(0)).unwrap()).unwrap());
+    assert!(!cleared_at_field_present(&encode_body(&head_object()).unwrap()).unwrap());
     // DENY: a current version with a stamp, both ways
     let bad = ObjectHead {
         cleared_at_tso: 7,
         ..head_object()
     };
-    assert!(matches!(encode_body(&bad), Err(MdCodecError::ValueMalformed(_))));
+    assert!(matches!(
+        encode_body(&bad),
+        Err(MdCodecError::ValueMalformed(_))
+    ));
     assert!(matches!(
         decode_body::<ObjectHead>(&bad.encode_to_vec()),
         Err(MdCodecError::ValueMalformed(_))
@@ -1271,14 +1294,16 @@ fn s623_cleared_at_tso_only_on_an_emptied_head_and_old_readers() {
         .unwrap();
     let mut stripped = bytes.clone();
     stripped.drain(at..at + field_10.len());
-    let old: OldObjectHead = decode_body(&stripped).unwrap();
+    let old = old_reader(&stripped).unwrap();
     assert!(old.current.is_empty() && old.summary.is_none());
     let as_today: ObjectHead = decode_body(&stripped).unwrap();
     assert_eq!(as_today.cleared_at_tso, 0);
     assert_eq!(nv_stx_metadata::list::visible(&as_today).unwrap(), None);
     assert_eq!(nv_stx_metadata::list::visible(&stamped).unwrap(), None);
     assert!(matches!(
-        decode_body::<OldObjectHead>(&bytes),
+        old_reader(&bytes),
         Err(MdCodecError::ValueMalformed(_))
     ));
+    // PRESERVE: the older reader still reads an unstamped head (a gate-closed DELETE's)
+    assert!(old_reader(&encode_body(&emptied(0)).unwrap()).is_ok());
 }

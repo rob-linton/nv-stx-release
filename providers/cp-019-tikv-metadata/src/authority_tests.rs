@@ -1625,6 +1625,153 @@ fn s623_c1_member_lease_acquire_and_renew_are_revision_cas_bound_to_a_generation
     assert!(member_lease_apply(&other, before.as_deref(), acquire(A)).is_err());
 }
 
+/// S6.23 (the SEAM-03 owner's md.cleared_at gate): `caps_row_apply`, the NodeMdCapabilities `0x23` half of an acquire
+/// and of a rejoin (both transactions put its bytes beside the lease row they write, and commit them together; a
+/// renewal never calls it). ALLOW: A's acquire writes A's row at generation 1, revision 1, listing this binary's
+/// KNOWN_CAPS (md.cleared_at included) with the transaction's TSO; B's acquire after a restart rewrites it at
+/// generation 2, revision 2; the rejoin over a fenced row writes it at the rejoin's new generation; the gate then
+/// counts the node at its current lease. DENY: a lease answer that wrote nothing (Conflict, Fenced) writes no row; a
+/// stored row that does not decode is refused, never overwritten; after a downgraded binary's acquire (a lease write
+/// with no capabilities row) the stored row is stale and the gate does not count the node (m4).
+#[test]
+fn s623_caps_row_is_written_with_each_acquire_and_rejoin_at_its_generation() {
+    use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
+    use nv_stx_metadata::records::member_lease::{acquire_step, member_lease_key, rejoin_step};
+    use nv_stx_metadata::records::node_md_capabilities::{
+        decode_node_md_capabilities, node_md_capabilities_key,
+    };
+    const NODE: [u8; 16] = [0x4E; 16];
+    const A: [u8; 16] = [0xA1; 16];
+    const B: [u8; 16] = [0xB2; 16];
+    let lkey = member_lease_key(&NODE).unwrap();
+    let ckey = node_md_capabilities_key(&NODE).unwrap();
+    let (mut lease, mut caps): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
+    // one acquire or rejoin transaction: the lease decision, then the capabilities row beside it
+    let txn = |lease: &mut Option<Vec<u8>>,
+               caps: &mut Option<Vec<u8>>,
+               rejoin: bool,
+               who: [u8; 16],
+               tso: u64| {
+        let (cas, value) = member_lease_apply(&lkey, lease.as_deref(), |s| {
+            if rejoin {
+                rejoin_step(s, &NODE, &who, 20_000, 5_000)
+            } else {
+                acquire_step(s, &NODE, &who, 20_000, 5_000)
+            }
+        })
+        .unwrap();
+        let w = caps_row_apply(&cas, caps.as_deref(), KNOWN_CAPS, tso).unwrap();
+        if let Some(v) = value {
+            *lease = Some(v);
+            let (k, v) = w.clone().expect("a lease write carries its caps row");
+            assert_eq!(k, ckey);
+            *caps = Some(v);
+        } else {
+            assert!(w.is_none(), "no lease write, no caps row");
+        }
+        cas
+    };
+    let read = |caps: &Option<Vec<u8>>| {
+        decode_node_md_capabilities(&ckey, caps.as_deref().unwrap()).unwrap()
+    };
+    let known: Vec<u32> = KNOWN_CAPS.iter().map(|c| u32::from(*c)).collect();
+    // ALLOW: A's acquire
+    txn(&mut lease, &mut caps, false, A, 100);
+    let (row, rev) = read(&caps);
+    assert_eq!(
+        (
+            row.instance.as_slice(),
+            row.generation,
+            rev,
+            row.written_tso
+        ),
+        (A.as_slice(), 1, 1, 100)
+    );
+    assert_eq!(row.caps, known);
+    assert!(row.lists(CLEARED_AT_CAP));
+    // ALLOW: B's acquire after a restart: the next generation, the next revision
+    txn(&mut lease, &mut caps, false, B, 200);
+    let (row, rev) = read(&caps);
+    assert_eq!(
+        (row.instance.as_slice(), row.generation, rev),
+        (B.as_slice(), 2, 2)
+    );
+    // DENY: a fenced row: the acquire writes neither row
+    let (mut fenced, lrev) = decode_member_lease(&lkey, lease.as_deref().unwrap()).unwrap();
+    fenced.fenced_at_generation = 2;
+    lease = Some(encode_member_lease(&lkey, &fenced, lrev + 1).unwrap());
+    let before = caps.clone();
+    assert_eq!(
+        txn(&mut lease, &mut caps, false, A, 300),
+        MemberLeaseCas::Fenced
+    );
+    assert_eq!(caps, before);
+    // ALLOW: the rejoin over the fence writes the row at the rejoin's generation
+    txn(&mut lease, &mut caps, true, A, 400);
+    let (row, rev) = read(&caps);
+    assert_eq!(
+        (
+            row.instance.as_slice(),
+            row.generation,
+            rev,
+            row.written_tso
+        ),
+        (A.as_slice(), 3, 3, 400)
+    );
+    // the gate counts the node at its current lease
+    let current = decode_member_lease(&lkey, lease.as_deref().unwrap())
+        .unwrap()
+        .0;
+    let record = ClusterMembership {
+        cluster_epoch: 2,
+        protocol_floor: 1,
+        created_on_empty: false,
+        members: vec![Member {
+            node: NODE.to_vec(),
+            state: MemberState::Joining as i32,
+            instance_generation: 3,
+            protocol: 1,
+            fenced_at_generation: 0,
+        }],
+    };
+    let gate = capability_gate_of(
+        Some((&record, 5)),
+        &[(Some(current.clone()), Some(row.clone()))],
+        CLEARED_AT_CAP,
+    );
+    assert_eq!((gate.all_capable, gate.since_tso), (true, 400));
+    // DENY (m4): a downgraded binary's acquire bumps the lease generation and writes no caps row: stale, not capable
+    let MemberLeaseCas::Written {
+        row: downgraded, ..
+    } = member_lease_apply(&lkey, lease.as_deref(), |s| {
+        acquire_step(s, &NODE, &B, 20_000, 5_000)
+    })
+    .unwrap()
+    .0
+    else {
+        panic!("the downgraded acquire")
+    };
+    assert!(
+        !capability_gate_of(
+            Some((&record, 5)),
+            &[(Some(downgraded), Some(row))],
+            CLEARED_AT_CAP
+        )
+        .all_capable
+    );
+    // DENY: a stored row that does not decode is refused, never overwritten
+    let written = MemberLeaseCas::Written {
+        row: current,
+        revision: 9,
+        took_over: false,
+    };
+    assert!(caps_row_apply(&written, Some(b"junk".as_slice()), KNOWN_CAPS, 1).is_err());
+    assert_eq!(
+        caps_row_apply(&MemberLeaseCas::Conflict, None, KNOWN_CAPS, 1).unwrap(),
+        None
+    );
+}
+
 /// S6.23 M2/M8: `cluster_membership_apply` over an in-memory record, the pure half of `put_cluster_membership`
 /// (the transaction around it only reads the key, puts the bytes and commits). ALLOW: X creates the record from the
 /// seed (its own entry Joining, Y Declared-seeded); Y joins at the next revision; a node outside the seed adds itself.
@@ -2554,6 +2701,96 @@ fn s35_lineage_capability_exactly_when_field_24_on_write_and_read() {
     }
     // the broker implements md.lineage: it is a known capability, so a derived version is never refused as unknown
     assert!(KNOWN_CAPS.contains(&LINEAGE_CAP));
+}
+
+/// S6.23 (SEAM-03 INV-MD-39; the SEAM-03 owner's ruling, the md.lineage pattern): on the store path an ObjectHead's
+/// header requires `md.cleared_at` (SEAM-02 §3.12 0x0006) exactly when its body carries a non-zero field 10
+/// `cleared_at_tso`. ALLOW: the stamp sets the capability (`Record::required_caps`) and a zero stamp does not; both are
+/// written and read back. DENY: a stamped head whose header lacks the capability, and the capability on an unstamped
+/// head, are refused `MD_VALUE_MALFORMED` on write and on read. An older reader (known caps without 0x0006) answers a
+/// stamped head `MD_UNKNOWN_REQUIRED_CAPABILITY`, never `MD_VALUE_MALFORMED`, and still reads an unstamped one.
+#[test]
+fn s623_cleared_at_capability_exactly_when_stamped_on_write_and_read() {
+    let a = scope(1, 2);
+    let key = ObjectHeadKey {
+        bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(b"photos/1.jpg").unwrap(),
+    }
+    .encode(&a)
+    .unwrap();
+    let unstamped = ObjectHead {
+        current: Vec::new(),
+        current_kind: 0,
+        last_version_seq: 1,
+        null_version: Vec::new(),
+        manifest_root: None,
+        summary: None,
+        head_revision: 1,
+        last_commit_id: vec![0x33; 16],
+        payload_inline: false,
+        cleared_at_tso: 0,
+    };
+    let stamped = ObjectHead {
+        cleared_at_tso: (1_793_664_000_000 << 18) | 3,
+        ..unstamped.clone()
+    };
+    let stored = |h: &ObjectHead, caps: Vec<u16>| {
+        let header = ValueHeader {
+            required_caps: caps,
+            record_revision: 1,
+            ..header_of::<ObjectHead>(&a).unwrap()
+        };
+        let mut body = Vec::new();
+        h.encode_body(&mut body).unwrap();
+        let (kh, _) = validate_key(&key).unwrap();
+        (
+            check_caps_rule(&header, &body),
+            encode_value(&kh, &header, &body).unwrap(),
+        )
+    };
+    // ALLOW: the stamp sets the capability, a zero stamp does not
+    assert!(Record::required_caps(&unstamped).is_empty());
+    assert_eq!(Record::required_caps(&stamped), vec![CLEARED_AT_CAP]);
+    for h in [&unstamped, &stamped] {
+        let (write, bytes) = stored(h, Record::required_caps(h));
+        write.unwrap();
+        assert_eq!(
+            decode_record::<ObjectHead>(&key, &bytes).unwrap().record,
+            *h
+        );
+    }
+    // DENY: a stamped head without md.cleared_at (or under another capability only), md.cleared_at on an unstamped one
+    for (h, caps) in [
+        (&stamped, vec![]),
+        (&stamped, vec![LINEAGE_CAP]),
+        (&unstamped, vec![CLEARED_AT_CAP]),
+    ] {
+        let (write, bytes) = stored(h, caps.clone());
+        assert_eq!(
+            code(&write.unwrap_err()),
+            md::MD_VALUE_MALFORMED,
+            "write {caps:?}"
+        );
+        assert_eq!(
+            code(&decode_record::<ObjectHead>(&key, &bytes).unwrap_err()),
+            md::MD_VALUE_MALFORMED,
+            "read {caps:?}"
+        );
+    }
+    // an older reader: its known caps lack 0x0006, so a stamped head is unknown-required, never malformed
+    let old_caps = [BINDING_SETTINGS_CAP, LINEAGE_CAP];
+    let (kh, _) = validate_key(&key).unwrap();
+    let (_, stamped_bytes) = stored(&stamped, vec![CLEARED_AT_CAP]);
+    assert_eq!(
+        code(&MdError::from(
+            decode_value(&kh, &stamped_bytes, &old_caps).unwrap_err()
+        )),
+        md::MD_UNKNOWN_REQUIRED_CAPABILITY
+    );
+    let (_, unstamped_bytes) = stored(&unstamped, vec![]);
+    decode_value(&kh, &unstamped_bytes, &old_caps).unwrap();
+    assert!(KNOWN_CAPS.contains(&CLEARED_AT_CAP));
+    assert!(KNOWN_CAPS.windows(2).all(|w| w[0] < w[1]), "ascending");
 }
 
 /// (S3.5 key-on M2, SEAM-03 OD-MD-06) A `Guard::PolicyGuards` declared before the lock request puts its keys in that

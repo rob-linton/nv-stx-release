@@ -2427,7 +2427,26 @@ macro_rules! publication_record {
     };
 }
 
-publication_record!(ObjectHead, ObjectHeadKey, FAMILY_OBJECT_HEAD);
+impl Record for ObjectHead {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_OBJECT_HEAD;
+    const SCHEMA_ID: u16 = <ObjectHead as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = bodies::SCHEMA_VERSION;
+    type Key = ObjectHeadKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, bodies::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn required_caps(&self) -> Vec<u16> {
+        // SEAM-03 INV-MD-39: S6.23, md.cleared_at travels with a non-zero field 10, so a reader that predates the stamp
+        // refuses the head naming the capability it lacks; an unstamped head's header is unchanged
+        ObjectHead::required_caps(self)
+    }
+}
 impl Record for ObjectVersion {
     const DOMAIN: DomainClass = DomainClass::Namespace;
     const FAMILY: u8 = FAMILY_OBJECT_VERSION;

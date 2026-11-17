@@ -81,7 +81,8 @@ use nv_stx_metadata::key::{DomainClass, KeyHeader, read_header};
 use nv_stx_metadata::records::admin_audit::{AdminAuditBatch, AdminAuditEvent};
 use nv_stx_metadata::records::audit_batch::AuditBatchBody;
 use nv_stx_metadata::records::binding_settings::{
-    BINDING_SETTINGS_CAP, LINEAGE_CAP, check_caps, check_lineage_caps,
+    BINDING_SETTINGS_CAP, CLEARED_AT_CAP, LINEAGE_CAP, check_caps, check_cleared_at_caps,
+    check_lineage_caps,
 };
 use nv_stx_metadata::records::cluster_membership::{
     ClusterMembership, MemberState, check_own_change, check_release, cluster_membership_key,
@@ -93,6 +94,10 @@ use nv_stx_metadata::records::member_lease::{
     LeaseStep, MemberLease, decode_member_lease, encode_member_lease, member_lease_key,
 };
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
+use nv_stx_metadata::records::node_md_capabilities::{
+    CapabilityGate, NodeMdCapabilities, capability_gate_of, decode_node_md_capabilities,
+    encode_node_md_capabilities, node_md_capabilities_key,
+};
 use nv_stx_metadata::records::node_window::NodeWindow;
 use nv_stx_metadata::records::outbox::OutboxEvent;
 use nv_stx_metadata::records::plugin_binding::{PLUGIN_BINDING_SCHEMA_ID, PluginBinding};
@@ -100,8 +105,8 @@ use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, S3CredentialById,
 };
 use nv_stx_metadata::records::publication::{
-    EntryKind, ObjectHead, ObjectVersion, PublicVersionKind, decode_object_head,
-    lineage_field_present,
+    EntryKind, ObjectHead, ObjectVersion, PublicVersionKind, cleared_at_field_present,
+    decode_object_head, lineage_field_present,
 };
 use nv_stx_metadata::scope_gate::{ScopeGate, refuse_grant_scope};
 use nv_stx_metadata::value::{
@@ -1148,6 +1153,18 @@ fn check_caps_rule(header: &ValueHeader, body: &[u8]) -> Result<(), MdError> {
         None
     };
     check_lineage_caps(&header.required_caps, has_lineage)?;
+    // SEAM-03 INV-MD-39: S6.23, md.cleared_at exactly when an ObjectHead carries a non-zero field 10, found the same
+    // way; both mismatches refuse the record (a stamped head never stored without the capability an older reader
+    // must refuse it by)
+    let has_stamp = if header.family == FAMILY_OBJECT_HEAD
+        && header.schema_id
+            == <ObjectHead as nv_stx_metadata::records::publication::Body>::SCHEMA_ID
+    {
+        Some(cleared_at_field_present(body)?)
+    } else {
+        None
+    };
+    check_cleared_at_caps(&header.required_caps, has_stamp)?;
     Ok(())
 }
 
@@ -1636,9 +1653,10 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
 }
 
 /// The SEAM-02 §3.12 capabilities this broker implements, so the only `required_caps` codes a record it reads may
-/// name (§3.5; INV-MD-39): `md.binding-settings` (C2). A record requiring any other code is unreadable here, never
-/// stripped or downgraded.
-pub const KNOWN_CAPS: &[u16] = &[BINDING_SETTINGS_CAP, LINEAGE_CAP];
+/// name (§3.5; INV-MD-39): `md.binding-settings` (C2), `md.lineage` (S3.5) and `md.cleared_at` (S6.23). A record
+/// requiring any other code is unreadable here, never stripped or downgraded. Ascending: it is also the set this
+/// binary advertises in its `NodeMdCapabilities` row.
+pub const KNOWN_CAPS: &[u16] = &[BINDING_SETTINGS_CAP, LINEAGE_CAP, CLEARED_AT_CAP];
 
 /// q90 Q3: one NodeWindow scan page (`TikvAuthority::bed_node_windows`; S6.23 J1b, DeleteBucket's window scan).
 pub const NODE_WINDOW_PAGE: u32 = 256;
@@ -1841,6 +1859,43 @@ pub(crate) fn member_lease_apply(
         LeaseStep::Conflict => Ok((MemberLeaseCas::Conflict, None)),
         LeaseStep::Fenced => Ok((MemberLeaseCas::Fenced, None)),
     }
+}
+
+/// One row to put: its key and its value bytes.
+pub(crate) type KeyValue = (Vec<u8>, Vec<u8>);
+
+/// (S6.23, the SEAM-03 owner's md.cleared_at gate): the pure half of the NodeMdCapabilities `0x23` write a MemberLease
+/// acquire or rejoin makes in its own transaction: when `cas` wrote a lease row, the node's capabilities row at that
+/// row's `(instance, generation)`, `caps` this binary's supported set ([`KNOWN_CAPS`]) and `written_tso` the
+/// transaction's start TSO, at the stored row's revision + 1 (1 when absent). The stored row is decoded first (one that
+/// does not decode is refused, never overwritten blindly). Answers the `(key, value)` to put, or `None` when the lease
+/// answer wrote nothing (a renewal never calls it).
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a stored or new row the codec refuses; `MD_KEY_MALFORMED` for a bad node.
+pub(crate) fn caps_row_apply(
+    cas: &MemberLeaseCas,
+    stored: Option<&[u8]>,
+    caps: &[u16],
+    written_tso: u64,
+) -> Result<Option<KeyValue>, MdError> {
+    let MemberLeaseCas::Written { row, .. } = cas else {
+        return Ok(None);
+    };
+    let node: [u8; 16] = row.node.as_slice().try_into().map_err(|_| malformed())?;
+    let key = node_md_capabilities_key(&node)?;
+    let revision = match stored {
+        None => 1,
+        Some(v) => decode_node_md_capabilities(&key, v)?
+            .1
+            .checked_add(1)
+            .ok_or_else(malformed)?,
+    };
+    let body = nv_stx_metadata::records::node_md_capabilities::row_for(row, caps, written_tso)?;
+    let value = encode_node_md_capabilities(&key, &body, revision)?;
+    // SEAM-03 INV-MD-05: a writer never stores what the reader refuses
+    decode_node_md_capabilities(&key, &value)?;
+    Ok(Some((key, value)))
 }
 
 /// (S6.23 M6a): one member's activity as a release observer reads it ([`TikvAuthority::member_activity`]):
@@ -2638,7 +2693,8 @@ impl TikvAuthority {
         renew_ms: u32,
     ) -> Result<MemberLeaseCas, MdError> {
         let n = *node.as_bytes();
-        self.member_lease_cas(node, move |stored| {
+        // S6.23: an acquire advertises this binary's capabilities (NodeMdCapabilities) in its own transaction
+        self.member_lease_cas(node, true, move |stored| {
             nv_stx_metadata::records::member_lease::acquire_step(
                 stored, &n, &instance, ttl_ms, renew_ms,
             )
@@ -2660,7 +2716,8 @@ impl TikvAuthority {
         generation: u64,
         expected: Option<u64>,
     ) -> Result<MemberLeaseCas, MdError> {
-        self.member_lease_cas(node, move |stored| {
+        // a renewal never writes the capabilities row
+        self.member_lease_cas(node, false, move |stored| {
             nv_stx_metadata::records::member_lease::renew_step(
                 stored, &instance, generation, expected,
             )
@@ -2669,13 +2726,17 @@ impl TikvAuthority {
     }
 
     /// The transaction of [`Self::acquire_member_lease`] and [`Self::renew_member_lease`]: read the row,
-    /// [`member_lease_apply`] `decide`, write and commit (or roll back with nothing written).
+    /// [`member_lease_apply`] `decide`, write and commit (or roll back with nothing written). S6.23: with `advertise`
+    /// (an acquire or a rejoin, never a renewal) a written lease row is accompanied, in the same transaction, by the
+    /// node's NodeMdCapabilities row at its new `(instance, generation)` ([`caps_row_apply`]).
     async fn member_lease_cas(
         &self,
         node: nv_stx_types::id::NodeId,
+        advertise: bool,
         decide: impl FnOnce(Option<(&MemberLease, u64)>) -> Result<LeaseStep, MdCodecError>,
     ) -> Result<MemberLeaseCas, MdError> {
         let key = member_lease_key(node.as_bytes())?;
+        let caps_key = node_md_capabilities_key(node.as_bytes())?;
         let active = self.gc_enter()?;
         let mut txn = self
             .client
@@ -2703,7 +2764,33 @@ impl TikvAuthority {
             let _ = txn.rollback().await;
             return Ok(answer);
         };
+        // S6.23 (the SEAM-03 owner's md.cleared_at gate): the capabilities row commits with the lease row or not at all
+        let caps = if advertise {
+            let stored_caps = match txn.get(caps_key).await {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(map_client_error(&e, None));
+                }
+            };
+            let tso = txn.start_timestamp().version();
+            match caps_row_apply(&answer, stored_caps.as_deref(), KNOWN_CAPS, tso) {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
         if let Err(e) = txn.put(key, value).await {
+            let _ = txn.rollback().await;
+            return Err(map_client_error(&e, None));
+        }
+        if let Some((k, v)) = caps
+            && let Err(e) = txn.put(k, v).await
+        {
             let _ = txn.rollback().await;
             return Err(map_client_error(&e, None));
         }
@@ -2753,6 +2840,40 @@ impl TikvAuthority {
         let (_, mut snap) = self.snapshot_at(None).await?;
         let rows = crate::infra_audit_read::read_infra(&mut snap, INFRA_AUDIT_PARTITION).await?;
         crate::membership_audit::last_release(node.as_bytes(), &rows)
+    }
+
+    /// (S6.23, the SEAM-03 owner's md.cleared_at gate): whether every cluster member advertises capability `cap`, read
+    /// at ONE fresh snapshot: the ClusterMembership `0x22` record (none: not capable) and, for each member, its
+    /// MemberLease `0x21` and NodeMdCapabilities `0x23` rows, decided by [`capability_gate_of`] (a member counts only
+    /// with a row at its current lease's `(instance, generation)` listing `cap`; a Removed member is ignored; a Fenced
+    /// one is judged by its last generation). A read only.
+    ///
+    /// # Errors
+    /// A row that does not decode (the caller then treats the gate as closed); the metadata store's.
+    pub async fn md_capability_gate(&self, cap: u16) -> Result<CapabilityGate, MdError> {
+        let rkey = cluster_membership_key()?;
+        let (_, mut snap) = self.snapshot_at(None).await?;
+        let Some(v) = PolicySnapshot::get(&mut snap, rkey.clone()).await? else {
+            return Ok(CapabilityGate::not_capable(0));
+        };
+        let (record, revision) = decode_cluster_membership(&rkey, &v)?;
+        let mut rows: Vec<(Option<MemberLease>, Option<NodeMdCapabilities>)> =
+            Vec::with_capacity(record.members.len());
+        for m in &record.members {
+            let node: [u8; 16] = m.node.as_slice().try_into().map_err(|_| malformed())?;
+            let lkey = member_lease_key(&node)?;
+            let ckey = node_md_capabilities_key(&node)?;
+            let lease = match PolicySnapshot::get(&mut snap, lkey.clone()).await? {
+                None => None,
+                Some(v) => Some(decode_member_lease(&lkey, &v)?.0),
+            };
+            let caps = match PolicySnapshot::get(&mut snap, ckey.clone()).await? {
+                None => None,
+                Some(v) => Some(decode_node_md_capabilities(&ckey, &v)?.0),
+            };
+            rows.push((lease, caps));
+        }
+        Ok(capability_gate_of(Some((&record, revision)), &rows, cap))
     }
 
     /// (S6.23 M4, the joiner's Active check): the MemberLease `0x21` rows of `nodes`, in order, read at one
@@ -3034,7 +3155,8 @@ impl TikvAuthority {
         if !fenced {
             return Ok(MemberLeaseCas::Fenced);
         }
-        self.member_lease_cas(node, move |stored| {
+        // S6.23: a rejoin is an acquire at a new generation: it advertises too
+        self.member_lease_cas(node, true, move |stored| {
             nv_stx_metadata::records::member_lease::rejoin_step(
                 stored, &n, &instance, ttl_ms, renew_ms,
             )
@@ -3081,8 +3203,9 @@ impl TikvAuthority {
         if let Some(a) = &active {
             a.started(start);
         }
-        let mut read = Vec::with_capacity(3);
-        for k in [&rkey, &lkey, &hkey] {
+        let ckey = node_md_capabilities_key(&n)?;
+        let mut read = Vec::with_capacity(4);
+        for k in [&rkey, &lkey, &hkey, &ckey] {
             match txn.get_for_update(k.clone()).await {
                 Ok(v) => read.push(v),
                 Err(e) => {
@@ -3092,7 +3215,8 @@ impl TikvAuthority {
             }
         }
         let mut read = read.into_iter();
-        let (r, l, head) = (
+        let (r, l, head, stored_caps) = (
+            read.next().flatten(),
             read.next().flatten(),
             read.next().flatten(),
             read.next().flatten(),
@@ -3116,7 +3240,7 @@ impl TikvAuthority {
             if u64::try_from(rows.len()).map_err(|_| malformed())? + 1 != next_seq {
                 return Err(conflict());
             }
-            rejoin_final_apply(
+            let (cas, seq, mut writes) = rejoin_final_apply(
                 (&rkey, r.as_deref()),
                 (&lkey, l.as_deref()),
                 &rows,
@@ -3129,7 +3253,15 @@ impl TikvAuthority {
                     counts,
                     ids,
                 },
-            )
+            )?;
+            // S6.23 (the SEAM-03 owner's md.cleared_at gate): a rejoin that writes its lease row advertises this
+            // binary's capabilities at the new generation in the same transaction
+            if !writes.is_empty()
+                && let Some(w) = caps_row_apply(&cas, stored_caps.as_deref(), KNOWN_CAPS, start)?
+            {
+                writes.push(w);
+            }
+            Ok((cas, seq, writes))
         }
         .await;
         let (cas, seq, writes) = match locked {
