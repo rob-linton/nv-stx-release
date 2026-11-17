@@ -689,7 +689,9 @@ fn lb_launch_retries_a_refusal_and_owes_a_launch_with_no_result() {
 // handle is `ns_metrics::tests::Lb`, the scripted in-process lb those tests use (no socket, no sleep): it answers
 // `Hello` with its script's token and each `NamespaceMetricsQuery` with packed reports, and counts its dials.
 
-use crate::mgmt::ns_metrics::tests::{Lb as ScriptedLb, Script, ns};
+// the scripted lb is named through its module, never imported under another name: `Lb` is an ids::mint issuer marker
+// and check-layers (INV-WS-40) refuses any rename of it
+use crate::mgmt::ns_metrics::tests::{self as scripted, Script, ns};
 use crate::mgmt::ns_metrics::{NamespaceMetricStore, NsExposition, NsMetricsSource};
 
 /// The token the launch request carried (the one the launcher drew), read back from the request's unit-environment
@@ -722,7 +724,7 @@ fn uncached(scc: &Arc<SupervisorLbScc>) -> NamespaceMetricStore {
 /// SCC handle then renders namespace A's exposition.
 #[test]
 fn lb_token_handoff_a_launched_lb_fills_the_namespace_metric_store() {
-    let (lb, scc) = ScriptedLb::new(Script::good(9));
+    let (lb, scc) = scripted::Lb::new(Script::good(9));
     let c = card_on(tmp(), Arc::clone(&scc), Ok(A), Ok(()), Ok((Some(A), 1)));
     journal_records(&c.journal, &[lrec(ActivationState::Active, A, 1)]);
     assert_eq!(c.launcher.start(), AtStart::Launch(Launched::Held));
@@ -748,7 +750,7 @@ fn lb_token_handoff_a_launched_lb_fills_the_namespace_metric_store() {
 #[test]
 fn lb_token_handoff_a_wrong_or_missing_token_is_refused_and_the_store_stays_empty() {
     // wrong: another instance's token answers the launched lb's handle
-    let (lb, scc) = ScriptedLb::new(Script::good(9));
+    let (lb, scc) = scripted::Lb::new(Script::good(9));
     let c = card_on(tmp(), Arc::clone(&scc), Ok(A), Ok(()), Ok((Some(A), 1)));
     journal_records(&c.journal, &[lrec(ActivationState::Active, A, 1)]);
     assert_eq!(c.launcher.start(), AtStart::Launch(Launched::Held));
@@ -763,7 +765,7 @@ fn lb_token_handoff_a_wrong_or_missing_token_is_refused_and_the_store_stays_empt
     assert!(lb.dials.load(Ordering::SeqCst) >= 1);
     // wrong, at an agent restart: the copy's token T, the running lb answering another token: no adoption
     let t = InstanceToken::generate().unwrap();
-    let (lb, scc) = ScriptedLb::new(Script::good(9));
+    let (lb, scc) = scripted::Lb::new(Script::good(9));
     lb.script.lock().unwrap().token = other;
     let c = card_on(tmp(), Arc::clone(&scc), Ok(A), Ok(()), Ok((Some(A), 1)));
     journal_records(&c.journal, &[lrec(ActivationState::Active, A, 1)]);
@@ -774,7 +776,7 @@ fn lb_token_handoff_a_wrong_or_missing_token_is_refused_and_the_store_stays_empt
     assert_eq!(lb.dials.load(Ordering::SeqCst), 1, "one proof Hello");
     assert_ne!(wire32(&launch_token(&c.requests())), wire32(&t));
     // missing: no launch yet
-    let (lb, scc) = ScriptedLb::new(Script::good(9));
+    let (lb, scc) = scripted::Lb::new(Script::good(9));
     assert!(!scc.holds_launch());
     assert_eq!(uncached(&scc).exposition(&ns(1)), None);
     assert_eq!(
@@ -822,7 +824,7 @@ fn lb_token_handoff_a_wrong_or_missing_token_is_refused_and_the_store_stays_empt
 fn lb_token_handoff_the_token_never_appears_in_debug_or_errors() {
     const T: [u8; 32] = [0xA7; 32];
     const OTHER: [u8; 32] = [0x5C; 32];
-    let (lb, scc) = ScriptedLb::new(Script::good(9));
+    let (lb, scc) = scripted::Lb::new(Script::good(9));
     lb.script.lock().unwrap().token = OTHER;
     let c = card_on(tmp(), Arc::clone(&scc), Ok(A), Ok(()), Ok((Some(A), 1)));
     scc.hold(InstanceToken::from_wire(&T).unwrap());
