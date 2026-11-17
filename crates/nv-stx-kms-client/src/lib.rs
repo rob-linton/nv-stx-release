@@ -243,6 +243,33 @@ impl KeyProviderHandle {
         }
     }
 
+    /// (S4.12b part (b), nv-stx7's R1') [`Self::unwrap_deks`] and the revocation sequence the unwrap ran under
+    /// ([`provider::KmsProvider::unwrap_deks_observed`]).
+    ///
+    /// # Errors
+    /// As [`Self::issue_dek_batch`].
+    pub fn unwrap_deks_observed(
+        &self,
+        domain: nv_stx_kms_proto::keyref::KeyDomain,
+        items: &[pool::UnwrapRequest],
+        trace_context: [u8; nv_stx_kms_proto::messages::TRACE_CONTEXT_LEN],
+    ) -> Result<(Vec<pool::Unwrapped>, u64), session::ClientError> {
+        match self {
+            Self::Absent => Err(session::ClientError::Key(KeyError::NotConfigured)),
+            Self::Present(p) => p.unwrap_deks_observed(domain, items, trace_context),
+        }
+    }
+
+    /// (S4.12b part (b), nv-stx7's R1') Read only: `scope`'s session's highest revocation sequence, `None` with no open
+    /// session or an [`Self::Absent`] handle ([`provider::KmsProvider::revocation_seq`]). Opens nothing.
+    #[must_use]
+    pub fn revocation_seq(&self, scope: &nv_stx_types::scope::NamespaceScope) -> Option<u64> {
+        match self {
+            Self::Absent => None,
+            Self::Present(p) => p.revocation_seq(scope),
+        }
+    }
+
     /// Move record envelopes to version `to` of their key (SEAM-15 §3.13 `RewrapEnvelopes`; S4.3): one new WRAPPED_DEK
     /// value, or the item's refusal, per envelope, in order. No DEK reaches this process.
     ///

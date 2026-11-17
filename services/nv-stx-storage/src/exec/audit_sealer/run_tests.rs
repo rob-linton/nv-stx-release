@@ -177,6 +177,67 @@ pub(crate) fn bucket() -> BucketId {
     tid(BUCKET)
 }
 
+/// (S4.12b part (b)) A live view of `base`'s storage instance (admitted now), with namespace `scope` Active at `base`'s
+/// values and `buckets` in it: the view the kernel's scrub mints read in these tests.
+fn scrub_live(
+    base: &RequestContext,
+    scope: NamespaceScope,
+    buckets: &[BucketContext],
+) -> (LocalService, crate::exec::bench_replay::RecoveryLive) {
+    let local = LocalService {
+        issuer: base.issuer(),
+        admission: *base.admission(),
+    };
+    let live = crate::exec::bench_replay::RecoveryLive {
+        local,
+        admission: Some(local.admission),
+        scope,
+        namespace: Some(nv_stx_kernel::authority::LiveNamespace {
+            profile: *base.profile(),
+            policy_generation: base.policy_generation(),
+            storage_format: base.storage_format(),
+            namespace_epoch: base.fencing().namespace_epoch,
+        }),
+        buckets: buckets.iter().map(|b| (b.bucket, b.clone())).collect(),
+    };
+    (local, live)
+}
+
+/// (S4.12b part (b)) The kernel's scrub-open context (`mint_scrub_open_context`, operation SCRUB_OPEN) for `bucket` in
+/// namespace `scope`, from [`scrub_live`] over `base`'s storage instance.
+pub(crate) fn scrub_open_ctx_of(
+    base: &RequestContext,
+    scope: NamespaceScope,
+    bucket: &BucketContext,
+) -> Arc<RequestContext> {
+    let (local, live) = scrub_live(base, scope, core::slice::from_ref(bucket));
+    nv_stx_kernel::authority::mint_scrub_open_context(
+        &live,
+        &local,
+        scope,
+        tid(0x12),
+        bucket.bucket,
+        tid(0x5D),
+        Deadline::after(Instant::now(), Duration::from_secs(30)),
+    )
+    .expect("the kernel mints the scrub-open context")
+}
+
+/// (S4.12b part (b)) The kernel's plain scrub context (`mint_scrub_context`, operation PARITY_SCRUB, no bucket) for
+/// `base`'s namespace.
+pub(crate) fn parity_scrub_ctx_of(base: &RequestContext) -> Arc<RequestContext> {
+    let (local, live) = scrub_live(base, *base.scope(), &[]);
+    nv_stx_kernel::authority::mint_scrub_context(
+        &live,
+        &local,
+        *base.scope(),
+        tid(0x12),
+        tid(0x5C),
+        Deadline::after(Instant::now(), Duration::from_secs(30)),
+    )
+    .expect("the kernel mints the scrub context")
+}
+
 /// The audit event at `order` of partition `p`, as `emit_all` would have written it.
 fn event(p: u16, order: u64) -> (OutboxEventKey, OutboxEvent) {
     let id = OutboxEventId::from_bytes([u8::try_from(order % 250).unwrap() + 1; 16]).unwrap();

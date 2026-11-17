@@ -44,6 +44,10 @@ use nv_stx_object_io::pipeline::reclaim::{
 use nv_stx_object_io::pipeline::repair::{
     Marked, RepairQueue, Repaired, mark_under_protected, repair_copy, repair_member,
 };
+use nv_stx_object_io::pipeline::scrub_open::{
+    MintedOpen, SCRUB_OPENS_PER_PASS, ScrubOpen, ScrubOpenBudget, ScrubOpenMint,
+};
+use nv_stx_object_io::pipeline::seal::RecordOpener;
 use nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{CommitId, CommitKind};
@@ -241,6 +245,9 @@ pub(crate) struct ReclaimRun {
     pub(crate) unrecoverable: usize,
     /// S3.4 (SEAM-21 F7): expired quota reservations released (an abandoned PUT's bytes no longer counted).
     pub(crate) quota_released: usize,
+    /// S4.12b part (b): lost data members of sealed stripes the scrub could not verify this pass (its budget or hold, the
+    /// mint, a KMS refusal, a moved revocation sequence): not offered, not in `scrub_bad`, retried next pass.
+    pub(crate) scrub_unverifiable: usize,
 }
 
 /// The namespaces CP-017's consumer and sweep visit, and the staging leases of the requests in flight.
@@ -289,6 +296,33 @@ pub(crate) struct Reclaimer {
     /// S1.19 B5-11: the torn tails the start scans found ([`Reclaimer::note_torn`]), each waiting for a pass that holds
     /// its namespace's RECLAIM scope ([`Reclaimer::seal_torn`]).
     torn: Mutex<Vec<TornTail>>,
+    /// S4.12b part (b): the GET engine's record opener (CP-011's; [`Reclaimer::set_record_opener`]); with the scrub mint,
+    /// the scrub verifies and offers a sealed stripe's lost data member. Without it such a member is found, not offered.
+    opener: std::sync::OnceLock<Arc<dyn RecordOpener>>,
+    /// S4.12b part (b): passes run since start (nv-stx7's R2 counts "the next full pass" by it).
+    passes: core::sync::atomic::AtomicU64,
+    /// S4.12b part (b) (nv-stx7's R2): each namespace whose scrub opens a busy KMS answer stopped, with the pass and the
+    /// monotonic time of the stop: not opened again until a later full pass at least [`Reclaimer::open_hold`] on.
+    open_holds: Mutex<HashMap<NamespaceKey, (u64, Instant)>>,
+    /// S4.12b part (b): [`SCRUB_OPEN_HOLD`] (tests shorten it).
+    open_hold: Mutex<Duration>,
+}
+
+/// S4.12b part (b) (nv-stx7's R2): after a `RATE_LIMITED` or `UNAVAILABLE` answer to a scrub's unwrap, the namespace's
+/// scrub opens wait for the next full pass and at least this long.
+pub(crate) const SCRUB_OPEN_HOLD: Duration = Duration::from_secs(60);
+
+/// S4.12b part (b): one namespace's per-stripe scrub-open mint, over the host's [`ScrubMint`] (the kernel's
+/// `mint_scrub_open_context`); never a noted request context (nv-stx's (b)).
+struct NamespaceOpenMint<'a> {
+    mint: &'a dyn ScrubMint,
+    scope: nv_stx_types::scope::NamespaceScope,
+}
+
+impl ScrubOpenMint for NamespaceOpenMint<'_> {
+    fn mint(&self, bucket: nv_stx_types::id::BucketId) -> MintedOpen<'_, Arc<RequestContext>> {
+        self.mint.mint_open(self.scope, bucket)
+    }
 }
 
 /// S1.19 B5-11 (SEAM-04 §3.19 step 3): a torn tail the start's scan found in `segment` of `allocation` at `offset`, of
@@ -334,6 +368,18 @@ pub(crate) trait ScrubMint: Send + Sync {
     /// The kernel's scrub context for `scope` and a fresh capability; `None` when the view is not read or the kernel
     /// refuses the mint (logged by the port).
     fn mint(&self, scope: nv_stx_types::scope::NamespaceScope) -> ScrubMinted<'_>;
+    /// S4.12b part (b) (SEAM-14/SEAM-15 owner nv-stx7's conditions 1-3): the kernel's scrub-open context for `bucket` of
+    /// `scope` (`nv_stx_kernel::authority::mint_scrub_open_context`), minted now from a live view read now, with a fresh
+    /// request ID and a bounded deadline, for one stripe's open. `None` (the default) when there is none: no sealed
+    /// member is opened, and it stays unverifiable.
+    fn mint_open(
+        &self,
+        scope: nv_stx_types::scope::NamespaceScope,
+        bucket: nv_stx_types::id::BucketId,
+    ) -> MintedOpen<'_, Arc<RequestContext>> {
+        let _ = (scope, bucket);
+        Box::pin(async { None })
+    }
 }
 
 fn mint() -> Result<CommitId, NvStxError> {
@@ -365,6 +411,63 @@ impl Reclaimer {
             scrub_cursor: Mutex::new(HashMap::new()),
             scrub_mint: std::sync::OnceLock::new(),
             torn: Mutex::new(Vec::new()),
+            opener: std::sync::OnceLock::new(),
+            passes: core::sync::atomic::AtomicU64::new(0),
+            open_holds: Mutex::new(HashMap::new()),
+            open_hold: Mutex::new(SCRUB_OPEN_HOLD),
+        }
+    }
+
+    /// S4.12b part (b): the record opener the scrub verifies a sealed stripe's lost data member with (the GET engine's,
+    /// CP-011's). Set once; whether this call set it.
+    pub(crate) fn set_record_opener(&self, opener: Arc<dyn RecordOpener>) -> bool {
+        self.opener.set(opener).is_ok()
+    }
+
+    /// The hold after a busy KMS answer ([`SCRUB_OPEN_HOLD`]; tests shorten it).
+    #[cfg(test)]
+    pub(crate) fn set_open_hold(&self, hold: Duration) {
+        *self
+            .open_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hold;
+    }
+
+    fn open_hold(&self) -> Duration {
+        *self
+            .open_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// S4.12b part (b) (nv-stx7's R2): namespace `ns`'s scrub-open budget for pass `pass`: held (no open) until a later
+    /// full pass at least [`Self::open_hold`] after a busy KMS answer, else [`SCRUB_OPENS_PER_PASS`] opens.
+    fn open_budget(&self, ns: &NamespaceKey, pass: u64) -> ScrubOpenBudget {
+        let mut holds = self
+            .open_holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&(held_pass, at)) = holds.get(ns) {
+            if pass <= held_pass || at.elapsed() < self.open_hold() {
+                return ScrubOpenBudget::held();
+            }
+            holds.remove(ns);
+        }
+        ScrubOpenBudget::new(SCRUB_OPENS_PER_PASS)
+    }
+
+    /// S4.12b part (b) (nv-stx7's R2): records the end of namespace `ns`'s pass `pass` over `budget`: a busy answer
+    /// holds the namespace from now.
+    fn close_budget(&self, ns: NamespaceKey, pass: u64, budget: &ScrubOpenBudget) {
+        if budget.busy_answered() {
+            tracing::warn!(
+                held_s = self.open_hold().as_secs(),
+                "exec: a busy KMS answer stopped a namespace's scrub opens; they wait for a later pass"
+            );
+            self.open_holds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(ns, (pass, Instant::now()));
         }
     }
 
@@ -648,6 +751,11 @@ impl Reclaimer {
         let Some(now) = self.clock.unix_ms() else {
             return ReclaimRun::default();
         };
+        // S4.12b part (b) (nv-stx7's R2): this pass's number
+        let pass = self
+            .passes
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel)
+            .saturating_add(1);
         let spaces = match self.inner.lock() {
             Ok(inner) => inner.namespaces.values().cloned().collect::<Vec<_>>(),
             Err(_) => return ReclaimRun::default(),
@@ -866,6 +974,23 @@ impl Reclaimer {
             let reads: Vec<Arc<StoreScope>> =
                 pairs.iter().map(|(r, _)| Arc::new(r.clone())).collect();
             let origin = Arc::new(ctx.clone());
+            // S4.12b part (b) (XO MAJOR): with the engine's opener and the kernel's scrub mint, a sealed stripe's lost data
+            // member is verified by one open under the kernel's scrub-open context, minted per stripe (never this noted
+            // context, nv-stx7's condition 2), within this namespace's budget for the pass (condition 6, R2)
+            let budget = (self.opener.get().is_some() && self.scrub_mint.get().is_some())
+                .then(|| self.open_budget(&ns, pass));
+            let open_mint = self.scrub_mint.get().map(|m| NamespaceOpenMint {
+                mint: &**m,
+                scope: *ctx.scope(),
+            });
+            let open = match (self.opener.get(), &open_mint, &budget) {
+                (Some(opener), Some(mint), Some(budget)) => Some(ScrubOpen {
+                    opener: Arc::clone(opener),
+                    mint,
+                    budget,
+                }),
+                _ => None,
+            };
             for (read, rc) in pairs {
                 let scope = MetadataScope::for_maintenance(&ctx, deadline());
                 // S4.3 slice 2: compaction only under a scope the kernel minted with the relocation ops
@@ -920,6 +1045,7 @@ impl Reclaimer {
                             &t.key,
                             t.stripe,
                             self.descriptor_auth.get().map(|a| &**a),
+                            open.as_ref(),
                         )
                         .await
                         {
@@ -991,6 +1117,12 @@ impl Reclaimer {
                     }
                 }
             }
+            // S4.12b part (b): the namespace's unverifiable members, and (R2) its hold after a busy KMS answer
+            drop(open);
+            if let Some(budget) = &budget {
+                run.scrub_unverifiable += budget.unverifiable();
+                self.close_budget(ns, pass, budget);
+            }
         }
         if run != ReclaimRun::default() {
             tracing::info!(
@@ -1002,6 +1134,8 @@ impl Reclaimer {
                 compact_deferred = run.compact_deferred,
                 under_protected = run.under_protected,
                 unrecoverable = run.unrecoverable,
+                scrub_bad = run.scrub_bad,
+                scrub_unverifiable = run.scrub_unverifiable,
                 "exec: reclaim pass"
             );
         }
