@@ -221,6 +221,11 @@ pub(crate) struct CommittedEvent {
     /// principal whose PUT, COPY or Complete published it); `None` when the version row is absent or names no valid
     /// principal. A derived output in a bucket with folders is decided for it.
     pub(crate) invoker: Option<nv_stx_types::id::PrincipalId>,
+    /// (S3.9 slice 2) The version's place in its key's version order: the version row's `version_seq`, else the
+    /// event's (>= 1); 0 when neither names one.
+    pub(crate) version_seq: u64,
+    /// (S3.9 slice 2) The version row's `PublicVersionKind` (1 null, 2 versioned); 0 when the row is absent.
+    pub(crate) version_kind: u32,
 }
 
 /// What one delivery came to.
@@ -1881,6 +1886,14 @@ async fn read_page<T: GuardedTxn + Send>(
                 .ok()
                 .and_then(|p| nv_stx_types::id::PrincipalId::from_bytes(p).ok())
         });
+        // S3.9 slice 2: the version's place in its key's version order and its public kind, from the row the
+        // publication wrote (the event's own sequence when the row is absent; kind then unknown)
+        let (version_seq, version_kind) = version.as_ref().map_or((c.version_seq, 0), |v| {
+            (
+                v.record.version_seq,
+                u32::try_from(v.record.public_version).unwrap_or(0),
+            )
+        });
         let (content_type, user_metadata) = version.map_or_else(Default::default, |v| {
             (
                 v.record.content_type,
@@ -1907,6 +1920,8 @@ async fn read_page<T: GuardedTxn + Send>(
                     binding,
                     namespace,
                     invoker,
+                    version_seq,
+                    version_kind,
                 },
             )),
         ));
@@ -2228,6 +2243,8 @@ impl WorkerDeliver {
             size: ev.size,
             content_type: &ev.content_type,
             user_metadata: &md,
+            version_seq: ev.version_seq,
+            version_kind: ev.version_kind,
         };
         // S4.23 slice 1b: under the bucket's own binding, its worker launched with the binding's settings (`{}` for a
         // configless one); a bucket with no records keeps the port's own key

@@ -139,6 +139,8 @@ fn s423_a_worker_is_launched_with_its_bindings_settings_and_only_serves_them() {
         size: 1,
         content_type: b"",
         user_metadata: &[],
+        version_seq: 1,
+        version_kind: 1,
     };
     let a = BindingConfigOffer {
         settings_json: br#"{"key_prefix":"in/"}"#.to_vec(),

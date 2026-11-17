@@ -183,6 +183,13 @@ pub struct CommittedInput {
     /// Job handle or its lease names no output grant. The broker fills it from the lease; a caller's value is dropped.
     #[prost(bytes = "vec", tag = "8")]
     pub output_grant: Vec<u8>,
+    /// S3.9 slice 2: the source version's place in its key's version order (`ObjectVersion.version_seq`, >= 1), or
+    /// 0 when unknown.
+    #[prost(uint64, tag = "9")]
+    pub version_seq: u64,
+    /// S3.9 slice 2: the source version's `PublicVersionKind` (1 null, 2 versioned), or 0 when unknown.
+    #[prost(uint32, tag = "10")]
+    pub version_kind: u32,
 }
 
 /// What an `object.pre-publish` gate sees of the exact candidate; no body handle.

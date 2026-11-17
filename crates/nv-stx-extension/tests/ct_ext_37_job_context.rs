@@ -83,6 +83,8 @@ fn committed(key: &str) -> bp::CommittedInput {
         source_handle: Vec::new(),
         job_handle: Vec::new(),
         output_grant: Vec::new(),
+        version_seq: 0,
+        version_kind: 0,
     }
 }
 

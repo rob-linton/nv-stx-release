@@ -183,6 +183,9 @@ fn an_event_is_redelivered_until_taken_and_the_cursor_moves_only_past_delivered_
             namespace: *c.scope().namespace.as_bytes(),
             // (S4.7) no version row in the double: no invoking principal
             invoker: None,
+            // (S3.9 slice 2) no version row: the event's own sequence, kind unknown
+            version_seq: 1,
+            version_kind: 0,
         }
     );
     // the next pass (no new PUT), once k2's `ext.job` backoff (at most 1.2 s) is due: k2 again, now taken; k1 is
@@ -2583,6 +2586,9 @@ mod s32_output_port {
             namespace: [0x41; 16],
             // (S4.7) no version row in the double: no invoking principal
             invoker: None,
+            // (S3.9 slice 2) the second version of a versioned key
+            version_seq: 2,
+            version_kind: 2,
         }
     }
 
@@ -2930,11 +2936,13 @@ mod s32_output_port {
     /// (`an_output_is_published_under_the_jobs_lease_and_its_job_succeeds`).
     /// - ALLOW: with `derived.create` granted and the port's grant live, the output is the canonical summary byte for
     ///   byte (written here by hand from the CP-008 summary format, not computed by the plugin), at
-    ///   `.nvstx-derived/cp-008/k1.summary.json` with `application/json`, and the grant's record is read at begin and
-    ///   at finish.
+    ///   `.nvstx-derived/cp-008/k1/v2.summary.json` with `application/json`, and the grant's record is read at begin
+    ///   and at finish. (Slice 2) the older version 1 (null), delivered after version 2, gets its own key
+    ///   `…/k1/v1.summary.json` and its own members: out-of-order delivery never overwrites the newer summary.
     /// - DENY (SEAM-16 INV-EXT-14): the same worker without `derived.create` is refused at `begin_output`
     ///   (`EXT_CAPABILITY_DENIED`), answers an author error and stages nothing; with no output grant on the port the
-    ///   worker is named none and stages nothing, and no grant is read.
+    ///   worker is named none and stages nothing, and no grant is read. (Slice 2) an event naming no committed version
+    ///   (`version_seq` 0) is an author error that stages nothing.
     ///
     /// Local development launch, never isolation evidence (SEAM-16 §3.21).
     #[cfg(feature = "data-path")]
@@ -2944,12 +2952,17 @@ mod s32_output_port {
             crate::exec::tests::put_admit_gate::build_plugin("cp-008-derived-output", "s3-9-cp008");
         let ev = event(4096);
         let bucket_text = String::from_utf8(hex(bucket().as_bytes())).unwrap();
-        let expected = format!(
-            "{{\"bucket\":\"{bucket_text}\",\"content_type\":\"\",\"format\":\"cp-008.summary.v1\",\"key\":\"k1\",\"size\":4096}}"
-        );
+        let expected = |kind: &str, seq: u64| {
+            format!(
+                "{{\"bucket\":\"{bucket_text}\",\"content_type\":\"\",\"format\":\"cp-008.summary.v2\",\"key\":\"k1\",\"size\":4096,\"version_kind\":\"{kind}\",\"version_seq\":{seq}}}"
+            )
+        };
         let mut grant = live(1);
         grant.release_digest = digest.to_vec();
-        let run = |tag: &str, capabilities: Vec<String>, output: Option<OutputPort>| {
+        let run = |tag: &str,
+                   ev: &CommittedEvent,
+                   capabilities: Vec<String>,
+                   output: Option<OutputPort>| {
             let scratch = std::env::temp_dir()
                 .join(format!("nvstx-storage-s3-9-{}-{tag}", std::process::id()));
             let _ = std::fs::remove_dir_all(&scratch);
@@ -2971,31 +2984,53 @@ mod s32_output_port {
             let got = WorkerDeliver::new(s.observe, digest)
                 .unwrap()
                 .with_output(output)
-                .deliver_job(&ev, &feed);
+                .deliver_job(ev, &feed);
             let _ = std::fs::remove_dir_all(&scratch);
             (got, feed.reads())
         };
-        // ALLOW
-        let ((d, o, out), reads) = run(
-            "allow",
-            vec!["derived.create".into()],
-            Some(terms(128 * 1024)),
-        );
+        let allowed = || vec!["derived.create".to_owned()];
+        // ALLOW: version 2 (versioned)
+        let ((d, o, out), reads) = run("allow", &ev, allowed(), Some(terms(128 * 1024)));
         assert_eq!((d, o), (Delivery::Delivered, ACK));
-        let out = out.expect("the summary is staged");
-        assert_eq!(out.key, b".nvstx-derived/cp-008/k1.summary.json");
-        assert_eq!(out.content_type, b"application/json");
-        assert_eq!(String::from_utf8(out.body).unwrap(), expected);
+        let v2 = out.expect("the summary is staged");
+        assert_eq!(v2.key, b".nvstx-derived/cp-008/k1/v2.summary.json");
+        assert_eq!(v2.content_type, b"application/json");
+        assert_eq!(
+            String::from_utf8(v2.body).unwrap(),
+            expected("versioned", 2)
+        );
         assert_eq!(reads, 2, "read at begin and once more at finish");
+        // ALLOW: the older version 1 (null) delivered after it gets its own key and members
+        let older = CommittedEvent {
+            version_seq: 1,
+            version_kind: 1,
+            ..event(4096)
+        };
+        let ((d, o, out), _) = run("older", &older, allowed(), Some(terms(128 * 1024)));
+        assert_eq!((d, o), (Delivery::Delivered, ACK));
+        let v1 = out.expect("the older version's summary is staged");
+        assert_eq!(v1.key, b".nvstx-derived/cp-008/k1/v1.summary.json");
+        assert_ne!(v1.key, v2.key, "out of order never overwrites");
+        assert_eq!(String::from_utf8(v1.body).unwrap(), expected("null", 1));
         // DENY: no derived.create, so begin_output is refused and nothing is staged
-        let ((d, o, out), reads) = run("nocap", Vec::new(), Some(terms(128 * 1024)));
+        let ((d, o, out), reads) = run("nocap", &ev, Vec::new(), Some(terms(128 * 1024)));
         assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
         assert!(out.is_none(), "no capability: no output");
         assert_eq!(reads, 0, "refused before the grant is read");
         // DENY: no output grant on the port, so the worker is named none
-        let ((d, o, out), reads) = run("nogrant", vec!["derived.create".into()], None);
+        let ((d, o, out), reads) = run("nogrant", &ev, allowed(), None);
         assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
         assert!(out.is_none(), "no grant: no output");
+        assert_eq!(reads, 0);
+        // DENY: an event naming no committed version has no per-version key
+        let unknown = CommittedEvent {
+            version_seq: 0,
+            version_kind: 0,
+            ..event(4096)
+        };
+        let ((d, o, out), reads) = run("nover", &unknown, allowed(), Some(terms(128 * 1024)));
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "no version: no output");
         assert_eq!(reads, 0);
     }
 }

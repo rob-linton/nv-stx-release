@@ -173,6 +173,10 @@ pub struct ObservedObject<'a> {
     pub content_type: &'a [u8],
     /// `x-amz-meta-*` (name without the prefix, value), ascending by name.
     pub user_metadata: &'a [(&'a [u8], &'a [u8])],
+    /// (S3.9 slice 2) The version's place in its key's version order (`ObjectVersion.version_seq`, >= 1); 0: unknown.
+    pub version_seq: u64,
+    /// (S3.9 slice 2) The version's `PublicVersionKind` (1 null, 2 versioned); 0: unknown.
+    pub version_kind: u32,
 }
 
 /// A running worker process with its checked session.
@@ -906,6 +910,8 @@ fn committed_input(
         source_handle: Vec::new(),
         job_handle: Vec::new(),
         output_grant: Vec::new(),
+        version_seq: object.version_seq,
+        version_kind: object.version_kind,
     })
 }
 
