@@ -176,9 +176,9 @@ fn no_env(_: &str) -> Option<OsString> {
     None
 }
 
-/// ALLOW: at `--authority cluster` the racks verbs and the password login parse to remote commands. DENY: the racks
-/// verbs at node authority, and every other verb at cluster authority (the key-pair login included), are refused
-/// before any connection.
+/// ALLOW: at `--authority cluster` the racks verbs, the password login and `api call` of a cluster row parse to remote
+/// commands. DENY: the racks verbs at node authority, and every other verb at cluster authority (the key-pair login
+/// and `logout` included), are refused before any connection.
 #[test]
 fn the_racks_verbs_are_served_only_at_cluster_authority() {
     let cluster = |w: &[&str]| {
@@ -196,6 +196,9 @@ fn the_racks_verbs_are_served_only_at_cluster_authority() {
             "--password-file",
             "/var/tmp/nv-stxctl-example.secret",
         ],
+        // S4.21 cluster logout: `auth.sessions.delete_current` is served at node and cluster authority
+        &["logout"],
+        &["api", "call", "namespaces.observability.racks.read", NS],
     ] {
         assert!(
             matches!(cluster(w), Ok(Invocation::Remote(_))),
@@ -212,8 +215,6 @@ fn the_racks_verbs_are_served_only_at_cluster_authority() {
     }
     for w in [
         &["health", "show"][..],
-        &["logout"],
-        &["api", "call", "namespaces.observability.racks.read", NS],
         &["login", "--subject", "s", "--key-file", "/k"],
     ] {
         let e = cluster(w).err().unwrap();
@@ -221,6 +222,158 @@ fn the_racks_verbs_are_served_only_at_cluster_authority() {
             e.starts_with("authority cluster is not supported by this nv-stxctl build"),
             "{w:?}: {e}"
         );
+    }
+}
+
+/// S4.21 `api call` at the authority of its registry row (SEAM-17 INV-MGT-03), decided before any connection.
+/// - DENY: a node-only row at `--authority cluster` and a cluster-only row at node authority (a cluster-only row with a
+///   body and `If-Match` too); the `auth.*` rows at cluster authority as at node authority (`login` and `logout`'s, a
+///   token is never printed), `auth.sessions.create` included although its row is served at both.
+/// - ALLOW, paired on the same rows' kinds: a cluster-only row at cluster authority, a node-only row at node authority.
+#[test]
+fn api_call_is_served_only_at_the_authority_of_its_row() {
+    const TN: &str = "tn_00000000000000000000000001";
+    let at = |authority: &str, w: &[&str]| {
+        let mut v = node_argv(&["--authority", authority]);
+        v.extend_from_slice(&["api", "call"]);
+        v.extend_from_slice(w);
+        profile::parse(&v, &no_env)
+    };
+    // DENY: the other authority's row
+    let e = at("cluster", &["system.upgrades.list"]).err().unwrap();
+    assert!(
+        e.contains(
+            "system.upgrades.list is a node-authority route, not served at --authority cluster"
+        ),
+        "{e}"
+    );
+    for w in [
+        &["tenants.usage.get", TN][..],
+        &[
+            "namespaces.limits.update",
+            NS,
+            "--file",
+            "/l.json",
+            "--if-match",
+            "1",
+        ],
+    ] {
+        let e = at("node", w).err().unwrap();
+        assert!(
+            e.contains("is a cluster-authority route (agent.mgmt.cluster)"),
+            "{w:?}: {e}"
+        );
+    }
+    // DENY: the session rows stay `login` and `logout`'s at cluster authority
+    for w in [
+        &["auth.sessions.create", "--file", "/l.json"][..],
+        &["auth.sessions.delete_current"],
+    ] {
+        let e = at("cluster", w).err().unwrap();
+        assert!(e.contains("is `login` and `logout`'s"), "{w:?}: {e}");
+    }
+    // ALLOW: each row at its own authority
+    let Ok(Invocation::Remote(r)) = at("cluster", &["tenants.usage.get", TN]) else {
+        panic!("tenants.usage.get at cluster authority");
+    };
+    let Command::Call(c) = &r.command else {
+        panic!("{:?}", r.command);
+    };
+    assert_eq!(c.path, format!("/v1/tenants/{TN}/usage"));
+    assert!(matches!(
+        at("node", &["system.upgrades.list"]),
+        Ok(Invocation::Remote(_))
+    ));
+}
+
+/// S4.21 ALLOW, end to end over the pinned TLS fixture at cluster authority: `api call` of a cluster row sends the
+/// row's method and path, with the token file's bearer in the Authorization header only (never in the request line),
+/// and prints the 200 body (exit 0). DENY, paired: the server's 403 problem exits by its kind, never 0.
+#[test]
+fn api_call_of_a_cluster_row_runs_over_tls() {
+    const TN: &str = "tn_00000000000000000000000001";
+    const USAGE: &str = r#"{"tenant_id":"tn_00000000000000000000000001"}"#;
+    const FORBIDDEN: &str = "{\"type\":\"urn:nv-stx:problem:permission_denied\",\"title\":\"Forbidden\",\
+\"status\":403,\"code\":\"permission_denied\",\"detail_code\":\"AUZ_DENIED\",\"detail\":\"Denied.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+    let words = ["api", "call", "tenants.usage.get", TN];
+    let (code, out, err, head) = run_racks(&words, "json", json_response(200, USAGE));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, USAGE, "json is the body unchanged");
+    let line = head.lines().next().unwrap();
+    assert_eq!(line, format!("GET /v1/tenants/{TN}/usage HTTP/1.1"));
+    assert!(!line.contains(TOKEN), "a credential in the URL: {line}");
+    assert!(head.contains(&format!("Authorization: Bearer {TOKEN}\r\n")));
+    assert_eq!(
+        head.matches(TOKEN).count(),
+        1,
+        "the token only in Authorization: {head}"
+    );
+    let (code, out, err, head) = run_racks(&words, "json", json_response(403, FORBIDDEN));
+    assert!(!head.is_empty(), "the request reached the pinned server");
+    assert_eq!(
+        code,
+        crate::remote::problem_exit(FORBIDDEN.as_bytes()),
+        "{err}"
+    );
+    assert_ne!(code, 0);
+    assert!(out.contains(FORBIDDEN), "the problem prints: {out}");
+}
+
+/// S4.2 (XO ruling A, 17 November 2026): the CP-019 broker verbs follow the racks verbs. ALLOW: `search`, `index list`
+/// and `bucket versions` parse to remote commands at `--authority cluster`. DENY: at node authority each is refused as a
+/// cluster-authority route before any connection.
+#[test]
+fn the_broker_verbs_are_served_only_at_cluster_authority() {
+    let tn = nv_stx_types::id::TenantId::from_bytes([0x11; 16])
+        .unwrap()
+        .to_text();
+    let bk = nv_stx_types::id::BucketId::from_bytes([0x42; 16])
+        .unwrap()
+        .to_text();
+    let (tn, bk) = (tn.as_str(), bk.as_str());
+    let verbs: [&[&str]; 3] = [
+        &[
+            "search",
+            "--tenant",
+            tn,
+            "--namespace",
+            NS,
+            "--bucket",
+            "photos",
+        ],
+        &[
+            "index",
+            "list",
+            "--tenant",
+            tn,
+            "--namespace",
+            NS,
+            "--bucket-id",
+            bk,
+        ],
+        &[
+            "bucket",
+            "versions",
+            "--tenant",
+            tn,
+            "--namespace",
+            NS,
+            "--bucket-id",
+            bk,
+        ],
+    ];
+    for w in verbs {
+        let mut v = node_argv(&["--authority", "cluster"]);
+        v.extend_from_slice(w);
+        let parsed = profile::parse(&v, &no_env);
+        assert!(
+            matches!(parsed, Ok(Invocation::Remote(_))),
+            "{w:?}: {:?}",
+            parsed.err()
+        );
+        let e = profile::parse(&node_argv(w), &no_env).err().unwrap();
+        assert!(e.contains("is a cluster-authority route"), "{w:?}: {e}");
     }
 }
 
@@ -387,6 +540,32 @@ fn run_racks(words: &[&str], output: &str, response: Vec<u8>) -> (u8, String, St
         String::from_utf8(err).unwrap(),
         head,
     )
+}
+
+/// S4.21 cluster logout, end to end over the pinned TLS fixture at cluster authority. ALLOW: `logout` sends one `DELETE
+/// /v1/auth/sessions/current` with the token file's bearer in the Authorization header only (never in the request
+/// line), and the `204` exits 0. DENY, paired: a `503` problem (the session may still be live) exits non-zero and says
+/// the session was not ended. The other `auth.*` rows stay refused at cluster authority
+/// (`api_call_is_served_only_at_the_authority_of_its_row`).
+#[test]
+fn logout_at_cluster_authority_runs_over_tls() {
+    const UNAVAILABLE: &str = "{\"type\":\"urn:nv-stx:problem:unavailable\",\"title\":\"Service Unavailable\",\
+\"status\":503,\"code\":\"unavailable\",\"detail_code\":\"AUZ_DEPENDENCY_UNAVAILABLE\",\"detail\":\"Unavailable.\",\
+\"request_id\":\"rq_00000000000000000000000001\"}";
+    let (code, _, err, head) = run_racks(
+        &["logout"],
+        "table",
+        b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_vec(),
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("logged out; session ended"), "{err}");
+    let line = head.lines().next().unwrap();
+    assert_eq!(line, "DELETE /v1/auth/sessions/current HTTP/1.1");
+    assert!(!line.contains(TOKEN), "a credential in the URL: {line}");
+    assert!(head.contains(&format!("Authorization: Bearer {TOKEN}\r\n")));
+    let (code, _, err, _) = run_racks(&["logout"], "table", json_response(503, UNAVAILABLE));
+    assert_ne!(code, 0, "{err}");
+    assert!(err.contains("did not end the session"), "{err}");
 }
 
 /// ALLOW: over the pinned connection the snapshot is one GET of the namespace's path with the token in the

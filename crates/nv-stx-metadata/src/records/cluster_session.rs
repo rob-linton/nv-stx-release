@@ -47,6 +47,8 @@ pub const STATE_ACTIVE: u32 = 1;
 pub const STATE_REVOKED: u32 = 2;
 /// Session state `expired`.
 pub const STATE_EXPIRED: u32 = 3;
+/// `revoke_reason` Logout (SEAM-14 §3.7 `RevokeReason::Logout`): the only reason the cluster logout writes (S4.21).
+pub const REVOKE_LOGOUT: u32 = 1;
 /// Principal state `Active` (SEAM-14 §3.3 principal.v1).
 pub const PRINCIPAL_ACTIVE: u32 = 1;
 /// Principal state `Suspended`.
