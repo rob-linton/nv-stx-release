@@ -2897,6 +2897,121 @@ fn the_node_capabilities_reentry_is_the_local_views() {
     assert_eq!(v["integrations"], serde_json::json!([]));
 }
 
+/// S4.28 slice 1 (SEAM-26 §3.12, §3.26): node `/capabilities` `integrations[]`. DENY: with no installation record of
+/// the DTS adapter the list is `[]` even while its supervisor reports a session and a report is kept (nothing is
+/// fabricated). ALLOW: with its active `0x8032` record, a session up and a fresh report, the one entry shows every facet
+/// with its source, observation time and freshness, decoded by the strict SEAM-17 type; it is not effective (not
+/// admitted, not qualified). Two reads give the same body: reading calls nothing.
+#[test]
+fn the_node_capabilities_show_the_installed_dts_integration() {
+    use super::super::providers::{IntegrationContext, ProviderState, ProviderStatus};
+    use nv_stx_config::installation_record::{
+        self as irec, DesiredState, InstallationRecord, InstallationState, Instance,
+    };
+    use nv_stx_mgmt_api::node::{IntegrationEntry, capabilities_path};
+    use nv_stx_platform::status::{FamilyObservation, Observation, ObservationReport};
+    let d = tmp("nodecaps-nvi06");
+    let (h, j) = packages_host(&d.0, 49, None);
+    let ctx = Arc::new(IntegrationContext::default());
+    let h = Arc::new(h.with_nvi06(
+        ProviderStatus::fixed(ProviderState::Running),
+        Arc::clone(&ctx),
+    ));
+    claim(&h, "admin");
+    let bearer = format!("Bearer {}", login(&h, "admin"));
+    let path = capabilities_path(&node(49).to_text());
+    let get = || {
+        let (status, _, body) = ask(&h, &with_auth("GET", &path, Some(&bearer)));
+        assert_eq!(status, 200, "{body}");
+        json(&body)
+    };
+    ctx.set_up(Some(std::time::Instant::now()));
+    ctx.keep(ObservationReport {
+        integration: "nvi-06-dts".to_owned(),
+        declared_cadence_ms: 10_000,
+        measured_cadence_ms: Some(10_003),
+        last_success_age_ms: Some(20),
+        reads_ok: 5,
+        reads_failed: 1,
+        counter_resets: 1,
+        latest: Observation::Observed {
+            families: vec![FamilyObservation {
+                name: "fixture_rx_total".to_owned(),
+                series: 2,
+                resets: 1,
+                update_interval_ms: Some(10_000),
+            }],
+            missing: Vec::new(),
+        },
+    });
+    // DENY: not installed is no entry
+    assert_eq!(get()["integrations"], serde_json::json!([]));
+
+    let rec = InstallationRecord {
+        installation_id: nv_stx_types::id::InstallationId::from_bytes([0x16; 16]).unwrap(),
+        instance: Instance::Hosted("nvi-06-dts".parse().unwrap()),
+        artifact: [0x5a; 32],
+        generation: 1,
+        state: InstallationState::Active,
+        dep_code: None,
+        floor: None,
+        desired: DesiredState::Enabled,
+        removal: None,
+        reason: None,
+    };
+    j.lock()
+        .unwrap()
+        .append_batch(&[(
+            irec::RECORD_TYPE,
+            rec.payload_version(),
+            irec::encode(&rec).unwrap(),
+        )])
+        .unwrap();
+    // ALLOW: the installed adapter's entry
+    let v = get();
+    let list = v["integrations"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{v}");
+    let e: IntegrationEntry = serde_json::from_value(list[0].clone()).unwrap();
+    assert_eq!(e.integration, "nvi-06-dts");
+    assert_eq!(
+        e.installation.as_deref(),
+        Some(rec.installation_id.to_text().as_str())
+    );
+    for (name, f, source) in [
+        ("available", &e.available, "journal"),
+        ("installed", &e.installed, "journal"),
+        ("running", &e.running, "agent"),
+        ("admitted", &e.admitted, "journal"),
+        ("qualified", &e.qualified, "agent"),
+        ("healthy", &e.healthy, "adapter"),
+        ("ownership", &e.ownership, "agent"),
+    ] {
+        assert_eq!(f.source, source, "{name}");
+        assert!(
+            ["fresh", "stale", "static", "unknown"].contains(&f.freshness.as_str()),
+            "{name}"
+        );
+    }
+    assert_eq!(e.installed.detail["generation"], "1");
+    assert_eq!(e.running.state, "running");
+    assert_eq!(
+        (e.healthy.state.as_str(), e.healthy.freshness.as_str()),
+        ("healthy", "fresh")
+    );
+    assert!(e.healthy.observed_boottime_ns.is_some());
+    assert_eq!(e.admitted.state, "not_admitted");
+    assert_eq!(e.qualified.state, "unqualified");
+    assert_eq!(e.effective, "not_effective");
+    assert_eq!(e.blocking, ["admitted", "qualified"]);
+    assert!(e.supported_operations.is_empty());
+    // reading calls nothing: a second read is the same entry but for the clock-derived members
+    let again: IntegrationEntry = serde_json::from_value(get()["integrations"][0].clone()).unwrap();
+    assert_eq!(
+        (again.healthy.state, again.effective, again.blocking),
+        (e.healthy.state, e.effective, e.blocking)
+    );
+}
+
 /// Ruling R24: without a packages store the integration list is unavailable, never empty (SEAM-17 INV-MGT-04), and
 /// the guards run first. DENY: no session 401; the restricted session 403, never 503; another node's or a malformed ID
 /// the concealed 404 for every session, never 503. Then node.admin on its own ID gets 503
@@ -3479,6 +3594,16 @@ fn host_with_packages_and_devmode(
     last: u8,
     dev: Option<Arc<crate::devmode::DevMode>>,
 ) -> Arc<ClaimHost> {
+    Arc::new(packages_host(d, last, dev).0)
+}
+
+/// [`host_with_packages_and_devmode`]'s host before it is shared, with its host journal (S4.28: a test appends
+/// installation records to it).
+fn packages_host(
+    d: &Path,
+    last: u8,
+    dev: Option<Arc<crate::devmode::DevMode>>,
+) -> (ClaimHost, Arc<Mutex<dyn Journal>>) {
     let packages = d.join("packages");
     std::fs::create_dir_all(&packages).unwrap();
     let facts = nv_stx_package::PlatformFacts {
@@ -3507,12 +3632,13 @@ fn host_with_packages_and_devmode(
         Arc::clone(&j),
     )
     .unwrap();
-    Arc::new(
-        ClaimHost::open(j, node(last), 1_762_400_000_000)
+    (
+        ClaimHost::open(Arc::clone(&j), node(last), 1_762_400_000_000)
             .unwrap()
             .0
             .with_packages(Some(Arc::new(store)))
             .with_devmode(dev),
+        j,
     )
 }
 

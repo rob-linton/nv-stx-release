@@ -502,7 +502,7 @@
       "audit_code": null,
       "response_schema": "NodeCapabilities",
       "openapi": {
-        "summary": "This node's capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): the development mode and epoch, the production re-entry requirements (fresh_admission when the mode is production_ineligible, else none) and the NVIDIA integrations (none: no integration provider is hostable). Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no packages store is 503, never an empty list. No ETag",
+        "summary": "This node's capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): the development mode and epoch, the production re-entry requirements (fresh_admission when the mode is production_ineligible, else none) and the NVIDIA integrations (SEAM-26 §3.12 facets of each installed one, read from the agent's own state without calling the adapter; none when none is installed). Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no packages store is 503, never an empty list. No ETag",
         "success": { "status": 200, "description": "The node's capabilities" },
         "problems": [401, 403, 404, 503]
       }
