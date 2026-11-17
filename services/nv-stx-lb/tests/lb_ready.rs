@@ -1592,6 +1592,94 @@ fn l2_double() -> Arc<double::Double> {
     d
 }
 
+/// lb_ready L2 stop race (XO, 17 November 2026): the indices of the sessions the test holds to a whole handshake, in
+/// order: every session accepted before `stop_at` (the SIGTERM request), and any session with no accept time. A session
+/// the lb began at or after the stop was requested may be cut short by the stop and is excused.
+#[cfg(feature = "provider-cp-021")]
+fn l2_owed(sessions: &[Report], stop_at: Instant) -> Vec<usize> {
+    (0..sessions.len())
+        .filter(|&i| sessions[i].accepted_at.is_none_or(|a| a < stop_at))
+        .collect()
+}
+
+/// The owed sessions ([`l2_owed`]) whose handshake is not whole (no HELLO, or a HELLO_FINISH proof not verified).
+#[cfg(feature = "provider-cp-021")]
+fn l2_unwhole(sessions: &[Report], stop_at: Instant) -> Vec<usize> {
+    l2_owed(sessions, stop_at)
+        .into_iter()
+        .filter(|&i| !(sessions[i].hello_seen && sessions[i].finish_verified == Some(true)))
+        .collect()
+}
+
+/// One stderr line per session (accepted and handshake-complete times, relative to the stop request) and the stop
+/// itself, so a red run of the L2 test carries the timing that confirms or refutes the stop-race reading.
+#[cfg(feature = "provider-cp-021")]
+fn l2_log_sessions(case: &str, sessions: &[Report], stop_at: Instant) {
+    let rel = |t: Option<Instant>| {
+        t.map_or_else(
+            || "none".to_owned(),
+            |t| {
+                if t >= stop_at {
+                    format!("stop+{}ms", (t - stop_at).as_millis())
+                } else {
+                    format!("stop-{}ms", (stop_at - t).as_millis())
+                }
+            },
+        )
+    };
+    eprintln!(
+        "lb_ready: {case}: SIGTERM requested at stop+0ms; {} sessions",
+        sessions.len()
+    );
+    for (i, s) in sessions.iter().enumerate() {
+        eprintln!(
+            "lb_ready: {case}: session {i}: accepted {} handshake {} hello {} finish {:?} goaway {}",
+            rel(s.accepted_at),
+            rel(s.handshake_at),
+            s.hello_seen,
+            s.finish_verified,
+            s.goaway
+        );
+    }
+}
+
+/// The stop-race rule itself (XO, 17 November 2026): an incomplete session begun BEFORE the stop still fails the L2
+/// test, a session begun after it is excused, and a whole session is never reported.
+#[cfg(feature = "provider-cp-021")]
+#[test]
+fn l2_an_incomplete_session_begun_before_the_stop_still_fails() {
+    let stop_at = Instant::now();
+    let before = stop_at
+        .checked_sub(Duration::from_secs(1))
+        .expect("harness: an instant 1 s back");
+    let after = stop_at + Duration::from_millis(5);
+    let whole = |at| Report {
+        accepted_at: Some(at),
+        hello_seen: true,
+        finish_verified: Some(true),
+        ..Report::default()
+    };
+    let cut = |at| Report {
+        accepted_at: Some(at),
+        hello_seen: true,
+        ..Report::default()
+    };
+    // a cut session begun before the stop: owed, and reported
+    let s = [whole(before), cut(before), whole(before)];
+    assert_eq!(l2_owed(&s, stop_at), vec![0, 1, 2]);
+    assert_eq!(l2_unwhole(&s, stop_at), vec![1]);
+    // a cut session begun after the stop: excused
+    let s = [whole(before), whole(before), cut(after)];
+    assert_eq!(l2_owed(&s, stop_at), vec![0, 1]);
+    assert_eq!(l2_unwhole(&s, stop_at), Vec::<usize>::new());
+    // a session with no accept time is never excused
+    let s = [Report {
+        hello_seen: true,
+        ..Report::default()
+    }];
+    assert_eq!(l2_unwhole(&s, stop_at), vec![0]);
+}
+
 /// WP-D3-17 L2: one authorized GET through `c`'s lb: it reached storage (`404 NoSuchKey` from the double's miss).
 #[cfg(feature = "provider-cp-021")]
 fn l2_get_reaches_storage(c: &Case, when: &str) {
@@ -1649,6 +1737,8 @@ fn l2_the_lb_re_forms_its_session_on_each_refreshed_decision_and_keeps_serving()
         lb.0.try_wait().expect("try_wait").is_none(),
         "the lb keeps running"
     );
+    // the stop's request time: a session the lb began at or after it may be cut short by the stop (l2_owed)
+    let stop_at = Instant::now();
     sigterm(&lb);
     assert_eq!(exit(&mut lb, Duration::from_secs(10)), 0);
     let (each, stop, agent) = c.rotate.take().expect("rotation");
@@ -1656,17 +1746,22 @@ fn l2_the_lb_re_forms_its_session_on_each_refreshed_decision_and_keeps_serving()
     let sessions = each.join().expect("harness: the acceptor thread");
     let served = agent.stop();
     let log = std::fs::read_to_string(c.dir.join("lb.stderr")).unwrap_or_default();
+    l2_log_sessions("l2-rotate", &sessions, stop_at);
+    let owed = l2_owed(&sessions, stop_at);
     assert!(
-        sessions.len() >= 4,
-        "at least three re-forms in three TTLs: {} sessions; log tail: {}",
+        owed.len() >= 4,
+        "at least three re-forms in three TTLs: {} sessions begun before the stop ({} in all); log tail: {}",
+        owed.len(),
         sessions.len(),
         c.stderr_tail()
     );
-    for (i, s) in sessions.iter().enumerate() {
-        assert!(
-            s.hello_seen && s.finish_verified == Some(true),
-            "session {i}: a whole handshake"
-        );
+    assert_eq!(
+        l2_unwhole(&sessions, stop_at),
+        Vec::<usize>::new(),
+        "every session begun before the stop has a whole handshake (times above)"
+    );
+    for i in owed {
+        let s = &sessions[i];
         assert_eq!(
             s.lb_admission_result, served[i],
             "session {i}: its HELLO carries decision {i}, in order"

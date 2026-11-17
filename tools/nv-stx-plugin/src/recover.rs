@@ -1,10 +1,10 @@
-//! `nv-stx-plugin core recover --inspect` (S2.12, WP-D1-12 tasks 1-3; SEAM-19 §3.22, SEAM-17 §3.18.5, SEAM-23
-//! §3.20.4): read-only SSH/OS inspection of a development card's core when its console channel is gone.
+//! `nv-stx-plugin core recover --inspect|--restart` (S2.12, WP-D1-12 tasks 1-4; SEAM-19 §3.22, SEAM-17 §3.18.5,
+//! SEAM-23 §3.20.4): SSH/OS inspection, or a restart, of a development card's core when its console channel is gone.
 //!
 //! 1. The target comes only from the session (task 1). The session is read from the PDK console through `nv-stxctl
 //!    console dev sessions show <ds> --output json` (the body unchanged, the same verb the PDK MCP adapter runs). It
 //!    must be `active` and unexpired, pin `--card`, and carry an `ssh_recovery` scope that names exactly `--card` and
-//!    allows `inspect`; anything else is refused before any connection. A dead console is never permission to pick
+//!    allows the action asked for (`inspect` or `restart`); anything else is refused before any connection. A dead console is never permission to pick
 //!    another card: there is no fallback target.
 //! 2. The host key is pinned. `ssh-keyscan` collects what the host offers; each key is fingerprinted with `ssh-keygen
 //!    -l -E sha256 -f -` and only a key whose fingerprint equals the scope's `host_key_sha256` goes into a temporary
@@ -16,12 +16,21 @@
 //! 4. Read-only commands only (tasks 2-3): `cat` of the supervision state file. Its `node_id` must equal `--card`,
 //!    its `mode` must be `development`, its `management_key_fingerprint` must equal the one the console pinned from
 //!    the card's registration, and its `development_epoch` must equal the session's pin for the card when it has one.
-//!    A mismatch stops before the inspection (`permission_denied`). When the file is absent (after a reboot, `/run` is
-//!    tmpfs) `systemctl list-units 'nv-stx-*' --all --no-pager` runs instead, reported as `source: static-profile`
-//!    with `node_verified: false`; then `systemctl status` and a bounded `journalctl` of `nv-stx-agent.service`. No
-//!    restart in this slice (task 4).
-//! 5. The inspection is recorded as an `OsActionRecord` through `nv-stxctl console dev os-actions report` (SEAM-23
-//!    §3.20.4); a failed record is reported and the command exits non-zero.
+//!    A mismatch stops before the inspection (`permission_denied`). The file is the agent's persistent one in its
+//!    state directory (written at READY and after every mode transition, so it outlives a crashed agent), read with
+//!    `sudo -n cat` because that directory is 0700. When it is absent or unreadable (an agent that never reached
+//!    READY) `systemctl list-units 'nv-stx-*' --all --no-pager` runs instead, reported as `source: static-profile`
+//!    with `node_verified: false`; then `systemctl status` and a bounded `journalctl` of `nv-stx-agent.service`.
+//! 5. `--restart` (task 4) runs the static supervision profile's `restart` command and nothing else: `sudo -n
+//!    systemctl restart nv-stx-agent.service` (non-interactive, so a sudo that wants a password fails instead of
+//!    waiting), between a `systemctl status` before and a `systemctl is-active` after. It never kills a process,
+//!    copies or installs a package or edits `/var/lib/nv-stx` (INV-CON-40). It runs only on a card whose
+//!    supervision state verified above: with no state file the card's identity is unproven and the restart is
+//!    refused (`permission_denied`; `--inspect` still works there). A restart is a new process: the report says the
+//!    agent's volatile context is lost and that operations awaiting reconciliation are reconciled before any retry.
+//! 6. The action is recorded as an `OsActionRecord` through `nv-stxctl console dev os-actions report` (SEAM-23
+//!    §3.20.4) whenever it reached the card, a failed restart included; a failed record is reported and the command
+//!    exits non-zero.
 //!
 //! The report is JSON on stdout: each step's command, exit and bounded output, `source` and `node_verified`.
 
@@ -37,14 +46,18 @@ use serde_json::{Value, json};
 use crate::failure::Failure;
 
 /// The agent's runtime state file (SEAM-19 §3.22).
-pub(crate) const STATE_FILE: &str = "/run/nv-stx/agent/supervision-state.json";
+pub(crate) const STATE_FILE: &str = "/var/lib/nv-stx/agent/supervision-state.json";
 /// The core unit the static supervision profile names (`packaging/core/share/supervision-profile.json`).
 const AGENT_UNIT: &str = "nv-stx-agent.service";
 /// The remote commands, fixed strings: none takes a value from the session or the caller.
-const CAT_STATE: &str = "cat /run/nv-stx/agent/supervision-state.json";
+const CAT_STATE: &str = "sudo -n cat /var/lib/nv-stx/agent/supervision-state.json";
 const LIST_UNITS: &str = "systemctl list-units 'nv-stx-*' --all --no-pager";
 const STATUS: &str = "systemctl status nv-stx-agent.service --no-pager";
 const JOURNAL: &str = "journalctl -u nv-stx-agent.service -n 200 --no-pager";
+/// The static supervision profile's `restart` (`["systemctl", "restart", "nv-stx-agent.service"]`), through a
+/// non-interactive sudo because the scope's account is a login account.
+const RESTART: &str = "sudo -n systemctl restart nv-stx-agent.service";
+const IS_ACTIVE: &str = "systemctl is-active nv-stx-agent.service";
 /// Bytes of each stream kept in the report.
 const MAX_OUTPUT: usize = 64 * 1024;
 /// Host keys considered from one scan.
@@ -54,9 +67,29 @@ const SSH_FAILED: i32 = 255;
 /// nv-stxctl's exit for a concealed 404 (SEAM-20 §3.26 `not_found`).
 const CTL_NOT_FOUND: i32 = 5;
 
+/// The OS action `core recover` takes (the console's `OsActionKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OsAction {
+    /// Read-only inspection.
+    Inspect,
+    /// The profile's restart of the agent unit.
+    Restart,
+}
+
+impl OsAction {
+    /// The console's name.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Inspect => "inspect",
+            Self::Restart => "restart",
+        }
+    }
+}
+
 /// Parsed `core recover` arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RecoverArgs {
+    pub(crate) action: OsAction,
     pub(crate) session: String,
     pub(crate) card: String,
     pub(crate) host: String,
@@ -121,12 +154,19 @@ fn profile_name(s: &str) -> bool {
 pub(crate) fn parse_recover(args: &[String]) -> Result<RecoverArgs, String> {
     let (mut session, mut card, mut host, mut key, mut profile, mut ctl) =
         (None, None, None, None, None, None);
-    let mut inspect = false;
+    let mut action = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
-            "--inspect" => {
-                inspect = true;
+            "--inspect" | "--restart" => {
+                let x = if a == "--inspect" {
+                    OsAction::Inspect
+                } else {
+                    OsAction::Restart
+                };
+                if action.replace(x).is_some() {
+                    return Err("give one of --inspect and --restart, once".into());
+                }
                 continue;
             }
             // the report is JSON whether or not this is given
@@ -137,9 +177,6 @@ pub(crate) fn parse_recover(args: &[String]) -> Result<RecoverArgs, String> {
             "--ssh-key-file" => &mut key,
             "--profile" => &mut profile,
             "--nv-stxctl" => &mut ctl,
-            "--restart" => {
-                return Err("--restart is not in this build: core recover inspects only".into());
-            }
             other => return Err(format!("unknown argument {other:?}")),
         };
         let v = it.next().ok_or_else(|| format!("{a} needs a value"))?;
@@ -147,9 +184,7 @@ pub(crate) fn parse_recover(args: &[String]) -> Result<RecoverArgs, String> {
             return Err(format!("{a} given twice"));
         }
     }
-    if !inspect {
-        return Err("core recover needs --inspect (the only action in this build)".into());
-    }
+    let action = action.ok_or("core recover needs --inspect or --restart")?;
     let session = session.ok_or("--session ds_… is required")?;
     if !id_shape(&session, "ds_") {
         return Err(format!(
@@ -173,6 +208,7 @@ pub(crate) fn parse_recover(args: &[String]) -> Result<RecoverArgs, String> {
         return Err(format!("--profile {p}: 1-64 of [A-Za-z0-9._-]"));
     }
     Ok(RecoverArgs {
+        action,
         session,
         card,
         host,
@@ -252,13 +288,13 @@ struct Grant {
     epoch: Option<String>,
 }
 
-/// The unexpired, active session's SSH scope for `card`.
+/// The unexpired, active session's SSH scope for `card`, allowing `action`.
 ///
 /// # Errors
 /// A refusal: the session is not active or has expired (`state_conflict`); the card is not the session's, the session
-/// grants no SSH recovery, its scope names another card or does not allow `inspect` (`permission_denied`); the scope
+/// grants no SSH recovery, its scope names another card or does not allow `action` (`permission_denied`); the scope
 /// is not in the console's forms (`validation_failed`).
-fn gate(session: &Value, card: &str, now: &str) -> Result<Grant, Failure> {
+fn gate(session: &Value, card: &str, action: OsAction, now: &str) -> Result<Grant, Failure> {
     let state = session["state"].as_str().unwrap_or("unknown");
     if state != "active" {
         return Err(Failure::new(
@@ -291,11 +327,12 @@ fn gate(session: &Value, card: &str, now: &str) -> Result<Grant, Failure> {
     }
     if !scope["actions"]
         .as_array()
-        .is_some_and(|a| a.iter().any(|x| x == "inspect"))
+        .is_some_and(|a| a.iter().any(|x| x == action.as_str()))
     {
-        return Err(deny(
-            "the session's SSH recovery scope does not allow inspect".into(),
-        ));
+        return Err(deny(format!(
+            "the session's SSH recovery scope does not allow {}",
+            action.as_str()
+        )));
     }
     let pin = scope["host_key_sha256"].as_str().unwrap_or_default();
     let pin_ok = pin.strip_prefix("SHA256:").is_some_and(|b| {
@@ -542,7 +579,7 @@ pub(crate) struct Outcome {
     pub(crate) failure: Option<Failure>,
 }
 
-/// Runs `core recover --inspect`. `uid` is the caller's (the key file's owner must match); `now_ms` is the
+/// Runs `core recover --inspect|--restart`. `uid` is the caller's (the key file's owner must match); `now_ms` is the
 /// workstation's clock, a pre-check only: the console decides liveness itself when the action is recorded.
 ///
 /// # Errors
@@ -560,7 +597,7 @@ pub(crate) fn run_recover(
     let now = Rfc3339Millis::from_unix_millis(now_ms)
         .ok_or_else(|| Failure::internal("the clock is out of range"))?;
     let session = ctl(r, a, &["console", "dev", "sessions", "show", &a.session])?;
-    let grant = gate(&session, &a.card, now.as_str())?;
+    let grant = gate(&session, &a.card, a.action, now.as_str())?;
     let account = grant.account.clone();
     let known = pinned_keys(r, &a.host, a.port, &grant.pin)?;
     let kh = dir.0.join("known_hosts");
@@ -607,14 +644,14 @@ pub(crate) fn run_recover(
                     Some(why) => {
                         failure = Some(Failure::new(
                             ErrorKind::PermissionDenied,
-                            format!("{STATE_FILE} {why}: inspection stopped"),
+                            format!("{STATE_FILE} {why}: stopped before any action"),
                         ));
                     }
                 }
             }
             Err(e) => {
                 failure = Some(Failure::invalid(format!(
-                    "{STATE_FILE} is not JSON ({e}): inspection stopped"
+                    "{STATE_FILE} is not JSON ({e}): stopped before any action"
                 )))
             }
         },
@@ -622,7 +659,7 @@ pub(crate) fn run_recover(
             failure = Some(Failure::new(
                 ErrorKind::DependencyUnavailable,
                 format!(
-                    "ssh to {}@{}:{} failed: inspection stopped",
+                    "ssh to {}@{}:{} failed: stopped before any action",
                     account, a.host, a.port
                 ),
             ));
@@ -632,12 +669,49 @@ pub(crate) fn run_recover(
             ssh(LIST_UNITS);
         }
     }
-    let inspected = failure.is_none();
-    if inspected {
-        ssh(STATUS);
-        ssh(JOURNAL);
+    if a.action == OsAction::Restart && failure.is_none() && !node_verified {
+        failure = Some(Failure::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "{STATE_FILE} is absent or unreadable, so the card's node, mode and management key are unproven: \
+                 restart refused (--inspect still runs)"
+            ),
+        ));
     }
-    let os_action = if inspected {
+    let acted = failure.is_none();
+    let mut after = Value::Null;
+    if acted {
+        ssh(STATUS);
+        match a.action {
+            OsAction::Inspect => {
+                ssh(JOURNAL);
+            }
+            OsAction::Restart => {
+                let restarted = ssh(RESTART);
+                let active = ssh(IS_ACTIVE);
+                let state = String::from_utf8_lossy(&active.stdout).trim().to_owned();
+                after = json!({"active_state": state});
+                if restarted.code != Some(0) {
+                    failure = Some(Failure::new(
+                        ErrorKind::DependencyUnavailable,
+                        format!(
+                            "`{RESTART}` exited {}: see the step's stderr (sudo may need a password, or the unit \
+                             failed to start)",
+                            restarted
+                                .code
+                                .map_or("on a signal".to_owned(), |c| c.to_string())
+                        ),
+                    ));
+                } else if state != "active" {
+                    failure = Some(Failure::new(
+                        ErrorKind::DependencyUnavailable,
+                        format!("{AGENT_UNIT} restarted but is {state:?}, not active"),
+                    ));
+                }
+            }
+        }
+    }
+    let os_action = if acted {
         let words = [
             "console",
             "dev",
@@ -647,7 +721,7 @@ pub(crate) fn run_recover(
             "--card",
             &a.card,
             "--action",
-            "inspect",
+            a.action.as_str(),
             "--unit",
             AGENT_UNIT,
         ];
@@ -655,10 +729,12 @@ pub(crate) fn run_recover(
             Ok(v) => json!({"recorded": true, "seq": v["seq"]}),
             Err(f) => {
                 let detail = format!(
-                    "the inspection ran but its OS action record failed ({f}); run `nv-stxctl console dev os-actions list {}` before reporting it again",
+                    "the {} ran but its OS action record failed ({f}); run `nv-stxctl console dev os-actions list {}` before reporting it again",
+                    a.action.as_str(),
                     a.session
                 );
-                failure = Some(Failure::new(
+                // a failed restart stays the reported failure; the record's failure is in the detail
+                failure.get_or_insert(Failure::new(
                     ErrorKind::DependencyUnavailable,
                     detail.clone(),
                 ));
@@ -666,12 +742,12 @@ pub(crate) fn run_recover(
             }
         }
     } else {
-        json!({"recorded": false, "detail": "nothing was inspected"})
+        json!({"recorded": false, "detail": "nothing reached the card"})
     };
-    let report = json!({
+    let mut report = json!({
         "session_id": a.session,
         "card": a.card,
-        "action": "inspect",
+        "action": a.action.as_str(),
         "target": {"host": a.host, "port": a.port, "account": account, "host_key_sha256": grant.pin, "host_key_verified": true, "management_key_fingerprint": grant.management_key},
         "unit": AGENT_UNIT,
         "source": source,
@@ -680,6 +756,15 @@ pub(crate) fn run_recover(
         "steps": steps,
         "os_action": os_action,
     });
+    if let (OsAction::Restart, true, Some(m)) = (a.action, acted, report.as_object_mut()) {
+        m.insert("after".to_owned(), after);
+        // A restart is a new process (SEAM-19 §3.22)
+        m.insert(
+            "volatile_context".to_owned(),
+            json!("lost: the restarted agent is a new process; reconcile the operations it lists as awaiting \
+                   reconciliation (GET /v1/operations?state=awaiting_reconciliation) before retrying any"),
+        );
+    }
     Ok(Outcome { report, failure })
 }
 
