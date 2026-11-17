@@ -16,6 +16,9 @@
 //!   chain is `[tenant]`, built only when the path's tenant is the session's home tenant: a foreign, unparseable or
 //!   missing one is `AUZ_DENIED`, the same answer. (S5.8 slice 1 part H) The cluster's System rows take the chain
 //!   `[System(cluster)]` instead, for system principals only, after storage's evaluate allowed them ([`system`]).
+//!   (S4.2-B) `PATCH /v1/tenants/{tenant_id}/limits` is the one tenant row a system principal acts on: the chain is
+//!   `[the path's tenant]`, after storage's System `ALLOW` for `mgmt:tenants.limits.update`, field 9's actor scope the
+//!   system's; a tenant-home principal on it is `AUZ_DENIED` before anything is sent.
 //! - **Inner hop.** The handler's nested request must carry fields 4, 9 and 14 byte for byte as this `DISPATCH`
 //!   carried them (and the same request ID, and no field 3): anything else is a protocol violation, the session is
 //!   closed and nothing is forwarded (the coordinator's ruling (2), nv-stx7's ruling D). A match is relayed byte for
@@ -356,6 +359,12 @@ impl ClusterDispatch {
         if system::is_system_row(input.row) {
             return self.run_system(session, reresolve, input, request);
         }
+        // (S4.2-B) a system principal's tenant limits change: storage's System ALLOW first ([`system`])
+        if system::is_system_tenant_row(input.row)
+            && session.principal_home == PrincipalHome::System
+        {
+            return self.run_system_on_tenant(session, reresolve, input, request);
+        }
         let outer = outer_request(session, input, request, self.development_epoch())?;
         self.send(session, input.row, &outer)
     }
@@ -560,6 +569,30 @@ pub(crate) fn outer_request(
     request: &RequestId,
     development_epoch: u64,
 ) -> Result<DispatchRequest, Refused> {
+    outer_request_acting(session, input, request, development_epoch, Acting::Home)
+}
+
+/// Whose tenant an outer `DISPATCH` acts in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Acting {
+    /// The session's home tenant (every tenant and namespace row of a tenant-home principal).
+    Home,
+    /// (S4.2-B) The path's tenant, for a system principal on [`system::is_system_tenant_row`] only, after storage's
+    /// System `ALLOW` ([`ClusterDispatch::run_system_on_tenant`]).
+    SystemOnTenantRow,
+}
+
+/// [`outer_request`], acting as `acting` says.
+///
+/// # Errors
+/// [`Refused`], as [`outer_request`].
+pub(crate) fn outer_request_acting(
+    session: &VerifiedClusterSession,
+    input: &RouteInput<'_>,
+    request: &RequestId,
+    development_epoch: u64,
+    acting: Acting,
+) -> Result<DispatchRequest, Refused> {
     let row = input.row;
     if let BodyKind::Json { max_bytes } = row.body
         && input.body.len() > max_bytes as usize
@@ -600,10 +633,32 @@ pub(crate) fn outer_request(
     let Audience::ClusterMgmt(cluster) = session.audience else {
         return Err(Refused::Code(auz::AUZ_DENIED));
     };
-    // the target chain: a system principal has no tenant to act in (never inferred from the target)
-    let PrincipalHome::Tenant(tenant) = session.principal_home else {
-        tracing::info!("cluster dispatch: a system principal on a tenant route; refused");
-        return Err(Refused::Code(auz::AUZ_DENIED));
+    // the target chain: a system principal has no tenant to act in (never inferred from the target), except on the one
+    // row a super administrator acts on a tenant from the system home
+    let (tenant, actor_scope) = match (session.principal_home, acting) {
+        // SEAM-14 INV-AUZ-17: (S4.2-B) a tenant's ceilings are a super administrator's; a tenant-home principal, its
+        // tenant's root included, never sets them
+        (PrincipalHome::Tenant(_), Acting::Home) if system::is_system_tenant_row(row) => {
+            tracing::info!(
+                "cluster dispatch: a tenant principal on the tenant limits change; refused"
+            );
+            return Err(Refused::Code(auz::AUZ_DENIED));
+        }
+        (PrincipalHome::Tenant(t), Acting::Home) => (t, ActorScope::Tenant(*t.as_bytes())),
+        // SEAM-03 INV-MD-02: the path's tenant, only after storage's System ALLOW for this row; an unparseable or
+        // missing tenant is the same AUZ_DENIED. CP-019 decides again in the write's own transaction
+        (PrincipalHome::System, Acting::SystemOnTenantRow) if system::is_system_tenant_row(row) => {
+            let [("tenant_id", t)] = input.params else {
+                return Err(Refused::Code(auz::AUZ_DENIED));
+            };
+            let t = nv_stx_types::id::TenantId::parse_text(t)
+                .map_err(|_| Refused::Code(auz::AUZ_DENIED))?;
+            (t, ActorScope::System)
+        }
+        _ => {
+            tracing::info!("cluster dispatch: a system principal on a tenant route; refused");
+            return Err(Refused::Code(auz::AUZ_DENIED));
+        }
     };
     // the chain is the namespace's; (S4.18 B3a, B5) the verify and get rows' `{policy_id}` rides as field 6: a text that is no
     // BackupPolicyId is the concealed not-found here, and a policy of another namespace is the handler's
@@ -674,7 +729,7 @@ pub(crate) fn outer_request(
             let binding = BindingTuple {
                 authority_scope: BindingAuthority::Cluster,
                 authority_id: *cluster.as_bytes(),
-                actor_scope: ActorScope::Tenant(*tenant.as_bytes()),
+                actor_scope,
                 actor: *session.principal_id.as_bytes(),
                 operation_id: row.operation.0,
                 target: input.path,
