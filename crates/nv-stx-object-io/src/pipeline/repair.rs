@@ -652,3 +652,112 @@ pub async fn mark_under_protected<M: MetadataAuthority>(
     commit_placed(txn, MarkerPut::standalone, marker).await?;
     Ok(marked)
 }
+
+/// S4.4 slice 3 (WP-D3-04 task 1): what the host can do with a record CP-016's segment scrub found corrupt in one
+/// allocation ([`suspects`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Suspect {
+    /// A member of an erasure-coded stripe: the host scrubs that stripe (`get::scrub_stripe`), which reads every member
+    /// and queues each unreadable one as a GET's rebuild does (R1e-2).
+    Stripe(super::reclaim::ScrubTarget),
+    /// A copy of a record stored as copies on several pools (R1c): the host offers it as a [`CopyIntent`] from the
+    /// first of `sources` it can read. [`repair_copy`] checks the source against the row's CRC-32C and length, and the
+    /// store rewrites only a copy that is lost, so a source or copy that turns out fine writes nothing.
+    Copy {
+        bucket: BucketId,
+        key: ObjectKey,
+        security_domain: SecurityDomainId,
+        /// The row's placement in the scrubbed allocation (the corrupt copy).
+        replaces: RecordLocatorV1,
+        /// The row's other placements, in its order.
+        sources: Vec<RecordLocatorV1>,
+        crc: u32,
+        stored_length: u64,
+    },
+    /// The record's only copy (or a row that does not name this allocation): nothing to repair from. Its segment stays
+    /// held and the record reported, as before.
+    Single,
+}
+
+/// S4.4 slice 3 (WP-D3-04 task 1, XO order of 17 November 2026): classifies each of `records` that CP-016's scrub found
+/// corrupt in `allocation`, from its RecordDirectory row read under `scope` (one read-only transaction, rolled back).
+/// A record with no row under `scope` (another namespace's, an orphan, a retired one) is left out: the scope's own rows
+/// only (SEAM-03 INV-MD-02).
+///
+/// # Errors
+/// Metadata store errors; a row whose owner does not decode is `ERR_INTERNAL`.
+pub async fn suspects<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    allocation: [u8; 16],
+    records: &[RecordId],
+) -> Result<Vec<(RecordId, Suspect)>, NvStxError> {
+    use nv_stx_format::locator::decode_locator;
+
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let mut out = Vec::new();
+    for &record in records {
+        let found = match owned_entry_keyed(&mut txn, record, false).await {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        let Some((key, row)) = found else {
+            continue;
+        };
+        let row = &row.record;
+        let stripe = row
+            .stripe
+            .as_ref()
+            .and_then(|s| <[u8; 16]>::try_from(s.stripe_id.as_slice()).ok())
+            .and_then(|b| EcGroupId::from_bytes(b).ok());
+        if let Some(stripe) = stripe {
+            out.push((
+                record,
+                Suspect::Stripe(super::reclaim::ScrubTarget {
+                    bucket: key.bucket,
+                    key: key.key,
+                    stripe,
+                }),
+            ));
+            continue;
+        }
+        let locators: Vec<RecordLocatorV1> = row
+            .placements
+            .iter()
+            .filter_map(|p| decode_locator(&p.locator).ok())
+            .collect();
+        let replaces = locators
+            .iter()
+            .copied()
+            .find(|l| l.allocation_id == allocation);
+        let sources: Vec<RecordLocatorV1> = locators
+            .iter()
+            .copied()
+            .filter(|l| l.allocation_id != allocation)
+            .collect();
+        let domain = <[u8; 16]>::try_from(row.security_domain.as_slice())
+            .ok()
+            .and_then(|b| SecurityDomainId::from_bytes(b).ok());
+        let suspect = match (replaces, domain) {
+            (Some(replaces), Some(security_domain)) if !sources.is_empty() => Suspect::Copy {
+                bucket: key.bucket,
+                key: key.key,
+                security_domain,
+                replaces,
+                sources,
+                crc: row.payload_crc32c,
+                stored_length: row.stored_length,
+            },
+            _ => Suspect::Single,
+        };
+        out.push((record, suspect));
+    }
+    // read-only: nothing was locked or written
+    let _ = txn.rollback().await;
+    Ok(out)
+}

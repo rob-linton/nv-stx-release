@@ -42,11 +42,12 @@ use nv_stx_object_io::pipeline::reclaim::{
     trim_outbox,
 };
 use nv_stx_object_io::pipeline::repair::{
-    Marked, RepairQueue, Repaired, mark_under_protected, repair_copy, repair_member,
+    CopyIntent, Marked, RepairQueue, Repaired, Suspect, mark_under_protected, repair_copy,
+    repair_member,
 };
 use nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth;
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::{CommitId, CommitKind};
+use nv_stx_types::id::{CommitId, CommitKind, RecordId};
 
 use super::entropy::OsEntropy;
 
@@ -233,6 +234,9 @@ pub(crate) struct ReclaimRun {
     /// S4.12b R1e: stripe members, data and parity (R1e-2), the scrub found unreadable (each offered for repair,
     /// repaired by a later pass).
     pub(crate) scrub_bad: usize,
+    /// S4.4 slice 3 (WP-D3-04 task 1): records CP-016's segment scrub found corrupt that this pass routed to repair (an
+    /// EC member's stripe scrubbed, or a copy queued from another copy); a single copy is not counted.
+    pub(crate) scrub_routed: usize,
     /// S4.12b R1d: queued lost members whose pool is not open (a lost pool, no spare): reported under-protected
     /// (`nvstx_storage_underprotected_stripes`), never repaired onto another member's pool.
     pub(crate) under_protected: usize,
@@ -289,7 +293,16 @@ pub(crate) struct Reclaimer {
     /// S1.19 B5-11: the torn tails the start scans found ([`Reclaimer::note_torn`]), each waiting for a pass that holds
     /// its namespace's RECLAIM scope ([`Reclaimer::seal_torn`]).
     torn: Mutex<Vec<TornTail>>,
+    /// S4.4 slice 3 (WP-D3-04 task 1): the records CP-016's segment scrub found corrupt, by allocation
+    /// ([`Reclaimer::suspect`]), each waiting for a pass that holds a scope of that allocation to route it to repair
+    /// (an EC member to its stripe's scrub, a copy to the repair queue). In memory and bounded
+    /// ([`SUSPECTS_PER_ALLOCATION`]); a restart's scrub finds the record again.
+    suspects: Mutex<HashMap<[u8; 16], Vec<RecordId>>>,
 }
+
+/// S4.4 slice 3: the most corrupt records one allocation keeps waiting for a pass ([`Reclaimer::suspect`]); a record
+/// over the bound is left to the scrub's next sweep (its segment stays held).
+pub(crate) const SUSPECTS_PER_ALLOCATION: usize = 64;
 
 /// S1.19 B5-11 (SEAM-04 §3.19 step 3): a torn tail the start's scan found in `segment` of `allocation` at `offset`, of
 /// namespace `ns`.
@@ -318,6 +331,16 @@ pub(crate) struct TornRun {
 pub(crate) struct ScrubSpace {
     pub(crate) ctx: Arc<RequestContext>,
     pub(crate) capability: [u8; 16],
+}
+
+/// S4.4 slice 3: where one pass routes the corrupt records CP-016's scrub found ([`Reclaimer::route_suspect`]): the
+/// repair queue and parity coder, the namespace's context and the capability its scopes name, and its READ scopes.
+struct Route<'a> {
+    queue: &'a Arc<RepairQueue>,
+    coder: &'a Arc<dyn ParityCoder>,
+    origin: &'a Arc<RequestContext>,
+    reads: &'a [Arc<StoreScope>],
+    cap: [u8; 16],
 }
 
 /// What [`ScrubMint::mint`] answers.
@@ -365,6 +388,134 @@ impl Reclaimer {
             scrub_cursor: Mutex::new(HashMap::new()),
             scrub_mint: std::sync::OnceLock::new(),
             torn: Mutex::new(Vec::new()),
+            suspects: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// S4.4 slice 3 (WP-D3-04 task 1): CP-016's scrub found `record` corrupt in `allocation`. The next pass that holds a
+    /// scope of that allocation routes it to repair (object-io `repair::suspects`). Whether it was kept (a record
+    /// already waiting, or one over [`SUSPECTS_PER_ALLOCATION`], is not).
+    pub(crate) fn suspect(&self, allocation: [u8; 16], record: RecordId) -> bool {
+        let mut s = self
+            .suspects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = s.entry(allocation).or_default();
+        if list.contains(&record) || list.len() >= SUSPECTS_PER_ALLOCATION {
+            return false;
+        }
+        list.push(record);
+        true
+    }
+
+    /// S4.4 slice 3: takes the records waiting in `allocation` ([`Reclaimer::suspect`]).
+    fn take_suspects(&self, allocation: &[u8; 16]) -> Vec<RecordId> {
+        self.suspects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(allocation)
+            .unwrap_or_default()
+    }
+
+    /// S4.4 slice 3 (WP-D3-04 task 1): routes one corrupt `record` CP-016's scrub found, as `s` classified it.
+    /// - An EC member: its stripe is scrubbed now (once a pass, `scrubbed`), which queues every unreadable member as
+    ///   R1e-2 does; the next pass's drain repairs it.
+    /// - A copy: a [`CopyIntent`] from the first other copy one of the pass's READ scopes reaches; the next pass's drain
+    ///   reads that copy whole, checks it against the row and rewrites the corrupt one (R1c).
+    /// - A single copy: nothing to repair from; the segment stays held and the record reported.
+    #[allow(clippy::too_many_arguments)] // the pass's state the routing reads and counts into
+    async fn route_suspect<M: MetadataAuthority, S: EncodedStore>(
+        &self,
+        md: &M,
+        store: &S,
+        to: &Route<'_>,
+        scrubbed: &mut Vec<nv_stx_types::id::EcGroupId>,
+        run: &mut ReclaimRun,
+        record: RecordId,
+        s: Suspect,
+    ) {
+        match s {
+            Suspect::Stripe(t) => {
+                if scrubbed.contains(&t.stripe) {
+                    // this pass already scrubbed the stripe, which read the member and queued it if unreadable
+                    run.scrub_routed += 1;
+                    return;
+                }
+                scrubbed.push(t.stripe);
+                let scope = MetadataScope::for_maintenance(
+                    to.origin,
+                    Deadline::after(Instant::now(), STEP_DEADLINE),
+                );
+                match scrub_stripe(
+                    md,
+                    store,
+                    &scope,
+                    to.coder,
+                    to.queue,
+                    to.origin,
+                    to.reads,
+                    t.bucket,
+                    &t.key,
+                    t.stripe,
+                    self.descriptor_auth.get().map(|a| &**a),
+                )
+                .await
+                {
+                    Ok(bad) => {
+                        run.scrub_routed += 1;
+                        run.scrub_bad += bad.map_or(0, |b| b.len());
+                    }
+                    Err(e) => tracing::warn!(
+                        code = %e.code(),
+                        stripe = ?t.stripe,
+                        "exec: the stripe of a corrupt record the scrub found was not scrubbed"
+                    ),
+                }
+            }
+            Suspect::Copy {
+                bucket,
+                key,
+                security_domain,
+                replaces,
+                sources,
+                crc,
+                stored_length,
+            } => {
+                let Some(source) = sources.into_iter().find(|l| {
+                    to.reads
+                        .iter()
+                        .any(|r| *r.allocation.as_bytes() == l.allocation_id)
+                }) else {
+                    tracing::warn!(
+                        record = ?record,
+                        "exec: a corrupt copy the scrub found has no other copy on an open pool here; held, not repaired"
+                    );
+                    return;
+                };
+                let offered = to.queue.offer_copy(CopyIntent {
+                    ctx: Arc::clone(to.origin),
+                    capability: to.cap,
+                    bucket,
+                    key,
+                    record_id: record,
+                    security_domain,
+                    replaces,
+                    source,
+                    crc,
+                    stored_length,
+                });
+                if offered {
+                    run.scrub_routed += 1;
+                    tracing::warn!(
+                        record = ?record,
+                        "exec: a corrupt copy the scrub found is queued for repair from another copy"
+                    );
+                }
+            }
+            Suspect::Single => tracing::info!(
+                record = ?record,
+                "exec: a corrupt record the scrub found is the only copy; held, not repaired"
+            ),
         }
     }
 
@@ -929,6 +1080,46 @@ impl Reclaimer {
                                 code = %e.code(),
                                 stripe = ?t.stripe,
                                 "exec: a stripe's parity scrub failed"
+                            ),
+                        }
+                    }
+                    // S4.4 slice 3 (WP-D3-04 task 1, XO order of 17 November 2026): the records CP-016's segment scrub
+                    // found corrupt in this allocation, routed to the S4.12b repair: an EC member's stripe is scrubbed
+                    // now (its unreadable members queued as R1e-2 queues them), a copy is queued from another copy
+                    // (R1c), and a single copy stays reported and held
+                    let waiting = self.take_suspects(&allocation);
+                    if !waiting.is_empty() {
+                        let scope = MetadataScope::for_maintenance(&ctx, deadline());
+                        match nv_stx_object_io::pipeline::repair::suspects(
+                            md, &scope, allocation, &waiting,
+                        )
+                        .await
+                        {
+                            Ok(found) => {
+                                for (record, s) in found {
+                                    let to = Route {
+                                        queue,
+                                        coder,
+                                        origin: &origin,
+                                        reads: &reads,
+                                        cap,
+                                    };
+                                    self.route_suspect(
+                                        md,
+                                        store,
+                                        &to,
+                                        &mut scrubbed,
+                                        &mut run,
+                                        record,
+                                        s,
+                                    )
+                                    .await;
+                                }
+                            }
+                            Err(e) => tracing::warn!(
+                                code = %e.code(),
+                                records = waiting.len(),
+                                "exec: the scrub's corrupt records were not looked up; the next sweep finds them again"
                             ),
                         }
                     }
