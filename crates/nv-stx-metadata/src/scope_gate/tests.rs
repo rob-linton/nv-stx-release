@@ -161,6 +161,15 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
     if purpose == ScopePurpose::IngressGroups {
         return MetadataScope::for_test_ingress_groups(deadline());
     }
+    // (S4.2-C) the System grant's scope, as its product constructor builds it
+    if purpose == ScopePurpose::SystemRoleBindingAdmin {
+        return MetadataScope::for_test_system_role_binding_admin(
+            nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+            nv_stx_types::id::PrincipalId::from_bytes([0xA2; 16]).unwrap(),
+            nv_stx_types::id::CommitId::from_bytes([0xC2; 16]).unwrap(),
+            deadline(),
+        );
+    }
     let consumer = (purpose == ScopePurpose::FeedDelivery).then_some(OWN);
     MetadataScope::for_grant_test(tenant(), ns(n), purpose, consumer, deadline())
 }
@@ -1303,6 +1312,7 @@ every_purpose! {
     Restore,
     RoleBindingAdmin,
     RoleBindingRead,
+    SystemRoleBindingAdmin,
 }
 
 /// KMS 2e (ii-a1), nv-stx5's ask (a): CP-019's `TikvTxn::current_namespace_profile` (the one 0xC0 read, CreateBucket's
@@ -1786,3 +1796,8 @@ mod s58_reads;
 // (S4.2-B) a tenant target's LimitsAdmin scope: its role check, its AdminIdempotency 0x0B and its T2 append
 #[path = "tests_limits_tenant.rs"]
 mod limits_tenant;
+
+// (S4.2-C) the System grant's scope: its two system-home 0x04 rows, the System 0x06 rows, the first-grant marker, its
+// AdminIdempotency 0x0B and the System T2 append
+#[path = "tests_system_grant.rs"]
+mod system_grant;

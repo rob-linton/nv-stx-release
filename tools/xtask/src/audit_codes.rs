@@ -128,6 +128,10 @@ pub const CODES: &[(u32, &str)] = &[
     // system.membership.members.drain and .remove
     (114, "membership.drain"),
     (115, "membership.remove"),
+    // S4.2-C: POST /v1/system/role-bindings (the System super-admin grant). 116-118 are held on open PR branches
+    // (system.kms.unseal_shares.create, plugin binding config, backups/bucket integrity), so this takes 119; owed to
+    // the XO's number register
+    (119, "system.role_bindings.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

@@ -480,13 +480,15 @@
         "A ProductDispatch row never makes its feature implemented and the served document omits it.",
         "encryption_default selected is refused 501 at the handler until a later slice.",
         "Planned: the dispatch, the CP-023 handler, custody and key lifecycle routes.",
-        "S4.7 slice 5 adds POST /v1/namespaces/{namespace_id}/role-bindings and .../role-binding-revocations (namespaces.role_bindings.create and .revoke), ProductDispatch(ProductAdmin) at cluster authority on the same path: the tenant root grants or revokes a built-in namespace role (namespace.admin, namespace.key-admin), and CP-019 writes the 0x43 row with its NsPolicy bump, T1 audit row and idempotency record in one transaction."
+        "S4.7 slice 5 adds POST /v1/namespaces/{namespace_id}/role-bindings and .../role-binding-revocations (namespaces.role_bindings.create and .revoke), ProductDispatch(ProductAdmin) at cluster authority on the same path: the tenant root grants or revokes a built-in namespace role (namespace.admin, namespace.key-admin), and CP-019 writes the 0x43 row with its NsPolicy bump, T1 audit row and idempotency record in one transaction.",
+        "S4.2-C adds POST /v1/system/role-bindings (system.role_bindings.create), ProductDispatch(ProductAdmin) at cluster authority: a System-scope system.super-admin RoleBinding 0x06 for a system-home principal, granted by a super administrator or, once, by the system root (a single-use first-grant marker in the same CP-019 transaction), with its AdminIdempotency record and T2 administrative audit event (mgt.system.role_binding_created 0x00070019, code 116)."
       ],
       "operations": [
         "namespaces.role_bindings.create",
         "namespaces.role_bindings.revoke",
         "namespaces.security_profile.update",
-        "system.kms.admin_requests.create"
+        "system.kms.admin_requests.create",
+        "system.role_bindings.create"
       ],
       "requirement_refs": [
         "COV API-B14",

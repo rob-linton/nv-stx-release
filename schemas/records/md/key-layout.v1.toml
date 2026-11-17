@@ -155,4 +155,5 @@ family = [
   { domain = "administrative", tag = 0x2B, name = "ClusterBootstrap", tuple = [], shape = "plain", optional = false, schemas = [] },
   { domain = "infrastructure", tag = 0x21, name = "MemberLease", tuple = ["node_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "infrastructure", tag = 0x22, name = "ClusterMembership", tuple = [], shape = "plain", optional = false, schemas = [] },
+  { domain = "administrative", tag = 0x2C, name = "SystemFirstGrant", tuple = [], shape = "plain", optional = false, schemas = [] },
 ]

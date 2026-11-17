@@ -669,6 +669,9 @@ pub mod audit_details {
         /// 0x00070016 `mgt.dev.fault` (SEAM-17; S2.13 PR-3).
         #[prost(message, tag = "458774")]
         MgtDevFault(super::MgtDevFault),
+        /// 0x00070019 `mgt.system.role_binding_created` (SEAM-17; S4.2-C).
+        #[prost(message, tag = "458777")]
+        MgtSystemRoleBindingCreated(super::MgtSystemRoleBindingCreated),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -1035,6 +1038,28 @@ pub struct MgtNamespaceLimitsUpdated {
     /// The SEAM-20 8-byte key fingerprint of the request's `Idempotency-Key`.
     #[prost(bytes = "vec", tag = "4")]
     pub key_fingerprint: Vec<u8>,
+}
+
+/// `MgtSystemRoleBindingCreated` (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026): a System-scope
+/// RoleBinding `0x06` created for a system-home principal, committed by CP-019 in the binding's own transaction (T2).
+/// The binding is the envelope's target; the actor is the granter.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtSystemRoleBindingCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the system-home principal granted, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub principal_id: Vec<u8>,
+    /// 16 B: the built-in role bound, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub role_id: Vec<u8>,
+    /// The system root's single-use first grant.
+    #[prost(bool, tag = "4")]
+    pub first_grant: bool,
+    /// The binding's expiry, Unix ns on trusted time; 0: none.
+    #[prost(uint64, tag = "5")]
+    pub not_after_ns: u64,
 }
 
 /// `MgtDevFault` (S2.13 PR-3): the card's relay of a storage failpoint; never the key prefix's bytes, a principal or a
