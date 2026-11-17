@@ -682,6 +682,9 @@ fn proposal(
         key_dependencies: Vec::new(),
         extension_state_digest: nothing,
         encryption: t.encryption,
+        // (S4.18 T2-1e-2) the builder backs up plaintext records only until e-2b: no envelope, no env/ part (by the
+        // owner's SEAM-24 ruling a plaintext checkpoint commits to the empty root, 0, no part)
+        envelopes: nv_stx_backup::envelope::EnvelopeCommitment::empty(&sha256),
     })
 }
 

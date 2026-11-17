@@ -86,9 +86,12 @@ fn accepted(
 
 const KEY: KeyDependency = KeyDependency {
     security_domain: [7; 16],
+    bep: [0xBE; 16],
     purpose: 6,
     key_id: [8; 16],
     key_version: 3,
+    provider: [0xA0; 16],
+    wrap_alg: 1,
 };
 
 #[test]
