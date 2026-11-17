@@ -994,6 +994,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/events",
         "GET /v1/health",
         "GET /v1/me",
+        // S4.22 task 2 slices 2-3: builtin at cluster authority only, so here (agent.mgmt) its 421 before any handler;
+        // its cluster answers are session::tests::cluster::ns_metrics's
+        "GET /v1/namespaces/{namespace_id}/observability/metrics",
         "GET /v1/openapi.json",
         "GET /v1/operations",
         "GET /v1/operations/{operation_id}",

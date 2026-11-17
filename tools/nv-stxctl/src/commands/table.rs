@@ -903,6 +903,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "A namespace's 1 Hz rack stream, one line per event, until --count baseline events or --duration.",
     ),
+    // S4.22 task 2 slices 2-3: one namespace's metrics, cluster authority only, as the racks snapshot
+    cluster(
+        "metrics",
+        &["metrics"],
+        &[R("namespaces.observability.metrics.get")],
+        &[CLUSTER, Arg::req("--namespace", "namespace_id")],
+        "A namespace's metrics (Prometheus text), or `not recorded (recorder cap)`.",
+    ),
     node(
         "logout",
         &["logout"],

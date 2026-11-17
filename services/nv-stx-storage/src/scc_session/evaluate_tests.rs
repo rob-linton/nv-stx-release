@@ -272,6 +272,60 @@ fn s421_concealed_for_every_no_and_byte_identical_to_an_unknown_namespace() {
     assert_eq!(concealed_bytes(&d, TENANT, NS_A), none);
 }
 
+/// S4.22 task 2 slices 2-3: the namespace metrics read, `mgmt:namespaces.observability.metrics.get`, decided exactly as
+/// the racks read on the same store (the agent's route asks this evaluate, as the racks route does).
+/// - ALLOW: a `namespace.admin` binding on the namespace.
+/// - CONCEALED, byte for byte the racks read's concealed answer but for the echoed action: no binding; a binding on
+///   another namespace of the same tenant; `namespace.key-admin` on the namespace; a principal of another tenant
+///   holding `namespace.admin` in its own tenant's namespace of the same ID.
+#[test]
+fn s422_the_namespace_metrics_read_is_decided_as_the_racks_read() {
+    const METRICS: &str = "mgmt:namespaces.observability.metrics.get";
+    let metrics = |rid: [u8; 16], tenant: [u8; 16]| EvaluateRequest {
+        action: METRICS.parse().unwrap(),
+        ..rq(rid, tenant, NS_A, GEN)
+    };
+    let decide = |d: &Deps, r: &EvaluateRequest| {
+        let l = launch();
+        let mut s = opened(&l, d);
+        answered(&evaluate_as(&mut s, &host(), r), r)
+    };
+    // ALLOW
+    let d = deps();
+    d.bind(TENANT, NS_A, 0x21, ROLE_NAMESPACE_ADMIN, Vec::new());
+    assert_eq!(
+        decide(&d, &metrics(fresh(), TENANT)),
+        Answer::Allow {
+            policy_generation: POLICY
+        }
+    );
+    // CONCEALED: no binding, a binding on B, key-admin on A, and the racks read concealed alike on each
+    let on_b = deps();
+    on_b.bind(TENANT, NS_B, 0x22, ROLE_NAMESPACE_ADMIN, Vec::new());
+    let key_admin = deps();
+    key_admin.bind(TENANT, NS_A, 0x23, ROLE_NAMESPACE_KEY_ADMIN, Vec::new());
+    for d in [deps(), on_b, key_admin] {
+        assert_eq!(decide(&d, &metrics(fresh(), TENANT)), Answer::Concealed);
+        assert_eq!(
+            decide(&d, &rq(fresh(), TENANT, NS_A, GEN)),
+            Answer::Concealed
+        );
+    }
+    // CONCEALED: a principal of TENANT_2 with namespace.admin on TENANT_2's A asks TENANT's A; PRESERVE in its own
+    let d = Deps::new();
+    d.namespace(TENANT, NS_A);
+    d.namespace(TENANT_2, NS_A);
+    d.subject(Some(TENANT_2), PRINCIPAL_ACTIVE, GEN);
+    d.bind(TENANT_2, NS_A, 0x24, ROLE_NAMESPACE_ADMIN, Vec::new());
+    assert_eq!(decide(&d, &metrics(fresh(), TENANT)), Answer::Concealed);
+    assert_eq!(
+        decide(&d, &metrics(fresh(), TENANT_2)),
+        Answer::Allow {
+            policy_generation: POLICY
+        }
+    );
+}
+
 /// The SEAM-17 co-owner's item 2: the decision itself refuses a principal outside the namespace's tenant asking for
 /// racks.read, though it holds namespace.admin in its own tenant's namespace of the same ID.
 #[test]
