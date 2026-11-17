@@ -21,7 +21,9 @@ use super::*;
 use core::num::NonZeroU16;
 
 use nv_stx_auth::s3cred::date_start_ms;
-use nv_stx_cp_019_tikv_metadata::lb_adapter::{NamespaceAuthorityStandIn, PrincipalFacts};
+use nv_stx_cp_019_tikv_metadata::lb_adapter::{
+    AdapterPorts, NamespaceAuthorityStandIn, PrincipalFacts,
+};
 use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
 use nv_stx_cp_019_tikv_metadata::test_doubles::{FixtureParts, LbAdapterFixture, MemPolicyStore};
 use nv_stx_cp_019_tikv_metadata::token_seal::RingKeyState;

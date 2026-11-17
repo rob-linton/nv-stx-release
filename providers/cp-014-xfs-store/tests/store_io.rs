@@ -2600,12 +2600,55 @@ mod data_io_modes {
             write_direct: false,
             zero_ahead: true,
             read_advice: ReadAdvice::None,
+            random_below_bytes: 0,
         }
     }
 
-    /// q121 `data_read_advice`: `sequential` advises each segment reader once at open in `buffered` and `dontneed`
-    /// (whole, ranged and sealed reads alike), never in `direct`; `none` never advises. Every read stays byte-exact.
-    /// The oracle of each count is the number of reads the test made (one reader per read).
+    /// S6.18 L2 `data_random_below_bytes`: with the gate at 1 MiB and the pool's advice `sequential`, the reader of a
+    /// 3000-byte record is advised `RANDOM` and the reader of a record over 1 MiB keeps `SEQUENTIAL`, in `buffered`
+    /// and `dontneed`; every read stays byte-exact. The oracle is the record each read named (its size is the test's).
+    #[test]
+    fn s618_small_records_are_read_random_and_large_ones_keep_the_pool_advice() {
+        for mode in [ReadMode::Buffered, ReadMode::DontNeed] {
+            let pool = pool_with(AllocationState::Active);
+            let st = store_io(
+                &pool,
+                ALIGN,
+                DataIo {
+                    read_advice: ReadAdvice::Sequential,
+                    random_below_bytes: 1 << 20,
+                    ..io(mode, false)
+                },
+            );
+            let sc = scope(&OWNER, rw());
+            let d = OWNER.security_domain_id;
+            let small = pattern(1, 3000);
+            let big = pattern(2, (1 << 20) + 77);
+            let rs = block_on(st.write_records(
+                &sc,
+                batch(&[
+                    record(1, d, &small, &[profile_context()]),
+                    record(2, d, &big, &[profile_context()]),
+                ]),
+            ))
+            .unwrap();
+            assert_eq!(read_all(&st, &sc, &rs[0]), small, "{mode:?}");
+            let s = st.data_io_stats();
+            let got = (s.random_readers, s.sequential_readers);
+            assert_eq!(got, (1, 0), "{mode:?}: {s:?}");
+            assert_eq!(read_all(&st, &sc, &rs[1]), big, "{mode:?}");
+            // a ranged read of the large record is still the large record's reader
+            check_range(&st, &sc, &rs[1], &big, 12_345, 100_000);
+            let s = st.data_io_stats();
+            let got = (s.random_readers, s.sequential_readers);
+            assert_eq!(got, (1, 2), "{mode:?}: {s:?}");
+            assert_eq!(s.fadvise_errors, 0, "{mode:?}: {s:?}");
+        }
+    }
+
+    /// q121 `data_read_advice`: `sequential` (and S6.18 L2's `random`) advises each segment reader once at open in
+    /// `buffered` and `dontneed` (whole, ranged and sealed reads alike), never in `direct`; `none` never advises. Every
+    /// read stays byte-exact. The oracle of each count is the number of reads the test made (one reader per read).
     #[test]
     fn q121_sequential_advice_advises_every_page_cache_reader_once_and_none_never() {
         for advice in ReadAdvice::ALL {
@@ -2636,11 +2679,18 @@ mod data_io_modes {
                 check_range(&st, &sc, &rs[1], &big, 12_345, 100_000);
                 sealed(&st, &sc, &rs[1], &big);
                 let s = st.data_io_stats();
-                let want = match (advice, mode) {
-                    (ReadAdvice::Sequential, ReadMode::Buffered | ReadMode::DontNeed) => 4,
-                    _ => 0,
-                };
-                assert_eq!(s.sequential_readers, want, "{advice:?} {mode:?}: {s:?}");
+                let page_cache = matches!(mode, ReadMode::Buffered | ReadMode::DontNeed);
+                let want = |a| if advice == a && page_cache { 4 } else { 0 };
+                assert_eq!(
+                    s.sequential_readers,
+                    want(ReadAdvice::Sequential),
+                    "{advice:?} {mode:?}: {s:?}"
+                );
+                assert_eq!(
+                    s.random_readers,
+                    want(ReadAdvice::Random),
+                    "{advice:?} {mode:?}: {s:?}"
+                );
                 assert_eq!(s.fadvise_errors, 0, "{advice:?} {mode:?}: {s:?}");
             }
         }
@@ -3013,6 +3063,7 @@ mod data_io_modes {
                 write_direct,
                 zero_ahead: true,
                 read_advice: ReadAdvice::None,
+                random_below_bytes: 0,
             }
         }
 

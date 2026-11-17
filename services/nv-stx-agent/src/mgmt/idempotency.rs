@@ -117,6 +117,15 @@ pub(crate) fn parse_boot_id(text: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+/// `CLOCK_BOOTTIME` now in nanoseconds, from `/proc/uptime` (a local file read, no other call); `None` when it cannot be
+/// read. S4.28 slice 1: the observation times of node `/capabilities` integration facets.
+pub(crate) fn boottime_now_ns() -> Option<u64> {
+    std::fs::read_to_string(UPTIME_PATH)
+        .ok()
+        .as_deref()
+        .and_then(parse_uptime_ns)
+}
+
 /// `/proc/uptime`'s first field (`<seconds>.<fraction>`) in nanoseconds; `None` when it does not parse or overflows.
 pub(crate) fn parse_uptime_ns(text: &str) -> Option<u64> {
     let first = text.split_ascii_whitespace().next()?;

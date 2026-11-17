@@ -4361,6 +4361,7 @@ mod put_admit_gate {
                     package: PKG,
                     mode: "sync",
                     outcome,
+                    binding_generation: None,
                 })
             );
         }
@@ -4859,6 +4860,11 @@ mod put_admit_gate {
     }
 
     pub(super) fn put_ctx() -> Arc<RequestContext> {
+        put_ctx_for(KEY)
+    }
+
+    /// [`put_ctx`] for the object key `key`.
+    pub(super) fn put_ctx_for(key: &[u8]) -> Arc<RequestContext> {
         let parts = RequestParts {
             request_id: tid(REQUEST),
             target_scope: ns(A),
@@ -4872,7 +4878,7 @@ mod put_admit_gate {
                 context: bucket_ctx(BUCKET),
             }),
             object: Some(ObjectTarget::Unresolved {
-                key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+                key: ObjectKey::from_wire_bytes(key).unwrap(),
                 selector: PublicVersionSelector::Current,
             }),
             authorized_range: None,
@@ -5107,6 +5113,11 @@ mod put_admit_gate {
 
         /// [`bound`], with the gates' release digest `release`.
         fn bound_to(release: [u8; 32], ids: &[u8], settings: &[u8]) -> Mem {
+            bound_at(release, ids, settings, 1)
+        }
+
+        /// [`bound_to`], each binding at `generation`.
+        fn bound_at(release: [u8; 32], ids: &[u8], settings: &[u8], generation: u64) -> Mem {
             let ctx = put_ctx();
             let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
             let mem = Mem::default();
@@ -5124,7 +5135,7 @@ mod put_admit_gate {
             for id in ids {
                 let b = PluginBinding {
                     binding_id: vec![*id; 16],
-                    generation: 1,
+                    generation,
                     bucket_id: raw(BUCKET).to_vec(),
                     installation_id: vec![0x55; 16],
                     installation_generation: 1,
@@ -5145,9 +5156,12 @@ mod put_admit_gate {
                 };
                 let mut body = Vec::new();
                 b.encode_body(&mut body).unwrap();
-                let k =
-                    PluginBindingKey::binding(bucket, BindingId::from_bytes([*id; 16]).unwrap(), 1)
-                        .unwrap();
+                let k = PluginBindingKey::binding(
+                    bucket,
+                    BindingId::from_bytes([*id; 16]).unwrap(),
+                    generation,
+                )
+                .unwrap();
                 mem.rows
                     .lock()
                     .unwrap()
@@ -5164,6 +5178,58 @@ mod put_admit_gate {
                 digest: D,
             };
             (SupervisedGate::new(L(launches.clone()), key), launches)
+        }
+
+        /// S3.7 gap 1 (SEAM-18 §3.14): a bound `put.admit`'s `ext.hook` line names the generation of the bucket's own
+        /// binding it ran under (7 here, never the dev key's 1), in the record and in the written line. PRESERVE: the
+        /// interim path (a bucket with no binding records) still writes `null`.
+        #[test]
+        fn s37_a_bound_put_admit_s_ext_hook_line_carries_the_binding_generation() {
+            use crate::exec::spans;
+            let (g, _) = gate();
+            let mem = bound_at(D, &[1], b"{}", 7);
+            spans::open();
+            let got = block_on(admit(
+                &g,
+                Some(D),
+                false,
+                None,
+                &mem,
+                &put_ctx(),
+                &target(true),
+            ));
+            let lines = spans::close();
+            assert_eq!(got, Ok(()));
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            let ext = lines[0].ext.expect("an ext.hook line");
+            assert_eq!(
+                (ext.hook, ext.outcome, ext.binding_generation),
+                ("put.admit", "continue", Some(7))
+            );
+            let env = proto::Envelope::default();
+            let l = spans::child_line(&env, [0x34; 8], &lines[0]);
+            let v: serde_json::Value =
+                serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l}"));
+            assert_eq!(v["ext"]["binding_generation"], 7, "{l}");
+            // PRESERVE: no binding records, so no binding is known: null
+            spans::open();
+            let got = block_on(admit(
+                &g,
+                Some(D),
+                false,
+                None,
+                &Mem::default(),
+                &put_ctx(),
+                &target(true),
+            ));
+            let lines = spans::close();
+            assert_eq!(got, Ok(()));
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0].ext.and_then(|e| e.binding_generation), None);
+            let l = spans::child_line(&env, [0x34; 8], &lines[0]);
+            let v: serde_json::Value =
+                serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l}"));
+            assert!(v["ext"]["binding_generation"].is_null(), "{l}");
         }
 
         #[test]
@@ -5240,6 +5306,8 @@ mod put_admit_gate {
                 release_digest: digest,
                 slot: None,
                 committed: false,
+                pre_publish: false,
+                get_admit: false,
             })
             .unwrap();
             let with = |md: &[(&[u8], &[u8])]| px::PutTarget {
@@ -5283,6 +5351,93 @@ mod put_admit_gate {
                 put(br#"{"mode":"strict"}"#, &[(b"probe-id", b"p-1")]),
                 denied
             );
+            drop(gate);
+            let _ = std::fs::remove_dir_all(scratch);
+        }
+
+        /// S3.7 (WP-D2-07 task 3; EX-D2-02's faults): the bed fault path's `ext.*` points on the `[dev_worker]` route,
+        /// through the PutObject arm's gate step (`then_put`) with the real `plugins/pdk-probe` worker:
+        /// - `ext.hook.timeout` (armed key prefix): the PUT is refused with `EXT_HOOK_TIMEOUT` and the PUT arm never
+        ///   runs (nothing staged or published), and the next PUT is served by a fresh worker;
+        /// - `ext.worker.kill` (armed key prefix): the PUT is refused with `EXT_WORKER_CRASHED`, the arm never runs,
+        ///   and the next PUT is served by a fresh worker;
+        /// - PRESERVE: an unarmed key's PUT is admitted and its arm runs once, on the same worker.
+        ///
+        /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+        #[cfg(feature = "dev-failpoints")]
+        #[test]
+        fn s37_the_ext_failpoints_refuse_a_supervised_put_before_its_arm_and_a_fresh_worker_serves_next()
+         {
+            use nv_stx_extension::supervisor::LocalDevLauncher;
+            let (exe, digest) = super::built_pdk_probe();
+            let scratch =
+                std::env::temp_dir().join(format!("nvstx-storage-s37-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir(&scratch).unwrap();
+            let gate = crate::exec::failpoint::ExtArms::parse(
+                "ext.hook.timeout=c4fault-admit/,ext.worker.kill=c4fault-kill/",
+            )
+            .apply(SupervisedGate::new(
+                LocalDevLauncher::new(exe, scratch.clone()).unwrap(),
+                WorkerKey {
+                    binding: crate::exec::put_admit::DEV_WORKER_BINDING,
+                    generation: 1,
+                    digest,
+                },
+            ));
+            // the probe's default rule admits a PUT carrying `probe-id`
+            let t = px::PutTarget {
+                user_metadata: vec![px::UserMetadataEntry {
+                    name: b"probe-id".to_vec(),
+                    value: b"p-1".to_vec(),
+                }],
+                ..target(false)
+            };
+            let mem = Mem::default();
+            let arms = std::cell::Cell::new(0);
+            let put = |key: &[u8]| {
+                crate::exec::put_admit::then_put(
+                    &gate,
+                    Some(digest),
+                    false,
+                    Some((None, &mem)),
+                    |f| block_on(f),
+                    &put_ctx_for(key),
+                    &t,
+                    || arms.set(arms.get() + 1),
+                )
+                .map_err(|(_, c)| c)
+            };
+            let pid = || gate.supervisor().worker_pid();
+            // PRESERVE: unarmed keys are admitted on one worker
+            assert_eq!(put(b"plain/a"), Ok(()));
+            let pid1 = pid().expect("a worker serves");
+            assert_eq!(put(b"plain/b"), Ok(()));
+            assert_eq!((pid(), arms.get()), (Some(pid1), 2));
+            // ext.hook.timeout: refused before the arm, the worker replaced
+            assert_eq!(
+                put(b"c4fault-admit/a"),
+                Err(nv_stx_errors::ext::EXT_HOOK_TIMEOUT)
+            );
+            assert_eq!((pid(), arms.get()), (None, 2));
+            assert_eq!(put(b"plain/c"), Ok(()));
+            let pid2 = pid().expect("a fresh worker serves");
+            assert_ne!(pid2, pid1);
+            assert_eq!(arms.get(), 3);
+            // ext.worker.kill: refused before the arm, the worker killed and replaced
+            assert_eq!(
+                put(b"c4fault-kill/a"),
+                Err(nv_stx_errors::ext::EXT_WORKER_CRASHED)
+            );
+            assert_eq!((pid(), arms.get()), (None, 3));
+            assert!(
+                !std::path::Path::new(&format!("/proc/{pid2}")).exists(),
+                "the killed worker is still there"
+            );
+            assert_eq!(put(b"plain/d"), Ok(()));
+            let pid3 = pid().expect("a fresh worker serves");
+            assert!(pid3 != pid1 && pid3 != pid2, "{pid1} {pid2} {pid3}");
+            assert_eq!(arms.get(), 4);
             drop(gate);
             let _ = std::fs::remove_dir_all(scratch);
         }
@@ -5663,6 +5818,8 @@ mod put_admit_gate {
             release_digest: DIGEST,
             slot: None,
             committed: false,
+            pre_publish: false,
+            get_admit: false,
         })
         .unwrap();
         assert_eq!(
@@ -5728,6 +5885,8 @@ mod put_admit_gate {
             release_digest,
             slot: None,
             committed: false,
+            pre_publish: false,
+            get_admit: false,
         };
         let with = |md: &[(&[u8], &[u8])]| px::PutTarget {
             user_metadata: md
@@ -5773,19 +5932,11 @@ mod put_admit_gate {
         let _ = std::fs::remove_dir_all(scratch);
     }
 
-    /// WP-D2-08 slice 1 (S3.8): the reference plugin CP-007 validating a PUT's user metadata through storage's own
-    /// `[dev_worker]` gate (`supervised_gate`, the bed route). The test builds the checked-in
-    /// `plugins/cp-007-validator` from the nested `plugins/` workspace with its committed lock (`--offline --locked`),
-    /// pins its bytes, and sends PutObjects to the worker the supervisor starts.
-    /// - ALLOW: metadata that matches CP-007's schema continues, with and without the optional integer key.
-    /// - DENY: a missing required key, an empty one, a value outside the `classification` enum and a non-integer
-    ///   `record-count` are each CP-007's veto (`EXT_HOOK_DENIED`).
-    /// - ALLOW after a veto: the same worker still serves.
-    ///
-    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    /// Builds the checked-in `plugins/cp-007-validator` from the nested `plugins/` workspace with its committed lock
+    /// (`--offline --locked`) into `target/s3-8-cp007`: the worker executable and the SHA-256 of its bytes. Every S3.8
+    /// test builds into the same directory, so cargo's own lock serialises their builds.
     #[cfg(feature = "dev-worker")]
-    #[test]
-    fn s3_8_cp007_validates_put_metadata_through_the_supervised_worker() {
+    pub(super) fn build_cp007() -> (std::path::PathBuf, [u8; 32]) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let cp007 = root.join("plugins/cp-007-validator");
         assert!(
@@ -5813,6 +5964,23 @@ mod put_admit_gate {
         digest.copy_from_slice(
             aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes).as_ref(),
         );
+        (exe, digest)
+    }
+
+    /// WP-D2-08 slice 1 (S3.8): the reference plugin CP-007 validating a PUT's user metadata through storage's own
+    /// `[dev_worker]` gate (`supervised_gate`, the bed route). The test builds the checked-in
+    /// `plugins/cp-007-validator` from the nested `plugins/` workspace with its committed lock (`--offline --locked`),
+    /// pins its bytes, and sends PutObjects to the worker the supervisor starts.
+    /// - ALLOW: metadata that matches CP-007's schema continues, with and without the optional integer key.
+    /// - DENY: a missing required key, an empty one, a value outside the `classification` enum and a non-integer
+    ///   `record-count` are each CP-007's veto (`EXT_HOOK_DENIED`).
+    /// - ALLOW after a veto: the same worker still serves.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[cfg(feature = "dev-worker")]
+    #[test]
+    fn s3_8_cp007_validates_put_metadata_through_the_supervised_worker() {
+        let (exe, digest) = build_cp007();
         let scratch =
             std::env::temp_dir().join(format!("nvstx-storage-s3-8-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
@@ -5823,6 +5991,8 @@ mod put_admit_gate {
             release_digest: digest,
             slot: None,
             committed: false,
+            pre_publish: false,
+            get_admit: false,
         })
         .unwrap();
         let with = |md: &[(&str, &str)]| px::PutTarget {

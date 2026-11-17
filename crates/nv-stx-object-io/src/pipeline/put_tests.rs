@@ -661,6 +661,7 @@ fn publish_req<'a>(
     PublishRequest {
         commit_id: commit(),
         receipts: r.receipts(),
+        key_refs: &[],
         inline: r.inline(),
         etag: b"\"e\"".to_vec(),
         committed_at_ns: 1,

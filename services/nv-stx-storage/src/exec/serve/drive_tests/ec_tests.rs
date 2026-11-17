@@ -473,6 +473,8 @@ async fn publish_ready(
         &PublishRequest {
             commit_id: commit,
             receipts: ready.receipts(),
+            // as storage's route publishes it (`exec::put`): the sealed records' creation keys
+            key_refs: ready.key_refs(),
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
@@ -811,6 +813,7 @@ impl nv_stx_object_io::pipeline::seal::RecordOpener for NeverOpener {
         &self,
         _: &nv_stx_types::context::RequestContext,
         _: &nv_stx_format::record::RecordHeaderV1,
+        _: Option<&nv_stx_object_io::pipeline::seal::Superseding>,
         _: &mut [u8],
     ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
         panic!("an unencrypted record is never opened")
@@ -1437,6 +1440,7 @@ async fn put_into_with(
             commit_id: commit,
             manifest_id: ManifestId::from_bytes(id16(0x71, tag)).unwrap(),
             receipts: ready.receipts(),
+            key_refs: &[],
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: i64::from(tag),
@@ -2832,6 +2836,7 @@ impl nv_stx_object_io::pipeline::seal::RecordOpener for EcPlainXorOpener {
         &self,
         _ctx: &nv_stx_types::context::RequestContext,
         _header: &nv_stx_format::record::RecordHeaderV1,
+        _superseding: Option<&nv_stx_object_io::pipeline::seal::Superseding>,
         buf: &mut [u8],
     ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
         buf.iter_mut().for_each(|b| *b ^= EC_PLAIN_XOR);
@@ -2980,6 +2985,7 @@ impl nv_stx_object_io::pipeline::seal::RecordOpener for AadXorOpener {
         &self,
         _ctx: &nv_stx_types::context::RequestContext,
         header: &nv_stx_format::record::RecordHeaderV1,
+        _superseding: Option<&nv_stx_object_io::pipeline::seal::Superseding>,
         buf: &mut [u8],
     ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
         use nv_stx_object_io::pipeline::seal::OpenError;
@@ -3111,6 +3117,225 @@ async fn s412b_c1_a_sealed_4_2_stripe_reads_back_with_two_pools_lost_and_refuses
     }
 }
 
+/// The `KeyRef v1` [`KeyRefAadXorSealer`] reports for every record it seals: key `0x0D..` version 1 (SEAM-15 layout,
+/// key ID at 72..88, version at 88..96).
+const EC_KEY_REF: [u8; nv_stx_object_io::pipeline::seal::KEY_REF_LEN] = {
+    let mut k = [0x11u8; nv_stx_object_io::pipeline::seal::KEY_REF_LEN];
+    let mut i = 72;
+    while i < 88 {
+        k[i] = 0x0D;
+        i += 1;
+    }
+    k[95] = 1;
+    k
+};
+
+/// [`AadXorSealer`] that also names the key it sealed under, as CP-011's sealer does (`last_key_ref`).
+struct KeyRefAadXorSealer;
+
+impl nv_stx_object_io::pipeline::seal::RecordSealer for KeyRefAadXorSealer {
+    fn seal(
+        &mut self,
+        header: &mut nv_stx_format::record::RecordHeaderV1,
+        buf: &mut [u8],
+    ) -> Result<(), NvStxError> {
+        AadXorSealer.seal(header, buf)
+    }
+
+    fn last_key_ref(&self) -> Option<[u8; nv_stx_object_io::pipeline::seal::KEY_REF_LEN]> {
+        Some(EC_KEY_REF)
+    }
+}
+
+/// [`AadXorOpener`] that also checks which envelope the GET hands it: with `Some(v)`, every record must come with its
+/// SupersedingEnvelope row, WRAPPED_DEK `v` under the record's own KEY_CONTEXT (a GET that ignored the rewrap's rows
+/// fails); with `None`, no record may come with one.
+struct RewrapCheckingOpener(Option<Vec<u8>>);
+
+impl nv_stx_object_io::pipeline::seal::RecordOpener for RewrapCheckingOpener {
+    fn open(
+        &self,
+        ctx: &nv_stx_types::context::RequestContext,
+        header: &nv_stx_format::record::RecordHeaderV1,
+        superseding: Option<&nv_stx_object_io::pipeline::seal::Superseding>,
+        buf: &mut [u8],
+    ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
+        let own_context = header
+            .tlvs
+            .iter()
+            .find(|t| t.typ == nv_stx_format::record::TLV_KEY_CONTEXT)
+            .map(|t| t.value.as_slice());
+        let envelope_ok = match (&self.0, superseding) {
+            (Some(v), Some(s)) => {
+                s.wrapped_dek_value == *v && Some(s.key_context.as_slice()) == own_context
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !envelope_ok {
+            buf.fill(0);
+            return Err(nv_stx_object_io::pipeline::seal::OpenError::Authentication);
+        }
+        AadXorOpener.open(ctx, header, superseding, buf)
+    }
+}
+
+/// S4.3 PR-B on S4.12b C1 (XO, 16 November 2026, keys): a sealed 4+2 stripe records the creation envelope's key of
+/// each sealed data member, as a flat sealed PUT does, so a key-retirement census counts it. ALLOW: `PutReady` carries
+/// exactly one `key_ref` per sealed data member, the directory entries of the 4 data members name it and the 2 raw
+/// parity members name none; the rewrap's read side ([`GetEngine::sealed_records`]) finds all 4 data members with their
+/// KEY_CONTEXT and WRAPPED_DEK; its write side ([`write_superseding`]) writes one SupersedingEnvelope row per member
+/// (the KMS step between them, `RewrapEnvelopes`, is `cp011_e2e`'s); and the object then reads back exact through the
+/// rows, healthy and with two pools lost (a rebuilt member opens under its row too). DENY: a GET that is handed no row
+/// after the rewrap, or a row before it, is refused by the checking opener, so the reads above prove the rows are used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s43_a_sealed_4_2_stripe_names_its_keys_and_reads_back_after_a_rewrap() {
+    use crate::exec::audit_sealer::run_tests::{ctx_for_format, tid};
+    use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+    use nv_stx_metadata::records::record_directory::SupersedingEnvelope;
+    use nv_stx_object_io::pipeline::rewrap::{RewrapRow, write_superseding};
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+    let bed = ec_plain_sealed_bed("ec-s43-rewrap");
+    let enc = ctx_for_format(
+        *ctx().scope(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::encrypted(nv_stx_types::ReprTag {
+                code: 0x0202,
+                version: 1,
+            })
+            .unwrap(),
+            security_domain: tid(0x0F),
+        },
+        nv_stx_format::ec_fragment::STORAGE_FORMAT_V2,
+    );
+    let body = body();
+    let key = b"ec-s43-rewrap";
+    let req = put_req(LEN as u64, key);
+    let limits = ec_limits(LEN as u64, 4, &EngineLimits::DEFAULT).unwrap();
+    let scopes = write_scopes(&bed.pools, &enc, CAP).unwrap();
+    let w = ec_wiring(&bed, &enc, &scopes, 0, 1, None);
+    let mut s = PutSession::begin_sealed(
+        &enc,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x42; 16]).unwrap(),
+        Box::new(KeyRefAadXorSealer),
+    )
+    .unwrap();
+    assert!(s.set_ec(&enc, w.coded.unwrap()).unwrap(), "coded");
+    // S4.12b C2: a sealed stripe's descriptor is tagged (v2), so the session needs an authenticator
+    assert!(s.set_descriptor_auth(Arc::new(TestDescriptorAuth)));
+    let mut rids = EcIds(Ids(0xC9, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    // one key ref per sealed data member (the receipts), and only those
+    let data: std::collections::BTreeSet<RecordId> =
+        ready.receipts().iter().map(|r| r.record_id).collect();
+    let named: std::collections::BTreeSet<RecordId> =
+        ready.key_refs().iter().map(|(r, _)| *r).collect();
+    assert_eq!(data.len(), 4);
+    assert_eq!(named, data, "every sealed data member names its key");
+    assert_eq!(ready.key_refs().len(), 4);
+    assert!(ready.key_refs().iter().all(|(_, k)| *k == EC_KEY_REF));
+    let md = publish_ready(&enc, &req, &ready).await;
+    let entries = md.rows_of::<RecordDirectoryEntry>();
+    assert_eq!(entries.len(), 6);
+    for e in &entries {
+        let i = e.stripe.as_ref().map(|s| s.member_index).unwrap();
+        if i < 4 {
+            assert_eq!(
+                e.key_ref,
+                EC_KEY_REF.to_vec(),
+                "data member {i} names its key"
+            );
+        } else {
+            assert!(e.key_ref.is_empty(), "parity member {i} is raw");
+        }
+    }
+    let copy = |md: &Mem| {
+        let c = Mem::default();
+        *c.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        c
+    };
+    let get = GetRequest {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        version: VersionSelector::Current,
+        range: None::<ByteRange>.into(),
+    };
+    // the rewrap's read side: the 4 sealed data members, each with its own envelope (no row yet)
+    let before = engine(&bed, copy(&md));
+    assert!(before.set_record_opener(Arc::new(RewrapCheckingOpener(None))));
+    let sealed = before
+        .sealed_records(&ctx(), &get, scopes_without(&bed.pools, &[]), &*bed.set)
+        .await
+        .unwrap();
+    let found: std::collections::BTreeSet<RecordId> = sealed.iter().map(|r| r.record).collect();
+    assert_eq!(found, data, "the rewrap reads every sealed data member");
+    assert!(
+        sealed
+            .iter()
+            .all(|r| !r.superseded && r.wrapped_dek_value == vec![0x77; 60])
+    );
+    reads_exact(&before, &req, &body, &bed.pools, &[]).await;
+    // the rewrap's write side: one SupersedingEnvelope row per member under key version 2
+    let new_value = vec![0x88u8; 60];
+    let mut to = EC_KEY_REF;
+    to[95] = 2;
+    let rows: Vec<RewrapRow> = sealed
+        .iter()
+        .map(|r| RewrapRow {
+            record: r.record,
+            live_generation: r.live_generation,
+            row: SupersedingEnvelope {
+                key_context: r.key_context.clone(),
+                wrapped_dek_value: new_value.clone(),
+                key_ref: to.to_vec(),
+                commit_ts: 0,
+                at_ms: 1,
+            },
+        })
+        .collect();
+    let scope = MetadataScope::from_verified(&enc, ScopePurpose::ObjectIo).unwrap();
+    let written = write_superseding(&md, &scope, req.bucket, &req.key, &rows, || {
+        Ok(CommitId::from_bytes([0xD2; 16]).unwrap())
+    })
+    .await
+    .unwrap();
+    assert_eq!(written.written, 4);
+    // the object reads back through the rows, healthy and with two pools lost
+    let after = engine(&bed, copy(&md));
+    assert!(after.set_record_opener(Arc::new(RewrapCheckingOpener(Some(new_value.clone())))));
+    for lost in [&[][..], &[0, 1], &[2, 4], &[0, 5]] {
+        reads_exact(&after, &req, &body, &bed.pools, lost).await;
+    }
+    let again = after
+        .sealed_records(&ctx(), &get, scopes_without(&bed.pools, &[]), &*bed.set)
+        .await
+        .unwrap();
+    assert!(
+        again
+            .iter()
+            .all(|r| r.superseded && r.wrapped_dek_value == new_value)
+    );
+    // DENY: the pre-rewrap opener refuses the rows, so the reads above used them
+    let stale = engine(&bed, copy(&md));
+    assert!(stale.set_record_opener(Arc::new(RewrapCheckingOpener(None))));
+    let (got, e) = read(&stale, &req, None, scopes_without(&bed.pools, &[])).await;
+    assert!(got.is_empty(), "{} bytes handed out", got.len());
+    let e = e.expect("the pre-rewrap opener refuses a record handed its row");
+    assert!(matches!(e, GetError::Integrity(Integrity::Sealed)), "{e:?}");
+    assert_eq!(
+        e.into_error().code(),
+        nv_stx_errors::io::IO_INTEGRITY_FAILURE
+    );
+}
+
 /// S4.12b C1 on A1's multi-stripe cut, ALLOW: a sealed 16 MiB + 1 PUT of a StorageFormatVersion 2 namespace is 2 sealed
 /// 4+2 stripes (A1's oracle: placement, 1.5x, each stripe's own descriptor and plaintext group digest), each stripe's
 /// parity escrowing its own 4 members; a GET through the AAD-checking opener reads it whole, across the stripe boundary
@@ -3238,6 +3463,7 @@ async fn put_copied_into(
             commit_id: commit,
             manifest_id: ManifestId::from_bytes(id16(0x71, tag)).unwrap(),
             receipts: ready.receipts(),
+            key_refs: &[],
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: i64::from(tag),
@@ -6514,13 +6740,14 @@ impl nv_stx_object_io::pipeline::seal::RecordOpener for TamperedFor {
         &self,
         ctx: &nv_stx_types::context::RequestContext,
         header: &nv_stx_format::record::RecordHeaderV1,
+        superseding: Option<&nv_stx_object_io::pipeline::seal::Superseding>,
         buf: &mut [u8],
     ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
         if header.record_id == self.0 {
             buf.fill(0);
             return Err(nv_stx_object_io::pipeline::seal::OpenError::Authentication);
         }
-        AadXorOpener.open(ctx, header, buf)
+        AadXorOpener.open(ctx, header, superseding, buf)
     }
 }
 
