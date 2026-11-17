@@ -7,9 +7,10 @@
 //!   role's binary, binding the binary and SBOM by SHA-256 (`provider_nvx::check_release_dist`, shared with
 //!   `package-provider`).
 //! - **The role.** [`ROLES`] names each role this command packages, with its `artifact_kind`, `execution_class` and
-//!   the shipped unit, read byte for byte from `packaging/`. The rows match `nv-stx-helper`'s `ROLE_UNITS` (kind,
-//!   class, entrypoint and unit name), so the release the helper's InstallRelease takes is one its role activation
-//!   accepts.
+//!   the shipped unit, read byte for byte from `packaging/` (none for the verifier until `packaging/` ships one). The
+//!   kms and storage rows match `nv-stx-helper`'s `ROLE_UNITS` (kind, class, entrypoint and unit name), so the release
+//!   the helper's InstallRelease takes is one its role activation accepts; lb, verifier and console follow SEAM-19
+//!   §3.2's process table and have no helper row yet.
 //! - **The manifest.** SEAM-19's core from the record and the caller's flags, the configless descriptor of
 //!   `package-core`, no `extension` (not a plugin or provider), empty `privileges`, and `units` naming the packed
 //!   unit file by path and SHA-256 (SEAM-19 §3.14 `units`; the verifier binds it, the helper's activation requires it).
@@ -31,29 +32,88 @@ use std::path::{Path, PathBuf};
 pub struct Role {
     /// The role (`nv-stx-helper` `ROLE_UNITS[].role`).
     pub name: &'static str,
+    /// The one (deployment profile, target triple) the role's release may be built for, when SEAM-19 pins its host:
+    /// the console's x86_64 generic-host `mgmt-host` (§3.28.1, OD-DEP-16, D29 (4); `package-console`'s own pair).
+    /// `None`: any card release the shared checks admit.
+    pub host: Option<(&'static str, &'static str)>,
     /// The Cargo package, which is also its one binary and the release's entrypoint.
     pub package: &'static str,
     /// SEAM-19 `artifact_kind`.
     pub kind: &'static str,
     /// SEAM-19 `execution_class`.
     pub class: &'static str,
-    /// The role unit (SEAM-19 §3.2).
-    pub unit: &'static str,
-    /// The unit text, byte for byte the shipped `packaging/` file.
-    pub unit_text: &'static [u8],
+    /// The role unit (SEAM-19 §3.2) and its text, byte for byte the shipped `packaging/` file; `None` for a role whose
+    /// unit `packaging/` does not ship yet (the release then lists no `units`, which SEAM-19 §3.14 requires only of
+    /// data-service and third-party releases).
+    pub unit: Option<(&'static str, &'static [u8])>,
 }
 
-/// The roles `package-service` packages. kms is the one role `nv-stx-helper` installs (InstallRelease takes
-/// kms-service, the SEAM-19 co-owners' ruling 3, 13 November 2026) and activates (`Activation::Required`). The
-/// data-service roles (storage, lb) are later rows: storage's activation is still `NotYet` and lb has no role row.
-pub const ROLES: [Role; 1] = [Role {
-    name: "kms",
-    package: "nv-stx-kms",
-    kind: "kms-service",
-    class: "kms-service",
-    unit: "nv-stx-kms.service",
-    unit_text: include_bytes!("../../../packaging/kms/systemd/nv-stx-kms.service"),
-}];
+/// The roles `package-service` packages (SEAM-19 §3.2's process table: kind, class, entrypoint and unit). kms is the
+/// role `nv-stx-helper` installs (InstallRelease takes kms-service, the SEAM-19 co-owners' ruling 3, 13 November 2026)
+/// and activates (`Activation::Required`); its row and storage's match the helper's `ROLE_UNITS`. storage (S5.3 T1),
+/// lb, verifier and console are packaged and signed so a production policy can admit their releases: the helper's
+/// storage row is still `Activation::NotYet`, InstallRelease takes kms-service only, and lb, verifier and console have
+/// no helper row, so each of their signed releases is admission evidence, not an install. lb is a data-service release
+/// (its role unit; the worker template, slice and polkit rule are a later row), verifier and console management-service
+/// releases (SEAM-19 §3.14 OD-DEP-09). The verifier's `nv-stx-verifier.service` (SEAM-19 §3.2) is not shipped in
+/// `packaging/` yet, so its release carries no unit until it is.
+pub const ROLES: [Role; 5] = [
+    Role {
+        name: "kms",
+        host: None,
+        package: "nv-stx-kms",
+        kind: "kms-service",
+        class: "kms-service",
+        unit: Some((
+            "nv-stx-kms.service",
+            include_bytes!("../../../packaging/kms/systemd/nv-stx-kms.service"),
+        )),
+    },
+    Role {
+        name: "storage",
+        host: None,
+        package: "nv-stx-storage",
+        kind: "data-service",
+        class: "data-service",
+        unit: Some((
+            "nv-stx-storage.service",
+            include_bytes!("../../../packaging/storage/systemd/nv-stx-storage.service"),
+        )),
+    },
+    Role {
+        name: "lb",
+        host: None,
+        package: "nv-stx-lb",
+        kind: "data-service",
+        class: "data-service",
+        unit: Some((
+            "nv-stx-lb.service",
+            include_bytes!("../../../packaging/lb/systemd/nv-stx-lb.service"),
+        )),
+    },
+    Role {
+        name: "verifier",
+        host: None,
+        package: "nv-stx-verifier",
+        kind: "management-service",
+        class: "management-service",
+        unit: None,
+    },
+    Role {
+        name: "console",
+        host: Some((
+            crate::package_console::DEPLOYMENT_PROFILE,
+            crate::package_console::TARGET,
+        )),
+        package: "nv-stx-console",
+        kind: "management-service",
+        class: "management-service",
+        unit: Some((
+            "nv-stx-console.service",
+            include_bytes!("../../../packaging/console/systemd/nv-stx-console.service"),
+        )),
+    },
+];
 
 /// Where the unit file sits in the release (the path `nv-stx-helper`'s role tests lay out).
 pub const UNIT_DIR: &str = "units";
@@ -106,6 +166,20 @@ pub fn check_dist(d: &DistOutput, r: &Role, want_profile: Option<&str>) -> Findi
             r.package
         ));
     }
+    // SEAM-19 INV-DEP-58 OD-DEP-16: a role pinned to one host (the console's x86_64 generic-host mgmt-host, §3.28.1,
+    // D29 (4)) is never released for another, as `package-console` refuses (pilot review H1)
+    if let Some((profile, target)) = r.host {
+        let got = d.record.deployment_profile.as_deref();
+        if got != Some(profile) || d.record.target != target {
+            f.err(format!(
+                "{}: a {} release is built for {profile} {target} only, not {} {}",
+                r.package,
+                r.name,
+                got.unwrap_or("bluefield (absent)"),
+                d.record.target
+            ));
+        }
+    }
     f
 }
 
@@ -124,7 +198,9 @@ pub fn assemble(
         .get(..12)
         .context("source.revision shorter than 12")?;
     let entry_path = format!("bin/{bin}");
-    let unit_path = format!("{UNIT_DIR}/{}", role.unit);
+    let unit = role
+        .unit
+        .map(|(name, text)| (name, format!("{UNIT_DIR}/{name}"), text));
     let record_path = format!("share/build-record.{bin}.json");
     let sbom_path = format!("share/sbom.{bin}.cdx.json");
     let features: Vec<&str> = r
@@ -154,7 +230,8 @@ pub fn assemble(
         "abi": {},
         "entrypoints": [{"name": bin, "path": entry_path, "kind": "service"}],
         // the role unit (SEAM-19 §3.14 `units`), bound by digest; the helper activates only a release listing it
-        "units": [{"unit": role.unit, "path": unit_path, "sha256": sha256_hex(role.unit_text)}],
+        "units": unit.iter().map(|(name, path, text)| json!({"unit": name, "path": path, "sha256": sha256_hex(text)}))
+            .collect::<Vec<_>>(),
         "files": [],
         "dependencies": [],
         "privileges": {},
@@ -178,9 +255,11 @@ pub fn assemble(
         "total_size_bytes": 0
     });
     let m: ArtifactManifest = serde_json::from_value(manifest).context("service manifest")?;
-    let files = vec![
-        (entry_path, FileMode::Executable, d.binary.clone()),
-        (unit_path, FileMode::ReadOnly, role.unit_text.to_vec()),
+    let mut files = vec![(entry_path, FileMode::Executable, d.binary.clone())];
+    if let Some((_, path, text)) = unit {
+        files.push((path, FileMode::ReadOnly, text.to_vec()));
+    }
+    files.extend([
         (
             CONFIG_PATH.to_owned(),
             FileMode::ReadOnly,
@@ -188,7 +267,7 @@ pub fn assemble(
         ),
         (record_path, FileMode::ReadOnly, d.record_bytes.clone()),
         (sbom_path, FileMode::ReadOnly, d.sbom.clone()),
-    ];
+    ]);
     Ok((m, files))
 }
 
