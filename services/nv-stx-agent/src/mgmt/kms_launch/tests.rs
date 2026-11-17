@@ -15,6 +15,7 @@
 )] // test module; SEAM-01 §3.11
 
 use std::collections::VecDeque;
+use std::num::NonZeroU64;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};

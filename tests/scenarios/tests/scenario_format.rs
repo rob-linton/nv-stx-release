@@ -319,6 +319,10 @@ fn every_shipped_scenario_sits_under_a_registered_seam_code() {
         found.contains(&"s3/two-namespace-isolation".to_owned()),
         "the isolation scenario was not discovered: {found:?}"
     );
+    assert!(
+        found.contains(&"lk/single-member-race".to_owned()),
+        "the writer-lock race scenario was not discovered: {found:?}"
+    );
 }
 
 // Actors, `via`, `id` and `negative` (WP-D3-01 task 3). Each DENY edits the shipped isolation scenario, so the PRESERVE

@@ -828,6 +828,10 @@ async fn route<S: AsyncRead + Unpin>(
         "system.plugin_installations.get" => {
             super::installations::get_route(&params, &session, host)
         }
+        // EX-D0-04: one staged artifact's identity and configuration descriptor, for node.admin only
+        "system.plugin_packages.staged.get" => {
+            package::staged_get::get_route(&params, &session, host)
+        }
         // served above, before the body is read; a target with a query string is not that route
         "system.trust.update" => concealed(),
         // S1.6 S6-R11: this node's roles and services, self only, for node.admin only
@@ -874,48 +878,9 @@ async fn route<S: AsyncRead + Unpin>(
         }
         // S1.6 S6-R10: the node-authority health inventory, for any session (as readiness)
         "discovery.system_health.get" => system_health(host),
-        // S4.2 c: typed search through the CP-019 broker, for the session's own principal (SEAM-03 OD-MD-09)
-        "search.query" => super::search::search(&rq.body, &session, host).await,
-        // S4.2 g: ADMIN B/metadata-indexes through the CP-019 broker, admitted as the search is (SEAM-03 INV-MD-28)
-        "namespaces.buckets.metadata_indexes.list" => {
-            let param = |name: &str| {
-                params
-                    .iter()
-                    .find_map(|(k, v)| (*k == name).then_some(*v))
-                    .unwrap_or_default()
-            };
-            let query = rq.target.split_once('?').map(|(_, q)| q);
-            super::indexes::list(
-                param("namespace_id"),
-                param("bucket_id"),
-                query,
-                &session,
-                host,
-            )
-            .await
-        }
         // served above, before any session, on a KMS card only (SEAM-17 §3.21.3); off one, or with a query string, the
         // route is absent
         "system.kms.admin_requests.create" => concealed(),
-        // S4.2 C2: a bucket's version counts through the CP-019 broker, admitted as the index list but for
-        // s3:ListBucketVersions (SEAM-03 §3.7 count_bucket_versions)
-        "namespaces.buckets.version_counts.get" => {
-            let param = |name: &str| {
-                params
-                    .iter()
-                    .find_map(|(k, v)| (*k == name).then_some(*v))
-                    .unwrap_or_default()
-            };
-            let query = rq.target.split_once('?').map(|(_, q)| q);
-            super::version_counts::get(
-                param("namespace_id"),
-                param("bucket_id"),
-                query,
-                &session,
-                host,
-            )
-            .await
-        }
         // served above, before the body is read (WP-D3-22 task 3)
         "system.observability.config.validate" => concealed(),
         // S4.22 S1: the stored export-sink configuration, for node.admin only
@@ -2162,6 +2127,9 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     }
     // S4.21: the racks routes: storage's internal.auz.evaluate first, CP-020 only on its explicit ALLOW
     if racks {
+        // S4.21 tasks 3-4: the sessions row reads its bounded body after the ALLOW; the snapshot and the stream read
+        // none
+        let body = rq.body.clone();
         return racks_route(
             host,
             row,
@@ -2170,9 +2138,17 @@ async fn cluster_route<S: AsyncRead + Unpin>(
             session,
             request,
             reverify,
+            body,
             last_event_id,
         )
         .await;
+    }
+    // S4.2 (XO ruling A, 17 November 2026): the CP-019 broker rows, ProductDispatch(Metadata), are the agent's own:
+    // the verified cluster session's principal goes to storage's broker, whose membership check is the tenancy check
+    if super::broker_dispatch::is_broker_row(row) {
+        let query = rq.target.split_once('?').map(|(_, q)| q);
+        return super::broker_dispatch::broker_route(host, row, &params, query, &rq.body, session)
+            .await;
     }
     // SEAM-17 INV-MGT-34: a row with no cluster handler on this host is planned (501), never a silent no-op
     // (S4.18 B4) a row is served when a hosted provider serves its role: CP-023 `product_admin`, CP-005 `backup`
@@ -2252,9 +2228,10 @@ async fn cluster_route<S: AsyncRead + Unpin>(
 }
 
 /// S4.21: one racks route of a verified cluster session ([`super::racks_dispatch`]): the path's namespace and the
-/// session only (the query and any body are never read), storage's evaluate first, CP-020 on its ALLOW. The stream row
-/// is authorized the same way and answered as a stream ([`super::racks_stream`]).
-#[allow(clippy::too_many_arguments)] // the snapshot's inputs plus the stream's Last-Event-ID
+/// session only (the query is never read; the body only by the sessions row, after the ALLOW), storage's evaluate
+/// first, CP-020 on its ALLOW. The stream row is authorized the same way and answered as a stream
+/// ([`super::racks_stream`]).
+#[allow(clippy::too_many_arguments)] // the snapshot's inputs plus the sessions row's body and the stream's Last-Event-ID
 async fn racks_route(
     host: &Arc<ClaimHost>,
     row: &'static nv_stx_mgmt_api::route::RouteSpec,
@@ -2263,6 +2240,8 @@ async fn racks_route(
     session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
     request: &nv_stx_types::id::RequestId,
     reverify: (Arc<super::cluster_session::ClusterVerifier>, Option<String>),
+    // the request body (the sessions row only)
+    body: Vec<u8>,
     // the request's `Last-Event-ID` (the stream row only)
     last_event_id: Option<String>,
 ) -> Answer {
@@ -2296,7 +2275,7 @@ async fn racks_route(
                 params: &params,
                 if_match: Ok(None),
                 idempotency_key: Ok(None),
-                body: &[],
+                body: &body,
                 query: None,
             };
             let (verifier, presented) = reverify;
