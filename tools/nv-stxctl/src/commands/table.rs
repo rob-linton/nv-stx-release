@@ -1800,6 +1800,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         "A session card's development state snapshot, relayed from the card.",
     ),
     console(
+        "console.dev.sessions.processes",
+        &["console", "dev", "sessions", "processes"],
+        &[D("dev.sessions.cards.processes.get")],
+        &[DS, Arg::pos("node_id")],
+        "A session card's hosted provider processes (providers only in this build), relayed from the card.",
+    ),
+    console(
         "console.dev.sessions.start",
         &["console", "dev", "sessions", "start"],
         &[D("dev.sessions.start")],

@@ -51,7 +51,7 @@
 //!   `GET /v1/system/enrollment-grants[/{eg}]`, the unattended enrollment grants' metadata (state, expiry, the allowed
 //!   fingerprints and delegated actions; never the signed grant or its digest). Read-only; an unknown grant is the
 //!   console's concealed 404, exit 5. The ID is checked as an `EnrollmentGrantId` before any connection.
-//! - `console dev sessions create|list|show|readiness|capabilities|state|start|stop|reset|reseed` (WP-D1-04,
+//! - `console dev sessions create|list|show|readiness|capabilities|state|processes|start|stop|reset|reseed` (WP-D1-04,
 //!   [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
 //! - `console groups …` (WP-D3-29 task 5): the console's device groups ([`groups`]).
 //! - `console administrators create <login> --role <role> --password-file <path>` and
@@ -791,7 +791,7 @@ pub(crate) fn parse_argv_with(
                  <dj_…>`, \
                  `console trust show|set --file <policy.json> --if-match <generation> [--timestamp \
                  <envelope.dsse.json>]`, `console dev sessions \
-                 create|list|show|readiness|capabilities|state|start|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
+                 create|list|show|readiness|capabilities|state|processes|start|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
                  record|list|show`, `console dev bundles create|list|show`, `console dev core-bootstraps \
                  record|list|show`, `console dev deployments create|list|show`, `console dev builds \
                  request|list|show|cancel`, `console dev runs \

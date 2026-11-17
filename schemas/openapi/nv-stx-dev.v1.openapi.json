@@ -676,6 +676,27 @@
             "enum": ["production", "entering_development", "development", "disabling", "production_ineligible"]
           }
         }
+      },
+      "ProcessesView": {
+        "description": "The card's dev.processes.list answer: its hosted provider processes, one per hosted instance, in instance order (providers only in this build; plugin workers are not listed)",
+        "type": "object",
+        "required": ["processes"],
+        "properties": {
+          "processes": {"type": "array", "maxItems": 64, "items": {"$ref": "#/components/schemas/ProcessView"}}
+        },
+        "additionalProperties": false
+      },
+      "ProcessView": {
+        "description": "One hosted provider instance as the card's services list reports it; running_release and up_for_s are null while it has no session up",
+        "type": "object",
+        "required": ["instance", "running_release", "state", "up_for_s"],
+        "properties": {
+          "instance": {"description": "The provider instance name", "type": "string", "pattern": "^[a-z0-9._-]{1,64}$"},
+          "running_release": {"description": "sha256:<hex> of the admitted release the session up now was checked against, or null", "type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$"},
+          "state": {"description": "The services list's state word (running, unavailable, not_installed)", "type": "string", "pattern": "^[a-z0-9._-]{1,64}$"},
+          "up_for_s": {"description": "u64, decimal string: whole seconds since the session up now came up, or null", "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$"}
+        },
+        "additionalProperties": false
       }
     },
     "securitySchemes": {
@@ -887,6 +908,29 @@
         "summary": "The card's dev.state.snapshot over its live channel, under the same checks and outcomes as /capabilities (SEAM-17 §3.18.5 as built)",
         "responses": {
           "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/StateView"}}}, "description": "The card's state snapshot"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "500": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"},
+          "504": {"$ref": "#/components/responses/Problem"},
+          "default": {
+            "description": "A card refusal, passed through with the card's code and its SEAM-20 status",
+            "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}
+          }
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/cards/{node_id}/processes": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/node_id"}],
+      "get": {
+        "operationId": "dev.sessions.cards.processes.get",
+        "summary": "The card's dev.processes.list over its live channel, under the same checks and outcomes as /capabilities: the card's hosted provider processes (providers only in this build)",
+        "responses": {
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProcessesView"}}}, "description": "The card's provider processes"},
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
