@@ -191,7 +191,7 @@ fn s412b_a1_two_stripes_publish_their_descriptors_and_stamp_every_member() {
 fn s412b_a1_deny_a_whole_object_or_zero_group_digest_publishes_nothing() {
     let ctx = context();
     let c = Case::new(0x12, 0x62, &[RS; 8]);
-    let whole = *c.verdict.digest();
+    let whole = *c.verdict.digest().expect("whole digest");
     let mut short = rows(&ctx, &c.receipts, own);
     short.stripes.pop();
     for (what, ec) in [
@@ -234,7 +234,7 @@ fn s412b_c1_a_sealed_stripe_never_takes_the_plaintext_digest_and_a_raw_one_strip
     };
     let deny = Err(err::ERR_INTERNAL);
     let mut one = Case::new(0x12, 0x62, &[RS; 4]);
-    let whole = *one.verdict.digest();
+    let whole = *one.verdict.digest().expect("whole digest");
     assert_eq!(
         check(&one, &rows(&ctx, &one.receipts, |_| whole)),
         Ok(()),
@@ -267,7 +267,7 @@ fn s412b_c1_a_sealed_stripe_never_takes_the_plaintext_digest_and_a_raw_one_strip
     assert_eq!(check(&one, &parity), deny, "sealed parity");
     let mut two = Case::new(0x12, 0x62, &[RS; 8]);
     sealed(&mut two);
-    let whole = *two.verdict.digest();
+    let whole = *two.verdict.digest().expect("whole digest");
     assert_eq!(
         check(&two, &rows(&ctx, &two.receipts, own)),
         Ok(()),

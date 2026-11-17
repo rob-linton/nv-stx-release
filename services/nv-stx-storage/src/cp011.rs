@@ -30,20 +30,28 @@
 use aws_lc_rs::aead::{AES_256_GCM, LessSafeKey, UnboundKey};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_cp_011_crypto_at_rest::{AeadParams, NONCE_LEN, SoftwareEngine};
+use nv_stx_encoded_store::store::EncodedStore;
 use nv_stx_errors::{ErrorCode, NvStxError, err};
 use nv_stx_format::record::{
     RecordHeaderV1, ReprField, ReprRegistry, TLV_AEAD_PARAMS, TLV_CRITICAL, TLV_IN_AAD,
     TLV_KEY_CONTEXT, TLV_WRAPPED_DEK, Tlv, record_aad_into,
 };
-use nv_stx_kms_client::pool::{DekBatch, KeyDomain, UnwrapRequest};
+use nv_stx_kms_client::pool::{
+    DekBatch, KeyDomain, KeyVersion, RewrapRequest, UnwrapRequest, envelope_key_ref,
+};
 use nv_stx_kms_client::provider::KeyPurpose;
 use nv_stx_kms_client::secret::KeyImportSink;
 use nv_stx_kms_client::session::ClientError;
 use nv_stx_kms_client::{KeyError, KeyProviderHandle};
 use nv_stx_locks::MonotonicClock;
-use nv_stx_object_io::pipeline::seal::{OpenError, RecordOpener, RecordSealer};
+use nv_stx_metadata::authority::{MetadataAuthority, MetadataScope, ScopePurpose};
+use nv_stx_metadata::records::record_directory::SupersedingEnvelope;
+use nv_stx_object_io::pipeline::engine::GetRequest;
+use nv_stx_object_io::pipeline::get::{GetEngine, GetError, ReadScopes, SnapshotSource};
+use nv_stx_object_io::pipeline::rewrap::{REWRAP_BATCH, RewrapRow, write_superseding};
+use nv_stx_object_io::pipeline::seal::{OpenError, RecordOpener, RecordSealer, Superseding};
 use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary, RequestContext};
-use nv_stx_types::id::RecordId;
+use nv_stx_types::id::{CommitId, RecordId};
 use nv_stx_types::repr::{self, ReprTag};
 
 /// The one suite this build seals and opens: AES-256-GCM, version 1 (SEAM-02 representation registry).
@@ -248,6 +256,12 @@ impl RecordSealer for Cp011Sealer {
         });
         Ok(())
     }
+
+    fn last_key_ref(&self) -> Option<[u8; nv_stx_object_io::pipeline::seal::KEY_REF_LEN]> {
+        // S4.3 PR-B (SEAM-03 §3.6.3 L809): the key of the pool lease the last record's DEK came from (its directory
+        // entry's `key_ref`, which a retirement census counts)
+        self.batch.as_ref().map(|b| b.lease().key().to_bytes())
+    }
 }
 
 /// Opens records for every GET of the process (module doc, GET); shared by the read path's workers.
@@ -275,6 +289,7 @@ impl Cp011Opener {
         &self,
         ctx: &RequestContext,
         header: &RecordHeaderV1,
+        superseding: Option<&Superseding>,
         buf: &mut [u8],
     ) -> Result<(), OpenError> {
         let (domain, enc) = bucket_keys(ctx).map_err(OpenError::Key)?;
@@ -291,6 +306,19 @@ impl Cp011Opener {
             tlv(header, TLV_AEAD_PARAMS),
         ) else {
             return Err(OpenError::Authentication);
+        };
+        // S4.3 PR-B (SEAM-15 §3.7, INV-KEY-32; SEAM-04 OD-PF-18): the record's newest superseding envelope stands in for its
+        // own WRAPPED_DEK only under the record's KEY_CONTEXT, byte for byte; any other row is ENVELOPE_INVALID here,
+        // never a silent fallback to either envelope
+        let wrapped = match superseding {
+            None => wrapped,
+            Some(s) if s.key_context.as_slice() == kc => s.wrapped_dek_value.as_slice(),
+            Some(_) => {
+                tracing::warn!(
+                    "storage: CP-011: a superseding envelope names another KEY_CONTEXT; the GET fails closed"
+                );
+                return Err(OpenError::Authentication);
+            }
         };
         let key_context = kc.try_into().map_err(|_| OpenError::Authentication)?;
         let params = AeadParams::decode(params).map_err(|_| OpenError::Authentication)?;
@@ -340,9 +368,10 @@ impl RecordOpener for Cp011Opener {
         &self,
         ctx: &RequestContext,
         header: &RecordHeaderV1,
+        superseding: Option<&Superseding>,
         buf: &mut [u8],
     ) -> Result<(), OpenError> {
-        let out = self.open_inner(ctx, header, buf);
+        let out = self.open_inner(ctx, header, superseding, buf);
         if out.is_err() {
             // the trait's word: on any failure the buffer holds zeros, never ciphertext handed on as bytes
             buf.fill(0);
@@ -380,6 +409,171 @@ pub(crate) fn sealer_for(
     }
     let records = declared_len.div_ceil(record_size.max(1)).max(1);
     Cp011Sealer::new(keys.clone(), ctx, records).map(Some)
+}
+
+/// What one [`rewrap_object`] did, by count (key material is never counted, logged or returned).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RewrapOutcome {
+    /// The version's sealed records read.
+    pub(crate) records: usize,
+    /// SupersedingEnvelope rows written.
+    pub(crate) written: usize,
+    /// Records already under `to` (an earlier rewrap's row), or whose row was found present at its key.
+    pub(crate) present: usize,
+    /// Records whose directory entry changed after the read (retired, or a new `live_generation`).
+    pub(crate) stale: usize,
+    /// Records the KMS refused, or whose new envelope is not under `to`: left on their current envelope.
+    pub(crate) refused: usize,
+}
+
+/// S4.3 PR-B (SEAM-15 §3.7, §3.13 `RewrapEnvelopes`; SEAM-04 OD-PF-18 (b), CT-PF-45): a same-profile rewrap of `req`'s
+/// version to key version `to`. The engine reads each sealed record's KEY_CONTEXT and current effective WRAPPED_DEK
+/// (its newest SupersedingEnvelope row's, else its own; [`GetEngine::sealed_records`]); the KMS moves each DEK to `to`
+/// without releasing it, at most 64 per call; and every new envelope is written as a SupersedingEnvelope `0x26` row in
+/// one guarded metadata transaction per batch ([`write_superseding`]). The record and its segment are never rewritten.
+/// A row's `key_ref` is the key the returned envelope names ([`envelope_key_ref`]); an envelope under any version but
+/// `to` is refused, not written.
+///
+/// `to` is the operator's explicit target and is never resolved through a "current version" lookup: after nv-stx7's
+/// C2b-1 a manifest-auth domain's current version prefers the working-key lineage, while the KMS checks a rewrap's
+/// lineage by `key_id`, so a looked-up version could name another lineage.
+///
+/// The KMS call blocks the calling thread (as every CP-011 key call does; module docs). Logs counts only.
+///
+/// # Errors
+/// [`bucket_keys`]' refusals; the engine's (`GetError::into_error`); a key-path error ([`key_refusal`]); the metadata
+/// store's. A batch written before the error stays written; a later run finds its rows present.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one rewrap's inputs: the key client, the read engine and store, the metadata store, the request"
+)]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the management route that calls it is S4.3 PR-C")
+)]
+pub(crate) async fn rewrap_object<M, Sn, S>(
+    keys: &KeyProviderHandle,
+    engine: &GetEngine<Sn>,
+    md: &M,
+    store: &S,
+    ctx: &RequestContext,
+    req: &GetRequest,
+    scopes: ReadScopes,
+    to: KeyVersion,
+    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<RewrapOutcome, NvStxError>
+where
+    M: MetadataAuthority,
+    Sn: SnapshotSource,
+    S: EncodedStore,
+{
+    let (domain, _) = bucket_keys(ctx)?;
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+    let sealed = engine
+        .sealed_records(ctx, req, scopes, store)
+        .await
+        .map_err(GetError::into_error)?;
+    let mut out = RewrapOutcome {
+        records: sealed.len(),
+        ..RewrapOutcome::default()
+    };
+    let at_ms = wall_ms();
+    // a record whose current envelope is already under `to` (an earlier rewrap's row) needs no KMS call and no row
+    let sealed: Vec<_> = sealed
+        .into_iter()
+        .filter(|r| {
+            let done = envelope_key_ref(domain, &r.key_context, &r.wrapped_dek_value)
+                .is_some_and(|(v, _)| v == to);
+            out.present += usize::from(done);
+            !done
+        })
+        .collect();
+    for batch in sealed.chunks(REWRAP_BATCH) {
+        let items = batch
+            .iter()
+            .map(|r| {
+                Ok(RewrapRequest {
+                    key_context: r
+                        .key_context
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| refuse(err::ERR_INTERNAL))?,
+                    wrapped_dek_value: r.wrapped_dek_value.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, NvStxError>>()?;
+        let answers = keys
+            .rewrap_envelopes(domain, to, &items, NO_TRACE)
+            .map_err(|e| {
+                tracing::warn!(error = ?e, "storage: CP-011: RewrapEnvelopes failed; nothing of the batch is written");
+                key_refusal(&e)
+            })?;
+        // one answer per item, never a short list read as refusals
+        if answers.len() != items.len() {
+            return Err(refuse(err::ERR_DEPENDENCY_UNAVAILABLE));
+        }
+        let mut rows = Vec::with_capacity(batch.len());
+        for (r, answer) in batch.iter().zip(answers) {
+            let wrapped = match answer {
+                Ok(w) => w,
+                Err(status) => {
+                    tracing::warn!(status = ?status, "storage: CP-011: the KMS refused to rewrap a record's envelope");
+                    out.refused += 1;
+                    continue;
+                }
+            };
+            // SEAM-15 INV-KEY-32: the row names the key the KMS wrapped under, and that is `to` or nothing is written
+            let Some((v, key_ref)) =
+                envelope_key_ref(domain, &r.key_context, &wrapped).filter(|(v, _)| *v == to)
+            else {
+                tracing::warn!(
+                    "storage: CP-011: a rewrapped envelope is not under the asked version; not written"
+                );
+                out.refused += 1;
+                continue;
+            };
+            debug_assert_eq!(v, to);
+            rows.push(RewrapRow {
+                record: r.record,
+                live_generation: r.live_generation,
+                row: SupersedingEnvelope {
+                    key_context: r.key_context.clone(),
+                    wrapped_dek_value: wrapped,
+                    key_ref: key_ref.to_vec(),
+                    commit_ts: 0,
+                    at_ms,
+                },
+            });
+        }
+        if rows.is_empty() {
+            continue;
+        }
+        let w = write_superseding(md, &scope, req.bucket, &req.key, &rows, &mut mint).await?;
+        out.written += w.written;
+        out.present += w.present;
+        out.stale += w.stale;
+    }
+    tracing::info!(
+        records = out.records,
+        written = out.written,
+        present = out.present,
+        stale = out.stale,
+        refused = out.refused,
+        to_version = to.get(),
+        "storage: CP-011: an object's records were rewrapped"
+    );
+    Ok(out)
+}
+
+/// The writer's clock in Unix ms, for a row's informational `created_stamp.at_ms` (never ordering).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "an informational stamp; nothing orders or validates by it (SEAM-04 INV-PF-41)"
+)]
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]

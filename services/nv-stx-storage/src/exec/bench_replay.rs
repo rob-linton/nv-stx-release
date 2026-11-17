@@ -1497,7 +1497,12 @@ fn replay_one(
                 None => None,
                 Some(c) => {
                     let root_page = port.carrier(&receipt).map_err(own)?;
-                    if nv_stx_object_io::pipeline::multipart::page_sha256(&root_page) != m.sha256 {
+                    // q143 = B: a Complete's carrier always records its page's digest; one without it is refused
+                    if m.sha256
+                        != Some(nv_stx_object_io::pipeline::multipart::page_sha256(
+                            &root_page,
+                        ))
+                    {
                         return Err(own(integrity()));
                     }
                     Some(super::bench_ack::JobComplete {
