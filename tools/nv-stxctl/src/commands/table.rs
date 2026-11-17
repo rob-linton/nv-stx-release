@@ -570,11 +570,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[],
         "The caller's own principal, roles and session.",
     ),
-    node(
+    // S4.2 (XO ruling A, 17 November 2026): the CP-019 broker verbs, cluster authority only
+    cluster(
         "search",
         &["search"],
         &[R("search.query")],
         &[
+            CLUSTER,
             Arg::req("--tenant", "tenant_id"),
             Arg::req("--namespace", "namespace_id"),
             Arg::req("--bucket", "bucket_name"),
@@ -589,22 +591,24 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "A typed metadata search of one bucket (--content-type or a size range, not both).",
     ),
-    node(
+    cluster(
         "index.list",
         &["index", "list"],
         &[R("namespaces.buckets.metadata_indexes.list")],
         &[
+            CLUSTER,
             Arg::req("--tenant", "tenant_id"),
             Arg::req("--namespace", "namespace_id"),
             Arg::req("--bucket-id", "bucket_id"),
         ],
         "A bucket's metadata indexes.",
     ),
-    node(
+    cluster(
         "bucket.versions",
         &["bucket", "versions"],
         &[R("namespaces.buckets.version_counts.get")],
         &[
+            CLUSTER,
             Arg::req("--tenant", "tenant_id"),
             Arg::req("--namespace", "namespace_id"),
             Arg::req("--bucket-id", "bucket_id"),
