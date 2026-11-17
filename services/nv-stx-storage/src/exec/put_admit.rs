@@ -135,6 +135,11 @@ pub(crate) fn supervised(w: &crate::config::DevWorkerConfig) -> std::io::Result<
         });
     }
     let launcher = LocalDevLauncher::new(w.exe.clone(), w.scratch.clone())?;
+    // S3.9: the local launch applies the same host grant as the unit route (S4.23 piece B)
+    let launcher = match grants(w)? {
+        Some(g) => launcher.with_grants(g),
+        None => launcher,
+    };
     let s =
         Arc::new(super::failpoint::ExtArms::from_env().apply(SupervisedGate::new(launcher, key)));
     Ok(Supervised {

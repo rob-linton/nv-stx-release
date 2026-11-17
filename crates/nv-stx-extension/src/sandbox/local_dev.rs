@@ -321,6 +321,17 @@ impl LocalDevWorker {
         self.session.set_egress(egress);
     }
 
+    /// (S3.9) Gives the worker's session a supervised host's grant, as the worker unit route does (S4.23 piece B):
+    /// its capabilities, already cut to [`super::unit_launch::UNIT_PLATFORM_CAPABILITIES`] by
+    /// [`super::unit_launch::HostGrant::of`], and its egress. Each invocation's allowlist is then computed for its own
+    /// hook (the hook mask applies).
+    pub fn set_host_grant(&mut self, grant: super::unit_launch::HostGrant) {
+        self.session.set_host_capabilities(grant.capabilities);
+        if let Some(e) = grant.egress {
+            self.session.set_egress(e);
+        }
+    }
+
     /// Runs one metadata gate `hook` on `user_metadata` and `content_type` within `deadline`. An `Err` is a gate
     /// failure (timeout, hook error or crash), never a pass. The invocation's correlation is 16 fresh random bytes (a
     /// local run gates no operation with a `ReconcileRef`); if the system random source fails, the gate fails with

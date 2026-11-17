@@ -1027,9 +1027,10 @@ struct DevWorkerValues {
     /// and the worker's output calls answer `EXT_UNSUPPORTED`.
     #[serde(default)]
     output_grant: Option<String>,
-    /// S4.23 piece B: the capabilities the operator grants the worker's binding, each one the worker unit's session
-    /// implements (`UNIT_PLATFORM_CAPABILITIES`: `log.emit`, `metric.emit`, `egress:https-webhook-v1`). Needs
-    /// `slot_uid`. Absent or empty: no grant, so every host call is denied, as before.
+    /// S4.23 piece B: the capabilities the operator grants the worker's binding, each one a supervised worker's
+    /// session implements (`UNIT_PLATFORM_CAPABILITIES`: `log.emit`, `metric.emit`, `egress:https-webhook-v1`,
+    /// `derived.create`). Both launch routes apply it (the local launch since S3.9). Absent or empty: no grant, so
+    /// every host call is denied, as before.
     #[serde(default)]
     capabilities: Vec<String>,
     /// S4.23 piece B: the PEM certificates the webhook destinations' servers must chain to (never the OS store);
@@ -1163,7 +1164,7 @@ fn dev_worker(
             })?,
         ),
     };
-    let (capabilities, webhooks) = dev_worker_grant(v, slot.is_some())?;
+    let (capabilities, webhooks) = dev_worker_grant(v)?;
     Ok(Some(DevWorkerConfig {
         exe,
         scratch,
@@ -1178,13 +1179,12 @@ fn dev_worker(
     }))
 }
 
-/// S4.23 piece B: `[dev_worker]`'s grant and webhook destinations. DENY (exit 78): a capability the worker unit does
-/// not implement, a grant without a slot (only the unit route applies one), a destination without trust anchors, a
-/// relative path, a namespace that is not an `ns_` ID, or two destinations of one name.
+/// S4.23 piece B: `[dev_worker]`'s grant and webhook destinations. Both launch routes apply the grant (the local
+/// launch since S3.9). DENY (exit 78): a capability a supervised worker's session does not implement, a destination
+/// without trust anchors, a relative path, a namespace that is not an `ns_` ID, or two destinations of one name.
 #[cfg(feature = "dev-worker")]
 fn dev_worker_grant(
     v: &DevWorkerValues,
-    slot: bool,
 ) -> Result<(Vec<String>, Option<DevWebhooks>), StorageConfigError> {
     use nv_stx_extension::sandbox::unit_launch::UNIT_PLATFORM_CAPABILITIES;
     if v.capabilities
@@ -1193,14 +1193,8 @@ fn dev_worker_grant(
     {
         return Err(field(
             DEV_WORKER_KEY,
-            "capabilities: each must be one the worker unit implements (log.emit, metric.emit, \
-             egress:https-webhook-v1)",
-        ));
-    }
-    if !v.capabilities.is_empty() && !slot {
-        return Err(field(
-            DEV_WORKER_KEY,
-            "capabilities need slot_uid: only the worker unit route applies a grant",
+            "capabilities: each must be one a supervised worker implements (log.emit, metric.emit, \
+             egress:https-webhook-v1, derived.create)",
         ));
     }
     if v.webhook_destination.is_empty() {

@@ -1,9 +1,9 @@
 //! WP-D2-01 task 2 (S3.1), CP-008: the async processing worker, a member of the nested `plugins/` workspace, through
 //! the real `nv-stx-plugin` binary, as `cp007_new_dev_test_pack.rs` does for CP-007:
-//! 1. `new nv-stx-cp-008-derived-output --template async-worker` renders exactly the checked-in author manifest,
-//!    descriptor and source of `plugins/cp-008-derived-output` (MKT §11: kept as generated);
-//! 2. `dev --invoke object.committed` acknowledges an object that asks for a summary (ALLOW) and answers an author
-//!    error, never an ack, for an unknown derivation (DENY);
+//! 1. `new nv-stx-cp-008-derived-output --template async-worker` renders exactly the checked-in descriptor of
+//!    `plugins/cp-008-derived-output`, and every line of its author manifest, in order (MKT §11);
+//! 2. `dev --invoke object.committed` delivers no job, so the summary job answers an author error, never an ack (DENY;
+//!    the ALLOW half is nv-stx-storage's S3.9 test, which runs it as a job with an output grant);
 //! 3. `test --host-only` runs its unit tests with the workspace's lock;
 //! 4. `pack --check` derives its extension manifest: the observer is an optional async hook, and the entry is the
 //!    binary cargo builds.
@@ -57,7 +57,10 @@ fn cp008_runs_new_dev_test_and_pack_check() {
         "harness: {CP008}/Cargo.toml is missing (NO DATA)"
     );
 
-    // 1. new: the generator's manifest, descriptor and source for the package name are the checked-in plugin's
+    // 1. new: the generator's descriptor for the package name is the checked-in plugin's, byte for byte (MKT §11: kept
+    //    as generated). The author manifest is the author's to grow (WP-D2-09 adds the `derived.create` capability), so
+    //    every line `new` generates must still be in it, in order. src/main.rs is author code grown into the summary
+    //    job (S3.9), so it is no longer compared (the scaffold unit test holds it to the template's hooks).
     let parent = std::env::temp_dir().join(format!("nvstx-cp008-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&parent);
     std::fs::create_dir_all(&parent).unwrap();
@@ -70,16 +73,25 @@ fn cp008_runs_new_dev_test_and_pack_check() {
         parent.to_str().unwrap(),
     ]);
     assert_eq!(code, 0, "{err}");
-    for f in ["nv-stx-plugin.toml", "config.schema.json", "src/main.rs"] {
-        assert_eq!(
-            std::fs::read(parent.join(NAME).join(f)).unwrap(),
-            std::fs::read(Path::new(CP008).join(f)).unwrap(),
-            "{f} is not what `new {NAME} --template async-worker` generates"
+    assert_eq!(
+        std::fs::read(parent.join(NAME).join("config.schema.json")).unwrap(),
+        std::fs::read(Path::new(CP008).join("config.schema.json")).unwrap(),
+        "config.schema.json is not what `new {NAME} --template async-worker` generates"
+    );
+    let generated = std::fs::read_to_string(parent.join(NAME).join("nv-stx-plugin.toml")).unwrap();
+    let checked_in = std::fs::read_to_string(Path::new(CP008).join("nv-stx-plugin.toml")).unwrap();
+    let mut rest = checked_in.lines();
+    for line in generated.lines() {
+        assert!(
+            rest.any(|l| l == line),
+            "nv-stx-plugin.toml lost or reordered the generated line {line:?} of `new {NAME}`"
         );
     }
     std::fs::remove_dir_all(&parent).ok();
 
-    // 2. dev: the observer acknowledges a summary request (ALLOW) and errs on an unknown derivation (DENY)
+    // 2. dev: `dev --invoke` delivers no job (no lease, so no output grant), and the summary job answers an author
+    //    error, never an ack, when it cannot write its output (DENY). The ALLOW half needs a job with an output grant:
+    //    nv-stx-storage's `s3_9_cp008_stages_its_summary_under_the_jobs_grant` runs it.
     let committed = |meta: &str| {
         let (code, out, err) = tool(&[
             "dev",
@@ -98,12 +110,11 @@ fn cp008_runs_new_dev_test_and_pack_check() {
         ]);
         (code, json(&out), err)
     };
-    let (code, j, err) = committed("derive=summary");
-    assert_eq!(code, 0, "{err}\n{j}");
-    assert_eq!(j["hook"], "object.committed", "{j}");
-    assert_eq!(j["result"]["outcome"], "ack", "{j}");
-    let (code, j, err) = committed("derive=thumbnail");
-    assert_ne!(code, 0, "an author error is no ack: {j}");
+    let (code, j, err) = committed("schema-version=3");
+    assert_ne!(
+        code, 0,
+        "no job, no output: an author error, never an ack: {j}"
+    );
     assert!(err.contains("EXT_HOOK_ERROR"), "{err}");
 
     // 3. test: the host suite builds and passes with the workspace's lock, not a lock of the member's own
@@ -113,8 +124,8 @@ fn cp008_runs_new_dev_test_and_pack_check() {
     assert_eq!(j["outcome"], "Pass", "{j}");
     let host = &j["suites"][0];
     assert_eq!(host["assertions"]["build"], "passed", "{j}");
-    // the template's four unit tests (two acknowledge, two err)
-    assert_eq!(host["tests_passed"], 4, "{j}");
+    // CP-008's five unit tests (golden summary, no schema-version, JCS escaping, output key, no job)
+    assert_eq!(host["tests_passed"], 5, "{j}");
 
     // 4. pack --check: the extension manifest derives, with the observer as an optional async hook
     let (code, out, err) = tool(&["pack", "--dir", CP008, "--check"]);

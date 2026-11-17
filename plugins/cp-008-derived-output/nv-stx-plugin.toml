@@ -17,3 +17,9 @@ entry     = "bin/nv-stx-cp-008-derived-output"
 # given, so they request none; add one only when the code calls the host method it gates.
 [capabilities]
 request = []
+
+# WP-D2-09 (S3.9 slice 1): the summary is the job's one derived output, opened, written and closed through 0x0003-0x0005
+# under the destination grant the host names. Slice 1 reads no source bytes, so it requests no `source.read`.
+[capabilities."derived.create"]
+version = "1"
+reason  = "one JSON summary per committed object, written under the binding's destination grant"

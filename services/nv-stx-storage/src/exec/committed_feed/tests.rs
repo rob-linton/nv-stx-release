@@ -2922,4 +2922,80 @@ mod s32_output_port {
             assert_eq!(j.job_state(), Some(JobState::Succeeded));
         }
     }
+
+    /// WP-D2-09 slice 1 (S3.9): the reference plugin CP-008, built from the checked-in `plugins/cp-008-derived-output`
+    /// (`--offline --locked`) and run as storage's own supervised `[dev_worker]` (the local launch), stages its JSON
+    /// summary of a committed object as the job's one derived output, under the grant the host names
+    /// (`CommittedInput.output_grant`); the feed then publishes the answered output through its sink
+    /// (`an_output_is_published_under_the_jobs_lease_and_its_job_succeeds`).
+    /// - ALLOW: with `derived.create` granted and the port's grant live, the output is the canonical summary byte for
+    ///   byte (written here by hand from the CP-008 summary format, not computed by the plugin), at
+    ///   `.nvstx-derived/cp-008/k1.summary.json` with `application/json`, and the grant's record is read at begin and
+    ///   at finish.
+    /// - DENY (SEAM-16 INV-EXT-14): the same worker without `derived.create` is refused at `begin_output`
+    ///   (`EXT_CAPABILITY_DENIED`), answers an author error and stages nothing; with no output grant on the port the
+    ///   worker is named none and stages nothing, and no grant is read.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[cfg(feature = "data-path")]
+    #[test]
+    fn s3_9_cp008_stages_its_summary_under_the_jobs_grant() {
+        let (exe, digest) =
+            crate::exec::tests::put_admit_gate::build_plugin("cp-008-derived-output", "s3-9-cp008");
+        let ev = event(4096);
+        let bucket_text = String::from_utf8(hex(bucket().as_bytes())).unwrap();
+        let expected = format!(
+            "{{\"bucket\":\"{bucket_text}\",\"content_type\":\"\",\"format\":\"cp-008.summary.v1\",\"key\":\"k1\",\"size\":4096}}"
+        );
+        let mut grant = live(1);
+        grant.release_digest = digest.to_vec();
+        let run = |tag: &str, capabilities: Vec<String>, output: Option<OutputPort>| {
+            let scratch = std::env::temp_dir()
+                .join(format!("nvstx-storage-s3-9-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir(&scratch).unwrap();
+            let s = crate::exec::put_admit::supervised(&crate::config::DevWorkerConfig {
+                exe: exe.clone(),
+                scratch: scratch.clone(),
+                release_digest: digest,
+                slot: None,
+                committed: true,
+                output_grant: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
+                capabilities,
+                webhooks: None,
+                pre_publish: false,
+                get_admit: false,
+            })
+            .unwrap();
+            let feed = Feed::with([Some(grant.clone())]);
+            let got = WorkerDeliver::new(s.observe, digest)
+                .unwrap()
+                .with_output(output)
+                .deliver_job(&ev, &feed);
+            let _ = std::fs::remove_dir_all(&scratch);
+            (got, feed.reads())
+        };
+        // ALLOW
+        let ((d, o, out), reads) = run(
+            "allow",
+            vec!["derived.create".into()],
+            Some(terms(128 * 1024)),
+        );
+        assert_eq!((d, o), (Delivery::Delivered, ACK));
+        let out = out.expect("the summary is staged");
+        assert_eq!(out.key, b".nvstx-derived/cp-008/k1.summary.json");
+        assert_eq!(out.content_type, b"application/json");
+        assert_eq!(String::from_utf8(out.body).unwrap(), expected);
+        assert_eq!(reads, 2, "read at begin and once more at finish");
+        // DENY: no derived.create, so begin_output is refused and nothing is staged
+        let ((d, o, out), reads) = run("nocap", Vec::new(), Some(terms(128 * 1024)));
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "no capability: no output");
+        assert_eq!(reads, 0, "refused before the grant is read");
+        // DENY: no output grant on the port, so the worker is named none
+        let ((d, o, out), reads) = run("nogrant", vec!["derived.create".into()], None);
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "no grant: no output");
+        assert_eq!(reads, 0);
+    }
 }
