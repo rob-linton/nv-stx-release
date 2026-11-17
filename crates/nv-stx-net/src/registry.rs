@@ -5,6 +5,7 @@
 //! [`listener_by_name`]. The table holds the rows whose binders have adopted it; the rest of §3.3 follows.
 
 use core::net::SocketAddr;
+use std::borrow::Cow;
 
 use nv_stx_types::topology::{DeploymentRole, ServiceRole};
 
@@ -95,16 +96,28 @@ pub enum ServiceKind {
 /// The systemd instance name of a provider process unit (`cp-NNN` or `nvi-NN-<name>`): 1-63 bytes of lowercase ASCII
 /// letters, digits and `-`, starting with a letter.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ProviderUnit(String);
+pub struct ProviderUnit(Cow<'static, str>);
 
 impl ProviderUnit {
     /// Validates a provider unit name; `None` when it is not one.
     pub fn new(s: &str) -> Option<ProviderUnit> {
-        let ok = (1..=63).contains(&s.len())
+        Self::valid(s).then(|| ProviderUnit(Cow::Owned(s.to_owned())))
+    }
+
+    /// Whether `s` is a provider unit name (the rule of [`ProviderUnit::new`]; the generator `net-registry` applies
+    /// the same rule to a `provider:<unit>` row).
+    #[must_use]
+    pub fn valid(s: &str) -> bool {
+        (1..=63).contains(&s.len())
             && s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
             && s.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        ok.then(|| ProviderUnit(s.to_owned()))
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }
+
+    /// A registry row's unit, for the generated `LISTENERS` table only: the generator has checked `s` against
+    /// [`ProviderUnit::valid`] (`registered_units_are_valid` holds every row to it).
+    pub(crate) const fn registered(s: &'static str) -> ProviderUnit {
+        ProviderUnit(Cow::Borrowed(s))
     }
 
     /// The name.
@@ -185,6 +198,8 @@ pub enum PreAuthClass {
     Kms,
     /// Local sockets.
     Local,
+    /// WebTransport telemetry session setup (`lb.telemetry.wt`; values owned by SEAM-18).
+    Telemetry,
 }
 
 /// One registry row (§3.3).
@@ -215,4 +230,37 @@ pub struct ListenerSpec {
     pub preauth: PreAuthClass,
     /// When the listener is bound.
     pub enabled_when: EnableCondition,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A generated provider row's unit was built without [`ProviderUnit::new`]: it must still pass its rule, and the
+    /// rule refuses what is not a unit name.
+    #[test]
+    fn registered_units_are_valid() {
+        let units: Vec<&ProviderUnit> = LISTENERS
+            .iter()
+            .filter_map(|l| match &l.service {
+                ServiceKind::ProviderProcess(u) => Some(u),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !units.is_empty(),
+            "the table has a provider row (0x0013 lb.telemetry.wt)"
+        );
+        for u in units {
+            assert!(ProviderUnit::valid(u.as_str()), "{u:?}");
+            assert_eq!(ProviderUnit::new(u.as_str()).as_ref(), Some(u));
+        }
+        for bad in ["", "CP-020", "-cp", "cp_020", "0cp", &"a".repeat(64)] {
+            assert!(
+                !ProviderUnit::valid(bad) && ProviderUnit::new(bad).is_none(),
+                "{bad}"
+            );
+        }
+        assert!(ProviderUnit::valid("nvi-01-dts"));
+    }
 }

@@ -538,6 +538,10 @@ handle!(PfDiskIoDurationSeconds, PF_DISK_IO_DURATION_SECONDS);
 pub const PF_MEDIA_WEAR_RATIO: MetricDesc = MetricDesc { name: "nvstx_pf_media_wear_ratio", help: "Disk latency/wear (MVP §16 L1093)", ty: Gauge, unit: Ratio, histogram_set: None, buckets: &[], labels: &[KEY_MEDIA_1], scopes: &[System], owner_seam: "SEAM-18", source_service: "storage", todo_domain: true };
 handle!(PfMediaWearRatio, PF_MEDIA_WEAR_RATIO);
 
+/// `nvstx_pf_read_ahead_short_pools` (owner SEAM-18).
+pub const PF_READ_AHEAD_SHORT_POOLS: MetricDesc = MetricDesc { name: "nvstx_pf_read_ahead_short_pools", help: "q134 (S6.27 read depth, XO 17 Nov 2026): pool drives whose read_ahead_kb is below the x86_64 product's 4096 at storage start", ty: Gauge, unit: Count, histogram_set: None, buckets: &[], labels: &[], scopes: &[System], owner_seam: "SEAM-18", source_service: "storage", todo_domain: false };
+handle!(PfReadAheadShortPools, PF_READ_AHEAD_SHORT_POOLS);
+
 /// `nvstx_pf_scrub_bytes_total` (owner SEAM-04).
 pub const PF_SCRUB_BYTES_TOTAL: MetricDesc = MetricDesc { name: "nvstx_pf_scrub_bytes_total", help: "Scrub reads and verifies sealed segments under a byte rate (SEAM-04 §3.19 step 3; CT-PF-19)", ty: Counter, unit: Bytes, histogram_set: None, buckets: &[], labels: &[], scopes: &[System], owner_seam: "SEAM-04", source_service: "storage", todo_domain: false };
 handle!(PfScrubBytesTotal, PF_SCRUB_BYTES_TOTAL);
@@ -733,6 +737,7 @@ pub const ALL: &[&MetricDesc] = &[
     &MD_TXN_TOTAL,
     &PF_DISK_IO_DURATION_SECONDS,
     &PF_MEDIA_WEAR_RATIO,
+    &PF_READ_AHEAD_SHORT_POOLS,
     &PF_SCRUB_BYTES_TOTAL,
     &PF_SCRUB_CORRUPT_RECORDS_TOTAL,
     &S3_REQUEST_DURATION_SECONDS,
