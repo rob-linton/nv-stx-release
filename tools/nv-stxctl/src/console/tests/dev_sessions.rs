@@ -142,6 +142,53 @@ fn dev_sessions_create_sends_the_exact_body_and_prints_the_view() {
             }),
         ),
     ];
+    let hk = format!("SHA256:{}", "Ab1+/".repeat(8) + "xyz");
+    // S2.12: a one-card session's scope leaves the card to the console; a two-card one names it
+    let mut one_card = CREATE.to_vec();
+    one_card.extend([
+        "--ssh-recovery-host-key",
+        hk.as_str(),
+        "--ssh-recovery-account",
+        "ubuntu",
+        "--ssh-recovery-actions",
+        "inspect",
+    ]);
+    let mut two_cards = CREATE.to_vec();
+    two_cards.extend([
+        "--card",
+        ND2,
+        "--ssh-recovery-card",
+        ND2,
+        "--ssh-recovery-actions",
+        "restart,inspect",
+        "--ssh-recovery-account",
+        "_nvstx-ops",
+        "--ssh-recovery-host-key",
+        hk.as_str(),
+    ]);
+    let cases = cases.into_iter().chain([
+        (
+            one_card,
+            serde_json::json!({
+                "cards": [ND1],
+                "workspace": "ws-lab-1",
+                "permitted_operations": ["builds"],
+                "external_test_endpoints": [],
+                "ssh_recovery": {"host_key_sha256": hk, "account": "ubuntu", "actions": ["inspect"]},
+            }),
+        ),
+        (
+            two_cards,
+            serde_json::json!({
+                "cards": [ND1, ND2],
+                "workspace": "ws-lab-1",
+                "permitted_operations": ["builds"],
+                "external_test_endpoints": [],
+                "ssh_recovery": {"card": ND2, "host_key_sha256": hk, "account": "_nvstx-ops",
+                    "actions": ["restart", "inspect"]},
+            }),
+        ),
+    ]);
     for (verb, want) in cases {
         let got = serve_script(&f.l, &f.cfg, vec![(201, VIEW)]);
         let (code, out, err) = f.call(&f.pin, &verb);
@@ -370,6 +417,35 @@ fn dev_session_arguments_are_checked_before_any_connection() {
         v
     }
     let f = Fixture::new("ds-opts");
+    let hk = format!("SHA256:{}", "Ab1+/".repeat(8) + "xyz");
+    let hk_padded = format!("{hk}=");
+    let acct33 = "a".repeat(33);
+    /// `CREATE` with a valid one-card ssh recovery scope (host key `hk`), its option `k` given the value `v`
+    /// instead, or `k v` appended when `k` is not one of the scope's three.
+    fn rc<'a>(hk: &'a str, k: &'a str, v: &'a str) -> Vec<&'a str> {
+        let mut out = CREATE.to_vec();
+        let mut hit = false;
+        for (f, d) in [
+            ("--ssh-recovery-host-key", hk),
+            ("--ssh-recovery-account", "ubuntu"),
+            ("--ssh-recovery-actions", "inspect"),
+        ] {
+            hit |= f == k;
+            out.extend([f, if f == k { v } else { d }]);
+        }
+        if !hit {
+            out.extend([k, v]);
+        }
+        out
+    }
+    // the valid scope itself is accepted by the parser (it is the ALLOW case of the create test)
+    assert!(
+        super::super::dev_sessions::parse(&["create"], &{
+            let v = rc(&hk, "--ssh-recovery-actions", "inspect");
+            v[4..].chunks(2).map(|p| (p[0], p[1])).collect::<Vec<_>>()
+        })
+        .is_ok()
+    );
     let seventeen: Vec<String> = (1..=17).map(|n| format!("nd_{n:026}")).collect();
     let mut too_many_cards: Vec<&str> = CREATE[..4].to_vec();
     for c in &seventeen {
@@ -428,6 +504,53 @@ fn dev_session_arguments_are_checked_before_any_connection() {
         with(&["--ttl", "+60"]),
         with(&["--ttl", "1h"]),
         with(&["--ttl", "60", "--ttl", "60"]),
+        // ssh recovery (S2.12): a scope missing its host key, account or actions; a host key not in OpenSSH's
+        // SHA-256 form; an account that is not a login name; an unknown, repeated or empty action; a card outside the
+        // session or not an ID; no card in a two-card session; an option twice
+        with(&[
+            "--ssh-recovery-account",
+            "ubuntu",
+            "--ssh-recovery-actions",
+            "inspect",
+        ]),
+        with(&[
+            "--ssh-recovery-host-key",
+            &hk,
+            "--ssh-recovery-actions",
+            "inspect",
+        ]),
+        with(&[
+            "--ssh-recovery-host-key",
+            &hk,
+            "--ssh-recovery-account",
+            "ubuntu",
+        ]),
+        with(&["--ssh-recovery-card", ND1]),
+        rc(&hk, "--ssh-recovery-host-key", "MD5:aa:bb:cc"),
+        rc(&hk, "--ssh-recovery-host-key", "SHA256:abc"),
+        rc(&hk, "--ssh-recovery-host-key", &hk_padded),
+        rc(&hk, "--ssh-recovery-account", "ubuntu;id"),
+        rc(&hk, "--ssh-recovery-account", "Ubuntu"),
+        rc(&hk, "--ssh-recovery-account", &acct33),
+        rc(&hk, "--ssh-recovery-actions", "shell"),
+        rc(&hk, "--ssh-recovery-actions", "inspect,inspect"),
+        rc(&hk, "--ssh-recovery-actions", "inspect,"),
+        rc(&hk, "--ssh-recovery-card", ND2),
+        rc(&hk, "--ssh-recovery-card", "bf3"),
+        rc(&hk, "--card", ND2),
+        rc(&hk, "--ssh-recovery-host-key", &hk)
+            .into_iter()
+            .chain(["--ssh-recovery-host-key", hk.as_str()])
+            .collect(),
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "show",
+            DS,
+            "--ssh-recovery-account",
+            "ubuntu",
+        ],
         // session IDs: not an ID, a path, a reshaped path or query
         vec!["console", "dev", "sessions", "show", "ds_x"],
         vec![
