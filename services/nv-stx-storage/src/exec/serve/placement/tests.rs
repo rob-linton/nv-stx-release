@@ -1,11 +1,7 @@
 //! The write placement gate (WP-D0-15 task 5): CP-013's `local-dev` proposal and the kernel guard, the stored
 //! refusal and its log line, the retryable capacity code and the rate-limited capacity re-check.
 
-#[cfg(feature = "bed-config-source")]
-use std::io::Write;
 use std::sync::Arc;
-#[cfg(feature = "bed-config-source")]
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use nv_stx_errors::map::s3::{S3Resource, to_s3};
@@ -69,41 +65,10 @@ fn write(
     write_allocation(all, Some(p), TENANT, [b; 16], now).map(|a| a.id)
 }
 
-/// A writer the test reads back.
-#[cfg(feature = "bed-config-source")]
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-#[cfg(feature = "bed-config-source")]
-impl Write for Log {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// `f`'s result and every line it logged, as plain text: colour is off, because a workspace build with
-/// `--all-features` unifies tracing-subscriber's `ansi` feature on and the escape codes would split `by="cp-013"`.
-#[cfg(feature = "bed-config-source")]
-fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
-    let log = Log::default();
-    let w = log.clone();
-    let sub = tracing_subscriber::fmt()
-        .with_writer(move || w.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .finish();
-    let out = tracing::subscriber::with_default(sub, f);
-    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-    (out, text)
-}
-
-/// `f`'s result and every line it logged at INFO or above, one event per line, in a build with no fmt subscriber
-/// (tracing-subscriber is the bed's): `exec::tests::captured`, filtered to the same levels.
-#[cfg(not(feature = "bed-config-source"))]
+/// `f`'s result and every line it logged at INFO or above, one event per line: `exec::tests::captured` (a process-wide
+/// subscriber, each test reading its own thread's events), filtered to the same levels. Harness, in every build: a
+/// scoped `with_default` subscriber lost the flip's `warn!` 1 run in 3 under `bed-config-source` while the refusal itself
+/// was returned, as the global callsite-interest race documented at `exec::tests::Capture` predicts.
 fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
     let (out, text) = crate::exec::tests::captured(f);
     let text = text
