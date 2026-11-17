@@ -282,12 +282,16 @@ impl LbLauncher {
     fn start_locked(&self) -> AtStart {
         // a new start manages an earlier launch's process only once it proved it is that launch (adopt)
         self.scc.release();
+        // the adoption's release and trust verdict are read before the journal is held: the packages store takes its
+        // own lock and then the journal (or the development-mode cell), so asking it under the journal would invert
+        // that order (pilot review M1); the link is re-read under the journal before anything is journalled
+        let verdict = self.adoption_verdict();
         let decided = {
             let mut j = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
             match role_launch::interrupted_adoption(&*j, &LB, &*self.disk) {
                 Ok(Some((seen, expected))) => Ok(StartDecision::Finish(seen, expected)),
                 Ok(None) => match role_launch::reconcile_locked(&mut *j, &LB, &*self.disk) {
-                    Ok(Decided::Never) => self.adopt_link_locked(&mut *j),
+                    Ok(Decided::Never) => self.adopt_link_locked(&mut *j, verdict),
                     Ok(Decided::Row(row, standing)) => Ok(StartDecision::Row(row, standing)),
                     Err(why) => Err(why),
                 },
@@ -382,19 +386,31 @@ impl LbLauncher {
     /// Adopt-on-start (module doc), under the caller's hold of the journal, which has no lb record: with an installed
     /// release the packages store verified (condition (b)), its `active` record is journalled and stands for the
     /// launch; otherwise nothing is.
-    fn adopt_link_locked(&self, j: &mut dyn Journal) -> Result<StartDecision, String> {
-        let artifact = match self.release.admitted() {
-            Ok(a) => a,
-            Err(why) => return Ok(StartDecision::NotAdmitted(why)),
-        };
+    /// The installed release and the packages store's trust verdict on it, read with no journal held
+    /// ([`LbLauncher::start_locked`]): `Err` is the reason nothing is adopted.
+    fn adoption_verdict(&self) -> Result<ArtifactDigest, String> {
+        let artifact = self.release.admitted()?;
         // SEAM-19 INV-DEP-21: an unverified release is never adopted as an activation; nothing is journalled or launched
         if let Err(why) = self.trust.verified(&artifact) {
             tracing::warn!(unit = LB_UNIT, release = %artifact, reason = %why,
                 "lb launch: roles/lb/active names a release the trust policy did not admit; not adopted");
-            return Ok(StartDecision::NotAdmitted(format!(
+            return Err(format!(
                 "roles/lb/active names {artifact}, which is not adopted: {why}"
-            )));
+            ));
         }
+        Ok(artifact)
+    }
+
+    fn adopt_link_locked(
+        &self,
+        j: &mut dyn Journal,
+        verdict: Result<ArtifactDigest, String>,
+    ) -> Result<StartDecision, String> {
+        let artifact = match verdict {
+            Ok(a) => a,
+            Err(why) => return Ok(StartDecision::NotAdmitted(why)),
+        };
+        // the link is read again under the journal: the verdict holds only for the release it still names
         let (observed, generation) = self.disk.observe()?;
         if observed != Some(artifact) {
             return Err(format!(
