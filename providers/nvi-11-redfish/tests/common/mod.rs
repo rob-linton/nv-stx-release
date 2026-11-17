@@ -17,6 +17,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nv_stx_net::egress::{
+    EgressOwner, EgressPermit, EgressPolicy, ProductionPolicy, ResolvedDestination,
+};
+use nv_stx_net::error::NetError;
 use nv_stx_nvi_11_redfish::client::RedfishClient;
 use nv_stx_nvi_11_redfish::config::{BaseUrl, CertPin};
 use nv_stx_nvi_11_redfish::credential::read_credential_file;
@@ -128,11 +132,35 @@ impl Mock {
         self.seen.lock().unwrap().clone()
     }
 
-    /// A client for this mock with `pin` and the test credential.
+    /// A client for this mock with `pin` and the test credential, judged by [`LoopbackForTest`] (the production policy
+    /// never dials loopback, where the mock listens; the grant still names only the mock's address).
     pub fn client(&self, pin: CertPin) -> RedfishClient {
+        self.production_client(pin)
+            .with_egress_policy(Arc::new(LoopbackForTest))
+    }
+
+    /// A client for this mock exactly as the process builds one: the production egress policy.
+    pub fn production_client(&self, pin: CertPin) -> RedfishClient {
         let (_dir, path) = credential_file();
         let c = read_credential_file(&path).unwrap();
         RedfishClient::new(self.base(), pin, c).unwrap()
+    }
+}
+
+/// The tests' egress policy: a literal loopback address (the mock) is admitted; every other address is judged by the
+/// production policy. It never widens the grant: `connect` refuses any target but the grant's own address first.
+pub struct LoopbackForTest;
+
+impl EgressPolicy for LoopbackForTest {
+    fn authorize(
+        &self,
+        owner: &EgressOwner,
+        dest: &ResolvedDestination,
+    ) -> Result<EgressPermit, NetError> {
+        if dest.literal() && dest.addr().ip().is_loopback() {
+            return Ok(EgressPermit::for_resolved(dest));
+        }
+        ProductionPolicy.authorize(owner, dest)
     }
 }
 

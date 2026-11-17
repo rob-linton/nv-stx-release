@@ -508,6 +508,92 @@ pub struct ObservationReport {
     pub counter_resets: u64,
     /// The latest read.
     pub latest: Observation,
+    /// A read-only inventory summary of the last complete read (S4.28 R2: the BMC Redfish adapter's); absent for an
+    /// adapter that reads no inventory (the DTS adapter), and absent from the JSON then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory: Option<InventorySummary>,
+}
+
+/// The most entries an [`InventorySummary`] list holds.
+pub const INVENTORY_ENTRIES_MAX: usize = 64;
+
+/// A bounded read-only inventory summary (S4.28 R2, SEAM-26 §3.16 `inventory.read`): the system's model and power
+/// state, and firmware names with versions. Never a serial number, UUID or MAC address: no member names one, and a
+/// text that looks like a hardware identifier ([`looks_like_hardware_id`]) refuses the whole report.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventorySummary {
+    /// The system's model.
+    pub system_model: Option<String>,
+    /// The system's power state.
+    pub power_state: Option<String>,
+    /// The firmware inventory, at most [`INVENTORY_ENTRIES_MAX`].
+    pub firmware: Vec<FirmwareVersion>,
+    /// The managers' firmware (a BMC's own), at most [`INVENTORY_ENTRIES_MAX`].
+    pub manager_firmware: Vec<FirmwareVersion>,
+}
+
+/// One firmware item: its name (the inventory member's ID) and its version, if the source gave one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirmwareVersion {
+    /// The name.
+    pub name: String,
+    /// The version.
+    pub version: Option<String>,
+}
+
+/// Whether `s` holds a MAC or EUI-64 form (six or eight two-hex-digit groups joined by one `:` or `-` separator), or a
+/// run of 12 or more hexadecimal digits (a packed MAC, EUI-64, UUID or GUID group). An inventory text of that shape is
+/// never carried (S4.28: no serials, no MACs).
+#[must_use]
+pub fn looks_like_hardware_id(s: &str) -> bool {
+    let mut run = 0usize;
+    for c in s.as_bytes() {
+        if c.is_ascii_hexdigit() {
+            run = run.saturating_add(1);
+            if run >= 12 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    for sep in [':', '-'] {
+        for token in s.split(|c: char| !(c.is_ascii_hexdigit() || c == sep)) {
+            let groups: Vec<&str> = token.split(sep).collect();
+            if (groups.len() == 6 || groups.len() == 8) && groups.iter().all(|g| g.len() == 2) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl InventorySummary {
+    fn check(&self) -> Result<(), ReportError> {
+        // printable ASCII, bounded, and never an identifier's shape
+        let ok = |s: &str| {
+            !s.is_empty()
+                && s.len() <= REPORT_TEXT_MAX
+                && s.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+                && !looks_like_hardware_id(s)
+        };
+        let opt = |s: &Option<String>| s.as_deref().is_none_or(ok);
+        if self.firmware.len() > INVENTORY_ENTRIES_MAX
+            || self.manager_firmware.len() > INVENTORY_ENTRIES_MAX
+            || !opt(&self.system_model)
+            || !opt(&self.power_state)
+            || !self
+                .firmware
+                .iter()
+                .chain(&self.manager_firmware)
+                .all(|f| ok(&f.name) && opt(&f.version))
+        {
+            return Err(ReportError::OverBound);
+        }
+        Ok(())
+    }
 }
 
 /// The latest read's outcome.
@@ -600,6 +686,9 @@ impl ObservationReport {
                     return Err(ReportError::OverBound);
                 }
             }
+        }
+        if let Some(inv) = &self.inventory {
+            inv.check()?;
         }
         Ok(())
     }

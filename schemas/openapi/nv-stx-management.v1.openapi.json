@@ -792,6 +792,9 @@
           "installation": { "type": ["string", "null"] },
           "installed": { "$ref": "#/components/schemas/IntegrationFacet" },
           "integration": { "pattern": "^[a-z0-9-]{3,48}$", "type": "string" },
+          "inventory": {
+            "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/IntegrationInventory" }]
+          },
           "observed_config_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": ["string", "null"] },
           "ownership": { "$ref": "#/components/schemas/IntegrationFacet" },
           "qualified": { "$ref": "#/components/schemas/IntegrationFacet" },
@@ -813,7 +816,8 @@
           "blocking",
           "observed_config_generation",
           "supported_operations",
-          "failure_reasons"
+          "failure_reasons",
+          "inventory"
         ],
         "type": "object"
       },
@@ -846,6 +850,37 @@
           "freshness",
           "age_ms"
         ],
+        "type": "object"
+      },
+      "IntegrationFirmware": {
+        "additionalProperties": false,
+        "description": "One firmware item of an IntegrationInventory (S4.28 R2): nv-stx-mgmt-api `node::IntegrationFirmware`",
+        "properties": {
+          "name": { "maxLength": 128, "minLength": 1, "type": "string" },
+          "version": { "maxLength": 128, "type": ["string", "null"] }
+        },
+        "required": ["name", "version"],
+        "type": "object"
+      },
+      "IntegrationInventory": {
+        "additionalProperties": false,
+        "description": "The read-only inventory summary of an integrations[] entry (S4.28 R2, SEAM-26 §3.16 inventory.read; nvi-11-redfish): nv-stx-mgmt-api `node::IntegrationInventory`, from the adapter's last report, read without any call to the adapter or the BMC. The system's model and power state, firmware names and versions, the managers' firmware, and its age; never a serial number, UUID or MAC address",
+        "properties": {
+          "age_ms": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": ["string", "null"] },
+          "firmware": {
+            "items": { "$ref": "#/components/schemas/IntegrationFirmware" },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "manager_firmware": {
+            "items": { "$ref": "#/components/schemas/IntegrationFirmware" },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "power_state": { "maxLength": 128, "type": ["string", "null"] },
+          "system_model": { "maxLength": 128, "type": ["string", "null"] }
+        },
+        "required": ["system_model", "power_state", "firmware", "manager_firmware", "age_ms"],
         "type": "object"
       },
       "InventoryClaim": {
@@ -1073,7 +1108,7 @@
             "type": "object"
           },
           "integrations": {
-            "description": "SEAM-26 §3.12 integrations[] (S4.28 slice 1): one entry per installed NVIDIA integration (nvi-06-dts, the read-only DTS adapter), from the agent's own state only (reading never calls the adapter or DTS); [] when none is installed, never a fabricated entry",
+            "description": "SEAM-26 §3.12 integrations[] (S4.28 slice 1, R2): one entry per installed NVIDIA integration (nvi-06-dts, the read-only DTS adapter; nvi-11-redfish, the read-only BMC Redfish inventory adapter, whose entry carries its inventory summary), from the agent's own state only (reading never calls the adapter, DTS or the BMC); [] when none is installed, never a fabricated entry",
             "items": { "$ref": "#/components/schemas/IntegrationEntry" },
             "type": "array"
           },

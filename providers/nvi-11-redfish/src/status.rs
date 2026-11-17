@@ -12,6 +12,11 @@
 //! - A stopped poll is `Unavailable`, the reason `<document>: <error>` (a status code, a timeout; never a body), so
 //!   the facet is `Unhealthy` with that reason, never a healthy zero. Before any poll it is `Unavailable` too.
 //!
+//! - `inventory` (S4.28 R2) is the [`summary`] of the last complete poll: the system's model and power state, the
+//!   firmware inventory's names and versions and the managers' firmware; never a serial, UUID or MAC (the parser never
+//!   reads them, and the platform's report check refuses an identifier-shaped text). It is kept across a stopped poll
+//!   (the last complete one), and absent before the first.
+//!
 //! [`healthy_facet`] reads a report as nv-stx-agent does for NVI-06 (`mgmt/integrations.rs`): no report is `Unknown`, a
 //! report whose last complete poll is older than three intervals is `Stale`; neither is ever `Healthy` (INV-NVP-12).
 
@@ -19,7 +24,8 @@ use std::time::{Duration, Instant};
 
 use nv_stx_platform::descriptor::{ApiKind, SoftwareIntegrationDescriptor};
 use nv_stx_platform::status::{
-    Facet, FacetFreshness, FacetSource, FamilyObservation, Healthy, Observation, ObservationReport,
+    Facet, FacetFreshness, FacetSource, FamilyObservation, FirmwareVersion, Healthy,
+    InventorySummary, Observation, ObservationReport,
 };
 
 use crate::INTEGRATION;
@@ -38,10 +44,37 @@ pub struct Observer {
     reads_ok: u64,
     reads_failed: u64,
     latest: Option<Observation>,
+    summary: Option<InventorySummary>,
 }
 
 fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The bounded summary of a complete poll's inventory (the report's `inventory`): model, power state, the firmware
+/// inventory's `(ID, Version)` and the managers' `(ID, FirmwareVersion)`. Every text is one the parser kept (printable,
+/// at most [`crate::inventory::TEXT_MAX`], not identifier-shaped), and each list at most
+/// [`crate::inventory::ENTRIES_MAX`] long.
+#[must_use]
+pub fn summary(inv: &Inventory) -> InventorySummary {
+    let items = |m: Option<&crate::inventory::Members>| -> Vec<FirmwareVersion> {
+        m.map(|m| {
+            m.entries
+                .iter()
+                .map(|e| FirmwareVersion {
+                    name: e.id.clone(),
+                    version: e.value.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    };
+    InventorySummary {
+        system_model: inv.system.as_ref().and_then(|s| s.model.clone()),
+        power_state: inv.system.as_ref().and_then(|s| s.power_state.clone()),
+        firmware: items(inv.firmware.as_ref()),
+        manager_firmware: items(inv.managers.as_ref()),
+    }
 }
 
 impl Observer {
@@ -55,6 +88,7 @@ impl Observer {
             reads_ok: 0,
             reads_failed: 0,
             latest: None,
+            summary: None,
         }
     }
 
@@ -79,6 +113,7 @@ impl Observer {
                     families,
                     missing: Vec::new(),
                 });
+                self.summary = Some(summary(&outcome.inventory));
             }
             Some(PollStop { document, error }) => {
                 self.reads_failed = self.reads_failed.saturating_add(1);
@@ -112,6 +147,7 @@ impl Observer {
                 .unwrap_or_else(|| Observation::Unavailable {
                     reason: NOT_POLLED.to_owned(),
                 }),
+            inventory: self.summary.clone(),
         }
     }
 }

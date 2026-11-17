@@ -17,6 +17,7 @@ use nv_stx_platform::status::{
     Qualified, REPORT_MAX, ReasonCode, ReportError, Running, TELEMETRY_FAMILY,
     is_optional_observability,
 };
+use nv_stx_platform::status::{FirmwareVersion, INVENTORY_ENTRIES_MAX, InventorySummary};
 use nv_stx_types::id::NodeId;
 
 fn facet<T>(value: T) -> Facet<T> {
@@ -379,6 +380,7 @@ fn report(latest: Observation) -> ObservationReport {
         reads_failed: 0,
         counter_resets: 1,
         latest,
+        inventory: None,
     }
 }
 
@@ -497,4 +499,76 @@ fn ct_nvp_15_the_observe_only_descriptor_has_no_operation() {
         d.operations.is_empty(),
         false
     ));
+}
+
+/// S4.28 R2, the report's inventory summary. ALLOW: a bounded summary (model, power state, firmware names and versions)
+/// round-trips; a report without one (the DTS adapter's, written before the member existed) still decodes, and encodes
+/// without the member. DENY: a MAC, EUI-64 or UUID-shaped text anywhere in it, a text over the bound, an empty or
+/// non-printable text, a list over [`INVENTORY_ENTRIES_MAX`], or an unknown member refuses the whole report.
+#[test]
+fn the_report_inventory_summary_is_bounded_and_never_an_identifier() {
+    let fw = |n: &str, v: &str| FirmwareVersion {
+        name: n.to_owned(),
+        version: Some(v.to_owned()),
+    };
+    let summary = InventorySummary {
+        system_model: Some("BlueField-3 DPU".to_owned()),
+        power_state: Some("On".to_owned()),
+        firmware: vec![
+            fw("BMC_Firmware", "BF-24.04-5"),
+            fw("Bluefield_FW_ERoT", "00.02.0182.0000_n02"),
+        ],
+        manager_firmware: vec![fw("Bluefield_BMC", "BF-24.04-5")],
+    };
+    let mut r = report(observed(&[]));
+    r.integration = "nvi-11-redfish".to_owned();
+    r.inventory = Some(summary.clone());
+    let body = r.encode().unwrap();
+    assert_eq!(ObservationReport::decode(&body).unwrap(), r);
+    // no inventory: the member is absent, and a body without it decodes
+    let plain = report(observed(&[]));
+    let text = String::from_utf8(plain.encode().unwrap()).unwrap();
+    assert!(!text.contains("inventory"), "{text}");
+    assert_eq!(ObservationReport::decode(text.as_bytes()).unwrap(), plain);
+    // DENY: identifiers and bounds
+    let refused = |s: InventorySummary| {
+        let mut r = r.clone();
+        r.inventory = Some(s);
+        assert_eq!(r.encode(), Err(ReportError::OverBound), "{:?}", r.inventory);
+        let raw = serde_json::to_vec(&r).unwrap();
+        assert_eq!(ObservationReport::decode(&raw), Err(ReportError::OverBound));
+    };
+    for bad in [
+        "a0:88:c2:01:02:03",
+        "A0-88-C2-01-02-03",
+        "NIC_a088c2010203",
+        "3d65e173-9468-4d7b-927e-b074a6685e9e",
+        "00:11:22:ff:fe:33:44:55",
+        "",
+        "tab\there",
+    ] {
+        let mut s = summary.clone();
+        s.system_model = Some(bad.to_owned());
+        refused(s);
+        let mut s = summary.clone();
+        s.firmware.push(fw(bad, "1"));
+        refused(s);
+        let mut s = summary.clone();
+        s.manager_firmware.push(fw("BMC", bad));
+        refused(s);
+    }
+    let mut s = summary.clone();
+    s.power_state = Some("x".repeat(129));
+    refused(s);
+    let mut s = summary.clone();
+    s.firmware = (0..=INVENTORY_ENTRIES_MAX)
+        .map(|i| fw(&format!("fw{i}"), "1"))
+        .collect();
+    refused(s);
+    let mut v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    v["inventory"]["serial_number"] = serde_json::json!("SN-1");
+    assert_eq!(
+        ObservationReport::decode(&serde_json::to_vec(&v).unwrap()),
+        Err(ReportError::Malformed)
+    );
 }

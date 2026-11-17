@@ -91,7 +91,9 @@ pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
 /// the agent supervises only its management session on `provider-mgmt/cp-005/mgmt.sock`; nv-stx-storage is its data
 /// host. `nvi-06-dts` (S4.28 slice 1) is the read-only NVIDIA DTS adapter (SEAM-26 §3.14), hosted by the agent itself
 /// on `providers/nvi-06-dts/nvpv.sock`, as `cp-006` is; it is an optional adapter, never started without its
-/// installation record.
+/// installation record. `nvi-11-redfish` (S4.28 R2, operator q147 option A) is the read-only BMC Redfish inventory
+/// adapter (SEAM-26 §3.16 `inventory.read`), hosted the same way on `providers/nvi-11-redfish/nvpv.sock`; it dials
+/// only its one configured BMC (SEAM-12 E-16) and reads its credential by reference from a 0600 file.
 /// `schemas/config/node-bootstrap.v1.schema.json` lists the same names in the same order.
 pub const HOSTABLE_PROVIDERS: &[&str] = &[
     "cp-023",
@@ -99,6 +101,7 @@ pub const HOSTABLE_PROVIDERS: &[&str] = &[
     "cp-006",
     "cp-005",
     "nvi-06-dts",
+    "nvi-11-redfish",
     "authn-reference",
 ];
 
@@ -106,12 +109,13 @@ pub const HOSTABLE_PROVIDERS: &[&str] = &[
 /// same order (interim, S1.7; replaced by the system installation record). The one table the admitted-release reader
 /// (`nv-stx-helper`'s `release.rs`, the agent's `mgmt::providers`) and the helper's `ActivateGeneration` both read,
 /// so the writer links exactly the entrypoint the reader admits.
-pub const INTERIM_PROVIDER_ENTRYPOINTS: [(&str, &str); 6] = [
+pub const INTERIM_PROVIDER_ENTRYPOINTS: [(&str, &str); 7] = [
     ("cp-023", "nv-stx-cp-023-admin"),
     ("cp-020", "nv-stx-cp-020-rack-telemetry"),
     ("cp-006", "nv-stx-cp-006-telemetry-export"),
     ("cp-005", "nv-stx-cp-005-backup"),
     ("nvi-06-dts", "nv-stx-nvi-06-dts"),
+    ("nvi-11-redfish", "nv-stx-nvi-11-redfish"),
     ("authn-reference", "nv-stx-authn-reference"),
 ];
 

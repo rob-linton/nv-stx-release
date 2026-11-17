@@ -241,6 +241,37 @@ pub struct IntegrationEntry {
     pub supported_operations: Vec<String>,
     /// Why it is not healthy or not effective, as reason codes.
     pub failure_reasons: Vec<String>,
+    /// The adapter's read-only inventory summary from its last report (S4.28 R2: `nvi-11-redfish`), or `null` for an
+    /// integration that reads none or has not reported one. Never a serial number, UUID or MAC address.
+    pub inventory: Option<IntegrationInventory>,
+}
+
+/// The bounded read-only inventory summary of an [`IntegrationEntry`] (S4.28 R2, SEAM-26 §3.16 `inventory.read`): as
+/// the adapter last reported it; reading it calls nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationInventory {
+    /// The system's model, or `null`.
+    pub system_model: Option<String>,
+    /// The system's power state, or `null`.
+    pub power_state: Option<String>,
+    /// The firmware inventory: names and versions, at most 64.
+    pub firmware: Vec<IntegrationFirmware>,
+    /// The managers' (a BMC's own) firmware: names and versions, at most 64.
+    pub manager_firmware: Vec<IntegrationFirmware>,
+    /// How old the summary is as of this read: milliseconds since the adapter's last complete read ended, as a
+    /// decimal string, or `null` when no complete read is known.
+    pub age_ms: Option<String>,
+}
+
+/// One firmware item of an [`IntegrationInventory`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationFirmware {
+    /// The item's name.
+    pub name: String,
+    /// Its version, or `null`.
+    pub version: Option<String>,
 }
 
 /// One facet of an [`IntegrationEntry`].

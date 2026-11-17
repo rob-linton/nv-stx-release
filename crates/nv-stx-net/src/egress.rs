@@ -55,6 +55,10 @@ pub enum EgressPurpose {
     /// E-12: CP-001's notifications to one authenticated HTTPS destination, dialled by the SEAM-16 broker for the
     /// binding (S4.23 slice 2).
     E12,
+    /// E-16: an admitted NVIDIA adapter to its configured platform endpoint (S4.28 R2: `nvi-11-redfish`, owner
+    /// `Provider("nvi-11-redfish")`, to the one configured BMC Redfish address: a literal `Addr`, https on 443,
+    /// redirects `Deny`; never a `Host` name or a `Cidr`).
+    E16,
     /// E-17: nv-stx-console to a marketplace or private registry.
     E17,
     /// E-18: nv-stx-console's package import from a configured source.
@@ -68,6 +72,7 @@ impl EgressPurpose {
             EgressPurpose::E07 => "E-07",
             EgressPurpose::E10 => "E-10",
             EgressPurpose::E12 => "E-12",
+            EgressPurpose::E16 => "E-16",
             EgressPurpose::E17 => "E-17",
             EgressPurpose::E18 => "E-18",
         }
@@ -848,6 +853,67 @@ mod tests {
             Ok(ServerName::DnsName(_))
         ));
         assert_eq!(EgressDenial::PrivateByName.as_str(), "private_by_name");
+    }
+
+    /// S4.28 R2, the E-16 row (nvi-11-redfish to its one BMC). ALLOW: the configured literal private address on 443 is
+    /// dialled under the production policy (a listener on loopback stands in, through the crate's test grant). DENY:
+    /// another address, another port, a name, and any redirect are refused before resolution or by the grant.
+    #[test]
+    fn the_e16_grant_admits_only_its_one_literal_bmc_address() {
+        let bmc: SocketAddr = "192.168.20.54:443".parse().unwrap();
+        let g = EgressGrant::new(
+            None,
+            EgressOwner::Provider("nvi-11-redfish"),
+            EgressPurpose::E16,
+            NetworkPlane::Platform,
+            Destination::Addr(bmc),
+            ServerIdentity {
+                dns_name: "192.168.20.54".to_owned(),
+                trust_anchor: "pin:sha256".to_owned(),
+            },
+            ConfigGeneration::FIRST,
+        );
+        assert_eq!(EgressPurpose::E16.as_str(), "E-16");
+        assert_eq!(g.redirect(), Err(NetError::EgressRedirectDenied));
+        let no_dns = stub(&["192.168.20.54"]);
+        for other in [
+            Target::Addr("192.168.20.55:443".parse().unwrap()),
+            Target::Addr("192.168.20.54:8443".parse().unwrap()),
+            Target::Addr("127.0.0.1:443".parse().unwrap()),
+            Target::Host {
+                name: "bmc.example".to_owned(),
+                port: 443,
+            },
+        ] {
+            assert_eq!(
+                connect(&g, &other, &ProductionPolicy, &no_dns, 0).map(|_| ()),
+                Err(NetError::EgressDenied {
+                    reason: EgressDenial::Mismatch
+                }),
+                "{other:?}"
+            );
+        }
+        assert_eq!(no_dns.calls.load(Ordering::SeqCst), 0, "never resolved");
+        // the literal private address is admitted by the production policy (no name stands behind it)
+        let dest = ResolvedDestination {
+            addr: bmc,
+            literal: true,
+            test_loopback: false,
+        };
+        assert_eq!(
+            ProductionPolicy
+                .authorize(&g.owner, &dest)
+                .map(|p| p.addr()),
+            Ok(bmc)
+        );
+        // and the dial reaches exactly the grant's address (a loopback stand-in, test grant only)
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let here = l.local_addr().unwrap();
+        let mut g = g.loopback_for_test();
+        g.destination = Destination::Addr(here);
+        let (_s, permit) = connect(&g, &Target::Addr(here), &ProductionPolicy, &no_dns, 0).unwrap();
+        assert_eq!(permit.addr(), here);
+        assert!(accepted(&l));
     }
 
     /// DENY: `tls.external` with no anchor (never a fallback to any store) or a non-certificate anchor; the server name

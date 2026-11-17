@@ -317,32 +317,10 @@ fn text(s: Option<String>) -> Option<String> {
     })
 }
 
-/// Whether `s` holds a MAC or EUI-64 form (six or eight two-hex-digit groups joined by one `:` or `-` separator), or a
-/// run of 12 or more hexadecimal digits (a packed MAC, EUI-64, UUID or GUID group). Serial numbers are never read at
-/// all (the parsers do not name them); this catches an identifier that turns up inside a kept field.
-#[must_use]
-pub fn looks_like_hardware_id(s: &str) -> bool {
-    let mut run = 0usize;
-    for c in s.as_bytes() {
-        if c.is_ascii_hexdigit() {
-            run = run.saturating_add(1);
-            if run >= 12 {
-                return true;
-            }
-        } else {
-            run = 0;
-        }
-    }
-    for sep in [':', '-'] {
-        for token in s.split(|c: char| !(c.is_ascii_hexdigit() || c == sep)) {
-            let groups: Vec<&str> = token.split(sep).collect();
-            if (groups.len() == 6 || groups.len() == 8) && groups.iter().all(|g| g.len() == 2) {
-                return true;
-            }
-        }
-    }
-    false
-}
+/// Whether `s` holds a MAC or EUI-64 form, or a run of 12 or more hexadecimal digits (S4.28 R2: one rule, shared with
+/// the host's report check, moved to `nv_stx_platform::status`). Serial numbers are never read at all (the parsers do
+/// not name them); this catches an identifier that turns up inside a kept field.
+pub use nv_stx_platform::status::looks_like_hardware_id;
 
 #[cfg(test)]
 mod tests {

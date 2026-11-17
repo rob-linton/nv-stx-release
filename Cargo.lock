@@ -2815,8 +2815,12 @@ name = "nv-stx-nvi-11-redfish"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nv-stx-extension-api",
  "nv-stx-net",
  "nv-stx-platform",
+ "nv-stx-provider-sdk",
+ "nv-stx-runtime",
+ "nv-stx-types",
  "rcgen",
  "rustls",
  "rustls-webpki",

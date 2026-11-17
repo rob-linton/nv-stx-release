@@ -1,9 +1,10 @@
 //! Node `/capabilities` `integrations[]` (S4.28 slice 1; SEAM-26 §3.12, §3.26): the SEAM-26 `IntegrationStatus` of each
 //! installed NVIDIA integration, built from what the agent already holds, then projected to the SEAM-17 wire form.
 //!
-//! The one integration today is `nvi-06-dts`, the read-only DTS adapter. Its entry exists only while the host journal
-//! holds a deciding `0x8032` installation record for it that is not a removal: no record, no entry (never a fabricated
-//! one). The facets come from three sources, each named in its facet:
+//! The integrations are `nvi-06-dts`, the read-only DTS adapter, and `nvi-11-redfish`, the read-only BMC Redfish
+//! inventory adapter (S4.28 R2). Each entry exists only while the host journal holds a deciding `0x8032` installation
+//! record for that adapter that is not a removal: no record, no entry (never a fabricated one). The facets come from
+//! three sources, each named in its facet:
 //!
 //! | Facet | Source | Value |
 //! |---|---|---|
@@ -12,15 +13,20 @@
 //! | qualified, ownership | agent | `unqualified` (no matrix binding exists); `confirmed` with no reference (the adapter requests no owned resource and holds no delegation) |
 //! | healthy | adapter | its last `integration_status` report: healthy, degraded or unhealthy with reasons; `stale` once the report is older than three declared intervals or the session is gone; `unknown` before any report |
 //!
-//! Reading makes no call: no adapter request, no DTS read, no systemd query (SEAM-26 §3.12, "reading status never
-//! triggers discovery").
+//! An entry's `inventory` is the adapter's inventory summary from its last report (only the Redfish adapter sends one),
+//! with its age as of the read; `null` otherwise.
+//!
+//! Reading makes no call: no adapter request, no DTS or BMC read, no systemd query (SEAM-26 §3.12, "reading status
+//! never triggers discovery").
 
 use std::time::Instant;
 
 use nv_stx_config::installation_record::{
     DesiredState as RecordDesired, InstallationRecord, InstallationState,
 };
-use nv_stx_mgmt_api::node::{IntegrationEntry, IntegrationFacet};
+use nv_stx_mgmt_api::node::{
+    IntegrationEntry, IntegrationFacet, IntegrationFirmware, IntegrationInventory,
+};
 use nv_stx_platform::status::{
     Admitted, Availability2, DesiredState, Effective, EffectiveContext, ExternalFacts, Facet,
     FacetFreshness, FacetSource, Healthy, InstallationRef, Installed, IntegrationId,
@@ -28,7 +34,7 @@ use nv_stx_platform::status::{
 };
 use nv_stx_types::id::NodeId;
 
-use super::providers::{IntegrationContext, NVI06DTS, ProviderState};
+use super::providers::{IntegrationContext, ProviderSpec, ProviderState};
 
 /// The reason an active installation is not admitted in this slice.
 pub(crate) const NOT_ADMITTED: &str = "descriptor_admission_not_implemented";
@@ -37,8 +43,10 @@ pub(crate) const NO_MATRIX_BINDING: &str = "no_matrix_binding";
 /// The reason the running facet is unknown while hosted with no session.
 pub(crate) const NO_SESSION: &str = "no_nvpv_session";
 
-/// Everything the DTS adapter's status is built from, read once by the caller.
-pub(crate) struct DtsInputs<'a> {
+/// Everything an integration adapter's status is built from, read once by the caller.
+pub(crate) struct AdapterInputs<'a> {
+    /// The adapter (one of `providers::INTEGRATION_ADAPTERS`).
+    pub(crate) spec: &'static ProviderSpec,
     /// This node.
     pub(crate) node: NodeId,
     /// The deciding `0x8032` record and its journal seq, if any.
@@ -71,8 +79,8 @@ fn boottime_of(boot_now_ns: Option<u64>, now: Instant, then: Instant) -> Option<
     boot_now_ns?.checked_sub(ago)
 }
 
-/// The DTS adapter's §3.12 status, or `None` when it is not installed (no deciding record, or a removal).
-pub(crate) fn dts_status(i: &DtsInputs<'_>) -> Option<IntegrationStatus> {
+/// An integration adapter's §3.12 status, or `None` when it is not installed (no deciding record, or a removal).
+pub(crate) fn adapter_status(i: &AdapterInputs<'_>) -> Option<IntegrationStatus> {
     let (_, rec) = i.record.as_ref()?;
     if rec.state == InstallationState::Removed {
         return None;
@@ -121,7 +129,7 @@ pub(crate) fn dts_status(i: &DtsInputs<'_>) -> Option<IntegrationStatus> {
     let healthy = healthy_facet(i, &mut failure_reasons);
     let mut s = IntegrationStatus {
         node: i.node,
-        integration: IntegrationId::new(NVI06DTS.instance)?,
+        integration: IntegrationId::new(i.spec.instance)?,
         installation: Some(InstallationRef(rec.installation_id.to_text())),
         available: journal(Availability2::Available { artifact: release }),
         installed: journal(installed),
@@ -153,14 +161,14 @@ pub(crate) fn dts_status(i: &DtsInputs<'_>) -> Option<IntegrationStatus> {
     };
     s.effective = s.effective_for(EffectiveContext {
         development_mode: i.development_mode,
-        optional_observability: is_optional_observability(&[NVI06DTS.family.0], true, false),
+        optional_observability: is_optional_observability(&[i.spec.family.0], true, false),
         announced: false,
     });
     Some(s)
 }
 
 /// The `healthy` facet from the adapter's last report, pushing its reasons to `reasons`.
-fn healthy_facet(i: &DtsInputs<'_>, reasons: &mut Vec<ReasonCode>) -> Facet<Healthy> {
+fn healthy_facet(i: &AdapterInputs<'_>, reasons: &mut Vec<ReasonCode>) -> Facet<Healthy> {
     let Some(last) = i.ctx.last() else {
         return Facet::new(
             Healthy::Unknown,
@@ -201,6 +209,42 @@ fn healthy_facet(i: &DtsInputs<'_>, reasons: &mut Vec<ReasonCode>) -> Facet<Heal
     Facet::new(value, FacetSource::Adapter, observed, fresh)
 }
 
+/// The adapter's inventory summary from its last report, with its age as of `i.now`; `None` without one (the DTS
+/// adapter never sends one). Reading it calls nothing.
+fn inventory(i: &AdapterInputs<'_>) -> Option<IntegrationInventory> {
+    let last = i.ctx.last()?;
+    let inv = last.report.inventory.as_ref()?;
+    let received_ago =
+        u64::try_from(i.now.saturating_duration_since(last.at).as_millis()).unwrap_or(u64::MAX);
+    let items = |l: &[nv_stx_platform::status::FirmwareVersion]| {
+        l.iter()
+            .map(|f| IntegrationFirmware {
+                name: f.name.clone(),
+                version: f.version.clone(),
+            })
+            .collect()
+    };
+    // SEAM-26 INV-NVP-34: only the summary's bounded members cross (the report check refused any identifier-shaped text)
+    Some(IntegrationInventory {
+        system_model: inv.system_model.clone(),
+        power_state: inv.power_state.clone(),
+        firmware: items(&inv.firmware),
+        manager_firmware: items(&inv.manager_firmware),
+        age_ms: last
+            .report
+            .last_success_age_ms
+            .map(|a| a.saturating_add(received_ago).to_string()),
+    })
+}
+
+/// An installed adapter's node `/capabilities` entry: its §3.12 status in wire form with its inventory summary; `None`
+/// when it is not installed.
+pub(crate) fn adapter_entry(i: &AdapterInputs<'_>) -> Option<IntegrationEntry> {
+    let mut e = entry(&adapter_status(i)?);
+    e.inventory = inventory(i);
+    Some(e)
+}
+
 /// One facet's wire form.
 fn facet<T>(
     f: &Facet<T>,
@@ -232,7 +276,8 @@ fn texts(r: &[ReasonCode]) -> Vec<String> {
     r.iter().map(|c| c.0.clone()).collect()
 }
 
-/// The SEAM-17 wire form of a §3.12 status (node `/capabilities` `integrations[]`).
+/// The SEAM-17 wire form of a §3.12 status (node `/capabilities` `integrations[]`), without an inventory
+/// ([`adapter_entry`] adds the adapter's).
 pub(crate) fn entry(s: &IntegrationStatus) -> IntegrationEntry {
     let available = match &s.available.value {
         Availability2::Available { artifact } => facet(
@@ -368,6 +413,7 @@ pub(crate) fn entry(s: &IntegrationStatus) -> IntegrationEntry {
         observed_config_generation: s.observed_config_generation.map(|g| g.to_string()),
         supported_operations: s.supported_operations.iter().map(|o| o.0.clone()).collect(),
         failure_reasons: texts(&s.failure_reasons),
+        inventory: None,
     }
 }
 

@@ -1,11 +1,11 @@
 //! The adapter's configuration, from the environment a launcher writes (hosting-neutral: the card agent's unit or a
-//! host-profile launcher, R2). Three things are required and one is optional:
+//! host-profile launcher, R2). Two things are required and two are optional:
 //!
 //! | Variable | Value |
 //! |---|---|
-//! | [`ENV_BASE_URL`] | `https://<IPv4>[:port]` or `https://[<IPv6>][:port]`, an optional trailing `/`; nothing else |
+//! | [`ENV_BASE_URL`] | `https://<IPv4>[:443]` or `https://[<IPv6>][:443]`, an optional trailing `/`; nothing else (S4.28 R2: port 443 only, the SEAM-12 E-16 row) |
 //! | [`ENV_TLS_PIN`] | `spki-sha256:<64 lowercase hex>` or `cert-sha256:<64 lowercase hex>` ([`CertPin`]) |
-//! | [`ENV_CREDENTIAL_FILE`] | the absolute path of the credential file (a reference; [`crate::credential`]) |
+//! | [`ENV_CREDENTIAL_FILE`] | the absolute path of the credential file (a reference; [`crate::credential`]); absent is [`CREDENTIAL_FILE_DEFAULT`] |
 //! | [`ENV_INTERVAL_S`] | the poll interval in seconds, [`INTERVAL_MIN_S`]..=[`INTERVAL_MAX_S`]; absent is [`INTERVAL_DEFAULT_S`] |
 //!
 //! The endpoint comes only from this configuration (§3.11 `api.discovery: configured`); there is no scan. A refusal
@@ -32,8 +32,15 @@ pub const INTERVAL_MIN_S: u64 = 10;
 /// The longest poll interval.
 pub const INTERVAL_MAX_S: u64 = 3600;
 
-/// The HTTPS port when the URL names none.
+/// The HTTPS port, and the only one a configuration may name (S4.28 R2: the SEAM-12 E-16 row of this adapter is https
+/// on 443 to the one configured address).
 pub const HTTPS_PORT: u16 = 443;
+
+/// The credential file the adapter reads when [`ENV_CREDENTIAL_FILE`] is absent (S4.28 R2, operator q147 option A): the
+/// `/etc/nv-stx/providers/<instance>/` convention of the reference provider's key file, in a directory the release's
+/// `tmpfiles.d` fragment makes 0700 for `nvstx-nvi11redfish`; the lab launcher installs the file 0600 owned by that
+/// account. Read by reference; its bytes never reach a log, a report or an argument.
+pub const CREDENTIAL_FILE_DEFAULT: &str = "/etc/nv-stx/providers/nvi-11-redfish/bmc-credential";
 
 /// sysexits(3) `EX_CONFIG`: every configuration refusal (SEAM-19 §3.5: 78 is never restarted).
 pub const EX_CONFIG: u8 = 78;
@@ -55,7 +62,7 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-const fn err(variable: &'static str, reason: &'static str) -> ConfigError {
+pub(crate) const fn err(variable: &'static str, reason: &'static str) -> ConfigError {
     ConfigError { variable, reason }
 }
 
@@ -120,6 +127,10 @@ impl BaseUrl {
                 .filter(|n| *n != 0)
                 .ok_or("bad port")?,
         };
+        // SEAM-12 INV-NET-28: the E-16 row admits https on 443 to the one address; no other port is configurable
+        if port != HTTPS_PORT {
+            return Err("the port must be 443");
+        }
         Ok(Self { ip, port })
     }
 }
@@ -191,8 +202,7 @@ impl RedfishConfig {
         // SEAM-26 INV-NVP-34: no pin, no client; there is no system-trust fallback (the R1 pin rule)
         let pin = get(ENV_TLS_PIN).ok_or_else(|| err(ENV_TLS_PIN, "is not set"))?;
         let pin = CertPin::parse(&pin).map_err(|r| err(ENV_TLS_PIN, r))?;
-        let path =
-            get(ENV_CREDENTIAL_FILE).ok_or_else(|| err(ENV_CREDENTIAL_FILE, "is not set"))?;
+        let path = get(ENV_CREDENTIAL_FILE).unwrap_or_else(|| CREDENTIAL_FILE_DEFAULT.to_owned());
         let credential_file = PathBuf::from(path);
         if !credential_file.is_absolute() {
             return Err(err(ENV_CREDENTIAL_FILE, "must be an absolute path"));
@@ -213,7 +223,7 @@ impl RedfishConfig {
 }
 
 /// A plain decimal (no sign, no leading `+`, at most 10 digits).
-fn parse_decimal(s: &str) -> Option<u64> {
+pub(crate) fn parse_decimal(s: &str) -> Option<u64> {
     if s.is_empty() || s.len() > 10 || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -221,7 +231,7 @@ fn parse_decimal(s: &str) -> Option<u64> {
 }
 
 /// 64 lowercase hex digits as 32 bytes.
-fn parse_sha256_hex(s: &str) -> Option<[u8; 32]> {
+pub(crate) fn parse_sha256_hex(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 {
         return None;
     }
@@ -298,6 +308,12 @@ mod tests {
             "https://::1",
             "https://0.0.0.0",
             "https://",
+            // S4.28 R2 DENY: the E-16 row is https on 443 only; another port or scheme never yields a client
+            "https://192.0.2.10:8443",
+            "https://192.0.2.10:80",
+            "https://[2001:db8::1]:8443",
+            "ftp://192.0.2.10",
+            "HTTPS://192.0.2.10",
         ] {
             let e = RedfishConfig::from_env(env(&[
                 (ENV_BASE_URL, bad),
@@ -308,8 +324,23 @@ mod tests {
             assert_eq!(e.variable, ENV_BASE_URL, "{bad}");
             assert!(!e.to_string().contains("192.0.2"), "{bad}: {e}");
         }
-        let v6 = BaseUrl::parse("https://[2001:db8::1]:8443").unwrap();
-        assert_eq!(v6.port, 8443);
+        let v6 = BaseUrl::parse("https://[2001:db8::1]:443").unwrap();
+        assert_eq!(v6.port, 443);
+        assert_eq!(BaseUrl::parse("https://192.0.2.10:443/").unwrap().port, 443);
+    }
+
+    /// S4.28 R2 ALLOW: no credential variable reads the fixed reference path (the launcher's install target).
+    #[test]
+    fn the_credential_reference_defaults_to_the_installed_path() {
+        let c = RedfishConfig::from_env(env(&[
+            (ENV_BASE_URL, "https://192.0.2.10"),
+            (ENV_TLS_PIN, PIN),
+        ]))
+        .unwrap();
+        assert_eq!(
+            c.credential_file,
+            PathBuf::from("/etc/nv-stx/providers/nvi-11-redfish/bmc-credential")
+        );
     }
 
     #[test]

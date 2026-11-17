@@ -13,17 +13,29 @@
 //!
 //! The service root is read without credentials (it answers unauthenticated: same evidence); the other five carry the
 //! basic-authentication header from the referenced credential.
+//!
+//! Every connection goes through `nv_stx_net::egress::connect` under the client's one E-16 grant (S4.28 R2; SEAM-12
+//! §3.5): owner `Provider("nvi-11-redfish")`, the configured address as a literal `Addr` (never a name, never a
+//! network), redirects `Deny`. A target other than that address is refused before any socket is opened, and the
+//! production policy judges the address (loopback, link-local and other non-unicast space are never dialled).
 
 use std::fmt;
 use std::io::{ErrorKind, Read as _, Write as _};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rustls::pki_types::ServerName;
+use nv_stx_net::egress::{
+    self, Destination, EgressGrant, EgressOwner, EgressPolicy, EgressPurpose, ProductionPolicy,
+    Resolve, ServerIdentity, Target,
+};
+use nv_stx_net::error::NetError;
+use nv_stx_net::plane::NetworkPlane;
+use nv_stx_types::generation::ConfigGeneration;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use zeroize::Zeroizing;
 
+use crate::INTEGRATION;
 use crate::config::{BaseUrl, CertPin};
 use crate::credential::Credential;
 use crate::tls::{TlsConfigError, client_config};
@@ -35,8 +47,9 @@ pub const METHOD: &str = "GET";
 pub const MAX_RESPONSE: usize = 512 * 1024;
 /// The largest answer head.
 pub const MAX_HEAD: usize = 16 * 1024;
-/// The connect deadline.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// The connect deadline: the egress module's (S4.28 R2: every dial goes through `nv_stx_net::egress::connect`), at
+/// most [`REQUEST_DEADLINE`].
+pub const CONNECT_TIMEOUT: Duration = egress::CONNECT_TIMEOUT;
 /// The deadline of one request, connect and handshake included.
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 /// The deadline of one poll (every request of it).
@@ -118,6 +131,9 @@ pub enum Refusal {
     Method,
     /// Not exactly one of the [`Document`] paths.
     Path,
+    /// The egress grant or policy refused the dial (S4.28 R2): another address, or an address the policy never
+    /// dials.
+    Egress,
 }
 
 /// Which TLS step failed.
@@ -159,6 +175,7 @@ impl fmt::Display for FetchError {
         match self {
             Self::Refused(Refusal::Method) => f.write_str("refused: method"),
             Self::Refused(Refusal::Path) => f.write_str("refused: path"),
+            Self::Refused(Refusal::Egress) => f.write_str("refused: egress"),
             Self::Connect(k) => write!(f, "connect: {k}"),
             Self::Tls(TlsFailure::Certificate) => f.write_str("tls: certificate_not_pinned"),
             Self::Tls(TlsFailure::Handshake) => f.write_str("tls: handshake"),
@@ -198,9 +215,41 @@ impl Bounds {
     };
 }
 
+/// The client's one E-16 egress grant for `base` (S4.28 R2; SEAM-12 §3.5 E-16, "admitted NVIDIA adapters" to a
+/// Redfish endpoint on the `Platform` plane): exactly that address and port as a literal `Addr`, the server identity
+/// that same IP (the certificate is checked by its pin, [`crate::tls`]), redirects `Deny`, one connection, never
+/// expiring while the process runs; enabled by the first configuration generation (the unit's environment).
+#[must_use]
+pub fn bmc_grant(base: BaseUrl) -> EgressGrant {
+    // SEAM-12 INV-NET-28: one grant, one literal destination, no wildcard, no name, no network
+    EgressGrant::new(
+        None,
+        EgressOwner::Provider(INTEGRATION),
+        EgressPurpose::E16,
+        NetworkPlane::Platform,
+        Destination::Addr(SocketAddr::new(base.ip, base.port)),
+        ServerIdentity {
+            dns_name: base.ip.to_string(),
+            trust_anchor: "pin:sha256".to_owned(),
+        },
+        ConfigGeneration::FIRST,
+    )
+}
+
+/// The client never resolves a name: its grant is a literal address, so `connect` never asks.
+struct NoResolver;
+
+impl Resolve for NoResolver {
+    fn resolve(&self, _name: &str, _port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        Err(std::io::Error::from(ErrorKind::Unsupported))
+    }
+}
+
 /// The Redfish client for one BMC (module doc).
 pub struct RedfishClient {
     base: BaseUrl,
+    grant: EgressGrant,
+    policy: Arc<dyn EgressPolicy>,
     tls: Arc<ClientConfig>,
     credential: Credential,
     bounds: Bounds,
@@ -210,6 +259,7 @@ impl fmt::Debug for RedfishClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RedfishClient")
             .field("base", &self.base)
+            .field("grant", &self.grant.log_id())
             .field("credential", &self.credential)
             .field("bounds", &self.bounds)
             .finish_non_exhaustive()
@@ -217,7 +267,8 @@ impl fmt::Debug for RedfishClient {
 }
 
 impl RedfishClient {
-    /// A client for `base`, trusting only `pin`, authenticating with `credential`.
+    /// A client for `base`, trusting only `pin`, authenticating with `credential`, dialling only under
+    /// [`bmc_grant`]`(base)` as the production egress policy judges it.
     ///
     /// # Errors
     /// [`TlsConfigError`].
@@ -228,10 +279,27 @@ impl RedfishClient {
     ) -> Result<Self, TlsConfigError> {
         Ok(Self {
             base,
+            grant: bmc_grant(base),
+            policy: Arc::new(ProductionPolicy),
             tls: client_config(pin)?,
             credential,
             bounds: Bounds::DEFAULT,
         })
+    }
+
+    /// This client judged by `policy` instead of the production policy. The grant does not change: a policy only
+    /// admits or refuses the grant's one address. The process entry point never calls this; a test's in-process BMC
+    /// on loopback does.
+    #[must_use]
+    pub fn with_egress_policy(mut self, policy: Arc<dyn EgressPolicy>) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// The one egress grant every dial uses.
+    #[must_use]
+    pub const fn egress_grant(&self) -> &EgressGrant {
+        &self.grant
     }
 
     /// This client with tighter bounds (each never looser than [`Bounds::DEFAULT`]).
@@ -304,18 +372,28 @@ impl RedfishClient {
                 .ok_or(FetchError::Timeout)
         };
         let addr = SocketAddr::new(self.base.ip, self.base.port);
-        let sock =
-            TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT.min(left()?)).map_err(|e| match e
-                .kind()
-            {
-                ErrorKind::TimedOut | ErrorKind::WouldBlock => FetchError::Timeout,
-                k => FetchError::Connect(k),
-            })?;
-        let conn = ClientConnection::new(
-            Arc::clone(&self.tls),
-            ServerName::IpAddress(self.base.ip.into()),
+        left()?;
+        // the grant never expires (`expires_at` is `None`), so no wall clock is read for it (SEAM-06: none is trusted)
+        debug_assert!(self.grant.expires_at.is_none());
+        // SEAM-12 INV-NET-28: the dial goes through the grant and the policy; nothing else opens a socket here
+        let (sock, _permit) = egress::connect(
+            &self.grant,
+            &Target::Addr(addr),
+            &*self.policy,
+            &NoResolver,
+            0,
         )
-        .map_err(|_| FetchError::Tls(TlsFailure::Handshake))?;
+        .map_err(|e| match e {
+            NetError::EgressDenied { .. } => FetchError::Refused(Refusal::Egress),
+            _ => FetchError::Connect(ErrorKind::ConnectionRefused),
+        })?;
+        let server_name = self
+            .grant
+            .server_identity
+            .server_name_for(&self.grant.destination)
+            .map_err(|_| FetchError::Refused(Refusal::Egress))?;
+        let conn = ClientConnection::new(Arc::clone(&self.tls), server_name)
+            .map_err(|_| FetchError::Tls(TlsFailure::Handshake))?;
         let mut tls = StreamOwned::new(conn, sock);
         tls.sock
             .set_write_timeout(Some(left()?))
