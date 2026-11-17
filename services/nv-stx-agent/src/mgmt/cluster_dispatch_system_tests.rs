@@ -1,0 +1,644 @@
+//! S5.8 slice 1 part H at the agent's dispatch core: the `[System(cluster)]` chain of the two ingress-group rows
+//! (nv-stx3's SEAM-17 rulings, nv-stx7's SEAM-14 part I ruling and addition (b)). Each DENY sends nothing to CP-023;
+//! the ones refused before authorization ask storage nothing either. The ALLOW carries the System chain, field 6 and
+//! field 7 to CP-023, and the evaluate carried neither.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)] // test module; SEAM-01 §3.11
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nv_stx_auth::authz_evaluate::{
+    AnyRequest, SystemAnswer, SystemEvaluateRequest, Unavailable, decode_any_request,
+    encode_system_result,
+};
+use nv_stx_auth::catalogue::ACTION_SYSTEM_INGRESS_GROUPS_READ;
+use nv_stx_auth::cluster_session::VerifiedClusterSession;
+use nv_stx_auth::realm::Audience;
+use nv_stx_auth::session::{Assurance, Restriction};
+use nv_stx_errors::{ErrorCode, auz, err, md, mgt};
+use nv_stx_extension_api::provider_channel::host::{DispatchIds, NestedAnswer, NestedRequest};
+use nv_stx_mgmt_api::dispatch::{
+    self, DispatchRequest, DispatchResponse, PathParam, ScopeKind, decode_request,
+};
+use nv_stx_mgmt_api::scc::{HandlerRole, ProviderOrigin};
+use nv_stx_types::generation::PrincipalStateGeneration;
+use nv_stx_types::id::{ClusterId, CredentialId, NodeId, PrincipalId, RequestId, TenantId};
+use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
+use prost::Message as _;
+
+use super::super::super::cluster_session::{SccFailure, StorageScc};
+use super::super::{ClusterDispatch, Refused, RouteFailure, RouteHandler, RouteInput, Routed};
+use super::{OP_FRONTEND_CONFIG, OP_GET, PARAM_INGRESS_GROUP_ID, QUERY_FRONTEND};
+
+const CLUSTER: [u8; 16] = [0x0C; 16];
+const PRINCIPAL: [u8; 16] = [0x5A; 16];
+const SESSION: [u8; 16] = [0x51; 16];
+const DIGEST: [u8; 32] = [0xD7; 32];
+const IG: &str = "ig_01h00000000000000000000035";
+/// The principal state generation the session was verified at.
+const PSG: u64 = 3;
+
+fn system_session() -> VerifiedClusterSession {
+    VerifiedClusterSession {
+        session_id: CredentialId::from_bytes(SESSION).unwrap(),
+        principal_id: PrincipalId::from_bytes(PRINCIPAL).unwrap(),
+        principal_kind: PrincipalKind::LocalUser,
+        principal_home: PrincipalHome::System,
+        audience: Audience::ClusterMgmt(ClusterId::from_bytes(CLUSTER).unwrap()),
+        assurance: Assurance::new(2, 3).unwrap(),
+        principal_state_generation: PrincipalStateGeneration::new(PSG).unwrap(),
+        access_expires_at_ms: 2,
+        restriction: Restriction::None,
+        auth_time_ms: 1,
+        absolute_expires_at_ms: 3,
+    }
+}
+
+fn rid() -> RequestId {
+    RequestId::from_bytes([0x41; 16]).unwrap()
+}
+
+fn get_path() -> String {
+    format!("/v1/system/ingress-groups/{IG}")
+}
+
+fn fc_path() -> String {
+    format!("/v1/system/ingress-groups/{IG}/frontend-config")
+}
+
+fn input<'a>(
+    path: &'a str,
+    params: &'a [(&'static str, &'a str)],
+    query: Option<&'a str>,
+) -> RouteInput<'a> {
+    let (row, _) = nv_stx_mgmt_api::route::resolve("GET", path).unwrap();
+    RouteInput {
+        row,
+        path,
+        params,
+        if_match: Ok(None),
+        idempotency_key: Ok(None),
+        body: b"",
+        query,
+    }
+}
+
+/// CP-023's stand-in: records each request, relays one nested `metadata.ingress_group.get` built from it as CP-023
+/// builds it (fields 4, 9 and 14 and the request ID copied, field 3 unset), then answers the group's 200.
+#[derive(Default)]
+struct Cp023 {
+    seen: Mutex<Vec<DispatchRequest>>,
+    relayed: Mutex<Vec<NestedAnswer>>,
+}
+
+fn group_view() -> DispatchResponse {
+    DispatchResponse {
+        status: 200,
+        body: br#"{"revision":"1"}"#.to_vec(),
+        etag_revision: Some(1),
+        audit_ref: Vec::new(),
+    }
+}
+
+impl RouteHandler for Cp023 {
+    fn dispatch(
+        &self,
+        _role: nv_stx_mgmt_api::discovery::ProviderRole,
+        request: &DispatchRequest,
+        relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
+    ) -> Result<DispatchResponse, RouteFailure> {
+        self.seen.lock().unwrap().push(request.clone());
+        let inner = DispatchRequest {
+            request_id: request.request_id.clone(),
+            operation: "metadata.ingress_group.get".into(),
+            target_chain: request.target_chain.clone(),
+            path_params: request.path_params.clone(),
+            principal: request.principal.clone(),
+            idempotency: request.idempotency.clone(),
+            deadline_unix_ms: request.deadline_unix_ms,
+            principal_state_generation: request.principal_state_generation,
+            ..DispatchRequest::default()
+        }
+        .encode_to_vec();
+        let ids = DispatchIds::new(
+            nv_stx_errors::ReconcileRef::Operation { operation_id: 9 },
+            [0; 32],
+        )
+        .unwrap();
+        let a = relay(
+            &DIGEST,
+            NestedRequest {
+                family: 0,
+                method: dispatch::METHOD_METADATA_DISPATCH,
+                body: &inner,
+                deadline: Duration::from_secs(5),
+                ids,
+            },
+        );
+        self.relayed.lock().unwrap().push(a);
+        Ok(group_view())
+    }
+}
+
+/// Storage's stand-in: answers its n-th System evaluate with `script[n]` (echoing the request), records each evaluate
+/// dispatch with its decoded request, and records each relayed forward (answering the stored row).
+struct Storage {
+    script: Vec<SystemAnswer>,
+    asked: Mutex<Vec<(DispatchRequest, SystemEvaluateRequest)>>,
+    forwards: Mutex<Vec<(HandlerRole, Vec<u8>, ProviderOrigin)>>,
+}
+
+impl Storage {
+    fn new(script: Vec<SystemAnswer>) -> Self {
+        Self {
+            script,
+            asked: Mutex::new(Vec::new()),
+            forwards: Mutex::new(Vec::new()),
+        }
+    }
+    fn asks(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+}
+
+impl StorageScc for Storage {
+    fn dispatch(
+        &self,
+        handler: HandlerRole,
+        request: &DispatchRequest,
+    ) -> Result<DispatchResponse, SccFailure> {
+        assert_eq!(handler, HandlerRole::Authorization);
+        assert_eq!(request.operation, "internal.auz.evaluate");
+        let AnyRequest::System(rq) = decode_any_request(&request.body).unwrap() else {
+            panic!("a System row asks over the System target only")
+        };
+        let mut asked = self.asked.lock().unwrap();
+        let answer = self.script[asked.len()];
+        asked.push((request.clone(), rq.clone()));
+        Ok(DispatchResponse {
+            status: 200,
+            body: encode_system_result(&rq, answer),
+            etag_revision: None,
+            audit_ref: Vec::new(),
+        })
+    }
+    fn forward(
+        &self,
+        handler: HandlerRole,
+        _id: &[u8; 16],
+        encoded: &[u8],
+        origin: ProviderOrigin,
+    ) -> Result<DispatchResponse, SccFailure> {
+        self.forwards
+            .lock()
+            .unwrap()
+            .push((handler, encoded.to_vec(), origin));
+        Ok(DispatchResponse {
+            status: 200,
+            body: vec![0x08, 0x01],
+            etag_revision: Some(1),
+            audit_ref: Vec::new(),
+        })
+    }
+}
+
+fn allow() -> SystemAnswer {
+    SystemAnswer::Allow {
+        snapshot_ts: 7,
+        facts_digest: [0xFD; 32],
+    }
+}
+
+/// One run of `input` for `session` against storage answering `script`; `reresolve` after a `STALE`.
+fn run(
+    session: &VerifiedClusterSession,
+    input: &RouteInput<'_>,
+    script: Vec<SystemAnswer>,
+    reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
+) -> (Result<Routed, Refused>, Arc<Cp023>, Arc<Storage>) {
+    let h = Arc::new(Cp023::default());
+    let s = Arc::new(Storage::new(script));
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(session, reresolve, input, &rid()), h, s)
+}
+
+fn never() -> Result<VerifiedClusterSession, ErrorCode> {
+    panic!("no STALE was answered: nothing re-resolves")
+}
+
+/// The problem document the session layer renders for a refused code (its `Refusal::problem`), for request `rid`.
+fn rendered(code: ErrorCode) -> (u16, Vec<u8>) {
+    crate::mgmt::local::problem_body(code, None, None, &rid().to_text(), None).unwrap()
+}
+
+/// The agent's names are CP-023's and the registry's: the same operations, parameter and query names.
+#[test]
+fn s58_h_the_system_rows_names_are_cp023s_and_the_registrys() {
+    use nv_stx_cp_023_admin::ingress_groups as cp023;
+    assert_eq!(OP_GET, cp023::OP_GET);
+    assert_eq!(OP_FRONTEND_CONFIG, cp023::OP_FRONTEND_CONFIG);
+    assert_eq!(PARAM_INGRESS_GROUP_ID, cp023::PARAM_INGRESS_GROUP_ID);
+    assert_eq!(QUERY_FRONTEND, cp023::QUERY_FRONTEND);
+    let (gpath, fpath) = (get_path(), fc_path());
+    let (g, gp) = nv_stx_mgmt_api::route::resolve("GET", &gpath).unwrap();
+    let (f, fp) = nv_stx_mgmt_api::route::resolve("GET", &fpath).unwrap();
+    assert_eq!((g.operation.0, f.operation.0), (OP_GET, OP_FRONTEND_CONFIG));
+    assert_eq!(gp, vec![(PARAM_INGRESS_GROUP_ID, IG)]);
+    assert_eq!(fp, vec![(PARAM_INGRESS_GROUP_ID, IG)]);
+    assert!(super::is_system_row(g) && super::is_system_row(f));
+    let tenant_row =
+        nv_stx_mgmt_api::route::resolve("GET", "/v1/tenants/tn_01h00000000000000000000035/limits")
+            .unwrap()
+            .0;
+    assert!(!super::is_system_row(tenant_row));
+}
+
+/// ALLOW: a bound system principal (storage's System ALLOW) gets CP-023's 200 and its ETag revision. The dispatch
+/// carries the chain `[System(cluster)]` (kind 4, the session's cluster), field 6 exactly `ingress_group_id`, field 7
+/// exactly `frontend`, field 3 the cluster authority, field 4 the principal, field 14 the session's generation, no
+/// field 9, no body; the nested read is relayed under the inner-hop check. The evaluate asked
+/// `mgmt:system.ingress_groups.read` over `[System(cluster)]` for the session's principal and generation, and its
+/// dispatch carried no path parameter and no query.
+#[test]
+fn s58_h_allow_a_bound_system_principal_dispatches_the_system_chain_with_fields_6_and_7() {
+    let path = fc_path();
+    let params = [(PARAM_INGRESS_GROUP_ID, IG)];
+    let i = input(&path, &params, Some("frontend=fe-public"));
+    let (r, h, s) = run(&system_session(), &i, vec![allow()], never);
+    assert_eq!(
+        r.unwrap(),
+        Routed::Ok(200, br#"{"revision":"1"}"#.to_vec(), Some(1))
+    );
+    let seen = h.seen.lock().unwrap();
+    let [o] = seen.as_slice() else {
+        panic!("{}", seen.len())
+    };
+    assert_eq!(o.operation, OP_FRONTEND_CONFIG);
+    assert_eq!(o.target_chain.len(), 1);
+    assert_eq!(o.target_chain[0].kind, ScopeKind::System as i32);
+    assert_eq!(o.target_chain[0].kind, 4);
+    assert_eq!(o.target_chain[0].id, CLUSTER.to_vec());
+    assert_eq!(
+        o.path_params,
+        vec![PathParam {
+            name: "ingress_group_id".into(),
+            value: IG.into()
+        }]
+    );
+    assert_eq!(
+        o.query,
+        vec![PathParam {
+            name: "frontend".into(),
+            value: "fe-public".into()
+        }]
+    );
+    let a = o.authority.as_ref().unwrap().to_domain().unwrap();
+    assert_eq!(
+        a,
+        nv_stx_types::principal::AuthorityScope::Cluster(ClusterId::from_bytes(CLUSTER).unwrap())
+    );
+    let p = o.principal.as_ref().unwrap().to_domain().unwrap();
+    assert_eq!(p.principal, PrincipalId::from_bytes(PRINCIPAL).unwrap());
+    assert_eq!(p.home, PrincipalHome::System);
+    assert_eq!(p.authority, a);
+    assert_eq!(o.principal_state_generation, PSG);
+    assert!(o.idempotency.is_none() && o.if_match.is_none() && o.body.is_empty());
+    assert!(dispatch::check_request(o).is_ok());
+    // the dispatch's bytes decode to the same request (the wire carries fields 6 and 7)
+    assert_eq!(&decode_request(&o.encode_to_vec()).unwrap(), o);
+    // the nested read was relayed to storage's Metadata role under CP-023's origin
+    let f = s.forwards.lock().unwrap();
+    let [(role, _, origin)] = f.as_slice() else {
+        panic!("{}", f.len())
+    };
+    assert_eq!(*role, HandlerRole::Metadata);
+    assert_eq!(origin.provider, "cp-023");
+    assert!(matches!(
+        h.relayed.lock().unwrap()[0],
+        NestedAnswer::Respond(Ok(_))
+    ));
+    // the evaluate
+    let asked = s.asked.lock().unwrap();
+    let [(ed, rq)] = asked.as_slice() else {
+        panic!("{}", asked.len())
+    };
+    assert!(
+        ed.path_params.is_empty() && ed.query.is_empty(),
+        "the evaluate carries neither field 6 nor field 7"
+    );
+    assert!(ed.target_chain.is_empty() && ed.principal.is_none());
+    assert_eq!(rq.action.as_str(), ACTION_SYSTEM_INGRESS_GROUPS_READ);
+    assert_eq!(rq.action.as_str(), "mgmt:system.ingress_groups.read");
+    assert_eq!(rq.cluster, ClusterId::from_bytes(CLUSTER).unwrap());
+    assert_eq!(rq.principal, PrincipalId::from_bytes(PRINCIPAL).unwrap());
+    assert_eq!(rq.principal_state_generation.get(), PSG);
+}
+
+/// ALLOW: the group's GET with no query dispatches the System chain with field 6 and an empty field 7.
+#[test]
+fn s58_h_allow_the_groups_get_dispatches_with_no_query() {
+    let path = get_path();
+    let params = [(PARAM_INGRESS_GROUP_ID, IG)];
+    for q in [None, Some("")] {
+        let i = input(&path, &params, q);
+        let (r, h, _) = run(&system_session(), &i, vec![allow()], never);
+        assert!(matches!(r, Ok(Routed::Ok(200, _, Some(1)))), "{q:?}");
+        let seen = h.seen.lock().unwrap();
+        assert_eq!(seen[0].operation, OP_GET);
+        assert_eq!(seen[0].path_params.len(), 1);
+        assert!(seen[0].query.is_empty());
+    }
+}
+
+/// DENY: a tenant-home principal on either System row is `AUZ_DENIED`, with nothing sent to storage or CP-023.
+#[test]
+fn s58_h_deny_a_tenant_principal_with_nothing_sent() {
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes([0x61; 16]).unwrap());
+    let (gp, fp) = (get_path(), fc_path());
+    let params = [(PARAM_INGRESS_GROUP_ID, IG)];
+    for i in [
+        input(&gp, &params, None),
+        input(&fp, &params, Some("frontend=fe-public")),
+    ] {
+        let (r, h, s) = run(&tenant, &i, vec![allow()], never);
+        assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED));
+        assert_eq!(s.asks(), 0, "storage asked nothing");
+        assert!(h.seen.lock().unwrap().is_empty(), "CP-023 sent nothing");
+    }
+}
+
+/// DENY: an unbound system principal (storage's `CONCEALED`) is 403 `AUZ_DENIED`, nothing dispatched to CP-023. The
+/// CONCEALED 403 is the tenant-principal DENIED 403 byte for byte: the same refusal, the same rendered status and
+/// problem body (nv-stx7's addition (b)).
+#[test]
+fn s58_h_deny_an_unbound_system_principal_is_the_denied_403_byte_for_byte() {
+    let path = fc_path();
+    let params = [(PARAM_INGRESS_GROUP_ID, IG)];
+    let i = input(&path, &params, Some("frontend=fe-public"));
+    let (concealed, h, s) = run(&system_session(), &i, vec![SystemAnswer::Concealed], never);
+    let concealed = concealed.unwrap_err();
+    assert_eq!(concealed, Refused::Code(auz::AUZ_DENIED));
+    assert_eq!(s.asks(), 1);
+    assert!(h.seen.lock().unwrap().is_empty(), "nothing dispatched");
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes([0x61; 16]).unwrap());
+    let (denied, _, _) = run(&tenant, &i, vec![allow()], never);
+    let denied = denied.unwrap_err();
+    assert_eq!(concealed, denied, "one refusal for both causes");
+    let (Refused::Code(c), Refused::Code(d)) = (&concealed, &denied) else {
+        panic!("{concealed:?} {denied:?}")
+    };
+    let (cs, cb) = rendered(*c);
+    let (ds, db) = rendered(*d);
+    assert_eq!(cs, 403);
+    assert_eq!(ds, 403);
+    assert_eq!(
+        cb, db,
+        "the CONCEALED 403 body is the DENIED 403 body, byte for byte"
+    );
+}
+
+/// DENY: a session of another audience than the cluster's (a node-authority session) is misdirected, 421
+/// `MGT_AUTHORITY_MISMATCH`, with nothing sent.
+#[test]
+fn s58_h_deny_a_node_session_is_misdirected_421() {
+    let mut node = system_session();
+    node.audience = Audience::NodeMgmt(NodeId::from_bytes([0x0D; 16]).unwrap());
+    let path = get_path();
+    let params = [(PARAM_INGRESS_GROUP_ID, IG)];
+    let (r, h, s) = run(&node, &input(&path, &params, None), vec![allow()], never);
+    let r = r.unwrap_err();
+    assert_eq!(r, Refused::Code(mgt::MGT_AUTHORITY_MISMATCH));
+    assert_eq!(rendered(mgt::MGT_AUTHORITY_MISMATCH).0, 421);
+    assert_eq!(s.asks(), 0);
+    assert!(h.seen.lock().unwrap().is_empty());
+}
+
+/// DENY: an `ingress_group_id` that does not parse as an `ig_` ID, or does not round-trip to the text sent, is the
+/// concealed not-found with nothing sent.
+#[test]
+fn s58_h_deny_a_bad_ingress_group_id_is_the_concealed_404() {
+    let path = get_path();
+    for bad in [
+        "ig_",
+        "nope",
+        "ns_01h00000000000000000000035",
+        "IG_01H00000000000000000000035",
+        "ig_01H00000000000000000000035",
+        "ig_01h0000000000000000000003",
+        "ig_01h000000000000000000000355",
+        "ig_01h0000000000000000000003u",
+    ] {
+        let params = [(PARAM_INGRESS_GROUP_ID, bad)];
+        let (r, h, s) = run(
+            &system_session(),
+            &input(&path, &params, None),
+            vec![allow()],
+            never,
+        );
+        assert_eq!(
+            r.unwrap_err(),
+            Refused::Code(err::ERR_CONCEALED_NOT_FOUND),
+            "{bad}"
+        );
+        assert_eq!(s.asks(), 0, "{bad}");
+        assert!(h.seen.lock().unwrap().is_empty(), "{bad}");
+    }
+    assert_eq!(rendered(err::ERR_CONCEALED_NOT_FOUND).0, 404);
+}
+
+/// DENY: a System row matched with any other path parameter (another name, or one more) is 501
+/// `ERR_FEATURE_PLANNED`, with nothing sent.
+#[test]
+fn s58_h_deny_another_path_param_is_planned_501() {
+    let path = get_path();
+    let cases: [&[(&'static str, &str)]; 3] = [
+        &[("namespace_id", "ns_01h00000000000000000000035")],
+        &[(PARAM_INGRESS_GROUP_ID, IG), ("member_id", "x")],
+        &[],
+    ];
+    for params in cases {
+        let (r, h, s) = run(
+            &system_session(),
+            &input(&path, params, None),
+            vec![allow()],
+            never,
+        );
+        assert_eq!(
+            r.unwrap_err(),
+            Refused::Code(err::ERR_FEATURE_PLANNED),
+            "{params:?}"
+        );
+        assert_eq!(s.asks(), 0);
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}
+
+/// DENY: a query that breaks the row's query schema is `MGT_FIELD_INVALID` naming `query` (never the value), with
+/// nothing sent: no `frontend`, an empty, upper-case, too long or percent-encoded one, two of them, another
+/// parameter beside it, a segment without `=`, and any query on the group's GET.
+#[test]
+fn s58_h_deny_an_invalid_frontend_query_is_field_invalid_with_nothing_sent() {
+    let fp = fc_path();
+    let gp = get_path();
+    let params = [(PARAM_INGRESS_GROUP_ID, IG)];
+    let long = format!("frontend=a{}", "b".repeat(32));
+    let mut cases: Vec<(String, Option<String>)> = [
+        None,
+        Some(""),
+        Some("frontend="),
+        Some("frontend=FE"),
+        Some("frontend=1fe"),
+        Some("frontend=fe%2Dx"),
+        Some("frontend=fe&frontend=fe"),
+        Some("frontend=fe&x=1"),
+        Some("frontend"),
+        Some("front=fe"),
+    ]
+    .into_iter()
+    .map(|q| (fp.clone(), q.map(str::to_owned)))
+    .collect();
+    cases.push((fp.clone(), Some(long)));
+    cases.push((gp.clone(), Some("frontend=fe".into())));
+    cases.push((gp.clone(), Some("x".into())));
+    for (path, q) in &cases {
+        let (r, h, s) = run(
+            &system_session(),
+            &input(path, &params, q.as_deref()),
+            vec![allow()],
+            never,
+        );
+        assert_eq!(
+            r.unwrap_err(),
+            Refused::Field(dispatch::ParamsField::Query.path()),
+            "{path} {q:?}"
+        );
+        assert_eq!(s.asks(), 0, "{q:?}");
+        assert!(h.seen.lock().unwrap().is_empty(), "{q:?}");
+    }
+    assert_eq!(dispatch::ParamsField::Query.path(), "query");
+    // never more than the field's bound is collected
+    let many = ["a=1"; 64].join("&");
+    let (r, _, _) = run(
+        &system_session(),
+        &input(&fp, &params, Some(&many)),
+        vec![allow()],
+        never,
+    );
+    assert_eq!(r.unwrap_err(), Refused::Field("query"));
+}
+
+/// STALE: one re-resolve and one more ask; the ALLOW's field 14 is the re-resolved generation. A second STALE is 401
+/// `AUZ_TOKEN_INVALID` after exactly two asks; a re-resolve that refuses is the 401 of its code; a re-resolved session
+/// of another caller is `AUZ_DENIED`. Nothing reaches CP-023 unless allowed.
+#[test]
+fn s58_h_stale_re_resolves_once_and_asks_once_more() {
+    let path = get_path();
+    let params = [(PARAM_INGRESS_GROUP_ID, IG)];
+    let i = input(&path, &params, None);
+    let moved = || {
+        let mut s = system_session();
+        s.principal_state_generation = PrincipalStateGeneration::new(PSG + 1).unwrap();
+        Ok(s)
+    };
+    let (r, h, s) = run(
+        &system_session(),
+        &i,
+        vec![SystemAnswer::Stale, allow()],
+        moved,
+    );
+    assert!(r.is_ok());
+    assert_eq!(s.asks(), 2);
+    assert_eq!(
+        h.seen.lock().unwrap()[0].principal_state_generation,
+        PSG + 1
+    );
+    let asked = s.asked.lock().unwrap();
+    assert_ne!(
+        asked[0].0.request_id, asked[1].0.request_id,
+        "each attempt has its own ID"
+    );
+    assert_eq!(asked[1].1.principal_state_generation.get(), PSG + 1);
+    drop(asked);
+    let (r, h, s) = run(
+        &system_session(),
+        &i,
+        vec![SystemAnswer::Stale, SystemAnswer::Stale],
+        moved,
+    );
+    assert_eq!(
+        r.unwrap_err(),
+        Refused::Unauthenticated(auz::AUZ_TOKEN_INVALID)
+    );
+    assert_eq!(s.asks(), 2);
+    assert!(h.seen.lock().unwrap().is_empty());
+    let (r, h, s) = run(&system_session(), &i, vec![SystemAnswer::Stale], || {
+        Err(auz::AUZ_SESSION_REVOKED)
+    });
+    assert_eq!(
+        r.unwrap_err(),
+        Refused::Unauthenticated(auz::AUZ_SESSION_REVOKED)
+    );
+    assert_eq!(s.asks(), 1);
+    assert!(h.seen.lock().unwrap().is_empty());
+    let (r, h, _) = run(&system_session(), &i, vec![SystemAnswer::Stale], || {
+        let mut t = system_session();
+        t.principal_home = PrincipalHome::Tenant(TenantId::from_bytes([0x61; 16]).unwrap());
+        Ok(t)
+    });
+    assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED));
+    assert!(h.seen.lock().unwrap().is_empty());
+}
+
+/// UNAVAILABLE: quorum loss keeps `MD_QUORUM_UNAVAILABLE`, anything else is `AUZ_DEPENDENCY_UNAVAILABLE` (both 503);
+/// nothing reaches CP-023.
+#[test]
+fn s58_h_unavailable_is_its_503_and_nothing_is_dispatched() {
+    let path = get_path();
+    let params = [(PARAM_INGRESS_GROUP_ID, IG)];
+    let i = input(&path, &params, None);
+    for (u, code) in [
+        (Unavailable::Quorum, md::MD_QUORUM_UNAVAILABLE),
+        (Unavailable::Dependency, auz::AUZ_DEPENDENCY_UNAVAILABLE),
+    ] {
+        let (r, h, _) = run(
+            &system_session(),
+            &i,
+            vec![SystemAnswer::Unavailable(u)],
+            never,
+        );
+        assert_eq!(r.unwrap_err(), Refused::Code(code));
+        assert_eq!(rendered(code).0, 503);
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}
+
+/// PRESERVE: a tenant row still refuses a system principal before anything is sent (unchanged by part H), and a
+/// System row is never routed through the tenant path.
+#[test]
+fn s58_h_tenant_rows_keep_their_system_principal_deny() {
+    let path = "/v1/tenants/tn_01h00000000000000000000035/limits";
+    let (row, params) = nv_stx_mgmt_api::route::resolve("GET", path).unwrap();
+    let i = RouteInput {
+        row,
+        path,
+        params: &params,
+        if_match: Ok(None),
+        idempotency_key: Ok(None),
+        body: b"",
+        query: None,
+    };
+    let (r, h, s) = run(&system_session(), &i, vec![allow()], never);
+    assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED));
+    assert_eq!(s.asks(), 0);
+    assert!(h.seen.lock().unwrap().is_empty());
+}

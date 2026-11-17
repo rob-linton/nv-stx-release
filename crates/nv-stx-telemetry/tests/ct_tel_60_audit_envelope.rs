@@ -601,6 +601,21 @@ impl Flat {
                     f.b(&format!("{p}to_digest"), &x.to_digest);
                     f.t(&format!("{p}drain_required"), x.drain_required);
                 }
+                Some(Details::DevOsActionReconciled(x)) => {
+                    let p = f.m("details.dev_os_action_reconciled");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}dev_session"), &x.dev_session);
+                    f.u(&format!("{p}action"), u64::from(x.action));
+                    f.s(&format!("{p}command"), &x.command);
+                    // an `optional` scalar is written when present, 0 included
+                    if let Some(e) = x.exit_code {
+                        f.0.push(format!("{p}exit_code={e}"));
+                    }
+                    f.b(&format!("{p}evidence_sha256"), &x.evidence_sha256);
+                    f.u(&format!("{p}evidence_len"), u64::from(x.evidence_len));
+                }
                 Some(Details::MgtTrustUpdated(x)) => {
                     let p = f.m("details.mgt_trust_updated");
                     if let Some(c) = &x.common {
@@ -856,6 +871,13 @@ impl Flat {
                     f.b(&format!("{p}schema_digest"), &x.schema_digest);
                     f.b(&format!("{p}allowed_hooks"), &x.allowed_hooks);
                     f.u(&format!("{p}generation"), x.generation);
+                }
+                Some(Details::ExtInstallationInstalled(x)) => {
+                    let p = f.m("details.ext_installation_installed");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.s(&format!("{p}code"), &x.code);
                 }
                 Some(Details::ExtInstallationFailed(x)) => {
                     let p = f.m("details.ext_installation_failed");

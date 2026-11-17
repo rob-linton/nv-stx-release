@@ -89,7 +89,7 @@ pub(crate) struct GrantFlags<'a> {
     pub(crate) reason: Option<&'a str>,
 }
 
-const USAGE: &str = "console grants serves `create --fingerprint nvfp1:… [--fingerprint …] [--actions <a,b>] \
+pub(super) const USAGE: &str = "console grants serves `create --fingerprint nvfp1:… [--fingerprint …] [--actions <a,b>] \
                      --ttl <seconds> --out <path>` and `revoke <eg_id> [--reason <text>]`";
 
 /// Whether `a` names an action group (per SEAM-23 §3.5.3).

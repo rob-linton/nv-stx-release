@@ -75,6 +75,17 @@ const NAMESPACE_PROFILE_ALLOWS: &[(u8, FamilyOp)] = &[
     (0xC0, Scan),
     (0xC0, Put),
 ];
+/// LbAdapter (S4.20 slice 1, nv-stx5's ruling Q2): PolicyStripe 0x05 get (stripe 0 only, pinned by `ScopeGate`),
+/// Idempotency 0x0B get and put (own producer, insert-if-absent), OutboxEvent 0x70 put (insert-if-absent) and
+/// OutboxPartitionHead 0x71 get and put (compare-and-set), partition 0 only. No scan, no delete, nothing else.
+const LB_METER_ALLOWS: &[(u8, FamilyOp)] = &[
+    (0x05, Get),
+    (0x0B, Get),
+    (0x0B, Put),
+    (0x70, Put),
+    (0x71, Get),
+    (0x71, Put),
+];
 /// NamespaceProfileAdmin in the administrative domain (KMS 2e (ii-a2), nv-stx5's ruling B and the 0x04 read the owner
 /// check needs): TenantRecord 0x01 and Principal 0x04 point gets only (each pinned to one exact key by `ScopeGate`).
 const NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS: &[(u8, FamilyOp)] = &[(0x01, Get), (0x04, Get)];
@@ -123,11 +134,10 @@ const DOMAINS: [DomainClass; 5] = [
 ];
 const OPS: [FamilyOp; 4] = [Get, Scan, Put, Delete];
 
-/// Every purpose that existed before S6.25 (F) except MeteringReconcile (restricted since S4.2 task 8a): none of them
-/// is restricted by the gate.
-const UNRESTRICTED: [ScopePurpose; 10] = [
+/// Every purpose that existed before S6.25 (F) except MeteringReconcile (restricted since S4.2 task 8a) and LbAdapter
+/// (restricted since S4.20 slice 1): none of them is restricted by the gate.
+const UNRESTRICTED: [ScopePurpose; 9] = [
     ScopePurpose::ObjectIo,
-    ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
     ScopePurpose::Management,
     ScopePurpose::BackupRead,
@@ -159,6 +169,16 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
             nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
             deadline(),
         );
+    }
+    // (S5.8 slice 1) the two system-level read scopes, as their product constructors build them
+    if purpose == ScopePurpose::RoleBindingRead {
+        return MetadataScope::for_test_role_binding_read(
+            nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+            deadline(),
+        );
+    }
+    if purpose == ScopePurpose::IngressGroups {
+        return MetadataScope::for_test_ingress_groups(deadline());
     }
     let consumer = (purpose == ScopePurpose::FeedDelivery).then_some(OWN);
     MetadataScope::for_grant_test(tenant(), ns(n), purpose, consumer, deadline())
@@ -207,6 +227,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                     ),
                     (ScopePurpose::BindingAdmin, BINDING_ADMIN_ALLOWS),
                     (ScopePurpose::RoleBindingAdmin, ROLE_BINDING_ALLOWS),
+                    (ScopePurpose::LbAdapter, LB_METER_ALLOWS),
                 ] {
                     let admin_reads = domain == DomainClass::Administrative
                         && match purpose {
@@ -247,6 +268,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
             + BINDING_ADMIN_ALLOWS.len()
             + BINDING_ADMIN_ADMIN_DOMAIN_ALLOWS.len()
             + ROLE_BINDING_ALLOWS.len()
+            + LB_METER_ALLOWS.len()
             + 2 * NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
     );
     // the same answers by registry name: every registered namespace family outside the lists is refused
@@ -1252,7 +1274,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
 }
 
 /// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
-const EVERY_PURPOSE: [ScopePurpose; 28] = [
+const EVERY_PURPOSE: [ScopePurpose; 31] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
@@ -1281,6 +1303,9 @@ const EVERY_PURPOSE: [ScopePurpose; 28] = [
     ScopePurpose::NamespaceAuthzRead,
     ScopePurpose::AdminAudit,
     ScopePurpose::AdminAuditSeal,
+    ScopePurpose::RoleBindingRead,
+    ScopePurpose::IngressGroups,
+    ScopePurpose::ParityScrub,
 ];
 const fn listed(p: ScopePurpose) -> bool {
     match p {
@@ -1311,7 +1336,10 @@ const fn listed(p: ScopePurpose) -> bool {
         | ScopePurpose::LimitsAdmin
         | ScopePurpose::NamespaceAuthzRead
         | ScopePurpose::AdminAudit
-        | ScopePurpose::AdminAuditSeal => true,
+        | ScopePurpose::AdminAuditSeal
+        | ScopePurpose::RoleBindingRead
+        | ScopePurpose::IngressGroups
+        | ScopePurpose::ParityScrub => true,
     }
 }
 
@@ -1329,7 +1357,8 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
         let s = scope(p, 2);
         let g = ScopeGate::new(&s).unwrap();
         let (old, new) = (g.unchecked().is_ok(), g.scan(fam).is_ok());
-        if p == ScopePurpose::NamespaceProfileAdmin {
+        // (S4.12b M3) ParityScrub reads every family of its namespace by range, and refuses the unchecked operations
+        if p == ScopePurpose::NamespaceProfileAdmin || p == ScopePurpose::ParityScrub {
             assert!(!old && new, "{p:?}: unchecked {old}, scan {new}");
         } else {
             assert_eq!(old, new, "{p:?}: unchecked {old}, scan {new}");
@@ -1342,8 +1371,9 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
     // 20 since the S1.18 issuer: ClusterAccountLookup and ClusterSessionIssue refuse both operations too; 21 since
     // S4.21: NamespaceAuthzRead refuses both too; 23 since S1.18 (C): AdminAudit and AdminAuditSeal refuse both too;
     // 25 since S2.7 task 3: BindingAdmin and (slice 1) InstallationAdmin refuse both as well; 26 with WP-D3-19 task 2's
-    // LimitsAdmin, which refuses both too; 27 since S4.18 B4: BackupPolicyAdmin refuses both as well
-    assert_eq!(same, 27);
+    // LimitsAdmin, which refuses both too; 27 since S4.18 B4: BackupPolicyAdmin refuses both as well; 29 since S5.8
+    // slice 1: RoleBindingRead and IngressGroups refuse both too
+    assert_eq!(same, 29);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
     let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
@@ -1790,3 +1820,10 @@ mod installation_admin;
 // (S4.21 evaluate) the NamespaceAuthzRead scope (purpose 28)
 #[path = "tests_namespace_authz.rs"]
 mod namespace_authz;
+
+// (S4.20 slice 1) the LbAdapter meter-append scope (purpose 2)
+#[path = "tests_lb_meter.rs"]
+mod lb_meter;
+// (S5.8 slice 1) the IngressGroups (32) and RoleBindingRead (25) scopes
+#[path = "tests_s58_reads.rs"]
+mod s58_reads;

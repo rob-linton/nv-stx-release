@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 589825, 589826, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -612,12 +612,18 @@ pub mod audit_details {
         /// 0x0008000D `ext.tenant_installation.created` (SEAM-16; S2.7 task 3).
         #[prost(message, tag = "524301")]
         ExtTenantInstallationCreated(super::ExtTenantInstallationCreated),
+        /// 0x00080011 `ext.installation.installed` (SEAM-16; S2.7 3e B1, a plugin create).
+        #[prost(message, tag = "524305")]
+        ExtInstallationInstalled(super::ExtInstallationChange),
         /// 0x000A0009 `dep.upgrade.planned` (SEAM-19).
         #[prost(message, tag = "655369")]
         DepUpgradePlanned(super::DepUpgradePlanned),
         /// 0x000A000A `dep.upgrade.started` (SEAM-19).
         #[prost(message, tag = "655370")]
         DepUpgradeStarted(super::DepUpgradeStarted),
+        /// 0x000A000C `dev.os_action.reconciled` (SEAM-17 §3.18.7; S2.12).
+        #[prost(message, tag = "655372")]
+        DevOsActionReconciled(super::DevOsActionReconciled),
         /// 0x00070002 `mgt.claim.renewed` (SEAM-17).
         #[prost(message, tag = "458754")]
         MgtClaimRenewed(super::MgtClaimRenewed),
@@ -858,6 +864,33 @@ pub struct DepUpgradeStarted {
     /// The plan's drain is `required`.
     #[prost(bool, tag = "5")]
     pub drain_required: bool,
+}
+
+/// `DevOsActionReconciled` (SEAM-17 §3.18.7; S2.12): one SSH/OS evidence item imported after a core outage. The body is
+/// the `0x0043` record of the same batch, named here by its SHA-256 and length only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DevOsActionReconciled {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 bytes, the `DevSessionId` the action was taken in.
+    #[prost(bytes = "vec", tag = "2")]
+    pub dev_session: Vec<u8>,
+    /// 1 inspect, 2 restart.
+    #[prost(uint32, tag = "3")]
+    pub action: u32,
+    /// 1-256 printable ASCII bytes (0x20-0x7E), the command as reported.
+    #[prost(string, tag = "4")]
+    pub command: String,
+    /// The command's exit status, in the `i32` range; `None` when it has none.
+    #[prost(int64, optional, tag = "5")]
+    pub exit_code: Option<i64>,
+    /// 32 bytes, SHA-256 of the `0x0043` body's bytes.
+    #[prost(bytes = "vec", tag = "6")]
+    pub evidence_sha256: Vec<u8>,
+    /// 1-16,384, the body's length in bytes.
+    #[prost(uint32, tag = "7")]
+    pub evidence_len: u32,
 }
 
 /// `MgtRecoveryPolicySet` (WP-D1-18 slice 1a, D118a-R5): never key bytes, only the keys' SHA-256 digests.
@@ -1676,8 +1709,9 @@ pub struct IoPublicationSuperseded {
     pub unadmitted: u32,
 }
 
-/// `ExtInstallationChange` (SEAM-16): the one details shape of `ext.installation.activating`, `.activated` and
-/// `.failed`. The installation is the envelope's target. No paths, no principal-supplied text.
+/// `ExtInstallationChange` (SEAM-16): the one details shape of `ext.installation.activating`, `.activated`,
+/// `.failed` and (S2.7 3e B1) `.installed`, a plugin create's (instance `"plugin"`, generation 1). The installation is
+/// the envelope's target. No paths, no principal-supplied text.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ExtInstallationChange {
     /// 1-64 bytes, `[a-z][a-z0-9-]*`: the hosted provider instance (a SEAM-19 `HOSTABLE_PROVIDERS` entry).
@@ -1788,6 +1822,8 @@ pub enum InstallStateCode {
     Removed = 4,
     /// 5: revoked.
     Revoked = 5,
+    /// 6: installed (S2.7 3e B1): a plugin installation's release is installed; never a provider's state.
+    Installed = 6,
 }
 
 /// `ExtTeardownMode` (S2.2 task 5d-a): the `?teardown=` an installation removal was asked for; closed and

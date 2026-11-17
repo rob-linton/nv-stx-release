@@ -23,15 +23,22 @@
 //!   compare-and-swap on absence (the fence evidence, SEAM-05 G13), `reserved -= amount`, the record deleted. A
 //!   `Committed` marker or an absent record is a no-op.
 //! - R7: [`free_in`] (a DELETE) and [`charge_in`] (a multipart Complete, W1 and E8 in its one transaction).
+//! - F7 (S3.4): a reservation carries an expiry in TSO milliseconds, the reserving transaction's own time plus the
+//!   PUT's remaining deadline plus [`RESERVATION_GRACE_MS`]. A PUT cannot publish past its deadline (a publication
+//!   transaction past it never begins), so a live PUT keeps its reservation for its whole life with no renewal.
+//!   [`sweep_expired`] (storage's reclaimer pass) releases expired ones, the record locked (`get_for_update`): it and
+//!   the holder's G10 (also a locked read) serialize, so either the PUT commits first and the record is gone, or the
+//!   sweep lands first and the PUT is refused `ADM_RESERVATION_FENCED`, nothing published. No byte is counted twice
+//!   or freed while in use.
 
 use nv_stx_admission::escrow::{self, EscrowRefusal, ShardCounts};
 use nv_stx_admission::{DimensionCode, LimitValue};
 use nv_stx_errors::{NvStxError, adm, err, md};
 use nv_stx_kernel::resources::admission::{QuotaCommit, QuotaMode};
 use nv_stx_metadata::authority::{
-    BucketLimitsKey, BucketRecordKey, Guard, GuardedTxn, MarkerPut, MetadataAuthority,
-    MetadataScope, ObjectHeadKey, PublicationMarkerKey, QuotaReservationKey, ScopePurpose,
-    TxnOptions, UsageCounterShardKey, Versioned, commit_placed,
+    BucketLimitsKey, BucketRecordKey, Guard, GuardedTxn, MAX_SCAN_READ, MarkerPut,
+    MetadataAuthority, MetadataScope, ObjectHeadKey, PublicationMarkerKey, QuotaReservationKey,
+    ScopePurpose, ScopedRange, TxnOptions, UsageCounterShardKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::records::bucket_limits::BucketLimitsDocument;
 use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
@@ -53,6 +60,24 @@ const ORIGIN: &str = "nv-stx-object-io/pipeline.quota";
 const DIMENSION: u16 = DimensionCode::LOGICAL_TOTAL_BYTES.0;
 /// The one shard (owner ruling R2, `S = 1`).
 const SHARD: u16 = 0;
+/// F7: how long past its PUT's deadline a reservation is kept: covers the commit transaction in flight at the deadline
+/// and the difference between the node's monotonic clock (the deadline) and the TSO (the expiry). 15 minutes, the
+/// streaming PUT's own wire budget (`MAX_WIRE_BUDGET`).
+pub const RESERVATION_GRACE_MS: u64 = 15 * 60 * 1_000;
+/// F7: reservation pages one [`sweep_expired`] reads (each [`MAX_SCAN_READ`] rows, its own read transaction).
+const SWEEP_PAGES: usize = 4;
+
+/// The TSO's physical milliseconds (its logical counter is the low 18 bits).
+#[must_use]
+pub const fn tso_ms(ts: u64) -> u64 {
+    ts >> 18
+}
+
+/// F7: whether `r` has expired at TSO milliseconds `now_ms`. A record with no expiry (written before expiries) has.
+#[must_use]
+pub fn expired(r: &QuotaReservation, now_ms: u64) -> bool {
+    r.expires_tso_ms == 0 || r.expires_tso_ms <= now_ms
+}
 
 fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
     NvStxError::builder(code).origin(ORIGIN).build()
@@ -271,6 +296,13 @@ async fn reserve_stage<T: GuardedTxn>(
         ));
     }
     write_shard(txn, bucket, shard.as_ref(), next)?;
+    // F7: the reservation outlives the PUT's deadline by the grace, never less (a missing deadline counts as none left)
+    let created = tso_ms(txn.start_ts());
+    let left = req
+        .ctx
+        .deadline()
+        .remaining(std::time::Instant::now())
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     let record = QuotaReservation {
         reservation_id: req.reservation.as_bytes().to_vec(),
         kind: RESERVATION_KIND_PUT_OBJECT,
@@ -283,8 +315,10 @@ async fn reserve_stage<T: GuardedTxn>(
             amount,
         }],
         state: RESERVATION_STATE_RESERVED,
-        created_tso_ms: 0,
-        expires_tso_ms: 0,
+        created_tso_ms: created,
+        expires_tso_ms: created
+            .saturating_add(left)
+            .saturating_add(RESERVATION_GRACE_MS),
     };
     txn.put_if_revision(
         &QuotaReservationKey {
@@ -349,7 +383,8 @@ async fn pause(ctx: &RequestContext, n: u32) -> Result<(), NvStxError> {
 ///   written).
 /// - `ERR_CONCEALED_NOT_FOUND`: the context names another bucket.
 /// - `MD_VALUE_MALFORMED` for a stored ceiling that does not decode; the store's failure class; an ambiguous commit
-///   as the store reports it (the PUT is refused; its reservation, if it landed, stays until a sweeper exists: F7).
+///   as the store reports it (the PUT is refused; its reservation, if it landed, is released by [`sweep_expired`]
+///   once it expires: F7).
 pub async fn reserve<Md: MetadataAuthority>(
     md: &Md,
     req: &ReserveRequest<'_>,
@@ -521,6 +556,125 @@ pub async fn release<Md: MetadataAuthority>(
             other => return other,
         }
     }
+}
+
+/// What one [`sweep_expired`] pass did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Swept {
+    /// Reservations read.
+    pub scanned: usize,
+    /// Expired reservations released (their bytes returned to the shard, the record deleted).
+    pub released: usize,
+    /// Bytes returned.
+    pub bytes: u64,
+}
+
+/// F7: releases one expired reservation at `key` in its own transaction, rechecked under the lock; `None` when it is
+/// gone (its PUT committed or released it) or not expired at this transaction's time.
+async fn release_expired<Md: MetadataAuthority>(
+    md: &Md,
+    scope: &MetadataScope,
+    key: QuotaReservationKey,
+    commit_id: CommitId,
+) -> Result<Option<u64>, NvStxError> {
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let staged: Result<Option<u64>, NvStxError> = async {
+        let now = tso_ms(txn.start_ts());
+        // SEAM-21 INV-ADM-06: (SEAM-05 G10) read locked, as the holder's guard reads it: a commit and this release
+        // serialize on the record
+        let Some(record) = txn.get_for_update::<QuotaReservation>(&key).await? else {
+            return Ok(None);
+        };
+        if !expired(&record.record, now) {
+            return Ok(None);
+        }
+        let amount = record.record.entries.iter().map(|e| e.amount).sum::<u64>();
+        let shard = txn
+            .get_for_update::<UsageCounterShard>(&shard_key(key.bucket))
+            .await?;
+        let next = escrow::release(counts(shard.as_ref()), amount);
+        write_shard(&mut txn, key.bucket, shard.as_ref(), next)?;
+        txn.delete::<QuotaReservation>(&key)?;
+        Ok(Some(amount))
+    }
+    .await;
+    match staged {
+        Ok(Some(amount)) => {
+            commit_placed(
+                txn,
+                MarkerPut::standalone,
+                standalone(key.bucket, commit_id),
+            )
+            .await?;
+            Ok(Some(amount))
+        }
+        Ok(None) => {
+            let _ = txn.rollback().await;
+            Ok(None)
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// F7 (S3.4): releases every expired QuotaReservation of `scope`'s namespace, up to [`SWEEP_PAGES`] pages a pass, each
+/// in its own transaction ([`release_expired`]); `mint` names each release's standalone marker (object-io mints
+/// nothing, SEAM-02 INV-DM-32). A reservation that conflicts or fails is left for the next pass (logged); the time is
+/// the TSO's, never a host clock.
+///
+/// # Errors
+/// The page read's failure (the store's class, `ERR_FEATURE_DISABLED` for a store with no range read); `mint`'s.
+pub async fn sweep_expired<Md: MetadataAuthority>(
+    md: &Md,
+    scope: &MetadataScope,
+    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Swept, NvStxError> {
+    let mut out = Swept::default();
+    let mut after: Option<QuotaReservationKey> = None;
+    let lead = u8::try_from(SCOPE_KIND_BUCKET).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    for _ in 0..SWEEP_PAGES {
+        let mut txn = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let range = ScopedRange::<QuotaReservation>::lead_byte(lead);
+        let range = match after {
+            Some(k) => range.after(k),
+            None => range,
+        };
+        let page = txn.scan(&range, MAX_SCAN_READ).await;
+        let now = tso_ms(txn.start_ts());
+        let _ = txn.rollback().await;
+        let page = page?;
+        out.scanned += page.len();
+        after = page.last().map(|(k, _)| *k);
+        for (key, _) in page.iter().filter(|(_, v)| expired(&v.record, now)) {
+            match release_expired(md, scope, *key, mint()?).await {
+                Ok(Some(bytes)) => {
+                    out.released += 1;
+                    out.bytes += bytes;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(code = %e.code(), "quota: an expired reservation was not released; the next pass retries");
+                }
+            }
+        }
+        if u32::try_from(page.len()).is_ok_and(|n| n < MAX_SCAN_READ) {
+            break;
+        }
+    }
+    if out.released > 0 {
+        tracing::info!(
+            released = out.released,
+            bytes = out.bytes,
+            "quota: expired reservations released"
+        );
+    }
+    Ok(out)
 }
 
 /// R6 replay: the decision a replayed in-process admission publishes with. Its W1 reserved nothing durable (its bytes
