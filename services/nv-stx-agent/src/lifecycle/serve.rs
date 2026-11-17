@@ -997,7 +997,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             scc: std::sync::Arc::clone(scc),
             journal: node.journal.clone(),
             helper: std::sync::Arc::new(mgmt::kms_launch::QueuePort::below(&runtime_dir)),
-            disk: std::sync::Arc::new(mgmt::kms_launch::CardRoles::production()),
+            disk: std::sync::Arc::new(mgmt::kms_launch::CardRoles::production(
+                mgmt::kms_launch::KMS_ROLE,
+            )),
             units: std::sync::Arc::new(mgmt::kms_launch::Systemd),
             copies: std::sync::Arc::clone(&launch_copies),
             node: node.node_id,
@@ -1005,10 +1007,16 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             config: Some(role_config.clone()),
         }
     });
-    // Storage launch token (SEAM-19 §3.6 interim, nv-stx3's option (B)): on a storage card (the storage unit's account
-    // installed, the helper's role_eligible signal) the agent adopts the nv-stx-storage its earlier run launched, or
-    // restarts it with a fresh instance token, and holds the token on the one storage SCC handle above, shared with the cluster verifier and dispatch; no admitted
-    // release launches nothing and the SCC stays 503. In the same thread, after the KMS launch
+    // Storage launch token (SEAM-19 §3.6, §3.7; storage an activated role since PR1 of the XO's q134): on a storage
+    // card (the storage unit's account installed, the helper's role_eligible signal) the agent reconciles storage's
+    // activation records with roles/storage (journalling a pre-existing verified link's active record when it has
+    // none), adopts the nv-stx-storage its earlier run launched, or restarts it with a fresh instance token bound to
+    // the standing active record, and holds the token on the one storage SCC handle above, shared with the cluster
+    // verifier and dispatch; no record and no admitted release launches nothing and the SCC stays 503. In the same
+    // thread, after the KMS launch. Storage admission PR2: the launcher is kept (an Arc) and attached to the packages
+    // store, so a data-service service upgrade activates and launches storage in this process, without an agent
+    // restart; after its start the role-launch thread runs its relaunch ticker and settles the data-service upgrades an
+    // earlier process left unsettled
     let storage_launcher = crate::service_admission::UnitSource::Passwd(PathBuf::from(
         crate::service_admission::PASSWD,
     ))
@@ -1018,23 +1026,33 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     )
     .then(|| {
         let mode = devmode.clone();
-        mgmt::storage_launch::StorageLauncher {
+        std::sync::Arc::new(mgmt::storage_launch::StorageLauncher {
             scc: std::sync::Arc::clone(&storage_scc),
             journal: node.journal.clone(),
             helper: std::sync::Arc::new(mgmt::kms_launch::QueuePort::below(&runtime_dir)),
             release: std::sync::Arc::new(mgmt::storage_launch::CardStorage::production()),
+            disk: std::sync::Arc::new(mgmt::kms_launch::CardRoles::production(
+                mgmt::storage_launch::STORAGE_ROLE.0,
+            )),
             units: std::sync::Arc::new(mgmt::kms_launch::Systemd),
             copies: std::sync::Arc::clone(&launch_copies),
             node: node.node_id,
             epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
             config: Some(role_config.clone()),
-        }
+            relaunch: mgmt::storage_launch::Relaunch::default(),
+        })
     });
+    // the launcher is attached to the packages store only after its start returned, in the role-launch thread below
+    // (StorageLauncher::run_at_start; review L1): before then a data-service admission is refused
     if storage_launcher.is_none() {
         tracing::info!(
             unit = mgmt::storage_launch::STORAGE_UNIT,
             "storage launch: the storage account is not installed; storage is not launched here"
         );
+        // no launcher will reconcile a storage activation: an unsettled data-service upgrade settles now
+        if let Some(p) = &packages {
+            mgmt::package::service_upgrades::resume_activations(p);
+        }
     }
     // bed only (sealed feature `bed-probe-root`): a bench host has no helper or systemd, so the bed launcher starts
     // storage with a token and hands the agent the same token in a 0600 file; never both that and a real launch
@@ -1064,17 +1082,36 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         }
     }
     if kms_launcher.is_some() || storage_launcher.is_some() {
+        let storage_packages = packages.clone();
+        let storage_here = storage_launcher.is_some();
         let spawned = std::thread::Builder::new()
             .name("role-launch".into())
             .spawn(move || {
                 run_role_launches(
                     unit_control,
                     kms_launcher.map(|l| move || drop(l.start())),
-                    storage_launcher.map(|l| move || drop(l.start())),
+                    storage_launcher.map(|l| {
+                        move || {
+                            // storage admission PR2: the start, then the launcher attached (review L1), the
+                            // relaunch ticker, and the data-service upgrades an earlier process left unsettled
+                            drop(l.run_at_start(
+                                storage_packages.as_ref(),
+                                mgmt::storage_launch::RELAUNCH_TICK,
+                            ));
+                        }
+                    }),
                 );
             });
         if let Err(e) = spawned {
             tracing::error!(error = %e, "role launch: the launch thread did not start; nothing launched");
+            // no storage launcher is attached, so an unsettled data-service upgrade settles now (failed with the
+            // prerequisite error unless the journal already shows its activation's outcome)
+            if storage_here && let Some(p) = &packages {
+                tracing::error!(
+                    "storage launch: no storage launcher is attached; data-service upgrades are refused until the next agent start"
+                );
+                mgmt::package::service_upgrades::resume_activations(p);
+            }
         }
     } else {
         drop(unit_control);
