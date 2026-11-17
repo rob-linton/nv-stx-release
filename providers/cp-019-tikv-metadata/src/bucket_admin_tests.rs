@@ -91,9 +91,17 @@ pub(crate) struct Mem {
     /// (S4.7 slice 5) When set, what an unlocked read (`get`, `scan`) sees: a start-timestamp snapshot taken before
     /// another transaction committed, as TiKV's; a locking read (`get_for_update`) still sees the latest rows.
     frozen: Mutex<Option<BTreeMap<Vec<u8>, Vec<u8>>>>,
+    /// (S4.2-D) When set, every transaction asks the real `ScopeGate` (as `TikvTxn` does), whatever its purpose.
+    gate_all: std::sync::atomic::AtomicBool,
 }
 
 impl Mem {
+    /// (S4.2-D) A store whose every transaction asks the real `ScopeGate` before each read and write.
+    pub(crate) fn gated() -> Self {
+        let m = Self::default();
+        m.gate_all.store(true, Ordering::SeqCst);
+        m
+    }
     /// (S4.7 slice 5) Freezes what unlocked reads see at the rows as they are now, until [`Mem::thaw`].
     pub(crate) fn freeze(&self) {
         *self.frozen.lock().unwrap() = Some(self.snapshot());
@@ -532,7 +540,8 @@ impl MetadataAuthority for Mem {
             // (S4.2-B) a tenant target's LimitsAdmin transaction asks the real gate before every read and write, as
             // `TikvTxn` does, and (S4.2-C) so does the System grant's; the other scopes keep the double's family-only
             // check
-            gate: (nv_stx_metadata::admin_audit::is_tenant_limits_admin(scope)
+            gate: (self.gate_all.load(Ordering::SeqCst)
+                || nv_stx_metadata::admin_audit::is_tenant_limits_admin(scope)
                 || nv_stx_metadata::admin_audit::is_system_role_binding_admin(scope))
             .then(|| nv_stx_metadata::scope_gate::ScopeGate::new(scope))
             .transpose()?,
