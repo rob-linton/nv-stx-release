@@ -1012,6 +1012,7 @@ mod tests {
             // S42 (S6.23 J1) needs both the bed source and the test-doubles door
             if cfg!(feature = "bed-config-source") {
                 want.push("s42_listing_vs_delete_bucket");
+                want.push("s43_listing_after_delete_bucket_lock");
             }
             assert_eq!(nb, want.as_slice());
         }

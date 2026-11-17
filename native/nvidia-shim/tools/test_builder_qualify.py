@@ -2,6 +2,8 @@
 """builder_qualify.py's qualification record (S0.2, XO ruling of 13 Nov 2026): what it writes, and that the build
 train's own check (tools/build-train/merge_queue.qualify_record_problem, the independent reader) accepts exactly the
 records that prove a full, clean qualification and refuses the rest. No builder is started."""
+import io
+import tarfile
 import sys
 import tempfile
 import unittest
@@ -88,3 +90,20 @@ class Record(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReproducibleSource(unittest.TestCase):
+    """R37 (2): two builds of the same tree give the same upload tar bytes and the same source_tree_sha256."""
+
+    def test_the_tar_and_tree_digest_are_reproducible(self):
+        files = bq.upload_files()[:20]
+        files = [f for f in files if f.startswith("native/")]
+        self.assertTrue(files)
+        one, two = bq.make_tar(files), bq.make_tar(list(reversed(files)))
+        self.assertEqual(one, two)
+        self.assertEqual(bq.tree_sha256(files), bq.tree_sha256(list(reversed(files))))
+        with tarfile.open(fileobj=io.BytesIO(one)) as tar:
+            members = tar.getmembers()
+        self.assertEqual([m.name for m in members], sorted(files))
+        self.assertTrue(all(m.mtime == 0 and m.uid == 0 and m.gid == 0 and not m.uname for m in members))
+        self.assertTrue(all(not m.pax_headers for m in members))
