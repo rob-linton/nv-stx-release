@@ -42,8 +42,8 @@ use nv_stx_object_io::pipeline::reclaim::{
     trim_outbox,
 };
 use nv_stx_object_io::pipeline::repair::{
-    CopyIntent, Marked, RepairQueue, Repaired, Suspect, mark_under_protected, repair_copy,
-    repair_member,
+    CopyIntent, Marked, REPAIR_QUEUE_CAP, RepairQueue, Repaired, Suspect, mark_under_protected,
+    repair_copy, repair_member,
 };
 use nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth;
 use nv_stx_types::context::RequestContext;
@@ -424,6 +424,12 @@ impl Reclaimer {
     /// - A copy: a [`CopyIntent`] from the first other copy one of the pass's READ scopes reaches; the next pass's drain
     ///   reads that copy whole, checks it against the row and rewrites the corrupt one (R1c).
     /// - A single copy: nothing to repair from; the segment stays held and the record reported.
+    ///
+    /// Review MED-1 (XO, 17 November 2026: durability): routes only while the repair queue has room
+    /// ([`REPAIR_QUEUE_CAP`]), and answers `true` when the record was NOT routed and must wait for a later pass (a full
+    /// queue, a stripe scrub that failed, a copy with no readable source now); the caller puts it back
+    /// ([`Reclaimer::suspect`]). The scrub never re-reads a held segment, so a record dropped here would wait for a
+    /// restart.
     #[allow(clippy::too_many_arguments)] // the pass's state the routing reads and counts into
     async fn route_suspect<M: MetadataAuthority, S: EncodedStore>(
         &self,
@@ -434,13 +440,17 @@ impl Reclaimer {
         run: &mut ReclaimRun,
         record: RecordId,
         s: Suspect,
-    ) {
+    ) -> bool {
+        let full = to.queue.len() >= REPAIR_QUEUE_CAP;
         match s {
             Suspect::Stripe(t) => {
                 if scrubbed.contains(&t.stripe) {
                     // this pass already scrubbed the stripe, which read the member and queued it if unreadable
                     run.scrub_routed += 1;
-                    return;
+                    return false;
+                }
+                if full {
+                    return true;
                 }
                 scrubbed.push(t.stripe);
                 let scope = MetadataScope::for_maintenance(
@@ -465,12 +475,16 @@ impl Reclaimer {
                     Ok(bad) => {
                         run.scrub_routed += 1;
                         run.scrub_bad += bad.map_or(0, |b| b.len());
+                        false
                     }
-                    Err(e) => tracing::warn!(
-                        code = %e.code(),
-                        stripe = ?t.stripe,
-                        "exec: the stripe of a corrupt record the scrub found was not scrubbed"
-                    ),
+                    Err(e) => {
+                        tracing::warn!(
+                            code = %e.code(),
+                            stripe = ?t.stripe,
+                            "exec: the stripe of a corrupt record the scrub found was not scrubbed; retried next pass"
+                        );
+                        true
+                    }
                 }
             }
             Suspect::Copy {
@@ -482,6 +496,9 @@ impl Reclaimer {
                 crc,
                 stored_length,
             } => {
+                if full {
+                    return true;
+                }
                 let Some(source) = sources.into_iter().find(|l| {
                     to.reads
                         .iter()
@@ -489,9 +506,9 @@ impl Reclaimer {
                 }) else {
                     tracing::warn!(
                         record = ?record,
-                        "exec: a corrupt copy the scrub found has no other copy on an open pool here; held, not repaired"
+                        "exec: a corrupt copy the scrub found has no other copy on an open pool here; held, retried next pass"
                     );
-                    return;
+                    return true;
                 };
                 let offered = to.queue.offer_copy(CopyIntent {
                     ctx: Arc::clone(to.origin),
@@ -505,18 +522,23 @@ impl Reclaimer {
                     crc,
                     stored_length,
                 });
+                // with room, a refused offer is the same copy already queued: routed either way
+                run.scrub_routed += 1;
                 if offered {
-                    run.scrub_routed += 1;
                     tracing::warn!(
                         record = ?record,
                         "exec: a corrupt copy the scrub found is queued for repair from another copy"
                     );
                 }
+                false
             }
-            Suspect::Single => tracing::info!(
-                record = ?record,
-                "exec: a corrupt record the scrub found is the only copy; held, not repaired"
-            ),
+            Suspect::Single => {
+                tracing::info!(
+                    record = ?record,
+                    "exec: a corrupt record the scrub found is the only copy; held, not repaired"
+                );
+                false
+            }
         }
     }
 
@@ -1105,23 +1127,33 @@ impl Reclaimer {
                                         reads: &reads,
                                         cap,
                                     };
-                                    self.route_suspect(
-                                        md,
-                                        store,
-                                        &to,
-                                        &mut scrubbed,
-                                        &mut run,
-                                        record,
-                                        s,
-                                    )
-                                    .await;
+                                    let retry = self
+                                        .route_suspect(
+                                            md,
+                                            store,
+                                            &to,
+                                            &mut scrubbed,
+                                            &mut run,
+                                            record,
+                                            s,
+                                        )
+                                        .await;
+                                    // review MED-1: a record not routed waits for a later pass
+                                    if retry {
+                                        self.suspect(allocation, record);
+                                    }
                                 }
                             }
-                            Err(e) => tracing::warn!(
-                                code = %e.code(),
-                                records = waiting.len(),
-                                "exec: the scrub's corrupt records were not looked up; they stay held, and a restart's scrub finds them again"
-                            ),
+                            Err(e) => {
+                                tracing::warn!(
+                                    code = %e.code(),
+                                    records = waiting.len(),
+                                    "exec: the scrub's corrupt records were not looked up; retried next pass"
+                                );
+                                for record in waiting {
+                                    self.suspect(allocation, record);
+                                }
+                            }
                         }
                     }
                 }

@@ -2657,6 +2657,88 @@ async fn s44r_a_corrupt_copy_the_scrub_finds_is_repaired_from_another_copy() {
     assert!(e.is_none() && got == body, "after the repair: {e:?}");
 }
 
+/// S4.4 slice 3, review MED-1 (XO, 17 November 2026: durability): routing stops at a full repair queue and the records
+/// it did not route wait for a later pass, never dropped (the scrub never re-reads a held segment). Ten one-record
+/// objects stored as 3 copies, every copy on pool 0 corrupt on disk, no GET.
+/// - The scrub reports all ten. Pass 1 routes [`REPAIR_QUEUE_CAP`] (8) and keeps the other two waiting.
+/// - Pass 2 repairs those 8 and, with the queue drained, routes the 2 that waited. Pass 3 repairs them.
+/// - Oracle: every object then reads back exact with pools 1 and 2 lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44r_d_a_full_repair_queue_defers_routing_to_a_later_pass() {
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::repair::REPAIR_QUEUE_CAP;
+
+    let bed = bed("s44r-full");
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let mut objects = Vec::new();
+    for i in 0..10u8 {
+        let body: Vec<u8> = body_of(64 << 10).iter().map(|b| b ^ i).collect();
+        let key = format!("s44r-full-{i}");
+        let (req, records) = put_copied_into(
+            &bed,
+            &md,
+            key.as_bytes(),
+            &body,
+            4 << 20,
+            0xA0 + i,
+            0x50 + i,
+        )
+        .await;
+        assert_eq!(records.len(), 1, "harness: one record");
+        objects.push((req, records[0], body));
+    }
+    let (reclaim, queue) = s44r_reclaimer();
+    // seal first, so every record sits in a sealed segment, then flip a byte of each record's copy on pool 0
+    let s = s44r_scrub(&bed, &reclaim);
+    assert_eq!(s.corrupt, 0, "intact: {s:?}");
+    for (_, record, _) in &objects {
+        let e = md
+            .rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.record_id.as_slice() == record.as_bytes().as_slice())
+            .expect("the record's entry");
+        assert_eq!(e.placements.len(), 3, "harness: three copies");
+        let l = decode_locator(&e.placements[0].locator).unwrap();
+        let path = bed.roots[0]
+            .0
+            .join(nv_stx_cp_014_xfs_store::lane::segment_path(
+                &l.allocation_id,
+                &l.segment_id,
+            ));
+        flip_record_byte(&path, record);
+    }
+    let s = s44r_scrub(&bed, &reclaim);
+    assert_eq!(s.corrupt, 10, "the scrub found all ten: {s:?}");
+
+    let first = s44r_pass(&reclaim, &md, &bed).await;
+    assert_eq!(
+        (first.scrub_routed, queue.len()),
+        (REPAIR_QUEUE_CAP, REPAIR_QUEUE_CAP),
+        "pass 1 routes up to the queue's room: {first:?}"
+    );
+    let second = s44r_pass(&reclaim, &md, &bed).await;
+    assert_eq!(second.repaired_members, REPAIR_QUEUE_CAP, "{second:?}");
+    assert_eq!(
+        (second.scrub_routed, queue.len()),
+        (2, 2),
+        "pass 2 routes the two that waited: {second:?}"
+    );
+    let third = s44r_pass(&reclaim, &md, &bed).await;
+    assert_eq!(third.repaired_members, 2, "{third:?}");
+    assert!(queue.is_empty());
+    let snapshot = {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let get = engine(&bed, snapshot);
+    for (req, _, body) in &objects {
+        let (got, e) = read(&get, req, None, scopes_without(&bed.pools, &[1, 2])).await;
+        assert!(e.is_none() && got == *body, "after the repair: {e:?}");
+    }
+}
+
 /// S4.4 slice 3: a corrupt erasure-coded DATA member CP-016's segment scrub finds is routed to its stripe's scrub and
 /// repaired. A 4+2 stripe; data member 1 corrupt on disk, no GET. The pass after the scrub routes it (its stripe
 /// scrubbed, member 1 queued with its rebuilt bytes); the next repairs it on its own pool in another segment. Oracle:
