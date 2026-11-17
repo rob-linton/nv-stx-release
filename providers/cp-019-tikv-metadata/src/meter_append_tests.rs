@@ -813,3 +813,54 @@ fn s421_deny_a_foreign_row_under_the_next_seq_key_refuses_the_append() {
     );
     assert_eq!(mem.snapshot(), before);
 }
+
+/// Pilot review L3: `stage()` through the real `ScopeGate` (`Mem::gated`, `TikvTxn`'s gate order), so a drift between
+/// `stage()`'s keys or call order and the gate's delete rule shows here, not only on live TiKV. Seqs 1, 2 and 3 each
+/// commit and only seq 3's row remains; a resend of 3 and a late resend of 2 answer `Duplicate` through the gate too.
+/// The oracle that the gate is live: the same bare 0x0B delete the family rule alone admits is refused on this store.
+#[test]
+fn s421_stage_through_the_real_scope_gate_keeps_only_the_last_row() {
+    let mem = Mem::gated();
+    plant_stripe(&mem, NS, 4);
+    let mut orders = Vec::new();
+    for seq in 1..=3 {
+        let AppendMeterCheckpointResult::Committed { commit_order } =
+            append_at(&mem, 0x4D, EPOCH, seq)
+        else {
+            panic!("seq {seq} committed");
+        };
+        orders.push(commit_order);
+    }
+    assert_eq!(idem_rows(&mem), 1, "only seq 3's row");
+    assert!(has_row(&mem, NS, 0x4D, EPOCH, 3));
+    assert!(!has_row(&mem, NS, 0x4D, EPOCH, 2));
+    assert!(!has_row(&mem, NS, 0x4D, EPOCH, 1));
+    let before = mem.snapshot();
+    for (seq, c) in [(3, 0x7A), (2, 0x7B)] {
+        assert_eq!(
+            append(
+                &mem,
+                &meter_scope(NS, 0x4D, c),
+                &checkpoint_at(0x4D, EPOCH, seq),
+                c
+            )
+            .unwrap(),
+            AppendMeterCheckpointResult::Duplicate {
+                commit_order: orders[2]
+            },
+            "seq {seq}"
+        );
+    }
+    assert_eq!(mem.snapshot(), before, "the duplicates wrote nothing");
+    // the gate is live on this store and off on the plain double: a bare delete of the own row
+    let s = meter_scope(NS, 0x4D, 0x7C);
+    let own = idem_key(0x4D, 3);
+    let mut gated = block_on(mem.begin(&s, TxnOptions::publication(s.deadline()))).unwrap();
+    assert_eq!(
+        code(gated.delete::<IdempotencyRecord>(&own)),
+        md::MD_SCOPE_VIOLATION
+    );
+    let plain = store();
+    let mut ungated = block_on(plain.begin(&s, TxnOptions::publication(s.deadline()))).unwrap();
+    ungated.delete::<IdempotencyRecord>(&own).unwrap();
+}

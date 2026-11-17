@@ -39,7 +39,9 @@
 //!     If rule 1 were broken (M + 1 sent before M was answered), this would answer a never-committed M `Duplicate`.
 //!   - **Stale by two or more.** A request accepted after M + 2 committed finds neither row and is counted again, not
 //!     answered `Duplicate`: until the intake's `seq ≤ last_applied_seq` drop exists (SEAM-25 §3.11, not built), it
-//!     would append a second evidence event unseen (MINOR-LOG, 17 November 2026).
+//!     would append a second evidence event unseen, and its re-inserted row is never deleted (MINOR-LOG, 17 November
+//!     2026). After M + 1 commits, a changed-body resend of M is `Duplicate`, not `BIL_EVIDENCE_REJECTED`: M's binding
+//!     digest went with its row.
 //!   - **Residual.** One row per `(producer, boot_epoch, namespace)` stays when a producer process ends: it grows with
 //!     lb restarts, not traffic, until the intake runner trims by its cursor.
 
