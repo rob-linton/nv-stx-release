@@ -7,9 +7,10 @@
 #![forbid(unsafe_code)]
 
 use nv_stx_topology::placement::{
-    AllocationProposal, AllocationRequest, NodeLifecycle, POOL_HIGH_WATER_PCT, PlacementError,
-    PlacementPolicy, PoolCapacityView, PoolState, ProposalRationale, ProtectionPolicyId,
-    RelocationRequest, ScopedInventory, SlotTarget,
+    AllocationProposal, AllocationRequest, CLUSTER_REPAIR_RESERVE_PCT, NodeLifecycle,
+    POOL_HIGH_WATER_PCT, PlacementError, PlacementPolicy, PoolCapacityView, PoolState,
+    ProposalRationale, ProtectionPolicyId, RelocationRequest, ScopedInventory, SlotTarget,
+    WriteClass,
 };
 
 /// CP-013's `local-dev` planner: every slot on the one member, ready node's first granted, active pool that stays
@@ -17,14 +18,20 @@ use nv_stx_topology::placement::{
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LocalDevPlacement;
 
-/// Whether `need` more bytes keep `pool` at or below high-water. An unknown or inconsistent size never fits.
-fn fits_below_high_water(pool: &PoolCapacityView, need: u64) -> bool {
+/// Whether `need` more bytes of `class` keep `pool` at or below its limit: high-water, or its usable bytes for a class
+/// that [`WriteClass::may_use_repair_reserve`]. An unknown or inconsistent size never fits.
+fn fits(pool: &PoolCapacityView, need: u64, class: WriteClass) -> bool {
     let Some(used) = pool.usable_bytes.checked_sub(pool.free_bytes) else {
         return false;
     };
+    // SEAM-11 INV-TOP-11 OD-TOP-11: repair and relocation may fill the repair reserve, up to usable
+    let pct = if class.may_use_repair_reserve() {
+        POOL_HIGH_WATER_PCT + CLUSTER_REPAIR_RESERVE_PCT
+    } else {
+        POOL_HIGH_WATER_PCT
+    };
     let after = u128::from(used) + u128::from(need);
-    pool.usable_bytes > 0
-        && after * 100 <= u128::from(pool.usable_bytes) * u128::from(POOL_HIGH_WATER_PCT)
+    pool.usable_bytes > 0 && after * 100 <= u128::from(pool.usable_bytes) * u128::from(pct)
 }
 
 impl PlacementPolicy for LocalDevPlacement {
@@ -66,9 +73,9 @@ impl PlacementPolicy for LocalDevPlacement {
         if candidates.peek().is_none() {
             return Err(PlacementError::NoEligiblePool);
         }
-        // SEAM-11 INV-TOP-11 OD-TOP-11: a pool past high-water after the request is no candidate, never a fallback
+        // SEAM-11 INV-TOP-11 OD-TOP-11: a pool past its limit after the request is no candidate, never a fallback
         let pool = candidates
-            .find(|p| fits_below_high_water(p, need))
+            .find(|p| fits(p, need, req.class))
             .ok_or(PlacementError::OverHighWater)?;
         let slots = (0..req.slots)
             .map(|index| SlotTarget {

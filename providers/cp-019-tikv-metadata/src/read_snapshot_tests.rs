@@ -143,12 +143,27 @@ impl PolicySnapshot for Raw {
 
     async fn scan(
         &mut self,
-        _start: Vec<u8>,
-        _end: Vec<u8>,
-        _limit: u32,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
-        // the §3.7b tests read by key only; a scan here would be a test bug
-        panic!("read_snapshot tests never scan")
+        // (S4.3 PR-B) the store's range read at this snapshot's timestamp, `[start, end)` in key order, at most
+        // `limit` visible rows: what TiKV's snapshot scan answers
+        self.store.reads.fetch_add(1, Ordering::SeqCst);
+        if self.store.down.load(Ordering::SeqCst) {
+            return Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build());
+        }
+        let rows = self.store.rows.lock().unwrap();
+        Ok(rows
+            .range(start..end)
+            .filter_map(|(k, vs)| {
+                vs.iter()
+                    .rev()
+                    .find(|(at, _)| *at <= self.ts)
+                    .map(|(_, v)| (k.clone(), v.clone()))
+            })
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .collect())
     }
 }
 
@@ -799,4 +814,65 @@ fn ct_md_66_a_held_view_snapshot_reads_at_the_views_timestamp_and_hold() {
         ),
         md::MD_DEADLINE
     );
+}
+
+/// ALLOW (S4.3 PR-B, `ReadSnapshot::scan`'s CP-019 half; nv-stx's SEAM-03 ruling, 15 November 2026): one snapshot's
+/// range read of one record's SupersedingEnvelope `0x26` rows returns exactly that record's rows of this namespace,
+/// newest key version first, at the snapshot's timestamp, each through the owner check and R9. Paired DENY in the
+/// same store: another record's row, another namespace's row of the same record, and a row committed after the
+/// snapshot opened are never in the answer. The default's refusal is nv-stx-metadata's
+/// `a_snapshot_without_a_range_read_refuses_scan`.
+#[test]
+fn scan_reads_one_records_rows_newest_first_inside_its_namespace() {
+    use nv_stx_metadata::authority::{ScopedRange, SupersedingEnvelopeKey};
+    use nv_stx_metadata::records::record_directory::SupersedingEnvelope;
+    let key = |record: u8, v: u64| SupersedingEnvelopeKey {
+        record: RecordId::from_bytes([record; 16]).unwrap(),
+        key_id: [0x0D; 16],
+        key_version: v,
+    };
+    // KeyRef v1: key ID at 72..88, version big-endian at 88..96 (R9 against the key)
+    let body = |v: u64, mark: u8| {
+        let mut key_ref = vec![0x11u8; 96];
+        key_ref[72..88].copy_from_slice(&[0x0D; 16]);
+        key_ref[88..96].copy_from_slice(&v.to_be_bytes());
+        SupersedingEnvelope {
+            key_context: vec![0x4B; 40],
+            wrapped_dek_value: vec![mark; 72],
+            key_ref,
+            commit_ts: 9,
+            at_ms: 1,
+        }
+    };
+    let src = Source::default();
+    let (a, b) = (scope(1, 2), scope(1, 3));
+    src.0.commit(vec![
+        row(&a, &key(0x31, 2), &body(2, 0xA2)),
+        row(&a, &key(0x31, 3), &body(3, 0xA3)),
+        row(&a, &key(0x32, 4), &body(4, 0xB4)),
+        row(&b, &key(0x31, 5), &body(5, 0xC5)),
+    ]);
+    let mut snap = block_on(open(&src, &a, None)).unwrap();
+    src.0.commit(vec![row(&a, &key(0x31, 6), &body(6, 0xA6))]);
+    let record = RecordId::from_bytes([0x31; 16]).unwrap();
+    let range = ScopedRange::<SupersedingEnvelope>::of_record(&record);
+    let all = block_on(snap.scan(&range, 16)).unwrap();
+    let got: Vec<(u64, u8)> = all
+        .iter()
+        .map(|(k, v)| (k.key_version, v.record.wrapped_dek_value[0]))
+        .collect();
+    assert_eq!(
+        got,
+        vec![(3, 0xA3), (2, 0xA2)],
+        "this record, this namespace, this snapshot"
+    );
+    // the GET's read: limit 1 is the newest row
+    let newest = block_on(snap.scan(&range, 1)).unwrap();
+    assert_eq!(newest.len(), 1);
+    assert_eq!(newest[0].0, key(0x31, 3));
+    // PRESERVE (paired control): namespace B's own snapshot reads its row of the same record
+    let mut snap_b = block_on(open(&src, &b, None)).unwrap();
+    let theirs = block_on(snap_b.scan(&range, 16)).unwrap();
+    assert_eq!(theirs.len(), 1);
+    assert_eq!(theirs[0].0, key(0x31, 5));
 }

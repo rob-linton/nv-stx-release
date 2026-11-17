@@ -12,6 +12,9 @@ publish.workspace = true
 nv-stx-types = { workspace = true, features = ["serde"] }
 # SEAM-16 V9 at step 8 runs SEAM-17's descriptor admission lint, `nv_stx_mgmt_api::pcfg` (SEAM-16 §3.22.6; L1, pure)
 nv-stx-mgmt-api = { workspace = true }
+# S4.13 slice 2 (R34, R-S413-2b): `admitted_native::resolve` reads the agent's 0x8030 record type and produces the
+# `nv-stx.admitted-native.v1` facts, both declared in nv-stx-config (L1, a downward edge; SEAM-19, owned here too)
+nv-stx-config = { workspace = true }
 # SHA-256, Ed25519 and ECDSA P-256 verification (SEAM-01: aws-lc-rs is the only crypto provider)
 aws-lc-rs  = { workspace = true }
 # manifest, envelopes and trust policy (SEAM-19 §3.14 sketch: serde_json::Value for `privileges`/`extension`)
