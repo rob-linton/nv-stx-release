@@ -63,6 +63,10 @@ pub struct ExecFacts {
     /// sees field 64, and `ReadPolicyState` is not widened): its PUT admission judges the default rule on it, and a
     /// one-sync PUT's view refuses one-sync for a lock-enabled bucket.
     pub bucket_lock: Vec<u8>,
+    /// S6.24 slice 1: that bucket's BucketRecord `versioning` (SEAM-03 §3.6.1, the stored `Versioning` value) from the
+    /// same snapshot, so a one-sync PUT's early answer is versioned on the state at its `T`; `0` (`Unspecified`, never
+    /// a stored state) when [`ExecFacts::bucket`] is `None`.
+    pub bucket_versioning: i32,
     /// The scope's endpoints at their current generation.
     pub endpoints: Vec<(EndpointId, EndpointGeneration)>,
 }
@@ -933,14 +937,15 @@ pub(crate) async fn facts_in<P: PolicySnapshot, G: GuardStandIns>(
             Some(namespace_view(&s, stripe0)?)
         }
     };
-    let (bucket, bucket_lock) = match bucket {
-        None => (None, Vec::new()),
+    let (bucket, bucket_lock, bucket_versioning) = match bucket {
+        None => (None, Vec::new(), 0),
         Some(id) => read_active_bucket(snap, scope, id).await?,
     };
     Ok(ExecFacts {
         namespace,
         bucket,
         bucket_lock,
+        bucket_versioning,
         endpoints: stand_ins.endpoints_of(scope),
     })
 }
@@ -979,41 +984,48 @@ pub fn exec_facts_of<G: GuardStandIns>(
             stripe0.and_then(|s| NonZeroU64::new(s.policy_generation)),
         )?),
     };
-    let (bucket, bucket_lock) = match record {
-        None => (None, Vec::new()),
+    let (bucket, bucket_lock, bucket_versioning) = match record {
+        None => (None, Vec::new(), 0),
         Some(r) => active_bucket_and_lock(r, bucket)?,
     };
     Ok(ExecFacts {
         namespace,
         bucket,
         bucket_lock,
+        bucket_versioning,
         endpoints: stand_ins.endpoints_of(scope),
     })
 }
 
-/// The active bucket's context and its field 64 (empty when there is no active bucket, or no field 64).
+/// The active bucket's context, its field 64 (empty when there is no active bucket, or no field 64) and its stored
+/// `versioning` (`0` when there is no active bucket).
 async fn read_active_bucket<P: PolicySnapshot>(
     snap: &mut P,
     scope: &NamespaceScope,
     id: BucketId,
-) -> Result<(Option<BucketContext>, Vec<u8>), MdError> {
+) -> Result<(Option<BucketContext>, Vec<u8>, i32), MdError> {
     // SEAM-03 INV-MD-05: the key is under this scope's header, so another namespace's bucket is simply absent; a value
     // stamped with another owner is refused by the §3.5 check in read_record
     let key = BucketRecordKey { bucket: id }.encode_in(scope)?;
     let Some(record) = read_record::<BucketRecord, _>(snap, key).await? else {
-        return Ok((None, Vec::new()));
+        return Ok((None, Vec::new(), 0));
     };
     active_bucket_and_lock(&record, id)
 }
 
-/// [`active_bucket`] with the record's field 64, only for an active bucket (never another state's bytes).
+/// [`active_bucket`] with the record's field 64 and (S6.24 slice 1) its `versioning`, only for an active bucket (never
+/// another state's bytes or state).
 fn active_bucket_and_lock(
     record: &BucketRecord,
     id: BucketId,
-) -> Result<(Option<BucketContext>, Vec<u8>), MdError> {
+) -> Result<(Option<BucketContext>, Vec<u8>, i32), MdError> {
     Ok(match active_bucket(record, id)? {
-        Some(ctx) => (Some(ctx), record.provider_attachment.clone()),
-        None => (None, Vec::new()),
+        Some(ctx) => (
+            Some(ctx),
+            record.provider_attachment.clone(),
+            record.versioning,
+        ),
+        None => (None, Vec::new(), 0),
     })
 }
 
