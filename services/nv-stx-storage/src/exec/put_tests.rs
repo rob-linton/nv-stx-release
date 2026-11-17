@@ -15239,6 +15239,17 @@ mod cp007_pre_publish {
         gate: Option<&PrePublishGate>,
         md: &[(&str, &str)],
     ) -> Result<Metadata, (RpcStatus, ErrorCode)> {
+        put_through(gate, md, None)
+    }
+
+    /// [`put`]; with `admit_first`, the same PUT's `put.admit` runs first on `gate`'s dispatcher under the admitted
+    /// context, as the PutObject arm runs it, must admit the PUT, and is followed by the call `admit_first` (S3.7).
+    /// `admit_first` needs a bound `gate` (its dispatcher).
+    fn put_through(
+        gate: Option<&PrePublishGate>,
+        md: &[(&str, &str)],
+        admit_first: Option<&dyn Fn()>,
+    ) -> Result<Metadata, (RpcStatus, ErrorCode)> {
         let mut fx = Fx::std();
         let store = MemStore::default();
         let g = reserve_write(&mut fx, A, 1);
@@ -15260,7 +15271,23 @@ mod cp007_pre_publish {
                 value: value.as_bytes().to_vec(),
             })
             .collect();
+        let target = t.clone();
         let a = admitted(fx.admit(&env, fx.at(1)));
+        if let Some(after) = admit_first {
+            let gate = gate.expect("harness: admit_first needs a bound gate (its dispatcher)");
+            assert_eq!(
+                crate::exec::put_admit::run(
+                    &*gate.gate,
+                    Some(gate.package),
+                    false,
+                    &a.ctx,
+                    &target
+                ),
+                Ok(()),
+                "put.admit refused the PUT"
+            );
+            after();
+        }
         let mut put = accept(&fx, a, &store, Seq(0xC1));
         put.set_pre_publish(gate.cloned());
         send(&fx, &mut put, b"abc");
@@ -15282,6 +15309,115 @@ mod cp007_pre_publish {
             }
             other => panic!("neither Completed nor Refused: {other:?}"),
         }
+    }
+
+    /// S3.7 (the XO's MAJOR on #2582 MED-1): `ext.worker.kill@object.pre-publish` on the PUT's key, on the
+    /// `[dev_worker]` route with the real CP-007 worker answering both hooks of each PUT:
+    /// - the PUT's `put.admit` is untouched: it admits the PUT, on the worker that is then asked its pre-publish;
+    /// - its `object.pre-publish` is killed mid-call: `EXT_WORKER_CRASHED` at W5, nothing published, the worker gone;
+    /// - the next PUT is served by a fresh worker (its `put.admit` admits; its pre-publish is killed again);
+    /// - PRESERVE: a kill armed on another hook leaves a full PUT alone, and `put.admit` alone on the armed key is
+    ///   admitted on one worker.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[cfg(feature = "dev-failpoints")]
+    #[test]
+    fn s37_a_pre_publish_qualified_kill_leaves_put_admit_alone_and_fires_at_pre_publish() {
+        use nv_stx_extension::supervisor::{LocalDevLauncher, SupervisedGate, WorkerKey};
+        let (exe, digest) = crate::exec::tests::put_admit_gate::build_cp007();
+        let scratch =
+            std::env::temp_dir().join(format!("nvstx-storage-s37-pp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir(&scratch).unwrap();
+        let valid = [
+            ("classification", "internal"),
+            ("dataset-id", "ds-7"),
+            ("record-count", "42"),
+        ];
+        let gate_with = |spec: &str| {
+            Arc::new(
+                crate::exec::failpoint::ExtArms::parse(spec).apply(SupervisedGate::new(
+                    LocalDevLauncher::new(exe.clone(), scratch.clone()).unwrap(),
+                    WorkerKey {
+                        binding: crate::exec::put_admit::DEV_WORKER_BINDING,
+                        generation: 1,
+                        digest,
+                    },
+                )),
+            )
+        };
+        let pp = |s: &Arc<SupervisedGate<LocalDevLauncher>>| PrePublishGate {
+            gate: s.clone(),
+            package: digest,
+            optional: false,
+            receipts: None,
+        };
+        // PRESERVE: a kill armed on another hook (put.inspect, never dispatched here) leaves a full PUT alone
+        let other = gate_with("ext.worker.kill@put.inspect=k");
+        let mut want = pairs(&valid);
+        want.push((b"x-nvstx-plugin-dev-schema-version".to_vec(), b"1".to_vec()));
+        assert_eq!(
+            put_through(Some(&pp(&other)), &valid, Some(&|| ())),
+            Ok(want)
+        );
+        drop(other);
+        // the fixture's object key is `k`: arm the kill on its pre-publish only
+        let s = gate_with("ext.worker.kill@object.pre-publish=k");
+        let gate = pp(&s);
+        let pid = || s.supervisor().worker_pid();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let record = || seen.borrow_mut().push(pid());
+        // two armed PUTs: each put.admit admits (and is recorded), each pre-publish is killed with nothing published
+        for _ in 0..2 {
+            assert_eq!(
+                put_through(Some(&gate), &valid, Some(&record)),
+                Err((RpcStatus::Failed, ext::EXT_WORKER_CRASHED))
+            );
+            assert_eq!(pid(), None, "the killed worker was kept");
+        }
+        let seen = seen.into_inner();
+        let [Some(pid1), Some(pid2)] = seen[..] else {
+            panic!("put.admit ran on no worker: {seen:?}")
+        };
+        // a fresh worker served the second PUT's put.admit; the first one's was killed at its pre-publish
+        assert_ne!(pid1, pid2);
+        for p in [pid1, pid2] {
+            assert!(
+                !std::path::Path::new(&format!("/proc/{p}")).exists(),
+                "the killed worker {p} is still there"
+            );
+        }
+        // PRESERVE: put.admit alone on the armed key is admitted, twice on one fresh worker, never killed
+        let ctx = crate::exec::tests::put_admit_gate::put_ctx();
+        let t = px::PutTarget {
+            content_type: b"text/csv".to_vec(),
+            user_metadata: valid
+                .iter()
+                .map(|(n, v)| px::UserMetadataEntry {
+                    name: n.as_bytes().to_vec(),
+                    value: v.as_bytes().to_vec(),
+                })
+                .collect(),
+            ..px::PutTarget::default()
+        };
+        assert_eq!(
+            crate::exec::put_admit::run(&*gate.gate, Some(digest), false, &ctx, &t),
+            Ok(())
+        );
+        let pid3 = pid().expect("a fresh worker serves put.admit on the armed key");
+        assert!(pid3 != pid1 && pid3 != pid2);
+        assert_eq!(
+            crate::exec::put_admit::run(&*gate.gate, Some(digest), false, &ctx, &t),
+            Ok(())
+        );
+        assert_eq!(
+            pid(),
+            Some(pid3),
+            "put.admit on the armed key replaced the worker"
+        );
+        drop(gate);
+        drop(s);
+        let _ = std::fs::remove_dir_all(scratch);
     }
 
     fn pairs(md: &[(&str, &str)]) -> Metadata {

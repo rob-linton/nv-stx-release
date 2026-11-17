@@ -33,6 +33,10 @@
 //! - [`CP005`] (S4.18 B4): CP-020's shape. nv-stx-storage is CP-005's data host; the agent holds only its management
 //!   session on `provider-mgmt/cp-005/mgmt.sock` (`exclusive`), and the cluster `ProductDispatch` rows of role
 //!   `backup` are dispatched on it ([`super::cluster_dispatch`]).
+//! - [`NVI06DTS`] (S4.28 slice 1): the agent is the read-only DTS adapter's host, on `providers/nvi-06-dts/nvpv.sock`,
+//!   family `nv-stx.telemetry.v1` only (`exclusive`). With an [`IntegrationContext`] its session is served
+//!   ([`serve_integration`]): the one host method `integration_status`, whose report the context keeps for node
+//!   `/capabilities`. The agent links no adapter code; it knows only `nv_stx_platform::status`'s generic report.
 //!
 //! Every instance's admitted releases come from the same rule and the same layout (SEAM-19 §3.9
 //! `installations/<installation-id>/active -> ../../releases/<d>`); only the `(instance, entrypoint)` key differs
@@ -61,6 +65,7 @@ use nv_stx_config::provider_run::{self, RunSource};
 use nv_stx_extension_api::provider_channel::host::{
     ChannelError, FamilyRef, HostSession, Incoming, ProviderExpectation, Timeouts,
 };
+use nv_stx_platform::status::{METHOD_INTEGRATION_STATUS, ObservationReport, TELEMETRY_FAMILY};
 use nv_stx_telemetry::export::channel::{self as export_channel, BodyError};
 use nv_stx_telemetry::export::r2;
 
@@ -89,7 +94,8 @@ pub(crate) struct ProviderSpec {
     /// ([`ProviderSet::stop_unwanted`]); for CP-020 it is never dialled (SEAM-16 CT-EXT-80).
     pub(crate) unit_socket: &'static str,
     /// Whether the provider's `HELLO` may list only [`ProviderSpec::family`]: true on a data-service-hosted
-    /// provider's `mgmt.sock` (SEAM-16 §3.19.5), where any other family is a `protocol_violation`.
+    /// provider's `mgmt.sock` (SEAM-16 §3.19.5), where any other family is a `protocol_violation`, and on an NVIDIA
+    /// adapter's `nvpv.sock` (S4.28: it offers only its descriptor's family).
     pub(crate) exclusive: bool,
     /// The supervisor thread's name.
     pub(crate) thread: &'static str,
@@ -175,12 +181,28 @@ pub(crate) const CP005: ProviderSpec = ProviderSpec {
     thread: "nvstx-cp005-supervisor",
 };
 
+/// The read-only NVIDIA DTS adapter (S4.28 slice 1; SEAM-26 §3.14 `nv-stx-provider@nvi-06-dts`), hosted by the agent
+/// itself on its `nvpv/1` socket `providers/nvi-06-dts/nvpv.sock` (SEAM-12 0x0062), as CP-006 is. Its `HELLO` may list
+/// only its descriptor's family `nv-stx.telemetry.v1` (`exclusive`). Its admitted release follows the same rule:
+/// `installations/nvi-06-dts/active -> ../../releases/<d>`, with `bin/nv-stx-nvi-06-dts` in it.
+// SEAM-26 INV-NVP-40: an optional adapter; supervised only from its installation record, never by installation alone
+pub(crate) const NVI06DTS: ProviderSpec = ProviderSpec {
+    instance: "nvi-06-dts",
+    account: "nvstx-nvi06dts",
+    family: TELEMETRY_FAMILY,
+    release: nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS[4],
+    socket: "providers/nvi-06-dts/nvpv.sock",
+    unit_socket: "providers/nvi-06-dts/nvpv.sock",
+    exclusive: true,
+    thread: "nvstx-nvi06-supervisor",
+};
+
 /// How many instances the agent supervises ([`HOSTED`]).
-pub(crate) const HOSTED_N: usize = 4;
+pub(crate) const HOSTED_N: usize = 5;
 
 /// Every instance the agent supervises, in `[providers]`'s closed-list order (SEAM-19 `HOSTABLE_PROVIDERS`, which
 /// also names [`AUTHN_REF`], dialled by the login broker instead).
-pub(crate) const HOSTED: [&ProviderSpec; HOSTED_N] = [&CP023, &CP020, &CP006, &CP005];
+pub(crate) const HOSTED: [&ProviderSpec; HOSTED_N] = [&CP023, &CP020, &CP006, &CP005, &NVI06DTS];
 
 /// CP-023's family (the slice 1 name, kept for its tests).
 #[cfg(test)]
@@ -345,6 +367,54 @@ pub(crate) struct SupervisorConfig {
     pub(crate) backoff: Backoff,
     /// What a CP-006 session serves (S4.22 S2b-2): `None` keeps the session idle, watched for its end only.
     pub(crate) export: Option<Arc<ExportContext>>,
+    /// What the DTS adapter's session serves (S4.28 slice 1): `None` keeps the session idle, watched for its end only.
+    pub(crate) integration: Option<Arc<IntegrationContext>>,
+}
+
+/// One `integration_status` report as the agent received it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReceivedReport {
+    /// When it arrived (this process's monotonic clock).
+    pub(crate) at: Instant,
+    /// The report.
+    pub(crate) report: ObservationReport,
+}
+
+/// What the agent keeps of the DTS adapter (S4.28 slice 1; SEAM-26 §3.12): the last report it sent and when its
+/// session came up. Reading it makes no call: node `/capabilities` reads only this (SEAM-26 §3.12, reading status
+/// never triggers discovery).
+#[derive(Debug, Default)]
+pub(crate) struct IntegrationContext {
+    last: Mutex<Option<ReceivedReport>>,
+    up_since: Mutex<Option<Instant>>,
+}
+
+impl IntegrationContext {
+    /// The last report, if any arrived in this agent process.
+    pub(crate) fn last(&self) -> Option<ReceivedReport> {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// When the current session came up; `None` without one.
+    pub(crate) fn up_since(&self) -> Option<Instant> {
+        *self.up_since.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records when the current session came up (`None`: it ended).
+    pub(crate) fn set_up(&self, at: Option<Instant>) {
+        *self.up_since.lock().unwrap_or_else(PoisonError::into_inner) = at;
+    }
+
+    /// Keeps `report`, received now.
+    pub(crate) fn keep(&self, report: ObservationReport) {
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(ReceivedReport {
+            at: Instant::now(),
+            report,
+        });
+    }
 }
 
 /// What the agent serves the export provider over its session (S4.22 S2b-2; SEAM-18 §3.29, ruling Q1): the stored
@@ -387,6 +457,16 @@ impl SupervisorConfig {
         self
     }
 
+    /// This configuration, serving `integration` when it is the DTS adapter's (every other instance ignores it).
+    #[must_use]
+    pub(crate) fn with_integration(mut self, integration: Option<Arc<IntegrationContext>>) -> Self {
+        // SEAM-26 INV-NVP-35: only the hosted adapter's own session carries its host method
+        if *self.spec == NVI06DTS {
+            self.integration = integration;
+        }
+        self
+    }
+
     /// A card: the instance's socket below `/run/nv-stx` (CP-023 `providers/cp-023/nvpv.sock`, CP-020
     /// `provider-mgmt/cp-020/mgmt.sock`), the release layout below `/var/lib/nv-stx` owned by root, and the
     /// instance's account from `/etc/passwd`.
@@ -401,6 +481,7 @@ impl SupervisorConfig {
             uid: ProviderUid::Account(PathBuf::from(PASSWD)),
             backoff: Backoff::PRODUCTION,
             export: None,
+            integration: None,
         }
     }
 
@@ -418,6 +499,7 @@ impl SupervisorConfig {
             uid: ProviderUid::Fixed(uid),
             backoff: Backoff::PRODUCTION,
             export: None,
+            integration: None,
         }
     }
 }
@@ -1780,21 +1862,30 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control, missi
                 delay = cfg.backoff.initial;
                 tracing::info!(provider = instance, admitted_digest = %hex(&digest), "nvpv/1 session up");
                 // S4.22 S2b-2: CP-006 with an export context is served through the session the control holds
-                let why = match cfg.export.as_deref() {
-                    Some(ctx) => {
+                // S4.28 slice 1: the DTS adapter with an integration context likewise
+                let why = match (cfg.export.as_deref(), cfg.integration.as_deref()) {
+                    (Some(ctx), _) => {
                         drop(watch);
                         serve_export(ctx, control)
+                    }
+                    (None, Some(ctx)) => {
+                        drop(watch);
+                        ctx.set_up(Some(Instant::now()));
+                        let why = serve_integration(cfg.spec, ctx, control);
+                        ctx.set_up(None);
+                        why
                     }
                     // KMS 2e (ii-a2): CP-023's session carries routed dispatches, so it is never read behind their
                     // back; it is watched under its lock instead
                     // S4.21: CP-020's management session carries the racks route's dispatches the same way
-                    None if cfg.spec.instance == CP023.instance
-                        || cfg.spec.instance == CP020.instance =>
+                    (None, None)
+                        if cfg.spec.instance == CP023.instance
+                            || cfg.spec.instance == CP020.instance =>
                     {
                         drop(watch);
                         watch_routes(control)
                     }
-                    None => liveness(watch),
+                    (None, None) => liveness(watch),
                 };
                 #[cfg(test)]
                 control.race_supervisor_returned();
@@ -2182,6 +2273,81 @@ fn snapshot_answer(ctx: &ExportContext, body: &[u8]) -> Result<Vec<u8>, &'static
         &ctx.service_instance_id,
         &ctx.metrics.families(),
     ))
+}
+
+/// How long one wait for the DTS adapter's next request lasts before the stop flag is looked at again.
+const INTEGRATION_WAIT: Duration = Duration::from_secs(1);
+
+/// Serves the DTS adapter's session until it ends or the supervisor stops (S4.28 slice 1): each `integration_status`
+/// request is answered by [`integration_answer`]; any other request is answered `ERR_UNSUPPORTED` by the session, and
+/// anything but a request ends it. Nothing is ever dispatched to the adapter. Returns why the session ended.
+fn serve_integration(spec: &ProviderSpec, ctx: &IntegrationContext, control: &Control) -> String {
+    let lock = || {
+        control
+            .session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    };
+    let family = lock()
+        .as_ref()
+        .map(|s| s.family_index(TELEMETRY_FAMILY.0, TELEMETRY_FAMILY.1));
+    let Some(Some(family)) = family else {
+        return "the session did not negotiate nv-stx.telemetry.v1".to_owned();
+    };
+    // SEAM-26 INV-NVP-35: the one host method; there is no route by which the agent forwards a vendor command
+    let methods = [(family, METHOD_INTEGRATION_STATUS)];
+    while !control.stopped() {
+        let mut held = lock();
+        let Some(session) = held.as_mut() else {
+            return "the session was taken by a drain or cancel".to_owned();
+        };
+        match session.next_request(INTEGRATION_WAIT, EXPORT_FRAME, &methods) {
+            Ok(Incoming::Idle) => {}
+            Ok(Incoming::Request(req)) => {
+                let answer = integration_answer(spec, ctx, &req.body);
+                if let Err(e) = session.respond(req, answer) {
+                    return format!("RESPONSE failed: {e:?}");
+                }
+            }
+            Ok(Incoming::Unsupported { family, method }) => {
+                tracing::warn!(
+                    provider = spec.instance,
+                    family,
+                    method,
+                    "undeclared host method refused"
+                );
+            }
+            Err(e) => return format!("{e:?}"),
+        }
+    }
+    "the supervisor stopped".to_owned()
+}
+
+/// The answer to one `integration_status` request: refused unless `spec` is the hosted DTS adapter and the body is a
+/// bounded [`ObservationReport`] of that integration; otherwise the report is kept for node `/capabilities` and the
+/// answer is an empty body.
+///
+/// # Errors
+/// `ERR_UNSUPPORTED` for any other provider (the method is not one of its host methods); `ERR_MALFORMED_MESSAGE` or
+/// `ERR_LIMIT_EXCEEDED` for a bad body.
+pub(crate) fn integration_answer(
+    spec: &ProviderSpec,
+    ctx: &IntegrationContext,
+    body: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    // SEAM-26 INV-NVP-12: only the hosted adapter's own session reports its status; another provider never feeds it
+    if *spec != NVI06DTS {
+        return Err("ERR_UNSUPPORTED");
+    }
+    let report = ObservationReport::decode(body).map_err(|e| match e {
+        nv_stx_platform::status::ReportError::TooLarge => "ERR_LIMIT_EXCEEDED",
+        _ => "ERR_MALFORMED_MESSAGE",
+    })?;
+    if report.integration != spec.instance {
+        return Err("ERR_MALFORMED_MESSAGE");
+    }
+    ctx.keep(report);
+    Ok(Vec::new())
 }
 
 /// The admitted release digest `<d>` of the instance `cfg.spec` names (R-D): the one rule shared with the helper's
