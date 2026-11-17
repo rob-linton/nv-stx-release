@@ -6296,7 +6296,7 @@ impl<R: Record> ScopedRange<R> {
                 || crate::admin_audit::is_tenant_limits_admin(scope))
             && self.lead.is_none()
             && self.lead_byte.is_none();
-        // SEAM-03 INV-MD-02: (S3.6 task 1 list, nv-stx5's yes pending) the one tenant administrative range: an
+        // SEAM-03 INV-MD-02: (S3.6 task 1 list, nv-stx5's yes, 18 Nov) the one tenant administrative range: an
         // InstallationAdmin scope's own tenant's TenantInstallation 0x07 rows, with no lead
         let own_installations = (R::DOMAIN == DomainClass::Administrative
             && R::FAMILY == FAMILY_TENANT_INSTALLATION

@@ -400,7 +400,7 @@ pub fn family_admitted(
                         Get | Put
                     ) | (FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL, Get)
                 )
-                // SEAM-03 INV-MD-02: (S3.6 task 1 list, nv-stx5's yes pending) the list's range read of the scope
+                // SEAM-03 INV-MD-02: (S3.6 task 1 list, nv-stx5's yes, 18 Nov) the list's range read of the scope
                 // tenant's own installations, confined to that prefix by `ScopeGate::scan_range` (condition C1)
                 || (family == FAMILY_TENANT_INSTALLATION && op == Scan));
     }
@@ -1446,7 +1446,7 @@ impl ScopeGate {
         if self.purpose == ScopePurpose::InstallationAdmin
             && R::FAMILY == FAMILY_TENANT_INSTALLATION
         {
-            // SEAM-03 INV-MD-02: (S3.6 task 1 list, nv-stx5's yes pending; condition C1) both bounds inside the scope
+            // SEAM-03 INV-MD-02: (S3.6 task 1 list, nv-stx5's yes, 18 Nov; condition C1) both bounds inside the scope
             // tenant's own installation prefix `header ‖ 0x07`, built by the gate from the verified scope, and a
             // non-empty range; checked before the audit branch, whose partition rule is the audit families' only
             let Some(prefix) = &self.installations else {
