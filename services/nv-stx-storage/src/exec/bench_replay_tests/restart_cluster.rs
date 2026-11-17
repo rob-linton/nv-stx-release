@@ -2640,20 +2640,19 @@ fn b2_stamp_over(
         .unwrap()
 }
 
+/// S6.23 (b2): the ClusterMembership record a gate reads.
+type B2Record = nv_stx_metadata::records::cluster_membership::ClusterMembership;
+/// S6.23 (b2): one member's MemberLease and NodeMdCapabilities rows, as a gate reads them.
+type B2Rows = (
+    Option<nv_stx_metadata::records::member_lease::MemberLease>,
+    Option<nv_stx_metadata::records::node_md_capabilities::NodeMdCapabilities>,
+);
+
 /// S6.23 (b2), nv-stx5's world: X (the released node) and Y members capable since 1 ms; the S6.23 floor written at
 /// 2 ms; Z added under the floor at 8 ms (`z_added`, its row's `added_tso`; 0: added with no `added_tso`, as before
 /// (b2)), advertised at generation 0 (no lease) until `z_capable_at` (`None`: not yet), when its first acquire writes
 /// generation 1 (keeping `added_tso`). Answers the record and each member's rows, as CP-019's one snapshot reads them.
-fn b2_world(
-    z_added: u64,
-    z_capable_at: Option<u64>,
-) -> (
-    nv_stx_metadata::records::cluster_membership::ClusterMembership,
-    Vec<(
-        Option<nv_stx_metadata::records::member_lease::MemberLease>,
-        Option<nv_stx_metadata::records::node_md_capabilities::NodeMdCapabilities>,
-    )>,
-) {
+fn b2_world(z_added: u64, z_capable_at: Option<u64>) -> (B2Record, Vec<B2Rows>) {
     use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
     use nv_stx_metadata::records::node_md_capabilities::{advertised_row, row_for};
     const Z: [u8; 16] = [0x7C; 16];

@@ -135,6 +135,9 @@ pub(crate) fn added_nodes(
 /// One joiner as the add transaction read it: its node, MemberLease bytes and NodeMdCapabilities bytes.
 pub(crate) type Joiner<'a> = (&'a [u8; 16], Option<&'a [u8]>, Option<&'a [u8]>);
 
+/// The owned form of a [`Joiner`] as the transaction's reads return it.
+type JoinerRead = ([u8; 16], Option<Vec<u8>>, Option<Vec<u8>>);
+
 /// The pure half of the add's floor rule: with no floor (`floor` `None`) nothing is checked or written; with one, each
 /// joiner must be [`joiner_admitted`] (else `MD_UNKNOWN_REQUIRED_CAPABILITY`, [`JOINER_REFUSED`], and nothing is
 /// written) and its row is rewritten with `added_tso` = `tso` at the next revision.
@@ -409,8 +412,7 @@ impl TikvAuthority {
         if floor.is_none() || added.is_empty() {
             return join_floor_apply(floor.as_deref(), &[], tso);
         }
-        let mut read: Vec<([u8; 16], Option<Vec<u8>>, Option<Vec<u8>>)> =
-            Vec::with_capacity(added.len());
+        let mut read: Vec<JoinerRead> = Vec::with_capacity(added.len());
         for n in added {
             let node = node_of(n)?;
             let l = txn
