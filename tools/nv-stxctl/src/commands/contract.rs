@@ -385,10 +385,7 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "reachable through `api call` only (cluster authority); its nv-stxctl command comes in a later slice. \
          An older release cannot read a bucket with this flag set; clear it before a rollback",
     ),
-    // /dev/v1: 15
-    dev("dev.sessions.deployments.create", "slice 6"),
-    dev("dev.sessions.deployments.list", "slice 6"),
-    dev("dev.sessions.deployments.get", "slice 6"),
+    // /dev/v1: 12
     dev("dev.sessions.checkpoints.create", "slice 7"),
     dev("dev.sessions.checkpoints.list", "slice 7"),
     dev("dev.sessions.checkpoints.get", "slice 7"),

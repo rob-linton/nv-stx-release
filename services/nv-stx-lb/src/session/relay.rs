@@ -54,9 +54,33 @@ pub(crate) fn slot_size() -> usize {
     *SIZE
 }
 
-/// The slots of a pool of `slot_size`-byte slots: [`POOL_BYTES`] of them, so the credit stays equal across sizes.
+/// (S6 GET p99, XO order of 17 November 2026: a measurement knob, not a lever) The bytes of each pool this lb binds:
+/// `NVSTX_RELAY_POOL_MIB` = 4 (the default, [`POOL_BYTES`]), 8, 16 or 32. Any other value is the default, logged once.
+/// Read once per process. A GET stream takes every slot of its session's pool, so this sets how many windows storage
+/// may read ahead of the client before it waits for a grant (`grant_wait_us` in storage's GET probe).
+pub(crate) fn pool_bytes() -> usize {
+    static BYTES: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        let v = std::env::var_os("NVSTX_RELAY_POOL_MIB");
+        let b = pool_bytes_from(v.as_deref().and_then(std::ffi::OsStr::to_str));
+        if v.is_some() && b.is_none() {
+            tracing::warn!(value = ?v, "lb: NVSTX_RELAY_POOL_MIB is not 4, 8, 16 or 32; relay pools stay 4 MiB");
+        }
+        b.unwrap_or(POOL_BYTES)
+    });
+    *BYTES
+}
+
+/// The pool bytes `NVSTX_RELAY_POOL_MIB`'s value names: `Some` only for 4, 8, 16 or 32 (MiB).
+fn pool_bytes_from(v: Option<&str>) -> Option<usize> {
+    v?.parse::<usize>()
+        .ok()
+        .filter(|m| [4, 8, 16, 32].contains(m))
+        .and_then(|m| m.checked_mul(1024 * 1024))
+}
+
+/// The slots of a pool of `slot_size`-byte slots: [`pool_bytes`] of them, so the credit stays equal across sizes.
 pub(crate) fn pool_slots(slot_size: usize) -> usize {
-    (POOL_BYTES / slot_size.max(1)).max(1)
+    (pool_bytes() / slot_size.max(1)).max(1)
 }
 
 /// Whether this lb offers SEAM-08 bit 19 `transport.local-relay`: on unless `NVSTX_IPC_RELAY=0`.
@@ -355,6 +379,32 @@ mod tests {
 
     const A: [u8; 16] = [0xA; 16];
     const B: [u8; 16] = [0xB; 16];
+
+    /// S6 GET p99 knob: `NVSTX_RELAY_POOL_MIB` names 4, 8, 16 or 32 MiB; anything else (absent, 0, 3, 64, a word) is
+    /// `None`, the 4 MiB default. Every size the knob allows fits the transport's slot bound at both slot sizes.
+    #[test]
+    fn the_pool_size_knob_takes_4_8_16_or_32_mib_and_nothing_else() {
+        const MIB: usize = 1024 * 1024;
+        for (v, want) in [
+            (Some("4"), Some(4 * MIB)),
+            (Some("8"), Some(8 * MIB)),
+            (Some("16"), Some(16 * MIB)),
+            (Some("32"), Some(32 * MIB)),
+            (None, None),
+            (Some(""), None),
+            (Some("0"), None),
+            (Some("3"), None),
+            (Some("64"), None),
+            (Some("8MiB"), None),
+            (Some("-8"), None),
+        ] {
+            assert_eq!(pool_bytes_from(v), want, "{v:?}");
+        }
+        assert_eq!(POOL_BYTES, 4 * MIB);
+        for size in nv_stx_transport::local_ipc::relay::SLOT_SIZES {
+            assert!(32 * MIB / size <= nv_stx_transport::local_ipc::relay::MAX_SLOTS);
+        }
+    }
 
     fn relay(slots: usize) -> (Arc<Relay>, RelayPool) {
         let size = nv_stx_transport::local_ipc::relay::SLOT_SIZE;

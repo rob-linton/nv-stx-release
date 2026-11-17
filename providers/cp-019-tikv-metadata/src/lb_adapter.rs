@@ -95,6 +95,9 @@ pub mod exec_reads;
 /// (S4.20 slice 1) C2 `AppendMeterCheckpoint`, the adapter's one write, and its meter ports.
 #[path = "lb_adapter_meter.rs"]
 pub mod meter;
+/// (S3.5 key-on item 7) The publication commit's `Guard::PolicyGuards` check, over the same guard reads as the re-checks.
+#[path = "policy_guards.rs"]
+pub(crate) mod policy_guards;
 pub use meter::{MeterAcceptance, MeterAppend, MeterFuture, MeterLog, MeterPorts};
 use zeroize::Zeroizing;
 
@@ -2001,6 +2004,65 @@ async fn read_guard<P: PolicySnapshot, G: GuardStandIns>(
         // refused by the shape check before any read; never answered
         _ => return Err(error(err::ERR_MALFORMED_MESSAGE)),
     })
+}
+
+/// How a bound guard set reads in one snapshot ([`compare_guards`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuardsRead {
+    /// Every pair is at its bound generation.
+    Current,
+    /// A pair's generation moved, or a bound folder's record is gone.
+    Moved,
+    /// A caller-named key (a bucket, credential or principal) has no record in this namespace (foreign, deleted or
+    /// invented alike, INV-MD-34).
+    Unknown,
+}
+
+/// The one comparison of a bound guard set's `pairs` against `snap` (S3.5 key-on item 7: extracted, so every re-check
+/// reads and compares alike): `ResolveRead`'s and `ListObjects`' context check, storage's exec re-read and CP-019's
+/// publication `Guard::PolicyGuards`. Each caller names its own code for `Moved` and `Unknown`. `as_read`, when given,
+/// receives each pair as read (complete only when the answer is `Current`). `stripe0` is NsPolicy stripe 0 as `snap`
+/// read it.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a stored NsPolicy stripe that disagrees with stripe 0 or a structural key with no record;
+/// `read_guard`'s refusals; the store's failure class.
+pub(crate) async fn compare_guards<P: PolicySnapshot, G: GuardStandIns>(
+    snap: &mut P,
+    scope: &NamespaceScope,
+    pairs: &[(PolicyGuardKey, NonZeroU64)],
+    stand_ins: &G,
+    stripe0: NonZeroU64,
+    mut as_read: Option<&mut Vec<(PolicyGuardKey, NonZeroU64)>>,
+) -> Result<GuardsRead, MdError> {
+    for (k, g) in pairs {
+        match read_guard(snap, scope, k, stand_ins, stripe0).await {
+            // SEAM-03 INV-MD-16 OD-MD-36: a stored NsPolicy stripe that disagrees with stripe 0 is malformed state,
+            // never a policy change; ReadPolicyState refuses the same store (0.25)
+            Ok(GuardRead::Present(now))
+                if matches!(k, PolicyGuardKey::NsPolicy { .. }) && now != stripe0 =>
+            {
+                return Err(malformed());
+            }
+            Ok(GuardRead::Present(now)) if now == *g => {
+                if let Some(v) = as_read.as_mut() {
+                    v.push((k.clone(), now));
+                }
+            }
+            Ok(GuardRead::Present(_)) => return Ok(GuardsRead::Moved),
+            // SEAM-14 OD-AUZ-28: (S4.7) a bound folder whose record is gone was deleted under the decision
+            Ok(GuardRead::Absent) if matches!(k, PolicyGuardKey::Folder { .. }) => {
+                return Ok(GuardsRead::Moved);
+            }
+            // a structural key with no record (TenantMirror, an NsPolicy stripe) is malformed state, as
+            // ReadPolicyState answers it (M9)
+            Ok(GuardRead::Absent) => return Err(malformed()),
+            // SEAM-03 INV-MD-34 OD-MD-32: a caller-named guard with no record changed under the decision
+            Err(e) if e.code() == md::MD_GUARD_KEY_UNKNOWN => return Ok(GuardsRead::Unknown),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(GuardsRead::Current)
 }
 
 async fn stripe_generation<P: PolicySnapshot>(

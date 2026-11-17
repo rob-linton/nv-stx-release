@@ -61,27 +61,29 @@ use nv_stx_types::{
 use crate::broker::BrokerServe as _;
 
 /// The owner of `photos`, an Active member.
-const OWNER: u8 = 0x50;
+pub(crate) const OWNER: u8 = 0x50;
 /// An Active member whom `photos`' policy lets list the bucket and read its objects, except under `secret/`.
-const READER: u8 = 0x53;
+pub(crate) const READER: u8 = 0x53;
 /// An Active member the policy does not name.
-const OTHER: u8 = 0x54;
+pub(crate) const OTHER: u8 = 0x54;
 /// `photos`.
 const BUCKET: u8 = 0x42;
 
-fn scope() -> NamespaceScope {
+// (S3.5 slice 4) The helpers below are crate-visible: the derived writer's owner-read tests (`exec::derived::tests`)
+// decide over this very store, fixture and CP-018 release.
+pub(crate) fn scope() -> NamespaceScope {
     NamespaceScope {
         tenant: TenantId::from_bytes([0x11; 16]).unwrap(),
         namespace: NamespaceId::from_bytes([0x22; 16]).unwrap(),
     }
 }
 
-fn p(x: u8) -> PrincipalId {
+pub(crate) fn p(x: u8) -> PrincipalId {
     PrincipalId::from_bytes([x; 16]).unwrap()
 }
 
 /// The bed's CP-018 release (`tools/bed/bed-meta.py` `BED_CP018`, the lb test double's `cp018_release()`).
-fn release() -> ProviderRef {
+pub(crate) fn release() -> ProviderRef {
     ProviderRef {
         package: PackageId::from_bytes([0x18; 16]).unwrap(),
         release: ReleaseId::from_bytes([0x19; 16]).unwrap(),
@@ -123,7 +125,7 @@ fn member() -> PrincipalFacts {
 }
 
 /// The skeleton fixture with the namespace selecting the bed's CP-018 release and three Active members.
-fn fixture() -> &'static LbAdapterFixture {
+pub(crate) fn fixture() -> &'static LbAdapterFixture {
     Box::leak(Box::new(
         LbAdapterFixture::for_test(FixtureParts {
             endpoints: vec![],
@@ -173,12 +175,12 @@ fn put<R: Record>(m: &mut MemPolicyStore, key: Vec<u8>, body: &R) {
     m.insert(key, v);
 }
 
-fn bucket_id() -> BucketId {
+pub(crate) fn bucket_id() -> BucketId {
     BucketId::from_bytes([BUCKET; 16]).unwrap()
 }
 
 /// The object `k` of `photos`: its head and current version, whose `content_type` is `ct`.
-fn object(m: &mut MemPolicyStore, k: &str, ct: &str) {
+pub(crate) fn object(m: &mut MemPolicyStore, k: &str, ct: &str) {
     let key = ObjectKey::from_wire_bytes(k.as_bytes()).unwrap();
     let root = ManifestRootRef {
         manifest_id: vec![0x34; 16],
@@ -248,7 +250,7 @@ fn object(m: &mut MemPolicyStore, k: &str, ct: &str) {
 /// The namespace's 16 stripes; Active `photos` (owner OWNER) with its catalog entry, record, stripe 0 and the
 /// [`policy`] document; `a.txt` (text/plain), `photos/1.jpg` (image/jpeg), and `secret/1`, `secret/2` carrying a
 /// content type only they carry (application/x-secret).
-fn store() -> MemPolicyStore {
+pub(crate) fn store() -> MemPolicyStore {
     let s = scope();
     let mut m = MemPolicyStore::default();
     for stripe in 0..STRIPES {
@@ -389,7 +391,7 @@ fn unadmitted(rt: &tokio::runtime::Runtime) -> FxHost {
     )
 }
 
-fn runtime() -> tokio::runtime::Runtime {
+pub(crate) fn runtime() -> tokio::runtime::Runtime {
     nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
         "storage-search-cp018-test",
     ))
