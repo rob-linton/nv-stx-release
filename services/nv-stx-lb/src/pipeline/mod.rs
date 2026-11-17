@@ -86,6 +86,7 @@ pub(crate) mod put_admit;
 mod relay;
 pub(crate) mod render;
 mod retention;
+pub(crate) mod s3_metrics;
 pub(crate) mod stage;
 mod tag_write;
 pub(crate) mod warn_gate;
@@ -297,6 +298,8 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     /// then nothing is counted. S4.21 5b-2b: a product build's is filled once storage answers `OwnMeterProducer`
     /// (`metering::own`); nothing waits on it.
     pub(crate) metering: metering::MeterSlot,
+    /// S4.22 task 2 slice 1a: the per-namespace S3 request metric (SEAM-18 P3); always on, unlike `metering`.
+    pub(crate) s3_metrics: std::sync::Arc<s3_metrics::S3RequestMetrics>,
     /// WP RDMA R1: the direct-client RDMA writer of a cuObject GET (the provider crate's, behind a feature); `None`: a
     /// cuObject header is CP-021's `501 S3_CUOBJECT_NOT_QUALIFIED`, as before.
     pub(crate) direct: Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>>,
@@ -553,6 +556,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         last: bool,
         body: &mut R,
     ) -> Answer {
+        let started = Instant::now();
         let mut counted = counted::Counted::new(body);
         let mut facts = metering::MeterFacts::default();
         // boxed to keep the request future's size bounded (clippy large_futures)
@@ -572,6 +576,14 @@ impl<C: MonotonicClock> Pipeline<C> {
         if let Some(m) = self.metering.get() {
             m.count(&facts, answer.op, answer.stage, answer.response.status);
         }
+        // S4.22 slice 1a (SEAM-18 §3.11): the same counting point records the request's duration under its verified
+        // namespace (none: not recorded); every status counts, unlike billing's rule
+        self.s3_metrics.record(
+            facts.namespace,
+            answer.op,
+            s3_metrics::outcome_of(answer.response.status, answer.streamed),
+            started.elapsed(),
+        );
         // T1-37 r5: 8 of a 64 MiB PUT c32 run's requests ended `transport` at the client with nothing in the lb's log.
         // A body left unread (the client still sending when the lb answers and closes) or a 5xx is logged with how far
         // the body got, so the next run shows which (SEAM-18 fields; never the peer, the SNI or a request byte)
@@ -1331,9 +1343,18 @@ impl<C: MonotonicClock> Pipeline<C> {
             // CompleteMultipartUpload is decided afresh here (never cached, the Create's decision never carries) and
             // pinned as a PutObject is (CompleteTarget.expected_head): it is the step that publishes, UploadPart and
             // UploadPartCopy only stage
+            // (S4.7 folder ACL, the SEAM-14 owner's ListParts ruling) a ListParts of a key shows an upload's part sizes,
+            // ETags and Initiator: it takes the decision a PutObject of that key gets (whoever may complete the upload
+            // may see its parts); it publishes nothing, so its pin is unused. An UploadPart and an AbortMultipartUpload
+            // likewise (the same ruling; #2666 review L3): a caller refused the key's write never stages a part into
+            // another's upload (a part the owner's Complete would publish) nor aborts it; neither publishes, so neither
+            // is pinned (UploadPartCopy's part write: `copy::copy_side`)
             S3OperationId::PutObject
             | S3OperationId::CreateMultipartUpload
-            | S3OperationId::CompleteMultipartUpload => Some(authz::WindowsAccess::Put),
+            | S3OperationId::CompleteMultipartUpload
+            | S3OperationId::ListParts
+            | S3OperationId::UploadPart
+            | S3OperationId::AbortMultipartUpload => Some(authz::WindowsAccess::Put),
             _ => list_ask.as_ref().map(|(access, _, _)| *access),
         };
         let windows_op = windows_access.is_some();

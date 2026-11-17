@@ -801,7 +801,25 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     r.step("codegen --check", || crate::codegen::run(root, true))?;
     r.step("coverage-check", || crate::coverage::run(root))?;
     r.step("evidence validate", || {
-        crate::evidence::run(root, "evidence")
+        let valid = crate::evidence::run(root, "evidence")?;
+        // WP-D4-02 task 7 (MVP §18 L1270, L1274): a verification manifest this change adds or modifies reruns, with a
+        // Pass, every registered regression consumer its modified_files reach; manifests already on main are not judged
+        // XO ruling N1 (#2619): only off-card (cargo) consumers fail; bed or card scenario consumers are printed as owed
+        let gaps = crate::consumers::changed_manifest_gaps(root, &changed_files(root, &base))?;
+        let mut failed = false;
+        for (m, v) in &gaps {
+            let fails = crate::consumers::fails_gate(v);
+            failed |= fails;
+            println!(
+                "  {}: WP-D4-02 task 7: {m}: regression consumer {} ({}) has no Pass rerun in consumer_runs ({}); rerun: {}",
+                if fails { "error" } else { "owed (bed or card; not a failure)" },
+                v["id"].as_str().unwrap_or_default(),
+                v["because"],
+                v["verdict"].as_str().unwrap_or_default(),
+                v["rerun"].as_str().unwrap_or_default()
+            );
+        }
+        Ok(valid && !failed)
     })?;
     r.step("evidence validate (benchmarks)", || {
         crate::benchmark::run(root, "tests/benchmarks")

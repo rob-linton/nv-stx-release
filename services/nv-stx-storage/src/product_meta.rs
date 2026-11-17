@@ -320,6 +320,13 @@ fn load_meta(
     })
 }
 
+/// S4.15 MV-c: the working-key source CP-019's metadata-value sealer leases from, and the CLOCK_BOOTTIME clock its
+/// lease deadlines are read on.
+pub(crate) type ValueKeys = (
+    Arc<dyn nv_stx_kms_client::working::WorkingKeySource>,
+    Arc<dyn nv_stx_locks::MonotonicClock + Send + Sync>,
+);
+
 /// The product META host of `cfg` (module docs) for identity `id` over `stand_ins` (step 3, loaded once by the
 /// caller) with the start's delivered `rings`: CP-019's PD connection on the meta plane, then the adapter on the
 /// kernel clock's upper bound ([`SyncedUpper::PRODUCT`], R-A). P3b-2 S5: the adapter's store is the one
@@ -333,8 +340,18 @@ pub(crate) async fn build(
     id: &ProductIdentity,
     stand_ins: ProductStandIns,
     rings: Arc<ProductRings>,
+    value_keys: Option<ValueKeys>,
 ) -> Result<ProductAdapter<SharedAuthority>, ProductRefused> {
-    let authority = Arc::new(connect(cfg, id).await?);
+    let mut authority = connect(cfg, id).await?;
+    // S4.15 MV-c (SEAM-03 §3.22): with a key provider, CP-019 seals the values of a namespace that selected sealing
+    // and opens sealed values; without one, an unselected namespace is unchanged and never calls a key source
+    // (SEAM-15 INV-KEY-01), and a sealed one is refused, never read or written as plaintext
+    if let Some((keys, clock)) = value_keys {
+        authority = authority.with_value_keys(keys, clock).map_err(|e| {
+            ProductRefused::Internal(format!("metadata-value sealer: {}", e.code()))
+        })?;
+    }
+    let authority = Arc::new(authority);
     tracing::info!(
         catalog = matches!(stand_ins, ProductStandIns::Catalog(_)),
         "product C2 META host built over the signed metadata catalog"

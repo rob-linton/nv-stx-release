@@ -2547,6 +2547,151 @@ fn s47_folder_put_create_multipart_upload_is_refused_early() {
     assert_authorized(&a[1], "A's Create");
 }
 
+/// (The SEAM-14 owner's ListParts ruling) A ListParts of `own/dir/k` takes the decision a PutObject of that key gets.
+/// - DENY: under a folder that grants the owner only FILE_READ_DATA (no FILE_ADD_FILE for the new key), the owner's
+///   ListParts is 403 `AccessDenied` before any ListParts reaches the metadata adapter;
+/// - ALLOW: the folder grants FILE_ADD_FILE: the same ListParts is served, with one ListParts call;
+/// - PRESERVE: in a bucket that never had a folder, a ListParts is served as before.
+#[test]
+fn s47_folder_list_parts_is_decided_as_a_put_of_its_key() {
+    let parts = || {
+        signed_query_at(
+            "GET",
+            NAME,
+            "/own/dir/k",
+            "uploadId=up_0123456789abcdefghjkmnpqrs",
+            &[],
+            OWNER_KEY,
+            SECRET,
+            0,
+        )
+    };
+    let (a, d) = one(
+        "p-s47lp-deny",
+        missing_key(put_world(sd(&[(ALLOW, OI | CI, READ, user())]), Vec::new())),
+        parts(),
+    );
+    assert_refused(&a, 403, "AccessDenied", "ListParts without FILE_ADD_FILE");
+    assert_eq!(a.code.error(), Some(auz::AUZ_DENIED));
+    assert_eq!(
+        d.calls(double::LIST_PARTS),
+        0,
+        "refused before any ListParts"
+    );
+
+    let (a, d) = one(
+        "p-s47lp-allow",
+        missing_key(put_world(sd(&[(ALLOW, CI, WRITE, user())]), Vec::new())),
+        parts(),
+    );
+    assert_eq!(
+        (a.response.status, a.stage),
+        (200, Stage::Served),
+        "ListParts under FILE_ADD_FILE"
+    );
+    assert_eq!(d.calls(double::LIST_PARTS), 1);
+
+    let (a, d) = one("p-s47lp-plain", world(), parts());
+    assert_eq!(
+        (a.response.status, a.stage),
+        (200, Stage::Served),
+        "PRESERVE: a bucket that never had a folder"
+    );
+    assert_eq!(d.calls(double::LIST_PARTS), 1);
+}
+
+/// DENY then ALLOW (S4.7 folder ACL; the SEAM-14 owner's multipart ruling, #2666 review L3): an UploadPart, an
+/// UploadPartCopy's part write and an AbortMultipartUpload of `own/dir/k` each take the decision a PutObject of that key
+/// gets. B, whom the folder refuses the key's write (CREATOR OWNER of A's version), is 403 on each with no part staged
+/// and no Abort dispatched (never a part A's Complete would publish, never A's upload aborted); where the folder grants
+/// B the write, each is dispatched to storage.
+#[test]
+fn s47_folder_upload_part_part_copy_and_abort_are_decided_as_a_put_of_their_key() {
+    const UPLOAD: &str = "uploadId=up_0123456789abcdefghjkmnpqrs";
+    let part = || {
+        (
+            signed_query_at(
+                "PUT",
+                NAME,
+                "/own/dir/k",
+                &format!("partNumber=1&{UPLOAD}"),
+                &[("content-length", "5")],
+                OTHER_KEY,
+                OTHER_SECRET,
+                0,
+            ),
+            b"hello".to_vec(),
+        )
+    };
+    let part_copy = || {
+        (
+            part_copy_head(OTHER_KEY, OTHER_SECRET, "/own/src", "/own/dir/k", None),
+            Vec::new(),
+        )
+    };
+    let abort = || {
+        (
+            signed_query_at(
+                "DELETE",
+                NAME,
+                "/own/dir/k",
+                UPLOAD,
+                &[],
+                OTHER_KEY,
+                OTHER_SECRET,
+                0,
+            ),
+            Vec::new(),
+        )
+    };
+    // the first Dispatch each sends: the part, the copy's source read (both decisions precede it; the scripted storage
+    // ends the read, so the copy stops there), the Abort
+    for (what, req, first) in [
+        ("UploadPart", part(), MpuSeen::Part),
+        ("UploadPartCopy", part_copy(), MpuSeen::Other),
+        (
+            "AbortMultipartUpload",
+            abort(),
+            MpuSeen::Upload(nv_stx_rpc::proto::exec::UPLOAD_OP_ABORT),
+        ),
+    ] {
+        // B's bucket policy also grants the Abort (put_world's grants Get and Put only), so each 403 here is the folder's
+        let world = |ace| {
+            let mut d = put_world(sd(&[ace]), vec![put_by(None, OWNER)]);
+            let doc = String::from_utf8(d.policy_document.take().unwrap()).unwrap();
+            d.policy_document = Some(
+                doc.replace(
+                    r#""s3:PutObject""#,
+                    r#""s3:PutObject","s3:AbortMultipartUpload""#,
+                )
+                .into_bytes(),
+            );
+            d
+        };
+        let (a, seen, _) = mpu_run(
+            &format!("p-s47mpu-l3-deny-{what}"),
+            world((ALLOW, OI, WRITE, creator_owner())),
+            Vec::new(),
+            vec![req.clone()],
+        );
+        assert_refused(&a[0], 403, "AccessDenied", &format!("B's {what}"));
+        assert_eq!(a[0].code.error(), Some(auz::AUZ_DENIED), "{what}");
+        assert!(
+            seen.is_empty(),
+            "DENY {what}: nothing dispatched (no part staged, no read, no Abort): {seen:?}"
+        );
+
+        let (a, seen, _) = mpu_run(
+            &format!("p-s47mpu-l3-allow-{what}"),
+            world((ALLOW, OI, WRITE, acct(2002))),
+            Vec::new(),
+            vec![req],
+        );
+        assert_ne!(a[0].response.status, 403, "ALLOW {what}");
+        assert_eq!(seen, vec![first], "ALLOW {what}: dispatched");
+    }
+}
+
 /// `d` whose key `own/dir/k` has a delete marker as its current version (SEAM-03 field 15 beside field 13), put by the
 /// seeded owner, until an overwrite lands.
 fn marker_head(mut d: Double) -> Double {
@@ -2734,8 +2879,8 @@ enum MpuSeen {
     Upload(u32),
     /// An UploadPart (a staged part: never visible).
     Part,
-    /// A CompleteMultipartUpload, with its `expected_head`.
-    Complete(Option<px_cpin::ExpectedHead>),
+    /// A CompleteMultipartUpload, with its `expected_head` and its `if_none_match_any` (S3 If-None-Match).
+    Complete(Option<px_cpin::ExpectedHead>, bool),
     /// A PutObject (a publication).
     Put,
     /// Any other target (a copy's source read).
@@ -2745,7 +2890,7 @@ enum MpuSeen {
 impl MpuSeen {
     /// Whether this Dispatch could publish a version of the key.
     fn publishes(&self) -> bool {
-        matches!(self, Self::Complete(_) | Self::Put)
+        matches!(self, Self::Complete(..) | Self::Put)
     }
 }
 
@@ -2766,6 +2911,7 @@ fn mpu_run(
     let mut sc = Script::meta(&storage, Vec::new());
     sc.policy_state = true;
     sc.put_pin = !d.no_put_pin;
+    sc.put_if_none_match = !d.no_put_inm;
     let (dd, log) = (Arc::clone(&d), Arc::clone(&seen));
     sc.responder = Some(Arc::new(
         move |m: &crate::session::tests::acceptor::MetaSeen, _| {
@@ -2797,16 +2943,16 @@ fn mpu_run(
                 Some(px::target_identity::Kind::Upload(u)) => MpuSeen::Upload(u.op),
                 Some(px::target_identity::Kind::Part(_)) => MpuSeen::Part,
                 Some(px::target_identity::Kind::Complete(t)) => {
-                    MpuSeen::Complete(t.expected_head.clone())
+                    MpuSeen::Complete(t.expected_head.clone(), t.if_none_match_any)
                 }
                 Some(px::target_identity::Kind::Put(_)) => MpuSeen::Put,
                 _ => MpuSeen::Other,
             };
             let nth_complete = log
                 .iter()
-                .filter(|s| matches!(s, MpuSeen::Complete(_)))
+                .filter(|s| matches!(s, MpuSeen::Complete(..)))
                 .count();
-            let is_complete = matches!(s, MpuSeen::Complete(_));
+            let is_complete = matches!(s, MpuSeen::Complete(..));
             log.push(s);
             if !is_complete {
                 return refuse(ENDED);
@@ -2880,7 +3026,17 @@ fn mpu_complete(akid: &str, secret: &str) -> (Vec<u8>, Vec<u8>) {
 fn completes_seen(seen: &[MpuSeen]) -> Vec<Option<px_cpin::ExpectedHead>> {
     seen.iter()
         .filter_map(|s| match s {
-            MpuSeen::Complete(p) => Some(p.clone()),
+            MpuSeen::Complete(p, _) => Some(p.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The Complete Dispatches storage saw, their `if_none_match_any` (field 9) in order.
+fn completes_inm(seen: &[MpuSeen]) -> Vec<bool> {
+    seen.iter()
+        .filter_map(|s| match s {
+            MpuSeen::Complete(_, inm) => Some(*inm),
             _ => None,
         })
         .collect()
@@ -3113,6 +3269,111 @@ fn s47_folder_put_complete_pin_moved_head_and_hello_bit() {
         );
         assert_put_dispatched(&a[0], "a Complete in a bucket with no folder");
         assert_eq!(completes_seen(&seen), vec![None], "no pin field");
+    }
+}
+
+/// S3 If-None-Match (HELLO bit 26 `exec.put-if-none-match`) on PutObject and CompleteMultipartUpload, in a bucket with no
+/// folder:
+/// - DENY: `If-None-Match: *` on a session without bit 26 (an older storage) is 501 `NotImplemented`
+///   (`S3_HEADER_UNSUPPORTED`, as before bit 26) with no Dispatch: never sent unconditional;
+/// - ALLOW: with the bit, the PutTarget carries field 11 and the CompleteTarget field 9;
+/// - PRESERVE: the same PUT and Complete without the header carry neither, on either session.
+#[test]
+fn s3_inm_put_and_complete_carry_if_none_match_and_an_unnegotiated_session_refuses_it() {
+    let world = |no_bit: bool| {
+        let mut d = put_world(
+            sd(&[(ALLOW, OI, WRITE, creator_owner())]),
+            vec![put_by(None, OWNER)],
+        );
+        d.folders_ever.clear();
+        d.no_put_inm = no_bit;
+        d
+    };
+    let inm_put = || {
+        signed_query_at(
+            "PUT",
+            NAME,
+            "/own/dir/k",
+            "",
+            &[
+                ("content-length", "5"),
+                ("expect", "100-continue"),
+                ("if-none-match", "*"),
+            ],
+            OWNER_KEY,
+            SECRET,
+            0,
+        )
+    };
+    let inm_complete = || {
+        let (_, body) = mpu_complete(OWNER_KEY, SECRET);
+        let len = body.len().to_string();
+        (
+            signed_query_at(
+                "POST",
+                NAME,
+                "/own/dir/k",
+                "uploadId=up_0123456789abcdefghjkmnpqrs",
+                &[("content-length", len.as_str()), ("if-none-match", "*")],
+                OWNER_KEY,
+                SECRET,
+                0,
+            ),
+            body,
+        )
+    };
+    let unsupported = (501, nv_stx_errors::s3::S3_HEADER_UNSUPPORTED.into());
+    // DENY: no bit 26
+    let (a, seen, _) = put_run("p-inm-put-nobit", world(true), Vec::new(), vec![inm_put()]);
+    assert_eq!(
+        (a[0].response.status, a[0].code),
+        unsupported,
+        "PUT: {}",
+        s3_code(&a[0])
+    );
+    assert!(seen.is_empty(), "a PUT never sent unconditional");
+    let (a, seen, _) = mpu_run(
+        "p-inm-mpu-nobit",
+        world(true),
+        Vec::new(),
+        vec![inm_complete()],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].code),
+        unsupported,
+        "Complete: {}",
+        s3_code(&a[0])
+    );
+    assert!(
+        completes_seen(&seen).is_empty(),
+        "a Complete never sent unconditional"
+    );
+    // ALLOW: bit 26
+    let (a, seen, _) = put_run("p-inm-put", world(false), Vec::new(), vec![inm_put()]);
+    assert_put_dispatched(&a[0], "a PUT with If-None-Match: *");
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].if_none_match_any, "PutTarget field 11");
+    let (a, seen, _) = mpu_run("p-inm-mpu", world(false), Vec::new(), vec![inm_complete()]);
+    assert_put_dispatched(&a[0], "a Complete with If-None-Match: *");
+    assert_eq!(completes_inm(&seen), vec![true], "CompleteTarget field 9");
+    // PRESERVE: no header, either session
+    for no_bit in [true, false] {
+        let (a, seen, _) = put_run(
+            "p-inm-put-none",
+            world(no_bit),
+            Vec::new(),
+            vec![put_owner()],
+        );
+        assert_put_dispatched(&a[0], "a PUT without the header");
+        assert!(!seen[0].if_none_match_any);
+        let (a, seen, _) = mpu_run(
+            "p-inm-mpu-none",
+            world(no_bit),
+            Vec::new(),
+            vec![mpu_complete(OWNER_KEY, SECRET)],
+        );
+        assert_put_dispatched(&a[0], "a Complete without the header");
+        assert_eq!(completes_inm(&seen), vec![false]);
     }
 }
 

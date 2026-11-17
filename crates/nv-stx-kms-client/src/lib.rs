@@ -30,6 +30,7 @@ pub mod pool;
 pub mod provider;
 pub mod secret;
 pub mod session;
+pub mod working;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-15-key-provider.md`).
 pub const SEAM_VERSION: &str = "1.0";
@@ -70,8 +71,10 @@ pub enum KeyError {
     LeaseExpired,
     /// A grant's authority stamp or revocation sequence is lower than one already seen (SEAM-15 INV-KEY-08).
     StaleAuthority,
-    /// The release mode would deliver a working key, which this client does not receive yet (only pool DEKs land in
-    /// its locked arena; SEAM-15 INV-KEY-12).
+    /// The release mode would deliver a working key where none can land: a purpose without one (`key-record-verify`),
+    /// a call that does not read material ([`session::KmsSession::acquire`]; only
+    /// [`session::KmsSession::acquire_working_key`] lands one in a locked slot, SEAM-15 INV-KEY-12), or a
+    /// [`working::WorkingKeySource`] purpose other than `metadata-value` and `audit-seal`.
     ModeNotSupported,
     /// The OS random source could not mint a request ID: no request is made.
     RequestIdUnavailable,
@@ -255,6 +258,27 @@ impl KeyProviderHandle {
         match self {
             Self::Absent => Err(session::ClientError::Key(KeyError::NotConfigured)),
             Self::Present(p) => p.rewrap_envelopes(domain, to, items, trace_context),
+        }
+    }
+}
+
+impl working::WorkingKeySource for KeyProviderHandle {
+    /// A leased working key (S4.15 MV-a; SEAM-15 §3.13 `AcquireLease`, mode `leased-working-key`) in the provider's
+    /// locked arena. An [`Self::Absent`] handle makes no call (SEAM-15 INV-KEY-01, -03).
+    fn lease_working_key(
+        &self,
+        scope: &nv_stx_types::scope::NamespaceScope,
+        purpose: nv_stx_kms_proto::registry::KeyPurpose,
+        ops: nv_stx_kms_proto::registry::KeyOps,
+        selector: nv_stx_kms_proto::lease_types::KeySelector,
+        trace_context: [u8; nv_stx_kms_proto::messages::TRACE_CONTEXT_LEN],
+        clock: &dyn nv_stx_locks::MonotonicClock,
+    ) -> Result<working::WorkingKeyLease, session::ClientError> {
+        match self {
+            Self::Absent => Err(session::ClientError::Key(KeyError::NotConfigured)),
+            Self::Present(p) => {
+                p.lease_working_key(scope, purpose, ops, selector, trace_context, clock)
+            }
         }
     }
 }

@@ -1475,6 +1475,8 @@ impl FrontInputs {
             metering: pipeline::metering::MeterSlot::fixed(metering),
             #[cfg(not(feature = "bed-file-identity"))]
             metering,
+            // S4.22 slice 1a: always on, in every build (SEAM-18 owner ruling, 16 November 2026)
+            s3_metrics: std::sync::Arc::new(pipeline::s3_metrics::S3RequestMetrics::new()),
             warns: &pipeline::warn_gate::PRE_AUTH,
             #[cfg(test)]
             probe: pipeline::Probe::default(),

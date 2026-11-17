@@ -53,8 +53,16 @@
 //!   `state` is the effective one: it follows the provider unit and never claims what the node does not have (ADMIN
 //!   §3 L103; SEAM-16 owner ruling). The unit edge is the next slice.
 //! - **The view** (S2.2 task 5b): `GET …/{installation_id}` ([`view`]) answers the installation, effective and desired
-//!   state and its revision as the `ETag`. A plugin installation's `installed` record reads `state_reason`
-//!   `install_pending` while its create's operation has not settled ([`install_pending`]; nv-stx3's ruling M1).
+//!   state and its revision as the `ETag`. The SEAM-17 owner's view-only ruling (16 November 2026): `state` and
+//!   `desired_state` keep the record's truth, and two derived fields say whether the run set selects it: `current`
+//!   (the installation [`current_installation`] names for its instance, through
+//!   `nv_stx_config::provider_run::selection`) and `superseded_by` (the current installation, only when this one is not
+//!   current and the current one is `active`; for a console delegate, only when its own binding created the current
+//!   one, by [`created_by`], else omitted: never an ID the delegate's own GET would conceal, SEAM-17 INV-MGT-09). An
+//!   `active` installation with no active successor reads `current: false` with no `superseded_by` and is logged at
+//!   `warn`, never refused.
+//!   An installed plugin installation's `installed` record reads `state_reason` `install_pending` while its create's
+//!   operation has not settled ([`install_pending`]; nv-stx3's ruling M1).
 //! - **The console channel** (S2.2 task 5b): the create and the update are `channel_delegable` in group
 //!   `installations`, the view in `observe`. `console::dispatch` calls [`serve`] and [`view`] as the binding's
 //!   console delegate, after SEAM-23 §3.12 checks 6-7 put the group in the binding's effective set; the operation's
@@ -75,9 +83,12 @@
 //!   (`activating` or an install pending, a failed or revoked installation's live provider) is `409`
 //!   `EXT_INSTALLATION_ACTIVE`, with nothing journalled. One batch: the `0x8032` version-3 `removed` record (the
 //!   removal: principal, key, teardown, release files kept; no key 8, since `removed` implies the desired state: the
-//!   view derives `desired_state: removed` from the removal and never reads a stored one), for `drain` with a provider
-//!   session up from the release its `plugin_installation` operation (`running`), and `ext.installation.removed`
-//!   (action 76). The 200 follows its `fdatasync`. With a session up, the route then hands the teardown to the provider
+//!   view derives `desired_state: removed` from the removal and never reads a stored one), for `drain` of the current
+//!   installation with a provider session up its `plugin_installation` operation (`running`), and
+//!   `ext.installation.removed` (action 76). The 200 follows its `fdatasync`. The removal of an installation that is
+//!   not current is journal-only (the SEAM-17 owner's view-only ruling, 16 November 2026): no operation and no
+//!   teardown, even when its digest is the running release's. With the current installation's session up, the route
+//!   then hands the teardown to the provider
 //!   set (S2.2 task 5d-b-3, `ProviderSet::note_removal`): `drain` sends `SHUTDOWN` and waits up to the drain grace
 //!   before the helper's Stop, and the operation ends `succeeded`, or `failed` `EXT_PROVIDER_STOP_FORCED` when the
 //!   provider was stopped without closing its session in time (plan A4: the removal record and its audit are already
@@ -111,6 +122,11 @@
 //! - **The floor at create**: a release whose manifest `security_version` is below the highest floor in scope
 //!   (floor-carrying records on the same instance, or whose staged package name equals the release's) is refused
 //!   `DEP_ROLLBACK_REFUSED`; equal to the floor is admitted. The exact revoked digest stays `DEP_ARTIFACT_REVOKED`.
+//! - **A failed write or `fdatasync`** of a route's batch (create in either form, provider or plugin; update, removal,
+//!   revoke) may have left it durable: `ERR_OUTCOME_UNKNOWN` with `reconcile` `{kind: idempotency, id: <the key's
+//!   fingerprint>}` (SEAM-20 INV-ERR-13; nv-stx's ruling (c)), never the key. Every one of these routes requires the
+//!   key and journals it in the batch, so a replay with the same key answers the stored outcome and journals nothing,
+//!   after a restart too. The view writes nothing, so it never raises it.
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -126,7 +142,8 @@ use nv_stx_config::installation_record::{
 };
 use nv_stx_config::provider_run;
 use nv_stx_config::staged_artifact::StagedArtifactRecord;
-use nv_stx_errors::{ErrorCode, dep, err, ext, mgt, registry};
+use nv_stx_errors::map::problem::ProblemReconcile;
+use nv_stx_errors::{ErrorCode, dep, err, ext, idempotency, mgt, registry};
 use nv_stx_journal::frame::Frame;
 use nv_stx_mgmt_api::config::DesiredGeneration;
 use nv_stx_mgmt_api::installation::{
@@ -381,6 +398,10 @@ pub(crate) async fn create(
     body: &[u8],
 ) -> Answer {
     let refuse = |r: Refusal| Answer::Refused(r);
+    // SEAM-20 INV-ERR-13: the key's fingerprint, the reconcile identity of an unknown outcome, taken at intake
+    let Some(fp) = key_fingerprint(key) else {
+        return refuse(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID));
+    };
     let Ok(req) = serde_json::from_slice::<InstallationCreate>(body) else {
         return refuse(Refusal::problem(mgt::MGT_FIELD_INVALID));
     };
@@ -408,7 +429,7 @@ pub(crate) async fn create(
             artifact: req.release.artifact_digest,
             expected: req.expected_generation.get(),
         };
-        return create_plugin(p, &ask, kind);
+        return create_plugin(p, &ask, kind, &fp);
     };
     // S2.7 3e B1: a plugin release takes no target_instance (it is never a hosted provider's)
     if kind == Some(ArtifactKind::Plugin) {
@@ -457,7 +478,7 @@ pub(crate) async fn create(
         }
         // the store step's only MGT_FIELD_INVALID is the release's kind (kind_refusal): name the member
         Err(code) if code == mgt::MGT_FIELD_INVALID => refuse(Refusal::field(kind_field(kind))),
-        Err(code) => refuse(Refusal::problem(code)),
+        Err(code) => refuse(store_refusal(code, &fp)),
     }
 }
 
@@ -498,6 +519,29 @@ const fn kind_refusal(kind: ArtifactKind) -> Option<ErrorCode> {
         | ArtifactKind::NativeDependency
         | ArtifactKind::ThirdPartyRuntime
         | ArtifactKind::Profile => Some(mgt::MGT_FIELD_INVALID),
+    }
+}
+
+/// The 8-byte fingerprint of the request's `Idempotency-Key` (SEAM-20 §3.22 `ReconcileRef::Idempotency`), computed
+/// once at intake with the shared helper. `None` for a key `idempotency::valid_key` refuses, which the route then
+/// answers `ERR_IDEMPOTENCY_KEY_INVALID` before anything runs (never reached after `idempotency_key`'s own check).
+fn key_fingerprint(key: &str) -> Option<[u8; 8]> {
+    idempotency::key_fingerprint_input(key.as_bytes())
+        .map(|input| idempotency::key_fingerprint(&nv_stx_package::sha256(&input)))
+}
+
+/// A store step's refusal. Rule (SEAM-20 INV-ERR-13): `ERR_OUTCOME_UNKNOWN` (the batch's write or `fdatasync` failed,
+/// so it may be durable) carries the idempotency reference of the request's key `fp`, never the key itself; the client
+/// reconciles by replaying the same key. Every other code is its plain problem.
+fn store_refusal(code: ErrorCode, fp: &[u8; 8]) -> Refusal {
+    if code == err::ERR_OUTCOME_UNKNOWN {
+        tracing::warn!(
+            idem_fp = %ProblemReconcile::idempotency(fp).id,
+            "installations: the batch's outcome is unknown; reconcile by replaying the same key"
+        );
+        Refusal::outcome_unknown(ProblemReconcile::idempotency(fp))
+    } else {
+        Refusal::problem(code)
     }
 }
 
@@ -787,8 +831,14 @@ struct PluginAsk<'a> {
 /// record in one batch, and the answer is `201` with state `installed`, no `target_instance`, and the installation's
 /// path as its `Location`. The worker then queues the helper's `InstallRelease` only ([`run_plugin`]): never
 /// `ActivateGeneration`, never a provider unit. `kind` is the staged release's, read by [`create`] (`None` when not
-/// staged: the store step answers that).
-fn create_plugin(p: &Arc<PackageHost>, a: &PluginAsk<'_>, kind: Option<ArtifactKind>) -> Answer {
+/// staged: the store step answers that). `fp` is the key's fingerprint [`create`] took at intake: a failed write or
+/// `fdatasync` of the batch answers [`store_refusal`]'s outcome-unknown problem with it (SEAM-20 INV-ERR-13).
+fn create_plugin(
+    p: &Arc<PackageHost>,
+    a: &PluginAsk<'_>,
+    kind: Option<ArtifactKind>,
+    fp: &[u8; 8],
+) -> Answer {
     let refuse = |r: Refusal| Answer::Refused(r);
     match p.install_txn(|t| accept_plugin(p, t, a)) {
         Ok(Accepted::Replay(first)) => match first_answer(&first, Some(STATE_INSTALLED)) {
@@ -805,7 +855,7 @@ fn create_plugin(p: &Arc<PackageHost>, a: &PluginAsk<'_>, kind: Option<ArtifactK
             }
         }
         Err(code) if code == mgt::MGT_FIELD_INVALID => refuse(Refusal::field(kind_field(kind))),
-        Err(code) => refuse(Refusal::problem(code)),
+        Err(code) => refuse(store_refusal(code, fp)),
     }
 }
 
@@ -1013,6 +1063,10 @@ enum Patched {
 /// 2. under one hold of the store and the journal ([`accept_update`]).
 fn update_installation(p: &Arc<PackageHost>, a: &PatchAsk<'_>, body: &[u8]) -> Answer {
     let refuse = |r: Refusal| Answer::Refused(r);
+    // SEAM-20 INV-ERR-13: the key's fingerprint, the reconcile identity of an unknown outcome, taken at intake
+    let Some(fp) = key_fingerprint(a.key) else {
+        return refuse(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID));
+    };
     // SEAM-17 INV-MGT-09: a malformed ID answers as an unknown one
     let Ok(id) = InstallationId::parse_text(a.id) else {
         return refuse(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
@@ -1036,7 +1090,7 @@ fn update_installation(p: &Arc<PackageHost>, a: &PatchAsk<'_>, body: &[u8]) -> A
         }
         // the enable of a failed installation: its retry edge is not served (SEAM-16 owner ruling)
         Err(code) if code == err::ERR_UNSUPPORTED => refuse(unsupported("desired_state")),
-        Err(code) => refuse(Refusal::problem(code)),
+        Err(code) => refuse(store_refusal(code, &fp)),
     }
 }
 
@@ -1576,6 +1630,32 @@ pub(crate) fn view(
         } else {
             pending.then(|| STATE_REASON_PENDING_UNIT_EDGE.to_owned())
         };
+        // the SEAM-17 owner's view-only ruling (16 November 2026): the run set's own selection, derived, never stored
+        let selection = provider_run::selection(
+            records.iter().map(|(_, r)| r),
+            latest.instance.as_str(),
+            id,
+        );
+        let (current, superseded_by) = match selection {
+            provider_run::Selection::Current => (true, None),
+            // SEAM-17 INV-MGT-09: a delegate is named only a successor its own binding created (the routes' check),
+            // never an ID its own GET would conceal; omitted otherwise, `current` unchanged
+            provider_run::Selection::SupersededBy(by) => {
+                (false, (admin || created_by(frames, principal, &by)).then_some(by))
+            }
+            provider_run::Selection::Unselected(selected) => {
+                // an active installation no active one supersedes: told, never an error
+                if latest.state == InstallationState::Active {
+                    tracing::warn!(
+                        f.installation_id = %id.to_text(),
+                        f.instance = latest.instance.as_str(),
+                        f.selected_installation_id = selected.map(|s| s.to_text()).as_deref().unwrap_or("none"),
+                        "installations: an active installation is not the selected one and no active installation supersedes it"
+                    );
+                }
+                (false, None)
+            }
+        };
         let view = InstallationView {
             installation_id: id,
             // S2.7 3e B1: a plugin installation names no hosted instance
@@ -1589,6 +1669,8 @@ pub(crate) fn view(
             } else {
                 latest.desired.name().to_owned()
             },
+            current,
+            superseded_by,
             revision: Revision::new(NonZeroU64::new(revision).ok_or(err::ERR_INTERNAL)?),
             dep_code: latest.dep_code.clone(),
             state_reason,
@@ -1688,6 +1770,10 @@ async fn remove_route<S: AsyncRead + Unpin>(
         Ok(k) => k,
         Err(r) => return Answer::Refused(r),
     };
+    // SEAM-20 INV-ERR-13: the key's fingerprint, the reconcile identity of an unknown outcome, taken at intake
+    let Some(fp) = key_fingerprint(&key) else {
+        return Answer::Refused(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID));
+    };
     // the row's body is none: one sent is read (so the connection stays framed) and ignored
     if let Err(r) = read_body(s, &head, MAX_BODY_BYTES).await {
         return Answer::Refused(r);
@@ -1725,7 +1811,7 @@ async fn remove_route<S: AsyncRead + Unpin>(
             reconcile_after_append(p);
             Answer::Json(200, body)
         }
-        Err(code) => Answer::Refused(Refusal::problem(code)),
+        Err(code) => Answer::Refused(store_refusal(code, &fp)),
     }
 }
 
@@ -2006,12 +2092,15 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
     };
     // S2.2 task 5d-b-3: the provider to drain is the session up on the instance of an active installation that is its
     // instance's current one (the supervisor admits only the release the instance's active link names, the current
-    // installation's), or any session up from its own release
-    let current = current_installation(records.iter().map(|(_, r)| r), latest.instance.as_str())
-        .map(|(current, _)| current)
-        == Some(a.id);
-    let drains =
-        latest.state == InstallationState::Active && (running || (up.is_some() && current));
+    // installation's). The SEAM-17 owner's view-only ruling (16 November 2026): the removal of an installation that is
+    // not current is journal-only, with no drain operation and no teardown handed to the provider set, even when its
+    // digest equals the running release's (a reinstall from the same release): that session is the current one's
+    let current = provider_run::selection(
+        records.iter().map(|(_, r)| r),
+        latest.instance.as_str(),
+        a.id,
+    ) == provider_run::Selection::Current;
+    let drains = latest.state == InstallationState::Active && current && up.is_some();
     if pending || !removable {
         tracing::info!(
             f.installation_id = %a.id.to_text(),
@@ -2114,6 +2203,7 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
         f.generation = latest.generation,
         f.prior_state = latest.state.name(),
         f.teardown = a.teardown.name(),
+        current,
         drains,
         "plugin installation removed; its release files are kept, reclaim pending"
     );
@@ -2183,6 +2273,10 @@ async fn revoke_route<S: AsyncRead + Unpin>(
         Ok(k) => k,
         Err(r) => return Answer::Refused(r),
     };
+    // SEAM-20 INV-ERR-13: the key's fingerprint, the reconcile identity of an unknown outcome, taken at intake
+    let Some(fp) = key_fingerprint(&key) else {
+        return Answer::Refused(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID));
+    };
     // the create's and the update's bounded body reader
     let body = match read_body(s, &head, MAX_BODY_BYTES).await {
         Ok(b) => b,
@@ -2223,7 +2317,7 @@ async fn revoke_route<S: AsyncRead + Unpin>(
             Answer::Located(202, body, location)
         }
         Ok(Revoked::Replay(body)) => Answer::Replayed(202, body),
-        Err(code) => Answer::Refused(Refusal::problem(code)),
+        Err(code) => Answer::Refused(store_refusal(code, &fp)),
     }
 }
 
