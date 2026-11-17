@@ -381,6 +381,9 @@ struct MembershipValues {
     /// [`MEMBERSHIP_LEASE_RENEW_KEY`]: the renewal interval in ms (default 5 000).
     #[serde(default = "lease_renew_ms_default")]
     lease_renew_ms: u32,
+    /// [`MEMBERSHIP_RELEASE_AFTER_KEY`]: T, the silence after which a member is released, in ms (default 600 000).
+    #[serde(default = "release_after_ms_default")]
+    release_after_ms: u64,
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -389,8 +392,14 @@ impl Default for MembershipValues {
         Self {
             lease_ttl_ms: lease_ttl_ms_default(),
             lease_renew_ms: lease_renew_ms_default(),
+            release_after_ms: release_after_ms_default(),
         }
     }
+}
+
+#[cfg(feature = "bed-config-source")]
+fn release_after_ms_default() -> u64 {
+    crate::exec::membership::DEFAULT_RELEASE_AFTER_MS
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -411,6 +420,11 @@ pub(crate) const MEMBERSHIP_LEASE_TTL_KEY: &str = "membership.lease_ttl_ms";
 /// The key path of the writer lease's renewal interval (S6.23 C1). Refused at load unless 1 <= renew < TTL / 2.
 #[cfg(feature = "bed-config-source")]
 pub(crate) const MEMBERSHIP_LEASE_RENEW_KEY: &str = "membership.lease_renew_ms";
+
+/// The key path of T, the release observer's silence bound (S6.23 M6a, R2 q136). Refused at load below 60 000 ms, and
+/// unless above the lease's self-fence bound (TTL - 1 s) plus a 10 s clock margin (SEAM-11 co-owner condition B2).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const MEMBERSHIP_RELEASE_AFTER_KEY: &str = "membership.release_after_ms";
 
 /// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
 #[cfg(feature = "data-path")]
@@ -1825,6 +1839,9 @@ pub(crate) struct StorageConfig {
     /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events ([`ONE_SYNC_AUDIT_RESERVE_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) one_sync_audit_reserve_events: u64,
+    /// S6.23 M6a: T in ms ([`MEMBERSHIP_RELEASE_AFTER_KEY`]).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) membership_release_after_ms: u64,
     /// S6.23 C1: the writer lease's TTL in ms ([`MEMBERSHIP_LEASE_TTL_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) membership_lease_ttl_ms: u32,
@@ -2347,6 +2364,13 @@ fn parse_inner(
                 return Err(field(MEMBERSHIP_LEASE_RENEW_KEY, rule));
             }
         }
+        // S6.23 M6a (R2, B2): T at least 60 s and above the lease's self-fence bound plus the margin, never clamped
+        if let Err(rule) = crate::exec::membership::check_release_after(
+            v.membership.release_after_ms,
+            v.membership.lease_ttl_ms,
+        ) {
+            return Err(field(MEMBERSHIP_RELEASE_AFTER_KEY, rule));
+        }
     }
     // SEAM-14 INV-AUZ-62: (S4.2) refused at start when it does not spell one ProviderRef, never read as "no provider"
     #[cfg(feature = "provider-cp-018")]
@@ -2504,6 +2528,8 @@ fn parse_inner(
         catalog,
         #[cfg(feature = "bed-config-source")]
         one_sync_audit_reserve_events: v.one_sync_audit_reserve_events,
+        #[cfg(feature = "bed-config-source")]
+        membership_release_after_ms: v.membership.release_after_ms,
         #[cfg(feature = "bed-config-source")]
         membership_lease_ttl_ms: v.membership.lease_ttl_ms,
         #[cfg(feature = "bed-config-source")]
