@@ -1194,6 +1194,36 @@
           }
         }
       },
+      "NodeAccelerators": {
+        "type": "object",
+        "description": "GET /v1/system/nodes/{node_id}/accelerators (SEAM-17 §3.12 node routes, self only; §3.20 node /accelerators; S4.13 slice 1, owner rulings R32 and R32a; view v1): nv-stx-mgmt-api `accelerators::NodeAccelerators`. state observed: report is the SEAM-10 §3.12 capability report (schemas/ffi/capability-report.v1.schema.json) storage holds from CP-015's activation, checked by the agent, and engines one row per engine it names. state absent: engines and counters are the word absent and report is null; an engine or counter is never shown as 0 when not observed. counters are absent in this slice. Display only. A response view: clients ignore members they do not know",
+        "required": ["schema", "node_id", "state", "engines", "counters", "report"],
+        "properties": {
+          "schema": { "type": "string", "enum": ["nv-stx.mgmt.node-accelerators/1"] },
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["observed", "absent"] },
+          "engines": {
+            "oneOf": [
+              { "type": "string", "enum": ["absent"] },
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["device", "kind", "observed", "effective"],
+                  "properties": {
+                    "device": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "observed": { "type": "string" },
+                    "effective": { "type": "string" }
+                  }
+                }
+              }
+            ]
+          },
+          "counters": { "type": "string", "enum": ["absent"] },
+          "report": { "type": ["object", "null"] }
+        }
+      },
       "NodeInventory": {
         "type": "object",
         "description": "GET /v1/system/nodes/{node_id}/inventory (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.5 NodeInventoryReport, view v1, owner ruling G2-R2): nv-stx-mgmt-api `inventory::NodeInventoryView`, mapped from a report the topology crate built and validated. Exactly one of dpu (bluefield) and host_class (generic-host) is non-null. report_seq and memory_bytes are decimal strings. content_digest is sha256:<64 lowercase hex> of the report's canonical body. A response view: clients ignore members they do not know",

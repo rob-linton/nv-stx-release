@@ -1016,6 +1016,12 @@ pub(crate) async fn product_prestart(
                 }
                 let e = e.with_bench(bench);
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
+                // S4.13 slice 1 (R32a rule 1): the accelerator capability answer, decided once here, before the
+                // supervisor channel is served; a CapabilityQuery is answered from it and never re-runs discovery
+                let capability = crate::capability::at_activation(
+                    service.issuer.node,
+                    crate::node_mode::at_start().mode,
+                );
                 crate::scc_metadata::start(
                     &authority,
                     &start.catalog,
@@ -1029,6 +1035,7 @@ pub(crate) async fn product_prestart(
                         .bootstrap
                         .as_ref()
                         .map(crate::product_start::Checked::digest),
+                    capability,
                     // (S4.18 B3a) a dev-gate build serves CP-005's repository read through this exec server, deciding
                     // with the configured CP-018 release only (none admitted: a namespace selecting it is refused)
                     |h| {

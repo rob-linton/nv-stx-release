@@ -28,6 +28,8 @@ use crate::mgmt::local;
 // S1.6 part 3: POST /v1/system/config/apply and what GET /v1/system/config and its export show after it
 mod config_apply;
 
+/// S4.13 slice 1: the node accelerators route over a stand-in storage SCC role (owner rulings R32, R32a).
+mod accelerators;
 /// S1.18 step 6: the cluster session check of `agent.mgmt.cluster` against a stand-in storage SCC role.
 mod cluster;
 /// S1.6 task 5: the node diagnostics, the facts the other routes report in one bounded list (SEAM-17 §3.12).
@@ -1006,6 +1008,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/system/logs",
         "GET /v1/system/metrics",
         "GET /v1/system/nodes/{node_id}",
+        "GET /v1/system/nodes/{node_id}/accelerators",
         "GET /v1/system/nodes/{node_id}/capabilities",
         "GET /v1/system/nodes/{node_id}/inventory",
         "GET /v1/system/nodes/{node_id}/platform-baseline",

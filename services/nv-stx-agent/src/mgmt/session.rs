@@ -852,6 +852,10 @@ async fn route<S: AsyncRead + Unpin>(
         "system.nodes.reservations.get" => node_reservations(&params, row.roles, &session, host),
         // G2-R1..R3: the startup inventory report (SEAM-11 §3.5), self only, for node.admin only
         "system.nodes.inventory.get" => node_inventory(&params, row.roles, &session, host),
+        // S4.13 slice 1 (R32/R32a): storage's held accelerator capability facts, self only, for node.admin only
+        "system.nodes.accelerators.get" => {
+            node_accelerators(&params, row.roles, &session, host).await
+        }
         // S1.6 task 5: storage's read-only discovery pass over the SCC, self only, for node.admin only
         "system.nodes.storage_discoveries.get" => {
             node_storage_discoveries(&params, row.roles, &session, host).await
@@ -1186,6 +1190,22 @@ fn node_inventory(
         Some(view) => json_200(&view),
         None => Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
     }
+}
+
+/// `GET /v1/system/nodes/{node_id}/accelerators` (SEAM-17 §3.12, §3.20; S4.13 slice 1; owner rulings R32 and R32a):
+/// the guards first (this node's own ID, else the concealed 404; node.admin, else 403), then one capability query to
+/// storage (`super::accelerators`). Display only. No entity tag.
+async fn node_accelerators(
+    params: &[(&str, &str)],
+    roles: &[&str],
+    v: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    let own = match own_node(params, roles, v, host) {
+        Ok(own) => own,
+        Err(a) => return a,
+    };
+    super::accelerators::get(host.accelerators.clone(), own).await
 }
 
 /// `GET /v1/system/nodes/{node_id}/storage-discoveries` (SEAM-17 §3.12 node routes, §3.21.1 `StorageDiscoveryReport`;
