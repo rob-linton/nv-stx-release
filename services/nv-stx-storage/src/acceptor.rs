@@ -3752,9 +3752,10 @@ fn meta_call(
         | MetaRequest::ListUploads(b)
         | MetaRequest::ListParts(b)
         // S4.20 slice 1: only with bit 14 negotiated and required (validate_meta_envelope)
-        | MetaRequest::AppendMeterCheckpoint(b) => b,
+        | MetaRequest::AppendMeterCheckpoint(b)
+        | MetaRequest::ReadClusterMembership(b) => b,
     };
-    // only 1, 4, 7, 8, 10, 11, 12 and 13 pass validate_meta_envelope, so the conversion cannot fail; never an `as` cast
+    // only 1, 4, 7, 8, 10, 11, 12, 13 and 14 pass validate_meta_envelope, so the conversion cannot fail; never an `as` cast
     // (L1)
     let method = u16::try_from(env.method).map_err(|_| {
         (
@@ -3825,6 +3826,8 @@ fn meta_encode(outcome: Result<(u32, Zeroizing<Vec<u8>>), MetaRefusal>) -> Zeroi
                             .into(),
                     ),
                 ),
+                // S6.23 M5a (bed only): the stored ClusterMembership value, empty for no record; no feature bit
+                meta::method::READ_CLUSTER_MEMBERSHIP => (Body::ClusterMembership(bytes), None),
                 _ => (
                     Body::PolicyStateAnswer(bytes),
                     Some(FeatureSet::EMPTY.with(Feature::META_POLICY_STATE).into()),
@@ -5222,6 +5225,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn s623_m5a_the_membership_read_is_served_unscoped_and_an_empty_answer_is_no_record() {
+        use proto::response_envelope::Body;
+        let read = |scoped: bool| {
+            let mut e = envelope(meta::method::READ_CLUSTER_MEMBERSHIP, Vec::new());
+            e.body = Some(proto::envelope::Body::ReadClusterMembership(vec![0x22; 2]));
+            if !scoped {
+                e.scope = None;
+            }
+            e
+        };
+        // PRESERVE: no scope reaches the host; its bytes (and its empty answer: no record) come back in the member
+        for want in [&b"members"[..], &b""[..]] {
+            let host = Recorder::ok(want);
+            let r = decode(&meta_response(
+                &host,
+                Ok(read(false)),
+                negotiated(),
+                node(0x4C),
+            ));
+            assert_eq!(r.status, RpcStatus::Ok.to_wire());
+            assert!(
+                matches!(r.body.as_ref(), Some(Body::ClusterMembership(b)) if b.as_slice() == want),
+                "{:?}",
+                r.body
+            );
+            assert_eq!(host.calls(), 1);
+        }
+        // DENY: a scoped membership read is refused before the host is called
+        let host = Recorder::ok(b"members");
+        let r = decode(&meta_response(
+            &host,
+            Ok(read(true)),
+            negotiated(),
+            node(0x4C),
+        ));
+        assert_ne!(r.status, RpcStatus::Ok.to_wire());
+        assert!(r.body.is_none());
+        assert_eq!(host.calls(), 0);
+    }
+
     /// S4.7 (SEAM-08 §3.3, shape (B)): storage holds each META answer to its kind's frame bound before it sends it, as
     /// the lb holds it on receive. ALLOW: a `PolicyStateAnswer` of the 87,903-byte worst case and one whose response
     /// is exactly 128 KiB; another kind at 64 KiB. DENY: a `PolicyStateAnswer` response of 128 KiB + 1, and another
@@ -5295,9 +5339,10 @@ mod tests {
             RpcStatus::RequiredFeatureUnknown,
             "ERR_UNSUPPORTED",
         );
-        // DENY: C2 methods the skeleton does not carry (2, 5 reserved, 14; 10 is ListObjects since XO ruling R1, 11
-        // ListBuckets since bucket ops PR2a, 12 and 13 the pilot multipart listings) are 8
-        for m in [2, 5, 14] {
+        // DENY: C2 methods the skeleton does not carry (2, 5 reserved, 15; 10 is ListObjects since XO ruling R1, 11
+        // ListBuckets since bucket ops PR2a, 12 and 13 the pilot multipart listings, 14 S6.23 M5a's
+        // ReadClusterMembership) are 8
+        for m in [2, 5, 15] {
             refused(
                 &ask(Ok(envelope(m, b"r".to_vec())), negotiated()),
                 RpcStatus::MethodUnsupported,

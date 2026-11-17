@@ -113,25 +113,38 @@ fn s625_writer_lock_acquire_on_more_than_one_node_keeps_one_sync() {
         )));
         ack
     };
+    // S6.23 M3: the drain set is every other node with a row, read from the rows, never holders[]
+    let row = |n: u8| nv_stx_metadata::records::node_window::NodeWindow {
+        node: vec![n; 16],
+        s: 1,
+        mark: 1,
+        buckets: Vec::new(),
+        epoch: 1,
+        seen: 0,
+        features: 0,
+    };
     for n in [2u8, 3, 64] {
         assert!(cluster_window(true, usize::from(n)));
         let ack = windowed();
-        let holders: Vec<_> = (1..=n).map(node).collect();
-        let (own, others) =
-            lock_window(node(1), &holders).expect("a lock change drains the others");
+        let rows: Vec<_> = (1..=n).map(row).collect();
+        let (own, others) = lock_window(node(1), &rows);
         assert_eq!(own, node(1));
         assert_eq!(others, (2..=n).map(node).collect::<Vec<_>>());
         assert!(
             ack.admit(bucket(1), b"k").is_some(),
-            "{n} holders: one-sync kept"
+            "{n} rows: one-sync kept"
         );
     }
-    // DENY (review HIGH-1): the drain set is the node's identity against the holders, never its window, so a node
-    // with no window of its own (two-sync at its start, or one-sync off) still drains the others
-    let (own, others) =
-        lock_window(node(1), &[node(1), node(2)]).expect("no window still drains the others");
+    // DENY (review HIGH-1): the drain set is the node's identity against the rows, never its window, so a node with no
+    // window of its own (two-sync at its start, or one-sync off) still drains the others
+    let (own, others) = lock_window(node(1), &[row(1), row(2)]);
     assert_eq!((own, others), (node(1), vec![node(2)]));
-    assert!(lock_window(node(1), &[node(1)]).is_none(), "only this node");
+    // a node outside any holders[] (a joiner) with a row is drained; only this node's row: no other
+    assert_eq!(lock_window(node(1), &[row(9)]).1, vec![node(9)]);
+    assert!(
+        lock_window(node(1), &[row(1)]).1.is_empty(),
+        "only this node"
+    );
 }
 
 /// q90 Q3 (XO ruling under the operator's standing order, 10 November 2026; amends S6.19's multi-node fallback): with
@@ -152,29 +165,30 @@ fn q90_a_multi_node_bed_keeps_one_sync_under_the_window() {
 }
 
 /// q90 (nv-stx8's finding, 10 November 2026). DENY: a node whose own PUTs all take two-sync still starts its window on
-/// a multi-node bed, so its reads and DeleteBucket wait on the other nodes' answered, unpublished PUTs and never pass
-/// them. The cases are the start's automatic fallback (versioning unread within the PD timeout, writer-lock acquire)
-/// and one-sync off (a reader-only BenchAck). ALLOW: one storage node needs no window. Red with the old start
-/// condition (`object_meta() && !two_sync_everywhere()`), and red without `reader_only` (no BenchAck, no barrier).
+/// a bed, so its reads and DeleteBucket wait on the other nodes' answered, unpublished PUTs and never pass them. The
+/// cases are the start's automatic fallback (versioning unread within the PD timeout, writer-lock acquire) and one-sync
+/// off (a reader-only BenchAck). S6.23 M1 (universal participation): on every bed, whatever `holders[]` counts, ONE
+/// node included (another may join at any time); a product start (no bed) gets no reader-only BenchAck. Red with the
+/// old start condition (`object_meta() && !two_sync_everywhere()`), red without `reader_only` (no BenchAck, no
+/// barrier), and red with the single-node exemption (`holders > 1`) put back.
 // a bed's rule (the window and the multi-node writer-lock fallback are bed-only)
 #[cfg(feature = "bed-config-source")]
 #[test]
 fn q90_a_two_sync_node_of_a_multi_node_bed_still_waits_on_the_others() {
     let fallback = object_meta_gate(None, true).expect("on");
     fallback.two_sync_process("test: versioning unread within the PD timeout");
-    // one-sync off: the start's gate gives no BenchAck; a multi-node bed gets a reader-only one (review HIGH)
+    // one-sync off: the start's gate gives no BenchAck; a bed gets a reader-only one (review HIGH; S6.23 M1: any count)
     assert!(object_meta_gate(None, false).is_none());
-    let off = reader_only(None, 2).expect("a reader-only BenchAck on a multi-node bed");
-    assert!(reader_only(None, 1).is_none());
+    let off = reader_only(None, true).expect("a reader-only BenchAck on a bed");
+    assert!(reader_only(None, false).is_none(), "a product start");
     assert!(Arc::ptr_eq(
-        &reader_only(Some(Arc::clone(&fallback)), 2).unwrap(),
+        &reader_only(Some(Arc::clone(&fallback)), true).unwrap(),
         &fallback
     ));
     for ack in [&*fallback, &*off] {
-        for holders in [2, 3, 16] {
-            assert!(starts_window(ack, holders));
+        for holders in [0, 1, 2, 3, 16] {
+            assert!(starts_window(ack, holders), "{holders} holders");
         }
-        assert!(!starts_window(ack, 1));
     }
     // its own row never lists a bucket and nothing is answered early: neither node takes a place
     assert!(fallback.admit(bucket(1), b"k").is_none());
