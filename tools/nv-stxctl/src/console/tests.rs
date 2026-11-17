@@ -1341,6 +1341,7 @@ mod devices_list;
 mod grant_writes;
 mod groups;
 mod import;
+mod import_dir;
 mod jobs;
 mod operations;
 mod profiles;

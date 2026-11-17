@@ -1527,6 +1527,19 @@ pub(crate) const COMMANDS: &[Command] = &[
         "Uploads a .nvx package into the console's package cache.",
     ),
     console(
+        "console.packages.import-dir",
+        &["console", "packages", "import-dir"],
+        &[
+            C("POST /v1/system/plugin-packages/uploads"),
+            C("PUT /v1/system/plugin-packages/uploads/{upload_id}/chunks/{offset}"),
+            C("POST /v1/system/plugin-packages/uploads/{upload_id}/complete"),
+            C("GET /v1/system/plugin-packages/uploads/{upload_id}"),
+        ],
+        &[Arg::pos("path")],
+        "Stages a profile bundle directory into the console's package cache: its pinned .nvx files, then the profile; \
+         installs nothing.",
+    ),
+    console(
         "console.packages.cache",
         &["console", "packages", "cache"],
         &[C("GET /v1/system/package-cache")],
