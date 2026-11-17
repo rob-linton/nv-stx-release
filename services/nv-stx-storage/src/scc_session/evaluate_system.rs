@@ -144,8 +144,9 @@ pub(crate) fn decide<D: SessionResolveDeps>(
     decide_on(rq, &facts, now.as_ref(), deps.system_root())
 }
 
-/// The decision on what was read (module docs, "Decision"); pure.
-fn decide_on(
+/// The decision on what was read (module docs, "Decision"); pure. (S4.2-B) Also the tenant limits write's: CP-019
+/// hands it the System facts it read and locked inside the write's own transaction (`scc_metadata::limits`).
+pub(crate) fn decide_on(
     rq: &SystemEvaluateRequest,
     facts: &SystemAuthzFacts,
     now: Option<&wire::ServedTime>,

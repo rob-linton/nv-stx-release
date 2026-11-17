@@ -75,20 +75,23 @@ fn s419b_the_allowlist_names_the_three_limits_operations_for_cp023_only() {
         provider: "cp-005".into(),
         release_digest: [0xc2; 32],
     };
+    // (S4.2-B) the tenant's change joins the rows: it is served now, for a super administrator (CP-019 decides it)
     for op in [
         OP_TENANT_LIMITS_GET,
         OP_NAMESPACE_LIMITS_GET,
         OP_NAMESPACE_LIMITS_UPDATE,
         OP_NAMESPACE_USAGE_GET,
         OP_TENANT_USAGE_GET,
+        OP_TENANT_LIMITS_UPDATE,
     ] {
         assert!(allowed(&cp, op), "{op}");
         assert!(!allowed(&other, op), "{op}");
         assert!(!allowed(&Origin::Host, op), "{op}");
     }
+    assert_eq!(OP_TENANT_LIMITS_UPDATE, "metadata.tenant_limits.update");
     for op in [
         "metadata.tenant_usage.update",
-        "metadata.tenant_limits.update",
+        "metadata.tenant_limits.update.x",
         "metadata.namespace_limits.update.x",
         "metadata.bucket_limits.update",
     ] {
@@ -363,4 +366,331 @@ fn s419c_a_tenants_usage_sums_its_namespaces_and_never_skips_one() {
         ),
         (7, 3, 0, 0)
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S4.2-B (WP-D3-02 task 5): the tenant limits change, a super administrator's only (SEAM-21 INV-ADM-19). Security-relevant:
+// each refusal is paired with the allowed case on the same fixture.
+
+const TENANT: [u8; 16] = [0x61; 16];
+
+/// A tenant limits change as CP-023 sends it: `[tenant]`, If-Match 0, the PATCH JSON, fields 4, 9 and 14 filled, the
+/// principal a system-home one.
+fn tenant_update_request() -> DispatchRequest {
+    let mut r = update_request();
+    r.operation = OP_TENANT_LIMITS_UPDATE.into();
+    r.target_chain.truncate(1);
+    if let Some(p) = r.principal.as_mut() {
+        p.home_tenant_id = Vec::new();
+    }
+    r
+}
+
+/// ALLOW: CP-023's tenant change is admitted with its tenant, If-Match, caller and patch (no role: CP-019 locks the
+/// System bindings and SEAM-14 decides). DENY before any grant: a `[tenant, namespace]` chain, no field 4, 9 or 14, no
+/// If-Match, a body the admission codec refuses.
+#[test]
+fn s42b_a_tenant_change_is_checked_before_any_grant() {
+    let i = tenant_update_input(&tenant_update_request()).unwrap();
+    assert_eq!(i.tenant.as_bytes(), &TENANT);
+    assert_eq!((i.if_match, i.caller.principal_state_generation), (0, 3));
+    type Mutation = fn(&mut DispatchRequest);
+    let malformed: [(&str, Mutation); 4] = [
+        ("namespace chain", |r| {
+            r.target_chain.push(sref(ScopeKind::Namespace, 0x81));
+        }),
+        ("no principal", |r| r.principal = None),
+        ("no idempotency", |r| r.idempotency = None),
+        ("no principal state generation", |r| {
+            r.principal_state_generation = 0;
+        }),
+    ];
+    for (why, f) in malformed {
+        let mut r = tenant_update_request();
+        f(&mut r);
+        assert_eq!(
+            tenant_update_input(&r).err(),
+            Some(err::ERR_MALFORMED_MESSAGE),
+            "{why}"
+        );
+    }
+    let mut r = tenant_update_request();
+    r.if_match = None;
+    assert_eq!(
+        tenant_update_input(&r).err(),
+        Some(err::ERR_PRECONDITION_REQUIRED)
+    );
+    let mut r = tenant_update_request();
+    r.body = b"{}".to_vec();
+    assert_eq!(
+        tenant_update_input(&r).err(),
+        Some(nv_stx_errors::adm::ADM_LIMIT_ENCODING_INVALID)
+    );
+}
+
+/// A System `0x06` row as `facts` plants it: (binding ID, subject principal, role, state).
+type PlantedBinding = ([u8; 16], [u8; 16], [u8; 16], i32);
+
+fn facts(
+    principal: Option<(Vec<u8>, u64)>,
+    bindings: &[PlantedBinding],
+) -> nv_stx_cp_019_tikv_metadata::system_authz::SystemAuthzFacts {
+    use nv_stx_metadata::authority::Versioned;
+    use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
+    use nv_stx_metadata::records::role_binding::{
+        BindingScope, BindingScopeKind, RoleBinding, binding_subject::Subject,
+    };
+    nv_stx_cp_019_tikv_metadata::system_authz::SystemAuthzFacts {
+        principal: principal.map(|(home, generation)| Versioned {
+            record: PrincipalRecord {
+                principal_id: PRINCIPAL.to_vec(),
+                kind: 1,
+                home_tenant_id: home,
+                state: PRINCIPAL_ACTIVE,
+                state_generation: generation,
+            },
+            revision: 1,
+        }),
+        bindings: bindings
+            .iter()
+            .map(|(id, who, role, state)| Versioned {
+                record: RoleBinding {
+                    binding_id: id.to_vec(),
+                    subject: Some(Subject::PrincipalId(who.to_vec())),
+                    role_id: role.to_vec(),
+                    scope: Some(BindingScope {
+                        kind: BindingScopeKind::System as i32,
+                        ..Default::default()
+                    }),
+                    generation: 1,
+                    state: *state,
+                    ..Default::default()
+                },
+                revision: 1,
+            })
+            .collect(),
+        snapshot_ts: 7,
+        digest: [0; 32],
+    }
+}
+
+/// The tenant write's SEAM-14 decision, exactly as `tenant_limits_update` builds it: `internal.auz.evaluate`'s
+/// `decide_on` over CP-019's locked facts, then [`super_admin_answer`].
+fn decide(
+    f: &nv_stx_cp_019_tikv_metadata::system_authz::SystemAuthzFacts,
+    root: bool,
+) -> Result<(), ErrorCode> {
+    let rq = nv_stx_auth::authz_evaluate::SystemEvaluateRequest {
+        request_id: RID,
+        principal: nv_stx_types::id::PrincipalId::from_bytes(PRINCIPAL).unwrap(),
+        principal_state_generation: nv_stx_types::generation::PrincipalStateGeneration::new(3)
+            .unwrap(),
+        action: nv_stx_auth::catalogue::ACTION_TENANT_LIMITS_UPDATE
+            .parse()
+            .unwrap(),
+        cluster: nv_stx_types::id::ClusterId::from_bytes([0x0c; 16]).unwrap(),
+    };
+    let root = root.then(|| nv_stx_types::id::PrincipalId::from_bytes(PRINCIPAL).unwrap());
+    super_admin_answer(crate::scc_session::evaluate_system::decide_on(
+        &rq, f, None, root,
+    ))
+}
+
+/// ALLOW: an Active system-home principal at its session's generation with an Active System `system.super-admin`
+/// binding. DENY on the same fixture: a tenant-home principal (the tenant root: no system-home `0x04`), the same binding
+/// Revoked, a `system.infrastructure-admin` binding only, another principal's super-admin binding, the system root with
+/// no binding (its implicit role does not hold the action) are `AUZ_DENIED`; a principal moved since its session is
+/// `AUZ_TOKEN_INVALID`.
+#[test]
+fn s42b_only_a_super_admin_is_allowed_by_the_system_decision() {
+    use nv_stx_auth::catalogue::{ROLE_SYSTEM_INFRASTRUCTURE_ADMIN, ROLE_SYSTEM_SUPER_ADMIN};
+    use nv_stx_errors::auz;
+    const ACTIVE: i32 = 1;
+    const REVOKED: i32 = 2;
+    let me = PRINCIPAL;
+    let b = [0xb1; 16];
+    let sys = Some((Vec::new(), 3));
+    assert_eq!(
+        decide(
+            &facts(sys.clone(), &[(b, me, ROLE_SYSTEM_SUPER_ADMIN, ACTIVE)]),
+            false
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        decide(
+            &facts(None, &[(b, me, ROLE_SYSTEM_SUPER_ADMIN, ACTIVE)]),
+            false
+        ),
+        Err(auz::AUZ_DENIED),
+        "a tenant-home principal (the tenant root) has no system-home 0x04"
+    );
+    assert_eq!(
+        decide(
+            &facts(
+                Some((TENANT.to_vec(), 3)),
+                &[(b, me, ROLE_SYSTEM_SUPER_ADMIN, ACTIVE)]
+            ),
+            false
+        ),
+        Err(auz::AUZ_DENIED),
+        "a 0x04 naming a home tenant is outside the System target"
+    );
+    assert_eq!(
+        decide(
+            &facts(sys.clone(), &[(b, me, ROLE_SYSTEM_SUPER_ADMIN, REVOKED)]),
+            false
+        ),
+        Err(auz::AUZ_DENIED)
+    );
+    assert_eq!(
+        decide(
+            &facts(
+                sys.clone(),
+                &[(b, me, ROLE_SYSTEM_INFRASTRUCTURE_ADMIN, ACTIVE)]
+            ),
+            false
+        ),
+        Err(auz::AUZ_DENIED)
+    );
+    assert_eq!(
+        decide(
+            &facts(
+                sys.clone(),
+                &[(b, [0x6b; 16], ROLE_SYSTEM_SUPER_ADMIN, ACTIVE)]
+            ),
+            false
+        ),
+        Err(auz::AUZ_DENIED)
+    );
+    assert_eq!(decide(&facts(sys, &[]), true), Err(auz::AUZ_DENIED));
+    assert_eq!(
+        decide(
+            &facts(
+                Some((Vec::new(), 4)),
+                &[(b, me, ROLE_SYSTEM_SUPER_ADMIN, ACTIVE)]
+            ),
+            false
+        ),
+        Err(auz::AUZ_TOKEN_INVALID)
+    );
+}
+
+fn tenant_event() -> TenantLimitsEvent {
+    TenantLimitsEvent {
+        event_id: [0xae; 16],
+        node: [0x1e; 16],
+        boot_epoch: 2,
+        tenant: nv_stx_types::id::TenantId::from_bytes(TENANT).unwrap(),
+        actor: PRINCIPAL,
+        request_id: RID,
+        occurred_unix_ns: 1_800_000_000_000_000_000,
+        idempotency_digest: Some([0xa7; 32]),
+    }
+}
+
+/// The T2 event CP-019 appends: `mgt.tenant.limits_updated` (0x00070017), accepted by the SEAM-18 codec, action 100,
+/// in this tenant's T2 stream (partition 0), the target the tenant, the generations in field 16, no details.
+#[test]
+fn s42b_the_t2_event_is_this_tenants_limits_event() {
+    let ev = tenant_event().event(0, 1);
+    let bytes = nv_stx_telemetry::audit::encode(&ev).unwrap();
+    let d = nv_stx_telemetry::audit::decode(&bytes).unwrap();
+    assert_eq!(d.kind().to_string(), "mgt.tenant.limits_updated");
+    assert_eq!(
+        d.event().kind_code,
+        nv_stx_telemetry::audit::kinds::MGT_TENANT_LIMITS_UPDATED
+    );
+    let e = d.event();
+    assert_eq!(e.action, 100);
+    let stream = e.stream.as_ref().unwrap();
+    assert_eq!(
+        stream.stream_kind,
+        nv_stx_telemetry::audit::proto::StreamKind::T2 as i32
+    );
+    assert_eq!(stream.partition, [0, 0]);
+    let scope = stream.scope.as_ref().unwrap();
+    assert_eq!(scope.tenant_id, TENANT);
+    assert!(scope.namespace_id.is_empty());
+    let r = e.revisions.as_ref().unwrap();
+    assert_eq!((r.old_revision, r.new_revision), (0, 1));
+    assert!(e.details.is_none());
+    let (draft, id) = tenant_event().draft(0, 1).unwrap();
+    assert_eq!((draft.len(), id), (bytes.len(), [0xae; 16]));
+}
+
+/// The 2xx of a committed tenant change: the generation and a T2 head AuditRef CP-023's `check_tenant_route_audit`
+/// accepts for this tenant only (DENY: another tenant; the namespace route's T1 check refuses its tier); a replay
+/// answers byte-identical bytes; a refusal is its problem document with no AuditRef.
+#[test]
+fn s42b_the_2xx_carries_this_tenants_t2_audit_ref() {
+    let w = TenantLimitsWritten {
+        generation: 2,
+        audit_seq: 5,
+        audit_event_id: [0xae; 16],
+        replayed: false,
+    };
+    let commit = nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap();
+    let t = nv_stx_types::id::TenantId::from_bytes(TENANT).unwrap();
+    let r = tenant_limits_answer(Ok(w), t, &RID, commit);
+    assert_eq!((r.status, r.etag_revision), (200, Some(2)));
+    assert_eq!(dispatch::check_tenant_route_audit(&r, &TENANT), Ok(()));
+    assert_eq!(
+        dispatch::check_tenant_route_audit(&r, &[0x62; 16]),
+        Err(dispatch::AuditRefusal::Scope)
+    );
+    assert_eq!(
+        dispatch::check_route_audit(&r, &TENANT, &[0x81; 16]),
+        Err(dispatch::AuditRefusal::Tier)
+    );
+    let replay = tenant_limits_answer(
+        Ok(TenantLimitsWritten {
+            replayed: true,
+            ..w
+        }),
+        t,
+        &RID,
+        commit,
+    );
+    assert_eq!(
+        (replay.body, replay.audit_ref),
+        (r.body.clone(), r.audit_ref.clone())
+    );
+    let refused = tenant_limits_answer(
+        Err(nv_stx_errors::NvStxError::builder(nv_stx_errors::auz::AUZ_DENIED).build()),
+        t,
+        &RID,
+        commit,
+    );
+    assert_eq!(refused.status, 403);
+    assert!(refused.audit_ref.is_empty());
+    // the namespace route's 2xx never passes the tenant route's check
+    let ns = limits_answer(
+        Ok(NamespaceLimitsWritten {
+            generation: 3,
+            audit: nv_stx_metadata::authority::OutboxPosition {
+                partition: 0,
+                commit_order: 9,
+            },
+            audit_event_id: [0xae; 16],
+            replayed: false,
+        }),
+        event().scope,
+        &RID,
+        commit,
+    );
+    assert_eq!(
+        dispatch::check_tenant_route_audit(&ns, &TENANT),
+        Err(dispatch::AuditRefusal::Tier)
+    );
+}
+
+/// The tenant route's constants are the registry's.
+#[test]
+fn s42b_tenant_limits_operation_and_action_are_the_registrys() {
+    let row = nv_stx_mgmt_api::generated::routes::ROUTES
+        .iter()
+        .find(|r| r.operation.0 == TENANT_LIMITS_OPERATION)
+        .unwrap();
+    assert_eq!(row.audit_code.map(u32::from), Some(TENANT_LIMITS_ACTION));
 }

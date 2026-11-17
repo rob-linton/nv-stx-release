@@ -114,7 +114,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             dispatch::OPERATION_REPOSITORY_GET,
         ),
         // WP-D3-19 task 2 (XO ruling R, 14 November 2026): the tenant and namespace limits reads and the namespace
-        // change; a tenant's change is not served (no transactional tenant audit stream yet)
+        // change; (S4.2-B) and a tenant's change, a super administrator's only (CP-019 decides it on the locked
+        // System bindings), with its T2 audit event
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::OP_TENANT_LIMITS_UPDATE,
+        ),
         (
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
@@ -1558,6 +1564,8 @@ impl MetadataHandler for ProductHandler {
                 self.limits_get(&id, request)
             }
             limits::OP_NAMESPACE_LIMITS_UPDATE => self.limits_update(&id, request),
+            // (S4.2-B) admitted for CP-023 only (`allowed`); the super administrator is CP-019's in-transaction decision
+            limits::OP_TENANT_LIMITS_UPDATE => self.tenant_limits_update(&id, request),
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
             limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
             // S5.8 slice 1 part E: admitted for CP-023 only (`allowed`, then the kernel's mint)
