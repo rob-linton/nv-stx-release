@@ -16,6 +16,14 @@
 //! Usage: `bed-audit-read --pd <host:port> --ca <pem> --cert <pem> --key <pem> --tenant <id> --namespace <id>
 //! [--partition N]`, the IDs in their canonical text form (as the bed seed record holds them). One JSON line per partition with rows, then a summary line. Exit 0: every batch verified and
 //! signed; 1: a verification failure or an unsigned batch; 3: the read was refused; 2: usage.
+//!
+//! S6.23 M6b-1: `bed-audit-read --pd .. --ca .. --cert .. --key .. --infrastructure [--kind NAME]` lists the
+//! infrastructure T2 stream (partition 0; [`bed_audit::read_infra`], every event from seq 1 to the head at one
+//! snapshot), each event decoded by SEAM-18's `audit::decode`: one JSON line per event (`seq`, `kind`, and for
+//! `top.membership.changed` `member`, `released_by`, `cluster_epoch`, `status`, `pending_buckets`, `late_published`,
+//! `dropped`, `release_tso`), only kind NAME with `--kind`, then `{"audit": "infrastructure", "events": n}`. The stream
+//! has no sealer yet (OD-TEL-24): nothing is verified. Exit 0: every event decoded; 1: an event did not decode; 3: the
+//! read was refused.
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
@@ -37,7 +45,7 @@ use nv_stx_telemetry::audit::batch::{
     source_range, verify_chain,
 };
 use nv_stx_types::NamespaceScope;
-use nv_stx_types::id::{NamespaceId, TenantId};
+use nv_stx_types::id::{NamespaceId, NodeId, TenantId};
 use serde_json::json;
 
 fn sha(b: &[u8]) -> [u8; 32] {
@@ -47,11 +55,21 @@ fn sha(b: &[u8]) -> [u8; 32] {
     out
 }
 
+/// What to read: a namespace's sealed T1 stream, or (S6.23 M6b-1) the infrastructure T2 stream.
+enum Mode {
+    T1 {
+        ns: NamespaceScope,
+        partition: Option<u16>,
+    },
+    Infrastructure {
+        kind: Option<String>,
+    },
+}
+
 struct Args {
     pd: String,
     tls: MetaTls,
-    ns: NamespaceScope,
-    partition: Option<u16>,
+    mode: Mode,
 }
 
 fn args() -> Result<Args, String> {
@@ -61,6 +79,34 @@ fn args() -> Result<Args, String> {
         v.get(i + 1).cloned()
     };
     let need = |flag: &str| get(flag).ok_or_else(|| format!("{flag} is required"));
+    let tls = MetaTls {
+        ca: MetaCaBundle::from_meta_plane_pem(PathBuf::from(need("--ca")?)),
+        cert: PathBuf::from(need("--cert")?),
+        key: PathBuf::from(need("--key")?),
+    };
+    if v.iter().any(|a| a == "--infrastructure") {
+        if ["--tenant", "--namespace", "--partition"]
+            .iter()
+            .any(|f| v.iter().any(|a| a == f))
+        {
+            return Err("--infrastructure takes no --tenant, --namespace or --partition".into());
+        }
+        let kind = get("--kind");
+        if kind
+            .as_deref()
+            .is_some_and(|k| k.is_empty() || k.starts_with("--"))
+        {
+            return Err("--kind names an audit kind, such as top.membership.changed".into());
+        }
+        return Ok(Args {
+            pd: need("--pd")?,
+            tls,
+            mode: Mode::Infrastructure { kind },
+        });
+    }
+    if v.iter().any(|a| a == "--kind") {
+        return Err("--kind is for --infrastructure".into());
+    }
     let tenant = TenantId::parse_text(&need("--tenant")?)
         .map_err(|_| "--tenant must be a TenantId in its canonical text form")?;
     let namespace = NamespaceId::parse_text(&need("--namespace")?)
@@ -76,14 +122,93 @@ fn args() -> Result<Args, String> {
     };
     Ok(Args {
         pd: need("--pd")?,
-        tls: MetaTls {
-            ca: MetaCaBundle::from_meta_plane_pem(PathBuf::from(need("--ca")?)),
-            cert: PathBuf::from(need("--cert")?),
-            key: PathBuf::from(need("--key")?),
+        tls,
+        mode: Mode::T1 {
+            ns: NamespaceScope { tenant, namespace },
+            partition,
         },
-        ns: NamespaceScope { tenant, namespace },
-        partition,
     })
+}
+
+/// A 16-byte node ID in its canonical text form (hex when it is not a valid `NodeId`).
+fn node_text(b: &[u8]) -> String {
+    <[u8; 16]>::try_from(b)
+        .ok()
+        .and_then(|a| NodeId::from_bytes(a).ok())
+        .map_or_else(|| hex(b), |n| n.to_text())
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// One infrastructure event's line (S6.23 M6b-1), or `None` when `--kind` filters it out; `Err` when it does not decode.
+fn infra_line(
+    seq: u64,
+    bytes: &[u8],
+    kind: Option<&str>,
+) -> Result<Option<serde_json::Value>, String> {
+    use nv_stx_telemetry::audit::proto::{TopMembershipStatus, audit_details::Details};
+    let d = nv_stx_telemetry::audit::decode(bytes).map_err(|e| e.reason().to_owned())?;
+    let ev = d.event();
+    let name = nv_stx_telemetry::audit::kinds::lookup(ev.kind_code).map_or_else(
+        || format!("unknown({})", ev.kind_code),
+        |k| k.name.to_owned(),
+    );
+    if kind.is_some_and(|k| k != name) {
+        return Ok(None);
+    }
+    let mut out = json!({"seq": seq, "kind": name});
+    if let Some(Details::TopMembershipChanged(m)) =
+        ev.details.as_ref().and_then(|d| d.details.as_ref())
+    {
+        let status = match TopMembershipStatus::try_from(m.status) {
+            Ok(TopMembershipStatus::Provisional) => "PROVISIONAL",
+            Ok(TopMembershipStatus::Final) => "FINAL",
+            _ => "unknown",
+        };
+        out["member"] = json!(node_text(&m.member));
+        out["released_by"] = json!(node_text(&m.released_by));
+        out["cluster_epoch"] = json!(m.cluster_epoch);
+        out["status"] = json!(status);
+        out["pending_buckets"] = json!(m.pending_buckets);
+        out["late_published"] = json!(m.late_published);
+        out["dropped"] = json!(m.dropped);
+        out["release_tso"] = json!(m.release_tso);
+    }
+    Ok(Some(out))
+}
+
+/// S6.23 M6b-1: the infrastructure stream's lines and whether every event decoded.
+async fn run_infra(
+    auth: &TikvAuthority,
+    kind: Option<&str>,
+) -> Result<(Vec<serde_json::Value>, bool), String> {
+    let mut snap = auth
+        .snapshot()
+        .await
+        .map_err(|e| format!("snapshot: {}", e.code()))?;
+    let rows = bed_audit::read_infra(&mut snap, 0)
+        .await
+        .map_err(|e| format!("infrastructure stream: {}", e.code()))?;
+    let (mut lines, mut ok, mut n) = (Vec::new(), true, 0u64);
+    for (seq, bytes) in &rows {
+        match infra_line(*seq, bytes, kind) {
+            Ok(Some(l)) => {
+                n += 1;
+                lines.push(l);
+            }
+            Ok(None) => {}
+            Err(why) => {
+                ok = false;
+                lines.push(
+                    json!({"seq": seq, "verdict": "fail", "reason": format!("decode {why}")}),
+                );
+            }
+        }
+    }
+    lines.push(json!({"audit": "infrastructure", "events": n}));
+    Ok((lines, ok))
 }
 
 /// The signature check of one batch (module doc): `Ok(true)` verified, `Ok(false)` unsigned, `Err` the reason.
@@ -223,17 +348,19 @@ async fn run(a: &Args) -> Result<(Vec<serde_json::Value>, bool), String> {
     let auth = TikvAuthority::connect(vec![a.pd.clone()], &link, Duration::from_secs(10), 1)
         .await
         .map_err(|e| format!("cannot reach the store through PD: {}", e.code()))?;
+    let (ns, partition) = match &a.mode {
+        Mode::Infrastructure { kind } => return run_infra(&auth, kind.as_deref()).await,
+        Mode::T1 { ns, partition } => (ns, *partition),
+    };
     // one snapshot for every partition: the whole report is at one timestamp
     let mut snap = auth
         .snapshot()
         .await
         .map_err(|e| format!("snapshot: {}", e.code()))?;
-    let parts: Vec<u16> = a
-        .partition
-        .map_or_else(|| (0..OUTBOX_PARTITIONS).collect(), |p| vec![p]);
+    let parts: Vec<u16> = partition.map_or_else(|| (0..OUTBOX_PARTITIONS).collect(), |p| vec![p]);
     let (mut lines, mut all_ok) = (Vec::new(), true);
     for p in parts {
-        let s = bed_audit::read_t1(&mut snap, &a.ns, p)
+        let s = bed_audit::read_t1(&mut snap, ns, p)
             .await
             .map_err(|e| format!("partition {p}: {}", e.code()))?;
         if s.batches.is_empty() && s.events.is_empty() {
@@ -253,7 +380,7 @@ fn main() -> ExitCode {
             let _ = writeln!(
                 std::io::stderr(),
                 "bed-audit-read: {e}\nusage: bed-audit-read --pd <host:port> --ca <pem> --cert <pem> --key <pem> \
-                 --tenant <id> --namespace <id> [--partition N]"
+                 (--tenant <id> --namespace <id> [--partition N] | --infrastructure [--kind NAME])"
             );
             return ExitCode::from(2);
         }
@@ -283,11 +410,14 @@ fn main() -> ExitCode {
             for l in &lines {
                 let _ = writeln!(out, "{l}");
             }
-            let _ = writeln!(
-                out,
-                "{}",
-                json!({"audit": if ok { "verified" } else { "not-verified" }, "partitions": lines.len()})
-            );
+            // the infrastructure listing ends with its own summary line (it verifies nothing: no sealer yet)
+            if matches!(a.mode, Mode::T1 { .. }) {
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    json!({"audit": if ok { "verified" } else { "not-verified" }, "partitions": lines.len()})
+                );
+            }
             if ok {
                 ExitCode::SUCCESS
             } else {

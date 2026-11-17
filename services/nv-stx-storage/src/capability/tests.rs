@@ -1,0 +1,314 @@
+//! S4.13 slice 2: storage's half of the shim admission (R34 (3); R-S413-2b conditions 2, 4, 6, 7, 8): the agent's
+//! admitted-native document read from the file system, trusted, matched to the configuration and handed to CP-015's
+//! `discovery::admitted_artifact`. Nothing is loaded: [`source`] stops at the discovery source, and the shim bytes are
+//! arbitrary. The producer half over a real signed `.nvx` is CP-015's `tests/admitted_artifact.rs`.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)] // test module; SEAM-01 §3.11
+
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use aws_lc_rs::digest::{SHA256, digest};
+use nv_stx_config::admitted_native::{
+    AdmittedNative, FILE_NAME, NativeShim, SHIM_LIBRARY, SHIM_NAME, Sha256Text, Signature,
+};
+use nv_stx_cp_015_nvidia_transport::discovery::{DEFAULT_DEVICES, NodeMode, SignatureState};
+use nv_stx_net::proc_ids::{ProcIdsError, ProcessIds};
+use nv_stx_types::ArtifactDigest;
+
+use super::{Held, at_activation, document_trusted, source};
+
+const SHIM: &[u8] = b"shim bytes (a test payload, never loaded)\n";
+const SELECTED: ArtifactDigest = ArtifactDigest([0x5e; 32]);
+const GENERATION: u64 = 4;
+
+fn sha(b: &[u8]) -> [u8; 32] {
+    digest(&SHA256, b).as_ref().try_into().unwrap()
+}
+
+struct Bed {
+    dir: PathBuf,
+}
+
+impl Drop for Bed {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Bed {
+    /// A scratch tree: `<dir>/nvidia-shim/r1/lib/libnvstx_nvidia_shim.so.1` (0644) and the role directory `<dir>/role`.
+    fn new(tag: &str) -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nvstx-s413-storage-{}-{}-{tag}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("role")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let so = dir.join(SHIM_NAME).join("r1").join(SHIM_LIBRARY);
+        std::fs::create_dir_all(so.parent().unwrap()).unwrap();
+        std::fs::write(&so, SHIM).unwrap();
+        std::fs::set_permissions(&so, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Self { dir }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.dir.join(SHIM_NAME)
+    }
+
+    fn so(&self) -> PathBuf {
+        self.root().join("r1").join(SHIM_LIBRARY)
+    }
+
+    fn doc_path(&self) -> PathBuf {
+        self.dir.join("role").join(FILE_NAME)
+    }
+
+    fn doc(&self, signature: Signature) -> AdmittedNative {
+        AdmittedNative::new(
+            Sha256Text(SELECTED.0),
+            GENERATION,
+            NativeShim {
+                path: self.so().to_str().unwrap().to_owned(),
+                sha256: Sha256Text(sha(SHIM)),
+                signature,
+                vendor_pins_digest: Sha256Text([0x77; 32]),
+            },
+        )
+    }
+
+    /// Writes `bytes` as the document with permission bits `mode`.
+    fn write(&self, bytes: &[u8], mode: u32) {
+        let p = self.doc_path();
+        let _ = std::fs::remove_file(&p);
+        std::fs::write(&p, bytes).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The ids of a storage process that does not own the document (the agent wrote it).
+    fn ids(&self) -> Result<ProcessIds, ProcIdsError> {
+        let owner = std::fs::metadata(self.doc_path())
+            .map(|m| m.uid())
+            .unwrap_or(0);
+        Ok(ProcessIds {
+            euid: owner.wrapping_add(1),
+            overflow: owner.wrapping_add(2),
+        })
+    }
+
+    fn source(&self, mode: NodeMode) -> Result<SignatureState, &'static str> {
+        source(
+            SELECTED,
+            GENERATION,
+            Some(&self.doc_path()),
+            self.ids(),
+            mode,
+            &self.root(),
+        )
+        .map(|s| {
+            assert_eq!(s.devices, DEFAULT_DEVICES.map(String::from).to_vec());
+            s.artifact.signature
+        })
+    }
+}
+
+/// ALLOW (R34 (3)): the agent's document for the selected release and this generation, 0440 and not storage's own,
+/// gives a signed shim's discovery source in production, at the document's path and digest (single source).
+#[test]
+fn s413_a_trusted_document_for_this_launch_admits_a_signed_shim() {
+    let b = Bed::new("signed");
+    b.write(&b.doc(Signature::Signed).encode().unwrap(), 0o440);
+    assert_eq!(b.source(NodeMode::Production), Ok(SignatureState::Signed));
+    let src = source(
+        SELECTED,
+        GENERATION,
+        Some(&b.doc_path()),
+        b.ids(),
+        NodeMode::Production,
+        &b.root(),
+    )
+    .unwrap();
+    assert_eq!(src.artifact.path, b.so());
+    assert_eq!(src.artifact.sha256, sha(SHIM));
+    assert_eq!(src.artifact.vendor_pins_digest, [0x77; 32]);
+}
+
+/// ALLOW and DENY (R-S413-2b conditions 2, 7): an unsigned development shim only in development mode.
+#[test]
+fn s413_an_unsigned_shim_only_in_development_mode() {
+    let b = Bed::new("unsigned");
+    b.write(
+        &b.doc(Signature::UnsignedDevelopment).encode().unwrap(),
+        0o440,
+    );
+    assert_eq!(
+        b.source(NodeMode::Development),
+        Ok(SignatureState::UnsignedDevelopment)
+    );
+    assert_eq!(
+        b.source(NodeMode::Production),
+        Err("unsigned_in_production")
+    );
+    // an unknown signature value is a malformed document (closed set), never a default
+    let text = String::from_utf8(b.doc(Signature::Signed).encode().unwrap()).unwrap();
+    b.write(text.replace("\"signed\"", "\"trusted\"").as_bytes(), 0o440);
+    assert_eq!(b.source(NodeMode::Development), Err("document_malformed"));
+}
+
+/// DENY (R-S413-2b condition 6): a group- or world-writable document (0666, 0460, 0442), one owned by storage's own
+/// uid, one owned by the overflow uid and any document while storage's own uid is unmapped are refused; PRESERVE
+/// 0440, 0400 and 0444 are trusted.
+#[test]
+fn s413_an_untrusted_document_admits_nothing() {
+    let b = Bed::new("trust");
+    let bytes = b.doc(Signature::Signed).encode().unwrap();
+    for mode in [0o666, 0o460, 0o442] {
+        b.write(&bytes, mode);
+        assert_eq!(
+            b.source(NodeMode::Production),
+            Err("document_group_or_world_writable"),
+            "{mode:o}"
+        );
+    }
+    for mode in [0o440, 0o400, 0o444] {
+        b.write(&bytes, mode);
+        assert!(b.source(NodeMode::Production).is_ok(), "{mode:o}");
+    }
+    let ids = |euid, overflow| ProcessIds { euid, overflow };
+    assert_eq!(document_trusted(0o440, 7, ids(8, 65534)), Ok(()));
+    assert_eq!(
+        document_trusted(0o440, 7, ids(7, 65534)),
+        Err("document_owned_by_storage")
+    );
+    assert_eq!(
+        document_trusted(0o440, 65534, ids(8, 65534)),
+        Err("document_owner_unmapped")
+    );
+    assert_eq!(
+        document_trusted(0o440, 7, ids(65534, 65534)),
+        Err("document_owner_unprovable_unmapped_process")
+    );
+    // through the file: the process owns the document it is about to trust
+    b.write(&bytes, 0o440);
+    let owner = std::fs::metadata(b.doc_path()).unwrap().uid();
+    assert_eq!(
+        source(
+            SELECTED,
+            GENERATION,
+            Some(&b.doc_path()),
+            Ok(ids(owner, owner.wrapping_add(1))),
+            NodeMode::Production,
+            &b.root(),
+        )
+        .err(),
+        Some("document_owned_by_storage")
+    );
+    assert_eq!(
+        source(
+            SELECTED,
+            GENERATION,
+            Some(&b.doc_path()),
+            Err(ProcIdsError::StatusUnreadable),
+            NodeMode::Production,
+            &b.root(),
+        )
+        .err(),
+        Some("process_ids_unreadable")
+    );
+}
+
+/// DENY (R34 (3); R-S413-2b condition 8): no path, a missing, malformed or symlinked document, another release's
+/// document and another configuration generation's are refused; nothing falls back to a default path.
+#[test]
+fn s413_a_missing_mismatched_or_malformed_document_admits_nothing() {
+    let b = Bed::new("mismatch");
+    let at = |doc: Option<&Path>, selected, generation| {
+        source(
+            selected,
+            generation,
+            doc,
+            b.ids(),
+            NodeMode::Production,
+            &b.root(),
+        )
+        .err()
+    };
+    assert_eq!(
+        at(None, SELECTED, GENERATION),
+        Some("document_path_unknown")
+    );
+    assert_eq!(
+        at(Some(&b.doc_path()), SELECTED, GENERATION),
+        Some("document_missing")
+    );
+    b.write(b"{\"schema\":", 0o440);
+    assert_eq!(
+        at(Some(&b.doc_path()), SELECTED, GENERATION),
+        Some("document_malformed")
+    );
+    b.write(&b.doc(Signature::Signed).encode().unwrap(), 0o440);
+    assert_eq!(
+        at(Some(&b.doc_path()), ArtifactDigest([0x5f; 32]), GENERATION),
+        Some("document_selects_another_release")
+    );
+    assert_eq!(
+        at(Some(&b.doc_path()), SELECTED, GENERATION + 1),
+        Some("document_for_another_config_generation")
+    );
+    assert_eq!(at(Some(&b.doc_path()), SELECTED, GENERATION), None);
+    // a symlink in place of the document is never followed
+    let link = b.dir.join("role").join("link.json");
+    std::os::unix::fs::symlink(b.doc_path(), &link).unwrap();
+    assert_eq!(
+        at(Some(&link), SELECTED, GENERATION),
+        Some("document_unopenable")
+    );
+}
+
+/// DENY (R-S413-2b condition 4; R34 (3)): a tampered library is refused before anything is loaded, and a document
+/// naming a library outside the shim root is refused.
+#[test]
+fn s413_a_tampered_or_escaping_shim_admits_nothing() {
+    let b = Bed::new("tamper");
+    b.write(&b.doc(Signature::Signed).encode().unwrap(), 0o440);
+    std::fs::write(b.so(), b"other bytes").unwrap();
+    assert_eq!(b.source(NodeMode::Production), Err("digest_mismatch"));
+    std::fs::write(b.so(), SHIM).unwrap();
+    assert!(b.source(NodeMode::Production).is_ok());
+    let outside = b.dir.join("elsewhere").join("r1").join(SHIM_LIBRARY);
+    std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    std::fs::write(&outside, SHIM).unwrap();
+    let mut d = b.doc(Signature::Signed);
+    d.native_shim.path = outside.to_str().unwrap().to_owned();
+    b.write(&d.encode().unwrap(), 0o440);
+    assert_eq!(b.source(NodeMode::Production), Err("escape"));
+}
+
+/// DENY end to end (R34 tests, R32a rule 2): a configuration that selects a shim with no admitted-native document
+/// beside it holds Unavailable (no answer: 503 at the agent), never absent; PRESERVE with no selector it is the
+/// definite absent answer and the document is never read (a malformed one is ignored).
+#[test]
+fn s413_a_selector_without_a_document_is_unavailable_not_absent() {
+    let b = Bed::new("activation");
+    let node = nv_stx_types::id::NodeId::from_bytes([7; 16]).unwrap();
+    let mut cfg = crate::config::tests::valid_config("s413-selector");
+    cfg.shim_release = Some(SELECTED);
+    cfg.generation = GENERATION;
+    cfg.admitted_native = Some(b.doc_path());
+    let held = at_activation(node, nv_stx_config::devmode::NodeMode::Production, &cfg);
+    assert_eq!(*held, Held::Unavailable);
+    assert!(held.answer().is_none(), "no answer: the agent answers 503");
+    // no selector: absent, whatever lies beside the configuration
+    b.write(b"not a document", 0o666);
+    cfg.shim_release = None;
+    let held = at_activation(node, nv_stx_config::devmode::NodeMode::Production, &cfg);
+    assert!(matches!(*held, Held::Absent { .. }), "{held:?}");
+}

@@ -14,7 +14,8 @@
 //! GF(2^8)/0x11D, `OD-PF-14 provisional`: generic-host only, written and read only with the key on, replaceable at M2.
 //!
 //! S4.12b A1: a body of several stripes within one page (at most `max_inline_records` records, so 64 MiB at k = 4 and
-//! 4 MiB records) is coded as several stripes, each its own descriptor, `0x25` row, parity and `group_sha256`
+//! 4 MiB records) is coded as several stripes, each its own descriptor, `0x25` row, parity and `group_sha256` (zero
+//! for a raw stripe, R-F)
 //! ([`ec_limits`]' even cut, [`EcRows::stripes`]). S4.12b A2: so is a body over one page (the stream lane, published in
 //! chunks of 16 records): each stripe's rows commit in the transaction of the chunk that holds its last data record.
 //!

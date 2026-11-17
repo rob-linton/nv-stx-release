@@ -16,7 +16,8 @@ nv-stx-format = { workspace = true }
 # WP-D0-16 P5-3c: `local_ipc::seqpacket`, the SOCK_SEQPACKET control-session socket (safe wrappers only; no `unsafe`).
 rustix = { workspace = true, features = ["net"] }
 # SEAM-09 0.14 §3.4, INV-TR-45 (SEAM-01 CT-WS-66, 0.69): `mint::mint`, `verify::seal_record` and
-# `TypedBuf::set_written` take `&nv_stx_buffer_seal::BufferSeal`. Only this crate and nv-stx-kernel-buffers may declare
+# `TypedBuf::set_written` take `&nv_stx_buffer_seal::BufferSeal`; `device::DeviceWindow::sealed` names it only to seal
+# that trait (S4.13 slice 4). Only this crate and nv-stx-kernel-buffers may declare
 # nv-stx-buffer-seal (dependency-policy.toml [first-party.confined]); this crate never re-exports it or `issue`. The seal
 # replaces the former Cargo feature `mint`, which feature unification gave to every crate in a graph with the kernel.
 nv-stx-buffer-seal = { workspace = true }

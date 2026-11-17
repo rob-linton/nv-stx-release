@@ -1,0 +1,32 @@
+# a raw domain's 4+2 descriptor with a zero group_sha256 (R-F: a raw stripe of several)
+# expect: ok
+4E 56 53 54 58 53 54 52                            # magic
+01 00 04 02 01 80 01 00                            # version 1, k 4, m 2, coding_scheme 0x8001, coding_matrix_version 1
+A1 A1 A1 A1 A1 A1 A1 A1 A1 A1 A1 A1 A1 A1 A1 A1    # stripe_id
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # tenant_id
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # namespace_id
+33 33 33 33 33 33 33 33 33 33 33 33 33 33 33 33    # security_domain_id
+01 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00    # stripe_generation 1, topology_generation 7, stripe_data_length 10, fragment_length 3
+0A 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00    #   (cont.)
+06 00 00 00 00 00 00 00                            # member_count 6, reserved 0
+B0 B0 B0 B0 B0 B0 B0 B0 B0 B0 B0 B0 B0 B0 B0 B0    # member 0: record 0xB0.., group_offset 0, span 3
+00 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00    #   (cont.)
+B1 B1 B1 B1 B1 B1 B1 B1 B1 B1 B1 B1 B1 B1 B1 B1    # member 1: record 0xB1.., group_offset 3, span 3
+03 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00    #   (cont.)
+B2 B2 B2 B2 B2 B2 B2 B2 B2 B2 B2 B2 B2 B2 B2 B2    # member 2: record 0xB2.., group_offset 6, span 3
+06 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00    #   (cont.)
+B3 B3 B3 B3 B3 B3 B3 B3 B3 B3 B3 B3 B3 B3 B3 B3    # member 3: record 0xB3.., group_offset 9, span 1
+09 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00    #   (cont.)
+B4 B4 B4 B4 B4 B4 B4 B4 B4 B4 B4 B4 B4 B4 B4 B4    # member 4: record 0xB4.., group_offset 12, span 3
+0C 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00    #   (cont.)
+B5 B5 B5 B5 B5 B5 B5 B5 B5 B5 B5 B5 B5 B5 B5 B5    # member 5: record 0xB5.., group_offset 15, span 3
+0F 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00    #   (cont.)
+00 00 00 00 00 10 00 00                            # fragment 0: crc32c 0x00001000
+01 00 00 00 01 10 00 00                            # fragment 1: crc32c 0x00001001
+02 00 00 00 02 10 00 00                            # fragment 2: crc32c 0x00001002
+03 00 00 00 03 10 00 00                            # fragment 3: crc32c 0x00001003
+04 00 00 00 04 10 00 00                            # fragment 4: crc32c 0x00001004
+05 00 00 00 05 10 00 00                            # fragment 5: crc32c 0x00001005
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # group_sha256 (zero: no group digest)
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+B2 2A 8E 99                                        # crc32c over every preceding byte
