@@ -117,10 +117,6 @@ allowed-literals = [
   { literal = "kms-custody-tpm-bootstrap", packages = ["nv-stx-kms-core", "nv-stx-kms-proto"], reason = "the custody profile id of CustodyProfile::HardwareSealedBootstrap (SEAM-22 §3.25; SEAM-02 ProfileRef): KMS custody, not attestation" },
   { literal = "provider-attest-tpm", packages = ["nv-stx-verifier"], reason = "the verifier's cfg(feature) link of the TPM provider (SEAM-16 §3.19.6 item 5)" },
   { literal = "redfish", packages = ["nv-stx-platform"], reason = "SEAM-26 §3.11 api.kind wire value; a BMC management API, not an attestation name (ApiKind::BmcRest's serde rename)" },
-  { literal = "nvi-11-redfish", packages = ["nv-stx-config"], reason = "S4.28 R2: the BMC inventory adapter's instance in the closed hostable list and entrypoint table (SEAM-19 §3.2; SEAM-26 §3.14): a platform integration name, not attestation" },
-  { literal = "nv-stx-nvi-11-redfish", packages = ["nv-stx-config"], reason = "S4.28 R2: that adapter's entrypoint below releases/<d>/bin/ (the interim entrypoint table)" },
-  { literal = "nvstx-nvi11redfish", packages = ["nv-stx-config"], reason = "S4.28 R2: that adapter's SEAM-19 §3.2 account (bootstrap::INTERIM_NVI11_ACCOUNT), read by the agent supervisor's peer uid check" },
-  { literal = "providers/nvi-11-redfish/nvpv.sock", packages = ["nv-stx-config"], reason = "S4.28 R2: that adapter's nvpv/1 socket (bootstrap::INTERIM_NVI11_SOCKET; SEAM-12 0x0062), which the agent dials" },
   { literal = "bmc-redfish", packages = ["nv-stx-types"], reason = "the SEAM-26 §3.6 selector ABNF's `rec/bmc-redfish` recovery-path name (schemas/formats/nvp/resource-id.v1.abnf), matched by the selector grammar: a platform resource ID, not attestation" },
 ]
 

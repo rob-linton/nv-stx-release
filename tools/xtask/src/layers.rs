@@ -6445,13 +6445,6 @@ pub const ALLOWED_LITERALS_CEILING: &[(&str, &[&str])] = &[
     // The `api.kind` wire value of `ApiKind::BmcRest` (SEAM-26 section 3.11): a BMC management API, not an attestation
     // name (XO ruling (A) on #1570, 10 November 2026)
     ("redfish", &["nv-stx-platform"]),
-    // S4.28 R2 (operator q147 option A): the BMC inventory adapter's instance, entrypoint, §3.2 account and nvpv socket
-    // in the closed hosting tables (SEAM-19 §3.2, §3.9; SEAM-26 §3.14): a platform integration's names, not attestation
-    // (OWED: an XO ruling like (A) on #1570)
-    ("nvi-11-redfish", &["nv-stx-config"]),
-    ("nv-stx-nvi-11-redfish", &["nv-stx-config"]),
-    ("nvstx-nvi11redfish", &["nv-stx-config"]),
-    ("providers/nvi-11-redfish/nvpv.sock", &["nv-stx-config"]),
 ];
 /// The package-name prefix of every attestation provider (plan-check M2): a package carrying it must be a member.
 const ATTEST_PREFIX: &str = "nv-stx-attest-";
@@ -12991,19 +12984,6 @@ mod tests {
     }
 
     /// The INV-WS-62 scan of a synthetic workspace under the committed tables; the temporary directories are removed.
-    /// S4.28 R2: an nv-stx-config whose product code holds the BMC inventory adapter's four hosting-table names, the
-    /// one product site of each of their `allowed-literals` entries.
-    fn hosting_config(tag: &str) -> Pkg {
-        src_pkg(
-            "nv-stx-config",
-            tag,
-            &[(
-                "src/bootstrap.rs",
-                "pub const E: (&str, &str) = (\"nvi-11-redfish\", \"nv-stx-nvi-11-redfish\");\npub const A: &str = \"nvstx-nvi11redfish\";\npub const S: &str = \"providers/nvi-11-redfish/nvpv.sock\";\n",
-            )],
-        )
-    }
-
     fn scan62(pkgs: Vec<Pkg>) -> AttestationScan {
         let dirs: Vec<std::path::PathBuf> = pkgs.iter().map(|p| p.dir.clone()).collect();
         let scan = attestation_scan(&ws(pkgs), &layers());
@@ -13513,8 +13493,6 @@ mod tests {
                 "pub enum ApiKind {\n    Rest,\n    #[serde(rename = \"redfish\")]\n    BmcRest,\n}\n",
             )],
         );
-        // S4.28 R2: the BMC inventory adapter's hosting-table names, in their one listed package
-        let config = hosting_config("p-config");
         let tool_src = "fn tpm_probe() -> &'static str { \"tpm2-quote\" }\n";
         let outside = [
             src_pkg("xtask", "p-xtask", &[("src/main.rs", tool_src)]),
@@ -13536,7 +13514,6 @@ mod tests {
         ];
         let mut pkgs = vec![
             member, identity, kms_core, kms_proto, verifier, topology, format, types, platform,
-            config,
         ];
         pkgs.extend(outside);
         let scan = scan62(pkgs);
@@ -13550,7 +13527,6 @@ mod tests {
             "nv-stx-verifier",
             "nv-stx-topology",
             "nv-stx-platform",
-            "nv-stx-config",
         ] {
             assert!(scan.scope.contains(p), "{p}");
         }
@@ -13696,7 +13672,7 @@ mod tests {
         // the baked lists are the ones the contract registers (SEAM-01 §3.3 and INV-WS-62)
         assert_eq!(BANNED_WORDS_FLOOR.len(), 11);
         assert_eq!(BANNED_PREFIXES_FLOOR, ["tpm"]);
-        assert_eq!(ALLOWED_LITERALS_CEILING.len(), 10);
+        assert_eq!(ALLOWED_LITERALS_CEILING.len(), 6);
         assert_eq!(ATTESTATION_LINKER, "nv-stx-verifier");
     }
 
@@ -13759,7 +13735,6 @@ mod tests {
         };
         let product = "#[cfg(feature = \"provider-attest-tpm\")]\nfn f() {}\nfn main() {}\n";
         let f = run(vec![
-            hosting_config("s-config13761"),
             identity("s-identity", "nv-stx-identity"),
             kms(),
             types(),
@@ -13767,27 +13742,8 @@ mod tests {
             verifier(product),
         ]);
         assert!(f.ok(), "{f:?}");
-        // DENY (S4.28 R2): the BMC adapter's names are allowed in nv-stx-config only; in nv-stx-agent they are refused
-        let f = run(vec![
-            hosting_config("s-config-agent"),
-            identity("s-identity-agent", "nv-stx-identity"),
-            kms(),
-            types(),
-            platform(),
-            verifier(product),
-            src_pkg(
-                "nv-stx-agent",
-                "s-agent-nvi11",
-                &[(
-                    "src/lib.rs",
-                    "pub const A: &str = \"nvstx-nvi11redfish\";\n",
-                )],
-            ),
-        ]);
-        assert!(f.has("INV-WS-62: (d) nv-stx-agent: src/lib.rs"), "{f:?}");
         let in_test = "fn main() {}\n#[cfg(test)]\nmod tests {\n    #[cfg(feature = \"provider-attest-tpm\")]\n    fn f() {}\n}\n";
         let f = run(vec![
-            hosting_config("s-config13770"),
             identity("s-identity2", "nv-stx-identity"),
             kms(),
             types(),
@@ -13800,7 +13756,6 @@ mod tests {
         );
         assert_eq!(f.errors.len(), 1, "{f:?}");
         let f = run(vec![
-            hosting_config("s-config13782"),
             identity("s-agent", "nv-stx-agent"),
             kms(),
             types(),
@@ -13817,7 +13772,6 @@ mod tests {
         // DENY: the SEAM-26 selector name is allowed in nv-stx-types only; in another core package it is refused, and
         // the entry, with no site left in its own package, is stale
         let f = run(vec![
-            hosting_config("s-config13798"),
             identity("s-identity3", "nv-stx-identity"),
             kms(),
             src_pkg(
@@ -13840,7 +13794,6 @@ mod tests {
         // present (the entry satisfied), the same literal in another core package is still refused, and so is the
         // `Redfish` identifier, in nv-stx-platform itself too (the allowance covers the literal, never an identifier)
         let f = run(vec![
-            hosting_config("s-config13820"),
             identity("s-identity4", "nv-stx-identity"),
             kms(),
             types(),
@@ -13867,7 +13820,6 @@ mod tests {
             "{f:?}"
         );
         let f = run(vec![
-            hosting_config("s-config13846"),
             identity("s-identity5", "nv-stx-identity"),
             kms(),
             types(),
@@ -14234,7 +14186,7 @@ mod tests {
             .iter()
             .map(|a| a.literal.clone())
             .collect();
-        assert_eq!(listed.len(), 10, "the committed allowlist");
+        assert_eq!(listed.len(), 6, "the committed allowlist");
         assert_eq!(scan.literals_matched, listed);
         for c in ["nv_stx_attest_tpm", "nv_stx_attest_bf3"] {
             assert!(
