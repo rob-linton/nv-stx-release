@@ -744,3 +744,55 @@ fn s45_5_a_relocation_goes_to_the_namespaces_other_pool_validated_by_the_kernel(
         Err(Refuser::NotPlaced)
     );
 }
+
+/// S4.4 task 5b (XO L2: a rebalance never fills another pool's repair reserve) DENY then ALLOW: pool B (100 GiB, 40 used)
+/// takes 40 GiB of pool A's data (80 %, its high-water line) but not one byte more, though its usable bytes would hold
+/// 60 GiB; and only pool A, past high-water, is a rebalance source.
+#[test]
+fn s44_5b_a_rebalance_destination_stops_at_its_high_water_line() {
+    let now = Instant::now();
+    let (a, _) = pool_on(0xA0, 5 * GIB);
+    let (b, _) = pool_on(0xB0, 60 * GIB);
+    // the namespace's allocation on each pool: one pool each, so two IDs (as on a node)
+    let pools: Vec<super::super::PoolData> = [(a, 0xA0u8), (b, 0xB0)]
+        .into_iter()
+        .map(|(p, id)| {
+            let mut mine = allocation(1);
+            mine.id = [id ^ 0x0F; 16];
+            super::super::PoolData {
+                id: [id; 16],
+                allocations: place_pool(&p, vec![mine], now),
+                placement: Some(p),
+            }
+        })
+        .collect();
+    let mine = (TENANT, [1; 16]);
+    let a_alloc = pools[0].allocations[0].id;
+    let b_alloc = pools[1].allocations[0].id;
+    assert_eq!(
+        relocation_target(&pools, 0, mine, 40 * GIB + 1, now),
+        Err(Refuser::Cp013(PlacementError::OverHighWater)),
+        "into B's repair reserve: refused"
+    );
+    assert_eq!(
+        rebalance_destination(&pools, a_alloc, mine, 40 * GIB + 1, now),
+        None
+    );
+    assert_eq!(relocation_target(&pools, 0, mine, 40 * GIB, now), Ok(1));
+    assert_eq!(
+        rebalance_destination(&pools, a_alloc, mine, 40 * GIB, now),
+        Some((b_alloc, [0xB0; 16]))
+    );
+    assert_eq!(rebalance_source(&pools, a_alloc, now), Some([0xA0; 16]));
+    assert_eq!(
+        rebalance_source(&pools, b_alloc, now),
+        None,
+        "B is below high-water"
+    );
+    let later = now + CAPACITY_STALE + Duration::from_secs(1);
+    assert_eq!(
+        rebalance_source(&pools, a_alloc, later),
+        None,
+        "a stale reading is no source"
+    );
+}

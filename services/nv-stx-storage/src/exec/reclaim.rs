@@ -38,8 +38,8 @@ use nv_stx_object_io::pipeline::ec::ParityCoder;
 use nv_stx_object_io::pipeline::get::scrub_stripe;
 use nv_stx_object_io::pipeline::reclaim::{
     COMPACTION_OPS, LiveLeases, OUTBOX_RETENTION_NS, OrphanClock, Orphans, RECLAIM_CONSUMER,
-    REPAIR_OPS, TRIM_BATCH, apply_compaction, apply_sweep, consume_handoffs, plan_pass_from,
-    trim_outbox,
+    REPAIR_OPS, TRIM_BATCH, apply_compaction, apply_migration, apply_sweep, consume_handoffs,
+    plan_migration, plan_pass_from, trim_outbox,
 };
 use nv_stx_object_io::pipeline::repair::{
     Marked, RepairQueue, Repaired, mark_under_protected, repair_copy, repair_member,
@@ -54,6 +54,23 @@ use super::entropy::OsEntropy;
 pub(crate) const RECLAIM_DELAY: Duration = Duration::from_secs(3_600);
 /// SEAM-05 §3.25: the reclaimer runs every 60 s.
 pub(crate) const RECLAIM_TICK: Duration = Duration::from_secs(60);
+/// S4.4 task 5b: the shortest window after a rebalance in which a pool that took part in it is no rebalance source.
+pub(crate) const REBALANCE_MIN_WINDOW: Duration = Duration::from_secs(60);
+
+/// S4.4 task 5b (WP-D3-04 task 5, rebalance): which pools a rebalance may move a namespace's data from and to, from the
+/// data path's capacity readings (serve.rs). CP-013 proposes the destination and the kernel guard validates it.
+pub(crate) trait Rebalance: Send + Sync {
+    /// The pool holding `allocation` when that pool's fresh capacity reading is past high-water: a rebalance source.
+    fn past_high_water(&self, allocation: [u8; 16]) -> Option<[u8; 16]>;
+    /// The allocation of `ns`, with its pool, that `need` bytes of `ns`'s data in `allocation` move to: another pool
+    /// that stays at or below its high-water line after the move, so a rebalance never fills its repair reserve.
+    fn destination(
+        &self,
+        allocation: [u8; 16],
+        ns: ([u8; 16], [u8; 16]),
+        need: u64,
+    ) -> Option<([u8; 16], [u8; 16])>;
+}
 /// Outbox pages one partition's consumer reads per pass (each its own transactions), so one busy partition never
 /// holds the pass; the rest is read on the next pass.
 const PAGES_PER_PASS: usize = 16;
@@ -225,6 +242,8 @@ pub(crate) struct ReclaimRun {
     pub(crate) compact_candidates: usize,
     /// S4.4 slice 1: candidates the CP-017 planner held back for the pass's segment budget or its byte rate.
     pub(crate) compact_deferred: usize,
+    /// S4.4 task 5b: live records a rebalance moved to another pool (their rows switched to the copies there).
+    pub(crate) migrated_records: usize,
     /// Outbox events the retention trim deleted.
     pub(crate) trimmed: usize,
     /// S4.12b R1a: lost erasure-coded data members (R1b: and parity members; R1c: and copies of copied records)
@@ -289,6 +308,11 @@ pub(crate) struct Reclaimer {
     /// S1.19 B5-11: the torn tails the start scans found ([`Reclaimer::note_torn`]), each waiting for a pass that holds
     /// its namespace's RECLAIM scope ([`Reclaimer::seal_torn`]).
     torn: Mutex<Vec<TornTail>>,
+    /// S4.4 task 5b: where a rebalance may move data ([`Reclaimer::set_rebalance`]); none, no rebalance.
+    rebalance: std::sync::OnceLock<Arc<dyn Rebalance>>,
+    /// S4.4 task 5b (XO L2, no ping-pong): when each pool (by pool ID) last took part in a rebalance, as its source or
+    /// its destination ([`Reclaimer::rebalance_window`]).
+    rebalanced: Mutex<HashMap<[u8; 16], Instant>>,
 }
 
 /// S1.19 B5-11 (SEAM-04 §3.19 step 3): a torn tail the start's scan found in `segment` of `allocation` at `offset`, of
@@ -365,7 +389,114 @@ impl Reclaimer {
             scrub_cursor: Mutex::new(HashMap::new()),
             scrub_mint: std::sync::OnceLock::new(),
             torn: Mutex::new(Vec::new()),
+            rebalance: std::sync::OnceLock::new(),
+            rebalanced: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// S4.4 task 5b: the data path's pools, for rebalance. Set once; whether this call set it.
+    pub(crate) fn set_rebalance(&self, rebalance: Arc<dyn Rebalance>) -> bool {
+        self.rebalance.set(rebalance).is_ok()
+    }
+
+    /// S4.4 task 5b: how long a pool that took part in a rebalance is no rebalance source: the reclamation delay, so a
+    /// moved source's old copies are reclaimed (and its reading shows the room) before it is weighed again, and at least
+    /// [`REBALANCE_MIN_WINDOW`].
+    pub(crate) fn rebalance_window(&self) -> Duration {
+        Duration::from_millis(self.delay_ms).max(REBALANCE_MIN_WINDOW)
+    }
+
+    /// S4.4 task 5b: whether `pool` took part in a rebalance within the window before `now`.
+    pub(crate) fn rebalanced_within(&self, pool: &[u8; 16], now: Instant) -> bool {
+        let window = self.rebalance_window();
+        self.rebalanced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(pool)
+            .is_some_and(|at| now.saturating_duration_since(*at) < window)
+    }
+
+    /// S4.4 task 5b: notes `pools` as having taken part in a rebalance at `now`.
+    pub(crate) fn note_rebalanced(&self, pools: &[[u8; 16]], now: Instant) {
+        let mut r = self
+            .rebalanced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for p in pools {
+            r.insert(*p, now);
+        }
+    }
+
+    /// S4.4 task 5b (WP-D3-04 task 5, rebalance; XO L2 of 17 November 2026): moves one segment of namespace `ns` off
+    /// each of its pools (`pairs`, the (READ, relocation) scope pair per pool) whose fresh reading is past high-water,
+    /// to the destination [`Rebalance::destination`] gives (CP-013's proposal, validated by the kernel: at or below its
+    /// high-water line after the move, never its repair reserve), under the destination allocation's own relocation
+    /// scope. XO L2:
+    /// - no ping-pong: a pool that took part in a rebalance, as source or destination, within
+    ///   [`Reclaimer::rebalance_window`] is no source, and a destination takes one move per pass;
+    /// - no loss window: object-io `apply_migration` reads and verifies every source first, switches the rows only after
+    ///   the copies' `fdatasync`, and never touches the source; the sweep reclaims it after the grace.
+    ///
+    /// Returns the records moved.
+    pub(crate) async fn rebalance_namespace<M: MetadataAuthority, S: EncodedStore>(
+        &self,
+        md: &M,
+        store: &S,
+        ctx: &RequestContext,
+        ns: ([u8; 16], [u8; 16]),
+        pairs: &[(StoreScope, StoreScope)],
+    ) -> usize {
+        let Some(rb) = self.rebalance.get() else {
+            return 0;
+        };
+        let deadline = || Deadline::after(Instant::now(), STEP_DEADLINE);
+        let mut moved = 0;
+        let mut used: Vec<[u8; 16]> = Vec::new();
+        for (read, _) in pairs {
+            let source = *read.allocation.as_bytes();
+            let Some(from) = rb.past_high_water(source) else {
+                continue;
+            };
+            if self.rebalanced_within(&from, Instant::now()) {
+                continue;
+            }
+            let scope = MetadataScope::for_maintenance(ctx, deadline());
+            let c = match plan_migration(md, store, &scope, read, |s| self.is_held(s)).await {
+                Ok(Some(c)) => c,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(code = %e.code(), "exec: a rebalance could not plan");
+                    continue;
+                }
+            };
+            let Some((target, to)) = rb.destination(source, ns, c.live_bytes) else {
+                tracing::info!(
+                    bytes = c.live_bytes,
+                    "exec: a pool is past high-water and no other pool of the namespace takes its segment below                      high-water; nothing is moved"
+                );
+                continue;
+            };
+            if to == from || used.contains(&to) {
+                continue;
+            }
+            // the destination allocation's own relocation scope, as the kernel minted it (RELOCATE, READ, WRITE)
+            let Some((_, write)) = pairs.iter().find(|(_, w)| {
+                *w.allocation.as_bytes() == target && w.ops.contains(COMPACTION_OPS)
+            }) else {
+                continue;
+            };
+            let scope = MetadataScope::for_maintenance(ctx, deadline());
+            match apply_migration(md, store, &scope, read, write, &c, &mut mint).await {
+                Ok(0) => {}
+                Ok(n) => {
+                    moved += n;
+                    used.push(to);
+                    self.note_rebalanced(&[from, to], Instant::now());
+                }
+                Err(e) => tracing::warn!(code = %e.code(), "exec: a segment was not rebalanced"),
+            }
+        }
+        moved
     }
 
     /// S4.12b M3: the kernel's scrub mint over this node's namespaces with pools. Set once; whether this call set it.
@@ -866,6 +997,9 @@ impl Reclaimer {
             let reads: Vec<Arc<StoreScope>> =
                 pairs.iter().map(|(r, _)| Arc::new(r.clone())).collect();
             let origin = Arc::new(ctx.clone());
+            // S4.4 task 5b: the namespace's pools, kept for the rebalance after the sweep
+            let rebalance_pairs =
+                (!scrub_only && self.rebalance.get().is_some()).then(|| pairs.clone());
             for (read, rc) in pairs {
                 let scope = MetadataScope::for_maintenance(&ctx, deadline());
                 // S4.3 slice 2: compaction only under a scope the kernel minted with the relocation ops
@@ -991,6 +1125,9 @@ impl Reclaimer {
                     }
                 }
             }
+            if let Some(pairs) = rebalance_pairs {
+                run.migrated_records += self.rebalance_namespace(md, store, &ctx, ns, &pairs).await;
+            }
         }
         if run != ReclaimRun::default() {
             tracing::info!(
@@ -998,6 +1135,7 @@ impl Reclaimer {
                 retired_rows = run.retired_rows,
                 unlinked_segments = run.unlinked_segments,
                 relocated_records = run.relocated_records,
+                migrated_records = run.migrated_records,
                 compact_candidates = run.compact_candidates,
                 compact_deferred = run.compact_deferred,
                 under_protected = run.under_protected,

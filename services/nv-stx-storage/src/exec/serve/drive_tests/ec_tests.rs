@@ -7693,3 +7693,149 @@ async fn s412_d1_a1_five_write_pools_cut_16_mib_plus_1_into_two_3_plus_2_stripes
 async fn s412_d1_a1_four_write_pools_cut_16_mib_plus_1_into_three_2_plus_2_stripes() {
     d1_multi_stripe("d1-a1-four", &[4, 5], 2, 3).await;
 }
+
+/// S4.4 task 5b: a rebalance hook whose answers the test sets: the allocations past high-water (with their pool) and
+/// each one's destination (allocation, pool).
+#[derive(Default)]
+struct SetRebalance {
+    past: std::sync::Mutex<Vec<([u8; 16], [u8; 16])>>,
+    to: std::sync::Mutex<Vec<Destination>>,
+}
+
+/// An allocation and the (allocation, pool) its data moves to.
+type Destination = ([u8; 16], ([u8; 16], [u8; 16]));
+
+impl crate::exec::reclaim::Rebalance for SetRebalance {
+    fn past_high_water(&self, allocation: [u8; 16]) -> Option<[u8; 16]> {
+        let past = self.past.lock().unwrap();
+        past.iter().find(|(a, _)| *a == allocation).map(|(_, p)| *p)
+    }
+
+    fn destination(
+        &self,
+        allocation: [u8; 16],
+        _ns: ([u8; 16], [u8; 16]),
+        _need: u64,
+    ) -> Option<([u8; 16], [u8; 16])> {
+        let to = self.to.lock().unwrap();
+        to.iter().find(|(a, _)| *a == allocation).map(|(_, d)| *d)
+    }
+}
+
+/// S4.4 task 5b (WP-D3-04 task 5, rebalance; XO L2 of 17 November 2026), on six real CP-014 pools: a plain object's
+/// records on pool 0 move to pool 1, its rows switch, and it reads back exact with pool 0 lost.
+/// - DENY (no loss window): a migration whose destination scope cannot write moves nothing: every row still names pool
+///   0, and the object still needs it.
+/// - ALLOW (durable before release): the rebalance moves the segment; pool 1's copies serve the object with pool 0 lost,
+///   while pool 0's source copy still reads at its old locator (the sweep releases it only after the grace).
+/// - DENY (no ping-pong): with pool 1 now past high-water and pool 0 its destination, nothing moves back within the
+///   window (pool 1 was a destination, pool 0 a source).
+/// - ALLOW: once the window has passed, pool 1's records move back to pool 0 and the object reads with pool 1 lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_5b_a_rebalance_moves_a_segment_durably_and_never_back_within_the_window() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_encoded_store::store::{EncodedStore, ReadRequest};
+    use nv_stx_metadata::authority::MetadataScope;
+    use nv_stx_object_io::pipeline::reclaim::{apply_migration, plan_migration};
+
+    let bed = bed("s44-5b");
+    let body = body();
+    let (md, req) = put(&bed, b"s44-5b", &body, false).await;
+    let snapshot = |md: &Mem| {
+        let copy = Mem::default();
+        *copy.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        engine(&bed, copy)
+    };
+    let c = ctx();
+    let s = c.scope();
+    let ns = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    let pairs: Vec<_> = bed
+        .pools
+        .iter()
+        .map(|p| {
+            (
+                super::super::store_scope(&p.allocations, &c, CAP, StoreOps::READ).unwrap(),
+                super::super::reclaim_scope(&p.allocations, &c, CAP).unwrap(),
+            )
+        })
+        .collect();
+    let (p0, p1, a0, a1) = (bed.pools[0].id, bed.pools[1].id, [0xA0; 16], [0xA1; 16]);
+    let (_, e) = read(&snapshot(&md), &req, None, scopes_without(&bed.pools, &[0])).await;
+    assert!(e.is_some(), "harness: the object has records on pool 0");
+    let deadline =
+        || nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(60));
+    let scope = MetadataScope::for_maintenance(&c, deadline());
+    let seg = plan_migration(&md, &*bed.set, &scope, &pairs[0].0, |_| false)
+        .await
+        .unwrap()
+        .expect("harness: pool 0 holds a whole-live segment of the object");
+    // DENY (no loss window): the destination refuses the write, nothing is switched or lost
+    let mut mint = || Ok(nv_stx_types::id::CommitId::from_bytes([0x5B; 16]).unwrap());
+    let n = apply_migration(
+        &md,
+        &*bed.set,
+        &scope,
+        &pairs[0].0,
+        &pairs[1].0,
+        &seg,
+        &mut mint,
+    )
+    .await
+    .unwrap();
+    assert_eq!(n, 0, "a READ-only destination scope writes nothing");
+    let (_, e) = read(&snapshot(&md), &req, None, scopes_without(&bed.pools, &[0])).await;
+    assert!(e.is_some(), "every row still names pool 0");
+    reads_exact(&snapshot(&md), &req, &body, &bed.pools, &[]).await;
+    // ALLOW (durable before release): the rebalance moves the segment to pool 1
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    let hook = Arc::new(SetRebalance::default());
+    *hook.past.lock().unwrap() = vec![(a0, p0)];
+    *hook.to.lock().unwrap() = vec![(a0, (a1, p1)), (a1, (a0, p0))];
+    assert!(reclaim.set_rebalance(hook.clone()));
+    let moved = reclaim
+        .rebalance_namespace(&md, &*bed.set, &c, ns, &pairs)
+        .await;
+    assert_eq!(moved, seg.live.len(), "the planned segment moved whole");
+    reads_exact(&snapshot(&md), &req, &body, &bed.pools, &[0]).await;
+    let first = &seg.live[0];
+    let mut buf = vec![0u8; usize::try_from(first.locator.span_len).unwrap()];
+    let source = bed
+        .set
+        .read_record(
+            &pairs[0].0,
+            ReadRequest {
+                record_id: first.record_id,
+                security_domain: first.security_domain,
+                locator: first.locator,
+                range: None,
+            },
+            &mut buf,
+        )
+        .await;
+    assert!(
+        source.is_ok(),
+        "the source copy is untouched until the sweep: {:?}",
+        source.err()
+    );
+    // DENY (no ping-pong): pool 1 past high-water, pool 0 its destination: nothing moves back within the window
+    *hook.past.lock().unwrap() = vec![(a1, p1)];
+    assert!(reclaim.rebalanced_within(&p1, std::time::Instant::now()));
+    let back = reclaim
+        .rebalance_namespace(&md, &*bed.set, &c, ns, &pairs)
+        .await;
+    assert_eq!(back, 0, "a pool that was just a destination is no source");
+    reads_exact(&snapshot(&md), &req, &body, &bed.pools, &[0]).await;
+    // ALLOW: once the window has passed, pool 1 may be a source again
+    let long_ago = std::time::Instant::now()
+        .checked_sub(reclaim.rebalance_window() + Duration::from_secs(1))
+        .unwrap();
+    reclaim.note_rebalanced(&[p0, p1], long_ago);
+    let back = reclaim
+        .rebalance_namespace(&md, &*bed.set, &c, ns, &pairs)
+        .await;
+    assert!(
+        back > 0,
+        "after the window the pool past high-water is a source"
+    );
+    reads_exact(&snapshot(&md), &req, &body, &bed.pools, &[1]).await;
+}

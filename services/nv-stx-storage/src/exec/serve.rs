@@ -367,6 +367,26 @@ struct PoolData {
     placement: Option<placement::PoolPlacement>,
 }
 
+/// S4.4 task 5b: the reclaimer's view of the data path's pools for a rebalance, from the capacity thread's readings.
+struct PoolsRebalance(std::sync::Weak<OnceLock<DataPath>>);
+
+impl super::reclaim::Rebalance for PoolsRebalance {
+    fn past_high_water(&self, allocation: [u8; 16]) -> Option<[u8; 16]> {
+        let data = self.0.upgrade()?;
+        placement::rebalance_source(&data.get()?.pools, allocation, Instant::now())
+    }
+
+    fn destination(
+        &self,
+        allocation: [u8; 16],
+        ns: ([u8; 16], [u8; 16]),
+        need: u64,
+    ) -> Option<([u8; 16], [u8; 16])> {
+        let data = self.0.upgrade()?;
+        placement::rebalance_destination(&data.get()?.pools, allocation, ns, need, Instant::now())
+    }
+}
+
 /// The data path once the pools are open.
 pub(crate) struct DataPath {
     engine: Arc<GetEngine<SharedAuthority>>,
@@ -2203,6 +2223,10 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             .is_some_and(|d| d.pools.iter().any(|p| p.placement.is_some()))
         {
             placement::spawn_capacity_refresh(Arc::downgrade(&self.data));
+            // S4.4 task 5b: the reclaimer rebalances from the same readings
+            let _ = self
+                .reclaim
+                .set_rebalance(Arc::new(PoolsRebalance(Arc::downgrade(&self.data))));
         }
     }
 
