@@ -5,9 +5,9 @@
 //! - **Client.** [`SupervisorLbScc`] dials `<runtime>/supervisor/lb/supervisor.sock` (SEAM-12 0x0005) and keeps one
 //!   session, opened with `Hello` and the lb's `HelloAck` checked against the instance token of the lb launch it holds
 //!   ([`SupervisorLbScc::hold`]); without one it dials nothing ("not sent", as storage's handle). It queries only an lb
-//!   that offered `ns-metrics.v1` (`nv_stx_mgmt_api::scc::SccSession::namespace_metrics`). Ruling R13: on main nothing
-//!   launches the lb with a token yet, so in production the handle holds none and the store stays empty; slice 1b-2
-//!   adds the launcher.
+//!   that offered `ns-metrics.v1` (`nv_stx_mgmt_api::scc::SccSession::namespace_metrics`). On an lb card the agent's
+//!   lb launcher (`super::lb_launch`; S4.22, the lb an activated role) launches or adopts the lb and holds its token
+//!   here; until it holds one (no lb card, no activated lb release, a launch that did not run) the store stays empty.
 //! - **Store.** [`NamespaceMetricStore`] holds the last fetched snapshot (per namespace its families, the fetch time
 //!   and the lb recorder's epoch) and refreshes it through the client when it is older than [`CACHE_FOR`]. A refresh
 //!   replaces the whole snapshot, never adds to it; a failed refresh (no launch, the lb unreachable, no capability, a
@@ -91,16 +91,38 @@ impl SupervisorLbScc {
     }
 
     /// Holds `token` as the current lb launch's: only an lb whose `HelloAck` returns it is queried from now on, and a
-    /// session opened under an earlier launch is dropped by the next fetch.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "S4.22 slice 1b-2 adds the lb launcher that holds its token"
-        )
-    )]
+    /// session opened under an earlier launch is dropped by the next fetch. Called only after the helper's result says
+    /// the launch carrying it ran, or after the running lb proved it ([`SupervisorLbScc::proves`],
+    /// `super::lb_launch`).
     pub(crate) fn hold(&self, token: InstanceToken) {
         *self.launch.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(token));
+    }
+
+    /// Holds no launch: every fetch is "not sent", without a dial, until the next [`SupervisorLbScc::hold`].
+    pub(crate) fn release(&self) {
+        *self.launch.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Whether the lb behind the socket is the launch carrying `token`: one fresh SCC session's `Hello`, its `HelloAck`
+    /// checked against `token` as the lb role (`check_hello_ack`, constant-time token match), then closed. The agent's
+    /// start adopts a running lb only on `Ok` (`super::lb_launch`); nothing else is sent.
+    ///
+    /// # Errors
+    /// The dial failed, the lb did not answer, or its `HelloAck` was refused (the text names why, never a token).
+    pub(crate) fn proves(&self, token: &InstanceToken) -> Result<(), String> {
+        let t = (self.dial)().map_err(|e| format!("the supervisor socket was not reached: {e}"))?;
+        SccSession::open(t, token, Role::Lb)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Whether a launch is held: the lb relaunch ticker's stop condition (`super::lb_launch`: it never restarts an lb
+    /// whose token is held), and the tests' view of the launch state.
+    pub(crate) fn holds_launch(&self) -> bool {
+        self.launch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 }
 

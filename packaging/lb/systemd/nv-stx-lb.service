@@ -19,6 +19,11 @@ After=nv-stx-lbworker-slots.service
 # to synchronise the clock before the limit is reached
 StartLimitIntervalSec=300
 StartLimitBurst=10
+# S4.22 (the lb an activated role; the SEAM-19 co-owner's condition (c)): the helper writes this root 0600 launch file
+# only for a UnitControl start or restart bound to the lb's current active RoleActivation record, and removes it on a
+# role Stop; it is on tmpfs, so it never outlives the boot. A direct "systemctl start" of an lb no helper launched
+# fails here, never starts an lb that is not activated
+AssertPathExists=/run/nv-stx/helper/launch/nv-stx-lb.service.env
 
 [Service]
 # READY=1 only after the storage session is Ready and lb.s3 is bound (SEAM-19 INV-DEP-30)

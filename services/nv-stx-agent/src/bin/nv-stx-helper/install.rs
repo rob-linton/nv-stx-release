@@ -94,7 +94,7 @@
 //!    `active` read as an installation's step 6 reads them: a state already at (`g`, `<hex>`) is Executed, a link with
 //!    no generation file is refused except a crashed first activation's and an adopted link's (below), a generation
 //!    file with no link is refused, and the current generation (absent = 0) must equal `n`, else
-//!    `DEP_GENERATION_CONFLICT`. **The adopted link** (a row with `adopts_link`, storage only; storage admission PR2):
+//!    `DEP_GENERATION_CONFLICT`. **The adopted link** (a row with `adopts_link`, storage and lb; storage admission PR2):
 //!    a card whose storage link was written before storage was activated has that link, no `generation` file and,
 //!    since the agent's adopt-on-start, a standing generation-1 `active` record of the release the link names. With
 //!    `n` = 1 and the link naming exactly that record's release, the absent file reads as generation 1, so the
@@ -1537,7 +1537,7 @@ pub(crate) fn activate_role(
     let current = read_generation(&dir, o)?;
     let link = read_link(&dir, o)?;
     let target = format!("../../releases/{name}");
-    // SEAM-19 INV-DEP-42: the adopted link (module doc; storage only): no generation file, the expected generation 1,
+    // SEAM-19 INV-DEP-42: the adopted link (module doc; storage and lb): no generation file, the expected generation 1,
     // a standing generation-1 active record, and the link naming exactly that record's release (the first activation)
     // or this request's release, the latest activating record's (that activation interrupted between the link's
     // rename and the generation write: this re-run finishes it); read as generation 1. Any other link is refused
