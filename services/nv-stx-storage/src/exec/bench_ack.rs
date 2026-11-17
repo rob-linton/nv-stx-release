@@ -3113,6 +3113,7 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         commit_id: job.commit_id,
         manifest_id: job.manifest_id,
         receipts: job.ready.receipts(),
+        key_refs: job.ready.key_refs(),
         // S6.21 (q79): a small PUT is published inline, its held record being only the commit mark (q79 C4: a chained
         // body is never inline)
         inline: job.ready.inline(),
