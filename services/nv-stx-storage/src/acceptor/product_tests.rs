@@ -663,7 +663,7 @@ fn p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it() {
     assert_eq!(
         mem.rows.lock().unwrap().len(),
         P6_CLAIM_ROWS,
-        "the latch row, T1's three tenant rows (P9 9b-3), the realm row (9b-3b) and the root account's two (root login)"
+        "the latch row, T1's three tenant rows (P9 9b-3), the realm row (9b-3b), the root account's two (root login) and T1s's four (S4.2-D)"
     );
     let after_claim = mem.rows.lock().unwrap().clone();
     let StartOutcome::Resumed { tenant, namespace } =
@@ -706,9 +706,149 @@ fn p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it() {
 
 /// What a fresh bed's claim writes: the 0x2B latch and T1's three tenant rows, 0x01 TenantRecord, 0x02
 /// TenantNameIndex and the 0x04 root PrincipalRecord (P9 9b-3, `first_tenant::write_tenant_rows`), (P9 9b-3b) the
-/// first ProductRealm 0x03, and (P9 root login) the root's PrincipalByLoginName 0x05 and LocalCredential 0x25.
+/// first ProductRealm 0x03, (P9 root login) the root's PrincipalByLoginName 0x05 and LocalCredential 0x25, and
+/// (S4.2-D) T1s's four: the SystemRoot 0x2D and the system root's system-home 0x04, its 0x05 at the derived login and
+/// its own 0x25.
 #[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
-const P6_CLAIM_ROWS: usize = 7;
+const P6_CLAIM_ROWS: usize = 11;
+
+/// (S4.2-D) The rows T1s writes, by key: `01 20 00 2D`, the system-home `01 20 00 04 …` and `01 20 00 25 …`, and the
+/// `0x05` whose entry has an empty (System) home. The tenant root's rows are under `01 20 01 ‖ tenant` or have a
+/// tenant home.
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+fn s42d_t1s_keys(mem: &crate::exec::audit_sealer::run_tests::Mem) -> Vec<Vec<u8>> {
+    use nv_stx_metadata::authority::Record as _;
+    use nv_stx_metadata::records::local_account::LoginNameEntry;
+    mem.rows
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(k, (_, b))| match k.as_slice() {
+            [0x01, 0x20, 0x00, 0x2D]
+            | [0x01, 0x20, 0x00, 0x04, ..]
+            | [0x01, 0x20, 0x00, 0x25, ..] => true,
+            [0x01, 0x20, 0x00, 0x05, ..] => LoginNameEntry::decode_body(b, 1)
+                .unwrap()
+                .home_tenant_id
+                .is_empty(),
+            _ => false,
+        })
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+/// (S4.2-D) ALLOW through the product start: the claim writes T1s after T1, and the system root CP-019's read answers
+/// under this statement's scope is the one the derived login's System `0x05` names. A restart after a crash between
+/// T1's commit and T1s (T1s's four rows gone, everything else in place) completes T1s; the rows then are a full
+/// claim's again, and a further restart writes nothing.
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+#[test]
+fn s42d_the_start_writes_t1s_and_a_restart_after_a_crash_before_it_completes_it() {
+    use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+    use crate::first_tenant::{read_system_root_now, start};
+    use nv_stx_cp_019_tikv_metadata::first_tenant::StartOutcome;
+    use nv_stx_metadata::authority::Record as _;
+    use nv_stx_metadata::records::local_account::LoginNameEntry;
+
+    let (_w, checked, ident, admission) = p6_bed("s42d-t1s");
+    let own = ident.own_admission();
+    let probe = || own.admitted_now().ok();
+    let mem = Mem::default();
+    let read = |mem: &Mem| {
+        let (local, live) = crate::first_tenant::as_admitted(admission);
+        block_on(read_system_root_now(
+            mem,
+            &live,
+            &local,
+            checked.digest(),
+            nv_stx_errors::Deadline::after(
+                std::time::Instant::now(),
+                std::time::Duration::from_secs(10),
+            ),
+        ))
+        .unwrap()
+    };
+    assert_eq!(read(&mem), None, "no system root before the start");
+    assert_eq!(
+        block_on(start(&mem, &probe, &checked)).unwrap(),
+        StartOutcome::Claimed
+    );
+    assert_eq!(mem.rows.lock().unwrap().len(), P6_CLAIM_ROWS);
+    let root = read(&mem).expect("T1s wrote the SystemRoot record");
+    assert_eq!(root.statement_digest, checked.digest());
+    let t1s = s42d_t1s_keys(&mem);
+    assert_eq!(
+        t1s.len(),
+        4,
+        "0x2D, the system-home 0x04 and 0x25, the System 0x05"
+    );
+    let login = t1s
+        .iter()
+        .find(|k| k.starts_with(&[0x01, 0x20, 0x00, 0x05]))
+        .unwrap();
+    let entry = LoginNameEntry::decode_body(&mem.rows.lock().unwrap()[login].1, 1).unwrap();
+    assert_eq!(entry.principal_id, root.principal.as_bytes().to_vec());
+    assert!(
+        login.windows(17).any(|w| w == b"acme-admin.system"),
+        "the derived login keys the System 0x05"
+    );
+
+    // the crash: T1 committed, T1s not
+    let full = mem.rows.lock().unwrap().clone();
+    mem.rows.lock().unwrap().retain(|k, _| !t1s.contains(k));
+    assert_eq!(read(&mem), None);
+    assert!(matches!(
+        block_on(start(&mem, &probe, &checked)).unwrap(),
+        StartOutcome::Resumed { .. }
+    ));
+    assert_eq!(mem.rows.lock().unwrap().len(), full.len());
+    let resumed = read(&mem).expect("the restart completed T1s");
+    assert_eq!(resumed.statement_digest, checked.digest());
+    let after = mem.rows.lock().unwrap().clone();
+    block_on(start(&mem, &probe, &checked)).unwrap();
+    assert_eq!(
+        *mem.rows.lock().unwrap(),
+        after,
+        "a further restart writes nothing"
+    );
+}
+
+/// (S4.2-D, the XO's ruling) DENY through the product start: a signed, verified statement whose root login is 58 bytes
+/// gives a 65-byte system login, outside the SEAM-14 §3.3 grammar: refused 78 (`Config`) before the latch, nothing
+/// written. ALLOW: a 57-byte root login (a 64-byte system login) claims and writes T1s. (A collision with the statement's
+/// one login cannot be signed into a v1 statement: the derived name is 7 bytes longer; `first_tenant`'s
+/// `system_root_tests` covers that refusal.)
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+#[test]
+fn s42d_a_statement_whose_system_login_breaks_the_grammar_latches_nothing() {
+    use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+    use crate::first_tenant::{StartRefused, start};
+    use nv_stx_cp_019_tikv_metadata::first_tenant::StartOutcome;
+
+    let mut long = statement();
+    long.root_login = "a".repeat(58);
+    let (_w, checked, ident, _) = p6_bed_with("s42d-long-login", &long);
+    let own = ident.own_admission();
+    let mem = Mem::default();
+    let r = block_on(start(&mem, &|| own.admitted_now().ok(), &checked));
+    assert!(
+        matches!(&r, Err(StartRefused::Config(m)) if m.contains("system root login")),
+        "{r:?}"
+    );
+    assert!(mem.rows.lock().unwrap().is_empty(), "no latch row");
+
+    let mut fits = statement();
+    fits.root_login = "a".repeat(57);
+    let (_w, checked, ident, _) = p6_bed_with("s42d-fit-login", &fits);
+    let own = ident.own_admission();
+    let mem = Mem::default();
+    assert_eq!(
+        block_on(start(&mem, &|| own.admitted_now().ok(), &checked)).unwrap(),
+        StartOutcome::Claimed
+    );
+    assert_eq!(mem.rows.lock().unwrap().len(), P6_CLAIM_ROWS);
+    assert_eq!(s42d_t1s_keys(&mem).len(), 4);
+}
 
 /// DENY, one input each from the ALLOW: `check-front` before the latch exits 3, and for another `tn_` after it exits 4
 /// (another `ns_` 5); an expired statement on a fresh bed claims nothing, and after the claim a statement the latch
