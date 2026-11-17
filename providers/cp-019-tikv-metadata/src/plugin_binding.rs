@@ -105,7 +105,7 @@ pub struct BindingCreated {
     pub generation: u64,
     /// The bucket's `BindingSetGeneration` after the create; 0 on a replay (the record does not keep it).
     pub binding_set_generation: u64,
-    /// `Active` or `Pending` (DEV-1 reconciler); `Pending` on a replay (the record does not keep it; read the binding).
+    /// `Active` or `Pending` (DEV-1 reconciler) on a create; on a replay, the stored binding's current state.
     pub effective: EffectiveState,
     pub audit: OutboxPosition,
     pub audit_event_id: [u8; 16],
@@ -242,11 +242,19 @@ where
         ) else {
             return Err(malformed("idempotency record names no created binding"));
         };
+        // (S3.3) a replay answers the binding's current effective state, read from its record: the idempotency
+        // record does not keep it, and a constant would tell a caller an Active binding is Pending
+        let effective = txn
+            .get::<PluginBinding>(&PluginBindingKey::binding(bucket, id, 1)?)
+            .await?
+            .ok_or_else(|| malformed("idempotency record names a binding that is not stored"))?
+            .record
+            .effective()?;
         return Ok(BindingCreated {
             binding: id,
             generation: 1,
             binding_set_generation: 0,
-            effective: EffectiveState::Pending,
+            effective,
             audit: OutboxPosition {
                 partition,
                 commit_order: r.audit_commit_order,

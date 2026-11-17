@@ -245,6 +245,10 @@ fn s27_the_owners_create_commits_the_binding_head_events_and_record() {
         .unwrap()
         .record;
     assert_eq!(b2.settings, Some(settings));
+    // (S3.3) its replay answers Pending from the stored record, even on a node that now stages the release
+    let again2 = run(&mem, &s, &r2, &idem(OWNER, 2, 0xD2), true).unwrap();
+    assert!(again2.replayed);
+    assert_eq!(again2.effective, EffectiveState::Pending);
     // the installation was read with a lock (nv-stx5's item 3: a concurrent delete conflicts with this commit)
     let ik = TenantInstallationKey {
         install: InstallationId::from_bytes(INSTALL).unwrap(),
@@ -266,6 +270,9 @@ fn s27_a_replay_answers_the_first_binding_and_writes_nothing() {
     let again = run(&mem, &s, &req(0xB9, &[1]), &idem(OWNER, 7, 0xD1), true).unwrap();
     assert!(again.replayed);
     assert_eq!(again.binding, first.binding);
+    // (S3.3) the replay answers the stored binding's state, Active here, never a constant Pending
+    assert_eq!(first.effective, EffectiveState::Active);
+    assert_eq!(again.effective, EffectiveState::Active);
     assert_eq!(mem.snapshot(), after);
     assert_eq!(
         code(run(&mem, &s, &req(0xB9, &[1]), &idem(OWNER, 7, 0xEE), true)),

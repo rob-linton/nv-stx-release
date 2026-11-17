@@ -2012,12 +2012,16 @@
       },
       "PluginBindingCreated": {
         "additionalProperties": false,
-        "description": "A plugin binding as created (S2.7 task 3 slice 1, API-B29): its ID and generation (1), a JSON decimal string. A replay of the same request answers the same body",
+        "description": "A plugin binding as created (S2.7 task 3 slice 1, API-B29): its ID and generation (1), a JSON decimal string, and (S3.3) its SEAM-16 effective state: a create answers active when the pinned release is staged on the storage node and pending otherwise. A replay of the same request answers the same ID and generation with the stored binding's current effective state",
         "properties": {
           "binding_id": { "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "effective_state": {
+            "enum": ["pending", "active", "draining", "cancelling", "suspended", "disabled"],
+            "type": "string"
+          },
           "generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
         },
-        "required": ["binding_id", "generation"],
+        "required": ["binding_id", "generation", "effective_state"],
         "type": "object"
       },
       "PrincipalRef": {
