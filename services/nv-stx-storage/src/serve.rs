@@ -1597,7 +1597,11 @@ async fn start_and_serve(
                         return Err(internal("dev_worker launcher thread", e));
                     }
                 },
-                None => host,
+                None => {
+                    // S3.7: ext.* bed failpoints with no supervisor to arm are logged as dropped
+                    crate::exec::failpoint::ExtArms::warn_unused();
+                    host
+                }
             };
             let host = Arc::new(host);
             // E4c: a node with no pool row of its own serves META reads once its own window rows list nothing

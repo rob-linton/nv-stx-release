@@ -774,6 +774,44 @@
           }
         }
       },
+      "IntegrationFacet": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One SEAM-26 §3.12 status facet (S4.28 slice 1): nv-stx-mgmt-api `node::IntegrationFacet`. state is the facet's value word; reasons the value's reasons; detail its other members as strings; source, the CLOCK_BOOTTIME observation time and the freshness are always present",
+        "required": ["state", "reasons", "detail", "source", "observed_boottime_ns", "freshness", "age_ms"],
+        "properties": {
+          "state": { "type": "string", "pattern": "^[a-z_]{1,32}$" },
+          "reasons": { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 256 } },
+          "detail": { "type": "object", "maxProperties": 16, "additionalProperties": { "type": "string", "maxLength": 256 } },
+          "source": { "type": "string", "enum": ["descriptor", "journal", "agent", "adapter"] },
+          "observed_boottime_ns": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "freshness": { "type": "string", "enum": ["fresh", "stale", "static", "unknown"] },
+          "age_ms": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" }
+        }
+      },
+      "IntegrationEntry": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One SEAM-26 §3.12 integrations[] entry of node /capabilities (S4.28 slice 1): nv-stx-mgmt-api `node::IntegrationEntry`. The seven facets, the desired and effective states (blocking names the effective rule's failing conjuncts), and the §3.12 lists; every u64 is a decimal string",
+        "required": ["integration", "installation", "available", "installed", "running", "admitted", "qualified", "healthy", "ownership", "desired", "effective", "blocking", "observed_config_generation", "supported_operations", "failure_reasons"],
+        "properties": {
+          "integration": { "type": "string", "pattern": "^[a-z0-9-]{3,48}$" },
+          "installation": { "type": ["string", "null"] },
+          "available": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "installed": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "running": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "admitted": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "qualified": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "healthy": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "ownership": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "desired": { "type": "string", "enum": ["enabled", "disabled"] },
+          "effective": { "type": "string", "enum": ["effective", "not_effective"] },
+          "blocking": { "type": "array", "items": { "type": "string", "enum": ["desired", "available", "installed", "running", "admitted", "qualified", "healthy", "ownership"] } },
+          "observed_config_generation": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "supported_operations": { "type": "array", "items": { "type": "string" } },
+          "failure_reasons": { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 256 } }
+        }
+      },
       "NodeCapabilities": {
         "type": "object",
         "additionalProperties": false,
@@ -805,8 +843,8 @@
           },
           "integrations": {
             "type": "array",
-            "description": "SEAM-26 §3.12 integrations[]. Empty while no NVIDIA integration provider is hostable; entries arrive with the first nvi-* integration provider, in the SEAM-26 §3.12 facet shape",
-            "items": {}
+            "description": "SEAM-26 §3.12 integrations[] (S4.28 slice 1): one entry per installed NVIDIA integration (nvi-06-dts, the read-only DTS adapter), from the agent's own state only (reading never calls the adapter or DTS); [] when none is installed, never a fabricated entry",
+            "items": { "$ref": "#/components/schemas/IntegrationEntry" }
           }
         }
       },
@@ -1848,6 +1886,33 @@
           "version": { "type": "string" }
         }
       },
+      "StagedPackageView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "GET /v1/system/plugin-packages/staged/{artifact_digest} (EX-D0-04, code first): nv-stx-mgmt-api `package::StagedPackageView`. Every value comes from the kept manifest (its bytes re-checked against the artifact digest) and the staged tree. config is never null",
+        "required": ["artifact_digest", "artifact_kind", "release", "config"],
+        "properties": {
+          "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "artifact_kind": {
+            "type": "string",
+            "enum": ["core", "data-service", "kms-service", "management-service", "provider", "plugin", "native-dependency", "third-party-runtime", "profile"],
+            "description": "SEAM-02 §3.7c `ArtifactKind`"
+          },
+          "release": { "$ref": "#/components/schemas/ReleaseIdentity" },
+          "config": { "$ref": "#/components/schemas/StagedConfig" }
+        }
+      },
+      "StagedConfig": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The manifest's config (SEAM-19 §3.14) and the descriptor file it names: nv-stx-mgmt-api `package::StagedConfig`. schema_sha256 is bare lowercase hex: for a plugin or provider the packed ReleaseDescriptor's schema_digest, the SHA-256 of JCS(scopes) (SEAM-16 V9); for any other kind the SHA-256 of the file's bytes (ruling D2). descriptor is the file parsed as JSON, served only after its bytes matched their files[] entry and schema_sha256; a configless plugin or provider's is its packed configless descriptor (configless true)",
+        "required": ["descriptor_path", "schema_sha256", "descriptor"],
+        "properties": {
+          "descriptor_path": { "type": "string", "description": "Relative to the package root" },
+          "schema_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "descriptor": { "description": "The descriptor file's JSON value" }
+        }
+      },
       "TrustPolicyDocument": {
         "type": "object",
         "description": "A trust-policy.v1 document (schemas/formats/trust-policy.v1.schema.json; SEAM-19 §3.15), sent as its exact JSON bytes, which the node journals unchanged in record 0x8011. Permissive here: the agent parses it with TrustPolicy::from_json and refuses an unparseable, inadmissible or class-changing policy (S1.6 S6-R24)"
@@ -2599,6 +2664,33 @@
               }
             }
           }
+        }
+      },
+      "RacksSessionCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/observability/racks/sessions (S4.21; SEAM-18 §3.22): client_kind native only in this slice (browser is 501 until an origin allowlist exists); publisher_id, when given, must be the publisher's (32 lowercase hex, the snapshot's assignment); shards must be absent or empty until an assignment authority exists",
+        "required": ["client_kind"],
+        "properties": {
+          "client_kind": { "type": "string", "enum": ["native", "browser"] },
+          "publisher_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+          "shards": { "type": "array", "maxItems": 16, "items": { "type": "string" } }
+        }
+      },
+      "RacksSessionTicket": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A racks-session.v1 fast-session ticket (S4.21; SEAM-18 §3.22): ticket is rst1.<hex payload>.<hex Ed25519 signature> (S5: never logged, never in a URL); expires and not_before are decimal nanoseconds on the publisher's monotonic clock (lifetime 300 s); url is the WebTransport endpoint; endpoint_digest the SHA-256 of its current certificate, which a native client pins; publisher_id the publisher's; fast_source live or none (no live producer: no datagrams, the 1 Hz view continues)",
+        "required": ["ticket", "expires", "not_before", "lifetime_s", "url", "endpoint_digest", "publisher_id", "fast_source"],
+        "properties": {
+          "ticket": { "type": "string" },
+          "expires": { "type": "string", "pattern": "^[0-9]{1,20}$" },
+          "not_before": { "type": "string", "pattern": "^[0-9]{1,20}$" },
+          "lifetime_s": { "type": "integer" },
+          "url": { "type": "string" },
+          "endpoint_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "publisher_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+          "fast_source": { "type": "string", "enum": ["live", "none"] }
         }
       }
     },
