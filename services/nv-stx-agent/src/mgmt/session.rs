@@ -2121,8 +2121,19 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     // S4.14: the key routes: storage's internal.auz.evaluate with kms_op first, CP-023 with the KMS hop only on its
     // ALLOW (never the generic cluster dispatch, which carries no hop)
     if row.operation.0 == super::keys_dispatch::OPERATION {
-        // the key row is never a stream: no Last-Event-ID
-        return racks_route(host, row, params, path, session, request, reverify, None).await;
+        // the key row reads no body and is never a stream: no Last-Event-ID
+        return racks_route(
+            host,
+            row,
+            params,
+            path,
+            session,
+            request,
+            reverify,
+            Vec::new(),
+            None,
+        )
+        .await;
     }
     // S4.2 (XO ruling A, 17 November 2026): the CP-019 broker rows, ProductDispatch(Metadata), are the agent's own:
     // the verified cluster session's principal goes to storage's broker, whose membership check is the tenancy check
