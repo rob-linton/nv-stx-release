@@ -828,6 +828,10 @@ async fn route<S: AsyncRead + Unpin>(
         "system.plugin_installations.get" => {
             super::installations::get_route(&params, &session, host)
         }
+        // EX-D0-04: one staged artifact's identity and configuration descriptor, for node.admin only
+        "system.plugin_packages.staged.get" => {
+            package::staged_get::get_route(&params, &session, host)
+        }
         // served above, before the body is read; a target with a query string is not that route
         "system.trust.update" => concealed(),
         // S1.6 S6-R11: this node's roles and services, self only, for node.admin only
@@ -1372,9 +1376,20 @@ fn node_capabilities(
     };
     // SEAM-17 INV-MGT-04: the integration list comes from the installation state the packages store holds; without
     // one it is unavailable, never an empty list
-    if host.packages.is_none() {
+    let Some(packages) = host.packages.as_deref() else {
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
-    }
+    };
+    // S4.28 slice 1: the DTS adapter's deciding installation record; an unreadable journal is unavailable, never `[]`
+    let record = match packages.deciding_installation(super::providers::NVI06DTS.instance) {
+        Ok(r) => r,
+        Err(why) => {
+            tracing::warn!(
+                reason = why,
+                "capabilities: the installation records cannot be read"
+            );
+            return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+        }
+    };
     // ruling R24 (amended): the re-entry list is the local development view's (`reentry_states`, one source), never a
     // second rule; a node with no development state machine never entered development and owes nothing
     let production_reentry = match host.devmode.as_deref().map(crate::devmode::DevMode::view) {
@@ -1389,12 +1404,23 @@ fn node_capabilities(
             .collect(),
         Some(Err(code)) => return Answer::Refused(Refusal::problem(code)),
     };
-    // no hostable provider is an NVIDIA integration (bootstrap::HOSTABLE_PROVIDERS), so the list is empty
-    json_200(&node::NodeCapabilities::new(
-        own,
-        development_summary(host),
-        production_reentry,
-    ))
+    let development = development_summary(host);
+    // SEAM-26 INV-NVP-12: every facet from the agent's own state with its source and freshness; reading it never calls
+    // the adapter or DTS (§3.12)
+    let dts = super::integrations::dts_status(&super::integrations::DtsInputs {
+        node: host.node,
+        record,
+        state: host.nvi06.get(),
+        ctx: &host.nvi06_ctx,
+        development_mode: development.mode
+            == nv_stx_config::devmode::NodeMode::Development.as_str(),
+        boot_now_ns: super::idempotency::boottime_now_ns(),
+        now: std::time::Instant::now(),
+    });
+    json_200(
+        &node::NodeCapabilities::new(own, development, production_reentry)
+            .with_integrations(dts.iter().map(super::integrations::entry).collect()),
+    )
 }
 
 /// The one services list `/services` and the health components derive from: the empty host's, with each provider
@@ -2076,6 +2102,9 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     }
     // S4.21: the racks routes: storage's internal.auz.evaluate first, CP-020 only on its explicit ALLOW
     if racks {
+        // S4.21 tasks 3-4: the sessions row reads its bounded body after the ALLOW; the snapshot and the stream read
+        // none
+        let body = rq.body.clone();
         return racks_route(
             host,
             row,
@@ -2084,6 +2113,7 @@ async fn cluster_route<S: AsyncRead + Unpin>(
             session,
             request,
             reverify,
+            body,
             last_event_id,
         )
         .await;
@@ -2173,9 +2203,10 @@ async fn cluster_route<S: AsyncRead + Unpin>(
 }
 
 /// S4.21: one racks route of a verified cluster session ([`super::racks_dispatch`]): the path's namespace and the
-/// session only (the query and any body are never read), storage's evaluate first, CP-020 on its ALLOW. The stream row
-/// is authorized the same way and answered as a stream ([`super::racks_stream`]).
-#[allow(clippy::too_many_arguments)] // the snapshot's inputs plus the stream's Last-Event-ID
+/// session only (the query is never read; the body only by the sessions row, after the ALLOW), storage's evaluate
+/// first, CP-020 on its ALLOW. The stream row is authorized the same way and answered as a stream
+/// ([`super::racks_stream`]).
+#[allow(clippy::too_many_arguments)] // the snapshot's inputs plus the sessions row's body and the stream's Last-Event-ID
 async fn racks_route(
     host: &Arc<ClaimHost>,
     row: &'static nv_stx_mgmt_api::route::RouteSpec,
@@ -2184,6 +2215,8 @@ async fn racks_route(
     session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
     request: &nv_stx_types::id::RequestId,
     reverify: (Arc<super::cluster_session::ClusterVerifier>, Option<String>),
+    // the request body (the sessions row only)
+    body: Vec<u8>,
     // the request's `Last-Event-ID` (the stream row only)
     last_event_id: Option<String>,
 ) -> Answer {
@@ -2217,7 +2250,7 @@ async fn racks_route(
                 params: &params,
                 if_match: Ok(None),
                 idempotency_key: Ok(None),
-                body: &[],
+                body: &body,
                 query: None,
             };
             let (verifier, presented) = reverify;
