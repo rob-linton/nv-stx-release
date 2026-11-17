@@ -76,8 +76,9 @@ pub(crate) fn run(
     if input.row.operation.0 != OPERATION {
         return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
     }
-    // SEAM-14 INV-AUZ-15 INV-AUZ-16: the racks rows' check, unchanged: the path's namespace under the caller's home
-    // tenant chain, judged by storage; only its explicit ALLOW reaches the store
+    // SEAM-14 INV-AUZ-15: the racks rows' check, unchanged: the target is the path's namespace under the caller's
+    // home tenant, never a query or body field
+    // SEAM-14 INV-AUZ-16: storage judges bindings in that tenant chain only; only its explicit ALLOW reaches the store
     let NamespaceGrant {
         tenant,
         namespace,
