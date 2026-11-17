@@ -1434,7 +1434,7 @@ fn mgmt_route(d: &MgmtStub, q: &MgmtReq, bearer_ok: bool) -> (u16, Option<serde_
     if d.faults.not_implemented {
         return problem(501, "feature_not_installed", None);
     }
-    // SEAM-17 §3.11 liveness (`nv_stx_mgmt_api::health`), for the tier-B example
+    // SEAM-17 INV-MGT-02: §3.11 liveness (`nv_stx_mgmt_api::health`), for the tier-B example
     if (q.method.as_str(), q.target.as_str()) == ("GET", "/v1/health") {
         return (200, Some(json!({ "status": "pass" })));
     }
