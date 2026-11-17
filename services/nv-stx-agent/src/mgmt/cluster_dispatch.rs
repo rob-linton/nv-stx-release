@@ -794,7 +794,7 @@ fn tenant_target(
         // disable included
         let bucket_route = input.params.iter().any(|(n, _)| *n == "bucket_id");
         return Err(Refused::Code(
-            if row.revision == RevisionRule::Create || bucket_route {
+            if input.row.revision == RevisionRule::Create || bucket_route {
                 err::ERR_CONCEALED_NOT_FOUND
             } else {
                 auz::AUZ_DENIED
@@ -839,11 +839,13 @@ fn tenant_target(
         [("tenant_id", t)] => {
             if TenantId::parse_text(t).ok() != Some(tenant) {
                 tracing::info!("cluster dispatch: a tenant route for another tenant; refused");
-                return Err(Refused::Code(if row.revision == RevisionRule::Create {
-                    err::ERR_CONCEALED_NOT_FOUND
-                } else {
-                    auz::AUZ_DENIED
-                }));
+                return Err(Refused::Code(
+                    if input.row.revision == RevisionRule::Create {
+                        err::ERR_CONCEALED_NOT_FOUND
+                    } else {
+                        auz::AUZ_DENIED
+                    },
+                ));
             }
             (
                 vec![ScopeRef {
