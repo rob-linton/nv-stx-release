@@ -32,6 +32,7 @@ const BODIES: &[(&str, u16)] = bodies![
     bucket_limits::BucketLimitsDocument,
     cluster_bootstrap::ClusterBootstrap,
     system_first_grant::SystemFirstGrant,
+    system_root::SystemRoot,
     cluster_membership::ClusterMembership,
     cluster_session::ClusterSessionRecord,
     cluster_session::CredentialHashIndexRecord,

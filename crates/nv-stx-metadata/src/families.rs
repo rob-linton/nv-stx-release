@@ -134,7 +134,8 @@ mod table;
 /// Every registered family (132 at SEAM-03 v0.1; 133 since 0.16; 135 with D37 K-6's ObjectGroup `0xE7` and ReadLease
 /// `0x1A`; 136 with D37 K2's RecordOwner `0x2B`; 137 with WP-D2-04's JobIdempotencyIndex `0x86`; 138 with q90's
 /// NodeWindow `0x1B`; 139 with P9's administrative ClusterBootstrap `0x2B`; 140 with S6.23 C1's infrastructure
-/// MemberLease `0x21`; 141 with S6.23 M2's infrastructure ClusterMembership `0x22`).
+/// MemberLease `0x21`; 141 with S6.23 M2's infrastructure ClusterMembership `0x22`; 142 with S4.2-C's administrative
+/// SystemFirstGrant `0x2C`; 143 with S4.2-D's administrative SystemRoot `0x2D`).
 pub fn all() -> &'static [Family] {
     table::FAMILIES
 }
@@ -382,7 +383,7 @@ mod tests {
 
     #[test]
     fn registry_size_and_lookup() {
-        assert_eq!(all().len(), 142);
+        assert_eq!(all().len(), 143);
         assert_eq!(
             lookup(Domain::Infrastructure, 0x21).unwrap().name,
             "MemberLease"
@@ -390,6 +391,10 @@ mod tests {
         assert_eq!(
             lookup(Domain::Administrative, 0x2C).unwrap().name,
             "SystemFirstGrant"
+        );
+        assert_eq!(
+            lookup(Domain::Administrative, 0x2D).unwrap().name,
+            "SystemRoot"
         );
         assert_eq!(
             lookup(Domain::Infrastructure, 0x22).unwrap().name,
