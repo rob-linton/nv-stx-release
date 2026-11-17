@@ -91,6 +91,9 @@ def render():
                                         cap_id=d91.CAP_ID2).hex(),
         "token-put-a-range-from-1=" + d91.token(kind="ObjectStage", ops=stage_publish, op=d91.OP_PUT,
                                                 rng=(1, 1024)).hex(),
+        # q143 = B: A's PUT over [0, 1 MiB), for a body past the whole-SHA keep bound (128 KiB, INLINE_PAYLOAD_MAX)
+        "token-put-a-range-1m=" + d91.token(kind="ObjectStage", ops=stage_publish, op=d91.OP_PUT,
+                                            rng=(0, 1 << 20)).hex(),
         "sha256-abc=" + abc_sha.hex(),
         "md5-abc=" + abc_md5.hex(),
         "permit-abc-mac-input=" + abc_mac.hex(),
