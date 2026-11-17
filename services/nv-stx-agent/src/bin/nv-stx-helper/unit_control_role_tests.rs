@@ -967,6 +967,7 @@ fn b0_role_start_binding_through_the_production_journal_reader() {
         development_epoch: DevelopmentEpoch::new(EPOCH).unwrap(),
         actor_uid: 0,
         actor_tty: None,
+        requalification: None,
     })
     .unwrap();
     let segment = [
@@ -1012,10 +1013,13 @@ fn b0_role_start_binding_through_the_production_journal_reader() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The storage launch token (nv-stx3's option (B), 14 November 2026): the storage row is `Activation::NotYet`, so a
-// start or restart keeps the token, admitted-release, epoch and role-eligibility checks and skips only the
-// RoleActivation binding; no activation verb may name storage. The oracles are spelled out here: the unit, file and
-// drop-in names, and the account line (packaging/storage/sysusers.d/nv-stx-storage.conf's `u nvstx-storage`).
+// The storage launch token. Since storage became an activated role (PR1 of storage admission without an agent restart,
+// the XO's q134) its row is `Activation::Required`: a start or restart keeps the token, admitted-release and epoch
+// checks and must name storage's current `active` RoleActivation record, as kms's does; the one difference is the
+// adopted link (`RoleUnit::adopts_link`): a generation-1 `active` record of the link's release stands for a link with no
+// `generation` file, with the role-eligibility check. The interim `NotYet` rule and its warn are gone. The oracles are
+// spelled out here: the unit, file and drop-in names, and the account line
+// (packaging/storage/sysusers.d/nv-stx-storage.conf's `u nvstx-storage`).
 
 const STORAGE: &str = "nv-stx-storage.service";
 const S_ENV_FILE: &str = "run/nv-stx/helper/launch/nv-stx-storage.service.env";
@@ -1042,7 +1046,8 @@ fn write_passwd(b: &Bed, extra: &[&str]) {
 }
 
 /// A bed laid out as a storage card: the release `D` also carries `bin/nv-stx-storage` (0555), `roles/storage/active ->
-/// ../../releases/<D>` (no `generation` file: storage has no activation), and `/etc/passwd` holds `nvstx-storage`.
+/// ../../releases/<D>` (no `generation` file: the hand-laid card, `tools/bench/s118-b2/b2-root.sh`), and `/etc/passwd`
+/// holds `nvstx-storage`.
 fn storage_bed() -> Bed {
     let b = bed();
     let state = b.dir.join("var/lib/nv-stx");
@@ -1094,8 +1099,14 @@ fn s_no_token_left(b: &Bed) {
 /// The queued storage request was refused naming `cause` over a journal with no `RoleActivation` record at all: no
 /// systemctl call, a `refused` result and no token.
 fn s_denied(b: &Bed, id: &str, cause: &str) {
+    s_denied_over(b, id, Vec::new(), cause);
+}
+
+/// The queued storage request was refused naming `cause` over `journal`'s `RoleActivation` frames: no systemctl call,
+/// a `refused` result and no token.
+fn s_denied_over(b: &Bed, id: &str, journal: Vec<(u64, Vec<u8>)>, cause: &str) {
     let mut r = s_rec(b);
-    let e = drain_queue(&b.host, &mut r, &mut Journal(Vec::new())).unwrap_err();
+    let e = drain_queue(&b.host, &mut r, &mut Journal(journal)).unwrap_err();
     assert_eq!(e.code, "DEP_HELPER_REFUSED");
     assert!(
         e.detail.contains(cause),
@@ -1107,11 +1118,41 @@ fn s_denied(b: &Bed, id: &str, cause: &str) {
     s_no_token_left(b);
 }
 
-/// The compiled rows' activation binding, pinned: kms `Required`, storage `NotYet`, and no other role row.
+/// A `RoleActivation` record of the storage role, encoded by the one codec.
+fn s_activation(release: &str, generation: u64, state: ActivationState) -> Vec<u8> {
+    role_activation::encode(&role_activation::RoleActivation {
+        role: ServiceRole::Storage,
+        artifact: release.parse().unwrap(),
+        generation: std::num::NonZeroU64::new(generation).unwrap(),
+        state,
+    })
+    .unwrap()
+}
+
+/// The journal the agent's adopt-on-start leaves on a hand-laid card: storage's `active` record of the link's release
+/// `D` at generation 1, at [`ACTIVE_SEQ`] (the `journal_seq` every storage launch fixture carries).
+fn s_adopted() -> Vec<(u64, Vec<u8>)> {
+    vec![(
+        ACTIVE_SEQ,
+        s_activation(&release(), 1, ActivationState::Active),
+    )]
+}
+
+/// Writes `roles/storage/generation` as the helper's `ActivateGeneration` does (0444).
+fn s_generation(b: &Bed, text: &[u8]) {
+    let g = b.dir.join("var/lib/nv-stx/roles/storage/generation");
+    std::fs::write(&g, text).unwrap();
+    mode(&g, 0o444);
+}
+
+/// The compiled rows' activation binding, pinned: kms and storage `Required`, only storage adopting a link, and no
+/// other role row.
 #[test]
-fn storage_token_rows_pin_kms_required_and_storage_not_yet() {
+fn storage_token_rows_pin_kms_and_storage_required() {
     assert_eq!(kms().activation, Activation::Required);
-    assert_eq!(storage().activation, Activation::NotYet);
+    assert_eq!(storage().activation, Activation::Required);
+    assert!(!kms().adopts_link);
+    assert!(storage().adopts_link);
     assert_eq!(
         (
             storage().role,
@@ -1162,22 +1203,105 @@ fn storage_token_deny_kms_start_without_a_current_active_record_is_still_refused
     }
 }
 
+/// DENY (storage is `Required` now; under `NotYet` this launched): a storage start or restart with a token, the admitted
+/// release and the persisted epoch, on a storage card, over a journal with no current `active` storage record is
+/// refused with no systemctl call and no token: no record at all, an `activating` record only, kms's `active` record
+/// (another role's record never binds storage), and a superseded storage `active` record.
+#[test]
+fn storage_required_deny_start_without_a_current_active_storage_record() {
+    use ActivationState::{Activating, Active};
+    let tok = InstanceToken::generate().unwrap().env_value();
+    for op in ["start", "restart"] {
+        let b = storage_bed();
+        put(&b, &s_launch(OP1, op, Some(&tok)));
+        s_denied(&b, OP1, "role storage was never activated");
+        let b = storage_bed();
+        put(&b, &s_launch(OP1, op, Some(&tok)));
+        s_denied_over(
+            &b,
+            OP1,
+            vec![(ACTIVE_SEQ, s_activation(&release(), 1, Activating))],
+            "role storage was never activated",
+        );
+        let b = storage_bed();
+        put(&b, &s_launch(OP1, op, Some(&tok)));
+        s_denied_over(
+            &b,
+            OP1,
+            vec![(ACTIVE_SEQ, activation(&release(), 1, Active))],
+            "role storage was never activated",
+        );
+        let b = storage_bed();
+        put(&b, &s_launch(OP1, op, Some(&tok)));
+        let mut j = s_adopted();
+        j.push((9, s_activation(E, 2, Activating)));
+        j.push((10, s_activation(E, 2, Active)));
+        s_denied_over(
+            &b,
+            OP1,
+            j,
+            "journal_seq 7 is not role storage's current active RoleActivation record (seq 10)",
+        );
+    }
+}
+
+/// DENY (the adopted link is narrow): with storage's current `active` record at the `journal_seq`, a start is still
+/// refused when the record names another release than the link, when the `generation` file is not the record's
+/// generation, and when the record's generation is not 1 and no `generation` file exists (only the generation-1 record
+/// the agent journals for a link stands for a missing file).
+#[test]
+fn storage_required_deny_adopted_link_outside_its_rule() {
+    use ActivationState::Active;
+    let tok = InstanceToken::generate().unwrap().env_value();
+    let b = storage_bed();
+    put(&b, &s_launch(OP1, "start", Some(&tok)));
+    s_denied_over(
+        &b,
+        OP1,
+        vec![(ACTIVE_SEQ, s_activation(E, 1, Active))],
+        "is not the release roles/storage/active names",
+    );
+    let b = storage_bed();
+    s_generation(&b, b"2\n");
+    put(&b, &s_launch(OP1, "restart", Some(&tok)));
+    s_denied_over(
+        &b,
+        OP1,
+        s_adopted(),
+        "roles/storage/generation is 2, not generation 1",
+    );
+    let b = storage_bed();
+    put(&b, &s_launch(OP1, "start", Some(&tok)));
+    s_denied_over(
+        &b,
+        OP1,
+        vec![(ACTIVE_SEQ, s_activation(&release(), 2, Active))],
+        "roles/storage/generation is absent, not generation 2",
+    );
+}
+
 /// ALLOW: a storage start and a restart with a token, the admitted release and the persisted epoch, on a node whose
-/// `/etc/passwd` holds `nvstx-storage`, launch over a journal with no `RoleActivation` record at all: the 0600 file
-/// holds exactly the `NVSTX_INSTANCE_TOKEN` line and the drop-in only `EnvironmentFile=`, both in place when systemctl
-/// runs `[daemon-reload, start|restart nv-stx-storage.service]`. Each launch logs exactly one warn naming `role=storage`
-/// and `activation=not journalled (interim)`, and the token is in no log.
+/// `/etc/passwd` holds `nvstx-storage`, bound to storage's current `active` record, launch: with no `generation` file
+/// (the adopted link: the generation-1 record of the link's release) and with a `generation` file equal to the
+/// record's. The 0600 file holds exactly the `NVSTX_INSTANCE_TOKEN` line and the drop-in only `EnvironmentFile=`, both
+/// in place when systemctl runs `[daemon-reload, start|restart nv-stx-storage.service]`. No launch logs the interim
+/// warn of the retired `NotYet` rule, and the token is in no log.
 #[test]
 fn storage_token_allow_matching_release_and_token_launches_with_the_dropin() {
-    for (op, call, verb) in [
-        ("start", Call::StartRole(storage()), "start"),
-        ("restart", Call::RestartRole(storage()), "restart"),
+    for (op, call, verb, generation_file) in [
+        ("start", Call::StartRole(storage()), "start", false),
+        ("restart", Call::RestartRole(storage()), "restart", false),
+        ("start", Call::StartRole(storage()), "start", true),
+        ("restart", Call::RestartRole(storage()), "restart", true),
     ] {
         let b = storage_bed();
+        if generation_file {
+            s_generation(&b, b"1\n");
+        }
         let hex = InstanceToken::generate().unwrap().env_value();
         put(&b, &s_launch(OP1, op, Some(&hex)));
         let mut r = s_rec(&b);
-        let (out, logs) = captured(|| drain_queue(&b.host, &mut r, &mut Journal(Vec::new())));
+        let (out, logs) = captured(|| drain_queue(&b.host, &mut r, &mut Journal(s_adopted())));
         assert_eq!(out.unwrap(), Done::Executed);
         assert_eq!(r.calls, [Call::DaemonReload, call]);
         assert_eq!(
@@ -1203,13 +1327,55 @@ fn storage_token_allow_matching_release_and_token_launches_with_the_dropin() {
         assert_eq!(result(&b, OP1)["outcome"], "executed");
         // the kms unit's token file is untouched
         no_token_left(&b);
-        let warns = logs
-            .lines()
-            .filter(|l| l.contains("activation=not journalled (interim)"))
-            .collect::<Vec<_>>();
-        assert_eq!(warns.len(), 1, "{logs}");
-        assert!(warns[0].contains(" role=storage"), "{logs}");
+        assert!(
+            !logs.contains("not journalled (interim)"),
+            "the retired NotYet warn was logged: {logs}"
+        );
         assert!(!logs.contains(&hex), "the token reached a log");
+    }
+}
+
+/// S1.18 (#224), through the helper's real subscriber (`log_sink::LogSubscriber` with `svc` `helper`, the one `main`
+/// installs; a file sink here so the test reads the line back, stderr in the process, which the built binary's
+/// `tests/helper_log.rs` checks):
+/// - the interim warn of the retired `NotYet` rule (it was one `WARN` line per storage launch) is gone: a storage
+///   launch bound to its `active` record writes no line naming it, and every line that is written is an
+///   `nvstx.log.v1` line of `svc` `helper`;
+/// - DENY/PRESERVE: no request or response body field reaches the helper's log, so neither the instance token nor the
+///   node id, request id or release digest does.
+#[test]
+fn storage_launch_logs_no_interim_warn_and_no_request_fields() {
+    static SINK: crate::log_sink::LogSink = crate::log_sink::LogSink::new(1 << 20);
+    let b = storage_bed();
+    let logs = b.dir.join("helper-log");
+    SINK.attach(&logs).unwrap();
+    let hex = InstanceToken::generate().unwrap().env_value();
+    put(&b, &s_launch(OP1, "start", Some(&hex)));
+    let mut r = s_rec(&b);
+    let sub = crate::log_sink::LogSubscriber::for_svc(&SINK, "helper");
+    let out = tracing::subscriber::with_default(sub, || {
+        drain_queue(&b.host, &mut r, &mut Journal(s_adopted()))
+    });
+    assert_eq!(out.unwrap(), Done::Executed);
+    let text = std::fs::read_to_string(
+        logs.join(crate::log_sink::LOG_SUBDIR)
+            .join(crate::log_sink::LOG_FILE),
+    )
+    .unwrap_or_default();
+    for l in text.lines() {
+        let rec: serde_json::Value = serde_json::from_str(l).unwrap();
+        assert_eq!(rec["schema"], "nvstx.log.v1", "{rec}");
+        assert_eq!(rec["svc"], "helper", "{rec}");
+    }
+    assert!(
+        !text.contains("without a journalled activation") && !text.contains("not journalled"),
+        "the retired NotYet warn was logged: {text}"
+    );
+    for body_value in [hex.as_str(), ND, OP1, D] {
+        assert!(
+            !text.contains(body_value),
+            "a request field reached the log: {text}"
+        );
     }
 }
 
@@ -1266,54 +1432,57 @@ fn storage_token_deny_no_token_or_a_stale_epoch() {
     }
 }
 
-/// DENY: `role_eligible` fails: an `/etc/passwd` without `nvstx-storage`, no `/etc/passwd`, and an untrusted one that
-/// holds it are refused.
+/// DENY: the adopted link binds a start only on a storage card (no activation checked `role_eligible` for it): with
+/// storage's adopted `active` record at the `journal_seq`, an `/etc/passwd` without `nvstx-storage`, no `/etc/passwd`,
+/// and an untrusted one that holds it are refused.
 #[test]
 fn storage_token_deny_when_role_eligible_fails() {
     let hex = InstanceToken::generate().unwrap().env_value();
     let b = storage_bed();
     write_passwd(&b, &[]);
     put(&b, &s_launch(OP1, "start", Some(&hex)));
-    s_denied(
+    s_denied_over(
         &b,
         OP1,
+        s_adopted(),
         "this node is not a storage card: the nvstx-storage account of nv-stx-storage.service is not in /etc/passwd",
     );
     let b = storage_bed();
     std::fs::remove_file(b.dir.join("etc/passwd")).unwrap();
     put(&b, &s_launch(OP1, "restart", Some(&hex)));
-    s_denied(&b, OP1, "etc/passwd");
+    s_denied_over(&b, OP1, s_adopted(), "etc/passwd");
     let b = storage_bed();
     mode(&b.dir.join("etc/passwd"), 0o666);
     put(&b, &s_launch(OP1, "start", Some(&hex)));
-    s_denied(&b, OP1, "/etc/passwd is not trusted");
+    s_denied_over(&b, OP1, s_adopted(), "/etc/passwd is not trusted");
 }
 
-/// DENY: an `ActivateGeneration` naming storage is refused before any journal read or write (a journal source counting
-/// every read sees none) and changes nothing under `roles/storage`; the request parser refuses the wire form too.
+/// ALLOW (under `NotYet` this was refused before any journal read): the request parser reads an `ActivateGeneration`
+/// naming storage as `Role(Storage)`, and `act()` takes it past the role check to the journal (a journal source
+/// counting every read sees one; it cannot be read, so the activation fails closed and changes nothing under
+/// `roles/storage`). The activation itself is `install_role_tests`' `storage_activation_verb_is_accepted_on_a_storage_card_only`.
+/// DENY pair: the same request rewritten to a role that is still reserved (`lb`) is refused before any journal read.
 #[test]
-fn storage_token_deny_activate_generation_naming_storage_without_journal_access() {
+fn storage_activate_generation_passes_the_role_check_and_a_reserved_role_does_not() {
     use nv_stx_config::helper::ActivationTarget;
     let b = storage_bed();
     let v = serde_json::json!({"schema": "nv-stx.helper-request.v1", "request_id": OP1, "node_id": ND,
         "journal_seq": ACTIVE_SEQ, "expected_development_epoch": EPOCH,
         "action": {"verb": "activate_generation", "target": {"role": "storage"}, "artifact": release(),
                    "generation": 0}});
-    assert!(HelperRequest::parse(&serde_json::to_vec(&v).unwrap()).is_err());
-    // the same request built past the parser (a kms target, rewritten to storage) reaches act()
-    let mut kms_v = v.clone();
-    kms_v["action"]["target"] = serde_json::json!({"role": "kms"});
-    let mut req = HelperRequest::parse(&serde_json::to_vec(&kms_v).unwrap()).unwrap();
-    req.action = HelperAction::ActivateGeneration {
-        target: ActivationTarget::Role(ServiceRole::Storage),
-        artifact: release().parse().unwrap(),
-        generation: 0,
-    };
+    let req = HelperRequest::parse(&serde_json::to_vec(&v).unwrap()).unwrap();
+    assert!(matches!(
+        req.action,
+        HelperAction::ActivateGeneration {
+            target: ActivationTarget::Role(ServiceRole::Storage),
+            ..
+        }
+    ));
     let link = |b: &Bed| std::fs::read_link(b.dir.join("var/lib/nv-stx/roles/storage/active")).ok();
     let before = link(&b);
+    let agent = b.host.agent.clone().unwrap();
     let mut j = Unreadable(0);
     let mut r = s_rec(&b);
-    let agent = b.host.agent.clone().unwrap();
     let e = act(
         &b.host,
         &agent,
@@ -1323,9 +1492,9 @@ fn storage_token_deny_activate_generation_naming_storage_without_journal_access(
         &mut crate::install::NoFailpoints,
     )
     .unwrap_err();
-    assert_eq!(e.code, "DEP_HELPER_REFUSED");
-    assert!(e.detail.contains("is reserved"), "{}", e.detail);
-    assert_eq!(j.0, 0, "the journal was read");
+    assert!(!e.detail.contains("is reserved"), "{}", e.detail);
+    assert!(e.detail.contains("cannot be read"), "{}", e.detail);
+    assert!(j.0 > 0, "the storage activation never reached the journal");
     assert!(r.calls.is_empty());
     assert_eq!(link(&b), before);
     assert!(
@@ -1333,4 +1502,26 @@ fn storage_token_deny_activate_generation_naming_storage_without_journal_access(
             .join("var/lib/nv-stx/roles/storage/generation")
             .exists()
     );
+    // DENY: a reserved role built past the parser is refused before any journal read
+    let mut reserved = req.clone();
+    reserved.action = HelperAction::ActivateGeneration {
+        target: ActivationTarget::Role(ServiceRole::Lb),
+        artifact: release().parse().unwrap(),
+        generation: 0,
+    };
+    let mut j = Unreadable(0);
+    let e = act(
+        &b.host,
+        &agent,
+        &reserved,
+        &mut r,
+        &mut j,
+        &mut crate::install::NoFailpoints,
+    )
+    .unwrap_err();
+    assert_eq!(e.code, "DEP_HELPER_REFUSED");
+    assert!(e.detail.contains("is reserved"), "{}", e.detail);
+    assert_eq!(j.0, 0, "the journal was read for a reserved role");
+    assert!(r.calls.is_empty());
+    assert_eq!(link(&b), before);
 }

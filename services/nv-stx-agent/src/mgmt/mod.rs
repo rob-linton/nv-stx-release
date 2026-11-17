@@ -13,6 +13,9 @@ pub(crate) mod claim_audit;
 // KMS 2e (ii-a2) pieces 4 and 5: a verified cluster session's ProductDispatch route to CP-023, and the relay of its
 // 0x0101 metadata.dispatch to storage
 pub(crate) mod cluster_dispatch;
+// S1.18 issuer (P4): agent.mgmt.cluster's password login, verified here and issued by storage over the SCC; attached
+// by the start-time realm confirm below
+pub(crate) mod cluster_login;
 // S1.18 step 5: agent.mgmt.cluster's cluster bearer check over storage's internal.auz.session_resolve (SCC)
 pub(crate) mod cluster_session;
 pub(crate) mod console;
@@ -26,22 +29,37 @@ pub(crate) mod console_seal;
 pub(crate) mod core_audit;
 // WP-D1-04 task 3: HELLO key 20.2 from the data-stack role units
 pub(crate) mod data_stack;
+// S1.6 part 3: POST /v1/system/config/apply, the 0x8081 NodeDesiredConfig record and the role configuration files
+pub(crate) mod desired_config;
 // GET /v1/events: the audit records as server-sent events (SEAM-17 owner rulings G1-R6..R9)
 pub(crate) mod events;
 pub(crate) mod idempotency;
 pub(crate) mod identity;
 // S4.2 g: a bucket's typed indexes through the CP-019 broker (the search's client)
 pub(crate) mod indexes;
+// S4.2 (XO ruling A, 17 November 2026): the CP-019 broker rows of agent.mgmt.cluster, ProductDispatch(Metadata)
+pub(crate) mod broker_dispatch;
+// S4.21: GET N/observability/racks/snapshot: storage's internal.auz.evaluate first, then CP-020's mgmt session
+pub(crate) mod racks_dispatch;
+pub(crate) mod racks_stream;
+// S4.21 tasks 3-4: POST N/observability/racks/sessions: the per-start ticket issuer key and the ticket encoding
+pub(crate) mod racks_ticket;
 // S4.2 C2: a bucket's version counts through the CP-019 broker (the search's client)
 pub(crate) mod version_counts;
 // WP-D0-07 S1.7 PR-2: POST /v1/system/plugin-installations, SEAM-19 §3.17 steps 1-4 through the helper
 pub(crate) mod installations;
+// S4.28 slice 1: node /capabilities integrations[] from the agent's own state (SEAM-26 §3.12; no vendor call)
+pub(crate) mod integrations;
 // KMS launch token slice (b): the KMS card launches nv-stx-kms and holds each launch's instance token (SEAM-19 §3.7)
 pub(crate) mod kms_launch;
 // WP-M0-20 task 4c slice 2d: POST /v1/system/kms/admin-requests, the KMS card's SCC relay (SEAM-17 §3.21.3)
 pub(crate) mod kms_relay;
+// Ruling R14 (SEAM-19 §3.11 step 8): the agent's copy of each role launch's token, so its restart adopts the role
+pub(crate) mod launch_copy;
 pub(crate) mod listener;
 pub(crate) mod local;
+// The activated roles' shared RoleActivation bookkeeping (kms and storage): fold, reconcile, journal-first activation
+pub(crate) mod role_launch;
 // Storage launch token: the storage card launches nv-stx-storage and holds each launch's instance token (SEAM-19 §3.7)
 pub(crate) mod storage_launch;
 // GET /v1/system/nodes/{node_id}/inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5)
@@ -50,15 +68,21 @@ pub(crate) mod inventory;
 pub(crate) mod log_read;
 // S4.22 step 2: GET /v1/system/metrics, the system-scope exposition
 pub(crate) mod metrics_read;
+// S4.22 task 2 slice 1b: the lb's per-namespace S3 request metrics, fetched over its SCC (never system scope)
+pub(crate) mod ns_metrics;
 // WP-D3-22 task 3: POST /v1/system/observability/config/validate, the export-sink document check
 pub(crate) mod observability;
 // S4.22 S1: the stored export-sink configuration, its 0x80B0 record and PUT/GET /v1/system/observability/config
 pub(crate) mod observability_store;
+// S4.22 S4: R2 audit delivery, the host's side: J1 batches for CP-006 and the 0x80B1 R2 cursor
+pub(crate) mod audit_export;
 pub(crate) mod operations;
 pub(crate) mod package;
 pub(crate) mod package_audit;
 // S1.18 slice 1: the CP-023 provider supervisor behind the services list
 pub(crate) mod providers;
+// S1.18 wiring: the start-time product realm confirm that attaches cluster_login's ProductLogin
+pub(crate) mod realm_confirm;
 pub(crate) mod search;
 pub(crate) mod session;
 pub(crate) mod session_audit;

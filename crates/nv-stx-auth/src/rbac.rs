@@ -389,6 +389,10 @@ pub enum Grounds {
     Binding(RoleBindingId),
     /// The OD-AUZ-30 implicit tenant-root `namespace.key-admin` ([`IMPLICIT_TENANT_ROOT_KEY_ADMIN`]).
     ImplicitTenantRoot,
+    /// (S5.8 slice 1, SEAM-14 part I; nv-stx7's ruling of 15 November 2026) The system-home root's implicit
+    /// `system.infrastructure-admin` ([`system_permission`]), the way the tenant root holds `namespace.key-admin`
+    /// (OD-AUZ-30). Nobody else holds it implicitly.
+    ImplicitSystemRoot,
 }
 
 /// Why a permission was refused. A diagnostic: the host renders a refusal per SEAM-17 (403 or concealed 404).
@@ -441,6 +445,66 @@ pub fn effective_permission(
         target,
         bindings,
         now_ns,
+    )
+}
+
+/// (S4.21 `internal.auz.evaluate`; nv-stx7's condition 3 on PR/auz-evaluate) The assurance level an evaluate
+/// dispatch decides at: the request carries none, so the floor. An action whose `min_assurance` is above it is a
+/// [`Permission::StepUp`], which [`evaluate_permits`] never counts as permission. Raising it needs the session's
+/// assurance on the wire (owed).
+pub const EVALUATE_ASSURANCE: u8 = 1;
+
+/// (S4.21) Storage's `internal.auz.evaluate` decision over what it read itself: whether `principal`, homed `home` and
+/// `Active` (the caller has already checked its row and generation), may perform `target.action` holding `bindings` at
+/// `now_ns`. [`effective_permission`] at [`EVALUATE_ASSURANCE`], with no implicit tenant-root grant (the evaluate read
+/// holds no TenantRecord; owed). Only [`Permission::Allow`] is `true`; a step-up or a deny is `false`.
+#[must_use]
+pub fn evaluate_permits(
+    principal: PrincipalId,
+    home: PrincipalHome,
+    target: &AuthzTarget,
+    bindings: &[HeldBinding],
+    now_ns: u64,
+) -> bool {
+    evaluate_permits_over(
+        crate::catalogue::ACTIONS,
+        crate::catalogue::BUILTIN_ROLES,
+        principal,
+        home,
+        target,
+        bindings,
+        now_ns,
+    )
+}
+
+/// [`evaluate_permits`] over explicit catalogues (the tests add synthetic rows).
+pub(crate) fn evaluate_permits_over(
+    actions: &[crate::catalogue::ActionRow],
+    roles: &[crate::catalogue::BuiltinRole],
+    principal: PrincipalId,
+    home: PrincipalHome,
+    target: &AuthzTarget,
+    bindings: &[HeldBinding],
+    now_ns: u64,
+) -> bool {
+    let view = PrincipalView {
+        id: principal,
+        home,
+        active: true,
+        assurance: EVALUATE_ASSURANCE,
+        active_tenant_root_of: None,
+    };
+    matches!(
+        evaluate(
+            IMPLICIT_TENANT_ROOT_KEY_ADMIN,
+            actions,
+            roles,
+            &view,
+            target,
+            bindings,
+            now_ns,
+        ),
+        Permission::Allow(_)
     )
 }
 
@@ -520,6 +584,124 @@ pub(crate) fn evaluate(
     Permission::Allow(grounds)
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// S5.8 slice 1, SEAM-14 part I: the effective permission of one principal for one action on the System target
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// (S5.8 slice 1, SEAM-14 part I; nv-stx7's owner ruling of 15 November 2026) The System-target twin of
+/// [`effective_permission`], for storage's `internal.auz.evaluate` over `[System]`: whether `principal`, homed `home`
+/// and `Active` (the caller has checked its system-home `0x04` row and generation), may perform `action` on the
+/// cluster's System scope holding `bindings` at `now_ns` (Unix ns; 0 when only timeless bindings are passed). It
+/// decides at [`EVALUATE_ASSURANCE`] with no reason given, over the built-in catalogues. [`effective_permission`] and
+/// [`evaluate_permits`] are unchanged (their namespace target cannot name the System scope; INV-AUZ-17 there).
+///
+/// The rules, each fail closed:
+/// - the action is in the catalogue and its scope kind is System (any other action is `UnknownAction`);
+/// - only a System-home principal (INV-AUZ-17: a tenant-home principal, the tenant root included, never holds a System
+///   action) (`SystemOnly`);
+/// - a `requires_reason` action is refused (the evaluate carries no reason) (`ReasonRequired`);
+/// - a binding counts only when it is the principal's own, `Active`, not past `not_after_ns`, scoped
+///   [`ResourceScope::System`], its role a built-in role of scope kind System that holds the action, and every
+///   condition holds now (`Grounds::Binding`);
+/// - with no such binding, `system_root` (the caller read that the principal is the cluster's system-home root) holds
+///   the action exactly when `system.infrastructure-admin` holds it ([`Grounds::ImplicitSystemRoot`]); nobody else
+///   holds anything implicitly;
+/// - a grant whose action needs more than [`EVALUATE_ASSURANCE`] is a [`Permission::StepUp`], never an allow.
+#[must_use]
+pub fn system_permission(
+    principal: PrincipalId,
+    home: PrincipalHome,
+    system_root: bool,
+    action: &ActionId,
+    bindings: &[HeldBinding],
+    now_ns: u64,
+) -> Permission {
+    system_permission_over(
+        crate::catalogue::ACTIONS,
+        crate::catalogue::BUILTIN_ROLES,
+        principal,
+        home,
+        system_root,
+        action,
+        bindings,
+        now_ns,
+    )
+}
+
+/// [`system_permission`] over explicit catalogues (the tests add synthetic rows).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn system_permission_over(
+    actions: &[crate::catalogue::ActionRow],
+    roles: &[crate::catalogue::BuiltinRole],
+    principal: PrincipalId,
+    home: PrincipalHome,
+    system_root: bool,
+    action: &ActionId,
+    bindings: &[HeldBinding],
+    now_ns: u64,
+) -> Permission {
+    use crate::catalogue::ScopeKind;
+    let action = action.as_str();
+    let Some(row) = actions
+        .iter()
+        .find(|a| a.id == action && a.scope_kind == ScopeKind::System)
+    else {
+        return Permission::Deny(Denied::UnknownAction);
+    };
+    // SEAM-14 INV-AUZ-17: a System action is never effective for a tenant-home principal, the tenant root included
+    if home != PrincipalHome::System {
+        return Permission::Deny(Denied::SystemOnly);
+    }
+    if row.requires_reason {
+        return Permission::Deny(Denied::ReasonRequired);
+    }
+    // a binding's conditions at the evaluate's assurance, with no reason given (conditions_hold's rules)
+    let now_ms = now_ns / 1_000_000;
+    let conditions_hold_now = |cs: &[Condition]| {
+        cs.iter().all(|c| match *c {
+            Condition::NotBefore(ms) => now_ms >= ms,
+            Condition::NotAfter(ms) => now_ms < ms,
+            Condition::MinAssurance(a) => EVALUATE_ASSURANCE >= a,
+            Condition::RequireReason => false,
+        })
+    };
+    let system_role = |id: &RoleId| {
+        roles
+            .iter()
+            .find(|r| &r.id == id.as_bytes() && r.scope_kind == ScopeKind::System)
+    };
+    let granted = bindings.iter().find(|b| {
+        b.principal == principal
+            && b.active
+            && b.not_after_ns.is_none_or(|na| now_ns < na)
+            // SEAM-14 INV-AUZ-16: only a System-scope binding reaches the System target
+            && b.scope == ResourceScope::System
+            && system_role(&b.role).is_some_and(|r| r.allows(action))
+            && conditions_hold_now(&b.conditions)
+    });
+    let grounds = match granted {
+        Some(b) => Grounds::Binding(b.binding),
+        // SEAM-14 OD-AUZ-30: (nv-stx7's part I interim) the system-home root's implicit system.infrastructure-admin
+        None if system_root
+            && roles
+                .iter()
+                .find(|r| r.id == crate::catalogue::ROLE_SYSTEM_INFRASTRUCTURE_ADMIN)
+                .is_some_and(|r| r.allows(action)) =>
+        {
+            Grounds::ImplicitSystemRoot
+        }
+        None => return Permission::Deny(Denied::NotPermitted),
+    };
+    if EVALUATE_ASSURANCE < row.min_assurance {
+        return Permission::StepUp(row.min_assurance);
+    }
+    Permission::Allow(grounds)
+}
+
 #[cfg(test)]
 #[path = "rbac_effective_tests.rs"]
 mod effective_tests;
+
+#[cfg(test)]
+#[path = "rbac_system_tests.rs"]
+mod system_tests;

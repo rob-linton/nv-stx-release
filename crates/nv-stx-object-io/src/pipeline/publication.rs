@@ -76,13 +76,13 @@ use nv_stx_metadata::records::record_directory::{
 use nv_stx_types::context::{BucketContext, EncryptionSummary, RequestContext};
 use nv_stx_types::generation::{BindingSetGeneration, NamespaceEpoch};
 use nv_stx_types::id::{
-    AuditEventId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, UploadId,
+    AuditEventId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, RecordId, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::processing::{ReceiptRef, ReleaseState};
 
 use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
-use super::engine::{MAX_INLINE_RECORDS, PutCondition, PutMetadata, PutRequest};
+use super::engine::{ExpectedHead, MAX_INLINE_RECORDS, PutCondition, PutMetadata, PutRequest};
 use super::gc_handoff::{self, Handoff};
 use super::put::{InlineBody, PermitVerdict, RAW};
 use super::versioning::{PublicVersion, PublishDisposition, Supersede};
@@ -120,6 +120,10 @@ pub struct PublishRequest<'a> {
     pub manifest_id: ManifestId,
     /// The records, in object order.
     pub receipts: &'a [DurabilityReceipt],
+    /// (S4.3 PR-B) Each sealed record's `KeyRef v1` ([`super::put::PutReady::key_refs`]), written as its RecordDirectory
+    /// entry's `key_ref` (SEAM-03 §3.6.3 L809); empty for a raw body. A key ref naming no record of `receipts` is
+    /// refused.
+    pub key_refs: &'a [(RecordId, [u8; super::seal::KEY_REF_LEN])],
     /// B4: the body carried inline in the version (`PutReady::inline`), with no records (`receipts` and `chunks` are
     /// empty); `None` for a body written as records.
     pub inline: Option<&'a InlineBody>,
@@ -185,10 +189,12 @@ pub struct PublishRequest<'a> {
     /// its fingerprint matched the capability's io; `None` for a PUT that presented no token. `Some` declares
     /// SEAM-03 `Guard::WriterLockHeld` in place of `Guard::NoWriterLock`, in the same lock request (SEAM-06 §3.9).
     pub writer: Option<HeldWriter>,
-    /// S4.12 slice 1: an erasure-coded PUT's stripe ([`super::put::PutReady::ec`]): its StripeDescriptor `0x25` row and
-    /// its parity records' RecordDirectory `0x22` and RecordOwner `0x2B` rows commit in the version transaction, and
-    /// every data record's entry names the stripe. `None` for every other publication; `Some` without the cargo
-    /// feature `ec-provisional`, with chunks, inline or for a part is `ERR_INTERNAL` before any transaction.
+    /// S4.12 slice 1: an erasure-coded PUT's stripes ([`super::put::PutReady::ec`]; S4.12b A1: one per `k` data records):
+    /// each stripe's StripeDescriptor `0x25` row and its parity records' RecordDirectory `0x22` and RecordOwner `0x2B`
+    /// rows commit in the version transaction (one page of records) or, S4.12b A2, with `chunks`, in the transaction of
+    /// the chunk that holds the stripe's last data record; every data record's entry names its own stripe. `None` for
+    /// every other publication; `Some` without the cargo feature `ec-provisional`, inline, under a job or for a part is
+    /// `ERR_INTERNAL` before any transaction.
     pub ec: Option<&'a super::ec::EcRows>,
     /// Rob q125: a PUT or part written as `m + 1` full copies under an EC layout ([`super::put::PutReady::copies`]):
     /// each record's RecordDirectory `0x22` entry gets one `Placement` per copy, its receipt's first and then its
@@ -198,6 +204,50 @@ pub struct PublishRequest<'a> {
     /// S3.3 (WP-D2-03): the kernel's release decision on a gated publication, written into the version release row
     /// ([`ReleaseRecord`]); `None` (every ungated publication) writes `Released`, no receipts and generation 0.
     pub release: Option<&'a ReleaseRecord>,
+}
+
+#[cfg(test)]
+impl<'a> PublishRequest<'a> {
+    /// The one full literal of a request in the tests: fixed non-zero test IDs, no records, `None` and `false` for
+    /// every optional input. A test overrides only the fields it is about with `..PublishRequest::test_default(..)`,
+    /// so a new field breaks this function and nothing else.
+    pub(crate) fn test_default(
+        ctx: &'a RequestContext,
+        put: &'a PutRequest,
+        verdict: &'a PermitVerdict,
+    ) -> Self {
+        Self {
+            ctx,
+            put,
+            verdict,
+            commit_id: CommitId::from_bytes([0x61; 16]).unwrap(),
+            manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
+            receipts: &[],
+            key_refs: &[],
+            inline: None,
+            etag: Vec::new(),
+            committed_at_ns: 0,
+            tso_ordered: false,
+            answered: false,
+            placement_generation: 1,
+            quota: None,
+            chunks: &[],
+            audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+            outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+            staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            committed_event_id: None,
+            metering_event_id: None,
+            gate: None,
+            job: None,
+            versioning: None,
+            retention: RetentionJudgement::default(),
+            writer: None,
+            ec: None,
+            copies: None,
+            release: None,
+        }
+    }
 }
 
 /// S3.3 (WP-D2-03; SEAM-05 §3.13 `ReleaseDecision`, E5): what a gated publication writes into its version release row
@@ -526,8 +576,24 @@ fn tag(t: nv_stx_types::repr::ReprTag) -> ReprTag {
 }
 
 /// `IO_PRECONDITION_FAILED` for guard G3: never retried, never a conflict (SEAM-05 §3.14).
-fn precondition_failed() -> NvStxError {
+pub(crate) fn precondition_failed() -> NvStxError {
     let b = NvStxError::builder(io::IO_PRECONDITION_FAILED).origin(ORIGIN);
+    match GuardId::new("io.g3") {
+        Some(g) => b.guard(g).build(),
+        None => b.build(),
+    }
+}
+
+/// (S4.7 folder ACL slice B) `IO_SELECTION_MOVED` for guard G3's `HeadIs` arm: never retried, never a conflict and
+/// never 412 (SEAM-05 §6 row 31, INV-IO-52).
+pub(crate) fn selection_moved() -> NvStxError {
+    // SEAM-18 INV-TEL-10: the code only; never the key, the pinned generation or the one found
+    tracing::info!(
+        code = ?io::IO_SELECTION_MOVED,
+        origin = ORIGIN,
+        "io.publish: G3 HeadIs found the head moved since the decision; nothing is published"
+    );
+    let b = NvStxError::builder(io::IO_SELECTION_MOVED).origin(ORIGIN);
     match GuardId::new("io.g3") {
         Some(g) => b.guard(g).build(),
         None => b.build(),
@@ -763,8 +829,10 @@ fn precheck_with<'c>(
     if req.verdict.is_kernel() != req.job.is_some() {
         return Err(refuse(err::ERR_INTERNAL));
     }
-    // a derived publication writes no chunk sub-manifest (its output is at most one inline page) and runs no gate
-    if req.job.is_some() && (!req.chunks.is_empty() || req.gate.is_some()) {
+    // a derived publication writes no chunk sub-manifest (its output is at most one inline page). (S4.7) It may run a
+    // gate: storage's folder decision rechecks, on this attempt's NsPolicy stripe 0, the policy generation it was
+    // decided at (SEAM-14 §3.16), as the bed PUT's permit fold does
+    if req.job.is_some() && !req.chunks.is_empty() {
         return Err(refuse(err::ERR_INTERNAL));
     }
     // SEAM-02 INV-DM-22: a generation is never 0
@@ -812,8 +880,9 @@ fn precheck_with<'c>(
     }
     if let Some(body) = req.inline {
         // SEAM-05 INV-IO-19: B4, an inline body is the engine's own bytes (only `PutSession::finish` builds one), and
-        // the verdict matched exactly them: the same SHA-256 and the declared length; it has no record of its own
-        if body.sha256() != req.verdict.digest()
+        // the verdict matched exactly them: the same SHA-256 and the declared length; it has no record of its own.
+        // q143 = B rule 2: an inline body always has its digest, so a verdict without one never publishes it
+        if req.verdict.digest() != Some(body.sha256())
             || u64::try_from(body.bytes().len()).ok() != Some(req.put.len)
             || body.bytes().is_empty()
             || body.bytes().len() > nv_stx_metadata::value::INLINE_PAYLOAD_MAX
@@ -941,8 +1010,9 @@ fn build_over(
         placement_generation: req.placement_generation,
         // SEAM-05 INV-IO-19: R19 field 21 is the engine's own SHA-256, from the only PermitVerdict constructor
         // (PutReady::verdict, which copies PutReady::sha256 after the permit matched); never the permit's or a
-        // client's checksum, which PublishRequest cannot carry
-        payload_sha256: req.verdict.digest().to_vec(),
+        // client's checksum, which PublishRequest cannot carry. q143 = B: a verdict with no digest leaves it empty (no
+        // whole-object digest, as a multipart Complete writes), never 32 zero bytes
+        payload_sha256: req.verdict.digest().map_or_else(Vec::new, |d| d.to_vec()),
         metadata: &req.put.metadata,
         version: disposition.version,
         prior_null: current
@@ -1069,10 +1139,11 @@ pub(crate) fn staged_manifest(req: &PublishRequest<'_>) -> Result<StagedManifest
     leaf_manifest(req, req.manifest_id, req.receipts)
 }
 
-/// S4.12 slice 1: the stripe rows of an erasure-coded PUT's publication.
+/// S4.12 slice 1: the stripe rows of an erasure-coded PUT's publication (S4.12b: crate-visible, so a part commit
+/// writes its stripes' rows with the same builders).
 #[cfg(feature = "ec-provisional")]
 #[path = "publication_ec.rs"]
-mod stripe;
+pub(crate) mod stripe;
 
 /// D37 K2: the RecordOwner `0x2B` intent of one record of `req`: its object, generation and staging lease, so the
 /// segment sweep, holding only the record ID, finds the record's grouped `0x22` entry.
@@ -1234,14 +1305,29 @@ fn leaf_page(
                     key: req.put.key.clone(),
                     record: r.record_id,
                 },
-                directory_entry(
-                    r,
-                    req.copies.map_or(&[][..], |c| c.of(&r.record_id)),
-                    req.placement_generation,
-                )?,
+                {
+                    let mut entry = directory_entry(
+                        r,
+                        req.copies.map_or(&[][..], |c| c.of(&r.record_id)),
+                        req.placement_generation,
+                    )?;
+                    // S4.3 PR-B (SEAM-03 §3.6.3 L809): the creation envelope's key, for a sealed record only
+                    if let Some((_, k)) = req.key_refs.iter().find(|(id, _)| *id == r.record_id) {
+                        entry.key_ref = k.to_vec();
+                    }
+                    entry
+                },
             ))
         })
         .collect::<Result<Vec<_>, NvStxError>>()?;
+    // S4.3 PR-B: every key ref names a record of this publication, never a stray one
+    if req
+        .key_refs
+        .iter()
+        .any(|(id, _)| !req.receipts.iter().any(|r| r.record_id == *id))
+    {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
     let owners = receipts.iter().map(|r| owner_row(req, r)).collect();
     Ok(StagedManifest {
         root: manifest_root,
@@ -1256,6 +1342,13 @@ struct Chunk {
     ids: ChunkIds,
     manifest: StagedManifest,
     entry: PartEntry,
+    /// S4.12b A2: the StripeDescriptor `0x25` rows of the stripes whose last data record is in this chunk (their parity
+    /// entries and owners are in `manifest`); empty for a PUT that is not erasure-coded.
+    #[cfg(feature = "ec-provisional")]
+    stripes: Vec<(
+        nv_stx_metadata::authority::StripeDescriptorKey,
+        nv_stx_metadata::records::record_directory::StripeDescriptorBody,
+    )>,
 }
 
 /// The chunks of a chunked PUT (pure): [`MAX_INLINE_RECORDS`] receipts each, in object order, each a root leaf page of
@@ -1264,12 +1357,28 @@ struct Chunk {
 fn chunks_of(req: &PublishRequest<'_>) -> Result<Vec<Chunk>, NvStxError> {
     let mut out = Vec::with_capacity(req.chunks.len());
     let mut offset = 0u64;
-    for (ids, receipts) in req
+    let width = MAX_INLINE_RECORDS as usize;
+    for (index, (ids, receipts)) in req
         .chunks
         .iter()
-        .zip(req.receipts.chunks(MAX_INLINE_RECORDS as usize))
+        .zip(req.receipts.chunks(width))
+        .enumerate()
     {
-        let manifest = leaf_manifest(req, ids.manifest_id, receipts)?;
+        #[cfg_attr(not(feature = "ec-provisional"), allow(unused_mut))]
+        let mut manifest = leaf_manifest(req, ids.manifest_id, receipts)?;
+        // S4.12b A2: the chunk's data entries name their stripes, and the stripes that close in it (their last data
+        // record is one of its records) commit their parity rows and descriptors with it (SEAM-05 INV-IO-04: at most the
+        // chunk's 16 records' stripes per transaction). The page bytes hold no stripe, so its root digest is unchanged
+        #[cfg(feature = "ec-provisional")]
+        let stripes = {
+            let first = index
+                .checked_mul(width)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+            stripe::stamp_records(req, first, &mut manifest)?;
+            stripe::descriptor_rows_closing(req, first, first.saturating_add(receipts.len()))?
+        };
+        #[cfg(not(feature = "ec-provisional"))]
+        let _ = index;
         let mut len = 0u64;
         for r in receipts {
             // SEAM-05 INV-IO-40: checked u64
@@ -1298,6 +1407,8 @@ fn chunks_of(req: &PublishRequest<'_>) -> Result<Vec<Chunk>, NvStxError> {
             ids: *ids,
             manifest,
             entry,
+            #[cfg(feature = "ec-provisional")]
+            stripes,
         });
         offset = end;
     }
@@ -1361,7 +1472,8 @@ fn chunk_failed(req: &PublishRequest<'_>, index: usize, e: &NvStxError) -> NvStx
 }
 
 /// Stages a chunked PUT's chunks, one CP-019 transaction each (the chunk's page and its at most 16 RecordDirectory
-/// entries, every row expected absent, and the chunk's own marker), then returns the ASSEMBLY root over them. Each
+/// entries, every row expected absent, and the chunk's own marker; S4.12b A2: for an erasure-coded PUT also the parity
+/// entries, owners and descriptors of the stripes closing in the chunk), then returns the ASSEMBLY root over them. Each
 /// transaction's key count is bounded by the chunk width, never by the object's size (INV-IO-04). Until the version
 /// transaction commits, the staged chunks are unreferenced staging: nothing reaches them from a head or version
 /// (INV-IO-02); their reclaim is CP-017's (a gap in the pilot, as for an abandoned upload's parts).
@@ -1458,6 +1570,14 @@ async fn stage_chunks<Md: MetadataAuthority>(
         }
         // D37 K2: the chunk's RecordOwner intents commit with its directory entries
         for (k, v) in &c.manifest.owners {
+            if wrote.is_ok() {
+                wrote = txn.put_if_revision(k, v, None);
+            }
+        }
+        // S4.12b A2: the descriptors of the stripes closing in this chunk, expected absent (fresh EcGroupIds), next to
+        // their parity rows
+        #[cfg(feature = "ec-provisional")]
+        for (k, v) in &c.stripes {
             if wrote.is_ok() {
                 wrote = txn.put_if_revision(k, v, None);
             }
@@ -1732,7 +1852,7 @@ pub(crate) fn version_rows(
 /// Guard G3 on the head read for update (SEAM-05 §3.14; MVP §9 L601). `IfNoneMatchAny` holds when there is no head or
 /// no current version; `IfMatch` holds only for a current object whose stored ETag equals the bytes exactly (an
 /// absent head or a delete marker never matches; how S3 renders that is SEAM-07's).
-fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
+pub(crate) fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
     match cond {
         PutCondition::None => true,
         // S4.6 slice 3a (2a's M1): a key whose current version is a delete marker has no object, as S3 answers it, so
@@ -1754,6 +1874,17 @@ fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
                     .as_ref()
                     .is_some_and(|s| s.last_modified_ns < *at)
         }),
+    }
+}
+
+/// (S4.7 folder ACL slice B) Guard G3's `HeadIs(Selection)` arm on the head read for update: whether the head still
+/// selects what the decision saw, exactly as SEAM-03's `ReadPolicyState` selected it for the current version (the
+/// head's `current`, an object or a delete marker; empty or no head: nothing).
+pub(crate) fn head_is(pin: &ExpectedHead, head: Option<&Versioned<ObjectHead>>) -> bool {
+    let current = head.map_or(&[][..], |h| h.record.current.as_slice());
+    match pin {
+        ExpectedHead::NoVersion => current.is_empty(),
+        ExpectedHead::Version(g) => current == g.as_bytes().as_slice(),
     }
 }
 
@@ -1980,6 +2111,7 @@ async fn attempt<T: GuardedTxn + Send>(
             txn.get_fenced_lock_ahead::<BucketRecord>(&bucket_key, epoch, &ahead)
                 .await?
         }
+        // (S4.7, SEAM-14 §3.16) a derived output's gate too: its product decision pins stripe 0 in every bucket
         Some(gate) => {
             // the D36 permit-view fold: NsPolicy stripe 0 joins the fenced read's batch, at this attempt's start
             // timestamp; the gate runs on what this attempt read, before its first write (SEAM-05 INV-IO-05: kernel
@@ -2057,6 +2189,15 @@ async fn attempt<T: GuardedTxn + Send>(
     if !g3_holds(&req.put.conditional, current.as_ref()) {
         return Err(precondition_failed());
     }
+    // SEAM-05 INV-IO-07: (S4.7 folder ACL slice B) G3 HeadIs(Selection), after the client's condition (a failing
+    // If-None-Match/If-Match stays 412), on the same head read for update: a writer that moves the head after this read
+    // conflicts at commit, and the retry's re-evaluation refuses here; a miss is never a guard-key conflict (INV-IO-52),
+    // so it ends the loop and the caller abandons the candidate through its marker
+    if let Some(pin) = &req.put.expected_head
+        && !head_is(pin, current.as_ref())
+    {
+        return Err(selection_moved());
+    }
     // SEAM-21 INV-ADM-02: (SEAM-05 G10/E8, owner ruling R4) the W1 decision converted on the head read above, in this
     // transaction; the ceiling is the one W1 carried, never re-read (R2)
     if let Some(q) = &req.quota {
@@ -2107,9 +2248,9 @@ async fn attempt<T: GuardedTxn + Send>(
     for (k, v) in &set.owners {
         txn.put_if_revision(k, v, None)?;
     }
-    // S4.12 slice 1: the stripe's descriptor, expected absent (a fresh EcGroupId), next to its members' rows
+    // S4.12 slice 1: each stripe's descriptor, expected absent (a fresh EcGroupId), next to its members' rows
     #[cfg(feature = "ec-provisional")]
-    if let Some((k, v)) = stripe::descriptor_row(req)? {
+    for (k, v) in stripe::descriptor_rows(req)? {
         txn.put_if_revision(&k, &v, None)?;
     }
     let evidence = capture(req, current.as_ref(), metered, metering)?;
@@ -2380,6 +2521,8 @@ async fn after_last_conflict<Md: MetadataAuthority>(
 /// # Errors
 /// - [`build`]'s errors, before any transaction is opened.
 /// - `IO_PRECONDITION_FAILED`: G3 does not hold on the current head (never retried).
+/// - `IO_SELECTION_MOVED`: (S4.7 folder ACL slice B) the client's condition held, but G3's `HeadIs` pin
+///   ([`PutRequest::expected_head`]) does not (never retried, never 412).
 /// - `IO_GENERATION_EXISTS`: another commit's version exists at the PUT's generation (never retried; logged as a
 ///   security event).
 /// - `IO_COMMIT_AMBIGUOUS` (`Effect::Unknown`, `ReconcileRef::Commit`): the store could not determine the commit; the

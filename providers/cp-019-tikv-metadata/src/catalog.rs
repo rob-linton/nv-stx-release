@@ -228,6 +228,26 @@ impl ServiceAssignments for Catalog {
 // cluster root's signature
 impl crate::lb_adapter::seal::Sealed for Catalog {}
 
+// SEAM-25 INV-BIL-30: (S4.20 slice 1; SEAM-03 OD-MD-29) the assignment rows and the bed-only producer rows; a product catalog
+// has no producer row (the product door refuses them), so it accepts no append
+impl crate::lb_adapter::MeterAcceptance for Catalog {
+    fn assigned_scope(
+        &self,
+        peer: &ServiceInstanceRef,
+        namespace: &nv_stx_types::id::NamespaceId,
+    ) -> Option<NamespaceScope> {
+        Catalog::assigned_scope(self, &peer.node, namespace)
+    }
+    fn producer_of(
+        &self,
+        node: &NodeId,
+        kind: u8,
+        index: u16,
+    ) -> Option<nv_stx_types::id::ProducerId> {
+        Catalog::producer_of(self, node, kind, index)
+    }
+}
+
 impl GuardStandIns for Catalog {
     fn principal_mirror(
         &self,
@@ -312,6 +332,16 @@ impl ProductStandIns {
     #[must_use]
     pub fn cluster(&self) -> Option<ClusterId> {
         self.catalog().map(Catalog::cluster)
+    }
+
+    /// (S4.19 slice (c), tenant `/usage`) The verified catalog's namespaces of `tenant`; `None` without a catalog, and
+    /// a tenant usage read then fails closed rather than summing nothing.
+    #[must_use]
+    pub fn tenant_namespaces(
+        &self,
+        tenant: &nv_stx_types::id::TenantId,
+    ) -> Option<Vec<nv_stx_types::id::NamespaceId>> {
+        self.catalog().map(|c| c.tenant_namespaces(tenant))
     }
 }
 

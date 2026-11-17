@@ -5093,6 +5093,9 @@ fn a_disable_never_lands_between_a_core_updates_check_and_its_queue() {
         blocked: Cell<bool>,
     }
     impl PlanSources for Probe<'_> {
+        fn target_identity(&self, _: &PlanInputs<'_>) -> Check {
+            Check::Pass("test double".to_owned())
+        }
         fn cpu_bsp_abi(&self, _: &PlanInputs<'_>) -> Check {
             Check::Pass("test double".to_owned())
         }
@@ -5155,3 +5158,6 @@ mod supplied;
 
 /// SEAM-19 §3.28.2 step 7 through the dependencies (the XO's ruling, 12 Nov 2026), over the reference's v15 goldens.
 mod vendor_linked;
+
+/// EX-D0-04: the staged artifact's configuration descriptor, inspected before configure or install.
+mod staged_get;

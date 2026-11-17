@@ -23,6 +23,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use nv_stx_cp_020_rack_telemetry::baseline::BaselineConfig;
+#[cfg(feature = "quic")]
+use nv_stx_cp_020_rack_telemetry::fast;
 use nv_stx_cp_020_rack_telemetry::provider::{self, LoopsEnded, ProviderConfig, ProviderState};
 use nv_stx_provider_sdk::activation::ActivationError;
 
@@ -37,6 +39,47 @@ const EX_INTERNAL: u8 = nv_stx_runtime::exit::INTERNAL;
 /// One line on stderr, for the unit's journal. A failed write changes nothing: the exit status still says why.
 fn report(line: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr(), "nv-stx-cp-020-rack-telemetry: {line}");
+}
+
+/// S4.21: the fast listener of [`fast::ENV_FAST_ADDR`] on its own thread. Unset: none. A value that does not parse
+/// is exit 78 (never restarted); an address that cannot be bound leaves the listener absent and the sessions route
+/// `ERR_FEATURE_DISABLED` (SEAM-12 §3.4: never a restart loop).
+#[cfg(feature = "quic")]
+fn fast_listener() -> Result<Option<Arc<fast::FastHub>>, u8> {
+    let Ok(raw) = std::env::var(fast::ENV_FAST_ADDR) else {
+        return Ok(None);
+    };
+    let Ok(addr) = raw.parse::<std::net::SocketAddr>() else {
+        report(format_args!(
+            "{}: must be one ip:port address",
+            fast::ENV_FAST_ADDR
+        ));
+        return Err(provider::EX_CONFIG);
+    };
+    let socket = match fast::server::bind(addr) {
+        Ok(s) => s,
+        Err(e) => {
+            report(format_args!("fast listener not bound: {e}"));
+            return Ok(None);
+        }
+    };
+    let url = format!("https://{addr}{}", fast::URL_PATH);
+    let hub = match fast::FastHub::start(
+        url,
+        Arc::new(fast::SystemClock::start()),
+        Arc::new(fast::NoFastSource),
+    ) {
+        Ok(h) => Arc::new(h),
+        Err(e) => {
+            report(format_args!("{e}"));
+            return Err(EX_INTERNAL);
+        }
+    };
+    if let Err(e) = fast::server::spawn(socket, Arc::clone(&hub)) {
+        report(format_args!("fast listener not started: {e}"));
+        return Ok(None);
+    }
+    Ok(Some(hub))
 }
 
 fn main() -> ExitCode {
@@ -64,22 +107,31 @@ fn main() -> ExitCode {
             return ExitCode::from(e.exit_code());
         }
     };
-    let mut state = match ProviderState::start(BaselineConfig::default()) {
+    let state = match ProviderState::start(BaselineConfig::default()) {
         Ok(s) => s,
         Err(e) => {
             report(format_args!("{e}"));
             return ExitCode::from(EX_INTERNAL);
         }
     };
+    // S4.21: the 30 Hz fast listener, when the build has the QUIC stack and the unit names an address
+    #[cfg(feature = "quic")]
+    let state = match fast_listener() {
+        Ok(Some(hub)) => state.with_fast(hub),
+        Ok(None) => state,
+        Err(code) => return ExitCode::from(code),
+    };
+    let state: provider::SharedState = Arc::new(std::sync::Mutex::new(state));
     // nothing sets the flag: the unit stops the process with a signal
     let stop = Arc::new(AtomicBool::new(false));
-    let (mgmt_cfg, mgmt_stop) = (cfg.clone(), Arc::clone(&stop));
+    let (mgmt_cfg, mgmt_stop, mgmt_state) = (cfg.clone(), Arc::clone(&stop), Arc::clone(&state));
+    // S4.21: both sessions share the one baseline: nvpv feeds it, the management session's racks snapshot reads it
     let ended = provider::supervise_loops(
         move || {
-            provider::serve_listener(&listener, &cfg, &mut state, &stop);
+            provider::serve_listener_shared(&listener, &cfg, &state, &stop);
         },
         move || {
-            provider::serve_mgmt_listener(&mgmt_listener, &mgmt_cfg, &mgmt_stop);
+            provider::serve_mgmt_listener_with(&mgmt_listener, &mgmt_cfg, &mgmt_state, &mgmt_stop);
         },
     );
     match ended {

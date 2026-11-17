@@ -98,7 +98,7 @@ fn cp007_runs_new_dev_test_and_pack_check() {
             .split_whitespace()
             .collect();
         assert!(
-            src.contains("#![forbid(unsafe_code)]") && src.contains(&plugin_line),
+            src.contains("#![forbid(unsafe_code)]") && tokens.contains(&plugin_line),
             "{}: not a worker of package {NAME}",
             main.display()
         );
@@ -128,8 +128,8 @@ fn cp007_runs_new_dev_test_and_pack_check() {
     assert_eq!(j["outcome"], "Pass", "{j}");
     let host = &j["suites"][0];
     assert_eq!(host["assertions"]["build"], "passed", "{j}");
-    // CP-007's own unit tests: 9 in main.rs (both answers of each hook) and 5 in schema.rs
-    assert_eq!(host["tests_passed"], 14, "{j}");
+    // CP-007's own unit tests: 16 in main.rs (both answers of each hook) and 5 in schema.rs
+    assert_eq!(host["tests_passed"], 21, "{j}");
 
     // 4. pack --check: the extension manifest derives, and its entry is the binary cargo builds for the package
     let (code, out, err) = tool(&["pack", "--dir", CP007, "--check"]);

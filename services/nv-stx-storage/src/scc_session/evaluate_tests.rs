@@ -1,0 +1,507 @@
+//! S4.21 `internal.auz.evaluate` through the SCC session (`scc_metadata::Session::on_packet`), over the same in-memory
+//! store (the real `ScopeGate` before every read) and a real kernel-minted `NamespaceAuthzReadGrant`. Tenancy and
+//! authz, so deny and allow both (the rulings of nv-stx7 (SEAM-14), nv-stx5 (SEAM-03) and nv-stx (SEAM-17)):
+//!
+//! - ALLOW: a `namespace.admin` binding on the namespace; a time-limited one on qualified time.
+//! - CONCEALED: no binding; another tenant's namespace; a binding on another namespace of the same tenant;
+//!   `namespace.key-admin`; a system-home principal with no namespace binding; a principal outside the namespace's
+//!   tenant; an unknown namespace, byte for byte the no-binding answer.
+//! - STALE: a moved principal generation; a principal no longer Active.
+//! - UNAVAILABLE: quorum loss (`MD_QUORUM_UNAVAILABLE`); a time-limited binding with no qualified time.
+//! - Refused: a provider origin (the pinned test above), a body over 4 KiB or naming another request ID.
+
+use super::*;
+use nv_stx_auth::authz_evaluate::{
+    Answer, EvaluateRequest, MAX_BODY, Unavailable, decode_result, encode_request,
+};
+use nv_stx_auth::catalogue::{ROLE_NAMESPACE_ADMIN, ROLE_NAMESPACE_KEY_ADMIN};
+use nv_stx_metadata::authority::{NamespaceRoleBindingKey, PolicyStripeKey, StripeScope};
+use nv_stx_metadata::records::publication::PolicyStripe;
+use nv_stx_metadata::records::role_binding::{
+    BindingCondition, BindingScope, BindingScopeKind, NamespaceRoleBinding, RoleBindingState,
+    binding_condition, binding_subject::Subject,
+};
+use nv_stx_types::NamespaceScope;
+use nv_stx_types::generation::PrincipalStateGeneration;
+use nv_stx_types::id::{NamespaceId, RoleBindingId};
+
+const RACKS: &str = "mgmt:namespaces.observability.racks.read";
+const NS_A: [u8; 16] = [0x2A; 16];
+const NS_B: [u8; 16] = [0x2B; 16];
+const TENANT_2: [u8; 16] = [0x0F; 16];
+const GEN: u64 = 3;
+const POLICY: u64 = 9;
+
+fn scope_of(tenant: [u8; 16], ns: [u8; 16]) -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes(tenant).unwrap(),
+        namespace: NamespaceId::from_bytes(ns).unwrap(),
+    }
+}
+
+/// A body any refusal test may send (its request ID is not the dispatch's: it is refused before it matters).
+pub(super) fn any_body() -> Vec<u8> {
+    encode_request(&rq([0x55; 16], TENANT, NS_A, GEN))
+}
+
+fn rq(rid: [u8; 16], tenant: [u8; 16], ns: [u8; 16], generation: u64) -> EvaluateRequest {
+    EvaluateRequest {
+        request_id: rid,
+        principal: PrincipalId::from_bytes(PID).unwrap(),
+        principal_state_generation: PrincipalStateGeneration::new(generation).unwrap(),
+        action: RACKS.parse().unwrap(),
+        tenant: TenantId::from_bytes(tenant).unwrap(),
+        namespace: NamespaceId::from_bytes(ns).unwrap(),
+    }
+}
+
+impl Deps {
+    /// The evaluate grant's own scope for `ns` of `tenant`, to encode the seed keys exactly as the read will.
+    fn authz_scope(&self, tenant: [u8; 16], ns: [u8; 16]) -> MetadataScope {
+        let live = AdmissionLive {
+            local: self.local,
+            admission: Some(self.local.admission),
+        };
+        let g = nv_stx_kernel::authority::mint_namespace_authz_read_grant(
+            &live,
+            &self.local,
+            scope_of(tenant, ns),
+            PrincipalId::from_bytes(PID).unwrap(),
+            nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(5)),
+        )
+        .unwrap();
+        MetadataScope::for_namespace_authz_read(g)
+    }
+    fn put_in<R: Record>(&self, s: &MetadataScope, k: &R::Key, r: &R) {
+        let key = k.encode(s).unwrap();
+        let mut body = Vec::new();
+        r.encode_body(&mut body).unwrap();
+        self.store.rows.lock().unwrap().insert(key, body);
+    }
+    /// A namespace the catalog knows under `tenant`, with its stripe 0 at [`POLICY`].
+    fn namespace(&self, tenant: [u8; 16], ns: [u8; 16]) {
+        self.known.lock().unwrap().push(scope_of(tenant, ns));
+        self.put_in(
+            &self.authz_scope(tenant, ns),
+            &PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe: 0,
+            },
+            &PolicyStripe {
+                policy_generation: POLICY,
+            },
+        );
+    }
+    /// The subject's `0x04`, homed in `home` (`None`: the system), in `state` at `generation`.
+    fn subject(&self, home: Option<[u8; 16]>, state: u32, generation: u64) {
+        let p = PrincipalRecord {
+            principal_id: PID.to_vec(),
+            kind: 1,
+            home_tenant_id: home.map(|h| h.to_vec()).unwrap_or_default(),
+            state,
+            state_generation: generation,
+        };
+        self.put(
+            &PrincipalKey {
+                home: home.map(|h| TenantId::from_bytes(h).unwrap()),
+                principal: PrincipalId::from_bytes(PID).unwrap(),
+            },
+            &p,
+        );
+    }
+    /// A binding of the subject to `role` stored in `ns` of `tenant` (its scope names the same pair).
+    fn bind(
+        &self,
+        tenant: [u8; 16],
+        ns: [u8; 16],
+        id: u8,
+        role: [u8; 16],
+        conditions: Vec<BindingCondition>,
+    ) {
+        let b = NamespaceRoleBinding {
+            binding_id: vec![id; 16],
+            subject: Some(Subject::PrincipalId(PID.to_vec())),
+            role_id: role.to_vec(),
+            scope: Some(BindingScope {
+                kind: BindingScopeKind::Namespace as i32,
+                tenant_id: tenant.to_vec(),
+                namespace_id: ns.to_vec(),
+                bucket_id: Vec::new(),
+                prefix: Vec::new(),
+            }),
+            conditions,
+            delegable: false,
+            granted_by: vec![0x5A; 16],
+            generation: 1,
+            state: RoleBindingState::Active as i32,
+            not_after_ns: None,
+        };
+        self.put_in(
+            &self.authz_scope(tenant, ns),
+            &NamespaceRoleBindingKey {
+                binding: RoleBindingId::from_bytes([id; 16]).unwrap(),
+            },
+            &b,
+        );
+    }
+}
+
+/// One evaluate dispatch of `r` from the host, its body naming the dispatch's own request ID.
+fn evaluate_as(
+    s: &mut Session<'_, Deps>,
+    origin: &DispatchOrigin,
+    r: &EvaluateRequest,
+) -> DispatchResponse {
+    send_rid(s, origin, r.request_id, encode_request(r))
+}
+
+fn send_rid(
+    s: &mut Session<'_, Deps>,
+    origin: &DispatchOrigin,
+    rid: [u8; 16],
+    body: Vec<u8>,
+) -> DispatchResponse {
+    let req = request(OP_EVALUATE, rid, body);
+    let mut out = Vec::new();
+    for p in split_dispatch(
+        &rid,
+        HandlerRole::Authorization,
+        origin,
+        &req.encode_to_vec(),
+    ) {
+        match s.on_packet(&encode_packet(p).unwrap()) {
+            Next::Answer(a) => out.extend(a),
+            Next::Close(why) => panic!("closed: {why}"),
+        }
+    }
+    let mut enc = Vec::new();
+    for b in &out {
+        let ScBody::ProductDispatchResult(r) = b else {
+            panic!("not a result: {b:?}")
+        };
+        enc.extend_from_slice(&r.fragment);
+    }
+    decode_response(&enc).unwrap()
+}
+
+/// The agent's reading of a 200 answer to `r`, echo checked.
+fn answered(resp: &DispatchResponse, r: &EvaluateRequest) -> Answer {
+    assert_eq!(resp.status, 200, "{:?}", detail_code(resp));
+    decode_result(&resp.body).unwrap().checked(r).unwrap()
+}
+
+/// A store with namespaces A and B of [`TENANT`] and A' (the same namespace ID) of [`TENANT_2`] known, and the subject
+/// Active at [`GEN`] in [`TENANT`].
+fn deps() -> Deps {
+    let d = Deps::new();
+    d.namespace(TENANT, NS_A);
+    d.namespace(TENANT, NS_B);
+    d.namespace(TENANT_2, NS_A);
+    d.subject(Some(TENANT), PRINCIPAL_ACTIVE, GEN);
+    d
+}
+
+#[test]
+fn s421_allow_namespace_admin_on_the_namespace() {
+    let (l, d) = (launch(), deps());
+    d.bind(TENANT, NS_A, 0x11, ROLE_NAMESPACE_ADMIN, Vec::new());
+    let mut s = opened(&l, &d);
+    let r = rq(fresh(), TENANT, NS_A, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Allow {
+            policy_generation: POLICY
+        }
+    );
+    // one admission view, one transaction, the stripe and the subject's 0x04 (found under the tenant) read by key
+    assert_eq!(d.counts(), (1, 1, 2));
+}
+
+#[test]
+fn s421_concealed_for_every_no_and_byte_identical_to_an_unknown_namespace() {
+    let rid = [0x77; 16];
+    let concealed_bytes = |d: &Deps, tenant: [u8; 16], ns: [u8; 16]| {
+        let l = launch();
+        let mut s = opened(&l, d);
+        let r = rq(rid, tenant, ns, GEN);
+        let resp = evaluate_as(&mut s, &host(), &r);
+        assert_eq!(answered(&resp, &r), Answer::Concealed);
+        resp.body
+    };
+    // no binding at all
+    let none = concealed_bytes(&deps(), TENANT, NS_A);
+    // the same request where the namespace is unknown (this storage knows only TENANT's B and TENANT_2's A): nothing
+    // read at all. The echo repeats the request, so only the same request can give the same bytes
+    let d = Deps::new();
+    d.namespace(TENANT, NS_B);
+    d.namespace(TENANT_2, NS_A);
+    d.subject(Some(TENANT), PRINCIPAL_ACTIVE, GEN);
+    let unknown = concealed_bytes(&d, TENANT, NS_A);
+    assert_eq!(d.counts(), (0, 0, 0));
+    // SEAM-14 INV-AUZ-41: the agent sees the same bytes for a namespace that exists and one that does not
+    assert_eq!(none, unknown);
+    // another tenant's namespace: the binding is TENANT_2's namespace A; the subject asks TENANT's A, where it holds
+    // nothing (and asking TENANT_2's A, the subject is outside that tenant)
+    let d = deps();
+    d.bind(TENANT_2, NS_A, 0x12, ROLE_NAMESPACE_ADMIN, Vec::new());
+    assert_eq!(concealed_bytes(&d, TENANT, NS_A), none);
+    let other_tenant = concealed_bytes(&d, TENANT_2, NS_A);
+    // the same answer shape; only the echoed tenant differs
+    assert_eq!(
+        decode_result(&other_tenant)
+            .unwrap()
+            .checked(&rq(rid, TENANT_2, NS_A, GEN)),
+        Ok(Answer::Concealed)
+    );
+    // cross-namespace: a binding on B, asking A of the same tenant
+    let d = deps();
+    d.bind(TENANT, NS_B, 0x13, ROLE_NAMESPACE_ADMIN, Vec::new());
+    assert_eq!(concealed_bytes(&d, TENANT, NS_A), none);
+    // namespace.key-admin on A: its role lacks the action
+    let d = deps();
+    d.bind(TENANT, NS_A, 0x14, ROLE_NAMESPACE_KEY_ADMIN, Vec::new());
+    assert_eq!(concealed_bytes(&d, TENANT, NS_A), none);
+    // a system-home principal (a super-admin) with no namespace binding
+    let d = Deps::new();
+    d.namespace(TENANT, NS_A);
+    d.subject(None, PRINCIPAL_ACTIVE, GEN);
+    assert_eq!(concealed_bytes(&d, TENANT, NS_A), none);
+    // a role id the registered table does not hold grants nothing (custom roles are not readable yet)
+    let d = deps();
+    d.bind(TENANT, NS_A, 0x15, [0xC5; 16], Vec::new());
+    assert_eq!(concealed_bytes(&d, TENANT, NS_A), none);
+}
+
+/// The SEAM-17 co-owner's item 2: the decision itself refuses a principal outside the namespace's tenant asking for
+/// racks.read, though it holds namespace.admin in its own tenant's namespace of the same ID.
+#[test]
+fn s421_a_principal_outside_the_namespace_is_concealed() {
+    let (l, d) = (launch(), Deps::new());
+    d.namespace(TENANT, NS_A);
+    d.namespace(TENANT_2, NS_A);
+    d.subject(Some(TENANT_2), PRINCIPAL_ACTIVE, GEN);
+    d.bind(TENANT_2, NS_A, 0x16, ROLE_NAMESPACE_ADMIN, Vec::new());
+    let mut s = opened(&l, &d);
+    let r = rq(fresh(), TENANT, NS_A, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Concealed
+    );
+    // PRESERVE: in its own tenant it is allowed
+    let r = rq(fresh(), TENANT_2, NS_A, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Allow {
+            policy_generation: POLICY
+        }
+    );
+}
+
+#[test]
+fn s421_stale_on_a_moved_generation_or_a_principal_no_longer_active() {
+    let (l, d) = (launch(), deps());
+    d.bind(TENANT, NS_A, 0x11, ROLE_NAMESPACE_ADMIN, Vec::new());
+    let mut s = opened(&l, &d);
+    // the session was verified at 2; the row is at 3
+    let r = rq(fresh(), TENANT, NS_A, 2);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Stale
+    );
+    d.subject(Some(TENANT), PRINCIPAL_SUSPENDED, GEN);
+    let r = rq(fresh(), TENANT, NS_A, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Stale
+    );
+}
+
+#[test]
+fn s421_quorum_loss_is_unavailable_with_its_own_code() {
+    let (l, d) = (launch(), deps());
+    d.bind(TENANT, NS_A, 0x11, ROLE_NAMESPACE_ADMIN, Vec::new());
+    d.store.unreachable.store(true, Ordering::SeqCst);
+    let mut s = opened(&l, &d);
+    let r = rq(fresh(), TENANT, NS_A, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Unavailable(Unavailable::Quorum)
+    );
+}
+
+/// nv-stx5's condition 4 (owner conditions on PR/auz-evaluate): a namespace the catalog knows whose NsPolicy stripe 0
+/// row is absent is CONCEALED, byte for byte an unknown namespace, though the subject holds `namespace.admin` on it;
+/// never an allow at generation 0 and never "exists".
+#[test]
+fn s421_c4_an_absent_stripe_row_is_concealed_like_an_unknown_namespace() {
+    let rid = [0x78; 16];
+    let r = rq(rid, TENANT, NS_A, GEN);
+    // the catalog knows [TENANT, A] and the subject is bound on it, but no stripe row is stored
+    let (l, d) = (launch(), Deps::new());
+    d.known.lock().unwrap().push(scope_of(TENANT, NS_A));
+    d.subject(Some(TENANT), PRINCIPAL_ACTIVE, GEN);
+    d.bind(TENANT, NS_A, 0x11, ROLE_NAMESPACE_ADMIN, Vec::new());
+    let mut s = opened(&l, &d);
+    let absent = evaluate_as(&mut s, &host(), &r);
+    assert_eq!(answered(&absent, &r), Answer::Concealed);
+    // the same request where the catalog does not know the namespace at all
+    let (l2, d2) = (launch(), Deps::new());
+    d2.subject(Some(TENANT), PRINCIPAL_ACTIVE, GEN);
+    let mut s2 = opened(&l2, &d2);
+    let unknown = evaluate_as(&mut s2, &host(), &r);
+    assert_eq!(absent.body, unknown.body);
+    // PRESERVE: with the stripe row stored, the same binding allows
+    d.namespace(TENANT, NS_A);
+    let r = rq(fresh(), TENANT, NS_A, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Allow {
+            policy_generation: POLICY
+        }
+    );
+}
+
+/// nv-stx5's OD-MD-36 condition (b), 15 Nov 2026: with no stand-in loaded (the catalog knows no namespace), a namespace
+/// whose stripe row and the subject's namespace.admin binding are both stored is still concealed, before anything is
+/// read: rows in the store never stand in for the catalog's namespace-to-tenant fact.
+#[test]
+fn s421_od_md_36_no_stand_in_loaded_is_concealed_even_with_rows_stored() {
+    let (l, d) = (launch(), Deps::new());
+    d.subject(Some(TENANT), PRINCIPAL_ACTIVE, GEN);
+    d.put_in(
+        &d.authz_scope(TENANT, NS_A),
+        &PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        },
+        &PolicyStripe {
+            policy_generation: POLICY,
+        },
+    );
+    d.bind(TENANT, NS_A, 0x11, ROLE_NAMESPACE_ADMIN, Vec::new());
+    let mut s = opened(&l, &d);
+    let r = rq(fresh(), TENANT, NS_A, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Concealed
+    );
+    assert_eq!(d.counts(), (0, 0, 0), "nothing read without the catalog");
+}
+
+/// nv-stx5's condition 3: the echoed generation is NsPolicy stripe 0's value at each evaluate's own read, never kept
+/// from an earlier dispatch on the same session: a bump between two evaluates is answered at once.
+#[test]
+fn s421_c3_the_echoed_generation_is_the_stripes_value_at_each_read() {
+    let (l, d) = (launch(), deps());
+    d.bind(TENANT, NS_A, 0x11, ROLE_NAMESPACE_ADMIN, Vec::new());
+    let mut s = opened(&l, &d);
+    let r = rq(fresh(), TENANT, NS_A, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Allow {
+            policy_generation: POLICY
+        }
+    );
+    // a writer bumps the namespace's stripes (every one, as role_binding_admin's bump_ns_policy does): stripe 0 moves
+    d.put_in(
+        &d.authz_scope(TENANT, NS_A),
+        &PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        },
+        &PolicyStripe {
+            policy_generation: POLICY + 1,
+        },
+    );
+    let r = rq(fresh(), TENANT, NS_A, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Allow {
+            policy_generation: POLICY + 1
+        }
+    );
+}
+
+#[test]
+fn s421_a_time_limited_binding_counts_only_on_qualified_time() {
+    let not_after = |ms: u64| {
+        vec![BindingCondition {
+            condition: Some(binding_condition::Condition::NotAfterMs(ms)),
+        }]
+    };
+    // no qualified time: UNAVAILABLE, never an allow and never a concealed "no"
+    let l = launch();
+    let mut d = deps();
+    d.time = None;
+    d.bind(
+        TENANT,
+        NS_A,
+        0x11,
+        ROLE_NAMESPACE_ADMIN,
+        not_after(T0 + 60_000),
+    );
+    let mut s = opened(&l, &d);
+    let r = rq(fresh(), TENANT, NS_A, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Unavailable(Unavailable::Dependency)
+    );
+    // qualified time inside the bound: ALLOW
+    let d = deps();
+    d.bind(
+        TENANT,
+        NS_A,
+        0x11,
+        ROLE_NAMESPACE_ADMIN,
+        not_after(T0 + 60_000),
+    );
+    let mut s = opened(&l, &d);
+    let r = rq(fresh(), TENANT, NS_A, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Allow {
+            policy_generation: POLICY
+        }
+    );
+    // the bound falls inside the reading's interval: not granted at its upper end, so CONCEALED
+    let d = deps();
+    d.bind(TENANT, NS_A, 0x11, ROLE_NAMESPACE_ADMIN, not_after(T0));
+    let mut s = opened(&l, &d);
+    let r = rq(fresh(), TENANT, NS_A, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Concealed
+    );
+}
+
+#[test]
+fn s421_a_body_over_the_cap_or_naming_another_request_is_refused_before_any_read() {
+    let (l, d) = (launch(), deps());
+    d.bind(TENANT, NS_A, 0x11, ROLE_NAMESPACE_ADMIN, Vec::new());
+    let mut s = opened(&l, &d);
+    let rid = fresh();
+    let mut big = encode_request(&rq(rid, TENANT, NS_A, GEN));
+    big.resize(MAX_BODY + 1, 0);
+    let resp = send_rid(&mut s, &host(), rid, big);
+    assert_eq!(detail_code(&resp), "ERR_MALFORMED_MESSAGE");
+    // the body names another request than the dispatch
+    let resp = send_rid(
+        &mut s,
+        &host(),
+        fresh(),
+        encode_request(&rq([0x66; 16], TENANT, NS_A, GEN)),
+    );
+    assert_eq!(detail_code(&resp), "ERR_MALFORMED_MESSAGE");
+    assert_eq!(d.counts(), (0, 0, 0));
+    // PRESERVE: the same body under its own request ID is answered
+    let r = rq(fresh(), TENANT, NS_A, GEN);
+    assert!(matches!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Allow { .. }
+    ));
+}
+
+// S5.8 slice 1 part J: a bed-seeded system principal logs in and is decided here (the seed is bed-only)
+#[cfg(feature = "bed-config-source")]
+#[path = "bed_login_tests.rs"]
+mod bed_login_tests;

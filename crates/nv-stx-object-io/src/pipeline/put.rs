@@ -15,15 +15,22 @@
 //! `PutReady` and `PermitVerdict` have private fields, so no caller can build one with a digest of its choosing (a
 //! client checksum relayed through the permit never stands in for the engine's own digest). ObjectVersion field 21
 //! (`payload_sha256`, SEAM-03 0.24 R19) is written only from `PublishRequest::verdict`, so its only source is
-//! `PutReady::sha256`. The read surface compiles (the paired positive of the refusals below):
+//! `PutReady::sha256`.
+//!
+//! q143 = B (16 November 2026): the whole-body SHA-256 is opt-in. A session hashes every byte unless its caller bounds
+//! it before the first byte ([`PutSession::bound_whole_digest`]), which the exec layer does only for a CRC-32C permit
+//! with no pre-publish gate; a bounded session still hashes while its running byte total stays within the inline and
+//! one-stripe ceiling, so every inline and one-stripe erasure-coded body keeps its digest, whatever length it declared.
+//! "No whole digest" is `None` from the session to the verdict and the version (field 21 left empty), never 32 zero
+//! bytes. The read surface compiles (the paired positive of the refusals below):
 //!
 //! ```
 //! use nv_stx_object_io::pipeline::publication::PublishRequest;
 //! use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady};
 //! fn reads(r: &PutReady, v: &PermitVerdict, p: &PublishRequest<'_>) {
-//!     let _: &[u8; 32] = r.sha256();
-//!     let _: &[u8; 32] = v.digest();
-//!     let _: &[u8; 32] = p.verdict.digest();
+//!     let _: Option<&[u8; 32]> = r.sha256();
+//!     let _: Option<&[u8; 32]> = v.digest();
+//!     let _: Option<&[u8; 32]> = p.verdict.digest();
 //! }
 //! ```
 //!
@@ -33,7 +40,7 @@
 //! // D11b: a PutReady is built only by PutSession::finish
 //! let _ = nv_stx_object_io::pipeline::put::PutReady {
 //!     logical_length: 0,
-//!     sha256: [0; 32],
+//!     sha256: None,
 //!     receipts: Vec::new(),
 //! };
 //! ```
@@ -41,7 +48,7 @@
 //! ```compile_fail
 //! // D11b: the engine's digest cannot be overwritten
 //! fn f(r: &mut nv_stx_object_io::pipeline::put::PutReady) {
-//!     r.sha256 = [0; 32];
+//!     r.sha256 = Some([0; 32]);
 //! }
 //! ```
 //!
@@ -51,14 +58,21 @@
 //!     commit_id: nv_stx_types::id::CommitId::from_bytes([1; 16]).unwrap(),
 //!     permit_id: [2; 16],
 //!     actual_len: 0,
-//!     digest: [0; 32],
+//!     digest: None,
 //! };
 //! ```
 //!
 //! ```compile_fail
 //! // D11b: a matched verdict's digest cannot be overwritten
 //! fn f(v: &mut nv_stx_object_io::pipeline::put::PermitVerdict) {
-//!     v.digest = [0; 32];
+//!     v.digest = Some([0; 32]);
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! // q143: an inline body always carries the engine's digest; it cannot be dropped
+//! fn f(b: &mut nv_stx_object_io::pipeline::put::InlineBody) {
+//!     b.sha256 = [0; 32];
 //! }
 //! ```
 //!
@@ -112,9 +126,9 @@ use super::engine::MAX_INLINE_RECORDS;
 use super::engine::{EngineLimits, PutRequest, RecordCutter, admit_put, bind_store_scope};
 #[cfg(feature = "object-meta")]
 use super::publication::{ChunkIds, chunk_count};
-use super::seal::{RecordSealer, check_sealed};
+use super::seal::{KEY_REF_LEN, RecordSealer, check_sealed};
 #[cfg(feature = "object-meta")]
-use nv_stx_format::object_meta::MetaEarlierRecord;
+use nv_stx_format::object_meta::{EntryCheck, MetaEarlierRecord};
 
 /// The records a PUT gathers into one `EncodedStore::write_records` batch, so one `fdatasync`. Each sync pays a fixed
 /// commit latency: on b1's ext4 pool a 64 MiB object took 161 ms synced per 4 MiB and 89 ms per 16 MiB.
@@ -270,11 +284,12 @@ pub trait RecordIds {
 }
 
 /// What a finished body hands to permit matching and publication. Built only by [`PutSession::finish`]; its fields are
-/// private, so its digest is always the engine's own running SHA-256 of the bytes it received (INV-IO-19).
+/// private, so its digest is always the engine's own running SHA-256 of the bytes it received (INV-IO-19), or `None`
+/// when the session computed none (q143, [`PutSession::bound_whole_digest`]).
 #[derive(Debug)]
 pub struct PutReady {
     logical_length: u64,
-    sha256: [u8; 32],
+    sha256: Option<[u8; 32]>,
     receipts: Vec<DurabilityReceipt>,
     inline: Option<InlineBody>,
     /// S4.12 slice 1: an erasure-coded PUT's stripe rows (descriptor and parity records); `None` for every other body.
@@ -282,12 +297,15 @@ pub struct PutReady {
     /// Rob q125: a copied PUT's copies beyond its receipts (`m + 1` copies under an EC layout); `None` for every other
     /// body.
     copies: Option<super::ec::CopyRows>,
+    /// (S4.3 PR-B) Each sealed record's `KeyRef v1`, in write order (empty for every raw body).
+    key_refs: Vec<(RecordId, [u8; KEY_REF_LEN])>,
 }
 
 /// B4: a small object's whole body, carried inline in its ObjectVersion instead of written as a record. Built only by
 /// [`PutSession::finish`] of a session begun with [`PutSession::begin_object`], so its bytes are exactly the bytes
 /// the engine received and its `sha256` the engine's own digest of them (INV-IO-19); publication refuses one whose
-/// digest is not the verdict's.
+/// digest is not the verdict's. The digest is not optional: an inline body is always hashed (q143 = B, rule 2), which
+/// keeps SEAM-03 R19's inline rule (field 22 only with field 21) and the inline GET's check unchanged.
 pub struct InlineBody {
     bytes: Vec<u8>,
     sha256: [u8; 32],
@@ -319,23 +337,45 @@ fn inline_eligible(len: u64, records: usize) -> bool {
     records == 1 && len >= 1 && usize::try_from(len).is_ok_and(|n| n <= INLINE_PAYLOAD_MAX)
 }
 
+/// What a [`PermitVerdict`] matched (SEAM-08 §3.14 rule 14 (a); q143 = B), kept in the permit's own algorithm: a
+/// CRC-32C verdict is never relabelled or widened into a SHA-256 one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Matched {
+    /// A SHA-256 permit, equal to the engine's own SHA-256 of the bytes it received ([`PutReady::verdict`]).
+    Sha256,
+    /// A CRC-32C permit (SEAM-08 bit 18), equal to the CRC-32C of the windows the worker verified
+    /// ([`PutReady::verdict_crc32c`]).
+    Crc32c(u32),
+    /// No permit: bytes the storage kernel itself produced ([`PutReady::kernel_verdict`]).
+    Kernel,
+    /// No permit: the crash replay of an answered PUT, whose G12 ran before its answer
+    /// ([`PutReady::recovered_records`]).
+    Recovered,
+}
+
 /// SEAM-05 §3.12 `PermitVerdict`: the values the worker matched against the permit (INV-IO-19, INV-IO-20). Built only
-/// by [`PutReady::verdict`], so `digest` is the engine's own SHA-256 and `actual_len` its own count, never a value the
-/// caller or the permit supplied. (WP-D2-05 slice 1) [`PutReady::kernel_verdict`] builds the one verdict no permit
-/// covers, for bytes the storage kernel itself produced, which publishes only under a job.
+/// by [`PutReady::verdict`] and its siblings, so `actual_len` is the engine's own count and `matched` what the permit
+/// matched, never a value the caller or the permit supplied. `digest` is storage's own SHA-256 of the logical bytes it
+/// received, whichever permit kind matched (q143 = B; never derived from a CRC-32C), and `None` when the session
+/// computed none. (WP-D2-05 slice 1) [`PutReady::kernel_verdict`] builds the one verdict no permit covers, for bytes
+/// the storage kernel itself produced, which publishes only under a job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PermitVerdict {
     commit_id: CommitId,
     permit_id: [u8; 16],
     actual_len: u64,
-    digest: [u8; 32],
-    kernel: bool,
+    digest: Option<[u8; 32]>,
+    matched: Matched,
 }
 
 impl PermitVerdict {
     /// Whether this is a [`PutReady::kernel_verdict`]: no permit was matched (its `permit_id` is zeros).
     pub fn is_kernel(&self) -> bool {
-        self.kernel
+        self.matched == Matched::Kernel
+    }
+    /// What the verdict matched, in the permit's own algorithm.
+    pub fn matched(&self) -> Matched {
+        self.matched
     }
     /// The commit this verdict is for.
     pub fn commit_id(&self) -> CommitId {
@@ -349,9 +389,10 @@ impl PermitVerdict {
     pub fn actual_len(&self) -> u64 {
         self.actual_len
     }
-    /// The engine's own SHA-256 of the received bytes.
-    pub fn digest(&self) -> &[u8; 32] {
-        &self.digest
+    /// The engine's own SHA-256 of the received bytes; `None` when the session computed none (q143), which the
+    /// version records as no `payload_sha256` (never 32 zero bytes).
+    pub fn digest(&self) -> Option<&[u8; 32]> {
+        self.digest.as_ref()
     }
 
     /// The publication unit tests' verdict, with no session behind it (compiled only for this crate's tests).
@@ -361,8 +402,8 @@ impl PermitVerdict {
             commit_id,
             permit_id: [0x5A; 16],
             actual_len,
-            digest: [0xAB; 32],
-            kernel: false,
+            digest: Some([0xAB; 32]),
+            matched: Matched::Sha256,
         }
     }
 
@@ -371,7 +412,7 @@ impl PermitVerdict {
     pub(crate) fn for_test_kernel(commit_id: CommitId, actual_len: u64) -> Self {
         Self {
             permit_id: [0; 16],
-            kernel: true,
+            matched: Matched::Kernel,
             ..Self::for_test(commit_id, actual_len)
         }
     }
@@ -382,13 +423,17 @@ impl PutReady {
     pub fn logical_length(&self) -> u64 {
         self.logical_length
     }
-    /// Their SHA-256, the engine's own (INV-IO-19).
-    pub fn sha256(&self) -> &[u8; 32] {
-        &self.sha256
+    /// Their SHA-256, the engine's own (INV-IO-19); `None` when the session computed none (q143).
+    pub fn sha256(&self) -> Option<&[u8; 32]> {
+        self.sha256.as_ref()
     }
     /// The records' durability receipts, in object order.
     pub fn receipts(&self) -> &[DurabilityReceipt] {
         &self.receipts
+    }
+    /// (S4.3 PR-B) Each sealed record's `KeyRef v1` (its directory entry's `key_ref`); empty for a raw body.
+    pub fn key_refs(&self) -> &[(RecordId, [u8; KEY_REF_LEN])] {
+        &self.key_refs
     }
     /// S4.12 slice 1: an erasure-coded PUT's stripe rows (descriptor and parity receipts), which its publication
     /// writes beside the data records' rows ([`super::publication::PublishRequest::ec`]); `None` for every other body.
@@ -408,6 +453,8 @@ impl PutReady {
     /// Guard G12 (SEAM-05 §3.12; SEAM-08 §3.6 rule 14): the permit's `actual_len` and `received_digest` must equal the
     /// engine's own length and SHA-256. `None` is a mismatch, which the exec layer answers with SEAM-08
     /// `PERMIT_MISMATCH`; nothing is published from it (INV-IO-20). The returned verdict carries the engine's values.
+    /// A session that computed no SHA-256 (q143) never matches a SHA-256 permit: there is nothing to compare, and the
+    /// permit's word is never taken for the engine's.
     pub fn verdict(
         &self,
         commit_id: CommitId,
@@ -416,15 +463,14 @@ impl PutReady {
         permit_digest: &[u8; 32],
     ) -> Option<PermitVerdict> {
         // SEAM-05 INV-IO-19: the worker matches its own length and digest, never the permit's word for them
-        (permit_actual_len == self.logical_length && *permit_digest == self.sha256).then_some(
-            PermitVerdict {
+        (permit_actual_len == self.logical_length && self.sha256.as_ref() == Some(permit_digest))
+            .then_some(PermitVerdict {
                 commit_id,
                 permit_id,
                 actual_len: self.logical_length,
                 digest: self.sha256,
-                kernel: false,
-            },
-        )
+                matched: Matched::Sha256,
+            })
     }
 
     /// (WP-D2-05 slice 1) The S3 ETag of an inline body this session ingested, computed over its own bytes (SEAM-07
@@ -454,15 +500,16 @@ impl PutReady {
             permit_id: [0; 16],
             actual_len: self.logical_length,
             digest: self.sha256,
-            kernel: true,
+            matched: Matched::Kernel,
         }
     }
 
     /// Guard G12 for a CRC-32C permit (SEAM-08 §3.14 rule 14, bit 18): the permit's `actual_len` must equal the
     /// engine's own length, and its CRC-32C the worker's `received_crc32c`, the combine of the window CRC-32Cs the
     /// worker verified over the bytes it received, in posting order. `None` is a mismatch, as for [`PutReady::verdict`].
-    /// The verdict's digest is still the engine's own SHA-256, the version's `payload_sha256`: a CRC-32C permit changes
-    /// what binds the lb's bytes to the worker's, never what the version records.
+    /// The verdict's digest is the engine's own SHA-256 when the session computed one, the version's `payload_sha256`;
+    /// `None` when it computed none (q143: a CRC-32C permit's PUT unless it is inline, one-stripe erasure-coded or
+    /// pre-publish gated), and the version then records no `payload_sha256`.
     pub fn verdict_crc32c(
         &self,
         commit_id: CommitId,
@@ -478,8 +525,10 @@ impl PutReady {
                 commit_id,
                 permit_id,
                 actual_len: self.logical_length,
+                // storage's own SHA-256 of the bytes when the session computed one (q143 rule 2), never a value derived
+                // from the CRC-32C, which stays in `matched`
                 digest: self.sha256,
-                kernel: false,
+                matched: Matched::Crc32c(received_crc32c),
             },
         )
     }
@@ -655,19 +704,6 @@ impl Payload {
         }
     }
 
-    /// The SHA-256 of the record's bytes (q79 slice 3: an OBJECT_META v5 entry's digest).
-    #[cfg(feature = "object-meta")]
-    fn sha256(&self) -> [u8; 32] {
-        let mut c = Context::new(&SHA256);
-        match self {
-            Self::Flat(v) => c.update(v),
-            Self::Parts(p) => p.iter().for_each(|b| c.update(b)),
-        }
-        let mut out = [0u8; 32];
-        out.copy_from_slice(c.finish().as_ref());
-        out
-    }
-
     /// The bytes as one buffer (a copy for parts): for a record held for the caller, which a shared session never
     /// holds ([`PutSession::write_shared`]), and for an erasure-coded stripe's data fragments (S4.12 slice 1), whose
     /// parity is computed over whole buffers.
@@ -677,6 +713,18 @@ impl Payload {
             Self::Parts(p) => p.concat(),
         }
     }
+}
+
+/// q143 = B (16 November 2026): what a PUT session does with its body's whole SHA-256.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WholeDigest {
+    /// Hash every byte: a SHA-256 permit (G12 matches this digest), a pre-publish gate (its receipt binds it), and
+    /// every session no caller bounded.
+    Always,
+    /// Hash while the running total stays within [`PutSession::keep_bound`] (q143 rule 2), then drop the context.
+    Bounded,
+    /// The running total passed the bound: no context and no digest.
+    Dropped,
 }
 
 /// One PUT's ingest. Not `Clone`; dropped on any error.
@@ -689,7 +737,13 @@ pub struct PutSession<'s, St: EncodedStore> {
     /// test's own budget, so the base batch's budget is never spent on pipelining.
     budget: &'static GatherBudget,
     cutter: RecordCutter,
-    sha: Context,
+    /// The running whole-body SHA-256, created at the first hashed byte; `None` again once a bounded digest passed its
+    /// bound (q143 = B).
+    sha: Option<Context>,
+    /// q143 = B: what this session does with its body's whole SHA-256 ([`WholeDigest`]).
+    digest: WholeDigest,
+    /// The bytes hashed so far under [`WholeDigest::Bounded`] (checked u64, INV-IO-40).
+    hashed: u64,
     receipts: Vec<DurabilityReceipt>,
     /// Cut records not yet written: fewer than `batch`, and none once the last planned record is cut.
     pending: Vec<Payload>,
@@ -724,10 +778,6 @@ pub struct PutSession<'s, St: EncodedStore> {
     /// q79 slice 2: the held last record, once cut.
     #[cfg(feature = "object-meta")]
     last: Option<Payload>,
-    /// q79 slice 3: every cut record's own SHA-256, in object order, while the last record is held (the OBJECT_META v5
-    /// entries the replay checks each earlier record against).
-    #[cfg(feature = "object-meta")]
-    record_sha256: Vec<[u8; 32]>,
     /// q79 C2 ([`PutSession::defer_chained`]): a chunked body's chain while its link records are written (the chunk
     /// identities, and the last link written).
     #[cfg(feature = "object-meta")]
@@ -743,6 +793,8 @@ pub struct PutSession<'s, St: EncodedStore> {
     /// A sealed session writes each record from its own buffer through `store`, sealed in place: never inline, never
     /// held, striped, erasure-coded or gathered from shared windows.
     sealer: Option<Box<dyn RecordSealer + 's>>,
+    /// (S4.3 PR-B) The `KeyRef v1` the sealer reported for each record it sealed ([`RecordSealer::last_key_ref`]).
+    key_refs: Vec<(RecordId, [u8; KEY_REF_LEN])>,
 }
 
 /// S4.12 slice 1: the session half of one-stripe erasure coding (`set_ec`, the stripe's write, its rows).
@@ -946,7 +998,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             // S6.29 q121: the size gate, from the declared length (a part's own length for a part)
             write_io: limits.write_io_for(req.len),
             cutter: RecordCutter::new(plan),
-            sha: Context::new(&SHA256),
+            sha: None,
+            digest: WholeDigest::Always,
+            hashed: 0,
             receipts: Vec::new(),
             pending: Vec::new(),
             batch,
@@ -965,14 +1019,13 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             #[cfg(feature = "object-meta")]
             last: None,
             #[cfg(feature = "object-meta")]
-            record_sha256: Vec::new(),
-            #[cfg(feature = "object-meta")]
             chain: None,
             #[cfg(feature = "ec-provisional")]
             ec: None,
             #[cfg(feature = "ec-provisional")]
             copies: None,
             sealer: None,
+            key_refs: Vec::new(),
         })
     }
 
@@ -981,7 +1034,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         self.sealer.is_some()
     }
 
-    /// The stream this session writes on (SEAM-04 0.14): `Some` exactly for a PUT of more records than one page.
+    /// The stream this session writes on (SEAM-04 0.14): `Some` exactly for a PUT of more records than one page, unless
+    /// it is erasure-coded (S4.12b A2: its stripes go to each pool's shared lane, `set_ec`).
     pub fn stream(&self) -> Option<StagingLeaseId> {
         self.stream
     }
@@ -1003,6 +1057,97 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         &self.receipts
     }
 
+    /// q143 = B: the running total up to which a [`WholeDigest::Bounded`] session hashes: the larger of the inline
+    /// ceiling ([`INLINE_PAYLOAD_MAX`]) and, for an erasure-coded session, the largest one-stripe body (`k` records of
+    /// at most [`nv_stx_format::record::MAX_RECORD_PAYLOAD`]). Both are constants of the node and its EC layout, never
+    /// the request's declared length: a body that ends within the bound always has its digest, whatever it claimed.
+    fn keep_bound(&self) -> u64 {
+        let inline = u64::try_from(INLINE_PAYLOAD_MAX).unwrap_or(u64::MAX);
+        #[cfg(feature = "ec-provisional")]
+        let stripe = self.ec.as_ref().map_or(0, |e| {
+            ec_session::data_members(e).saturating_mul(nv_stx_format::record::MAX_RECORD_PAYLOAD)
+        });
+        #[cfg(not(feature = "ec-provisional"))]
+        let stripe = 0;
+        inline.max(stripe)
+    }
+
+    /// q143 = B: this body's whole SHA-256 is no longer required by its permit (a CRC-32C permit, and no pre-publish
+    /// gate): the session hashes while its running byte total stays within [`Self::keep_bound`] and drops the context
+    /// once the total passes it, after which [`PutReady::sha256`] and the verdict's digest are `None` and the version
+    /// records no `payload_sha256`. A body that ends within the bound (every inline body and every one-stripe
+    /// erasure-coded body, q143 rule 2) keeps its digest. Applies only before the first byte; returns whether it did.
+    pub fn bound_whole_digest(&mut self) -> bool {
+        if self.cutter.received() > 0 || self.digest != WholeDigest::Always {
+            return false;
+        }
+        self.digest = WholeDigest::Bounded;
+        true
+    }
+
+    /// q143 = B: this body's whole SHA-256 is required (a pre-publish gate's receipt binds it). A no-op on a session
+    /// that hashes every byte; a bounded session that has hashed every byte so far hashes the rest too.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the session already dropped its digest: the whole body can no longer be hashed, so the PUT
+    /// fails (and the session with it) rather than publish without it.
+    pub fn need_whole_digest(&mut self) -> Result<(), NvStxError> {
+        if self.digest == WholeDigest::Dropped {
+            self.failed = true;
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        self.digest = WholeDigest::Always;
+        Ok(())
+    }
+
+    /// The window into the whole digest (the context is created at the first hashed byte). Under
+    /// [`WholeDigest::Bounded`], a window that takes the running total past [`Self::keep_bound`] drops the context
+    /// instead, for good.
+    fn digest_window(&mut self, window: &[u8]) {
+        match self.digest {
+            WholeDigest::Dropped => return,
+            WholeDigest::Always => {}
+            WholeDigest::Bounded => {
+                let total = u64::try_from(window.len())
+                    .ok()
+                    .and_then(|n| self.hashed.checked_add(n));
+                match total {
+                    Some(t) if t <= self.keep_bound() => self.hashed = t,
+                    _ => {
+                        self.sha = None;
+                        self.digest = WholeDigest::Dropped;
+                        return;
+                    }
+                }
+            }
+        }
+        self.sha
+            .get_or_insert_with(|| Context::new(&SHA256))
+            .update(window);
+    }
+
+    /// The whole digest at the body's end: `None` once dropped; otherwise the SHA-256 of the bytes received (of nothing,
+    /// for an empty body).
+    fn take_whole_digest(&mut self) -> Option<[u8; 32]> {
+        if self.digest == WholeDigest::Dropped {
+            return None;
+        }
+        let d = self
+            .sha
+            .take()
+            .unwrap_or_else(|| Context::new(&SHA256))
+            .finish();
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(d.as_ref());
+        Some(sha256)
+    }
+
+    /// Whether this session holds a whole-digest context (this crate's tests: q143 (a), none once dropped).
+    #[cfg(test)]
+    pub(crate) fn sha_held(&self) -> bool {
+        self.sha.is_some()
+    }
+
     /// Feeds one window. Completed records are gathered and written durably a batch at a time; the window that
     /// completes the last planned record writes every record still gathered before this returns.
     ///
@@ -1017,7 +1162,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if self.failed {
             return Err(refuse(err::ERR_INTERNAL));
         }
-        self.sha.update(window);
+        self.digest_window(window);
         let mut done: Vec<Payload> = Vec::new();
         let inline = self.inline.is_some();
         let fed = self.cutter.feed(window, |_, r| {
@@ -1039,7 +1184,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     }
 
     /// S6.27 (the PUT copy-cut): [`Self::write`] for a window held as `Bytes` (a slice of the frame it arrived in). The
-    /// same digest pass (`self.sha` over the window, once), the same cuts, batches, receipts and bytes on disk; but each
+    /// same digest pass (`self.sha` over the window, once, when the whole digest is on), the same cuts, batches, receipts and bytes on disk; but each
     /// record is kept as its windows' slices and written from them ([`EncodedStore::write_records_gathered`], or a
     /// drive job's `OwnedRecord::parts`): the payload bytes are never copied between the window and the store's
     /// `pwritev`. An inline body (B4) or a held record (the 1-sync bench arm) is buffered as `write` buffers it: its
@@ -1060,7 +1205,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if self.inline.is_some() || self.holds_record() || self.sealer.is_some() {
             return self.write(&window, ids).await;
         }
-        self.sha.update(&window);
+        self.digest_window(&window);
         let mut done: Vec<Payload> = Vec::new();
         let fed = self.cutter.feed_shared(window, |_, parts| {
             done.push(Payload::Parts(parts));
@@ -1080,11 +1225,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         ids: &mut impl RecordIds,
     ) -> Result<(), NvStxError> {
         for payload in done {
-            // q79 slice 3: each record's own digest, taken while its bytes are in hand
-            #[cfg(feature = "object-meta")]
-            if self.defer_last {
-                self.record_sha256.push(payload.sha256());
-            }
+            // q79 slice 3 option (a): no per-record digest here; a held body's entries take each record's length and
+            // payload CRC-32C from its receipt (`earlier_entry`), so each PUT byte is hashed once (the object digest)
             self.pending.push(payload);
             let cut = self.issued().saturating_add(self.pending.len());
             // q79 C2: the last record of every chunk but the final one is a link record, written alone once its chunk's
@@ -1148,7 +1290,6 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         #[cfg(feature = "object-meta")]
         {
             self.defer_last = false;
-            self.record_sha256.clear();
         }
     }
 
@@ -1449,53 +1590,105 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     fn seal_record(
         &mut self,
         record_id: RecordId,
-        mut buf: Vec<u8>,
+        buf: Vec<u8>,
     ) -> Result<(Representation, Vec<u8>, Vec<Tlv>), NvStxError> {
-        let len = u64::try_from(buf.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
-        let before = nv_stx_format::record::RecordHeaderV1 {
-            required_features: 0,
-            optional_features: 0,
-            kind: RecordKind::DataChunk,
-            representation_version: RAW.representation_version,
-            chunking_code: RAW.chunking.code,
-            chunking_version: RAW.chunking.version,
-            checksum_code: RAW.checksum_code,
-            compression_code: RAW.compression.code,
-            compression_version: RAW.compression.version,
-            encryption_code: RAW.encryption.code,
-            encryption_version: RAW.encryption.version,
-            tenant: *self.scope.tenant.as_bytes(),
-            namespace: *self.scope.namespace.as_bytes(),
-            security_domain: *self.security_domain.as_bytes(),
-            record_id: *record_id.as_bytes(),
-            allocation_id: [0; 16],
-            allocation_generation: 0,
-            segment_generation: 0,
-            logical_length: len,
-            stored_length: len,
-            check_block_size: 0,
-            record_sequence: 0,
-            staging_lease_id: [0; 16],
-            tlvs: vec![self.profile_context.clone()],
-        };
-        let mut header = before.clone();
         let sealer = self
             .sealer
             .as_mut()
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        // SEAM-05 INV-IO-09: the record is sealed before any byte of it is written, or the PUT fails
-        sealer.seal(&mut header, &mut buf)?;
-        check_sealed(&before, &header)?;
-        let representation = Representation {
-            encryption: ReprTag {
-                code: header.encryption_code,
-                version: header.encryption_version,
-            },
-            ..RAW
-        };
-        Ok((representation, buf, header.tlvs))
+        let sealed = seal_record_with(
+            sealer.as_mut(),
+            &self.scope,
+            self.security_domain,
+            &self.profile_context,
+            record_id,
+            buf,
+        )?;
+        // S4.3 PR-B (SEAM-03 §3.6.3 L809): the creation envelope's key, for the record's directory entry
+        if let Some(k) = sealer.last_key_ref() {
+            self.key_refs.push((record_id, k));
+        }
+        Ok(sealed)
     }
+}
 
+/// [`PutSession::seal_record`] on the session's parts (S4.12b C1: the EC writer holds them borrowed apart): seals one
+/// record's buffer in place with `sealer` under the record's own header, checks the sealer's word, and returns the
+/// record's representation, its sealed bytes and its TLVs.
+///
+/// # Errors
+/// The sealer's refusal, or `check_sealed`'s (SEAM-05 INV-IO-09: never written raw).
+pub(super) fn seal_record_with(
+    sealer: &mut (dyn RecordSealer + '_),
+    scope: &StoreScope,
+    security_domain: SecurityDomainId,
+    profile_context: &Tlv,
+    record_id: RecordId,
+    mut buf: Vec<u8>,
+) -> Result<(Representation, Vec<u8>, Vec<Tlv>), NvStxError> {
+    let len = u64::try_from(buf.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let before = data_header(
+        *scope.tenant.as_bytes(),
+        *scope.namespace.as_bytes(),
+        *security_domain.as_bytes(),
+        *record_id.as_bytes(),
+        len,
+        vec![profile_context.clone()],
+    );
+    let mut header = before.clone();
+    // SEAM-05 INV-IO-09: the record is sealed before any byte of it is written, or the PUT fails
+    sealer.seal(&mut header, &mut buf)?;
+    check_sealed(&before, &header)?;
+    let representation = Representation {
+        encryption: ReprTag {
+            code: header.encryption_code,
+            version: header.encryption_version,
+        },
+        ..RAW
+    };
+    Ok((representation, buf, header.tlvs))
+}
+
+/// The header of a raw kind-1 data record of `len` bytes as a sealer receives it (every AAD field set, the physical
+/// fields zero). S4.12b C1: a sealed stripe's rebuilt member is framed from it too, with the escrowed suite and TLVs, so
+/// the open binds the AAD its seal bound (SEAM-04 §3.11).
+pub(super) fn data_header(
+    tenant: [u8; 16],
+    namespace: [u8; 16],
+    security_domain: [u8; 16],
+    record_id: [u8; 16],
+    len: u64,
+    tlvs: Vec<Tlv>,
+) -> nv_stx_format::record::RecordHeaderV1 {
+    nv_stx_format::record::RecordHeaderV1 {
+        required_features: 0,
+        optional_features: 0,
+        kind: RecordKind::DataChunk,
+        representation_version: RAW.representation_version,
+        chunking_code: RAW.chunking.code,
+        chunking_version: RAW.chunking.version,
+        checksum_code: RAW.checksum_code,
+        compression_code: RAW.compression.code,
+        compression_version: RAW.compression.version,
+        encryption_code: RAW.encryption.code,
+        encryption_version: RAW.encryption.version,
+        tenant,
+        namespace,
+        security_domain,
+        record_id,
+        allocation_id: [0; 16],
+        allocation_generation: 0,
+        segment_generation: 0,
+        logical_length: len,
+        stored_length: len,
+        check_block_size: 0,
+        record_sequence: 0,
+        staging_lease_id: [0; 16],
+        tlvs,
+    }
+}
+
+impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// WP-M0-20 4c slice 2b: [`Self::write_pending`] for a sealed session. Each gathered record is sealed in its own
     /// buffer by the session's sealer, then the batch is written in one `write_records` call (one `fdatasync`), each
     /// record under the suite the sealer applied and with its key TLVs. A failure of any seal fails the session before
@@ -1618,30 +1811,34 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     ///
     /// # Errors
     /// `ERR_MALFORMED_MESSAGE` for a short body; `ERR_INTERNAL` after an earlier error.
-    pub fn finish(self) -> Result<PutReady, NvStxError> {
+    pub fn finish(mut self) -> Result<PutReady, NvStxError> {
         if self.failed {
             return Err(refuse(err::ERR_INTERNAL));
         }
+        let sha256 = self.take_whole_digest();
         let logical_length = self.cutter.finish()?;
-        let d = self.sha.finish();
-        let mut sha256 = [0u8; 32];
-        sha256.copy_from_slice(d.as_ref());
         if let Some(bytes) = self.inline {
             // SEAM-05 INV-IO-01: an inline body is durable only with its version (the publication's commit); it
-            // carries exactly the bytes received and no record
-            if !self.receipts.is_empty()
-                || !self.pending.is_empty()
-                || u64::try_from(bytes.len()).ok() != Some(logical_length)
-            {
+            // carries exactly the bytes received and no record. q143 = B rule 2: and always its whole digest
+            let (true, true, true, Some(digest)) = (
+                self.receipts.is_empty(),
+                self.pending.is_empty(),
+                u64::try_from(bytes.len()).ok() == Some(logical_length),
+                sha256,
+            ) else {
                 return Err(refuse(err::ERR_INTERNAL));
-            }
+            };
             return Ok(PutReady {
                 logical_length,
                 sha256,
                 receipts: Vec::new(),
-                inline: Some(InlineBody { bytes, sha256 }),
+                inline: Some(InlineBody {
+                    bytes,
+                    sha256: digest,
+                }),
                 ec: None,
                 copies: None,
+                key_refs: Vec::new(),
             });
         }
         // SEAM-05 INV-IO-01: no verdict while any planned record lacks its receipt (a stripe's job in flight included)
@@ -1655,10 +1852,11 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         #[cfg(feature = "ec-provisional")]
         let ec = ec_session::rows(
             self.ec.as_ref(),
+            self.sealer.is_some(),
             &self.scope,
             self.security_domain,
             self.record_size,
-            &sha256,
+            sha256.as_ref(),
             logical_length,
         )?;
         #[cfg(not(feature = "ec-provisional"))]
@@ -1675,6 +1873,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             inline: None,
             ec,
             copies,
+            key_refs: self.key_refs,
         })
     }
 }
@@ -1744,18 +1943,21 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
 
     /// q79 slice 2 (one-sync for a multi-record body, design note S6.19-q79-design-multirecord, SEAM-05 ruling (a)):
     /// holds the body's LAST record for the caller when the body is 2..=16 records on the shared lane (not inline, no
-    /// stream lane, not erasure-coded, no single-record hold) and no record is cut yet. The earlier records are written
-    /// as usual (batched, or over the stripe); the write that cuts the last record writes the earlier ones still
-    /// gathered and then waits for every earlier write still in flight, all at once, so [`Self::finish_deferred`] hands
-    /// the last record over only once every earlier record has its receipt. A body of one record is never held here
-    /// (its path is [`Self::defer_single_record`]). Returns whether it holds.
+    /// stream lane, not erasure-coded, not sealed, no single-record hold) and no record is cut yet. The earlier records
+    /// are written as usual (batched, or over the stripe); the write that cuts the last record writes the earlier ones
+    /// still gathered and then waits for every earlier write still in flight, all at once, so [`Self::finish_deferred`]
+    /// hands the last record over only once every earlier record has its receipt. A body of one record is never held
+    /// here (its path is [`Self::defer_single_record`]). Returns whether it holds.
     pub fn defer_last_record(&mut self) -> bool {
         #[cfg(feature = "ec-provisional")]
         let coded = self.ec.is_some();
         #[cfg(not(feature = "ec-provisional"))]
         let coded = false;
         let max = nv_stx_format::object_meta::MAX_EARLIER_RECORDS.saturating_add(1);
+        // q79 slice 3 option (a) (lane nv-stx's SEAM-05 ruling, condition 1: raw carriers only): a sealed session is
+        // never held, so no OBJECT_META v7 entry ever names a keyed record (and its last record is never written raw)
         if !self.defer
+            && self.sealer.is_none()
             && !coded
             && !self.copied()
             && self.stream.is_none()
@@ -1830,20 +2032,21 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if self.failed {
             return Err(refuse(err::ERR_INTERNAL));
         }
+        let sha256 = self.take_whole_digest();
         let logical_length = self.cutter.finish()?;
-        let d = self.sha.finish();
-        let mut sha256 = [0u8; 32];
-        sha256.copy_from_slice(d.as_ref());
         if let Some(bytes) = self.inline.take() {
             // S6.21 (q79): an inline body is published inline (GET reads it from its version, as B4 does), and its
             // bytes are also the held record, which carries only the commit mark and the crash replay's copy (it gets
-            // no RecordDirectory row; CP-017's orphan sweep reclaims it once published)
-            if !self.receipts.is_empty()
-                || !self.pending.is_empty()
-                || u64::try_from(bytes.len()).ok() != Some(logical_length)
-            {
+            // no RecordDirectory row; CP-017's orphan sweep reclaims it once published). q143 = B rule 2: an inline
+            // body always has its whole digest
+            let (true, true, true, Some(digest)) = (
+                self.receipts.is_empty(),
+                self.pending.is_empty(),
+                u64::try_from(bytes.len()).ok() == Some(logical_length),
+                sha256,
+            ) else {
                 return Err(refuse(err::ERR_INTERNAL));
-            }
+            };
             let lane = CommitLane {
                 store: self.store,
                 scope: self.scope,
@@ -1858,15 +2061,16 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     receipts: Vec::new(),
                     inline: Some(InlineBody {
                         bytes: bytes.clone(),
-                        sha256,
+                        sha256: digest,
                     }),
                     ec: None,
                     copies: None,
+                    key_refs: Vec::new(),
                 },
                 Some(DeferredRecord {
                     lane,
                     payload: bytes,
-                    earlier_sha256: Vec::new(),
+                    earlier: Vec::new(),
                     chain: None,
                 }),
             ));
@@ -1890,6 +2094,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 inline: None,
                 ec: None,
                 copies: None,
+                key_refs: Vec::new(),
             },
             Some(DeferredRecord {
                 lane: CommitLane {
@@ -1900,7 +2105,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     staging_lease: self.staging_lease,
                 },
                 payload,
-                earlier_sha256: Vec::new(),
+                earlier: Vec::new(),
                 chain: None,
             }),
         ))
@@ -1916,16 +2121,18 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// [`Self::defer_last_record`] holds a short body's last record, and [`Self::finish_deferred`] hands it over with
     /// the chain's tail ([`DeferredRecord::chain`]). `chunks` are the chunk identities the kernel minted at admit, one
     /// per chunk. A stream lane writes one job at a time, so at most one link record is in flight (the note's bound N
-    /// is 1 here). Returns whether it holds: never for a short body, an erasure-coded or single-record hold, a wrong
-    /// identity count, or once a byte was received.
+    /// is 1 here). Returns whether it holds: never for a short body, a sealed session, an erasure-coded or
+    /// single-record hold, a wrong identity count, or once a byte was received.
     pub fn defer_chained(&mut self, chunks: Vec<ChunkIds>) -> bool {
         #[cfg(feature = "ec-provisional")]
         let coded = self.ec.is_some();
         #[cfg(not(feature = "ec-provisional"))]
         let coded = false;
         let n = chunk_count(self.planned);
+        // q79 slice 3 option (a), ruling condition 1: raw carriers only, so a sealed session is never chained either
         if !self.defer
             && !self.defer_last
+            && self.sealer.is_none()
             && !coded
             && !self.copied()
             && self.stream.is_some()
@@ -1964,16 +2171,15 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         let at = cut.saturating_sub(1);
         let index = cut.checked_div(CHUNK_WIDTH).unwrap_or(0).saturating_sub(1);
         let start = index.saturating_mul(CHUNK_WIDTH);
-        let (Some(chain), true, Some(sha), Some(rs), Some(ds)) = (
+        let (Some(chain), true, Some(rs)) = (
             self.chain.as_ref(),
             self.receipts.len() == at,
-            self.record_sha256.get(at).copied(),
             self.receipts.get(start..at),
-            self.record_sha256.get(start..at),
         ) else {
             return Err(refuse(err::ERR_INTERNAL));
         };
-        let earlier = rs.iter().zip(ds).map(|(r, d)| entry_of(r, *d)).collect();
+        // q79 slice 3 option (a): CHUNK_LINK v2 entries, from the receipts just waited for
+        let earlier = rs.iter().map(earlier_entry).collect();
         let ChunkIds {
             commit_id,
             manifest_id,
@@ -1996,7 +2202,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             value,
         };
         let r = self.write_one(link, tlv, ids).await?;
-        let prev = entry_of(&r, sha);
+        let prev = earlier_entry(&r);
         self.receipts.push(r);
         if let Some(c) = self.chain.as_mut() {
             c.prev = Some(prev);
@@ -2082,10 +2288,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if self.failed {
             return Err(refuse(err::ERR_INTERNAL));
         }
+        let sha256 = self.take_whole_digest();
         let logical_length = self.cutter.finish()?;
-        let d = self.sha.finish();
-        let mut sha256 = [0u8; 32];
-        sha256.copy_from_slice(d.as_ref());
         // SEAM-05 INV-IO-01: every earlier record has its receipt (none gathered or in flight), the last is in hand
         let in_flight = self.stripe.as_ref().is_some_and(|s| !s.inflight.is_empty());
         let payload = self.last.take().map(Payload::into_flat);
@@ -2097,35 +2301,38 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             .iter()
             .try_fold(0u64, |n, r| n.checked_add(r.logical_length));
         let total = earlier.and_then(|n| n.checked_add(u64::try_from(payload.len()).ok()?));
-        if self.receipts.len().checked_add(1) != Some(self.planned)
-            || total != Some(logical_length)
-            || self.record_sha256.len() != self.planned
+        if self.receipts.len().checked_add(1) != Some(self.planned) || total != Some(logical_length)
         {
             return Err(refuse(err::ERR_INTERNAL));
         }
-        // the last record's own digest is no entry: the carrier is checked by its CRCs and by the object's digest
-        self.record_sha256.truncate(self.receipts.len());
+        // the last record is no entry: the carrier is checked by its CRCs and by the object's digest
         // q79 C2: a chained body's carrier lists only the final chunk's earlier records, and names the chain's tail
-        let chain = match self.chain.take() {
-            None => None,
+        let (chain, start) = match self.chain.take() {
+            None => (None, 0),
             Some(c) => {
                 let chunks = c.ids.len();
                 let start = chunks.saturating_sub(1).saturating_mul(CHUNK_WIDTH);
-                let (Some(final_ids), Some(prev), true) = (
-                    c.ids.last().copied(),
-                    c.prev,
-                    start <= self.record_sha256.len(),
-                ) else {
+                let (Some(final_ids), Some(prev), true) =
+                    (c.ids.last().copied(), c.prev, start <= self.receipts.len())
+                else {
                     return Err(refuse(err::ERR_INTERNAL));
                 };
-                self.record_sha256.drain(..start);
-                Some(HeldChain {
+                let chain = HeldChain {
                     chunks: u32::try_from(chunks).map_err(|_| refuse(err::ERR_INTERNAL))?,
                     final_ids,
                     prev,
-                })
+                };
+                (Some(chain), start)
             }
         };
+        // q79 slice 3 option (a): the carrier's entries (OBJECT_META v7/v8), each from its record's receipt
+        let earlier = self
+            .receipts
+            .get(start..)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?
+            .iter()
+            .map(earlier_entry)
+            .collect();
         Ok((
             PutReady {
                 logical_length,
@@ -2134,6 +2341,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 inline: None,
                 ec: None,
                 copies: None,
+                key_refs: self.key_refs,
             },
             Some(DeferredRecord {
                 lane: CommitLane {
@@ -2144,7 +2352,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     staging_lease: self.staging_lease,
                 },
                 payload,
-                earlier_sha256: self.record_sha256,
+                earlier,
                 chain,
             }),
         ))
@@ -2156,9 +2364,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
 pub struct DeferredRecord<'s, St: EncodedStore> {
     lane: CommitLane<'s, St>,
     payload: Vec<u8>,
-    /// q79 slice 3: a held last record's earlier records' own SHA-256s, in object order (empty for a single record; a
-    /// chained body's final chunk only, q79 C2).
-    earlier_sha256: Vec<[u8; 32]>,
+    /// q79 slice 3 option (a): a held last record's earlier records as OBJECT_META v7/v8 entries, in object order, each
+    /// from its receipt ([`earlier_entry`]; empty for a single record; a chained body's final chunk only, q79 C2).
+    earlier: Vec<MetaEarlierRecord>,
     /// q79 C2: a chained body's tail, for the carrier's OBJECT_META v6 chain section (`None` for v5 and single records).
     chain: Option<HeldChain>,
 }
@@ -2172,7 +2380,7 @@ pub struct HeldChain {
     pub chunks: u32,
     /// The final chunk's identities.
     pub final_ids: ChunkIds,
-    /// The last link record (chunk `chunks - 2`'s): its ID, locator and payload SHA-256.
+    /// The last link record (chunk `chunks - 2`'s): its ID, locator, logical length and payload CRC-32C (v8's `prev`).
     pub prev: MetaEarlierRecord,
 }
 
@@ -2187,13 +2395,21 @@ struct ChainHold {
 #[cfg(feature = "object-meta")]
 const CHUNK_WIDTH: usize = MAX_INLINE_RECORDS as usize;
 
-/// q79 C2: a written record as a chain entry (`record_id ‖ locator ‖ sha256`).
+/// q79 slice 3 option (a) (lane nv-stx's SEAM-05 ruling: the entry binds the record ID, the locator, the logical
+/// length and the whole-payload CRC-32C): a durable record as an OBJECT_META v7/v8 or CHUNK_LINK v2 entry, all from its
+/// receipt, so no pass over the bytes. `payload_crc32c` is the CRC of the record's WHOLE stored payload (SEAM-04 §3.8,
+/// CP-014's lane), never a block's. Only a raw record (unkeyed, unsealed, not erasure-coded) is ever an entry: the held
+/// paths that build these refuse every other plan.
 #[cfg(feature = "object-meta")]
-fn entry_of(r: &DurabilityReceipt, sha256: [u8; 32]) -> MetaEarlierRecord {
+#[must_use]
+pub fn earlier_entry(r: &DurabilityReceipt) -> MetaEarlierRecord {
     MetaEarlierRecord {
         record_id: *r.record_id.as_bytes(),
         locator: r.locator,
-        sha256,
+        check: EntryCheck::Crc {
+            logical_length: r.logical_length,
+            payload_crc32c: r.payload_crc32c,
+        },
     }
 }
 
@@ -2219,10 +2435,10 @@ pub struct DeferredWriteFailed {
 
 #[cfg(feature = "object-meta")]
 impl<St: EncodedStore> DeferredRecord<'_, St> {
-    /// q79 slice 3: the earlier records' own SHA-256s, in object order, for the OBJECT_META v5 entries (empty for a held
-    /// single record).
-    pub fn earlier_sha256(&self) -> &[[u8; 32]] {
-        &self.earlier_sha256
+    /// q79 slice 3 option (a): the earlier records' OBJECT_META v7/v8 entries, in object order, each from its receipt
+    /// (empty for a held single record; a chained body's final chunk only).
+    pub fn earlier(&self) -> &[MetaEarlierRecord] {
+        &self.earlier
     }
 
     /// q79 C2: a chained body's tail (`None` unless [`PutSession::defer_chained`] held it).
@@ -2313,14 +2529,16 @@ impl PutReady {
     /// from its blocks, with its verdict. `receipt` is the one record's, which CP-014 rebuilt from the verified record
     /// (`XfsStore::scan_object_meta_blocking`); `logical_length` and `sha256` are what the record's OBJECT_META
     /// recorded, the engine's own values at the PUT (INV-IO-19). The PUT's permit check (G12) ran before its answer, so
-    /// the verdict names no permit (zero; the publication reads only its commit, length and digest).
+    /// the verdict names no permit (zero; the publication reads only its commit, length and digest). q143 = B: `sha256`
+    /// is `None` for a v9 OBJECT_META whose whole-SHA flag is clear, and the replayed version then records no
+    /// `payload_sha256` (never 32 zero bytes).
     ///
     /// # Errors
     /// `ERR_INTERNAL` when the receipt's length is not `logical_length`.
     pub fn recovered(
         commit_id: CommitId,
         logical_length: u64,
-        sha256: [u8; 32],
+        sha256: Option<[u8; 32]>,
         receipt: DurabilityReceipt,
     ) -> Result<(Self, PermitVerdict), NvStxError> {
         Self::recovered_records(commit_id, logical_length, sha256, vec![receipt])
@@ -2335,7 +2553,7 @@ impl PutReady {
     pub fn recovered_records(
         commit_id: CommitId,
         logical_length: u64,
-        sha256: [u8; 32],
+        sha256: Option<[u8; 32]>,
         receipts: Vec<DurabilityReceipt>,
     ) -> Result<(Self, PermitVerdict), NvStxError> {
         let total = receipts
@@ -2352,6 +2570,8 @@ impl PutReady {
                 inline: None,
                 ec: None,
                 copies: None,
+                // a recovered PUT's records were sealed before the crash; their key_ref is not recovered
+                key_refs: Vec::new(),
             },
             PermitVerdict {
                 commit_id,
@@ -2359,7 +2579,7 @@ impl PutReady {
                 actual_len: logical_length,
                 digest: sha256,
                 // a recovered client PUT, never a derived publication (WP-D2-05)
-                kernel: false,
+                matched: Matched::Recovered,
             },
         ))
     }

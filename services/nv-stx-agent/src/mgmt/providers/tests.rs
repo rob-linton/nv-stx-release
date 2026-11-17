@@ -977,7 +977,7 @@ fn both_hosted_are_independent_both_ways() {
     let p20 = Cp020::start(&b, exe020_digest(), uid);
     let set = provider_set(&b, uid, &["cp-023", "cp-020"]);
     set.reconcile(&journal_of(Vec::new(), false));
-    let [s23, s20, _] = set.statuses();
+    let [s23, s20, _, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -1016,7 +1016,7 @@ fn both_hosted_are_independent_both_ways() {
     let p23 = Provider::start(&b, exe_digest(), uid);
     let set = provider_set(&b, uid, &["cp-023"]);
     set.reconcile(&journal_of(Vec::new(), false));
-    let [s23, s20, s06] = set.statuses();
+    let [s23, s20, s06, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -1071,12 +1071,101 @@ fn the_cp006_entry_is_agent_hosted_on_its_nvpv_socket() {
         (Path::new("/"), &["var", "lib", "nv-stx"][..], 0)
     );
     assert_eq!(HOSTED[2], &CP006);
+    // S4.18 B4: CP-005's management session, CP-020's shape (exclusive, on provider-mgmt/cp-005/mgmt.sock)
+    assert_eq!(HOSTED[3], &CP005);
+    assert_eq!(CP005, CP005_SHAPE);
+    assert_eq!(CP005.socket, "provider-mgmt/cp-005/mgmt.sock");
+    assert_eq!(CP005.release, ("cp-005", "nv-stx-cp-005-backup"));
+    // S4.28 slice 1: the DTS adapter, CP-006's shape but exclusive to its descriptor's family
+    assert_eq!(HOSTED[4], &NVI06DTS);
+    assert_eq!(NVI06DTS, NVI06DTS_SHAPE);
     assert_eq!(
         HOSTED.map(|s| s.instance),
-        ["cp-023", "cp-020", "cp-006"],
+        ["cp-023", "cp-020", "cp-006", "cp-005", "nvi-06-dts"],
         "an independent spelling of the closed list"
     );
 }
+
+/// S4.28 slice 1: the DTS adapter's entry, spelled out independently of the table.
+const NVI06DTS_SHAPE: ProviderSpec = ProviderSpec {
+    instance: "nvi-06-dts",
+    account: "nvstx-nvi06dts",
+    family: ("nv-stx.telemetry.v1", 1),
+    release: ("nvi-06-dts", "nv-stx-nvi-06-dts"),
+    socket: "providers/nvi-06-dts/nvpv.sock",
+    unit_socket: "providers/nvi-06-dts/nvpv.sock",
+    exclusive: true,
+    thread: "nvstx-nvi06-supervisor",
+};
+
+/// S4.28 slice 1, DENY: the integration status host method refuses every provider but the hosted DTS adapter (CP-006,
+/// CP-023, CP-020, CP-005 and the login broker's provider each get `ERR_UNSUPPORTED`, and nothing is kept), and a
+/// configuration attaches the context only to the adapter's own spec; a malformed, oversized or foreign report is
+/// refused and keeps nothing. ALLOW: the adapter's own report is kept and answered with an empty body.
+#[test]
+fn the_integration_status_handler_serves_only_the_hosted_dts_adapter() {
+    use nv_stx_platform::status::{Observation, ObservationReport, REPORT_MAX};
+    let report = ObservationReport {
+        integration: "nvi-06-dts".to_owned(),
+        declared_cadence_ms: 10_000,
+        measured_cadence_ms: None,
+        last_success_age_ms: Some(5),
+        reads_ok: 1,
+        reads_failed: 0,
+        counter_resets: 0,
+        latest: Observation::Observed {
+            families: Vec::new(),
+            missing: Vec::new(),
+        },
+    };
+    let body = report.encode().unwrap();
+    let ctx = IntegrationContext::default();
+    for other in [&CP023, &CP020, &CP006, &CP005, &AUTHN_REF] {
+        assert_eq!(
+            integration_answer(other, &ctx, &body),
+            Err("ERR_UNSUPPORTED"),
+            "{}",
+            other.instance
+        );
+        assert!(ctx.last().is_none(), "{}", other.instance);
+        // the context is attached to no other instance's configuration
+        let cfg = SupervisorConfig::production(Path::new("/run/nv-stx"), other)
+            .with_integration(Some(Arc::new(IntegrationContext::default())));
+        assert!(cfg.integration.is_none(), "{}", other.instance);
+    }
+    let mut foreign = report.clone();
+    foreign.integration = "nvi-07-flow".to_owned();
+    for (bad, code) in [
+        (b"{".to_vec(), "ERR_MALFORMED_MESSAGE"),
+        (vec![b' '; REPORT_MAX + 1], "ERR_LIMIT_EXCEEDED"),
+        (foreign.encode().unwrap(), "ERR_MALFORMED_MESSAGE"),
+    ] {
+        assert_eq!(integration_answer(&NVI06DTS, &ctx, &bad), Err(code));
+        assert!(ctx.last().is_none());
+    }
+    // ALLOW
+    assert_eq!(integration_answer(&NVI06DTS, &ctx, &body), Ok(Vec::new()));
+    assert_eq!(ctx.last().map(|r| r.report), Some(report));
+    let cfg = SupervisorConfig::production(Path::new("/run/nv-stx"), &NVI06DTS)
+        .with_integration(Some(Arc::new(IntegrationContext::default())));
+    assert!(cfg.integration.is_some());
+    assert_eq!(
+        cfg.socket,
+        Path::new("/run/nv-stx/providers/nvi-06-dts/nvpv.sock")
+    );
+}
+
+/// S4.18 B4: CP-005's entry, spelled out independently of the table (CP-020's shape on its own socket).
+const CP005_SHAPE: ProviderSpec = ProviderSpec {
+    instance: "cp-005",
+    account: "nvstx-cp005",
+    family: ("nv-stx.mgmt-handler.v1", 1),
+    release: ("cp-005", "nv-stx-cp-005-backup"),
+    socket: "provider-mgmt/cp-005/mgmt.sock",
+    unit_socket: "providers/cp-005/nvpv.sock",
+    exclusive: true,
+    thread: "nvstx-cp005-supervisor",
+};
 
 /// DENY: not named by `[providers]`, CP-006 is `not_installed`, no supervisor runs and its `nvpv.sock` is never dialled
 /// (zero accepts on a counting listener), alone and through the provider set with the other two hosted; the paired
@@ -1092,7 +1181,7 @@ fn cp006_not_hosted_is_not_installed_and_its_socket_is_never_touched() {
     assert!(sup.is_none());
     let set = provider_set(&b, uid, &["cp-023", "cp-020"]);
     set.reconcile(&journal_of(Vec::new(), false));
-    let [_, _, s06] = set.statuses();
+    let [_, _, s06, _, _] = set.statuses();
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(status.get().as_str(), "not_installed");
     assert_eq!(s06.get().as_str(), "not_installed");
@@ -1116,7 +1205,7 @@ fn cp006_hosted_with_a_provider_on_its_socket_is_running() {
     let p = fake_cp006(&b, exe006_digest(), &[(CP006_FAMILY, 1)]);
     let set = provider_set(&b, uid, &["cp-006"]);
     set.reconcile(&journal_of(Vec::new(), false));
-    let [s23, s20, s06] = set.statuses();
+    let [s23, s20, s06, _, _] = set.statuses();
     assert!(
         wait_for(&s06, ProviderState::Running, Duration::from_secs(5)),
         "ALLOW: hosted and up is running"
@@ -1308,7 +1397,7 @@ fn install_record(
     use nv_stx_config::installation_record::{DesiredState, InstallationRecord, InstallationState};
     InstallationRecord {
         installation_id: nv_stx_types::id::InstallationId::from_bytes([id; 16]).unwrap(),
-        instance: instance.parse().unwrap(),
+        instance: nv_stx_config::installation_record::Instance::Hosted(instance.parse().unwrap()),
         artifact: exe_digest(),
         generation,
         state,
@@ -1396,7 +1485,7 @@ fn s22_5db1_the_provider_set_follows_the_run_set() {
     let uid = own_uid(&b);
     let p23 = Provider::start(&b, exe_digest(), uid);
     let set = provider_set(&b, uid, &[]);
-    let [s23, s20, _] = set.statuses();
+    let [s23, s20, _, _, _] = set.statuses();
     assert_eq!(set.state("cp-023"), ProviderState::NotInstalled);
     set.apply(&Ok(RunSet::from([(
         "cp-023",
@@ -1442,7 +1531,7 @@ fn s22_5db1_a1_an_undecodable_0x8032_frame_starts_nothing_and_keeps_what_runs() 
     bad.payload = vec![0xff];
     let set = provider_set(&b, uid, &["cp-023", "cp-020"]);
     set.reconcile(&journal_of(vec![bad.clone()], false));
-    let [s23, s20, _] = set.statuses();
+    let [s23, s20, _, _, _] = set.statuses();
     assert!(never_running(&s23, Duration::from_millis(600)));
     assert_eq!(s23.get(), ProviderState::NotInstalled);
     assert_eq!(s20.get(), ProviderState::NotInstalled);
@@ -1477,11 +1566,7 @@ fn s22_5db1_a1_an_undecodable_0x8032_frame_starts_nothing_and_keeps_what_runs() 
     fresh.reconcile(&journal_of(Vec::new(), true));
     assert_eq!(
         fresh.statuses().map(|s| s.get()),
-        [
-            ProviderState::NotInstalled,
-            ProviderState::NotInstalled,
-            ProviderState::NotInstalled
-        ]
+        [ProviderState::NotInstalled; HOSTED_N]
     );
     set.stop_all();
     assert!(
@@ -1560,7 +1645,7 @@ fn s22_5db1_a_refused_start_is_reissued_by_reconcile_and_the_second_starts_it() 
     );
     let cp023: HostedInstance = "cp-023".parse().unwrap();
     assert_eq!(asked.lock().unwrap()[..2], [(cp023, 4), (cp023, 4)]);
-    let [s23, s20, _] = set.statuses();
+    let [s23, s20, _, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -1713,7 +1798,7 @@ fn s22_5db_a_revoked_or_failed_record_with_a_live_socket_is_stopped_and_unsuperv
     set.set_stopper(stopper(&asked, true));
     set.start_restarts(Arc::clone(&journal), no_starts());
     set.reconcile(&journal);
-    let [s23, s20, _] = set.statuses();
+    let [s23, s20, _, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -1916,7 +2001,7 @@ fn s22_5db_a_replaced_installations_records_trigger_no_stop() {
     set.set_stopper(stopper(&asked, true));
     set.start_restarts(Arc::clone(&journal), no_starts());
     set.reconcile(&journal);
-    let [s23, _, _] = set.statuses();
+    let [s23, _, _, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -2104,7 +2189,7 @@ fn s22_5db_a_requested_reconcile_runs_at_the_next_tick() {
     set.set_stopper(stopper(&asked, true));
     set.start_restarts(Arc::clone(&journal), no_starts());
     set.reconcile(&journal);
-    let [s23, _, _] = set.statuses();
+    let [s23, _, _, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -2179,7 +2264,7 @@ fn s22_5db_a_disabled_current_installation_is_stopped_and_an_enable_starts_it_ag
         }),
     );
     set.reconcile(&journal);
-    let [s23, _, _] = set.statuses();
+    let [s23, _, _, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -2411,6 +2496,7 @@ fn cp006_session_carries_the_configuration_and_answers_metrics_snapshot() {
         status: status.clone(),
         producer_instance: 0x0123_4567_89ab_cdef,
         service_instance_id: "node-under-test".to_owned(),
+        audit: None,
     });
     let (s06, sup) = Supervisor::start(true, fast_for(&b, uid, &CP006).with_export(Some(ctx)));
     assert!(wait_for(
@@ -2611,7 +2697,7 @@ fn running_from_seq_4(
     )));
     let journal: Arc<Mutex<dyn Journal>> = frames.clone();
     set.reconcile(&journal);
-    let [s23, _, _] = set.statuses();
+    let [s23, _, _, _, _] = set.statuses();
     assert!(
         wait_for(&s23, ProviderState::Running, Duration::from_secs(5)),
         "harness: the stub's hand-encoded HELLO is admitted"
@@ -2762,6 +2848,7 @@ fn cp006_exporting_from_seq_4(
         status: ExportStatus::default(),
         producer_instance: 0x0123_4567_89ab_cdef,
         service_instance_id: "node-under-test".to_owned(),
+        audit: None,
     });
     let (dir, uid) = (b.0.clone(), own_uid(b));
     let set = ProviderSet::new(
@@ -2777,7 +2864,7 @@ fn cp006_exporting_from_seq_4(
     )));
     let journal: Arc<Mutex<dyn Journal>> = frames.clone();
     set.reconcile(&journal);
-    let [_, _, s06] = set.statuses();
+    let [_, _, s06, _, _] = set.statuses();
     assert!(
         wait_for(&s06, ProviderState::Running, Duration::from_secs(5)),
         "harness: the stub's CP-006 HELLO is admitted"
@@ -2921,7 +3008,7 @@ fn a_revoke_without_an_in_process_mode_is_cancelled() {
     set.reconcile(&journal);
     let stop = seen_at(&log, Seen::Stop(9), Duration::from_secs(5)).expect("no Stop");
     assert!(stop.duration_since(t0) < Duration::from_secs(1));
-    let [s23, _, _] = set.statuses();
+    let [s23, _, _, _, _] = set.statuses();
     assert_eq!(s23.get(), ProviderState::NotInstalled);
     std::thread::sleep(Duration::from_millis(200));
     assert!(
@@ -3078,7 +3165,7 @@ fn s22_5db1_a_stale_socket_file_is_missing_and_its_start_is_reissued() {
     );
     let cp023: HostedInstance = "cp-023".parse().unwrap();
     assert_eq!(asked.lock().unwrap()[..2], [(cp023, 4), (cp023, 4)]);
-    let [s23, s20, _] = set.statuses();
+    let [s23, s20, _, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -3210,7 +3297,7 @@ fn s22_5db1_a_hello_failure_on_a_listening_socket_is_not_missing() {
             true
         }),
     );
-    let [s23, _, _] = set.statuses();
+    let [s23, _, _, _, _] = set.statuses();
     let until = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < until {
         assert!(!set.any_missing(), "a HELLO failure was flagged missing");
@@ -3259,12 +3346,14 @@ fn cp023_session_wait_held_past_the_bound_is_not_sent_and_a_free_lock_passes() {
     let digest_read = AtomicBool::new(false);
     let t0 = Instant::now();
     let out = route_on(
+        CP023.instance,
         &control,
         bound,
         || {
             digest_read.store(true, Ordering::SeqCst);
             Some([0xD7; 32])
         },
+        nv_stx_mgmt_api::discovery::ProviderRole::ProductAdmin,
         &request,
         &mut relay,
     );
@@ -3282,12 +3371,14 @@ fn cp023_session_wait_held_past_the_bound_is_not_sent_and_a_free_lock_passes() {
     // ALLOW: the lock is free: the wait passes at once
     let t0 = Instant::now();
     let out = route_on(
+        CP023.instance,
         &control,
         bound,
         || {
             digest_read.store(true, Ordering::SeqCst);
             Some([0xD7; 32])
         },
+        nv_stx_mgmt_api::discovery::ProviderRole::ProductAdmin,
         &request,
         &mut relay,
     );
@@ -3299,4 +3390,127 @@ fn cp023_session_wait_held_past_the_bound_is_not_sent_and_a_free_lock_passes() {
     // the production bound is 4 s, inside the listener's 10 s request deadline with the session check's 4 s
     assert_eq!(CP023_SESSION_WAIT, Duration::from_secs(4));
     assert!(CP023_SESSION_WAIT.saturating_mul(2) < crate::mgmt::listener::HEAD_TIMEOUT);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// S4.28 slice 1: the DTS adapter's session served: the one host method integration_status
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The DTS adapter's release name in the bed: a digest the test chose.
+const DNV: &str = "0606d75006d0606d75006d0606d75006d0606d75006d0606d75006d0606d7500";
+
+/// A provider whose `DISPATCH`es are all refused and whose configuration is ignored: the adapter's session shape,
+/// written here with the provider SDK alone (the agent never links the adapter crate).
+struct ObserveOnly;
+
+impl nv_stx_provider_sdk::nvpv::Session for ObserveOnly {
+    fn dispatch(
+        &mut self,
+        _family: u16,
+        _method: u16,
+        _body: &[u8],
+    ) -> nv_stx_provider_sdk::nvpv::HandlerResult {
+        Err("ERR_UNSUPPORTED")
+    }
+    fn config_apply(&mut self, _family: u16, _generation: u64, _body: &[u8]) {}
+}
+
+/// ALLOW: node.toml hosting `nvi-06-dts` with its admitted release in the bed, the supervisor admits a provider whose
+/// `HELLO` lists exactly `nv-stx.telemetry.v1`, serves its `integration_status` request and keeps the report in the
+/// context, with the session's start. DENY: an undeclared host method of the same family is answered
+/// `ERR_UNSUPPORTED` and keeps nothing; after the stop the session start is cleared.
+#[test]
+fn the_supervisor_keeps_the_dts_adapters_reports() {
+    use nv_stx_platform::status::{Observation, ObservationReport};
+    use nv_stx_provider_sdk::nvpv::{self as sdk, ProviderHello, Requester};
+    let b = bed("nvi06");
+    let uid = own_uid(&b);
+    // the adapter's release, by the shared rule
+    let bin = b.0.join(format!("releases/{DNV}/bin"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("nv-stx-nvi-06-dts"), b"exe").unwrap();
+    std::fs::set_permissions(
+        bin.join("nv-stx-nvi-06-dts"),
+        std::fs::Permissions::from_mode(0o555),
+    )
+    .unwrap();
+    std::fs::create_dir_all(b.0.join("installations/nvi-06-dts")).unwrap();
+    std::os::unix::fs::symlink(
+        format!("../../releases/{DNV}"),
+        b.0.join("installations/nvi-06-dts/active"),
+    )
+    .unwrap();
+    for p in [
+        bin,
+        b.0.join(format!("releases/{DNV}")),
+        b.0.join("installations/nvi-06-dts"),
+    ] {
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::create_dir_all(b.0.join("run/providers/nvi-06-dts")).unwrap();
+    let listener = UnixListener::bind(b.0.join("run").join(NVI06DTS.socket)).unwrap();
+    let requester = Requester::new();
+    let provider = {
+        let requester = requester.clone();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let hello = ProviderHello {
+                release_digest: decode(DNV),
+                families: vec![("nv-stx.telemetry.v1".to_owned(), 1, 0)],
+                service_identity_ref: String::new(),
+            };
+            sdk::serve_session(&mut s, &hello, Some(uid), &mut ObserveOnly, &requester)
+        })
+    };
+    let ctx = Arc::new(IntegrationContext::default());
+    let set = {
+        let (dir, ctx) = (b.0.clone(), Arc::clone(&ctx));
+        ProviderSet::new(
+            Providers {
+                hosted: vec!["nvi-06-dts".to_owned()],
+            },
+            Box::new(move |spec| fast_at(&dir, uid, spec).with_integration(Some(Arc::clone(&ctx)))),
+        )
+    };
+    set.reconcile(&journal_of(Vec::new(), false));
+    let [_, _, _, _, snv] = set.statuses();
+    assert!(
+        wait_for(&snv, ProviderState::Running, Duration::from_secs(5)),
+        "harness: the adapter's HELLO is admitted"
+    );
+    let report = ObservationReport {
+        integration: "nvi-06-dts".to_owned(),
+        declared_cadence_ms: 10_000,
+        measured_cadence_ms: Some(10_001),
+        last_success_age_ms: Some(3),
+        reads_ok: 2,
+        reads_failed: 0,
+        counter_resets: 1,
+        latest: Observation::Unavailable {
+            reason: "connect: connection refused".to_owned(),
+        },
+    };
+    // the provider's link is set once its serve loop runs: retry while it says no session
+    let until = Instant::now() + Duration::from_secs(5);
+    let reply = loop {
+        match requester.request(0, 3, &report.encode().unwrap(), Duration::from_secs(5)) {
+            Ok(r) => break r,
+            Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => panic!("no answer: {e:?}"),
+        }
+    };
+    assert_eq!(reply.status, "", "integration_status is answered success");
+    assert_eq!(ctx.last().map(|r| r.report), Some(report.clone()));
+    assert!(ctx.up_since().is_some());
+    // DENY: another method of the family is not a host method
+    let mut other = report;
+    other.reads_ok = 99;
+    let refused = requester
+        .request(0, 1, &other.encode().unwrap(), Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(refused.status, "ERR_UNSUPPORTED");
+    assert_eq!(ctx.last().map(|r| r.report.reads_ok), Some(2));
+    set.stop_all();
+    let _ = provider.join().unwrap();
+    assert!(ctx.up_since().is_none());
 }

@@ -64,12 +64,17 @@ struct Store {
     begins: AtomicUsize,
     gets: AtomicUsize,
     unreachable: AtomicBool,
+    /// (S5.8 part J) Serve the session issue's locking reads and its insert-if-absent commit (off: every write refused,
+    /// as before).
+    writable: AtomicBool,
 }
 
 struct StoreTxn<'a> {
     store: &'a Store,
     scope: MetadataScope,
     gate: ScopeGate,
+    /// Queued writes `(key, body, insert-if-absent)`, applied all or nothing at commit (a writable store only).
+    writes: Vec<(Vec<u8>, Vec<u8>, bool)>,
 }
 
 fn refused() -> MdError {
@@ -97,22 +102,64 @@ impl GuardedTxn for StoreTxn<'_> {
         })
         .transpose()
     }
+    // (S4.21) the evaluate's one bounded range read: the gate first, then the range's bounds under this scope
+    async fn scan<R: Record>(
+        &mut self,
+        r: &nv_stx_metadata::authority::ScopedRange<R>,
+        limit: u32,
+    ) -> Result<nv_stx_metadata::authority::ScanRows<R>, MdError>
+    where
+        R::Key: nv_stx_metadata::authority::ScanKey,
+    {
+        use nv_stx_metadata::authority::ScanKey as _;
+        self.gate.scan_of::<R>()?;
+        if self.store.unreachable.load(Ordering::SeqCst) {
+            return Err(NvStxError::builder(nv_stx_errors::md::MD_QUORUM_UNAVAILABLE).build());
+        }
+        let b = r.bounds(&self.scope)?;
+        let rows = self.store.rows.lock().unwrap().clone();
+        rows.range(b.start..b.end)
+            .take(usize::try_from(limit).unwrap())
+            .map(|(k, v)| {
+                Ok((
+                    R::Key::decode_under(&self.scope, k)?,
+                    Versioned {
+                        record: R::decode_body(v, R::SCHEMA_VERSION)?,
+                        revision: 1,
+                    },
+                ))
+            })
+            .collect()
+    }
     async fn get_for_update<R: Record>(
         &mut self,
-        _k: &R::Key,
+        k: &R::Key,
     ) -> Result<Option<Versioned<R>>, MdError> {
-        Err(refused())
+        // (S5.8 part J) a writable store serves the issue's locking reads as plain ones (one test thread)
+        if !self.store.writable.load(Ordering::SeqCst) {
+            return Err(refused());
+        }
+        self.get(k).await
     }
     fn put<R: Record>(&mut self, _k: &R::Key, _v: &R) -> Result<(), MdError> {
         Err(refused())
     }
     fn put_if_revision<R: Record>(
         &mut self,
-        _k: &R::Key,
-        _v: &R,
-        _expected: Option<u64>,
+        k: &R::Key,
+        v: &R,
+        expected: Option<u64>,
     ) -> Result<(), MdError> {
-        Err(refused())
+        if !self.store.writable.load(Ordering::SeqCst) {
+            return Err(refused());
+        }
+        let key = k.encode(&self.scope)?;
+        // TikvTxn's queue: every put passes the purpose's gate, with its expectation
+        self.gate.put(&key, v, Some(expected))?;
+        let mut body = Vec::new();
+        v.encode_body(&mut body)?;
+        self.writes.push((key, body, expected.is_none()));
+        Ok(())
     }
     fn delete<R: Record>(&mut self, _k: &R::Key) -> Result<(), MdError> {
         Err(refused())
@@ -128,7 +175,22 @@ impl GuardedTxn for StoreTxn<'_> {
         Err(refused())
     }
     async fn commit(self, _marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
-        Err(refused())
+        if !self.store.writable.load(Ordering::SeqCst) {
+            return Err(refused());
+        }
+        let mut rows = self.store.rows.lock().unwrap();
+        // all or nothing: every insert's absence is checked first
+        if self
+            .writes
+            .iter()
+            .any(|(k, _, insert)| *insert && rows.contains_key(k))
+        {
+            return Err(NvStxError::builder(nv_stx_errors::md::MD_CONFLICT).build());
+        }
+        for (k, b, _) in self.writes {
+            rows.insert(k, b);
+        }
+        Ok(CommitOutcome::Committed { commit_ts: 2 })
     }
     async fn rollback(self) -> Result<(), MdError> {
         Ok(())
@@ -173,6 +235,7 @@ impl MetadataAuthority for Store {
             store: self,
             scope: scope.clone(),
             gate: ScopeGate::new(scope)?,
+            writes: Vec::new(),
         })
     }
     async fn resolve(
@@ -214,6 +277,10 @@ struct Deps {
     /// Admission views read: the grant is minted only after one.
     lives: AtomicUsize,
     rt: tokio::runtime::Runtime,
+    /// (S4.21) The namespaces the verified catalog knows, each under its own tenant.
+    known: Mutex<Vec<nv_stx_types::NamespaceScope>>,
+    /// (S5.8 slice 1, part I) The system-home root an authority record names (`None`: none, the product's answer).
+    system_root: Mutex<Option<PrincipalId>>,
 }
 
 impl Deps {
@@ -227,6 +294,8 @@ impl Deps {
             rt: tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap(),
+            known: Mutex::new(Vec::new()),
+            system_root: Mutex::new(None),
         }
     }
     fn counts(&self) -> (usize, usize, usize) {
@@ -302,17 +371,36 @@ impl SessionResolveDeps for Deps {
             admission: Some(self.local.admission),
         })
     }
+    fn namespace_known(&self, scope: &nv_stx_types::NamespaceScope) -> bool {
+        self.known.lock().unwrap().contains(scope)
+    }
+    fn system_root(&self) -> Option<PrincipalId> {
+        *self.system_root.lock().unwrap()
+    }
     fn block_on<F: Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
     }
 }
 
-// The product handler's routing for this role, over the test deps
+// (S5.8 part J) the session issue's IDs: a fresh session ID per issue and one CommitId
+impl crate::scc_issue::IssueDeps for Deps {
+    fn mint_issue_ids(&self) -> Option<(CredentialId, nv_stx_types::id::CommitId)> {
+        Some((
+            CredentialId::from_bytes(fresh()).ok()?,
+            nv_stx_types::id::CommitId::from_bytes([0x31; 16]).ok()?,
+        ))
+    }
+}
+
+// The product handler's routing for this role, over the test deps (`scc_metadata`'s arms for these operations)
 impl MetadataHandler for Deps {
     fn handle(&self, origin: &Origin, request: &DispatchRequest) -> DispatchResponse {
         let id = <[u8; 16]>::try_from(request.request_id.as_slice()).unwrap();
         match request.operation.as_str() {
             OP_SESSION_RESOLVE => answer(self, origin, &id, request),
+            OP_EVALUATE => evaluate::answer(self, origin, &id, request),
+            OP_ACCOUNT_LOOKUP => crate::scc_issue::answer_lookup(self, origin, &id, request),
+            OP_SESSION_ISSUE => crate::scc_issue::answer_issue(self, origin, &id, request),
             _ => dispatch::problem_response(err::ERR_UNSUPPORTED, &id).unwrap(),
         }
     }
@@ -344,6 +432,8 @@ fn session() -> ClusterSessionRecord {
         revoke_reason: 0,
         restriction: 0,
         mapped_groups: vec![],
+        // a row from before field 24 (nv-stx5's ruling (b)): no commit identity, and the resolve still reads it
+        commit_id: Vec::new(),
     }
 }
 fn index() -> CredentialHashIndexRecord {
@@ -525,25 +615,45 @@ fn s118_step4_a_provider_origin_is_denied_with_no_grant_and_no_read() {
     assert_eq!(d.counts(), (0, 0, 0));
 }
 
-/// DENY: another Authorization-role operation (`internal.auz.evaluate`, or anything else) is `ERR_UNSUPPORTED`, from
-/// the host too; nothing is minted or read.
+/// (S4.21, the SEAM-17 co-owner's ruling of 14 November 2026: this was the pin of `internal.auz.evaluate` to 501, now
+/// its provider-origin deny) DENY: a provider origin (CP-023's code, or any other) naming `internal.auz.evaluate` is
+/// refused by the allowlist before any handler, as one naming `internal.auz.session_resolve` still is: no admission
+/// view, no grant, no read. An Authorization-role operation storage does not serve stays `ERR_UNSUPPORTED`, from the
+/// host too.
 #[test]
 fn s118_step4_another_authorization_operation_is_unsupported() {
     let (l, d) = (launch(), Deps::new());
     let mut s = opened(&l, &d);
-    for op in ["internal.auz.evaluate", "internal.auz.session_resolve_all"] {
-        let r = send(
-            &mut s,
-            HandlerRole::Authorization,
-            &host(),
-            op,
-            hash().to_vec(),
-        );
-        assert_eq!(
-            (r.status, detail_code(&r).as_str()),
-            (501, "ERR_UNSUPPORTED")
-        );
+    for origin in [
+        provider(
+            nv_stx_mgmt_api::scc::HOST_METHOD_METADATA_DISPATCH,
+            "cp-023",
+        ),
+        provider(7, "cp-020"),
+    ] {
+        for op in [OP_EVALUATE, OP_SESSION_RESOLVE] {
+            let r = send(
+                &mut s,
+                HandlerRole::Authorization,
+                &origin,
+                op,
+                evaluate_tests::any_body(),
+            );
+            assert_ne!(r.status, 200);
+            assert_eq!(detail_code(&r), "AUZ_DENIED");
+        }
     }
+    let r = send(
+        &mut s,
+        HandlerRole::Authorization,
+        &host(),
+        "internal.auz.session_resolve_all",
+        hash().to_vec(),
+    );
+    assert_eq!(
+        (r.status, detail_code(&r).as_str()),
+        (501, "ERR_UNSUPPORTED")
+    );
     assert_eq!(d.counts(), (0, 0, 0));
 }
 
@@ -738,3 +848,88 @@ fn s118_step4_the_hash_never_appears_in_any_log() {
         assert!(!text.contains(needle), "the log carries {needle}: {text}");
     }
 }
+
+/// Feeds `req` whole through `on_packet` from the host, as `send` does, and returns the reassembled answer.
+fn send_request(s: &mut Session<'_, Deps>, req: &DispatchRequest) -> DispatchResponse {
+    let rid = <[u8; 16]>::try_from(req.request_id.as_slice()).unwrap();
+    let mut enc = Vec::new();
+    for p in split_dispatch(
+        &rid,
+        HandlerRole::Authorization,
+        &host(),
+        &req.encode_to_vec(),
+    ) {
+        match s.on_packet(&encode_packet(p).unwrap()) {
+            Next::Answer(a) => {
+                for b in a {
+                    let ScBody::ProductDispatchResult(r) = b else {
+                        panic!("not a result: {b:?}")
+                    };
+                    enc.extend_from_slice(&r.fragment);
+                }
+            }
+            Next::Close(why) => panic!("closed: {why}"),
+        }
+    }
+    decode_response(&enc).unwrap()
+}
+
+/// `internal.auz.session_resolve` from the host carrying `n` path parameters, each value a distinctive marker the log
+/// must never show.
+fn resolve_with_path_params(n: usize) -> DispatchRequest {
+    let mut req = request(OP_SESSION_RESOLVE, fresh(), hash().to_vec());
+    req.path_params = (0..n)
+        .map(|i| nv_stx_mgmt_api::dispatch::PathParam {
+            name: format!("p{i}"),
+            value: format!("pathvaluemarker{i}"),
+        })
+        .collect();
+    req
+}
+
+/// SEAM-17 INV-MGT-42 (nv-stx3's ruling), storage's inner hop. DENY: nine path parameters (one past
+/// `MAX_PATH_PARAMS`) answer `ERR_MALFORMED_MESSAGE` (no 422 here) before any handler (no read), and the warn names the
+/// field `path_params` and the bound `count`, never a value or a parameter name. PRESERVE: eight pass the decode and
+/// the seeded session resolves (200), with no breach logged.
+#[test]
+fn s58_an_inner_hop_with_nine_path_params_is_malformed_and_its_warn_names_only_the_bound() {
+    let (l, d) = (launch(), Deps::new());
+    d.seed(&session(), &index(), &principal(PRINCIPAL_ACTIVE, 3));
+    let mut s = opened(&l, &d);
+    let req = resolve_with_path_params(nv_stx_mgmt_api::dispatch::MAX_PATH_PARAMS + 1);
+    let (r, text) = crate::exec::tests::captured(|| send_request(&mut s, &req));
+    assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE");
+    assert_eq!(d.counts(), (0, 0, 0), "refused before any read");
+    let line = text
+        .lines()
+        .find(|l| {
+            l.contains("dispatch Param bounds breached (an agent defect); refused as malformed")
+        })
+        .unwrap_or_else(|| panic!("no breach warn: {text}"));
+    assert!(line.starts_with("WARN "), "{line}");
+    assert!(line.contains(r#"field="path_params""#), "{line}");
+    assert!(line.contains(r#"bound="count""#), "{line}");
+    assert!(
+        !text.contains("SCC dispatch body refused"),
+        "one warn, not two: {text}"
+    );
+    assert!(
+        !text.contains("pathvaluemarker"),
+        "a value was logged: {text}"
+    );
+    assert!(!text.contains("p8"), "a parameter name was logged: {text}");
+
+    // PRESERVE: at the bound the request decodes and the session resolves
+    let req = resolve_with_path_params(nv_stx_mgmt_api::dispatch::MAX_PATH_PARAMS);
+    let (r, text) = crate::exec::tests::captured(|| send_request(&mut s, &req));
+    assert_eq!(r.status, 200, "{text}");
+    assert!(!text.contains("Param bounds breached"), "{text}");
+}
+
+// S4.21: `internal.auz.evaluate` through the same session and store
+#[path = "evaluate_tests.rs"]
+mod evaluate_tests;
+
+// S5.8 slice 1, SEAM-14 part I: `internal.auz.evaluate` over the `[System]` target, the same session and store
+#[path = "evaluate_system_tests.rs"]
+mod evaluate_system_tests;

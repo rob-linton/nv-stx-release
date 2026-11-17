@@ -290,6 +290,7 @@ fn pipeline_clocked(
         gate: None,
         stage: super::stage::LbStage::default(),
         metering: None,
+        s3_metrics: Arc::new(super::s3_metrics::S3RequestMetrics::new()),
         warns: &super::warn_gate::PRE_AUTH,
         probe: Probe::default(),
     }
@@ -301,6 +302,8 @@ fn script(s: &StorageId, d: &Arc<Double>) -> Script {
     sc.policy_state = true;
     // S4.6 slice 3b: a storage before slice 3b offers no bit 21
     sc.list_versions = !d.no_list_versions;
+    // S4.7 task 3: a storage before the ResolveRead pin offers no bit 24
+    sc.resolve_pin = !d.no_resolve_pin;
     sc.responder = Some(Arc::new(
         move |seen: &crate::session::tests::acceptor::MetaSeen, _| {
             d.record_envelope(&seen.request_id, &seen.trace);
@@ -6355,6 +6358,10 @@ struct PutSeen {
     /// S4.6 slice 3: `PutTarget.lock_token` and the `Dispatch` capability's bytes, as storage received them.
     lock_token: Vec<u8>,
     capability: Vec<u8>,
+    /// (S4.7 folder ACL slice B) `PutTarget.expected_head` (fields 9/10) as storage received it.
+    expected_head: Option<nv_stx_rpc::proto::exec::put_target::ExpectedHead>,
+    /// (S3 If-None-Match) `PutTarget.if_none_match_any` (field 11) as storage received it.
+    if_none_match_any: bool,
 }
 
 /// [`script`], also answering the EXEC service as storage answers a PutObject refused at step 6 (`nv-stx-storage`
@@ -6362,7 +6369,9 @@ struct PutSeen {
 /// `n`th PutObject `Dispatch` gets the `n`th of `refusals` (status, code) as its RESPONSE before `Accepted`; past the end
 /// of `refusals`, `ERR_UNSUPPORTED`. A refusal other than step 6's stands for "storage admitted the decision and ended
 /// the request" (this harness cannot stream `Accepted`, so a served PUT is the bed bench's evidence). Each Dispatch is
-/// recorded in `seen`. META requests go to the double.
+/// recorded in `seen`. META requests go to the double. (S4.7 folder ACL slice B) Storage offers bit 25 `exec.put-pin`
+/// unless the double says otherwise (`Double::no_put_pin`), and each PutObject `Dispatch` first lands the next queued
+/// overwrite (`Double::overwrites`: another writer's PUT landing while this one is in flight).
 fn put_script(
     s: &StorageId,
     d: &Arc<Double>,
@@ -6374,6 +6383,8 @@ fn put_script(
     let d = Arc::clone(d);
     let mut sc = Script::meta(s, Vec::new());
     sc.policy_state = true;
+    sc.put_pin = !d.no_put_pin;
+    sc.put_if_none_match = !d.no_put_inm;
     sc.responder = Some(Arc::new(
         move |m: &crate::session::tests::acceptor::MetaSeen, _| {
             let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
@@ -6418,7 +6429,17 @@ fn put_script(
                             .collect(),
                         lock_token: t.lock_token.clone(),
                         capability: x.capability.clone(),
+                        expected_head: t.expected_head.clone(),
+                        if_none_match_any: t.if_none_match_any,
                     });
+                    {
+                        let mut queued = d.overwrites.lock().unwrap();
+                        if !queued.is_empty() {
+                            let (g, by) = queued.remove(0);
+                            *d.head.lock().unwrap() = (Some(g), Some(by));
+                            *d.missing.lock().unwrap() = false;
+                        }
+                    }
                     let (status, code) = refusals
                         .get(n)
                         .copied()
@@ -6579,6 +6600,7 @@ fn ais_l1_the_probe_and_the_alternate_reserve_explicitly_and_a_second_decline_is
                         5,
                         [0x11; 16],
                         super::exec::PutMetadata::default(),
+                        None,
                     )
                     .await;
                 begun.err()
@@ -9407,6 +9429,210 @@ fn exec_answers_with(
     a
 }
 
+/// [`exec_answers_with`] for requests that carry a body (DeleteObjects): each `(head, body)` on its own connection.
+fn exec_answers_bodies(
+    tag: &str,
+    d: &Arc<Double>,
+    deleted: &Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    reqs: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Vec<Answer> {
+    let (c, storage) = case(tag);
+    let sc = delete_script(&storage, d, Duration::ZERO, Arc::clone(deleted), None);
+    let (a, held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            assert!(p.exec.is_some(), "harness: an EXEC pool");
+            let mut out = Vec::new();
+            for (head, body) in reqs {
+                let mut conn = tokio::io::join(&body[..], Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(mint()),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+            }
+            out
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    a
+}
+
+/// `base64(md5(body))`, the `Content-MD5` a DeleteObjects body needs (RFC 4648 standard alphabet, padded; checked against
+/// Python's `base64.b64encode(hashlib.md5(DEL_BODY).digest())` = `DEL_MD5` below).
+fn content_md5(body: &[u8]) -> String {
+    use md5::Digest as _;
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let d: [u8; 16] = md5::Md5::digest(body).into();
+    let mut out = String::new();
+    for c in d.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(char::from(A[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// S4.6 (WP-D3-06, the dated slice "DeleteObjects VersionId"), security-relevant: an entry naming a `VersionId` is
+/// decided as `s3:DeleteObjectVersion` and removes exactly that version, as `DELETE ?versionId=` does.
+/// ALLOW: the owner's entry naming a versioned ID is resolved under that selector, deleted, and reported `Deleted` with
+/// its `VersionId`; an entry whose `VersionId` is not canonical is that entry's `<Error>` (`InvalidArgument`, with its
+/// `VersionId`), never resolved and never a current-version delete; a named delete marker is reported with
+/// `DeleteMarker` and `DeleteMarkerVersionId`.
+/// DENY: a key restricted to `s3:DeleteObject` is refused a version entry: as the first entry the whole request is `403`
+/// with no read and no DELETE; after an accepted key entry, that version entry alone is `AccessDenied`.
+/// PRESERVE: the same key's key entry is still deleted.
+#[test]
+fn delete_objects_version_entries_are_decided_as_delete_object_version_and_remove_only_that_version()
+ {
+    use nv_stx_types::version::{PublicVersionId, PublicVersionSelector, VersionToken};
+    assert_eq!(
+        content_md5(DEL_BODY),
+        DEL_MD5,
+        "harness: the Content-MD5 encoder"
+    );
+    let t =
+        VersionToken::of(nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap());
+    let v = PublicVersionId::Versioned(t).to_string();
+    let req = |akid: &str, secret: &str, body: &str| {
+        let body = body.as_bytes().to_vec();
+        let md5 = content_md5(&body);
+        (delete_objects("own", akid, secret, &body, &md5), body)
+    };
+    let delete_only = || {
+        let mut d = world().serving_plan();
+        d.restrictions[0].2 = vec!["s3:DeleteObject".into()];
+        d
+    };
+    let doc = |a: &Answer| String::from_utf8(a.response.body.clone()).unwrap();
+    // ALLOW: the owner's version entry and a malformed one
+    let d = Arc::new(world().serving_plan());
+    let deleted = Arc::default();
+    let a = exec_answers_bodies(
+        "p-dovid",
+        &d,
+        &deleted,
+        vec![req(
+            OWNER_KEY,
+            SECRET,
+            &format!(
+                "<Delete><Object><Key>k</Key><VersionId>{v}</VersionId></Object>\
+                 <Object><Key>k</Key><VersionId>bad</VersionId></Object></Delete>"
+            ),
+        )],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage),
+        (200, Stage::Served),
+        "{:?} {}",
+        a[0].code.name(),
+        s3_code(&a[0])
+    );
+    let x = doc(&a[0]);
+    assert!(
+        x.contains(&format!(
+            "<Deleted><Key>k</Key><VersionId>{v}</VersionId></Deleted>"
+        )),
+        "{x}"
+    );
+    assert!(
+        x.contains("<Error><Key>k</Key><VersionId>bad</VersionId><Code>InvalidArgument</Code>"),
+        "{x}"
+    );
+    assert_eq!(
+        *d.resolved_versions.lock().unwrap(),
+        vec![PublicVersionSelector::Id(t)],
+        "only the canonical version was resolved"
+    );
+    assert_eq!(*deleted.lock().unwrap(), vec![b"k".to_vec()], "one DELETE");
+    // ALLOW: a named delete marker is reported as one
+    let mut marked = world().serving_delete_marker();
+    marked.versioning = Some(nv_stx_metadata::records::policy_state::Versioning::Enabled);
+    let a = exec_answers_bodies(
+        "p-dovid-marker",
+        &Arc::new(marked),
+        &Arc::default(),
+        vec![req(
+            OWNER_KEY,
+            SECRET,
+            &format!("<Delete><Object><Key>k</Key><VersionId>{v}</VersionId></Object></Delete>"),
+        )],
+    );
+    assert_eq!(a[0].response.status, 200, "{}", s3_code(&a[0]));
+    assert!(
+        doc(&a[0]).contains(&format!(
+            "<Deleted><Key>k</Key><VersionId>{v}</VersionId><DeleteMarker>true</DeleteMarker>\
+             <DeleteMarkerVersionId>{v}</DeleteMarkerVersionId></Deleted>"
+        )),
+        "{}",
+        doc(&a[0])
+    );
+    // DENY: s3:DeleteObject alone, a version entry first: the whole request, nothing read or deleted
+    let d = Arc::new(delete_only());
+    let deleted = Arc::default();
+    let a = exec_answers_bodies(
+        "p-dovid-deny",
+        &d,
+        &deleted,
+        vec![req(
+            GET_ONLY_KEY,
+            SECRET,
+            &format!("<Delete><Object><Key>k</Key><VersionId>{v}</VersionId></Object></Delete>"),
+        )],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage, a[0].code),
+        (403, Stage::Authz, auz::AUZ_DENIED.into())
+    );
+    assert_eq!(d.calls(double::RESOLVE_READ), 0, "no read");
+    assert!(deleted.lock().unwrap().is_empty(), "no DELETE");
+    // PRESERVE + DENY: that key's key entry is deleted; its version entry after it is that entry's AccessDenied
+    let d = Arc::new(delete_only());
+    let deleted = Arc::default();
+    let a = exec_answers_bodies(
+        "p-dovid-mixed",
+        &d,
+        &deleted,
+        vec![req(
+            GET_ONLY_KEY,
+            SECRET,
+            &format!(
+                "<Delete><Object><Key>k</Key></Object>\
+                 <Object><Key>k</Key><VersionId>{v}</VersionId></Object></Delete>"
+            ),
+        )],
+    );
+    assert_eq!(a[0].response.status, 200, "{}", s3_code(&a[0]));
+    let x = doc(&a[0]);
+    assert!(x.contains("<Deleted><Key>k</Key></Deleted>"), "{x}");
+    assert!(
+        x.contains(&format!(
+            "<Error><Key>k</Key><VersionId>{v}</VersionId><Code>AccessDenied</Code>"
+        )),
+        "{x}"
+    );
+    assert_eq!(
+        *deleted.lock().unwrap(),
+        vec![b"k".to_vec()],
+        "the key entry only"
+    );
+}
+
 /// S4.6 slice 3c (SEAM-05 §3.19 "Permanent version deletion"), security-relevant: a DELETE naming a version
 /// (`?versionId=`) is decided as `s3:DeleteObjectVersion` and removes exactly that version.
 /// ALLOW: the owner's DELETE of a versioned ID and of `null` is resolved under the request's selector, dispatched with an
@@ -9545,6 +9771,113 @@ fn a_named_version_delete_is_decided_as_delete_object_version_and_removes_only_i
         404,
         "NoSuchVersion",
         "the DELETE of a version CP-019 does not find",
+    );
+}
+
+/// [`exec_answers_with`] over a storage offering bit 22, also returning, per accepted decision, whether it carries an
+/// allowed GOVERNANCE bypass (the pipeline's probe).
+fn vdel_bypass(tag: &str, d: Double, heads: Vec<Vec<u8>>) -> (Vec<Answer>, Vec<bool>) {
+    let d = Arc::new(d);
+    let deleted = Arc::default();
+    let (c, storage) = case(tag);
+    let mut sc = delete_script(&storage, &d, Duration::ZERO, deleted, None);
+    sc.delete_version = true;
+    let ((a, bypass), held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            let mut out = Vec::new();
+            for head in heads {
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(mint()),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+            }
+            let bypass = p.probe.bypass.lock().unwrap().clone();
+            (out, bypass)
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    (a, bypass)
+}
+
+/// S4.6 (SEAM-06 §3.14.2; the XO's both halves at the lb), security-relevant: `x-amz-bypass-governance-retention:
+/// true` on a DELETE naming a version asks SEAM-14 for `s3:BypassGovernanceRetention` on the same snapshot, and only an
+/// allowed second decision lets the relay ask the kernel for `DELETE | RETENTION_BYPASS` (storage lifts a GOVERNANCE
+/// retention only for that bit; object-io's `a_governance_version_is_removed_only_with_the_bypass_and_compliance_never`).
+/// DENY: owner-only authorization never allows the bypass, so the header alone carries none; with CP-018 granting it, a
+/// version DELETE without the header carries none; a key DELETE with the header asks for none and is `501`.
+/// ALLOW: CP-018 granting the owner the action, a version DELETE with the header carries the bypass. Each version DELETE
+/// is still served (`204`; this storage double holds no retention).
+#[test]
+fn a_version_delete_asks_for_the_governance_bypass_only_with_the_header_and_the_permission() {
+    let v =
+        nv_stx_types::version::PublicVersionId::Versioned(nv_stx_types::version::VersionToken::of(
+            nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap(),
+        ))
+        .to_string();
+    let q = format!("versionId={v}");
+    const BYPASS: (&str, &str) = ("x-amz-bypass-governance-retention", "true");
+    let del = |q: &str, h: &[(&str, &str)]| {
+        signed_query_at("DELETE", NAME, "/own/k", q, h, OWNER_KEY, SECRET, 0)
+    };
+    // DENY: owner-only, header sent
+    let (a, bypass) = vdel_bypass(
+        "p-vdel-byp-owner",
+        world().serving_plan(),
+        vec![del(&q, &[BYPASS])],
+    );
+    assert_eq!(a[0].response.status, 204, "{}", s3_code(&a[0]));
+    assert_eq!(bypass, vec![false], "owner-only never allows the bypass");
+    // CP-018 granting the owner s3:BypassGovernanceRetention
+    assert!(authz::admit_cp018(double::cp018_release()));
+    let owner = nv_stx_types::id::PrincipalId::from_bytes(OWNER)
+        .unwrap()
+        .to_text();
+    let granted = || {
+        let mut w = world().serving_plan();
+        w.selection = Sel::Cp018;
+        w.policy_document = Some(
+            format!(
+                r#"{{"version":"nv-stx-bucket-policy/1","statements":[{{"effect":"allow","principals":[{{"principal":"{owner}"}}],"actions":["s3:BypassGovernanceRetention"],"resources":[{{"prefix":""}}]}}]}}"#
+            )
+            .into_bytes(),
+        );
+        w
+    };
+    let (a, bypass) = vdel_bypass(
+        "p-vdel-byp-grant",
+        granted(),
+        vec![del(&q, &[BYPASS]), del(&q, &[])],
+    );
+    for (i, x) in a.iter().enumerate() {
+        assert_eq!(x.response.status, 204, "{i}: {}", s3_code(x));
+    }
+    assert_eq!(
+        bypass,
+        vec![true, false],
+        "ALLOW with the header and the permission; DENY without the header"
+    );
+    // DENY: a key DELETE with the header can lift nothing: decided without a bypass, then 501 at normalisation
+    let (a, bypass) = vdel_bypass("p-vdel-byp-key", granted(), vec![del("", &[BYPASS])]);
+    assert_refused(
+        &a[0],
+        501,
+        "NotImplemented",
+        "the bypass header on a key DELETE",
+    );
+    assert_eq!(
+        bypass,
+        vec![false],
+        "a key DELETE never asks for the bypass"
     );
 }
 
@@ -11194,6 +11527,8 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
     let mut sc = Script::meta(s, Vec::new());
     sc.policy_state = true;
     sc.reserve_inline = true;
+    // S4.7 task 3: a storage before the ResolveRead pin offers no bit 24
+    sc.resolve_pin = !d.no_resolve_pin;
     let read_of = |m: &crate::session::tests::acceptor::MetaSeen| {
         let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
         let target = match &e.body {
@@ -12464,6 +12799,262 @@ fn b3_a_full_reserve_never_refuses_a_request() {
     assert_eq!((b.response.status, b.stage), (200, Stage::Served));
 }
 
+// ---- S4.22 task 2 slice 1a: per-namespace S3 request metrics (SEAM-18 §3.11) ---------------------------------------
+
+/// The owner's bucket in namespace B in [`answers_measured`].
+const B_BUCKET: &str = "bee";
+
+/// The alias of namespace B in [`two_namespaces`].
+fn alias_b() -> String {
+    format!("x.{NAME}")
+}
+
+/// A directory binding [`NAME`] to namespace A and [`alias_b`] to namespace B.
+fn two_namespaces() -> EndpointDirectory {
+    let a = endpoint_file(NAME, A);
+    let b = endpoint_file(&alias_b(), B);
+    let table = &b[b.find("[[endpoint]]").expect("a table")..];
+    let d = EndpointDirectory::parse(&format!("{a}\n{table}")).expect("two endpoints load");
+    assert_eq!(d.len(), 2, "harness: two endpoints");
+    d
+}
+
+/// `reqs` (SNI, head) answered in order on one pipeline over [`two_namespaces`], with an EXEC pool whose storage serves
+/// a GET ([`get_serving_script`]) and namespace B also holds the owner's bucket [`B_BUCKET`] (a valid S3 name, unlike
+/// the fixture's `b`); the answers and the pipeline's S3 request metric snapshot after the last.
+fn answers_measured(
+    tag: &str,
+    reqs: Vec<(String, Vec<u8>)>,
+) -> (Vec<Answer>, super::s3_metrics::Snapshot) {
+    let mut w = world().serving_plan();
+    w.buckets.push((B, B_BUCKET.as_bytes().to_vec(), OWNER));
+    let d = Arc::new(w);
+    let (c, storage) = case(tag);
+    let sc = get_serving_script(&storage, &d);
+    let ((a, snap), held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(two_namespaces(), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            assert!(p.exec.is_some(), "harness: an EXEC pool");
+            let mut out = Vec::new();
+            for (sni, head) in reqs {
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(
+                        &facts(&sni),
+                        &head,
+                        Root::unsampled(mint()),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+            }
+            (out, p.s3_metrics.snapshot())
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    (a, snap)
+}
+
+/// Every sample of `n`'s one family as ((op, outcome), count, sum).
+fn measured(n: &super::s3_metrics::NamespaceSnapshot) -> Vec<((String, String), u64, f64)> {
+    assert_eq!(n.families.len(), 1);
+    n.families[0]
+        .samples
+        .iter()
+        .map(|s| {
+            assert_eq!(s.scope, n.scope(), "every sample in its namespace's scope");
+            let label = |k: &str| {
+                s.labels
+                    .iter()
+                    .find(|(x, _)| *x == k)
+                    .map(|(_, v)| v.clone())
+                    .unwrap()
+            };
+            match &s.value {
+                nv_stx_telemetry::export::prometheus::Value::Histogram { buckets, sum } => {
+                    ((label("op"), label("outcome")), buckets.iter().sum(), *sum)
+                }
+                other => panic!("{other:?}"),
+            }
+        })
+        .collect()
+}
+
+/// S4.22 task 2 slice 1a through `Pipeline::answer`: the owner's served GetObject in namespace A is A's
+/// `{op=GetObject,outcome=ok}` with `_count` 1 and a positive sum; namespace B's HeadBucket moves only B; another
+/// member's HeadBucket refused at authorization (403, namespace verified) is A's `denied`. Not recorded: a wrong
+/// signature (403 before SigV4 verified: no namespace) and an SNI no endpoint binds (421). A's snapshot renders under
+/// `Namespace(A)` with no B sample, and B's family is refused there.
+#[test]
+fn s422_requests_are_recorded_per_namespace_with_op_and_outcome() {
+    use nv_stx_telemetry::export::prometheus::{ExportScope, RenderError, render};
+    let (a, snap) = answers_measured(
+        "p-s3-metrics",
+        vec![
+            (NAME.to_owned(), get_own()),
+            (
+                alias_b(),
+                signed_at(
+                    "HEAD",
+                    &alias_b(),
+                    &format!("/{B_BUCKET}"),
+                    &[],
+                    FOREIGN_KEY,
+                    SECRET,
+                    0,
+                ),
+            ),
+            (
+                NAME.to_owned(),
+                signed_at("GET", NAME, "/own/k", &[], OWNER_KEY, "not-the-secret", 0),
+            ),
+            (
+                NAME.to_owned(),
+                signed_at("HEAD", NAME, "/own", &[], OTHER_KEY, OTHER_SECRET, 0),
+            ),
+            ("nowhere.invalid".to_owned(), get_own()),
+        ],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage, a[0].op),
+        (200, Stage::Served, Some(S3OperationId::GetObject)),
+        "harness: the owner's GET is served: {:?}",
+        a[0].code.name()
+    );
+    assert_eq!(
+        (a[1].response.status, a[1].op),
+        (200, Some(S3OperationId::HeadBucket)),
+        "harness: B's HeadBucket is served: {:?} {:?}",
+        a[1].stage,
+        a[1].code.name()
+    );
+    assert_eq!(
+        (a[2].response.status, a[2].stage),
+        (403, Stage::Authn),
+        "harness: the wrong signature is refused before SigV4 verified"
+    );
+    assert_eq!(
+        (a[3].response.status, a[3].stage),
+        (403, Stage::Authz),
+        "harness: the member's HeadBucket is refused after it verified"
+    );
+    assert_eq!((a[4].response.status, a[4].stage), (421, Stage::Endpoint));
+
+    let ns_a = NamespaceId::from_bytes(A).unwrap();
+    let ns_b = NamespaceId::from_bytes(B).unwrap();
+    let held: Vec<NamespaceId> = snap.namespaces.iter().map(|n| n.namespace).collect();
+    assert_eq!(held, vec![ns_a, ns_b], "only the two verified namespaces");
+    assert_ne!(snap.epoch, 0, "the snapshot carries its epoch");
+
+    // A: the served GET (ok) and the member's refusal (denied); the wrong signature and the 421 nowhere
+    let mut got_a = measured(&snap.namespaces[0]);
+    got_a.sort_by(|x, y| x.0.cmp(&y.0));
+    let keys_a: Vec<_> = got_a.iter().map(|x| (x.0.clone(), x.1)).collect();
+    assert_eq!(
+        keys_a,
+        vec![
+            (("GetObject".to_owned(), "ok".to_owned()), 1),
+            (("HeadBucket".to_owned(), "denied".to_owned()), 1),
+        ]
+    );
+    assert!(
+        got_a.iter().all(|x| x.2 > 0.0),
+        "each sum is the request's positive duration: {got_a:?}"
+    );
+    // B: its HeadBucket only
+    let got_b = measured(&snap.namespaces[1]);
+    assert_eq!(got_b.len(), 1, "{got_b:?}");
+    assert_eq!(
+        (got_b[0].0.clone(), got_b[0].1),
+        (("HeadBucket".to_owned(), "ok".to_owned()), 1)
+    );
+
+    // A's exposition: rendered under A only, holding A's series and none of B's
+    let scope_a = ExportScope::Namespace(ns_a.to_text());
+    assert_eq!(snap.namespaces[0].scope(), scope_a);
+    let text = render(&scope_a, &snap.namespaces[0].families).unwrap();
+    assert!(
+        text.contains(
+            "nvstx_s3_request_duration_seconds_count{op=\"GetObject\",outcome=\"ok\"} 1\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "nvstx_s3_request_duration_seconds_count{op=\"HeadBucket\",outcome=\"denied\"} 1\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        !text.contains("op=\"HeadBucket\",outcome=\"ok\""),
+        "no B series: {text}"
+    );
+    // DENY: B's family under A's scope is refused as a whole
+    assert_eq!(
+        render(&scope_a, &snap.namespaces[1].families),
+        Err(RenderError::ForeignScope {
+            metric: nv_stx_telemetry::metric::metrics::S3_REQUEST_DURATION_SECONDS.name
+        })
+    );
+}
+
+/// S4.22 task 2 slice 1b end to end, in process: a real served GetObject in namespace A and a HeadBucket in namespace B
+/// through `Pipeline::answer` → the recorder's snapshot → the lb's SCC session (`crate::scc`) → the agent's session code
+/// (`SccSession::namespace_metrics`, the registry rebuild) → A renders its `_count` 1 and no B series.
+#[test]
+fn s422_slice1b_a_served_request_reaches_the_agent_over_the_scc() {
+    use nv_stx_mgmt_api::scc::{Role, SccSession};
+    use nv_stx_telemetry::export::prometheus::{ExportScope, render};
+    let (a, snap) = answers_measured(
+        "p-s3-metrics-scc",
+        vec![
+            (NAME.to_owned(), get_own()),
+            (
+                alias_b(),
+                signed_at(
+                    "HEAD",
+                    &alias_b(),
+                    &format!("/{B_BUCKET}"),
+                    &[],
+                    FOREIGN_KEY,
+                    SECRET,
+                    0,
+                ),
+            ),
+        ],
+    );
+    assert_eq!(
+        (a[0].response.status, a[1].response.status),
+        (200, 200),
+        "harness"
+    );
+    let launch = crate::scc::tests::launch();
+    let mut bridge = crate::scc::tests::Bridge::new(&launch, &snap);
+    let mut s = SccSession::open(&mut bridge, &crate::scc::tests::token(), Role::Lb).unwrap();
+    let got = s.namespace_metrics([0x51; 16]).unwrap();
+    assert_eq!(got.epoch, snap.epoch);
+    let (ns_a, ns_b) = (
+        NamespaceId::from_bytes(A).unwrap(),
+        NamespaceId::from_bytes(B).unwrap(),
+    );
+    let text = render(
+        &ExportScope::Namespace(ns_a.to_text()),
+        &got.namespaces[&ns_a],
+    )
+    .unwrap();
+    assert!(
+        text.contains(
+            "nvstx_s3_request_duration_seconds_count{op=\"GetObject\",outcome=\"ok\"} 1\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("HeadBucket"), "no B series: {text}");
+    assert!(got.namespaces.contains_key(&ns_b), "B crossed too, under B");
+}
+
 // ---- S3.5 slice 3a: lineage versions fail closed on every lb read path (SEAM-16 INV-EXT-27) -----------------------
 
 /// DENY the refusal: `EXT_LINEAGE_DENIED` rendered 403, with the S3 code `AccessDenied` where there is a body.
@@ -12589,18 +13180,30 @@ const THEIRS: &[u8] = b"theirs";
 /// The denied source's key: never in any answer.
 const SECRET_SOURCE_KEY: &str = "hidden/src-raw.tif";
 
-/// One lineage source in bucket `name` of namespace A (its id the double's), at `key`, current or `version`.
+/// One lineage source in bucket `name` of namespace A (its id the double's), at `key`, current or `version`; its
+/// generation (S4.7 task 3, the lineage pin) is the named version's own, else [`current_source_generation`].
 fn lineage_source(
     name: &[u8],
     key: &str,
     version: Option<nv_stx_types::version::PublicVersionId>,
 ) -> nv_stx_metadata::lb_adapter::LineageSource {
+    let generation = match version {
+        Some(nv_stx_types::version::PublicVersionId::Versioned(t)) => t.generation(),
+        _ => current_source_generation(),
+    };
     nv_stx_metadata::lb_adapter::LineageSource {
         bucket: nv_stx_types::id::BucketId::from_bytes(double::bucket_id(&A, name)).unwrap(),
         bucket_name: name.to_vec(),
         key: key.as_bytes().to_vec(),
         version_id: version,
+        generation,
     }
+}
+
+/// (S4.7 task 3, the lineage pin) The generation a current (or `null`) lineage source carries: the version the plan's
+/// snapshot found Released.
+fn current_source_generation() -> nv_stx_types::id::InternalGenerationId {
+    nv_stx_types::id::InternalGenerationId::from_bytes([0x44; 16]).unwrap()
 }
 
 /// A named version of a source (its generation's `Versioned` id).

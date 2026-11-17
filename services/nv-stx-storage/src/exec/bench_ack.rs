@@ -303,6 +303,13 @@ pub(crate) struct BenchAck {
     /// q90 Q2: this node's NodeWindow rows, set when the bed names more than one storage node.
     #[cfg(feature = "bed-config-source")]
     window: std::sync::OnceLock<Arc<super::node_window::NodeWindows>>,
+    /// S6.23 C1: this process's writer lease (`super::writer_lease`), set at the start of a bed naming more than one
+    /// storage node, before any PUT is served. Unset (one storage node, or a product start, whose multi-holder
+    /// catalog takes two-sync for every PUT): every lease check passes.
+    #[cfg(feature = "bed-config-source")]
+    lease: std::sync::OnceLock<Arc<super::writer_lease::WriterLease>>,
+    /// S6.23 C1: eligible PUTs and Completes that found the writer lease not held at admission and took two-sync.
+    no_lease_two_sync: AtomicU64,
     /// S6.28 L0: the threads background publications run on, kept and reused ([`PublisherPool`]).
     pool: PublisherPool,
     /// S6.28 L1: the answered PUTs whose publications wait to share one transaction ([`Grouper`]).
@@ -854,8 +861,9 @@ pub(crate) fn reader_only(ack: Option<Arc<BenchAck>>, holders: usize) -> Option<
 /// acknowledged PUT must stay readable as a noncurrent version). S6.19 (automatic fallback): the start goes on, and the
 /// PUTs of every bucket (`(bucket_id, BucketRecord.versioning)`) that is anything but Unversioned take two-sync
 /// ([`BenchAck::two_sync_bucket`]). Returns those buckets; `None` when a bucket ID does not parse (the caller then
-/// turns one-sync off for the whole process, fail-safe). S4.6's PutBucketVersioning must drain the bucket's pending
-/// publications and call [`BenchAck::two_sync_bucket`] before it commits (S6.24 lifts this).
+/// turns one-sync off for the whole process, fail-safe). S4.6's PutBucketVersioning drains the bucket's pending
+/// publications and calls [`BenchAck::two_sync_bucket`] before it commits ([`versioning_drain`], S6.25; S6.24 lifts
+/// this).
 pub(crate) fn versioned_buckets(buckets: &[(Vec<u8>, i32)]) -> Option<Vec<BucketId>> {
     use nv_stx_metadata::records::policy_state::Versioning;
     buckets
@@ -1068,9 +1076,61 @@ impl BenchAck {
     /// E3b-2 HIGH-2 fix: a one-sync PUT calls this (through [`BenchPut::start`]) BEFORE it reads its permit view, so the
     /// order is place, then view (its TSO), then [`Self::issue`] under the lock. A refusal here means no early place:
     /// the PUT takes the normal path without reading a view for the early one.
+    ///
+    /// S6.23 C1 (check 1 of 2): on a cluster, a node that does not hold its writer lease takes no place (checked
+    /// before the lock): the PUT takes two-sync, counted ([`Self::no_lease_two_sync`]).
     pub(crate) fn admit(&self, bucket: BucketId, key: &[u8]) -> Option<Ticket> {
+        // SEAM-05 INV-IO-01: nothing is acked one-sync on a cluster without a held writer lease
+        if !self.lease_held() {
+            self.no_lease_two_sync();
+            return None;
+        }
         let mut s = self.lock();
         self.place(&mut s, bucket, key)
+    }
+
+    /// S6.23 C1: sets this process's writer lease (once; a second call is ignored). Set at the start, before any PUT
+    /// is served, on a bed naming more than one storage node.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_lease(&self, lease: Arc<super::writer_lease::WriterLease>) {
+        let _ = self.lease.set(lease);
+    }
+
+    /// S6.23 C1: whether this process may ack a one-sync write now ([`super::writer_lease::WriterLease::held_for_ack`]);
+    /// always on one storage node (no lease set) and in a build without the bed source (no cluster one-sync).
+    pub(crate) fn lease_held(&self) -> bool {
+        #[cfg(feature = "bed-config-source")]
+        if let Some(l) = self.lease.get() {
+            return l.held_for_ack();
+        }
+        true
+    }
+
+    /// S6.23 C1 (check 2 of 2): an answer about to ack one-sync found the lease lapsed since its admission (counted with
+    /// the lease's lapses, one WARN).
+    pub(crate) fn note_ack_lapse(&self) {
+        #[cfg(feature = "bed-config-source")]
+        if let Some(l) = self.lease.get() {
+            l.note_ack_lapse();
+        }
+    }
+
+    /// S6.23 C1: an eligible PUT or Complete found no writer lease at admission and took two-sync.
+    fn no_lease_two_sync(&self) {
+        let n = self
+            .no_lease_two_sync
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        tracing::debug!(n, "S6.23 C1: no writer lease; this write takes two-sync");
+        if n % 100 == 1 {
+            self.log_counts();
+        }
+    }
+
+    /// The count of [`Self::no_lease_two_sync`] (tests).
+    #[cfg(test)]
+    pub(crate) fn no_lease_count(&self) -> u64 {
+        self.no_lease_two_sync.load(Ordering::Relaxed)
     }
 
     /// The commit time of the one-sync PUT holding `ticket`, whose permit view (read after its place was taken,
@@ -1380,6 +1440,7 @@ impl BenchAck {
                 .answered_publications_lock_refused
                 .load(Ordering::Relaxed),
             orphaned_parts = ORPHANED_PARTS.load(Ordering::Relaxed),
+            no_lease_two_sync = self.no_lease_two_sync.load(Ordering::Relaxed),
             grouped = self.groups.grouped.load(Ordering::Relaxed),
             groups = self.groups.groups.load(Ordering::Relaxed),
             "BENCH CEILING counts"
@@ -1675,6 +1736,53 @@ pub(crate) async fn policy_drain(
     );
     Err(NvStxError::builder(nv_stx_errors::md::MD_DEADLINE)
         .effect(Effect::Committed)
+        .build())
+}
+
+/// S6.25 slice 1 (the [`versioned_buckets`] rule, XO MAJOR 15 November 2026): the exec server's gate in front of a
+/// PutBucketVersioning, run BEFORE its commit. A one-sync PUT answered while the bucket was unversioned may still be
+/// publishing in the background; if the change committed first, a later PUT of the key could publish before it, and the
+/// late publication (or its crash replay) would be called Superseded and dropped, losing an acknowledged version that S3
+/// versioning keeps as noncurrent. So, in this order:
+/// - before the start's crash replay finished (`replayed` false), refused as unavailable (retryable
+///   `MD_AUTHORITY_UNAVAILABLE`): the replay may still hold answered PUTs of the bucket that are not in the window yet;
+/// - the bucket's PUTs take two-sync from now on ([`BenchAck::two_sync_bucket`]), so no new early answer starts; this
+///   holds even when the change is then refused (slower, never unsafe), and the next start keeps it from the record;
+/// - every background publication of the bucket answered before this call must finish within `deadline`.
+///
+/// No background publications (`None`) passes at once.
+///
+/// # Errors
+/// `MD_AUTHORITY_UNAVAILABLE` before the replay finished; `MD_DEADLINE` with effect `none` when a publication of the
+/// bucket is still pending at `deadline`: nothing was committed, and the client retries.
+pub(crate) async fn versioning_drain(
+    ack: Option<&BenchAck>,
+    replayed: bool,
+    bucket: BucketId,
+    deadline: nv_stx_errors::Deadline,
+) -> Result<(), NvStxError> {
+    let Some(ack) = ack else {
+        return Ok(());
+    };
+    if !replayed {
+        return Err(
+            NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE)
+                .effect(Effect::None)
+                .build(),
+        );
+    }
+    ack.two_sync_bucket(bucket);
+    let bound = deadline.remaining(Instant::now()).unwrap_or(Duration::ZERO);
+    if ack.wait_bucket_async(bucket, bound).await {
+        return Ok(());
+    }
+    tracing::warn!(
+        pending = ack.pending(bucket),
+        "exec: a bucket versioning change refused uncommitted: one-sync PUTs answered before it are still publishing at \
+         its deadline"
+    );
+    Err(NvStxError::builder(nv_stx_errors::md::MD_DEADLINE)
+        .effect(Effect::None)
         .build())
 }
 
@@ -3005,6 +3113,7 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         commit_id: job.commit_id,
         manifest_id: job.manifest_id,
         receipts: job.ready.receipts(),
+        key_refs: job.ready.key_refs(),
         // S6.21 (q79): a small PUT is published inline, its held record being only the commit mark (q79 C4: a chained
         // body is never inline)
         inline: job.ready.inline(),

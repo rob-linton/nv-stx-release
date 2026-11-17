@@ -1462,6 +1462,130 @@ mod tests {
         assert!(audit(false, false, &[]).is_empty());
     }
 
+    /// S2.13 PR-3 (the storage/SEAM-05 owner's condition 2, 13 November 2026): dist refuses `dev-failpoints` from the
+    /// RESOLVED graph of the artifact it builds (`pipeline::tree_args`, the same `cargo tree` the pipeline's graph gate
+    /// audits), per package, not from manifest text: nv-stx-mgmt-api's `dev-failpoints` is refused wherever it came
+    /// from, so another crate's edge that unifies it into a release graph is caught though the root sets nothing.
+    /// DENY: a graph where only nv-stx-mgmt-api resolves it (the unification case), and the real graph of storage's
+    /// `dev-failpoints` build, which resolves it on both packages. ALLOW: the real `default` and `generic` graphs, which
+    /// hold nv-stx-mgmt-api (not vacuous) without it. The same for the agent, the one other edge (core-only card
+    /// artifact; the helper is a bin of its package): DENY its real `dev-failpoints` graph, ALLOW every build
+    /// `build_matrix` gives it.
+    #[test]
+    fn s213_dist_refuses_mgmt_api_dev_failpoints_in_the_resolved_graph() {
+        const STORAGE: &str = "nv-stx-storage";
+        const MGMT: &str = "nv-stx-mgmt-api";
+        const FP_FEATURE: &str = "dev-failpoints";
+        let refused = |nodes: &[Node]| {
+            let mut f = Findings::default();
+            audit_graph(STORAGE, "card", nodes, &layers(), &mut f);
+            let mut r = Findings::default();
+            audit_release_failpoints("release", nodes, &mut r);
+            (f, r)
+        };
+        // DENY, unification: storage's root sets only its release features; another crate's edge turned on mgmt-api's
+        let (f, r) = refused(&[n(STORAGE, &["default"]), n(MGMT, &["dev-failpoints"])]);
+        assert!(f.has(&format!("{MGMT}/dev-failpoints")), "{f:?}");
+        assert!(r.has(&format!("{MGMT}/dev-failpoints")), "{r:?}");
+        let real = |no_default: bool, feats: &[&str]| {
+            let feats: Vec<String> = feats.iter().map(|s| (*s).to_owned()).collect();
+            let mut c = Command::new("cargo");
+            c.current_dir(crate::root())
+                .args(nv_stx_build::pipeline::tree_args(
+                    STORAGE, X86_64, "normal", no_default, &feats,
+                ))
+                .arg("--offline");
+            parse_tree(&run_capture(&mut c).expect("cargo tree runs (harness)"))
+        };
+        // DENY, real: the dev build resolves mgmt-api's feature through storage's edge, and both audits refuse it
+        let g = real(false, &["dev-failpoints"]);
+        let mgmt = g
+            .iter()
+            .find(|x| x.name == MGMT)
+            .expect("harness: mgmt-api");
+        assert!(mgmt.features.iter().any(|x| x == "dev-failpoints"), "{g:?}");
+        let (f, r) = refused(&g);
+        for x in [&f, &r] {
+            assert!(x.has(&format!("{MGMT}/dev-failpoints")), "{x:?}");
+            assert!(x.has(&format!("{STORAGE}/dev-failpoints")), "{x:?}");
+        }
+        // ALLOW: the release sets dist builds (bluefield `default`, generic-host `generic`) resolve mgmt-api without it
+        for (no_default, feats) in [(false, &[][..]), (true, &["generic"][..])] {
+            let g = real(no_default, feats);
+            let mgmt = g
+                .iter()
+                .find(|x| x.name == MGMT)
+                .expect("harness: mgmt-api");
+            assert!(
+                !mgmt.features.iter().any(|x| x == "dev-failpoints"),
+                "{feats:?}: {g:?}"
+            );
+            let (f, r) = refused(&g);
+            assert!(!f.has("dev-failpoints"), "{feats:?}: {f:?}");
+            assert!(r.ok(), "{feats:?}: {r:?}");
+        }
+        // the agent (and the helper, a bin of the same package), the other edge nv-stx accepted (13 November 2026)
+        const AGENT: &str = "nv-stx-agent";
+        let agent_tree = |target: &str, no_default: bool, feats: &[String]| {
+            let mut c = Command::new("cargo");
+            c.current_dir(crate::root())
+                .args(nv_stx_build::pipeline::tree_args(
+                    AGENT, target, "normal", no_default, feats,
+                ))
+                .arg("--offline");
+            parse_tree(&run_capture(&mut c).expect("cargo tree runs (harness)"))
+        };
+        let agent_audit = |nodes: &[Node]| {
+            let mut f = Findings::default();
+            audit_graph(AGENT, "card", nodes, &layers(), &mut f);
+            let mut r = Findings::default();
+            audit_release_failpoints("release", nodes, &mut r);
+            (f, r)
+        };
+        // DENY, real: the agent's dev build resolves mgmt-api's feature through the agent's edge; both audits refuse it
+        let g = agent_tree(X86_64, false, &[FP_FEATURE.to_owned()]);
+        let mgmt = g
+            .iter()
+            .find(|x| x.name == MGMT)
+            .expect("harness: mgmt-api");
+        assert!(mgmt.features.iter().any(|x| x == FP_FEATURE), "{g:?}");
+        let (f, r) = agent_audit(&g);
+        for x in [&f, &r] {
+            assert!(x.has(&format!("{MGMT}/{FP_FEATURE}")), "{x:?}");
+            assert!(x.has(&format!("{AGENT}/{FP_FEATURE}")), "{x:?}");
+        }
+        // ALLOW: every build dist makes of the agent package (core-only card artifact): no root reaches the feature,
+        // and its real resolved graph holds mgmt-api without it and passes both audits, core-only closure included
+        let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let pkg = ws.pkgs.get(AGENT).expect("harness: the agent package");
+        let builds = build_matrix(pkg);
+        assert!(!builds.is_empty(), "harness: dist builds the agent");
+        for b in &builds {
+            let mut roots: Vec<&str> = b.features.iter().map(String::as_str).collect();
+            if !b.no_default_features {
+                roots.push("default");
+            }
+            for root in roots {
+                let c = crate::layers::feature_closure(pkg, root);
+                assert!(!c.contains(FP_FEATURE), "{} `{root}` reaches it", b.target);
+            }
+            let g = agent_tree(&b.target, b.no_default_features, &b.features);
+            let mgmt = g
+                .iter()
+                .find(|x| x.name == MGMT)
+                .expect("harness: mgmt-api");
+            assert!(
+                !mgmt.features.iter().any(|x| x == FP_FEATURE),
+                "{} {:?}: {g:?}",
+                b.target,
+                b.features
+            );
+            let (f, r) = agent_audit(&g);
+            assert!(f.ok(), "{} {:?}: {f:?}", b.target, b.features);
+            assert!(r.ok(), "{} {:?}: {r:?}", b.target, b.features);
+        }
+    }
+
     /// The real resolved graphs agree with the audit (an oracle independent of the audit's own inputs): storage's
     /// `generic` feature set resolves no NVIDIA crate, and its default set and lb's do resolve CP-015.
     #[test]
@@ -1506,6 +1630,18 @@ mod tests {
             let mut f = Findings::default();
             audit_profile(pkg, false, true, &d, &mut f);
             assert!(f.errors.is_empty(), "{pkg} bluefield: {:?}", f.errors);
+            // S4.12b C3 (XO, 15 November 2026): every shipped storage build seals, so both of its feature sets link
+            // CP-011 (its software engine: the generic graph stays free of NVIDIA code, audited above)
+            if pkg == "nv-stx-storage" {
+                for (set, graph) in [("generic", &g), ("default", &d)] {
+                    assert!(
+                        graph
+                            .iter()
+                            .any(|x| x.name == "nv-stx-cp-011-crypto-at-rest"),
+                        "{pkg} {set} lacks CP-011"
+                    );
+                }
+            }
         }
     }
 
@@ -2211,6 +2347,73 @@ mod tests {
         }
     }
 
+    /// S5.8 slice 1 part J (nv-stx7's SEAM-14 condition 1): CP-019's bed seeds, the system principal's login rows among
+    /// them (`bed_system_seed`), compile only under its `bed-config-source`, and no product or generic build dist makes
+    /// reaches that feature. DENY, over the real manifests: for every first-party package, every build `build_matrix`
+    /// accepts (its `--features` and, unless `--no-default-features`, `default`) and its `default` and `generic`
+    /// closures reach neither a `bed-config-source` feature nor CP-019's; and no normal or build dependency edge on
+    /// CP-019 enables it directly. PRESERVE: the detector sees storage's bed feature reach CP-019's, and storage has
+    /// dist builds to check.
+    #[test]
+    fn cp019_bed_seeds_are_in_no_product_or_generic_dist_build() {
+        const CP019: &str = "nv-stx-cp-019-tikv-metadata";
+        const BED: &str = "bed-config-source";
+        let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let bed = |e: &str| {
+            e == BED
+                || e.split_once('/')
+                    .is_some_and(|(d, f)| d.trim_end_matches('?') == CP019 && f == BED)
+        };
+        let mut checked = 0usize;
+        for (name, pkg) in &ws.pkgs {
+            let mut roots: Vec<(String, String)> = Vec::new();
+            for set in ["default", "generic"] {
+                if pkg.features.contains_key(set) {
+                    roots.push((set.to_owned(), set.to_owned()));
+                }
+            }
+            for b in build_matrix(pkg) {
+                let mut feats = b.features.clone();
+                if !b.no_default_features {
+                    feats.push("default".to_owned());
+                }
+                for f in feats {
+                    roots.push((format!("{} {}", b.class, b.target), f));
+                }
+            }
+            for (why, root) in roots {
+                let c = crate::layers::feature_closure(pkg, &root);
+                assert!(
+                    !c.iter().any(|e| bed(e)),
+                    "{name} ({why}): `{root}` reaches a bed feature: {c:?}"
+                );
+                checked = checked.saturating_add(1);
+            }
+            for d in &pkg.deps {
+                if d.name == CP019 && d.kind != crate::workspace::DepKind::Dev {
+                    assert!(
+                        !d.features.iter().any(|f| f == BED),
+                        "{name} enables {CP019}/{BED} on its {:?} edge",
+                        d.kind
+                    );
+                }
+            }
+        }
+        assert!(checked > 0, "harness: no build was checked");
+        // PRESERVE: storage's bed build does reach CP-019's bed feature, and dist builds storage
+        let storage = ws.pkgs.get("nv-stx-storage").expect("storage");
+        assert!(
+            crate::layers::feature_closure(storage, BED)
+                .iter()
+                .any(|e| bed(e) && e != BED),
+            "harness: the detector does not see storage's bed edge"
+        );
+        assert!(
+            !build_matrix(storage).is_empty(),
+            "harness: dist builds storage"
+        );
+    }
+
     #[test]
     fn ct_ws_07_core_only_closure_and_positive_control() {
         let mut f = Findings::default();
@@ -2317,9 +2520,10 @@ mod tests {
     /// copy whose v0 instantiating crate is nv-stx-telemetry (num-bigint's before #2000). The first two names are the
     /// two telemetry-tagged symbols of that artifact, verbatim; the third, nv-stx-package's, also from it, ends in a
     /// back reference; the fourth, from the c870c33df helper, has an LLVM suffix. PRESERVE: they name no crate outside
-    /// the helper's `[artifacts]` list. DENY: telemetry code,
-    /// a telemetry generic instantiated by the helper, a std generic over a telemetry type, a legacy name, and v0 names
-    /// this reader does not parse completely are all still telemetry code.
+    /// the helper's `[artifacts]` list. DENY: code of a crate outside that list (nv-stx-admission's, the same name
+    /// length as nv-stx-telemetry's, which the helper's list holds since S1.18 #224 for its log subscriber): its code,
+    /// its generic instantiated by the helper, a std generic over its type, a legacy name, and v0 names this reader does
+    /// not parse completely are all still that crate's code, and refused.
     #[test]
     fn inv_ws_09_helper_std_generic_instantiated_in_telemetry_is_not_telemetry_code() {
         let artifact = [
@@ -2341,19 +2545,19 @@ mod tests {
         );
 
         for sym in [
-            "_RNvNtCsek4ffCnlDwu_16nv_stx_telemetry6export4emit",
-            "_RNvNtCsek4ffCnlDwu_16nv_stx_telemetry6export4emit.llvm.42",
-            "_RINvNtCsek4ffCnlDwu_16nv_stx_telemetry6export4emityECsem34LoJlxTf_13nv_stx_helper",
-            "_RNvMs4_NtCs6i54tJFfzR_5alloc7raw_vecINtB5_6RawVecNtNtCsek4ffCnlDwu_16nv_stx_telemetry5audit5DraftE8grow_oneCsem34LoJlxTf_13nv_stx_helper",
-            "_ZN16nv_stx_telemetry6export4emit17h0123456789abcdefE",
-            "_RNvMs4_NtCs6i54tJFfzR_5alloc7raw_vecINtB5_6RawVecyE8grow_oneCsek4ffCnlDwu_16nv_stx_telemetryZZ",
-            "_R0NvCsek4ffCnlDwu_16nv_stx_telemetry4emit",
+            "_RNvNtCsek4ffCnlDwu_16nv_stx_admission6export4emit",
+            "_RNvNtCsek4ffCnlDwu_16nv_stx_admission6export4emit.llvm.42",
+            "_RINvNtCsek4ffCnlDwu_16nv_stx_admission6export4emityECsem34LoJlxTf_13nv_stx_helper",
+            "_RNvMs4_NtCs6i54tJFfzR_5alloc7raw_vecINtB5_6RawVecNtNtCsek4ffCnlDwu_16nv_stx_admission5audit5DraftE8grow_oneCsem34LoJlxTf_13nv_stx_helper",
+            "_ZN16nv_stx_admission6export4emit17h0123456789abcdefE",
+            "_RNvMs4_NtCs6i54tJFfzR_5alloc7raw_vecINtB5_6RawVecyE8grow_oneCsek4ffCnlDwu_16nv_stx_admissionZZ",
+            "_R0NvCsek4ffCnlDwu_16nv_stx_admission4emit",
         ] {
             let crates = symbol_crates(&elf_with_symbols(&[sym]));
-            assert!(crates.contains("nv_stx_telemetry"), "{sym}: {crates:?}");
+            assert!(crates.contains("nv_stx_admission"), "{sym}: {crates:?}");
             let mut f = Findings::default();
             check_linked("nv-stx-helper", &crates, &layers(), &mut f);
-            assert!(f.has("code of nv-stx-telemetry"), "{sym}");
+            assert!(f.has("code of nv-stx-admission"), "{sym}");
         }
     }
 

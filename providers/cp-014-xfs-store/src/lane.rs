@@ -843,14 +843,46 @@ impl Lane {
         }
         // SEAM-04 INV-PF-11: the seal follows only records a successful fdatasync covers
         self.sync.wait_durable(self.end)?;
-        let h = &self.header;
-        let sealed_length = self.end;
-        let entries = self.index_entries(reg)?;
+        let (entries, _) = index_entries_at(self.seg.as_fd(), &self.header, self.end, reg)?;
+        match Self::write_seal(
+            self.seg.as_fd(),
+            &self.header,
+            self.end,
+            self.next_sequence,
+            &entries,
+            reg,
+            seal_record_id,
+        ) {
+            Ok(file_len) => Ok(file_len),
+            Err(SealError::Encode(e)) => Err(e),
+            Err(SealError::Io(e)) => {
+                // SEAM-04 INV-PF-12: never retried; the segment stays open (or torn at its tail) for recovery
+                self.poisoned = true;
+                self.sync.fail();
+                Err(err(pf::PF_FLUSH_FAILED, e))
+            }
+        }
+    }
+
+    /// The seal of a segment whose log ends at `sealed_length` (§3.7 "sealing"): the seal index record (kind 5) over
+    /// `entries`, written at `sealed_length` and made durable, then the seal block after it, the file truncated to end with
+    /// the block, and one more `fdatasync`. `next_sequence` is the seal record's `record_sequence`; `seal_record_id` its ID,
+    /// a random `Id128` (INV-PF-34). Shared by [`Lane::seal`] and recovery's [`seal_torn_segment`] (§3.19 step 3).
+    /// Returns the sealed file length.
+    fn write_seal(
+        seg: BorrowedFd<'_>,
+        h: &SegmentHeaderV1,
+        sealed_length: u64,
+        next_sequence: u64,
+        entries: &[SealIndexEntry],
+        reg: &dyn ReprRegistry,
+        seal_record_id: [u8; 16],
+    ) -> Result<u64, SealError> {
         let payload = encode_seal_index(
             h.segment_id,
             h.segment_generation,
             sealed_length,
-            &entries,
+            entries,
             &sha256,
         )?;
         let stored = u64::try_from(payload.len()).map_err(|_| overflow())?;
@@ -876,7 +908,7 @@ impl Lane {
             logical_length: stored,
             stored_length: stored,
             check_block_size: h.check_block_size,
-            record_sequence: self.next_sequence,
+            record_sequence: next_sequence,
             // SEAM-04 INV-PF-34: no header carries a zero ID; the seal record belongs to no upload, so it names its own
             // random ID, which no StagingLease row has (recovery never publishes a kind-5 record)
             staging_lease_id: seal_record_id,
@@ -914,62 +946,13 @@ impl Lane {
             .ok_or_else(overflow)?;
         // the seal index record is durable before the seal block is written: a crash never leaves a valid seal block
         // over index bytes that did not reach the medium (no loss window; the block, if present, names a whole index)
-        let io = write_all_at(self.seg.as_fd(), &rec, sealed_length)
-            .and_then(|()| fdatasync(&self.seg))
-            .and_then(|()| write_all_at(self.seg.as_fd(), &block, block_at))
-            .and_then(|()| ftruncate(&self.seg, file_len))
-            .and_then(|()| fdatasync(&self.seg));
-        if let Err(e) = io {
-            // SEAM-04 INV-PF-12: never retried; the segment stays open (or torn at its tail) for recovery
-            self.poisoned = true;
-            self.sync.fail();
-            return Err(err(pf::PF_FLUSH_FAILED, e));
-        }
+        write_all_at(seg, &rec, sealed_length)
+            .and_then(|()| fdatasync(seg))
+            .and_then(|()| write_all_at(seg, &block, block_at))
+            .and_then(|()| ftruncate(seg, file_len))
+            .and_then(|()| fdatasync(seg))
+            .map_err(SealError::Io)?;
         Ok(file_len)
-    }
-
-    /// The seal index entries of every record in `[first_record_offset, end)`, read back from the segment: each
-    /// record's prefix (CRC-verified, this segment's owner) and its trailer (verified), in file order.
-    fn index_entries(&self, reg: &dyn ReprRegistry) -> Result<Vec<SealIndexEntry>, NvStxError> {
-        let h = &self.header;
-        let max_prefix = u64::try_from(MAX_PREFIX_LEN).map_err(|_| overflow())?;
-        let mut off = first_record_offset(h.record_alignment);
-        let mut entries = Vec::new();
-        let mut buf = Vec::new();
-        let mut scratch: Option<DecodedPrefix> = None;
-        while off < self.end {
-            let n = usize::try_from(self.end.saturating_sub(off).min(max_prefix))
-                .map_err(|_| overflow())?;
-            buf.clear();
-            buf.resize(n, 0);
-            read_exact_at(self.seg.as_fd(), &mut buf, off)?;
-            let d = decode_record_prefix_into(&buf, reg, DecodeOptions::default(), &mut scratch)?;
-            // SEAM-04 INV-PF-09: every record the seal names is this segment's
-            if !h.owns_record(&d.header) {
-                return Err(mismatch("record owner differs from the segment"));
-            }
-            let prefix_len = u64::try_from(d.prefix_len).map_err(|_| overflow())?;
-            let span = span_len(prefix_len, d.header.stored_length, h.record_alignment)?;
-            // §3.8: the trailer is the span's last 48 bytes
-            let mut t = [0u8; TRAILER_LEN];
-            let at = off
-                .checked_add(span)
-                .and_then(|x| x.checked_sub(u64::try_from(TRAILER_LEN).ok()?))
-                .ok_or_else(overflow)?;
-            read_exact_at(self.seg.as_fd(), &mut t, at)?;
-            let tr = verify_trailer(&d.header, d.prefix_crc, &t)?;
-            entries.push(SealIndexEntry {
-                record_id: d.header.record_id,
-                offset: off,
-                span: u32::try_from(span).map_err(|_| overflow())?,
-                kind: d.header.kind.code(),
-                flags: 0,
-                prefix_crc: d.prefix_crc,
-                payload_crc: tr.payload_crc,
-            });
-            off = off.checked_add(span).ok_or_else(overflow)?;
-        }
-        Ok(entries)
     }
 
     /// Writes `batch` and makes it durable with an `fdatasync` covering it, then appends one receipt per record to
@@ -1334,6 +1317,194 @@ impl ReadScratch {
     pub fn header(&self) -> Option<&RecordHeaderV1> {
         self.prefix.as_ref().map(|d| &d.header)
     }
+}
+
+/// Why [`Lane::write_seal`] failed: before any byte was written (a codec error), or in its I/O (the segment stays open,
+/// or torn at its tail, for recovery; SEAM-04 INV-PF-12: never retried).
+enum SealError {
+    Encode(NvStxError),
+    Io(Errno),
+}
+
+impl From<NvStxError> for SealError {
+    fn from(e: NvStxError) -> Self {
+        Self::Encode(e)
+    }
+}
+
+impl From<FormatError> for SealError {
+    fn from(e: FormatError) -> Self {
+        Self::Encode(e.into())
+    }
+}
+
+/// The seal index entries of every record in `[first_record_offset, end)` of segment `seg` (header `h`), read back
+/// from the file: each record's prefix (CRC-verified, this segment's owner) and its trailer (verified), in file order,
+/// and the `record_sequence` after the last one (1 when there is none, as [`Lane::create`] starts). The records must
+/// end exactly at `end`.
+///
+/// # Errors
+/// `PF_OWNERSHIP_MISMATCH` for a record of another owner or a log that does not end at `end`; the codec's errors for a
+/// record that does not verify; `PF_IO`.
+fn index_entries_at(
+    seg: BorrowedFd<'_>,
+    h: &SegmentHeaderV1,
+    end: u64,
+    reg: &dyn ReprRegistry,
+) -> Result<(Vec<SealIndexEntry>, u64), NvStxError> {
+    let max_prefix = u64::try_from(MAX_PREFIX_LEN).map_err(|_| overflow())?;
+    let mut off = first_record_offset(h.record_alignment);
+    let mut entries = Vec::new();
+    let mut next_sequence = 1u64;
+    let mut buf = Vec::new();
+    let mut scratch: Option<DecodedPrefix> = None;
+    while off < end {
+        let n = usize::try_from(end.saturating_sub(off).min(max_prefix)).map_err(|_| overflow())?;
+        buf.clear();
+        buf.resize(n, 0);
+        read_exact_at(seg, &mut buf, off)?;
+        let d = decode_record_prefix_into(&buf, reg, DecodeOptions::default(), &mut scratch)?;
+        // SEAM-04 INV-PF-09: every record the seal names is this segment's
+        if !h.owns_record(&d.header) {
+            return Err(mismatch("record owner differs from the segment"));
+        }
+        let prefix_len = u64::try_from(d.prefix_len).map_err(|_| overflow())?;
+        let span = span_len(prefix_len, d.header.stored_length, h.record_alignment)?;
+        // §3.8: the trailer is the span's last 48 bytes
+        let mut t = [0u8; TRAILER_LEN];
+        let at = off
+            .checked_add(span)
+            .and_then(|x| x.checked_sub(u64::try_from(TRAILER_LEN).ok()?))
+            .ok_or_else(overflow)?;
+        read_exact_at(seg, &mut t, at)?;
+        let tr = verify_trailer(&d.header, d.prefix_crc, &t)?;
+        entries.push(SealIndexEntry {
+            record_id: d.header.record_id,
+            offset: off,
+            span: u32::try_from(span).map_err(|_| overflow())?,
+            kind: d.header.kind.code(),
+            flags: 0,
+            prefix_crc: d.prefix_crc,
+            payload_crc: tr.payload_crc,
+        });
+        next_sequence = next_sequence.max(d.header.record_sequence.saturating_add(1));
+        off = off.checked_add(span).ok_or_else(overflow)?;
+    }
+    // a record that runs past `end` is not inside the log the seal names (nothing is written over it)
+    if off != end {
+        return Err(mismatch("the log does not end at the seal's offset"));
+    }
+    Ok((entries, next_sequence))
+}
+
+/// What [`seal_torn_segment`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TornSeal {
+    /// Truncated to the cut and sealed there; the sealed file length.
+    Sealed(u64),
+    /// The segment already ends with a seal block (verified, or an interrupted seal whose log ends cleanly): left
+    /// as it is, nothing written.
+    AlreadySealed,
+}
+
+/// SEAM-04 §3.19 step 3 (S1.19 B5-11, CT-PF-12): recovery of an open segment whose log a crash left torn at `cut`, the
+/// start of its first incomplete record. Opens segment `segment_id` beneath the pool root, checks its header against
+/// `owner` (INV-PF-09), and leaves it untouched unless it is open. Every record in `[first_record_offset, cut)` must
+/// verify and end exactly at `cut`; then the file is truncated to `cut`, `fdatasync`ed, and sealed there (seal index
+/// at `cut`, seal block, `fdatasync`; [`Lane::write_seal`]). Records beyond `cut` never had receipts (INV-PF-43), so the
+/// truncation loses nothing acknowledged. The caller (the storage kernel) truncates only an offset no live
+/// RecordDirectory entry references ("Torn tail as absent"), and no lane of this process writes the segment.
+///
+/// # Errors
+/// `PF_OWNERSHIP_MISMATCH` for a missing segment, an owner disagreement, a zero `seal_record_id`, a cut outside the log,
+/// or a log that does not end at `cut` (nothing written); the seal probe's unsupported code for a seal this reader
+/// cannot accept (§3.19: reported, never resealed); `PF_FLUSH_FAILED` for a truncate, write or sync failure (never
+/// retried, INV-PF-12); `PF_IO`.
+pub fn seal_torn_segment(
+    pool_root: BorrowedFd<'_>,
+    segment_id: &[u8; 16],
+    owner: &SegmentOwner,
+    cut: u64,
+    reg: &dyn ReprRegistry,
+    seal_record_id: [u8; 16],
+) -> Result<TornSeal, NvStxError> {
+    if seal_record_id == [0; 16] {
+        return Err(mismatch("seal index record_id is zero"));
+    }
+    let seg = openat2(
+        pool_root,
+        segment_path(&owner.allocation_id, segment_id).as_str(),
+        OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+        resolve(),
+    )
+    .map_err(open_err)?;
+    let mut image = vec![0u8; SEGMENT_HEADER_LEN];
+    read_exact_at(seg.as_fd(), &mut image, 0)?;
+    let h = decode_segment_header(&image, DecodeOptions::default())?;
+    // SEAM-04 INV-PF-09: the file is the segment its path names, of the allocation the caller was granted
+    if h.segment_id != *segment_id
+        || h.pool_id != owner.pool_id
+        || h.allocation_id != owner.allocation_id
+        || h.tenant_id != owner.tenant_id
+        || h.namespace_id != owner.namespace_id
+        || h.security_domain_id != owner.security_domain_id
+        || h.allocation_generation > owner.allocation_generation
+    {
+        return Err(mismatch("segment owner differs from the recovery's grant"));
+    }
+    let len = u64::try_from(fstat(&seg).map_err(|e| err(pf::PF_IO, e))?.st_size)
+        .map_err(|_| overflow())?;
+    match sealed_tail(seg.as_fd(), &h, len, reg)? {
+        SealedTail::Open => {}
+        SealedTail::Sealed(_) | SealedTail::IndexTorn(_) => return Ok(TornSeal::AlreadySealed),
+        // §3.19 step 3: a seal this reader cannot accept is reported and left as it is, never resealed
+        SealedTail::Unsupported(code) => return Err(NvStxError::builder(code).build()),
+    }
+    if cut < first_record_offset(h.record_alignment) || cut > len {
+        return Err(mismatch("the cut is outside the segment's log"));
+    }
+    let (entries, next_sequence) = index_entries_at(seg.as_fd(), &h, cut, reg)?;
+    // §3.19 step 3: ftruncate to the end of the last complete record and fdatasync, then the seal
+    ftruncate(&seg, cut)
+        .and_then(|()| fdatasync(&seg))
+        .map_err(|e| err(pf::PF_FLUSH_FAILED, e))?;
+    match Lane::write_seal(
+        seg.as_fd(),
+        &h,
+        cut,
+        next_sequence,
+        &entries,
+        reg,
+        seal_record_id,
+    ) {
+        Ok(n) => Ok(TornSeal::Sealed(n)),
+        Err(SealError::Encode(e)) => Err(e),
+        Err(SealError::Io(e)) => Err(err(pf::PF_FLUSH_FAILED, e)),
+    }
+}
+
+/// The unverified `record_id` of the torn record at `offset` of segment `segment_id` (SEAM-04 §3.19 "Torn tail as
+/// absent": the key of the RecordDirectory check before a truncation), or `None` when its bytes do not hold one
+/// (`nv_stx_format::record::torn_record_id`).
+///
+/// # Errors
+/// As [`SegmentReader::open`]; `PF_IO`.
+pub fn torn_record_id_at(
+    pool_root: BorrowedFd<'_>,
+    segment_id: &[u8; 16],
+    owner: &SegmentOwner,
+    offset: u64,
+) -> Result<Option<[u8; 16]>, NvStxError> {
+    let r = SegmentReader::open(pool_root, segment_id, owner)?;
+    let len = u64::try_from(fstat(&r.seg).map_err(|e| err(pf::PF_IO, e))?.st_size)
+        .map_err(|_| overflow())?;
+    let want =
+        u64::try_from(nv_stx_format::record::RECORD_ID_OFFSET + 16).map_err(|_| overflow())?;
+    let n = usize::try_from(len.saturating_sub(offset).min(want)).map_err(|_| overflow())?;
+    let mut buf = vec![0u8; n];
+    read_exact_at(r.seg.as_fd(), &mut buf, offset)?;
+    Ok(nv_stx_format::record::torn_record_id(&buf))
 }
 
 /// (SEAM-04 0.14, §3.18 "Abandoned stream segments") Unlinks one segment named by a RECLAIM scope: opens it beneath
@@ -2019,6 +2190,7 @@ pub fn scan_segment_for_replay_quarantining(
         buf: Vec::new(),
         payload: Vec::new(),
         scratch: None,
+        full: false,
     };
     let align = u64::from(header.record_alignment);
     let mut off = first_record_offset(header.record_alignment);
@@ -2094,6 +2266,7 @@ pub fn scan_segment_for_replay_quarantining(
             Examined::SpanKnown {
                 end: rec_end,
                 record_id,
+                ..
             } => {
                 // SEAM-04 INV-PF-13: the whole span is on disk and does not verify. A synced span would have, so this
                 // is a media fault or a write in flight at the crash, and the scan cannot tell which: damage, never
@@ -2176,8 +2349,13 @@ enum Examined {
         record_id: [u8; 16],
         carrier: Option<Box<ReplayCarrier>>,
     },
-    /// A CRC-valid prefix whose trailer or payload fails as torn: its span (to `end`) is known from verified bytes.
-    SpanKnown { end: u64, record_id: [u8; 16] },
+    /// A CRC-valid prefix whose trailer or payload fails as torn (`code`): its span (to `end`) is known from verified
+    /// bytes.
+    SpanKnown {
+        end: u64,
+        record_id: [u8; 16],
+        code: nv_stx_errors::ErrorCode,
+    },
     /// The file ends before the span here ends: a CRC-valid prefix whose span runs past EOF, or a prefix the file's end
     /// cuts ([`cut_by_eof`]).
     PastEof { code: nv_stx_errors::ErrorCode },
@@ -2203,6 +2381,8 @@ struct Prober<'a> {
     buf: Vec<u8>,
     payload: Vec<u8>,
     scratch: Option<DecodedPrefix>,
+    /// S4.4 slice 2 (scrub): every record's payload is verified, not only a carrier's.
+    full: bool,
 }
 
 #[cfg(feature = "object-meta")]
@@ -2300,6 +2480,7 @@ impl Prober<'_> {
                 Examined::SpanKnown {
                     end: rec_end,
                     record_id: h.record_id,
+                    code,
                 }
             } else {
                 Examined::Unsupported {
@@ -2321,29 +2502,28 @@ impl Prober<'_> {
             Ok(t) => t,
             Err(e) => return Ok(known(e)),
         };
-        let Some(t) = h
+        let carrier = h
             .tlvs
             .iter()
-            .find(|t| t.typ == nv_stx_format::object_meta::TLV_OBJECT_META)
-        else {
+            .find(|t| t.typ == nv_stx_format::object_meta::TLV_OBJECT_META);
+        // SEAM-04 INV-PF-13: a mark counts only on a record verified whole, payload included (§3.19 step 3's full
+        // verification); an answered PUT's whole span was synced before its answer, so it always verifies. A scrub
+        // verifies every record so (§3.19 step 3)
+        if carrier.is_some() || self.full {
+            let at = off
+                .checked_add(u64::try_from(d.prefix_len).map_err(|_| overflow())?)
+                .ok_or_else(overflow)?;
+            if let Err(e) = verify_payload_at(self.seg, d, &trailer, at, &mut self.payload)? {
+                return Ok(known(e));
+            }
+        }
+        let Some(t) = carrier else {
             return Ok(Examined::Complete {
                 end: rec_end,
                 record_id: h.record_id,
                 carrier: None,
             });
         };
-        // SEAM-04 INV-PF-13: a mark counts only on a record verified whole, payload included (§3.19 step 3's full
-        // verification); an answered PUT's whole span was synced before its answer, so it always verifies
-        let stored = usize::try_from(h.stored_length).map_err(|_| overflow())?;
-        self.payload.clear();
-        self.payload.resize(stored, 0);
-        let at = off
-            .checked_add(u64::try_from(d.prefix_len).map_err(|_| overflow())?)
-            .ok_or_else(overflow)?;
-        read_exact_at(self.seg, &mut self.payload, at)?;
-        if let Err(e) = verify_payload(d, &trailer, &self.payload) {
-            return Ok(known(e));
-        }
         Ok(Examined::Complete {
             end: rec_end,
             record_id: h.record_id,
@@ -2409,6 +2589,212 @@ impl Prober<'_> {
         }
         Ok(None)
     }
+}
+
+/// [`verify_payload`]'s checks (every block CRC of the table, and `payload_crc32c` over the whole payload) on the
+/// `stored_length` payload bytes at `at`, read into `buf` in windows of whole check blocks of at most
+/// [`MAX_READ_WINDOW`], so no buffer holds a whole 16 MiB payload (§3.22). Outer error: I/O; inner: the record's failure.
+#[cfg(feature = "object-meta")]
+fn verify_payload_at(
+    seg: BorrowedFd<'_>,
+    d: &DecodedPrefix,
+    t: &nv_stx_format::record::Trailer,
+    at: u64,
+    buf: &mut Vec<u8>,
+) -> Result<Result<(), FormatError>, NvStxError> {
+    // the codec bounds check_block_size to 4 KiB..1 MiB, so the window holds at least one whole block
+    let cbs = u64::from(d.header.check_block_size).max(1);
+    let window = MAX_READ_WINDOW
+        .checked_div(cbs)
+        .unwrap_or(1)
+        .max(1)
+        .saturating_mul(cbs);
+    let stored = d.header.stored_length;
+    let (mut done, mut crc) = (0u64, 0u32);
+    while done < stored {
+        let n = window.min(stored.saturating_sub(done));
+        buf.clear();
+        buf.resize(usize::try_from(n).map_err(|_| overflow())?, 0);
+        read_exact_at(seg, buf, at.checked_add(done).ok_or_else(overflow)?)?;
+        let first = done
+            .checked_div(cbs)
+            .and_then(|b| u32::try_from(b).ok())
+            .ok_or_else(overflow)?;
+        if let Err(e) = verify_blocks(d, first, buf) {
+            return Ok(Err(e));
+        }
+        crc = crc32c_append(crc, buf);
+        done = done.saturating_add(n);
+    }
+    Ok(if crc == t.payload_crc {
+        Ok(())
+    } else {
+        Err(FormatError::ChecksumMismatch("payload_crc32c"))
+    })
+}
+
+/// S4.4 slice 2 (WP-D3-04 task 1): what [`verify_segment`] found in one segment. It holds no payload byte.
+#[cfg(feature = "object-meta")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SegmentVerify {
+    /// The segment ends with a seal block (its probe holds). An open segment's tail is recovery's (§3.19), so nothing
+    /// past its header is read.
+    pub sealed: bool,
+    /// The seal verified: the seal block, the seal index record whole and its SHA-256 digest, and `verify_seal`'s
+    /// cross-checks (§3.19 step 3, "verify seal index digest lazily (scrub)").
+    pub seal_ok: bool,
+    /// Records verified whole: prefix CRC, owner, span, trailer, every block CRC and `payload_crc32c`.
+    pub records_ok: usize,
+    /// Bytes of the segment the walk covered.
+    pub bytes_read: u64,
+    /// Every record that failed, in file order.
+    pub corrupt: Vec<CorruptRecord>,
+}
+
+/// One record [`verify_segment`] found corrupt.
+#[cfg(feature = "object-meta")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CorruptRecord {
+    /// From a CRC-verified prefix only: `None` for a prefix that failed (the rest of the segment is unverifiable, so
+    /// the walk stops there) and for a seal index that did not verify.
+    pub record_id: Option<[u8; 16]>,
+    pub offset: u64,
+    pub code: nv_stx_errors::ErrorCode,
+}
+
+/// S4.4 slice 2 (WP-D3-04 task 1, CT-PF-19): verifies sealed segment `segment_id` of `allocation`, owned by `tenant`
+/// and `namespace`, through recovery's own record walk ([`scan_segment_for_replay`]'s prober, every payload checked)
+/// and its seal check ([`sealed_tail`]). Read-only: nothing is cut, rewritten or sealed. Records are walked from the
+/// first record offset to the seal index; a record whose prefix verifies but whose blocks, payload CRC or trailer do
+/// not is corrupt and skipped by its verified span; after a prefix that does not verify the walk stops.
+///
+/// # Errors
+/// `PF_OWNERSHIP_MISMATCH` for a missing or symlinked segment, or a header naming another segment, allocation or
+/// owner; the header codec's errors; `PF_IO`.
+#[cfg(feature = "object-meta")]
+pub fn verify_segment(
+    pool_root: BorrowedFd<'_>,
+    allocation: &[u8; 16],
+    segment_id: &[u8; 16],
+    owner: (&[u8; 16], &[u8; 16]),
+    reg: &dyn ReprRegistry,
+) -> Result<SegmentVerify, NvStxError> {
+    let seg = openat2(
+        pool_root,
+        segment_path(allocation, segment_id).as_str(),
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+        resolve(),
+    )
+    .map_err(open_err)?;
+    let mut image = vec![0u8; SEGMENT_HEADER_LEN];
+    read_exact_at(seg.as_fd(), &mut image, 0)?;
+    let header = decode_segment_header(&image, DecodeOptions::default())?;
+    // SEAM-04 INV-PF-09: the file is the segment its path names, of the allocation and owner the caller was granted
+    if header.segment_id != *segment_id
+        || header.allocation_id != *allocation
+        || header.tenant_id != *owner.0
+        || header.namespace_id != *owner.1
+    {
+        return Err(mismatch(
+            "segment header names another segment, allocation or owner",
+        ));
+    }
+    let len = u64::try_from(fstat(&seg).map_err(|e| err(pf::PF_IO, e))?.st_size)
+        .map_err(|_| overflow())?;
+    let block = u64::try_from(SEGMENT_HEADER_LEN).map_err(|_| overflow())?;
+    let mut out = SegmentVerify {
+        bytes_read: block,
+        ..SegmentVerify::default()
+    };
+    let corrupt = |record_id, offset, code| CorruptRecord {
+        record_id,
+        offset,
+        code,
+    };
+    let log_end = match sealed_tail(seg.as_fd(), &header, len, reg)? {
+        SealedTail::Open => return Ok(out),
+        SealedTail::Sealed(end) => {
+            out.seal_ok = true;
+            end
+        }
+        // the seal block's probe holds over a seal index whose framing fails: its bytes changed after the sealer
+        // synced them (it syncs the index before the block)
+        SealedTail::IndexTorn(end) => {
+            out.corrupt
+                .push(corrupt(None, end, pf::PF_CHECKSUM_MISMATCH));
+            end
+        }
+        SealedTail::Unsupported(code) => {
+            out.sealed = true;
+            out.corrupt
+                .push(corrupt(None, len.saturating_sub(block), code));
+            return Ok(out);
+        }
+    };
+    out.sealed = true;
+    // the seal index record and the seal block, read by `sealed_tail`
+    out.bytes_read = out.bytes_read.saturating_add(len.saturating_sub(log_end));
+    let mut p = Prober {
+        seg: seg.as_fd(),
+        len: log_end,
+        header: &header,
+        reg,
+        buf: Vec::new(),
+        payload: Vec::new(),
+        scratch: None,
+        full: true,
+    };
+    let first = first_record_offset(header.record_alignment);
+    let mut off = first;
+    while off < log_end {
+        // SEAM-04 INV-PF-13: a record counts only verified whole; one whose span is known from a verified prefix is
+        // skipped by it, anything else stops the walk (no unverified byte is ever parsed as a record)
+        let next = match p.examine(off)? {
+            Examined::Complete { end, .. } => {
+                out.records_ok = out.records_ok.saturating_add(1);
+                Some(end)
+            }
+            Examined::SpanKnown {
+                end,
+                record_id,
+                code,
+            } => {
+                out.corrupt.push(corrupt(Some(record_id), off, code));
+                Some(end)
+            }
+            Examined::Unsupported {
+                code,
+                end,
+                record_id,
+            } => {
+                out.corrupt.push(corrupt(record_id, off, code));
+                end
+            }
+            // a sealed log holds records up to its seal index: zeros, a seal index or a tear before it are damage
+            Examined::ZerosToEof => {
+                out.corrupt.push(corrupt(None, off, pf::PF_TORN_RECORD));
+                None
+            }
+            Examined::SealIndex => {
+                out.corrupt
+                    .push(corrupt(None, off, pf::PF_FORMAT_UNSUPPORTED));
+                None
+            }
+            Examined::PastEof { code } | Examined::PrefixTorn { code } => {
+                out.corrupt.push(corrupt(None, off, code));
+                None
+            }
+        };
+        match next {
+            Some(end) if end > off => off = end,
+            _ => break,
+        }
+    }
+    out.bytes_read = out
+        .bytes_read
+        .saturating_add(off.min(log_end).saturating_sub(first));
+    Ok(out)
 }
 
 /// An open segment, verified against its expected owner (§3.17 step 2).

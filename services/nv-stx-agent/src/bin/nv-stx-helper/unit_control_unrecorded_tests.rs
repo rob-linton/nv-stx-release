@@ -453,7 +453,9 @@ fn ct_dep_40_stop_needs_no_hosted_release_or_epoch_and_keeps_existing_drop_ins()
 #[test]
 fn ct_dep_40_stop_of_another_unit_is_refused() {
     for unit in [
-        "nv-stx-provider@cp-020.socket",
+        // cp-006 is hostable but has no compiled unit row
+        "nv-stx-provider@cp-006.socket",
+        "nv-stx-provider-mgmt@cp-020.socket",
         "nv-stx-provider@cp-023.service",
         "nv-stx-agent.service",
     ] {
@@ -522,10 +524,10 @@ fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
     // even with an account named as %i would format it
     accounts(
         &b.dir,
-        "nvstx-cp020:x:988:988:x:/nonexistent:/usr/sbin/nologin\n",
-        "nvstx-cp020:x:988:\n",
+        "nvstx-cp006:x:988:988:x:/nonexistent:/usr/sbin/nologin\n",
+        "nvstx-cp006:x:988:\n",
     );
-    for instance in ["cp-020", "cp-0230", "CP-023", "cp-023 ", ""] {
+    for instance in ["cp-006", "cp-0230", "CP-023", "cp-023 ", ""] {
         let e = service_account(&b.host.root, uid, instance).unwrap_err();
         assert!(
             e.detail
@@ -539,7 +541,7 @@ fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
         Some(("nvstx-cp023", "nvstx-cp023"))
     );
     assert_eq!(
-        nv_stx_config::bootstrap::interim_provider_service_account("cp-020"),
+        nv_stx_config::bootstrap::interim_provider_service_account("cp-006"),
         None
     );
 }
@@ -547,9 +549,10 @@ fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
 #[test]
 fn ct_dep_40_another_unit_or_op_is_refused() {
     for unit in [
-        "nv-stx-provider@cp-020.socket",
         // S2a: cp-006 is hosted but has no unit row, so the helper never controls its socket
         "nv-stx-provider@cp-006.socket",
+        // cp-020's management socket is started only with its row's nvpv/1 socket, never named by a request
+        "nv-stx-provider-mgmt@cp-020.socket",
         "nv-stx-agent.service",
         "nv-stx-provider@cp-023.service",
     ] {
@@ -679,6 +682,7 @@ fn mode_record(seq: u64, epoch: u64, payload_version: u16) -> Vec<u8> {
         development_epoch: DevelopmentEpoch::new(epoch).unwrap(),
         actor_uid: 0,
         actor_tty: None,
+        requalification: None,
     })
     .unwrap();
     encode(
@@ -859,11 +863,11 @@ fn ct_dep_40_journal_epoch_refuses_an_unknown_0x8050_payload_version() {
         &b,
         &[(
             1,
-            [header(1), mode_record(2, 3, 1), mode_record(3, 5, 2)].concat(),
+            [header(1), mode_record(2, 3, 1), mode_record(3, 5, 3)].concat(),
         )],
     );
     put(&b, &start());
-    journal_denied(&b, "unknown payload_version 2", false);
+    journal_denied(&b, "unknown payload_version 3", false);
 }
 
 /// DENY: a journal past the read bound, and a compacted one (a snapshot), are refused without being read whole.
@@ -1318,7 +1322,7 @@ fn ct_dep_40_the_template_and_each_drop_in_compose_into_one_identity() {
 fn active_record(seq: u64, instance: &str) -> Vec<u8> {
     let r = InstallationRecord {
         installation_id: InstallationId::from_bytes([0x17; 16]).unwrap(),
-        instance: instance.parse().unwrap(),
+        instance: nv_stx_config::installation_record::Instance::Hosted(instance.parse().unwrap()),
         artifact: [0x5e; 32],
         generation: 1,
         state: InstallationState::Active,
@@ -1500,4 +1504,536 @@ fn ct_dep_40_an_installed_authn_reference_release_is_activated_then_started() {
         .join(format!("run/nv-stx/helper/results/{}.json", ids[3]));
     let res: serde_json::Value = serde_json::from_slice(&std::fs::read(res).unwrap()).unwrap();
     assert_eq!(res["outcome"], "executed");
+}
+
+// cp-020: a handler of nv-stx.mgmt-handler.v1 whose nvpv/1 host is nv-stx-lb, with its own management socket.
+
+/// CP-020's service account (§3.2 account rule: `nvstx-cp020`) and nv-stx-lb's, each with its own uid.
+const CP020_PW: &str = "nvstx-cp020:x:987:987:nv-stx cp-020:/nonexistent:/usr/sbin/nologin";
+const CP020_GR: &str = "nvstx-cp020:x:987:";
+const LB_PW: &str = "nvstx-lb:x:986:986:nv-stx lb:/nonexistent:/usr/sbin/nologin";
+const LB_GR: &str = "nvstx-lb:x:986:";
+
+/// CP-020's row of the compiled table.
+const CP020: &InterimProviderUnit = &INTERIM_PROVIDER_UNITS[2];
+
+/// The management socket's unit file, written out here (SEAM-19 §3.5 sketch, with `SocketUser=` set).
+const CP020_MGMT_UNIT: &str = "# Rendered by nv-stx-helper's UnitControl Start (SEAM-19 §3.5); no package ships this file.\n\
+[Unit]\n\
+Description=nv-stx provider %i management socket (nv-stx.mgmt-handler.v1)\n\
+\n\
+[Socket]\n\
+ListenStream=/run/nv-stx/provider-mgmt/%i/mgmt.sock\n\
+FileDescriptorName=mgmt\n\
+Service=nv-stx-provider@%i.service\n\
+SocketMode=0660\n\
+SocketUser=nvstx-cp020\n\
+SocketGroup=nvstx-agent\n\
+RemoveOnStop=yes\n\
+IPAccounting=yes\n";
+
+fn mgmt() -> &'static InterimMgmtSocket {
+    CP020.mgmt.as_ref().unwrap()
+}
+
+fn mgmt_unit(b: &Bed) -> PathBuf {
+    b.dir
+        .join("usr/local/lib/systemd/system/nv-stx-provider-mgmt@cp-020.socket")
+}
+
+/// No management socket's unit file and no drop-in directory of one beside the units.
+fn no_mgmt_unit(b: &Bed) {
+    for e in std::fs::read_dir(b.dir.join("usr/local/lib/systemd/system")).unwrap() {
+        let name = e.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with("nv-stx-provider-mgmt@"),
+            "{name} was written"
+        );
+    }
+}
+
+/// The accounts with CP-023's, CP-020's and `lb` (nv-stx-lb's lines, or none) beside the agent's.
+fn cp020_accounts(b: &Bed, lb: Option<(&str, &str)>) {
+    let (lb_pw, lb_gr) = lb.unwrap_or(("", ""));
+    accounts(
+        &b.dir,
+        &format!("{CP023_PW}\n{CP020_PW}\n{lb_pw}\n"),
+        &format!("{CP023_GR}\n{CP020_GR}\n{lb_gr}\n"),
+    );
+}
+
+/// A bed hosting `hosted`, with CP-020's release beside CP-023's (its entrypoint in `releases/<D>/bin/`,
+/// `installations/cp-020/active -> ../../releases/<D>`) and the accounts of CP-023, CP-020 and nv-stx-lb.
+fn cp020_bed(hosted: &str) -> Bed {
+    let b = bed_with(Some(hosted));
+    cp020_accounts(&b, Some((LB_PW, LB_GR)));
+    let exe = b
+        .state
+        .join(format!("releases/{D}/bin/{}", CP020.entrypoint));
+    std::fs::write(&exe, b"exe").unwrap();
+    mode(&exe, 0o555);
+    let inst = b.state.join("installations/cp-020");
+    std::fs::create_dir_all(&inst).unwrap();
+    mode(&inst, 0o755);
+    std::os::unix::fs::symlink(format!("../../releases/{D}"), inst.join("active")).unwrap();
+    b
+}
+
+/// [`Rec`], plus whether the management socket's unit file existed at each call; with `accounts` set,
+/// `systemd-sysusers --inline` is applied to the bed's account files as the real one would.
+struct MgmtRec {
+    rec: Rec,
+    unit: PathBuf,
+    unit_at_call: Vec<bool>,
+    accounts: Option<PathBuf>,
+}
+
+impl Systemctl for MgmtRec {
+    fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal> {
+        self.unit_at_call.push(self.unit.exists());
+        if let (Call::SysusersInline(line), Some(root)) = (call, &self.accounts) {
+            super::tests::apply_sysusers_line(root, line);
+        }
+        self.rec.run(call)
+    }
+}
+
+fn mgmt_rec(b: &Bed) -> MgmtRec {
+    MgmtRec {
+        rec: Rec {
+            service_dropin: dropin(b, CP020.service),
+            ..rec(b)
+        },
+        unit: mgmt_unit(b),
+        unit_at_call: Vec::new(),
+        accounts: Some(b.dir.clone()),
+    }
+}
+
+/// CP-020's account line, the first call of its every Start.
+fn account_line() -> Call {
+    Call::SysusersInline(CP020.helper_account.unwrap())
+}
+
+/// `uid` of `name` in the bed's `/etc/passwd`, read with the helper's own parser.
+fn passwd_uid(b: &Bed, name: &str) -> u32 {
+    let text = std::fs::read_to_string(b.dir.join("etc/passwd")).unwrap();
+    crate::accounts::parse_passwd(&text)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.name == name)
+        .unwrap()
+        .uid
+}
+
+/// CP-020's service drop-in, written out here: the base lines, then the agent uid, both sockets and the management
+/// socket's ordering.
+fn cp020_service_dropin(host_uid: u32, agent_uid: u32) -> String {
+    format!(
+        "[Service]\nExecStart=/var/lib/nv-stx/releases/{D}/bin/nv-stx-cp-020-rack-telemetry\n\
+         User=nvstx-cp020\nGroup=nvstx-cp020\n\
+         Environment=NVSTX_PROVIDER_RELEASE_DIGEST={D}\nEnvironment=NVSTX_PROVIDER_HOST_UID={host_uid}\n\
+         Environment=NVSTX_PROVIDER_AGENT_UID={agent_uid}\n\
+         Sockets=nv-stx-provider@cp-020.socket nv-stx-provider-mgmt@cp-020.socket\n\
+         [Unit]\nRequires=nv-stx-provider-mgmt@cp-020.socket\nAfter=nv-stx-provider-mgmt@cp-020.socket\n"
+    )
+}
+
+/// The compiled table's management rows: only cp-020's, hosted by nv-stx-lb, named
+/// `nv-stx-provider-mgmt@cp-020.socket`, which is never a socket a request may name (`provider_socket_instance`), with
+/// an account and no group of its own.
+#[test]
+fn cp020_is_the_only_row_with_a_management_socket_and_it_is_never_requestable() {
+    let rows: Vec<&str> = INTERIM_PROVIDER_UNITS
+        .iter()
+        .filter(|r| r.mgmt.is_some())
+        .map(|r| r.instance)
+        .collect();
+    assert_eq!(rows, ["cp-020"]);
+    assert_eq!(CP020.instance, "cp-020");
+    let m = mgmt();
+    assert_eq!(m.socket, "nv-stx-provider-mgmt@cp-020.socket");
+    assert_eq!(m.socket_user, "nvstx-cp020");
+    assert_eq!(m.data_host, "nvstx-lb");
+    assert_eq!(MGMT_DATA_HOSTS, ["nvstx-lb", "nvstx-storage"]);
+    assert_eq!(provider_run::provider_socket_instance(m.socket), None);
+    assert_eq!(interim_provider_unit(m.socket), None);
+    assert_eq!(
+        interim_provider_service_account("cp-020"),
+        Some(("nvstx-cp020", "nvstx-cp020"))
+    );
+    assert_eq!(
+        nv_stx_config::bootstrap::interim_provider_account_groups("cp-020"),
+        Some(&[][..])
+    );
+    assert_eq!(m.unit_file(), CP020_MGMT_UNIT);
+}
+
+/// ALLOW (cp-020 hosted, its admitted release, accounts nvstx-cp020 and nvstx-lb): the management socket's unit file
+/// and both drop-ins are in place before the reload, the management socket is started before the nvpv/1 socket, and
+/// the service drop-in names nv-stx-lb's uid as the host and the agent's as the agent, read from the installed
+/// accounts (distinct). A second Start rewrites no unit file; nv-stx-lb's account given another uid is what the next
+/// Start renders, and the changed drop-in restarts a running service.
+#[test]
+fn cp020_start_writes_its_units_and_starts_the_mgmt_socket_before_nvpv() {
+    let b = cp020_bed("[\"cp-020\"]");
+    put(&b, &request(CP020.socket, "start", &admitted(), 3));
+    let mut r = mgmt_rec(&b);
+    assert_eq!(
+        drain_queue(&b.host, &mut r, &mut Epoch(3)),
+        Ok(Done::Executed)
+    );
+    assert_eq!(
+        r.rec.calls,
+        [
+            account_line(),
+            Call::DaemonReload,
+            Call::StartMgmtSocket(mgmt()),
+            Call::StartSocket(CP020)
+        ]
+    );
+    // the account first, before anything is written; the unit file before the reload
+    assert_eq!(r.unit_at_call, [false, true, true, true]);
+    assert_eq!(
+        Call::StartMgmtSocket(mgmt()).argv(),
+        [
+            "/usr/bin/systemctl",
+            "start",
+            "nv-stx-provider-mgmt@cp-020.socket"
+        ]
+    );
+    assert_eq!(
+        Call::StartSocket(CP020).argv(),
+        [
+            "/usr/bin/systemctl",
+            "start",
+            "nv-stx-provider@cp-020.socket"
+        ]
+    );
+    let lb = passwd_uid(&b, "nvstx-lb");
+    let agent = b.host.agent.clone().unwrap().uid;
+    assert_eq!(lb, 986);
+    assert_ne!(lb, agent);
+    let want = cp020_service_dropin(lb, agent);
+    assert_eq!(r.rec.service_dropin_at_start, [Some(want.clone())]);
+    assert_eq!(
+        std::fs::read_to_string(dropin(&b, CP020.service)).unwrap(),
+        want
+    );
+    assert_eq!(
+        std::fs::read_to_string(dropin(&b, CP020.socket)).unwrap(),
+        "[Socket]\nSocketUser=nvstx-cp020\nSocketGroup=nvstx-lb\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(mgmt_unit(&b)).unwrap(),
+        CP020_MGMT_UNIT
+    );
+    for p in [
+        dropin(&b, CP020.service),
+        dropin(&b, CP020.socket),
+        mgmt_unit(&b),
+    ] {
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().mode() & 0o7777,
+            0o644,
+            "{}",
+            p.display()
+        );
+    }
+    // the management socket has no drop-in: its unit file is whole
+    assert!(!dropin(&b, mgmt().socket).exists());
+    // CP-023's units are not touched
+    assert!(!dropin(&b, CP023_SERVICE).exists());
+    assert_eq!(result(&b)["outcome"], "executed");
+    // a second Start: the same text, so the unit file is not rewritten and the running service is not restarted
+    let ino = std::fs::metadata(mgmt_unit(&b)).unwrap().ino();
+    put_as(
+        &b,
+        "op_01h00000000000000000000011",
+        serde_json::json!({"verb": "unit_control", "unit": CP020.socket, "op": "start",
+            "expected_release": admitted()}),
+    );
+    let mut r = mgmt_rec(&b);
+    assert_eq!(
+        drain_queue(&b.host, &mut r, &mut Epoch(3)),
+        Ok(Done::Executed)
+    );
+    assert_eq!(
+        r.rec.calls,
+        [
+            account_line(),
+            Call::DaemonReload,
+            Call::StartMgmtSocket(mgmt()),
+            Call::StartSocket(CP020)
+        ]
+    );
+    assert_eq!(std::fs::metadata(mgmt_unit(&b)).unwrap().ino(), ino);
+    // condition 4: the host uid is read at render time, never compiled
+    cp020_accounts(
+        &b,
+        Some((
+            "nvstx-lb:x:985:985:nv-stx lb:/nonexistent:/usr/sbin/nologin",
+            "nvstx-lb:x:985:",
+        )),
+    );
+    put_as(
+        &b,
+        "op_01h00000000000000000000012",
+        serde_json::json!({"verb": "unit_control", "unit": CP020.socket, "op": "start",
+            "expected_release": admitted()}),
+    );
+    let mut r = mgmt_rec(&b);
+    assert_eq!(
+        drain_queue(&b.host, &mut r, &mut Epoch(3)),
+        Ok(Done::Executed)
+    );
+    assert_eq!(passwd_uid(&b, "nvstx-lb"), 985);
+    assert_eq!(
+        std::fs::read_to_string(dropin(&b, CP020.service)).unwrap(),
+        cp020_service_dropin(985, agent)
+    );
+    assert_eq!(
+        r.rec.calls,
+        [
+            account_line(),
+            Call::DaemonReload,
+            Call::StartMgmtSocket(mgmt()),
+            Call::StartSocket(CP020),
+            Call::TryRestartService(CP020)
+        ]
+    );
+}
+
+/// The helper owns `nvstx-cp020` (XO q134: cp-020's release carries no fragment, so an older helper installs it).
+/// ALLOW: with no `nvstx-cp020` in `/etc/passwd` (the state an older helper leaves) a Start applies the compiled line
+/// first (`systemd-sysusers --inline`, exactly that argv) and executes, the account then present with no
+/// supplementary group. DENY: when the line leaves no usable account (the stand-in applies nothing), or an existing
+/// `nvstx-cp020` has uid 0, the Start is refused after that one call: no unit file, no drop-in, no socket start.
+#[test]
+fn cp020_start_creates_its_account_first_and_refuses_an_unusable_one() {
+    let b = cp020_bed("[\"cp-020\"]");
+    accounts(
+        &b.dir,
+        &format!("{CP023_PW}\n{LB_PW}\n"),
+        &format!("{CP023_GR}\n{LB_GR}\n"),
+    );
+    assert!(interim_provider_service_account("cp-020").is_some());
+    put(&b, &request(CP020.socket, "start", &admitted(), 3));
+    let mut r = mgmt_rec(&b);
+    assert_eq!(
+        drain_queue(&b.host, &mut r, &mut Epoch(3)),
+        Ok(Done::Executed)
+    );
+    assert_eq!(r.rec.calls[0], account_line());
+    assert_eq!(
+        account_line().argv(),
+        [
+            "/usr/bin/systemd-sysusers",
+            "--inline",
+            "u nvstx-cp020 - \"nv-stx provider cp-020\" - -"
+        ]
+    );
+    passwd_uid(&b, "nvstx-cp020");
+    let group = std::fs::read_to_string(b.dir.join("etc/group")).unwrap();
+    assert!(
+        !group
+            .lines()
+            .any(|l| !l.starts_with("nvstx-cp020:") && l.contains("nvstx-cp020")),
+        "nvstx-cp020 joined a group: {group}"
+    );
+    assert!(mgmt_unit(&b).exists());
+    // DENY: the line created nothing usable
+    let cases = [
+        (None, "service_user_missing"),
+        (
+            Some("nvstx-cp020:x:0:987:x:/nonexistent:/usr/sbin/nologin"),
+            "service_user_uid_zero",
+        ),
+    ];
+    for (pw, cause) in cases {
+        let b = cp020_bed("[\"cp-020\"]");
+        accounts(
+            &b.dir,
+            &format!("{CP023_PW}\n{LB_PW}\n{}\n", pw.unwrap_or("")),
+            &format!("{CP023_GR}\n{LB_GR}\n{CP020_GR}\n"),
+        );
+        put(&b, &request(CP020.socket, "start", &admitted(), 3));
+        let mut r = MgmtRec {
+            accounts: None,
+            ..mgmt_rec(&b)
+        };
+        let e = drain_queue(&b.host, &mut r, &mut Epoch(3)).unwrap_err();
+        assert!(e.detail.contains(cause), "{cause}: {}", e.detail);
+        assert_eq!(r.rec.calls, [account_line()], "{cause}");
+        no_mgmt_unit(&b);
+        for u in [CP020.service, CP020.socket] {
+            assert!(!dropin(&b, u).exists(), "{cause}: {u}");
+        }
+        assert_eq!(result(&b)["outcome"], "refused");
+    }
+}
+
+/// DENY: cp-020 not in `[providers] hosted` (and no installation record) is refused; nv-stx-lb's account missing, or
+/// with the agent's uid, is refused; the management socket named directly is refused with cp-020 hosted. Each with no
+/// systemctl call, no management unit file and no cp-020 drop-in.
+#[test]
+fn cp020_start_is_refused_unhosted_without_its_data_host_or_by_its_mgmt_socket_name() {
+    let (agent_uid, _) = own();
+    let same = format!("nvstx-lb:x:{agent_uid}:986:nv-stx lb:/nonexistent:/usr/sbin/nologin");
+    /// The bed's nv-stx-lb lines: unchanged (`None`), or replaced by these (`Some(None)`: no nv-stx-lb).
+    type Lb<'a> = Option<Option<(&'a str, &'a str)>>;
+    let cases: [(&str, Lb<'_>, &str, &str); 4] = [
+        (
+            "[\"cp-023\"]",
+            None,
+            CP020.socket,
+            "cp-020 is not in [providers] hosted",
+        ),
+        (
+            "[\"cp-020\"]",
+            Some(None),
+            CP020.socket,
+            "data host account nvstx-lb is not usable: service_user_missing",
+        ),
+        (
+            "[\"cp-020\"]",
+            Some(Some((same.as_str(), LB_GR))),
+            CP020.socket,
+            "has the agent's uid",
+        ),
+        (
+            "[\"cp-020\"]",
+            None,
+            "nv-stx-provider-mgmt@cp-020.socket",
+            "is not a provider socket the helper may control",
+        ),
+    ];
+    for (hosted, lb, unit, cause) in cases {
+        let b = cp020_bed(hosted);
+        if let Some(lb) = lb {
+            cp020_accounts(&b, lb);
+        }
+        put(&b, &request(unit, "start", &admitted(), 3));
+        denied(&b, cause);
+        no_mgmt_unit(&b);
+        for u in [CP020.service, CP020.socket] {
+            assert!(!dropin(&b, u).exists(), "{unit}: {u}");
+        }
+    }
+}
+
+/// DENY (the SEAM-19 owner's condition 1): an instance whose row declares no management socket (cp-023,
+/// authn-reference) gets no management unit file, no management drop-in and no management socket start; PRESERVE: its
+/// own Start runs.
+#[test]
+fn a_start_of_a_row_without_a_mgmt_socket_writes_and_starts_none() {
+    for row in [CP, AUTHN] {
+        assert!(row.mgmt.is_none(), "{}", row.instance);
+        let b = authn_bed(&format!("[\"{}\"]", row.instance));
+        accounts(
+            &b.dir,
+            &format!("{CP023_PW}\n{AUTHN_PW}\n{CP020_PW}\n{LB_PW}\n"),
+            &format!("{CP023_GR}\n{AUTHN_GR}\n{CP020_GR}\n{LB_GR}\n"),
+        );
+        put(&b, &request(row.socket, "start", &admitted(), 3));
+        let mut r = rec(&b);
+        assert_eq!(run(&b, &mut r), Ok(Done::Executed), "{}", row.instance);
+        assert_eq!(r.calls, [Call::DaemonReload, Call::StartSocket(row)]);
+        assert!(
+            !r.calls
+                .iter()
+                .any(|c| matches!(c, Call::StartMgmtSocket(_) | Call::StopMgmtSocket(_)))
+        );
+        no_mgmt_unit(&b);
+        let text = std::fs::read_to_string(dropin(&b, row.service)).unwrap();
+        assert!(!text.contains("NVSTX_PROVIDER_AGENT_UID"), "{text}");
+        assert!(!text.contains("Sockets="), "{text}");
+        assert!(!text.contains("provider-mgmt"), "{text}");
+    }
+}
+
+/// cp-020's Stop: the nvpv/1 socket, then the management socket, then the service, so neither socket can activate it
+/// again; before any Start wrote the management unit file, that socket was never loaded and is not stopped. No drop-in
+/// or unit file is written by a Stop.
+#[test]
+fn cp020_stop_stops_both_sockets_then_the_service() {
+    let b = cp020_bed("[]");
+    put(&b, &request(CP020.socket, "stop", &admitted(), 3));
+    let mut r = rec(&b);
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    assert_eq!(r.calls, [Call::StopSocket(CP020), Call::StopService(CP020)]);
+    no_mgmt_unit(&b);
+    assert!(!dropin(&b, CP020.service).exists());
+    // after a Start wrote the unit file
+    let b = cp020_bed("[\"cp-020\"]");
+    put(&b, &request(CP020.socket, "start", &admitted(), 3));
+    assert_eq!(run(&b, &mut rec(&b)), Ok(Done::Executed));
+    put_as(
+        &b,
+        "op_01h00000000000000000000013",
+        serde_json::json!({"verb": "unit_control", "unit": CP020.socket, "op": "stop",
+            "expected_release": admitted()}),
+    );
+    let mut r = rec(&b);
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    assert_eq!(
+        r.calls,
+        [
+            Call::StopSocket(CP020),
+            Call::StopMgmtSocket(mgmt()),
+            Call::StopService(CP020)
+        ]
+    );
+    assert_eq!(
+        Call::StopMgmtSocket(mgmt()).argv(),
+        [
+            "/usr/bin/systemctl",
+            "stop",
+            "nv-stx-provider-mgmt@cp-020.socket"
+        ]
+    );
+}
+
+/// Rule (SEAM-19 §3.5): cp-020's rendered service drop-in composes with the shipped template. Beyond the allowlisted
+/// keys it sets only `Sockets=` (which the template does not set) and `Requires=`/`After=` of exactly the management
+/// socket, dependency lists that a non-empty value extends and never resets, so the template's own `Requires=`/`After=`
+/// of the nvpv/1 socket stand; `Sockets=` names both sockets, the row's own first.
+#[test]
+fn cp020_rendered_drop_in_composes_with_the_template() {
+    const TEMPLATE: &str =
+        include_str!("../../../../../packaging/core/systemd/nv-stx-provider@.service");
+    let text = CP020.rendered_service_dropin(D, 4242, 4243, "nvstx-cp020", "nvstx-cp020");
+    let pairs: Vec<(String, String)> = text
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('['))
+        .map(|l| {
+            let (k, v) = l.split_once('=').unwrap();
+            (k.to_owned(), v.to_owned())
+        })
+        .collect();
+    for (k, v) in &pairs {
+        match k.as_str() {
+            "ExecStart" | "User" | "Group" | "Environment" => {}
+            "Sockets" => assert_eq!(
+                v,
+                "nv-stx-provider@cp-020.socket nv-stx-provider-mgmt@cp-020.socket"
+            ),
+            "Requires" | "After" => assert_eq!(v, "nv-stx-provider-mgmt@cp-020.socket"),
+            other => panic!("the drop-in sets {other}=, outside the allowlist"),
+        }
+    }
+    assert!(!TEMPLATE.lines().any(|l| l.starts_with("Sockets=")));
+    assert!(TEMPLATE.contains("Requires=nv-stx-provider@%i.socket\n"));
+    assert!(TEMPLATE.contains("After=nv-stx-provider@%i.socket\n"));
+    let env: Vec<&str> = pairs
+        .iter()
+        .filter(|(k, _)| k == "Environment")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert!(env.contains(&"NVSTX_PROVIDER_HOST_UID=4242"));
+    assert!(env.contains(&"NVSTX_PROVIDER_AGENT_UID=4243"));
+    // the [Unit] lines come after every [Service] line
+    let unit_at = text.find("[Unit]\n").unwrap();
+    assert!(text[..unit_at].starts_with("[Service]\n"));
+    assert!(!text[unit_at..].contains("Environment="));
 }

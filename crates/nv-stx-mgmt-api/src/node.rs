@@ -27,6 +27,23 @@ pub fn services_path(node_id: &str) -> String {
     format!("{NODES_PATH}/{node_id}/services")
 }
 
+/// `GET /v1/system/nodes/{node_id}/capabilities` (SEAM-17 §3.12 node routes; ruling R24).
+#[must_use]
+pub fn capabilities_path(node_id: &str) -> String {
+    format!("{NODES_PATH}/{node_id}/capabilities")
+}
+
+/// One production re-entry requirement and its state, as the local development view reports it (SEAM-17 §3.18.3
+/// `reentry_requirements`; `nv_stx_config::devmode::reentry_states`, one source for both views; ruling R24 as amended).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReentryState {
+    /// The requirement's SEAM-17 name (`nv_stx_config::devmode::REENTRY_REQUIREMENTS`).
+    pub requirement: String,
+    /// `met` or `pending`.
+    pub state: String,
+}
+
 /// The three roles a node can hold (MVP §3), in the order every role list reports them.
 pub const ROLES: [&str; 3] = ["lb", "storage", "kms"];
 
@@ -145,6 +162,105 @@ impl NodeServices {
             services: empty_host_services(),
         }
     }
+}
+
+/// `GET /v1/system/nodes/{node_id}/capabilities` (SEAM-17 §3.12, §3.18; SEAM-26 §3.26; ruling R24).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeCapabilities {
+    /// This node's ID text.
+    pub node_id: String,
+    /// The development-mode projection (`production`/`1` without a development state machine).
+    pub development: DevelopmentSummary,
+    /// The production re-entry requirements with their states, exactly the local development view's
+    /// `reentry_requirements`: the four SEAM-17 §3.18.3 requirements once the node has entered development, empty
+    /// for a node that never did.
+    pub production_reentry: Vec<ReentryState>,
+    /// SEAM-26 §3.12's `integrations[]`: one entry per installed NVIDIA integration (S4.28 slice 1: `nvi-06-dts`), in
+    /// the §3.12 facet shape; empty when none is installed, never a fabricated entry.
+    pub integrations: Vec<IntegrationEntry>,
+}
+
+impl NodeCapabilities {
+    /// The zero-integration body for `node_id` in `development`'s mode with the local view's re-entry list.
+    #[must_use]
+    pub fn new(
+        node_id: String,
+        development: DevelopmentSummary,
+        production_reentry: Vec<ReentryState>,
+    ) -> Self {
+        Self {
+            node_id,
+            development,
+            production_reentry,
+            integrations: Vec::new(),
+        }
+    }
+
+    /// This body with `integrations`.
+    #[must_use]
+    pub fn with_integrations(mut self, integrations: Vec<IntegrationEntry>) -> Self {
+        self.integrations = integrations;
+        self
+    }
+}
+
+/// One SEAM-26 §3.12 integration on node `/capabilities` (S4.28 slice 1): the seven facets, each with its source,
+/// observation time and freshness, the desired and effective states, and the lists §3.12 names. Every `u64` is a
+/// decimal string.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationEntry {
+    /// The integration (`nvi-06-dts`).
+    pub integration: String,
+    /// Its installation ID text, or `null`.
+    pub installation: Option<String>,
+    /// `available`: `available` or `not_available`.
+    pub available: IntegrationFacet,
+    /// `installed`: `installed` (detail `generation`, `release`) or `not_installed`.
+    pub installed: IntegrationFacet,
+    /// `running`: `running` (detail `since_boottime_ns`), `stopped`, `failed` or `unknown`.
+    pub running: IntegrationFacet,
+    /// `admitted`: `admitted`, `not_admitted`, `expired` or `revoked`.
+    pub admitted: IntegrationFacet,
+    /// `qualified`: `qualified`, `unqualified`, `development_only`, `unsupported` or `planned` (an announced one).
+    pub qualified: IntegrationFacet,
+    /// `healthy`: `healthy`, `degraded`, `unhealthy`, `stale` or `unknown`.
+    pub healthy: IntegrationFacet,
+    /// `ownership`: `confirmed`, `missing` or `disputed`.
+    pub ownership: IntegrationFacet,
+    /// `enabled` or `disabled`.
+    pub desired: String,
+    /// `effective` or `not_effective`.
+    pub effective: String,
+    /// The conjuncts of the effective rule that fail, by facet name; empty when effective.
+    pub blocking: Vec<String>,
+    /// The configuration generation the adapter last applied, or `null`.
+    pub observed_config_generation: Option<String>,
+    /// The descriptor's operation IDs the adapter supports (an observe-only adapter has none).
+    pub supported_operations: Vec<String>,
+    /// Why it is not healthy or not effective, as reason codes.
+    pub failure_reasons: Vec<String>,
+}
+
+/// One facet of an [`IntegrationEntry`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationFacet {
+    /// The facet's value word.
+    pub state: String,
+    /// The value's reasons (a degraded facet's reasons, an unhealthy or refused one's reason); empty otherwise.
+    pub reasons: Vec<String>,
+    /// The value's other members as strings (for example `generation`, `release`, `since_boottime_ns`).
+    pub detail: std::collections::BTreeMap<String, String>,
+    /// Where it comes from: `descriptor`, `journal`, `agent` or `adapter`.
+    pub source: String,
+    /// When it was observed, `CLOCK_BOOTTIME` nanoseconds as a decimal string, or `null`.
+    pub observed_boottime_ns: Option<String>,
+    /// `fresh`, `stale`, `static` or `unknown`.
+    pub freshness: String,
+    /// The age behind `stale`, milliseconds as a decimal string; `null` otherwise.
+    pub age_ms: Option<String>,
 }
 
 /// The reason [`NodeView::platform`] is `null` when the agent holds no platform facts.
@@ -394,5 +510,54 @@ mod tests {
         assert_eq!(ours, theirs);
         assert_eq!(roles_path("nd_x"), "/v1/system/nodes/nd_x/roles");
         assert_eq!(services_path("nd_x"), "/v1/system/nodes/nd_x/services");
+    }
+
+    /// Ruling R24 (amended): the capabilities body carries the re-entry list it is given (the local view's), each entry
+    /// `{requirement, state}`; `integrations` is empty; the body round-trips and refuses an unknown member; the path is
+    /// the item's.
+    #[test]
+    fn the_node_capabilities_wire_form() {
+        use nv_stx_config::devmode::{NodeMode, REENTRY_REQUIREMENTS};
+        for mode in NodeMode::ALL {
+            let dev = DevelopmentSummary {
+                mode: mode.as_str().to_owned(),
+                development_epoch: "3".to_owned(),
+            };
+            let reentry: Vec<ReentryState> = REENTRY_REQUIREMENTS
+                .iter()
+                .map(|r| ReentryState {
+                    requirement: (*r).to_owned(),
+                    state: "pending".to_owned(),
+                })
+                .collect();
+            let body = NodeCapabilities::new("nd_x".to_owned(), dev, reentry);
+            let v = serde_json::to_value(&body).unwrap();
+            assert_eq!(
+                v,
+                serde_json::json!({
+                    "node_id": "nd_x",
+                    "development": {"mode": mode.as_str(), "development_epoch": "3"},
+                    "production_reentry": [
+                        {"requirement": "verified_core_restored", "state": "pending"},
+                        {"requirement": "unsigned_artifacts_removed", "state": "pending"},
+                        {"requirement": "credentials_rotated", "state": "pending"},
+                        {"requirement": "fresh_admission", "state": "pending"}
+                    ],
+                    "integrations": []
+                }),
+                "{mode:?}"
+            );
+            assert_eq!(serde_json::from_value::<NodeCapabilities>(v).unwrap(), body);
+        }
+        assert!(
+            serde_json::from_str::<NodeCapabilities>(
+                r#"{"node_id":"n","development":{"mode":"production","development_epoch":"1"},"production_reentry":[],"integrations":[],"x":1}"#
+            )
+            .is_err()
+        );
+        assert_eq!(
+            capabilities_path("nd_x"),
+            "/v1/system/nodes/nd_x/capabilities"
+        );
     }
 }

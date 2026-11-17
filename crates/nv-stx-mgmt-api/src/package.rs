@@ -19,7 +19,8 @@ use crate::meta::Rfc3339Millis;
 
 /// The uploads collection (SEAM-17 §3.14.2).
 pub const UPLOADS_PATH: &str = "/v1/system/plugin-packages/uploads";
-/// The staged artifacts (S2.2 task 5c): `DELETE …/staged/{artifact_digest}` removes one no installation references.
+/// The staged artifacts (S2.2 task 5c): `DELETE …/staged/{artifact_digest}` removes one no installation references;
+/// `GET …/staged/{artifact_digest}` inspects one ([`StagedPackageView`], EX-D0-04).
 pub const STAGED_PATH: &str = "/v1/system/plugin-packages/staged";
 /// The chunk digest header: the lowercase hex SHA-256 of the chunk's bytes.
 pub const CHUNK_SHA256_HEADER: &str = "nv-stx-chunk-sha256";
@@ -125,6 +126,35 @@ pub struct UploadSession {
     /// The `upload_complete` operation (S1.6 S6-R16), once the session has been completed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<nv_stx_types::id::OperationId>,
+}
+
+/// `GET /v1/system/plugin-packages/staged/{artifact_digest}` (`system.plugin_packages.staged.get`, EX-D0-04 step 6
+/// "inspect schema"): a staged, verified artifact's identity and its configuration descriptor, read before configure
+/// or install. Every value comes from the kept manifest (the bytes the artifact digest hashes) and the staged tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagedPackageView {
+    pub artifact_digest: ArtifactDigest,
+    pub artifact_kind: ArtifactKind,
+    /// The manifest's `name`, `release_id` and `version`.
+    pub release: ReleaseIdentity,
+    /// Never absent: SEAM-19 §3.14 makes `config` required, and a configless plugin or provider carries the packed
+    /// configless descriptor (`configless: true`, SEAM-16 INV-EXT-45).
+    pub config: StagedConfig,
+}
+
+/// The manifest's `config` and the descriptor it names, re-checked before it is served.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagedConfig {
+    /// The manifest's `config.descriptor_path`, relative to the package root.
+    pub descriptor_path: String,
+    /// The manifest's `config.schema_sha256`, bare lowercase hex: for a plugin or provider the packed descriptor's
+    /// `schema_digest`, the SHA-256 of JCS(`scopes`) (SEAM-16 V9); for any other kind the SHA-256 of the file's bytes
+    /// (SEAM-19 §3.14, ruling D2).
+    pub schema_sha256: String,
+    /// The descriptor file, parsed as JSON.
+    pub descriptor: serde_json::Value,
 }
 
 /// The requests an upload client sends (S1.7 PR-3; one definition for `nv-stxctl plugins upload` and the agent's router
@@ -353,6 +383,49 @@ impl UploadClient<'_> {
         )
     }
 
+    /// The head of `POST /v1/system/upgrades` (`system.upgrades.create`, S2.3) with a JSON body (a
+    /// [`crate::upgrade::UpgradePlanRequest`]) of `len` bytes, under `idempotency_key`; the body follows it.
+    ///
+    /// # Errors
+    /// [`RequestError`] for a header value that could inject a header, or a malformed key.
+    pub fn core_upgrade_plan_head(
+        &self,
+        idempotency_key: &str,
+        len: usize,
+    ) -> Result<String, RequestError> {
+        let key = idempotency(idempotency_key)?;
+        let len = len.to_string();
+        self.head(
+            "POST",
+            crate::upgrade::UPGRADES_PATH,
+            &[
+                ("Idempotency-Key", key),
+                ("Content-Type", "application/json"),
+                ("Content-Length", &len),
+            ],
+        )
+    }
+
+    /// `POST /v1/system/upgrades/{upgrade_id}/start` (`system.upgrades.start`, S2.3) under `idempotency_key`, no body.
+    ///
+    /// # Errors
+    /// [`RequestError::UploadId`] for anything but the canonical SEAM-02 `op_…` text (nothing else reaches the request
+    /// line), and the head's errors.
+    pub fn core_upgrade_start(
+        &self,
+        upgrade_id: &str,
+        idempotency_key: &str,
+    ) -> Result<String, RequestError> {
+        nv_stx_types::id::OperationId::parse_text(upgrade_id)
+            .map_err(|_| RequestError::UploadId)?;
+        let key = idempotency(idempotency_key)?;
+        self.head(
+            "POST",
+            &format!("{}/{upgrade_id}/start", crate::upgrade::UPGRADES_PATH),
+            &[("Idempotency-Key", key), ("Content-Length", "0")],
+        )
+    }
+
     /// The head of `POST /v1/system/accounts` with a JSON body of `len` bytes under `idempotency_key` (S0.7 WP-M0-07
     /// task 7); the body follows it.
     ///
@@ -468,6 +541,85 @@ impl UploadClient<'_> {
             ("Content-Length", len.as_str()),
         ]);
         self.head("PUT", crate::observability::CONFIG_PATH, &headers)
+    }
+
+    /// The head of `POST /v1/system/config/apply` (S1.6 part 3) with a JSON body of `len` bytes, under
+    /// `Idempotency-Key` and `If-Match: "<generation>"`; the desired-config document follows it. The route always needs
+    /// `If-Match`: the current desired generation, `"0"` before the first apply (428 without one, 412 when stale).
+    ///
+    /// # Errors
+    /// [`RequestError::IdempotencyKey`] for a key the SEAM-20 §3.14 validator refuses; a [`RequestError`] when the host
+    /// or the bearer cannot be put in a request head.
+    pub fn config_apply_head(
+        &self,
+        generation: u64,
+        idempotency_key: &str,
+        len: usize,
+    ) -> Result<String, RequestError> {
+        let key = idempotency(idempotency_key)?;
+        let len = len.to_string();
+        let tag = format!("\"{generation}\"");
+        self.head(
+            "POST",
+            crate::config::APPLY_PATH,
+            &[
+                ("If-Match", tag.as_str()),
+                ("Idempotency-Key", key),
+                ("Content-Type", "application/json"),
+                ("Content-Length", len.as_str()),
+            ],
+        )
+    }
+
+    /// The head of `POST /v1/system/config/validate` (S1.6 task 5) with a JSON body of `len` bytes; the candidate
+    /// desired-config document follows it. No `If-Match` and no `Idempotency-Key`: the route has no side effect.
+    ///
+    /// # Errors
+    /// A [`RequestError`] when the host or the bearer cannot be put in a request head.
+    pub fn config_validate_head(&self, len: usize) -> Result<String, RequestError> {
+        let len = len.to_string();
+        self.head(
+            "POST",
+            crate::config::VALIDATE_PATH,
+            &[
+                ("Content-Type", "application/json"),
+                ("Content-Length", &len),
+            ],
+        )
+    }
+
+    /// One registry route's request head (S2.14, `nv-stxctl api call`): `method` on `path` (the route's template with
+    /// its parameters already filled in by the caller), with `If-Match: "<generation>"` when `generation` is given,
+    /// `Idempotency-Key` when `idempotency_key` is, and a JSON `Content-Length` when `body_len` is. A body follows the
+    /// head in the caller's bytes.
+    ///
+    /// # Errors
+    /// [`RequestError`] for a header value that could inject a header, or a malformed key.
+    pub fn route_head(
+        &self,
+        method: crate::route::Method,
+        path: &str,
+        generation: Option<u64>,
+        idempotency_key: Option<&str>,
+        body_len: Option<usize>,
+    ) -> Result<String, RequestError> {
+        let key = idempotency_key.map(idempotency).transpose()?;
+        let tag = generation.map(|g| format!("\"{g}\""));
+        let len = body_len.map(|n| n.to_string());
+        let mut headers = Vec::with_capacity(4);
+        if let Some(t) = &tag {
+            headers.push(("If-Match", t.as_str()));
+        }
+        if let Some(k) = key {
+            headers.push(("Idempotency-Key", k));
+        }
+        if let Some(n) = &len {
+            headers.extend([
+                ("Content-Type", "application/json"),
+                ("Content-Length", n.as_str()),
+            ]);
+        }
+        self.head(method.as_str(), path, &headers)
     }
 }
 
@@ -777,5 +929,37 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(s).unwrap(), json!(t));
         }
+    }
+
+    /// The staged view's wire form round-trips; an unknown member, a missing `config` or a `null` one is refused.
+    #[test]
+    fn the_staged_package_view_wire_form() {
+        let v = json!({
+            "artifact_digest": format!("sha256:{}", "ab".repeat(32)),
+            "artifact_kind": "native-dependency",
+            "release": {"package_id": "nv-stx-fixture", "release_id": "fixture-0.3.0", "version": "0.3.0"},
+            "config": {"descriptor_path": "share/config.schema.json", "schema_sha256": "cd".repeat(32),
+                       "descriptor": {"type": "object", "additionalProperties": false}},
+        });
+        let s: StagedPackageView = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(s.artifact_kind, ArtifactKind::NativeDependency);
+        assert_eq!(s.config.descriptor["type"], "object");
+        assert_eq!(serde_json::to_value(&s).unwrap(), v);
+        for (member, value) in [("owner", Some(json!("x"))), ("config", None)] {
+            let mut bad = v.clone();
+            match value {
+                Some(x) => bad[member] = x,
+                None => {
+                    bad.as_object_mut().unwrap().remove(member);
+                }
+            }
+            assert!(
+                serde_json::from_value::<StagedPackageView>(bad).is_err(),
+                "{member}"
+            );
+        }
+        let mut null = v;
+        null["config"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<StagedPackageView>(null).is_err());
     }
 }

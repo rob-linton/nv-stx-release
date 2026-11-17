@@ -81,7 +81,12 @@ use crate::state::records::{
 };
 
 mod roots;
+mod security_domain;
 pub use roots::{DomainCustody, NamespaceRoots, RUNTIME_ROOTS_REFUSAL};
+pub use security_domain::{
+    FirstKeyMaterial, FirstUseBep, NO_FIRST_KEY, Registered, STRICT_NAMESPACE_REFUSAL,
+    SecurityDomainRegistration, WithFirstUseBep, registered_pool_policy,
+};
 
 /// The store file inside the caller's directory.
 pub const STORE_FILE: &str = "kms-state.redb";
@@ -1386,7 +1391,8 @@ impl Store {
     /// S4.14 slice 4 (SEAM-22 §3.21 R3, layout 2): writes one namespace's records from a verified bundle section, as
     /// exported, re-sealed under this store's SEK in one entry. Every record must be of a
     /// [`BACKUP_NAMESPACE_FAMILIES`] family, keyed under `scope`, decode as its family's record, sit at the key its
-    /// own fields derive (domain, policy, lineage, version) and name this authority in every key reference; exactly
+    /// own fields derive (domain, security-domain default, policy, lineage, version) and name this authority in every
+    /// key reference; exactly
     /// one is the namespace's domain; none may exist already. A version's seal-nonce log starts afresh. Returns the
     /// number of versions written.
     ///
@@ -1415,6 +1421,12 @@ impl Store {
                     domain_key(&d.scope) == r.key
                         && *d.nrk.authority() == self.authority
                         && *d.nrsk.authority() == self.authority
+                }
+                Family::SecurityDomain => {
+                    let s =
+                        crate::state::records::SecurityDomainRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?;
+                    crate::state::families::security_domain_key(scope, &s.security_domain) == r.key
                 }
                 Family::Policy => {
                     let p =
@@ -1478,6 +1490,12 @@ impl Store {
                         &mut t,
                         &r.key,
                         &NamespaceKeyDomainRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?,
+                    )?,
+                    Family::SecurityDomain => self.put_in(
+                        &mut t,
+                        &r.key,
+                        &crate::state::records::SecurityDomainRecord::from_record_bytes(&r.value)
                             .map_err(StoreError::Record)?,
                     )?,
                     Family::Policy => self.put_in(
@@ -1726,12 +1744,26 @@ impl Store {
         })
     }
 
-    /// `CreateLineage`: one lineage per key domain in this slice, so the domain's current version is unambiguous.
+    /// `CreateLineage`: one lineage per key domain, except that a domain's KEK lineage may have one working-key
+    /// lineage below it (SEAM-22 §3.4: a working key is per (namespace, domain, purpose) and wrapped under that
+    /// purpose's KEK). The domain's current version is unambiguous: the working key's when the domain has one
+    /// (a mode-1 lease releases it), otherwise the KEK's.
     ///
     /// # Errors
-    /// `NotFound("domain")` or `NotFound("parent")`; `Invalid`; `AlreadyExists("lineage")`; `Conflict` when the
-    /// domain already has a lineage.
+    /// `NotFound("domain")` or `NotFound("parent")` (a working key's parent must be its own domain's KEK lineage);
+    /// `Invalid`; `AlreadyExists("lineage")`; `Conflict` when the domain already has a lineage other than its KEK
+    /// under a new working key.
     pub fn create_lineage(&self, e: &EntryContext, c: &LineageCreate) -> Result<(), StoreError> {
+        self.write(e, |txn| self.create_lineage_in(txn, e, c))
+    }
+
+    /// The body of [`Store::create_lineage`] inside `txn`.
+    fn create_lineage_in(
+        &self,
+        txn: &WriteTransaction,
+        e: &EntryContext,
+        c: &LineageCreate,
+    ) -> Result<(), StoreError> {
         let rec = KeyLineageRecord {
             key_id: c.key_id,
             domain: c.domain,
@@ -1744,33 +1776,34 @@ impl Store {
             created: e.audit,
         };
         let scope = *c.domain.scope();
-        self.write(e, |txn| {
-            self.require_domain(txn, &scope, c.domain.security_domain())?;
-            let mut t = Self::open_table(txn, Family::Lineage)?;
-            let key = lineage_key(&scope, &c.key_id);
-            if t.get(key.as_slice()).map_err(io)?.is_some() {
-                return Err(StoreError::AlreadyExists("lineage"));
+        self.require_domain(txn, &scope, c.domain.security_domain())?;
+        let mut t = Self::open_table(txn, Family::Lineage)?;
+        let key = lineage_key(&scope, &c.key_id);
+        if t.get(key.as_slice()).map_err(io)?.is_some() {
+            return Err(StoreError::AlreadyExists("lineage"));
+        }
+        let prefix = lineage_prefix(&scope);
+        let mut parent_ok = c.parent.is_none();
+        for item in t.range(prefix.as_slice()..).map_err(io)? {
+            let (k, v) = item.map_err(io)?;
+            if !k.value().starts_with(&prefix) {
+                break;
             }
-            let prefix = lineage_prefix(&scope);
-            let mut parent_ok = c.parent.is_none();
-            for item in t.range(prefix.as_slice()..).map_err(io)? {
-                let (k, v) = item.map_err(io)?;
-                if !k.value().starts_with(&prefix) {
-                    break;
-                }
-                let other: KeyLineageRecord = self.open_value(k.value(), v.value())?;
-                if other.domain == c.domain {
-                    return Err(StoreError::Conflict("one lineage per key domain"));
-                }
-                if Some(other.key_id) == c.parent && other.class == KeyClass::Kek {
-                    parent_ok = true;
-                }
+            let other: KeyLineageRecord = self.open_value(k.value(), v.value())?;
+            let parent = other.domain == c.domain
+                && other.class == KeyClass::Kek
+                && c.class == KeyClass::WorkingKey
+                && Some(other.key_id) == c.parent;
+            if parent {
+                parent_ok = true;
+            } else if other.domain == c.domain {
+                return Err(StoreError::Conflict("one lineage per key domain"));
             }
-            if !parent_ok {
-                return Err(StoreError::NotFound("parent"));
-            }
-            self.put_in(&mut t, &key, &rec)
-        })
+        }
+        if !parent_ok {
+            return Err(StoreError::NotFound("parent"));
+        }
+        self.put_in(&mut t, &key, &rec)
     }
 
     /// `AddVersion` (generate or rotate): the lineage's next version, `Active`; the previous `Active` version
@@ -2157,32 +2190,40 @@ impl Store {
         if *rec.key.authority() != self.authority {
             return Err(StoreError::Invalid("lease.key.authority"));
         }
+        self.write(e, |txn| self.record_lease_in(txn, e, rec))
+    }
+
+    /// [`Store::record_lease`]'s transaction step (the authority check is the caller's).
+    fn record_lease_in(
+        &self,
+        txn: &WriteTransaction,
+        e: &EntryContext,
+        rec: &LeaseRecord,
+    ) -> Result<(), StoreError> {
         let scope = *rec.key.domain().scope();
-        self.write(e, |txn| {
-            let mut leases = Self::open_table(txn, Family::Lease)?;
-            let mut index = Self::open_table(txn, Family::LeaseExpiry)?;
-            self.prune(&mut leases, &mut index, &e.now, PRUNE_PER_WRITE)?;
-            let key = lease_key(&scope, &rec.lease_id);
-            match self.get_in::<LeaseRecord>(&leases, &key)? {
-                Some(prior) => {
-                    let old = lease_expiry_key(lease_remove_at(&prior), &scope, &rec.lease_id);
-                    index.remove(old.as_slice()).map_err(io)?;
-                }
-                None => {
-                    // The lease family never grows past the cap; the refusal is typed, never silent.
-                    if leases.len().map_err(io)? >= self.max_live_leases {
-                        return Err(StoreError::LeaseCapReached {
-                            cap: self.max_live_leases,
-                        });
-                    }
+        let mut leases = Self::open_table(txn, Family::Lease)?;
+        let mut index = Self::open_table(txn, Family::LeaseExpiry)?;
+        self.prune(&mut leases, &mut index, &e.now, PRUNE_PER_WRITE)?;
+        let key = lease_key(&scope, &rec.lease_id);
+        match self.get_in::<LeaseRecord>(&leases, &key)? {
+            Some(prior) => {
+                let old = lease_expiry_key(lease_remove_at(&prior), &scope, &rec.lease_id);
+                index.remove(old.as_slice()).map_err(io)?;
+            }
+            None => {
+                // The lease family never grows past the cap; the refusal is typed, never silent.
+                if leases.len().map_err(io)? >= self.max_live_leases {
+                    return Err(StoreError::LeaseCapReached {
+                        cap: self.max_live_leases,
+                    });
                 }
             }
-            self.put_in(&mut leases, &key, rec)?;
-            let idx = lease_expiry_key(lease_remove_at(rec), &scope, &rec.lease_id);
-            let empty: &[u8] = &[];
-            index.insert(idx.as_slice(), empty).map_err(io)?;
-            Ok(())
-        })
+        }
+        self.put_in(&mut leases, &key, rec)?;
+        let idx = lease_expiry_key(lease_remove_at(rec), &scope, &rec.lease_id);
+        let empty: &[u8] = &[];
+        index.insert(idx.as_slice(), empty).map_err(io)?;
+        Ok(())
     }
 
     /// Removes every lease record past its removal time at the entry's time. Returns how many were removed.
@@ -2294,6 +2335,9 @@ impl Store {
             n = n.saturating_add(1);
         }
         n = n.saturating_add(self.check_family::<NamespaceKeyDomainRecord>(&rtx, |_| true)?);
+        // Family 0x11 is new in WP-M0-20 task 4c slice 2c: a store created before it has no such table. A record must
+        // name its own key's security domain.
+        n = n.saturating_add(self.verify_security_domains(&rtx)?);
         n = n.saturating_add(self.check_family::<KeyPolicyRecord>(&rtx, |_| true)?);
         n = n.saturating_add(self.check_family::<KeyLineageRecord>(&rtx, |_| true)?);
         n = n.saturating_add(self.check_family::<KeyVersionRecord>(&rtx, |_| true)?);
@@ -2737,8 +2781,12 @@ fn scope_prefix(family: Family, scope: &NamespaceScope) -> Vec<u8> {
 /// (`0x1A`) is rebuilt by the restore; leases (`0x20`, `0x23`) are never exported (`backup-bundle.v1.md` §5).
 /// The namespace roots (`0x15`, S4.14 CP-022) travel too: without them a restored `local-software` KEK has no NRK to
 /// open under. Their NSK escrow is re-wrapped for the restored epoch by the restore before it reaches the store.
-pub(crate) const BACKUP_NAMESPACE_FAMILIES: [Family; 7] = [
+/// The security domains' registered default suites (`0x11`, WP-M0-20 task 4c slice 2c) travel too: without them a
+/// restored security domain could be registered again under another suite, and records written under the first would
+/// no longer match it (one suite per security domain; XO, 13 Nov 2026).
+pub(crate) const BACKUP_NAMESPACE_FAMILIES: [Family; 8] = [
     Family::Domain,
+    Family::SecurityDomain,
     Family::Policy,
     Family::Lineage,
     Family::Version,
@@ -2834,6 +2882,17 @@ fn snapshot_in(
         let mut records = Vec::new();
         let scope = domain.scope;
         raw_family::<NamespaceKeyDomainRecord>(&domains, authority, keys, &scope, &mut records)?;
+        // slice 2c: the registered default suites (a store from before family 0x11 has none)
+        match rtx.open_table(table(Family::SecurityDomain)) {
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            t => raw_family::<crate::state::records::SecurityDomainRecord>(
+                &t.map_err(io)?,
+                authority,
+                keys,
+                &scope,
+                &mut records,
+            )?,
+        }
         raw_family::<KeyPolicyRecord>(
             &open(Family::Policy)?,
             authority,
@@ -3046,23 +3105,31 @@ impl StoreView<'_> {
         let scope = domain.scope();
         let prefix = lineage_prefix(scope);
         let t = self.read_table(Family::Lineage)?;
+        let mut found: Option<KeyLineageRecord> = None;
         for item in t.range(prefix.as_slice()..).map_err(io)? {
             let (k, v) = item.map_err(io)?;
             if !k.value().starts_with(&prefix) {
                 break;
             }
             let lineage: KeyLineageRecord = self.store.open_value(k.value(), v.value())?;
-            // One lineage per key domain (Store::create_lineage), so the first match is the only one.
+            // A domain has one lineage, or its KEK and one working key below it (Store::create_lineage): the
+            // working key's lineage is the domain's current one.
             if lineage.domain == *domain {
-                return match lineage.current_active {
-                    None => Ok(None),
-                    Some(cur) => Ok(self
-                        .version_record(scope, &lineage.key_id, cur)?
-                        .map(|r| version_view(&r))),
-                };
+                let working = lineage.class == KeyClass::WorkingKey;
+                if found.is_none() || working {
+                    found = Some(lineage);
+                }
+                if working {
+                    break;
+                }
             }
         }
-        Ok(None)
+        match found.and_then(|l| l.current_active.map(|cur| (l.key_id, cur))) {
+            None => Ok(None),
+            Some((key_id, cur)) => Ok(self
+                .version_record(scope, &key_id, cur)?
+                .map(|r| version_view(&r))),
+        }
     }
 
     fn lb_purposes(&self, scope: &NamespaceScope) -> Result<Vec<KeyPurpose>, StoreError> {

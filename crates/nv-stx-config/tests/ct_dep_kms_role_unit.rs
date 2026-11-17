@@ -191,12 +191,26 @@ fn ct_dep_kms_role_unit_paths_match_tmpfiles_and_hold_no_dev_profile_path() {
                 (r[1].clone(), r[2].clone(), r[3].clone(), r[4].clone())
             })
             .collect();
+    // S1.6 part 3: the role's effective-configuration directory (§3.5, §3.10) is the agent's to write and, setgid, the
+    // role's group's to read; it is never one of the role's write paths
+    let config = (
+        "/var/lib/nv-stx/services/kms".to_owned(),
+        "2750".to_owned(),
+        "nvstx-agent".to_owned(),
+        "nvstx-kms".to_owned(),
+    );
+    assert_eq!(dirs.iter().filter(|d| **d == config).count(), 1, "{dirs:?}");
+    assert!(
+        !paths.contains(&config.0),
+        "the role never writes its config"
+    );
+    let dirs: Vec<_> = dirs.into_iter().filter(|d| *d != config).collect();
     let want = [
         ("/var/lib/nv-stx/kms", "0700", "nvstx-kms", "nvstx-kms"),
         ("/var/lib/nv-stx/keys/kms", "0700", "nvstx-kms", "nvstx-kms"),
         (
             "/run/nv-stx/supervisor/kms",
-            "0750",
+            "2750",
             "nvstx-kms",
             "nvstx-agent",
         ),
@@ -207,6 +221,25 @@ fn ct_dep_kms_role_unit_paths_match_tmpfiles_and_hold_no_dev_profile_path() {
             .to_vec()
     );
     assert_eq!(paths, want.map(|(p, ..)| p.to_owned()).to_vec());
+    // the SEAM-12 Binder chowns the supervisor socket to the agent group, which a non-member may do only when the
+    // socket is born with that group (a 0750 supervisor/kms gave SocketGroupDenied): every /run directory whose group
+    // is neither the owner's own nor one its sysusers fragment joins it to is setgid
+    let joined: Vec<(String, String)> = fragment_rows(&read("sysusers.d/nv-stx-kms.conf"))
+        .into_iter()
+        .filter(|r| r[0] == "m")
+        .map(|r| (r[1].clone(), r[2].clone()))
+        .collect();
+    for (path, mode, user, group) in &dirs {
+        let foreign = group != user && !joined.iter().any(|(u, g)| u == user && g == group);
+        if path.starts_with("/run/") && foreign {
+            let bits = u32::from_str_radix(mode, 8).expect("an octal mode");
+            assert_ne!(
+                bits & 0o2000,
+                0,
+                "{path}: {user} is no member of {group}, so the directory must be setgid (got {mode})"
+            );
+        }
+    }
     // every ReadWritePaths entry without "-" must exist at start, so tmpfiles creates it
     for p in &paths {
         assert!(
@@ -232,5 +265,34 @@ fn ct_dep_kms_role_unit_paths_match_tmpfiles_and_hold_no_dev_profile_path() {
         .join("\n");
     for banned in ["/var/lib/nv-stx/dev", "/run/nv-stx/kms", "nvstx-kmsclient"] {
         assert!(!live.contains(banned), "{banned} is dev-combined-kms only");
+    }
+}
+
+/// An in-place upgrade without a reboot does not re-run tmpfiles, so the previous release's 0750 supervisor directory
+/// would stay and kms (which accepts exactly the setgid mode) would not start. The unit's one root step sets the
+/// tmpfiles line's mode before each start; nvstx-kms cannot, since chmod(2) clears S_ISGID for a caller outside the
+/// file's group. No `-`: a failure stops the start. DENY: no other `Exec*=` line runs with full privileges.
+#[test]
+fn ct_dep_kms_role_unit_sets_its_supervisor_dir_mode_as_root_before_each_start() {
+    let unit = unit_lines(&read("systemd/nv-stx-kms.service"));
+    let dir = "/run/nv-stx/supervisor/kms";
+    let mode = fragment_rows(&read("tmpfiles.d/nv-stx-kms.conf"))
+        .into_iter()
+        .find(|r| r[1] == dir)
+        .map(|r| r[2].clone())
+        .expect("a tmpfiles line for the supervisor directory");
+    assert_eq!(mode, "2750", "the supervisor directory is setgid");
+    assert_eq!(
+        service_value(&unit, "ExecStartPre"),
+        format!("+/usr/bin/chmod {mode} {dir}")
+    );
+    for (s, k, v) in &unit {
+        if k.starts_with("Exec") && k != "ExecStartPre" {
+            assert!(
+                !v.trim_start_matches(['-', '@', ':'])
+                    .starts_with(['+', '!']),
+                "[{s}] {k}={v} runs privileged"
+            );
+        }
     }
 }

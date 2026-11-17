@@ -64,6 +64,7 @@ fn ct_dep_81_supervision_profile_shipped_parses_with_the_seam_role_units() {
         profile.core.readiness.local_socket,
         "/run/nv-stx/agent/mgmt.sock"
     );
+    assert_eq!(profile.core.readiness.run_as, "root");
     assert_eq!(
         profile.core.restart,
         ["systemctl", "restart", "nv-stx-agent.service"]
@@ -77,7 +78,7 @@ fn ct_dep_81_supervision_profile_shipped_parses_with_the_seam_role_units() {
     );
     assert_eq!(
         profile.state_file,
-        "/run/nv-stx/agent/supervision-state.json"
+        "/var/lib/nv-stx/agent/supervision-state.json"
     );
     assert_eq!(profile.forbidden.len(), 4);
 }

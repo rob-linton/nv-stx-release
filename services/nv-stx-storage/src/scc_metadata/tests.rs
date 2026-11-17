@@ -17,7 +17,7 @@ use nv_stx_mgmt_api::scc::{
 
 use super::*;
 
-const RID: [u8; 16] = [0x41; 16];
+pub(super) const RID: [u8; 16] = [0x41; 16];
 
 fn sref(kind: ScopeKind, b: u8) -> ScopeRef {
     ScopeRef {
@@ -48,7 +48,7 @@ fn chain_scope_takes_exactly_tenant_then_namespace() {
     }
 }
 
-fn clock(
+pub(super) fn clock(
     realtime_ms: i128,
     status: i32,
 ) -> std::io::Result<nv_stx_kernel_clock::KernelClockReading> {
@@ -507,6 +507,41 @@ fn allowlist_is_deny_by_default() {
     assert!(!allowed(&Origin::Host, OP_PROFILE_UPDATE));
 }
 
+/// S4.18 B4 (allowlist row): ALLOW cp-005 naming `metadata.backup_policy.create` reaches the handler, under any release
+/// digest. DENY cp-023 naming it, cp-005 under another host method, another provider and the host, each `AUZ_DENIED`
+/// before any handler; cp-005 naming the profile update is refused too.
+#[test]
+fn s418_b4_only_cp005_names_the_backup_policy_create() {
+    use backup_policy::OP_BACKUP_POLICY_CREATE as OP;
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    for o in [
+        cp023(),
+        provider(0x0102, "cp-005"),
+        provider(HOST_METHOD_METADATA_DISPATCH, "cp-006"),
+        host(),
+    ] {
+        let r = send_new(&mut s, HandlerRole::Metadata, &o, OP);
+        assert_eq!(
+            (r.status, detail_code(&r).as_str()),
+            (403, "AUZ_DENIED"),
+            "{o:?}"
+        );
+    }
+    let cp005 = provider(HOST_METHOD_METADATA_DISPATCH, "cp-005");
+    let r = send_new(&mut s, HandlerRole::Metadata, &cp005, OP_PROFILE_UPDATE);
+    assert_eq!((r.status, detail_code(&r).as_str()), (403, "AUZ_DENIED"));
+    assert_eq!(h.count(), 0);
+    let r = send_new(&mut s, HandlerRole::Metadata, &cp005, OP);
+    assert_eq!(r.status, 200);
+    let calls = h.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        matches!(&calls[0].0, Origin::Provider { code: 0x0101, provider, .. } if provider == "cp-005")
+    );
+    assert_eq!(calls[0].1, OP);
+}
+
 /// The structural oracle of `engines::tests::the_data_readiness_never_leaves_the_process_yet`'s one exemption (XO
 /// ruling, 13 November 2026): this channel is `ProductDispatch(Metadata)` only, so every packet the session ever
 /// sends, on every path (open, allow, each deny, a refused part, a dropped part, a close), is a `HelloAck` or a
@@ -575,7 +610,7 @@ fn the_scc_session_sends_only_hello_ack_and_dispatch_results() {
     }
 }
 
-fn grant_local() -> nv_stx_kernel::authority::LocalService {
+pub(super) fn grant_local() -> nv_stx_kernel::authority::LocalService {
     use nv_stx_types::context::AdmissionRef;
     use nv_stx_types::generation::AdmissionGeneration;
     use nv_stx_types::id::{AdmissionId, NodeId};
@@ -594,7 +629,7 @@ fn grant_local() -> nv_stx_kernel::authority::LocalService {
     }
 }
 
-fn grant_scope() -> nv_stx_types::NamespaceScope {
+pub(super) fn grant_scope() -> nv_stx_types::NamespaceScope {
     nv_stx_types::NamespaceScope {
         tenant: nv_stx_types::id::TenantId::from_bytes([0x61; 16]).unwrap(),
         namespace: nv_stx_types::id::NamespaceId::from_bytes([0x81; 16]).unwrap(),
@@ -602,7 +637,7 @@ fn grant_scope() -> nv_stx_types::NamespaceScope {
 }
 
 /// The live view of an admitted instance and an Active namespace (`grant_scope`).
-fn admitted_live(scope: nv_stx_types::NamespaceScope) -> ProfileLive {
+pub(super) fn admitted_live(scope: nv_stx_types::NamespaceScope) -> ProfileLive {
     use nv_stx_types::context::StorageFormatVersion;
     use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration, ProfileVersion};
     use nv_stx_types::id::NamespaceProfileId;
@@ -762,11 +797,11 @@ fn l2b_a_refused_own_admission_mints_no_grant_concealed_and_an_admitted_one_mint
 // KMS 2e (ii-a2) piece 2b: the dispatch's principal (field 4) and idempotency binding (field 9), the T1 audit event
 // CP-019 commits in the version's transaction, and the AuditRef the 2xx carries.
 
-const PRINCIPAL: [u8; 16] = [0x5a; 16];
-const FP: [u8; 8] = [0xa1, 0xb2, 0xc3, 0xd4, 0x01, 0x02, 0x03, 0x04];
+pub(super) const PRINCIPAL: [u8; 16] = [0x5a; 16];
+pub(super) const FP: [u8; 8] = [0xa1, 0xb2, 0xc3, 0xd4, 0x01, 0x02, 0x03, 0x04];
 
 /// A profile update as CP-023 sends it: `[tenant, namespace]`, If-Match 1, explicit none, fields 4 and 9 filled.
-fn profile_request() -> DispatchRequest {
+pub(super) fn profile_request() -> DispatchRequest {
     use nv_stx_metadata::records::namespace_security_profile::{
         ENCRYPTION_KIND_NONE, EncryptionDefaultBody,
     };
@@ -797,7 +832,7 @@ fn profile_request() -> DispatchRequest {
 }
 
 /// The Principal `0x04` state generation the agent verified the session at (field 14).
-const PSG: u64 = 7;
+pub(super) const PSG: u64 = 7;
 
 /// ALLOW: a request with both fields is admitted with the principal and binding as sent. DENY: field 4 or 9 absent,
 /// a principal that is not a SEAM-02 `PrincipalContext`, a 7-byte fingerprint, a short or all-zero digest are each
@@ -1164,6 +1199,163 @@ fn kms2e_ii_a2_a_replay_answers_byte_identically_and_a_concurrent_loser_may_retr
     );
 }
 
+// =====================================================================================================================
+// S2.13 PR-3: storage failpoints over the SCC (the SEAM-17/19 owner's ruling of 13 November 2026)
+// =====================================================================================================================
+
+/// A hand-laid `FaultArm` (tag 7) holding only a 20-byte id, so a build without the decoder can be fed one.
+fn raw_fault_arm() -> Vec<u8> {
+    let mut p = vec![0x3a, 0x16, 0x0a, 0x14];
+    p.extend([0x5a; 20]);
+    p
+}
+
+/// The one `FaultResult` of an answer.
+fn fault_result(n: Next) -> scc::FaultResult {
+    match n {
+        Next::Answer(a) => match a.as_slice() {
+            [ScBody::FaultResult(r)] => r.clone(),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Condition 2: the capability is offered only by a dev-failpoints build (ALLOW there, DENY in a release build).
+#[test]
+fn hello_ack_offers_dev_faults_only_in_a_dev_failpoints_build() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = Session::new(&l, &h);
+    let Next::Answer(a) = s.on_packet(&packet(ScBody::Hello(Hello::current()))) else {
+        panic!("closed")
+    };
+    let [ScBody::HelloAck(ack)] = a.as_slice() else {
+        panic!("{a:?}")
+    };
+    let checked = check_hello_ack(&token(), Role::Storage, ack).unwrap();
+    assert_eq!(
+        scc::may_relay_dev_faults(&checked),
+        cfg!(feature = "dev-failpoints")
+    );
+}
+
+/// Condition 2 (the ruling's TEST on a release build): an unknown body on an open session, here a `FaultArm` that a
+/// build without dev-failpoints has no decoder for, is answered with a typed refusal (REFUSED, ERR_UNSUPPORTED, empty
+/// id), changes nothing, and the session continues; never a silent no-op, never a close. Both builds refuse a truly
+/// unknown tag the same way.
+#[test]
+fn an_unknown_body_gets_a_typed_refusal_and_the_session_continues() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    let mut unknown = vec![vec![0x7a, 0x02, 0x08, 0x01]];
+    if cfg!(not(feature = "dev-failpoints")) {
+        unknown.push(raw_fault_arm());
+        // a FaultDisarm with `all` set
+        unknown.push(vec![0x42, 0x02, 0x10, 0x01]);
+    }
+    for p in unknown {
+        let r = fault_result(s.on_packet(&p));
+        assert_eq!(r.state, scc::FaultState::Refused as i32, "{p:02x?}");
+        assert_eq!(r.error_code, "ERR_UNSUPPORTED");
+        assert!(r.id.is_empty() && r.hits == 0 && r.cleared == 0);
+    }
+    // the session is still open and still serves (PRESERVE)
+    let r = send(
+        &mut s,
+        RID,
+        HandlerRole::Metadata,
+        &cp023(),
+        &request(OP_PROFILE_UPDATE, RID),
+    );
+    assert_eq!(r.status, 200);
+    // before Hello an unknown body still closes the session unanswered
+    let mut fresh = Session::new(&l, &h);
+    assert!(matches!(fresh.on_packet(&raw_fault_arm()), Next::Close(_)));
+}
+
+/// A dev-failpoints build: the session arms, reports and disarms through the registry it holds.
+#[cfg(feature = "dev-failpoints")]
+mod dev_faults {
+    use super::*;
+    use crate::exec::failpoint::DevFaults;
+    use nv_stx_mgmt_api::scc::{FaultArm, FaultDisarm, FaultSelector, FaultState, fault_id};
+
+    fn arm(point: &str) -> FaultArm {
+        FaultArm {
+            id: fault_id([0x5A; 16], 9).to_vec(),
+            failpoint: point.to_owned(),
+            selector: Some(FaultSelector {
+                namespace_id: vec![0x4E; 16],
+                bucket_id: vec![0x42; 16],
+                key_prefix: b"fp-".to_vec(),
+            }),
+            max_hits: 5,
+            expires_ms: 60_000,
+            request_id: vec![0x61; 16],
+        }
+    }
+
+    fn disarm(id: Vec<u8>) -> FaultDisarm {
+        FaultDisarm {
+            id,
+            all: false,
+            request_id: vec![0x62; 16],
+        }
+    }
+
+    #[test]
+    fn a_fault_arm_arms_and_a_disarm_removes_it() {
+        let (l, h) = (launch(), Recorder::default());
+        let reg = Arc::new(DevFaults::default());
+        let mut s = opened(&l, &h).with_faults(Arc::clone(&reg));
+        let a = arm("io.w6.before_commit");
+        let r = fault_result(s.on_packet(&packet(ScBody::FaultArm(a.clone()))));
+        assert_eq!(
+            (r.state, r.id.clone()),
+            (FaultState::Armed as i32, a.id.clone())
+        );
+        assert_eq!(reg.live(std::time::Instant::now()), 1);
+        let r = fault_result(s.on_packet(&packet(ScBody::FaultDisarm(disarm(a.id.clone())))));
+        assert_eq!(r.state, FaultState::Disarmed as i32);
+        assert_eq!(reg.live(std::time::Instant::now()), 0);
+        assert_eq!(h.count(), 0, "no handler ran");
+    }
+
+    /// Condition 3: storage refuses a point it does not compile, whatever the agent sent; nothing is armed.
+    #[test]
+    fn a_fault_arm_for_a_point_storage_does_not_compile_is_refused() {
+        let (l, h) = (launch(), Recorder::default());
+        let reg = Arc::new(DevFaults::default());
+        let mut s = opened(&l, &h).with_faults(Arc::clone(&reg));
+        let r = fault_result(s.on_packet(&packet(ScBody::FaultArm(arm(
+            "mgt.journal.after_append_before_fsync",
+        )))));
+        assert_eq!(r.state, FaultState::Refused as i32);
+        assert_eq!(r.error_code, "ERR_UNSUPPORTED");
+        assert_eq!(reg.live(std::time::Instant::now()), 0);
+    }
+
+    /// The ruling's extra TEST: a disarm after a storage restart (a fresh process registry) is a no-op answering "not
+    /// armed".
+    #[test]
+    fn a_disarm_after_a_restart_answers_not_armed() {
+        let (l, h) = (launch(), Recorder::default());
+        let a = arm("io.w7.after_ack");
+        let before = Arc::new(DevFaults::default());
+        let mut s = opened(&l, &h).with_faults(Arc::clone(&before));
+        fault_result(s.on_packet(&packet(ScBody::FaultArm(a.clone()))));
+        // the restart: a new process, a new registry, a new session
+        let after = Arc::new(DevFaults::default());
+        let mut s = opened(&l, &h).with_faults(Arc::clone(&after));
+        let r = fault_result(s.on_packet(&packet(ScBody::FaultDisarm(disarm(a.id.clone())))));
+        assert_eq!(
+            (r.state, r.hits, r.id),
+            (FaultState::NotArmed as i32, 0, a.id)
+        );
+        assert_eq!(after.live(std::time::Instant::now()), 0);
+    }
+}
+
 /// (ruling C) CP-019's owner check refuses with one `AUZ_DENIED` whatever failed (not the root, a moved generation, a
 /// tenant or principal not Active, a row absent or undecodable): storage answers it as the concealed 403, never a 5xx,
 /// with no AuditRef; the success beside it still carries one.
@@ -1246,4 +1438,112 @@ fn s47_5_a_grant_builds_only_its_own_operations_scope() {
     .unwrap();
     assert_eq!(r.purpose(), ScopePurpose::RoleBindingAdmin);
     assert_eq!(r.binding_subject(), Some(&actor));
+}
+
+/// (S1.6 task 5) A fake read-only discovery: the records it was built with, or a failed pass; counts its passes.
+struct FakeDiscover {
+    pass: Option<Vec<nv_stx_encoded_store::pool::StorageDiscovery>>,
+    passes: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::pools::Discover for FakeDiscover {
+    fn discover(
+        &self,
+    ) -> Result<Vec<nv_stx_encoded_store::pool::StorageDiscovery>, nv_stx_errors::NvStxError> {
+        self.passes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.pass
+            .clone()
+            .ok_or_else(|| nv_stx_errors::NvStxError::builder(err::ERR_INTERNAL).build())
+    }
+}
+
+fn fake_discovery(mount: &str) -> nv_stx_encoded_store::pool::StorageDiscovery {
+    use nv_stx_encoded_store::pool::{
+        Attachment, DescriptorPresence, DeviceIdKind, DeviceIdentity, MediaClass, StorageDiscovery,
+    };
+    StorageDiscovery {
+        mount_ref: mount.to_owned(),
+        fs_uuid: None,
+        device: DeviceIdentity {
+            kind: DeviceIdKind::None,
+            id: Vec::new(),
+            serial: String::new(),
+        },
+        attachment: Attachment::Unknown,
+        size_bytes: 10,
+        free_bytes: 5,
+        media_class: MediaClass::Nvme,
+        descriptor: DescriptorPresence::None,
+        occupied: false,
+        qualification: Attachment::Unknown.discovery_qualification(),
+        excluded: None,
+    }
+}
+
+/// (S1.6 task 5) ALLOW: after Hello, a StorageDiscoveryQuery runs one read-only discovery pass and is answered by one
+/// report carrying its request_id and the pass's records, sorted; no dispatch handler runs. DENY: a query before
+/// Hello or with request_id 0 closes the session unanswered with no pass; a failed pass, or no discovery source, is an
+/// error report, never an empty list.
+#[test]
+fn the_discovery_query_is_answered_by_one_report() {
+    use nv_stx_mgmt_api::scc::StorageDiscoveryQuery;
+    let (l, h) = (launch(), Recorder::default());
+    let d = FakeDiscover {
+        pass: Some(vec![fake_discovery("/mnt/b"), fake_discovery("/mnt/a")]),
+        passes: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let query = |id| {
+        packet(ScBody::StorageDiscoveryQuery(StorageDiscoveryQuery {
+            request_id: id,
+        }))
+    };
+    let mut s = opened(&l, &h).with_discovery(Some(&d as &dyn crate::pools::Discover));
+    let Next::Answer(a) = s.on_packet(&query(7)) else {
+        panic!("closed")
+    };
+    let [ScBody::StorageDiscoveryReport(r)] = a.as_slice() else {
+        panic!("{a:?}")
+    };
+    assert_eq!(
+        (r.request_id, r.error.as_str(), r.truncated),
+        (7, "", false)
+    );
+    assert_eq!(
+        r.discoveries
+            .iter()
+            .map(|e| e.mount_ref.as_str())
+            .collect::<Vec<_>>(),
+        ["/mnt/a", "/mnt/b"]
+    );
+    assert_eq!(r.discoveries[0].attachment, "unknown");
+    assert_eq!(d.passes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(h.count(), 0);
+
+    // Deny: before Hello, or with request_id 0, the session closes and no pass runs
+    let mut s = Session::new(&l, &h).with_discovery(Some(&d as &dyn crate::pools::Discover));
+    assert!(matches!(s.on_packet(&query(7)), Next::Close(_)));
+    let mut s = opened(&l, &h).with_discovery(Some(&d as &dyn crate::pools::Discover));
+    assert!(matches!(s.on_packet(&query(0)), Next::Close(_)));
+    assert_eq!(d.passes.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // a failed pass and a missing source answer error reports
+    let failing = FakeDiscover {
+        pass: None,
+        passes: std::sync::atomic::AtomicUsize::new(0),
+    };
+    for mut s in [
+        opened(&l, &h).with_discovery(Some(&failing as &dyn crate::pools::Discover)),
+        opened(&l, &h),
+    ] {
+        let Next::Answer(a) = s.on_packet(&query(8)) else {
+            panic!("closed")
+        };
+        let [ScBody::StorageDiscoveryReport(r)] = a.as_slice() else {
+            panic!("{a:?}")
+        };
+        assert_eq!(r.request_id, 8);
+        assert!(!r.error.is_empty() && r.discoveries.is_empty());
+    }
+    assert_eq!(failing.passes.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

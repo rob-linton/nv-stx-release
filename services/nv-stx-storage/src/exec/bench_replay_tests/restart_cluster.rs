@@ -389,6 +389,40 @@ fn s623_a_crashed_node_restarts_replays_its_acked_writes_and_never_overwrites_a_
     assert_eq!(mem.rows_of::<ObjectVersion>().len(), 2);
 }
 
+/// q143 = B (h), the replay half: a carrier whose OBJECT_META recorded no whole SHA-256 (v9, its flag clear: a CRC-32C
+/// PUT past the bound) survives the crash as v9 bytes, decodes with no digest and is replayed through the real
+/// publication with field 21 EMPTY, never 32 zero bytes (so a whole GET of it makes no digest comparison, which the
+/// object-io test `q143_a_crc_body_past_the_bound_has_no_whole_sha_and_an_empty_field_21` serves through the real GET
+/// engine). PRESERVE: a carrier with its digest replays it into field 21 unchanged.
+#[test]
+fn q143_h_a_replayed_carrier_without_a_digest_publishes_an_empty_field_21() {
+    let mem = Mem::default();
+    let (mut none, r1) = meta(BUCKET, b"k1", 1, 100);
+    none.sha256 = None;
+    let bytes = none.encode().unwrap();
+    assert_eq!(bytes[8..10], [9, 0], "the writer emits v9");
+    let none = ObjectMetaV1::decode(&bytes).unwrap();
+    assert_eq!(none.sha256, None);
+    let with = meta(BUCKET, b"k2", 2, 110);
+    let x = Proc::new(&mem);
+    let r = replay(&x, &live(), vec![(none, r1), with], 40);
+    assert_eq!((r.published, r.refused), (2, 0));
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    let version = |key: &[u8]| {
+        get(
+            &mem,
+            &reader.ctx,
+            tid(BUCKET),
+            &ObjectKey::from_wire_bytes(key).unwrap(),
+        )
+        .unwrap()
+    };
+    let v1 = version(b"k1");
+    assert!(v1.payload_sha256.is_empty(), "field 21 absent, never zeros");
+    assert_eq!(v1.payload_digest(), None);
+    assert_eq!(version(b"k2").payload_sha256, vec![2u8; 32]);
+}
+
 /// S6.23 DENY (the restart settle must keep what the replay left unpublished): X answered k1 and crashed. Its first
 /// restart cannot publish k1 (its bucket is not in the start's live view, `refused`), so the write waits for a later
 /// start. The replay counts it refused, never published, keeps its segments off the floor and names its bucket; the
@@ -735,6 +769,7 @@ fn x_deletes(
                 &sealer,
                 [0x5A; 16],
                 &DeleteRequest {
+                    bypass_governance: false,
                     ctx,
                     bucket,
                     key: &key,
@@ -787,7 +822,7 @@ fn x_deletes(
 /// withdrew it.
 #[test]
 fn s623_m4_an_own_delete_after_a_kept_refused_write_stays_deleted_across_the_restart() {
-    use crate::exec::serve::kept_bucket_gate;
+    use crate::exec::serve::{kept_bucket_gate, kept_versioning_gate};
     for older in [false, true] {
         let mem = Mem::default();
         let scope = live().scope;
@@ -813,6 +848,11 @@ fn s623_m4_an_own_delete_after_a_kept_refused_write_stays_deleted_across_the_res
         let held = start_window(&map, &locked, scope);
         // (checked last, after the restart's outcome) a DeleteBucket of BUCKET now
         let delete_bucket = kept_bucket_gate(&locked.given_up, tid(BUCKET));
+        // S6.25 slice 1 (review M1) DENY: a PutBucketVersioning while W is kept is refused uncommitted (retryable), so
+        // no later PUT can be published past W under versioning and W's replay never calls it Superseded
+        let e = kept_versioning_gate(&locked.given_up, tid(BUCKET)).unwrap_err();
+        assert_eq!(e.code(), nv_stx_errors::md::MD_CONFLICT, "older {older}");
+        assert_eq!(e.effect(), nv_stx_errors::Effect::None, "older {older}");
         // the lock holder's DELETE of k1 on X, answered
         let listed = x_deletes(&mem, &locked.given_up, &reader.ctx, b"k1", head);
         assert_eq!(read_back(&mem, &reader, b"k1"), None, "older {older}");
@@ -845,6 +885,8 @@ fn s623_m4_an_own_delete_after_a_kept_refused_write_stays_deleted_across_the_res
             "older {older}: a DeleteBucket while W was kept would have dropped it"
         );
         assert!(kept_bucket_gate(&locked.given_up, tid(BUCKET)).is_ok());
+        // S6.25 slice 1 ALLOW: nothing kept any more, so the versioning change may commit
+        assert!(kept_versioning_gate(&locked.given_up, tid(BUCKET)).is_ok());
     }
 }
 

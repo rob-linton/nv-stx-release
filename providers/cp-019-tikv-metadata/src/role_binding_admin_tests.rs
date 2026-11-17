@@ -118,6 +118,7 @@ fn member_updates(mem: &Mem) -> Result<ProfileUpdated, MdError> {
         &scope,
         u64::try_from(current).unwrap(),
         selected(),
+        crate::namespace_profile::ProtectionRequest::Keep,
         &id,
         audit_of,
     ))
@@ -323,6 +324,56 @@ fn s47_5_the_bound_counts_every_row_revoked_included() {
         nv_stx_errors::md::MD_BOUND_EXCEEDED
     );
     assert_eq!(mem.snapshot(), before);
+}
+
+/// SEAM-14 INV-AUZ-47 (S4.7, CT-AUZ-44's binding half): storage and key administrators are separate roles, so the
+/// catalogue's `never_combined_with` holds per subject and namespace.
+/// - DENY (`AUZ_DENIED`, nothing written): a subject holding an Active `namespace.admin` is refused
+///   `namespace.key-admin`, and one holding `namespace.key-admin` is refused `namespace.admin`.
+/// - ALLOW: another subject gets the asked role beside it; the same subject gets it once the held binding is Revoked;
+///   the held role again is no combination.
+#[test]
+fn s47_inv_auz_47_a_subject_never_holds_admin_and_key_admin_together() {
+    const THIRD: [u8; 16] = [0x5C; 16];
+    let held_row = |held: [u8; 16], state: RoleBindingState| {
+        let mut b = binding(0, Subject::PrincipalId(OTHER.to_vec()), held, A);
+        b.binding_id = [0xC1; 16].to_vec();
+        b.state = state as i32;
+        if state == RoleBindingState::Revoked {
+            b.generation = 2;
+        }
+        b
+    };
+    for (held, asked) in [
+        (ROLE_NAMESPACE_ADMIN, ROLE_NAMESPACE_KEY_ADMIN),
+        (ROLE_NAMESPACE_KEY_ADMIN, ROLE_NAMESPACE_ADMIN),
+    ] {
+        // DENY: the subject already holds the role `asked` is never combined with
+        let mem = with_member();
+        plant_binding(&mem, A, &held_row(held, RoleBindingState::Active));
+        let before = mem.snapshot();
+        assert_eq!(
+            code(create(&mem, OTHER, asked)),
+            nv_stx_errors::auz::AUZ_DENIED,
+            "{asked:?} beside an Active {held:?}"
+        );
+        assert_eq!(mem.snapshot(), before, "nothing written");
+        // ALLOW: another subject of the tenant gets it beside the first subject's binding
+        principal_row(&mem, Some(TENANT), THIRD, PRINCIPAL_ACTIVE, GEN);
+        let w = create(&mem, THIRD, asked).unwrap();
+        assert_eq!(
+            stored_binding(&mem, w.binding).unwrap().role_id,
+            asked.to_vec()
+        );
+        // ALLOW: the held binding Revoked, the subject gets it
+        let mem = with_member();
+        plant_binding(&mem, A, &held_row(held, RoleBindingState::Revoked));
+        create(&mem, OTHER, asked).unwrap();
+        // ALLOW: the held role again is not a combination
+        let mem = with_member();
+        plant_binding(&mem, A, &held_row(held, RoleBindingState::Active));
+        create(&mem, OTHER, held).unwrap();
+    }
 }
 
 #[test]

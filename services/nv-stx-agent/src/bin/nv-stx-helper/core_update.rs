@@ -14,6 +14,12 @@
 //!    run per upgrade: the stand-in for the owed done ring, so a re-delivered request never reinstalls), and binds its
 //!    manifest to its artifact digest ([`PinnedCoreManifest`]): the agent verified the artifact, and the manifest bytes
 //!    must hash to that digest;
+//!    It then re-verifies its authority in the agent's host journal, read whole and read-only (S2.3, WP-D1-03 tasks 3
+//!    and 5; SEAM-19 §3.18 "U re-verifies digest + epoch"; INV-DEP-13): the persisted development epoch must equal
+//!    `expected_development_epoch` (else `DEP_MODE_EPOCH_STALE`: a development core is never installed after the
+//!    mode changed), and the frame at `journal_seq` must be the `0x8041` `started` record of this `upgrade_id`, for
+//!    this artifact, at that epoch (else `DEP_HELPER_REFUSED`). A journal that cannot be read refuses; nothing
+//!    is installed on doubt;
 //! 3. reads the `.deb` once, bounded by the manifest's size, from the agent's staged tree
 //!    `/var/lib/nv-stx/packages/staged/<artifact>/<payload path>`, under the same open rules;
 //! 4. checks those bytes ([`PinnedCoreManifest::check`], SEAM-19 §3.16) and records `accepted` (`0x8042`);
@@ -22,16 +28,15 @@
 //!    reads; records `installing` (the unsafe boundary, durable before the package manager starts);
 //! 6. runs `/usr/bin/dpkg --install <that file>` (no `--force-*`, a fixed environment, stdin `/dev/null`), then
 //!    removes the file whatever the result; records `installed` and `restart_requested`;
-//! 7. runs `/usr/bin/systemctl restart nv-stx-agent.service`. The new agent proves the loaded digest (§3.18).
+//! 7. runs `/usr/bin/systemctl daemon-reload` (the new core's unit files take effect), then
+//!    `/usr/bin/systemctl restart nv-stx-agent.service`. The new agent proves the loaded digest (§3.18).
 //!
 //! Every refusal before step 6 leaves the installed core untouched: `dpkg` is not run. A refusal after the request
 //! parsed is recorded as `failed` with its `DEP_*` code, and the exit status is typed: 78 refused (never restarted), 70
 //! transient.
 //! There is no flag: the argv is exactly `core-update --queue /run/nv-stx/updater/queue` (`main.rs`).
 //!
-//! Owed (not in this step): the §3.6 results file and done ring, and the re-check that `journal_seq` names a `0x8041`
-//! record authorizing this install at the expected epoch (SEAM-19 §3.18 "U re-verifies digest + epoch"; the digest
-//! half is step 2 here).
+//! Owed (not in this step): the §3.6 results file and done ring, and the `dep.updater.*` failpoints (§3.18.3 U5).
 
 use std::fs::File;
 use std::io::Write;
@@ -41,10 +46,12 @@ use std::time::Duration;
 
 use nv_stx_config::core_update::{CoreUpdateRequest, MAX_REQUEST_BYTES};
 use nv_stx_config::updater_journal::{JOURNAL_DIR, Step, UpdaterProgress, UpdaterStepRecord};
+use nv_stx_config::upgrade_record::{CoreUpgradeRecord, StateCode};
 use nv_stx_journal::updater::{ReadError, append_step, read_progress};
 use nv_stx_package::core_deb::{CheckedCoreDeb, PinnedCoreManifest};
 use nv_stx_package::digest::hex;
 use nv_stx_package::{ArtifactDigest, Rejection, sha256};
+use nv_stx_types::generation::DevelopmentEpoch;
 use nv_stx_types::id::OperationId;
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, fchmod, mkdirat, openat, unlinkat};
 use rustix::io::Errno;
@@ -74,6 +81,8 @@ const DPKG_TIMEOUT: Duration = Duration::from_secs(180);
 const RESTART_TIMEOUT: Duration = Duration::from_secs(90);
 
 const HELPER_REFUSED: &str = "DEP_HELPER_REFUSED";
+/// The persisted development epoch is not the request's (SEAM-19 INV-DEP-13).
+const MODE_EPOCH_STALE: &str = "DEP_MODE_EPOCH_STALE";
 const INSTALL_INCOMPLETE: &str = "DEP_INSTALL_INCOMPLETE";
 const ACTIVATION_UNCERTAIN: &str = "DEP_ACTIVATION_UNCERTAIN";
 /// A request naming a retired verb (`launch_debugger`, operator ruling q78): unsupported, never the shape refusal.
@@ -154,8 +163,68 @@ pub(crate) trait Ports {
     fn remove_install_file(&mut self, file: &InstallFile);
     /// `dpkg --install` of the file.
     fn dpkg_install(&mut self, file: &InstallFile) -> Result<ChildStatus, Refusal>;
+    /// What the agent's host journal says about a request: its persisted development epoch and the frame at
+    /// `journal_seq` if that frame is a `0x8041` record.
+    fn authority(&mut self, journal_seq: u64) -> Result<Authority, Refusal>;
+    /// `systemctl daemon-reload`.
+    fn daemon_reload(&mut self) -> Result<ChildStatus, Refusal>;
     /// `systemctl restart nv-stx-agent.service`.
     fn restart_agent(&mut self) -> Result<ChildStatus, Refusal>;
+}
+
+/// The host journal's word on one request ([`Ports::authority`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Authority {
+    /// The persisted development epoch (SEAM-19 §3.21 floor reading of `0x8050`).
+    pub(crate) epoch: DevelopmentEpoch,
+    /// The `0x8041` record committed at the request's `journal_seq`, if that frame is one.
+    pub(crate) at_seq: Option<CoreUpgradeRecord>,
+}
+
+/// The request is still authorized (module doc, step 2): the persisted epoch is the request's, and the frame at
+/// `journal_seq` is this upgrade's `started` record for this artifact at that epoch.
+pub(crate) fn check_authority(req: &CoreUpdateRequest, a: &Authority) -> Result<(), Refusal> {
+    // SEAM-19 INV-DEP-13: a request of another development epoch never installs, whatever it carries
+    if a.epoch != req.expected_development_epoch {
+        return Err(Refusal::refused(
+            MODE_EPOCH_STALE,
+            format!(
+                "expected_development_epoch {} is not the persisted epoch {}",
+                req.expected_development_epoch.get(),
+                a.epoch.get()
+            ),
+        ));
+    }
+    let Some(r) = &a.at_seq else {
+        return Err(Refusal::refused(
+            HELPER_REFUSED,
+            format!(
+                "journal_seq {} names no 0x8041 core-upgrade record",
+                req.journal_seq
+            ),
+        ));
+    };
+    let mismatch = if r.upgrade_id != req.upgrade_id {
+        Some("another upgrade")
+    } else if r.state != StateCode::Started {
+        Some("a record that is not `started`")
+    } else if r.to_digest != req.artifact.0 {
+        Some("another artifact")
+    } else if r.expected_development_epoch.get() != req.expected_development_epoch.get() {
+        Some("another development epoch")
+    } else {
+        None
+    };
+    match mismatch {
+        None => Ok(()),
+        Some(what) => Err(Refusal::refused(
+            HELPER_REFUSED,
+            format!(
+                "journal_seq {} names {what}: it does not authorize upgrade {}",
+                req.journal_seq, req.upgrade_id
+            ),
+        )),
+    }
 }
 
 /// One request file: its name and, if it met every rule, its bytes.
@@ -237,6 +306,9 @@ fn install(
     rec: &dyn Fn(Step, Option<&str>) -> UpdaterStepRecord,
 ) -> Result<(), Refusal> {
     let pinned = PinnedCoreManifest::open(&req.manifest, &req.artifact)?;
+    // S2.3 task 5, the root side: the epoch and the authorizing record are re-read here, after the agent's checks
+    let authority = p.authority(req.journal_seq)?;
+    check_authority(req, &authority)?;
     let (path, size) = pinned.payload()?;
     let deb = p.read_staged(&req.artifact, path, size)?;
     // XO ruling (ii) condition 2: the bytes checked here are the bytes written below; nothing is read again
@@ -265,6 +337,16 @@ fn install(
     }
     p.append_step(node, &rec(Step::Installed, None))?;
     p.append_step(node, &rec(Step::RestartRequested, None))?;
+    // the new core's unit files take effect before the restart (S2.3 gap G4)
+    match p.daemon_reload()? {
+        ChildStatus::Exited(0) => {}
+        other => {
+            return Err(Refusal::transient(
+                ACTIVATION_UNCERTAIN,
+                format!("systemctl daemon-reload ended {other:?}"),
+            ));
+        }
+    }
     match p.restart_agent()? {
         ChildStatus::Exited(0) => Ok(()),
         other => Err(Refusal::transient(
@@ -304,6 +386,8 @@ pub(crate) struct SystemPorts {
     install_dir: Option<OwnedFd>,
     /// Whether the journal, `dpkg` and `systemctl` are the real ones (off in the filesystem tests).
     live: bool,
+    /// The host journal's answer when not `live` (a filesystem test sets it; `None` refuses).
+    stub_authority: Option<Authority>,
 }
 
 impl SystemPorts {
@@ -324,6 +408,7 @@ impl SystemPorts {
             agent,
             install_dir: None,
             live: true,
+            stub_authority: None,
         })
     }
 
@@ -338,7 +423,15 @@ impl SystemPorts {
             agent: Ok(owners.agent),
             install_dir: None,
             live: false,
+            stub_authority: None,
         }
+    }
+
+    /// The host journal's answer this test's runs read (the journal itself is not touched when not `live`).
+    #[cfg(test)]
+    pub(crate) fn with_authority(mut self, a: Authority) -> Self {
+        self.stub_authority = Some(a);
+        self
     }
 }
 
@@ -673,6 +766,36 @@ impl Ports for SystemPorts {
             INSTALL_INCOMPLETE,
             "dpkg",
             run_bounded_env(&[DPKG, "--install", path], &CHILD_ENV, DPKG_TIMEOUT),
+        )
+    }
+
+    fn authority(&mut self, journal_seq: u64) -> Result<Authority, Refusal> {
+        if !self.live {
+            return self.stub_authority.clone().ok_or_else(|| {
+                Refusal::refused(HELPER_REFUSED, "no host journal answer in this test")
+            });
+        }
+        let from_queue = |r: crate::queue::Refusal| Refusal {
+            code: HELPER_REFUSED,
+            transient: r.transient,
+            detail: format!("host journal: {}", r.detail),
+        };
+        let journal = crate::unit_control::read_host_journal_beneath(&self.root, &self.root_path)
+            .map_err(from_queue)?;
+        Ok(Authority {
+            epoch: journal.epoch().map_err(from_queue)?,
+            at_seq: journal.core_upgrade_at(journal_seq).map_err(from_queue)?,
+        })
+    }
+
+    fn daemon_reload(&mut self) -> Result<ChildStatus, Refusal> {
+        if !self.live {
+            return Ok(ChildStatus::Exited(0));
+        }
+        child(
+            ACTIVATION_UNCERTAIN,
+            "systemctl",
+            run_bounded_env(&[SYSTEMCTL, "daemon-reload"], &CHILD_ENV, RESTART_TIMEOUT),
         )
     }
 

@@ -13,13 +13,20 @@ blocks separated by a blank line.
 Each block names its check (`op`):
 - `packet`: `nv_stx_mgmt_api::scc::decode_packet`. `ok` cases must decode to the value the Rust test builds and
   re-encode byte for byte; `reject` cases must be refused by the decoder.
+- `fault_packet` (S2.13 PR-3): a `FaultArm` or `FaultDisarm` packet. A build with nv-stx-mgmt-api's `dev-failpoints`
+  feature decodes it as `packet`/`ok`; a build without it has no decoder for tags 7 and 8 and refuses it as an empty
+  envelope.
 - `hello_ack`: a packet that decodes to a `HelloAck`, then `check_hello_ack` with the expected token TOKEN below and
   the expected role KMS. `ok` cases pass; `reject` cases break one rule each (`why` names it) and are refused.
+- `ns_report`: a packet that decodes to a `NamespaceMetricsReport`, taken as part 0 of a fetch under request ID RID by
+  `nv_stx_mgmt_api::scc::NsMetricsAssembler`. `ok` cases give the snapshot the Rust test builds; `reject` cases are
+  refused (an unknown metric name, label key or value, a namespace that is not canonical, or a left-out count).
 
 The 64 KiB per-packet bound is exercised in the Rust tests (an oversize case would make this file 64 KiB larger).
 All token and digest bytes are obviously fake fixed patterns, never secrets.
 """
 import os
+import struct
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -113,6 +120,101 @@ def product_dispatch_result(part=0, last=True, fragment=b"\x08\xc8\x01", rid=RID
     return f_msg(6, f_bytes(1, rid) + f_varint(2, part) + f_varint(3, 1 if last else 0) + f_bytes(4, fragment))
 
 
+# S4.22 slice 1b (ruling R9): the namespace metrics pull, tags 12/13. A family is SEAM-18's telemetry-channel shape
+# (schemas/telemetry/telemetry-export.v1.proto: FamilyValue { name = 1, samples = 2 }, SampleValue { labels = 1,
+# histogram = 7 }, LabelPair { key = 1, value = 2 }, HistogramValue { buckets = 1 (packed), sum = 2 (double) }).
+NS_A = b"ns_" + b"0" * 25 + b"1"       # NamespaceId 1 in its canonical text: "ns_" and 26 base32 digits (SEAM-02)
+DURATION = b"nvstx_s3_request_duration_seconds"
+BUCKETS = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0]   # latency_v1: 19 bounds, the last +Inf
+EPOCH = 0x0123456789ABCDEF
+
+
+def f_packed(field, values):
+    """A proto3 repeated scalar: packed (one length-delimited field of varints), omitted when empty."""
+    body = b"".join(varint(v) for v in values)
+    return b"" if not body else key(field, 2) + varint(len(body)) + body
+
+
+def f_double(field, x):
+    """A proto3 `double`: fixed64 little endian, omitted when 0.0."""
+    return b"" if x == 0.0 else key(field, 1) + struct.pack("<d", x)
+
+
+def hist_sample(labels=((b"op", b"GetObject"), (b"outcome", b"ok")), buckets=BUCKETS, total=0.375, value=None):
+    lab = b"".join(f_msg(1, f_bytes(1, k) + f_bytes(2, v)) for k, v in labels)
+    v = f_msg(7, f_packed(1, buckets) + f_double(2, total)) if value is None else value
+    return lab + v
+
+
+def family_value(name=DURATION, samples=None):
+    s = [hist_sample()] if samples is None else samples
+    return f_bytes(1, name) + b"".join(f_msg(2, x) for x in s)
+
+
+def ns_family(ns=NS_A, fam=None):
+    return f_bytes(1, ns) + f_msg(2, family_value() if fam is None else fam)
+
+
+def ns_query(part=0, snapshot=0, rid=RID):
+    return f_msg(12, f_bytes(1, rid) + f_varint(2, part) + f_varint(3, snapshot))
+
+
+def ns_report(snapshot=7, part=0, last=False, total=1, epoch=EPOCH, dropped=0, families=None, rid=RID,
+              left_fam=0, left_samples=0, unrecorded=0):
+    # families_left_out (9) and samples_left_out (10) are omitted at 0 (ruling R22), and unrecorded (11) too (XO ruling,
+    # #2692 M2), so the earlier cases' bytes hold
+    fams = [ns_family()] if families is None else families
+    return f_msg(13, f_bytes(1, rid) + f_varint(2, snapshot) + f_varint(3, part) + f_varint(4, 1 if last else 0)
+                 + f_varint(5, total) + f_varint(6, epoch) + f_varint(7, dropped) + b"".join(f_msg(8, f) for f in fams)
+                 + f_varint(9, left_fam) + f_varint(10, left_samples) + f_varint(11, unrecorded))
+
+
+FID =bytes([0x5A] * 16) + (7).to_bytes(4, "big")  # fault id: development session 0x5A.. and console seq 7
+FRID = bytes(range(0x61, 0x71))        # the nvcc/1 request_id a fault message names: 0x61..0x70
+NS = bytes([0x4E] * 16)                # selector namespace_id (fake fixed pattern)
+BKT = bytes([0x42] * 16)               # selector bucket_id (fake fixed pattern)
+
+
+def fault_selector(ns=NS, bucket=BKT, prefix=b"fp-"):
+    return f_bytes(1, ns) + f_bytes(2, bucket) + f_bytes(3, prefix)
+
+
+def fault_arm(fid=FID, failpoint=b"io.w6.before_commit", sel=None, max_hits=3, expires_ms=60000, rid=FRID):
+    s = fault_selector() if sel is None else sel
+    return f_msg(7, f_bytes(1, fid) + f_bytes(2, failpoint) + f_msg(3, s) + f_varint(4, max_hits)
+                 + f_varint(5, expires_ms) + f_bytes(6, rid))
+
+
+def fault_disarm(fid=FID, every=False, rid=FRID):
+    return f_msg(8, f_bytes(1, fid) + f_varint(2, 1 if every else 0) + f_bytes(3, rid))
+
+
+def fault_result(fid=FID, state=1, hits=0, code=b"", cleared=0):
+    return f_msg(9, f_bytes(1, fid) + f_varint(2, state) + f_varint(3, hits) + f_bytes(4, code) + f_varint(5, cleared))
+
+
+def storage_discovery_query(rid=7):
+    return f_msg(10, f_varint(1, rid))
+
+
+def storage_discovery_entry():
+    """One StorageDiscoveryEntry, fields 1..15 in tag order (an empty `excluded` is omitted)."""
+    return (f_bytes(1, b"/mnt/kingston1tb") + f_bytes(2, b"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0")
+            + f_bytes(3, b"udev") + f_bytes(4, b"nguid") + f_bytes(5, b"00112233445566778899aabbccddeeff")
+            + f_bytes(6, b"S6XNNS0T123456") + f_bytes(7, b"host-exported") + f_bytes(8, b"rdma")
+            + f_varint(9, 1000204886016) + f_varint(10, 999000000000) + f_bytes(11, b"nvme")
+            + f_bytes(12, b"ours") + f_varint(13, 1) + f_bytes(14, b"development-only") + f_bytes(15, b""))
+
+
+def storage_discovery_report(rid=7):
+    return f_msg(11, f_msg(1, storage_discovery_entry()) + f_varint(2, 1) + f_varint(3, 1800000000123)
+                 + f_varint(4, rid))
+
+
+def storage_discovery_error(rid=7):
+    return f_msg(11, f_varint(4, rid) + f_bytes(5, b"ERR_DEPENDENCY_UNAVAILABLE"))
+
+
 CASES = [
     # name, op, expect, why, bytes
     ("hello-v1-0", "packet", "ok", "Hello protocol 1.0 (minor 0 omitted)", hello()),
@@ -133,8 +235,24 @@ CASES = [
      product_dispatch(origin=b"-")),
     ("product-dispatch-result", "packet", "ok", "ProductDispatchResult part 1, last, a status-200 fragment",
      product_dispatch_result(part=1)),
+    ("storage-discovery-query", "packet", "ok", "StorageDiscoveryQuery request_id 7 (tag 10)",
+     storage_discovery_query()),
+    ("storage-discovery-report", "packet", "ok",
+     "StorageDiscoveryReport (tag 11): one host-exported rdma entry, occupied, truncated, request_id 7",
+     storage_discovery_report()),
+    ("storage-discovery-error", "packet", "ok",
+     "StorageDiscoveryReport carrying only request_id 7 and error ERR_DEPENDENCY_UNAVAILABLE",
+     storage_discovery_error()),
+    ("ns-metrics-query", "packet", "ok", "NamespaceMetricsQuery part 0, snapshot 0 (both omitted)", ns_query()),
+    ("ns-metrics-query-part-2", "packet", "ok", "NamespaceMetricsQuery part 2 of snapshot 7",
+     ns_query(part=2, snapshot=7)),
+    ("ns-metrics-report", "packet", "ok",
+     "NamespaceMetricsReport snapshot 7 part 0, not last, one histogram family of namespace 1, epoch 0x0123456789abcdef",
+     ns_report()),
+    ("ns-metrics-report-last", "packet", "ok", "NamespaceMetricsReport part 1, last, no family, 5 points dropped",
+     ns_report(part=1, last=True, dropped=5, families=[])),
     ("packet-empty", "packet", "reject", "zero bytes: no body", b""),
-    ("packet-unknown-tag", "packet", "reject", "only tag 7, unknown to this version: no body", f_msg(7, b"\x08\x01")),
+    ("packet-unknown-tag", "packet", "reject", "only tag 15, unknown to this version: no body", f_msg(15, b"\x08\x01")),
     ("packet-truncated", "packet", "reject", "Hello's length prefix 5 with 2 bytes left",
      key(1, 2) + varint(5) + b"\x08\x01"),
     ("packet-wrong-wire-type", "packet", "reject", "tag 1 with the varint wire type", key(1, 0) + varint(1)),
@@ -163,6 +281,40 @@ CASES = [
     ("ack-33-caps", "hello_ack", "reject", "33 capabilities", hello_ack(caps=tuple(b"c%d" % i for i in range(33)))),
     ("ack-not-utf8-release", "hello_ack", "reject", "release_version not UTF-8 (string field)",
      hello_ack(release=b"\xff\xfe")),
+    # S2.13 PR-3: the storage failpoint messages (tags 7-9)
+    ("fault-arm", "fault_packet", "ok",
+     "FaultArm io.w6.before_commit, selector ns/bucket/fp-, max_hits 3, expires 60000 ms", fault_arm()),
+    ("fault-arm-w7", "fault_packet", "ok", "FaultArm io.w7.after_ack, prefix a/b/, max_hits 1",
+     fault_arm(failpoint=b"io.w7.after_ack", sel=fault_selector(prefix=b"a/b/"), max_hits=1, expires_ms=1)),
+    ("fault-disarm", "fault_packet", "ok", "FaultDisarm of one id (all false, omitted)", fault_disarm()),
+    ("fault-disarm-all", "fault_packet", "ok", "FaultDisarm all, no id, no request_id",
+     fault_disarm(fid=b"", every=True, rid=b"")),
+    ("fault-result-armed", "packet", "ok", "FaultResult ARMED, 0 hits (omitted)", fault_result()),
+    ("fault-result-disarmed", "packet", "ok", "FaultResult DISARMED with 2 hits", fault_result(state=2, hits=2)),
+    ("fault-result-not-armed", "packet", "ok", "FaultResult NOT_ARMED (a disarm after a restart)",
+     fault_result(state=4)),
+    ("fault-result-refused-unknown", "packet", "ok",
+     "FaultResult REFUSED ERR_UNSUPPORTED with an empty id: the typed refusal of an unknown body",
+     fault_result(fid=b"", state=5, code=b"ERR_UNSUPPORTED")),
+    ("fault-result-cleared", "packet", "ok", "FaultResult DISARMED for FaultDisarm all, 3 cleared",
+     fault_result(fid=b"", state=2, cleared=3)),
+    ("ns-report-one-part", "ns_report", "ok", "a last part 0: namespace 1's one histogram family, count 3",
+     ns_report(last=True)),
+    ("ns-report-unknown-name", "ns_report", "reject", "a family named nvstx_not_registered",
+     ns_report(last=True, families=[ns_family(fam=family_value(name=b"nvstx_not_registered"))])),
+    ("ns-report-undeclared-key", "ns_report", "reject", "a sample label key bucket the row does not declare",
+     ns_report(last=True, families=[ns_family(fam=family_value(samples=[
+         hist_sample(labels=((b"op", b"GetObject"), (b"bucket", b"b")))]))])),
+    ("ns-report-unknown-value-tag", "ns_report", "reject", "a sample whose only value is field 9, unknown: no value",
+     ns_report(last=True, families=[ns_family(fam=family_value(samples=[
+         hist_sample(value=key(9, 0) + varint(1))]))])),
+    ("ns-report-not-canonical-ns", "ns_report", "reject", "the namespace in upper case, not its canonical text",
+     ns_report(last=True, families=[ns_family(ns=NS_A.upper())])),
+    ("ns-report-left-out", "ns_report", "reject", "a last part 0 with families_left_out 1: the snapshot was cut",
+     ns_report(last=True, left_fam=1)),
+    ("ns-report-unrecorded", "ns_report", "ok",
+     "a last part 0 with unrecorded 2: the lb recorder held its namespace limit",
+     ns_report(last=True, unrecorded=2)),
 ]
 
 

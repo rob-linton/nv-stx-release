@@ -17,7 +17,9 @@
 use std::sync::atomic::AtomicU64;
 
 use super::*;
-use crate::namespace_profile::{ProfileIdempotency, ProfileUpdated, update_namespace_profile};
+use crate::namespace_profile::{
+    ProfileIdempotency, ProfileUpdated, ProtectionRequest, update_namespace_profile,
+};
 use nv_stx_metadata::authority::{
     IdempotencyRecordKey, NamespaceSecurityProfileKey, OutboxEventDraft, OutboxEventKey,
     PrincipalKey, TenantRecordKey,
@@ -36,6 +38,7 @@ use nv_stx_metadata::records::tenant_record::{
     TENANT_ACTIVE, TENANT_DELETED, TENANT_SUSPENDED, TenantRecord,
 };
 use nv_stx_types::id::{OutboxEventId, PrincipalId};
+use nv_stx_types::profile::{MetadataValueProtection, TrustClass};
 
 fn selected() -> EncryptionDefaultBody {
     let pr = |id: &str| {
@@ -65,7 +68,7 @@ fn selected() -> EncryptionDefaultBody {
 }
 
 /// The dispatch's principal (field 4).
-fn actor() -> PrincipalId {
+pub(super) fn actor() -> PrincipalId {
     PrincipalId::from_bytes([0x5A; 16]).unwrap()
 }
 
@@ -81,7 +84,7 @@ fn grant_scope(ns: u8) -> MetadataScope {
 }
 
 /// The binding of key fingerprint `fp` with digest byte `d`, for a session verified at [`GEN`].
-fn idem(fp: u64, d: u8) -> ProfileIdempotency {
+pub(super) fn idem(fp: u64, d: u8) -> ProfileIdempotency {
     ProfileIdempotency {
         actor: actor(),
         key_fingerprint: fp.to_be_bytes(),
@@ -93,9 +96,9 @@ fn idem(fp: u64, d: u8) -> ProfileIdempotency {
 }
 
 /// The actor's Principal `0x04` state generation its session was verified at.
-const GEN: u64 = 3;
+pub(super) const GEN: u64 = 3;
 /// The scopes' tenant.
-const TENANT: [u8; 16] = [1; 16];
+pub(super) const TENANT: [u8; 16] = [1; 16];
 
 /// Stores `record` at `key` as CP-019 stores an administrative row: the value header owned by `owner` (the tenant, or
 /// zero for a system row; no namespace), read back through CP-019's own decoder.
@@ -143,12 +146,13 @@ fn tenant_key(tenant: [u8; 16]) -> Vec<u8> {
 }
 
 /// `tenant`'s TenantRecord `0x01`: root `root`, in `state`.
-fn tenant_row(mem: &Mem, tenant: [u8; 16], root: [u8; 16], state: u32) {
+pub(super) fn tenant_row(mem: &Mem, tenant: [u8; 16], root: [u8; 16], state: u32) {
     let record = TenantRecord {
         tenant_id: tenant.to_vec(),
         root_principal: root.to_vec(),
         state,
         state_generation: 4,
+        name: "acme".into(),
     };
     plant_admin(mem, tenant_key(tenant), &record, tenant);
 }
@@ -184,12 +188,12 @@ fn principal_row(
 }
 
 /// [`actor`]'s Principal `0x04` ([`principal_row`]).
-fn actor_row(mem: &Mem, home: Option<[u8; 16]>, state: u32, generation: u64) {
+pub(super) fn actor_row(mem: &Mem, home: Option<[u8; 16]>, state: u32, generation: u64) {
     principal_row(mem, home, *actor().as_bytes(), state, generation);
 }
 
 /// A store whose tenant root is the actor, Active at [`GEN`]: every update below passes the owner check.
-fn owned() -> Mem {
+pub(super) fn owned() -> Mem {
     let mem = Mem::default();
     tenant_row(&mem, TENANT, *actor().as_bytes(), TENANT_ACTIVE);
     actor_row(&mem, Some(TENANT), PRINCIPAL_ACTIVE, GEN);
@@ -229,6 +233,7 @@ fn upd(
         s,
         if_match,
         body,
+        ProtectionRequest::Keep,
         &idem(fp, 0xD1),
         audit_of,
     ))
@@ -249,7 +254,7 @@ fn stored(mem: &Mem, ns: u8, v: u64) -> Option<NamespaceSecurityProfile> {
 }
 
 /// The stored rows of `family` (by the key's own family byte).
-fn rows_of(mem: &Mem, family: u8) -> usize {
+pub(super) fn rows_of(mem: &Mem, family: u8) -> usize {
     mem.snapshot()
         .keys()
         .filter(|k| nv_stx_metadata::key::read_header(k).is_ok_and(|(h, _)| h.family == family))
@@ -293,6 +298,168 @@ fn deny_a_stale_if_match_writes_nothing() {
         err::ERR_REVISION_CONFLICT
     );
     assert_eq!(mem.snapshot(), after);
+}
+
+/// One update under a fresh key with an explicit protection request: the version written.
+fn upd_with(
+    mem: &Mem,
+    s: &MetadataScope,
+    if_match: u64,
+    protection: ProtectionRequest,
+) -> Result<u64, MdError> {
+    let fp = NEXT_FP.fetch_add(1, Ordering::SeqCst);
+    block_on(update_namespace_profile(
+        mem,
+        s,
+        if_match,
+        selected(),
+        protection,
+        &idem(fp, 0xD1),
+        audit_of,
+    ))
+    .map(|u| u.version)
+}
+
+fn select(p: MetadataValueProtection, t: TrustClass) -> ProtectionRequest {
+    ProtectionRequest::Select {
+        protection: p,
+        trust_class: t,
+    }
+}
+
+const TRUSTED: TrustClass = TrustClass::TrustedInfrastructure;
+const SEALED: MetadataValueProtection = MetadataValueProtection::Sealed;
+
+/// S4.15 MV-b, explicit none: every version the writer appends carries the protection explicitly, the stored one for
+/// the forwarded update (`Keep`); a namespace with no profile row gets explicit none (0x01), never an absent field.
+#[test]
+fn mvb_every_written_version_carries_the_protection_explicitly() {
+    let mem = owned();
+    seed_v1(&mem, A);
+    let v1 = stored(&mem, A, 1).unwrap();
+    assert_eq!(v1.metadata_value_protection, Some(0x01));
+    assert_eq!(upd(&mem, &grant_scope(A), 1, selected()).unwrap(), 2);
+    assert_eq!(
+        stored(&mem, A, 2).unwrap().metadata_value_protection,
+        Some(0x01)
+    );
+    // a sealed namespace keeps 0x02 through a forwarded update
+    let mem = owned();
+    let s = grant_scope(A);
+    assert_eq!(upd_with(&mem, &s, 0, select(SEALED, TRUSTED)).unwrap(), 1);
+    assert_eq!(upd(&mem, &s, 1, selected()).unwrap(), 2);
+    for v in [1, 2] {
+        let p = stored(&mem, A, v).unwrap();
+        assert_eq!(p.metadata_value_protection, Some(0x02), "v{v}");
+        assert_eq!(p.value_protection_selection().unwrap(), SEALED, "v{v}");
+    }
+}
+
+/// S4.15 MV-b, immutability. DENY: a write that changes a stored profile's protection, either way, is `DM_IMMUTABLE`
+/// and writes nothing. ALLOW: a write that selects the same protection again appends the next version.
+#[test]
+fn mvb_deny_a_protection_change_allow_the_same_value_again() {
+    let none = MetadataValueProtection::None;
+    for (first, other) in [(none, SEALED), (SEALED, none)] {
+        let mem = owned();
+        let s = grant_scope(A);
+        assert_eq!(upd_with(&mem, &s, 0, select(first, TRUSTED)).unwrap(), 1);
+        let before = mem.snapshot();
+        assert_eq!(
+            code(upd_with(&mem, &s, 1, select(other, TRUSTED))),
+            nv_stx_errors::dm::DM_IMMUTABLE,
+            "{first:?} -> {other:?}"
+        );
+        assert_eq!(mem.snapshot(), before, "a refused change wrote rows");
+        assert_eq!(upd_with(&mem, &s, 1, select(first, TRUSTED)).unwrap(), 2);
+        let v2 = stored(&mem, A, 2).unwrap();
+        assert_eq!(v2.value_protection_selection().unwrap(), first);
+    }
+    // a profile written before the field (absent: none) refuses sealing too
+    let mem = owned();
+    let s = grant_scope(A);
+    let mut pre = NamespaceSecurityProfile::initial_none();
+    pre.metadata_value_protection = None;
+    block_on(async {
+        let mut txn = mem.begin(&s, TxnOptions::publication(s.deadline())).await?;
+        txn.put_if_revision(
+            &NamespaceSecurityProfileKey { profile_version: 1 },
+            &pre,
+            None,
+        )?;
+        txn.commit(None).await
+    })
+    .unwrap();
+    assert_eq!(stored(&mem, A, 1).unwrap().metadata_value_protection, None);
+    let before = mem.snapshot();
+    assert_eq!(
+        code(upd_with(&mem, &s, 1, select(SEALED, TRUSTED))),
+        nv_stx_errors::dm::DM_IMMUTABLE
+    );
+    assert_eq!(mem.snapshot(), before);
+    assert_eq!(upd_with(&mem, &s, 1, select(none, TRUSTED)).unwrap(), 2);
+    assert_eq!(
+        stored(&mem, A, 2).unwrap().metadata_value_protection,
+        Some(0x01)
+    );
+}
+
+/// S4.15 MV-b, SEAM-03 §3.22 row 6. DENY: sealing selected for a confidential-namespace class is
+/// `DM_PROFILE_UNSUPPORTED` and writes nothing. ALLOW: sealing for trusted-infrastructure is written as 0x02.
+#[test]
+fn mvb_deny_confidential_with_sealed_allow_trusted_with_sealed() {
+    let mem = owned();
+    let s = grant_scope(A);
+    let before = mem.snapshot();
+    assert_eq!(
+        code(upd_with(
+            &mem,
+            &s,
+            0,
+            select(SEALED, TrustClass::ConfidentialNamespace)
+        )),
+        nv_stx_errors::dm::DM_PROFILE_UNSUPPORTED
+    );
+    assert_eq!(mem.snapshot(), before, "a refused selection wrote rows");
+    assert_eq!(upd_with(&mem, &s, 0, select(SEALED, TRUSTED)).unwrap(), 1);
+    assert_eq!(
+        stored(&mem, A, 1).unwrap().metadata_value_protection,
+        Some(0x02)
+    );
+}
+
+/// S4.15 MV-b: the pure rule and the one-read accessor MV-c uses. A stored 0 or unknown code is `MD_VALUE_MALFORMED`
+/// (never none); no profile row reads as none.
+#[test]
+fn mvb_next_protection_and_the_namespace_accessor() {
+    use crate::namespace_profile::{namespace_value_protection, next_protection};
+    let keep = ProtectionRequest::Keep;
+    assert_eq!(
+        next_protection(None, keep).unwrap(),
+        MetadataValueProtection::None
+    );
+    for bad in [0u32, 3] {
+        let mut p = NamespaceSecurityProfile::initial_none();
+        p.metadata_value_protection = Some(bad);
+        assert_eq!(
+            code(next_protection(Some(&p), keep)),
+            nv_stx_errors::md::MD_VALUE_MALFORMED,
+            "{bad}"
+        );
+    }
+    let mem = owned();
+    let s = grant_scope(A);
+    let read = |mem: &Mem| {
+        block_on(async {
+            let mut txn = mem.begin(&s, TxnOptions::publication(s.deadline())).await?;
+            let p = namespace_value_protection(&mut txn).await;
+            let _ = txn.rollback().await;
+            p
+        })
+    };
+    assert_eq!(read(&mem).unwrap(), MetadataValueProtection::None);
+    assert_eq!(upd_with(&mem, &s, 0, select(SEALED, TRUSTED)).unwrap(), 1);
+    assert_eq!(read(&mem).unwrap(), SEALED);
 }
 
 #[test]
@@ -405,6 +572,7 @@ fn kms2e_ii_a2_one_update_commits_one_version_one_audit_row_and_one_record() {
         &s,
         0,
         selected(),
+        ProtectionRequest::Keep,
         &id,
         audit_of,
     ))
@@ -470,6 +638,7 @@ fn kms2e_ii_a2_one_update_commits_one_version_one_audit_row_and_one_record() {
         &s,
         0,
         selected(),
+        ProtectionRequest::Keep,
         &id,
         |_, _| -> Result<(OutboxEventDraft, [u8; 16]), MdError> {
             panic!("a replay builds no audit event")
@@ -498,6 +667,7 @@ fn kms2e_ii_a2_a_reused_key_a_stale_if_match_or_a_refused_audit_commits_nothing(
         &s,
         0,
         selected(),
+        ProtectionRequest::Keep,
         &idem(7, 0xD1),
         audit_of,
     ))
@@ -510,6 +680,7 @@ fn kms2e_ii_a2_a_reused_key_a_stale_if_match_or_a_refused_audit_commits_nothing(
             &s,
             1,
             selected(),
+            ProtectionRequest::Keep,
             &idem(7, 0xD2),
             audit_of
         ))),
@@ -523,6 +694,7 @@ fn kms2e_ii_a2_a_reused_key_a_stale_if_match_or_a_refused_audit_commits_nothing(
             &s,
             0,
             selected(),
+            ProtectionRequest::Keep,
             &idem(8, 0xD1),
             audit_of
         ))),
@@ -536,6 +708,7 @@ fn kms2e_ii_a2_a_reused_key_a_stale_if_match_or_a_refused_audit_commits_nothing(
             &s,
             1,
             selected(),
+            ProtectionRequest::Keep,
             &idem(9, 0xD1),
             |_, _| Err(NvStxError::builder(err::ERR_INTERNAL).build())
         ))),
@@ -550,6 +723,7 @@ fn kms2e_ii_a2_a_reused_key_a_stale_if_match_or_a_refused_audit_commits_nothing(
         &s,
         1,
         selected(),
+        ProtectionRequest::Keep,
         &idem(10, 0xD1),
         audit_of,
     ))
@@ -581,6 +755,7 @@ fn kms2e_ii_a2_the_record_key_is_seam20s_fingerprint_and_the_digest_decides_reus
         &s,
         0,
         selected(),
+        ProtectionRequest::Keep,
         &first,
         audit_of,
     ))
@@ -610,6 +785,7 @@ fn kms2e_ii_a2_the_record_key_is_seam20s_fingerprint_and_the_digest_decides_reus
             &s,
             if_match,
             selected(),
+            ProtectionRequest::Keep,
             &changed,
             audit_of,
         ));
@@ -626,6 +802,7 @@ fn kms2e_ii_a2_the_record_key_is_seam20s_fingerprint_and_the_digest_decides_reus
         &s,
         0,
         selected(),
+        ProtectionRequest::Keep,
         &first,
         audit_of,
     ))
@@ -656,6 +833,7 @@ fn upd_at(mem: &Mem, generation: u64) -> Result<ProfileUpdated, MdError> {
         &grant_scope(A),
         0,
         selected(),
+        ProtectionRequest::Keep,
         &id,
         audit_of,
     ))
@@ -743,6 +921,7 @@ fn kms2e_ii_a2_deny_a_moved_generation_allow_the_root_at_an_equal_one() {
         &grant_scope(A),
         1,
         selected(),
+        ProtectionRequest::Keep,
         &ProfileIdempotency {
             principal_state_generation: GEN + 2,
             ..idem(NEXT_FP.fetch_add(1, Ordering::SeqCst), 0xD1)
@@ -996,3 +1175,7 @@ fn s47_namespace_key_admin_updates_the_profile_and_nothing_else_does() {
 // S4.7 slice 5: the root's role-binding create and revoke (purpose 26), on these fixtures
 #[path = "role_binding_admin_tests.rs"]
 mod role_binding_admin;
+
+// S4.21: the evaluate's namespace authorization read (purpose 28), on these fixtures
+#[path = "namespace_authz_tests.rs"]
+mod namespace_authz;

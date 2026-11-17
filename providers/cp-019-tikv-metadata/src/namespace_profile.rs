@@ -27,6 +27,11 @@
 //!   `If-Match`, a refused audit event or any write error leaves nothing (no version, no audit row, no record). Two
 //!   writers that both read version `v` both try to insert `v + 1`: one commits, the other conflicts (`MD_CONFLICT`).
 //!   A version is never overwritten or deleted (§3.6 L688).
+//! - **Metadata-value protection** (S4.15 MV-b; owner rulings of nv-stx, SEAM-02, and nv-stx5, SEAM-03, 16 November
+//!   2026). Every version written carries it explicitly (1 none, 2 sealed). It is fixed by the namespace's first
+//!   profile: a write that changes it is refused (`DM_IMMUTABLE`), and sealing under the confidential trust class is
+//!   refused (`DM_PROFILE_UNSUPPORTED`, SEAM-03 §3.22 row 6), both before anything is written ([`next_protection`]).
+//!   [`namespace_value_protection`] reads a namespace's selection once.
 //! - **Fail closed.** The new body passes the record's own checks (`Body::check`, and the encryption default's
 //!   decode) before anything is written; a stored row that does not decode, is stamped for another namespace or names
 //!   another version or key than its own fails the read, never reads as absent.
@@ -43,7 +48,9 @@ use nv_stx_metadata::records::namespace_security_profile::{
     EncryptionDefaultBody, NamespaceSecurityProfile,
 };
 use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
+use nv_stx_types::error::DomainError;
 use nv_stx_types::id::PrincipalId;
+use nv_stx_types::profile::{MetadataValueProtection, TrustClass};
 
 use crate::bucket_admin::BucketAdminTxn;
 
@@ -78,6 +85,83 @@ pub struct ProfileUpdated {
     pub replayed: bool,
 }
 
+/// (S4.15 MV-b) What a profile write asks of the namespace's metadata-value protection (owner rulings of nv-stx,
+/// SEAM-02, and nv-stx5, SEAM-03, 16 November 2026: fixed at creation, never sealed for the confidential class).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtectionRequest {
+    /// Keep the stored profile's protection: the update route, which forwards no selection. A namespace with no stored
+    /// profile gets explicit none.
+    Keep,
+    /// Select `protection` for a namespace of `trust_class`: for a namespace that has a stored profile it must equal
+    /// that profile's protection (immutable); the class must admit it.
+    Select {
+        /// The selection.
+        protection: MetadataValueProtection,
+        /// The namespace's trust class (SEAM-02 §3.9, immutable).
+        trust_class: TrustClass,
+    },
+}
+
+/// The protection the next profile version of a namespace writes, explicitly, given its stored profile `current`
+/// (`None`: no profile row) and the caller's request.
+///
+/// # Errors
+/// - `DM_IMMUTABLE`: a selection that differs from the stored profile's protection.
+/// - `DM_PROFILE_UNSUPPORTED`: sealing selected for the confidential-namespace class (SEAM-03 §3.22 row 6).
+/// - `MD_VALUE_MALFORMED`: the stored profile's protection code is not 1 or 2.
+pub fn next_protection(
+    current: Option<&NamespaceSecurityProfile>,
+    request: ProtectionRequest,
+) -> Result<MetadataValueProtection, MdError> {
+    let stored = current
+        .map(NamespaceSecurityProfile::value_protection_selection)
+        .transpose()
+        .map_err(MdError::from)?;
+    match (stored, request) {
+        (Some(s), ProtectionRequest::Keep) => Ok(s),
+        // per SEAM-02 explicit-none rule (owner ruling 16 Nov): no profile row only on namespaces created before KMS slice 2e, whose values are all plaintext; SEAM-05 INV-IO-08
+        (None, ProtectionRequest::Keep) => Ok(MetadataValueProtection::None),
+        (
+            stored,
+            ProtectionRequest::Select {
+                protection,
+                trust_class,
+            },
+        ) => {
+            // SEAM-02 INV-DM-12: (S4.15 MV-b) fixed at the namespace's first profile; changing it would need every
+            // value sealed or opened again, which SEAM-03 §3.22 does not provide
+            if stored.is_some_and(|s| s != protection) {
+                tracing::info!(
+                    "namespace profile write refused: it changes the metadata-value protection"
+                );
+                return Err(NvStxError::from(DomainError::ProfileDowngradeForbidden));
+            }
+            // SEAM-02 INV-DM-11: value-only sealing is refused for the confidential class (SEAM-03 §3.22 row 6)
+            protection.admitted_for(trust_class).map_err(|e| {
+                tracing::info!(
+                    "namespace profile write refused: value-only sealing under the confidential class"
+                );
+                NvStxError::from(e)
+            })?;
+            Ok(protection)
+        }
+    }
+}
+
+/// (S4.15 MV-b) The metadata-value protection of the transaction's namespace, from one read of its current profile
+/// (the namespace's selection for writes; immutable, so a caller may cache it per namespace). Reads of a value decide
+/// from that value's own header byte, never from this.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` / `MD_OWNERSHIP_MISMATCH` for a stored row that fails its read (never none in place of a bad
+/// row); the gate's refusal for a scope that may not read `0xC0`; the store's failure class.
+pub async fn namespace_value_protection<T: BucketAdminTxn>(
+    txn: &mut T,
+) -> Result<MetadataValueProtection, MdError> {
+    let current = txn.current_namespace_profile().await?;
+    next_protection(current.as_ref(), ProtectionRequest::Keep)
+}
+
 /// The caller's T1 audit event of one version change `(from, to)`: the `audit.required` outbox draft (partition 0)
 /// carrying the encoded SEAM-18 event, and that event's 16-byte event ID. A refusal (the codec refusing the event) is
 /// returned as is, and nothing commits.
@@ -102,14 +186,20 @@ impl<F: FnOnce(u64, u64) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send
 /// - `ERR_IDEMPOTENCY_KEY_REUSED`: the key fingerprint's record holds another binding digest; nothing is written.
 /// - `ERR_REVISION_CONFLICT`: the highest stored version is not `if_match`; nothing is written.
 /// - `MD_VALUE_MALFORMED`: `encryption` fails the record's checks, or a stored row fails its read; nothing is written.
+/// - (S4.15 MV-b, [`next_protection`]) `DM_IMMUTABLE` for a `protection` selection that changes the stored one;
+///   `DM_PROFILE_UNSUPPORTED` for sealing under the confidential class; nothing is written.
 /// - the audit closure's refusal; `emit`'s (`MD_KEY_MALFORMED` for a partition outside the scope's); nothing written.
 /// - `MD_CONFLICT` (a concurrent append of the same version or record), `MD_AMBIGUOUS_COMMIT` with the scope's
 ///   CommitId, or the store's failure class.
+///
+/// The version written carries its metadata-value protection explicitly (S4.15 MV-b): the stored profile's for
+/// [`ProtectionRequest::Keep`], which is what the forwarded update passes.
 pub async fn update_namespace_profile<A, F>(
     authority: &A,
     scope: &MetadataScope,
     if_match: u64,
     encryption: EncryptionDefaultBody,
+    protection: ProtectionRequest,
     idem: &ProfileIdempotency,
     audit: F,
 ) -> Result<ProfileUpdated, MdError>
@@ -134,7 +224,12 @@ where
     let mut txn = authority
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
-    match stage(&mut txn, scope, if_match, encryption, idem, audit).await {
+    let next = NextProfile {
+        if_match,
+        encryption,
+        protection,
+    };
+    match stage(&mut txn, scope, next, idem, audit).await {
         // the commit is self-marked (the scope's CommitId): no marker row
         Ok(u) if !u.replayed => txn.commit(None).await.map(|_| u),
         // a replay wrote nothing: the transaction is let go
@@ -175,9 +270,11 @@ fn record_fault(e: &MdError) -> bool {
 /// The owner check (module docs "Owner check"): the scope's tenant's TenantRecord `0x01` and the actor's Principal
 /// `0x04` under it, read with locks in this transaction, before anything else.
 ///
+/// (S4.18 B4) The backup-policy create makes the same check ([`crate::backup_policy`]).
+///
 /// # Errors
 /// `AUZ_DENIED` for every way the check fails; a store failure as the store's own error.
-async fn owner_check<T: BucketAdminTxn>(
+pub(crate) async fn owner_check<T: BucketAdminTxn>(
     txn: &mut T,
     scope: &MetadataScope,
     idem: &ProfileIdempotency,
@@ -232,6 +329,57 @@ async fn owner_check<T: BucketAdminTxn>(
         "namespace profile update refused: the caller is neither this tenant's active root nor granted the update"
     );
     Err(denied())
+}
+
+/// The owner-only check of `actor` at the session's `principal_state_generation` (the tenant's active root; no role
+/// binding grants), for a caller with no idempotency binding (WP-D3-19 task 2: the `/limits` reads, XO ruling of
+/// 14 November 2026). It does not take [`owner_check`]'s role-binding path, which is the profile update's alone.
+///
+/// # Errors
+/// `AUZ_DENIED` for every way the check fails; a store failure as the store's own error.
+pub(crate) async fn owner_check_as<T: BucketAdminTxn>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    actor_id: PrincipalId,
+    principal_state_generation: u64,
+) -> Result<(), MdError> {
+    // SEAM-03 INV-MD-02: the tenant comes from the verified scope, never the request (nv-stx5's ruling B)
+    let tenant = scope
+        .tenant_id()
+        .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+    let fault = |e: MdError| if record_fault(&e) { denied() } else { e };
+    // SEAM-14 INV-AUZ-62: locked reads, so a concurrent root transfer, suspension or generation move conflicts with
+    // this commit instead of racing it (nv-stx5's ruling C; 0x04 locked too, the same write-skew reason)
+    let t = txn
+        .get_for_update::<TenantRecord>(&TenantRecordKey { tenant })
+        .await
+        .map_err(fault)?;
+    let p = txn
+        .get_for_update::<PrincipalRecord>(&PrincipalKey {
+            home: Some(tenant),
+            principal: actor_id,
+        })
+        .await
+        .map_err(fault)?;
+    let actor = actor_id.as_bytes().as_slice();
+    // SEAM-14 INV-AUZ-62 OD-AUZ-30: owner-only with no provider: the Active tenant's root, Active at the generation its
+    // session was verified at, homed in that tenant; nothing else grants
+    let owner = matches!((&t, &p), (Some(t), Some(p))
+        if t.record.state == TENANT_ACTIVE
+            && t.record.root_principal.as_slice() == actor
+            && p.record.state == PRINCIPAL_ACTIVE
+            && p.record.state_generation == principal_state_generation
+            && p.record.principal_id.as_slice() == actor
+            && p.record.home_tenant_id.as_slice() == tenant.as_bytes().as_slice());
+    if owner {
+        Ok(())
+    } else {
+        tracing::info!(
+            purpose = ?scope.purpose(),
+            "owner check refused: the caller is not this tenant's active root"
+        );
+        Err(denied())
+    }
 }
 
 /// The most of a namespace's `0x43` rows the grant check reads: a family at or over it grants nothing (refused, never
@@ -361,14 +509,25 @@ fn held_binding(
     })
 }
 
+/// What the caller asks the next version to be.
+struct NextProfile {
+    if_match: u64,
+    encryption: EncryptionDefaultBody,
+    protection: ProtectionRequest,
+}
+
 async fn stage<T: BucketAdminTxn, F: ProfileAudit>(
     txn: &mut T,
     scope: &MetadataScope,
-    if_match: u64,
-    encryption: EncryptionDefaultBody,
+    req: NextProfile,
     idem: &ProfileIdempotency,
     audit: F,
 ) -> Result<ProfileUpdated, MdError> {
+    let NextProfile {
+        if_match,
+        encryption,
+        protection,
+    } = req;
     // SEAM-14 INV-AUZ-62: the owner check runs first, in this transaction (module docs)
     owner_check(txn, scope, idem).await?;
     let key = IdempotencyRecordKey {
@@ -399,17 +558,17 @@ async fn stage<T: BucketAdminTxn, F: ProfileAudit>(
             replayed: true,
         });
     }
-    let current = txn
-        .current_namespace_profile()
-        .await?
-        .map_or(0, |p| p.profile_version);
+    let stored = txn.current_namespace_profile().await?;
+    let current = stored.as_ref().map_or(0, |p| p.profile_version);
     if current != if_match {
         return Err(NvStxError::builder(err::ERR_REVISION_CONFLICT).build());
     }
     let next = current
         .checked_add(1)
         .ok_or_else(|| malformed("the namespace profile version is exhausted"))?;
-    let row = NamespaceSecurityProfile::new(next, Some(encryption));
+    // SEAM-02 INV-DM-12: (S4.15 MV-b) the protection is written explicitly and never changes (next_protection)
+    let protection = next_protection(stored.as_ref(), protection)?;
+    let row = NamespaceSecurityProfile::new(next, Some(encryption), protection);
     // fail closed before any write: the default must decode as the record's reader will (nv-stx5 condition 7)
     row.encryption_default().map_err(MdError::from)?;
     // SEAM-03 INV-MD-12: insert-if-absent; a profile version is appended, never overwritten (§3.6 L688)
@@ -442,6 +601,7 @@ async fn stage<T: BucketAdminTxn, F: ProfileAudit>(
             audit_partition: u32::from(at.partition),
             audit_commit_order: at.commit_order,
             committed_unix_ms: idem.committed_unix_ms,
+            resource_id: Vec::new(),
         },
         None,
     )?;

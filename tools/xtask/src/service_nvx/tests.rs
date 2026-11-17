@@ -1,0 +1,520 @@
+//! `package-service --nvx` tests. The oracle is the real verifier (`nv_stx_package::verify_slice` through
+//! `provider_nvx::production_verify`), never a re-implementation. Signing, the `fixture`-class policy copy and the
+//! dist fixture are `package-provider`'s test helpers, so both producers are judged by the same harness.
+
+use super::*;
+use crate::provider_nvx::tests::{
+    Edit, dist_with, fixture_policy, ids, inventory, keys, opts, refusal, scratch, sign, tree,
+    verdict,
+};
+use nv_stx_build::record::BuildRecord;
+use nv_stx_package::dsse::b64_decode;
+use nv_stx_package::manifest::ArtifactKind;
+use nv_stx_package::{DepCode, ProvenanceStatus, SignatureStatus};
+use serde_json::Value;
+
+const KMS: &str = "nv-stx-kms";
+
+fn kms() -> &'static Role {
+    role("kms").unwrap()
+}
+
+/// A clean generic-host x86_64 release record of `nv-stx-kms`, bound to its bytes (the provider harness's fixture,
+/// without the inventory a service release does not carry).
+fn kms_dist_with(edit: impl FnOnce(&mut BuildRecord)) -> DistOutput {
+    dist_with((KMS, KMS), inventory(KMS, json!([]), json!([])), edit).dist
+}
+
+fn kms_dist() -> DistOutput {
+    kms_dist_with(|_| {})
+}
+
+/// What the producer writes from `d` with the template edited by `edit`: (unsigned `.nvx`, request, `.nvx` name).
+fn produce(d: &DistOutput, tag: &str, edit: impl FnOnce(&mut Value)) -> (Vec<u8>, Value, String) {
+    produce_role(kms(), d, tag, edit)
+}
+
+/// [`produce`] for role `r`.
+fn produce_role(
+    r: &Role,
+    d: &DistOutput,
+    tag: &str,
+    edit: impl FnOnce(&mut Value),
+) -> (Vec<u8>, Value, String) {
+    let out = scratch(&format!("svc-{tag}"));
+    let (template, files) = assemble(r, d, &ids(), &opts()).unwrap();
+    let name = file_name(&template).unwrap();
+    let mut v = serde_json::to_value(&template).unwrap();
+    edit(&mut v);
+    let template: ArtifactManifest = serde_json::from_value(v).unwrap();
+    crate::core_nvx::write_unsigned(&out, &name, template, &files, &ids(), "package-service")
+        .unwrap();
+    let nvx = std::fs::read(out.join(&name)).unwrap();
+    let req: Value =
+        serde_json::from_slice(&std::fs::read(out.join("signing-request.json")).unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&out);
+    (nvx, req, name)
+}
+
+/// The kms row is the one `nv-stx-helper`'s `ROLE_UNITS` holds (spelled out here: xtask may not link the agent,
+/// SEAM-01 INV-WS-56), and its unit is the shipped file byte for byte.
+#[test]
+fn the_kms_row_matches_the_helper_role_and_the_shipped_unit() {
+    let r = kms();
+    assert_eq!(
+        (r.package, r.kind, r.class, unit_name(r)),
+        (KMS, "kms-service", "kms-service", "nv-stx-kms.service")
+    );
+    assert_eq!(
+        unit_text(r),
+        std::fs::read(tree("packaging/kms/systemd/nv-stx-kms.service")).unwrap()
+    );
+}
+
+/// The role's unit name (every row but the verifier's has one).
+fn unit_name(r: &Role) -> &'static str {
+    r.unit.expect("a role unit").0
+}
+
+/// The role's unit text.
+fn unit_text(r: &Role) -> &'static [u8] {
+    r.unit.expect("a role unit").1
+}
+
+const STORAGE: &str = "nv-stx-storage";
+
+/// S5.3 T1: the storage row is `nv-stx-helper`'s storage `ROLE_UNITS` row (data-service, entrypoint `nv-stx-storage`,
+/// unit `nv-stx-storage.service`), and its unit is the shipped file byte for byte.
+#[test]
+fn the_storage_row_matches_the_helper_role_and_the_shipped_unit() {
+    let r = role("storage").unwrap();
+    assert_eq!(
+        (r.package, r.kind, r.class, unit_name(r)),
+        (
+            STORAGE,
+            "data-service",
+            "data-service",
+            "nv-stx-storage.service"
+        )
+    );
+    assert_eq!(
+        unit_text(r),
+        std::fs::read(tree("packaging/storage/systemd/nv-stx-storage.service")).unwrap()
+    );
+}
+
+/// S5.3 T1. ALLOW: a clean release record of `nv-stx-storage`, produced and signed as `nvx-sign.py` signs, is admitted
+/// in production mode as a data-service release with its role unit listed and bound. DENY: the same release unsigned
+/// is refused (`DEP_SIGNATURE_REQUIRED`); a dist of another binary, and one recording a bed-only feature, are refused
+/// before anything is written.
+#[test]
+fn the_produced_and_signed_storage_release_is_admitted_and_its_mutants_are_not() {
+    let r = role("storage").unwrap();
+    let d = dist_with(
+        (STORAGE, STORAGE),
+        inventory(STORAGE, json!([]), json!([])),
+        |_| {},
+    )
+    .dist;
+    assert!(check_dist(&d, r, None).ok());
+    let k = keys();
+    let (_, policy) = fixture_policy(&k);
+    let (unsigned, req, name) = produce_role(r, &d, "storage", |_| {});
+    assert!(name.contains("nv-stx-storage"), "{name}");
+    let v =
+        verdict(&sign(&req, &unsigned, &k), &policy).unwrap_or_else(|e| panic!("refused: {e:?}"));
+    assert_eq!(v.signature_status, SignatureStatus::Verified);
+    assert_eq!(v.provenance_status, ProvenanceStatus::Verified);
+    assert_eq!(v.manifest.artifact_kind, ArtifactKind::DataService);
+    let m: Value =
+        serde_json::from_slice(&b64_decode(req["manifest"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(m["execution_class"], "data-service");
+    assert_eq!(m["entrypoints"][0]["path"], "bin/nv-stx-storage");
+    assert_eq!(
+        m["units"],
+        json!([{"unit": "nv-stx-storage.service", "path": "units/nv-stx-storage.service",
+                "sha256": sha256_hex(unit_text(r))}])
+    );
+    let (code, detail) = refusal(verdict(&unsigned, &policy));
+    assert_eq!(code, DepCode::SignatureRequired, "{detail}");
+
+    let other = kms_dist();
+    assert!(
+        !check_dist(&other, r, None).ok(),
+        "a kms dist is not a storage release"
+    );
+    let bed = dist_with(
+        (STORAGE, STORAGE),
+        inventory(STORAGE, json!([]), json!([])),
+        |rec| rec.features = vec!["default".into(), "bed-config-source".into()],
+    )
+    .dist;
+    let f = check_dist(&bed, r, None);
+    assert!(
+        f.errors.iter().any(|e| e.contains(BED_FEATURE_REFUSED)),
+        "{:?}",
+        f.errors
+    );
+}
+
+/// S5.3 T1, the next rows: lb (data-service, its role unit), verifier and console (management-service; console's role
+/// unit, the verifier none, as `packaging/` ships none), each against SEAM-19 §3.2's process table and the shipped unit
+/// byte for byte. The five rows are the five service packages, once each.
+#[test]
+fn the_lb_verifier_and_console_rows_match_seam_19_and_the_shipped_units() {
+    let lb = role("lb").unwrap();
+    assert_eq!(
+        (lb.package, lb.kind, lb.class, unit_name(lb)),
+        (
+            "nv-stx-lb",
+            "data-service",
+            "data-service",
+            "nv-stx-lb.service"
+        )
+    );
+    assert_eq!(
+        unit_text(lb),
+        std::fs::read(tree("packaging/lb/systemd/nv-stx-lb.service")).unwrap()
+    );
+    let co = role("console").unwrap();
+    assert_eq!(
+        (co.package, co.kind, co.class, unit_name(co)),
+        (
+            "nv-stx-console",
+            "management-service",
+            "management-service",
+            "nv-stx-console.service"
+        )
+    );
+    assert_eq!(
+        unit_text(co),
+        std::fs::read(tree("packaging/console/systemd/nv-stx-console.service")).unwrap()
+    );
+    let ve = role("verifier").unwrap();
+    assert_eq!(
+        (ve.package, ve.kind, ve.class, ve.unit),
+        (
+            "nv-stx-verifier",
+            "management-service",
+            "management-service",
+            None
+        )
+    );
+    assert!(
+        !tree("packaging/verifier").exists(),
+        "a shipped verifier unit belongs in its row (SEAM-19 §3.2 nv-stx-verifier.service)"
+    );
+    let names: Vec<&str> = ROLES.iter().map(|r| r.name).collect();
+    assert_eq!(names, ["kms", "storage", "lb", "verifier", "console"]);
+    let mut pkgs: Vec<&str> = ROLES.iter().map(|r| r.package).collect();
+    pkgs.sort_unstable();
+    pkgs.dedup();
+    assert_eq!(pkgs.len(), ROLES.len(), "one row per service package");
+    assert!(role("core").is_none() && role("nv-stx-lb").is_none());
+    // only the console is pinned to a host: package-console's own pair
+    let pinned: Vec<(&str, Option<(&str, &str)>)> = ROLES
+        .iter()
+        .filter(|r| r.host.is_some())
+        .map(|r| (r.name, r.host))
+        .collect();
+    assert_eq!(
+        pinned,
+        [(
+            "console",
+            Some((
+                crate::package_console::DEPLOYMENT_PROFILE,
+                crate::package_console::TARGET
+            ))
+        )]
+    );
+}
+
+/// S5.3 T1, pilot review H1 (SEAM-19 §3.28.1 INV-DEP-58, OD-DEP-16, D29 (4)). ALLOW: a generic-host x86_64 console
+/// dist is a console release (the test above admits it signed). DENY: a console dist built for bluefield (the profile
+/// absent), for aarch64, or for generic-host aarch64 is refused before anything is written, as `package-console`
+/// refuses it.
+#[test]
+fn deny_a_console_release_for_any_host_but_the_x86_64_generic_mgmt_host() {
+    let r = role("console").unwrap();
+    let pkg = r.package;
+    let mk = |edit: &dyn Fn(&mut BuildRecord)| {
+        dist_with((pkg, pkg), inventory(pkg, json!([]), json!([])), |rec| {
+            edit(rec)
+        })
+        .dist
+    };
+    assert!(
+        check_dist(&mk(&|_| {}), r, None).ok(),
+        "generic-host x86_64"
+    );
+    for (what, edit) in [
+        (
+            "bluefield aarch64",
+            &(|rec: &mut BuildRecord| {
+                rec.deployment_profile = None;
+                rec.target = "aarch64-unknown-linux-gnu".into();
+            }) as &dyn Fn(&mut BuildRecord),
+        ),
+        ("bluefield x86_64", &|rec: &mut BuildRecord| {
+            rec.deployment_profile = None
+        }),
+        ("generic-host aarch64", &|rec: &mut BuildRecord| {
+            rec.target = "aarch64-unknown-linux-gnu".into()
+        }),
+    ] {
+        let f = check_dist(&mk(edit), r, None);
+        assert!(
+            f.errors.iter().any(|e| e.contains(
+                "a console release is built for generic-host x86_64-unknown-linux-gnu only"
+            )),
+            "{what}: {:?}",
+            f.errors
+        );
+    }
+}
+
+/// S5.3 T1. ALLOW: a clean release record of each of `nv-stx-lb`, `nv-stx-verifier` and `nv-stx-console`, produced and
+/// signed as `nvx-sign.py` signs, is admitted in production mode with its role's kind, class, entrypoint and units (lb
+/// and console their unit, bound by digest; the verifier none). DENY: each unsigned is refused
+/// (`DEP_SIGNATURE_REQUIRED`); a dist of another role's binary, and one recording a bed-only feature, are refused before
+/// anything is written.
+#[test]
+fn the_produced_and_signed_lb_verifier_and_console_releases_are_admitted_and_their_mutants_are_not()
+{
+    let k = keys();
+    let (_, policy) = fixture_policy(&k);
+    for (name, kind) in [
+        ("lb", ArtifactKind::DataService),
+        ("verifier", ArtifactKind::ManagementService),
+        ("console", ArtifactKind::ManagementService),
+    ] {
+        let r = role(name).unwrap();
+        let d = dist_with(
+            (r.package, r.package),
+            inventory(r.package, json!([]), json!([])),
+            |_| {},
+        )
+        .dist;
+        assert!(check_dist(&d, r, None).ok(), "{name}");
+        let (unsigned, req, file) = produce_role(r, &d, name, |_| {});
+        assert!(file.contains(r.package), "{file}");
+        let v = verdict(&sign(&req, &unsigned, &k), &policy)
+            .unwrap_or_else(|e| panic!("{name} refused: {e:?}"));
+        assert_eq!(v.signature_status, SignatureStatus::Verified, "{name}");
+        assert_eq!(v.provenance_status, ProvenanceStatus::Verified, "{name}");
+        assert_eq!(v.manifest.artifact_kind, kind, "{name}");
+        let m: Value =
+            serde_json::from_slice(&b64_decode(req["manifest"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(m["execution_class"], r.class, "{name}");
+        assert_eq!(m["entrypoints"][0]["path"], format!("bin/{}", r.package));
+        let units = match r.unit {
+            Some((u, text)) => {
+                json!([{"unit": u, "path": format!("units/{u}"), "sha256": sha256_hex(text)}])
+            }
+            None => json!([]),
+        };
+        assert_eq!(m["units"], units, "{name}");
+        let (code, detail) = refusal(verdict(&unsigned, &policy));
+        assert_eq!(code, DepCode::SignatureRequired, "{name}: {detail}");
+
+        assert!(
+            !check_dist(&kms_dist(), r, None).ok(),
+            "a kms dist is not a {name} release"
+        );
+        let bed = dist_with(
+            (r.package, r.package),
+            inventory(r.package, json!([]), json!([])),
+            |rec| rec.features = vec!["default".into(), "dev-host-verifier".into()],
+        )
+        .dist;
+        let f = check_dist(&bed, r, None);
+        assert!(
+            f.errors.iter().any(|e| e.contains(BED_FEATURE_REFUSED)),
+            "{name}: {:?}",
+            f.errors
+        );
+    }
+}
+
+/// ALLOW: the produced kms-service release, signed as `nvx-sign.py` signs, is admitted in production mode, with its
+/// role unit listed and bound. DENY: the same release unsigned is refused at step 10 (`DEP_SIGNATURE_REQUIRED`), and
+/// a manifest whose unit digest is not the packed unit's is refused (`DEP_ARTIFACT_DIGEST_MISMATCH`).
+#[test]
+fn the_produced_and_signed_kms_release_is_admitted_and_its_mutants_are_not() {
+    let k = keys();
+    let (_, policy) = fixture_policy(&k);
+    let (unsigned, req, name) = produce(&kms_dist(), "ok", |_| {});
+    assert_eq!(
+        name,
+        format!("nv-stx-kms_{}_amd64.nvx", kms_dist().record.version)
+    );
+    let signed = sign(&req, &unsigned, &k);
+    let v = verdict(&signed, &policy).unwrap_or_else(|e| panic!("refused: {e:?}"));
+    assert_eq!(
+        v.artifact_digest_text(),
+        req["artifact_digest"].as_str().unwrap()
+    );
+    assert_eq!(v.signature_status, SignatureStatus::Verified);
+    assert_eq!(v.provenance_status, ProvenanceStatus::Verified);
+    assert_eq!(v.manifest.artifact_kind, ArtifactKind::KmsService);
+    let m: Value =
+        serde_json::from_slice(&b64_decode(req["manifest"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(m["execution_class"], "kms-service");
+    assert_eq!(m["entrypoints"][0]["path"], "bin/nv-stx-kms");
+    assert_eq!(
+        m["units"],
+        json!([{"unit": "nv-stx-kms.service", "path": "units/nv-stx-kms.service",
+                "sha256": sha256_hex(unit_text(kms()))}])
+    );
+    assert!(
+        m["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "units/nv-stx-kms.service" && f["mode"] == "0444"),
+        "{m}"
+    );
+    assert!(m.get("extension").is_none() && m["privileges"] == json!({}));
+
+    let (code, detail) = refusal(verdict(&unsigned, &policy));
+    assert_eq!(code, DepCode::SignatureRequired, "{detail}");
+
+    let (bad, bad_req, _) = produce(&kms_dist(), "unit", |v| {
+        v["units"][0]["sha256"] = json!("00".repeat(32));
+    });
+    let (code, detail) = refusal(verdict(&sign(&bad_req, &bad, &k), &policy));
+    assert_eq!(code, DepCode::ArtifactDigestMismatch, "{detail}");
+    assert!(detail.contains("unit nv-stx-kms.service"), "{detail}");
+}
+
+/// The producer refuses a dist output it must not release. PRESERVE: the clean record, and a matching flag.
+#[test]
+fn the_producer_refuses_a_dist_output_it_must_not_release() {
+    assert!(check_dist(&kms_dist(), kms(), None).ok(), "PRESERVE");
+    assert!(
+        check_dist(&kms_dist(), kms(), Some("generic-host")).ok(),
+        "PRESERVE: a matching flag"
+    );
+    let cases: [(&str, Edit<BuildRecord>); 5] = [
+        (
+            "a kms-service release takes clean release builds only",
+            |r| r.source.dirty = true,
+        ),
+        ("clean release builds only", |r| r.profile = "dev".into()),
+        ("development_only", |r| {
+            r.features = vec!["failpoints".into()]
+        }),
+        ("expected nv-stx-kms/nv-stx-kms", |r| {
+            r.package = "nv-stx-storage".into()
+        }),
+        ("binary.sha256", |r| r.binary.sha256 = "00".repeat(32)),
+    ];
+    for (want, edit) in cases {
+        let f = check_dist(&kms_dist_with(edit), kms(), None);
+        assert!(f.has(want), "want {want:?} in {:?}", f.errors);
+    }
+    let f = check_dist(&kms_dist(), kms(), Some("bluefield"));
+    assert!(
+        f.has("is not the build record's generic-host"),
+        "{:?}",
+        f.errors
+    );
+}
+
+/// DENY (XO ruling on #2577): a dist whose recorded features hold a bed-only or development feature is refused with
+/// the named error, for each listed feature, beside release features, and for an unlisted `bed-*`/`dev-*` one.
+#[test]
+fn deny_a_dist_recording_a_bed_only_or_dev_feature_is_refused_by_name() {
+    let mut feats: Vec<&str> = BED_ONLY_FEATURES.to_vec();
+    feats.extend(["bed-files", "dev-new-signers"]);
+    for feat in feats {
+        let d = kms_dist_with(|r| {
+            r.features = vec!["default".into(), "provider-cp-022".into(), feat.into()]
+        });
+        let f = check_dist(&d, kms(), None);
+        assert!(
+            f.has(&format!(
+                "{BED_FEATURE_REFUSED}: nv-stx-kms: feature {feat}"
+            )),
+            "{feat}: {:?}",
+            f.errors
+        );
+        let named = f
+            .errors
+            .iter()
+            .filter(|e| e.contains(BED_FEATURE_REFUSED))
+            .count();
+        assert_eq!(
+            named, 1,
+            "{feat}: the release features are not refused: {:?}",
+            f.errors
+        );
+    }
+}
+
+/// A clean generic-host x86_64 release record of `nv-stx-lb` with `features`.
+fn lb_dist(features: &[&str]) -> DistOutput {
+    dist_with(
+        ("nv-stx-lb", "nv-stx-lb"),
+        inventory("nv-stx-lb", json!([]), json!([])),
+        |r| r.features = features.iter().map(|f| (*f).to_string()).collect(),
+    )
+    .dist
+}
+
+/// DENY (#2814 review L2): an lb dist recording the DEVELOPMENT-ONLY cuObject direct-client provider is refused by
+/// name beside its release features. ALLOW: the lb's release features alone (`default`, `generic`, and the
+/// non-development `provider-fabric`) pass the check.
+#[test]
+fn deny_an_lb_dist_with_the_development_cuobject_provider_allow_its_release_features() {
+    let lb = role("lb").unwrap();
+    let f = check_dist(
+        &lb_dist(&["default", "generic", "provider-cuobject-rdma"]),
+        lb,
+        None,
+    );
+    assert!(
+        f.has(&format!(
+            "{BED_FEATURE_REFUSED}: nv-stx-lb: feature provider-cuobject-rdma"
+        )),
+        "{:?}",
+        f.errors
+    );
+    assert_eq!(
+        f.errors
+            .iter()
+            .filter(|e| e.contains(BED_FEATURE_REFUSED))
+            .count(),
+        1,
+        "only the development feature is refused: {:?}",
+        f.errors
+    );
+    let f = check_dist(
+        &lb_dist(&["default", "generic", "provider-fabric"]),
+        lb,
+        None,
+    );
+    assert!(f.ok(), "{:?}", f.errors);
+}
+
+/// ALLOW: the KMS's release features (`default`, `generic`, `provider-cp-022`) pass, and the release built from that
+/// record is produced, signed and admitted.
+#[test]
+fn allow_a_dist_with_release_features_is_packaged_and_admitted() {
+    let release = |r: &mut BuildRecord| {
+        r.features = vec!["default".into(), "generic".into(), "provider-cp-022".into()]
+    };
+    for feat in ["default", "generic", "provider-cp-022"] {
+        assert!(!bed_only_feature(feat), "{feat}");
+    }
+    let d = kms_dist_with(release);
+    let f = check_dist(&d, kms(), None);
+    assert!(f.ok(), "{:?}", f.errors);
+    let k = keys();
+    let (_, policy) = fixture_policy(&k);
+    let (unsigned, req, _) = produce(&d, "release-features", |_| {});
+    let v =
+        verdict(&sign(&req, &unsigned, &k), &policy).unwrap_or_else(|e| panic!("refused: {e:?}"));
+    assert_eq!(v.signature_status, SignatureStatus::Verified);
+}

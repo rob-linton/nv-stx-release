@@ -2033,6 +2033,7 @@ dependencies = [
  "nv-stx-net",
  "nv-stx-package",
  "nv-stx-platform",
+ "nv-stx-provider-sdk",
  "nv-stx-runtime",
  "nv-stx-telemetry",
  "nv-stx-testkit",
@@ -2187,8 +2188,19 @@ dependencies = [
 name = "nv-stx-cp-005-backup"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "nv-stx-backup",
+ "nv-stx-errors",
+ "nv-stx-extension-api",
+ "nv-stx-mgmt-api",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
+ "nv-stx-telemetry",
+ "nv-stx-types",
+ "prost 0.14.4",
+ "serde",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]
@@ -2292,9 +2304,13 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-admission",
  "nv-stx-auth",
+ "nv-stx-billing",
  "nv-stx-errors",
  "nv-stx-format",
  "nv-stx-identity",
+ "nv-stx-kms-client",
+ "nv-stx-kms-proto",
+ "nv-stx-locks",
  "nv-stx-metadata",
  "nv-stx-net",
  "nv-stx-telemetry",
@@ -2319,10 +2335,12 @@ dependencies = [
  "http",
  "kio",
  "nv-stx-extension-api",
+ "nv-stx-mgmt-api",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
  "nv-stx-telemetry",
  "nv-stx-types",
+ "prost 0.14.4",
  "quinn",
  "rcgen",
  "rustix",
@@ -2366,12 +2384,14 @@ dependencies = [
 name = "nv-stx-cp-023-admin"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "num-bigint",
  "nv-stx-billing",
  "nv-stx-errors",
  "nv-stx-extension-api",
  "nv-stx-metadata",
  "nv-stx-mgmt-api",
+ "nv-stx-net",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
  "nv-stx-telemetry",
@@ -2439,6 +2459,7 @@ dependencies = [
  "nv-stx-alloc-count",
  "nv-stx-errors",
  "nv-stx-extension-api",
+ "nv-stx-net",
  "nv-stx-package",
  "nv-stx-plugin-sdk",
  "nv-stx-plugin-sdk-rt",
@@ -2447,7 +2468,9 @@ dependencies = [
  "nv-stx-types",
  "prost 0.14.4",
  "rustix",
+ "rustls",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -2777,6 +2800,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-stx-nvi-06-dts"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-extension-api",
+ "nv-stx-platform",
+ "nv-stx-provider-sdk",
+ "nv-stx-runtime",
+ "tracing",
+]
+
+[[package]]
 name = "nv-stx-nvidia"
 version = "0.1.0"
 dependencies = [
@@ -2855,6 +2889,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-dcbor",
+ "nv-stx-types",
  "serde",
  "serde_json",
 ]
@@ -2964,10 +2999,12 @@ dependencies = [
  "nv-stx-cp-012-ec",
  "nv-stx-cuobject-rdma",
  "nv-stx-extension",
+ "nv-stx-extension-api",
  "nv-stx-locks",
  "nv-stx-net",
  "nv-stx-provider-abi",
  "nv-stx-testkit",
+ "nv-stx-types",
  "rcgen",
  "rustls",
  "serde",
@@ -3031,6 +3068,7 @@ dependencies = [
  "nv-stx-transport",
  "nv-stx-types",
  "nv-stx-version-lifecycle-reference",
+ "prometheus",
  "prost 0.14.4",
  "rcgen",
  "rustix",
@@ -3136,6 +3174,7 @@ name = "nv-stxctl"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nv-stx-backup",
  "nv-stx-config",
  "nv-stx-errors",
  "nv-stx-identity",

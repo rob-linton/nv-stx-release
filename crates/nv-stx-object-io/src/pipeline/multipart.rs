@@ -94,13 +94,14 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::name::ObjectKey;
 
-use super::engine::{MAX_INLINE_RECORDS, PutMetadata};
+use super::engine::{ExpectedHead, MAX_INLINE_RECORDS, PutCondition, PutMetadata};
 use super::gc_handoff::{self, Handoff};
 use super::publication::{
     GateFacts, PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, Pacer as _, PublishGate,
     PublishRequest, ReleaseRecord, StagedManifest, TokioPacer, VersionBody, VersionFacts, backoff,
     commit_ambiguous, deadline_exceeded, gate_refused, head_sequence, part_leaf, part_root,
-    precheck, precheck_part, sha256, staged_manifest, version_absent, version_rows,
+    precheck, precheck_part, selection_moved, sha256, staged_manifest, version_absent,
+    version_rows,
 };
 use super::versioning::Supersede;
 
@@ -546,10 +547,16 @@ async fn commit_part_with<Md: MetadataAuthority>(
         }
         precheck_part(staged, req.leaves.len())?.bucket
     };
-    // B4: a part is always written as records (its page is referenced by the assembly); never an inline body
-    if staged.inline.is_some() {
+    // B4: a part is always written as records (its page is referenced by the assembly); never an inline body. S4.12 B1:
+    // a coded part is one stripe of at most 16 records, so it never stages leaf pages (a larger part is copied, B2)
+    if staged.inline.is_some() || (staged.ec.is_some() && !req.leaves.is_empty()) {
         return Err(refuse(err::ERR_INTERNAL));
     }
+    // S4.12 B1: a coded part's StripeDescriptor `0x25` row commits with its part row and its members' directory rows
+    // (the parity entries and owners `staged_manifest` stamps), so a committed part is always rebuildable; checked
+    // against the part by `precheck` above (which, without `ec-provisional`, refuses any stripe)
+    #[cfg(feature = "ec-provisional")]
+    let descriptors = super::publication::stripe::descriptor_rows(staged)?;
     if !is_part_number(u32::from(req.part_number)) {
         return Err(refuse(err::ERR_INTERNAL));
     }
@@ -729,6 +736,11 @@ async fn commit_part_with<Md: MetadataAuthority>(
         }
         // D37 K2: each entry's RecordOwner intent commits with it, expected absent
         for (k, v) in &owners {
+            txn.put_if_revision(k, v, None)?;
+        }
+        // S4.12 B1: the stripe's descriptor, expected absent (a fresh EcGroupId), next to its members' rows
+        #[cfg(feature = "ec-provisional")]
+        for (k, v) in &descriptors {
             txn.put_if_revision(k, v, None)?;
         }
         part_generation = generation;
@@ -1256,6 +1268,14 @@ pub struct CompleteRequest<'a> {
     /// S4.6 Object Lock slice 2 step 2d: the time sample G11 judges the bucket's default retention rule with, taken
     /// once before the transaction (`None`: unqualified, every build today).
     pub retention_time: Option<super::versioning::QualifiedTime>,
+    /// (S4.7 folder ACL slice B) SEAM-08 `CompleteTarget.expected_head`: the selection nv-stx-lb's fresh Complete-time
+    /// folder decision was made on. Guard G3's `HeadIs` arm holds the head read for update in C7 to it; a miss is
+    /// `IO_SELECTION_MOVED` and nothing is published. `None`: no pin (a bucket with no folder).
+    pub expected_head: Option<ExpectedHead>,
+    /// S3 `If-None-Match: *` on the Complete (SEAM-08 `CompleteTarget.if_none_match_any`): SEAM-05 guard G3 on the head
+    /// read for update in C7, as a PUT publication checks it; a miss is `IO_PRECONDITION_FAILED` (412) and nothing is
+    /// published. `false`: unconditional.
+    pub if_none_match_any: bool,
 }
 
 /// (WP-D2-02) What an `object.pre-publish` gate is shown for a CompleteMultipartUpload, read before the commit
@@ -1666,6 +1686,7 @@ where
     let (metadata, release) = gate(&candidate)?;
     complete_upload(
         md,
+        // S4.7 folder ACL slice B (pilot review H1): `expected_head` is the caller's, kept, never dropped here
         &CompleteRequest {
             metadata: Some(&metadata),
             gated: Some(&candidate),
@@ -1691,7 +1712,8 @@ where
 /// - C3: `S3_PART_INVALID` (a listed part is absent or its ETag differs); `IO_INTEGRITY_FAILURE` (a stored part names
 ///   another number, or its manifest page is missing or not its own root, or its ETag is not an MD5 ETag).
 /// - C4: `S3_PART_TOO_SMALL`, `S3_ENTITY_TOO_LARGE`; a zero-length part is `ERR_UNSUPPORTED` (pilot bound).
-/// - C7: `IO_GENERATION_EXISTS` (another commit's version at the generation; logged as a security event).
+/// - C7: `IO_GENERATION_EXISTS` (another commit's version at the generation; logged as a security event);
+///   `IO_SELECTION_MOVED` (S4.7 folder ACL slice B, G3 `HeadIs`: the head no longer selects `expected_head`).
 /// - `IO_PUBLISH_CONFLICT`, `IO_COMMIT_AMBIGUOUS` (with this `CommitId`) and any other store error, as in the module
 ///   doc. On every error nothing was committed and the upload stays `Initiated` (SEAM-05 §3.17: "upload stays open").
 pub async fn complete_upload<Md: MetadataAuthority>(
@@ -1798,9 +1820,23 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         let page = ManifestPageBody::new(page_bytes).map_err(|_| refuse(err::ERR_INTERNAL))?;
         // C7: the head, then the version key, read for update, as a PUT publication locks them
         let current = txn.get_for_update::<ObjectHead>(&head_key).await?;
+        // S4.7 folder ACL slice B (SEAM-05 G3 HeadIs, INV-IO-07): the head read for update still selects what the
+        // Complete-time folder decision saw; a miss ends the attempt (never retried as a guard-key conflict, never 412)
+        if let Some(pin) = &req.expected_head
+            && !super::publication::head_is(pin, current.as_ref())
+        {
+            return Err(selection_moved());
+        }
         let existing = txn.get_for_update::<ObjectVersion>(&version_key).await?;
         // SEAM-05 INV-IO-54: the token-bound generation names no committed version (E2 expected absent)
         version_absent(ctx, req.generation, req.commit_id, existing.as_ref())?;
+        // SEAM-05 INV-IO-07: (S3 If-None-Match) G3 on the head read for update, after the replay check (R3 before G3, as
+        // a PUT: an own committed attempt reconciles, never fails its own precondition); a miss is never retried
+        if req.if_none_match_any
+            && !super::publication::g3_holds(&PutCondition::IfNoneMatchAny, current.as_ref())
+        {
+            return Err(super::publication::precondition_failed());
+        }
         // SEAM-21 INV-ADM-02: (owner ruling R7, F8) on a limited bucket the assembled length, net of the version it
         // replaces (the bucket is unversioned, checked above), is charged here, W1 and E8 in this one transaction; a
         // Complete that does not fit is ADM_QUOTA_EXCEEDED and nothing commits, so multipart never bypasses the limit
@@ -2273,6 +2309,8 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
             }
         };
         let current = txn.get_for_update::<ObjectHead>(&head_key).await?;
+        // S4.7 folder ACL slice B: an OrderedComplete carries no pin by construction: a pinned Complete never takes the
+        // one-sync path that ends here (storage's `complete` routes it to two-sync, whose C7 holds the pin)
         let existing = txn.get_for_update::<ObjectVersion>(&version_key).await?;
         version_absent(ctx, req.generation, req.commit_id, existing.as_ref())?;
         // last writer wins by order (S6.23 A2): a head of unknown or later age is never replaced

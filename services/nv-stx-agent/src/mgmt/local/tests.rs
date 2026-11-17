@@ -136,7 +136,11 @@ fn ct_mgt_77_a_non_root_peer_is_refused_and_uid_0_claims_once() {
     assert_eq!(s.session.principal.login, "admin");
     assert_eq!(s.session.audience, Audience::NodeMgmt(node()).text());
     assert!(s.access_token.expose().starts_with("nvx1a_"));
-    assert!(s.refresh_token.expose().starts_with("nvx1r_"));
+    assert!(
+        s.refresh_token
+            .as_ref()
+            .is_some_and(|r| r.expose().starts_with("nvx1r_"))
+    );
     assert!(!body.contains(PW), "the password is never echoed");
     assert!(
         h.store.has_node_admin().unwrap(),
@@ -595,6 +599,97 @@ fn the_development_status_refuses_anything_but_a_bodiless_get() {
     let (status, body) = ask(&bare, 0, &status_request("GET", ""));
     assert_eq!(status, 503, "{body}");
     assert_eq!(detail(&body), "ERR_DEPENDENCY_UNAVAILABLE");
+}
+
+/// The shipped supervision profile (`packaging/core/share/supervision-profile.json`, installed at
+/// `nv_stx_config::supervision::PROFILE_PATH`), parsed by its one parser.
+fn shipped_profile() -> nv_stx_config::supervision::SupervisionProfile {
+    let p = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packaging/core/share/supervision-profile.json"
+    );
+    nv_stx_config::supervision::SupervisionProfile::parse(&std::fs::read(p).unwrap()).unwrap()
+}
+
+/// ALLOW (S0.8 card row 32 C3, XO MAJOR of 16 November 2026: the shipped profile named `GET /v1/readiness` on this
+/// socket, which answered 404 on fsp01): every route the shipped supervision profile names on this socket is served by
+/// its router. The readiness probe answers 200 to uid 0 (the supervision tooling's peer), with the zero-plugin host
+/// management-ready (SEAM-17 INV-MGT-02) and the body `GET /v1/readiness` builds (`session::readiness_body`, `as_of`
+/// aside); the read writes nothing.
+#[test]
+fn every_route_the_shipped_supervision_profile_names_is_served_here() {
+    let profile = shipped_profile();
+    let probe = &profile.core.readiness;
+    assert!(
+        probe.local_socket.ends_with(&format!("/{SOCKET}")),
+        "the profile's readiness socket {} is not this socket ({SOCKET})",
+        probe.local_socket
+    );
+    let (method, path) = probe.route.split_once(' ').unwrap();
+    assert_eq!((method, path), ("GET", READINESS_PATH));
+    // The identity the profile's probe runs as is the peer asked as: a probe declared for an account this root-only
+    // route refuses would be the same 404-class defect, so any account but `root` (uid 0) fails here.
+    let probe_uid: u32 = match probe.run_as.as_str() {
+        "root" => 0,
+        other => {
+            panic!("the profile's probe runs as {other:?}, which the node-root-only route refuses")
+        }
+    };
+    let d = tmp("profile-routes");
+    std::fs::create_dir_all(&d.0).unwrap();
+    let (h, c) = dev_host(&d.0);
+    let before = c.frames().len();
+    let request = format!("{method} {path} HTTP/1.1\r\nhost: localhost\r\n\r\n");
+    let strip = |mut v: serde_json::Value| {
+        v.as_object_mut().unwrap().remove("as_of");
+        v
+    };
+    let (status, body) = ask(&h, probe_uid, request.as_bytes());
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["management"]["ready"], true, "{body}");
+    let want = serde_json::to_value(super::super::session::readiness_body(&h).unwrap()).unwrap();
+    assert_eq!(strip(v), strip(want));
+    assert_eq!(c.frames().len(), before, "a read writes nothing");
+}
+
+/// DENY (SEAM-17 OD-MGT-13: `/local/v1/*` is node-root only; the TLS readiness needs a session): a non-root peer on
+/// the readiness probe gets 403 `MGT_LOCAL_ONLY_OPERATION` and no readiness body.
+#[test]
+fn the_readiness_probe_is_node_root_only() {
+    let d = tmp("readiness-root");
+    std::fs::create_dir_all(&d.0).unwrap();
+    let (h, _) = host(&d.0);
+    let request = format!("GET {READINESS_PATH} HTTP/1.1\r\nhost: localhost\r\n\r\n");
+    let (status, body) = ask(&h, 1000, request.as_bytes());
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(detail(&body), "MGT_LOCAL_ONLY_OPERATION");
+    assert!(!body.contains("management"), "{body}");
+    // PRESERVE
+    assert_eq!(ask(&h, 0, request.as_bytes()).0, 200);
+}
+
+/// DENY: the readiness probe takes only a bodiless GET: another method is the concealed 404, a body is malformed.
+#[test]
+fn the_readiness_probe_refuses_anything_but_a_bodiless_get() {
+    let d = tmp("readiness-refusals");
+    std::fs::create_dir_all(&d.0).unwrap();
+    let (h, _) = host(&d.0);
+    let req = |m: &str, extra: &str| {
+        format!("{m} {READINESS_PATH} HTTP/1.1\r\nhost: localhost\r\n{extra}\r\n").into_bytes()
+    };
+    for m in ["POST", "PUT", "DELETE"] {
+        let (status, body) = ask(&h, 0, &req(m, "content-length: 0\r\n"));
+        assert_eq!((status, detail(&body).as_str()), (404, "not_found"), "{m}");
+    }
+    let (status, body) = ask(&h, 0, &req("GET", "content-length: 2\r\n"));
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (400, "ERR_MALFORMED_MESSAGE")
+    );
+    // PRESERVE: the bare host (no development state machine) still answers the probe
+    let (status, body) = ask(&h, 0, &req("GET", ""));
+    assert_eq!(status, 200, "{body}");
 }
 
 /// DENY (SEAM-12 INV-NET-36): the mode never changes through `agent.mgmt.local`: uid 0 posting the enable route here

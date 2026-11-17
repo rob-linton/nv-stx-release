@@ -3,7 +3,8 @@
 //! `audit::proto` and `otlp::proto` messages are.
 //!
 //! - **`CONFIG_APPLY`** (host → CP-006): [`ExportConfig`], the node's export sinks pinned to the S1 generation. Only
-//!   sinks that carry no audit travel ([`SinkSet::export_sinks`]); the provider re-checks them with
+//!   sinks that carry no audit travel in `sinks` ([`SinkSet::export_sinks`]); since S4.22 S4 the sinks of the set's
+//!   `AuditSinkGrant`s travel apart, in `audit_sinks`, and nowhere else. The provider re-checks both lists with
 //!   [`SinkSet::configure`] ([`decode_config`]), so a sink set reaches an exporter only after `configure` passed on
 //!   both sides. Endpoints are class S3 (§3.2): they cross only this channel, to the trusted provider, and no `Debug`
 //!   here prints one.
@@ -14,6 +15,9 @@
 //!   [`decode_snapshot`]). Only system-scope samples of metrics the registry exports at system scope are encoded, and
 //!   the decoder rebuilds every family from the registry by name, so an unregistered name, an undeclared label key or
 //!   a value of the wrong kind never becomes a [`Family`] (SEAM-18 INV-TEL-09, INV-TEL-47).
+//! - **One family, any scope** ([`encode_family`], [`decode_family`]): the same family shape and registry rebuild for
+//!   one export scope; S4.22 task 2 slice 1b's SCC namespace-metrics report (`nv_stx_mgmt_api::scc`) carries
+//!   namespace families in it.
 //!
 //! Pure: no I/O and no clock.
 
@@ -22,7 +26,7 @@ use prost::Message;
 use super::prometheus::{ExportScope, Family, Number, Sample, Value};
 use super::sink::{ConfiguredSink, SinkRefusal, SinkSet, SinkSpec};
 use crate::audit::proto::ScopeKind;
-use crate::metric::{MetricType, ScopeClass, metrics};
+use crate::metric::{MetricType, metrics};
 
 /// The family id (ruling Q1).
 pub const FAMILY_ID: &str = "nv-stx.telemetry-export.v1";
@@ -60,9 +64,12 @@ pub struct SinkEntry {
 #[derive(Clone, PartialEq, ::prost::Message)]
 #[prost(skip_debug)]
 pub struct ExportConfig {
-    /// In document order.
+    /// The sinks that carry no audit, in document order.
     #[prost(message, repeated, tag = "1")]
     pub sinks: Vec<SinkEntry>,
+    /// S4.22 S4: the R2 audit sinks (each passed S2, so each has an `AuditSinkGrant`), in document order.
+    #[prost(message, repeated, tag = "2")]
+    pub audit_sinks: Vec<SinkEntry>,
 }
 
 // SEAM-18 INV-TEL-10: an endpoint URL is class S3 (§3.2); these Debug forms leave it out
@@ -80,6 +87,7 @@ impl std::fmt::Debug for ExportConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExportConfig")
             .field("sinks", &self.sinks)
+            .field("audit_sinks", &self.audit_sinks)
             .finish()
     }
 }
@@ -231,13 +239,15 @@ pub enum BodyError {
     Malformed,
     /// The sink list failed [`SinkSet::configure`] (never applied).
     Sinks(SinkRefusal),
-    /// A carried sink carries the audit plane, which this method never configures.
+    /// A sink of the export list carries the audit plane, or a sink of the audit list (S4.22 S4) does not get an
+    /// `AuditSinkGrant`.
     AuditSink,
     /// A family name the registry does not have, or does not export at system scope.
     UnknownFamily,
     /// A label key the family's row does not declare.
     UndeclaredLabel,
-    /// A value of the wrong kind for the family's type, or a missing value.
+    /// A value of the wrong kind for the family's type, a missing value, or a histogram whose bucket count is not its
+    /// family's registered set's.
     WrongValue,
     /// More than [`MAX_FAMILIES`] families or [`MAX_SAMPLES`] samples in one family.
     TooMany,
@@ -260,14 +270,29 @@ pub fn decode_request(body: &[u8]) -> Result<SnapshotRequest, BodyError> {
 /// keeps no grant of an earlier one (fail closed).
 #[must_use]
 pub fn empty_config() -> Vec<u8> {
-    ExportConfig { sinks: Vec::new() }.encode_to_vec()
+    ExportConfig {
+        sinks: Vec::new(),
+        audit_sinks: Vec::new(),
+    }
+    .encode_to_vec()
 }
 
-/// The `CONFIG_APPLY` body of `set`: its sinks that carry no audit, in document order.
+/// The `CONFIG_APPLY` body of `set`: its sinks that carry no audit in `sinks`, and (S4.22 S4) the sinks of its
+/// `AuditSinkGrant`s in `audit_sinks`, each list in document order.
 #[must_use]
 pub fn encode_config(set: &SinkSet) -> Vec<u8> {
     ExportConfig {
         sinks: set.export_sinks().map(entry).collect(),
+        audit_sinks: set
+            .audit_grants()
+            .map(|g| SinkEntry {
+                name: g.name().to_owned(),
+                kind: g.kind().as_str().to_owned(),
+                endpoint: g.endpoint().to_owned(),
+                planes: vec![super::sink::Plane::Audit.as_str().to_owned()],
+                audit_ack: super::sink::AuditAck::Durable.as_str().to_owned(),
+            })
+            .collect(),
     }
     .encode_to_vec()
 }
@@ -282,20 +307,20 @@ fn entry(s: &ConfiguredSink) -> SinkEntry {
     }
 }
 
-/// Reads a `CONFIG_APPLY` body back into a [`SinkSet`] for the system scope, through [`SinkSet::configure`].
+/// Reads a `CONFIG_APPLY` body back into a [`SinkSet`] for the system scope, through [`SinkSet::configure`] over both
+/// lists (export sinks first, then audit sinks).
 ///
 /// # Errors
-/// [`BodyError::Malformed`], [`BodyError::Sinks`] with the refusal, or [`BodyError::AuditSink`] when a sink carries
-/// audit (audit delivery is S4's and never travels in this body).
+/// [`BodyError::Malformed`], [`BodyError::Sinks`] with the refusal, or [`BodyError::AuditSink`] when a sink of the
+/// export list carries audit or a sink of the audit list gets no `AuditSinkGrant`.
 pub fn decode_config(body: &[u8]) -> Result<SinkSet, BodyError> {
     let c = ExportConfig::decode(body).map_err(|_| BodyError::Malformed)?;
-    let planes: Vec<Vec<&str>> = c
-        .sinks
+    let all: Vec<&SinkEntry> = c.sinks.iter().chain(&c.audit_sinks).collect();
+    let planes: Vec<Vec<&str>> = all
         .iter()
         .map(|s| s.planes.iter().map(String::as_str).collect())
         .collect();
-    let specs: Vec<SinkSpec<'_>> = c
-        .sinks
+    let specs: Vec<SinkSpec<'_>> = all
         .iter()
         .zip(&planes)
         .map(|(s, p)| SinkSpec {
@@ -308,10 +333,78 @@ pub fn decode_config(body: &[u8]) -> Result<SinkSet, BodyError> {
         .collect();
     // SEAM-18 INV-TEL-06: the provider re-runs the configuration-time gate; a set that fails it is never applied
     let set = SinkSet::configure(ScopeKind::System, &specs).map_err(BodyError::Sinks)?;
-    if set.audit_grants().next().is_some() {
+    // SEAM-18 INV-TEL-06: audit travels only in the audit list, and every sink there holds an AuditSinkGrant
+    if c.sinks.iter().any(|s| {
+        s.planes
+            .iter()
+            .any(|p| p == super::sink::Plane::Audit.as_str())
+    }) {
+        return Err(BodyError::AuditSink);
+    }
+    let granted: Vec<&str> = set.audit_grants().map(|g| g.name()).collect();
+    if granted.len() != c.audit_sinks.len()
+        || c.audit_sinks
+            .iter()
+            .any(|s| !granted.contains(&s.name.as_str()))
+    {
         return Err(BodyError::AuditSink);
     }
     Ok(set)
+}
+
+/// `family`'s samples in `scope` as a [`FamilyValue`] (S4.22 task 2 slice 1b: the SCC namespace-metrics report reuses
+/// this shape). Samples of another scope are left out, uncapped; `None` when the registry does not export the metric in
+/// `scope`'s class or no sample is left.
+#[must_use]
+pub fn encode_family(scope: &ExportScope, family: &Family) -> Option<FamilyValue> {
+    // SEAM-18 INV-TEL-09: only this scope's series of a metric exported in its class
+    if !family.desc.allows(scope.class()) {
+        return None;
+    }
+    let samples: Vec<SampleValue> = family
+        .samples
+        .iter()
+        .filter(|s| s.scope == *scope)
+        .map(sample_value)
+        .collect();
+    (!samples.is_empty()).then(|| FamilyValue {
+        name: family.desc.name.to_owned(),
+        samples,
+    })
+}
+
+/// Reads one [`FamilyValue`] back for `scope`: the name is looked up in the registry (and must be exported in `scope`'s
+/// class), every label key in its row (the row's static key is kept), and every value checked against its type; every
+/// sample gets `scope`.
+///
+/// # Errors
+/// [`BodyError::UnknownFamily`], [`BodyError::UndeclaredLabel`], [`BodyError::WrongValue`] (also a histogram whose
+/// bucket count is not its registered set's), or [`BodyError::TooMany`] for more than [`MAX_SAMPLES`] samples.
+pub fn decode_family(scope: &ExportScope, value: FamilyValue) -> Result<Family, BodyError> {
+    // SEAM-18 INV-TEL-47: only a registered name becomes a family, and only one exported in this scope's class
+    let desc = metrics::ALL
+        .iter()
+        .copied()
+        .find(|d| d.name == value.name)
+        .filter(|d| d.allows(scope.class()))
+        .ok_or(BodyError::UnknownFamily)?;
+    if value.samples.len() > MAX_SAMPLES {
+        return Err(BodyError::TooMany);
+    }
+    let mut samples = Vec::with_capacity(value.samples.len());
+    for s in value.samples {
+        let mut labels = Vec::with_capacity(s.labels.len());
+        for l in s.labels {
+            let key = desc.label(&l.key).ok_or(BodyError::UndeclaredLabel)?.key;
+            labels.push((key, l.value));
+        }
+        samples.push(Sample {
+            scope: scope.clone(),
+            labels,
+            value: value_of(desc.ty, desc.buckets.len(), s.value)?,
+        });
+    }
+    Ok(Family { desc, samples })
 }
 
 /// The `RESPONSE` body of `families`: only the samples in [`ExportScope::System`] of families the registry exports at
@@ -325,22 +418,12 @@ pub fn encode_snapshot(
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(families.len().min(MAX_FAMILIES));
     // SEAM-18 INV-TEL-09: only system-scope series of system-exported metrics cross to the exporter
-    for f in families
-        .iter()
-        .filter(|f| f.desc.allows(ScopeClass::System))
-    {
-        let samples: Vec<SampleValue> = f
-            .samples
-            .iter()
-            .filter(|s| s.scope == ExportScope::System)
-            .take(MAX_SAMPLES)
-            .map(sample_value)
-            .collect();
-        if !samples.is_empty() && out.len() < MAX_FAMILIES {
-            out.push(FamilyValue {
-                name: f.desc.name.to_owned(),
-                samples,
-            });
+    for f in families {
+        if let Some(mut v) = encode_family(&ExportScope::System, f)
+            && out.len() < MAX_FAMILIES
+        {
+            v.samples.truncate(MAX_SAMPLES);
+            out.push(v);
         }
     }
     MetricsSnapshot {
@@ -403,30 +486,7 @@ pub fn decode_snapshot(body: &[u8]) -> Result<DecodedSnapshot, BodyError> {
     }
     let mut families = Vec::with_capacity(m.families.len());
     for f in m.families {
-        // SEAM-18 INV-TEL-47: only a registered name becomes a family, and only one exported at system scope
-        let desc = metrics::ALL
-            .iter()
-            .copied()
-            .find(|d| d.name == f.name)
-            .filter(|d| d.allows(ScopeClass::System))
-            .ok_or(BodyError::UnknownFamily)?;
-        if f.samples.len() > MAX_SAMPLES {
-            return Err(BodyError::TooMany);
-        }
-        let mut samples = Vec::with_capacity(f.samples.len());
-        for s in f.samples {
-            let mut labels = Vec::with_capacity(s.labels.len());
-            for l in s.labels {
-                let key = desc.label(&l.key).ok_or(BodyError::UndeclaredLabel)?.key;
-                labels.push((key, l.value));
-            }
-            samples.push(Sample {
-                scope: ExportScope::System,
-                labels,
-                value: value_of(desc.ty, s.value)?,
-            });
-        }
-        families.push(Family { desc, samples });
+        families.push(decode_family(&ExportScope::System, f)?);
     }
     Ok(DecodedSnapshot {
         producer_instance: m.producer_instance,
@@ -436,7 +496,13 @@ pub fn decode_snapshot(body: &[u8]) -> Result<DecodedSnapshot, BodyError> {
     })
 }
 
-fn value_of(ty: MetricType, v: Option<sample_value::Value>) -> Result<Value, BodyError> {
+/// `v` checked against `ty`; a histogram's bucket count must be `bucket_count`, its family's registered set (the last
+/// `+Inf`), so a peer cannot make the reader hold buckets past the registry's bound.
+fn value_of(
+    ty: MetricType,
+    bucket_count: usize,
+    v: Option<sample_value::Value>,
+) -> Result<Value, BodyError> {
     use sample_value::Value as V;
     match (ty, v) {
         (MetricType::Counter, Some(V::CounterU64(n))) => Ok(Value::Counter(Number::U64(n))),
@@ -444,10 +510,13 @@ fn value_of(ty: MetricType, v: Option<sample_value::Value>) -> Result<Value, Bod
         (MetricType::Gauge, Some(V::GaugeU64(n))) => Ok(Value::Gauge(Number::U64(n))),
         (MetricType::Gauge, Some(V::GaugeF64(x))) => Ok(Value::Gauge(Number::F64(x))),
         (MetricType::Info, Some(V::Info(true))) => Ok(Value::Info),
-        (MetricType::Histogram, Some(V::Histogram(h))) => Ok(Value::Histogram {
-            buckets: h.buckets,
-            sum: h.sum,
-        }),
+        // SEAM-18 INV-TEL-47: the registered bucket set at decode, before any sample is kept (review M2)
+        (MetricType::Histogram, Some(V::Histogram(h))) if h.buckets.len() == bucket_count => {
+            Ok(Value::Histogram {
+                buckets: h.buckets,
+                sum: h.sum,
+            })
+        }
         _ => Err(BodyError::WrongValue),
     }
 }
@@ -496,6 +565,46 @@ mod tests {
         );
     }
 
+    /// One namespace family round trips in its scope only; a metric not exported at namespace scope is refused there
+    /// (DENY), and so is it at encode time.
+    #[test]
+    fn a_namespace_family_round_trips_in_its_scope_only() {
+        let a = ExportScope::Namespace("ns_a".to_owned());
+        let b = ExportScope::Namespace("ns_b".to_owned());
+        let n = metrics::S3_REQUEST_DURATION_SECONDS.buckets.len();
+        let s = |scope: &ExportScope| Sample {
+            scope: scope.clone(),
+            labels: vec![("op", "GetObject".to_owned()), ("outcome", "ok".to_owned())],
+            value: Value::Histogram {
+                buckets: vec![1; n],
+                sum: 0.5,
+            },
+        };
+        let fam = Family {
+            desc: &metrics::S3_REQUEST_DURATION_SECONDS,
+            samples: vec![s(&a), s(&b)],
+        };
+        let v = encode_family(&a, &fam).unwrap();
+        assert_eq!(v.samples.len(), 1, "B's sample never crosses under A");
+        assert_eq!(
+            decode_family(&a, v).unwrap(),
+            Family {
+                desc: &metrics::S3_REQUEST_DURATION_SECONDS,
+                samples: vec![s(&a)],
+            }
+        );
+        let sys = Family {
+            desc: &metrics::CORE_MEMORY_BYTES,
+            samples: vec![gauge(a.clone(), "rss", 1)],
+        };
+        assert_eq!(encode_family(&a, &sys), None);
+        let smuggled = FamilyValue {
+            name: metrics::CORE_MEMORY_BYTES.name.to_owned(),
+            samples: Vec::new(),
+        };
+        assert_eq!(decode_family(&a, smuggled), Err(BodyError::UnknownFamily));
+    }
+
     /// DENY: an unregistered name, an undeclared key and a wrong value kind never become a family.
     #[test]
     fn an_unregistered_name_key_or_value_kind_is_refused() {
@@ -538,6 +647,67 @@ mod tests {
         assert_eq!(decode_snapshot(&[0xff, 0xff]), Err(BodyError::Malformed));
     }
 
+    /// DENY (review M2): a histogram whose bucket count is not its family's registered set's is refused at decode, one
+    /// over and far over, in namespace scope and in the system snapshot; ALLOW: the registered count still decodes.
+    #[test]
+    fn a_histogram_off_its_registered_bucket_count_is_refused_at_decode() {
+        let reg = metrics::S3_REQUEST_DURATION_SECONDS.buckets.len();
+        let sys_reg = metrics::MD_LIST_PAGE_SECONDS.buckets.len();
+        assert!(
+            reg > 0 && sys_reg > 0,
+            "oracle: both are registered histograms"
+        );
+        let fam = |name: &str, labels: &[(&str, &str)], n: usize| FamilyValue {
+            name: name.into(),
+            samples: vec![SampleValue {
+                labels: labels
+                    .iter()
+                    .map(|(k, v)| LabelPair {
+                        key: (*k).into(),
+                        value: (*v).into(),
+                    })
+                    .collect(),
+                value: Some(sample_value::Value::Histogram(HistogramValue {
+                    buckets: vec![1; n],
+                    sum: 0.5,
+                })),
+            }],
+        };
+        let ns = ExportScope::Namespace("ns_a".to_owned());
+        let s3 = |n| {
+            fam(
+                metrics::S3_REQUEST_DURATION_SECONDS.name,
+                &[("op", "GetObject"), ("outcome", "ok")],
+                n,
+            )
+        };
+        assert!(decode_family(&ns, s3(reg)).is_ok());
+        for n in [reg + 1, reg - 1, 0, 1 << 20] {
+            assert_eq!(decode_family(&ns, s3(n)), Err(BodyError::WrongValue), "{n}");
+        }
+        let snapshot = |n| {
+            MetricsSnapshot {
+                producer_instance: 1,
+                service_name: "s".into(),
+                service_instance_id: "i".into(),
+                families: vec![fam(
+                    metrics::MD_LIST_PAGE_SECONDS.name,
+                    &[("acl", "open"), ("cache", "warm")],
+                    n,
+                )],
+            }
+            .encode_to_vec()
+        };
+        assert!(decode_snapshot(&snapshot(sys_reg)).is_ok());
+        for n in [sys_reg + 1, 1 << 20] {
+            assert_eq!(
+                decode_snapshot(&snapshot(n)),
+                Err(BodyError::WrongValue),
+                "{n}"
+            );
+        }
+    }
+
     /// The configuration crosses as the export sinks of the set and is re-checked by `configure`; an audit sink or an
     /// ill-formed endpoint in a body is refused (DENY).
     #[test]
@@ -566,17 +736,57 @@ mod tests {
             back.export_sinks().next().unwrap().endpoint(),
             "https://10.0.0.5:4318"
         );
+        // S4.22 S4: the audit sink travels in the audit list and comes back as an AuditSinkGrant
+        let grants: Vec<&str> = back.audit_grants().map(|g| g.name()).collect();
+        assert_eq!(grants, ["worm"]);
+        let worm = || SinkEntry {
+            name: "worm".into(),
+            kind: "worm_s3".into(),
+            endpoint: "https://worm.example:8443/a".into(),
+            planes: vec!["audit".into()],
+            audit_ack: "durable".into(),
+        };
+        // DENY: an audit sink in the export list
         let audit = ExportConfig {
-            sinks: vec![SinkEntry {
-                name: "worm".into(),
-                kind: "worm_s3".into(),
-                endpoint: "https://worm.example:8443/a".into(),
-                planes: vec!["audit".into()],
-                audit_ack: "durable".into(),
-            }],
+            sinks: vec![worm()],
+            audit_sinks: Vec::new(),
         }
         .encode_to_vec();
         assert!(matches!(decode_config(&audit), Err(BodyError::AuditSink)));
+        // DENY: a sink in the audit list that gets no grant (an OTLP metrics sink)
+        let otel = SinkEntry {
+            name: "otel".into(),
+            kind: "otlp".into(),
+            endpoint: "https://10.0.0.5:4318".into(),
+            planes: vec!["metrics".into()],
+            audit_ack: "none".into(),
+        };
+        let smuggled = ExportConfig {
+            sinks: Vec::new(),
+            audit_sinks: vec![otel.clone()],
+        }
+        .encode_to_vec();
+        assert!(matches!(
+            decode_config(&smuggled),
+            Err(BodyError::AuditSink)
+        ));
+        // DENY: an unqualified audit sink in the audit list is refused by configure itself
+        let mut unqualified = worm();
+        unqualified.kind = "otlp".into();
+        unqualified.audit_ack = "none".into();
+        let unq = ExportConfig {
+            sinks: Vec::new(),
+            audit_sinks: vec![unqualified],
+        }
+        .encode_to_vec();
+        assert!(matches!(decode_config(&unq), Err(BodyError::Sinks(_))));
+        // ALLOW: the audit list alone
+        let ok = ExportConfig {
+            sinks: vec![otel],
+            audit_sinks: vec![worm()],
+        }
+        .encode_to_vec();
+        assert_eq!(decode_config(&ok).unwrap().audit_grants().count(), 1);
         let bad = ExportConfig {
             sinks: vec![SinkEntry {
                 name: "otel".into(),
@@ -585,6 +795,7 @@ mod tests {
                 planes: vec!["metrics".into()],
                 audit_ack: "none".into(),
             }],
+            audit_sinks: Vec::new(),
         }
         .encode_to_vec();
         assert!(matches!(decode_config(&bad), Err(BodyError::Sinks(_))));

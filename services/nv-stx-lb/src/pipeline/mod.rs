@@ -86,6 +86,7 @@ pub(crate) mod put_admit;
 mod relay;
 pub(crate) mod render;
 mod retention;
+pub(crate) mod s3_metrics;
 pub(crate) mod stage;
 mod tag_write;
 pub(crate) mod warn_gate;
@@ -137,12 +138,12 @@ pub(crate) use md5x::configure_workers as configure_md5_workers;
 /// GetObjectTagging likewise (S4.6, pilot): its oracle is CP-021's `get_object_tagging_args`, and it is answered from the
 /// resolved current version like a HEAD (`relay::tagging`), never relayed; its tag set is empty, as no version stores tags.
 /// GetBucketVersioning likewise (WP-D3-02): HeadBucket's checks and authorization (`s3:GetBucketVersioning`), then
-/// answered unversioned, as every bucket is with no versioning provider (operator directive, 3 November 2026).
+/// answered from the bucket record's versioning state in the same read (S4.6 slice 2).
 /// PutBucketVersioning likewise (S4.6 slice 1): its oracles are CP-021's `put_bucket_versioning_args` and
 /// `parse_versioning`, authorized as `s3:PutBucketVersioning` on the bucket target, and dispatched as a `Bucket` target
-/// whose node version-lifecycle provider decides. No build installs one, so storage answers it 501 and no bucket is
-/// ever versioned: the unversioned answers above hold while storage's `versioning::installed()` is `None` (the
-/// tripwire `the_default_build_answers_501_not_installed`).
+/// whose node version-lifecycle provider decides. Storage's `default` and `generic` builds install the reference
+/// provider (15 November 2026), so a bucket can be versioned; GetBucketVersioning and the listings read the bucket
+/// record's real state (below, and `list`), never an assumed Unversioned.
 /// UploadPartCopy likewise (S4.6, pilot): its oracle is CP-021's `upload_part_copy_args`, and it is relayed as a GET of
 /// the source's range and an UploadPart of the bytes (`copy::part_copy`), never normalized as one operation.
 /// ListObjects v1 likewise (WP-D3-02): its oracle is CP-021's `list_v1_args`, and it is answered over the same head scan
@@ -296,6 +297,8 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     /// WP-D3-20 task 1: the `LbRelay` producer; `None` without an installed `ProducerId` (SEAM-25 owner ruling B2), and
     /// then nothing is counted.
     pub(crate) metering: Option<std::sync::Arc<metering::LbMetering>>,
+    /// S4.22 task 2 slice 1a: the per-namespace S3 request metric (SEAM-18 P3); always on, unlike `metering`.
+    pub(crate) s3_metrics: std::sync::Arc<s3_metrics::S3RequestMetrics>,
     /// WP RDMA R1: the direct-client RDMA writer of a cuObject GET (the provider crate's, behind a feature); `None`: a
     /// cuObject header is CP-021's `501 S3_CUOBJECT_NOT_QUALIFIED`, as before.
     pub(crate) direct: Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>>,
@@ -330,6 +333,8 @@ pub(crate) struct Probe {
     pub(crate) entries_live: std::sync::atomic::AtomicUsize,
     /// See `entries_live`.
     pub(crate) entries_peak: std::sync::atomic::AtomicUsize,
+    /// (S4.6) Per accepted decision, whether it carries an allowed GOVERNANCE bypass (the second decision).
+    pub(crate) bypass: std::sync::Mutex<Vec<bool>>,
 }
 
 impl<C> core::fmt::Debug for Pipeline<C> {
@@ -550,6 +555,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         last: bool,
         body: &mut R,
     ) -> Answer {
+        let started = Instant::now();
         let mut counted = counted::Counted::new(body);
         let mut facts = metering::MeterFacts::default();
         // boxed to keep the request future's size bounded (clippy large_futures)
@@ -568,6 +574,14 @@ impl<C: MonotonicClock> Pipeline<C> {
         if let Some(m) = &self.metering {
             m.count(&facts, answer.op, answer.stage, answer.response.status);
         }
+        // S4.22 slice 1a (SEAM-18 §3.11): the same counting point records the request's duration under its verified
+        // namespace (none: not recorded); every status counts, unlike billing's rule
+        self.s3_metrics.record(
+            facts.namespace,
+            answer.op,
+            s3_metrics::outcome_of(answer.response.status, answer.streamed),
+            started.elapsed(),
+        );
         // T1-37 r5: 8 of a 64 MiB PUT c32 run's requests ended `transport` at the client with nothing in the lb's log.
         // A body left unread (the client still sending when the lb answers and closes) or a 5xx is logged with how far
         // the body got, so the next run shows which (SEAM-18 fields; never the peer, the SNI or a request byte)
@@ -996,6 +1010,10 @@ impl<C: MonotonicClock> Pipeline<C> {
                 restriction: verified.restriction.as_ref(),
                 header: &header,
                 args,
+                // (S4.7 folder ACL slice A) a pre-epoch bound (never on a qualified clock) is 0, so no mapping is ever
+                // valid at it
+                lower_ms: u64::try_from(now.lower().as_millis()).unwrap_or(0),
+                upper_ms: u64::try_from(now.upper().as_millis()).unwrap_or(0),
             };
             // boxed: with the bed features this future measured 16,400 bytes once LbReadPlan gained field 17 (S3.5
             // slice 3a), over clippy::large_futures' 16 KiB
@@ -1285,18 +1303,86 @@ impl<C: MonotonicClock> Pipeline<C> {
         // folder chain on read #2. A key with more than FOLDER_PREFIXES_MAX of them sends none and is refused only if
         // the answered bucket has folders (`authz::windows_layer`), never decided on a truncated chain; in a bucket that
         // never had a folder it is served exactly as before (pilot M1)
-        let windows_op = matches!(p.op(), S3OperationId::GetObject | S3OperationId::HeadObject);
+        // (S4.7 folder ACL slice A) a DeleteObject, of the current version or a named one, too: DELETE on the object
+        // OR FILE_DELETE_CHILD on its parent (SEAM-14 §3.10 L1504 [PROPOSED]); its owner is the version it names, and
+        // a current-version DELETE's ResolveRead carries the M1 pin (`Decided::evaluated_selection`)
+        // (S4.7 folder ACL slice C) a ListObjects, ListObjectsV2 or ListObjectVersions, by its prefix and delimiter as
+        // CP-021 parsed them before any lookup: a delimiter "/" listing of a prefix ending in "/" asks its own container
+        // (FILE_LIST_DIRECTORY, SEAM-14 §3.10 L1500 [PROPOSED]); any other is refused in a folder bucket (slice D)
+        let list_ask = list_args
+            .as_ref()
+            .map(|a| (a.prefix.as_slice(), a.delimiter.as_slice()))
+            .or_else(|| {
+                versions_args
+                    .as_deref()
+                    .map(|a| (a.prefix.as_slice(), a.delimiter.as_slice()))
+            })
+            .map(|(prefix, delimiter)| authz::list_ask_of(prefix, delimiter))
+            // (S4.7 folder ACL slice C) a ListMultipartUploads takes no delimiter (CP-021 refuses one), so it lists keys
+            // across every folder: recursive, refused in a folder bucket until slice D (OD-AUZ-11), as a ListObjects is
+            .or_else(|| {
+                (p.op() == S3OperationId::ListMultipartUploads).then(|| {
+                    (
+                        authz::WindowsAccess::List { recursive: true },
+                        authz::FolderAsk::default(),
+                        false,
+                    )
+                })
+            });
+        let windows_access = match p.op() {
+            S3OperationId::GetObject | S3OperationId::HeadObject => {
+                Some(authz::WindowsAccess::Read)
+            }
+            S3OperationId::DeleteObject => Some(authz::WindowsAccess::Delete),
+            // (S4.7 folder ACL slice B) a PutObject, and a CreateMultipartUpload (advisory: its early refusal; the
+            // Complete is decided again, the Create decision never carries): FILE_ADD_FILE on the parent for a new key,
+            // FILE_WRITE_DATA on the object for an overwrite (SEAM-14 §3.10 L1501 [PROPOSED]); a PutObject is pinned
+            // to the selection its decision was made on (`Decided::evaluated_selection`, PutTarget.expected_head)
+            // CompleteMultipartUpload is decided afresh here (never cached, the Create's decision never carries) and
+            // pinned as a PutObject is (CompleteTarget.expected_head): it is the step that publishes, UploadPart and
+            // UploadPartCopy only stage
+            // (S4.7 folder ACL, the SEAM-14 owner's ListParts ruling) a ListParts of a key shows an upload's part sizes,
+            // ETags and Initiator: it takes the decision a PutObject of that key gets (whoever may complete the upload
+            // may see its parts); it publishes nothing, so its pin is unused. An UploadPart and an AbortMultipartUpload
+            // likewise (the same ruling; #2666 review L3): a caller refused the key's write never stages a part into
+            // another's upload (a part the owner's Complete would publish) nor aborts it; neither publishes, so neither
+            // is pinned (UploadPartCopy's part write: `copy::copy_side`)
+            S3OperationId::PutObject
+            | S3OperationId::CreateMultipartUpload
+            | S3OperationId::CompleteMultipartUpload
+            | S3OperationId::ListParts
+            | S3OperationId::UploadPart
+            | S3OperationId::AbortMultipartUpload => Some(authz::WindowsAccess::Put),
+            _ => list_ask.as_ref().map(|(access, _, _)| *access),
+        };
+        let windows_op = windows_access.is_some();
+        // S4.7 task 3 ("owner-at-GET"): beside the chain, the version the GET or HEAD names (CP-021's own parse, the
+        // one its normalization makes), whose owner resolves CREATOR OWNER; a versionId it refuses leaves the owner
+        // unknown
         let (folder_chain, too_long) = match key {
-            Some(k) if windows_op => authz::folder_chain_of(k),
-            _ => (nv_stx_metadata::lb_adapter::FolderChain::default(), false),
+            // (S4.7 folder ACL slice B) a write names the key's current version, never a versionId
+            Some(k) if windows_access == Some(authz::WindowsAccess::Put) => {
+                authz::folder_ask_of(k, Ok::<_, core::convert::Infallible>(None))
+            }
+            Some(k) if windows_op => authz::folder_ask_of(
+                k,
+                nv_stx_cp_021_s3::adapter::version_selector(p.raw_query())
+                    .map(authz::FolderAsk::version_of),
+            ),
+            // (S4.7 folder ACL slice C) a listing's container ask, sent only to a bucket with folders
+            None => list_ask
+                .map(|(_, ask, too_long)| (ask, too_long))
+                .unwrap_or_default(),
+            _ => (authz::FolderAsk::default(), false),
         };
         let parts = authz::DecideParts {
-            windows: windows_op.then_some(authz::WindowsInputs {
-                chain: &folder_chain,
+            windows: windows_access.map(|access| authz::WindowsInputs {
+                ask: &folder_chain,
                 too_long,
                 // a pre-epoch bound (never on a qualified clock) is 0, so no mapping is ever valid at it
                 lower_ms: u64::try_from(now.lower().as_millis()).unwrap_or(0),
                 upper_ms: u64::try_from(now.upper().as_millis()).unwrap_or(0),
+                access,
             }),
             endpoint: &ep.binding,
             cluster: self.cluster,
@@ -1309,8 +1395,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             // decided, and refused, as one
             version_selected: p.version_selected(),
             // S4.6 Object Lock slice 2 (the SEAM-14 owner's condition 1): the bypass header, read once, by CP-021, and
-            // only for a PutObjectRetention; the lb never reads the raw header again
-            bypass_requested: p.op() == S3OperationId::PutObjectRetention
+            // only for a PutObjectRetention or (S4.6, SEAM-06 §3.14.2) a DELETE naming a version; the lb never reads the
+            // raw header again
+            bypass_requested: (p.op() == S3OperationId::PutObjectRetention
+                || (p.op() == S3OperationId::DeleteObject && p.version_selected()))
                 && nv_stx_cp_021_s3::retention::bypass_governance(&p),
         };
         // SEAM-14 INV-AUZ-29: a GET or HEAD may be decided from a cached answer, because its ResolveRead rechecks the
@@ -1389,6 +1477,12 @@ impl<C: MonotonicClock> Pipeline<C> {
             Err(code) => return fail(S3Error::code(code), Stage::Authz),
         };
         facts.bucket = Some(decided.bucket.bucket);
+        #[cfg(test)]
+        self.probe
+            .bypass
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(decided.bypass_governance.is_some());
         #[cfg(test)]
         self.probe
             .accepted
@@ -1875,8 +1969,49 @@ impl<C: MonotonicClock> Pipeline<C> {
                     }
                     _ => e.error().code() == auz::AUZ_POLICY_CHANGED,
                 };
+                // S4.7 task 3 (the M1 pin): CP-019 found the head moved since this decision resolved CREATOR OWNER on
+                // the version it selected (MD_SELECTION_MOVED, nothing served): the policy read, the decision and the
+                // pinned ResolveRead run once more (never an unpinned read); a second move is the answer, SlowDown 503
+                // by its kind
+                let pin_moved = |e: &S3Error| {
+                    decided.evaluated_selection.is_some()
+                        && e.error().code() == nv_stx_errors::md::MD_SELECTION_MOVED
+                };
+                // S4.7 folder ACL slice B (nv-stx's SEAM-05 ruling of 16 November 2026): storage's W6 transaction found
+                // the head moved off the selection this PutObject's folder decision was made on (IO_SELECTION_MOVED,
+                // nothing published). The body is spent, so the PUT is not sent again: the policy read and the decision
+                // run once more, fresh, and a refusal there is the answer; otherwise the move is (503 by its kind,
+                // never 412), and the client's retry is decided and pinned anew. A CompleteMultipartUpload likewise: its
+                // upload stays open (nothing was committed), and the client's retried Complete is decided afresh
+                if matches!(
+                    p.op(),
+                    S3OperationId::PutObject | S3OperationId::CompleteMultipartUpload
+                ) && decided.evaluated_selection.is_some()
+                    && answered
+                        .as_ref()
+                        .is_err_and(|e| e.error().code() == nv_stx_errors::io::IO_SELECTION_MOVED)
+                {
+                    // SEAM-18 INV-TEL-10: the code only, never the key, principal or generation
+                    tracing::info!(
+                        err.code = nv_stx_errors::io::IO_SELECTION_MOVED.name(),
+                        "a pinned PUT found the head moved at publication; decided once more"
+                    );
+                    let again = Box::pin(self.redecide_decision(&parts, &header, ev, bucket)).await;
+                    return match (again, answered) {
+                        (Err((e, stage)), _) => fail(e, stage),
+                        (Ok(()), Err(e)) => fail(e, Stage::Relay),
+                        (Ok(()), Ok(_)) => fail(S3Error::code(err::ERR_INTERNAL), Stage::Relay),
+                    };
+                }
                 let answered = match answered {
-                    Err(e) if from_cache && moved(&e) => {
+                    Err(e) if (from_cache && moved(&e)) || pin_moved(&e) => {
+                        if pin_moved(&e) {
+                            // SEAM-18 INV-TEL-10: the code only, never the key, principal or generation
+                            tracing::info!(
+                                err.code = nv_stx_errors::md::MD_SELECTION_MOVED.name(),
+                                "a pinned read found the version moved; decided and resolved once more"
+                            );
+                        }
                         let again = Redecide {
                             parts: &parts,
                             p: &p,
@@ -1931,6 +2066,28 @@ impl<C: MonotonicClock> Pipeline<C> {
         }
     }
 
+    /// (S4.7 folder ACL slice B) The decision of a PutObject made once more after storage refused its pin
+    /// (`IO_SELECTION_MOVED`): a fresh read #2 (never the cache), with the same folder prefixes, and the decision on it.
+    /// Nothing is relayed (the body is spent). `Ok`: the fresh decision allows (the move stays the answer).
+    ///
+    /// # Errors
+    /// The fresh read's or decision's refusal, at `Stage::Authz`: the request's answer.
+    async fn redecide_decision(
+        &self,
+        parts: &authz::DecideParts<'_>,
+        header: &MetaHeader,
+        ev: &nv_stx_s3::op::VerifiedRequestEvidence,
+        bucket: &[u8],
+    ) -> Result<(), (S3Error, Stage)> {
+        let authz_fail = |code| (S3Error::code(code), Stage::Authz);
+        let folders = parts.windows.map_or(authz::FolderAsk::none(), |w| w.ask);
+        let answer = authz::read_policy_state(&self.meta, header, ev, bucket, parts.key, folders)
+            .await
+            .map_err(authz_fail)?;
+        authz::decide(parts, &answer).map_err(authz_fail)?;
+        Ok(())
+    }
+
     /// A GetObject or HeadObject decided again after its cached decision's ResolveRead found the policy moved, or a
     /// PutObject after storage step 6 refused its cached decision stale before `Accepted` (SEAM-14 INV-AUZ-29, D37
     /// policy cache): the entry is dropped, read #2 is read afresh and kept, and the decision, the authority and the
@@ -1943,9 +2100,9 @@ impl<C: MonotonicClock> Pipeline<C> {
     ) -> Result<relay::Relayed, (S3Error, Stage)> {
         let ev = a.ev;
         let authz_fail = |code| (S3Error::code(code), Stage::Authz);
-        // never through the cache: this is the fresh read (S4.7: with the same folder prefixes the decision names)
-        let none = nv_stx_metadata::lb_adapter::FolderChain::default();
-        let folders = a.parts.windows.map_or(&none, |w| w.chain);
+        // never through the cache: this is the fresh read (S4.7: with the same folder prefixes, and the same version,
+        // as the decision names)
+        let folders = a.parts.windows.map_or(authz::FolderAsk::none(), |w| w.ask);
         let answer =
             authz::read_policy_state(&self.meta, a.header, ev, a.bucket, a.p.key(), folders)
                 .await

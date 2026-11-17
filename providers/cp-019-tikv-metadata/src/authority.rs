@@ -49,6 +49,9 @@ use std::time::{Duration, Instant};
 
 use crate::lb_adapter::{PolicySnapshot, PolicyStateStore};
 use nv_stx_errors::{NvStxError, err, lk, md};
+use nv_stx_metadata::admin_audit::{
+    AdminAuditBatchKey, AdminAuditEventKey, admin_audit_batch_range, admin_audit_event_range,
+};
 #[cfg(feature = "bed-config-source")]
 use nv_stx_metadata::authority::NodeWindowKey;
 use nv_stx_metadata::authority::{
@@ -63,12 +66,17 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::{DomainClass, KeyHeader, read_header};
+use nv_stx_metadata::records::admin_audit::{AdminAuditBatch, AdminAuditEvent};
 use nv_stx_metadata::records::audit_batch::AuditBatchBody;
 use nv_stx_metadata::records::binding_settings::{
     BINDING_SETTINGS_CAP, LINEAGE_CAP, check_caps, check_lineage_caps,
 };
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::index::IndexDefinition;
+#[cfg(feature = "bed-config-source")]
+use nv_stx_metadata::records::member_lease::{
+    LeaseStep, MemberLease, decode_member_lease, encode_member_lease, member_lease_key,
+};
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
 #[cfg(feature = "bed-config-source")]
 use nv_stx_metadata::records::node_window::NodeWindow;
@@ -802,6 +810,11 @@ fn log_lock_facts(e: &tikv_client::Error) {
 pub fn map_client_error(e: &tikv_client::Error, marker: Option<&CommitId>) -> MdError {
     use tikv_client::Error as E;
     match e {
+        // S4.15 MV-c (SEAM-03 §3.22): a sealed value that does not open (another key, namespace or header, tampered
+        // bytes) is an integrity failure; every other open refusal (no sealer, no key) falls through to unavailable
+        E::StringError(s) if s == crate::value_seal::MALFORMED_MARKER => {
+            NvStxError::builder(md::MD_VALUE_MALFORMED).build()
+        }
         // SEAM-03 INV-MD-60: an undetermined commit is ambiguous, reconciled through the marker, never failed
         E::UndeterminedError(_) => match marker {
             Some(id) => ambiguous_commit(id),
@@ -1029,12 +1042,40 @@ fn owner(scope: &MetadataScope) -> Result<(TenantId, NamespaceId), MdError> {
 /// The value header a write of `R` carries under `scope`, its revision set at commit. A system-scope administrative
 /// record (the `ClusterBootstrap` scope's latch) carries the all-zero owner §3.5 requires; every other scope stamps its
 /// own tenant and namespace. The writer sets `required_caps` to the body's own ([`Record::required_caps`]; C2).
-fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader, MdError> {
+pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader, MdError> {
     let (t, n) = match (scope.domain(), scope.tenant_id(), scope.namespace_id()) {
         // SEAM-03 INV-MD-05: a system administrative value's owner is all-zero, which the read path checks against
         // the key header (`value::check_ownership`)
         (DomainClass::Administrative, None, None) if R::DOMAIN == DomainClass::Administrative => {
             ([0u8; 16], [0u8; 16])
+        }
+        // SEAM-03 INV-MD-05: (WP-D3-19 task 2) a tenant administrative value's owner is the tenant, with no namespace,
+        // also when a namespace target's limits scope writes it beside that namespace's own rows
+        (_, Some(t), _)
+            if R::DOMAIN == DomainClass::Administrative
+                && scope.purpose() == nv_stx_metadata::authority::ScopePurpose::LimitsAdmin =>
+        {
+            (*t.as_bytes(), [0u8; 16])
+        }
+        // (P9 9b-3, nv-stx5's ruling) the tenant-rows bootstrap scope: its tenant's 0x01 and root 0x04 are stamped
+        // (tenant, 0), its system-scope 0x2B and 0x02 all-zero
+        (DomainClass::Administrative, Some(t), None)
+            if R::DOMAIN == DomainClass::Administrative
+                && scope.purpose()
+                    == nv_stx_metadata::authority::ScopePurpose::ClusterBootstrap =>
+        {
+            if nv_stx_metadata::scope_gate::system_owned(scope.purpose(), R::FAMILY) {
+                ([0u8; 16], [0u8; 16])
+            } else {
+                (*t.as_bytes(), [0u8; 16])
+            }
+        }
+        // SEAM-03 INV-MD-05: (S1.18 (C)) any other tenant-scope administrative value's owner is the tenant, its
+        // namespace all-zero; the read path checks the tenant against the key's `01 20 01 ‖ tenant` header
+        (DomainClass::Administrative, Some(t), None)
+            if R::DOMAIN == DomainClass::Administrative =>
+        {
+            (*t.as_bytes(), [0u8; 16])
         }
         _ => {
             let (t, n) = owner(scope)?;
@@ -1167,6 +1208,15 @@ pub(crate) fn decode_record<R: Record>(key: &[u8], bytes: &[u8]) -> Result<Versi
     let v = decode_value(&kh, bytes, KNOWN_CAPS)?;
     if v.header.family != R::FAMILY || v.header.schema_id != R::SCHEMA_ID {
         return Err(malformed());
+    }
+    if v.header.protection != ValueProtection::None {
+        // S4.15 MV-c (SEAM-03 §3.22, nv-stx5 ruling (b)): the read choke point (`head_place`) opens every sealed value
+        // before it gets here; one that did not pass it is refused, its sealed body never decoded as plaintext
+        tracing::warn!(
+            family = v.header.family,
+            "cp-019: a sealed value reached the decoder unopened"
+        );
+        return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
     }
     if v.header.flags & FLAG_EXTERNAL_BODY != 0 {
         // §3.6.11 R12 (0.13): the §3.7a subset stores inline pages only; an external_page body is a locator, never
@@ -1576,11 +1626,9 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
 /// stripped or downgraded.
 pub const KNOWN_CAPS: &[u16] = &[BINDING_SETTINGS_CAP, LINEAGE_CAP];
 
-/// BED ONLY (q90 Q3): one NodeWindow scan page ([`TikvAuthority::bed_node_windows`]).
-#[cfg(feature = "bed-config-source")]
+/// q90 Q3: one NodeWindow scan page (`TikvAuthority::bed_node_windows`; S6.23 J1b, DeleteBucket's window scan).
 pub const NODE_WINDOW_PAGE: u32 = 256;
-/// BED ONLY (q90 Q3): the most NodeWindow rows one namespace answers (16 pages); past it the read fails closed.
-#[cfg(feature = "bed-config-source")]
+/// q90 Q3: the most NodeWindow rows one namespace answers (16 pages); past it the read fails closed.
 pub const NODE_WINDOW_MAX: usize = 4096;
 
 /// BED ONLY (q90 Q3): decodes one scanned page into `out` and answers where the next page starts: `None` for a short
@@ -1614,8 +1662,35 @@ fn node_window_page(
     })
 }
 
+/// BED ONLY (S6.23 J1a): the buckets `row` lists that the `stored` row does not (`None`: no stored row), each a
+/// listing this write adds.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn node_window_adds<'r>(
+    stored: Option<&NodeWindow>,
+    row: &'r NodeWindow,
+) -> Vec<&'r [u8]> {
+    row.buckets
+        .iter()
+        .map(Vec::as_slice)
+        .filter(|b| !stored.is_some_and(|s| s.buckets.iter().any(|x| x.as_slice() == *b)))
+        .collect()
+}
+
+/// BED ONLY (S6.23 J1a): whether the bucket record read for update admits a new listing of its bucket: only an `Active`
+/// one (absent, `Deleting` or any other state refuses).
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn listing_admitted(rec: Option<&BucketRecord>) -> bool {
+    rec.is_some_and(|r| r.state == BucketState::Active as i32)
+}
+
 /// BED ONLY (q90 Q2): the CAS half of [`TikvAuthority::bed_put_node_window`] inside `txn`: the stored revision of `key`
 /// must be `expected`, and the row is put at the next revision.
+///
+/// S6.23 J1a (DeleteBucket against a listing): each bucket the write adds to the row has its BucketRecord read for
+/// update in the same transaction and must be `Active`, else `ERR_CONCEALED_NOT_FOUND` and nothing is written. The read
+/// for update leaves a Lock write on the bucket key at this commit and the row is never put there, so a DeleteBucket
+/// that began before this commit conflicts at its prewrite of that key (`MD_CONFLICT`), and one that committed first
+/// left the bucket `Deleting` or conflicts this commit: a listing never lands beside a DeleteBucket that missed it.
 #[cfg(feature = "bed-config-source")]
 async fn node_window_put_in(
     txn: &mut Transaction,
@@ -1624,16 +1699,39 @@ async fn node_window_put_in(
     row: &NodeWindow,
     expected: Option<u64>,
 ) -> Result<u64, MdError> {
-    let current = match txn
+    use nv_stx_metadata::authority::{BucketRecordKey, NamespaceKey as _};
+    let stored = match txn
         .get(key.to_vec())
         .await
         .map_err(|e| map_client_error(&e, None))?
     {
         None => None,
-        Some(v) => Some(decode_record::<NodeWindow>(key, &v)?.revision),
+        Some(v) => Some(decode_record::<NodeWindow>(key, &v)?),
     };
     // SEAM-03 INV-MD-16: the row is written only over the state its writer read
-    let revision = next_revision(current, expected.map_or(Expect::Absent, Expect::Revision))?;
+    let revision = next_revision(
+        stored.as_ref().map(|s| s.revision),
+        expected.map_or(Expect::Absent, Expect::Revision),
+    )?;
+    for b in node_window_adds(stored.as_ref().map(|s| &s.record), row) {
+        let bucket = <[u8; 16]>::try_from(b)
+            .ok()
+            .and_then(|b| BucketId::from_bytes(b).ok())
+            .ok_or_else(malformed)?;
+        let bk = BucketRecordKey { bucket }.encode_in(scope)?;
+        // SEAM-03 INV-MD-16: read for update, never put, so DeleteBucket's write of this key conflicts with the listing
+        let rec = match txn
+            .get_for_update(bk.clone())
+            .await
+            .map_err(|e| map_client_error(&e, None))?
+        {
+            None => None,
+            Some(v) => Some(decode_record::<BucketRecord>(&bk, &v)?.record),
+        };
+        if !listing_admitted(rec.as_ref()) {
+            return Err(NvStxError::builder(err::ERR_CONCEALED_NOT_FOUND).build());
+        }
+    }
     let value = node_window_value(scope, key, row, revision)?;
     txn.put(key.to_vec(), value)
         .await
@@ -1673,6 +1771,65 @@ fn node_window_value(
     // SEAM-03 INV-MD-05: the owner stamp and R9 are the reader's, checked before the write
     decode_record::<NodeWindow>(key, &v)?;
     Ok(v)
+}
+
+/// BED ONLY (S6.23 C1): what a MemberLease `0x21` acquire or renewal did ([`TikvAuthority::bed_acquire_member_lease`],
+/// [`TikvAuthority::bed_renew_member_lease`]).
+#[cfg(feature = "bed-config-source")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemberLeaseCas {
+    /// `row` was committed at record revision `revision`. `took_over`: an acquire that replaced another generation's
+    /// row (that holder's lease may still run for one TTL on its own clock).
+    Written {
+        /// The row written.
+        row: MemberLease,
+        /// Its record revision.
+        revision: u64,
+        /// An acquire over another generation's row.
+        took_over: bool,
+    },
+    /// The row names another generation or instance, is absent, or is at another revision: the holder's lease is lost;
+    /// nothing was written.
+    Conflict,
+    /// The row is fenced: nothing was written, and the holder stops for good.
+    Fenced,
+}
+
+/// BED ONLY (S6.23 C1): the pure half of a MemberLease write over the `stored` value bytes at `key`: the stored row is
+/// decoded (owner, family and node checked; a row that does not decode is refused, never overwritten), `decide` runs
+/// on it, and a write is encoded and read back through the reader's checks before it is returned. Answers the outcome
+/// and the value to put (`None`: nothing is written).
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a stored or new row the codec refuses; `MD_KEY_MALFORMED` for a bad key.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn member_lease_apply(
+    key: &[u8],
+    stored: Option<&[u8]>,
+    decide: impl FnOnce(Option<(&MemberLease, u64)>) -> Result<LeaseStep, MdCodecError>,
+) -> Result<(MemberLeaseCas, Option<Vec<u8>>), MdError> {
+    let current = stored.map(|v| decode_member_lease(key, v)).transpose()?;
+    match decide(current.as_ref().map(|(r, rev)| (r, *rev)))? {
+        LeaseStep::Write {
+            row,
+            revision,
+            took_over,
+        } => {
+            let v = encode_member_lease(key, &row, revision)?;
+            // SEAM-03 INV-MD-05: a writer never stores what the reader refuses
+            decode_member_lease(key, &v)?;
+            Ok((
+                MemberLeaseCas::Written {
+                    row,
+                    revision,
+                    took_over,
+                },
+                Some(v),
+            ))
+        }
+        LeaseStep::Conflict => Ok((MemberLeaseCas::Conflict, None)),
+        LeaseStep::Fenced => Ok((MemberLeaseCas::Fenced, None)),
+    }
 }
 
 /// One lock of a lock census ([`TikvAuthority::sweep_locks`]): key classes and numbers, never key bytes (SEAM-18,
@@ -1733,6 +1890,14 @@ pub struct TikvAuthority {
     /// S6.28 step 2: whether ObjectHead rows are stored in their object group (metadata layout 4), set from the
     /// recorded layout by [`TikvAuthority::check_metadata_layout`] before anything is served; layout 3 until then.
     heads_grouped: std::sync::atomic::AtomicBool,
+    /// S4.15 MV-c (SEAM-03 §3.22): seals the values of a namespace that selected `Sealed` and opens `0x02` values on
+    /// every read ([`TikvAuthority::with_value_keys`]); `None` when no key provider is wired, which refuses both.
+    sealer: Option<std::sync::Arc<crate::value_seal::ValueSealer>>,
+    /// S4.15 MV-c: each namespace's metadata-value selection, cached once its NamespaceSecurityProfile `0xC0` exists
+    /// (immutable, SEAM-02 §3.9); a namespace with no profile is read again on its next write.
+    selections: std::sync::Mutex<
+        std::collections::BTreeMap<NamespaceScope, nv_stx_types::profile::MetadataValueProtection>,
+    >,
 }
 
 /// How long after TiKV declined a one-phase commit new transactions commit in two phases (D37; XO, 7 November 2026,
@@ -1998,8 +2163,12 @@ impl TikvAuthority {
     /// writer's commit racing it, is `MD_CONFLICT` and writes nothing, so two processes claiming one node never
     /// overwrite each other's listing silently. Returns the new revision.
     ///
+    /// S6.23 J1a: a write that adds a bucket to the row reads that bucket's record for update and refuses unless it is
+    /// `Active` ([`node_window_put_in`]).
+    ///
     /// # Errors
-    /// `MD_CONFLICT`; `MD_VALUE_MALFORMED` for a row its body rules refuse; the metadata store's.
+    /// `MD_CONFLICT`; `ERR_CONCEALED_NOT_FOUND` for an added bucket that is not `Active` in the namespace;
+    /// `MD_VALUE_MALFORMED` for a row its body rules refuse; the metadata store's.
     #[cfg(feature = "bed-config-source")]
     pub async fn bed_put_node_window(
         &self,
@@ -2029,6 +2198,107 @@ impl TikvAuthority {
             Err(e) => {
                 let _ = txn.rollback().await;
                 Err(e)
+            }
+        }
+    }
+
+    /// BED ONLY (S6.23 C1, the writer lease): acquires `node`'s MemberLease `0x21` row for the process `instance`, in
+    /// one optimistic transaction that reads the row and writes it at the next record revision with generation =
+    /// stored + 1 (1 when absent) and `renew_seq` 0 ([`member_lease_apply`] over `acquire_step`). Two processes
+    /// acquiring at once never both commit (the later commit is `MD_CONFLICT`). A fenced row is never acquired
+    /// ([`MemberLeaseCas::Fenced`]). The row stores no clock reading: the caller times its lease on its own monotonic
+    /// clock from before this call.
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a zero node; `MD_VALUE_MALFORMED` for timing outside the rule or a stored row that does not
+    /// decode (never overwritten blindly); the metadata store's (a racing writer is `MD_CONFLICT`).
+    #[cfg(feature = "bed-config-source")]
+    pub async fn bed_acquire_member_lease(
+        &self,
+        node: nv_stx_types::id::NodeId,
+        instance: [u8; 16],
+        ttl_ms: u32,
+        renew_ms: u32,
+    ) -> Result<MemberLeaseCas, MdError> {
+        let n = *node.as_bytes();
+        self.member_lease_cas(node, move |stored| {
+            nv_stx_metadata::records::member_lease::acquire_step(
+                stored, &n, &instance, ttl_ms, renew_ms,
+            )
+        })
+        .await
+    }
+
+    /// BED ONLY (S6.23 C1): renews `node`'s MemberLease row held by `(instance, generation)`, whose holder last wrote
+    /// revision `expected` (`None` after a write whose outcome it did not learn), in one optimistic transaction: the
+    /// row with `renew_seq + 1` at the next revision. Another generation or instance, no row or another revision is
+    /// [`MemberLeaseCas::Conflict`] and a fenced row [`MemberLeaseCas::Fenced`], both writing nothing.
+    ///
+    /// # Errors
+    /// As [`Self::bed_acquire_member_lease`].
+    #[cfg(feature = "bed-config-source")]
+    pub async fn bed_renew_member_lease(
+        &self,
+        node: nv_stx_types::id::NodeId,
+        instance: [u8; 16],
+        generation: u64,
+        expected: Option<u64>,
+    ) -> Result<MemberLeaseCas, MdError> {
+        self.member_lease_cas(node, move |stored| {
+            nv_stx_metadata::records::member_lease::renew_step(
+                stored, &instance, generation, expected,
+            )
+        })
+        .await
+    }
+
+    /// The transaction of [`Self::bed_acquire_member_lease`] and [`Self::bed_renew_member_lease`]: read the row,
+    /// [`member_lease_apply`] `decide`, write and commit (or roll back with nothing written).
+    #[cfg(feature = "bed-config-source")]
+    async fn member_lease_cas(
+        &self,
+        node: nv_stx_types::id::NodeId,
+        decide: impl FnOnce(Option<(&MemberLease, u64)>) -> Result<LeaseStep, MdCodecError>,
+    ) -> Result<MemberLeaseCas, MdError> {
+        let key = member_lease_key(node.as_bytes())?;
+        let active = self.gc_enter()?;
+        let mut txn = self
+            .client
+            .begin_with_options(TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn))
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        if let Some(a) = &active {
+            a.started(txn.start_timestamp().version());
+        }
+        let stored = match txn.get(key.clone()).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(map_client_error(&e, None));
+            }
+        };
+        let (answer, write) = match member_lease_apply(&key, stored.as_deref(), decide) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        let Some(value) = write else {
+            let _ = txn.rollback().await;
+            return Ok(answer);
+        };
+        if let Err(e) = txn.put(key, value).await {
+            let _ = txn.rollback().await;
+            return Err(map_client_error(&e, None));
+        }
+        // a concurrent writer of the row surfaces here as MD_CONFLICT; an undetermined commit is the store's
+        // unavailable class: the holder then extends nothing and its next renewal re-reads the row by generation
+        match txn.commit().await {
+            Ok(_) => Ok(answer),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(map_client_error(&e, None))
             }
         }
     }
@@ -2141,7 +2411,75 @@ impl TikvAuthority {
             gc: None,
             time_writer: None,
             heads_grouped: std::sync::atomic::AtomicBool::new(false),
+            sealer: None,
+            selections: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
+    }
+
+    /// S4.15 MV-c (SEAM-03 §3.22): seals the values of every namespace whose NamespaceSecurityProfile `0xC0` selects
+    /// `Sealed` under its `metadata-value` working key from `keys`, and opens sealed values on read; lease deadlines
+    /// are read on `clock` (CLOCK_BOOTTIME). Without it, a sealed namespace's writes and every sealed value's reads are
+    /// refused; an unselected namespace never calls `keys` (SEAM-15 INV-KEY-01).
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the sealer's salt cannot be drawn from the random source.
+    pub fn with_value_keys(
+        mut self,
+        keys: std::sync::Arc<dyn nv_stx_kms_client::working::WorkingKeySource>,
+        clock: std::sync::Arc<dyn nv_stx_locks::MonotonicClock + Send + Sync>,
+    ) -> Result<Self, MdError> {
+        let sealer = crate::value_seal::ValueSealer::new(keys, clock)
+            .map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())?;
+        self.sealer = Some(std::sync::Arc::new(sealer));
+        Ok(self)
+    }
+
+    /// The namespace's metadata-value selection for a commit at `ts` (S4.15 MV-c): from the cache, or from one reverse
+    /// read of its newest NamespaceSecurityProfile `0xC0` at `ts`. The read is internal (never released to the caller,
+    /// so no scope's readable families widen): the selection decides only how this commit stores its values. `range`
+    /// is the namespace's `0xC0` range, built under the transaction's own scope (INV-MD-07).
+    async fn value_selection(
+        &self,
+        scope: NamespaceScope,
+        range: nv_stx_metadata::key::KeyRange,
+        ts: tikv_client::Timestamp,
+    ) -> Result<nv_stx_types::profile::MetadataValueProtection, MdError> {
+        use nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile;
+        let cached = self
+            .selections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&scope)
+            .copied();
+        if let Some(s) = cached {
+            return Ok(s);
+        }
+        let mut snap = self.placed_snapshot(ts, Self::snapshot_options());
+        let rows = snap
+            .scan_reverse(range.start..range.end, 1)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let Some(tikv_client::KvPair(k, v)) = rows.into_iter().next() else {
+            // per SEAM-02 explicit-none rule and SEAM-05 INV-IO-08: a namespace with no profile row predates KMS slice
+            // 2e and is plaintext. Not cached: its first profile may still be written
+            return Ok(nv_stx_types::profile::MetadataValueProtection::None);
+        };
+        let k = Vec::<u8>::from(k);
+        // SEAM-03 INV-MD-05: the §3.5 owner check and the body's checks, fail closed (never none in place of a bad row)
+        let profile = decode_record::<NamespaceSecurityProfile>(&k, &v)?.record;
+        let s = profile
+            .value_protection_selection()
+            .map_err(MdError::from)?;
+        self.selections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(scope, s);
+        Ok(s)
+    }
+
+    /// The sealer, when one is wired.
+    pub(crate) fn sealer(&self) -> Option<std::sync::Arc<crate::value_seal::ValueSealer>> {
+        self.sealer.clone()
     }
 
     /// S6.28 step 2: where this authority stores ObjectHead rows.
@@ -2160,7 +2498,11 @@ impl TikvAuthority {
         ts: tikv_client::Timestamp,
         opts: TransactionOptions,
     ) -> crate::head_place::PlacedSnap {
-        crate::head_place::PlacedSnap::new(self.client.snapshot(ts, opts), self.placement())
+        crate::head_place::PlacedSnap::new(
+            self.client.snapshot(ts, opts),
+            self.placement(),
+            self.sealer(),
+        )
     }
 
     /// S6.28 step 2: stores ObjectHead rows by `place` from now on. Storage sets it once, from the recorded layout,
@@ -2580,7 +2922,7 @@ impl MetadataAuthority for TikvAuthority {
         }
         Ok(TikvTxn {
             // S6.28 step 2: every request of this transaction goes through the deployment's head placement
-            txn: crate::head_place::PlacedTxn::new(txn, self.placement()),
+            txn: crate::head_place::PlacedTxn::new(txn, self.placement(), self.sealer()),
             scope: scope.clone(),
             gate,
             buf: WriteBuffer::new(&opts),
@@ -3016,7 +3358,28 @@ impl TikvTxn<'_> {
             .filter(|k| !self.locked.contains_key(*k) && !inserts.contains(*k))
             .cloned()
             .collect();
-        self.lock_batch(fresh).await?;
+        // S4.15 MV-c (SEAM-03 §3.22): when this commit puts a sealable value, its namespace's selection is read (or
+        // taken from the cache) concurrently with the write set's lock, so it costs no round trip of its own
+        let seal_scope = self.seal_scope(&muts)?;
+        let selection = {
+            let (owner, ts) = (self.owner, self.txn.start_timestamp());
+            let range = match seal_scope {
+                Some(_) => {
+                    Some(nv_stx_metadata::authority::namespace_security_profile_range(&self.scope)?)
+                }
+                None => None,
+            };
+            // boxed: the commit future stays the size it was (clippy large_futures)
+            Box::pin(async move {
+                match (seal_scope, range) {
+                    (Some(scope), Some(range)) => owner.value_selection(scope, range, ts).await,
+                    _ => Ok(nv_stx_types::profile::MetadataValueProtection::None),
+                }
+            })
+        };
+        let (locked, selection) = join2(self.lock_batch(fresh), selection).await;
+        locked?;
+        let sealing = Box::pin(self.sealing(seal_scope, selection?)).await?;
         if self.locked.is_empty() && !inserts.is_empty() {
             // patch 0004: an unlocked Insert needs a locked primary key; a transaction that locked nothing locks its
             // inserts as before
@@ -3105,7 +3468,18 @@ impl TikvTxn<'_> {
                     check_header_rules(header.family, next, &body)?;
                     check_caps_rule(&header, &body)?;
                     let (kh, _) = validate_key(&m.key)?;
-                    let bytes = encode_value(&kh, &header, &body)?;
+                    let bytes = match &sealing {
+                        // S4.15 MV-c (SEAM-03 §3.22): a sealed namespace's value is stored sealed, never as 0x01; the
+                        // AAD binds this key and the header with the revision just assigned
+                        Some((sealer, lease)) if crate::value_seal::seals(&header) => {
+                            let sealed = sealer
+                                .seal(lease, &m.key, &header, &body)
+                                .map_err(crate::value_seal::as_md_error)?;
+                            header.protection = ValueProtection::Sealed;
+                            encode_value(&kh, &header, &sealed)?
+                        }
+                        _ => encode_value(&kh, &header, &body)?,
+                    };
                     if insert {
                         unlocked.push((m.key, bytes));
                         continue;
@@ -3129,6 +3503,65 @@ impl TikvTxn<'_> {
                 .map_err(|e| map_client_error(&e, None))?;
         }
         Ok(())
+    }
+
+    /// S4.15 MV-c: the namespace whose selection decides how this commit stores its values: `Some` when a buffered put
+    /// is sealable ([`crate::value_seal::seals`]). Every such put is owned by this transaction's own namespace
+    /// (`header_of` stamps the scope's); one that is not is refused, never stored under another namespace's selection.
+    fn seal_scope(&self, muts: &[Mutation]) -> Result<Option<NamespaceScope>, MdError> {
+        let mut any = false;
+        for m in muts {
+            if let Op::Put { header, .. } = &m.op
+                && crate::value_seal::seals(header)
+            {
+                any = true;
+                let (t, n) = owner(&self.scope)?;
+                if header.owner_tenant != *t.as_bytes() || header.owner_namespace != *n.as_bytes() {
+                    return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+                }
+            }
+        }
+        if !any {
+            return Ok(None);
+        }
+        let (tenant, namespace) = owner(&self.scope)?;
+        Ok(Some(NamespaceScope { tenant, namespace }))
+    }
+
+    /// S4.15 MV-c: the sealer and the namespace's current working key when `selection` is `Sealed` and this commit
+    /// puts a sealable value; `None` otherwise, with no call to the sealer or the key source (SEAM-15 INV-KEY-01).
+    ///
+    /// # Errors
+    /// `MD_AUTHORITY_UNAVAILABLE` when the namespace is sealed and no sealer is wired, or its working key cannot be
+    /// leased: the commit fails closed, never storing a `0x01` value in a sealed namespace.
+    async fn sealing(
+        &self,
+        scope: Option<NamespaceScope>,
+        selection: nv_stx_types::profile::MetadataValueProtection,
+    ) -> Result<
+        Option<(
+            std::sync::Arc<crate::value_seal::ValueSealer>,
+            std::sync::Arc<nv_stx_kms_client::working::WorkingKeyLease>,
+        )>,
+        MdError,
+    > {
+        let (Some(scope), nv_stx_types::profile::MetadataValueProtection::Sealed) =
+            (scope, selection)
+        else {
+            return Ok(None);
+        };
+        let Some(sealer) = self.owner.sealer() else {
+            // SEAM-15 INV-KEY-03: a selected feature with no key provider fails explicitly, never plaintext
+            tracing::warn!(
+                "cp-019: a sealed namespace's write refused: no metadata-value key provider wired"
+            );
+            return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+        };
+        let lease = sealer
+            .write_key(scope)
+            .await
+            .map_err(crate::value_seal::as_md_error)?;
+        Ok(Some((sealer, lease)))
     }
 
     async fn abort(mut self, e: MdError) -> MdError {
@@ -3632,6 +4065,68 @@ impl GuardedTxn for TikvTxn<'_> {
         Ok(Some((key, body)))
     }
 
+    async fn last_admin_audit_batch(
+        &mut self,
+        partition: u16,
+    ) -> Result<Option<(AdminAuditBatchKey, AdminAuditBatch)>, MdError> {
+        // SEAM-03 INV-MD-07: one partition of this transaction's own Administrative 0x22 range, newest first, one row,
+        // read at the start timestamp (never locked: a stale read over-reports the T2 lag, so the bound fails closed)
+        let r = admin_audit_batch_range(&self.scope, partition)?;
+        // SEAM-03 INV-MD-02: (S1.18 (C)) the purpose's family gate and its partition-prefix bound, before the store
+        self.gate.scan_range::<AdminAuditBatch>(&r)?;
+        let mut pairs = self
+            .txn
+            .scan_reverse(r.start..r.end, 1)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let Some(p) = pairs.next() else {
+            return Ok(None);
+        };
+        let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+        let k = Vec::<u8>::from(k);
+        // SEAM-03 INV-MD-02: the key's header is proven to be the scope's before its tuple is parsed
+        let key = AdminAuditBatchKey::decode_under(&self.scope, &k)?;
+        // SEAM-03 INV-MD-05: the §3.5 owner check before the body is released
+        let body = decode::<AdminAuditBatch>(&self.scope, &k, &v)?.record;
+        if key.partition != partition {
+            return Err(
+                MdCodecError::ValueMalformed("admin audit batch row outside its range").into(),
+            );
+        }
+        Ok(Some((key, body)))
+    }
+
+    async fn admin_audit_events_after(
+        &mut self,
+        partition: u16,
+        after: u64,
+        limit: u32,
+    ) -> Result<Vec<(AdminAuditEventKey, AdminAuditEvent)>, MdError> {
+        if limit == 0 || limit > MAX_OUTBOX_READ {
+            return Err(
+                MdCodecError::KeyMalformed("admin audit read limit outside 1..=256").into(),
+            );
+        }
+        let r = admin_audit_event_range(&self.scope, partition, after)?;
+        // SEAM-03 INV-MD-02: (S1.18 (C)) the sealer's family gate and its partition-prefix bound, before the store
+        self.gate.scan_range::<AdminAuditEvent>(&r)?;
+        let pairs = self
+            .txn
+            .scan(r.start..r.end, limit)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let mut out = Vec::new();
+        for p in pairs {
+            let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+            let k = Vec::<u8>::from(k);
+            let key = AdminAuditEventKey::decode_under(&self.scope, &k)?;
+            // SEAM-03 INV-MD-05: every row passes the §3.5 owner check before it is released
+            let event = decode::<AdminAuditEvent>(&self.scope, &k, &v)?.record;
+            out.push((key, event));
+        }
+        Ok(out)
+    }
+
     async fn commit(self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
         self.commit_many(marker.into_iter().collect()).await
     }
@@ -3848,6 +4343,25 @@ impl crate::bucket_admin::BucketAdminTxn for TikvTxn<'_> {
         let body = decode::<NamespaceSecurityProfile>(&self.scope, &k, &v)?.record;
         NamespaceSecurityProfileKey::decode_under(&self.scope, &k)?;
         Ok(Some(body))
+    }
+
+    async fn node_windows_fresh(&mut self) -> Result<crate::lb_adapter::ScanPairs, MdError> {
+        // S6.25 (F) D3: the bucket-admin window scan is outside every grant scope's set
+        self.gate.unchecked()?;
+        // S6.23 J1b: one fresh snapshot, taken after the caller's lock on the bucket record (bucket_admin::scan_windows),
+        // never this transaction's start timestamp; both bounds from the codec under this transaction's own scope, one
+        // namespace's 0x1B range (SEAM-03 INV-MD-07), paged and bounded (INV-MD-08)
+        let (_, mut snap) = self.owner.snapshot_at(None).await?;
+        let mut out = Vec::new();
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let r = crate::bucket_admin::node_window_bounds(&self.scope, after.as_deref())?;
+            let page = PolicySnapshot::scan(&mut snap, r.start, r.end, NODE_WINDOW_PAGE).await?;
+            match crate::bucket_admin::window_page_into(page, &mut out)? {
+                Some(next) => after = Some(next),
+                None => return Ok(out),
+            }
+        }
     }
 }
 

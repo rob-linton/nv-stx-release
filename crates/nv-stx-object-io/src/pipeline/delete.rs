@@ -95,6 +95,10 @@ pub struct DeleteRequest<'a> {
     /// S4.6 slice 2: the kernel-minted generation of the delete marker a provider's `Marker` disposition writes. `None`
     /// there is a wiring fault (`ERR_INTERNAL`); unused otherwise.
     pub marker_generation: Option<InternalGenerationId>,
+    /// S4.6 (SEAM-06 §3.14.2): the version DELETE's token holds `RETENTION_BYPASS` (the SEAM-14 decision allowed
+    /// `s3:BypassGovernanceRetention` and the request carried the bypass header), so a GOVERNANCE retention does not
+    /// protect the named version. Never a legal hold or COMPLIANCE. `false` for every other DELETE.
+    pub bypass_governance: bool,
 }
 
 /// The delete marker a DELETE wrote.
@@ -300,7 +304,7 @@ async fn attempt<T: GuardedTxn + Send>(
         .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
     // SEAM-05 INV-IO-33: the destructive gate on the version this DELETE removes, read above in this transaction
     // (SEAM-03 R5 condition 3, INV-MD-44/45)
-    super::versioning::removal_gate(req.versioning, &version.record.provider_attachment)?;
+    super::versioning::removal_gate(req.versioning, &version.record.provider_attachment, false)?;
     // SEAM-21 INV-ADM-03: (owner ruling R7) the removed version's bytes leave a limited bucket's usage in this
     // transaction (a bucket with no shard was never counted and writes nothing)
     *stage = "quota_free";
@@ -468,8 +472,13 @@ async fn delete_named<T: GuardedTxn + Send>(
     }
     // SEAM-05 INV-IO-33: the destructive gate (SEAM-03 R5 condition 3, INV-MD-44/45): the version's field 64, read in
     // this transaction, is removed only when the provider owning it admits it (a legal hold ON never is); provider
-    // state with no owner bound fails closed, as 3c's lock condition did
-    super::versioning::removal_gate(req.versioning, &version.record.provider_attachment)?;
+    // state with no owner bound fails closed, as 3c's lock condition did. SEAM-06 §3.14.2: only a verified
+    // RETENTION_BYPASS token lifts a GOVERNANCE retention here (the provider decides; a hold or COMPLIANCE never)
+    super::versioning::removal_gate(
+        req.versioning,
+        &version.record.provider_attachment,
+        req.bypass_governance,
+    )?;
     // SEAM-21 INV-ADM-03: (owner ruling R7, as the key DELETE above) the removed version's bytes leave a limited
     // bucket's usage in this transaction; a versioned bucket counts every version (`quota::net_delta`), so without this
     // a permanent version delete would leave its bytes counted for good (a marker's length is 0)
@@ -598,7 +607,9 @@ pub(crate) async fn null_version_gate<T: GuardedTxn + Send>(
         generation: prior,
     };
     match txn.get::<ObjectVersion>(&key).await? {
-        Some(v) => super::versioning::removal_gate(versioning, &v.record.provider_attachment),
+        Some(v) => {
+            super::versioning::removal_gate(versioning, &v.record.provider_attachment, false)
+        }
         None => Ok(()),
     }
 }
@@ -1273,4 +1284,4 @@ async fn begin<'m, Md: MetadataAuthority>(
 
 #[cfg(test)]
 #[path = "delete_tests.rs"]
-mod tests;
+pub(crate) mod tests;

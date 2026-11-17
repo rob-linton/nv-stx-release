@@ -293,6 +293,34 @@ impl Workspace {
         }
         seen
     }
+
+    /// Bin output names that two or more bin targets of one cargo workspace share (the root workspace, or the nested
+    /// `plugins/` one, which builds into its own target directory), each with its packages, sorted. Two such bins
+    /// write one `target/<profile>/<name>` and race when one build compiles both (cargo #6313, "output filename
+    /// collision"): on 14 Nov 2026 a train union lost its test step to `failed to remove file
+    /// target/debug/nv-stx-worker-launch`, the storage and lb launchers' shared name.
+    pub fn shared_bin_names(&self) -> Vec<(String, Vec<String>)> {
+        let plugins = self.root.join("plugins");
+        let mut by: BTreeMap<(bool, String), Vec<String>> = BTreeMap::new();
+        for p in self.pkgs.values() {
+            for t in p
+                .targets
+                .iter()
+                .filter(|t| t.kind.iter().any(|k| k == "bin"))
+            {
+                by.entry((p.dir.starts_with(&plugins), t.name.clone()))
+                    .or_default()
+                    .push(p.name.clone());
+            }
+        }
+        by.into_iter()
+            .filter(|(_, v)| v.len() > 1)
+            .map(|((_, name), mut v)| {
+                v.sort();
+                (name, v)
+            })
+            .collect()
+    }
 }
 
 fn strs(v: &Value) -> Vec<String> {
@@ -372,6 +400,72 @@ mod tests {
         assert_eq!(
             ws.feature_packages(),
             vec!["nv-stx-cp-020-rack-telemetry".to_owned()]
+        );
+    }
+
+    fn bin(name: &str) -> Target {
+        Target {
+            kind: vec!["bin".into()],
+            name: name.into(),
+            src_path: PathBuf::from(format!("/r/src/bin/{name}.rs")),
+        }
+    }
+
+    /// Two bins of one workspace with one output name are reported; the same name in the root and the `plugins/`
+    /// workspace (separate target directories) and a lib of the same name are not (paired, so an empty answer cannot
+    /// pass on its own).
+    #[test]
+    fn shared_bin_names_finds_one_output_name_built_twice() {
+        let mut ws = Workspace {
+            root: PathBuf::from("/r"),
+            ..Workspace::default()
+        };
+        let mut storage = test_pkg("nv-stx-storage", json!({}), &[]);
+        storage.dir = PathBuf::from("/r/services/nv-stx-storage");
+        storage.targets = vec![bin("nv-stx-storage"), bin("nv-stx-worker-launch")];
+        let mut lb = test_pkg("nv-stx-lb", json!({}), &[]);
+        lb.dir = PathBuf::from("/r/services/nv-stx-lb");
+        lb.targets = vec![bin("nv-stx-lb"), bin("nv-stx-worker-launch")];
+        let mut plugin = test_pkg("nv-stx-cp-007-validator", json!({}), &[]);
+        plugin.dir = PathBuf::from("/r/plugins/cp-007-validator");
+        plugin.targets = vec![bin("nv-stx-lb")];
+        let mut lib = test_pkg("nv-stx-storage-lib", json!({}), &[]);
+        lib.dir = PathBuf::from("/r/crates/nv-stx-storage-lib");
+        lib.targets = vec![Target {
+            kind: vec!["lib".into()],
+            name: "nv-stx-storage".into(),
+            src_path: PathBuf::from("/r/crates/nv-stx-storage-lib/src/lib.rs"),
+        }];
+        for p in [storage, lb, plugin, lib] {
+            ws.pkgs.insert(p.name.clone(), p);
+        }
+        assert_eq!(
+            ws.shared_bin_names(),
+            vec![(
+                "nv-stx-worker-launch".to_owned(),
+                vec!["nv-stx-lb".to_owned(), "nv-stx-storage".to_owned()]
+            )]
+        );
+    }
+
+    /// No two bins of the repository's workspaces share an output name (cargo #6313): the storage and lb trusted
+    /// launchers are `nv-stx-worker-launch` and `nv-stx-lb-worker-launch` (packaging/README.md installs both as
+    /// `nv-stx-worker-launch`, each under its own role).
+    #[test]
+    fn no_two_workspace_bins_share_an_output_name() {
+        let root = crate::root();
+        let ws = Workspace::load(&root).expect("workspace metadata loads (harness)");
+        assert!(
+            ws.pkgs.get("nv-stx-lb").is_some_and(|p| p
+                .targets
+                .iter()
+                .any(|t| t.name == "nv-stx-lb-worker-launch")),
+            "the lb's launcher bin is loaded (harness: the metadata holds bin targets)"
+        );
+        assert_eq!(
+            ws.shared_bin_names(),
+            vec![],
+            "bins sharing one output name"
         );
     }
 }

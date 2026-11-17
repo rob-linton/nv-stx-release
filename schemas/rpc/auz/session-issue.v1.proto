@@ -1,0 +1,129 @@
+// x-nv-stx-seam: SEAM-14
+// x-nv-stx-seam-version: 1.0
+//
+// (SEAM-14 §3.4, §3.7; SEAM-17 §3.2.1) The bodies of the host-internal dispatch operations `internal.auz.account_lookup`
+// and `internal.auz.session_issue` (S1.18 cluster session issuer), carried to nv-stx-storage's Authorization role over
+// the SCC pair `ProductDispatch`/`ProductDispatchResult`, beside `internal.auz.session_resolve`. Only the agent's own
+// (host) origin may name them; a provider origin is `AUZ_DENIED` before any handler. Neither has a RouteSpec, an
+// OpenAPI operation or a coverage-manifest entry (like `internal.auz.evaluate`).
+//
+// account_lookup: `DispatchRequest.body` = an `AccountLookupRequest`. Storage reads, under a kernel-minted
+// `ClusterAccountLookupGrant` (exact gets only), the ProductRealm 0x03 and PrincipalByLoginName 0x05 rows at System, then
+// the Principal 0x04 and LocalCredential 0x25 rows at the 0x05 entry's home, in one snapshot. Result: status 200 with
+// `body` = an `AccountLookupResult`: FOUND, or NOT_FOUND with every other field absent, byte for byte the same for every
+// miss (no realm, a disabled realm, no login row, a row that fails its checks, a 0x04 or 0x25 that does not bind to the
+// entry's home, principal and realm). A store failure is a problem document (`AUZ_DEPENDENCY_UNAVAILABLE`, 503).
+//
+// session_issue: `DispatchRequest.body` = a `SessionIssueRequest`. A probe (`probe` set, nothing else) is refused
+// without any grant, read or write: on every verification miss the agent sends one, so a miss and a match each cost one
+// hash and one issue round trip (nv-stx7's ruling Q4 (a)). A real issue reads storage's qualified time once, before
+// anything else (none: `AUZ_TIME_UNTRUSTED`, 503, nothing written), then under a kernel-minted `ClusterSessionIssueGrant`
+// reads the 0x25 and 0x04 rows for update (Active, at the verified generation; Active, carrying its state_generation),
+// mints the session's CredentialId, and inserts the Session 0x28 and CredentialHashIndex 0x29 rows (insert-if-absent) in
+// one transaction. Result: status 200 with `body` = a `SessionIssueResult`: ISSUED, or REFUSED with every other field
+// absent, the same bytes for every refusal (a probe's included). An ambiguous commit is `ERR_OUTCOME_UNKNOWN` (500). A
+// second issue under the same token hash replays the stored session (`replayed`), never a second mint.
+//
+// realm_confirm (S1.18 wiring; nv-stx5's SEAM-03 conditions of 14 November 2026): `DispatchRequest.body` is empty
+// (anything else is `ERR_MALFORMED_MESSAGE`). Storage derives the realm ID from its own verified bootstrap statement
+// (`nv_stx_identity::bootstrap::bootstrap_realm_id` of the statement's payload digest; never from the agent or a
+// request) and, under a kernel-minted `ClusterAccountLookupGrant`, reads exactly one exact System ProductRealm 0x03 row
+// for it. Result: status 200 with `body` = a `RealmConfirmResult` only when the row is present, names that realm and is
+// Active. An absent row, a row not Active or failing its body checks, no verified statement or no verified catalog is a
+// problem document (`AUZ_DEPENDENCY_UNAVAILABLE`, 503) and nothing is created; no qualified time is
+// `AUZ_TIME_UNTRUSTED` (503). The agent retries until confirmed, then attaches its cluster login.
+//
+// The access token is minted by the agent; only its SHA-256 crosses. The PHC verifier crosses storage -> agent only, in
+// FOUND. The hand-written prost mirror is `nv_stx_auth::cluster_session::issue_wire` (no build.rs, no protoc); its Debug
+// prints no verifier, token hash or login name. Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.auz.v1;
+
+message AccountLookupRequest {
+  bytes realm_id = 1;                      // 16 B, the cluster's product realm
+  string login = 2;                        // the canonical login name (nv_stx_auth::local::canonical_login), 1-64 B
+}
+
+enum AccountLookupOutcome {
+  ACCOUNT_LOOKUP_OUTCOME_UNSPECIFIED = 0;  // refused at decode
+  ACCOUNT_LOOKUP_OUTCOME_FOUND = 1;
+  ACCOUNT_LOOKUP_OUTCOME_NOT_FOUND = 2;    // every other field absent
+}
+
+message AccountLookupResult {
+  AccountLookupOutcome outcome = 1;
+  bytes credential_id = 2;                 // 16 B
+  bytes principal_id = 3;                  // 16 B
+  bytes realm_id = 4;                      // 16 B
+  string verifier = 5;                     // the Argon2id PHC verifier, 1-128 B; never logged
+  uint64 generation = 6;                   // CredentialGeneration, >= 1
+  bool must_change = 7;
+  uint32 state = 8;                        // 1 Active, 2 Disabled, 3 Revoked
+  uint32 principal_kind = 9;               // PrincipalKind code 1..=6 (SEAM-02)
+  bytes home_tenant_id = 10;               // empty = System, else 16 B
+  uint32 principal_state = 11;             // 1 Active, 2 Suspended, 3 Deleted
+  uint64 principal_state_generation = 12;  // >= 1
+}
+
+message SessionIssueRequest {
+  bool probe = 1;                          // set: every other field absent
+  bytes realm_id = 2;                      // 16 B
+  bytes principal_id = 3;                  // 16 B
+  bytes credential_id = 4;                 // 16 B
+  uint64 credential_generation = 5;        // the generation the agent verified, >= 1
+  bytes home_tenant_id = 6;                // empty = System, else 16 B (the lookup's)
+  bytes token_hash = 7;                    // 32 B, SHA-256 of the access token the agent minted
+}
+
+enum SessionIssueOutcome {
+  SESSION_ISSUE_OUTCOME_UNSPECIFIED = 0;   // refused at decode
+  SESSION_ISSUE_OUTCOME_ISSUED = 1;
+  SESSION_ISSUE_OUTCOME_REFUSED = 2;       // every other field absent
+}
+
+message SessionIssueResult {
+  SessionIssueOutcome outcome = 1;
+  bytes session_id = 2;                    // 16 B CredentialId, minted by storage
+  uint64 principal_state_generation = 3;   // the 0x04 row's, >= 1
+  uint64 auth_time_ms = 4;                 // storage's qualified time, Unix ms
+  uint64 access_expires_at_ms = 5;         // auth_time_ms + 60 min (MAX_CLUSTER_ACCESS_MS)
+  uint64 idle_expires_at_ms = 6;           // = access_expires_at_ms (access only; no refresh yet)
+  uint64 absolute_expires_at_ms = 7;       // = access_expires_at_ms
+  bytes cluster_id = 8;                    // 16 B, the session's authority and audience
+  bool replayed = 9;                       // the token hash already named this session; nothing written now
+}
+
+message RealmConfirmResult {
+  bytes realm_id = 1;                      // 16 B, bootstrap_realm_id of storage's verified statement; its 0x03 is Active
+  bytes cluster_id = 2;                    // 16 B, storage's verified catalog's cluster
+}
+
+// session_revoke (S4.21 cluster logout; the SEAM-03 co-owner nv-stx5's and the SEAM-14 owner nv-stx7's conditions of 16
+// November 2026): `DispatchRequest.body` = a `SessionRevokeRequest`, in its canonical encoding with both fields and no
+// other (an unknown field, a token, a missing or mis-sized field is `ERR_MALFORMED_MESSAGE`, before anything is read).
+// The agent sends it only after its own verify accepted the presented cluster access token: `token_hash` is that
+// token's SHA-256 (never the token), `session_id` that verify's session. Storage reads its qualified time first (none:
+// `AUZ_TIME_UNTRUSTED`, 503, nothing written), then under a kernel-minted `ClusterSessionRevokeGrant` reads the 0x29 row
+// of the hash and, for update, the 0x28 row it names; the index must name `session_id`, and the row must bind, be
+// Active and lie before its deadlines. It then moves that row Active -> Revoked (Logout) by one compare-and-set, every
+// other field unchanged (field 24 stays the issue's; the 0x29 row is kept). Result: status 200 with `body` = a
+// `SessionRevokeResult`: REVOKED (this request's write committed: the only outcome the agent audits), ALREADY_REVOKED
+// (the row already Revoked (Logout) under that index: nothing written; also an undetermined commit whose re-read found
+// it so, which storage logs), or REFUSED (one answer for every other cause, nothing written). A store failure is a
+// problem document (`AUZ_DEPENDENCY_UNAVAILABLE`, 503).
+message SessionRevokeRequest {
+  bytes token_hash = 1;                    // 32 B, SHA-256 of the presented access token
+  bytes session_id = 2;                    // 16 B non-zero CredentialId, the agent's verified session
+}
+
+enum SessionRevokeOutcome {
+  SESSION_REVOKE_OUTCOME_UNSPECIFIED = 0;  // refused at decode
+  SESSION_REVOKE_OUTCOME_REVOKED = 1;
+  SESSION_REVOKE_OUTCOME_ALREADY_REVOKED = 2;
+  SESSION_REVOKE_OUTCOME_REFUSED = 3;
+}
+
+message SessionRevokeResult {
+  SessionRevokeOutcome outcome = 1;        // the only field
+}

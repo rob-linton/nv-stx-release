@@ -212,6 +212,10 @@ pub(crate) struct CommittedEvent {
     /// (S4.23 slice 1b) The bucket's binding the delivery runs under, with its settings; `None` when the bucket has no
     /// binding records (the bed's list decides, and the port's own key and `{}` settings serve it).
     pub(crate) binding: Option<Arc<Bound>>,
+    /// (S4.7, SEAM-14 §3.16) The invoking principal: the source version's `owner_principal`, read with the page (the
+    /// principal whose PUT, COPY or Complete published it); `None` when the version row is absent or names no valid
+    /// principal. A derived output in a bucket with folders is decided for it.
+    pub(crate) invoker: Option<nv_stx_types::id::PrincipalId>,
 }
 
 /// What one delivery came to.
@@ -737,6 +741,7 @@ impl CommittedFeed {
                     package,
                     mode: "async",
                     outcome,
+                    binding_generation: None,
                 },
             ));
         }
@@ -836,6 +841,7 @@ impl CommittedFeed {
                 job: *lease.job.as_bytes(),
                 fence: lease.fence,
             },
+            invoker: ev.invoker,
         };
         match sink.publish_derived(ctx, &proposal).await {
             Ok(v) => {
@@ -1812,6 +1818,12 @@ async fn read_page<T: GuardedTxn + Send>(
                 generation: c.generation,
             })
             .await?;
+        // per SEAM-14 §3.16: the version's own owner, the principal whose request published it (never a provider's word)
+        let invoker = version.as_ref().and_then(|v| {
+            <[u8; 16]>::try_from(v.record.owner_principal.as_slice())
+                .ok()
+                .and_then(|p| nv_stx_types::id::PrincipalId::from_bytes(p).ok())
+        });
         let (content_type, user_metadata) = version.map_or_else(Default::default, |v| {
             (
                 v.record.content_type,
@@ -1836,6 +1848,7 @@ async fn read_page<T: GuardedTxn + Send>(
                     generation: *c.generation.as_bytes(),
                     bucket_id: c.bucket,
                     binding,
+                    invoker,
                 },
             )),
         ));

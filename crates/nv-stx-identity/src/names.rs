@@ -16,8 +16,9 @@
 //!
 //! **Error mapping** (§6.1 L2308-L2311, §3.15 L1355-L1357): a URI that does not parse is `ID_TRUST_DOMAIN_MISMATCH`
 //! (check 3, "SAN URI parses"); a leaf with no identity URI or with two is `ID_CERT_CHAIN_INVALID` (it is not a leaf
-//! of the §3.12 profile); a chain that does not verify is `ID_CERT_CHAIN_INVALID` (check 1), or `ID_CERT_EXPIRED`
-//! when webpki reports it outside its validity (check 2).
+//! of the §3.12 profile); a chain that does not verify is `ID_CERT_CHAIN_INVALID` (check 1), or, when webpki reports
+//! it outside its validity (check 2), `ID_CERT_EXPIRED` past its notAfter and `ID_TIME_UNTRUSTED` before its notBefore
+//! (the XO's SEAM-13 ruling of 14 November 2026: a leaf not yet valid means this clock is behind).
 
 use core::fmt;
 
@@ -395,8 +396,9 @@ impl VerifiedLeaf {
     /// # Errors
     /// * `ID_CERT_CHAIN_INVALID`: an empty chain or anchor list, an anchor that is not a certificate, or any chain
     ///   failure other than time (unknown issuer, bad signature, a disallowed algorithm, a missing EKU, a CA leaf).
-    /// * `ID_CERT_EXPIRED`: webpki reports a certificate of the chain expired or not yet valid at `now` (§6.1 L2309,
-    ///   "outside validity").
+    /// * `ID_CERT_EXPIRED`: webpki reports a certificate of the chain expired at `now` (§6.1, "outside validity").
+    /// * `ID_TIME_UNTRUSTED`: webpki reports a certificate of the chain not yet valid at `now` (the XO's SEAM-13 ruling
+    ///   of 14 November 2026: this clock is behind, so the retry is "backoff, after time recovers", not renewal).
     /// * the errors of [`svc_uri_of`].
     pub fn verify(
         chain: &[CertificateDer<'_>],
@@ -460,9 +462,10 @@ impl VerifiedLeaf {
 
 fn chain_error(e: webpki::Error) -> IdCode {
     match e {
-        webpki::Error::CertExpired { .. } | webpki::Error::CertNotValidYet { .. } => {
-            IdCode::CertExpired
-        }
+        webpki::Error::CertExpired { .. } => IdCode::CertExpired,
+        // SEAM-13 INV-ID-31: a leaf not yet valid means this clock is behind, not an expired credential (XO ruling of
+        // 14 November 2026)
+        webpki::Error::CertNotValidYet { .. } => IdCode::TimeUntrusted,
         _ => IdCode::CertChainInvalid,
     }
 }

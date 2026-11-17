@@ -4,7 +4,8 @@
     "unit": "nv-stx-agent.service",
     "executable": "/usr/lib/nv-stx/core/bin/nv-stx-agent",
     "user": "nvstx-agent",
-    "readiness": { "local_socket": "/run/nv-stx/agent/mgmt.sock", "route": "GET /v1/readiness" },
+    "readiness": { "local_socket": "/run/nv-stx/agent/mgmt.sock", "route": "GET /local/v1/readiness",
+                   "run_as": "root" },
     "logs": { "journald_unit": "nv-stx-agent.service", "dir": "/var/lib/nv-stx/agent/log" },
     "restart": ["systemctl", "restart", "nv-stx-agent.service"],
     "start_limit": { "interval_s": 300, "burst": 10 }
@@ -13,7 +14,7 @@
                  "nv-stx-tikv.service", "nv-stx-pd.service", "nv-stx-provider@.service", "nv-stx-provider@.socket",
                  "nv-stx-provider-mgmt@.socket", "nv-stx-frontend.service", "nvstx-worker@.service",
                  "nvstx-lbworker@.service"],
-  "state_file": "/run/nv-stx/agent/supervision-state.json",
+  "state_file": "/var/lib/nv-stx/agent/supervision-state.json",
   "forbidden": ["kill processes outside nvstx.slice", "copy or install packages over SSH",
                 "edit files under /var/lib/nv-stx", "change development mode except through nv-stxctl"]
 }

@@ -26,14 +26,15 @@ use nv_stx_auth::decision::{
     PolicySnapshot, RoleGrants, choose_evaluator, resolve_evaluator,
 };
 use nv_stx_auth::rbac;
-use nv_stx_errors::{ErrorCode, auz, dep, err, md};
+use nv_stx_errors::{ErrorCode, auz, dep, err, md, s3 as s3_codes};
 use nv_stx_kernel::authority::{
     AcceptRefusal, AcceptedDecision, AuthorityRefusal, CheckedPolicyFacts, CredentialFacts,
     EndpointFacts, PolicyViewParts, S3AuthorityInput, S3EvidenceFacts, accept_decision,
 };
 use nv_stx_metadata::authority::{stripe_from_digest, stripe_hash_input};
 use nv_stx_metadata::lb_adapter::{
-    FolderChain, FolderRead, GuardRead, ListedBucket, PolicyStateAnswer, ReadPolicyState,
+    EvaluatedSelection, FolderChain, FolderRead, GuardRead, ListedBucket, PolicyStateAnswer,
+    ReadPolicyState,
 };
 use nv_stx_s3::op::{S3OperationId, VerifiedRequestEvidence};
 use nv_stx_s3::sigv4::{CredentialRestrictionView, EndpointBindingRef};
@@ -43,6 +44,7 @@ use nv_stx_types::name::ObjectKey;
 use nv_stx_types::profile::NamespaceProfileRef;
 use nv_stx_types::{
     ActionId, Cbe as _, CredentialRef, NamespaceScope, PolicyGuardKey, PolicyGuardSet,
+    PublicVersionId, PublicVersionSelector,
 };
 
 use super::authn::GrantFacts;
@@ -278,18 +280,71 @@ async fn read(
     })
 }
 
+/// (S4.7) What read #2 asks beside its guard keys: a GetObject's, HeadObject's or copy source's candidate folder chain,
+/// and (S4.7 task 3, "owner-at-GET") the version it reads, whose owner resolves `CREATOR OWNER`. The default asks
+/// nothing (every other read, whose read set is then exactly the one before S4.7).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FolderAsk {
+    /// The key's candidate folder chain (`FolderChain::of`), shortest first; empty when the key has none or too many.
+    pub(crate) chain: FolderChain,
+    /// The explicit `versionId` (`None`: the current version), sent only beside a non-empty chain.
+    pub(crate) version_id: Option<PublicVersionId>,
+    /// Whether the request's version is known: false for a `versionId` CP-021 refuses (the request is refused 400 by
+    /// its normalization later), so its owner answer is never used (the owner is unknown, never a guess).
+    pub(crate) version_known: bool,
+}
+
+impl FolderAsk {
+    /// The ask of every read that names no folder, shared: a borrowed default held across a read would add the
+    /// value itself to that future (DeleteObjects' per-entry future sits at the `large_futures` bound).
+    pub(crate) fn none() -> &'static FolderAsk {
+        static NONE: std::sync::OnceLock<FolderAsk> = std::sync::OnceLock::new();
+        NONE.get_or_init(FolderAsk::default)
+    }
+
+    /// (S4.7 task 3) The `versionId` SEAM-03 field 8 carries for `selector`: none for the current version.
+    pub(crate) fn version_of(selector: PublicVersionSelector) -> Option<PublicVersionId> {
+        match selector {
+            PublicVersionSelector::Current => None,
+            PublicVersionSelector::Null => Some(PublicVersionId::Null),
+            PublicVersionSelector::Id(t) => Some(PublicVersionId::Versioned(t)),
+        }
+    }
+
+    /// The version field 8 carries: none without a chain (SEAM-03 refuses a version alone, and no owner is read then).
+    fn version_sent(&self) -> Option<PublicVersionId> {
+        self.version_id.filter(|_| !self.chain.is_empty())
+    }
+}
+
+/// (S4.7 task 3) The folder ask of object `key` read at `version` (`Err`: a `versionId` CP-021 refuses), and whether
+/// the key has more candidate folders than one read names (as [`folder_chain_of`]).
+pub(crate) fn folder_ask_of<E>(
+    key: &[u8],
+    version: Result<Option<PublicVersionId>, E>,
+) -> (FolderAsk, bool) {
+    let (chain, too_long) = folder_chain_of(key);
+    let version_known = version.is_ok();
+    let ask = FolderAsk {
+        chain,
+        version_id: version.ok().flatten(),
+        version_known,
+    };
+    (ask, too_long)
+}
+
 /// One attempt: read #1, the stripe, read #2, the comparison. `Ok(None)`: the bucket is absent in this namespace.
-/// `folders` (S4.7): the key's candidate folder chain, sent on read #2 only (a GetObject, a HeadObject or a copy's
-/// source read; empty for every other request, whose read set is then exactly today's).
+/// `folders` (S4.7): the key's candidate folder chain and version, sent on read #2 only (a GetObject, a HeadObject or a
+/// copy's source read; empty for every other request, whose read set is then exactly today's).
 async fn attempt(
     meta: &MetaClient,
     header: &MetaHeader,
     ev: &VerifiedRequestEvidence,
     bucket: &[u8],
     key: Option<&[u8]>,
-    folders: &FolderChain,
+    folders: &FolderAsk,
 ) -> Result<Option<PolicyStateAnswer>, Failed> {
-    let request = |guard_keys, folder_chain| ReadPolicyState {
+    let request = |guard_keys, folders: &FolderAsk| ReadPolicyState {
         endpoint: ev.endpoint,
         endpoint_generation: ev.endpoint_generation,
         credential: CredentialRef {
@@ -298,12 +353,13 @@ async fn attempt(
         },
         guard_keys,
         bucket: Some(bucket.to_vec()),
-        folder_chain,
+        folder_chain: folders.chain.clone(),
+        version_id: folders.version_sent(),
     };
     let first = read(
         meta,
         header,
-        &request(discovery_keys(ev), FolderChain::default()),
+        &request(discovery_keys(ev), FolderAsk::none()),
         1,
     )
     .await?;
@@ -314,7 +370,15 @@ async fn attempt(
     // Per SEAM-14 §3.12, every NsPolicy stripe carries the one generation; only a publication needs its key's stripe (its
     // write set conflicts there), so a bucket operation (LIST, no key, no write set) binds stripe 0, the one CP-019 reads
     let stripe = key.map_or(0, |k| stripe_of(&found, k));
-    let req2 = request(decision_keys(ev, found, stripe), folders.clone());
+    // (S4.7 folder ACL slice C) a listing's container ask goes only to a bucket read #1 answered with folders: a bucket
+    // that never had one is read exactly as before slice C (no chain, no field 9)
+    let container = folders.chain.is_container();
+    let ask = if container && !first.bucket_has_folders {
+        FolderAsk::none()
+    } else {
+        folders
+    };
+    let req2 = request(decision_keys(ev, found, stripe), ask);
     let second = read(meta, header, &req2, 2).await?;
     let Some(answered) = second.bucket.as_ref().map(|b| b.bucket) else {
         return Ok(None);
@@ -323,6 +387,12 @@ async fn attempt(
     // view changed between the reads is re-read once (never 412), and a second change refuses
     if answered != found || second.namespace_authority != first.namespace_authority {
         tracing::debug!("the bucket or the namespace authority changed between the policy reads");
+        return Err(Failed::Retry(auz::AUZ_POLICY_CHANGED));
+    }
+    // SEAM-14 INV-AUZ-29: (S4.7 folder ACL slice C) a bucket's first folder created between the reads: read #2 went
+    // without the container ask it now needs, so the pair is re-read once, never decided without it
+    if container && second.bucket_has_folders != first.bucket_has_folders {
+        tracing::debug!("the bucket's folder gate changed between the policy reads of a listing");
         return Err(Failed::Retry(auz::AUZ_POLICY_CHANGED));
     }
     Ok(Some(second))
@@ -340,7 +410,7 @@ pub(crate) async fn read_policy_state(
     ev: &VerifiedRequestEvidence,
     bucket: &[u8],
     key: Option<&[u8]>,
-    folders: &FolderChain,
+    folders: &FolderAsk,
 ) -> Result<PolicyStateAnswer, ErrorCode> {
     let mut last = err::ERR_INTERNAL;
     for _ in 0..ATTEMPTS {
@@ -414,7 +484,7 @@ pub(crate) async fn read_policy_state_hinted(
     ev: &VerifiedRequestEvidence,
     bucket: &[u8],
     key: Option<&[u8]>,
-    folders: &FolderChain,
+    folders: &FolderAsk,
 ) -> Result<PolicyStateAnswer, ErrorCode> {
     let slot = slot_key(ev, bucket);
     let Some(id) = hints.get(&slot) else {
@@ -451,7 +521,7 @@ async fn read_known(
     bucket: &[u8],
     id: BucketId,
     key: Option<&[u8]>,
-    folders: &FolderChain,
+    folders: &FolderAsk,
 ) -> Option<PolicyStateAnswer> {
     let stripe = key.map_or(0, |k| stripe_of(&id, k));
     let req = ReadPolicyState {
@@ -463,7 +533,8 @@ async fn read_known(
         },
         guard_keys: decision_keys(ev, id, stripe),
         bucket: Some(bucket.to_vec()),
-        folder_chain: folders.clone(),
+        folder_chain: folders.chain.clone(),
+        version_id: folders.version_sent(),
     };
     // SEAM-14 INV-AUZ-29: the known ID decides nothing; only an answer naming that bucket is read #2's answer
     read(meta, header, &req, 2)
@@ -826,7 +897,7 @@ fn spawn_refresh(
     let (bucket, key) = (bucket.to_vec(), key.to_vec());
     drop(rt.spawn(async move {
         // (S4.7) no prefixes: the refresh only needs the gate (bucket_has_folders), which every bucketed answer carries
-        match read_known(&meta, &header, &ev, &bucket, r.bucket, Some(&key), &FolderChain::default()).await {
+        match read_known(&meta, &header, &ev, &bucket, r.bucket, Some(&key), FolderAsk::none()).await {
             Some(answer) => {
                 cache.refreshed(r, &answer);
             }
@@ -862,7 +933,7 @@ pub(crate) async fn read_policy_state_via(
     ev: &VerifiedRequestEvidence,
     bucket: &[u8],
     key: Option<&[u8]>,
-    folders: &FolderChain,
+    folders: &FolderAsk,
 ) -> Result<(PolicyStateAnswer, bool), ErrorCode> {
     let fresh = async || match hints {
         Some(h) => read_policy_state_hinted(h, meta, header, ev, bucket, key, folders).await,
@@ -1090,6 +1161,12 @@ pub(crate) struct Decided {
     /// acceptance of that decision. Only with it is the write's token issued with `RETENTION_BYPASS`
     /// (the kernel issuer's `issue_governance_bypass`, which checks it again, in the relay). `None` for every other request.
     pub(crate) bypass_governance: Option<AcceptedDecision>,
+    /// (S4.7 task 3, the M1 pin) What the head selected when its owner resolved `CREATOR OWNER` in this decision
+    /// (SEAM-03 `PolicyStateAnswer.evaluated_selection`, [`owner_pin`]): a version, or `NoVersion` for no object (then
+    /// the owner was "Other"). Every `ResolveRead` of the read this decision authorizes carries it as
+    /// `expected_selection`, so it serves that version, or still nothing, or nothing at all. `None`: nothing to pin (no
+    /// owner answer used, or a `Versioned` token).
+    pub(crate) evaluated_selection: Option<EvaluatedSelection>,
 }
 
 /// The parts of one request [`decide`] needs.
@@ -1111,10 +1188,13 @@ pub(crate) struct DecideParts<'a> {
     pub(crate) restriction: Option<&'a CredentialRestrictionView>,
     /// (S4.6 slice 3a) The request names a version (`versionId`): a GET or HEAD of it is `s3:GetObjectVersion`.
     pub(crate) version_selected: bool,
-    /// (S4.6 Object Lock slice 2) A PutObjectRetention carrying `x-amz-bypass-governance-retention: true`, as CP-021
-    /// read it once (`retention::bypass_governance`); false for every other request.
+    /// (S4.6 Object Lock slice 2) A PutObjectRetention, or (S4.6) a DELETE naming a version, carrying
+    /// `x-amz-bypass-governance-retention: true`, as CP-021 read it once (`retention::bypass_governance`); false for
+    /// every other request.
     pub(crate) bypass_requested: bool,
-    /// (S4.7) A GetObject's or HeadObject's Windows-layer inputs; `None` for every other request (no layer applies).
+    /// (S4.7) A GetObject's, HeadObject's or copy source read's Windows-layer inputs, and (S4.7 folder ACL slice A) a
+    /// DeleteObject's (a DeleteObjects entry's included), and (S4.7 folder ACL slice C) a ListObjects', ListObjectsV2's
+    /// or ListObjectVersions' ([`WindowsAccess::List`]); `None` for every other request (no layer applies).
     pub(crate) windows: Option<WindowsInputs<'a>>,
 }
 
@@ -1132,9 +1212,9 @@ pub(crate) fn folder_chain_of(key: &[u8]) -> (FolderChain, bool) {
 /// read #2's answer.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WindowsInputs<'a> {
-    /// The key's candidate folder chain, exactly as read #2 sent it (`FolderChain::of(key)`), shortest first; empty
-    /// when `too_long`.
-    pub(crate) chain: &'a FolderChain,
+    /// Exactly what read #2 asked: the key's candidate folder chain (`FolderChain::of(key)`), shortest first, empty
+    /// when `too_long`, and (S4.7 task 3) the version whose owner the answer compares with the caller.
+    pub(crate) ask: &'a FolderAsk,
     /// The key has more candidate folders than one read names (`ChainTooLong`), so read #2 sent none. The request is
     /// refused only when the answered bucket has folders; in a bucket that never had one it is served as before S4.7.
     pub(crate) too_long: bool,
@@ -1142,6 +1222,67 @@ pub(crate) struct WindowsInputs<'a> {
     pub(crate) lower_ms: u64,
     /// Trusted time's upper bound (`QualifiedNow::upper`).
     pub(crate) upper_ms: u64,
+    /// (S4.7 folder ACL slice A) What the request asks of the layer.
+    pub(crate) access: WindowsAccess,
+}
+
+/// (S4.7 folder ACL slice A) What a request asks of the Windows layer (CP-018's `WindowsRequest`, which is linked only
+/// with the `provider-cp-018` feature).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowsAccess {
+    /// `FILE_READ_DATA` on the object: a GetObject, HeadObject or copy source read.
+    Read,
+    /// A DeleteObject (current or named version): `DELETE` on the object OR `FILE_DELETE_CHILD` on its parent
+    /// container, the one [`depth_below`] levels below the nearest explicit folder (SEAM-14 §3.10 L1504 [PROPOSED]).
+    Delete,
+    /// (S4.7 folder ACL slice B, SEAM-14 §3.10 L1501 [PROPOSED]) A PutObject, a CopyObject destination or a
+    /// CreateMultipartUpload of the current key: what the head selected decides the request. No version (a new key):
+    /// `FILE_ADD_FILE` on the parent container; a version (an overwrite, a delete marker included): `FILE_WRITE_DATA`
+    /// on the object's descriptor, inherited with that version's owner. A selection the read cannot pin (no answer, or
+    /// bit 24 not negotiated) is no decision: the layer denies (fail closed, never decided unpinned).
+    Put,
+    /// (S4.7 folder ACL slice C, SEAM-14 §3.10 L1500 [PROPOSED]) A ListObjects, ListObjectsV2 or ListObjectVersions.
+    /// In a bucket whose `BucketRecord.folders_ever` is set (the coarse rule, no scan) and once the product layer
+    /// allowed it: a delimiter `/` listing of a prefix ending in `/` checks `FILE_LIST_DIRECTORY` on that prefix's own
+    /// container descriptor (SEAM-03 field 9's container ask); one of the empty prefix (the bucket root, where no
+    /// FolderSecurity record can exist) has no Windows layer; every other listing (`recursive`) is refused
+    /// `S3_FOLDER_LIST_UNSUPPORTED` until per-entry filtering (slice D, OD-AUZ-11), fail closed.
+    List {
+        /// No delimiter, a delimiter other than `/`, or a prefix that does not end in `/` (and is not empty).
+        recursive: bool,
+    },
+}
+
+/// (S4.7 folder ACL slice C) Whether a listing of `prefix` with `delimiter` is one container's: delimiter `/` and a
+/// prefix that is empty (the bucket root) or ends in `/`. Anything else lists across folders, which a folder bucket
+/// refuses until slice D.
+pub(crate) fn container_listing(prefix: &[u8], delimiter: &[u8]) -> bool {
+    delimiter == b"/" && (prefix.is_empty() || prefix.ends_with(b"/"))
+}
+
+/// (S4.7 folder ACL slice C) The Windows access and read #2's folder ask of a listing of `prefix` with `delimiter`, and
+/// whether the prefix has more candidate folders than one read names. A container listing of a non-empty prefix asks
+/// its own container chain (SEAM-03 field 9: the prefix itself included), sent only to a bucket read #1 found with
+/// folders ([`attempt`]); the root and a recursive listing ask nothing.
+pub(crate) fn list_ask_of(prefix: &[u8], delimiter: &[u8]) -> (WindowsAccess, FolderAsk, bool) {
+    let container = container_listing(prefix, delimiter);
+    let access = WindowsAccess::List {
+        recursive: !container,
+    };
+    if !container || prefix.is_empty() {
+        return (access, FolderAsk::default(), false);
+    }
+    match FolderChain::container_of(prefix) {
+        Ok(chain) => (
+            access,
+            FolderAsk {
+                chain,
+                ..FolderAsk::default()
+            },
+            false,
+        ),
+        Err(nv_stx_metadata::lb_adapter::ChainTooLong) => (access, FolderAsk::default(), true),
+    }
 }
 
 /// (S4.7) The Windows layer of one GetObject, HeadObject or copy source read, applied to the product `decision` over `snapshot` (the
@@ -1173,7 +1314,7 @@ fn windows_layer(
         );
         return Err(auz::AUZ_DENIED);
     }
-    if answer.folders.len() != w.chain.len() {
+    if answer.folders.len() != w.ask.chain.len() {
         tracing::error!("a folder answer does not match the prefixes read #2 sent");
         return Err(err::ERR_INTERNAL);
     }
@@ -1196,7 +1337,7 @@ fn windows_layer(
         return Ok(None);
     };
     let (Some(&prefix_len), Some(descriptor)) = (
-        w.chain.lengths().get(nearest),
+        w.ask.chain.lengths().get(nearest),
         answer
             .folders
             .get(nearest)
@@ -1205,12 +1346,28 @@ fn windows_layer(
         tracing::error!("the nearest Present folder carries no descriptor");
         return Err(err::ERR_INTERNAL);
     };
-    let depth = depth_below(key, usize::from(prefix_len));
+    // (S4.7 folder ACL slice C) a listed container's level counts its own trailing '/'; an object's does not
+    let depth = match w.access {
+        WindowsAccess::List { .. } => container_level(key, usize::from(prefix_len)),
+        WindowsAccess::Read | WindowsAccess::Delete | WindowsAccess::Put => {
+            depth_below(key, usize::from(prefix_len))
+        }
+    };
+    // per SEAM-03 (the owner's condition 3): (S4.7 task 3) whether the caller owns the object is used only here, to resolve
+    // CREATOR OWNER, and only for a version the request named validly and the read can pin (otherwise the owner is
+    // unknown); never rendered, logged or carried further
+    // (S4.7 folder ACL slice B) a PUT's request is chosen by what the head selected, the selection the PUT is pinned to
+    let (caller_is_owner, selection) = owner_pin(w.ask, answer);
+    // per SEAM-14 §3.10 L1501: (the SEAM-14 owner's ruling) SEAM-03 field 15, read only beside the pinned version it
+    // describes
+    let delete_marker =
+        matches!(selection, Some(EvaluatedSelection::Version(_))) && answer.evaluated_delete_marker;
     let stands = windows_lets_stand(
         decision.effect,
         &descriptor.canonical,
         depth,
         answer.caller_mapping.as_ref(),
+        (caller_is_owner, selection, delete_marker),
         w,
     );
     if !stands {
@@ -1229,7 +1386,7 @@ fn windows_layer(
             Some((
                 PolicyGuardKey::Folder {
                     bucket,
-                    prefix: w.chain.prefix(i)?,
+                    prefix: w.ask.chain.prefix(i)?,
                 },
                 core::num::NonZeroU64::new(g)?,
             ))
@@ -1270,6 +1427,59 @@ fn windows_layer(
     }
 }
 
+/// (S4.7 folder ACL slice C, SEAM-14 §3.10 L1500 [PROPOSED]) The folder ACL layer of a ListObjects, ListObjectsV2 or
+/// ListObjectVersions (`w.access` is [`WindowsAccess::List`]). It changes nothing in a bucket that never had a folder
+/// (`bucket_has_folders` false: the read set and the answer are today's) and for a product deny, which stands first
+/// (the kernel refuses it). Otherwise:
+/// - a recursive listing (no delimiter `/`, or a prefix not ending in `/`) is refused `S3_FOLDER_LIST_UNSUPPORTED`
+///   (400 InvalidRequest with its registered message), fail closed until per-entry filtering (slice D, OD-AUZ-11);
+/// - the root (an empty prefix) has no Windows layer: no FolderSecurity record can exist at the empty prefix (a
+///   `FolderPrefix` is 1..=1,024 bytes), so only the product layer decides it;
+/// - a prefix ending in `/` is decided by [`windows_layer`] over its container ask: `FILE_LIST_DIRECTORY` on the
+///   prefix's own container descriptor, binding every Present folder of the chain as a GET does.
+///
+/// # Errors
+/// `S3_FOLDER_LIST_UNSUPPORTED`, or [`windows_layer`]'s.
+fn list_layer(
+    w: WindowsInputs<'_>,
+    answer: &PolicyStateAnswer,
+    snapshot: &PolicyGuardSet,
+    decision: &nv_stx_auth::decision::AuthzDecision,
+) -> Result<Option<(PolicyGuardSet, nv_stx_auth::decision::AuthzDecision)>, ErrorCode> {
+    let WindowsAccess::List { recursive } = w.access else {
+        tracing::error!("an object request's Windows layer without its key");
+        return Err(err::ERR_INTERNAL);
+    };
+    // (SEAM-14 §3.10) bucket_has_folders false is WindowsLayer::NotApplicable: a bucket that never had a folder lists
+    // exactly as before; SEAM-14 INV-AUZ-23: a product deny stands first, the kernel refuses it
+    if !answer.bucket_has_folders || decision.effect != nv_stx_auth::decision::DecisionEffect::Allow
+    {
+        return Ok(None);
+    }
+    if recursive {
+        // SEAM-07 INV-S3-22: an unsupported combination is refused explicitly, never served unfiltered (OD-AUZ-11)
+        tracing::debug!(
+            code = ?s3_codes::S3_FOLDER_LIST_UNSUPPORTED,
+            "authz: a recursive listing in a bucket with folder security; refused"
+        );
+        return Err(s3_codes::S3_FOLDER_LIST_UNSUPPORTED);
+    }
+    if w.ask.chain.is_empty() && !w.too_long {
+        // the bucket root: no folder record can exist at the empty prefix, so no Windows layer applies
+        return Ok(None);
+    }
+    windows_layer(w, w.ask.chain.key(), answer, snapshot, decision)
+}
+
+/// (S4.7 folder ACL slice C) The level of listed container `prefix` (ending in `/`) below the folder whose prefix is its
+/// first `prefix_len` bytes: every separator after the folder's prefix, the container's own trailing one included
+/// (`a/` under `a/` is 0, the folder itself; `a/b/c/` under `a/` is 2). `inherit::container_descriptor` reads 0 as the
+/// folder's own ACEs.
+pub(crate) fn container_level(prefix: &[u8], prefix_len: usize) -> u32 {
+    let below = prefix.get(prefix_len..).unwrap_or_default();
+    u32::try_from(below.iter().filter(|b| **b == b'/').count()).unwrap_or(u32::MAX)
+}
+
 /// (S4.7, SEAM-14 §3.14) The depth of object `key` below the folder whose prefix is its first `prefix_len` bytes: the
 /// separators after the prefix, excluding one at the key's very end, so a directory-marker key's own trailing '/' is no
 /// level (`a/b/` under `a/` is 0, `a/b/c` under `a/` is 1). `inherit::object_descriptor` reads 0 as a direct child,
@@ -1280,18 +1490,49 @@ pub(crate) fn depth_below(key: &[u8], prefix_len: usize) -> u32 {
     u32::try_from(below.iter().filter(|b| **b == b'/').count()).unwrap_or(u32::MAX)
 }
 
+/// (S4.7 task 3, the M1 pin) The owner answer read #2 may be used with, and the selection its `ResolveRead` must pin.
+/// - A `versionId` CP-021 refuses: the owner is unknown and nothing is pinned.
+/// - A `Versioned` token: the token already names the generation, so the owner answer stands and nothing more is
+///   pinned (SEAM-03 never answers field 13 for it).
+/// - The current version, or `Null`: the owner answer stands only beside what SEAM-03 compared it on (the oneof of
+///   fields 13/14: a version, or `NoVersion` for no object, which answers "Other"), which the read then pins; without
+///   it (an older storage, or bit 24 not negotiated, where the meta client already dropped both) the owner is unknown.
+///   The lb never uses an owner answer it cannot pin.
+pub(crate) fn owner_pin(
+    ask: &FolderAsk,
+    answer: &PolicyStateAnswer,
+) -> (Option<bool>, Option<EvaluatedSelection>) {
+    if !ask.version_known || answer.caller_is_owner.is_none() {
+        return (None, None);
+    }
+    match ask.version_sent() {
+        Some(PublicVersionId::Versioned(_)) => (answer.caller_is_owner, None),
+        None | Some(PublicVersionId::Null) => match answer.evaluated_selection {
+            Some(g) => (answer.caller_is_owner, Some(g)),
+            None => (None, None),
+        },
+    }
+}
+
 /// (S4.7) Whether the Windows layer lets the product decision stand (L2 ∧ L3 through CP-018's pure `windows_get`: an
 /// allow both layers grant, or a product deny, which the kernel then refuses); false is the Windows layer's deny.
+/// `caller_is_owner` (S4.7 task 3) is SEAM-03's comparison of the version's `owner_principal` with the caller's
+/// principal; CP-018 resolves `CREATOR OWNER` to the caller's own SID on `true`, leaves its ACEs out on `false`, and
+/// treats `None` as an unknown owner. `delete_marker` (SEAM-03 field 15) is true only beside a pinned `Version`: that
+/// version is a delete marker, so a PUT over it is a creation.
 #[cfg(feature = "provider-cp-018")]
 fn windows_lets_stand(
     product: nv_stx_auth::decision::DecisionEffect,
     canonical: &[u8],
     depth: u32,
     caller: Option<&nv_stx_metadata::lb_adapter::CallerSidMapping>,
+    (caller_is_owner, selection, delete_marker): (Option<bool>, Option<EvaluatedSelection>, bool),
     w: WindowsInputs<'_>,
 ) -> bool {
     use nv_stx_cp_018_authz::sid_token::{MappedSid, SidRow};
-    use nv_stx_cp_018_authz::windows_get::{NearestFolder, TrustedWindow, windows_get};
+    use nv_stx_cp_018_authz::windows_get::{
+        NearestFolder, ObjectOwner, TrustedWindow, WindowsRequest, windows_decide,
+    };
     use nv_stx_metadata::lb_adapter::SidRowState;
     let mapped = caller.map(|c| MappedSid {
         sid: &c.sid,
@@ -1304,14 +1545,56 @@ fn windows_lets_stand(
         valid_from_ms: c.valid_from_ms,
         valid_until_ms: c.valid_until_ms,
     });
-    let (composed, refused) = windows_get(
+    // (S4.7 folder ACL slice A) a DELETE's parent container is the one `depth` levels below the folder
+    let request = match (w.access, selection) {
+        (WindowsAccess::Read, _) => {
+            WindowsRequest::Object(nv_stx_cp_018_authz::windows_get::GET_RIGHTS)
+        }
+        (WindowsAccess::Delete, _) => WindowsRequest::Delete,
+        // per SEAM-14 §3.10 L1500: (S4.7 folder ACL slice C) FILE_LIST_DIRECTORY on the listed container (a recursive
+        // listing never reaches the layer: `list_layer` refused it)
+        (WindowsAccess::List { .. }, _) => WindowsRequest::List,
+        // per SEAM-14 §3.10 L1501: (S4.7 folder ACL slice B) a new key is created in its parent; an existing one is
+        // overwritten under its own descriptor and current owner. (The SEAM-14 owner's ruling, XO MAJOR) A key whose
+        // head is a delete marker does not visibly exist: its PUT is a creation (FILE_ADD_FILE on the parent, no owner),
+        // still pinned to the marker's generation, so the marker's creator gains nothing from having left it
+        (WindowsAccess::Put, Some(EvaluatedSelection::NoVersion)) => WindowsRequest::AddFile,
+        (WindowsAccess::Put, Some(EvaluatedSelection::Version(_))) if delete_marker => {
+            WindowsRequest::AddFile
+        }
+        (WindowsAccess::Put, Some(EvaluatedSelection::Version(_))) => {
+            WindowsRequest::Object(nv_stx_cp_018_authz::windows_get::PUT_OVERWRITE_RIGHTS)
+        }
+        // SEAM-14 INV-AUZ-24: a PUT whose selection cannot be pinned is never decided; a product deny still stands as
+        // the evaluator's own
+        (WindowsAccess::Put, None) => {
+            if !matches!(product, nv_stx_auth::decision::DecisionEffect::Allow) {
+                return true;
+            }
+            tracing::debug!(
+                access = ?w.access,
+                "authz: a folder PUT whose selection cannot be pinned; denied"
+            );
+            return false;
+        }
+    };
+    // per SEAM-14 §3.10 L1501: (the SEAM-14 owner's ruling) a creation over a delete marker has no owner: the marker's
+    // owner never resolves CREATOR OWNER for it
+    let owner = if delete_marker && matches!(w.access, WindowsAccess::Put) {
+        ObjectOwner::Unknown
+    } else {
+        ObjectOwner::from(caller_is_owner)
+    };
+    let (composed, refused) = windows_decide(
         product,
         Some(NearestFolder { canonical, depth }),
         mapped.as_ref(),
+        owner,
         TrustedWindow {
             lower_ms: w.lower_ms,
             upper_ms: w.upper_ms,
         },
+        request,
     );
     match composed {
         nv_stx_cp_018_authz::compose::Composed::Allowed => true,
@@ -1319,7 +1602,7 @@ fn windows_lets_stand(
         nv_stx_cp_018_authz::compose::Composed::ProductDenied(_) => true,
         nv_stx_cp_018_authz::compose::Composed::WindowsDenied { ungranted } => {
             // SEAM-18 INV-TEL-10: the reason and the bits only; never a key, prefix, SID or descriptor byte
-            tracing::debug!(ungranted, refused = ?refused, "authz: the folder ACL layer denied a read");
+            tracing::debug!(ungranted, refused = ?refused, access = ?w.access, "authz: the folder ACL layer denied a request");
             false
         }
     }
@@ -1332,6 +1615,7 @@ fn windows_lets_stand(
     _canonical: &[u8],
     _depth: u32,
     _caller: Option<&nv_stx_metadata::lb_adapter::CallerSidMapping>,
+    _owner: (Option<bool>, Option<EvaluatedSelection>, bool),
     _w: WindowsInputs<'_>,
 ) -> bool {
     tracing::warn!("authz: a read under a folder ACL with no Windows layer linked; denied");
@@ -1347,6 +1631,37 @@ pub(crate) fn decide(
     parts: &DecideParts<'_>,
     answer: &PolicyStateAnswer,
 ) -> Result<Decided, ErrorCode> {
+    decide_marked(parts, answer).map_err(|r| r.code)
+}
+
+/// (S4.7 folder ACL slice A) A refused decision: its code, and whether it is the folder ACL layer's own deny of a
+/// request the product layer allowed. DeleteObjects answers such an entry with its own `AccessDenied` (the bucket is the
+/// caller's to delete in), never through the bucket gate as the whole request's refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Refused {
+    /// The SEAM-20 code [`decide`] answers.
+    pub(crate) code: ErrorCode,
+    /// The Windows layer denied what the product decision allowed.
+    pub(crate) windows: bool,
+}
+
+impl From<ErrorCode> for Refused {
+    fn from(code: ErrorCode) -> Self {
+        Self {
+            code,
+            windows: false,
+        }
+    }
+}
+
+/// [`decide`], with a refusal marked when it is the Windows layer's deny of a product allow ([`Refused::windows`]).
+///
+/// # Errors
+/// As [`decide`].
+pub(crate) fn decide_marked(
+    parts: &DecideParts<'_>,
+    answer: &PolicyStateAnswer,
+) -> Result<Decided, Refused> {
     let ev = parts.evidence;
     let scope: NamespaceScope = parts.endpoint.scope;
     let internal = |what: &str| {
@@ -1354,7 +1669,7 @@ pub(crate) fn decide(
         err::ERR_INTERNAL
     };
     let Some(bucket) = answer.bucket.as_ref() else {
-        return Err(internal("bucket"));
+        return Err(internal("bucket").into());
     };
     check_fences(parts, answer)?;
     let action_text =
@@ -1363,7 +1678,7 @@ pub(crate) fn decide(
     // rendered as the evaluator's deny, so a restricted key learns nothing a denied one does not
     if !within_restriction(parts.restriction, &[(Some(&bucket.bucket), action_text)]) {
         tracing::debug!("outside the credential restriction; denied");
-        return Err(auz::AUZ_DENIED);
+        return Err(auz::AUZ_DENIED.into());
     }
     // the kernel facts: the evidence (verify's output), the verified grant, and read #2's view (R4-L2)
     let view = &answer.namespace_authority;
@@ -1373,7 +1688,7 @@ pub(crate) fn decide(
     // never reads or writes one (SEAM-14 §3.11.1 rule 5), so the operations are 501, never owner-only
     if policy_op(parts.op) && matches!(choice, Ok(EvaluatorChoice::OwnerOnly)) {
         tracing::debug!("a bucket-policy operation in a namespace with no authorization provider");
-        return Err(err::ERR_FEATURE_NOT_INSTALLED);
+        return Err(err::ERR_FEATURE_NOT_INSTALLED.into());
     }
     let evaluator = evaluator_for(choice)?;
     let action = ActionId::from_str(action_text).map_err(|_| internal("action"))?;
@@ -1381,7 +1696,7 @@ pub(crate) fn decide(
     // operation is an object's
     let target = if bucket_op(parts.op) {
         if parts.key.is_some() {
-            return Err(internal("a bucket operation with a key"));
+            return Err(internal("a bucket operation with a key").into());
         }
         AuthzTarget::Bucket(bucket.bucket)
     } else {
@@ -1423,12 +1738,21 @@ pub(crate) fn decide(
         }),
     };
     let decision = evaluate(evaluator.as_ref(), &req, &snap)?;
-    // S4.7 (SEAM-14 §3.10 L3): a GetObject's or HeadObject's folder ACL layer, composed with the product decision; an
-    // allow under a Present folder binds its guards (every other request, and a bucket with no folder, is unchanged)
-    let windowed = match (parts.windows, parts.key) {
-        (Some(w), Some(k)) => windows_layer(w, k, answer, &snap.guards, &decision)?,
-        _ => None,
+    // S4.7 (SEAM-14 §3.10 L3): a GetObject's, HeadObject's or (slice A) DeleteObject's folder ACL layer, composed with
+    // the product decision; an allow under a Present folder binds its guards (every other request, and a bucket with no
+    // folder, is unchanged)
+    // (S4.7 folder ACL slice C) a listing's: its listed prefix's container, or its refusal in a folder bucket
+    let layered = match (parts.windows, parts.key) {
+        (Some(w), Some(k)) => windows_layer(w, k, answer, &snap.guards, &decision),
+        (Some(w), None) => list_layer(w, answer, &snap.guards, &decision),
+        _ => Ok(None),
     };
+    let windowed = layered.map_err(|code| Refused {
+        code,
+        // only a deny of what the product allowed is the layer's own (never a product deny, nor a fault)
+        windows: code == auz::AUZ_DENIED
+            && decision.effect == nv_stx_auth::decision::DecisionEffect::Allow,
+    })?;
     let (accept_guards, accept_of) = windowed
         .as_ref()
         .map_or((&snap.guards, &decision), |(g, d)| (g, d));
@@ -1436,19 +1760,23 @@ pub(crate) fn decide(
     let accepted =
         accept_decision(&input, accept_guards, &target, &action, accept_of).map_err(accept_code)?;
     // S4.6 Object Lock slice 2 (the SEAM-14 owner's Q2 conditions): the bypass is a second decision, only when asked
-    let bypass_governance =
-        if parts.bypass_requested && parts.op == S3OperationId::PutObjectRetention {
-            governance_bypass_allowed(
-                evaluator.as_ref(),
-                parts.restriction,
-                &input,
-                &req,
-                &snap,
-                &decision,
-            )
-        } else {
-            None
-        };
+    // (S4.6, SEAM-06 §3.14.2) and for a DELETE naming a version, the same helper on the same snapshot (condition 6)
+    let bypass_governance = if parts.bypass_requested
+        && (parts.op == S3OperationId::PutObjectRetention
+            || (parts.op == S3OperationId::DeleteObject && parts.version_selected))
+    {
+        governance_bypass_allowed(
+            evaluator.as_ref(),
+            parts.restriction,
+            &input,
+            &req,
+            &snap,
+            &decision,
+            windowed.as_ref(),
+        )
+    } else {
+        None
+    };
     Ok(Decided {
         bypass_governance,
         accepted,
@@ -1461,6 +1789,8 @@ pub(crate) fn decide(
             .as_ref()
             .and_then(|p| p.document.clone()),
         bucket_versioning: answer.bucket_versioning,
+        // S4.7 task 3: whenever the answer carried a usable field 13 (a GET, HEAD, copy source or lineage source)
+        evaluated_selection: parts.windows.and_then(|w| owner_pin(w.ask, answer).1),
     })
 }
 
@@ -1473,6 +1803,12 @@ pub(crate) fn decide(
 /// error and never a 403 by itself: storage then refuses only a weakening, `LK_BYPASS_NOT_PERMITTED` (condition 3).
 /// An allowed decision is returned as the kernel accepted it (`accept_decision` over the same input and snapshot), the
 /// evidence the kernel issuer requires before it sets the bypass bit.
+///
+/// (S4.7 folder ACL slice A) `windowed` is the primary's Windows layer outcome under Present folders: the snapshot and
+/// the binding with every Present folder's guard added. The primary was accepted over that set, so the bypass decision
+/// binds the same folder pairs and is accepted over the same snapshot (kernel K2 compares the two guard digests). The
+/// Windows layer already allowed the primary (a Windows deny refused the request before this decision), so the bypass
+/// never stands in for it.
 pub(crate) fn governance_bypass_allowed(
     evaluator: &dyn AuthorizationEvaluator,
     restriction: Option<&CredentialRestrictionView>,
@@ -1480,6 +1816,7 @@ pub(crate) fn governance_bypass_allowed(
     primary_req: &AuthzRequest,
     snap: &PolicySnapshot,
     primary: &nv_stx_auth::decision::AuthzDecision,
+    windowed: Option<&(PolicyGuardSet, nv_stx_auth::decision::AuthzDecision)>,
 ) -> Option<AcceptedDecision> {
     const BYPASS: &str = "s3:BypassGovernanceRetention";
     let bucket = match &primary_req.target {
@@ -1508,8 +1845,16 @@ pub(crate) fn governance_bypass_allowed(
                 && d.binding.policy_generation == primary.binding.policy_generation
                 && d.binding.guards == primary.binding.guards =>
         {
-            // SEAM-14 INV-AUZ-21: the kernel accepts the second decision as it accepted the primary
-            accept_decision(input, &snap.guards, &req.target, &req.action, &d).ok()
+            // SEAM-14 INV-AUZ-21: the kernel accepts the second decision as it accepted the primary: (S4.7) over the
+            // primary's folder pairs too, so K2's guard digests are equal
+            match windowed {
+                None => accept_decision(input, &snap.guards, &req.target, &req.action, &d).ok(),
+                Some((folder_snap, bound)) => {
+                    let mut d = d;
+                    d.binding.guards = bound.binding.guards.clone();
+                    accept_decision(input, folder_snap, &req.target, &req.action, &d).ok()
+                }
+            }
         }
         _ => None,
     };
@@ -1722,6 +2067,7 @@ pub(crate) async fn read_namespace_policy_state(
         guard_keys: namespace_keys(ev),
         bucket: None,
         folder_chain: FolderChain::default(),
+        version_id: None,
     };
     let mut last = err::ERR_INTERNAL;
     for _ in 0..ATTEMPTS {

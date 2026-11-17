@@ -81,7 +81,7 @@ fn delete_removing(
     delete_full(md, ctx, g, None, None, removed, &[])
 }
 
-fn delete_with(
+pub(crate) fn delete_with(
     md: &Mem,
     ctx: &RequestContext,
     g: u8,
@@ -117,6 +117,7 @@ fn delete_full(
             withdraw_chunks: &[],
             versioning,
             marker_generation: marker.map(generation),
+            bypass_governance: false,
         },
     ))
 }
@@ -783,6 +784,7 @@ fn d2_2_unpaired_audit_ids_withdraw_nothing() {
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
             removed_event_id: None,
         },
     ));
@@ -1140,6 +1142,35 @@ fn a_delete_racing_a_versioning_change_conflicts_and_removes_nothing() {
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
 }
 
+/// S4.6 (Rob, q140): a node with `[metadata] versioning = "off"` binds no provider, so its DELETE is main's path before
+/// S4.6: no PolicyStripe `get_for_update`. Oracle: the stripe is stale (generation 2 against the bucket's 1), which
+/// the fenced DELETE above refuses; with no provider the same DELETE commits, and reads exactly one row fewer than the
+/// fenced DELETE does once the stripe is current again.
+#[test]
+fn a_delete_with_no_provider_reads_no_stripe_even_when_stale() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let reads_of = |versioning: Option<&dyn VersionPolicy>, stripe: u64| {
+        let md = Mem::default();
+        seed_bucket(&md, &ctx, Versioning::Unversioned);
+        put(&md, &ctx, GEN_A, 0x41);
+        seed_stripes(&md, &ctx, stripe);
+        md.0.lock().unwrap().single_reads = 0;
+        delete_with(&md, &ctx, GEN_A, versioning, Some(MARKER)).unwrap();
+        assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+        md.0.lock().map(|s| s.single_reads).unwrap()
+    };
+    // off: commits over a stale stripe, so the stripe was never read
+    let off = reads_of(None, 2);
+    // on: the same DELETE with the provider bound takes the one stripe read
+    let on = reads_of(Some(&p), 1);
+    assert_eq!(
+        on,
+        off + 1,
+        "the provider's DELETE adds exactly the stripe read"
+    );
+}
+
 /// DENY: a marker disposition without a kernel-minted marker generation is a wiring fault, and writes nothing.
 #[test]
 fn a_marker_without_its_generation_is_internal() {
@@ -1241,6 +1272,17 @@ fn delete_named(
     g: u8,
     versioning: Option<&dyn VersionPolicy>,
 ) -> Result<DeleteOutcome, NvStxError> {
+    delete_named_by(md, selector, g, versioning, false)
+}
+
+/// [`delete_named`] whose verified token holds `RETENTION_BYPASS` when `bypass_governance` (S4.6).
+fn delete_named_by(
+    md: &Mem,
+    selector: PublicVersionSelector,
+    g: u8,
+    versioning: Option<&dyn VersionPolicy>,
+    bypass_governance: bool,
+) -> Result<DeleteOutcome, NvStxError> {
     let ctx = crate::pipeline::publication::tests::context_naming(selector);
     let key = ObjectKey::from_wire_bytes(KEY).unwrap();
     block_on(delete_current(
@@ -1256,6 +1298,7 @@ fn delete_named(
             now_ns: 1_762_000_000_000_000_000,
             versioning,
             marker_generation: Some(generation(MARKER)),
+            bypass_governance,
             withdraw: &[],
             withdraw_ids: &[],
             withdraw_chunks: &[],
@@ -2323,6 +2366,7 @@ fn c8c_a_withdrawn_given_up_complete_wakes_its_uploads_gate_and_a_puts_withdrawa
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -2349,6 +2393,7 @@ fn c8c_a_withdrawn_given_up_complete_wakes_its_uploads_gate_and_a_puts_withdrawa
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -2385,4 +2430,45 @@ fn c8c_a_withdrawn_given_up_complete_wakes_its_uploads_gate_and_a_puts_withdrawa
         wakes(&md, &ctx).is_empty(),
         "a PUT's withdrawal wakes nothing"
     );
+}
+
+/// S4.6 (SEAM-06 §3.14.2; the XO's both halves), security-relevant: DELETE ?versionId of a retained version.
+/// DENY: GOVERNANCE without the bypass is `LK_RETENTION_ACTIVE`; GOVERNANCE beside a legal hold ON is
+/// `LK_LEGAL_HOLD_ACTIVE` even with the bypass; COMPLIANCE is `LK_COMPLIANCE_IMMUTABLE` even with the bypass; each with
+/// every row of the version kept. ALLOW: with the bypass (the verified token's `RETENTION_BYPASS`), the GOVERNANCE
+/// version is removed, before its retain-until date.
+#[test]
+fn a_governance_version_is_removed_only_with_the_bypass_and_compliance_never() {
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    lock_enable(&md, &ctx);
+    let g = ret(RetentionMode::Governance, NOW_UPPER + 60_000);
+    set_ret(&md, Some(g), PUT_ONLY, true).unwrap();
+    let e = delete_named_by(&md, id_of(GEN_B), GEN_B, Some(&Locking), false).unwrap_err();
+    assert_eq!(e.code(), lk::LK_RETENTION_ACTIVE);
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::On).unwrap();
+    let e = delete_named_by(&md, id_of(GEN_B), GEN_B, Some(&Locking), true).unwrap_err();
+    assert_eq!(
+        e.code(),
+        lk::LK_LEGAL_HOLD_ACTIVE,
+        "the bypass never lifts a hold"
+    );
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::Off).unwrap();
+    assert_eq!(ret_of(&md), Some(g), "the retention stands");
+    delete_named_by(&md, id_of(GEN_B), GEN_B, Some(&Locking), true).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (false, false, false));
+    // COMPLIANCE: nobody, bypass or not
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    lock_enable(&md, &ctx);
+    let c = ret(RetentionMode::Compliance, NOW_UPPER + 60_000);
+    set_ret(&md, Some(c), PUT_ONLY, true).unwrap();
+    for bypass in [false, true] {
+        let e = delete_named_by(&md, id_of(GEN_B), GEN_B, Some(&Locking), bypass).unwrap_err();
+        assert_eq!(e.code(), lk::LK_COMPLIANCE_IMMUTABLE, "bypass {bypass}");
+        assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+    }
 }

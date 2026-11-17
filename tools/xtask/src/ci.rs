@@ -340,6 +340,18 @@ pub const STEPS: &[&str] = &[
     "fuzz (build)",
 ];
 
+/// The test steps whose commands go through `test_cmds`: under `--nextest` each runs its doctests with the `-p` list cut
+/// to library packages, which needs the workspace metadata (`has_lib`; a package the metadata does not know counts as
+/// a library). Without the metadata a bin-only package (nv-stx-storage, nv-stx-agent) gets `cargo test --doc -p` and
+/// fails with "no library targets": train-20261115T091153Z's attribution ran `--only 'test (bed builds, bed
+/// features)'`, so base alone and every group were red whatever the members. Every step here loads the metadata.
+pub(crate) const METADATA_TEST_STEPS: [&str; 4] = [
+    "test",
+    "test (feature packages, all features)",
+    "test (agent card bed, bed-probe-root)",
+    "test (bed builds, bed features)",
+];
+
 /// PROCESS: pilot: what `ci` runs with no flag, and so what the build train and its aarch64 leg run. Builds and tests
 /// (x86 on the train, aarch64 on its leg), check-secrets, the aws-lc-rs-only dependency guards (check-deps and
 /// cargo deny, with the advisory database they read), and check-allow-all (SEAM-14 INV-AUZ-48: no allow-all
@@ -789,7 +801,25 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     r.step("codegen --check", || crate::codegen::run(root, true))?;
     r.step("coverage-check", || crate::coverage::run(root))?;
     r.step("evidence validate", || {
-        crate::evidence::run(root, "evidence")
+        let valid = crate::evidence::run(root, "evidence")?;
+        // WP-D4-02 task 7 (MVP §18 L1270, L1274): a verification manifest this change adds or modifies reruns, with a
+        // Pass, every registered regression consumer its modified_files reach; manifests already on main are not judged
+        // XO ruling N1 (#2619): only off-card (cargo) consumers fail; bed or card scenario consumers are printed as owed
+        let gaps = crate::consumers::changed_manifest_gaps(root, &changed_files(root, &base))?;
+        let mut failed = false;
+        for (m, v) in &gaps {
+            let fails = crate::consumers::fails_gate(v);
+            failed |= fails;
+            println!(
+                "  {}: WP-D4-02 task 7: {m}: regression consumer {} ({}) has no Pass rerun in consumer_runs ({}); rerun: {}",
+                if fails { "error" } else { "owed (bed or card; not a failure)" },
+                v["id"].as_str().unwrap_or_default(),
+                v["because"],
+                v["verdict"].as_str().unwrap_or_default(),
+                v["rerun"].as_str().unwrap_or_default()
+            );
+        }
+        Ok(valid && !failed)
     })?;
     r.step("evidence validate (benchmarks)", || {
         crate::benchmark::run(root, "tests/benchmarks")
@@ -920,7 +950,7 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     const TEST_STEPS: [&str; 2] = ["test", "test (feature packages, all features)"];
     let ws = if FEATURE_STEPS
         .iter()
-        .chain(TEST_STEPS.iter())
+        .chain(METADATA_TEST_STEPS.iter())
         .any(|s| r.selected(s))
     {
         Some(crate::workspace::Workspace::load(root)?)
@@ -1643,6 +1673,35 @@ mod tests {
 
     /// §7d item 1: under `--nextest` a test step keeps cargo test's packages, features and flags; only the runner
     /// changes, plus the doctests nextest does not run, for the packages that have a library.
+    /// Every step that runs its commands through `test_cmds` loads the workspace metadata (`METADATA_TEST_STEPS`), so
+    /// `--only <that step>` (an attribution run) never runs doctests on a bin-only package. The oracle is this file's
+    /// own source: each test step's block (from one step call to the next) that calls the test command builder.
+    #[test]
+    fn every_step_using_test_cmds_loads_the_workspace_metadata() {
+        let src = include_str!("ci.rs");
+        let starts: Vec<usize> = src.match_indices("r.step(\"").map(|(i, _)| i).collect();
+        let mut found = Vec::new();
+        for (k, &i) in starts.iter().enumerate() {
+            let block = &src[i..starts.get(k + 1).copied().unwrap_or(src.len())];
+            let name = block["r.step(\"".len()..]
+                .split('"')
+                .next()
+                .unwrap_or_default();
+            // a test step's own block; `--parallel` also starts the feature tests early inside the clippy step's
+            // block, which `test (feature packages, all features)` covers
+            if name.starts_with("test") && block.contains("test_cmds(") {
+                found.push(name.to_owned());
+            }
+        }
+        assert!(found.len() >= 4, "{found:?}");
+        for f in &found {
+            assert!(
+                METADATA_TEST_STEPS.contains(&f.as_str()),
+                "{f} runs test_cmds but does not load the workspace metadata"
+            );
+        }
+    }
+
     #[test]
     fn a_nextest_step_runs_the_same_packages_and_then_their_doctests() {
         let scoped = s(&[

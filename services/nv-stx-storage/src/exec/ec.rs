@@ -1,12 +1,24 @@
 //! S4.12 slice 1: one PUT's EC plan over the node's pools (`ec_layout`, [`crate::ec`]), and the record sizing that cuts a
-//! one-stripe body into exactly `k` records.
+//! body of `n` stripes into exactly `n × k` records (S4.12b A1, `ec_limits`' even cut; A2: over one page too, published
+//! in chunks).
 //!
 //! Rob q125 (14 November 2026): under an EC layout no body is acknowledged as one copy. A body the layout does not code
-//! (more than one stripe, a multipart part, a sealed or stream-lane session, one that cuts into fewer than `k` records,
-//! an inline-sized body PD does not keep `m + 1` replicas of, or a node where fewer than `k + m` pools take the
+//! (more records than its publication holds, a multipart part over one stripe or of at most the inline size, a sealed
+//! session of a namespace below StorageFormatVersion 2 or over one page (S4.12b C1), one that cuts into fewer than `k`
+//! records, an inline-sized body PD does not keep `m + 1` replicas of, or a node where fewer than `m + 2` pools take the
 //! namespace's writes) is written as `m + 1` full copies on `m + 1` distinct pools ([`EcWiring::copies`]); with fewer
 //! than `m + 1` such pools it is refused `IO_ADMISSION_REJECTED` (S3 `503 SlowDown`) before any byte, never written
 //! with fewer copies. An empty body writes no record, and an inline body PD keeps `m + 1` replicas of stays inline.
+//! S4.12 B1: an UploadPart of one stripe is coded as a whole PUT is.
+//!
+//! S4.12 D1 (operator q127, XO 15 November 2026): with `n` write pools, `m + 2 <= n < k + m`, the stripe narrows to
+//! `k' = n - m` data members and keeps all `m` parity ([`stripe_width`]): 3+2 on five pools, 2+2 on four. Every rule
+//! that sizes the stripe takes `k'` (the plan's `k`): one stripe is `k'` records, a whole-object body of several stripes
+//! (S4.12b A1, A2) is cut evenly into `n × k'` records, every stripe of it `k'` wide with its own descriptor, and a part
+//! over `k' x` the record size is copied (`MultiStripe`). Each SEAM-04 §3.12 descriptor carries `k'`, and the GET,
+//! publication and reclaim read `k` from it. The runtime state that yields fewer write pools than `k + m` is a pool whose
+//! placement gate refuses the namespace (`serve::write_scopes` leaves it out: past high-water, not placed, no allocation
+//! of the namespace); start opens every configured pool or none (`crate::pools`, fail closed).
 
 use std::sync::Arc;
 
@@ -17,9 +29,26 @@ use nv_stx_object_io::pipeline::engine::EngineLimits;
 
 use super::{Admitted, AdmittedTarget};
 
-/// The EC plan of one PUT: members `i` on the write scopes' pools `(h + i) mod N`, the same node-wide rotation as the
-/// PUT's home pool; `None` (not coded: written as `m + 1` copies, [`wiring`]) with fewer write pools than `k + m` or
-/// no placement generation.
+/// The stripe width `k'` a PUT is coded with when `n` pools take the namespace's writes under the layout `k + m`
+/// (S4.12 D1, operator q127, XO 15 November 2026): `k` with at least `k + m` pools; a narrower `k' = n - m` that keeps
+/// all `m` parity with `m + 2 ..= k + m - 1` pools (5 pools at 4+2: 3+2; 4 pools: 2+2), so the stripe still survives
+/// the loss of any `m` of its pools; `None` below that (`k' = 1` is the `m + 1` copies path, Rob q125/#2413, and fewer
+/// than `m + 1` pools refuse the PUT). Parity is never reduced below `m`. A layout's own `k` is kept as configured
+/// whenever `k + m` pools take the writes, even `k = 1`.
+pub(crate) fn stripe_width(k: u8, m: u8, n: usize) -> Option<u8> {
+    let narrow = n.checked_sub(usize::from(m))?;
+    if narrow >= usize::from(k) {
+        return Some(k);
+    }
+    // a narrowed k' = 1 would be one data record and m parity: the m + 1 copies path codes nothing and takes the same
+    // pools
+    (narrow >= 2).then(|| u8::try_from(narrow).ok()).flatten()
+}
+
+/// The EC plan of one PUT: `k' + m` members ([`stripe_width`]), member `i` on the write scopes' pool `(h + i) mod N`,
+/// the same node-wide rotation as the PUT's home pool, so every member is on its own pool; `None` (not coded: written
+/// as `m + 1` copies, [`wiring`]) when [`stripe_width`] gives none (fewer write pools than `m + 2`, at 4+2 three or
+/// fewer) or with no placement generation.
 pub(crate) fn plan<'a>(
     setup: &crate::ec::EcSetup,
     drives: &'a dyn DynDriveIo,
@@ -27,19 +56,34 @@ pub(crate) fn plan<'a>(
     h: usize,
     placement_generation: u64,
 ) -> Option<EcPlan<'a>> {
-    let (k, m) = (setup.layout.k, setup.layout.m);
-    let need = usize::from(k).saturating_add(usize::from(m));
+    let (layout_k, m) = (setup.layout.k, setup.layout.m);
     let n = scopes.len();
-    if n < need || placement_generation == 0 {
+    let k = match stripe_width(layout_k, m, n) {
+        Some(k) if placement_generation != 0 => k,
+        _ => {
+            tracing::debug!(
+                pools = n,
+                need = usize::from(layout_k.min(2)).saturating_add(usize::from(m)),
+                placement_generation,
+                "io.put: not erasure-coded under the EC layout (too few pools take this namespace's writes for a \
+                 stripe with all m parity, or no placement generation)"
+            );
+            return None;
+        }
+    };
+    if k < layout_k {
+        // S4.12 D1: a pool's placement gate refuses the namespace (past high-water, not placed, no allocation), so
+        // write_scopes left it out; the stripe narrows and keeps all m parity
         tracing::debug!(
             pools = n,
-            need,
-            placement_generation,
-            "io.put: not erasure-coded under the EC layout (fewer pools take this namespace's writes than k + m, or no \
-             placement generation)"
+            layout.k = layout_k,
+            layout.m = m,
+            ec.k = k,
+            "io.put: erasure-coded as a narrower stripe k' = n - m (fewer pools take this namespace's writes than \
+             k + m)"
         );
-        return None;
     }
+    let need = usize::from(k).saturating_add(usize::from(m));
     let pools = (0..need)
         .map(|i| scopes.get(h.checked_add(i)? % n).cloned())
         .collect::<Option<Vec<_>>>()?;
@@ -75,7 +119,7 @@ pub(crate) fn copy_plan<'a>(
 /// What the PUT arm hands `route_put` under an EC layout (`ec_layout` set): the stripe when it can be coded, the `m +
 /// 1` copy pools otherwise, and PD's replica count reader for an inline-sized body.
 pub(crate) struct EcWiring<'a> {
-    /// The `k + m` stripe ([`plan`]); `None` when this node cannot code it.
+    /// The `k' + m` stripe ([`plan`], `k'` from [`stripe_width`]); `None` when this node cannot code it.
     pub(crate) coded: Option<EcPlan<'a>>,
     /// The `m + 1` copy pools ([`copy_plan`]); `None` with fewer than `m + 1` write pools.
     pub(crate) copies: Option<CopyPlan<'a>>,
@@ -86,10 +130,14 @@ pub(crate) struct EcWiring<'a> {
     pub(crate) m: u8,
     /// PD's `max-replicas` ([`crate::ec::PdReplicas`]), read only for an inline-sized body.
     pub(crate) replicas: Arc<dyn crate::ec::PdReplicas>,
+    /// S4.12b C2b-2: the manifest-auth authenticator a sealed stripe's descriptor is tagged with; `None` refuses a
+    /// sealed coded PUT at its finish (nothing published). (S4.12b C3) Borrowed from the host: a PUT clones it only
+    /// when it is sealed and coded ([`super::route_put::descriptor_auth_for`]).
+    pub(crate) auth: Option<&'a Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
 }
 
 /// The [`EcWiring`] of one PUT on `scopes` with home `h`: [`plan`], [`copy_plan`] and each copy pool's RECLAIM scope
-/// from `reclaim`.
+/// from `reclaim`; (S4.12b C2b-2) `auth` the host's stripe-descriptor authenticator.
 pub(crate) fn wiring<'a>(
     setup: &crate::ec::EcSetup,
     drives: &'a dyn DynDriveIo,
@@ -97,6 +145,7 @@ pub(crate) fn wiring<'a>(
     h: usize,
     placement_generation: u64,
     reclaim: impl Fn(&DriveId) -> Option<StoreScope>,
+    auth: Option<&'a Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
 ) -> EcWiring<'a> {
     let copies = copy_plan(setup.layout.m, drives, scopes, h);
     let copy_reclaim = copies
@@ -109,6 +158,7 @@ pub(crate) fn wiring<'a>(
         copy_reclaim,
         m: setup.layout.m,
         replicas: Arc::clone(&setup.replicas),
+        auth,
     }
 }
 
@@ -128,12 +178,16 @@ pub(crate) struct EcChoice<'a> {
     pub(crate) copies: Option<Copies<'a>>,
 }
 
-/// The choice and the engine limits a PUT is accepted with. A whole-object PUT of one stripe keeps its plan and takes
-/// records of `ceil(len / k)` bytes. Every other PUT under the layout keeps `limits` and is copied (Rob q125): a part
-/// (`NotWholeObject`), a body over one stripe (`MultiStripe`), one that cuts into fewer than `k` records (`TooSmall`)
-/// or a node without the stripe's pools. An inline-sized body stays inline only when PD keeps at least `m + 1` replicas
-/// ([`crate::ec::PdReplicas`], read here); otherwise it is accepted with `inline_max = 0` and copied. The bench start's
-/// one-sync hold is not taken under the layout (`route_put`), so a coded or copied PUT is never held.
+/// The choice and the engine limits a PUT is accepted with. A whole-object PUT of `n` stripes keeps its plan and takes
+/// records of `ceil(len / (n × k))` bytes (S4.12b A1; A2: over one page too); (S4.12 B1) an UploadPart of one stripe
+/// keeps its plan and takes records of `ceil(len / k)` bytes. `k` is the plan's own (S4.12 D1: `k'` on a node with fewer
+/// write pools than `k + m`, so every stripe of the body is `k'` records). Every other PUT under the layout keeps `limits`
+/// and is copied (Rob q125): any other target (`NotWholeObject`), a body of more records than its publication holds
+/// (`MultiStripe`) or a part over one stripe (`MultiStripe`, B2), one that cuts into fewer than `k` records or a part of
+/// at most the inline size (`TooSmall`), or a node without the stripe's pools. An inline-sized body stays inline only
+/// when PD keeps at least `m + 1` replicas ([`crate::ec::PdReplicas`], read here); otherwise it is accepted with
+/// `inline_max = 0` and copied. The bench start's one-sync hold is not taken under the layout (`route_put`), so a coded
+/// or copied PUT is never held.
 pub(crate) fn limits<'a>(
     ec: Option<EcWiring<'a>>,
     admitted: &Admitted,
@@ -162,8 +216,11 @@ pub(crate) fn limits<'a>(
             limits,
         )
     };
-    let len = match &admitted.target {
-        AdmittedTarget::Put { declared_len, .. } => *declared_len,
+    // S4.12 B1 (plan row (b)): an UploadPart of at most one stripe is coded as a whole PUT is, its stripe rows committed
+    // with its part (`multipart::commit_part`); a larger part is still copied (`MultiStripe`, B2)
+    let (len, part) = match &admitted.target {
+        AdmittedTarget::Put { declared_len, .. } => (*declared_len, false),
+        AdmittedTarget::Part { declared_len, .. } => (*declared_len, true),
         _ => return not_coded(copies, limits, EcPlain::NotWholeObject),
     };
     // an empty body writes no record (`PutExec::set_copies` leaves it as it is)
@@ -175,6 +232,11 @@ pub(crate) fn limits<'a>(
             },
             limits,
         );
+    }
+    // a part is never inline (`PutExec::accept_with`): one at most the inline size is a tiny part, copied as the plan's
+    // `TooSmall` (S4.12 plan (b)), its record size unchanged
+    if part && len <= limits.inline_max {
+        return not_coded(copies, limits, EcPlain::TooSmall);
     }
     if len <= limits.inline_max {
         let need = u64::from(w.m).saturating_add(1);
@@ -208,6 +270,10 @@ pub(crate) fn limits<'a>(
         return not_coded(copies, limits, EcPlain::Pools);
     };
     match ec_limits(len, plan.k, &limits) {
+        // S4.12 B1: a part of more than one stripe is still copied (B2 codes it)
+        Ok(l) if part && len.div_ceil(l.record_size) > u64::from(plan.k) => {
+            not_coded(copies, limits, EcPlain::MultiStripe)
+        }
         Ok(l) => (
             EcChoice {
                 coded: Some(plan),
@@ -216,5 +282,68 @@ pub(crate) fn limits<'a>(
             l,
         ),
         Err(reason) => not_coded(copies, limits, reason),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stripe_width;
+
+    /// S4.12 D1 (operator q127, XO 15 November 2026): the policy table at 4+2, 6 -> 4+2, 5 -> 3+2, 4 -> 2+2, 3 -> not a
+    /// stripe (m + 1 copies), 2 and fewer -> not a stripe (refused by the copies path); more pools than k + m never widen
+    /// the stripe. DENY over every layout and pool count: a narrowed stripe is at least 2 data members, no stripe is
+    /// wider than the layout's k, every one keeps the layout's m and fits the pools (k' + m <= n), so no two members
+    /// share a pool. PRESERVE: with k + m pools the layout's own k is kept, even k = 1.
+    #[test]
+    fn d1_stripe_width_narrows_k_keeps_m_and_never_fits_fewer_than_m_plus_2_pools() {
+        let at_4_2: Vec<Option<u8>> = (0..=8).map(|n| stripe_width(4, 2, n)).collect();
+        assert_eq!(
+            at_4_2,
+            vec![
+                None,
+                None,
+                None,
+                None,
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(4),
+                Some(4)
+            ]
+        );
+        assert_eq!(stripe_width(8, 3, 11), Some(8));
+        assert_eq!(stripe_width(8, 3, 6), Some(3));
+        assert_eq!(stripe_width(8, 3, 4), None);
+        // a 1+m layout keeps its own stripe on k + m pools and has no narrower one; a 2+m one narrows to copies
+        assert_eq!(stripe_width(1, 2, 3), Some(1));
+        assert_eq!(stripe_width(1, 2, 2), None);
+        assert_eq!(stripe_width(2, 2, 4), Some(2));
+        assert_eq!(stripe_width(2, 2, 3), None);
+        for k in 1..=15u8 {
+            for m in 1..=(16 - k) {
+                let full = usize::from(k) + usize::from(m);
+                for n in 0..=20usize {
+                    match stripe_width(k, m, n) {
+                        Some(w) => {
+                            assert!(w <= k, "{k}+{m} on {n}: k' {w}");
+                            assert!(
+                                usize::from(w) + usize::from(m) <= n,
+                                "{k}+{m} on {n}: k' {w}"
+                            );
+                            if n >= full {
+                                assert_eq!(w, k, "{k}+{m} on {n}: the layout's own k");
+                            } else {
+                                assert!(w >= 2, "{k}+{m} on {n}: a narrowed k' {w}");
+                                assert_eq!(usize::from(w) + usize::from(m), n, "{k}+{m} on {n}");
+                            }
+                        }
+                        None => assert!(
+                            n < full && n < usize::from(m) + 2,
+                            "{k}+{m} on {n}: a stripe fits"
+                        ),
+                    }
+                }
+            }
+        }
     }
 }

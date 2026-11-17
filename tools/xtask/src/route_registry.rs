@@ -12,7 +12,7 @@
 //! It carries no `@generated` header (JSON has no comments); its description names the generator instead.
 
 use crate::codegen::header_for;
-use crate::util::{read, sha256_hex};
+use crate::util::read;
 use anyhow::{Result, bail};
 use regex::Regex;
 use serde::Deserialize;
@@ -44,6 +44,28 @@ const AUTH_ENTRY: (&str, &str) = ("POST", "/v1/auth/sessions");
 /// The routes a service caller reaches by its `svc` leaf over mutual TLS, never with a session (SEAM-13 §3.13.1; SEAM-17
 /// §3.21.3 the KMS relay hop): their OpenAPI `security` is `serviceClient`.
 const SERVICE_CLIENT: [(&str, &str); 1] = [("POST", "/v1/system/kms/admin-requests")];
+/// Rows whose action is another row's (operation, the operation whose `mgmt:` action it takes): one permission for two
+/// views of the same data. S4.21: the racks SSE stream (#2551, SEAM-18 §3.21) and the racks fast-session ticket (tasks
+/// 3-4, SEAM-18 §3.22) are authorized by the snapshot's read action, so a role that may read the snapshot may follow it
+/// and open the fast view, and no second grant can split them. Mirrored in `nv-stx-mgmt-api`'s `route` test.
+/// ProductDispatch POSTs that issue an ephemeral credential and change no product state: audited, never keyed
+/// (idempotency `not_applicable`), the same class as the builtin [`AUTH_ENTRY`]. A retry issues a fresh credential;
+/// storing one to replay it would be new state. S4.21's racks fast-session ticket (SEAM-18 §3.22; XO ruling, 15 November
+/// 2026 21:4x). Every other ProductDispatch mutation keeps the method rule.
+pub(crate) const CREDENTIAL_ISSUE: [(&str, &str); 1] = [(
+    "POST",
+    "/v1/namespaces/{namespace_id}/observability/racks/sessions",
+)];
+pub(crate) const SHARED_ACTIONS: [(&str, &str); 2] = [
+    (
+        "namespaces.observability.racks.stream",
+        "namespaces.observability.racks.read",
+    ),
+    (
+        "namespaces.observability.racks.sessions.create",
+        "namespaces.observability.racks.read",
+    ),
+];
 /// The recovery family (SEAM-17 §3.19): exactly the `recovery` class's paths.
 const RECOVERY_PREFIX: &str = "/v1/recovery";
 /// The recovery socket's two pre-authentication `POST`s.
@@ -130,6 +152,11 @@ struct Row {
     page_bounds: Option<Bounds>,
     dev_only: bool,
     audit_code: Option<u16>,
+    /// (S4.18 B3a; SEAM-17 owner nv-stx's ruling (a), 16 November 2026) A `POST` that changes nothing: no key, no
+    /// 201/202, no `Location`, no operation, no If-Match, and a `Cache-Control: no-store` success header. Absent is
+    /// `false`.
+    #[serde(default)]
+    non_mutating: bool,
     #[serde(default)]
     request_schema: Option<String>,
     #[serde(default)]
@@ -426,8 +453,15 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
                 row.path_template
             ));
         }
-        if row.action.fixed != format!("mgmt:{op}") {
-            err(format!("action {} is not mgmt:{op}", row.action.fixed));
+        let action_op = SHARED_ACTIONS
+            .iter()
+            .find(|(o, _)| *o == op)
+            .map_or(op, |(_, shared)| *shared);
+        if row.action.fixed != format!("mgmt:{action_op}") {
+            err(format!(
+                "action {} is not mgmt:{action_op}",
+                row.action.fixed
+            ));
         }
         // WP-M0-07 task 7: the role column names only roles the host knows, each once
         for (i, r) in row.roles.iter().enumerate() {
@@ -513,6 +547,88 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
         }
         if row.audit_code == Some(0) {
             err("audit_code 0 is not a code".into());
+        }
+        // SEAM-17 INV-MGT-12: (WP-D3-19 task 2; rulings of nv-stx8 and nv-stx, 14 November 2026, made method-based by
+        // the XO's ruling of 15 November 2026 for S4.21's audited racks read) a ProductDispatch row's method decides
+        // it: a POST, PUT, PATCH or DELETE is a mutation, which the agent's cluster relay keys and whose 2xx must carry
+        // an audit_ref, so it needs idempotency required and an audit_code; a GET is a read, never keyed
+        // (idempotency not_applicable), and may carry an audit_code (a read audit). The one exemption list is
+        // [`CREDENTIAL_ISSUE`] (XO ruling, 15 November 2026 21:4x): a credential-issuing POST is audited but never
+        // keyed; other route classes keep their declared idempotency (SEAM-17 §3.6)
+        // (S4.18 B3a; SEAM-17 owner nv-stx's ruling (a), 16 November 2026) a non_mutating row is a POST that changes
+        // nothing: never keyed, never 201/202, no Location and no operation link, no If-Match, and its success
+        // answer documents Cache-Control: no-store. Only a POST may say it
+        if row.non_mutating {
+            let nm = format!("non_mutating {} {}", row.method, row.path_template);
+            if row.method != "POST" {
+                err(format!("{nm}: only a POST row may be non_mutating"));
+            }
+            if row.idempotency != "not_applicable" {
+                err(format!(
+                    "{nm} with idempotency {}: a non_mutating row needs idempotency not_applicable",
+                    row.idempotency
+                ));
+            }
+            if matches!(row.openapi.success.status, 201 | 202) {
+                err(format!(
+                    "{nm} with success status {}: a non_mutating row never answers 201 or 202",
+                    row.openapi.success.status
+                ));
+            }
+            if row.async_kind.is_some() {
+                err(format!(
+                    "{nm} with async_kind {:?}: a non_mutating row links no operation",
+                    row.async_kind
+                ));
+            }
+            if row.revision != "none" {
+                err(format!(
+                    "{nm} with revision {}: a non_mutating row reads no If-Match",
+                    row.revision
+                ));
+            }
+            let headers = &row.openapi.success.headers;
+            if headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("location"))
+            {
+                err(format!(
+                    "{nm}: a non_mutating row's success answer carries no Location"
+                ));
+            }
+            if !headers.iter().any(|h| {
+                h.name.eq_ignore_ascii_case("cache-control") && h.description.contains("no-store")
+            }) {
+                err(format!(
+                    "{nm}: a non_mutating row's success answer needs a Cache-Control header saying no-store"
+                ));
+            }
+        }
+        if row.class.kind == "product_dispatch" {
+            // a non_mutating POST's key is judged above (not_applicable, never required or optional)
+            let non_mutating_post = row.non_mutating && row.method == "POST";
+            let issue =
+                CREDENTIAL_ISSUE.contains(&(row.method.as_str(), row.path_template.as_str()));
+            let mutating = row.method != "GET" && !non_mutating_post;
+            let want = if mutating && !issue {
+                "required"
+            } else {
+                "not_applicable"
+            };
+            if row.idempotency != want && !non_mutating_post {
+                err(format!(
+                    "product_dispatch: {} {} with idempotency {}: a POST, PUT, PATCH or DELETE row needs \
+                     idempotency required and a GET row not_applicable",
+                    row.method, row.path_template, row.idempotency
+                ));
+            }
+            if mutating && row.audit_code.is_none() {
+                err(format!(
+                    "product_dispatch: {} {} with no audit_code: a POST, PUT, PATCH or DELETE row needs an \
+                     audit_code",
+                    row.method, row.path_template
+                ));
+            }
         }
         if !(200..300).contains(&row.openapi.success.status) {
             err(format!(
@@ -664,7 +780,7 @@ fn rust_row(b: &mut String, row: &Row) -> std::fmt::Result {
     writeln!(b, "    }},")
 }
 
-fn render_rust(r: &Registry, source_sha: &str) -> Result<String> {
+fn render_rust(r: &Registry) -> Result<String> {
     let mut b = String::new();
     writeln!(
         b,
@@ -688,7 +804,7 @@ fn render_rust(r: &Registry, source_sha: &str) -> Result<String> {
         rust_row(&mut b, row)?;
     }
     writeln!(b, "];")?;
-    let h = header_for(NAME, VERSION, SOURCE, source_sha, &b);
+    let h = header_for(NAME, VERSION, SOURCE);
     Ok(format!("{h}\n{b}"))
 }
 
@@ -987,10 +1103,7 @@ pub fn generate_from(registry: &str, components: &str) -> Result<Vec<(String, St
     }
     let _ = (&r.description, &frame.description, &frame.seam_version);
     Ok(vec![
-        (
-            format!("{OUT_DIR}/routes.rs"),
-            render_rust(&r, &sha256_hex(registry.as_bytes()))?,
-        ),
+        (format!("{OUT_DIR}/routes.rs"), render_rust(&r)?),
         (OPENAPI.to_owned(), render_openapi(&r, &frame)?),
     ])
 }
@@ -1269,6 +1382,32 @@ mod tests {
         assert!(e.contains("action mgmt:me.put is not mgmt:me.get"), "{e}");
     }
 
+    /// S4.21 DENY: a shared-action row must take exactly the listed operation's action, never its own or a third.
+    /// ALLOW: the listed one. Every row of the table: the racks stream (#2551) and the racks fast-session ticket.
+    #[test]
+    fn a_shared_action_row_takes_only_the_listed_action() {
+        let ops: Vec<&str> = SHARED_ACTIONS.iter().map(|(o, _)| *o).collect();
+        assert_eq!(
+            ops,
+            [
+                "namespaces.observability.racks.stream",
+                "namespaces.observability.racks.sessions.create"
+            ]
+        );
+        for (op, shared) in SHARED_ACTIONS {
+            let base = row("me.get", "GET", "/v1/me").replace("me.get", op);
+            let e = errs(std::slice::from_ref(&base));
+            assert!(
+                e.contains(&format!("action mgmt:{op} is not mgmt:{shared}")),
+                "{e}"
+            );
+            let e = errs(&[base.replace(&format!("mgmt:{op}"), "mgmt:me.put")]);
+            assert!(e.contains(&format!("is not mgmt:{shared}")), "{e}");
+            let e = errs(&[base.replace(&format!("mgmt:{op}"), &format!("mgmt:{shared}"))]);
+            assert!(!e.contains("action mgmt:"), "{e}");
+        }
+    }
+
     /// WP-M0-07 task 7. DENY: a role the host does not know, and a role listed twice. PRESERVE: no role at all.
     #[test]
     fn unknown_and_repeated_roles_are_refused() {
@@ -1514,7 +1653,24 @@ mod tests {
 
     /// A `product_dispatch` row at cluster authority only, with class `{"kind":"product_dispatch","role":role}` and no
     /// roles (a cluster-only row takes none).
+    /// A `product_dispatch` row as [`dispatch_row_raw`], made consistent with the method rules: a mutating method
+    /// carries an audit_code and a required key, a GET neither.
     fn dispatch_row(op: &str, method: &str, path: &str, role: &str) -> String {
+        let r = dispatch_row_raw(op, method, path, role);
+        if method == "GET" {
+            return r;
+        }
+        r.replacen(r#""audit_code":null"#, r#""audit_code":7"#, 1)
+            .replacen(
+                r#""idempotency":"not_applicable""#,
+                r#""idempotency":"required""#,
+                1,
+            )
+    }
+
+    /// A `product_dispatch` row built from [`row`] with its audit_code and idempotency left as `row` sets them
+    /// (none, `not_applicable`), for the tests of the method and audit rules themselves.
+    fn dispatch_row_raw(op: &str, method: &str, path: &str, role: &str) -> String {
         row(op, method, path)
             .replacen(
                 r#""class":{"kind":"builtin"}"#,
@@ -1581,6 +1737,300 @@ mod tests {
             rows.push(ok);
             assert_eq!(errs(&rows), "");
         }
+    }
+
+    /// WP-D3-19 task 2 (rulings of nv-stx8 and nv-stx, 14 November 2026; the XO's method-based ruling of 15 November
+    /// 2026): a `product_dispatch` row's method decides its idempotency, and a mutation needs an audit_code.
+    /// DENY: an audited POST, PUT, PATCH or DELETE with idempotency not_applicable or optional; a mutating row with a
+    /// required key and no audit_code; a GET with idempotency required, audited or not. Each refusal names the row's
+    /// method and path. ALLOW: an audited PATCH with its required key; S4.21's audited racks GET (audit_code, no key);
+    /// an unaudited GET.
+    #[test]
+    fn s419b_a_product_dispatch_rows_method_decides_its_key_and_its_audit_code() {
+        let idem_rule = "a POST, PUT, PATCH or DELETE row needs idempotency required and a GET row not_applicable";
+        let audit_rule = "a POST, PUT, PATCH or DELETE row needs an audit_code";
+        let pd = |method: &str, path: &str, audit: &str, idem: &str| {
+            dispatch_row_raw("ns.a.op", method, path, r#","role":"product_admin""#)
+                .replacen(
+                    r#""audit_code":null"#,
+                    &format!(r#""audit_code":{audit}"#),
+                    1,
+                )
+                .replacen(
+                    r#""idempotency":"not_applicable""#,
+                    &format!(r#""idempotency":"{idem}""#),
+                    1,
+                )
+        };
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            for idem in ["not_applicable", "optional"] {
+                let mut rows = good();
+                rows.push(pd(method, "/v1/a", "7", idem));
+                let e = errs(&rows);
+                assert!(e.contains(idem_rule), "{method} {idem}: {e}");
+                assert!(
+                    e.contains(&format!("{method} /v1/a")),
+                    "{method} {idem}: {e}"
+                );
+            }
+            let mut rows = good();
+            rows.push(pd(method, "/v1/a", "null", "required"));
+            let e = errs(&rows);
+            assert!(
+                e.contains(audit_rule) && !e.contains(idem_rule),
+                "{method}: {e}"
+            );
+        }
+        // nv-stx5: a GET is never keyed, audited or not
+        for audit in ["7", "null"] {
+            let mut rows = good();
+            rows.push(pd("GET", "/v1/a", audit, "required"));
+            let e = errs(&rows);
+            assert!(
+                e.contains(idem_rule) && e.contains("GET /v1/a"),
+                "{audit}: {e}"
+            );
+        }
+        // ALLOW
+        let racks = dispatch_row_raw(
+            "namespaces.observability.racks.read",
+            "GET",
+            "/v1/racks/{item_id}/snapshot",
+            r#","role":"rack_telemetry""#,
+        )
+        .replacen(r#""audit_code":null"#, r#""audit_code":102"#, 1);
+        for ok in [
+            pd("PATCH", "/v1/a", "7", "required"),
+            racks,
+            pd("GET", "/v1/a", "null", "not_applicable"),
+        ] {
+            let mut rows = good();
+            rows.push(ok.clone());
+            assert_eq!(errs(&rows), "", "{ok}");
+        }
+    }
+
+    /// The XO ruling of 15 November 2026 21:4x: a [`CREDENTIAL_ISSUE`] POST (S4.21's racks fast-session ticket) is
+    /// audited and never keyed. ALLOW: that POST with an audit_code and idempotency not_applicable. DENY: the same path
+    /// keyed, or with no audit_code; the same path under another method; any other ProductDispatch POST without a key.
+    #[test]
+    fn s421_a_credential_issue_post_is_audited_and_never_keyed() {
+        let idem_rule = "a POST, PUT, PATCH or DELETE row needs idempotency required and a GET row not_applicable";
+        let audit_rule = "a POST, PUT, PATCH or DELETE row needs an audit_code";
+        let (_, sessions) = CREDENTIAL_ISSUE[0];
+        // the real row: the shared racks read action (SHARED_ACTIONS) and a registry that declares {namespace_id}
+        let errs = |rows: &[String]| {
+            let doc = reg(rows).replacen(
+                r#""path_params":{"item_id":{"type":"string"}}"#,
+                r#""path_params":{"item_id":{"type":"string"},"namespace_id":{"type":"string"}}"#,
+                1,
+            );
+            match generate_from(&doc, FRAME) {
+                Ok(_) => String::new(),
+                Err(e) => format!("{e:#}"),
+            }
+        };
+        let pd = |method: &str, path: &str, audit: &str, idem: &str| {
+            dispatch_row_raw(
+                "namespaces.observability.racks.sessions.create",
+                method,
+                path,
+                r#","role":"rack_telemetry""#,
+            )
+            .replacen(
+                r#""fixed":"mgmt:namespaces.observability.racks.sessions.create""#,
+                r#""fixed":"mgmt:namespaces.observability.racks.read""#,
+                1,
+            )
+            .replacen(
+                r#""audit_code":null"#,
+                &format!(r#""audit_code":{audit}"#),
+                1,
+            )
+            .replacen(
+                r#""idempotency":"not_applicable""#,
+                &format!(r#""idempotency":"{idem}""#),
+                1,
+            )
+        };
+        // ALLOW
+        let mut rows = good();
+        rows.push(pd("POST", sessions, "102", "not_applicable"));
+        assert_eq!(errs(&rows), "");
+        // DENY: keyed, or unaudited
+        let mut rows = good();
+        rows.push(pd("POST", sessions, "102", "required"));
+        assert!(errs(&rows).contains(idem_rule), "{}", errs(&rows));
+        let mut rows = good();
+        rows.push(pd("POST", sessions, "null", "not_applicable"));
+        let e = errs(&rows);
+        assert!(e.contains(audit_rule) && !e.contains(idem_rule), "{e}");
+        // DENY: the exemption is the (method, path) pair, never the path alone or the class
+        for (method, path) in [
+            ("PUT", sessions),
+            (
+                "POST",
+                "/v1/namespaces/{namespace_id}/observability/racks/other",
+            ),
+        ] {
+            let mut rows = good();
+            rows.push(pd(method, path, "102", "not_applicable"));
+            let e = errs(&rows);
+            assert!(
+                e.contains(idem_rule) && e.contains(&format!("{method} {path}")),
+                "{e}"
+            );
+        }
+    }
+
+    /// S4.18 B3a (SEAM-17 owner nv-stx's ruling (a), 16 November 2026, condition 3). DENY: a non_mutating POST keyed
+    /// (required or optional); one answering 202 (or 201); one with a Location header, an async_kind or an If-Match
+    /// rule; one without the no-store Cache-Control header; a non_mutating PUT; a POST with idempotency not_applicable
+    /// and no non_mutating (the method rule stays). Each refusal names the row. ALLOW: the non_mutating POST as the
+    /// verify row declares it, and the committed registry's verify row, which generates.
+    #[test]
+    fn s418_b3a_a_non_mutating_post_is_unkeyed_synchronous_and_no_store() {
+        let nm_rule = "non_mutating POST /v1/a";
+        let idem_rule = "a POST, PUT, PATCH or DELETE row needs idempotency required and a GET row not_applicable";
+        let nm = |method: &str, idem: &str| {
+            dispatch_row_raw("ns.a.verify", method, "/v1/a", r#","role":"backup""#)
+                .replacen(r#""audit_code":null"#, r#""audit_code":7,"non_mutating":true"#, 1)
+                .replacen(
+                    r#""idempotency":"not_applicable""#,
+                    &format!(r#""idempotency":"{idem}""#),
+                    1,
+                )
+                .replacen(
+                    r#""success":{"status":200,"description":"d"}"#,
+                    r#""success":{"status":200,"description":"d","headers":[{"name":"Cache-Control","description":"no-store"}]}"#,
+                    1,
+                )
+        };
+        let ok = nm("POST", "not_applicable");
+        let deny = |why: &str, r: String, want: &str| {
+            let mut rows = good();
+            rows.push(r);
+            let e = errs(&rows);
+            assert!(e.contains(want), "{why}: {e}");
+        };
+        for idem in ["required", "optional"] {
+            deny(
+                idem,
+                nm("POST", idem),
+                "a non_mutating row needs idempotency not_applicable",
+            );
+            deny(idem, nm("POST", idem), nm_rule);
+        }
+        for status in ["201", "202"] {
+            deny(
+                status,
+                ok.replacen(r#""status":200"#, &format!(r#""status":{status}"#), 1),
+                "a non_mutating row never answers 201 or 202",
+            );
+        }
+        deny(
+            "location",
+            ok.replacen(
+                r#""headers":[{"name":"Cache-Control""#,
+                r#""headers":[{"name":"Location","description":"l"},{"name":"Cache-Control""#,
+                1,
+            ),
+            "carries no Location",
+        );
+        deny(
+            "async",
+            ok.replacen(r#""async_kind":null"#, r#""async_kind":"verify""#, 1),
+            "links no operation",
+        );
+        deny(
+            "if-match",
+            ok.replacen(
+                r#""revision":"none""#,
+                r#""revision":"if_match_required""#,
+                1,
+            ),
+            "reads no If-Match",
+        );
+        deny(
+            "no-store missing",
+            ok.replacen(
+                r#""description":"no-store""#,
+                r#""description":"private""#,
+                1,
+            ),
+            "needs a Cache-Control header saying no-store",
+        );
+        deny(
+            "put",
+            nm("PUT", "required"),
+            "only a POST row may be non_mutating",
+        );
+        // main's rule stays: a POST not_applicable without non_mutating
+        deny(
+            "plain post",
+            ok.replacen(r#","non_mutating":true"#, "", 1),
+            idem_rule,
+        );
+        // ALLOW
+        let mut rows = good();
+        rows.push(ok.clone());
+        assert_eq!(errs(&rows), "", "{ok}");
+        let registry: Value =
+            serde_json::from_str(&std::fs::read_to_string(crate::root().join(SOURCE)).unwrap())
+                .unwrap();
+        let verify = registry["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["operation"] == "namespaces.backup_policies.verify")
+            .unwrap();
+        assert_eq!(
+            (
+                &verify["method"],
+                &verify["idempotency"],
+                &verify["non_mutating"]
+            ),
+            (&json!("POST"), &json!("not_applicable"), &json!(true))
+        );
+        generate(&crate::root()).unwrap();
+    }
+
+    /// PRESERVE (SEAM-17 owner nv-stx, 15 November 2026): the method rule binds `product_dispatch` rows only. Builtin,
+    /// local-only and recovery non-GETs keep their declared idempotency (SEAM-17 §3.6: keys are for create, action
+    /// and job POSTs): an audited builtin `POST /v1/auth/sessions` with idempotency not_applicable validates, and the
+    /// committed registry's own login row is exactly that and generates.
+    #[test]
+    fn s419b_a_builtin_post_keeps_its_declared_idempotency() {
+        let mut rows = good();
+        rows.push(
+            row("auth.sessions.create", "POST", "/v1/auth/sessions").replacen(
+                r#""audit_code":null"#,
+                r#""audit_code":8"#,
+                1,
+            ),
+        );
+        rows.push(row("a.b", "PATCH", "/v1/b"));
+        assert_eq!(errs(&rows), "");
+        let registry: Value = serde_json::from_str(
+            &std::fs::read_to_string(crate::root().join("schemas/openapi/route-registry.v1.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let login = registry["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["operation"] == "auth.sessions.create")
+            .unwrap();
+        assert_eq!(
+            (
+                &login["method"],
+                &login["class"]["kind"],
+                &login["idempotency"]
+            ),
+            (&json!("POST"), &json!("builtin"), &json!("not_applicable"))
+        );
+        generate(&crate::root()).unwrap();
     }
 
     /// KMS 2e (ii-a2) ALLOW: a `product_dispatch` row with a `ProviderRole` wire name compiles to

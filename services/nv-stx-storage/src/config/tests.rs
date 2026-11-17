@@ -103,6 +103,17 @@ pub(crate) fn valid_config(tag: &str) -> StorageConfig {
     parse_t(&file(values(tag), ROLE)).expect("a valid configuration")
 }
 
+/// [`valid_config`]'s values changed by `set`, parsed by this build's parser (another module's test of a start step
+/// that reads a key; S6.29 q121's start limits).
+pub(crate) fn config_with(
+    tag: &str,
+    set: impl FnOnce(&mut Value),
+) -> Result<StorageConfig, StorageConfigError> {
+    let mut v = values(tag);
+    set(&mut v);
+    parse_t(&file(v, ROLE))
+}
+
 /// S1.17: [`valid_config`] parsed with `authz.cp018_provider = release` (`None`: the key absent), for a test of the
 /// start's admission step.
 #[cfg(feature = "provider-cp-018")]
@@ -193,6 +204,36 @@ fn a_plaintext_tikv_link_to_a_remote_pd_is_refused() {
         v["metadata"]["tikv_link"] = bad.clone();
         assert!(parse_t(&file(v, ROLE)).is_err(), "{bad} must be refused");
     }
+}
+
+/// S4.6 (Rob, q140): `[metadata] versioning` is `on` when absent or `on`, `off` only when written, and any other
+/// value is refused at parse naming the key, never read as the default.
+#[test]
+fn the_versioning_switch_defaults_on_and_refuses_an_unknown_word() {
+    assert!(
+        parse_t(&file(values("versioning-absent"), ROLE))
+            .expect("valid")
+            .versioning
+    );
+    for (word, on) in [("on", true), ("off", false)] {
+        let mut v = values("versioning-set");
+        v["metadata"]["versioning"] = json!(word);
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect(word).versioning,
+            on,
+            "{word}"
+        );
+    }
+    for bad in ["disabled", "OFF", ""] {
+        let mut v = values("versioning-bad");
+        v["metadata"]["versioning"] = json!(bad);
+        let e = parse_t(&file(v, ROLE)).expect_err("refused");
+        assert!(e.to_string().contains(VERSIONING_KEY), "{bad}: {e}");
+    }
+    // not a string at all: refused by the schema before the word is read
+    let mut v = values("versioning-bool");
+    v["metadata"]["versioning"] = json!(false);
+    assert!(parse_t(&file(v, ROLE)).is_err());
 }
 
 /// F ALLOW: every PD endpoint on loopback (v4 or v6) takes the plaintext link; `mtls` stays explicit TLS.
@@ -946,6 +987,43 @@ fn the_independent_writers_golden_config_decodes() {
 }
 
 #[test]
+fn s16_the_role_starts_from_the_current_json_the_writer_installs() {
+    // S1.6 (SEAM-19 §3.10, the §3.5 layout `current.json -> effective-<gen>.json`): the file nv-stx-config renders and
+    // nv-stx-runtime installs is the one this role's `--config` reads, through the link, and a new generation
+    // switches it.
+    let d = std::env::temp_dir().join(format!("nvstx-storage-s16-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).expect("scratch");
+    let none = std::collections::BTreeMap::new();
+    let release = "ab".repeat(32);
+    let gen4 = nv_stx_config::effective::render(ROLE, 4, &release, "bed-1", values("s16"), &none)
+        .expect("render");
+    // the writer's bytes are the hand-built envelope's (the same canonical form and digest)
+    assert_eq!(gen4, file(values("s16"), ROLE));
+    nv_stx_runtime::effective_file::install(&d, 4, &gen4, 0o440, None).expect("install");
+    let current = d.join(nv_stx_runtime::effective_file::CURRENT);
+    assert_eq!(
+        std::fs::read_link(&current).expect("a link"),
+        PathBuf::from("effective-4.json")
+    );
+    // `load` opens the path as given, following the link
+    let read = std::fs::read(&current).expect("read through the link");
+    assert_eq!(read, gen4);
+    let c4 = parse_t(&read).expect("the role starts from the written file");
+    #[cfg(not(feature = "bed-file-identity"))]
+    assert_eq!(load(&current).expect("load"), c4);
+    let mut v5 = values("s16");
+    v5["pools"] = json!(["/mnt/nvme1"]);
+    let gen5 =
+        nv_stx_config::effective::render(ROLE, 5, &release, "bed-1", v5, &none).expect("render");
+    nv_stx_runtime::effective_file::install(&d, 5, &gen5, 0o440, None).expect("install 5");
+    let c5 = parse_t(&std::fs::read(&current).expect("read")).expect("generation 5");
+    assert_eq!(c5.pools, vec![PathBuf::from("/mnt/nvme1")]);
+    assert_ne!(c4, c5);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn an_oversized_file_is_refused_by_load() {
     // DENY: load reads at most MAX_FILE_BYTES + 1 and the envelope parser refuses the excess
     let d = std::env::temp_dir().join(format!("nvstx-storage-config-big-{}", std::process::id()));
@@ -1356,6 +1434,35 @@ fn s627_idle_trim_after_s_is_on_at_60_s_by_default_and_bounded() {
     }
 }
 
+/// S4.4 slice 2: `[scrub] bytes_per_s` is 0 (off) when the table or the key is absent. ALLOW: 0 and a rate load as
+/// given. DENY: a negative number, a string, a boolean and an unknown key in the table refuse the start (exit 78).
+#[cfg(feature = "data-path")]
+#[test]
+fn s44_scrub_is_off_by_default_and_refuses_a_bad_rate() {
+    let d = parse_t(&file(values("scrub-default"), ROLE)).expect("the default config starts");
+    assert_eq!(d.scrub_bytes_per_s, 0, "scrub is off by default");
+    for (table, want) in [
+        (json!({}), 0),
+        (json!({ "bytes_per_s": 0 }), 0),
+        (json!({ "bytes_per_s": 8_388_608 }), 8_388_608),
+    ] {
+        let mut v = values("scrub-set");
+        v["scrub"] = table;
+        let c = parse_t(&file(v, ROLE)).expect("[scrub] loads");
+        assert_eq!(c.scrub_bytes_per_s, want);
+    }
+    for bad in [
+        json!({ "bytes_per_s": -1 }),
+        json!({ "bytes_per_s": "1000" }),
+        json!({ "bytes_per_s": true }),
+        json!({ "rate": 1000 }),
+    ] {
+        let mut v = values("scrub-bad");
+        v["scrub"] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// S6.29 (XO-approved design): the three data I/O keys. Absent: `buffered` reads, write advice on, 1 MiB (CP-014's
 /// default since Rob's correction of 13 November 2026: "bypass page cache" meant PUTs, not GETs). ALLOW: every
 /// read-mode word, both booleans (an explicit `false` turns the default off) and both threshold bounds load as given.
@@ -1552,11 +1659,11 @@ fn s628_data_zero_ahead_off_is_off_by_default() {
 }
 
 /// q121 (XO order of 13 November 2026): `data_read_advice` takes the architecture default when absent (`sequential` on
-/// aarch64, `none` elsewhere). ALLOW: `none` and `sequential` load as given, with the read mode unchanged. DENY: any
-/// other word, or a wrongly typed value, refuses the start (exit 78), never read as either.
+/// aarch64, `none` elsewhere). ALLOW: `none`, `sequential` and `random` (S6.18 L2) load as given, with the read mode
+/// unchanged. DENY: any other word, or a wrongly typed value, refuses the start (exit 78), never read as any of them.
 #[cfg(feature = "data-path")]
 #[test]
-fn q121_data_read_advice_defaults_by_architecture_and_takes_its_two_words() {
+fn q121_data_read_advice_defaults_by_architecture_and_takes_its_three_words() {
     use nv_stx_cp_014_xfs_store::data_io::{ReadAdvice, ReadMode};
     let d = parse_t(&file(values("ra-default"), ROLE)).expect("the default config starts");
     let want = if cfg!(target_arch = "aarch64") {
@@ -1568,6 +1675,7 @@ fn q121_data_read_advice_defaults_by_architecture_and_takes_its_two_words() {
     for (word, advice) in [
         ("none", ReadAdvice::None),
         ("sequential", ReadAdvice::Sequential),
+        ("random", ReadAdvice::Random),
     ] {
         let mut v = values("ra-set");
         v[DATA_READ_ADVICE_KEY] = json!(word);
@@ -1575,16 +1683,48 @@ fn q121_data_read_advice_defaults_by_architecture_and_takes_its_two_words() {
         assert_eq!(c.data_io.read_advice, advice, "{word}");
         assert_eq!(c.data_io.read_mode, ReadMode::Buffered, "{word}");
     }
-    for bad in ["Sequential", "random", "noreuse", "", "seq"] {
+    for bad in ["Sequential", "Random", "noreuse", "", "seq"] {
         let mut v = values("ra-bad");
         v[DATA_READ_ADVICE_KEY] = json!(bad);
         let e = refused(v);
         assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{bad}");
-        assert_eq!(e.to_string(), "`data_read_advice`: none or sequential");
+        assert_eq!(
+            e.to_string(),
+            "`data_read_advice`: none, sequential or random"
+        );
     }
     for bad in [json!(1), json!(true)] {
         let mut v = values("ra-type-bad");
         v[DATA_READ_ADVICE_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
+/// S6.18 L2: `data_random_below_bytes` is 1 MiB when absent. ALLOW: 0 (off), 65536 and 64 MiB load as given, with the
+/// read advice unchanged. DENY: above 64 MiB, negative or wrongly typed refuses the start (exit 78), never clamped.
+#[cfg(feature = "data-path")]
+#[test]
+fn s618_data_random_below_bytes_defaults_to_1_mib_and_is_bounded() {
+    let d = parse_t(&file(values("rb-default"), ROLE)).expect("the default config starts");
+    assert_eq!(d.data_io.random_below_bytes, 1 << 20);
+    for n in [0u64, 65_536, 64 << 20] {
+        let mut v = values("rb-set");
+        v[DATA_RANDOM_BELOW_BYTES_KEY] = json!(n);
+        let c = parse_t(&file(v, ROLE)).expect("in bounds");
+        assert_eq!(c.data_io.random_below_bytes, n);
+        assert_eq!(c.data_io.read_advice, d.data_io.read_advice, "{n}");
+    }
+    let mut v = values("rb-bad");
+    v[DATA_RANDOM_BELOW_BYTES_KEY] = json!((64u64 << 20) + 1);
+    let e = refused(v);
+    assert_eq!(e.rule(), "DEP_CONFIG_INVALID");
+    assert_eq!(
+        e.to_string(),
+        "`data_random_below_bytes`: 0 (off) to 67108864 (64 MiB)"
+    );
+    for bad in [json!(-1), json!("1MiB"), json!(true)] {
+        let mut v = values("rb-type-bad");
+        v[DATA_RANDOM_BELOW_BYTES_KEY] = bad;
         let _ = refused(v);
     }
 }
@@ -1934,6 +2074,80 @@ fn the_data_path_build_takes_the_metering_switch_and_it_is_off_by_default() {
     assert!(matches!(refused(v), StorageConfigError::Effective(_)));
 }
 
+/// S6.23 C1 (lane nv-stx3's condition 4): `[membership]` tunes the writer lease. ALLOW: absent, or an empty table, is
+/// the defaults (20 000 ms TTL, 5 000 ms renewal); tuned values inside the rule reach the validated config. DENY: a
+/// TTL plus 1 s at or above 60 s (SEAM-11 OD-TOP-07's failure-declaration minimum) is refused naming the TTL key; a renewal
+/// interval at or above TTL / 2, or 0, is refused naming the renewal key; another key in the table is an unknown key.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_c1_the_membership_lease_keys_default_and_refuse_both_bounds() {
+    let absent = parse_t(&file(values("lease-absent"), ROLE)).expect("valid");
+    assert_eq!(
+        (
+            absent.membership_lease_ttl_ms,
+            absent.membership_lease_renew_ms
+        ),
+        (20_000, 5_000)
+    );
+    let mut v = values("lease-empty");
+    v["membership"] = json!({});
+    let empty = parse_t(&file(v, ROLE)).expect("valid");
+    assert_eq!(
+        (
+            empty.membership_lease_ttl_ms,
+            empty.membership_lease_renew_ms
+        ),
+        (20_000, 5_000)
+    );
+    for (ttl, renew) in [(58_999u32, 29_000u32), (10_000, 4_999), (2_002, 1)] {
+        let mut v = values("lease-ok");
+        v["membership"] = json!({ "lease_ttl_ms": ttl, "lease_renew_ms": renew });
+        let c = parse_t(&file(v, ROLE)).expect("valid");
+        assert_eq!(
+            (c.membership_lease_ttl_ms, c.membership_lease_renew_ms),
+            (ttl, renew)
+        );
+    }
+    // DENY: TTL + 1 s >= 60 s (and a TTL no ack margin fits in)
+    for ttl in [59_000u32, 60_000, u32::MAX, 1_000] {
+        let mut v = values("lease-ttl-bad");
+        v["membership"] = json!({ "lease_ttl_ms": ttl, "lease_renew_ms": 1 });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field { key, .. } if key == MEMBERSHIP_LEASE_TTL_KEY
+            ),
+            "{ttl}"
+        );
+    }
+    // DENY: renew >= TTL / 2, and 0 (the default TTL's half is 10 000)
+    for renew in [10_000u32, 15_000, 20_000, 0] {
+        let mut v = values("lease-renew-bad");
+        v["membership"] = json!({ "lease_renew_ms": renew });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field { key, .. } if key == MEMBERSHIP_LEASE_RENEW_KEY
+            ),
+            "{renew}"
+        );
+    }
+    let mut v = values("lease-unknown");
+    v["membership"] = json!({ "lease_ttl_ms": 20_000, "lease_ms": 5 });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S6.23 C1: a build without the bed source (no cluster one-sync) refuses `[membership]` as an unknown key (exit 78).
+/// PRESERVE pair: the same values without it load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn a_build_without_the_bed_source_refuses_the_membership_keys() {
+    let mut v = values("lease-nobed");
+    v["membership"] = json!({ "lease_ttl_ms": 20_000 });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    assert!(parse_t(&file(values("lease-nobed-ok"), ROLE)).is_ok());
+}
+
 /// S6.25 item 1(b) (owner ruling STOP-4: bed builds only): a build without the data path refuses `[billing]` as an
 /// unknown key (exit 78), on or off. PRESERVE pair: the same values without it load.
 #[cfg(not(feature = "bed-config-source"))]
@@ -2189,6 +2403,52 @@ fn the_dev_worker_table_is_checked_and_exclusive_with_the_dev_gate() {
         )
     );
     assert_eq!(c.slot, None, "no slot_uid: the local-development launch");
+    assert!(!c.pre_publish, "absent pre_publish: no object.pre-publish");
+    // S3.8 slice 3: `pre_publish = true` turns the worker's object.pre-publish on; a non-boolean is refused
+    let mut v = values("dw-pp");
+    v["dev_worker"] =
+        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "pre_publish": true});
+    assert!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .dev_worker
+            .expect("present")
+            .pre_publish
+    );
+    let mut v = values("dw-pp-bad");
+    v["dev_worker"] =
+        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "pre_publish": "yes"});
+    assert!(parse_t(&file(v, ROLE)).is_err());
+    // S3.8 slice 4: absent get_admit runs no get.admit, also beside pre_publish; `get_admit = true` turns it on; a
+    // non-boolean is refused
+    assert!(!c.get_admit, "absent get_admit: no get.admit");
+    let mut v = values("dw-pp-only");
+    v["dev_worker"] =
+        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "pre_publish": true});
+    let pp = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    assert!(
+        pp.pre_publish && !pp.get_admit,
+        "pre_publish alone: no get.admit"
+    );
+    let mut v = values("dw-ga");
+    v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d, "get_admit": true});
+    let ga = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    assert!(
+        ga.get_admit && !ga.pre_publish,
+        "get_admit alone: no pre-publish"
+    );
+    for bad in [json!("yes"), json!(1)] {
+        let mut v = values("dw-ga-bad");
+        v["dev_worker"] =
+            json!({"exe": "/w", "scratch": "/s", "release_digest": d, "get_admit": bad});
+        assert!(parse_t(&file(v, ROLE)).is_err(), "get_admit = {bad}");
+    }
     // t2b-2: ALLOW a slot uid at both ends of the range; DENY one outside it (root included)
     for uid in [1_000_000u32, 1_001_023] {
         let mut v = values("dw-slot");

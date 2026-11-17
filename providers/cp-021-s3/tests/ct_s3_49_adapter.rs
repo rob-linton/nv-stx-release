@@ -1118,6 +1118,16 @@ fn ct_s3_49_multipart_steps_normalize() {
     assert_eq!(rendered(&e).0, 501);
     let e = norm("DELETE", UP, &[("Content-Length", "3")]).unwrap_err();
     assert_eq!(rendered(&e).0, 501);
+    // S4.6 (SEAM-07 INV-S3-22, §3.17): the GOVERNANCE bypass header acts only on a DELETE naming a version. PRESERVE:
+    // accepted there. DENY: on a key DELETE and on an Abort it can do nothing, so `501`, never ignored
+    const BYPASS: (&str, &str) = ("x-amz-bypass-governance-retention", "true");
+    let op = norm("DELETE", "versionId=null", &[BYPASS]).unwrap();
+    assert_eq!(op.args, OperationArgs::DeleteObject);
+    assert_eq!(op.version, PublicVersionSelector::Null);
+    for query in ["", UP] {
+        let e = norm("DELETE", query, &[BYPASS]).unwrap_err();
+        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{query:?}");
+    }
 }
 
 /// CreateMultipartUpload's `x-amz-checksum-algorithm` (a stock aws-cli 2.31.35 `aws s3 cp` over 8 MiB sends
@@ -1207,7 +1217,8 @@ fn ct_s3_49_head_object_normalizes_and_a_ranged_head_is_501() {
 
 /// SEAM-07 §3.11 `If-Match` on GET and HEAD (RFC 9110 §13.1.1 grammar, plus bare tags leniently): carried in
 /// `conditions` for the lb to check. DENY: a value that cannot be read, a repeated header, the other three
-/// preconditions and any precondition on a PUT stay 501, so a precondition is never dropped.
+/// preconditions and a PUT's If-Match stay 501, so a precondition is never dropped (a PUT's `If-None-Match: *` is
+/// served: the next test).
 #[test]
 fn ct_s3_49_if_match_is_carried_on_get_and_head_and_never_dropped() {
     use nv_stx_s3::op::IfMatch;
@@ -1264,9 +1275,99 @@ fn ct_s3_49_if_match_is_carried_on_get_and_head_and_never_dropped() {
     assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "a PUT's If-Match");
 }
 
+/// SEAM-07 §3.11 `If-None-Match: *` on a whole PutObject and on CompleteMultipartUpload: carried in
+/// `conditions.if_none_match_any` for storage's G3 (an existing key is `412`, an absent one writes). DENY: an entity
+/// tag, a list, `*` beside another precondition, `*` on UploadPart or GET, and every other conditional form on a PUT
+/// or a Complete stay 501, never dropped. PRESERVE: the same PUT and Complete without it carry no condition.
+#[test]
+fn ct_s3_49_if_none_match_star_is_carried_on_put_and_complete() {
+    const UP: &str = "uploadId=up_0123456789abcdefghjkmnpqrs";
+    let a = adapter();
+    let conn = Conn::new("ep", "ep");
+    let norm = |method: &str, query: &str, extra: &[(&str, &str)]| {
+        let head = wire(&unverified(method, "ep", "/bk1/k", query, extra));
+        let p = a.parse_head(&conn.ctx(), &head).unwrap();
+        a.normalize(&p, &evidence(PayloadMode::Unsigned))
+    };
+    let len = ("Content-Length", "5");
+    let complete_len = ("Content-Length", "100");
+    // PRESERVE
+    for v in ["*", " * "] {
+        let op = norm("PUT", "", &[len, ("If-None-Match", v)]).unwrap();
+        assert!(matches!(op.args, OperationArgs::PutObject(_)), "{v:?}");
+        assert!(op.conditions.if_none_match_any, "PUT If-None-Match: {v:?}");
+        assert_eq!(op.conditions.if_match, None);
+    }
+    let op = norm("PUT", "", &[len, ("if-none-match", "*")]).unwrap();
+    assert!(
+        op.conditions.if_none_match_any,
+        "header names are case-insensitive"
+    );
+    assert!(
+        !norm("PUT", "", &[len])
+            .unwrap()
+            .conditions
+            .if_none_match_any
+    );
+    let op = norm("POST", UP, &[complete_len, ("If-None-Match", "*")]).unwrap();
+    assert_eq!(op.args, OperationArgs::CompleteMultipartUpload);
+    assert!(op.conditions.if_none_match_any, "Complete If-None-Match: *");
+    assert!(
+        !norm("POST", UP, &[complete_len])
+            .unwrap()
+            .conditions
+            .if_none_match_any
+    );
+    // DENY: every other form stays 501
+    let date = "Thu, 01 Dec 1994 16:00:00 GMT";
+    for (method, query, extra) in [
+        ("PUT", "", vec![len, ("If-None-Match", "\"a\"")]),
+        ("PUT", "", vec![len, ("If-None-Match", "*, \"a\"")]),
+        ("PUT", "", vec![len, ("If-None-Match", "\"*\"")]),
+        (
+            "PUT",
+            "",
+            vec![len, ("If-None-Match", "*"), ("If-Match", "\"a\"")],
+        ),
+        (
+            "PUT",
+            "",
+            vec![len, ("If-None-Match", "*"), ("If-Modified-Since", date)],
+        ),
+        ("PUT", "", vec![len, ("If-Unmodified-Since", date)]),
+        ("POST", UP, vec![complete_len, ("If-None-Match", "\"a\"")]),
+        ("POST", UP, vec![complete_len, ("If-Match", "\"a\"")]),
+        (
+            "POST",
+            UP,
+            vec![
+                complete_len,
+                ("If-None-Match", "*"),
+                ("If-Unmodified-Since", date),
+            ],
+        ),
+        ("GET", "", vec![("If-None-Match", "*")]),
+    ] {
+        let e = norm(method, query, &extra).unwrap_err();
+        assert_eq!(
+            code(&e),
+            "S3_HEADER_UNSUPPORTED",
+            "{method} {query} {extra:?}"
+        );
+    }
+    let part = format!("partNumber=1&{UP}");
+    let e = norm("PUT", &part, &[len, ("If-None-Match", "*")]).unwrap_err();
+    assert_eq!(
+        code(&e),
+        "S3_HEADER_UNSUPPORTED",
+        "UploadPart If-None-Match: *"
+    );
+}
+
 /// The OD-MD-33 interim (D7). DENY: each header alone, `Content-Encoding: gzip`, and `aws-chunked,gzip` are
 /// `501 NotImplemented` (`S3_HEADER_UNSUPPORTED`). PRESERVE: the same PUT without them normalizes, and `aws-chunked`
-/// alone with the STREAMING payload normalizes to its decoded length.
+/// alone with the STREAMING payload normalizes to its decoded length. (A whole PutObject's signed
+/// `x-amz-checksum-sha256` is served since q143: `ct_s3_49_put_checksum_sha256_*`.)
 #[test]
 fn ct_s3_49_od_md_33_headers_are_501_until_stored() {
     let a = adapter();
@@ -1279,11 +1380,11 @@ fn ct_s3_49_od_md_33_headers_are_501_until_stored() {
     assert_eq!(op.body, BodyPlan::Relay { declared_length: 5 });
     for (name, value) in [
         ("x-amz-checksum-crc32", "AAAAAA=="),
-        (
-            "x-amz-checksum-sha256",
-            "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
-        ),
+        ("x-amz-checksum-crc32c", "AAAAAA=="),
+        ("x-amz-checksum-crc64nvme", "AAAAAAAAAAA="),
+        ("x-amz-checksum-sha1", "AAAAAAAAAAAAAAAAAAAAAAAAAAA="),
         ("x-amz-sdk-checksum-algorithm", "CRC32"),
+        ("x-amz-sdk-checksum-algorithm", "SHA256"),
         ("Cache-Control", "no-cache"),
         ("Content-Disposition", "inline"),
         ("Content-Language", "en"),
@@ -1817,8 +1918,9 @@ fn ct_s3_49_put_refusal_does_not_depend_on_header_order() {
 
 /// SEAM-07 §3.10 L1196 and the §3.23 OD-MD-33 interim. PRESERVE: `x-amz-checksum-mode: ENABLED` on GetObject is
 /// accepted and normalizes exactly like the GET without it (no checksum is returned, which is true because none is
-/// stored). DENY, the coupling that makes the no-op true: a PutObject carrying a checksum is `501`, so no object
-/// stores one.
+/// stored). DENY, the coupling that makes the no-op true: a PutObject carrying a checksum header other than a signed
+/// `x-amz-checksum-sha256` is `501`, and that one (q143) is validated, never stored (it has no field in `PutArgs`), so
+/// no object stores one; unsigned it is refused before any body byte.
 #[test]
 fn ct_s3_49_checksum_mode_on_get_is_a_noop_while_puts_carry_no_checksum() {
     let plain = normalized("GET", &[]).unwrap();
@@ -1837,16 +1939,29 @@ fn ct_s3_49_checksum_mode_on_get_is_a_noop_while_puts_carry_no_checksum() {
     for (name, value) in [
         ("x-amz-checksum-crc32", "AAAAAA=="),
         ("x-amz-checksum-crc32c", "AAAAAA=="),
-        (
-            "x-amz-checksum-sha256",
-            "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
-        ),
     ] {
         let e = normalized("PUT", &[(name, value)]).unwrap_err();
         assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{name}");
         assert_eq!(rendered(&e), (501, "NotImplemented".into()), "{name}");
     }
+    let e = normalized("PUT", &[("x-amz-checksum-sha256", EMPTY_SHA256_B64)]).unwrap_err();
+    assert_eq!(
+        code(&e),
+        "S3_SIGNATURE_MISMATCH",
+        "an unsigned x-amz-checksum-sha256"
+    );
+    assert_eq!(rendered(&e), (403, "SignatureDoesNotMatch".into()));
+    let put = normalized_signed("PUT", &[("x-amz-checksum-sha256", EMPTY_SHA256_B64)]).unwrap();
+    let plain = normalized_signed("PUT", &[]).unwrap();
+    assert!(matches!(put.args, OperationArgs::PutObject(_)));
+    assert_eq!(
+        put.args, plain.args,
+        "a signed x-amz-checksum-sha256 adds nothing to what a PutObject carries (validated, not stored)"
+    );
 }
+
+/// SHA-256 of the empty string, base64 (Python `hashlib`, independent of the crate).
+const EMPTY_SHA256_B64: &str = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
 
 // ---------------------------------------------------------------- the body validator (D5)
 
@@ -2778,6 +2893,346 @@ fn ct_s3_49_the_crc32c_validator_serves_only_unsigned_payloads() {
 /// FIPS 180-2-style known answer: SHA-256("hello"), lowercase hex (Python hashlib).
 const HELLO_SHA256_HEX_OF_HELLO: &str =
     "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+// ---------------------------------------------------------------- q143: x-amz-checksum-sha256 on PutObject
+
+/// SHA-256("hello") and SHA-256("hellp"), standard base64 (Python `hashlib` + `base64`, independent of the crate).
+const HELLO_B64: &str = "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=";
+const HELLP_B64: &str = "/ddYXgjE4q/XHcq9tGNsidVXo/QtueIEDIu9FwiqTOc=";
+
+/// A whole PutObject of a 5-byte body on the example endpoint, signed with `payload`, every `extra` header signed.
+fn sha_put(payload: Payload, extra: &[(&str, &str)]) -> Owned {
+    sha_req("", payload, extra)
+}
+
+/// [`sha_put`] with a query (an UploadPart's `partNumber` and `uploadId`).
+fn sha_req(query: &str, payload: Payload, extra: &[(&str, &str)]) -> Owned {
+    let mut headers = vec![("content-length", "5")];
+    headers.extend_from_slice(extra);
+    signed_with(
+        "PUT",
+        "s3.amazonaws.com",
+        "/examplebucket/u.txt",
+        query,
+        &headers,
+        payload,
+        "s3",
+        "us-east-1",
+    )
+    .0
+}
+
+/// `req` through the lb's order, `parse_head` → `verify` → `normalize` → `body_validator` → `body` in 2-byte reads →
+/// `finish`: the final validation (the permit's content), or the first refusal with the step that made it. A refusal
+/// at `normalize` or `body_validator` comes before any body byte.
+fn sha_put_through(
+    req: &Owned,
+    body: &[u8],
+) -> Result<nv_stx_s3::adapter::FinalValidation, (&'static str, S3Error)> {
+    let a = adapter();
+    let conn = Conn::example();
+    let keys = Keys::new();
+    let t = now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS);
+    let head = wire(req);
+    let p = a
+        .parse_head(&conn.ctx(), &head)
+        .map_err(|e| ("parse_head", e))?;
+    let ev = a
+        .verify(&p, &conn.ctx(), &keys, &t)
+        .map_err(|e| ("verify", e))?;
+    a.normalize(&p, &ev).map_err(|e| ("normalize", e))?;
+    let mut v = a
+        .body_validator(&p, &ev, &keys)
+        .map_err(|e| ("body_validator", e))?;
+    let d = drain(&mut v, body, 2, 3).map_err(|e| ("feed", e))?;
+    assert_eq!(d.consumed, body.len());
+    v.finish().map_err(|e| ("finish", e))
+}
+
+/// `req` through `parse_head` → `verify` → `body_validator` alone (no `normalize`): the validator's own re-check.
+fn sha_validator(req: &Owned) -> Result<Box<dyn BodyValidator>, S3Error> {
+    let a = adapter();
+    let conn = Conn::example();
+    let keys = Keys::new();
+    let head = wire(req);
+    let p = a.parse_head(&conn.ctx(), &head).unwrap();
+    let ev = a
+        .verify(
+            &p,
+            &conn.ctx(),
+            &keys,
+            &now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS),
+        )
+        .unwrap();
+    a.body_validator(&p, &ev, &keys)
+}
+
+/// q143 (a), (b): SEAM-07 INV-S3-20 and SEAM-03 OD-MD-33 (a). ALLOW: a signed `x-amz-checksum-sha256` matching the
+/// body of an `UNSIGNED-PAYLOAD` PutObject is accepted; the permit digest is the SHA-256 the validator computed (the
+/// value the header names), with no client checksum carried (validated, not stored); and no CRC-32C validator is
+/// built for it (`ERR_INTERNAL`: a signed header makes the request not CRC-eligible, so the lb asks for SHA-256).
+/// DENY: a body whose SHA-256 differs is `400 BadDigest` (`S3_CHECKSUM_MISMATCH`) at `finish`, so no final validation,
+/// no permit, nothing published. PRESERVE: the same PutObject without the header still gets the CRC-32C validator.
+#[test]
+fn ct_s3_49_put_checksum_sha256_is_compared_under_the_sha256_validator() {
+    let req = sha_put(Payload::Unsigned, &[("x-amz-checksum-sha256", HELLO_B64)]);
+    let fin = sha_put_through(&req, b"hello").unwrap();
+    assert_eq!(fin.decoded_length, 5);
+    assert_eq!(fin.received_digest.as_sha256(), Some(&sha256(b"hello")));
+    assert_eq!(
+        common::hex(fin.received_digest.as_sha256().unwrap()),
+        HELLO_SHA256_HEX_OF_HELLO,
+        "the permit digest is the header's value (independent oracle)"
+    );
+    assert_eq!(fin.received_digest.as_crc32c(), None);
+    assert!(fin.checksum.is_none(), "validated, not stored");
+    assert_eq!(code(&crc_validator(&req).err().unwrap()), "ERR_INTERNAL");
+    // PRESERVE: without the header, the CRC-32C validator still serves the same PUT
+    let plain = sha_put(Payload::Unsigned, &[]);
+    assert!(crc_validator(&plain).is_ok());
+    // DENY (b)
+    let (step, e) = sha_put_through(&req, b"hellp").unwrap_err();
+    assert_eq!((step, code(&e)), ("finish", "S3_CHECKSUM_MISMATCH"));
+    assert_eq!(rendered(&e), (400, "BadDigest".into()));
+}
+
+/// q143 (c): DENY: an `x-amz-checksum-sha256` that is not standard base64 of exactly 32 bytes (bad base64, 31 bytes,
+/// 33 bytes, unpadded) or is sent twice is `400 InvalidDigest` (`S3_DIGEST_MALFORMED`) at `normalize`, before any body
+/// byte, and the validator refuses it the same way. PRESERVE: the well-formed value is accepted (previous test).
+#[test]
+fn ct_s3_49_put_checksum_sha256_malformed_is_invalid_digest() {
+    let cases: [(&str, Vec<(&str, &str)>); 5] = [
+        ("bad base64", vec![("x-amz-checksum-sha256", "not base64!")]),
+        (
+            "31 bytes",
+            vec![(
+                "x-amz-checksum-sha256",
+                "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+            )],
+        ),
+        (
+            "33 bytes",
+            vec![(
+                "x-amz-checksum-sha256",
+                "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB",
+            )],
+        ),
+        (
+            "unpadded",
+            vec![("x-amz-checksum-sha256", HELLO_B64.trim_end_matches('='))],
+        ),
+        (
+            "two headers",
+            vec![
+                ("x-amz-checksum-sha256", HELLO_B64),
+                ("x-amz-checksum-sha256", HELLO_B64),
+            ],
+        ),
+    ];
+    for (what, extra) in cases {
+        let req = sha_put(Payload::Unsigned, &extra);
+        let (step, e) = sha_put_through(&req, b"hello").unwrap_err();
+        assert_eq!(
+            (step, code(&e)),
+            ("normalize", "S3_DIGEST_MALFORMED"),
+            "{what}"
+        );
+        assert_eq!(rendered(&e), (400, "InvalidDigest".into()), "{what}");
+        let e = sha_validator(&req).err().unwrap();
+        assert_eq!(code(&e), "S3_DIGEST_MALFORMED", "{what}: the validator");
+    }
+}
+
+/// q143 (d), the deny half: SEAM-07 INV-S3-02. An `x-amz-checksum-sha256` outside SignedHeaders is refused before any
+/// body byte (`403 SignatureDoesNotMatch`, SigV4 `SignedHeaderMissing`, as an unsigned copy source is), at
+/// `normalize`, and the validator refuses it the same way; a matching value does not help. ALLOW: the same request
+/// with the header signed is accepted (the previous tests).
+#[test]
+fn ct_s3_49_put_checksum_sha256_unsigned_is_403() {
+    let mut req = sha_put(Payload::Unsigned, &[]);
+    req.headers.push((
+        b"x-amz-checksum-sha256".to_vec(),
+        HELLO_B64.as_bytes().to_vec(),
+    ));
+    let (step, e) = sha_put_through(&req, b"hello").unwrap_err();
+    assert_eq!((step, code(&e)), ("normalize", "S3_SIGNATURE_MISMATCH"));
+    assert_eq!(rendered(&e), (403, "SignatureDoesNotMatch".into()));
+    assert_eq!(
+        code(&sha_validator(&req).err().unwrap()),
+        "S3_SIGNATURE_MISMATCH"
+    );
+    // the allow half, on the same body and value
+    let signed = sha_put(Payload::Unsigned, &[("x-amz-checksum-sha256", HELLO_B64)]);
+    assert!(sha_put_through(&signed, b"hello").is_ok());
+}
+
+/// q143 (e): a signed payload (`x-amz-content-sha256` the body's hex SHA-256) with a signed `x-amz-checksum-sha256`
+/// compares both. ALLOW: both matching is accepted with the SHA-256 permit digest. DENY: a header naming another
+/// digest is `400 BadDigest`, though the signed payload hash matches; a body matching neither is refused by the signed
+/// payload hash first (`400 XAmzContentSHA256Mismatch`).
+#[test]
+fn ct_s3_49_put_checksum_sha256_with_a_signed_payload_compares_both() {
+    let payload = || Payload::Sha256Hex(HELLO_SHA256_HEX_OF_HELLO.into());
+    let ok = sha_put(payload(), &[("x-amz-checksum-sha256", HELLO_B64)]);
+    let fin = sha_put_through(&ok, b"hello").unwrap();
+    assert_eq!(fin.received_digest.as_sha256(), Some(&sha256(b"hello")));
+    let bad = sha_put(payload(), &[("x-amz-checksum-sha256", HELLP_B64)]);
+    let (step, e) = sha_put_through(&bad, b"hello").unwrap_err();
+    assert_eq!((step, code(&e)), ("finish", "S3_CHECKSUM_MISMATCH"));
+    assert_eq!(rendered(&e), (400, "BadDigest".into()));
+    let (step, e) = sha_put_through(&ok, b"hellp").unwrap_err();
+    assert_eq!((step, code(&e)), ("finish", "S3_CONTENT_SHA256_MISMATCH"));
+}
+
+/// q143 (f), (g): SEAM-07 INV-S3-22. DENY, still `501 NotImplemented` (`S3_HEADER_UNSUPPORTED`), each signed and
+/// before any body byte: the header on UploadPart, CreateMultipartUpload, CopyObject and UploadPartCopy; another
+/// algorithm's header (`x-amz-checksum-crc32`) on PutObject; the header on an aws-chunked
+/// `STREAMING-UNSIGNED-PAYLOAD-TRAILER` PutObject; `x-amz-sdk-checksum-algorithm: CRC32` beside the header. ALLOW:
+/// `x-amz-sdk-checksum-algorithm: SHA256` beside the header. PRESERVE: each refused request without the header.
+#[test]
+fn ct_s3_49_put_checksum_sha256_is_served_on_put_object_only() {
+    use nv_stx_cp_021_s3::adapter::{copy_object_args, upload_part_copy_args};
+    const SUM: (&str, &str) = ("x-amz-checksum-sha256", HELLO_B64);
+    let not_implemented = |what: &str, r: Result<_, (&'static str, S3Error)>| {
+        let (step, e) = r.err().unwrap_or_else(|| panic!("{what}: accepted"));
+        assert_eq!(
+            (step, code(&e)),
+            ("normalize", "S3_HEADER_UNSUPPORTED"),
+            "{what}"
+        );
+        assert_eq!(rendered(&e), (501, "NotImplemented".into()), "{what}");
+    };
+    // UploadPart
+    let part = "partNumber=7&uploadId=up_0123456789abcdefghjkmnpqrs";
+    not_implemented(
+        "UploadPart",
+        sha_put_through(&sha_req(part, Payload::Unsigned, &[SUM]), b"hello"),
+    );
+    let w = wire(&sha_req(part, Payload::Unsigned, &[]));
+    let a = adapter();
+    let conn = Conn::example();
+    let keys = Keys::new();
+    let t = now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS);
+    let p = a.parse_head(&conn.ctx(), &w).unwrap();
+    assert_eq!(p.op(), S3OperationId::UploadPart);
+    let ev = a.verify(&p, &conn.ctx(), &keys, &t).unwrap();
+    assert!(
+        a.normalize(&p, &ev).is_ok(),
+        "UploadPart without the header"
+    );
+    // the validator refuses an UploadPart's header too, should one reach it
+    let w = wire(&sha_req(part, Payload::Unsigned, &[SUM]));
+    let p = a.parse_head(&conn.ctx(), &w).unwrap();
+    let ev = a.verify(&p, &conn.ctx(), &keys, &t).unwrap();
+    assert_eq!(
+        code(&a.body_validator(&p, &ev, &keys).err().unwrap()),
+        "S3_HEADER_UNSUPPORTED"
+    );
+    // CreateMultipartUpload
+    let create = |extra: &[(&str, &str)]| {
+        signed_with(
+            "POST",
+            "s3.amazonaws.com",
+            "/examplebucket/u.txt",
+            "uploads",
+            extra,
+            Payload::Unsigned,
+            "s3",
+            "us-east-1",
+        )
+        .0
+    };
+    let w = wire(&create(&[SUM]));
+    let p = a.parse_head(&conn.ctx(), &w).unwrap();
+    assert_eq!(p.op(), S3OperationId::CreateMultipartUpload);
+    let ev = a.verify(&p, &conn.ctx(), &keys, &t).unwrap();
+    let e = a.normalize(&p, &ev).unwrap_err();
+    assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "CreateMultipartUpload");
+    let w = wire(&create(&[]));
+    let p = a.parse_head(&conn.ctx(), &w).unwrap();
+    let ev = a.verify(&p, &conn.ctx(), &keys, &t).unwrap();
+    assert!(
+        a.normalize(&p, &ev).is_ok(),
+        "CreateMultipartUpload without"
+    );
+    // CopyObject and UploadPartCopy, through their head checks
+    type Check = fn(&ParsedRequest<'_>) -> Result<(), S3Error>;
+    let copy: Check = |p| copy_object_args(p).map(drop);
+    let part_copy: Check = |p| upload_part_copy_args(p).map(drop);
+    for (what, query, check) in [
+        ("CopyObject", "", copy),
+        ("UploadPartCopy", part, part_copy),
+    ] {
+        let req = |extra: &[(&str, &str)]| {
+            let mut headers = vec![
+                ("content-length", "0"),
+                ("x-amz-copy-source", "/examplebucket/src"),
+            ];
+            headers.extend_from_slice(extra);
+            wire(
+                &signed_with(
+                    "PUT",
+                    "s3.amazonaws.com",
+                    "/examplebucket/u.txt",
+                    query,
+                    &headers,
+                    Payload::Unsigned,
+                    "s3",
+                    "us-east-1",
+                )
+                .0,
+            )
+        };
+        let w = req(&[SUM]);
+        let p = a.parse_head(&conn.ctx(), &w).unwrap();
+        let e = check(&p).unwrap_err();
+        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{what}");
+        assert_eq!(rendered(&e), (501, "NotImplemented".into()), "{what}");
+        let w = req(&[]);
+        let p = a.parse_head(&conn.ctx(), &w).unwrap();
+        assert!(check(&p).is_ok(), "{what} without the header");
+    }
+    // another algorithm's header on a whole PutObject
+    not_implemented(
+        "x-amz-checksum-crc32",
+        sha_put_through(
+            &sha_put(Payload::Unsigned, &[("x-amz-checksum-crc32", "NhCmhg==")]),
+            b"hello",
+        ),
+    );
+    // the header form on an aws-chunked trailer PutObject; PRESERVE: the trailer request without it
+    let body = unsigned_trailer_body("x-amz-checksum-crc32c", HELLO_CRC32C);
+    let streaming = unsigned_trailer_request(
+        "",
+        "CRC32C",
+        body.len(),
+        &[("x-amz-checksum-sha256", HELLO_SHA256_B64)],
+    );
+    not_implemented(
+        "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+        sha_put_through(&streaming, &body),
+    );
+    assert_eq!(
+        code(&sha_validator(&streaming).err().unwrap()),
+        "S3_HEADER_UNSUPPORTED",
+        "the validator re-checks the aws-chunked form"
+    );
+    let streaming = unsigned_trailer_request("", "CRC32C", body.len(), &[]);
+    assert!(sha_put_through(&streaming, &body).is_ok());
+    // (g) x-amz-sdk-checksum-algorithm beside the header
+    let sdk = |alg: &'static str| {
+        sha_put(
+            Payload::Unsigned,
+            &[SUM, ("x-amz-sdk-checksum-algorithm", alg)],
+        )
+    };
+    let fin = sha_put_through(&sdk("SHA256"), b"hello").unwrap();
+    assert_eq!(fin.received_digest.as_sha256(), Some(&sha256(b"hello")));
+    not_implemented(
+        "x-amz-sdk-checksum-algorithm: CRC32",
+        sha_put_through(&sdk("CRC32"), b"hello"),
+    );
+}
 
 /// SEAM-07 §3.6.1 and INV-S3-20, the signed trailer mode (deny + allow on the oracle's fixture). PRESERVE: the oracle's
 /// request verifies as `Streaming { chunk_signed, trailer }`, normalizes to its decoded length with `x-amz-trailer`,

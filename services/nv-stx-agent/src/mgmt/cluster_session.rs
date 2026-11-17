@@ -31,23 +31,28 @@
 //! said `executed`. Until then (no admitted storage release, a refused launch, no helper result) it dials nothing and
 //! every lookup is a store failure: 503 `AUZ_DEPENDENCY_UNAVAILABLE` (fail closed).
 //!
+//! **Cache.** None: every dispatch on this listener reads the session again, so a revoke (S4.21's cluster logout,
+//! [`ClusterVerifier::revoke`]) takes effect at the next request (nv-stx7's condition 3).
+//!
 //! **Interim, fail closed.** *Read-only:* the idle deadline is never extended here (the issuer/refresh slice's CAS
 //! write).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use nv_stx_auth::AuthError;
+use nv_stx_auth::cluster_session::issue_wire::Revoked;
 use nv_stx_auth::cluster_session::{self, ResolveAnswer, VerifiedClusterSession, wire};
 use nv_stx_auth::local::StoreError;
-use nv_stx_auth::token::TokenHash;
+use nv_stx_auth::token::{self, TokenHash, TokenKind};
 use nv_stx_config::instance_token::InstanceToken;
 use nv_stx_errors::{ErrorCode, auz};
 use nv_stx_mgmt_api::dispatch::{DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse};
 use nv_stx_mgmt_api::scc::{
     HandlerRole, ProductDispatchError, ProviderOrigin, Role, SccSession, SccTransport,
+    StorageDiscoveryReport,
 };
 use nv_stx_types::id::RequestId;
 
@@ -262,6 +267,16 @@ pub(crate) trait StorageScc: Send + Sync {
         encoded: &[u8],
         origin: ProviderOrigin,
     ) -> Result<DispatchResponse, SccFailure>;
+
+    /// (S1.6 task 5) One read-only storage discovery pass: the `StorageDiscoveryReport` that answered the query,
+    /// checked (`nv_stx_mgmt_api::scc::check_report`); a report naming an error is returned as it is. A source that
+    /// cannot ask answers [`SccFailure::NotSent`].
+    ///
+    /// # Errors
+    /// [`SccFailure`].
+    fn storage_discovery(&self) -> Result<StorageDiscoveryReport, SccFailure> {
+        Err(SccFailure::NotSent)
+    }
 }
 
 /// Opens one SCC session to the storage role.
@@ -296,6 +311,8 @@ pub(crate) struct SupervisorStorageScc {
     queued: AtomicUsize,
     /// The bound on the wait for `shared` ([`SCC_TIMEOUT`]; a test's shorter one).
     lock_wait: Duration,
+    /// (S1.6 task 5) The next storage discovery query's `request_id`, from 1.
+    discovery_ids: AtomicU64,
 }
 
 /// One place in the queue, given back on drop.
@@ -326,6 +343,7 @@ impl SupervisorStorageScc {
             shared: Mutex::new(None),
             queued: AtomicUsize::new(0),
             lock_wait: SCC_TIMEOUT,
+            discovery_ids: AtomicU64::new(1),
         }
     }
 
@@ -351,8 +369,21 @@ impl SupervisorStorageScc {
         *self.launch.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// Whether a launch is held (the tests' view of the launch state).
-    #[cfg(test)]
+    /// Whether the storage role behind the socket is the launch carrying `token`: one fresh SCC session's `Hello`, its
+    /// `HelloAck` checked against `token` as the storage role (`check_hello_ack`, constant-time token match), then
+    /// closed. The agent's start adopts a running storage only on `Ok` (`super::storage_launch`); nothing else is sent.
+    ///
+    /// # Errors
+    /// The dial failed, storage did not answer, or its `HelloAck` was refused (the text names why, never a token).
+    pub(crate) fn proves(&self, token: &InstanceToken) -> Result<(), String> {
+        let t = (self.dial)().map_err(|e| format!("the supervisor socket was not reached: {e}"))?;
+        SccSession::open(t, token, Role::Storage)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Whether a launch is held: the storage relaunch ticker's stop condition (`super::storage_launch`, storage
+    /// admission PR2: it never restarts a storage whose token is held), and the tests' view of the launch state.
     pub(crate) fn holds_launch(&self) -> bool {
         self.launch
             .lock()
@@ -362,12 +393,12 @@ impl SupervisorStorageScc {
 
     /// Runs `exchange` on the shared session (opening one if there is none, or it broke, or it was checked against
     /// another launch), after a place in the bounded queue.
-    fn on_session(
+    fn on_session<R>(
         &self,
         exchange: impl FnOnce(
             &mut SccSession<Box<dyn SccTransport + Send>>,
-        ) -> Result<DispatchResponse, ProductDispatchError>,
-    ) -> Result<DispatchResponse, SccFailure> {
+        ) -> Result<R, ProductDispatchError>,
+    ) -> Result<R, SccFailure> {
         // #2250 review M1: a bounded queue, never an unbounded pile-up behind one slow exchange
         if self.queued.fetch_add(1, Ordering::SeqCst) >= MAX_SCC_QUEUE {
             self.queued.fetch_sub(1, Ordering::SeqCst);
@@ -444,6 +475,12 @@ impl StorageScc for SupervisorStorageScc {
     ) -> Result<DispatchResponse, SccFailure> {
         self.on_session(|s| s.forward(handler, id, encoded, origin))
     }
+
+    fn storage_discovery(&self) -> Result<StorageDiscoveryReport, SccFailure> {
+        // never 0: the counter starts at 1, and a wrapped one skips 0
+        let id = self.discovery_ids.fetch_add(1, Ordering::Relaxed).max(1);
+        self.on_session(|s| s.storage_discovery(id))
+    }
 }
 
 /// The request ID of the session check of HTTP request `request` (KMS 2e (ii-a2), with #2250 review M1): the first 16
@@ -461,8 +498,21 @@ pub(crate) fn resolve_id(request: &RequestId) -> [u8; 16] {
     }
 }
 
-/// Whether `answer` is storage's own 503 `AUZ_TIME_UNTRUSTED` (it has no qualified time).
-fn storage_untrusted(answer: &DispatchResponse) -> bool {
+/// (S4.21) The request ID of the one re-resolve after an evaluate's `STALE`: as [`resolve_id`], under the label
+/// "nv-stx/agent/session-reresolve/v1", so it never repeats the first lookup's ID on the shared session.
+pub(crate) fn reresolve_id(request: &RequestId) -> [u8; 16] {
+    let mut input = b"nv-stx/agent/session-reresolve/v1\x00".to_vec();
+    input.extend_from_slice(request.as_bytes());
+    let digest = nv_stx_package::sha256(&input);
+    match digest.first_chunk::<16>() {
+        Some(id) if *id != [0; 16] => *id,
+        _ => *request.as_bytes(),
+    }
+}
+
+/// Whether `answer` is storage's own 503 `AUZ_TIME_UNTRUSTED` (it has no qualified time). The cluster login's lookup
+/// and issue read it too ([`super::cluster_login`]).
+pub(crate) fn storage_untrusted(answer: &DispatchResponse) -> bool {
     #[derive(serde::Deserialize)]
     struct P {
         detail_code: Option<String>,
@@ -509,17 +559,56 @@ impl ClusterVerifier {
         presented: Option<&str>,
         request: &RequestId,
     ) -> Result<VerifiedClusterSession, ErrorCode> {
-        let mut resolve = |h: &TokenHash| self.resolve(h, request);
+        self.verify_as(presented, resolve_id(request))
+    }
+
+    /// (S4.21) [`ClusterVerifier::verify`] again for the same HTTP request, after `internal.auz.evaluate` answered
+    /// `STALE` (nv-stx7's ruling: one re-resolve): its lookup takes its own derived ID ([`reresolve_id`]), since the
+    /// shared SCC session refuses an ID it has seen.
+    ///
+    /// # Errors
+    /// As [`ClusterVerifier::verify`].
+    pub(crate) fn reverify(
+        &self,
+        presented: Option<&str>,
+        request: &RequestId,
+    ) -> Result<VerifiedClusterSession, ErrorCode> {
+        self.verify_as(presented, reresolve_id(request))
+    }
+
+    /// (S4.21) Has storage revoke the session `session` that [`ClusterVerifier::verify`] just accepted for `presented`
+    /// (the cluster logout; nv-stx7's condition 1): the key is the hash of that same bearer text and the session ID is
+    /// verify's, never a request field, so only the presented session can be revoked.
+    ///
+    /// # Errors
+    /// As [`super::cluster_login::revoke`]; `AUZ_TOKEN_INVALID` for a text that does not parse (unreachable after a
+    /// verify that accepted it).
+    pub(crate) fn revoke(
+        &self,
+        presented: Option<&str>,
+        session: &VerifiedClusterSession,
+    ) -> Result<Revoked, ErrorCode> {
+        let hash = token::parse(TokenKind::Access, presented.unwrap_or(""))
+            .map_err(|_| auz::AUZ_TOKEN_INVALID)?;
+        super::cluster_login::revoke(self.scc.as_ref(), &hash, &session.session_id)
+    }
+
+    fn verify_as(
+        &self,
+        presented: Option<&str>,
+        id: [u8; 16],
+    ) -> Result<VerifiedClusterSession, ErrorCode> {
+        let mut resolve = |h: &TokenHash| self.resolve(h, id);
         // SEAM-14 INV-AUZ-49: verified for ClusterMgmt(<the cluster storage serves>) only; a missing or non-bearer
         // header is the empty text, refused by the parse like an unknown token
         cluster_session::verify_cluster_access(presented.unwrap_or(""), &mut resolve)
             .map_err(refusal)
     }
 
-    /// One lookup by `hash`, and the trusted time its answer brings.
-    fn resolve(&self, hash: &TokenHash, request: &RequestId) -> Result<ResolveAnswer, StoreError> {
+    /// One lookup by `hash` under dispatch ID `id`, and the trusted time its answer brings.
+    fn resolve(&self, hash: &TokenHash, id: [u8; 16]) -> Result<ResolveAnswer, StoreError> {
         let rq = DispatchRequest {
-            request_id: resolve_id(request).to_vec(),
+            request_id: id.to_vec(),
             operation: OP_SESSION_RESOLVE.to_owned(),
             // the hash only, never the token text; nothing here logs it (DispatchRequest's Debug prints its length)
             body: hash.as_bytes().to_vec(),
@@ -591,6 +680,9 @@ fn refusal(e: AuthError) -> ErrorCode {
 pub(crate) fn is_unavailable(code: ErrorCode) -> bool {
     code == auz::AUZ_TIME_UNTRUSTED || code == auz::AUZ_DEPENDENCY_UNAVAILABLE
 }
+
+// S4.21: the `internal.auz.evaluate` client (its product caller: the racks route, `super::racks_dispatch`)
+pub(crate) mod evaluate;
 
 #[cfg(test)]
 mod tests;

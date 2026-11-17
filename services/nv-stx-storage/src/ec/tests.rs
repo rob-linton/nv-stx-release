@@ -34,6 +34,24 @@ fn gmul(mut a: u8, mut b: u8) -> u8 {
     p
 }
 
+/// `c × x` for every byte `x`, so the per-byte loops below do a table lookup, not a field multiplication (S4.12b A1:
+/// the multi-stripe tests rebuild up to 64 MiB per GET in a debug build).
+fn mul_table(c: u8) -> [u8; 256] {
+    let mut t = [0u8; 256];
+    for (x, v) in (0..=255u8).zip(t.iter_mut()) {
+        *v = gmul(c, x);
+    }
+    t
+}
+
+/// `out ^= c × f`, byte by byte.
+fn mul_add(out: &mut [u8], c: u8, f: &[u8]) {
+    let t = mul_table(c);
+    for (o, x) in out.iter_mut().zip(f) {
+        *o ^= t[usize::from(*x)];
+    }
+}
+
 /// a⁻¹ = a^254 for a ≠ 0.
 fn ginv(a: u8) -> u8 {
     let (mut r, mut base, mut e) = (1u8, a, 254u32);
@@ -131,11 +149,9 @@ impl TestCauchy {
         }
         for (i, p) in parity.iter_mut().enumerate() {
             let row = Self::row(k, usize::from(k) + i);
-            for (t, b) in p.iter_mut().enumerate() {
-                *b = row
-                    .iter()
-                    .zip(data)
-                    .fold(0u8, |acc, (c, d)| acc ^ gmul(*c, d[t]));
+            p.fill(0);
+            for (c, d) in row.iter().zip(data) {
+                mul_add(p, *c, d);
             }
         }
         Ok(())
@@ -190,11 +206,9 @@ impl TestCauchy {
             }
         }
         for (j, o) in out.iter_mut().enumerate() {
-            for (t, b) in o.iter_mut().enumerate() {
-                *b = chosen
-                    .iter()
-                    .enumerate()
-                    .fold(0u8, |acc, (i, (_, f))| acc ^ gmul(inv[j][i], f[t]));
+            o.fill(0);
+            for (i, (_, f)) in chosen.iter().enumerate() {
+                mul_add(o, inv[j][i], f);
             }
         }
         Ok(())

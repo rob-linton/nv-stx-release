@@ -30,6 +30,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_encoded_store::store::{
@@ -40,6 +41,8 @@ use nv_stx_errors::{ErrorCode, NvStxError, err, pf};
 use nv_stx_object_io::pipeline::drive_io::{DriveId, DriveIo, WriteDone, WriteJob};
 use nv_stx_types::id::{RecordId, StagingLeaseId};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+
+use crate::exec::spans;
 
 /// Jobs admitted per drive at once (SEAM-04 §3.22 "submission depth per device": 64).
 pub(crate) const DRIVE_DEPTH: usize = 64;
@@ -82,11 +85,96 @@ impl PoolIdOf for nv_stx_cp_014_xfs_store::lifecycle::OpenPool {
     }
 }
 
+/// S1.19 B5-11 (SEAM-04 §3.19 step 3): the torn tail a start scan found, on the pool that holds `scope`'s allocation.
+/// CP-014's own calls, outside [`EncodedStore`] (no seam change): the reclaimer's pass reaches them through this.
+pub(crate) trait TornTails {
+    /// The torn record's unverified ID at `offset` of `segment`, `None` when its bytes hold none (cp-014
+    /// `XfsStore::torn_record_id`, READ).
+    fn torn_record_id(
+        &self,
+        scope: &StoreScope,
+        segment: &[u8; 16],
+        offset: u64,
+    ) -> Result<Option<RecordId>, PfError>;
+    /// Truncates `segment` at `cut` and seals it there; `true` when this call sealed it, `false` when it was already
+    /// sealed (cp-014 `XfsStore::seal_torn_tail`, RECLAIM).
+    fn seal_torn_tail(
+        &self,
+        scope: &StoreScope,
+        segment: &[u8; 16],
+        cut: u64,
+    ) -> Result<bool, PfError>;
+}
+
+/// The CP-014 store behind a drive's pool (an open pool's, or a bare store's in tests).
+#[cfg(feature = "provider-cp-014")]
+pub(crate) trait AsXfs {
+    fn xfs(&self) -> &nv_stx_cp_014_xfs_store::store::XfsStore;
+}
+
+#[cfg(feature = "provider-cp-014")]
+impl AsXfs for nv_stx_cp_014_xfs_store::lifecycle::OpenPool {
+    fn xfs(&self) -> &nv_stx_cp_014_xfs_store::store::XfsStore {
+        self.store()
+    }
+}
+
+#[cfg(feature = "provider-cp-014")]
+impl AsXfs for nv_stx_cp_014_xfs_store::store::XfsStore {
+    fn xfs(&self) -> &nv_stx_cp_014_xfs_store::store::XfsStore {
+        self
+    }
+}
+
+#[cfg(feature = "provider-cp-014")]
+impl<P: EncodedStore + PoolIdOf + AsXfs> TornTails for DriveSet<P> {
+    fn torn_record_id(
+        &self,
+        scope: &StoreScope,
+        segment: &[u8; 16],
+        offset: u64,
+    ) -> Result<Option<RecordId>, PfError> {
+        self.by_allocation(scope)?
+            .store
+            .xfs()
+            .torn_record_id(scope, segment, offset)
+    }
+
+    fn seal_torn_tail(
+        &self,
+        scope: &StoreScope,
+        segment: &[u8; 16],
+        cut: u64,
+    ) -> Result<bool, PfError> {
+        use nv_stx_cp_014_xfs_store::lane::TornSeal;
+        // a relocation writes, and so does a seal: refused alike once writes are stopped
+        if self.writes_stopped() {
+            return Err(refusal(pf::PF_POOL_READ_ONLY));
+        }
+        let sealed = self
+            .by_allocation(scope)?
+            .store
+            .xfs()
+            .seal_torn_tail(scope, segment, cut)?;
+        Ok(matches!(sealed, TornSeal::Sealed(_)))
+    }
+}
+
 /// One queued write, with the admission it holds until answered.
 struct Job {
     job: WriteJob,
-    reply: oneshot::Sender<WriteDone>,
+    reply: oneshot::Sender<(WriteDone, JobTimes)>,
     _permit: OwnedSemaphorePermit,
+    /// When the job was queued (D36 #110 follow-up: its `drive.queue` span line).
+    queued: Instant,
+}
+
+/// What a worker measured of one job, for the caller's spans (D36 #110 follow-up; measurement only): the time it sat
+/// in the queue, and the time `run` took (the store's write, its lane and its `fdatasync`).
+#[derive(Clone, Copy, Debug, Default)]
+struct JobTimes {
+    queue: Duration,
+    run: Duration,
 }
 
 /// One pool: its store, its queue and its threads.
@@ -299,14 +387,21 @@ impl<P: EncodedStore + PoolIdOf> Drive<P> {
                 job,
                 reply,
                 _permit,
+                queued,
             }) = next
             else {
                 return;
             };
+            let started = Instant::now();
+            let queue = started.saturating_duration_since(queued);
             let done = self.run(job, writes_stopped);
+            let times = JobTimes {
+                queue,
+                run: started.elapsed(),
+            };
             // a caller that went away gets nothing; its records are durable and unreferenced, as a PUT abandoned
             // mid-write leaves them today (reclaimed with its stream, SEAM-04 §3.18)
-            let _ = reply.send(done);
+            let _ = reply.send((done, times));
         }
     }
 
@@ -468,7 +563,12 @@ impl<P: EncodedStore + PoolIdOf> DriveIo for DriveSet<P> {
         if self.writes_stopped() {
             return refused(job, pf::PF_POOL_READ_ONLY);
         }
-        let Ok(permit) = Arc::clone(&d.admit).acquire_owned().await else {
+        // D36 #110 follow-up (measurement only): the wait for the drive's admission, then the job's queue wait and run
+        // as its worker measured them, each a span line of the caller's Dispatch
+        let t = spans::Timer::start();
+        let admitted = Arc::clone(&d.admit).acquire_owned().await;
+        t.end("drive.admit", admitted.is_ok());
+        let Ok(permit) = admitted else {
             return refused(job, pf::PF_POOL_UNAVAILABLE);
         };
         let (reply, answer) = oneshot::channel();
@@ -481,6 +581,7 @@ impl<P: EncodedStore + PoolIdOf> DriveIo for DriveSet<P> {
                         job,
                         reply,
                         _permit: permit,
+                        queued: Instant::now(),
                     })
                     .map_err(|e| e.0.job),
                 None => Err(job),
@@ -489,11 +590,19 @@ impl<P: EncodedStore + PoolIdOf> DriveIo for DriveSet<P> {
         if let Err(job) = sent {
             return refused(job, pf::PF_POOL_UNAVAILABLE);
         }
-        answer.await.unwrap_or_else(|_| WriteDone {
-            // a job dropped unanswered is a bug: never a silent success
-            receipts: Err(refusal(err::ERR_INTERNAL)),
-            payloads: Vec::new(),
-        })
+        match answer.await {
+            Ok((done, times)) => {
+                let ok = done.receipts.is_ok();
+                spans::record_elapsed("drive.queue", times.queue, ok);
+                spans::record_elapsed("drive.run", times.run, ok);
+                done
+            }
+            Err(_) => WriteDone {
+                // a job dropped unanswered is a bug: never a silent success
+                receipts: Err(refusal(err::ERR_INTERNAL)),
+                payloads: Vec::new(),
+            },
+        }
     }
 }
 
@@ -507,7 +616,10 @@ impl<P: EncodedStore + PoolIdOf> EncodedStore for DriveSet<P> {
         if self.writes_stopped() {
             return Err(refusal(pf::PF_POOL_READ_ONLY));
         }
+        // D36 #110 follow-up (measurement only): a write on the caller's own thread (the held last record's)
+        let t = spans::Timer::start();
         let out = d.store.write_records(scope, batch).await;
+        t.end("drive.inline", out.is_ok());
         if let Err(e) = &out {
             self.note(d, e);
         }
@@ -525,7 +637,9 @@ impl<P: EncodedStore + PoolIdOf> EncodedStore for DriveSet<P> {
         if self.writes_stopped() {
             return Err(refusal(pf::PF_POOL_READ_ONLY));
         }
+        let t = spans::Timer::start();
         let out = d.store.write_records_gathered(scope, batch).await;
+        t.end("drive.inline", out.is_ok());
         if let Err(e) = &out {
             self.note(d, e);
         }
@@ -599,6 +713,23 @@ impl<P: EncodedStore + PoolIdOf> EncodedStore for DriveSet<P> {
             return Err(refusal(pf::PF_POOL_READ_ONLY));
         }
         let out = d.store.relocate(scope, plan).await;
+        if let Err(e) = &out {
+            self.note(d, e);
+        }
+        out
+    }
+
+    // S4.12b R1-S: forwarded like a relocation (a repair writes)
+    async fn rewrite_record(
+        &self,
+        scope: &StoreScope,
+        rec: nv_stx_encoded_store::store::RewriteRecord<'_>,
+    ) -> Result<nv_stx_encoded_store::store::RelocatedRecord, PfError> {
+        let d = self.by_allocation(scope)?;
+        if self.writes_stopped() {
+            return Err(refusal(pf::PF_POOL_READ_ONLY));
+        }
+        let out = d.store.rewrite_record(scope, rec).await;
         if let Err(e) = &out {
             self.note(d, e);
         }

@@ -34,7 +34,7 @@ pub struct SupervisionProfile {
     pub core: CoreProfile,
     /// The role, provider, third-party and worker units, templates in their `@.` form.
     pub role_units: Vec<String>,
-    /// The agent's runtime state file (`supervision-state.json`).
+    /// The agent's supervision state file (`supervision-state.json`), in its state directory so it survives a crash.
     pub state_file: String,
     /// The actions recovery tooling must never take, as prose.
     pub forbidden: Vec<String>,
@@ -68,6 +68,10 @@ pub struct ReadinessProbe {
     pub local_socket: String,
     /// The readiness route on it.
     pub route: String,
+    /// The account the supervision tooling probes it as (`root`: the route is node-root only, SEAM-17 OD-MGT-13); the
+    /// agent's test asks the route as this identity, so a probe declared for an account the route refuses fails there
+    /// (S0.8 card row 32 C3, 16 November 2026).
+    pub run_as: String,
 }
 
 /// `core.logs`.

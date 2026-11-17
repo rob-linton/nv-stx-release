@@ -78,6 +78,25 @@ pub(crate) struct DeviceAuthorization {
     pub(crate) slow_downs: u32,
     /// When it was redeemed, Unix milliseconds.
     pub(crate) redeemed_unix_ms: Option<u64>,
+    /// The claim kind the console derived from the create's `prior_binding` (SEAM-23 §3.4.3): true for a
+    /// `reauthorization` of this console's binding, whose `binding_generation` above is then the record's own, never a
+    /// reservation; false for a `console_pairing`. Absent (false) in older records and left out of the JSON while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) reauthorization: bool,
+    /// The create's `recovery` flag (§3.4.3 "Registered to this console, different `MK`" row; absent = false). Left out
+    /// of the JSON while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) recovery: bool,
+    /// The create's `key_epoch` (SEAM-13 `KeyEpoch`, §3.4.2). 0 in a record written before it was kept, and left out of
+    /// the JSON while 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) key_epoch: u64,
+    /// The §3.4.3 row approve decided for a re-authorization: true when it was the "different `MK`" recovery row, which
+    /// approve checked against `console:devices.recover` with both fingerprints shown. Redeem refuses a row that differs
+    /// from it (the record moved in between), so an approval never redeems under a row nobody approved. Left out of
+    /// the JSON while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) approved_as_recovery: bool,
 }
 
 /// One registered device.
@@ -181,6 +200,12 @@ pub(crate) struct RegisteredDevice {
     /// no HELLO reported a role fact, and left out of the JSON while absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) roles_as_of_unix_ms: Option<u64>,
+    /// The `key_epoch` of the `MK` registered here (SEAM-13 `KeyEpoch`), from the create the registration or its last
+    /// recovery re-authorization was redeemed from (SEAM-23 §3.4.3: a recovery needs a strictly greater one). 0 in a
+    /// record written before it was kept, which no recovery re-authorizes (fail closed), and left out of the JSON while
+    /// 0, so those records encode unchanged.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) key_epoch: u64,
 }
 
 /// What became of a desired-state receipt (WP-D1-01 T5).
@@ -315,6 +340,29 @@ pub(crate) struct DevSession {
     /// first workspace, generation 1. Left out of the JSON while `None`, so a session never reset encodes unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) workspace_reset: Option<WorkspaceReset>,
+    /// SEAM-17 §3.18.5 `ssh_recovery` (WP-D1-12 task 1): the one card SSH/OS recovery may reach, its pinned SSH host
+    /// key and account, and the actions allowed. `None` grants no SSH recovery. Left out of the JSON while `None`, so a
+    /// record written before the field existed reads unchanged and a session without it encodes unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ssh_recovery: Option<SshRecoveryScope>,
+}
+
+/// A session's SSH recovery scope (SEAM-17 §3.18.5 `SshRecoveryScope`: card host identity pin, account, allowed
+/// actions). It holds no credential: the tool brings its own key, and the console only pins whom it may reach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SshRecoveryScope {
+    /// The card, `nd_…`, one of the session's cards.
+    pub(crate) card: String,
+    /// The card's SSH host key fingerprint, as `ssh-keygen -l -E sha256` prints it (`SHA256:` and 43 base64).
+    pub(crate) host_key_sha256: String,
+    /// The login account on the card.
+    pub(crate) account: String,
+    /// The card's management-key fingerprint (`nvfp1:…`), copied from its registration when the session is created,
+    /// never from the request: the tool refuses a card whose own supervision state names another (SEAM-19 §3.22).
+    pub(crate) management_key_fingerprint: String,
+    /// The allowed actions: a non-empty set, in the order given.
+    pub(crate) actions: Vec<OsActionKind>,
 }
 
 impl DevSession {
@@ -553,6 +601,30 @@ pub(crate) struct FaultTarget {
     pub(crate) instance: Option<String>,
 }
 
+/// A storage fault's `selector` (S2.13 PR-3; the card's `dev.faults.arm` key 8): the write's namespace and bucket, by
+/// SEAM-02 ID text (never a name: the console holds no name map), and its object key's prefix (1-1024 bytes, as
+/// sent). Required for a `nv-stx-storage` target, refused for any other. `Debug` prints the prefix's length only:
+/// the prefix is tenant object-key data and never reaches a log or an audit record (nv-stx3's SEAM-18 condition).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FaultSelector {
+    /// `ns_…`.
+    pub(crate) namespace_id: String,
+    /// `bk_…`.
+    pub(crate) bucket_id: String,
+    pub(crate) key_prefix: String,
+}
+
+impl core::fmt::Debug for FaultSelector {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FaultSelector")
+            .field("namespace_id", &self.namespace_id)
+            .field("bucket_id", &self.bucket_id)
+            .field("key_prefix_len", &self.key_prefix.len())
+            .finish()
+    }
+}
+
 /// A `probability` trigger: `p` is the exact decimal text as sent, never a float; `seed` a u64 as a decimal string
 /// (as a run's seed).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -620,6 +692,10 @@ pub(crate) struct DevFault {
     pub(crate) trigger: FaultTrigger,
     pub(crate) lifetime: FaultLifetime,
     pub(crate) cleanup: FaultCleanup,
+    /// A storage fault's selector (S2.13 PR-3). Left out of the JSON when absent, so a record without one encodes as
+    /// before and a record written before this key decodes with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) selector: Option<FaultSelector>,
     pub(crate) state: FaultState,
     /// The administrator who created it, `pr_…`.
     pub(crate) requested_by: String,
@@ -1109,6 +1185,12 @@ pub(crate) struct DeploymentJob {
     /// The same for `target_warnings`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) target_warnings_total: u64,
+    /// The PDK development session (`ds_…`) whose `D/deployments` created the job (S2.6, WP-D1-06 task 6), or absent
+    /// for a job created through `S/deployment-jobs` or a profile deployment. Only that session's `D/deployments` list
+    /// and item show the job. Left out of the JSON while absent, so a record written before the field decodes and
+    /// re-encodes to the same bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dev_session: Option<String>,
 }
 
 /// One eligible target a deployment job could not check for role eligibility at create, and why (RE-3).

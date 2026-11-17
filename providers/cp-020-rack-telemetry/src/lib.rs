@@ -13,11 +13,20 @@
 //! (SEAM-12 0x0004), NVTC over TLS 1.3 mTLS into the same baseline, behind an `intake::PeerAdmitter` and fail
 //! closed; `main` does not serve it yet (no `svc` identity exists until S4.17).
 //!
-//! Not in these slices: the SSE listener, snapshot JSON, MD lease, assignment and planner wiring, NVTB and the 30 Hz
-//! channel, management routes (every management dispatch is `ERR_FEATURE_PLANNED`), and nv-stx-lb hosting.
+//! S4.21 adds the first management route: the routed racks snapshot (`provider::mgmt_handle`), `nvstx.racks.snapshot.v1`
+//! of the agent's target chain from the one baseline both sessions share (`provider::SharedState`).
+//!
+//! S4.21 tasks 3-4 add `fast`: the 30 Hz fast sessions (SEAM-18 §3.22): the ticket check against the agent's issuer
+//! key, the rotating endpoint certificate, the routed `POST N/observability/racks/sessions` answer, and (feature
+//! `quic`) the WebTransport listener with hello / hello-ack, close codes and NVTF datagrams from a [`fast::FastSource`].
+//!
+//! Not in these slices: the SSE listener, MD lease, assignment and planner wiring, NVTB intake (so no live fast source:
+//! every fast session says `fast_source: "none"`), the other management routes (`ERR_FEATURE_PLANNED`), and nv-stx-lb
+//! hosting.
 #![forbid(unsafe_code)]
 
 pub mod baseline;
+pub mod fast;
 #[cfg(feature = "baseline")]
 pub mod intake;
 pub mod provider;

@@ -43,7 +43,8 @@ use nv_stx_cp_014_xfs_store::store::{
 };
 use nv_stx_encoded_store::store::{
     EncodedStore, MAX_READ_WINDOW, MAX_VERIFIED_BLOCKS, ReadRequest, RecordWrite, RelocateRecord,
-    RelocationPlan, Representation, SegmentRef, StoreOps, StoreScope, StoredRange, WriteBatch,
+    RelocationPlan, Representation, RewriteRecord, SegmentRef, StoreOps, StoreScope, StoredRange,
+    WriteBatch,
 };
 use nv_stx_errors::{ErrorCode, NvStxError, pf};
 use nv_stx_format::crc32c::crc32c_table;
@@ -1733,7 +1734,7 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             placement_generation: 1,
             committed_at_ns: 1_794_000_000_000_000_000,
             logical_length: 65_536,
-            sha256: [0x15; 32],
+            sha256: Some([0x15; 32]),
             etag: b"\"etag\"".to_vec(),
             key: b"obj-1".to_vec(),
             content_type: b"text/plain".to_vec(),
@@ -1753,7 +1754,33 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             earlier: Vec::new(),
             chain: None,
         };
-        let mtlvs = [profile_context(), object_meta_tlv(meta.encode().unwrap())];
+        // the codec writes v9 only (q143 = B), so the v1 bytes a pre-E3 writer left on pools are built by hand from the
+        // layout table (as the CHUNK_LINK v1 precedent): v9's v1-shaped fixed part with `version` 1, then its variable
+        // parts, without v2's audit IDs, `tag_count` (0) and v9's `sections` byte (whole SHA only)
+        let v1 = {
+            use nv_stx_format::object_meta::{FIXED, FIXED_V1, MetaAudit};
+            let v9 = ObjectMetaV1 {
+                audit: Some(MetaAudit {
+                    request_id: [0x17; 16],
+                    audit_event_id: [0x18; 16],
+                }),
+                ..meta.clone()
+            }
+            .encode()
+            .unwrap();
+            assert_eq!(v9[8..10], 9u16.to_le_bytes());
+            assert_eq!(
+                v9[FIXED - 2..=FIXED],
+                [0, 0, 0b10],
+                "no tags, whole SHA only"
+            );
+            let mut v = v9[..FIXED_V1].to_vec();
+            v[8..10].copy_from_slice(&1u16.to_le_bytes());
+            v.extend_from_slice(&v9[FIXED + 1..]);
+            assert_eq!(ObjectMetaV1::decode(&v).unwrap(), meta, "a v1 value");
+            v
+        };
+        let mtlvs = [profile_context(), object_meta_tlv(v1)];
         let commit = block_on(st.write_records(
             &sc,
             batch(&[record(1, OWNER.security_domain_id, &[], &mtlvs)]),
@@ -1911,7 +1938,7 @@ mod recycling {
             placement_generation: 1,
             committed_at_ns: 1_794_000_000_000_000_000,
             logical_length: 1,
-            sha256: [0x15; 32],
+            sha256: Some([0x15; 32]),
             etag: b"\"etag\"".to_vec(),
             key: key.to_vec(),
             content_type: b"text/plain".to_vec(),
@@ -1920,7 +1947,11 @@ mod recycling {
             tags: Vec::new(),
             records: Vec::new(),
             carrier_is_object: true,
-            audit: None,
+            // the codec writes v9 only (q143 = B), which carries the audit fields
+            audit: Some(nv_stx_format::object_meta::MetaAudit {
+                request_id: [0x17; 16],
+                audit_event_id: [0x18; 16],
+            }),
             part: None,
             complete: None,
             earlier: Vec::new(),
@@ -2439,6 +2470,116 @@ mod recycling {
         let n = write(&st, 2, d, &pattern(2, 9_000), &tlvs(b"b"));
         assert!(!header_of(&pool, &n.locator.segment_id).is_recycled());
     }
+
+    /// S4.12b R1c (XO MAJOR, 16 November 2026; SEAM-04 INV-PF-18, INV-PF-20). One record stored as two copies, each in a
+    /// RECYCLED segment of its own pool, so each prefix carries its own segment's SEGMENT_BINDING. Copy 1 loses one
+    /// payload byte (its prefix still verifies). The repair rewrites it from copy 2's header as read, whose TLVs differ
+    /// from copy 1's only in SEGMENT_BINDING (physical: per segment, set by the store, never in the AAD).
+    /// - DENY: copy 2's TLVs with any other tag's value changed are still `PF_OWNERSHIP_MISMATCH`; nothing written.
+    /// - ALLOW: rewritten under the same ID; it reads back exact, and its prefix carries its own segment's binding (or
+    ///   none), never copy 2's.
+    #[test]
+    fn a_repair_from_a_copy_in_another_recycled_segment_ignores_only_segment_binding() {
+        fn rewrite<'a>(
+            r: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+            payload: &'a [u8],
+            tlvs: &'a [Tlv],
+        ) -> RewriteRecord<'a> {
+            RewriteRecord {
+                record_id: r.record_id,
+                kind: RecordKind::DataChunk,
+                security_domain: r.security_domain,
+                representation: raw_rep(),
+                logical_length: payload.len() as u64,
+                payload,
+                tlvs,
+                staging_lease: StagingLeaseId::from_bytes(STAGING).unwrap(),
+                replaces: r.locator,
+                expected_payload_crc32c: crc32c_table(0, payload),
+                media: MediaClass::Nvme,
+            }
+        }
+        let binding_of = |h: &RecordHeaderV1| {
+            h.tlvs
+                .iter()
+                .find(|x| x.typ == TLV_SEGMENT_BINDING)
+                .map(|x| x.value.clone())
+        };
+        let d = OWNER.security_domain_id;
+        let payload = pattern(81, 30_000);
+        let t = tlvs(b"copied");
+        // each pool: `rounds` dead segments reclaimed onto the free list in turn, then the record (ID 9) written into
+        // that file (the test's segment IDs count up, so different rounds give the two copies different IDs)
+        let in_recycled = |pool: &Pool, rounds: u64| {
+            let st = recycling(pool);
+            for i in 0..rounds {
+                let f = write(&st, i + 1, d, &pattern(80, 65_536), &t);
+                reclaim(&st, SegmentRef::of(&f), &[i + 1]).unwrap();
+            }
+            let r = write(&st, 9, d, &payload, &t);
+            assert!(
+                header_of(pool, &r.locator.segment_id).is_recycled(),
+                "harness: the copy is in a recycled segment"
+            );
+            (st, r)
+        };
+        let (p1, p2) = (
+            pool_with(AllocationState::Active),
+            pool_with(AllocationState::Active),
+        );
+        let (st1, lost) = in_recycled(&p1, 1);
+        let (st2, good) = in_recycled(&p2, 2);
+        assert_ne!(lost.locator.segment_id, good.locator.segment_id);
+        let sc = scope(&OWNER, rw());
+        let header = |st: &XfsStore, r: &nv_stx_encoded_store::receipt::DurabilityReceipt| {
+            let mut buf = vec![0u8; r.stored_length as usize];
+            let req = ReadRequest {
+                record_id: r.record_id,
+                security_domain: r.security_domain,
+                locator: r.locator,
+                range: None,
+            };
+            block_on(st.read_record(&sc, req, &mut buf)).unwrap().header
+        };
+        // copy 2's header as the repair reads it: the PUT's TLVs plus its own segment's binding
+        let src = header(&st2, &good);
+        assert_eq!(binding_of(&src), Some(good.locator.segment_id.to_vec()));
+        assert_eq!(
+            binding_of(&header(&st1, &lost)),
+            Some(lost.locator.segment_id.to_vec())
+        );
+        flip_payload(&p1, &lost, 11);
+        let mv = scope(&OWNER, rw().union(StoreOps::RELOCATE));
+        let n = segments(&p1);
+
+        // DENY: another tag than SEGMENT_BINDING differs (one PROFILE_CONTEXT byte): still an ownership mismatch
+        let mut other = src.tlvs.clone();
+        let x = other
+            .iter_mut()
+            .find(|x| x.typ != TLV_SEGMENT_BINDING && !x.value.is_empty())
+            .expect("harness: a non-binding TLV");
+        x.value[0] ^= 1;
+        let e = block_on(st1.rewrite_record(&mv, rewrite(&lost, &payload, &other))).unwrap_err();
+        assert_eq!(code(&e), pf::PF_OWNERSHIP_MISMATCH);
+        assert_eq!(segments(&p1), n, "DENY: nothing written");
+
+        // ALLOW: only the binding differs
+        let fixed = block_on(st1.rewrite_record(&mv, rewrite(&lost, &payload, &src.tlvs)))
+            .unwrap_or_else(|e| panic!("ALLOW refused: {:?}", code(&e)));
+        assert_eq!(fixed.copy.record_id, lost.record_id);
+        assert_ne!(fixed.copy.locator.segment_id, lost.locator.segment_id);
+        assert_eq!(read_all(&st1, &sc, &fixed.copy), payload);
+        let b = binding_of(&header(&st1, &fixed.copy));
+        assert_ne!(
+            b,
+            Some(good.locator.segment_id.to_vec()),
+            "never the source's binding"
+        );
+        assert!(
+            b.is_none() || b == Some(fixed.copy.locator.segment_id.to_vec()),
+            "its own segment's binding or none: {b:?}"
+        );
+    }
 }
 
 /// S6.29 (XO-approved design): the data-file read modes and write `DONTNEED` (`nv_stx_cp_014_xfs_store::data_io`).
@@ -2459,12 +2600,55 @@ mod data_io_modes {
             write_direct: false,
             zero_ahead: true,
             read_advice: ReadAdvice::None,
+            random_below_bytes: 0,
         }
     }
 
-    /// q121 `data_read_advice`: `sequential` advises each segment reader once at open in `buffered` and `dontneed`
-    /// (whole, ranged and sealed reads alike), never in `direct`; `none` never advises. Every read stays byte-exact.
-    /// The oracle of each count is the number of reads the test made (one reader per read).
+    /// S6.18 L2 `data_random_below_bytes`: with the gate at 1 MiB and the pool's advice `sequential`, the reader of a
+    /// 3000-byte record is advised `RANDOM` and the reader of a record over 1 MiB keeps `SEQUENTIAL`, in `buffered`
+    /// and `dontneed`; every read stays byte-exact. The oracle is the record each read named (its size is the test's).
+    #[test]
+    fn s618_small_records_are_read_random_and_large_ones_keep_the_pool_advice() {
+        for mode in [ReadMode::Buffered, ReadMode::DontNeed] {
+            let pool = pool_with(AllocationState::Active);
+            let st = store_io(
+                &pool,
+                ALIGN,
+                DataIo {
+                    read_advice: ReadAdvice::Sequential,
+                    random_below_bytes: 1 << 20,
+                    ..io(mode, false)
+                },
+            );
+            let sc = scope(&OWNER, rw());
+            let d = OWNER.security_domain_id;
+            let small = pattern(1, 3000);
+            let big = pattern(2, (1 << 20) + 77);
+            let rs = block_on(st.write_records(
+                &sc,
+                batch(&[
+                    record(1, d, &small, &[profile_context()]),
+                    record(2, d, &big, &[profile_context()]),
+                ]),
+            ))
+            .unwrap();
+            assert_eq!(read_all(&st, &sc, &rs[0]), small, "{mode:?}");
+            let s = st.data_io_stats();
+            let got = (s.random_readers, s.sequential_readers);
+            assert_eq!(got, (1, 0), "{mode:?}: {s:?}");
+            assert_eq!(read_all(&st, &sc, &rs[1]), big, "{mode:?}");
+            // a ranged read of the large record is still the large record's reader
+            check_range(&st, &sc, &rs[1], &big, 12_345, 100_000);
+            let s = st.data_io_stats();
+            let got = (s.random_readers, s.sequential_readers);
+            assert_eq!(got, (1, 2), "{mode:?}: {s:?}");
+            assert_eq!(s.fadvise_errors, 0, "{mode:?}: {s:?}");
+        }
+    }
+
+    /// q121 `data_read_advice`: `sequential` (and S6.18 L2's `random`) advises each segment reader once at open in
+    /// `buffered` and `dontneed` (whole, ranged and sealed reads alike), never in `direct`; `none` never advises. Every
+    /// read stays byte-exact. The oracle of each count is the number of reads the test made (one reader per read).
     #[test]
     fn q121_sequential_advice_advises_every_page_cache_reader_once_and_none_never() {
         for advice in ReadAdvice::ALL {
@@ -2495,11 +2679,18 @@ mod data_io_modes {
                 check_range(&st, &sc, &rs[1], &big, 12_345, 100_000);
                 sealed(&st, &sc, &rs[1], &big);
                 let s = st.data_io_stats();
-                let want = match (advice, mode) {
-                    (ReadAdvice::Sequential, ReadMode::Buffered | ReadMode::DontNeed) => 4,
-                    _ => 0,
-                };
-                assert_eq!(s.sequential_readers, want, "{advice:?} {mode:?}: {s:?}");
+                let page_cache = matches!(mode, ReadMode::Buffered | ReadMode::DontNeed);
+                let want = |a| if advice == a && page_cache { 4 } else { 0 };
+                assert_eq!(
+                    s.sequential_readers,
+                    want(ReadAdvice::Sequential),
+                    "{advice:?} {mode:?}: {s:?}"
+                );
+                assert_eq!(
+                    s.random_readers,
+                    want(ReadAdvice::Random),
+                    "{advice:?} {mode:?}: {s:?}"
+                );
                 assert_eq!(s.fadvise_errors, 0, "{advice:?} {mode:?}: {s:?}");
             }
         }
@@ -2872,6 +3063,7 @@ mod data_io_modes {
                 write_direct,
                 zero_ahead: true,
                 read_advice: ReadAdvice::None,
+                random_below_bytes: 0,
             }
         }
 
@@ -3680,4 +3872,395 @@ fn s43_an_idle_lane_seals_and_a_damaged_seal_is_never_clean() {
         .unwrap(),
         nv_stx_cp_014_xfs_store::lane::SealedTail::Unsupported(_)
     ));
+}
+
+/// S4.12b C0 (SEAM-04 §3.12; the SEAM-04 owner's format-advance ruling, 15 November 2026): every CP-014 path that
+/// decodes a record reads a kind-3 parity record with its `EC_FRAGMENT` and `EC_ESCROW` beside a kind-1 one.
+#[cfg(feature = "ec-provisional")]
+mod s412b_c0_kind3 {
+    use super::*;
+    use nv_stx_format::ec_fragment::{EcFragment, EscrowEntry, encode_escrow};
+    use nv_stx_format::record::{
+        TLV_AEAD_PARAMS, TLV_CRITICAL, TLV_EC_ESCROW, TLV_EC_FRAGMENT, TLV_IN_AAD, TLV_KEY_CONTEXT,
+        TLV_PROFILE_CONTEXT, TLV_WRAPPED_DEK,
+    };
+    use nv_stx_format::stripe::{
+        CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
+    };
+
+    const FRAG: usize = 16_384;
+
+    /// A parity record's TLVs: its PROFILE_CONTEXT, fragment 4 of a 4+2 stripe, and the escrow of four sealed members.
+    fn parity_tlvs(index: u8) -> Vec<Tlv> {
+        let t = |typ, flags, value| Tlv { typ, flags, value };
+        let members: Vec<EscrowEntry> = (1..=4u8)
+            .map(|tag| {
+                // §3.9 shapes: PROFILE_CONTEXT trust_class 1, reserved zero; AEAD_PARAMS reserved zero
+                let mut pc = vec![tag; 40];
+                pc[24..32].copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+                let mut aead = vec![tag; 32];
+                aead[28..].fill(0);
+                EscrowEntry {
+                    record_id: [tag; 16],
+                    encryption_code: 0x0202,
+                    encryption_version: 1,
+                    tlvs: vec![
+                        t(TLV_PROFILE_CONTEXT, TLV_CRITICAL | TLV_IN_AAD, pc),
+                        t(TLV_KEY_CONTEXT, TLV_CRITICAL | TLV_IN_AAD, vec![tag; 40]),
+                        t(TLV_AEAD_PARAMS, TLV_CRITICAL, aead),
+                        t(TLV_WRAPPED_DEK, TLV_CRITICAL, vec![tag; 76]),
+                    ],
+                }
+            })
+            .collect();
+        let frag = EcFragment {
+            stripe_id: [0x5A; 16],
+            coding_scheme: CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
+            coding_matrix_version: CODING_MATRIX_VERSION_1,
+            k: 4,
+            m: 2,
+            fragment_index: index,
+            stripe_data_length: (4 * FRAG - 100) as u64,
+            fragment_length: FRAG as u64,
+            stripe_generation: 1,
+            topology_generation: 1,
+        };
+        vec![
+            profile_context(),
+            t(TLV_EC_FRAGMENT, TLV_CRITICAL, frag.encode().unwrap()),
+            t(
+                TLV_EC_ESCROW,
+                TLV_CRITICAL,
+                encode_escrow(&members).unwrap(),
+            ),
+        ]
+    }
+
+    fn header_of(
+        st: &XfsStore,
+        sc: &StoreScope,
+        r: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+    ) -> nv_stx_format::record::RecordHeaderV1 {
+        let mut buf = vec![0u8; r.stored_length as usize];
+        let req = ReadRequest {
+            record_id: r.record_id,
+            security_domain: r.security_domain,
+            locator: r.locator,
+            range: None,
+        };
+        block_on(st.read_record(sc, req, &mut buf)).unwrap().header
+    }
+
+    /// ALLOW, in one segment holding a data record and a parity record (the oracle for seal and scan is the format
+    /// crate reading the file, `sealed_records`): the parity reads back as kind 3 with its TLVs byte for byte; the
+    /// reclaim scan reads both the sealed segment and the open one clean; crash replay reads them with no damage; the
+    /// seal index names it and `verify_seal` accepts the seal; relocation copies it to a new segment as kind 3 with its
+    /// escrow unchanged (physical fields only, INV-PF-19).
+    #[test]
+    fn a_kind_3_parity_record_is_written_read_scanned_sealed_and_relocated() {
+        let pool = pool_with(AllocationState::Active);
+        // a 16 KiB record spans 20 KiB at a 4 KiB alignment: the header block and two records fill the segment
+        let st = store_target(&pool, 4096 + 2 * 20_480);
+        let sc = scope(&OWNER, rw());
+        let pc = [profile_context()];
+        let (data, p4, p5) = (pattern(61, FRAG), pattern(62, FRAG), pattern(63, FRAG));
+        let (t4, t5) = (parity_tlvs(4), parity_tlvs(5));
+        fn parity(w: RecordWrite<'_>) -> RecordWrite<'_> {
+            RecordWrite {
+                kind: RecordKind::EcFragment,
+                ..w
+            }
+        }
+        let mut rs = Vec::new();
+        for w in [
+            record(610, OWNER.security_domain_id, &data, &pc),
+            parity(record(611, OWNER.security_domain_id, &p4, &t4)),
+            parity(record(612, OWNER.security_domain_id, &p5, &t5)),
+        ] {
+            rs.push(
+                block_on(st.write_records(&sc, batch(&[w])))
+                    .unwrap()
+                    .remove(0),
+            );
+        }
+        let full = rs[0].locator.segment_id;
+        assert_eq!(rs[1].locator.segment_id, full);
+        let open = rs[2].locator.segment_id;
+        assert_ne!(open, full, "the second parity record rolled over");
+
+        // read back: kind 3, every TLV byte for byte, the payload
+        let h = header_of(&st, &sc, &rs[1]);
+        assert_eq!(h.kind, RecordKind::EcFragment);
+        assert_eq!(h.required_features, nv_stx_format::record::REQ_EC_FRAGMENT);
+        assert_eq!(h.tlvs, t4);
+        assert_eq!(read_all(&st, &sc, &rs[1]), p4);
+        assert_eq!(read_all(&st, &sc, &rs[0]), data);
+
+        // the open segment: the reclaim scan and crash replay read the parity record
+        let scan_of = |seg: &[u8; 16]| {
+            nv_stx_cp_014_xfs_store::lane::scan_segment(
+                pool.fd(),
+                &OWNER.allocation_id,
+                seg,
+                &RawCodes,
+            )
+            .unwrap()
+        };
+        let s = scan_of(&open);
+        assert!(s.clean);
+        assert_eq!(s.records.len(), 1);
+        #[cfg(feature = "object-meta")]
+        for (seg, n) in [(&full, 2), (&open, 1)] {
+            let r = nv_stx_cp_014_xfs_store::lane::scan_segment_for_replay(
+                pool.fd(),
+                &OWNER.allocation_id,
+                seg,
+                &RawCodes,
+            )
+            .unwrap();
+            assert_eq!(r.records, n);
+            assert!(r.damaged.is_empty() && r.quarantined.is_empty());
+        }
+
+        // seal: the index names the data and the parity record, and verify_seal accepts it
+        assert_eq!(st.seal_lanes_blocking(SEAL_IDLE).unwrap(), 1);
+        assert_eq!(
+            sealed_records(&pool, &full),
+            vec![*rs[0].record_id.as_bytes(), *rs[1].record_id.as_bytes()]
+        );
+        let s = scan_of(&full);
+        assert!(
+            s.clean,
+            "a sealed segment with a kind-3 record ends cleanly"
+        );
+        assert_eq!(s.records.len(), 2);
+
+        // relocation: a new segment, kind 3, the escrow carried verbatim
+        let mv = scope(&OWNER, rw().union(StoreOps::RELOCATE));
+        let plan = RelocationPlan {
+            source: SegmentRef::of(&rs[1]),
+            records: vec![RelocateRecord {
+                record_id: rs[1].record_id,
+                security_domain: rs[1].security_domain,
+                locator: rs[1].locator,
+            }],
+            media: MediaClass::Nvme,
+        };
+        let moved = block_on(st.relocate(&mv, &plan)).unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_ne!(moved[0].copy.locator.segment_id, full);
+        let copied = header_of(&st, &sc, &moved[0].copy);
+        assert_eq!(
+            (copied.kind, copied.tlvs),
+            (RecordKind::EcFragment, t4.to_vec())
+        );
+        assert_eq!(read_all(&st, &sc, &moved[0].copy), p4);
+    }
+}
+
+/// CT-PF-19 (S4.4 slice 2, WP-D3-04 task 1): three records in one sealed segment, then one byte flipped inside check
+/// block 1 of record 2. Oracles: the test's own flip offsets and record IDs, and the range and whole reads.
+/// - PRESERVE: the clean sealed segment verifies whole (3 records, seal ok, nothing corrupt); a range read outside
+///   the flipped block still returns the written bytes; an open segment is reported unsealed with nothing read past
+///   its header.
+/// - DENY: the scrub reports exactly record 2 (its ID, offset and `PF_CHECKSUM_MISMATCH`) and verifies the other two;
+///   a range read inside the block and the whole read fail; a flipped seal index byte gives `seal_ok` false; a scope
+///   without READ and a scope of another namespace are refused.
+#[cfg(feature = "object-meta")]
+#[test]
+fn ct_pf_19_scrub_reports_exactly_the_corrupt_record_of_a_sealed_segment() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let ps: Vec<Vec<u8>> = (0..3).map(|i| pattern(90 + i, 3 * 4096 + 100)).collect();
+    let recs: Vec<RecordWrite<'_>> = (0..3)
+        .map(|i| record(900 + i as u64, OWNER.security_domain_id, &ps[i], &tlvs))
+        .collect();
+    let rs = block_on(st.write_records(&sc, batch(&recs))).unwrap();
+    let seg = rs[0].locator.segment_id;
+    assert!(rs.iter().all(|r| r.locator.segment_id == seg));
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert!(
+        !v.sealed && v.corrupt.is_empty() && v.records_ok == 0,
+        "open: {v:?}"
+    );
+    assert_eq!(v.bytes_read, 4096, "an open segment: its header only");
+    assert_eq!(
+        st.seal_lanes_blocking(std::time::Duration::ZERO).unwrap(),
+        1
+    );
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert!(v.sealed && v.seal_ok, "{v:?}");
+    assert_eq!((v.records_ok, v.corrupt.len()), (3, 0), "clean: {v:?}");
+    let seg_len = std::fs::metadata(pool.file(&segment_path(&OWNER.allocation_id, &seg)))
+        .unwrap()
+        .len();
+    assert!(v.bytes_read <= seg_len && v.bytes_read > 3 * 3 * 4096);
+
+    flip_payload(&pool, &rs[1], 4096 + 5);
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert_eq!(
+        v.corrupt,
+        vec![nv_stx_cp_014_xfs_store::lane::CorruptRecord {
+            record_id: Some(*rs[1].record_id.as_bytes()),
+            offset: rs[1].locator.offset,
+            code: pf::PF_CHECKSUM_MISMATCH,
+        }]
+    );
+    assert_eq!(v.records_ok, 2);
+    assert!(v.seal_ok);
+    let mut buf = vec![0u8; ps[1].len()];
+    let rec = block_on(st.read_record(&sc, range_req(&rs[1], 0, 100), &mut buf)).unwrap();
+    assert_eq!(&rec.payload[..100], &ps[1][..100], "outside the block");
+    let rec = block_on(st.read_record(&sc, range_req(&rs[1], 2 * 4096, 100), &mut buf)).unwrap();
+    assert_eq!(&rec.payload[..100], &ps[1][2 * 4096..2 * 4096 + 100]);
+    for req in [range_req(&rs[1], 4096, 10), whole_req(&rs[1])] {
+        let e = block_on(st.read_record(&sc, req, &mut buf)).unwrap_err();
+        assert_eq!(e.code(), pf::PF_CHECKSUM_MISMATCH, "inside the block");
+    }
+    flip_payload(&pool, &rs[1], 4096 + 5);
+
+    // a flipped byte of the seal index record's payload
+    let path = pool.file(&segment_path(&OWNER.allocation_id, &seg));
+    let mut bytes = std::fs::read(&path).unwrap();
+    let len = bytes.len();
+    let b = nv_stx_format::segment::decode_seal_block(&bytes[len - 4096..]).unwrap();
+    let at = b.seal_index_offset as usize;
+    let d = decode_record_prefix(&bytes[at..], &RawCodes, DecodeOptions::default()).unwrap();
+    bytes[at + d.prefix_len + 3] ^= 0x01;
+    std::fs::write(&path, &bytes).unwrap();
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert!(v.sealed && !v.seal_ok, "{v:?}");
+    assert_eq!(v.records_ok, 3);
+    assert_eq!(v.corrupt.len(), 1);
+    assert_eq!(v.corrupt[0].record_id, None);
+
+    for bad in [
+        scope(&OWNER, StoreOps::WRITE),
+        StoreScope {
+            namespace: NamespaceId::from_bytes([0x3E; 16]).unwrap(),
+            ..scope(&OWNER, rw())
+        },
+    ] {
+        assert!(st.verify_segment_blocking(&bad, &seg).is_err());
+    }
+}
+
+/// S4.12b R1-S (SEAM-04 owner ruling of 16 November 2026; §3.18, INV-PF-09, INV-PF-11, INV-PF-20). `rewrite_record`
+/// writes a repair's rebuilt copy of one record under the same ID, only when the replaced copy is lost. The pool's
+/// segment files are the oracle for "nothing written".
+/// - DENY: a healthy copy is `PF_REPAIR_NOT_NEEDED`; a scope without RELOCATE, or a locator of another allocation, is
+///   `PF_OWNERSHIP_MISMATCH`; a payload whose CRC is not the expected one is `PF_CHECKSUM_MISMATCH`; with the prefix
+///   intact and only the payload flipped, another representation, kind or TLV set is `PF_OWNERSHIP_MISMATCH` (owner
+///   ruling M2). Nothing written.
+/// - ALLOW: one payload byte flipped on disk, or the whole segment file removed: the record is rewritten with the same
+///   ID, kind, staging lease and TLVs into a new segment, and reads back as the rebuilt bytes.
+#[test]
+fn rewrite_record_repairs_only_a_lost_copy_keeping_its_identity() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let mv = scope(&OWNER, rw().union(StoreOps::RELOCATE));
+    let tlvs = [profile_context()];
+    let (a, b) = (pattern(61, 70_000), pattern(62, 9_000));
+    let w = [
+        record(1, OWNER.security_domain_id, &a, &tlvs),
+        record(2, OWNER.security_domain_id, &b, &tlvs),
+    ];
+    let receipts = block_on(st.write_records(&sc, batch(&w))).unwrap();
+    assert_eq!(segments(&pool), 1);
+    fn rewrite<'a>(
+        r: &RecordWrite<'a>,
+        from: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+    ) -> RewriteRecord<'a> {
+        RewriteRecord {
+            record_id: r.record_id,
+            kind: r.kind,
+            security_domain: r.security_domain,
+            representation: r.representation,
+            logical_length: r.logical_length,
+            payload: r.payload,
+            tlvs: r.tlvs,
+            staging_lease: r.staging_lease,
+            replaces: from.locator,
+            expected_payload_crc32c: crc32c_table(0, r.payload),
+            media: MediaClass::Nvme,
+        }
+    }
+    let header = |r: &nv_stx_encoded_store::receipt::DurabilityReceipt| {
+        let mut buf = vec![0u8; r.stored_length as usize];
+        let req = ReadRequest {
+            record_id: r.record_id,
+            security_domain: r.security_domain,
+            locator: r.locator,
+            range: None,
+        };
+        block_on(st.read_record(&sc, req, &mut buf)).unwrap().header
+    };
+    let before = header(&receipts[0]);
+
+    let refused = |scope: &StoreScope, rec: RewriteRecord<'_>, want| {
+        let e = block_on(st.rewrite_record(scope, rec)).unwrap_err();
+        assert_eq!(code(&e), want);
+        assert_eq!(segments(&pool), 1, "nothing written");
+    };
+    // healthy: nothing to repair
+    refused(&mv, rewrite(&w[0], &receipts[0]), pf::PF_REPAIR_NOT_NEEDED);
+    flip_payload(&pool, &receipts[0], 11);
+    refused(&sc, rewrite(&w[0], &receipts[0]), pf::PF_OWNERSHIP_MISMATCH);
+    let mut elsewhere = rewrite(&w[0], &receipts[0]);
+    elsewhere.replaces.allocation_id = [0x5E; 16];
+    refused(&mv, elsewhere, pf::PF_OWNERSHIP_MISMATCH);
+    let mut wrong = rewrite(&w[0], &receipts[0]);
+    wrong.expected_payload_crc32c ^= 1;
+    refused(&mv, wrong, pf::PF_CHECKSUM_MISMATCH);
+    // the prefix still verifies (only the payload is flipped): another representation, kind or TLV set is refused
+    let mut other_repr = rewrite(&w[0], &receipts[0]);
+    other_repr.representation.representation_version += 1;
+    refused(&mv, other_repr, pf::PF_OWNERSHIP_MISMATCH);
+    let mut other_kind = rewrite(&w[0], &receipts[0]);
+    other_kind.kind = RecordKind::EcFragment;
+    refused(&mv, other_kind, pf::PF_OWNERSHIP_MISMATCH);
+    let mut other_tlvs = rewrite(&w[0], &receipts[0]);
+    other_tlvs.tlvs = &[];
+    refused(&mv, other_tlvs, pf::PF_OWNERSHIP_MISMATCH);
+    // the record that still verifies is never rewritten, even beside a corrupt one
+    refused(&mv, rewrite(&w[1], &receipts[1]), pf::PF_REPAIR_NOT_NEEDED);
+
+    // a flipped byte: rewritten under the same ID into a new segment
+    let fixed = block_on(st.rewrite_record(&mv, rewrite(&w[0], &receipts[0]))).unwrap();
+    assert_eq!(segments(&pool), 2, "the copy is in a new segment");
+    assert_eq!(fixed.record_id, receipts[0].record_id);
+    assert_eq!(fixed.from, receipts[0].locator);
+    assert_eq!(fixed.copy.record_id, receipts[0].record_id);
+    assert_ne!(
+        fixed.copy.locator.segment_id,
+        receipts[0].locator.segment_id
+    );
+    assert_eq!(fixed.copy.representation, receipts[0].representation);
+    assert_eq!(fixed.copy.logical_length, receipts[0].logical_length);
+    assert_eq!(fixed.copy.payload_crc32c, receipts[0].payload_crc32c);
+    assert_eq!(read_all(&st, &sc, &fixed.copy), a);
+    let after = header(&fixed.copy);
+    assert_eq!(
+        (before.kind, before.staging_lease_id, before.tlvs.clone()),
+        (after.kind, after.staging_lease_id, after.tlvs.clone()),
+        "only physical fields change"
+    );
+    // the repaired copy is healthy now: a second repair is refused
+    let again = block_on(st.rewrite_record(&mv, rewrite(&w[0], &fixed.copy))).unwrap_err();
+    assert_eq!(code(&again), pf::PF_REPAIR_NOT_NEEDED);
+
+    // a removed segment: the record in it is rewritten too
+    std::fs::remove_file(pool.file(&segment_path(
+        &OWNER.allocation_id,
+        &receipts[1].locator.segment_id,
+    )))
+    .unwrap();
+    assert_eq!(segments(&pool), 1);
+    let lost = block_on(st.rewrite_record(&mv, rewrite(&w[1], &receipts[1]))).unwrap();
+    assert_eq!(lost.copy.record_id, receipts[1].record_id);
+    assert_ne!(lost.copy.locator.segment_id, receipts[1].locator.segment_id);
+    assert_eq!(read_all(&st, &sc, &lost.copy), b);
 }

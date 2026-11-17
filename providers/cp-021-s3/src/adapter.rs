@@ -560,7 +560,9 @@ pub(crate) fn starts_with_ci(name: &[u8], prefix: &[u8]) -> bool {
 }
 
 /// The OD-MD-33 interim (plan-c2 D7): the headers a PUT may not store yet, and a `Content-Encoding` that still names a
-/// coding once `aws-chunked` is removed.
+/// coding once `aws-chunked` is removed. Callers carve out what they validate without storing: a trailer's
+/// `x-amz-sdk-checksum-algorithm` ([`names_the_trailer`]) and, on a whole single-shot PutObject only, a signed
+/// `x-amz-checksum-sha256` with an `x-amz-sdk-checksum-algorithm: SHA256` beside it ([`put_checksum_sha256`], q143).
 fn od_md_33_refused(name: &[u8], value: &[u8]) -> bool {
     let unstored: [&[u8]; 5] = [
         b"x-amz-sdk-checksum-algorithm",
@@ -616,6 +618,56 @@ fn names_the_trailer(name: &[u8], value: &[u8], trailer: Option<checksum::Algori
             .is_some_and(|t| checksum::Algorithm::from_sdk_name(value.trim_ascii()) == Some(t))
 }
 
+/// The one `x-amz-checksum-*` request header a PutObject serves (q143): validated against the body and not stored
+/// (SEAM-03 OD-MD-33 (a)).
+const CHECKSUM_SHA256: &[u8] = b"x-amz-checksum-sha256";
+
+/// Whether a request carries `x-amz-checksum-sha256`, in any header-name case.
+fn has_checksum_sha256(req: &ParsedRequest<'_>) -> bool {
+    req.headers()
+        .iter()
+        .any(|&(n, _)| n.eq_ignore_ascii_case(CHECKSUM_SHA256))
+}
+
+/// The SHA-256 a whole PutObject's `x-amz-checksum-sha256` header names over its single-shot body (q143), `None` when
+/// it sends none. The body validator compares it with the SHA-256 it computes for the permit before the permit; it is
+/// validated and never stored (SEAM-03 OD-MD-33 (a)). Only a whole PutObject with a single-shot body calls this
+/// (`put_args_with`, and `validator` for a PutObject): every other operation and the aws-chunked header form refuse
+/// the header `501` first.
+///
+/// # Errors
+/// `S3_HEADER_UNSUPPORTED` (`501`) for the header on an aws-chunked request (the form is not served there, SEAM-07
+/// INV-S3-22); SigV4 `SignedHeaderMissing` (`403 SignatureDoesNotMatch`) for a header outside SignedHeaders;
+/// `S3_DIGEST_MALFORMED` (`400 InvalidDigest`) for a value that is not standard base64 of exactly 32 bytes, or for the
+/// header sent twice.
+fn put_checksum_sha256(
+    req: &ParsedRequest<'_>,
+    payload: PayloadMode,
+) -> Result<Option<[u8; 32]>, S3Error> {
+    if !has_checksum_sha256(req) {
+        return Ok(None);
+    }
+    if matches!(payload, PayloadMode::Streaming { .. }) {
+        return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+    }
+    // SEAM-07 INV-S3-02: the checksum decides whether the body is accepted, so it counts only when the signature covers
+    // it: one outside SignedHeaders is refused before any body byte (SigV4 `SignedHeaderMissing`, 403), never read
+    // from a header a proxy could have added. Signed, it is in the forwarded evidence, which keeps the permit digest
+    // SHA-256 (Rule (SEAM-08 §3.14 rule 14, bit 18): `crc32c_digest_eligible`)
+    let auth = parse_authorization(&raw(req)).map_err(sig)?;
+    if !auth.is_signed(CHECKSUM_SHA256) {
+        return Err(sig(SigV4Error::SignedHeaderMissing));
+    }
+    let malformed = || fail(codes::S3_DIGEST_MALFORMED);
+    let value = single(req.headers(), CHECKSUM_SHA256)
+        .map_err(|()| malformed())?
+        .ok_or_else(|| fail(err::ERR_INTERNAL))?;
+    let raw = checksum::decode_base64(value).ok_or_else(malformed)?;
+    <[u8; 32]>::try_from(raw.as_slice())
+        .map(Some)
+        .map_err(|_| malformed())
+}
+
 /// The §3.10 headers refused on any operation in this version: server-side encryption (`501` until FF-023, no false
 /// SSE claim), grants (`501`, OD-S3-08), and the expected-owner checks, which need the bucket owner that P5-3d-2
 /// supplies (`501` until then; never ignored, since a mismatch must be `403`).
@@ -660,8 +712,9 @@ fn cuobject(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"x-amz-rdma-token") || name.eq_ignore_ascii_case(b"x-amz-rdma-reply")
 }
 
-/// Conditional headers: `GetArgs`/`PutArgs` carry no condition yet (§3.9.1 tag 9 is reserved), so honouring them is
-/// impossible and ignoring them would change the result.
+/// Conditional headers. An operation serves only the forms its `Conditions` carry (GET and HEAD `If-Match`; a whole
+/// PutObject's and a CompleteMultipartUpload's `If-None-Match: *`, [`if_none_match_star`]); every other one is refused,
+/// since ignoring it would change the result.
 pub(crate) fn conditional(name: &[u8]) -> bool {
     let names: [&[u8]; 4] = [
         b"if-match",
@@ -670,6 +723,18 @@ pub(crate) fn conditional(name: &[u8]) -> bool {
         b"if-unmodified-since",
     ];
     names.iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+
+/// SEAM-07 §3.11: `If-None-Match: *` (create only if absent), the one conditional form a whole PutObject and a
+/// CompleteMultipartUpload serve. Exactly `*`, optional whitespace around it; an entity-tag list (`"a"`, `*, "a"`)
+/// stays refused (`S3_HEADER_UNSUPPORTED`), as do `If-Match` and the date conditions on those operations.
+pub(crate) fn if_none_match_star(name: &[u8], value: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"if-none-match") && value.trim_ascii() == b"*"
+}
+
+/// Whether a request that passed its operation's header checks carries `If-None-Match: *`.
+fn has_if_none_match_star(req: &ParsedRequest<'_>) -> bool {
+    req.headers().iter().any(|&(n, v)| if_none_match_star(n, v))
 }
 
 /// HeadBucket's checks (§3.8 row 4), the lb op gate's oracle for it (HeadBucket is never normalized: nothing is
@@ -1289,19 +1354,40 @@ fn put_args_with(
         None
     };
     let trailer = trailer_algorithm(req, ev.payload)?;
+    // q143: a whole PutObject with a single-shot body (no aws-chunked mode, no cuObject) serves x-amz-checksum-sha256,
+    // validated against the body and not stored (OD-MD-33 (a)), and an x-amz-sdk-checksum-algorithm naming SHA256
+    // beside it. UploadPart, the aws-chunked header form and every other algorithm stay refused
+    let header_sha256 = whole_put
+        && cuobject_len.is_none()
+        && !matches!(ev.payload, PayloadMode::Streaming { .. })
+        && has_checksum_sha256(req);
+    let served_checksum = |n: &[u8], v: &[u8]| {
+        header_sha256
+            && (n.eq_ignore_ascii_case(CHECKSUM_SHA256)
+                || (n.eq_ignore_ascii_case(b"x-amz-sdk-checksum-algorithm")
+                    && checksum::Algorithm::from_sdk_name(v.trim_ascii())
+                        == Some(checksum::Algorithm::Sha256)))
+    };
     // SEAM-07 INV-S3-22: a header whose meaning cannot be stored yet (OD-MD-33), a conditional, or a §3.10 header
     // this version does not serve is an explicit 501, never dropped (no false SSE, ACL, lock or tagging claim)
     // S4.6: a PutObject's x-amz-tagging is served (stored as the version's tag set), so it is a PUT-refused header
     // this check passes; the lb takes the set from tagging::put_tagging. Slice 3: a whole PutObject's lock token is
     // the other (the lb takes it from put_lock_token); an UploadPart's stays refused
+    // S3 If-None-Match: a whole PutObject serves `If-None-Match: *` (Conditions.if_none_match_any); an UploadPart
+    // refuses it, and every other conditional form stays refused on both
     if headers.iter().any(|&(n, v)| {
-        (od_md_33_refused(n, v) && !names_the_trailer(n, v, trailer))
-            || conditional(n)
+        (od_md_33_refused(n, v) && !names_the_trailer(n, v, trailer) && !served_checksum(n, v))
+            || (conditional(n) && !(whole_put && if_none_match_star(n, v)))
             || (put_header_unsupported(n, v)
                 && !n.eq_ignore_ascii_case(b"x-amz-tagging")
                 && !(whole_put && lock_token_header(n)))
     }) {
         return Err(unsupported());
+    }
+    // SEAM-07 INV-S3-20: the served checksum is signed and well formed before any body byte (403, then 400); the body
+    // validator compares it with the body's SHA-256 before the permit
+    if header_sha256 {
+        put_checksum_sha256(req, ev.payload)?;
     }
     // SEAM-06 INV-LK-17: a malformed token on a whole PutObject is the one LK_TOKEN_INVALID, before any dispatch
     if whole_put {
@@ -1367,9 +1453,11 @@ fn put_args_with(
     })
 }
 
-/// A key DELETE's checks (XO ruling R2): no request body, and no conditional, SSE, lock-bypass, writer-lock token (S4.6
-/// slice 3: owed) or other header this version cannot honour (SEAM-07 INV-S3-22: an explicit 501, never ignored).
-fn delete_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
+/// A key DELETE's checks (XO ruling R2): no request body, and no conditional, SSE, writer-lock token (S4.6 slice 3:
+/// owed) or other header this version cannot honour (SEAM-07 INV-S3-22: an explicit 501, never ignored). The GOVERNANCE
+/// bypass header is accepted only where it can act, `bypass_ok`: a DELETE naming a version (S4.6, SEAM-07 §3.17; the lb
+/// reads it once, `retention::bypass_governance`, and asks SEAM-14 for `s3:BypassGovernanceRetention`).
+fn delete_args(req: &ParsedRequest<'_>, bypass_ok: bool) -> Result<(), S3Error> {
     if !matches!(req.framing(), Framing::None | Framing::Length(0)) {
         return Err(fail(codes::S3_OPERATION_UNSUPPORTED));
     }
@@ -1377,7 +1465,7 @@ fn delete_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
         conditional(n)
             || refused_on_any_op(n)
             || lock_token_header(n)
-            || n.eq_ignore_ascii_case(b"x-amz-bypass-governance-retention")
+            || (!bypass_ok && n.eq_ignore_ascii_case(b"x-amz-bypass-governance-retention"))
             || n.eq_ignore_ascii_case(b"x-amz-mfa")
     }) {
         return Err(fail(codes::S3_HEADER_UNSUPPORTED));
@@ -1495,8 +1583,9 @@ fn get_args_with(req: &ParsedRequest<'_>, cuobject_get: bool) -> Result<GetArgs,
         return Err(unsupported());
     }
     // SEAM-07 INV-S3-22: `x-amz-checksum-mode: ENABLED` is accepted and returns no checksum, which is true only while
-    // no checksum is stored: a header checksum on PutObject is refused (§3.23 OD-MD-33 interim) and a trailer checksum
-    // is validated, never stored (SEAM-03 OD-MD-33 (a)); storing checksums must change this in the same change
+    // no checksum is stored: a PutObject's signed x-amz-checksum-sha256 header (q143) and a trailer checksum are
+    // validated, never stored (SEAM-03 OD-MD-33 (a)), and every other header checksum is refused (§3.23 OD-MD-33
+    // interim); storing checksums must change this in the same change
     let range = match single(req.headers(), b"range") {
         Ok(None) => None,
         // SEAM-07 INV-S3-22: anything but one well-formed range is refused, never served as the whole object
@@ -1839,7 +1928,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
             // XO ruling R2: a key DELETE of the current version, or (S4.6 slice 3c) of the one `versionId` names (the
             // classifier admits no other query on it); a request body or an unsupported header is refused, never ignored
             S3OperationId::DeleteObject => {
-                delete_args(req)?;
+                delete_args(req, req.version_selected())?;
                 (OperationArgs::DeleteObject, BodyPlan::None)
             }
             // pilot multipart (row L): what the target carries is checked here (an upload ID that is not canonical is
@@ -1865,17 +1954,21 @@ impl S3ProtocolAdapter for Cp021Adapter {
             // the part list is the request body, which the lb reads and bounds itself (complete::parse_complete)
             S3OperationId::CompleteMultipartUpload => {
                 upload_id(req)?;
-                // S4.6 slice 3: a lock token on a Complete is owed, so refused, never ignored (SEAM-07 INV-S3-22)
-                let refused =
-                    |n: &[u8]| conditional(n) || refused_on_any_op(n) || lock_token_header(n);
-                if req.headers().iter().any(|&(n, _)| refused(n)) {
+                // S4.6 slice 3: a lock token on a Complete is owed, so refused, never ignored (SEAM-07 INV-S3-22);
+                // `If-None-Match: *` is served (Conditions.if_none_match_any), every other conditional form refused
+                let refused = |n: &[u8], v: &[u8]| {
+                    (conditional(n) && !if_none_match_star(n, v))
+                        || refused_on_any_op(n)
+                        || lock_token_header(n)
+                };
+                if req.headers().iter().any(|&(n, v)| refused(n, v)) {
                     return Err(fail(codes::S3_HEADER_UNSUPPORTED));
                 }
                 (OperationArgs::CompleteMultipartUpload, BodyPlan::None)
             }
             S3OperationId::AbortMultipartUpload => {
                 upload_id(req)?;
-                delete_args(req)?;
+                delete_args(req, false)?;
                 (OperationArgs::AbortMultipartUpload, BodyPlan::None)
             }
             // a HEAD takes a GET's headers and refusals (§3.9 `HeadObject(GetArgs)`)
@@ -1892,10 +1985,16 @@ impl S3ProtocolAdapter for Cp021Adapter {
             // are normalized in this version (§3.9.1)
             _ => return Err(fail(codes::S3_OPERATION_UNSUPPORTED)),
         };
-        // Per SEAM-07 §3.11, a GET's or HEAD's If-Match (put_args refuses every precondition on a PUT)
+        // Per SEAM-07 §3.11, a GET's or HEAD's If-Match; a whole PutObject's or a Complete's `If-None-Match: *` (their
+        // checks above refused every other precondition)
         let conditions = match &args {
             OperationArgs::GetObject(_) | OperationArgs::HeadObject(_) => Conditions {
                 if_match: if_match(req)?,
+                ..Conditions::default()
+            },
+            OperationArgs::PutObject(_) | OperationArgs::CompleteMultipartUpload => Conditions {
+                if_none_match_any: has_if_none_match_star(req),
+                ..Conditions::default()
             },
             _ => Conditions::default(),
         };
@@ -3022,10 +3121,20 @@ fn validator(
         Framing::Chunked if streaming => (u64::MAX, Some(te_chunked::Decoder::new())),
         Framing::Chunked => return Err(fail(codes::S3_MISSING_CONTENT_LENGTH)),
     };
+    // q143: a PutObject's x-amz-checksum-sha256 (single-shot bodies only; the head's checks again, so a validator is
+    // never built for a header it would not compare). An UploadPart refused the header at normalize; should one reach
+    // here it is refused again, never ignored (SEAM-07 INV-S3-22). Other operations validate their own named digest
+    let expected_sha256 = match req.op() {
+        S3OperationId::PutObject => put_checksum_sha256(req, ev.payload)?,
+        S3OperationId::UploadPart if has_checksum_sha256(req) => {
+            return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+        }
+        _ => None,
+    };
     // the stream hasher: SHA-256 unless the caller asked for the CRC-32C permit digest, which only an unsigned payload
-    // with no SHA-256 checksum may have (rule (SEAM-08 §3.14 rule 14, bit 18); x-amz-checksum-* headers are 501 on a
-    // PUT, so the trailer is the only SHA-256 checksum a body can carry). Anything else is a caller bug: refused,
-    // never a silent SHA-256 under an alg-2 permit
+    // with no SHA-256 checksum may have (rule (SEAM-08 §3.14 rule 14, bit 18); the SHA-256 checksums a body can carry
+    // are a SHA-256 trailer and a PutObject's signed x-amz-checksum-sha256 header, every other x-amz-checksum-* header
+    // being 501 on a PUT). Anything else is a caller bug: refused, never a silent SHA-256 under an alg-2 permit
     let hasher = |algorithm: Option<checksum::Algorithm>, per_chunk: bool| {
         if !crc32c {
             return Ok(IngestHasher::new(per_chunk));
@@ -3074,15 +3183,17 @@ fn validator(
         }
         PayloadMode::SignedSha256(declared) => Ok(Box::new(Plain {
             left: wire_len,
-            hasher: hasher(None, false)?,
+            hasher: hasher(expected_sha256.map(|_| checksum::Algorithm::Sha256), false)?,
             payload: ev.payload,
             declared: Some(declared),
+            expected_sha256,
         })),
         PayloadMode::Unsigned => Ok(Box::new(Plain {
             left: wire_len,
-            hasher: hasher(None, false)?,
+            hasher: hasher(expected_sha256.map(|_| checksum::Algorithm::Sha256), false)?,
             payload: ev.payload,
             declared: None,
+            expected_sha256,
         })),
     }
 }
@@ -3107,6 +3218,9 @@ struct Plain {
     hasher: IngestHasher,
     payload: PayloadMode,
     declared: Option<[u8; 32]>,
+    /// A PutObject's signed `x-amz-checksum-sha256` (q143), compared with the SHA-256 the hasher computes for the
+    /// permit; `None` without one.
+    expected_sha256: Option<[u8; 32]>,
 }
 
 impl BodyValidator for Plain {
@@ -3139,9 +3253,22 @@ impl BodyValidator for Plain {
             };
             verify_payload_digest(&declared, &sha).map_err(sig)?;
         }
+        if let Some(expected) = self.expected_sha256 {
+            // a header checksum always has the SHA-256 hasher (`validator` refuses the CRC-32C one for it), so this is
+            // the digest the permit carries, never a second hash; another hasher is a bug, refused, never a pass
+            let Some(sha) = digest.sha256() else {
+                return Err(fail(err::ERR_INTERNAL));
+            };
+            // SEAM-07 INV-S3-20: the header checksum equals the body's SHA-256 before the permit; a mismatch publishes
+            // nothing (S3_CHECKSUM_MISMATCH, `400 BadDigest`)
+            if sha != expected {
+                return Err(fail(codes::S3_CHECKSUM_MISMATCH));
+            }
+        }
         Ok(FinalValidation {
             decoded_length: len,
-            received_digest: received(digest, self.payload, false)?,
+            received_digest: received(digest, self.payload, self.expected_sha256.is_some())?,
+            // validated, not stored (SEAM-03 OD-MD-33 (a)): the permit carries no client checksum for a PutObject
             checksum: None,
         })
     }

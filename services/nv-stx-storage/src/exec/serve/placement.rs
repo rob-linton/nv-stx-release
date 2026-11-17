@@ -20,21 +20,25 @@
 //! `Active` once opened, and its capacity is the pool root's `statvfs`. The proposal and the validation read the same
 //! snapshot, so in this build checks 1, 2 and 6 hold by construction and check 5 (capacity) is the live one; the
 //! tests below drive the others by changing the snapshot between proposal and validation. An allocation once placed
-//! is not re-checked as the pool fills; per-write placement is owed with the TOP records.
+//! is re-validated as the pool fills (S4.5 slice 2): when the capacity thread's fresh reading puts one more slot past
+//! high-water, the next write, at most once per [`RECHECK_INTERVAL`] per allocation, runs the same capacity read,
+//! proposal and validation, and a refusal it gives is then the capacity refusal above. A stale or missing reading
+//! keeps the placement. Full per-write placement is owed with the TOP records.
 
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use nv_stx_cp_013_placement::LocalDevPlacement;
+use nv_stx_cp_013_placement::{HomeBasis, LocalDevPlacement, pick_home};
 use nv_stx_errors::{ErrorCode, err, pf};
 use nv_stx_kernel::placement::KernelPlacementGuard;
 use nv_stx_object_io::pipeline::engine::EngineLimits;
 use nv_stx_topology::placement::{
     AllocationRequest, NamespaceGrantView, NamespacePlacement, NodeLifecycle, NodeView,
-    OpaqueNamespaceRef, OpaquePoolRef, PlacementError, PlacementGuard, PlacementPolicy,
-    PlacementReject, PoolCapacityView, PoolState, ProtectionPolicyId, ProtectionPolicyRef,
-    ScopedInventory, TopologySnapshot, WriteClass, ha_claim,
+    OpaqueNamespaceRef, OpaquePoolRef, POOL_HIGH_WATER_PCT, PlacementError, PlacementGuard,
+    PlacementPolicy, PlacementReject, PoolCapacityView, PoolState, ProtectionPolicyId,
+    ProtectionPolicyRef, ScopedInventory, TopologySnapshot, WriteClass, ha_claim,
 };
 use nv_stx_types::generation::{
     ClusterEpoch, NodePlacementEpoch, PlacementGeneration, TopologyGeneration,
@@ -157,11 +161,68 @@ impl Refused {
     }
 }
 
-/// The open pool's placement inputs: this node, the pool and where its capacity is read.
+/// The open pool's placement inputs: this node, the pool, where its capacity is read and its last reading.
 pub(super) struct PoolPlacement {
     node: NodeId,
     pool: OpaquePoolRef,
     capacity: Box<dyn Capacity>,
+    /// WP-D3-05 slice 1: the last capacity read, for a PUT's home pick without a read on the PUT path.
+    last: LastCapacity,
+}
+
+/// How often the capacity thread re-reads every open pool's capacity ([`spawn_capacity_refresh`]).
+pub(super) const CAPACITY_REFRESH: Duration = Duration::from_secs(1);
+
+/// The age past which a capacity reading is unknown (SEAM-11 §3.22: a stale report never makes a target look free).
+pub(super) const CAPACITY_STALE: Duration = Duration::from_secs(5);
+
+/// One pool's last capacity reading, kept in atomics so a PUT reads it without a lock. A reading torn between two
+/// refreshes only skews a soft preference; the placement gate stays the authority.
+struct LastCapacity {
+    /// The instant `read_ms` counts from.
+    base: Instant,
+    usable: AtomicU64,
+    free: AtomicU64,
+    /// Milliseconds after `base` the reading was taken, plus one; 0 when there is none (never read, or unreadable).
+    read_ms: AtomicU64,
+}
+
+impl LastCapacity {
+    fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            usable: AtomicU64::new(0),
+            free: AtomicU64::new(0),
+            read_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn store(&self, sizes: Option<(u64, u64)>, at: Instant) {
+        let Some((usable, free)) = sizes else {
+            self.read_ms.store(0, Ordering::Release);
+            return;
+        };
+        self.usable.store(usable, Ordering::Relaxed);
+        self.free.store(free, Ordering::Relaxed);
+        let ms = u64::try_from(at.saturating_duration_since(self.base).as_millis())
+            .unwrap_or(u64::MAX - 1);
+        self.read_ms.store(ms.saturating_add(1), Ordering::Release);
+    }
+
+    /// `(usable, free)` when read at most [`CAPACITY_STALE`] before `now`.
+    fn fresh(&self, now: Instant) -> Option<(u64, u64)> {
+        let read = self.read_ms.load(Ordering::Acquire).checked_sub(1)?;
+        let age = u64::try_from(now.saturating_duration_since(self.base).as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_sub(read);
+        // SEAM-11 INV-TOP-27: a stale or missing reading is unknown, never room
+        (u128::from(age) <= CAPACITY_STALE.as_millis()).then(|| {
+            (
+                self.usable.load(Ordering::Relaxed),
+                self.free.load(Ordering::Relaxed),
+            )
+        })
+    }
 }
 
 impl PoolPlacement {
@@ -170,13 +231,56 @@ impl PoolPlacement {
             node,
             pool,
             capacity,
+            last: LastCapacity::new(),
         }
+    }
+
+    /// The capacity read now, kept as the last reading.
+    fn read(&self) -> Option<(u64, u64)> {
+        let sizes = self.capacity.sizes();
+        self.last.store(sizes, Instant::now());
+        sizes
+    }
+
+    /// Re-reads the capacity (the capacity thread's tick, never the PUT path).
+    pub(super) fn refresh(&self) {
+        let _ = self.read();
+    }
+
+    /// The pool as CP-013's home pick sees it at `now`: `Active` with its last reading, or `None` when that is stale or
+    /// missing. Reads no capacity.
+    pub(super) fn view(&self, now: Instant) -> Option<PoolCapacityView> {
+        let (usable_bytes, free_bytes) = self.last.fresh(now)?;
+        Some(PoolCapacityView {
+            pool: self.pool,
+            node: self.node,
+            state: PoolState::Active,
+            usable_bytes,
+            free_bytes,
+        })
+    }
+
+    /// Whether the last reading, fresh at `now`, puts one more slot past high-water: the kernel guard's check 5
+    /// arithmetic. Atomic loads only: no capacity read, lock or allocation.
+    fn over_high_water(&self, now: Instant) -> bool {
+        // A stale or missing reading is not over: the guard validated this placement, and the home pick already
+        // treats an unknown pool as having no room, so a placed allocation is never refused on missing data.
+        let Some((usable, free)) = self.last.fresh(now) else {
+            return false;
+        };
+        // free above usable is an inconsistent view: the kernel assumes no capacity from it
+        let Some(used) = usable.checked_sub(free) else {
+            return true;
+        };
+        usable == 0
+            || (u128::from(used) + u128::from(SLOT_BYTES)) * 100
+                > u128::from(usable) * u128::from(POOL_HIGH_WATER_PCT)
     }
 
     /// A fresh placement of one slot for `namespace`: the capacity read now, CP-013's proposal and the kernel's
     /// verdict.
     fn place(&self, namespace: [u8; 16]) -> Result<(), Refused> {
-        let Some((usable, free)) = self.capacity.sizes() else {
+        let Some((usable, free)) = self.read() else {
             return Err(Refused {
                 by: Refuser::CapacityUnreadable,
                 usable_bytes: 0,
@@ -241,10 +345,13 @@ fn place_one(
 struct GateState {
     verdict: Result<(), Refused>,
     checked_at: Instant,
+    /// Whether the kernel has validated a placement of this allocation (its verdict was `Ok` once).
+    placed: bool,
 }
 
-/// One allocation's write verdict. A capacity refusal is re-evaluated at most once per [`RECHECK_INTERVAL`]; the lock
-/// is held only to read or store the verdict, never across the capacity read or the placement.
+/// One allocation's write verdict. A capacity refusal, and a placement whose pool's fresh reading is past high-water,
+/// is re-evaluated at most once per [`RECHECK_INTERVAL`]; the lock is held only to read or store the verdict, never
+/// across the capacity read or the placement.
 #[derive(Debug)]
 pub(super) struct WriteGate {
     state: Mutex<GateState>,
@@ -256,6 +363,7 @@ impl WriteGate {
             state: Mutex::new(GateState {
                 verdict,
                 checked_at: at,
+                placed: verdict.is_ok(),
             }),
         }
     }
@@ -282,8 +390,29 @@ impl WriteGate {
         self.lock().verdict
     }
 
+    /// Whether the reclaimer may compact into the allocation (copy its live records into the same allocation): while
+    /// it takes writes, and while a placement the kernel validated is refused only for being past high-water. Compaction
+    /// nets space, and the high-water mark leaves it headroom, so a pool kept past the mark by partly-live segments
+    /// after deletes can still drop below it and clear the capacity 503 without an operator. Any other refusal, an
+    /// unreadable capacity or an allocation never placed takes no compaction write.
+    pub(super) fn compacts(&self) -> bool {
+        let s = self.lock();
+        match s.verdict {
+            Ok(()) => true,
+            Err(r) => {
+                s.placed
+                    && matches!(
+                        r.by,
+                        Refuser::Cp013(PlacementError::OverHighWater)
+                            | Refuser::Kernel(PlacementReject::OverHighWater)
+                    )
+            }
+        }
+    }
+
     /// The verdict a write for `namespace` sees at `now`, re-evaluating a capacity refusal once it is
-    /// [`RECHECK_INTERVAL`] old. A concurrent write meanwhile sees the stored refusal.
+    /// [`RECHECK_INTERVAL`] old, and a placement once its pool's fresh reading is past high-water and its last check
+    /// that old. A concurrent write meanwhile sees the stored verdict.
     fn verdict_at(
         &self,
         placement: &PoolPlacement,
@@ -293,7 +422,14 @@ impl WriteGate {
         {
             let mut s = self.lock();
             match s.verdict {
-                Ok(()) => return Ok(()),
+                Ok(())
+                    if !placement.over_high_water(now)
+                        || now.saturating_duration_since(s.checked_at) < RECHECK_INTERVAL =>
+                {
+                    return Ok(());
+                }
+                // SEAM-11 INV-TOP-11: a pool past high-water takes no new slot, also for an allocation placed before
+                Ok(()) => s.checked_at = now,
                 // sticky: nothing in this build can clear it without a restart
                 Err(r) if !r.is_capacity() => return Err(r),
                 Err(r) if now.saturating_duration_since(s.checked_at) < RECHECK_INTERVAL => {
@@ -305,14 +441,32 @@ impl WriteGate {
         }
         let fresh = placement.place(namespace);
         let mut s = self.lock();
-        if fresh.is_ok() && s.verdict.is_err() {
-            tracing::info!(
+        match (s.verdict, fresh) {
+            (Err(_), Ok(())) => tracing::info!(
                 policy = LOCAL_DEV.id.as_str(),
                 ha_claim = "none",
                 "exec: an allocation's capacity refusal cleared; it takes writes again"
-            );
+            ),
+            (Ok(()), Err(r)) => {
+                let (by, reject, check) = r.fields();
+                tracing::warn!(
+                    err.code = %r.code(),
+                    policy = LOCAL_DEV.id.as_str(),
+                    by,
+                    reject,
+                    check = ?check,
+                    capacity = r.is_capacity(),
+                    usable_bytes = r.usable_bytes,
+                    free_bytes = r.free_bytes,
+                    needed_bytes = r.needed_bytes,
+                    "exec: a placed allocation is refused as its pool filled (SEAM-11 §3.20); it takes no write until \
+                     space frees, its data stays readable"
+                );
+            }
+            _ => {}
         }
         s.verdict = fresh;
+        s.placed |= fresh.is_ok();
         fresh
     }
 }
@@ -415,5 +569,95 @@ pub(super) fn place_pool(
     allocations
 }
 
+/// WP-D3-05 slice 1: the home index into `scopes` (the pools taking a PUT's writes, in `pools`' order) at `cursor`:
+/// CP-013's headroom pick over those pools' last capacity readings, or the plain rotation when none is known with
+/// room. It only orders pools the placement gate already admitted, never adds or drops one: the stripe and EC sets
+/// stay the same. No capacity read, lock or allocation: O(pools) atomic loads per call.
+pub(super) fn home_of<T>(
+    pools: &[super::PoolData],
+    scopes: &[(super::DriveId, T)],
+    now: Instant,
+    cursor: usize,
+) -> nv_stx_cp_013_placement::HomePick {
+    let view = |i: usize| {
+        let (id, _) = scopes.get(i)?;
+        pools
+            .iter()
+            .find(|p| p.id == *id)?
+            .placement
+            .as_ref()?
+            .view(now)
+    };
+    pick_home(scopes.len(), view, SLOT_BYTES, cursor)
+}
+
+/// Whether a home pick fell back to the plain rotation.
+pub(super) fn is_round_robin(pick: &nv_stx_cp_013_placement::HomePick) -> bool {
+    pick.basis == HomeBasis::RoundRobin
+}
+
+/// How many [`CAPACITY_REFRESH`] ticks between two home-pick summaries.
+const SUMMARY_TICKS: u32 = 60;
+
+/// WP-D3-05 slice 1: the thread that re-reads every open pool's capacity each [`CAPACITY_REFRESH`], so a PUT's home
+/// pick reads only the last readings, and logs once a minute (at `info`, when PUTs ran) how the homes were picked. It
+/// ends once the data path is dropped. Without it the readings go stale after [`CAPACITY_STALE`] and every home is the
+/// plain rotation, as before this slice.
+pub(super) fn spawn_capacity_refresh(data: Weak<OnceLock<super::DataPath>>) {
+    let spawned = std::thread::Builder::new()
+        .name("nvstx-pool-cap".into())
+        .spawn(move || {
+            let (mut ticks, mut puts_seen, mut rr_seen) = (0u32, 0usize, 0u64);
+            loop {
+                std::thread::sleep(CAPACITY_REFRESH);
+                let Some(data) = data.upgrade() else {
+                    return;
+                };
+                let Some(d) = data.get() else {
+                    continue;
+                };
+                for p in d.pools.iter().filter_map(|p| p.placement.as_ref()) {
+                    p.refresh();
+                }
+                ticks = ticks.wrapping_add(1);
+                if ticks % SUMMARY_TICKS != 0 {
+                    continue;
+                }
+                let puts_now = d.next_start.load(Ordering::Relaxed);
+                let rr_now = d.homes_round_robin.load(Ordering::Relaxed);
+                let (puts, round_robin) = (
+                    puts_now.wrapping_sub(puts_seen),
+                    rr_now.wrapping_sub(rr_seen),
+                );
+                (puts_seen, rr_seen) = (puts_now, rr_now);
+                if puts == 0 {
+                    continue;
+                }
+                let now = Instant::now();
+                let known = d
+                    .pools
+                    .iter()
+                    .filter_map(|p| p.placement.as_ref())
+                    .filter(|p| p.view(now).is_some())
+                    .count();
+                tracing::info!(
+                    puts,
+                    round_robin,
+                    pools = d.pools.len(),
+                    pools_known = known,
+                    "exec: PUT home pools picked by CP-013's headroom score this minute (WP-D3-05); round_robin counts the \
+                     homes no known pool had room for"
+                );
+            }
+        });
+    if spawned.is_err() {
+        tracing::warn!(
+            "exec: no pool capacity thread; PUT home pools fall back to the plain rotation once the open-time readings \
+             are stale"
+        );
+    }
+}
+
+// S4.12 D1: its `Disk` capacity fake also drives a pool past high-water under the EC tests (`drive_tests::ec_tests`)
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

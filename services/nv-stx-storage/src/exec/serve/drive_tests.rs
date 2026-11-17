@@ -57,7 +57,48 @@ pub(in crate::exec) mod ec_tests;
 // WP-M0-20 4c slice 2b: CP-011 sealed PUT and GET against a real KMS serve, on this module's real pools
 #[cfg(feature = "provider-cp-011")]
 #[cfg(test)]
-mod cp011_e2e;
+pub(in crate::exec) mod cp011_e2e;
+
+/// The one full literal of a [`PublishRequest`] in this crate's tests (the same values as object-io's own
+/// `PublishRequest::test_default`, which another crate cannot see): fixed non-zero test IDs, no records, `None` and
+/// `false` for every optional input. A test overrides only what it is about with `..publish_request_default(..)`.
+pub(in crate::exec) fn publish_request_default<'a>(
+    ctx: &'a nv_stx_types::context::RequestContext,
+    put: &'a PutRequest,
+    verdict: &'a nv_stx_object_io::pipeline::put::PermitVerdict,
+) -> PublishRequest<'a> {
+    PublishRequest {
+        ctx,
+        put,
+        verdict,
+        commit_id: CommitId::from_bytes([0x61; 16]).unwrap(),
+        manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
+        receipts: &[],
+        key_refs: &[],
+        inline: None,
+        etag: Vec::new(),
+        committed_at_ns: 0,
+        tso_ordered: false,
+        answered: false,
+        placement_generation: 1,
+        quota: None,
+        chunks: &[],
+        audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+        outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+        handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+        staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+        committed_event_id: None,
+        metering_event_id: None,
+        gate: None,
+        job: None,
+        versioning: None,
+        retention: Default::default(),
+        writer: None,
+        ec: None,
+        copies: None,
+        release: None,
+    }
+}
 
 /// Record IDs `[tag, n, ...]`, distinct per session.
 struct Ids(u8, u8);
@@ -93,6 +134,7 @@ fn put_req(len: u64, key: &[u8]) -> PutRequest {
         conditional: PutCondition::None,
         generation: InternalGenerationId::from_bytes([0x11; 16]).unwrap(),
         metadata: PutMetadata::default(),
+        expected_head: None,
     }
 }
 
@@ -502,7 +544,7 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
         let used: u64 = walk(&root.0);
         assert!(used >= 32 << 20, "{}: {used} bytes", root.0.display());
     }
-    let sha = *ready.sha256();
+    let sha = *ready.sha256().expect("whole digest");
     let verdict = ready
         .verdict(
             CommitId::from_bytes([0x61; 16]).unwrap(),
@@ -518,33 +560,12 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
             retention: nv_stx_object_io::pipeline::publication::RetentionJudgement::InTransaction(
                 None,
             ),
-            tso_ordered: false,
-            ctx: &ctx,
-            put: &req,
-            verdict: &verdict,
-            commit_id: CommitId::from_bytes([0x61; 16]).unwrap(),
-            manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
             receipts: ready.receipts(),
+            key_refs: &[],
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
-            placement_generation: 1,
-            chunks: &[],
-            audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
-            outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
-            handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
-            staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
-            versioning: None,
-            writer: None,
-            quota: None,
-            ec: None,
-            copies: None,
-            release: None,
+            ..publish_request_default(&ctx, &req, &verdict)
         },
     )
     .await
@@ -558,7 +579,7 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
     )
     .unwrap();
     let engine = GetEngine::start(
-        Snaps(md),
+        Snaps(md, None),
         Arc::clone(&set),
         slots,
         ReadConfig {
@@ -618,11 +639,15 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
 /// The published rows of a [`Mem`] as a read-snapshot source (the sealer's double opens no snapshot): each snapshot
 /// copies the committed rows at open and reads them through the SEAM-03 §3.7b key builder, which refuses a key outside
 /// the snapshot's scope, as CP-019's `read_snapshot` does.
-struct Snaps(Mem);
+/// S4.12b C3: called on every snapshot read (a test watches what the GET engine holds while it plans).
+type SnapProbe = Arc<dyn Fn() + Send + Sync>;
+
+struct Snaps(Mem, Option<SnapProbe>);
 
 struct Snap {
     scope: MetadataScope,
     rows: std::collections::BTreeMap<Vec<u8>, (u64, Vec<u8>)>,
+    probe: Option<SnapProbe>,
 }
 
 impl ReadSnapshot for Snap {
@@ -636,6 +661,9 @@ impl ReadSnapshot for Snap {
         &mut self,
         k: &R::Key,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
+        if let Some(probe) = &self.probe {
+            probe();
+        }
         let out = snapshot_key::<R>(&self.scope, k, std::time::Instant::now()).and_then(|key| {
             self.rows
                 .get(&key)
@@ -646,6 +674,45 @@ impl ReadSnapshot for Snap {
                     })
                 })
                 .transpose()
+        });
+        std::future::ready(out)
+    }
+    /// (S4.3 PR-B) The §3.7b range read over the copied rows: the range builder's bounds, then each row's decode and
+    /// R9 check, as CP-019's `ScopedSnapshot::scan`.
+    fn scan<R: SnapshotRecord>(
+        &mut self,
+        r: &nv_stx_metadata::authority::ScopedRange<R>,
+        limit: u32,
+    ) -> impl Future<Output = Result<nv_stx_metadata::authority::ScanRows<R>, MdError>> + Send
+    where
+        R::Key: nv_stx_metadata::authority::ScanKey,
+    {
+        use nv_stx_metadata::authority::ScanKey as _;
+        let out = nv_stx_metadata::authority::snapshot_range::<R>(
+            &self.scope,
+            r,
+            limit,
+            std::time::Instant::now(),
+        )
+        .and_then(|range| {
+            self.rows
+                .range(range.start..range.end)
+                .take(limit as usize)
+                .map(|(k, (revision, body))| {
+                    let record = R::decode_body(body, R::SCHEMA_VERSION)?;
+                    assert!(
+                        record.owns_key(k).unwrap(),
+                        "harness: R9 holds for a stored row"
+                    );
+                    Ok((
+                        R::Key::decode_under(&self.scope, k)?,
+                        Versioned {
+                            record,
+                            revision: *revision,
+                        },
+                    ))
+                })
+                .collect()
         });
         std::future::ready(out)
     }
@@ -660,6 +727,7 @@ impl SnapshotSource for Snaps {
         let snap = snapshot_scope(scope, None, std::time::Instant::now()).map(|scope| Snap {
             scope,
             rows: self.0.rows.lock().unwrap().clone(),
+            probe: self.1.clone(),
         });
         std::future::ready(snap)
     }
@@ -685,22 +753,25 @@ fn walk(dir: &std::path::Path) -> u64 {
 /// q79 slice 3 (operator ruling q117: the acceptance bar is recovery from the data blocks alone). A one-sync PutObject
 /// of six records striped over two real CP-014 pools (batches of four: records 1-4 on one pool, 5 on the other) holds
 /// its last record until the five earlier ones are durable,
-/// then writes it with the OBJECT_META v5 that lists them (ID, locator, SHA-256). The process then "crashes": every
-/// store is dropped and nothing is published, so no metadata row exists. Reopened from disk, the scan of the pools finds
-/// the one carrier; each earlier record, read back by the locator its entry names on whichever pool holds it, hashes to
-/// its entry's digest, and the records joined in order are the body, whose digest is the one the carrier recorded. The
-/// oracles are the body itself and Python `hashlib` digests of it, never a value the product computed.
+/// then writes it with the OBJECT_META that lists them (ID, locator, and since q79 slice 3 option (a) each record's
+/// logical length and whole-payload CRC-32C: v7). The process then "crashes": every store is dropped and nothing is
+/// published, so no metadata row exists. Reopened from disk, the scan of the pools finds the one carrier; each earlier
+/// record, read back by the locator its entry names on whichever pool holds it, has its entry's length and CRC-32C, and
+/// the records joined in order are the body, whose digest is the one the carrier recorded. The oracles are the body
+/// itself, CRC-32C/ISCSI literals of its records from a Python bit-loop and a Python `hashlib` digest of it, never a
+/// value the product computed.
 #[cfg(feature = "data-path")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn q79_a_multi_record_one_sync_body_is_rebuilt_from_its_blocks_alone() {
-    use nv_stx_format::object_meta::{MetaAudit, MetaEarlierRecord, ObjectMetaV1, TLV_OBJECT_META};
-    /// `hashlib.sha256(b[k*4096:(k+1)*4096])` for the body below, k = 0..5, and of the whole body.
-    const SHA: [&str; 5] = [
-        "d67c656e01756650d77717b0839985a056ec28ffe174601d690fc407a2ceffca",
-        "2e13fb740c07993dfd4f3d696f66b037abfa0b5a3dec47da8bd6ea84201b9013",
-        "9f54e7ab01fe50508a6abf926e74a3a062417a3240bcca406cf7e9ac7e123d31",
-        "bd0d6f36f0ca99d07eb313dacbda6b598a3e8ff33565bcb878b86b2d0232619c",
-        "ebac248ce23a2c9c796860cd8b16293a2d3fa1f84597f94b7f40605f7c95a9d8",
+    use nv_stx_format::object_meta::{EntryCheck, MetaAudit, ObjectMetaV1, TLV_OBJECT_META};
+    /// Python: the reflected CRC-32C (poly 0x82F63B78, init and xorout 0xFFFFFFFF, bit loop) of `b[k*4096:(k+1)*4096]`
+    /// for the body below, k = 0..5 (the same script reproduces the pre-slice-3 `hashlib` literals of these records).
+    const CRC: [u32; 5] = [
+        0x7190_77FC,
+        0x157A_98F2,
+        0x18D4_0C5C,
+        0xAD7C_933E,
+        0x0E95_70EF,
     ];
     const SHA_ALL: &str = "c1eb350d1f38825ae32fa469da2d85ed7a4ab60a3aa8435b503acc65b2b5585d";
     const RS: usize = 4096;
@@ -769,16 +840,9 @@ async fn q79_a_multi_record_one_sync_body_is_rebuilt_from_its_blocks_alone() {
         5,
         "every earlier record is durable first"
     );
-    let earlier: Vec<MetaEarlierRecord> = ready
-        .receipts()
-        .iter()
-        .zip(held.earlier_sha256())
-        .map(|(r, sha256)| MetaEarlierRecord {
-            record_id: *r.record_id.as_bytes(),
-            locator: r.locator,
-            sha256: *sha256,
-        })
-        .collect();
+    // the entries `put`'s `object_meta_value` writes: the held ones, each from its receipt
+    let earlier = held.earlier().to_vec();
+    assert_eq!(earlier.len(), ready.receipts().len());
     let meta = ObjectMetaV1 {
         bucket: *req.bucket.as_bytes(),
         generation: *req.generation.as_bytes(),
@@ -788,7 +852,7 @@ async fn q79_a_multi_record_one_sync_body_is_rebuilt_from_its_blocks_alone() {
         placement_generation: 1,
         committed_at_ns: 1,
         logical_length: ready.logical_length(),
-        sha256: *ready.sha256(),
+        sha256: ready.sha256().copied(),
         etag: b"\"e\"".to_vec(),
         key: req.key.as_bytes().to_vec(),
         content_type: Vec::new(),
@@ -838,7 +902,7 @@ async fn q79_a_multi_record_one_sync_body_is_rebuilt_from_its_blocks_alone() {
     assert!(!m.carrier_is_object && m.records.is_empty());
     assert_eq!(m.earlier.len(), 5);
     assert_eq!(
-        (m.logical_length, hex(&m.sha256)),
+        (m.logical_length, hex(&m.sha256.expect("whole digest"))),
         (LEN as u64, SHA_ALL.to_owned())
     );
     let domain = ctx.bucket().unwrap().encryption.security_domain;
@@ -867,7 +931,14 @@ async fn q79_a_multi_record_one_sync_body_is_rebuilt_from_its_blocks_alone() {
     let mut on = std::collections::BTreeSet::new();
     for (k, e) in m.earlier.iter().enumerate() {
         on.insert(e.locator.pool_id);
-        assert_eq!(hex(&e.sha256), SHA[k], "entry {k}'s digest");
+        assert_eq!(
+            e.check,
+            EntryCheck::Crc {
+                logical_length: RS as u64,
+                payload_crc32c: CRC[k]
+            },
+            "entry {k}'s length and CRC-32C"
+        );
         let bytes = read_at(e.record_id, e.locator).await;
         assert_eq!(
             bytes,
@@ -901,6 +972,149 @@ async fn q79_a_multi_record_one_sync_body_is_rebuilt_from_its_blocks_alone() {
         .to_vec();
     rebuilt.extend_from_slice(&tail);
     assert_eq!(rebuilt, body, "the body rebuilt from its blocks alone");
+}
+
+/// q79 slice 3 option (a), ruling condition 2 on a real pool. A one-sync PutObject of three records on one real CP-014
+/// pool holds its last record and writes it with the v7 carrier listing the two earlier ones (length and whole-payload
+/// CRC-32C from their receipts). After the "crash" (every store dropped, nothing published) the pool is reopened.
+/// ALLOW: the scan finds the carrier and the replay's own reader (`serve::read_earlier`) checks both earlier records.
+/// DENY: one payload byte of the second record is flipped in its segment file on disk (found by its bytes, so no
+/// offset is assumed); after another reopen the scan still lists the carrier (the record's prefix is intact, so the
+/// later carrier is still replayed), and the same reader refuses the body `IO_INTEGRITY_FAILURE`, the code the replay
+/// turns into loss with the carrier held (`bench_replay_tests`'
+/// `q79_a_corrupted_earlier_record_holds_the_carrier_and_never_publishes_a_short_object`). On disk the flip fails the
+/// record's block CRCs, which its locator's prefix CRC pins, before the entry is compared; a flip that passes the
+/// store's frame checks cannot be made here without rewriting the prefix and so the locator, and is the unit case
+/// "frame-valid" there, which only the entry's CRC refuses.
+#[cfg(feature = "data-path")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q79_s3_a_flipped_earlier_record_byte_on_disk_is_loss() {
+    use nv_stx_format::object_meta::{EntryCheck, MetaAudit, ObjectMetaV1};
+    const RS: usize = 4096;
+    const LEN: usize = 2 * RS + 100;
+    let ids = Arc::new(SegIds(AtomicU64::new(0)));
+    let (p0, a0) = ([0x96; 16], [0xA6; 16]);
+    let (root0, s0) = real_pool("q79s3-flip", p0, a0, &ids);
+    let set = Arc::new(DriveSet::new(vec![s0], DriveConfig::GENERIC).unwrap());
+    let pools = vec![PoolData {
+        id: p0,
+        allocations: vec![allocation(a0)],
+        placement: None,
+    }];
+    set.bind_allocation(a0, p0).unwrap();
+    let ctx = ctx();
+    let scopes = write_scopes(&pools, &ctx, CAP).unwrap();
+    let home = scopes[0].1.clone();
+    // python: bytes((i % 251) ^ ((i >> 12) & 0xff) for i in range(LEN)): each 4 KiB record's bytes differ
+    let body: Vec<u8> = (0..LEN)
+        .map(|i| (i % 251) as u8 ^ ((i >> 12) & 0xff) as u8)
+        .collect();
+    let req = put_req(LEN as u64, b"q79-s3-flip");
+    let limits = EngineLimits {
+        record_size: RS as u64,
+        ..EngineLimits::DEFAULT
+    };
+    let mut s = PutSession::begin(
+        &ctx,
+        &*set,
+        home,
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x44; 16]).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        s.defer_last_record(),
+        "a three-record body holds its last record"
+    );
+    let mut rids = Ids(0xF0, 0);
+    for w in body.chunks(5000) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let (mut ready, held) = s.finish_deferred().unwrap();
+    let held = held.expect("the last record is held");
+    let earlier = held.earlier().to_vec();
+    assert_eq!(earlier.len(), 2, "two earlier records");
+    assert!(
+        earlier
+            .iter()
+            .all(|e| matches!(e.check, EntryCheck::Crc { logical_length, .. } if logical_length == RS as u64)),
+        "CRC entries of the records' lengths: {earlier:?}"
+    );
+    let meta = ObjectMetaV1 {
+        bucket: *req.bucket.as_bytes(),
+        generation: *req.generation.as_bytes(),
+        commit_id: [0x63; 16],
+        manifest_id: [0x73; 16],
+        policy_generation: 1,
+        placement_generation: 1,
+        committed_at_ns: 1,
+        logical_length: ready.logical_length(),
+        sha256: ready.sha256().copied(),
+        etag: b"\"e\"".to_vec(),
+        key: req.key.as_bytes().to_vec(),
+        content_type: Vec::new(),
+        principal: vec![0x16; 59],
+        user_metadata: Vec::new(),
+        tags: Vec::new(),
+        records: Vec::new(),
+        carrier_is_object: false,
+        audit: Some(MetaAudit {
+            request_id: [0x27; 16],
+            audit_event_id: [0x28; 16],
+        }),
+        part: None,
+        complete: None,
+        earlier,
+        chain: None,
+    };
+    let value = meta.encode().unwrap();
+    // q143 = B: the writer's v9 (v7's carrier-2 shape, whole SHA flag set)
+    assert_eq!(value.get(8..10), Some(&[9u8, 0][..]), "the writer's v9");
+    let carrier_id = RecordId::from_bytes([0xF9; 16]).unwrap();
+    let r = held.write(carrier_id, Some(value)).await.unwrap();
+    ready.push_deferred_receipt(r).unwrap();
+    // the crash: every store is closed and nothing was published
+    drop(held);
+    drop(set);
+    // the restart: the carrier's earlier records through the replay's own reader
+    let replay = || {
+        let st = open_store(&root0.0, p0, &ids, 1 << 26);
+        let read = store_scope_only(&pools[0], &ctx);
+        let mut found = st.scan_object_meta_blocking(&read).unwrap();
+        assert_eq!(found.len(), 1, "one carrier on the pool: {found:?}");
+        let (m, carrier) = found.pop().unwrap();
+        assert_eq!(carrier.record_id, carrier_id);
+        let node: Vec<(&XfsStore, &[Allocation])> = vec![(&st, pools[0].allocations.as_slice())];
+        super::read_earlier(&node, CAP, &m.earlier, &carrier)
+    };
+    let checked = replay().expect("ALLOW: the intact records check");
+    assert_eq!(checked.len(), 2);
+    // one payload byte of the second record, flipped where its bytes sit in its segment file
+    let rec = &body[RS..2 * RS];
+    let mut flipped = 0;
+    let mut stack = vec![root0.0.clone()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let mut bytes = std::fs::read(&p).unwrap();
+            if let Some(at) = bytes.windows(RS).position(|w| w == rec) {
+                bytes[at + 1000] ^= 0x01;
+                std::fs::write(&p, &bytes).unwrap();
+                flipped += 1;
+            }
+        }
+    }
+    assert_eq!(
+        flipped, 1,
+        "harness: the record's bytes sit once on the pool"
+    );
+    let e = replay().expect_err("DENY: a flipped earlier record is never checked whole");
+    assert_eq!(e.code(), nv_stx_errors::io::IO_INTEGRITY_FAILURE);
 }
 
 /// C0b (XO ruling, 13 November 2026; the rollback MED of q79 C0 #2204). A carrier the start's scan quarantines (one
@@ -997,6 +1211,271 @@ async fn c0b_a_namespace_whose_scan_quarantined_a_region_keeps_its_row_less_reco
     }
 }
 
+/// S1.19 B5-11 (SEAM-04 §3.19 step 3, XO ruling option (a) of 16 November 2026), on a real CP-014 pool through the
+/// product's start hand-off (`note_torn_tails`) and the reclaimer's pass (`Reclaimer::seal_torn`). A 3 MiB PUT (three
+/// 1 MiB records on one segment) is written, the "crash" drops the store, and the segment is cut 128 bytes into its last
+/// record (past its record ID); the pool is reopened and scanned as the start scans it. Either way the tail waits until a
+/// request notes its namespace, and the first two records read back after the pass. ALLOW: never published (no row
+/// names the torn record): one pass truncates and seals the segment at the cut. DENY: published (its RecordDirectory
+/// entry names the torn offset): corruption, nothing cut (the file is byte-identical), the segment held (never
+/// reclaimed).
+#[cfg(feature = "data-path")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b5_11_a_torn_tail_no_row_names_is_sealed_at_the_cut_and_a_named_one_is_kept_and_held() {
+    use crate::exec::reclaim::{Reclaimer, TornRun};
+    for referenced in [false, true] {
+        let ids = Arc::new(SegIds(AtomicU64::new(0)));
+        let tag = if referenced { "b511-ref" } else { "b511-free" };
+        let (p0, a0) = ([0xB5; 16], [0xC5; 16]);
+        let (root, s0) = real_pool(tag, p0, a0, &ids);
+        let pools = vec![PoolData {
+            id: p0,
+            allocations: vec![allocation(a0)],
+            placement: None,
+        }];
+        let ctx = ctx();
+        let body = vec![0x5Bu8; 3 << 20];
+        let req = put_req(body.len() as u64, b"b511");
+        let md = Mem::default();
+        // the GET engine's own snapshot source holds the same published rows (the double is not shared)
+        let md_get = Mem::default();
+        let receipts: Vec<DurabilityReceipt> = {
+            let set = Arc::new(DriveSet::new(vec![s0], DriveConfig::GENERIC).unwrap());
+            set.bind_allocation(a0, p0).unwrap();
+            let scopes = write_scopes(&pools, &ctx, CAP).unwrap();
+            let home = scopes[0].1.clone();
+            let limits = EngineLimits {
+                record_size: 1 << 20,
+                ..EngineLimits::DEFAULT
+            };
+            let mut s = PutSession::begin(
+                &ctx,
+                &*set,
+                home,
+                &req,
+                &limits,
+                StagingLeaseId::from_bytes([0x45; 16]).unwrap(),
+            )
+            .unwrap();
+            let mut rids = Ids(0xB5, 0);
+            s.write(&body, &mut rids).await.unwrap();
+            let ready = s.finish().unwrap();
+            if referenced {
+                let sha = *ready.sha256().expect("whole digest");
+                let verdict = ready
+                    .verdict(
+                        CommitId::from_bytes([0x61; 16]).unwrap(),
+                        [0x5A; 16],
+                        body.len() as u64,
+                        &sha,
+                    )
+                    .unwrap();
+                for m in [&md, &md_get] {
+                    publish(
+                        m,
+                        &PublishRequest {
+                            retention:
+                                nv_stx_object_io::pipeline::publication::RetentionJudgement::InTransaction(
+                                    None,
+                                ),
+                            receipts: ready.receipts(),
+                            inline: ready.inline(),
+                            etag: b"\"e\"".to_vec(),
+                            committed_at_ns: 1,
+                            ..publish_request_default(&ctx, &req, &verdict)
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+            ready.receipts().to_vec()
+        };
+        assert_eq!(receipts.len(), 3, "harness: three records");
+        let last = receipts[2].locator;
+        assert!(
+            receipts
+                .iter()
+                .all(|r| r.locator.segment_id == last.segment_id),
+            "harness: one segment"
+        );
+        let path = root.0.join(nv_stx_cp_014_xfs_store::lane::segment_path(
+            &a0,
+            &last.segment_id,
+        ));
+        // the crash: the last record's bytes past its first 128 were never synced
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(last.offset + 128).unwrap();
+        drop(f);
+        // the restart: the pool reopened from disk and scanned as the start scans it
+        let s1 = open_store(&root.0, p0, &ids, 1 << 26);
+        let read = store_scope_only(&pools[0], &ctx);
+        let scan = s1.scan_object_meta_bounded(&read).unwrap();
+        assert!(
+            scan.torn
+                .iter()
+                .any(|t| t.segment_id == last.segment_id && t.offset == last.offset),
+            "harness: the start scan reports the tear at the last record: {:?}",
+            scan.torn
+        );
+        let set = Arc::new(DriveSet::new(vec![s1], DriveConfig::GENERIC).unwrap());
+        set.bind_allocation(a0, p0).unwrap();
+        // the window before the first pass seals (XO, 17 November 2026): a GET of the key never returns the torn
+        // bytes as an object. Unpublished, the key has no row (absent); published, the GET reads the cut record and
+        // fails before the whole body is delivered (fail closed)
+        {
+            let slots = nv_stx_kernel::resources::buffers::HostPool::new(
+                nv_stx_kernel::resources::buffers::PoolConfig {
+                    slots: 8,
+                    slot_bytes: crate::pools::GET_SLOT_BYTES,
+                    align: 64,
+                },
+            )
+            .unwrap();
+            let engine = GetEngine::start(
+                Snaps(md_get, None),
+                Arc::clone(&set),
+                slots,
+                ReadConfig {
+                    read_workers: 2,
+                    verify_workers: 2,
+                    decode_workers: 1,
+                    depth: 4,
+                    max_streams: 2,
+                    readahead: 2,
+                    respawn: nv_stx_object_io::pipeline::stage::DEFAULT_RESPAWN,
+                },
+            );
+            let got = engine
+                .get(
+                    Arc::clone(&ctx),
+                    &GetRequest {
+                        bucket: req.bucket,
+                        key: req.key.clone(),
+                        version: VersionSelector::Current,
+                        range: Option::<ByteRange>::None.into(),
+                    },
+                    read_scopes(&pools, &ctx, CAP).unwrap(),
+                    ExecutionGeneration::new(1).unwrap(),
+                )
+                .await;
+            let (mut bytes, mut failed) = (0usize, false);
+            match got {
+                // refused at open (absent, or the cut record found first): fail closed
+                Err(_) => failed = true,
+                Ok(mut g) => {
+                    while let Some(item) = g.next().await {
+                        match item {
+                            Ok(v) => bytes += v.view().len(),
+                            Err(_) => {
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                failed && bytes < body.len(),
+                "the window: a GET never returns the torn object ({bytes} bytes, failed {failed})"
+            );
+        }
+        let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+        super::note_torn_tails(&reclaim, ctx.scope(), a0, &scan);
+        let before = std::fs::read(&path).unwrap();
+        let scopes_of = |ctx: &nv_stx_types::context::RequestContext, cap: [u8; 16]| {
+            pools
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                        super::store_scope(&p.allocations, ctx, cap, StoreOps::RECLAIM)?,
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        // no request has noted the namespace: no RECLAIM scope yet, so the tail waits and nothing is cut
+        assert_eq!(
+            reclaim.seal_torn(&md, &*set, &scopes_of).await,
+            TornRun {
+                waiting: 1,
+                ..TornRun::default()
+            }
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "nothing cut while it waits"
+        );
+        reclaim.note(&ctx, CAP);
+        let run = reclaim.seal_torn(&md, &*set, &scopes_of).await;
+        if referenced {
+            assert_eq!(
+                run,
+                TornRun {
+                    referenced: 1,
+                    ..TornRun::default()
+                },
+                "DENY: a torn offset a RecordDirectory entry names is corruption"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                before,
+                "DENY: the bytes are kept"
+            );
+            assert!(
+                reclaim.is_held(&last.segment_id),
+                "DENY: the segment is never reclaimed"
+            );
+        } else {
+            assert_eq!(
+                run,
+                TornRun {
+                    sealed: 1,
+                    ..TornRun::default()
+                },
+                "ALLOW: a torn tail no row names is sealed"
+            );
+            assert!(!reclaim.is_held(&last.segment_id));
+            let bytes = std::fs::read(&path).unwrap();
+            let block = nv_stx_format::segment::decode_seal_block(&bytes[bytes.len() - 4096..])
+                .unwrap_or_else(|e| {
+                    panic!("ALLOW: the segment does not end with a seal block: {e:?}")
+                });
+            assert_eq!(
+                block.seal_index_offset, last.offset,
+                "ALLOW: truncated at the torn record's start and sealed there"
+            );
+        }
+        // each tail is handled once
+        assert_eq!(
+            reclaim.seal_torn(&md, &*set, &scopes_of).await,
+            TornRun::default()
+        );
+        // the whole records read back either way
+        for r in &receipts[..2] {
+            let mut buf = vec![0u8; 1 << 20];
+            let back = set
+                .read_record(
+                    &read,
+                    ReadRequest {
+                        record_id: r.record_id,
+                        security_domain: r.security_domain,
+                        locator: r.locator,
+                        range: None,
+                    },
+                    &mut buf,
+                )
+                .await
+                .unwrap();
+            assert!(
+                back.payload.iter().all(|b| *b == 0x5B),
+                "a whole record reads back"
+            );
+        }
+    }
+}
+
 /// q79 slice 5 (design note 1 step 5, E2): the fault injected into one crash case of
 /// [`q79_e2_every_record_and_fdatasync_boundary_of_an_8_mib_put_leaves_it_whole_or_absent`].
 #[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
@@ -1025,7 +1504,8 @@ enum E2Left {
 /// real CP-014 pools, with `fault` injected before step `step` (0..8: the eight 1 MiB writes; 8: the deferred finish;
 /// 9: the carrier write; 10: none). Every store is then dropped (the crash: nothing was published), both pools are
 /// reopened from disk and scanned for carriers, and a carrier found is read back with the replay's own reader
-/// (`serve::read_earlier`: every earlier record whole, its SHA-256 equal to its entry) and joined to the body. Returns
+/// (`serve::read_earlier`: every earlier record whole, its length and CRC-32C equal to its v7/v8 entry) and joined to the
+/// body. Returns
 /// whether the PUT was answered (its carrier write returned a receipt), whether it failed before writing its carrier,
 /// whether the armed point fired, and what the pools hold.
 #[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
@@ -1052,9 +1532,7 @@ async fn e2_case_with(
     part: bool,
 ) -> (bool, bool, bool, E2Left) {
     use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
-    use nv_stx_format::object_meta::{
-        MetaAudit, MetaChain, MetaEarlierRecord, MetaPart, ObjectMetaV1,
-    };
+    use nv_stx_format::object_meta::{MetaAudit, MetaChain, MetaPart, ObjectMetaV1};
     let chained = chunks.is_some();
     let ids = Arc::new(SegIds(AtomicU64::new(0)));
     let [hi, lo] = case.to_be_bytes();
@@ -1149,15 +1627,9 @@ async fn e2_case_with(
             // a chained body's v6 lists only its final chunk's earlier records (as `put`'s `object_meta_value`)
             let chain = held.chain().cloned();
             let start = chain.as_ref().map_or(0, |c| (c.chunks as usize - 1) * 16);
-            let earlier: Vec<MetaEarlierRecord> = ready.receipts()[start..]
-                .iter()
-                .zip(held.earlier_sha256())
-                .map(|(r, sha256)| MetaEarlierRecord {
-                    record_id: *r.record_id.as_bytes(),
-                    locator: r.locator,
-                    sha256: *sha256,
-                })
-                .collect();
+            // q79 slice 3 option (a): the held v7/v8 entries, each from its receipt
+            let earlier = held.earlier().to_vec();
+            assert_eq!(earlier.len(), ready.receipts().len() - start);
             let meta = ObjectMetaV1 {
                 bucket: *req.bucket.as_bytes(),
                 generation: *req.generation.as_bytes(),
@@ -1167,7 +1639,7 @@ async fn e2_case_with(
                 placement_generation: 1,
                 committed_at_ns: 1,
                 logical_length: ready.logical_length(),
-                sha256: *ready.sha256(),
+                sha256: ready.sha256().copied(),
                 etag: b"\"e\"".to_vec(),
                 key: req.key.as_bytes().to_vec(),
                 content_type: Vec::new(),
@@ -1232,7 +1704,8 @@ async fn e2_case_with(
         return (answered, failed_early, fired, E2Left::Absent);
     };
     assert_eq!(carrier.record_id, carrier_id, "case {case}");
-    // the replay's own reader: every earlier record on whichever pool its locator names, whole, with its own digest
+    // the replay's own reader: every earlier record on whichever pool its locator names, whole, with its entry's length
+    // and CRC-32C
     let node: Vec<(&XfsStore, &[Allocation])> = stores
         .iter()
         .zip(&pools)

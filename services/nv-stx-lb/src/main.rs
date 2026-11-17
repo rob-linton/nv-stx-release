@@ -68,6 +68,11 @@ mod serve;
 #[cfg(feature = "provider-cp-021")]
 mod pipeline;
 
+// S4.22 task 2 slice 1b: the lb's supervisor channel (SEAM-17 §3.21.1 tags 12/13), the agent's pull of the
+// per-namespace S3 request metrics; CP-021 builds only (no recorder without the pipeline: no SCC served)
+#[cfg(feature = "provider-cp-021")]
+mod scc;
+
 // D503: the storage sessions' supervision after READY (node-wide marking, independent re-establish)
 #[cfg(feature = "provider-cp-021")]
 mod supervise;
@@ -959,6 +964,9 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             // in place while lb.s3 keeps serving
             let (pool_places, meta_places) = (pool.clone(), meta_client.clone());
             let front = std::sync::Arc::new(front.into_pipeline(meta_client, pool));
+            // S4.22 slice 1b: the supervisor channel serves the recorder's namespace snapshot on its own threads; without
+            // a launch token (none on main yet, ruling R13) it warns and serves nothing
+            scc::start(&cfg.runtime_dir, std::sync::Arc::clone(&front.s3_metrics));
             // WP-D3-20 task 1: held here so the orderly end below seals `final` (SEAM-25 §3.9 rule 3)
             let metering = front.metering.clone();
             // the connection tasks outlive the accept loop, so the orderly end can join them before the seal
@@ -1171,9 +1179,9 @@ fn notify_status(n: &nv_stx_runtime::notify::Notifier, status: &str) {
 }
 
 /// The running lb's `STATUS=` line: "serving" or (q81) degraded, then (WP-D3-17 L2b) the revocation feed's advisories
-/// (never readiness reasons: the SEAM-19 key owner's condition (a)). Display only, as on nv-stx-storage, until S4.17's
-/// q122 follow-up (owner nv-stx7, XO ruling of 14 November 2026) carries them into the agent's `data.advisories`, so a
-/// stale feed on this lb shows in `GET /v1/readiness`; the feed watch's WARN carries the same alert in the log.
+/// (never readiness reasons: the SEAM-19 key owner's condition (a)). S4.17's q122 follow-up: the agent reads them back
+/// from this unit's `StatusText` into `GET /v1/readiness` `data.advisories`
+/// (`AdvisoryCode::status_part`/`from_status`); the feed watch's WARN carries the same alert in the log.
 struct StatusLine<'a> {
     note: &'a nv_stx_runtime::notify::Notifier,
     degraded: std::cell::Cell<bool>,
@@ -1226,8 +1234,11 @@ fn status_text(degraded: bool, advisories: &[nv_stx_config::readiness::AdvisoryC
     if advisories.is_empty() {
         base.to_owned()
     } else {
-        let names: Vec<&str> = advisories.iter().map(|a| a.as_str()).collect();
-        format!("{base}; advisories: {}", names.join(", "))
+        // S4.17: the one form the agent reads back into `GET /v1/readiness` `data.advisories`
+        format!(
+            "{base}; {}",
+            nv_stx_config::readiness::AdvisoryCode::status_part(advisories)
+        )
     }
 }
 
@@ -1403,6 +1414,8 @@ impl FrontInputs {
             // a product build has no producer assignment input (SEAM-25 owner ruling B2)
             #[cfg(not(feature = "bed-file-identity"))]
             metering: None,
+            // S4.22 slice 1a: always on, in every build (SEAM-18 owner ruling, 16 November 2026)
+            s3_metrics: std::sync::Arc::new(pipeline::s3_metrics::S3RequestMetrics::new()),
             warns: &pipeline::warn_gate::PRE_AUTH,
             #[cfg(test)]
             probe: pipeline::Probe::default(),
@@ -1655,6 +1668,17 @@ mod status_line {
             status_text(true, &[]),
             "degraded: storage session down, lb.s3 answers 503 while it is re-established"
         );
+        // S4.17: what the agent reads back from this unit's StatusText is the advisories, in either state
+        for (degraded, set) in [
+            (false, vec![FEED_STALE_ADVISORY]),
+            (
+                true,
+                vec![FEED_STALE_ADVISORY, STALENESS_NOT_BELOW_LIFETIME_ADVISORY],
+            ),
+            (false, vec![]),
+        ] {
+            assert_eq!(AdvisoryCode::from_status(&status_text(degraded, &set)), set);
+        }
     }
 }
 

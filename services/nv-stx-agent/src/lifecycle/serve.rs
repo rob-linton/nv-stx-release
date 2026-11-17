@@ -73,6 +73,13 @@ pub(crate) const STATUS_STARTED: &str = "agent.mgmt serving (local password logi
 /// `/var/lib/nv-stx/agent`.
 #[cfg(feature = "bed-probe-root")]
 pub(crate) const STATE_ROOT_FLAG: &str = "--state-root";
+/// The test-only bed storage-token flag (sealed feature `bed-probe-root`): a bench host has no helper or systemd to
+/// launch storage with a fresh instance token, so the bed launcher hands the agent the token it started storage with.
+#[cfg(feature = "bed-probe-root")]
+pub(crate) const BED_STORAGE_TOKEN_FLAG: &str = "--bed-storage-token-file";
+/// The largest bed storage-token file read: 64 hex characters plus a newline, with room to spare.
+#[cfg(any(test, feature = "bed-probe-root"))]
+pub(crate) const BED_STORAGE_TOKEN_MAX_BYTES: u64 = 128;
 
 /// What argv asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +117,9 @@ pub(crate) struct ServeArgs {
     /// The node identity's state root (test-only): [`crate::mgmt::identity::PRODUCTION_STATE_ROOT`] unless given.
     #[cfg(feature = "bed-probe-root")]
     pub(crate) state_root: Option<PathBuf>,
+    /// The bed's storage launch-token file (test-only): the token held on the storage SCC handle at start.
+    #[cfg(feature = "bed-probe-root")]
+    pub(crate) bed_storage_token_file: Option<PathBuf>,
 }
 
 /// A usage error (exit 64).
@@ -141,7 +151,8 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Com
     }
     let mut config = None;
     #[cfg(feature = "bed-probe-root")]
-    let (mut probe_root, mut preset_dir, mut state_root) = (None, None, None);
+    let (mut probe_root, mut preset_dir, mut state_root, mut bed_storage_token_file) =
+        (None, None, None, None);
     let mut it = args.into_iter();
     while let Some(flag) = it.next() {
         let slot: &mut Option<PathBuf> = match flag.to_str() {
@@ -152,6 +163,8 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Com
             Some(PRESET_DIR_FLAG) => &mut preset_dir,
             #[cfg(feature = "bed-probe-root")]
             Some(STATE_ROOT_FLAG) => &mut state_root,
+            #[cfg(feature = "bed-probe-root")]
+            Some(BED_STORAGE_TOKEN_FLAG) => &mut bed_storage_token_file,
             _ => return Err(Usage(format!("unexpected argument {flag:?}"))),
         };
         let value = it
@@ -171,6 +184,8 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Com
         preset_dir,
         #[cfg(feature = "bed-probe-root")]
         state_root,
+        #[cfg(feature = "bed-probe-root")]
+        bed_storage_token_file,
     }))
 }
 
@@ -334,6 +349,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             inventory,
             preset_dropins,
             identity,
+            platform_baseline,
         },
         platform,
     ) = match preflight(&a) {
@@ -498,6 +514,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     };
     // the same [resources] the resource-policy view reports: the packages store enforces its effective staging budget
     let staging_budget = resources.staging_budget_bytes;
+    // S1.6 part 3: the preset each role's effective configuration names (node.toml `[resources] preset`)
+    let preset_id = resources.preset.to_string();
     // Per SEAM-20 §3.16 (XO ruling, 10 November 2026), the management idempotency records expire on the boot clock of
     // this node; the boot ID is read once, here, at start
     let retention = mgmt::idempotency::Retention::new(
@@ -520,6 +538,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         p.set_channel_config(mgmt::package::ChannelConfig {
             node: node.node_id,
             footprint: footprint.clone(),
+            desired: claim_host.desired.clone(),
         });
         // the core-upgrade records an earlier process left, reconciled by the loaded digest at start (SEAM-19 §3.18.2)
         p.reconcile_upgrades(true);
@@ -557,6 +576,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         // G2-R3: the startup inventory facts, served at GET /v1/system/nodes/{node_id}/inventory
         .with_inventory(inventory_facts)
         .with_ownership(Some(std::sync::Arc::clone(&ownership)))
+        // S1.6 task 5: the admitted preset's platform baseline (SEAM-26 §3.10), served at
+        // GET /v1/system/nodes/{node_id}/platform-baseline
+        .with_platform_baseline(platform_baseline)
         .with_topology(Some(topology))
         // node.toml's [resources] with its defaults applied (SEAM-19 §3.10), the preset and budgets this agent
         // applies, served at GET /v1/system/nodes/{node_id}/resource-policy
@@ -614,6 +636,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     );
     #[cfg(not(feature = "bed-probe-root"))]
     let runtime_dir = PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR);
+    // S2.13 PR-3 (dev-failpoints only): storage failpoints are relayed over storage's supervisor socket. Like the KMS
+    // relay's, the end holds no launch token until the role supervisor launches nv-stx-storage (WP-D3-14 task 0), so
+    // until then nothing is dialled and a storage arm answers ERR_DEPENDENCY_UNAVAILABLE
+    #[cfg(feature = "dev-failpoints")]
+    if let Some(dm) = devmode.as_ref() {
+        dm.attach_storage_faults(std::sync::Arc::new(mgmt::kms_relay::SupervisorScc::new(
+            runtime_dir.join("supervisor/storage/supervisor.sock"),
+        )));
+    }
     // S1.18 slice 1, WP-D3-21 slice 3: one provider supervisor per hosted instance (CP-023 on its nvpv.sock, CP-020's
     // management session on its mgmt.sock), each on its own thread, only when node.toml's interim [providers] names
     // it; nothing hosted never touches the instance's socket path. A bed's provider account is the owner of its state
@@ -643,6 +674,27 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // provider's sink status comes back for GET /v1/system/observability/config; without a store or a metrics source
     // the session stays watched only
     let cp006_export = mgmt::observability_store::ExportStatus::default();
+    // S4.22 S4: R2 audit delivery over the same session: J1 batches from the host journal's audit records, the R2
+    // cursors folded from their 0x80B1 records; a damaged cursor history leaves it unopened (no R2 method declared)
+    let audit_export = claim_host.observability.clone().and_then(|observability| {
+        let wall_origin_ms = now.saturating_mul(1000);
+        let origin = std::time::Instant::now();
+        let now_ms: std::sync::Arc<dyn Fn() -> u64 + Send + Sync> =
+            std::sync::Arc::new(move || {
+                wall_origin_ms
+                    .saturating_add(u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX))
+            });
+        mgmt::audit_export::AuditExportHost::open(
+            node.journal.clone(),
+            std::sync::Arc::new(claim_host.store.clone()),
+            observability,
+            *node.node_id.as_bytes(),
+            now_ms,
+        )
+        .map_err(|e| tracing::error!(error = e, "audit export: the R2 cursor store did not open"))
+        .ok()
+        .map(std::sync::Arc::new)
+    });
     let export_ctx = match (claim_host.observability.clone(), claim_host.metrics.clone()) {
         (Some(observability), Some(metrics)) => {
             let mut producer = [0u8; 8];
@@ -657,6 +709,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                     status: cp006_export.clone(),
                     producer_instance: u64::from_be_bytes(producer),
                     service_instance_id: node.node_id.to_text(),
+                    audit: audit_export.clone(),
                 })),
                 Err(_) => {
                     tracing::error!(
@@ -668,10 +721,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         }
         _ => None,
     };
+    // S4.28 slice 1: the DTS adapter's last report, kept for node /capabilities (read there without any call)
+    let nvi06_ctx = std::sync::Arc::new(mgmt::providers::IntegrationContext::default());
     let provider_cfg: mgmt::providers::ConfigFor = {
         let inner = provider_cfg;
+        let nvi06_ctx = std::sync::Arc::clone(&nvi06_ctx);
         Box::new(move |spec: &'static mgmt::providers::ProviderSpec| {
-            inner(spec).with_export(export_ctx.clone())
+            inner(spec)
+                .with_export(export_ctx.clone())
+                .with_integration(Some(std::sync::Arc::clone(&nvi06_ctx)))
         })
     };
     // WP-D3-07 slice 4d: the helper UnitControl requests of this start for each row of the compiled provider-unit
@@ -709,7 +767,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         );
     }
     // S4.22 S2a: CP-006 on its nvpv.sock, like CP-023; its state feeds /services and the observability view
-    let [cp023_status, cp020_status, cp006_status] = provider_set.statuses();
+    // S4.18 B4: CP-005's management session is supervised for the backup routes; /services does not list it yet
+    // S4.28 slice 1: the DTS adapter's state and last report feed node /capabilities integrations[]
+    let [
+        cp023_status,
+        cp020_status,
+        cp006_status,
+        _cp005_status,
+        nvi06_status,
+    ] = provider_set.statuses();
     // WP-D3-07 slice 4d (SEAM-19 §3.6): the helper's UnitControl requests of this start, one at a time on their own
     // thread: Start for each hosted provider whose admitted release resolves, Stop for each one not hosted that is
     // installed. Under the persisted development epoch; nothing without the mode state (fail closed). The merged rule
@@ -745,6 +811,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         .with_cp020_provider(cp020_status)
         .with_cp006_provider(cp006_status)
         .with_cp006_export(cp006_export)
+        .with_nvi06(nvi06_status, nvi06_ctx)
+        .with_audit_export(audit_export)
         .with_authn(authn);
     let (local, local_path) = match mgmt::local::bind(&runtime_dir) {
         Ok(l) => l,
@@ -797,6 +865,18 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // READY=1 means local startup is done and agent.mgmt is bound (SEAM-19 §3.5, §3.12)
     if let Err(e) = notifier.ready() {
         return terminal(Some(&notifier), exit::INTERNAL, None, &e);
+    }
+    // S2.12, per SEAM-19 §3.22: the supervision state file in the agent's state directory, at READY and then after every
+    // durable mode transition, so SSH/OS recovery can prove the card even after this process has crashed. Without the
+    // mode state (fail closed above) a file left by an earlier run is removed, never left to name a stale state
+    let publisher = crate::supervision_state::Publisher::new(
+        root.clone(),
+        node.node_id.to_text(),
+        node.fingerprint.display(),
+    );
+    match devmode.as_ref() {
+        Some(dm) => dm.publish_supervision_state(publisher, "ready"),
+        None => publisher.withdraw_logged("ready without the mode state"),
     }
     // WP-D0-04 task 7: management and data readiness, kept apart per role (INV-DEP-31). No role runs under the agent
     // yet (the supervisor, task 6, is the operator's 7b.3 shortcut), so this is the empty host: management ready, data
@@ -884,25 +964,55 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let storage_scc = std::sync::Arc::new(mgmt::cluster_session::SupervisorStorageScc::new(
         runtime_dir.join("supervisor/storage/supervisor.sock"),
     ));
+    // S4.22 task 2 slice 1b (ruling R10): the lb's SCC handle behind the namespace metric store. Ruling R13: nothing on
+    // main launches the lb with an instance token yet, so it holds none, dials nothing and the store stays empty
+    // (slice 1b-2 adds the launcher)
+    let lb_scc = std::sync::Arc::new(mgmt::ns_metrics::SupervisorLbScc::new(
+        runtime_dir.join("supervisor/lb/supervisor.sock"),
+    ));
     // KMS launch token slice (b) (SEAM-19 §3.6, §3.7): on a KMS card the agent reconciles the kms role's activation
     // records with roles/kms and launches the standing release itself, holding that launch's instance token for the
-    // relay. Off the runtime, after this start's provider UnitControl requests (they queue without the queue's lock)
+    // relay. Off the runtime, after this start's provider UnitControl requests (they queue without the queue's lock).
+    // Ruling R14 (SEAM-19 §3.11 step 8): each launch leaves the agent's copy of its token in the state directory
+    // (<state>/launch, which survives the agent's restart; /run/nv-stx/agent does not), so the next start adopts a
+    // running role that proves it, instead of restarting it
+    let launch_copies = std::sync::Arc::new(mgmt::launch_copy::LaunchCopies::production(&root));
+    // S1.6 part 3 (SEAM-19 §3.5, §3.10): before a role's launch the agent writes the role's effective configuration
+    // from the applied desired document into <state>/services/<role> (/var/lib/nv-stx/services on a card, beside the
+    // agent's own /var/lib/nv-stx/agent); the directories are packaging's
+    let role_config = mgmt::desired_config::RoleConfig {
+        desired: claim_host.desired.clone(),
+        services_root: root
+            .parent()
+            .map_or_else(|| root.join("services"), |p| p.join("services")),
+        preset: preset_id,
+    };
     let kms_launcher = kms_scc.as_ref().map(|scc| {
         let mode = devmode.clone();
         mgmt::kms_launch::KmsLauncher {
             scc: std::sync::Arc::clone(scc),
             journal: node.journal.clone(),
             helper: std::sync::Arc::new(mgmt::kms_launch::QueuePort::below(&runtime_dir)),
-            disk: std::sync::Arc::new(mgmt::kms_launch::CardRoles::production()),
+            disk: std::sync::Arc::new(mgmt::kms_launch::CardRoles::production(
+                mgmt::kms_launch::KMS_ROLE,
+            )),
             units: std::sync::Arc::new(mgmt::kms_launch::Systemd),
+            copies: std::sync::Arc::clone(&launch_copies),
             node: node.node_id,
             epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
+            config: Some(role_config.clone()),
         }
     });
-    // Storage launch token (SEAM-19 §3.6 interim, nv-stx3's option (B)): on a storage card (the storage unit's account
-    // installed, the helper's role_eligible signal) the agent restarts nv-stx-storage with a fresh instance token and
-    // holds it on the one storage SCC handle above, shared with the cluster verifier and dispatch; no admitted
-    // release launches nothing and the SCC stays 503. In the same thread, after the KMS launch
+    // Storage launch token (SEAM-19 §3.6, §3.7; storage an activated role since PR1 of the XO's q134): on a storage
+    // card (the storage unit's account installed, the helper's role_eligible signal) the agent reconciles storage's
+    // activation records with roles/storage (journalling a pre-existing verified link's active record when it has
+    // none), adopts the nv-stx-storage its earlier run launched, or restarts it with a fresh instance token bound to
+    // the standing active record, and holds the token on the one storage SCC handle above, shared with the cluster
+    // verifier and dispatch; no record and no admitted release launches nothing and the SCC stays 503. In the same
+    // thread, after the KMS launch. Storage admission PR2: the launcher is kept (an Arc) and attached to the packages
+    // store, so a data-service service upgrade activates and launches storage in this process, without an agent
+    // restart; after its start the role-launch thread runs its relaunch ticker and settles the data-service upgrades an
+    // earlier process left unsettled
     let storage_launcher = crate::service_admission::UnitSource::Passwd(PathBuf::from(
         crate::service_admission::PASSWD,
     ))
@@ -912,33 +1022,92 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     )
     .then(|| {
         let mode = devmode.clone();
-        mgmt::storage_launch::StorageLauncher {
+        std::sync::Arc::new(mgmt::storage_launch::StorageLauncher {
             scc: std::sync::Arc::clone(&storage_scc),
             journal: node.journal.clone(),
             helper: std::sync::Arc::new(mgmt::kms_launch::QueuePort::below(&runtime_dir)),
             release: std::sync::Arc::new(mgmt::storage_launch::CardStorage::production()),
+            disk: std::sync::Arc::new(mgmt::kms_launch::CardRoles::production(
+                mgmt::storage_launch::STORAGE_ROLE.0,
+            )),
+            units: std::sync::Arc::new(mgmt::kms_launch::Systemd),
+            copies: std::sync::Arc::clone(&launch_copies),
             node: node.node_id,
             epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
-        }
+            config: Some(role_config.clone()),
+            relaunch: mgmt::storage_launch::Relaunch::default(),
+        })
     });
+    // the launcher is attached to the packages store only after its start returned, in the role-launch thread below
+    // (StorageLauncher::run_at_start; review L1): before then a data-service admission is refused
     if storage_launcher.is_none() {
         tracing::info!(
             unit = mgmt::storage_launch::STORAGE_UNIT,
             "storage launch: the storage account is not installed; storage is not launched here"
         );
+        // no launcher will reconcile a storage activation: an unsettled data-service upgrade settles now
+        if let Some(p) = &packages {
+            mgmt::package::service_upgrades::resume_activations(p);
+        }
+    }
+    // bed only (sealed feature `bed-probe-root`): a bench host has no helper or systemd, so the bed launcher starts
+    // storage with a token and hands the agent the same token in a 0600 file; never both that and a real launch
+    #[cfg(feature = "bed-probe-root")]
+    if let Some(path) = a.bed_storage_token_file.as_deref() {
+        if storage_launcher.is_some() {
+            return terminal(
+                Some(&notifier),
+                exit::CONFIG,
+                None,
+                &format!(
+                    "{BED_STORAGE_TOKEN_FLAG} {}: the storage account is installed, so the agent launches storage \
+                     itself; a bed token file and a real storage launch are never both used",
+                    path.display()
+                ),
+            );
+        }
+        match bed_storage_token(path) {
+            Ok(token) => {
+                storage_scc.hold(token);
+                tracing::info!(
+                    path = %path.display(),
+                    "bed: storage launch token held from file (bed-probe-root)"
+                );
+            }
+            Err(e) => return terminal(Some(&notifier), exit::CONFIG, None, &e),
+        }
     }
     if kms_launcher.is_some() || storage_launcher.is_some() {
+        let storage_packages = packages.clone();
+        let storage_here = storage_launcher.is_some();
         let spawned = std::thread::Builder::new()
             .name("role-launch".into())
             .spawn(move || {
                 run_role_launches(
                     unit_control,
                     kms_launcher.map(|l| move || drop(l.start())),
-                    storage_launcher.map(|l| move || drop(l.start())),
+                    storage_launcher.map(|l| {
+                        move || {
+                            // storage admission PR2: the start, then the launcher attached (review L1), the
+                            // relaunch ticker, and the data-service upgrades an earlier process left unsettled
+                            drop(l.run_at_start(
+                                storage_packages.as_ref(),
+                                mgmt::storage_launch::RELAUNCH_TICK,
+                            ));
+                        }
+                    }),
                 );
             });
         if let Err(e) = spawned {
             tracing::error!(error = %e, "role launch: the launch thread did not start; nothing launched");
+            // no storage launcher is attached, so an unsettled data-service upgrade settles now (failed with the
+            // prerequisite error unless the journal already shows its activation's outcome)
+            if storage_here && let Some(p) = &packages {
+                tracing::error!(
+                    "storage launch: no storage launcher is attached; data-service upgrades are refused until the next agent start"
+                );
+                mgmt::package::service_upgrades::resume_activations(p);
+            }
         }
     } else {
         drop(unit_control);
@@ -975,6 +1144,14 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         })
         .map(std::sync::Arc::new)
     };
+    // S5.5 (WP-D4-05): a requalification reads the package host's signature facts and the attester's verified device
+    // decision, live; without them every fact is unknown and the node stays production_ineligible
+    if let Some(dev) = devmode.as_deref() {
+        dev.set_requalification_facts(std::sync::Arc::new(crate::devmode::LiveFacts {
+            packages: claim_host.packages.clone(),
+            attester: attester.clone(),
+        }));
+    }
     // WP-D3-17 L2a: the hosted roles' service decisions, requested with that device decision under the agent's `agent`
     // identity (Development only) and served over agent.svcadmit.local; never fails the start (crate::attest::service)
     let service_decisions = attester.as_ref().and_then(|a| {
@@ -1001,12 +1178,29 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         )
         .map(std::sync::Arc::new)
     });
+    // S1.18 wiring: agent.mgmt.cluster's product login, attached once storage confirms the product realm from its own
+    // bootstrap statement (mgmt::realm_confirm, retried until it does; 503 until then), for the trust bundle's cluster
+    let product_login = mgmt::realm_confirm::start(
+        !cluster_listeners.is_empty(),
+        crate::attest::agent_cluster(&identity, {
+            use nv_stx_identity::floors::FloorStore as _;
+            let f = node.floors.load().ok();
+            f.map(|f| f.trust_bundle_generation.map_or(0, |g| g.get()))
+        }),
+        std::sync::Arc::clone(&storage_scc)
+            as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
+        *claim_host.password_policy(),
+    );
     let claim_host = std::sync::Arc::new(
         claim_host
             .with_broker(Some(std::sync::Arc::new(
                 mgmt::search::UnixBrokerClient::under(&runtime_dir),
             )))
             .with_kms_relay(kms_relay)
+            // S4.22 slice 1b: the lb's namespace metrics over its SCC, kept apart from the system-scope source above
+            .with_ns_metrics(Some(std::sync::Arc::new(
+                mgmt::ns_metrics::NamespaceMetricStore::new(lb_scc),
+            )))
             // S1.18: agent.mgmt.cluster's cluster session check, asking storage's Authorization role over the SCC,
             // whose answer carries storage's qualified time (XO ruling TT-A1). Fail closed: until the storage launch
             // above holds a launch the helper ran, every cluster request answers 503 (mgmt::cluster_session module docs)
@@ -1014,12 +1208,35 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 mgmt::cluster_session::ClusterVerifier::new(std::sync::Arc::clone(&storage_scc)
                     as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>),
             )))
+            // S1.18 issuer: the product realm's login (mgmt::cluster_login::ProductLogin over this storage SCC), late-bound
+            .with_product_login_slot(product_login)
+            // S1.6 task 5: node /storage-discoveries asks storage's read-only discovery over the same storage SCC
+            // (503 until the storage launch above holds a launch the helper ran)
+            .with_storage_scc(Some(std::sync::Arc::clone(&storage_scc)
+                as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>))
             // KMS 2e (ii-a2): the verified session's ProductDispatch routes, to CP-023's supervised session, its
             // nested metadata.dispatch relayed over the same storage SCC
-            .with_cluster_dispatch(Some(std::sync::Arc::new(
+            // S4.18 B4 step 7: field 13 states this node's development epoch from its own mode state (0 in production)
+            .with_cluster_dispatch(Some(std::sync::Arc::new({
+                let mode = devmode.clone();
                 mgmt::cluster_dispatch::ClusterDispatch::new(
                     std::sync::Arc::clone(&provider_set)
                         as std::sync::Arc<dyn mgmt::cluster_dispatch::RouteHandler>,
+                    std::sync::Arc::clone(&storage_scc)
+                        as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
+                )
+                .with_development(std::sync::Arc::new(move || {
+                    let s = mode.as_deref()?.state();
+                    (s.mode == nv_stx_config::devmode::NodeMode::Development).then_some(s.epoch)
+                }))
+            })))
+            // S4.21: the racks routes: storage's internal.auz.evaluate over the same SCC first, then CP-020's
+            // supervised management session, only on its explicit ALLOW
+            .with_racks_dispatch(Some(std::sync::Arc::new(
+                mgmt::racks_dispatch::RacksDispatch::new(
+                    std::sync::Arc::new(mgmt::providers::RackTelemetryRoute(
+                        std::sync::Arc::clone(&provider_set),
+                    )),
                     storage_scc,
                 ),
             )))
@@ -1059,6 +1276,23 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // completes within its gate (SEAM-19 §3.18.2 R6)
     if let Some(p) = &claim_host.packages {
         p.set_management_ready();
+        // S2.3 G1: then keep passing (every 2 s, at most 180 s: past the 120 s committing gate) while an upgrade is
+        // mid-way, so it completes with no one looking; off the runtime (the passes take the journal's lock)
+        let p = std::sync::Arc::clone(p);
+        let spawned = std::thread::Builder::new()
+            .name("upgrade-reconcile".to_owned())
+            .spawn(move || {
+                let ran = p.drive_upgrade_reconcile(90, &|| {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                });
+                tracing::info!(
+                    f.passes = ran,
+                    "core upgrade: readiness reconcile driver done"
+                );
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(f.error = %e, "core upgrade: the readiness reconcile driver did not start; views still reconcile");
+        }
     }
     let at_stop = std::sync::Arc::clone(&claim_host);
     // slice 3b §6: after the listeners, resume the one eligible enrollment claim (never before READY, never delaying it)
@@ -1218,6 +1452,20 @@ pub(crate) fn preflight(
     preset::fit(&resolved.preset, &prober, &loaded.config.providers.hosted)?;
     // S1.4 (a), SEAM-19 §3.8 "Render outputs" (1): only a preset the fit check admitted renders its units' drop-ins
     let preset_dropins = std::sync::Arc::new(resolved.preset.dropins());
+    // S1.6 task 5 (SEAM-26 §3.10): the admitted preset's baseline, taken once here and never re-read per request; a
+    // preset without a budget has none, and GET .../platform-baseline answers 503 (it gates nothing at start)
+    let platform_baseline =
+        nv_stx_mgmt_api::platform_baseline::AdmittedPresetBaseline::from_preset(&resolved.preset);
+    match &platform_baseline {
+        Some(b) => tracing::info!(
+            preset = %b.preset_id,
+            "agent: the admitted preset's platform baseline is held for GET .../platform-baseline"
+        ),
+        None => tracing::warn!(
+            preset = %resolved.preset.id,
+            "agent: the admitted preset has no budget.platform_baseline; GET .../platform-baseline answers 503"
+        ),
+    }
     // owner ruling G2-R3: the inventory's two extra facts, read once here beside the snapshot by the same prober and
     // held; a missing one leaves the inventory route at 503 and never stops the start (it gates nothing)
     // SEAM-11 INV-TOP-43: nothing is probed at request time
@@ -1250,6 +1498,7 @@ pub(crate) fn preflight(
             inventory,
             preset_dropins,
             identity: loaded.config.identity,
+            platform_baseline,
         },
         platform,
     ))
@@ -1307,6 +1556,10 @@ pub(crate) struct Binds {
     pub(crate) preset_dropins: crate::mgmt::unit_requests::PresetDropins,
     /// node.toml's `[identity]` (S4.17): the KMS relay's trust inputs, each absent, set or refused (never fatal).
     pub(crate) identity: nv_stx_config::bootstrap::Identity,
+    /// S1.6 task 5: the admitted preset's ID and `budget.platform_baseline`, served at
+    /// `GET /v1/system/nodes/{node_id}/platform-baseline`; `None` when the preset has no budget (the route's 503).
+    pub(crate) platform_baseline:
+        Option<nv_stx_mgmt_api::platform_baseline::AdmittedPresetBaseline>,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the
@@ -1357,6 +1610,65 @@ pub(crate) fn run_role_launches<K, S>(
 fn note_reload() {
     tracing::info!("SIGHUP: reload is not supported yet; still running");
     note("SIGHUP: reload is not supported yet; still running");
+}
+
+/// The bed storage launch token from `path` (test-only, `--bed-storage-token-file`): a regular file, never a symlink,
+/// owned by this process's effective uid, with no group or other permission bits, at most
+/// [`BED_STORAGE_TOKEN_MAX_BYTES`], holding 64 lowercase hex characters and an optional trailing newline.
+///
+/// # Errors
+/// One line naming the path and the reason, never a byte of the file.
+#[cfg(any(test, feature = "bed-probe-root"))]
+pub(crate) fn bed_storage_token(
+    path: &std::path::Path,
+) -> Result<nv_stx_config::instance_token::InstanceToken, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let refuse = |why: &dyn Display| format!("bed storage token file {}: {why}", path.display());
+    let lstat = std::fs::symlink_metadata(path).map_err(|e| refuse(&e.kind()))?;
+    if lstat.file_type().is_symlink() {
+        return Err(refuse(&"is a symlink"));
+    }
+    // O_NOFOLLOW and O_NONBLOCK: a path swapped for a symlink or a FIFO after the lstat neither follows nor blocks
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+                .bits()
+                .cast_signed(),
+        )
+        .open(path)
+        .map_err(|e| refuse(&e.kind()))?;
+    let meta = file.metadata().map_err(|e| refuse(&e.kind()))?;
+    if !meta.file_type().is_file() {
+        return Err(refuse(&"is not a regular file"));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(refuse(&format_args!(
+            "mode {:o} has group or other bits (0600 or tighter only)",
+            meta.mode() & 0o7777
+        )));
+    }
+    let ids = nv_stx_net::proc_ids::current().map_err(|e| refuse(&e))?;
+    nv_stx_net::proc_ids::owner_rule(meta.uid(), ids).map_err(|e| refuse(&e))?;
+    if meta.len() > BED_STORAGE_TOKEN_MAX_BYTES {
+        return Err(refuse(&format_args!(
+            "{} bytes, more than {BED_STORAGE_TOKEN_MAX_BYTES}",
+            meta.len()
+        )));
+    }
+    let mut raw = Vec::new();
+    file.take(BED_STORAGE_TOKEN_MAX_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| refuse(&e.kind()))?;
+    if !u64::try_from(raw.len()).is_ok_and(|n| n <= BED_STORAGE_TOKEN_MAX_BYTES) {
+        return Err(refuse(&format_args!(
+            "more than {BED_STORAGE_TOKEN_MAX_BYTES} bytes"
+        )));
+    }
+    let text = raw.strip_suffix(b"\n").unwrap_or(&raw);
+    let text = std::str::from_utf8(text).map_err(|_| refuse(&"is not UTF-8"))?;
+    nv_stx_config::instance_token::InstanceToken::from_env_value(text).map_err(|e| refuse(&e))
 }
 
 /// One `tracing` event and one stderr line per terminal outcome (and, for a refusal under systemd, `STATUS=`);

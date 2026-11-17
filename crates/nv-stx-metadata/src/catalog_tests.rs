@@ -363,3 +363,144 @@ fn deny_from_verified_floor_domain_cluster_and_rings() {
         })
     ));
 }
+
+/// (S4.19 slice (c), tenant `/usage`) ALLOW: a tenant's namespaces are its own `namespaces[]` rows, in file order.
+/// DENY (tenancy): another tenant's row in the same document is never listed, and a tenant the document does not list
+/// has none.
+#[test]
+fn s419c_a_tenants_namespaces_are_its_own_rows_only() {
+    let mut v = doc();
+    let mut second = v["namespaces"][0].clone();
+    second["namespace"] = serde_json::json!(NamespaceId::from_bytes([0x23; 16]).unwrap().to_text());
+    let mut foreign = v["namespaces"][0].clone();
+    foreign["tenant"] = serde_json::json!(TenantId::from_bytes([0x12; 16]).unwrap().to_text());
+    foreign["namespace"] =
+        serde_json::json!(NamespaceId::from_bytes([0x24; 16]).unwrap().to_text());
+    v["namespaces"] = serde_json::json!([v["namespaces"][0].clone(), foreign, second]);
+    let cat = parse(&v).unwrap();
+    assert_eq!(
+        cat.tenant_namespaces(&scope().tenant),
+        vec![
+            scope().namespace,
+            NamespaceId::from_bytes([0x23; 16]).unwrap()
+        ]
+    );
+    assert_eq!(
+        cat.tenant_namespaces(&TenantId::from_bytes([0x12; 16]).unwrap()),
+        vec![NamespaceId::from_bytes([0x24; 16]).unwrap()]
+    );
+    assert!(
+        cat.tenant_namespaces(&TenantId::from_bytes([0x13; 16]).unwrap())
+            .is_empty()
+    );
+}
+
+/// One `producers[]` row of node `n` at `index`, naming producer `p`.
+fn producer_row(n: u8, index: u64, p: u8) -> serde_json::Value {
+    serde_json::json!({
+        "node": NodeId::from_bytes([n; 16]).unwrap().to_text(),
+        "kind": "lb-relay",
+        "index": index,
+        "producer_id": ProducerId::from_bytes([p; 16]).unwrap().to_text(),
+    })
+}
+
+/// (S4.20 slice 1, owner ruling Q3) ALLOW: the bed door reads `producers[]` rows and answers the exact row for
+/// `(node, LbRelay, index)`, and the assignment row's scope for a node's namespace. DENY: another node, kind or index has
+/// no producer; a node with no assignment for the namespace has no scope; another kind name, an index above 65535, a
+/// slot or a producer listed twice, and an unknown key are refused.
+#[test]
+fn s420_the_bed_door_reads_producer_rows_exactly() {
+    let mut v = doc();
+    v["producers"] = serde_json::json!([producer_row(0x71, 0, 0x4D), producer_row(0x71, 7, 0x4E)]);
+    v["assignments"] = serde_json::json!([{
+        "node": NodeId::from_bytes([0x71; 16]).unwrap().to_text(),
+        "tenant": scope().tenant.to_text(),
+        "namespace": scope().namespace.to_text(),
+    }]);
+    let cat = parse(&v).unwrap();
+    let node = NodeId::from_bytes([0x71; 16]).unwrap();
+    let other = NodeId::from_bytes([0x72; 16]).unwrap();
+    assert_eq!(
+        cat.producer_of(&node, 1, 0),
+        Some(ProducerId::from_bytes([0x4D; 16]).unwrap())
+    );
+    assert_eq!(
+        cat.producer_of(&node, 1, 7),
+        Some(ProducerId::from_bytes([0x4E; 16]).unwrap())
+    );
+    assert_eq!(cat.producer_of(&node, 1, 1), None);
+    assert_eq!(cat.producer_of(&node, 2, 0), None);
+    assert_eq!(cat.producer_of(&other, 1, 0), None);
+    assert_eq!(cat.assigned_scope(&node, &scope().namespace), Some(scope()));
+    assert_eq!(cat.assigned_scope(&other, &scope().namespace), None);
+    assert_eq!(
+        cat.assigned_scope(&node, &NamespaceId::from_bytes([0x23; 16]).unwrap()),
+        None
+    );
+    // a document without the key has none
+    assert_eq!(parse(&doc()).unwrap().producer_of(&node, 1, 0), None);
+    let deny = |rows: serde_json::Value| {
+        let mut v = doc();
+        v["producers"] = rows;
+        refused(&v)
+    };
+    let mut kind = producer_row(0x71, 0, 0x4D);
+    kind["kind"] = serde_json::json!("storage-worker");
+    assert_eq!(
+        deny(serde_json::json!([kind])),
+        DocumentError::Field {
+            key: "producers[].kind",
+            rule: "is not lb-relay",
+        }
+    );
+    assert_eq!(
+        deny(serde_json::json!([producer_row(0x71, 65_536, 0x4D)])),
+        DocumentError::Field {
+            key: "producers[].index",
+            rule: "is above 65535",
+        }
+    );
+    for twice in [
+        serde_json::json!([producer_row(0x71, 0, 0x4D), producer_row(0x71, 0, 0x4E)]),
+        serde_json::json!([producer_row(0x71, 0, 0x4D), producer_row(0x72, 0, 0x4D)]),
+    ] {
+        assert_eq!(
+            deny(twice),
+            DocumentError::Field {
+                key: "producers[]",
+                rule: "lists a producer slot or a producer twice",
+            }
+        );
+    }
+    let mut extra = producer_row(0x71, 0, 0x4D);
+    extra["epoch"] = serde_json::json!(1);
+    assert!(matches!(
+        deny(serde_json::json!([extra])),
+        DocumentError::Shape { .. }
+    ));
+}
+
+/// (S4.20 slice 1, ruling 6) DENY: the product door refuses a verified catalog that carries `producers[]` rows, one
+/// input away from `allow_from_verified_at_or_above_the_floor`'s ALLOW (which still loads).
+#[test]
+fn s420_deny_the_product_door_refuses_producer_rows() {
+    let mut v = doc();
+    v["producers"] = serde_json::json!([producer_row(0x71, 0, 0x4D)]);
+    assert_eq!(
+        verified(5, &v, 5, "prod", &CLUSTER).unwrap_err(),
+        DocumentError::Field {
+            key: "producers",
+            rule: "is a bed-only stand-in, never read from a signed catalog (SEAM-18 assignment records)",
+        }
+    );
+    // an empty list is no row: the PRESERVE half
+    let mut empty = doc();
+    empty["producers"] = serde_json::json!([]);
+    assert_eq!(
+        verified(5, &empty, 5, "prod", &CLUSTER)
+            .unwrap()
+            .generation(),
+        Some(5)
+    );
+}

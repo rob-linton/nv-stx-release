@@ -478,8 +478,11 @@ fn plugin_spec(req: &CreateBody, action: &str) -> Result<PluginSpec, ErrorCode> 
             {
                 return Err(mgt::MGT_FIELD_INVALID);
             }
+            // a console install or update job names its hosted instance: the card's plugin form (no target_instance,
+            // S2.7 3e B1) is not a job this console builds, so it stays refused as before
+            let target_instance = create.target_instance.ok_or(mgt::MGT_FIELD_INVALID)?;
             Ok(PluginSpec {
-                target_instance: Some(create.target_instance),
+                target_instance: Some(target_instance),
                 expected_generation: Some(n),
                 ..PluginSpec::default()
             })
@@ -845,6 +848,62 @@ fn recorded_total<T>(list: &[T], total: u64) -> u64 {
     } else {
         0
     }
+}
+
+/// A `D/deployments` view (S2.6, WP-D1-06 task 6): the job's own view and the development session that created it.
+#[derive(Debug, Serialize)]
+struct DevJobView<'a> {
+    session_id: &'a str,
+    #[serde(flatten)]
+    job: JobView<'a>,
+}
+
+/// Whether `j` was created by the `D/deployments` of the session `ds`.
+fn of_session(j: &DeploymentJob, ds: &str) -> bool {
+    j.dev_session.as_deref() == Some(ds)
+}
+
+/// `D/deployments/{dj}` (and a create's answer): the job `dj` with its session, only when the session `ds` created it.
+/// A job of another session, a job created through `S/deployment-jobs` or a profile, and an unknown `dj` are all the
+/// concealed 404.
+pub(crate) fn answer_dev_job(status: u16, c: &Console, ds: &str, dj: &str) -> Answer {
+    c.store
+        .read(|e: &Enrollment| {
+            e.jobs
+                .iter()
+                .find(|j| j.id == dj && of_session(j, ds))
+                .map_or(Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None), |j| {
+                    json(
+                        status,
+                        &DevJobView {
+                            session_id: ds,
+                            job: job_view(j, &e.rollouts),
+                        },
+                    )
+                })
+        })
+        .unwrap_or(Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None))
+}
+
+/// `GET D/deployments`: the jobs the session `ds` created, in creation order; an unknown session is the concealed 404.
+pub(crate) fn dev_list(c: &Console, ds: &str) -> Answer {
+    c.store
+        .read(|e: &Enrollment| {
+            if e.session(ds).is_none() {
+                return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+            }
+            let items: Vec<DevJobView<'_>> = e
+                .jobs
+                .iter()
+                .filter(|j| of_session(j, ds))
+                .map(|j| DevJobView {
+                    session_id: ds,
+                    job: job_view(j, &e.rollouts),
+                })
+                .collect();
+            json(200, &serde_json::json!({ "items": items }))
+        })
+        .unwrap_or(Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None))
 }
 
 fn answer_job(status: u16, c: &Console, dj: &str) -> Answer {
@@ -1334,6 +1393,8 @@ fn build(
         // none, §3.18.3) the offline-safety check is NotApplicable and recorded as such, never treated as Safe
         offline_safety: (action == CORE_UPGRADE).then(|| OFFLINE_SAFETY_NOT_APPLICABLE.to_owned()),
         target_warnings,
+        // set by D/deployments only (super::dev::create_deployment), after these same rules
+        dev_session: None,
     };
     let rollout = DeviceRollout {
         job: dj,

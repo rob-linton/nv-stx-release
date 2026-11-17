@@ -15,6 +15,11 @@
 //!   ([`super::claim_audit::RefusalFold`]) and written after the answer: actor `anonymous` (nothing was verified),
 //!   target the node, `action` 8, outcome denied with the code, details `MgtLoginRefused` (the throttle's source key
 //!   and the previous window's folded count). Never the login name, the secret or whether the account exists.
+//! - (S4.21, SEAM-18 owner ruling R36) A cluster session (`agent.mgmt.cluster`) is recorded the same way, on the serving
+//!   agent's J1 node stream: `mgt.session.created` `action` 8 after storage's issue commits and before the 201,
+//!   `mgt.session.revoked` `action` 9 after storage's revoke commits and before the 204. The target is
+//!   `cluster_session` (its 16 ID bytes), which is how the record says the session's authority is the cluster until
+//!   SEAM-14's details members exist. Never the token, its hash or the login name. No T1 or System-scope outbox row.
 //! - The event ID is drawn from the OS CSPRNG (`[mint.kinds]` grants the agent 0x00A3); a failed draw writes nothing.
 
 use aws_lc_rs::rand::SystemRandom;
@@ -50,6 +55,20 @@ pub(crate) enum SessionEvent {
     ClaimCreated,
     /// Its holder logged out.
     Revoked,
+    /// (S4.21) A cluster login: storage issued the cluster session.
+    ClusterCreated,
+    /// (S4.21) A cluster logout: storage revoked the cluster session (Logout).
+    ClusterRevoked,
+}
+
+impl SessionEvent {
+    /// The target's `resource_kind`: `cluster_session` for a cluster session, `node_session` otherwise.
+    const fn resource_kind(self) -> &'static str {
+        match self {
+            Self::ClusterCreated | Self::ClusterRevoked => "cluster_session",
+            Self::Created | Self::ClaimCreated | Self::Revoked => "node_session",
+        }
+    }
 }
 
 /// The event `e` of session `session_id`, held by `principal`, on `node` at `occurred_unix_ns`, unencoded.
@@ -70,6 +89,8 @@ pub(crate) fn event(
         SessionEvent::Created => (MGT_SESSION_CREATED, ACTION_SESSION_CREATE),
         SessionEvent::ClaimCreated => (MGT_SESSION_CREATED, ACTION_LOCAL_NODE_CLAIM),
         SessionEvent::Revoked => (MGT_SESSION_REVOKED, ACTION_SESSION_DELETE_CURRENT),
+        SessionEvent::ClusterCreated => (MGT_SESSION_CREATED, ACTION_SESSION_CREATE),
+        SessionEvent::ClusterRevoked => (MGT_SESSION_REVOKED, ACTION_SESSION_DELETE_CURRENT),
     };
     AuditEvent {
         schema_version: SCHEMA_VERSION,
@@ -104,7 +125,7 @@ pub(crate) fn event(
         }),
         target: Some(proto::AuditTarget {
             scope: Some(scope),
-            resource_kind: "node_session".into(),
+            resource_kind: e.resource_kind().into(),
             resource_id: session_id.to_vec(),
         }),
         action,
@@ -132,13 +153,64 @@ pub(crate) enum LoginRefusal {
     ProviderUnavailable,
 }
 
-/// The refused-login event `r` from `source_key`, carrying `suppressed` folded refusals, on `node` at
-/// `occurred_unix_ns`, unencoded.
+/// The listener a refused login arrived on (S1.18): its authority comes from the accepting listener only, never the
+/// request. It keys the refusal fold with the source, so a cluster window and a node window of one source never fold
+/// into each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub(crate) enum LoginListener {
+    /// `agent.mgmt` (node authority).
+    #[default]
+    Node,
+    /// `agent.mgmt.cluster` (cluster authority).
+    Cluster,
+}
+
+impl LoginListener {
+    /// `MgtLoginRefused.authority`: `cluster` for the cluster listener; absent for the node listener, so a node
+    /// record keeps the bytes it had before S1.18 (absent reads as `node`).
+    const fn authority(self) -> Option<&'static str> {
+        match self {
+            Self::Node => None,
+            Self::Cluster => Some("cluster"),
+        }
+    }
+    /// `MgtCommon.origin`.
+    const fn origin(self) -> proto::MgtOrigin {
+        match self {
+            Self::Node => proto::MgtOrigin::HttpNode,
+            Self::Cluster => proto::MgtOrigin::HttpCluster,
+        }
+    }
+}
+
+/// The refused-login event `r` from `source_key` on the node listener, carrying `suppressed` folded refusals, on
+/// `node` at `occurred_unix_ns`, unencoded.
 pub(crate) fn refused_event(
     event_id: [u8; 16],
     node: [u8; 16],
     occurred_unix_ns: i64,
     r: LoginRefusal,
+    source_key: &[u8],
+    suppressed: u32,
+) -> AuditEvent {
+    refused_event_on(
+        event_id,
+        node,
+        occurred_unix_ns,
+        r,
+        LoginListener::Node,
+        source_key,
+        suppressed,
+    )
+}
+
+/// [`refused_event`] of a refusal on `listener`.
+pub(crate) fn refused_event_on(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    r: LoginRefusal,
+    listener: LoginListener,
     source_key: &[u8],
     suppressed: u32,
 ) -> AuditEvent {
@@ -149,13 +221,14 @@ pub(crate) fn refused_event(
     };
     let m = proto::MgtLoginRefused {
         common: Some(proto::MgtCommon {
-            origin: proto::MgtOrigin::HttpNode as i32,
+            origin: listener.origin() as i32,
             operation_name: "auth.sessions.create".into(),
             route_registry_version: 1,
             accepted_async: false,
         }),
         source_key: source_key.to_vec(),
         suppressed,
+        authority: listener.authority().map(str::to_owned),
     };
     let (kind_code, code, details) = match r {
         LoginRefusal::Failed => (
@@ -229,16 +302,18 @@ pub(crate) fn refused_record(
     node: [u8; 16],
     occurred_unix_ns: i64,
     r: LoginRefusal,
+    listener: LoginListener,
     source_key: &[u8],
     suppressed: u32,
 ) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
     let id = AuditEventId::generate(&mut OsEntropy(SystemRandom::new()))
         .map_err(|_| CoreAuditError::Entropy)?;
-    let ev = refused_event(
+    let ev = refused_event_on(
         *id.as_bytes(),
         node,
         occurred_unix_ns,
         r,
+        listener,
         source_key,
         suppressed,
     );
@@ -376,6 +451,126 @@ mod tests {
                 vector(case),
                 "{case}"
             );
+        }
+    }
+
+    /// S1.18: a refusal on the cluster listener names its authority (`cluster`, origin `HttpCluster`) and decodes back
+    /// whole. PRESERVE: the node listener's event is the one `refused_event` builds, without the field (its golden
+    /// bytes above). DENY: an authority other than `node` or `cluster` is refused by the codec.
+    #[test]
+    fn s118_a_cluster_refusal_names_its_authority() {
+        use nv_stx_telemetry::audit::decode;
+        let ev = refused_event_on(
+            id(*b"ev", 9),
+            id(*b"nd", 1),
+            1_793_000_000_000_000_000,
+            LoginRefusal::Failed,
+            LoginListener::Cluster,
+            &[4, 192, 0, 2, 7],
+            2,
+        );
+        let Some(proto::AuditDetails {
+            details: Some(Details::MgtSessionLoginFailed(m)),
+        }) = &ev.details
+        else {
+            panic!("not a login-failed event");
+        };
+        assert_eq!(m.authority.as_deref(), Some("cluster"));
+        assert_eq!(
+            m.common.as_ref().map(|c| c.origin),
+            Some(proto::MgtOrigin::HttpCluster as i32)
+        );
+        let bytes = encode(&ev).expect("the codec admits it");
+        assert!(decode(&bytes).is_ok());
+        let node = refused_event_on(
+            id(*b"ev", 9),
+            id(*b"nd", 1),
+            1_793_000_000_000_000_000,
+            LoginRefusal::Failed,
+            LoginListener::Node,
+            &[4, 192, 0, 2, 7],
+            2,
+        );
+        assert_eq!(
+            node,
+            refused_event(
+                id(*b"ev", 9),
+                id(*b"nd", 1),
+                1_793_000_000_000_000_000,
+                LoginRefusal::Failed,
+                &[4, 192, 0, 2, 7],
+                2,
+            )
+        );
+        let mut bad = ev;
+        if let Some(proto::AuditDetails {
+            details: Some(Details::MgtSessionLoginFailed(m)),
+        }) = &mut bad.details
+        {
+            m.authority = Some("console".into());
+        }
+        assert!(encode(&bad).is_err(), "an unknown authority is refused");
+    }
+
+    /// S4.21 (R36): a cluster session's events are the node kinds and actions with the target `cluster_session`, the
+    /// actor the principal with the session, and they decode back whole. PRESERVE: the node events keep their
+    /// `node_session` target (their golden bytes above). DENY: no field carries anything but the IDs given (no token,
+    /// hash or login has a place in the event).
+    #[test]
+    fn s421_cluster_session_events_name_the_cluster_session() {
+        use nv_stx_telemetry::audit::decode;
+        for (e, kind, action) in [
+            (
+                SessionEvent::ClusterCreated,
+                MGT_SESSION_CREATED,
+                ACTION_SESSION_CREATE,
+            ),
+            (
+                SessionEvent::ClusterRevoked,
+                MGT_SESSION_REVOKED,
+                ACTION_SESSION_DELETE_CURRENT,
+            ),
+        ] {
+            let ev = event(
+                id(*b"ev", 9),
+                id(*b"nd", 1),
+                1_793_000_000_000_000_000,
+                id(*b"pr", 7),
+                id(*b"se", 8),
+                e,
+            );
+            assert_eq!((ev.kind_code, ev.action), (kind, action), "{e:?}");
+            let target = ev.target.as_ref().expect("a target");
+            assert_eq!(target.resource_kind, "cluster_session");
+            assert_eq!(target.resource_id, id(*b"se", 8).to_vec());
+            let Some(proto::Actor {
+                actor: Some(ActorForm::Principal(p)),
+            }) = &ev.actor
+            else {
+                panic!("not a principal actor");
+            };
+            assert_eq!(
+                (p.principal_id.clone(), p.session_id.clone()),
+                (id(*b"pr", 7).to_vec(), id(*b"se", 8).to_vec())
+            );
+            assert_eq!(
+                ev.stream.as_ref().map(|s| s.stream_kind),
+                Some(proto::StreamKind::J1 as i32)
+            );
+            assert!(ev.details.is_none());
+            let bytes = encode(&ev).expect("the codec admits it");
+            assert!(decode(&bytes).is_ok());
+        }
+        for e in [SessionEvent::Created, SessionEvent::Revoked] {
+            let ev = event(
+                id(*b"ev", 9),
+                id(*b"nd", 1),
+                1_793_000_000_000_000_000,
+                id(*b"pr", 7),
+                id(*b"se", 8),
+                e,
+            );
+            assert_eq!(ev.target.expect("a target").resource_kind, "node_session");
         }
     }
 }

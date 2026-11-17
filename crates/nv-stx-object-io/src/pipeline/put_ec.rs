@@ -1,37 +1,45 @@
-//! S4.12 slice 1 (cargo feature `ec-provisional`): the PUT session's half of one-stripe erasure coding
-//! ([`super::super::ec`]). [`PutSession::set_ec`] takes the node's EC plan before any byte; the session then gathers its
-//! `k` records, computes the `m` parity fragments with the injected coder over the data zero-padded to the record size,
-//! and writes all `k + m` fragments at once, one record per pool, each on that pool's own writer threads
-//! ([`DynDriveIo`]); the write that cuts the last record returns only once all `k + m` are durable (SEAM-05 INV-IO-01:
-//! a stripe is acknowledged only with every fragment durable, SEAM-04 §3.12). [`PutSession::finish`] then encodes the
-//! SEAM-04 §3.12 descriptor with the engine's own SHA-256 as `group_sha256`. A stripe whose buffers find no gather budget
-//! within [`super::EC_BUDGET_WAIT`] is refused `IO_ADMISSION_REJECTED` (S3 `503 SlowDown`) before any byte, never
-//! written plain.
+//! S4.12 slice 1 (cargo feature `ec-provisional`): the PUT session's half of erasure coding
+//! ([`super::super::ec`]). [`PutSession::set_ec`] takes the node's EC plan before any byte; the session then gathers
+//! `k` records at a time, computes each stripe's `m` parity fragments with the injected coder over the data zero-padded
+//! to the record size, and writes the stripe's `k + m` fragments at once, one record per pool, each on that pool's own
+//! writer threads ([`DynDriveIo`]); the write that cuts a stripe's last record returns only once all `k + m` are durable
+//! (SEAM-05 INV-IO-01: a stripe is acknowledged only with every fragment durable, SEAM-04 §3.12), so one stripe is in
+//! flight per session. S4.12b A1: a body of `n` stripes ([`super::super::ec::ec_limits`]'s even cut; A2: over one page
+//! too, the stream lane, whose members still go to each pool's shared lane) writes its stripes in object order and the
+//! session keeps each written one; [`PutSession::finish`] then encodes one
+//! SEAM-04 §3.12 descriptor per stripe, each with its own `group_sha256`: the SHA-256 of that stripe's data bytes (a
+//! second hasher per stripe; for a one-stripe body that is the engine's own SHA-256 of the body, which it reuses). A
+//! stripe whose buffers find no gather budget within [`super::EC_BUDGET_WAIT`] is refused `IO_ADMISSION_REJECTED` (S3
+//! `503 SlowDown`) before any byte, never written plain.
 
 use std::sync::Arc;
 
+use aws_lc_rs::digest::{Context, SHA256};
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_encoded_store::store::Representation;
 use nv_stx_encoded_store::store::{EncodedStore, StoreOps, StoreScope, WriteIo};
 use nv_stx_errors::{NvStxError, err, io};
 use nv_stx_format::crc32c::crc32c;
 use nv_stx_format::desc::MediaClass;
-use nv_stx_format::record::RecordKind;
+use nv_stx_format::ec_fragment::{EcFragment, EscrowEntry, TLV_EC_ESCROW, encode_escrow};
+use nv_stx_format::record::{RecordKind, TLV_CRITICAL, TLV_EC_FRAGMENT, Tlv};
 use nv_stx_format::segment::LaneClass;
 use nv_stx_format::stripe::{
     CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, StripeDescriptorV1,
-    StripeFragment, StripeMember, encode_stripe_descriptor,
+    StripeFragment, StripeMember,
 };
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::{EcGroupId, SecurityDomainId};
+use nv_stx_types::id::{EcGroupId, RecordId, SecurityDomainId};
 
 use super::super::drive_io::{DriveId, DynDriveIo};
-use super::super::ec::{CoderBufs, EcPlain, EcPlan, EcRows, ParityCoder};
+use super::super::ec::{CoderBufs, EcPlain, EcPlan, EcRows, EcStripeRows, ParityCoder};
+use super::super::stripe_auth::{DescriptorAuth, encode_descriptor};
 use super::{
     EC_BUDGET_WAIT, GatherHold, InFlight, OwnedRecord, PutSession, RAW, RecordIds, WriteJob,
-    answered_all, bind_store_scope, refuse,
+    answered_all, bind_store_scope, refuse, seal_record_with,
 };
 
-/// An EC session's plan and, once written, its stripe.
+/// An EC session's plan and the stripes written so far, in object order.
 pub(super) struct EcState<'s> {
     k: u8,
     m: u8,
@@ -39,17 +47,24 @@ pub(super) struct EcState<'s> {
     drives: &'s dyn DynDriveIo,
     pools: Vec<(DriveId, StoreScope)>,
     topology_generation: u64,
-    /// The gather budget the stripe's `k` records and `m` parity buffers hold beyond the session's own batch.
+    /// The gather budget the stripe in flight's `k` records and `m` parity buffers hold beyond the session's own batch.
     _hold: Option<GatherHold>,
-    written: Option<Written>,
+    /// S4.12b A1: the stripes this body cuts into (the planned records over `k`).
+    stripes: usize,
+    written: Vec<Written>,
+    /// S4.12b C2: the host's manifest-auth authenticator, which a sealed stripe's descriptor is tagged with.
+    auth: Option<Arc<dyn DescriptorAuth>>,
 }
 
-/// A written stripe: its ID, its members and their CRCs in member order, and the parity records' receipts.
+/// A written stripe: its ID, its members and their CRCs in member order, the parity records' receipts, and its data
+/// length and group digest (S4.12b A1: `None` for the one stripe of a one-stripe body, whose group is the body).
 struct Written {
     stripe_id: EcGroupId,
     members: Vec<StripeMember>,
     fragments: Vec<StripeFragment>,
     parity: Vec<DurabilityReceipt>,
+    data_length: u64,
+    group_sha256: Option<[u8; 32]>,
 }
 
 /// A PUT not erasure-coded under the EC layout: logged at debug with its reason, never an error. Rob q125: its caller
@@ -82,12 +97,14 @@ fn no_budget(bytes: u64, wait: std::time::Duration) {
 }
 
 impl<'s, St: EncodedStore> PutSession<'s, St> {
-    /// S4.12 slice 1: writes this PUT as one erasure-coded stripe over `plan`: its `k` records (exactly the session's
-    /// planned count; [`super::super::ec::ec_limits`] sizes them) on pools `0..k` and `m` parity records on pools
-    /// `k..k + m`, all through `plan.drives`. Applies before any byte to a fresh whole body written as records on the
-    /// shared lane, not held and not striped; otherwise the session is unchanged and this returns `Ok(false)` (logged
-    /// `ec.plain` at debug). Every scope must be bound to `ctx` for WRITE, the pools distinct and open, and the coder the
-    /// one provisional scheme the descriptor codec knows.
+    /// S4.12 slice 1: writes this PUT as erasure-coded stripes over `plan`: each stripe's `k` records (S4.12b A1: the
+    /// session's planned count is `n × k` records; [`super::super::ec::ec_limits`] sizes them; A2: over one page too)
+    /// on pools `0..k` and its `m` parity records on pools `k..k + m`, all through `plan.drives` on each pool's shared
+    /// lane, one stripe at a time. Applies before any byte to a fresh whole body written as records, not held (one-sync
+    /// or as a q79 chain), not striped and not sealed; a stream-lane body (over one page) then writes nothing on its
+    /// stream ([`PutSession::stream`] is `None` after). Otherwise the session is unchanged and this returns `Ok(false)`
+    /// (logged `ec.plain` at debug). Every scope must be bound to `ctx` for WRITE, the pools distinct and open, and the
+    /// coder the one provisional scheme the descriptor codec knows.
     ///
     /// The stripe's buffers draw on the gather budget: when too little is left, the session waits for it up to
     /// [`super::EC_BUDGET_WAIT`] (or the request's deadline, if sooner), blocking its thread.
@@ -101,10 +118,19 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             || self.stripe.is_some()
             || self.inline.is_some()
             || self.holds_record()
-            || self.stream.is_some()
-            // WP-M0-20 4c slice 2b: a sealed PUT is written record by record through its own store
-            || self.sealer.is_some()
+            || self.chained()
+            // S4.12b C1 x A2 (merge): a sealed body over one page (the stream lane) stays m + 1 copies; only a
+            // one-page sealed body is coded (C1), and A2's chunked publication is for raw bodies
+            || (self.sealer.is_some() && self.stream.is_some())
             || self.cutter.received() > 0
+        {
+            return plain(EcPlain::Session);
+        }
+        // S4.12b C1 (the SEAM-04 owner's format-advance ruling): a sealed stripe writes kind-3 parity with its members'
+        // escrow, StorageFormatVersion 2, so only for a namespace pinned at 2 or later (the kernel's per-request format,
+        // no second switch); below that a sealed PUT stays m + 1 sealed copies
+        if self.sealer.is_some()
+            && ctx.storage_format().0 < nv_stx_format::ec_fragment::STORAGE_FORMAT_V2
         {
             return plain(EcPlain::Session);
         }
@@ -139,9 +165,11 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 return Err(refuse(err::ERR_INTERNAL));
             }
         }
-        if self.planned != k {
+        // S4.12b A1: n whole stripes of k records each (A2: over one page too, published in chunks)
+        if self.planned < k || !self.planned.is_multiple_of(k) {
             return plain(EcPlain::TooSmall);
         }
+        let stripes = self.planned / k;
         // SEAM-05 INV-IO-40: the stripe is bounded by k records of the record size; its records beyond the session's
         // own batch and its m parity buffers draw on the gather budget. Without it the PUT waits a bounded time for
         // budget, then is refused before any byte: a PUT under the EC layout is never acknowledged without its parity
@@ -167,6 +195,10 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             }
         };
         self.batch = k;
+        // S4.12b A2: a body over one page (the stream lane) writes nothing on its stream: every stripe's k + m members go
+        // to their pools' shared lanes, as a one-page body's do, so no stream segment of this PUT exists for storage to
+        // reclaim; an abandoned coded PUT's records are orphans for the reclaimer's sweep (PR-2)
+        self.stream = None;
         self.ec = Some(EcState {
             k: plan.k,
             m: plan.m,
@@ -175,19 +207,44 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             pools: plan.pools,
             topology_generation: plan.topology_generation,
             _hold: hold,
-            written: None,
+            stripes,
+            written: Vec::with_capacity(stripes),
+            auth: None,
         });
         Ok(true)
     }
 
-    /// Whether this session writes one erasure-coded stripe (S4.12 slice 1).
+    /// Whether this session writes erasure-coded stripes (S4.12 slice 1).
     pub fn erasure_coded(&self) -> bool {
         self.ec.is_some()
     }
 
-    /// Writes the stripe: the `k` gathered records and their `m` parity fragments, one record per pool, all at once on
-    /// their pools' own threads, each job's receipts checked on their own (SEAM-04 INV-PF-11). A failed job fails the
-    /// PUT; the others' records are orphans for the reclaimer, as an abandoned PUT's are.
+    /// S4.12b C2: injects the manifest-auth authenticator this session's stripe descriptors are tagged with (a sealed
+    /// stripe's descriptor is v2 and refuses without one; a raw stripe's is v1 and never tagged). Whether it was set:
+    /// only after [`Self::set_ec`] took the plan.
+    pub fn set_descriptor_auth(&mut self, auth: Arc<dyn DescriptorAuth>) -> bool {
+        match self.ec.as_mut() {
+            Some(s) => {
+                s.auth = Some(auth);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether this session holds a chunked body as a q79 chain ([`PutSession::defer_chained`]): its link records are
+    /// written alone, so it is never coded.
+    fn chained(&self) -> bool {
+        #[cfg(feature = "object-meta")]
+        return self.chain.is_some();
+        #[cfg(not(feature = "object-meta"))]
+        false
+    }
+
+    /// Writes the next stripe: the `k` gathered records and their `m` parity fragments, one record per pool, all at
+    /// once on their pools' own threads, each job's receipts checked on their own (SEAM-04 INV-PF-11). A failed job
+    /// fails the PUT (and every stripe of it: the session writes nothing more and finishes nothing); the records
+    /// already written are orphans for the reclaimer, as an abandoned PUT's are.
     pub(super) async fn write_ec(&mut self, ids: &mut impl RecordIds) -> Result<(), NvStxError> {
         // S6.27: a copy-cut PUT's records arrive as their windows' parts; the parity computation needs each fragment as
         // one buffer, so an erasure-coded PUT keeps the copy (a flat record is moved, never copied)
@@ -202,20 +259,80 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             security_domain,
             profile_context,
             staging_lease,
+            sealer,
+            scope,
+            key_refs,
             ..
         } = self;
         let Some(s) = ec.as_mut() else {
             return Err(refuse(err::ERR_INTERNAL));
         };
         let (k, m) = (usize::from(s.k), usize::from(s.m));
-        // every data fragment but the last is a whole record; the last is 1..=rs bytes (SEAM-04 §3.12 group cut)
+        let stripe_index = s.written.len();
+        let last_stripe = stripe_index.saturating_add(1) == s.stripes;
+        // every data fragment but the last is a whole record; the last is 1..=rs bytes (SEAM-04 §3.12 group cut). S4.12b
+        // A1's even cut: only the object's last record, the last member of the last stripe, is short
         let shaped = payloads.len() == k
             && payloads.iter().enumerate().all(|(i, p)| {
-                !p.is_empty() && p.len() <= rs && (i.saturating_add(1) == k || p.len() == rs)
+                !p.is_empty()
+                    && p.len() <= rs
+                    && ((last_stripe && i.saturating_add(1) == k) || p.len() == rs)
             });
-        if s.written.is_some() || !shaped || !receipts.is_empty() {
+        if stripe_index >= s.stripes || !shaped || receipts.len() != stripe_index.saturating_mul(k)
+        {
             return Err(refuse(err::ERR_INTERNAL));
         }
+        // S4.12b C1: encrypt, then code (the SEAM-04 owner's q125 ruling). A sealed session seals each data record under
+        // its own record ID, in its AAD; the parity is computed over the ciphertext, so a member rebuilt from the stripe
+        // is exactly the ciphertext its tag covers (SEAM-05 INV-IO-09: no data byte is written unsealed)
+        let mut sealed: Vec<SealedMember> = Vec::new();
+        let payloads = match sealer.as_mut() {
+            Some(sealer) => {
+                let mut out = Vec::with_capacity(payloads.len());
+                for p in payloads {
+                    let record_id = ids.record_id()?;
+                    let (representation, buf, tlvs) = seal_record_with(
+                        sealer.as_mut(),
+                        scope,
+                        *security_domain,
+                        profile_context,
+                        record_id,
+                        p,
+                    )?;
+                    // S4.3 PR-B (SEAM-03 §3.6.3 L809): a sealed data member's creation envelope key, for its directory
+                    // entry, as a flat sealed PUT records it (`PutSession::seal_record`); parity members are raw
+                    if let Some(k) = sealer.last_key_ref() {
+                        key_refs.push((record_id, k));
+                    }
+                    sealed.push(SealedMember {
+                        record_id,
+                        representation,
+                        tlvs,
+                    });
+                    out.push(buf);
+                }
+                out
+            }
+            None => payloads,
+        };
+        // S4.12b A1 (SEAM-04 owner ruling 1(c)): a stripe of a body of several stripes takes the SHA-256 of its own data
+        // bytes as its group digest, never the whole object's; a one-stripe body's group is the body, whose digest the
+        // engine already takes. S4.12b C1 (SEAM-04 owner's ruling on #2514): a sealed stripe's group, at any N, is its k
+        // data members' stored ciphertext in member order, unpadded (the bytes parity covers), so key-less repair can
+        // check it and no plaintext digest reaches the descriptor row (§3.12)
+        let group_sha256 = (s.stripes > 1 || !sealed.is_empty()).then(|| {
+            let mut c = Context::new(&SHA256);
+            for p in &payloads {
+                c.update(p);
+            }
+            let mut d = [0u8; 32];
+            d.copy_from_slice(c.finish().as_ref());
+            d
+        });
+        let data_length = payloads
+            .iter()
+            .try_fold(0u64, |a, p| a.checked_add(u64::try_from(p.len()).ok()?))
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
         // the data records are lent to the coder and come back (S4.12 slice 2: no staging copy, SEAM-16 §3.19.4); the
         // last data fragment is zero-padded to rs for the computation only (a copy of that one record when it is
         // short), and is written unpadded
@@ -246,13 +363,54 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         let payloads = data;
         let stripe_id = ids.ec_group_id()?;
         let rs64 = self_len(rs)?;
+        // a sealed stripe's parity is kind 3 with EC_FRAGMENT and the data members' escrow (StorageFormatVersion 2)
+        let escrow = if sealed.is_empty() {
+            None
+        } else {
+            let (coding_scheme, coding_matrix_version) = s.coder.scheme();
+            Some(ParityEscrow {
+                fragment: EcFragment {
+                    stripe_id: *stripe_id.as_bytes(),
+                    coding_scheme,
+                    coding_matrix_version,
+                    k: s.k,
+                    m: s.m,
+                    fragment_index: s.k,
+                    stripe_data_length: data_length,
+                    fragment_length: rs64,
+                    stripe_generation: 1,
+                    topology_generation: s.topology_generation,
+                },
+                escrow: escrow_value(&sealed)?,
+            })
+        };
         let mut members = Vec::with_capacity(k.saturating_add(m));
         let mut fragments = Vec::with_capacity(k.saturating_add(m));
         let mut records = Vec::with_capacity(k.saturating_add(m));
         for (i, payload) in payloads.into_iter().chain(parity).enumerate() {
             let index = u8::try_from(i).map_err(|_| refuse(err::ERR_INTERNAL))?;
             let span = u32::try_from(payload.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
-            let record_id = ids.record_id()?;
+            let (record_id, kind, representation, tlvs) = match (sealed.get(i), &escrow) {
+                // a sealed data member: its own ID, the suite the sealer applied and its sealing TLVs
+                (Some(d), _) => (
+                    d.record_id,
+                    RecordKind::DataChunk,
+                    d.representation,
+                    d.tlvs.clone(),
+                ),
+                (None, Some(p)) => (
+                    ids.record_id()?,
+                    RecordKind::EcFragment,
+                    RAW,
+                    p.tlvs(profile_context, index)?,
+                ),
+                (None, None) => (
+                    ids.record_id()?,
+                    RecordKind::DataChunk,
+                    RAW,
+                    vec![profile_context.clone()],
+                ),
+            };
             members.push(StripeMember {
                 record_id: *record_id.as_bytes(),
                 group_offset: u64::from(index)
@@ -267,13 +425,13 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             });
             records.push(OwnedRecord {
                 record_id,
-                kind: RecordKind::DataChunk,
+                kind,
                 security_domain: *security_domain,
-                representation: RAW,
+                representation,
                 logical_length: u64::from(span),
                 payload,
                 parts: Vec::new(),
-                tlvs: vec![profile_context.clone()],
+                tlvs,
                 staging_lease: *staging_lease,
             });
         }
@@ -304,15 +462,91 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         }
         let parity_receipts = all.split_off(k);
         receipts.extend(all);
-        tracing::debug!(stripe = ?stripe_id, k, m, "io.put: one erasure-coded stripe written");
-        s.written = Some(Written {
+        tracing::debug!(
+            stripe = ?stripe_id,
+            stripe_index,
+            stripes = s.stripes,
+            k,
+            m,
+            "io.put: one erasure-coded stripe written"
+        );
+        s.written.push(Written {
             stripe_id,
             members,
             fragments,
             parity: parity_receipts,
+            data_length,
+            group_sha256,
         });
         Ok(())
     }
+}
+
+/// A sealed stripe's data member, sealed before the parity is computed: its ID, the suite the sealer applied and its
+/// header's TLVs (PROFILE_CONTEXT then the sealer's key TLVs, in header order).
+struct SealedMember {
+    record_id: RecordId,
+    representation: Representation,
+    tlvs: Vec<Tlv>,
+}
+
+/// What every parity record of a sealed stripe carries besides its PROFILE_CONTEXT: its `EC_FRAGMENT` (all but the
+/// index are the stripe's) and the `EC_ESCROW` value of the stripe's `k` data members.
+struct ParityEscrow {
+    fragment: EcFragment,
+    escrow: Vec<u8>,
+}
+
+impl ParityEscrow {
+    /// Parity fragment `index`'s TLVs: PROFILE_CONTEXT, EC_FRAGMENT and EC_ESCROW, each CRITICAL and outside the AAD
+    /// (SEAM-04 §3.9, §3.12; parity is raw, so it has no AAD of its own).
+    fn tlvs(&self, profile_context: &Tlv, index: u8) -> Result<Vec<Tlv>, NvStxError> {
+        let fragment = EcFragment {
+            fragment_index: index,
+            ..self.fragment
+        }
+        .encode()
+        .map_err(|_| refuse(err::ERR_INTERNAL))?;
+        Ok(vec![
+            profile_context.clone(),
+            Tlv {
+                typ: TLV_EC_FRAGMENT,
+                flags: TLV_CRITICAL,
+                value: fragment,
+            },
+            Tlv {
+                typ: TLV_EC_ESCROW,
+                flags: TLV_CRITICAL,
+                value: self.escrow.clone(),
+            },
+        ])
+    }
+}
+
+/// The `EC_ESCROW` value of a sealed stripe's data members, in member order: each one's record ID, suite and header
+/// TLVs exactly as sealed, so a rebuilt member is framed with the header its tag was computed over (the SEAM-04 owner's
+/// q125 ruling 1(a)).
+///
+/// # Errors
+/// `ERR_INTERNAL` when the codec refuses the escrow (a sealer's TLVs outside the escrowable set): nothing is written.
+fn escrow_value(sealed: &[SealedMember]) -> Result<Vec<u8>, NvStxError> {
+    let entries: Vec<EscrowEntry> = sealed
+        .iter()
+        .map(|d| EscrowEntry {
+            record_id: *d.record_id.as_bytes(),
+            encryption_code: d.representation.encryption.code,
+            encryption_version: d.representation.encryption.version,
+            tlvs: d.tlvs.clone(),
+        })
+        .collect();
+    encode_escrow(&entries).map_err(|e| {
+        tracing::error!(
+            err.code = "ERR_INTERNAL",
+            pf.code = e.code(),
+            "io.put: a sealed stripe's escrow does not encode; nothing is written"
+        );
+        refuse(err::ERR_INTERNAL)
+    })
 }
 
 /// `n` as a u64 (checked).
@@ -320,48 +554,77 @@ fn self_len(n: usize) -> Result<u64, NvStxError> {
     u64::try_from(n).map_err(|_| refuse(err::ERR_INTERNAL))
 }
 
-/// The stripe's rows for [`PutSession::finish`]: `None` without a stripe; with one, the SEAM-04 §3.12 descriptor (its
-/// group digest the engine's own SHA-256 of the body, its owner the session's scope and security domain) and the
-/// parity receipts.
+/// q143 = B: the data members of one stripe of `s` (its `k`), for the session's whole-digest bound
+/// (`PutSession::keep_bound`).
+pub(super) fn data_members(s: &EcState<'_>) -> u64 {
+    u64::from(s.k)
+}
+
+/// The stripes' rows for [`PutSession::finish`]: `None` without an EC plan; with one, every planned stripe written,
+/// each with its SEAM-04 §3.12 descriptor (its owner the session's scope and security domain; its group digest its own
+/// data's SHA-256, or for a one-stripe body the engine's own SHA-256 of the body) and its parity receipts. q143 = B: a
+/// one-stripe body is within the session's whole-digest bound, so it always has that digest; `None` there is a wiring
+/// fault (`ERR_INTERNAL`), never a zero group digest.
 pub(super) fn rows(
     ec: Option<&EcState<'_>>,
+    sealed: bool,
     scope: &StoreScope,
     security_domain: SecurityDomainId,
     record_size: u64,
-    sha256: &[u8; 32],
+    sha256: Option<&[u8; 32]>,
     logical_length: u64,
 ) -> Result<Option<EcRows>, NvStxError> {
     let Some(s) = ec else {
         return Ok(None);
     };
-    let w = s
-        .written
-        .as_ref()
-        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    // SEAM-05 INV-IO-01: every planned stripe is written (durable) before the body has its rows
+    if s.written.is_empty() || s.written.len() != s.stripes {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
     let (coding_scheme, coding_matrix_version) = s.coder.scheme();
-    let d = StripeDescriptorV1 {
-        k: s.k,
-        m: s.m,
-        coding_scheme,
-        coding_matrix_version,
-        stripe_id: *w.stripe_id.as_bytes(),
-        tenant_id: *scope.tenant.as_bytes(),
-        namespace_id: *scope.namespace.as_bytes(),
-        security_domain_id: *security_domain.as_bytes(),
-        stripe_generation: 1,
-        topology_generation: s.topology_generation,
-        stripe_data_length: logical_length,
-        fragment_length: record_size,
-        members: w.members.clone(),
-        fragments: w.fragments.clone(),
-        group_sha256: *sha256,
-    };
-    let descriptor = encode_stripe_descriptor(&d).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let mut total = 0u64;
+    let mut stripes = Vec::with_capacity(s.written.len());
+    for w in &s.written {
+        let group_sha256 = match (w.group_sha256, s.stripes) {
+            (Some(g), _) => g,
+            (None, 1) => *sha256.ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+            (None, _) => return Err(refuse(err::ERR_INTERNAL)),
+        };
+        total = total
+            .checked_add(w.data_length)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let d = StripeDescriptorV1 {
+            k: s.k,
+            m: s.m,
+            coding_scheme,
+            coding_matrix_version,
+            stripe_id: *w.stripe_id.as_bytes(),
+            tenant_id: *scope.tenant.as_bytes(),
+            namespace_id: *scope.namespace.as_bytes(),
+            security_domain_id: *security_domain.as_bytes(),
+            stripe_generation: 1,
+            topology_generation: s.topology_generation,
+            stripe_data_length: w.data_length,
+            fragment_length: record_size,
+            members: w.members.clone(),
+            fragments: w.fragments.clone(),
+            group_sha256,
+        };
+        // S4.12b C2 (SEAM-04 §3.12 [ARCH]): a sealed stripe's descriptor is v2 with its manifest-auth tag, a raw one's v1
+        let descriptor = encode_descriptor(&d, sealed, s.auth.as_deref())?;
+        stripes.push(EcStripeRows {
+            stripe_id: w.stripe_id,
+            descriptor,
+            parity: w.parity.clone(),
+        });
+    }
+    // the stripes protect exactly the body
+    if total != logical_length {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
     Ok(Some(EcRows {
-        stripe_id: w.stripe_id,
         k: s.k,
         m: s.m,
-        descriptor,
-        parity: w.parity.clone(),
+        stripes,
     }))
 }

@@ -310,7 +310,8 @@ mod tests {
     /// schemas/errors/fixtures/io/codes.v1.json (copied from the SEAM-05 §6 Kind and Retry columns, 0.4 and 0.5, not from the
     /// fragment) resolves to an Active entry in domain 0x05 with the fixture's value, kind, default retry and default
     /// effect, and the fixture names every registered IO code. DENY: the retired `IO_PERMIT_MISMATCH` (ordinal 7, the
-    /// one reserved ordinal), the held `IO_FENCED` (ordinal 10), an ordinal past the table (31) and an invented name
+    /// one reserved ordinal), the held `IO_FENCED` (ordinal 10), an ordinal past the table (32, since S4.7 folder ACL
+    /// slice B appended `IO_SELECTION_MOVED` as row 31) and an invented name
     /// resolve to nothing, so a raise site or a negative assertion can never name an unregistered IO code.
     #[test]
     fn ct_err_02_io_codes_resolve() {
@@ -341,8 +342,8 @@ mod tests {
             seen += 1;
         }
         assert_eq!(
-            seen, 10,
-            "the ten registered SEAM-05 §6 rows (IO_NOT_RELEASED since 0.5)"
+            seen, 11,
+            "the eleven registered SEAM-05 §6 rows (IO_NOT_RELEASED since 0.5, IO_SELECTION_MOVED since 1.0)"
         );
         assert_eq!(
             entries().filter(|e| e.code().domain() == 0x05).count(),
@@ -350,7 +351,7 @@ mod tests {
             "no registered IO code missing from the fixture"
         );
         assert_eq!(crate::io::RESERVED, &[7]);
-        for wire in [0x0500_0007, 0x0500_000A, 0x0500_001F] {
+        for wire in [0x0500_0007, 0x0500_000A, 0x0500_0020] {
             let c = ErrorCode::from_wire(wire).expect("valid layout");
             assert!(lookup(c).is_none(), "{wire:#010x} must not resolve");
         }
@@ -424,6 +425,38 @@ mod tests {
         );
     }
 
+    /// S4.7 folder ACL slice B (SEAM-05 §6 row 31, INV-IO-52): `IO_SELECTION_MOVED`, a pinned head that moved, is never
+    /// rendered 412 on any surface. DENY: its S3 rendering and (with `serde`) its problem status are not 412, unlike
+    /// `IO_PRECONDITION_FAILED`, the client condition's code. ALLOW: it renders 503 `ServiceUnavailable` for every
+    /// resource, is the conflict-family `stale_generation`, refreshes once and has no effect (nothing was published).
+    #[test]
+    fn s47_folder_put_selection_moved_is_never_412() {
+        use crate::io;
+        use crate::map::s3::{S3Resource, to_s3_entry};
+        let moved = lookup(io::IO_SELECTION_MOVED).expect("registered");
+        let condition = lookup(io::IO_PRECONDITION_FAILED).expect("registered");
+        assert_eq!(moved.code().ordinal(), 31);
+        assert_eq!(moved.kind(), crate::ErrorKind::StaleGeneration);
+        assert_eq!(moved.retry(), RetryClass::Refresh);
+        assert_eq!(moved.effect(), Effect::None);
+        for r in S3Resource::ALL {
+            let m = to_s3_entry(moved, r);
+            assert_ne!(m.http, 412, "{r:?}");
+            assert_eq!((m.code, m.http), ("ServiceUnavailable", 503), "{r:?}");
+            assert_eq!(
+                to_s3_entry(condition, r).http,
+                412,
+                "paired positive: {r:?}"
+            );
+        }
+        #[cfg(feature = "serde")]
+        {
+            use crate::map::problem::http_status_for;
+            assert_ne!(http_status_for(moved), 412);
+            assert_eq!(http_status_for(condition), 412);
+        }
+    }
+
     /// SEAM-20 INV-ERR-13 on the IO ambiguous commit, DENY half: an `IO_COMMIT_AMBIGUOUS` without its `ReconcileRef`
     /// is a defect (debug assertion). The PRESERVE half is `ct_err_02_io_retry_and_effect`.
     #[cfg(debug_assertions)]
@@ -461,14 +494,16 @@ mod tests {
                 "MD_",
                 0x03u8,
                 // 21 since SEAM-03 0.17 / SEAM-20 0.19 (MD_GUARD_KEY_UNKNOWN); 24 since SEAM-03 0.32 / SEAM-20 0.29
-                // (MD_BUCKET_EXISTS, MD_BUCKET_OWNED, MD_BUCKET_NOT_EMPTY)
-                24usize,
+                // (MD_BUCKET_EXISTS, MD_BUCKET_OWNED, MD_BUCKET_NOT_EMPTY); 25 since S4.7 task 3 (MD_SELECTION_MOVED,
+                // the ResolveRead pin's refusal; the SEAM-03 §6 and SEAM-20 §3.6 rows are owed in the daily docs PR)
+                25usize,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/pf/codes.v1.json"),
                 "PF_",
                 0x04,
-                13,
+                // the 13 rows of the SEAM-04 §6 table, and PF_REPAIR_NOT_NEEDED (S4.12b R1-S, ordinal 14)
+                14,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/dep/codes.v1.json"),
@@ -495,10 +530,11 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/s3/codes.v1.json"),
                 "S3_",
                 0x07,
-                // ordinals 1-30 and 32-43 (36, S3_CHUNK_FRAMING_INVALID, since SEAM-07 0.6 / C2; 37-39, the multipart
+                // ordinals 1-30 and 32-44 (36, S3_CHUNK_FRAMING_INVALID, since SEAM-07 0.6 / C2; 37-39, the multipart
                 // completion codes, pilot; 40, S3_LOCATION_CONSTRAINT_INVALID, bucket ops; 41, S3_POLICY_MALFORMED,
-                // WP-D0-17 PR-2; 42, S3_COPY_SOURCE_RANGE_INVALID, S4.6; 43, S3_TAG_INVALID, S4.6)
-                42,
+                // WP-D0-17 PR-2; 42, S3_COPY_SOURCE_RANGE_INVALID, S4.6; 43, S3_TAG_INVALID, S4.6; 44,
+                // S3_FOLDER_LIST_UNSUPPORTED, S4.7 folder ACL slice C)
+                43,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/id/codes.v1.json"),
@@ -522,9 +558,9 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/adm/codes.v1.json"),
                 "ADM_",
                 0x15,
-                // ordinals 6 and 8, (SEAM-21 slice 1, bucket limits) 14, 15 and 19, and (slice 2, quota
-                // enforcement) 1 and 12
-                7,
+                // ordinals 6 and 8, (SEAM-21 slice 1, bucket limits) 14, 15 and 19, (slice 2, quota
+                // enforcement) 1 and 12, and (WP-D3-19, tenant/namespace limits) 3
+                8,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/con/codes.v1.json"),
@@ -538,9 +574,9 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/io/codes.v1.json"),
                 "IO_",
                 0x05,
-                // the ten registered SEAM-05 §6 rows (nine since SEAM-20 0.21, IO_NOT_RELEASED since SEAM-05 0.5);
-                // `positions` keys start with 0x and are skipped
-                10,
+                // the eleven registered SEAM-05 §6 rows (nine since SEAM-20 0.21, IO_NOT_RELEASED since SEAM-05 0.5,
+                // IO_SELECTION_MOVED since S4.7 folder ACL slice B); `positions` keys start with 0x and are skipped
+                11,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/tel/codes.v1.json"),

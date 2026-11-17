@@ -185,9 +185,10 @@ fn ids(env: &proto::Envelope) -> (String, String, String) {
 #[cfg(not(feature = "bed-config-source"))]
 pub(crate) const CHILD_OPS: usize = 13;
 /// A bed build: 13, plus the four [`ViewSplit`] lines of the Dispatch's view and the four of a GET's resolve (a gated
-/// PUT then records 16, a GET at most 13).
+/// PUT then records 16, a GET at most 13), plus the four drive lines of a PUT's writes (D36 #110 follow-up:
+/// `drive.admit`, `drive.queue`, `drive.run`, `drive.inline`, from `crate::drives`).
 #[cfg(feature = "bed-config-source")]
-pub(crate) const CHILD_OPS: usize = 21;
+pub(crate) const CHILD_OPS: usize = 25;
 
 /// One provider call class of a Dispatch, its calls folded (module doc).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,14 +207,24 @@ pub(crate) struct Child {
 
 /// What an `ext.hook` line names besides its timing (WP-D1-07 task 6; SEAM-18 §3.14): the hook, the release digest of
 /// the package that answered it, the mode and the outcome (`continue`, or the registered code it refused with). Never
-/// the request's metadata, key or bucket (INV-TEL-09, INV-TEL-10). `binding_generation` is written `null`: the
-/// development gate is not a binding, and no binding can exist yet (INV-EXT-79).
+/// the request's metadata, key or bucket (INV-TEL-09, INV-TEL-10). `binding_generation` is the generation of the
+/// bucket's own `PluginBinding` the gate ran under (S4.23's bound path; S3.7 gap 1), and `null` only where no binding
+/// is known at the call: the development gate's interim list, an unbound bucket, a delivery off any binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HookSpan {
     pub(crate) hook: &'static str,
     pub(crate) package: [u8; 32],
     pub(crate) mode: &'static str,
     pub(crate) outcome: &'static str,
+    pub(crate) binding_generation: Option<u64>,
+}
+
+impl HookSpan {
+    /// The `binding_generation` member's JSON value: the decimal generation, or `null` when unknown.
+    fn generation_json(&self) -> String {
+        self.binding_generation
+            .map_or_else(|| "null".to_owned(), |g| g.to_string())
+    }
 }
 
 /// The class of a hook call's line.
@@ -410,6 +421,18 @@ impl Child {
         self.duration_ns = self.duration_ns.saturating_add(took);
         self.failed = self.failed.saturating_add(u32::from(!ok));
     }
+}
+
+/// Records one call of class `op` that took `took` on another thread (a drive worker's queue wait or run, D36 #110
+/// follow-up), in this thread's open Dispatch like [`Timer::end`]; it started `took` before now. Measurement only.
+pub(crate) fn record_elapsed(op: &'static str, took: std::time::Duration, ok: bool) {
+    let took = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+    let mut c = Child::new(op);
+    c.start_unix_ns = now_unix_ns().saturating_sub(took);
+    c.duration_ns = took;
+    c.calls = 1;
+    c.failed = u32::from(!ok);
+    merge(c);
 }
 
 /// Merges a fold into this thread's open Dispatch, if any: into its class's line, or a new line while fewer than
@@ -731,10 +754,11 @@ pub(crate) fn child_line(env: &proto::Envelope, parent: [u8; 8], c: &Child) -> S
     // every ext value is a catalogue name, a registered code name or hex, so none needs JSON escaping
     let ext = c.ext.map_or(String::new(), |h| {
         format!(
-            ",\"ext\":{{\"hook\":\"{}\",\"package_digest\":\"{}\",\"binding_generation\":null,\"mode\":\"{}\",\
+            ",\"ext\":{{\"hook\":\"{}\",\"package_digest\":\"{}\",\"binding_generation\":{},\"mode\":\"{}\",\
              \"outcome\":\"{}\"}}",
             h.hook,
             hex(&h.package),
+            h.generation_json(),
             h.mode,
             h.outcome
         )
@@ -774,12 +798,13 @@ pub(crate) fn hook_line(
         "{{\"schema\":\"{SCHEMA}\",\"svc\":\"storage\",\"span_id\":\"{}\",\"op\":\"{EXT_HOOK}\",\
          \"start_unix_ns\":{start_unix_ns},\"duration_ns\":{duration_ns},\"calls\":1,\"failed\":{},\"status\":\"{}\",\
          \"correlation\":\"{correlation:032x}\",\"ext\":{{\"hook\":\"{}\",\"package_digest\":\"{}\",\
-         \"binding_generation\":null,\"mode\":\"{}\",\"outcome\":\"{}\"}}}}",
+         \"binding_generation\":{},\"mode\":\"{}\",\"outcome\":\"{}\"}}}}",
         hex(&span_id),
         u8::from(!ok),
         if ok { "OK" } else { "FAILED" },
         h.hook,
         hex(&h.package),
+        h.generation_json(),
         h.mode,
         h.outcome
     )
@@ -1006,6 +1031,7 @@ mod tests {
             package: [0xc3; 32],
             mode: "sync",
             outcome: "EXT_HOOK_DENIED",
+            binding_generation: None,
         });
         let l = child_line(&env, [0x34; 8], &c);
         let v: serde_json::Value = serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l}"));
@@ -1259,6 +1285,7 @@ mod tests {
             package: [0x5c; 32],
             mode: "sync",
             outcome: "EXT_HOOK_DENIED",
+            binding_generation: None,
         };
         open();
         Timer::start().end("cp019.view", true);

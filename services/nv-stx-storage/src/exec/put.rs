@@ -253,11 +253,14 @@ pub(crate) fn public_version_text(generation: InternalGenerationId, versioned: b
 /// versioning module; none otherwise, so only an Unversioned bucket is written (fail closed).
 pub(super) fn version_policy()
 -> Option<&'static dyn nv_stx_object_io::pipeline::versioning::VersionPolicy> {
-    #[cfg(any(test, feature = "bed-config-source"))]
+    // S4.6 (XO, 15 November 2026): the same gate as the versioning module itself (`exec.rs`), so a release build's
+    // PUT publishes under the installed provider; a bed-only gate here left an Enabled bucket's PUT 501 in every dist
+    // build even with the provider installed
+    #[cfg(any(test, feature = "data-path"))]
     {
         super::versioning::object_policy()
     }
-    #[cfg(not(any(test, feature = "bed-config-source")))]
+    #[cfg(not(any(test, feature = "data-path")))]
     {
         None
     }
@@ -800,27 +803,39 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         at: Instant,
         sealer: Option<Box<dyn RecordSealer + 's>>,
     ) -> Result<Self, PutRefused> {
-        let (generation, declared_len, part, metadata) = match &admitted.target {
-            AdmittedTarget::Put {
-                generation,
-                declared_len,
-                metadata,
-            } => (*generation, *declared_len, None, metadata.clone()),
-            // a part stores no metadata (the version's comes at Complete)
-            AdmittedTarget::Part {
-                generation,
-                declared_len,
-                upload_id,
-                part_number,
-                checksum_alg,
-            } => (
-                *generation,
-                *declared_len,
-                Some((*upload_id, *part_number, *checksum_alg)),
-                PutMetadata::default(),
-            ),
-            _ => return Err(internal(PutCheck::Engine)),
-        };
+        let (generation, declared_len, part, metadata, expected_head, if_none_match_any) =
+            match &admitted.target {
+                AdmittedTarget::Put {
+                    generation,
+                    declared_len,
+                    metadata,
+                    expected_head,
+                    if_none_match_any,
+                } => (
+                    *generation,
+                    *declared_len,
+                    None,
+                    metadata.clone(),
+                    *expected_head,
+                    *if_none_match_any,
+                ),
+                // a part stores no metadata (the version's comes at Complete)
+                AdmittedTarget::Part {
+                    generation,
+                    declared_len,
+                    upload_id,
+                    part_number,
+                    checksum_alg,
+                } => (
+                    *generation,
+                    *declared_len,
+                    Some((*upload_id, *part_number, *checksum_alg)),
+                    PutMetadata::default(),
+                    None,
+                    false,
+                ),
+                _ => return Err(internal(PutCheck::Engine)),
+            };
         // WP-D2-02 slice 2 (SEAM-16 §3.10 merge rule): a client never writes a binding's namespace, on every PUT, with
         // or without a bound gate: otherwise a client could forge what reads as a gate's annotation. Refused before any
         // byte is staged, as an invalid name (S3 InvalidArgument)
@@ -864,9 +879,18 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             bucket,
             key,
             len: declared_len,
-            conditional: PutCondition::None,
+            // SEAM-05 INV-IO-07: (S3 If-None-Match) PutTarget field 11, held by the publication's G3 in W6 (a part
+            // publishes no version and carries none); every early answer waits for it (`conditional` is not None)
+            conditional: if if_none_match_any {
+                PutCondition::IfNoneMatchAny
+            } else {
+                PutCondition::None
+            },
             generation,
             metadata,
+            // SEAM-05 INV-IO-07: (S4.7 folder ACL slice B) the lb's PutTarget pin, held by the publication's G3 HeadIs
+            // on the head it reads for update in W6 (a part publishes no version and carries none)
+            expected_head,
         };
         let engine = |e: NvStxError| refusal(PutCheck::Engine, engine_status(&e), e, false);
         // q79 C7 (XO ruling of 13 November 2026): a part of more than one page's records is admitted; its commit stages
@@ -883,7 +907,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         let lease = ids::mint::<Storage, StagingLeaseKind>(&mut entropy).map_err(minted)?;
         // B4: a whole PUT of at most 128 KiB carries its body inline in its version (no record write, no fdatasync:
         // it is durable with the publication's commit); a part is always written as records
-        let ingest = match sealer {
+        let mut ingest = match sealer {
             // WP-M0-20 4c slice 2b: multipart into an encrypted bucket is not served
             Some(_) if part.is_some() => Err(code(err::ERR_UNSUPPORTED)),
             // SEAM-05 INV-IO-09: an encrypted body is sealed record by record, never inline as plaintext
@@ -894,6 +918,14 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             None => PutSession::begin_object(&ctx, store, scope, &req, limits, lease),
         }
         .map_err(engine)?;
+        // q143 = B (16 November 2026): the whole-body SHA-256 is opt-in, and the permit form is the signal. A SHA-256
+        // permit (a signed payload, a SHA-256 checksum trailer, COPY, UploadPart, a direct PUT) is matched against it
+        // (G12), so the session hashes every byte. A CRC-32C permit needs none: the session hashes only while its
+        // running total is within the inline and one-stripe bound, so inline and one-stripe EC bodies keep it.
+        // `set_pre_publish` turns it back on for a gated PUT, whose receipt binds it
+        if admitted.digest_alg == nv_stx_rpc::exec::DIGEST_CRC32C {
+            ingest.bound_whole_digest();
+        }
         let local = session.local;
         let exec = px::ExecutionRef {
             worker: local.instance.id.as_bytes().to_vec(),
@@ -977,6 +1009,14 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     /// WP-D2-02 slice 2: runs `gate` as this PUT's `object.pre-publish` at W5 (SEAM-16 §3.9 0x0006).
     #[cfg(feature = "data-path")]
     pub(crate) fn set_pre_publish(&mut self, gate: Option<super::pre_publish::PrePublishGate>) {
+        // Rule (SEAM-16 pre-publish receipt binds the whole SHA-256: forced on, q143)
+        if gate.is_some()
+            && let Some(ingest) = self.ingest.as_mut()
+            && let Err(e) = ingest.need_whole_digest()
+        {
+            // called before any window, so never; the session is failed and the PUT is refused at its first byte
+            tracing::error!(err.code = %e.code(), "exec: a gated PUT's whole digest could not be turned on");
+        }
         self.pre_publish = gate;
     }
 
@@ -1020,8 +1060,20 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         }
     }
 
-    /// S4.12 slice 1: writes this PUT as one erasure-coded stripe (`PutSession::set_ec`, which applies it only to a
-    /// whole body of exactly `k` records written on the shared lane, never to a held or striped one); called right after
+    /// S4.12b C2b-2: the manifest-auth authenticator this PUT's coded stripes' descriptors are tagged with
+    /// (`PutSession::set_descriptor_auth`); only after [`Self::set_ec`] applied. Whether it was taken.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn set_descriptor_auth(
+        &mut self,
+        auth: std::sync::Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>,
+    ) -> bool {
+        self.ingest
+            .as_mut()
+            .is_some_and(|ingest| ingest.set_descriptor_auth(auth))
+    }
+
+    /// S4.12 slice 1: writes this PUT as erasure-coded stripes (`PutSession::set_ec`, which applies it only to a whole
+    /// body of `n × k` records, S4.12b A2 over one page too, never to a held, chained or striped one); called right after
     /// `accept` and the bench hold, before any window and before [`Self::set_stripe`]. Whether it applies.
     ///
     /// # Errors
@@ -1041,6 +1093,12 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         if on && self.deferring_last {
             self.deferring = false;
             self.deferring_last = false;
+        }
+        // S4.12b A2: a coded body over one page writes nothing on its stream (its stripes go to each pool's shared lane),
+        // so it has no stream segment to name or reclaim when it ends (`stream_release`); its abandoned records are
+        // orphans for CP-017's sweep, as a one-page coded PUT's are
+        if on {
+            self.stream = self.ingest.as_ref().and_then(PutSession::stream);
         }
         Ok(on)
     }
@@ -1596,12 +1654,13 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             Outcome::Resolved => return Ok(None),
             Outcome::Pending => {}
         }
-        // 1. Before StreamEnd there is no digest yet; WorkerPut answers Order without comparing it
-        let own = self.ready.as_ref().map_or([0u8; 32], |r| *r.sha256());
+        // 1. Before StreamEnd there is no digest yet; WorkerPut answers Order without comparing it. q143 = B: a session
+        // that computed no SHA-256 passes None, and a SHA-256 permit against it is refused, never compared with zeros
+        let own = self.ready.as_ref().and_then(PutReady::sha256);
         // SEAM-08 INV-RPC-06: the permit verifies under the session key and matches the worker's own digest
         match self.worker.on_permit_with_crc32c(
             p,
-            &own,
+            own,
             Some(self.received_crc32c),
             session.permit_key(),
             ms(session, at),
@@ -1980,11 +2039,17 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let mut release: Option<nv_stx_object_io::pipeline::publication::ReleaseRecord> = None;
         #[cfg(feature = "data-path")]
         if let (None, Some(g)) = (&self.part, self.pre_publish.as_ref()) {
-            // WP-D2-03 task 1: the receipt binds the exact candidate and its verified logical-byte digest
-            let content = self
-                .ready
-                .as_ref()
-                .map(|r| (self.req.generation, *r.sha256()));
+            // WP-D2-03 task 1: the receipt binds the exact candidate and its verified logical-byte digest. Rule (SEAM-16
+            // pre-publish receipt binds the whole SHA-256: forced on, q143): a gated PUT always has it; one without it
+            // is refused here, never run as an ungated candidate
+            let content = match self.ready.as_ref().map(PutReady::sha256) {
+                Some(Some(d)) => Some((self.req.generation, *d)),
+                Some(None) => {
+                    let r = internal(PutCheck::PrePublish);
+                    return PutAnswer::Refused(self.abandon(r));
+                }
+                None => None,
+            };
             match super::pre_publish::run_released(
                 g,
                 &self.ctx,
@@ -2102,6 +2167,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 commit_id: self.commit_id,
                 manifest_id: self.manifest_id,
                 receipts: ready.receipts(),
+                key_refs: ready.key_refs(),
                 // B4: a part is never inline (it begins with `PutSession::begin`)
                 inline: None,
                 etag: prepared.etag.clone(),
@@ -2128,7 +2194,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 retention: RetentionJudgement::InTransaction(None),
                 // a part presents no lock token (CP-021 refuses one on an UploadPart; owed)
                 writer: None,
-                ec: None,
+                // S4.12 B1: a part of one stripe commits its descriptor and parity rows with its part row
+                ec: ready.ec(),
                 // Rob q125: a body written as m + 1 copies under the EC layout publishes every copy as a placement
                 copies: ready.copies(),
                 release: None,
@@ -2230,6 +2297,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             commit_id: self.commit_id,
             manifest_id: self.manifest_id,
             receipts: ready.receipts(),
+            key_refs: ready.key_refs(),
             inline: ready.inline(),
             etag: prepared.etag.clone(),
             committed_at_ns,
@@ -2647,6 +2715,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             // S4.6 slice 3: the holder's PUT is never answered before its guarded publication (two-sync)
             && self.writer.is_none()
             && matches!(self.req.conditional, PutCondition::None)
+            // SEAM-05 INV-IO-01: (S4.7 folder ACL slice B) a pinned PUT is never answered before the W6 transaction that
+            // holds its G3 HeadIs: a moved head must refuse it (IO_SELECTION_MOVED), never be found after an answer
+            && self.req.expected_head.is_none()
             && (ready.inline().is_none() || self.holds_deferred())
             && (chunk_count(ready.receipts().len()) == 0 || chained)
             && raw
@@ -2705,7 +2776,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// Option (A): whether this PUT's OBJECT_META value, with an ETag at its 64-byte bound, fits
     /// `object_meta::MAX_OBJECT_META_LEN` (the fixed part is `object_meta::FIXED`, v2's 190 bytes since E3a, its 2-byte
     /// `tag_count` included; the principal at most `object_meta::MAX_PRINCIPAL`; each metadata entry 4 + name + value;
-    /// each tag 4 + key + value; q79 slice 3: `earlier` v5 entries of `object_meta::EARLIER_ENTRY_LEN` and the sections
+    /// each tag 4 + key + value; q79 slice 3: `earlier` v7 entries of `object_meta::EARLIER_ENTRY_LEN` and the sections
     /// byte, for a held last record). A PUT that does not fit is never held, so it takes the synchronous
     /// publication (two syncs) and is never refused for it. A tag the codec cannot carry does not fit either: S3
     /// bounds a tag in characters (128 key, 256 value), the codec in bytes, so a multi-byte key S3 accepts can be over
@@ -2774,7 +2845,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 )
         });
         // q87 MP1: an UploadPart is held as a PUT is (its OBJECT_META is v3, with the part section)
+        // (S4.7 folder ACL slice B) a pinned PUT is never answered early (`early_eligible`), so it holds nothing either
         if matches!(self.req.conditional, PutCondition::None)
+            && self.req.expected_head.is_none()
             && raw
             && self.object_meta_fits(0, false)
             && let Some(ingest) = self.ingest.as_mut()
@@ -3003,14 +3076,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             MetaAudit, MetaChain, MetaEarlierRecord, MetaPart, ObjectMetaV1,
         };
         let ready = self.ready.as_ref()?;
-        // q79 slice 3: a held last record names every earlier record (all durable, their receipts in object order) with
-        // its own digest, so the replay can rebuild and check the body from its blocks; a held single record is the
-        // whole object
-        let digests = self
-            .deferred
-            .as_ref()
-            .map_or(&[][..], |d| d.earlier_sha256());
-        // q79 C4: a chained body's v6 lists only its final chunk's earlier records; the rest are named along the chain
+        // q79 slice 3 option (a): a held last record names every earlier record (all durable, their receipts in object
+        // order) with its logical length and whole-payload CRC-32C from its receipt, so the replay can rebuild and
+        // check the body from its blocks (OBJECT_META v7/v8); a held single record is the whole object
+        let entries = self.deferred.as_ref().map_or(&[][..], |d| d.earlier());
+        // q79 C4: a chained body's v8 lists only its final chunk's earlier records; the rest are named along the chain
         let chain = self.deferred.as_ref().and_then(|d| d.chain());
         let start = match chain {
             Some(c) => usize::try_from(c.chunks)
@@ -3020,19 +3090,20 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             None => 0,
         };
         let listed = ready.receipts().get(start..)?;
-        if self.deferring_last && digests.len() != listed.len() {
+        // SEAM-04 INV-PF-13: the held entries are exactly the receipts the body publishes, entry for entry (record,
+        // locator, length, CRC), or no value is written and the held PUT is refused (`permit_early`), never answered
+        // over a carrier naming other records
+        if self.deferring_last
+            && (entries.len() != listed.len()
+                || entries
+                    .iter()
+                    .zip(listed)
+                    .any(|(e, r)| *e != nv_stx_object_io::pipeline::put::earlier_entry(r)))
+        {
             return None;
         }
         let earlier: Vec<MetaEarlierRecord> = if self.deferring_last {
-            listed
-                .iter()
-                .zip(digests)
-                .map(|(r, sha256)| MetaEarlierRecord {
-                    record_id: *r.record_id.as_bytes(),
-                    locator: r.locator,
-                    sha256: *sha256,
-                })
-                .collect()
+            entries.to_vec()
         } else {
             Vec::new()
         };
@@ -3045,7 +3116,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             placement_generation: self.placement,
             committed_at_ns,
             logical_length: ready.logical_length(),
-            sha256: *ready.sha256(),
+            // q143 = B: v9 records "no whole digest" (flag clear) for a body that computed none, never zero bytes
+            sha256: ready.sha256().copied(),
             etag: etag.to_vec(),
             key: self.req.key.as_bytes().to_vec(),
             content_type: self.req.metadata.content_type.clone(),

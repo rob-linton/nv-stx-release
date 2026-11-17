@@ -346,6 +346,190 @@ fn refused_puts_release_once_and_a_released_reservation_fences() {
     assert_eq!(shard(&md, &ctx, b), after);
 }
 
+/// S3.4 / SEAM-21 F7 (red on main 69e449945): a PUT killed after its W1 (SIGKILL, crash, client gone: no release, no
+/// publish) and a restart (nothing in memory, only the store) leave its 60 bytes in the shard's `reserved`, so a later
+/// 60-byte PUT is refused `ADM_QUOTA_EXCEEDED` though nothing is stored. The record must carry an expiry past the PUT's
+/// deadline, or nothing can ever tell it from a live one and only an operator could clear it.
+#[test]
+fn f7_an_abandoned_reservation_carries_an_expiry_past_its_puts_deadline() {
+    let (md, ctx, b) = limited(100);
+    let c = Case::new(0x11, 0x61, &[60]);
+    w1(&md, &ctx, &c, RES, 0, false).unwrap();
+    // the PUT dies here, unreleased; a restart keeps only the store
+    assert_eq!(shard(&md, &ctx, b), Some((0, 60)));
+    let other = case_at(0x12, b"other", 60);
+    assert_eq!(
+        w1(&md, &ctx, &other, [0x52; 16], 0, false)
+            .unwrap_err()
+            .code(),
+        adm::ADM_QUOTA_EXCEEDED,
+        "the abandoned bytes still count"
+    );
+    let r = read::<QuotaReservation>(
+        &md,
+        &ctx,
+        &QuotaReservationKey {
+            bucket: b,
+            reservation: ReservationId::from_bytes(RES).unwrap(),
+        },
+    )
+    .unwrap()
+    .record;
+    let remaining = ctx
+        .deadline()
+        .remaining(std::time::Instant::now())
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap());
+    assert!(
+        r.expires_tso_ms >= r.created_tso_ms + remaining,
+        "an expiry no earlier than the PUT's deadline: created {} expires {}",
+        r.created_tso_ms,
+        r.expires_tso_ms
+    );
+}
+
+/// The stored reservation `id` of `bucket`.
+fn reservation_record(
+    md: &Mem,
+    ctx: &RequestContext,
+    bucket: BucketId,
+    id: [u8; 16],
+) -> QuotaReservation {
+    read::<QuotaReservation>(
+        md,
+        ctx,
+        &QuotaReservationKey {
+            bucket,
+            reservation: ReservationId::from_bytes(id).unwrap(),
+        },
+    )
+    .unwrap()
+    .record
+}
+
+/// Sets the double's TSO to `ms` physical milliseconds.
+fn at_tso(md: &Mem, ms: u64) {
+    md.0.lock().unwrap().tso_ms = ms;
+}
+
+/// One storage sweep pass over `ctx`'s namespace, under the reclaimer's maintenance scope, each release's marker a
+/// fresh CommitId.
+fn sweep(md: &Mem, ctx: &RequestContext) -> Swept {
+    let mut n = 0u8;
+    block_on(sweep_expired(
+        md,
+        &MetadataScope::for_maintenance(ctx, ctx.deadline()),
+        move || {
+            n += 1;
+            Ok(txn_commit([0x5A; 16], n))
+        },
+    ))
+    .unwrap()
+}
+
+/// S3.4 / SEAM-21 F7, the fix of the red test above: the abandoned reservation (its PUT killed after W1, the process
+/// restarted: only the store remains) is kept while it could still be live, and the first sweep at or past its expiry
+/// releases it: the shard's `reserved` back to 0, the record deleted. Were its PUT somehow still publishing, G10 refuses
+/// it `ADM_RESERVATION_FENCED` with nothing published, so its bytes are never counted twice; and the freed room is
+/// usable: a 100-byte PUT now fits the `Max(100)` bucket.
+#[test]
+fn f7_an_abandoned_reservation_is_released_once_expired_and_its_put_is_fenced() {
+    let (md, ctx, b) = limited(100);
+    at_tso(&md, 1_000_000);
+    let c = Case::new(0x11, 0x61, &[60]);
+    let q = w1(&md, &ctx, &c, RES, 0, false).unwrap();
+    let r = reservation_record(&md, &ctx, b, RES);
+    assert_eq!(
+        r.created_tso_ms, 1_000_000,
+        "the reserving transaction's TSO"
+    );
+    assert!(r.expires_tso_ms >= r.created_tso_ms + RESERVATION_GRACE_MS);
+    // the PUT dies; a restart keeps only the store. Before the expiry nothing is released
+    at_tso(&md, r.expires_tso_ms - 1);
+    assert_eq!(sweep(&md, &ctx).released, 0);
+    assert_eq!(shard(&md, &ctx, b), Some((0, 60)));
+    at_tso(&md, r.expires_tso_ms);
+    let s = sweep(&md, &ctx);
+    assert_eq!((s.scanned, s.released, s.bytes), (1, 1, 60));
+    assert_eq!(
+        shard(&md, &ctx, b),
+        Some((0, 0)),
+        "the abandoned bytes no longer count"
+    );
+    assert!(!reservation(&md, &ctx, b, RES));
+    assert_eq!(
+        sweep(&md, &ctx),
+        Swept::default(),
+        "nothing left to release"
+    );
+    // never counted twice: the swept PUT cannot publish on the released reservation
+    assert_eq!(
+        publish(&md, &ctx, &c, q).unwrap_err().code(),
+        adm::ADM_RESERVATION_FENCED
+    );
+    assert!(read::<ObjectHead>(&md, &ctx, &head_key()).is_none());
+    assert_eq!(shard(&md, &ctx, b), Some((0, 0)));
+    // the room is usable again, with no operator
+    put(&md, &ctx, &case_at(0x12, b"other", 100), [0x52; 16]);
+    assert_eq!(shard(&md, &ctx, b), Some((100, 0)));
+}
+
+/// F7: a live long PUT keeps its reservation. While it streams (its expiry is past its deadline by the grace), every
+/// sweep leaves it; it publishes on it (committed 60, reserved 0, the record deleted by E8), and a sweep after the expiry
+/// finds nothing to release, so the committed bytes are never freed.
+#[test]
+fn f7_a_live_long_put_keeps_its_reservation_until_it_publishes() {
+    let (md, ctx, b) = limited(100);
+    at_tso(&md, 5_000_000);
+    let c = Case::new(0x11, 0x61, &[60]);
+    let q = w1(&md, &ctx, &c, RES, 0, false).unwrap();
+    let r = reservation_record(&md, &ctx, b, RES);
+    for t in [
+        r.created_tso_ms,
+        r.created_tso_ms + RESERVATION_GRACE_MS / 2,
+        r.expires_tso_ms - 1,
+    ] {
+        at_tso(&md, t);
+        assert_eq!(sweep(&md, &ctx).released, 0, "kept at TSO {t}");
+        assert!(reservation(&md, &ctx, b, RES));
+        assert_eq!(shard(&md, &ctx, b), Some((0, 60)));
+    }
+    publish(&md, &ctx, &c, q).unwrap();
+    assert_eq!(shard(&md, &ctx, b), Some((60, 0)));
+    assert!(!reservation(&md, &ctx, b, RES));
+    at_tso(&md, r.expires_tso_ms + 1);
+    assert_eq!(sweep(&md, &ctx), Swept::default());
+    assert_eq!(
+        shard(&md, &ctx, b),
+        Some((60, 0)),
+        "committed bytes are never freed"
+    );
+}
+
+/// F7: a reservation written before expiries (`created_tso_ms` and `expires_tso_ms` 0, as main wrote every one) is
+/// released by the first sweep, so the stale reservations already stored clear with no operator.
+#[test]
+fn f7_a_reservation_written_before_expiries_is_released() {
+    let (md, ctx, b) = limited(100);
+    at_tso(&md, 7_000_000);
+    let c = Case::new(0x11, 0x61, &[60]);
+    w1(&md, &ctx, &c, RES, 0, false).unwrap();
+    let mut r = reservation_record(&md, &ctx, b, RES);
+    r.created_tso_ms = 0;
+    r.expires_tso_ms = 0;
+    let mut body = Vec::new();
+    r.encode_body(&mut body).unwrap();
+    let k = QuotaReservationKey {
+        bucket: b,
+        reservation: ReservationId::from_bytes(RES).unwrap(),
+    }
+    .encode(&scope(&ctx))
+    .unwrap();
+    md.0.lock().unwrap().rows.insert(k, (body, 9));
+    assert_eq!(sweep(&md, &ctx).released, 1);
+    assert_eq!(shard(&md, &ctx, b), Some((0, 0)));
+    assert!(!reservation(&md, &ctx, b, RES));
+}
+
 /// Crash + replay counts once: an in-process admission published (committed = L); the replay of the same commit is
 /// refused before E8 (its version exists) and the shard stays at L. Under the limit, local and durable admissions both
 /// commit and Σ committed = Σ lengths.
@@ -468,6 +652,7 @@ fn deletes_free_and_growth_found_at_commit_is_refused() {
             now_ns: 1_762_000_000_000_000_000,
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
             withdraw: &[],
             withdraw_ids: &[],
             withdraw_chunks: &[],
@@ -476,4 +661,89 @@ fn deletes_free_and_growth_found_at_commit_is_refused() {
     ));
     assert!(out.is_ok(), "{out:?}");
     assert_eq!(shard(&md, &ctx, b), Some((40, 0)));
+}
+
+/// Stores the context's tenant's and namespace's configured LimitsConfig `0x09` documents, each with
+/// `logical_total_bytes` at `Max(0)` (the tightest ceiling there is), under the tenant's administrative header, as
+/// CP-019's `scope_limits` writes them (WP-D3-19 task 2, S4.19 slice (b)).
+fn seed_scope_limits(md: &Mem, ctx: &RequestContext) {
+    use nv_stx_metadata::key::{AdminScope, KeyBuf};
+    use nv_stx_metadata::records::limits_config::{
+        LIMITS_SCOPE_NAMESPACE, LIMITS_SCOPE_TENANT, LimitsConfigDocument,
+    };
+    let s = ctx.scope();
+    let (t, n) = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    for (kind, id) in [(LIMITS_SCOPE_TENANT, t), (LIMITS_SCOPE_NAMESPACE, n)] {
+        let doc = LimitsConfigDocument {
+            scope_kind: u32::from(kind),
+            scope_id: id.to_vec(),
+            configured_generation: 1,
+            entries: vec![BucketLimitEntry {
+                dimension: 0x0004,
+                ceiling: LimitValue::Max(0).to_bytes(),
+                guaranteed: 0,
+                burst: vec![1],
+            }],
+            commit_id: vec![0xC9; 16],
+        };
+        let mut body = Vec::new();
+        doc.encode_body(&mut body).unwrap();
+        let mut k = KeyBuf::administrative(AdminScope::Tenant(t), 0x09).unwrap();
+        k.u8(kind).id(&id).unwrap();
+        md.0.lock()
+            .unwrap()
+            .rows
+            .insert(k.finish().unwrap(), (body, 1));
+    }
+}
+
+/// SEAM-21 INV-ADM-17 OD-ADM-10 (the SEAM-21 owner's condition 2 for S4.19 slice (b), 13 November 2026): nothing admits
+/// against a configured tenant or namespace limit until task 3 enforces it. With the tenant's and the namespace's
+/// documents both at `Max(0)`, every W1 decision is the one taken without them: a limited bucket (`Max(100)`) admits a
+/// 60-byte PUT, refuses a second one `ADM_QUOTA_EXCEEDED` and admits a 40-byte one, with the same shard; an unlimited
+/// bucket reserves nothing and is never refused.
+#[test]
+fn s419b_a_configured_tenant_or_namespace_limit_changes_no_w1_decision() {
+    let limited_run = |configured: bool| {
+        let (md, ctx, b) = limited(100);
+        if configured {
+            seed_scope_limits(&md, &ctx);
+        }
+        let first = w1(&md, &ctx, &Case::new(0x11, 0x61, &[60]), RES, 0, false).unwrap();
+        publish(&md, &ctx, &Case::new(0x11, 0x61, &[60]), first).unwrap();
+        let over = w1(
+            &md,
+            &ctx,
+            &case_at(0x12, b"photos/b.jpg", 60),
+            [0x52; 16],
+            0,
+            false,
+        )
+        .map_err(|e| e.code());
+        put(&md, &ctx, &case_at(0x13, b"photos/c.jpg", 40), [0x53; 16]);
+        (first, over.err(), shard(&md, &ctx, b))
+    };
+    let without = limited_run(false);
+    assert_eq!(
+        without,
+        (
+            Some(reserved(RES, 60, 100)),
+            Some(adm::ADM_QUOTA_EXCEEDED),
+            Some((100, 0))
+        )
+    );
+    assert_eq!(
+        limited_run(true),
+        without,
+        "a configured scope limit bit at W1"
+    );
+    // an unlimited bucket under Max(0) scope documents: nothing reserved, nothing refused, no quota row written
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket_in(&md, &ctx, Versioning::Unversioned, BucketState::Active);
+    seed_scope_limits(&md, &ctx);
+    let c = Case::new(0x11, 0x61, &[60]);
+    assert_eq!(w1(&md, &ctx, &c, RES, 0, false).unwrap(), None);
+    publish(&md, &ctx, &c, None).unwrap();
+    assert_eq!(quota_rows(&md), 0);
 }

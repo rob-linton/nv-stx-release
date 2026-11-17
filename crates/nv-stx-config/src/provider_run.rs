@@ -21,6 +21,9 @@
 //!   `[providers] hosted` ([`Fold::run_set`]), so a bed or development card without installations runs as before.
 //! - **Fail closed (A1).** [`fold`] refuses the whole journal on the first `0x8032` frame that does not decode: an
 //!   unreadable journal is never "no record, so node.toml". The caller starts nothing new on that refusal.
+//! - **The view's selection** ([`selection`]): whether an installation is its instance's current one, or which
+//!   active installation supersedes it, read through [`current_installation`] (the installation view's `current` and
+//!   `superseded_by`; the SEAM-17 owner's view-only ruling of 16 November 2026).
 //! - **The unit** is `nv-stx-provider@<instance>.socket`, `<instance>` an entry of the closed `HOSTABLE_PROVIDERS`
 //!   list ([`provider_socket_instance`]); an instance token is never part of a provider unit.
 
@@ -82,7 +85,8 @@ pub fn current_installation<'r>(
 ) -> Option<(InstallationId, u64)> {
     let mut current: Option<(InstallationId, u64)> = None;
     for r in records {
-        if r.instance.as_str() == instance
+        // a plugin record (key 2 "plugin") is never a hosted instance's, so it never holds one
+        if r.instance.is_hosted(instance)
             && r.state == InstallationState::Active
             && current.is_none_or(|(_, g)| r.generation >= g)
         {
@@ -90,6 +94,52 @@ pub fn current_installation<'r>(
         }
     }
     current
+}
+
+/// Where one installation stands against its instance's selection ([`selection`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selection {
+    /// It is the installation the run set selects for its instance ([`current_installation`]).
+    Current,
+    /// Another installation is selected, and that one's latest record is `active`: this one is superseded by it.
+    SupersededBy(InstallationId),
+    /// It is not selected, and no `active` installation is: the selected one (`Some`) is no longer `active` (removed
+    /// or revoked), or none of the instance's installations was ever active (`None`).
+    Unselected(Option<InstallationId>),
+}
+
+/// How installation `id` of `instance` stands against the run set's selection, over `records` in journal order (the
+/// SEAM-17 owner's view-only ruling of 16 November 2026): the installation view's `current` and `superseded_by`. The
+/// selection is [`current_installation`], the one rule the run set, the stop set and the helper read, called here and
+/// never restated. It is the selection, not liveness: a selected installation whose provider is down, or whose desired
+/// state is disabled, is still [`Selection::Current`].
+#[must_use]
+pub fn selection<'r>(
+    records: impl IntoIterator<Item = &'r InstallationRecord>,
+    instance: &str,
+    id: InstallationId,
+) -> Selection {
+    let mine: Vec<&InstallationRecord> = records
+        .into_iter()
+        .filter(|r| r.instance.as_str() == instance)
+        .collect();
+    match current_installation(mine.iter().copied(), instance) {
+        Some((selected, _)) if selected == id => Selection::Current,
+        Some((selected, _)) => {
+            // the selected installation's own latest record, never the instance's newest
+            let active = mine
+                .iter()
+                .rev()
+                .find(|r| r.installation_id == selected)
+                .is_some_and(|r| r.state == InstallationState::Active);
+            if active {
+                Selection::SupersededBy(selected)
+            } else {
+                Selection::Unselected(Some(selected))
+            }
+        }
+        None => Selection::Unselected(None),
+    }
 }
 
 /// The instance of a provider socket unit name: exactly `nv-stx-provider@<instance>.socket`, `<instance>` in the closed
@@ -186,7 +236,7 @@ impl Fold {
         self.records
             .iter()
             .rev()
-            .find(|(_, r)| r.instance.as_str() == instance)
+            .find(|(_, r)| r.instance.is_hosted(instance))
             .map(|(s, r)| (*s, r))
     }
 
@@ -195,7 +245,7 @@ impl Fold {
         self.records
             .iter()
             .rev()
-            .find(|(_, r)| r.installation_id == id && r.instance.as_str() == instance)
+            .find(|(_, r)| r.installation_id == id && r.instance.is_hosted(instance))
             .map(|(s, r)| (*s, r))
     }
 
@@ -204,7 +254,7 @@ impl Fold {
         let mine = || {
             self.records
                 .iter()
-                .filter(move |(_, r)| r.instance.as_str() == instance)
+                .filter(move |(_, r)| r.instance.is_hosted(instance))
         };
         // the current installation has an active record of this instance, so its latest record is always found
         if let Some((seq, rec)) = current_installation(mine().map(|(_, r)| r), instance)
@@ -326,7 +376,7 @@ mod tests {
     fn rec(instance: &str, state: InstallationState) -> InstallationRecord {
         InstallationRecord {
             installation_id: InstallationId::from_bytes([7; 16]).unwrap(),
-            instance: instance.parse().unwrap(),
+            instance: irec::Instance::Hosted(instance.parse().unwrap()),
             artifact: [0x5e; 32],
             generation: 1,
             state,
@@ -696,8 +746,10 @@ mod tests {
         assert!(f.run_set(&hosted(&["cp-023"])).is_empty());
         assert_eq!(f.stop_set(), BTreeMap::from([("cp-023", 6)]));
         let shapes = |id: u8, generation: u64| {
+            // every state a provider record encodes: installed is a plugin's only (PluginState)
             let mut v: Vec<InstallationRecord> = InstallationState::ALL
                 .iter()
+                .filter(|s| **s != InstallationState::Installed)
                 .map(|s| inst(id, "cp-023", generation, *s))
                 .collect();
             v.push(disabled(inst(
@@ -755,7 +807,7 @@ mod tests {
         for unit in [
             "nv-stx-provider@.socket",
             "nv-stx-provider@root.socket",
-            "nv-stx-provider@cp-005.socket",
+            "nv-stx-provider@cp-099.socket",
             "nv-stx-provider@cp-023.service",
             "nv-stx-provider-mgmt@cp-020.socket",
             "nv-stx-agent.service",
@@ -769,5 +821,130 @@ mod tests {
         ] {
             assert_eq!(provider_socket_instance(unit), None, "{unit}");
         }
+        // a plugin record's key 2 is never a provider socket's instance
+        assert_eq!(
+            provider_socket_instance(&format!("nv-stx-provider@{}.socket", irec::PLUGIN_INSTANCE)),
+            None
+        );
+    }
+
+    /// A plugin installation's record (S2.7 3e B1; nv-stx3's ruling: key 2 `"plugin"`, versions 3, 4 and 5).
+    fn plugin_rec(state: InstallationState) -> InstallationRecord {
+        InstallationRecord {
+            installation_id: InstallationId::from_bytes([0x9a; 16]).unwrap(),
+            instance: irec::Instance::Plugin,
+            reason: (state == InstallationState::Revoked).then(|| "leaked".to_owned()),
+            ..rec("cp-023", state)
+        }
+    }
+
+    /// S2.7 3e B1. DENY: a plugin record never decides for a provider instance, whatever its state or version: a
+    /// journal holding only plugin records (installed, failed, revoked, removed) folds (A1 does not refuse it), and the
+    /// run set, the stop set and every instance's deciding record are what they are without them (node.toml's fallback
+    /// included), and no instance named `"plugin"` exists. PRESERVE: beside a provider's active record, the provider
+    /// still runs from its own record.
+    #[test]
+    fn a_plugin_record_never_decides_for_a_provider() {
+        let installed = plugin_rec(InstallationState::Installed);
+        let plugins = [
+            (2, installed.clone()),
+            (3, plugin_rec(InstallationState::Failed)),
+            (4, plugin_rec(InstallationState::Revoked)),
+            // the version-3 removal of the installed plugin (key 24 = 6)
+            (5, removed_from(&installed)),
+        ];
+        let v = versioned(&plugins);
+        assert_eq!(
+            v.iter().map(|(_, _, p, _)| *p).collect::<Vec<_>>(),
+            [5, 5, 4, 3]
+        );
+        let f = folded(&v).unwrap();
+        let none = hosted(&[]);
+        assert!(f.run_set(&none).is_empty());
+        assert!(f.stop_set().is_empty());
+        for i in HOSTABLE_PROVIDERS {
+            assert_eq!(f.deciding(i).map(|(s, _)| s), None, "{i}");
+            assert_eq!(f.latest(i).map(|(s, _)| s), None, "{i}");
+        }
+        assert_eq!(f.deciding(irec::PLUGIN_INSTANCE).map(|(s, _)| s), None);
+        assert_eq!(
+            current_installation(plugins.iter().map(|(_, r)| r), irec::PLUGIN_INSTANCE),
+            None
+        );
+        // node.toml still decides for an instance no provider record names
+        assert_eq!(
+            f.run_set(&hosted(&["cp-020"])).get("cp-020"),
+            Some(&RunSource::NodeToml)
+        );
+        assert!(plugins.iter().all(|(_, r)| !runs(r)));
+        // PRESERVE: a provider's own active record runs beside them
+        let mut mixed = plugins.to_vec();
+        mixed.push((9, rec("cp-023", InstallationState::Active)));
+        let f = folded(&versioned(&mixed)).unwrap();
+        assert_eq!(
+            f.run_set(&none).get("cp-023"),
+            Some(&RunSource::Journal { seq: 9 })
+        );
+        assert_eq!(f.deciding("cp-023").map(|(s, _)| s), Some(9));
+    }
+
+    /// The SEAM-17 owner's view-only ruling (16 November 2026): [`selection`] reads [`current_installation`]. A (gen 1)
+    /// is replaced by B (gen 2) from the same release: B is current (disabled too), A is superseded by B, whatever A's
+    /// own later records are. Once B is removed or revoked, B is still the selection and A is unselected with no active
+    /// successor. A failed installation C that was never active is never current. No record of the instance at all
+    /// (or only another instance's) is unselected with nothing selected.
+    #[test]
+    fn selection_reads_the_run_sets_current_installation() {
+        use InstallationState::{Active, Failed, Revoked};
+        let a = inst(0xa1, "cp-023", 1, Active);
+        let b = inst(0xb2, "cp-023", 2, Active);
+        let c = inst(0xc3, "cp-023", 3, Failed);
+        let other = inst(0xd4, "cp-020", 9, Active);
+        let (ida, idb, idc) = (a.installation_id, b.installation_id, c.installation_id);
+        let recs = [a.clone(), other.clone(), b.clone(), disabled(a), c];
+        assert_eq!(selection(&recs, "cp-023", idb), Selection::Current);
+        assert_eq!(
+            selection(&recs, "cp-023", ida),
+            Selection::SupersededBy(idb)
+        );
+        assert_eq!(
+            selection(&recs, "cp-023", idc),
+            Selection::SupersededBy(idb)
+        );
+        // the selection, not the desired state: B disabled is still current
+        let mut off = recs.to_vec();
+        off.push(disabled(b.clone()));
+        assert_eq!(selection(&off, "cp-023", idb), Selection::Current);
+        assert_eq!(selection(&off, "cp-023", ida), Selection::SupersededBy(idb));
+        // B removed or revoked: still the selection; A has no active successor
+        for gone in [
+            removed_from(&b),
+            InstallationRecord {
+                floor: Some(2),
+                ..inst(0xb2, "cp-023", 2, Revoked)
+            },
+        ] {
+            let mut after = recs.to_vec();
+            after.push(gone);
+            assert_eq!(selection(&after, "cp-023", idb), Selection::Current);
+            assert_eq!(
+                selection(&after, "cp-023", ida),
+                Selection::Unselected(Some(idb))
+            );
+        }
+        // never active: nothing selected
+        let failed = [inst(0xc3, "cp-023", 1, Failed), other.clone()];
+        assert_eq!(
+            selection(&failed, "cp-023", idc),
+            Selection::Unselected(None)
+        );
+        assert_eq!(
+            selection([&other], "cp-023", ida),
+            Selection::Unselected(None)
+        );
+        assert_eq!(
+            selection(&recs, "cp-020", other.installation_id),
+            Selection::Current
+        );
     }
 }

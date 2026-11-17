@@ -582,16 +582,15 @@ impl FeedState {
 
 /// WP-D3-17 L2b: the `STATUS=` part naming the revocation feed's advisories (`revocation_feed_stale`, the lifetime
 /// check's, `revocation_feed_unconfigured`), empty when there are none. An advisory never makes storage not ready (the
-/// SEAM-19 key owner's condition (a)); display only until S4.17's q122 follow-up (owner nv-stx7, XO ruling of 14
-/// November 2026) carries them into the agent's `data.advisories`, so a stale feed on storage shows in
-/// `GET /v1/readiness`.
+/// SEAM-19 key owner's condition (a)). S4.17's q122 follow-up: the agent reads them back from this unit's
+/// `StatusText` into `GET /v1/readiness` `data.advisories` (`AdvisoryCode::status_part`/`from_status`).
 pub(crate) fn feed_status(state: &FeedState) -> String {
     let r = state.advisories();
     if r.is_empty() {
         String::new()
     } else {
-        let names: Vec<&str> = r.iter().map(|a| a.as_str()).collect();
-        format!("; advisories: {}", names.join(", "))
+        // S4.17: the one form the agent reads back into `GET /v1/readiness` `data.advisories`
+        format!("; {}", AdvisoryCode::status_part(&r))
     }
 }
 
@@ -1606,6 +1605,12 @@ pub(crate) trait MetaServe: Send + Sync {
     ) {
         done(self.serve_meta(&peer, method, &body, budget));
     }
+
+    /// (S4.20 slice 1) True when the host serves `AppendMeterCheckpoint` (meter ports wired): only then is META bit 14
+    /// offered. The default, and every product host, serves none.
+    fn serves_meter(&self) -> bool {
+        false
+    }
 }
 
 /// Where a [`MetaServe::spawn_meta`] call's outcome goes.
@@ -1983,11 +1988,12 @@ pub(crate) fn early_windows_cap() -> u32 {
 /// supported only when this process has a META host (`meta_host`), and is never required.
 #[cfg(test)]
 fn local_hello(meta_host: bool) -> Option<LocalHello> {
-    local_hello_for(meta_host, relay_offered())
+    local_hello_for(meta_host, false, relay_offered())
 }
 
-/// [`local_hello`] with bit 19 offered only when `relay` (S5.6-3a: never on a `storage.rpc` TCP session).
-fn local_hello_for(meta_host: bool, relay: bool) -> Option<LocalHello> {
+/// [`local_hello`] with bit 19 offered only when `relay` (S5.6-3a: never on a `storage.rpc` TCP session), and (S4.20
+/// slice 1) bit 14 only when the META host serves `AppendMeterCheckpoint` (`meter`).
+fn local_hello_for(meta_host: bool, meter: bool, relay: bool) -> Option<LocalHello> {
     let mut supported = FeatureSet::EMPTY
         .with(Feature::CORE_V1)
         .with(Feature::TRANSPORT_LOCAL_OWNED)
@@ -2003,13 +2009,26 @@ fn local_hello_for(meta_host: bool, relay: bool) -> Option<LocalHello> {
         .with(Feature::EXEC_DELETE_VERSION)
         // S4.6 Object Lock slice 2: a lock-enabled CreateBucket (BucketTarget.object_lock_enabled) and bucket ops 8/9
         // (exec::serve `put_lock_config` / `get_lock_config`); with no lock provider bound each is answered 501 here
-        .with(Feature::EXEC_OBJECT_LOCK_CONFIG);
+        .with(Feature::EXEC_OBJECT_LOCK_CONFIG)
+        // S4.7 folder ACL slice B: a PutTarget's expected_head is decoded and held by the publication's G3 HeadIs
+        // (exec `admit`, object-io `publication`), refused IO_SELECTION_MOVED on a moved head
+        .with(Feature::EXEC_PUT_PIN)
+        // S3 If-None-Match: PutTarget field 11 and CompleteTarget field 9 are held by the publication's G3
+        // IfNoneMatchAny (exec `admit` and `complete`, object-io), refused IO_PRECONDITION_FAILED on a current object
+        .with(Feature::EXEC_PUT_IF_NONE_MATCH);
     // SEAM-08 INV-RPC-05: bit 15 is offered only by a storage that serves method 8, and never made required
     if meta_host {
         // S4.6 slice 3b: bit 21 too, since this META host's CP-019 serves ListObjects' versions mode
+        // S4.7 task 3: bit 24 too, since its CP-019 holds ResolveRead to a pinned expected_generation
         supported = supported
             .with(Feature::META_POLICY_STATE)
-            .with(Feature::META_LIST_VERSIONS);
+            .with(Feature::META_LIST_VERSIONS)
+            .with(Feature::META_RESOLVE_PIN);
+        // SEAM-08 INV-RPC-05 OD-RPC-19: (S4.20 slice 1) bit 14 only from a host whose adapter has meter ports, so a
+        // product storage (no meter ports) never offers it and an lb never sends it method 7
+        if meter {
+            supported = supported.with(Feature::META_METER_CHECKPOINT);
+        }
     }
     // operator q44 R-E: bit 19 is offered unless NVSTX_IPC_RELAY=0; a session then binds the lb's pool after Ready
     if relay {
@@ -3324,7 +3343,11 @@ fn handshake<S: Wire>(
         }
     };
     // S5.6-3a: a TCP session never offers bit 19 (the lb's relay pool is a local descriptor)
-    let Some(ours) = local_hello_for(ctx.meta.is_some(), mtls.is_none() && relay_offered()) else {
+    let Some(ours) = local_hello_for(
+        ctx.meta.is_some(),
+        ctx.meta.as_ref().is_some_and(|m| m.serves_meter()),
+        mtls.is_none() && relay_offered(),
+    ) else {
         conn.refuse(internal(), "local offer");
         return None;
     };
@@ -3711,9 +3734,11 @@ fn meta_call(
         | MetaRequest::ListObjects(b)
         | MetaRequest::ListBuckets(b)
         | MetaRequest::ListUploads(b)
-        | MetaRequest::ListParts(b) => b,
+        | MetaRequest::ListParts(b)
+        // S4.20 slice 1: only with bit 14 negotiated and required (validate_meta_envelope)
+        | MetaRequest::AppendMeterCheckpoint(b) => b,
     };
-    // only 1, 4, 8, 10, 11, 12 and 13 pass validate_meta_envelope, so the conversion cannot fail; never an `as` cast
+    // only 1, 4, 7, 8, 10, 11, 12 and 13 pass validate_meta_envelope, so the conversion cannot fail; never an `as` cast
     // (L1)
     let method = u16::try_from(env.method).map_err(|_| {
         (
@@ -3775,6 +3800,15 @@ fn meta_encode(outcome: Result<(u32, Zeroizing<Vec<u8>>), MetaRefusal>) -> Zeroi
                 // pilot multipart listing: one page each; no feature bit
                 meta::method::LIST_UPLOADS => (Body::ListUploadsAnswer(bytes), None),
                 meta::method::LIST_PARTS => (Body::ListPartsAnswer(bytes), None),
+                // S4.20 slice 1 (SEAM-08 OD-RPC-19): the meter answer under bit 14, never the PolicyStateAnswer member
+                meta::method::APPEND_METER_CHECKPOINT => (
+                    Body::AppendMeterCheckpointAnswer(bytes),
+                    Some(
+                        FeatureSet::EMPTY
+                            .with(Feature::META_METER_CHECKPOINT)
+                            .into(),
+                    ),
+                ),
                 _ => (
                     Body::PolicyStateAnswer(bytes),
                     Some(FeatureSet::EMPTY.with(Feature::META_POLICY_STATE).into()),
@@ -4957,21 +4991,47 @@ mod tests {
         assert!(s.contains(Feature::EXEC_COMPLETE_CONTINUATION));
         // S4.6 Object Lock slice 2: bit 23 (lock-enabled create, bucket ops 8/9) is supported, never required
         assert!(s.contains(Feature::EXEC_OBJECT_LOCK_CONFIG));
+        // S4.7 folder ACL slice B: bit 25 (the PutTarget head pin) is supported, never required
+        assert!(s.contains(Feature::EXEC_PUT_PIN));
+        // S3 If-None-Match: bit 26 (PutTarget field 11, CompleteTarget field 9) is supported, never required
+        assert!(s.contains(Feature::EXEC_PUT_IF_NONE_MATCH));
         assert!(!s.contains(Feature::META_POLICY_STATE));
         assert!(!s.contains(Feature::META_LIST_VERSIONS));
+        assert!(!s.contains(Feature::META_RESOLVE_PIN));
         assert_eq!(o.role, ServiceRole::Storage);
-        // PRESERVE (Q8): with a META host, bits 15 and 21 (the versions-mode ListObjects the host answers) are
-        // supported and still never required; nothing else changes
+        // PRESERVE (Q8): with a META host, bits 15, 21 (the versions-mode ListObjects the host answers) and (S4.7
+        // task 3) 24 (the ResolveRead pin) are supported and still never required; nothing else changes
         let m = local_hello(true).expect("offer");
         assert!(m.offer.supported().contains(Feature::META_POLICY_STATE));
         assert_eq!(m.offer.required(), FeatureSet::EMPTY.with(Feature::CORE_V1));
         assert_eq!(
             m.offer.supported(),
             s.with(Feature::META_POLICY_STATE)
-                .with(Feature::META_LIST_VERSIONS),
-            "bits 15 and 21 are the only difference"
+                .with(Feature::META_LIST_VERSIONS)
+                .with(Feature::META_RESOLVE_PIN),
+            "bits 15, 21 and 24 are the only difference"
         );
         assert_eq!(m.role, ServiceRole::Storage);
+        // S4.20 slice 1: DENY a META host without meter ports never offers bit 14 (above); ALLOW one with them offers
+        // it, supported and never required, and nothing else changes; DENY no META host offers it even when asked
+        assert!(!m.offer.supported().contains(Feature::META_METER_CHECKPOINT));
+        let metered = local_hello_for(true, true, relay_offered()).expect("offer");
+        assert_eq!(
+            metered.offer.supported(),
+            m.offer.supported().with(Feature::META_METER_CHECKPOINT),
+            "bit 14 is the only difference"
+        );
+        assert_eq!(
+            metered.offer.required(),
+            FeatureSet::EMPTY.with(Feature::CORE_V1)
+        );
+        let no_host = local_hello_for(false, true, relay_offered()).expect("offer");
+        assert!(
+            !no_host
+                .offer
+                .supported()
+                .contains(Feature::META_METER_CHECKPOINT)
+        );
     }
 
     /// One recorded call: the peer, the method, the body and the budget.

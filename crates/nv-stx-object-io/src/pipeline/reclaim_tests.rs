@@ -342,6 +342,7 @@ fn a_deleted_versions_records_retire_through_the_root_the_delete_read() {
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -1154,6 +1155,7 @@ fn a_root_read_before_a_delete_retires_only_once_the_delete_has_committed() {
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -1492,6 +1494,7 @@ fn a_deleted_600_part_objects_records_retire_from_every_page() {
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -1627,6 +1630,7 @@ fn each_unreachable_version_commits_its_gc_handoff_with_the_transaction_that_hid
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -1683,6 +1687,7 @@ fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_hando
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -1929,6 +1934,7 @@ fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
             withdraw_ids: &[],
             withdraw_chunks: &[],
             marker_generation: None,
+            bypass_governance: false,
             versioning: None,
         },
     ))
@@ -1980,6 +1986,7 @@ fn mp2c_a_named_delete_of_a_completes_version_hands_off_its_upload() {
             now_ns: T0 + 300,
             removed_event_id: None,
             marker_generation: None,
+            bypass_governance: false,
             versioning: None,
             withdraw: &[],
             withdraw_ids: &[],
@@ -2066,6 +2073,7 @@ fn c7_a_deleted_completes_paged_part_is_walked_to_every_leaf_record() {
                 now_ns: T0 + 300,
                 removed_event_id: None,
                 marker_generation: None,
+                bypass_governance: false,
                 versioning: None,
                 withdraw: &[],
                 withdraw_ids: &[],
@@ -2848,9 +2856,24 @@ fn stamp_stripe(
     data: RecordId,
     parity: RecordId,
 ) {
+    stamp_stripe_with(md, ctx, record, stripe, data, parity, false);
+}
+
+/// [`stamp_stripe`], its descriptor (S4.12b C2b-2) a sealed stripe's tagged v2 one when `tagged`.
+#[cfg(feature = "ec-provisional")]
+fn stamp_stripe_with(
+    md: &Mem,
+    ctx: &RequestContext,
+    record: RecordId,
+    stripe: [u8; 16],
+    data: RecordId,
+    parity: RecordId,
+    tagged: bool,
+) {
     use nv_stx_format::stripe::{
-        CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, StripeDescriptorV1,
-        StripeFragment, StripeMember, encode_stripe_descriptor,
+        CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, STRIPE_AUTH_TAG_LEN,
+        StripeAuthKey, StripeDescriptorV1, StripeFragment, StripeMember, encode_stripe_descriptor,
+        encode_stripe_descriptor_v2,
     };
     use nv_stx_metadata::authority::StripeDescriptorKey;
     use nv_stx_metadata::records::record_directory::{StripeDescriptorBody, StripeRef};
@@ -2874,7 +2897,7 @@ fn stamp_stripe(
         group_offset: u64::from(i) * 5,
         span: 5,
     };
-    let descriptor = encode_stripe_descriptor(&StripeDescriptorV1 {
+    let d = StripeDescriptorV1 {
         k: 1,
         m: 1,
         coding_scheme: CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
@@ -2899,8 +2922,18 @@ fn stamp_stripe(
             },
         ],
         group_sha256: [9; 32],
-    })
-    .unwrap();
+    };
+    let descriptor = if tagged {
+        let key = StripeAuthKey {
+            key_id: [0x4b; 16],
+            key_version: 1,
+        };
+        encode_stripe_descriptor_v2(&d, key, |_| Ok::<_, ()>([0x7a; STRIPE_AUTH_TAG_LEN]))
+            .unwrap()
+            .unwrap()
+    } else {
+        encode_stripe_descriptor(&d).unwrap()
+    };
     raw_put(
         md,
         ctx,
@@ -2969,6 +3002,146 @@ fn m3_a_retired_versions_parity_retires_only_with_a_stripe_it_owns() {
     assert_eq!(
         state(&md, &ctx, record_of(0x43)),
         ProtectionState::Protected
+    );
+}
+
+/// S4.12b C2b-2 (cargo feature `ec-provisional`): a sealed stripe's descriptor is a tagged v2 one, and its parity
+/// retires with the version that owns it as a raw stripe's does. ALLOW: version 0x44's record is the data member of a
+/// stripe with a v2 descriptor, so retiring 0x44 flips its record and the parity (2 rows). DENY: version 0x45's record
+/// names a v2 stripe whose data member is 0x44's: the parity stays `Protected`. Before C2b-2 the v2 descriptor did not
+/// decode for reclamation and the owned parity was never freed.
+#[cfg(feature = "ec-provisional")]
+#[test]
+fn c2b2_a_sealed_stripes_tagged_descriptor_frees_its_parity_with_its_owner() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    for g in [0x44, 0x45, 0x46] {
+        put(&md, &ctx, g);
+    }
+    let (owned, foreign) = (
+        RecordId::from_bytes([0xD4; 16]).unwrap(),
+        RecordId::from_bytes([0xD5; 16]).unwrap(),
+    );
+    stamp_stripe_with(
+        &md,
+        &ctx,
+        record_of(0x44),
+        [0xEE; 16],
+        record_of(0x44),
+        owned,
+        true,
+    );
+    stamp_stripe_with(
+        &md,
+        &ctx,
+        record_of(0x45),
+        [0xEF; 16],
+        record_of(0x44),
+        foreign,
+        true,
+    );
+    let scope = maintenance(&ctx);
+    let retire_g = |g| {
+        block_on(retire(
+            &md,
+            &scope,
+            &superseded(g, None),
+            RETIRED_AT,
+            mint(),
+        ))
+        .unwrap()
+    };
+    assert_eq!(
+        retire_g(0x44),
+        2,
+        "0x44's record and its sealed stripe's parity"
+    );
+    assert_eq!(state(&md, &ctx, owned), ProtectionState::Retiring);
+    assert_eq!(retire_g(0x45), 1, "0x45's own record only");
+    assert_eq!(
+        state(&md, &ctx, foreign),
+        ProtectionState::Protected,
+        "a sealed stripe the version does not own keeps its parity"
+    );
+}
+
+/// S4.12 B1 (plan review M-2, cargo feature `ec-provisional`): a multipart object whose parts mix copied and coded parts
+/// frees every coded part's parity, part by part. Version 0x51 is a 2-part ASSEMBLY: part 0's records are plain (the
+/// lowest record IDs of the object, so the M3 rule, which let the lowest ID decide for the whole version, found no
+/// stripe), part 1's first record is the data member of a stripe with one parity record. ALLOW: retiring 0x51 flips its
+/// four part records and that parity record (5 rows), and drops the stripe's StripeDescriptor `0x25` row once every
+/// member is `Retiring`; running it again flips and drops nothing and fails nothing (the missing descriptor of a retired
+/// stripe is not a fault). PRESERVE: the current version 0x52's own stripe keeps its parity `Protected` and its `0x25`
+/// row.
+#[cfg(feature = "ec-provisional")]
+#[test]
+fn b1_a_retired_assemblys_coded_part_frees_its_parity_behind_a_plain_part_and_drops_its_descriptor()
+{
+    use nv_stx_metadata::authority::StripeDescriptorKey;
+    use nv_stx_metadata::records::record_directory::StripeDescriptorBody;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, 0x51);
+    let (records, _, _) = make_paged(&md, &ctx, 0x51, 2, 509);
+    assert_eq!(put(&md, &ctx, 0x52).superseded, Some(generation(0x51)));
+    let (coded, parity) = (part_record(1, 0), RecordId::from_bytes([0xD5; 16]).unwrap());
+    assert!(
+        records.iter().all(|r| *r >= part_record(0, 0)) && part_record(0, 0) < coded,
+        "harness: the plain part's records are the object's lowest"
+    );
+    stamp_stripe(&md, &ctx, coded, [0xEC; 16], coded, parity);
+    let live_parity = RecordId::from_bytes([0xD6; 16]).unwrap();
+    stamp_stripe(
+        &md,
+        &ctx,
+        record_of(0x52),
+        [0xED; 16],
+        record_of(0x52),
+        live_parity,
+    );
+    let descriptor = |b: u8| {
+        read::<StripeDescriptorBody>(
+            &md,
+            &ctx,
+            &StripeDescriptorKey {
+                stripe: nv_stx_types::id::EcGroupId::from_bytes([b; 16]).unwrap(),
+            },
+        )
+    };
+    let scope = maintenance(&ctx);
+    let retire_51 = || {
+        block_on(retire(
+            &md,
+            &scope,
+            &superseded(0x51, None),
+            RETIRED_AT,
+            mint(),
+        ))
+        .unwrap()
+    };
+    assert_eq!(
+        retire_51(),
+        5,
+        "four part records and the coded part's parity"
+    );
+    for r in records.iter().chain([&parity]) {
+        assert_eq!(state(&md, &ctx, *r), ProtectionState::Retiring, "{r:?}");
+    }
+    assert!(
+        descriptor(0xEC).is_none(),
+        "the retired stripe's 0x25 row is dropped"
+    );
+    assert_eq!(retire_51(), 0, "idempotent: nothing left to flip");
+    assert_eq!(
+        state(&md, &ctx, live_parity),
+        ProtectionState::Protected,
+        "the current version's parity"
+    );
+    assert!(
+        descriptor(0xED).is_some(),
+        "the current version's 0x25 row stays"
     );
 }
 
@@ -3144,6 +3317,141 @@ fn s43_a_compacted_source_with_three_moved_copies_frees_after_one_grace() {
             "every row is untouched"
         );
     }
+}
+
+/// S4.4 slice 1 (SEAM-24 INV-BAK-05, SEAM-05 INV-IO-41): while a reclaim floor exists (a backup's unfinished checkpoint
+/// may still read an old locator), nothing is compacted and no moved copy is taken. A moved copy carries no retirement
+/// time to compare with the floor, so the floor's mere presence keeps it.
+/// - DENY (compaction): segment [`ROW_SEGMENT`] holds two dead records (0x41, 0x42, retiring past the delay and at or
+///   below the floor) and one live relocatable record (0x43): with a floor, no compaction is proposed.
+/// - DENY (moved): segment 9 holds a stale copy of 0x43 (its row names [`ROW_SEGMENT`]): with a floor it is never
+///   proposed, however long past the grace; and a proposal made with no floor, its sighting due, is refused under the
+///   lock once a floor exists (nothing unlinked).
+/// - ALLOW: with no floor, the same segment is proposed for compaction with its live record and bytes, and the stale
+///   copy is proposed one grace after its first sighting and unlinked.
+///
+/// Falsifier: without the plan's floor guard the DENY plans equal the ALLOW plans; without the lock's, the due proposal
+/// is unlinked under the floor.
+#[test]
+fn s44_a_reclaim_floor_stops_compaction_and_keeps_moved_copies() {
+    let ctx = context();
+    let md = Mem::default();
+    three_versions(&md, &ctx);
+    let (r41, r42, r43) = (record_of(0x41), record_of(0x42), record_of(0x43));
+    let (scope, read, rc) = (
+        maintenance(&ctx),
+        store_scope(StoreOps::READ),
+        store_scope(StoreOps::RECLAIM),
+    );
+    let now = RETIRED_AT + DELAY;
+    let floor = Some(u64::MAX);
+    // compaction
+    let mostly_dead = FakeStore {
+        segments: vec![segment(ROW_SEGMENT, &[r41, r42, r43], true)],
+        ..FakeStore::default()
+    };
+    let plan = |floor| {
+        block_on(plan_pass_floored(
+            &md,
+            &mostly_dead,
+            &scope,
+            &read,
+            now,
+            DELAY,
+            None,
+            true,
+            floor,
+            0,
+        ))
+        .unwrap()
+    };
+    let denied = plan(floor);
+    assert!(denied.compact.is_empty(), "DENY: a floor, no compaction");
+    assert!(denied.dead.is_empty(), "a live record keeps the segment");
+    let allowed = plan(None);
+    assert_eq!(allowed.compact.len(), 1, "ALLOW: no floor, compacted");
+    let c = &allowed.compact[0];
+    assert_eq!(c.segment.segment_id, [ROW_SEGMENT; 16]);
+    assert_eq!(
+        c.live.iter().map(|l| l.record_id).collect::<Vec<_>>(),
+        vec![r43]
+    );
+    assert_eq!((c.dead, c.live_bytes), (2, 8192));
+    // moved copies
+    let stale = FakeStore {
+        segments: vec![segment(9, &[r43], true)],
+        ..FakeStore::default()
+    };
+    let (live, clock) = (LiveLeases::default(), OrphanClock::default());
+    let o = Orphans {
+        live: &live,
+        clock: &clock,
+        grace_ms: GRACE,
+    };
+    let sweep = |t, floor| {
+        block_on(plan_pass_floored(
+            &md,
+            &stale,
+            &scope,
+            &read,
+            t,
+            DELAY,
+            Some(o),
+            true,
+            floor,
+            0,
+        ))
+        .unwrap()
+        .dead
+    };
+    for t in [now, now + GRACE, now + 100 * GRACE] {
+        assert!(
+            sweep(t, floor).is_empty(),
+            "DENY: a floor keeps the copy at {t}"
+        );
+    }
+    let t = now + 200 * GRACE;
+    assert!(
+        sweep(t, None).is_empty(),
+        "ALLOW: first sighting with no floor"
+    );
+    let due = sweep(t + GRACE, None);
+    assert_eq!(due.len(), 1, "ALLOW: one grace later, proposed");
+    assert!(
+        !block_on(apply_sweep_floored(
+            &md,
+            &stale,
+            &scope,
+            &rc,
+            &due[0],
+            t + GRACE,
+            DELAY,
+            Some(o),
+            floor
+        ))
+        .unwrap(),
+        "DENY: a floor that appeared after the plan refuses the due proposal under the lock"
+    );
+    assert!(
+        stale.reclaimed.lock().unwrap().is_empty(),
+        "nothing unlinked"
+    );
+    assert!(
+        block_on(apply_sweep_floored(
+            &md,
+            &stale,
+            &scope,
+            &rc,
+            &due[0],
+            t + GRACE,
+            DELAY,
+            Some(o),
+            None
+        ))
+        .unwrap(),
+        "ALLOW: the stale copy's segment is unlinked"
+    );
+    assert_eq!(state(&md, &ctx, r43), ProtectionState::Protected);
 }
 
 /// q79 C8c (nv-stx's SEAM-05 rulings (a)-(c) and the direct-retire rules of 13 November 2026): an Aborted upload holding
@@ -3508,4 +3816,108 @@ fn c8b_a_withdrawn_given_up_part_hands_its_leaves_over_in_the_withdrawal() {
             .all(|r| state(&md, &ctx, r.record_id) == ProtectionState::Retiring),
         "withdrawn: the leaves retire"
     );
+}
+
+/// S4.12b R1e (XO MAJOR M1, 16 November 2026). Consecutive passes take consecutive scrub windows of an allocation's
+/// scanned records, each SCRUB_RECORDS_PER_PASS long, wrapping at the end, so 20 records are all sampled within
+/// ceil(20 / 8) = 3 passes; an allocation of fewer records is sampled whole every pass, and an empty one not at all.
+#[test]
+fn s412b_r1e_consecutive_passes_scrub_consecutive_windows() {
+    let records: Vec<RecordId> = (1..=20u8)
+        .map(|i| RecordId::from_bytes([i; 16]).unwrap())
+        .collect();
+    let mut cursor = 0;
+    let mut seen = Vec::new();
+    let mut windows = Vec::new();
+    for _ in 0..3 {
+        let (w, next) = scrub_window(&records, cursor);
+        assert_eq!(w.len(), SCRUB_RECORDS_PER_PASS);
+        windows.push(w.clone());
+        seen.extend(w);
+        cursor = next;
+    }
+    assert_eq!(windows[0], records[0..8].to_vec(), "pass 1: records 0..8");
+    assert_eq!(windows[1], records[8..16].to_vec(), "pass 2: the next 8");
+    assert_eq!(
+        windows[2],
+        [&records[16..20], &records[0..4]].concat(),
+        "pass 3: the last 4, then wrapping"
+    );
+    assert_eq!(cursor, 4, "pass 4 starts after the wrap");
+    seen.sort_by_key(|r| *r.as_bytes());
+    seen.dedup();
+    assert_eq!(
+        seen.len(),
+        records.len(),
+        "every record sampled in 3 passes"
+    );
+
+    let few = &records[..5];
+    assert_eq!(
+        scrub_window(few, 3),
+        ([&few[3..], &few[..3]].concat(), 3),
+        "fewer than 8: all of them, every pass"
+    );
+    assert_eq!(scrub_window(&[], 7), (Vec::new(), 0), "none: nothing");
+}
+
+/// WP-D3-04 (XO ruling of 16 November 2026, "24 h / 32"; plan note #2793). The sample per pass is sized so a sweep ends
+/// within 24 h at one pass a minute: ceil(n × 60 / 86,400), at least 8 and at most 32, never more than n. Oracle: the
+/// figures below, worked by hand from that rule (46,000 records: 2,760,000 / 86,400 = 31.9 → 32; 46,081 → 32.0007 → 33,
+/// capped at 32).
+#[test]
+fn wp_d3_04_the_scrub_sample_scales_with_capacity_within_its_bounds() {
+    for (n, per, sweep_s) in [
+        (0usize, 0usize, 0u64),
+        (5, 5, 60),
+        (20, 8, 180),
+        (11_520, 8, 86_400),
+        (11_521, 9, 76_860),
+        (46_000, 32, 86_280),
+        (46_080, 32, 86_400),
+        (46_081, 32, 86_460),
+        (100_000, 32, 187_500),
+    ] {
+        assert_eq!(scrub_per_pass(n), per, "per pass at {n} records");
+        assert_eq!(scrub_sweep_s(n), sweep_s, "sweep seconds at {n} records");
+        assert_eq!(
+            scrub_sweep_s(n) > SCRUB_SWEEP_TARGET_S,
+            n > 46_080,
+            "past the target at {n} records"
+        );
+    }
+}
+
+/// WP-D3-04: at the capped rate the consecutive windows still visit every record of a large allocation, each once per
+/// sweep of ceil(n / 32) passes, and the cursor comes back to where the sweep began.
+#[test]
+fn wp_d3_04_a_capped_sweep_visits_every_record_once() {
+    let n = 50_000usize;
+    let records: Vec<RecordId> = (0..n)
+        .map(|i| {
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            RecordId::from_bytes(b).unwrap()
+        })
+        .collect();
+    let mut seen = vec![0u32; n];
+    let mut cursor = 7;
+    let passes = n.div_ceil(32);
+    for _ in 0..passes {
+        let (w, next) = scrub_window(&records, cursor);
+        assert_eq!(w.len(), 32);
+        for r in w {
+            let i = u64::from_le_bytes(r.as_bytes()[..8].try_into().unwrap()) - 1;
+            seen[i as usize] += 1;
+        }
+        cursor = next;
+    }
+    // 1,563 passes × 32 = 50,016: every record once, the first 16 after the start twice (the wrap)
+    assert_eq!(
+        seen.iter().filter(|&&c| c == 0).count(),
+        0,
+        "every record visited"
+    );
+    assert_eq!(seen.iter().filter(|&&c| c == 2).count(), passes * 32 - n);
+    assert_eq!(cursor, (7 + passes * 32) % n);
 }

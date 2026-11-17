@@ -24,19 +24,27 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nv_stx_cp_017_gc::compaction::{AllocationPlanners, Candidate, CompactionPolicy};
 use nv_stx_encoded_store::store::{EncodedStore, StoreScope};
 use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
     GuardedTxn, MAX_OUTBOX_READ, MetadataAuthority, MetadataScope, OUTBOX_PARTITIONS,
-    OutboxClassPage, OutboxEventKey, TxnOptions, outbox_classes_page,
+    OutboxClassPage, OutboxEventKey, ScopePurpose, TxnOptions, outbox_classes_page,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::outbox::OutboxEvent;
+use nv_stx_object_io::pipeline::ec::ParityCoder;
+use nv_stx_object_io::pipeline::get::scrub_stripe;
 use nv_stx_object_io::pipeline::reclaim::{
     COMPACTION_OPS, LiveLeases, OUTBOX_RETENTION_NS, OrphanClock, Orphans, RECLAIM_CONSUMER,
-    TRIM_BATCH, apply_compaction, apply_sweep, consume_handoffs, plan_pass, trim_outbox,
+    REPAIR_OPS, TRIM_BATCH, apply_compaction, apply_sweep, consume_handoffs, plan_pass_from,
+    trim_outbox,
 };
+use nv_stx_object_io::pipeline::repair::{
+    Marked, RepairQueue, Repaired, mark_under_protected, repair_copy, repair_member,
+};
+use nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{CommitId, CommitKind};
 
@@ -213,8 +221,26 @@ pub(crate) struct ReclaimRun {
     pub(crate) unlinked_segments: usize,
     /// S4.3 slice 2: live records compaction relocated (their rows switched to the copies).
     pub(crate) relocated_records: usize,
+    /// S4.4 slice 1: mostly-dead segments the sweep proposed for compaction.
+    pub(crate) compact_candidates: usize,
+    /// S4.4 slice 1: candidates the CP-017 planner held back for the pass's segment budget or its byte rate.
+    pub(crate) compact_deferred: usize,
     /// Outbox events the retention trim deleted.
     pub(crate) trimmed: usize,
+    /// S4.12b R1a: lost erasure-coded data members (R1b: and parity members; R1c: and copies of copied records)
+    /// rewritten and switched to their new copies.
+    pub(crate) repaired_members: usize,
+    /// S4.12b R1e: stripe members, data and parity (R1e-2), the scrub found unreadable (each offered for repair,
+    /// repaired by a later pass).
+    pub(crate) scrub_bad: usize,
+    /// S4.12b R1d: queued lost members whose pool is not open (a lost pool, no spare): reported under-protected
+    /// (`nvstx_storage_underprotected_stripes`), never repaired onto another member's pool.
+    pub(crate) under_protected: usize,
+    /// S4.12b R1d-2: of those, members whose stripe now has more members lost than parity (it can no longer be
+    /// rebuilt; logged at ERROR).
+    pub(crate) unrecoverable: usize,
+    /// S3.4 (SEAM-21 F7): expired quota reservations released (an abandoned PUT's bytes no longer counted).
+    pub(crate) quota_released: usize,
 }
 
 /// The namespaces CP-017's consumer and sweep visit, and the staging leases of the requests in flight.
@@ -240,6 +266,74 @@ pub(crate) struct Reclaimer {
     /// The pass's clock (P3b-2 S2: the bed's system clock, or the synced kernel clock): it times only the reclamation
     /// delay, never anything on disk (SEAM-04 INV-PF-41). A pass with no reading skips, reclaiming nothing.
     clock: crate::stamp::TickStamp,
+    /// S4.4 slice 1 (WP-D3-04 task 3): CP-017's compaction planners, one per allocation (keyed by its ID), each picking
+    /// which of its allocation's proposed segments a pass compacts (most dead first, its own per-pass segment budget
+    /// and byte bucket, timed by the monotonic clock; pilot review HIGH and MED). Never held across an await.
+    compaction: Mutex<AllocationPlanners<[u8; 16]>>,
+    /// S4.12b R1a: the GET engine's repair queue ([`Reclaimer::set_repair_queue`]); each pass repairs the queued data
+    /// members of each allocation it holds a compaction scope for, in the same task as the sweep (so a sweep never runs
+    /// between a repair's rewrite and its row switch in this process; the switch re-reads the copy under its lock).
+    repair: std::sync::OnceLock<Arc<RepairQueue>>,
+    /// S4.12b R1e: the engine's parity coder ([`Reclaimer::set_parity_coder`]); with the repair queue, each pass scrubs
+    /// the parity of the stripes its sample names.
+    coder: std::sync::OnceLock<Arc<dyn ParityCoder>>,
+    /// S4.12b C2 with the R1 fold: the engine's manifest-auth authenticator ([`Reclaimer::set_descriptor_auth`]); the
+    /// scrub checks a sealed stripe's descriptor tag with it, and without it a sealed stripe's scrub is refused.
+    descriptor_auth: std::sync::OnceLock<Arc<dyn DescriptorAuth>>,
+    /// S4.12b R1e (XO M1): each allocation's scrub cursor, where its next pass's sample starts (object-io
+    /// `scrub_window`); in memory, so a restart starts every allocation again from its first record.
+    scrub_cursor: Mutex<HashMap<[u8; 16], usize>>,
+    /// S4.12b M3 (XO ruling option A): the kernel's scrub mint and the namespaces with pools it seeds
+    /// ([`Reclaimer::set_scrub_mint`]), so a namespace no request has noted is scrubbed too.
+    scrub_mint: std::sync::OnceLock<Box<dyn ScrubMint>>,
+    /// S1.19 B5-11: the torn tails the start scans found ([`Reclaimer::note_torn`]), each waiting for a pass that holds
+    /// its namespace's RECLAIM scope ([`Reclaimer::seal_torn`]).
+    torn: Mutex<Vec<TornTail>>,
+}
+
+/// S1.19 B5-11 (SEAM-04 §3.19 step 3): a torn tail the start's scan found in `segment` of `allocation` at `offset`, of
+/// namespace `ns`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TornTail {
+    pub(crate) ns: ([u8; 16], [u8; 16]),
+    pub(crate) allocation: [u8; 16],
+    pub(crate) segment: [u8; 16],
+    pub(crate) offset: u64,
+}
+
+/// What one [`Reclaimer::seal_torn`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TornRun {
+    /// Torn tails truncated and sealed by this pass.
+    pub(crate) sealed: usize,
+    /// Torn offsets a RecordDirectory entry references: corruption, alarmed, bytes kept, segment held.
+    pub(crate) referenced: usize,
+    /// Seals CP-014 refused (the bytes before the cut do not end there, another owner): alarmed, kept, held.
+    pub(crate) refused: usize,
+    /// Tails left for a later pass (no request has noted the namespace yet, or a read failed).
+    pub(crate) waiting: usize,
+}
+
+/// One namespace's scrub authority for one pass: the kernel's scrub context and the capability its store scopes name.
+pub(crate) struct ScrubSpace {
+    pub(crate) ctx: Arc<RequestContext>,
+    pub(crate) capability: [u8; 16],
+}
+
+/// What [`ScrubMint::mint`] answers.
+pub(crate) type ScrubMinted<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<ScrubSpace>> + Send + 'a>>;
+
+/// S4.12b M3 (XO ruling option A; SEAM-14 owner nv-stx7's ruling, 16 November 2026): the namespaces with pools on this
+/// node, and the read-only scrub context the kernel mints for one of them from a live view read now
+/// (`nv_stx_kernel::authority::mint_scrub_context`). Each pass mints afresh, so a revoked or retired namespace is
+/// refused and skipped, and nothing is held between passes.
+pub(crate) trait ScrubMint: Send + Sync {
+    /// The (tenant, namespace) of every allocation on an open pool.
+    fn seeds(&self) -> Vec<nv_stx_types::scope::NamespaceScope>;
+    /// The kernel's scrub context for `scope` and a fresh capability; `None` when the view is not read or the kernel
+    /// refuses the mint (logged by the port).
+    fn mint(&self, scope: nv_stx_types::scope::NamespaceScope) -> ScrubMinted<'_>;
 }
 
 fn mint() -> Result<CommitId, NvStxError> {
@@ -264,7 +358,46 @@ impl Reclaimer {
             trim_held: core::sync::atomic::AtomicU64::new(0),
             held_warned: Mutex::new(HashMap::new()),
             clock: crate::stamp::TickStamp::new(clock, "reclaim"),
+            compaction: Mutex::new(AllocationPlanners::new(CompactionPolicy::default())),
+            repair: std::sync::OnceLock::new(),
+            coder: std::sync::OnceLock::new(),
+            descriptor_auth: std::sync::OnceLock::new(),
+            scrub_cursor: Mutex::new(HashMap::new()),
+            scrub_mint: std::sync::OnceLock::new(),
+            torn: Mutex::new(Vec::new()),
         }
+    }
+
+    /// S4.12b M3: the kernel's scrub mint over this node's namespaces with pools. Set once; whether this call set it.
+    pub(crate) fn set_scrub_mint(&self, mint: Box<dyn ScrubMint>) -> bool {
+        self.scrub_mint.set(mint).is_ok()
+    }
+
+    /// S4.12b R1a: the queue the GET engine offers lost data members to (the same `Arc` as the engine's). Set once;
+    /// whether this call set it.
+    pub(crate) fn set_repair_queue(&self, queue: Arc<RepairQueue>) -> bool {
+        self.repair.set(queue).is_ok()
+    }
+
+    /// S4.12b R1e: the parity coder the scrub re-encodes a lost parity member with (the engine's). Set once; whether
+    /// this call set it.
+    pub(crate) fn set_parity_coder(&self, coder: Arc<dyn ParityCoder>) -> bool {
+        self.coder.set(coder).is_ok()
+    }
+
+    /// S4.12b C2 with the R1 fold: the authenticator the scrub checks a sealed stripe's descriptor with (the engine's,
+    /// `GetEngine::set_descriptor_auth`). Set once; whether this call set it.
+    pub(crate) fn set_descriptor_auth(&self, auth: Arc<dyn DescriptorAuth>) -> bool {
+        self.descriptor_auth.set(auth).is_ok()
+    }
+
+    /// Puts every allocation's planner under compaction policy `policy`, each bucket full (tests).
+    #[cfg(test)]
+    pub(crate) fn set_compaction(&self, policy: CompactionPolicy) {
+        *self
+            .compaction
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = AllocationPlanners::new(policy);
     }
 
     /// Option (A): `segments` hold answered PUTs the start's replay did not publish; the sweep never unlinks them.
@@ -303,6 +436,141 @@ impl Reclaimer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(ns)
+    }
+
+    /// S1.19 B5-11: a torn tail the start's scan found ([`Self::seal_torn`] seals it, or alarms). Once per tail.
+    pub(crate) fn note_torn(&self, tail: TornTail) {
+        let mut torn = self
+            .torn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !torn.contains(&tail) {
+            torn.push(tail);
+        }
+    }
+
+    /// S1.19 B5-11 (SEAM-04 §3.19 step 3, XO ruling option (a) of 16 November 2026): each torn tail the start found is
+    /// truncated and sealed at its cut, only when no RecordDirectory entry references the torn offset (object-io
+    /// `torn_tail_referenced`, keyed by the torn record's unverified ID). When one does, it is corruption: an ERROR
+    /// alarm, the bytes kept, the segment held (never reclaimed by this process). Each needs the RECLAIM store scope
+    /// and the metadata scope of a context a request of its namespace noted ([`Self::note`]; a scrub context never
+    /// carries RECLAIM), so a tail waits for the first pass after its namespace's first request. A torn record whose ID
+    /// bytes are gone (the cut inside its first 96 bytes) is looked up by nothing and sealed: by SEAM-04 INV-PF-43 a
+    /// referenced record was synced whole before its receipt, so a shorter file at its offset is filesystem damage,
+    /// not a torn write.
+    pub(crate) async fn seal_torn<M: MetadataAuthority, S: crate::drives::TornTails>(
+        &self,
+        md: &M,
+        store: &S,
+        scopes_of: impl Fn(&RequestContext, [u8; 16]) -> Vec<(StoreScope, StoreScope)>,
+    ) -> TornRun {
+        use nv_stx_encoded_store::store::StoreOps;
+        let mut run = TornRun::default();
+        let pending = std::mem::take(
+            &mut *self
+                .torn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if pending.is_empty() {
+            return run;
+        }
+        let spaces: HashMap<NamespaceKey, Space> = match self.inner.lock() {
+            Ok(inner) => inner.namespaces.clone(),
+            Err(_) => HashMap::new(),
+        };
+        let mut keep = Vec::new();
+        for t in pending {
+            let seg: String = t.segment.iter().map(|b| format!("{b:02x}")).collect();
+            let pair = spaces.get(&t.ns).and_then(|s| {
+                scopes_of(&s.ctx, s.capability)
+                    .into_iter()
+                    .find(|(_, rc)| {
+                        *rc.allocation.as_bytes() == t.allocation
+                            && rc.ops.contains(StoreOps::RECLAIM)
+                    })
+                    .map(|p| (s, p))
+            });
+            let Some((space, (read, rc))) = pair else {
+                run.waiting += 1;
+                keep.push(t);
+                continue;
+            };
+            let referenced = match store.torn_record_id(&read, &t.segment, t.offset) {
+                Ok(Some(record)) => {
+                    let scope = MetadataScope::for_maintenance(
+                        &space.ctx,
+                        Deadline::after(Instant::now(), STEP_DEADLINE),
+                    );
+                    match nv_stx_object_io::pipeline::reclaim::torn_tail_referenced(
+                        md,
+                        &scope,
+                        record,
+                        t.allocation,
+                        t.segment,
+                        t.offset,
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            tracing::warn!(segment = %seg, offset = t.offset, code = %e.code(), "exec: a torn tail's RecordDirectory check was not read; retried next pass");
+                            run.waiting += 1;
+                            keep.push(t);
+                            continue;
+                        }
+                    }
+                }
+                Ok(None) => false,
+                Err(e) => {
+                    tracing::warn!(segment = %seg, offset = t.offset, code = %e.code(), "exec: a torn tail's record ID was not read; retried next pass");
+                    run.waiting += 1;
+                    keep.push(t);
+                    continue;
+                }
+            };
+            if referenced {
+                run.referenced += 1;
+                self.hold([t.segment]);
+                tracing::error!(
+                    segment = %seg,
+                    offset = t.offset,
+                    "exec: CORRUPTION: a RecordDirectory entry references the torn tail's offset (an answered record is \
+                     not whole on disk); not truncated, the bytes are kept and the segment is never reclaimed"
+                );
+                continue;
+            }
+            match store.seal_torn_tail(&rc, &t.segment, t.offset) {
+                Ok(now) => {
+                    run.sealed += usize::from(now);
+                    tracing::warn!(
+                        segment = %seg,
+                        cut = t.offset,
+                        sealed_now = now,
+                        "exec: a torn tail (an incomplete write, never answered) was truncated at its last complete \
+                         record and the segment sealed there (SEAM-04 §3.19 step 3)"
+                    );
+                }
+                Err(e) => {
+                    run.refused += 1;
+                    self.hold([t.segment]);
+                    tracing::error!(
+                        segment = %seg,
+                        offset = t.offset,
+                        code = %e.code(),
+                        "exec: a torn tail's truncate-and-seal was refused; the bytes are kept and the segment is never \
+                         reclaimed"
+                    );
+                }
+            }
+        }
+        if !keep.is_empty() {
+            self.torn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(keep);
+        }
+        run
     }
 
     /// (PR-2) The leases of the PUTs and UploadParts in flight: each holds its own from before its first record until
@@ -385,6 +653,9 @@ impl Reclaimer {
             Err(_) => return ReclaimRun::default(),
         };
         let mut run = ReclaimRun::default();
+        // S4.4 slice 1 (pilot review MED): the planners' buckets refill on the monotonic clock, never the wall clock
+        // `now` above, so a backward wall-clock step never stalls compaction
+        let pass_at = Instant::now();
         let deadline = || Deadline::after(Instant::now(), STEP_DEADLINE);
         for space in &spaces {
             // the cursor advance's marker names a bucket of the namespace: the latest request's
@@ -418,11 +689,159 @@ impl Reclaimer {
         for space in &spaces {
             run.trimmed += self.trim(md, &space.ctx, now_ns).await;
         }
-        for Space {
-            ctx,
-            capability: cap,
-            clock,
-        } in spaces
+        // S3.4 (SEAM-21 F7; Rob q134: no operator): each noted namespace's expired quota reservations, a killed or
+        // crashed PUT's, are released (object-io `quota::sweep_expired`; the time is the TSO's). Every PUT notes its
+        // namespace before its W1, so after a restart the first request into a namespace puts it on the next pass
+        for space in &spaces {
+            run.quota_released += self.sweep_quota(md, &space.ctx).await;
+        }
+        // S4.12b R1a (XO MAJOR, 16 November 2026): every queued data-member repair, whatever namespaces this pass has
+        // noted (a namespace that only serves GETs is never noted, and after a restart none is), under the relocation
+        // scope the kernel mints for the intent's own context and capability on the lost copy's allocation; an intent
+        // with no such scope now (no current placement gate, no open pool) is dropped with a warn, never held, and the
+        // member's next degraded GET offers it again
+        if let Some(queue) = self.repair.get() {
+            for i in queue.take_all() {
+                let allocation = i.replaces.allocation_id;
+                let pairs = scopes_of(&i.ctx, i.capability);
+                // S4.12b R1d (plan S4.12b R1): the lost member's allocation is on no open pool (a lost pool) and R1
+                // has no spare: a member is only ever repaired on its own pool, never moved onto a pool another member
+                // of the stripe uses, so the stripe stays under-protected. R1d-2 (SEAM-03 ruling, nv-stx5, 16 November
+                // 2026): the member's own row is marked UnderProtected under the reclaimer's GcPlanning scope (c); a
+                // member a scrub found (its context's ParityScrub scope never takes a second actor's write) is
+                // reported only. A stripe with more than m members marked can no longer be rebuilt: logged at ERROR
+                // and counted apart (b), never hidden among the under-protected
+                if pairs
+                    .iter()
+                    .all(|(_, rc)| *rc.allocation.as_bytes() != allocation)
+                {
+                    run.under_protected += 1;
+                    let scope = MetadataScope::for_maintenance(&i.ctx, deadline());
+                    let marked = if scope.purpose() == ScopePurpose::GcPlanning {
+                        mark_under_protected(md, &scope, &i, &mut mint).await
+                    } else {
+                        Ok(Marked::Gone)
+                    };
+                    match marked {
+                        Ok(Marked::Marked { lost, m } | Marked::Already { lost, m })
+                            if lost > m =>
+                        {
+                            run.unrecoverable += 1;
+                            tracing::error!(
+                                metric = "nvstx_storage_underprotected_stripes",
+                                stripe = ?i.stripe,
+                                member = i.member_index,
+                                lost,
+                                m,
+                                "exec: more members of an erasure-coded stripe are lost than it has parity; it can no longer be rebuilt"
+                            );
+                        }
+                        Ok(marked) => tracing::warn!(
+                            metric = "nvstx_storage_underprotected_stripes",
+                            stripe = ?i.stripe,
+                            member = i.member_index,
+                            ?marked,
+                            "exec: a lost erasure-coded member's pool is not open and there is no spare; the stripe is under-protected"
+                        ),
+                        Err(e) => tracing::warn!(
+                            code = %e.code(),
+                            stripe = ?i.stripe,
+                            member = i.member_index,
+                            "exec: a lost erasure-coded member was not marked under-protected"
+                        ),
+                    }
+                    continue;
+                }
+                let Some(rc) = pairs.into_iter().map(|(_, rc)| rc).find(|rc| {
+                    *rc.allocation.as_bytes() == allocation && rc.ops.contains(REPAIR_OPS)
+                }) else {
+                    tracing::warn!(
+                        stripe = ?i.stripe,
+                        member = i.member_index,
+                        "exec: a queued data-member repair has no relocation scope now (no current placement gate or open pool); dropped"
+                    );
+                    continue;
+                };
+                let scope = MetadataScope::for_maintenance(&i.ctx, deadline());
+                match repair_member(md, store, &scope, &rc, &i, &mut mint).await {
+                    Ok(Repaired::Switched) => run.repaired_members += 1,
+                    Ok(Repaired::NotSwitched) => {}
+                    Err(e) => {
+                        tracing::warn!(code = %e.code(), "exec: a lost data member was not repaired")
+                    }
+                }
+            }
+            // S4.12b R1c: every queued lost copy, read from the copy its GET verified (under the READ scope of that
+            // copy's allocation) and rewritten under the relocation scope of the lost copy's; the same drop rule
+            for c in queue.take_copies() {
+                let pairs = scopes_of(&c.ctx, c.capability);
+                let read = pairs
+                    .iter()
+                    .find(|(r, _)| *r.allocation.as_bytes() == c.source.allocation_id)
+                    .map(|(r, _)| r);
+                let rc = pairs.iter().map(|(_, rc)| rc).find(|rc| {
+                    *rc.allocation.as_bytes() == c.replaces.allocation_id
+                        && rc.ops.contains(REPAIR_OPS)
+                });
+                let (Some(read), Some(rc)) = (read, rc) else {
+                    tracing::warn!(
+                        record = ?c.record_id,
+                        "exec: a queued copy repair has no read or relocation scope now (no current placement gate or open pool); dropped"
+                    );
+                    continue;
+                };
+                let scope = MetadataScope::for_maintenance(&c.ctx, deadline());
+                match repair_copy(md, store, &scope, read, rc, &c, &mut mint).await {
+                    Ok(Repaired::Switched) => run.repaired_members += 1,
+                    Ok(Repaired::NotSwitched) => {}
+                    Err(e) => {
+                        tracing::warn!(code = %e.code(), "exec: a lost copy was not repaired")
+                    }
+                }
+            }
+        }
+        // S4.12b R1e: the stripes this pass has scrubbed (each once a pass, whichever pool's sample named it)
+        let mut scrubbed: Vec<nv_stx_types::id::EcGroupId> = Vec::new();
+        // S4.12b M3 (XO ruling option A, 16 November 2026): every namespace with pools that no request has noted (an
+        // archival one, a GET-only one after a restart) is scrubbed too, under the read-only context the kernel mints for
+        // it this pass from a live view read now; such a namespace is scrubbed only (no compaction, sweep or orphans:
+        // nv-stx7's condition 3, parity verify and rewrite only)
+        let mut seeded: Vec<Space> = Vec::new();
+        if let (Some(m), Some(_), Some(_)) =
+            (self.scrub_mint.get(), self.repair.get(), self.coder.get())
+        {
+            let key = |c: &RequestContext| {
+                (
+                    *c.scope().tenant.as_bytes(),
+                    *c.scope().namespace.as_bytes(),
+                )
+            };
+            for scope in m.seeds() {
+                let ns = (*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
+                if spaces.iter().chain(&seeded).any(|s| key(&s.ctx) == ns) {
+                    continue;
+                }
+                if let Some(ScrubSpace { ctx, capability }) = m.mint(scope).await {
+                    seeded.push(Space {
+                        ctx: (*ctx).clone(),
+                        capability,
+                        clock: Arc::new(OrphanClock::default()),
+                    });
+                }
+            }
+        }
+        let all = spaces
+            .into_iter()
+            .map(|s| (s, false))
+            .chain(seeded.into_iter().map(|s| (s, true)));
+        for (
+            Space {
+                ctx,
+                capability: cap,
+                clock,
+            },
+            scrub_only,
+        ) in all
         {
             // a row-less record is an orphan after the same delay, counted from this process's first sighting; C0b: none
             // in a namespace whose start scan quarantined a region (`hold_orphans`)
@@ -430,7 +849,7 @@ impl Reclaimer {
                 *ctx.scope().tenant.as_bytes(),
                 *ctx.scope().namespace.as_bytes(),
             );
-            let orphans = (!self.holds_orphans(&ns)).then_some(Orphans {
+            let orphans = (!scrub_only && !self.holds_orphans(&ns)).then_some(Orphans {
                 live: &self.live,
                 clock: &clock,
                 grace_ms: self.delay_ms,
@@ -442,11 +861,23 @@ impl Reclaimer {
                 );
                 continue;
             }
+            // S4.12b R1e: the scrub reads under the namespace's READ scope on every pool (a stripe spans pools), lending
+            // the noted context for its namespace only
+            let reads: Vec<Arc<StoreScope>> =
+                pairs.iter().map(|(r, _)| Arc::new(r.clone())).collect();
+            let origin = Arc::new(ctx.clone());
             for (read, rc) in pairs {
                 let scope = MetadataScope::for_maintenance(&ctx, deadline());
                 // S4.3 slice 2: compaction only under a scope the kernel minted with the relocation ops
-                let compact = rc.ops.contains(COMPACTION_OPS);
-                let plan = match plan_pass(
+                let compact = !scrub_only && rc.ops.contains(COMPACTION_OPS);
+                // S4.12b R1e (XO M1): the allocation's scrub cursor, advanced by each pass's sample
+                let allocation = *read.allocation.as_bytes();
+                let scrub_from = self
+                    .scrub_cursor
+                    .lock()
+                    .map(|c| c.get(&allocation).copied().unwrap_or(0))
+                    .unwrap_or(0);
+                let plan = match plan_pass_from(
                     md,
                     store,
                     &scope,
@@ -455,6 +886,7 @@ impl Reclaimer {
                     self.delay_ms,
                     orphans,
                     compact,
+                    scrub_from,
                 )
                 .await
                 {
@@ -464,11 +896,74 @@ impl Reclaimer {
                         continue;
                     }
                 };
-                for c in &plan.compact {
-                    // Option (A): a segment the start's replay holds keeps its bytes where they are
-                    if self.is_held(&c.segment.segment_id) {
-                        continue;
+                if let Ok(mut c) = self.scrub_cursor.lock() {
+                    c.insert(allocation, plan.scrub_next);
+                }
+                // S4.12b R1e (XO MAJOR, 16 November 2026): the parity scrub of the stripes this pool's sample names; a
+                // parity member found unreadable is re-encoded and queued, and a later pass's drain repairs it
+                if let (Some(queue), Some(coder)) = (self.repair.get(), self.coder.get()) {
+                    for t in &plan.scrub {
+                        if scrubbed.contains(&t.stripe) {
+                            continue;
+                        }
+                        scrubbed.push(t.stripe);
+                        let scope = MetadataScope::for_maintenance(&ctx, deadline());
+                        match scrub_stripe(
+                            md,
+                            store,
+                            &scope,
+                            coder,
+                            queue,
+                            &origin,
+                            &reads,
+                            t.bucket,
+                            &t.key,
+                            t.stripe,
+                            self.descriptor_auth.get().map(|a| &**a),
+                        )
+                        .await
+                        {
+                            Ok(Some(bad)) => run.scrub_bad += bad.len(),
+                            Ok(None) => {}
+                            Err(e) => tracing::warn!(
+                                code = %e.code(),
+                                stripe = ?t.stripe,
+                                "exec: a stripe's parity scrub failed"
+                            ),
+                        }
                     }
+                }
+                // S4.12b M3: a seeded namespace is scrubbed only
+                if scrub_only {
+                    continue;
+                }
+                // Option (A): a segment the start's replay holds keeps its bytes where they are (never a candidate)
+                let proposed: Vec<_> = plan
+                    .compact
+                    .iter()
+                    .filter(|c| !self.is_held(&c.segment.segment_id))
+                    .collect();
+                // S4.4 slice 1 (WP-D3-04 task 3): this allocation's CP-017 planner chooses which of its proposals this
+                // pass compacts, under its own budget and bucket (pilot review HIGH: no namespace takes another's); it
+                // proposes only, and each chosen one is rechecked row by row under lock in apply_compaction (SEAM-05
+                // INV-IO-33)
+                let selection = {
+                    let candidates: Vec<Candidate> = proposed
+                        .iter()
+                        .map(|c| Candidate {
+                            live_records: c.live.len(),
+                            dead_records: c.dead,
+                            live_bytes: c.live_bytes,
+                        })
+                        .collect();
+                    self.compaction
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .select(*rc.allocation.as_bytes(), pass_at, &candidates)
+                };
+                run.compact_candidates += proposed.len();
+                run.compact_deferred += selection.deferred;
+                for c in selection.chosen.iter().filter_map(|&i| proposed.get(i)) {
                     let scope = MetadataScope::for_maintenance(&ctx, deadline());
                     match apply_compaction(md, store, &scope, &rc, c, &mut mint).await {
                         Ok(n) => run.relocated_records += n,
@@ -503,6 +998,10 @@ impl Reclaimer {
                 retired_rows = run.retired_rows,
                 unlinked_segments = run.unlinked_segments,
                 relocated_records = run.relocated_records,
+                compact_candidates = run.compact_candidates,
+                compact_deferred = run.compact_deferred,
+                under_protected = run.under_protected,
+                unrecoverable = run.unrecoverable,
                 "exec: reclaim pass"
             );
         }
@@ -513,6 +1012,24 @@ impl Reclaimer {
     /// `PAGES_PER_PASS` transactions per partition). `now_ns` is the process's commit clock (TSO-stamped with option
     /// (A)): it never runs ahead of the commit times it stamped and lags while idle, so the trim errs late; it is never
     /// the node's wall clock. Before the clock has issued a time nothing is trimmed. Returns the events deleted.
+    /// S3.4 (SEAM-21 F7): releases `ctx`'s namespace's expired quota reservations under the maintenance scope
+    /// (object-io `quota::sweep_expired`); the count released. A failure is logged and the next pass retries.
+    pub(crate) async fn sweep_quota<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        ctx: &RequestContext,
+    ) -> usize {
+        let scope =
+            MetadataScope::for_maintenance(ctx, Deadline::after(Instant::now(), STEP_DEADLINE));
+        match nv_stx_object_io::pipeline::quota::sweep_expired(md, &scope, mint).await {
+            Ok(s) => s.released,
+            Err(e) => {
+                tracing::warn!(code = %e.code(), "exec: a namespace's expired quota reservations were not swept");
+                0
+            }
+        }
+    }
+
     pub(crate) async fn trim<M: MetadataAuthority>(
         &self,
         md: &M,
@@ -592,4 +1109,19 @@ impl Reclaimer {
 }
 
 #[cfg(test)]
+mod quota_sweep_tests;
+#[cfg(test)]
 mod trim_tests;
+
+/// WP-D3-04 (XO ruling of 16 November 2026, "24 h / 32"): object-io sizes the scrub rate for one pass every
+/// `SCRUB_PASS_INTERVAL_S`; that must be this reclaimer's tick, or every sweep misses (or overshoots) its target.
+#[cfg(test)]
+mod scrub_rate_tests {
+    #[test]
+    fn the_scrub_rate_is_sized_for_this_reclaimers_tick() {
+        assert_eq!(
+            super::RECLAIM_TICK.as_secs(),
+            nv_stx_object_io::pipeline::reclaim::SCRUB_PASS_INTERVAL_S
+        );
+    }
+}

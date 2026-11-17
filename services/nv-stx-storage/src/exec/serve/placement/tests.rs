@@ -13,18 +13,18 @@ use nv_stx_errors::{NvStxError, err, pf};
 
 use super::*;
 
-const GIB: u64 = 1 << 30;
+pub(in crate::exec::serve) const GIB: u64 = 1 << 30;
 const POOL: OpaquePoolRef = OpaquePoolRef::new([0x0b; 16]);
 const TENANT: [u8; 16] = [0x70; 16];
 
-fn node() -> NodeId {
+pub(in crate::exec::serve) fn node() -> NodeId {
     NodeId::from_bytes([1; 16]).unwrap()
 }
 
 /// A 100 GiB disk whose free bytes the test sets, counting every capacity read.
-struct Disk {
-    free: Arc<AtomicU64>,
-    reads: Arc<AtomicUsize>,
+pub(in crate::exec::serve) struct Disk {
+    pub(in crate::exec::serve) free: Arc<AtomicU64>,
+    pub(in crate::exec::serve) reads: Arc<AtomicUsize>,
 }
 
 impl Capacity for Disk {
@@ -115,7 +115,7 @@ fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
 }
 
 /// 100 GiB with 20 GiB free is exactly at the 80% high-water, so one more record passes it.
-const AT_HIGH_WATER: u64 = 20 * GIB;
+pub(in crate::exec::serve) const AT_HIGH_WATER: u64 = 20 * GIB;
 
 #[test]
 fn the_local_dev_pool_takes_writes_and_reports_no_ha() {
@@ -308,4 +308,247 @@ fn the_guard_refuses_a_stale_epoch_or_a_pool_no_longer_active() {
     );
     // and both see the same current snapshot accepted
     assert_eq!(place_one(&seen, &seen, POOL, [1; 16]), Ok(()));
+}
+
+/// WP-D3-05 slice 1: two open pools, `free_a` and `free_b` bytes free, as the data path's pools and write scopes.
+fn two_pools(free_a: u64, free_b: u64) -> Vec<super::super::PoolData> {
+    [(free_a, 0xA0u8), (free_b, 0xB0u8)]
+        .into_iter()
+        .map(|(free, id)| super::super::PoolData {
+            id: [id; 16],
+            allocations: Vec::new(),
+            placement: Some(pool(free).0),
+        })
+        .collect()
+}
+
+fn scopes_of(pools: &[super::super::PoolData]) -> Vec<(super::super::DriveId, ())> {
+    pools.iter().map(|p| (p.id, ())).collect()
+}
+
+/// WP-D3-05 slice 1: once read, the emptier pool is the home of every PUT, whatever the rotation cursor.
+#[test]
+fn the_home_of_two_pools_with_unequal_free_space_is_the_emptier_one() {
+    let pools = two_pools(30 * GIB, 90 * GIB);
+    for p in &pools {
+        p.placement.as_ref().unwrap().refresh();
+    }
+    let scopes = scopes_of(&pools);
+    let now = Instant::now();
+    for cursor in 0..8 {
+        let pick = home_of(&pools, &scopes, now, cursor);
+        assert_eq!(pick.index, 1, "cursor {cursor}: the pool with 90 GiB free");
+        assert!(!is_round_robin(&pick));
+    }
+}
+
+/// WP-D3-05 slice 1: with no reading (or a stale one) the home is main's plain rotation, never a guess at room.
+#[test]
+fn without_a_fresh_reading_the_home_is_the_plain_rotation() {
+    let pools = two_pools(30 * GIB, 90 * GIB);
+    let scopes = scopes_of(&pools);
+    let now = Instant::now();
+    for cursor in 0..4 {
+        let pick = home_of(&pools, &scopes, now, cursor);
+        assert_eq!(pick.index, cursor % 2, "never read: rotation");
+        assert!(is_round_robin(&pick));
+    }
+    for p in &pools {
+        p.placement.as_ref().unwrap().refresh();
+    }
+    let later = now + CAPACITY_STALE + Duration::from_secs(1);
+    let pick = home_of(&pools, &scopes, later, 1);
+    assert_eq!(pick.index, 1);
+    assert!(
+        is_round_robin(&pick),
+        "a reading older than CAPACITY_STALE is unknown"
+    );
+}
+
+/// WP-D3-05 slice 1: equal pools rotate exactly as main did.
+#[test]
+fn equal_pools_rotate_as_before() {
+    let pools = two_pools(50 * GIB, 50 * GIB);
+    for p in &pools {
+        p.placement.as_ref().unwrap().refresh();
+    }
+    let scopes = scopes_of(&pools);
+    let now = Instant::now();
+    for cursor in 0..4 {
+        let pick = home_of(&pools, &scopes, now, cursor);
+        assert_eq!(pick.index, cursor % 2);
+        assert!(!is_round_robin(&pick));
+    }
+}
+
+/// S4.5 slice 2 DENY then ALLOW: a placed allocation whose pool fills past high-water is refused for capacity on the
+/// first write one interval after its last check, once the capacity thread's reading shows it, and clears on the
+/// re-check after space frees.
+#[test]
+fn a_placed_allocation_is_refused_for_capacity_once_its_pool_fills_and_clears_when_space_frees() {
+    let (p, free, reads) = pool(50 * GIB);
+    let t0 = Instant::now();
+    let all = place_pool(&p, vec![allocation(1)], t0);
+    assert_eq!(write(&all, &p, 1, t0), Ok(all[0].id));
+    // the pool fills past high-water and the capacity thread reads it
+    free.store(10 * GIB, Ordering::SeqCst);
+    p.refresh();
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    // within the interval of the placement the stored verdict answers and nothing is re-placed
+    assert_eq!(write(&all, &p, 1, t0 + RECHECK_INTERVAL / 2), Ok(all[0].id));
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    // one interval on, the write re-places: the capacity refusal, logged once at the flip
+    let t1 = t0 + RECHECK_INTERVAL;
+    let (r, log) = logged(|| write(&all, &p, 1, t1));
+    let Err(WriteRefusal::Refused(refused)) = r else {
+        panic!("a write into a pool past high-water went through: {r:?}");
+    };
+    assert_eq!(refused.by, Refuser::Cp013(PlacementError::OverHighWater));
+    assert_eq!(refused.code(), pf::PF_NO_CAPACITY);
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        log.matches("refused as its pool filled").count(),
+        1,
+        "{log}"
+    );
+    for field in [
+        "by=\"cp-013\"",
+        "reject=\"over-high-water\"",
+        "capacity=true",
+        &format!("free_bytes={}", 10 * GIB),
+        "PF_NO_CAPACITY",
+    ] {
+        assert!(log.contains(field), "{field} missing from: {log}");
+    }
+    let (r, log) = logged(|| write(&all, &p, 1, t1 + RECHECK_INTERVAL / 2));
+    assert!(matches!(r, Err(WriteRefusal::Refused(_))));
+    assert!(!log.contains("refused as its pool filled"), "{log}");
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        3,
+        "no re-check inside the interval"
+    );
+    // space frees: the next re-check after the interval clears it
+    free.store(50 * GIB, Ordering::SeqCst);
+    let (r, log) = logged(|| write(&all, &p, 1, t1 + RECHECK_INTERVAL));
+    assert_eq!(r, Ok(all[0].id));
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    assert!(log.contains("capacity refusal cleared"), "{log}");
+}
+
+/// S4.5 slice 2 PRESERVE: below high-water a placed allocation is never re-placed; a stale or missing reading keeps
+/// it placed; a non-capacity refusal stays as it was on a full pool.
+#[test]
+fn a_placed_allocation_is_kept_below_high_water_and_on_a_stale_or_missing_reading() {
+    // below high-water: the capacity thread's readings and writes over many intervals never re-place
+    let (p, _, reads) = pool(50 * GIB);
+    let t0 = Instant::now();
+    let all = place_pool(&p, vec![allocation(1)], t0);
+    for i in 1..=4u32 {
+        p.refresh();
+        assert_eq!(write(&all, &p, 1, t0 + RECHECK_INTERVAL * i), Ok(all[0].id));
+    }
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        1 + 4,
+        "the placement and the refreshes only"
+    );
+    // a full pool never read: unknown, so the placed allocation keeps taking writes and nothing is read
+    let (p, _, reads) = pool(AT_HIGH_WATER);
+    let mut placed = allocation(1);
+    placed.gate = Arc::new(WriteGate::new(Ok(()), t0));
+    let mut stale = allocation(2);
+    stale.gate = Arc::new(WriteGate::new(
+        Err(Refused {
+            by: Refuser::Kernel(PlacementReject::StaleClusterEpoch),
+            usable_bytes: 100 * GIB,
+            free_bytes: 50 * GIB,
+            needed_bytes: SLOT_BYTES,
+        }),
+        t0,
+    ));
+    let all = vec![placed, stale];
+    assert_eq!(write(&all, &p, 1, t0 + RECHECK_INTERVAL * 2), Ok(all[0].id));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    // read once, then stale: still kept, and not re-placed
+    p.refresh();
+    let read_at = Instant::now();
+    let past_stale = read_at + CAPACITY_STALE + RECHECK_INTERVAL;
+    assert_eq!(write(&all, &p, 1, past_stale), Ok(all[0].id));
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    // the same reading while fresh does refuse it: the staleness alone kept it
+    assert!(matches!(
+        write(&all, &p, 1, read_at + RECHECK_INTERVAL),
+        Err(WriteRefusal::Refused(r)) if r.is_capacity()
+    ));
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    // the sticky refusal on the same full, freshly read pool is unchanged and never re-placed
+    let r = write(&all, &p, 2, read_at + RECHECK_INTERVAL * 3);
+    let Err(WriteRefusal::Refused(refused)) = r else {
+        panic!("a sticky refusal let a write through: {r:?}");
+    };
+    assert_eq!(
+        refused.by,
+        Refuser::Kernel(PlacementReject::StaleClusterEpoch)
+    );
+    assert_eq!(refused.code(), err::ERR_NOT_AVAILABLE);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+}
+
+/// S4.5 slice 2, through `write_scopes` (what `DataPath::write_scope` takes a PUT's WRITE scope from): once its pool's
+/// reading is past high-water a placed namespace gets no WRITE scope, so no PUT session begins and nothing is written,
+/// and the answer is the retryable capacity 503. Its data stays readable and its reclaim keeps compaction (the way
+/// the pool drops below the mark again, XO 16 November 2026); an allocation never placed, or refused for another
+/// reason, reclaims without compaction.
+#[test]
+fn a_put_into_a_pool_past_high_water_gets_no_write_scope_and_the_retryable_503() {
+    use nv_stx_encoded_store::store::StoreOps;
+    const CAP: [u8; 16] = [0x5C; 16];
+    let ctx = crate::exec::audit_sealer::run_tests::ctx();
+    let s = ctx.scope();
+    let mut a = allocation(1);
+    (a.tenant, a.namespace) = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    let (p, free, _) = pool(50 * GIB);
+    // placed one interval ago, as a running data path's allocation
+    let placed_at = Instant::now().checked_sub(RECHECK_INTERVAL).unwrap();
+    let pools = vec![super::super::PoolData {
+        id: [0xA0; 16],
+        allocations: place_pool(&p, vec![a], placed_at),
+        placement: Some(p),
+    }];
+    let scopes = |pools: &[super::super::PoolData]| {
+        super::super::write_scopes(pools, &ctx, CAP).map(|v| v.len())
+    };
+    assert_eq!(scopes(&pools), Ok(1));
+    free.store(10 * GIB, Ordering::SeqCst);
+    pools[0].placement.as_ref().unwrap().refresh();
+    let r = scopes(&pools);
+    let Err(refusal) = r else {
+        panic!("a pool past high-water gave a WRITE scope: {r:?}");
+    };
+    assert_eq!(refusal.code(), pf::PF_NO_CAPACITY);
+    let e = NvStxError::builder(refusal.code()).build();
+    assert_ne!(e.retry(), nv_stx_errors::RetryClass::No);
+    let s3 = to_s3(&e, S3Resource::Object);
+    assert_eq!((s3.code, s3.http), ("ServiceUnavailable", 503));
+    assert!(super::super::read_scopes(&pools, &ctx, CAP).is_some());
+    let reclaim = super::super::reclaim_scope(&pools[0].allocations, &ctx, CAP).unwrap();
+    assert_eq!(
+        reclaim.ops,
+        nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS
+    );
+    // never placed: refused for capacity at its first placement, it takes no compaction write
+    let mut never = allocation(2);
+    (never.tenant, never.namespace) = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    let (full, _, _) = pool(10 * GIB);
+    let never = place_pool(&full, vec![never], placed_at);
+    assert!(never[0].gate.current().is_err_and(|r| r.is_capacity()));
+    let reclaim = super::super::reclaim_scope(&never, &ctx, CAP).unwrap();
+    assert_eq!(reclaim.ops, StoreOps::RECLAIM);
+    // a sticky refusal: no compaction
+    let mut sticky = allocation(3);
+    (sticky.tenant, sticky.namespace) = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    sticky.gate = Arc::new(WriteGate::not_placed(placed_at));
+    let reclaim = super::super::reclaim_scope(&[sticky], &ctx, CAP).unwrap();
+    assert_eq!(reclaim.ops, StoreOps::RECLAIM);
 }

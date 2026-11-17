@@ -88,8 +88,10 @@ impl Bed {
     }
 
     fn driver(&self, args: &[&str], test_env: bool) -> Output {
+        // 600 s: a full stub session runs 71-101 s, but under builder load 6 of 34 saved runs took 125-290 s and one
+        // took 302.8 s, past the old 300 s limit (exit 124, a red train run on a harness limit; XO, 17 Nov 2026)
         let mut c = Command::new("timeout");
-        c.arg("300")
+        c.arg("600")
             .arg("python3")
             .arg("-I")
             .arg(driver())
@@ -2412,7 +2414,11 @@ fn preserve_the_committed_pins_name_each_extracted_binary() {
     let got: Value = serde_json::from_slice(&o.stdout).unwrap();
     let mut want = tsv_column("minio/pins.tsv", "sha256");
     want.extend(tsv_column("warp/pins.tsv", "binary_sha256"));
-    assert_eq!(want.len(), 6, "{want:?}");
+    // minio, minio-symbols (S4.12 profile kit) and mc per arch, and warp per arch
+    assert_eq!(want.len(), 8, "{want:?}");
+    for k in ["minio-symbols amd64", "minio-symbols arm64"] {
+        assert!(want.iter().any(|(n, _)| n == k), "{k}: {want:?}");
+    }
     for (k, v) in &want {
         assert_eq!(got[k].as_str(), Some(v.as_str()), "{k}: {got}");
     }

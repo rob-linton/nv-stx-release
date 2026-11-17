@@ -199,11 +199,18 @@ pub(crate) struct Values {
     #[serde(default)]
     data_zero_ahead_off: bool,
     /// q121 ([`DATA_READ_ADVICE_KEY`]; XO order of 13 November 2026): the file advice every GET segment reader takes at
-    /// open, `none` or `sequential`. Absent: CP-014's architecture default (`sequential` on aarch64, `none` elsewhere).
-    /// `data-path` builds only (every other build: unknown key, exit 78); any other word refuses the start (exit 78).
+    /// open, `none`, `sequential` or `random`. Absent: CP-014's architecture default (`sequential` on aarch64, `none`
+    /// elsewhere). `data-path` builds only (every other build: unknown key, exit 78); any other word refuses the start
+    /// (exit 78).
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_read_advice: Option<String>,
+    /// S6.18 L2 ([`DATA_RANDOM_BELOW_BYTES_KEY`]): a reader for a record whose span on disk is below this many bytes is
+    /// advised `RANDOM` whatever `data_read_advice` says; 0 turns the gate off. Absent: CP-014's 1 MiB. `data-path`
+    /// builds only; above 64 MiB refuses the start (exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_random_below_bytes: Option<u64>,
     /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
     /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
     /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
@@ -230,10 +237,18 @@ pub(crate) struct Values {
     /// `data-path` build accepts it (every other build: unknown key, exit 78); absent is off. It needs `drive_writers`
     /// and at least k + m pools, and the start is refused until an EC coder is installed. Slice 1 limits: a PUT is
     /// erasure-coded only when its body is at most k x 4 MiB (the engine record size; 16 MiB at 4+2) and cuts into
-    /// exactly k records; larger bodies, multipart parts and early-answered PUTs are written plain.
+    /// exactly k records; larger bodies, multipart parts and early-answered PUTs are written plain. S4.12 D1: when a
+    /// pool's placement gate refuses the namespace and fewer than k + m (but at least m + 2) pools take its writes, a
+    /// PUT is coded k' + m with k' = n - m (no key: the layout's m is kept).
     #[cfg(feature = "data-path")]
     #[serde(default)]
     ec_layout: Option<String>,
+    /// S4.4 slice 2 (`[scrub] bytes_per_s`): the background scrub's byte rate over the sealed segments of every opened
+    /// pool; absent or 0 is off (a new disk reader changes every A/B, so it is opt-in). `data-path` builds only (every
+    /// other build: unknown key, exit 78); a negative or non-integer value refuses the start (exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    scrub: ScrubValues,
     /// S4.12 slice 2 ([`crate::ec::EC_PROVIDER_KEY`]): the CP-012 provider library `ec_layout` codes with, loaded through
     /// the provider C ABI and pinned by its sha256. Only a `data-path` build accepts it; it is refused without
     /// `ec_layout` (the library is loaded only when the EC profile is selected).
@@ -257,12 +272,28 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     billing: BillingValues,
+    /// S6.23 C1 ([`MEMBERSHIP_LEASE_TTL_KEY`], [`MEMBERSHIP_LEASE_RENEW_KEY`]; lane nv-stx3's ruled exception to "no
+    /// new config keys", 15 November 2026): `[membership]`, the writer lease's timing. Only a bed build
+    /// (`bed-config-source`, the only build with cluster one-sync) accepts it (every other build: unknown key, exit 78);
+    /// absent keys take the defaults (20 000 and 5 000 ms).
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    membership: MembershipValues,
     /// S4.2 (every build with CP-018 linked; S1.17 opened it to product builds): which namespace authorization selection
     /// the META host's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]). Absent: no provider is admitted, and a search
     /// in a namespace that selects one is 503 (SEAM-14 INV-AUZ-62).
     #[cfg(feature = "provider-cp-018")]
     #[serde(default)]
     authz: Option<AuthzValues>,
+}
+
+/// S4.4 slice 2: the `[scrub]` table.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScrubValues {
+    #[serde(default)]
+    bytes_per_s: u64,
 }
 
 /// S4.2: `authz.cp018_provider`, the SEAM-02 `ProviderRef` (DM-CBE, 64 bytes as 128 lowercase hex digits, as the bed
@@ -319,6 +350,48 @@ struct BillingValues {
 /// The key path of the metering switch (S6.25 item 1(b); SEAM-25 §3.22.4, SEAM-19 `billing.metering_enabled`).
 #[cfg(feature = "bed-config-source")]
 pub(crate) const METERING_ENABLED_KEY: &str = "billing.metering_enabled";
+
+/// `[membership]` (bed only, `bed-config-source` builds): the S6.23 C1 writer lease's timing.
+#[cfg(feature = "bed-config-source")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MembershipValues {
+    /// [`MEMBERSHIP_LEASE_TTL_KEY`]: the lease's length in ms (default 20 000).
+    #[serde(default = "lease_ttl_ms_default")]
+    lease_ttl_ms: u32,
+    /// [`MEMBERSHIP_LEASE_RENEW_KEY`]: the renewal interval in ms (default 5 000).
+    #[serde(default = "lease_renew_ms_default")]
+    lease_renew_ms: u32,
+}
+
+#[cfg(feature = "bed-config-source")]
+impl Default for MembershipValues {
+    fn default() -> Self {
+        Self {
+            lease_ttl_ms: lease_ttl_ms_default(),
+            lease_renew_ms: lease_renew_ms_default(),
+        }
+    }
+}
+
+#[cfg(feature = "bed-config-source")]
+fn lease_ttl_ms_default() -> u32 {
+    crate::exec::writer_lease::DEFAULT_TTL_MS
+}
+
+#[cfg(feature = "bed-config-source")]
+fn lease_renew_ms_default() -> u32 {
+    crate::exec::writer_lease::DEFAULT_RENEW_MS
+}
+
+/// The key path of the writer lease's TTL (S6.23 C1). Refused at load unless TTL + 1 s is below 60 s (SEAM-11
+/// OD-TOP-07's minimum failure-declaration time) and TTL is above the 1 s ack margin.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const MEMBERSHIP_LEASE_TTL_KEY: &str = "membership.lease_ttl_ms";
+
+/// The key path of the writer lease's renewal interval (S6.23 C1). Refused at load unless 1 <= renew < TTL / 2.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const MEMBERSHIP_LEASE_RENEW_KEY: &str = "membership.lease_renew_ms";
 
 /// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
 #[cfg(feature = "data-path")]
@@ -429,8 +502,12 @@ pub(crate) const DATA_DIRECT_MIN_BYTES_KEY: &str = "data_direct_min_bytes";
 #[cfg(all(feature = "data-path", test))]
 pub(crate) const DATA_WRITE_DIRECT_KEY: &str = "data_write_direct";
 
-/// q121: the key of the GET segment readers' file advice (`none` or `sequential`; the architecture default when
-/// absent).
+/// S6.18 L2: the key of the size gate below which a record's reader is advised `RANDOM` (1 MiB when absent, 0 off).
+#[cfg(feature = "data-path")]
+pub(crate) const DATA_RANDOM_BELOW_BYTES_KEY: &str = "data_random_below_bytes";
+
+/// q121: the key of the GET segment readers' file advice (`none`, `sequential` or `random`; the architecture default
+/// when absent).
 #[cfg(feature = "data-path")]
 pub(crate) const DATA_READ_ADVICE_KEY: &str = "data_read_advice";
 
@@ -467,9 +544,11 @@ fn data_io(
     write_direct: Option<bool>,
     zero_ahead_off: bool,
     read_advice: Option<&str>,
+    random_below_bytes: Option<u64>,
 ) -> Result<nv_stx_cp_014_xfs_store::data_io::DataIo, StorageConfigError> {
     use nv_stx_cp_014_xfs_store::data_io::{
-        DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, ReadAdvice, ReadMode,
+        DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, RANDOM_BELOW_BYTES_CEILING,
+        ReadAdvice, ReadMode,
     };
     let d = DataIo::default();
     let read_mode = match read_mode {
@@ -480,7 +559,9 @@ fn data_io(
     };
     let read_advice = match read_advice {
         None => d.read_advice,
-        Some(w) => ReadAdvice::parse(w).ok_or(field(DATA_READ_ADVICE_KEY, "none or sequential"))?,
+        Some(w) => {
+            ReadAdvice::parse(w).ok_or(field(DATA_READ_ADVICE_KEY, "none, sequential or random"))?
+        }
     };
     let direct_min_bytes = match direct_min_bytes {
         None => d.direct_min_bytes,
@@ -492,6 +573,16 @@ fn data_io(
             ));
         }
     };
+    let random_below_bytes = match random_below_bytes {
+        None => d.random_below_bytes,
+        Some(n) if n <= RANDOM_BELOW_BYTES_CEILING => n,
+        Some(_) => {
+            return Err(field(
+                DATA_RANDOM_BELOW_BYTES_KEY,
+                "0 (off) to 67108864 (64 MiB)",
+            ));
+        }
+    };
     Ok(DataIo {
         read_mode,
         write_dontneed: write_dontneed.unwrap_or(d.write_dontneed),
@@ -499,6 +590,7 @@ fn data_io(
         write_direct: write_direct.unwrap_or(d.write_direct),
         zero_ahead: !zero_ahead_off,
         read_advice,
+        random_below_bytes,
     })
 }
 
@@ -847,6 +939,14 @@ struct DevWorkerValues {
     /// worker serves `put.admit` only, as before.
     #[serde(default)]
     committed: bool,
+    /// S3.8 slice 3: `true` also runs every PutObject's `object.pre-publish` at W5 on this worker (its proposal
+    /// rechecked and prefixed by storage, receipts minted on the bed's own node). Absent or `false`: no pre-publish.
+    #[serde(default)]
+    pre_publish: bool,
+    /// S3.8 slice 4: `true` also runs `get.admit` on this worker on every GET's resolved version, before any byte (a
+    /// required gate: a veto or a failure refuses the GET). Absent or `false`: no get.admit gate runs.
+    #[serde(default)]
+    get_admit: bool,
 }
 
 /// The key path of the supervised worker's table.
@@ -867,6 +967,10 @@ pub(crate) struct DevWorkerConfig {
     pub(crate) slot: Option<nv_stx_config::worker_slots::SlotUid>,
     /// S3.4: whether the committed feed delivers `object.committed` to this worker too (`[dev_worker] committed`).
     pub(crate) committed: bool,
+    /// S3.8 slice 3: whether this worker also answers `object.pre-publish` at W5 (`[dev_worker] pre_publish`).
+    pub(crate) pre_publish: bool,
+    /// S3.8 slice 4: whether this worker also answers `get.admit` on every GET (`[dev_worker] get_admit`).
+    pub(crate) get_admit: bool,
 }
 
 /// The validated `[dev_worker]` table; `gate_set` is whether `[dev_gate]` is present too (refused).
@@ -907,6 +1011,8 @@ fn dev_worker(
         release_digest: hex_digest(DEV_WORKER_KEY, &v.release_digest)?,
         slot,
         committed: v.committed,
+        pre_publish: v.pre_publish,
+        get_admit: v.get_admit,
     }))
 }
 
@@ -1112,6 +1218,11 @@ const MAX_TIKV_CONNECTIONS: u32 = 16;
 /// `loopback-plaintext`, allowed only when every PD endpoint is a loopback IP (PD and TiKV on this host).
 pub(crate) const TIKV_LINK_KEY: &str = "metadata.tikv_link";
 
+/// S4.6: the key path of the node's S3 object versioning setting, `on` (the default) or `off`, every build. `off`
+/// disables S3 object versioning on this node: no version-lifecycle provider is bound, DELETE takes the unversioned
+/// path (no stripe fence) and PutBucketVersioning answers 501.
+pub(crate) const VERSIONING_KEY: &str = "metadata.versioning";
+
 /// S6.27: the key path of the bed's drive write variant, `record` or `batch` (bed builds only).
 #[cfg(feature = "bed-config-source")]
 pub(crate) const BED_STRIPE_KEY: &str = "metadata.bed_stripe";
@@ -1138,6 +1249,9 @@ struct Metadata {
     /// F: [`TIKV_LINK_KEY`]; absent is `mtls`.
     #[serde(default)]
     tikv_link: Option<String>,
+    /// S4.6: [`VERSIONING_KEY`]; absent is `on`.
+    #[serde(default)]
+    versioning: Option<String>,
     /// S1.23 P6: [`CATALOG_KEY`], every build.
     #[serde(default)]
     catalog: Option<String>,
@@ -1531,6 +1645,8 @@ pub(crate) struct StorageConfig {
     /// `pd_endpoints` entry is a loopback IP. Mutual TLS otherwise.
     #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     pub(crate) tikv_loopback_plaintext: bool,
+    /// S4.6: [`VERSIONING_KEY`]; false only for an explicit `off`.
+    pub(crate) versioning: bool,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
     /// 0x0021's socket path relative to `runtime_dir`, from the registry ([`registry_socket`]).
@@ -1641,6 +1757,9 @@ pub(crate) struct StorageConfig {
     /// S4.12 slice 1: the EC layout ([`crate::ec::EC_LAYOUT_KEY`]); `None` (the default) writes every PUT plain.
     #[cfg(feature = "data-path")]
     pub(crate) ec_layout: Option<crate::ec::EcLayout>,
+    /// S4.4 slice 2: the scrub's bytes per second (`[scrub] bytes_per_s`); 0 (the default) is off.
+    #[cfg(feature = "data-path")]
+    pub(crate) scrub_bytes_per_s: u64,
     /// S4.12 slice 2: the pinned CP-012 library ([`crate::ec::EC_PROVIDER_KEY`]); present only with `ec_layout`.
     #[cfg(feature = "data-path")]
     pub(crate) ec_provider: Option<crate::ec::EcProviderConfig>,
@@ -1687,6 +1806,12 @@ pub(crate) struct StorageConfig {
     /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events ([`ONE_SYNC_AUDIT_RESERVE_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) one_sync_audit_reserve_events: u64,
+    /// S6.23 C1: the writer lease's TTL in ms ([`MEMBERSHIP_LEASE_TTL_KEY`]).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) membership_lease_ttl_ms: u32,
+    /// S6.23 C1: the writer lease's renewal interval in ms ([`MEMBERSHIP_LEASE_RENEW_KEY`]).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) membership_lease_renew_ms: u32,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -1986,6 +2111,12 @@ fn parse_inner(
         }
         Some(_) => return Err(field(TIKV_LINK_KEY, "must be mtls or loopback-plaintext")),
     };
+    // S4.6 (Rob, q140): an unknown word is refused, never read as the default
+    let versioning = match v.metadata.versioning.as_deref() {
+        None | Some("on") => true,
+        Some("off") => false,
+        Some(_) => return Err(field(VERSIONING_KEY, "must be on or off")),
+    };
     // S6.27: the bed's record-vs-batch A/B; an unknown word is refused, never read as the default
     #[cfg(feature = "bed-config-source")]
     let bed_stripe = match v.metadata.bed_stripe.as_deref() {
@@ -2164,6 +2295,19 @@ fn parse_inner(
     if !(1..=MAX_AUDIT_RESERVE_EVENTS).contains(&v.one_sync_audit_reserve_events) {
         return Err(field(ONE_SYNC_AUDIT_RESERVE_KEY, "1 to 16777216 events"));
     }
+    // S6.23 C1: SEAM-11 OD-TOP-07, the lease plus its ack margin ends before the 60 s failure-declaration minimum, and
+    // it renews at least twice per TTL; refused at start, never clamped
+    #[cfg(feature = "bed-config-source")]
+    {
+        use nv_stx_metadata::records::member_lease::{TimingRefusal, check_timing};
+        match check_timing(v.membership.lease_ttl_ms, v.membership.lease_renew_ms) {
+            Ok(()) => {}
+            Err(TimingRefusal::Ttl(rule)) => return Err(field(MEMBERSHIP_LEASE_TTL_KEY, rule)),
+            Err(TimingRefusal::Renew(rule)) => {
+                return Err(field(MEMBERSHIP_LEASE_RENEW_KEY, rule));
+            }
+        }
+    }
     // SEAM-14 INV-AUZ-62: (S4.2) refused at start when it does not spell one ProviderRef, never read as "no provider"
     #[cfg(feature = "provider-cp-018")]
     let cp018_provider = match &v.authz {
@@ -2200,6 +2344,7 @@ fn parse_inner(
         pd_endpoints,
         tikv_connections_per_store,
         tikv_loopback_plaintext,
+        versioning,
         runtime_dir,
         rpc_rel,
         payload_rel,
@@ -2257,6 +2402,7 @@ fn parse_inner(
             v.data_write_direct,
             v.data_zero_ahead_off,
             v.data_read_advice.as_deref(),
+            v.data_random_below_bytes,
         )?,
         #[cfg(feature = "data-path")]
         direct_min_object_bytes: direct_min_object_bytes(v.data_direct_min_object_bytes)?,
@@ -2268,6 +2414,8 @@ fn parse_inner(
         object_meta_one_sync_chained: v.object_meta_one_sync_chained,
         #[cfg(feature = "data-path")]
         ec_layout,
+        #[cfg(feature = "data-path")]
+        scrub_bytes_per_s: v.scrub.bytes_per_s,
         #[cfg(feature = "data-path")]
         ec_provider,
         #[cfg(feature = "data-path")]
@@ -2302,6 +2450,10 @@ fn parse_inner(
         catalog,
         #[cfg(feature = "bed-config-source")]
         one_sync_audit_reserve_events: v.one_sync_audit_reserve_events,
+        #[cfg(feature = "bed-config-source")]
+        membership_lease_ttl_ms: v.membership.lease_ttl_ms,
+        #[cfg(feature = "bed-config-source")]
+        membership_lease_renew_ms: v.membership.lease_renew_ms,
         generation: eff.generation,
     })
 }
