@@ -281,6 +281,76 @@ async fn deny_a_far_end_that_fails_admission_either_way_allow_honest_members() {
     );
 }
 
+/// A far end (member 2) that answers each vote request with a vote echoing its term, the first answer late.
+struct SlowVoter;
+
+impl PeerDialer for SlowVoter {
+    fn dial(&self, from: u64, _target: u64) -> Option<(PeerLinkEnd, PeerTlsFacts)> {
+        let (a, b) = peer_link();
+        tokio::spawn(async move {
+            let ids = [1, 2, 3];
+            let Ok(mut conn) = respond(b, &ctx(2, &ids), &tls_about(from, false)).await else {
+                return;
+            };
+            let mut first = true;
+            while let Ok((_, body)) = conn.recv().await {
+                let ConsensusMsg::VoteReq(r) = decode_msg(&body).unwrap() else {
+                    return;
+                };
+                if first {
+                    first = false;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                let answer = ConsensusMsg::VoteResp(VoteResponse {
+                    vote: r.vote,
+                    vote_granted: true,
+                    last_log_id: None,
+                });
+                if conn
+                    .send(PeerFrameType::Consensus, &encode_msg(&answer).unwrap())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        Some((a, tls_about(2, false)))
+    }
+}
+
+/// Review HIGH: a call openraft cancels between send and receive (its per-RPC deadline) must not leave its answer
+/// for the next call on the same link: the next call gets its own answer, never the cancelled one's.
+#[tokio::test]
+async fn a_cancelled_call_never_leaves_its_answer_for_the_next_one() {
+    let mut net = PeerNetwork {
+        from: 1,
+        target: 2,
+        ctx: Arc::new(ctx(1, &[1, 2, 3])),
+        dialer: Arc::new(SlowVoter),
+        conn: None,
+    };
+    let ask = |term| {
+        encode_msg(&ConsensusMsg::VoteReq(VoteRequest {
+            vote: vote(term, 1),
+            last_log_id: None,
+        }))
+        .unwrap()
+    };
+    let any = |_: &ConsensusMsg| true;
+    let (first, second) = (ask(5), ask(6));
+    let cancelled = tokio::time::timeout(Duration::from_millis(50), net.call(&first, any)).await;
+    assert!(cancelled.is_err(), "the first call was not cancelled");
+    // let the late answer to the cancelled call arrive on the old link
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    match net.call(&second, any).await.unwrap() {
+        ConsensusMsg::VoteResp(r) => assert_eq!(r.vote, vote(6, 1), "read a stale answer"),
+        other => panic!("unexpected answer {other:?}"),
+    }
+    // a whole exchange keeps the session for the next call
+    assert!(net.conn.is_some());
+}
+
 // ---- cluster over peer links (engine harness) -------------------------------------------------------------------
 
 #[derive(Default)]

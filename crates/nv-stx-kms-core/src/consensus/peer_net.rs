@@ -668,30 +668,36 @@ impl RaftNetworkFactory<C> for PeerNetworkFactory {
 }
 
 impl PeerNetwork {
-    async fn call(&mut self, body: &[u8]) -> Result<ConsensusMsg, PeerNetError> {
-        if self.conn.is_none() {
-            let (link, tls) = self
-                .dialer
-                .dial(self.from, self.target)
-                .ok_or(PeerNetError::LinkClosed)?;
-            self.conn = Some(initiate(link, &self.ctx, &tls, self.target).await?);
-        }
-        let Some(c) = self.conn.as_mut() else {
-            return Err(PeerNetError::LinkClosed);
-        };
-        let r = async {
-            c.send(PeerFrameType::Consensus, body).await?;
-            let (t, b) = c.recv().await?;
-            if t != PeerFrameType::Consensus {
-                return Err(c.fail(PeerNetError::UnexpectedFrame(t)));
+    /// One request and its answer. The session is taken out for the exchange and put back only after a whole
+    /// exchange whose answer is of the kind `answers` accepts: frames carry no correlation ID, so a call openraft
+    /// cancels (its per-RPC deadline drops this future between send and receive) drops the link with it, and the next
+    /// call never reads a stale answer as its own (which would let the leader count entries a follower never stored).
+    async fn call(
+        &mut self,
+        body: &[u8],
+        answers: fn(&ConsensusMsg) -> bool,
+    ) -> Result<ConsensusMsg, PeerNetError> {
+        let mut c = match self.conn.take() {
+            Some(c) => c,
+            None => {
+                let (link, tls) = self
+                    .dialer
+                    .dial(self.from, self.target)
+                    .ok_or(PeerNetError::LinkClosed)?;
+                initiate(link, &self.ctx, &tls, self.target).await?
             }
-            decode_msg(&b)
+        };
+        c.send(PeerFrameType::Consensus, body).await?;
+        let (t, b) = c.recv().await?;
+        if t != PeerFrameType::Consensus {
+            return Err(c.fail(PeerNetError::UnexpectedFrame(t)));
         }
-        .await;
-        if r.is_err() {
-            self.conn = None;
+        let m = decode_msg(&b)?;
+        if !answers(&m) {
+            return Err(PeerNetError::Body("answer kind"));
         }
-        r
+        self.conn = Some(c);
+        Ok(m)
     }
 
     /// Encodes `m`; a body over the frame limit asks openraft for a smaller batch.
@@ -725,9 +731,13 @@ impl RaftNetwork<C> for PeerNetwork {
     ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, EmptyNode, RaftError<u64>>> {
         let n = rpc.entries.len();
         let body = Self::body(&ConsensusMsg::AppendReq(rpc), n)?;
-        match self.call(&body).await {
+        let answers =
+            |m: &ConsensusMsg| matches!(m, ConsensusMsg::AppendResp(_) | ConsensusMsg::Failed);
+        match self.call(&body, answers).await {
             Ok(ConsensusMsg::AppendResp(r)) => Ok(r),
-            Ok(_) => Err(unreachable(&PeerNetError::Body("answer kind"))),
+            Ok(_) => Err(unreachable(&PeerNetError::Body(
+                "the far end's engine failed",
+            ))),
             Err(e) => Err(unreachable(&e)),
         }
     }
@@ -752,9 +762,13 @@ impl RaftNetwork<C> for PeerNetwork {
         _option: RPCOption,
     ) -> Result<VoteResponse<u64>, RPCError<u64, EmptyNode, RaftError<u64>>> {
         let body = Self::body(&ConsensusMsg::VoteReq(rpc), 0)?;
-        match self.call(&body).await {
+        let answers =
+            |m: &ConsensusMsg| matches!(m, ConsensusMsg::VoteResp(_) | ConsensusMsg::Failed);
+        match self.call(&body, answers).await {
             Ok(ConsensusMsg::VoteResp(r)) => Ok(r),
-            Ok(_) => Err(unreachable(&PeerNetError::Body("answer kind"))),
+            Ok(_) => Err(unreachable(&PeerNetError::Body(
+                "the far end's engine failed",
+            ))),
             Err(e) => Err(unreachable(&e)),
         }
     }
