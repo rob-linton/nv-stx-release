@@ -26,8 +26,8 @@
 //!   generation; anything else is `CONCEALED`, its reason in the trace only.
 //! - **Logs.** One line per decision naming its outcome, reason code and the asked `[tenant, namespace]` IDs: `warn`
 //!   for every refusal (S1.18 rerun 7 triage: a bed unit takes no `RUST_LOG`, so a debug line never showed), `info`
-//!   for an allow (one per served racks snapshot); never a key, a principal ID or a row. Only the agent's racks route
-//!   asks an evaluate, so the line is off the S3 data path.
+//!   for an allow (one per served racks snapshot or namespace metrics read); never a key, a principal ID or a row.
+//!   Only the agent's racks and namespace metrics routes ask an evaluate, so the line is off the S3 data path.
 //! - **(S5.8 slice 1) Fields 6 and 7, and the System target.** A dispatch carrying `path_params` or `query` is
 //!   `ERR_MALFORMED_MESSAGE` (nv-stx3's SEAM-17 ruling of 16 November 2026: the evaluate's target is in its body).
 //!   A body whose target is `[System(cluster)]` is decided by [`super::evaluate_system`]; the namespace path above is
