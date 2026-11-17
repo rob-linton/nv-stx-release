@@ -296,6 +296,40 @@ impl ReadSnapshot for MemSnap {
         });
         async move { out }
     }
+    fn scan<R: SnapshotRecord>(
+        &mut self,
+        r: &nv_stx_metadata::authority::ScopedRange<R>,
+        limit: u32,
+    ) -> impl Future<Output = Result<nv_stx_metadata::authority::ScanRows<R>, MdError>> + Send
+    where
+        R::Key: nv_stx_metadata::authority::ScanKey,
+    {
+        use nv_stx_metadata::authority::ScanKey as _;
+        // the §3.7b range builder: deadline, limit and both bounds under the snapshot's scope
+        let out =
+            nv_stx_metadata::authority::snapshot_range::<R>(&self.scope, r, limit, Instant::now())
+                .and_then(|range| {
+                    self.cells
+                        .range(range.start..range.end)
+                        .take(limit as usize)
+                        .map(|(k, (v, body))| {
+                            let record = R::decode_body(body, *v)?;
+                            assert!(
+                                record.owns_key(k).unwrap(),
+                                "harness: R9 holds for a stored row"
+                            );
+                            Ok((
+                                R::Key::decode_under(&self.scope, k)?,
+                                Versioned {
+                                    record,
+                                    revision: 1,
+                                },
+                            ))
+                        })
+                        .collect()
+                });
+        async move { out }
+    }
 }
 
 impl SnapshotSource for MemMeta {
@@ -4961,6 +4995,8 @@ const TEST_KEY_CONTEXT: [u8; 40] = [0x4B; 40];
 struct XorOpener {
     key_error: bool,
     opens: AtomicUsize,
+    /// (S4.3 PR-B) The superseding envelope each open was handed, in call order.
+    seen: std::sync::Mutex<Vec<Option<crate::pipeline::seal::Superseding>>>,
 }
 
 fn xor_tag(header: &RecordHeaderV1, plain: &[u8]) -> [u8; 4] {
@@ -4975,10 +5011,12 @@ impl RecordOpener for XorOpener {
         &self,
         _ctx: &RequestContext,
         header: &RecordHeaderV1,
+        superseding: Option<&crate::pipeline::seal::Superseding>,
         buf: &mut [u8],
     ) -> Result<(), OpenError> {
         use nv_stx_format::record::{TLV_AEAD_PARAMS, TLV_KEY_CONTEXT};
         self.opens.fetch_add(1, Ordering::Relaxed);
+        self.seen.lock().unwrap().push(superseding.cloned());
         if self.key_error {
             buf.fill(0);
             return Err(OpenError::Key(
@@ -5192,6 +5230,78 @@ async fn deny_a_tampered_sealed_record_releases_no_byte() {
     assert!(matches!(e.cause(), GetError::Key(_)), "{e:?}");
     assert_eq!(e.into_error().code(), err::ERR_DEPENDENCY_UNAVAILABLE);
     assert_eq!(w.pool.stats().in_use, 0);
+}
+
+/// A SupersedingEnvelope `0x26` row of `record` under key version `v` of key ID `[0x0D; 16]`: KEY_CONTEXT `kc`, a
+/// WRAPPED_DEK of `v` repeated, and a `KeyRef v1` naming that key ID and version (R9).
+fn superseding_row(
+    record: [u8; 16],
+    v: u64,
+    kc: [u8; 40],
+) -> (
+    nv_stx_metadata::authority::SupersedingEnvelopeKey,
+    nv_stx_metadata::records::record_directory::SupersedingEnvelope,
+) {
+    let mut key_ref = vec![0x11u8; 96];
+    key_ref[72..88].copy_from_slice(&[0x0D; 16]);
+    key_ref[88..96].copy_from_slice(&v.to_be_bytes());
+    (
+        nv_stx_metadata::authority::SupersedingEnvelopeKey {
+            record: RecordId::from_bytes(record).unwrap(),
+            key_id: [0x0D; 16],
+            key_version: v,
+        },
+        nv_stx_metadata::records::record_directory::SupersedingEnvelope {
+            key_context: kc.to_vec(),
+            wrapped_dek_value: vec![u8::try_from(v).unwrap(); 72],
+            key_ref,
+            commit_ts: 7,
+            at_ms: 1,
+        },
+    )
+}
+
+/// ALLOW (S4.3 PR-B; SEAM-15 §3.7, SEAM-04 OD-PF-18 (b)): the opener of a sealed record is handed the record's newest
+/// SupersedingEnvelope `0x26` row from the GET's own snapshot (key version 3 over 2, whatever order they were written
+/// in), and nothing when the record has no row; another record's rows never reach it. PRESERVE: the bytes read back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_the_newest_superseding_row_reaches_the_opener_and_none_without_one() {
+    use crate::pipeline::seal::Superseding;
+    let w = world();
+    let opener = Arc::new(XorOpener::default());
+    w.engine.set_record_opener(Arc::clone(&opener) as _);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(9_000, 45);
+    let o = Opts::default();
+    // no row: None
+    let plain = put(&w, &ctx, BUCKET, b"plain", &bytes, &o);
+    seal_written(&w, &ctx, &plain, &bytes, &o);
+    let mut s = open(&w, &ctx, &whole(b"plain")).await.unwrap();
+    assert_eq!(drain(&mut s).await.bytes, bytes);
+    assert_eq!(*opener.seen.lock().unwrap(), vec![None]);
+    // rows of version 3 and 2 (written oldest last), and a row of another record
+    let wr = put(&w, &ctx, BUCKET, b"rewrapped", &bytes, &o);
+    seal_written(&w, &ctx, &wr, &bytes, &o);
+    let record = wr.records[0];
+    for v in [3, 2] {
+        let (k, row) = superseding_row(record, v, TEST_KEY_CONTEXT);
+        w.meta.put(&wr.scope, &k, &row);
+    }
+    let (k, row) = superseding_row(plain.records[0], 9, TEST_KEY_CONTEXT);
+    w.meta.put(&plain.scope, &k, &row);
+    opener.seen.lock().unwrap().clear();
+    let mut s = open(&w, &ctx, &whole(b"rewrapped")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    assert_eq!(
+        *opener.seen.lock().unwrap(),
+        vec![Some(Superseding {
+            key_context: TEST_KEY_CONTEXT.to_vec(),
+            wrapped_dek_value: vec![3; 72],
+        })],
+        "the newest row of this record only"
+    );
 }
 
 // ---- q79 C7: a part over 16 records (leaf pages of its own manifest under an Interior root)

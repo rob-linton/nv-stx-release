@@ -314,7 +314,9 @@ struct Seen {
     generation: InternalGenerationId,
     commit: CommitId,
     manifest: [u8; 16],
-    digest: [u8; 32],
+    digest: Option<[u8; 32]>,
+    /// q143 = B: what the verdict matched, in the permit's own algorithm.
+    matched: nv_stx_object_io::pipeline::put::Matched,
     len: u64,
     etag: Vec<u8>,
     placement: u64,
@@ -518,7 +520,8 @@ impl Publish for Pub {
             generation: req.put.generation,
             commit: req.commit_id,
             manifest: *req.manifest_id.as_bytes(),
-            digest: *req.verdict.digest(),
+            digest: req.verdict.digest().copied(),
+            matched: req.verdict.matched(),
             len: req.verdict.actual_len(),
             etag: req.etag.clone(),
             placement: req.placement_generation,
@@ -898,7 +901,7 @@ fn put_abc_inline_writes_no_record_and_publishes_its_bytes() {
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].inline.as_deref(), Some(&b"abc"[..]));
     assert!(seen[0].records.is_empty() && seen[0].leases.is_empty());
-    assert_eq!(seen[0].digest.to_vec(), pv("sha256-abc"));
+    assert_eq!(seen[0].digest.map(|d| d.to_vec()), Some(pv("sha256-abc")));
 }
 
 /// The warp-mixed fix (b): ALLOW, a PUT whose publication read an Unversioned bucket record names no version (the
@@ -967,7 +970,7 @@ fn put_abc_publishes_with_the_oracle_permit() {
     let s = &seen[0];
     assert_eq!(s.generation.as_bytes(), &raw(GEN));
     assert_eq!(s.commit.as_bytes().to_vec(), accepted.commit_id);
-    assert_eq!(s.digest.to_vec(), pv("sha256-abc"));
+    assert_eq!(s.digest.map(|d| d.to_vec()), Some(pv("sha256-abc")));
     assert_eq!(s.len, 3);
     assert_eq!(s.etag, pv("etag-abc"));
     assert_eq!(s.placement, 1, "pins.placement");
@@ -1431,8 +1434,28 @@ fn deny_permit_binding_fields() {
 /// An alg-2 (CRC-32C, SEAM-08 bit 18) PUT of 3 bytes: an unsigned `UNSIGNED-PAYLOAD` dispatch declaring
 /// `digest_alg` 2 with bit 18 required, admitted on a session that negotiated it.
 fn open_crc32c<'s>(fx: &mut Fx, store: &'s MemStore) -> Put<'s> {
+    open_crc32c_with(fx, store, (v("token-put-stage-a"), 1024), 3, &RECORD_PATH)
+}
+
+/// [`open_crc32c`] for a PUT of `len` bytes presenting `token` under a claim of `range`, under `limits` (q143 = B).
+fn open_crc32c_with<'s>(
+    fx: &mut Fx,
+    store: &'s MemStore,
+    token: (Vec<u8>, u64),
+    len: u64,
+    limits: &EngineLimits,
+) -> Put<'s> {
+    let a = admit_crc32c(fx, token, len);
+    accept_limits(fx, a, store, Seq(0xC1), limits)
+}
+
+/// The admitted alg-2 PUT of [`open_crc32c_with`]: `len` bytes presenting `token` under a claim of `range`.
+fn admit_crc32c(fx: &mut Fx, (token, range): (Vec<u8>, u64), len: u64) -> Admitted {
     let g = reserve_write(fx, A, 1);
-    let mut env = put(A, "token-put-stage-a", GEN, Some(3), g);
+    let mut claim = lb_claim_ranged(A, BUCKET, KEY, REQUEST, ByteRange::new(0, range));
+    claim.operation = OperationCode(20);
+    claim.access = AccessClass::Write;
+    let mut env = put_with(A, &claim, token, GEN, Some(len), g);
     let set = negotiated().with(Feature::PERMIT_CRC32C);
     env.required = Some(set.into());
     let d = dmut(&mut env);
@@ -1450,7 +1473,7 @@ fn open_crc32c<'s>(fx: &mut Fx, store: &'s MemStore) -> Put<'s> {
     let at = fx.at(1);
     let a = admitted(admit(&mut fx.s, source, &env, d, kind, at));
     assert_eq!(a.digest_alg, nv_stx_rpc::exec::DIGEST_CRC32C);
-    accept(fx, a, store, Seq(0xC1))
+    a
 }
 
 /// Posts `windows` in order, each with its own CRC-32C (route_put's `window_ok` verified it), then `StreamEnd`.
@@ -1473,7 +1496,13 @@ fn send_windows(fx: &Fx, put: &mut Put<'_>, windows: &[&[u8]]) {
 
 /// The lb's alg-2 permit for the bytes its validator decoded: `crc` = their CRC-32C, signed under the session key.
 fn permit_crc32c(crc: u32) -> px::FinalValidationPermit {
+    permit_crc32c_len(crc, 3)
+}
+
+/// [`permit_crc32c`] for a body of `len` bytes (q143 = B).
+fn permit_crc32c_len(crc: u32, len: u64) -> px::FinalValidationPermit {
     let mut p = permit_abc();
+    p.actual_len = len;
     p.digest = Some(px::Digest {
         alg: nv_stx_rpc::exec::DIGEST_CRC32C,
         value: crc.to_be_bytes().to_vec(),
@@ -1500,7 +1529,7 @@ fn crc32c_permit_matches_the_combined_window_crcs_and_refuses_reordered_or_chang
     let seen = publisher.seen.borrow();
     assert_eq!(seen.len(), 1);
     // FIPS 180-2's SHA-256("abc"), the engine's own: an alg-2 permit never replaces what the version records
-    assert_eq!(seen[0].digest.to_vec(), unhex(SHA256_ABC));
+    assert_eq!(seen[0].digest.map(|d| d.to_vec()), Some(unhex(SHA256_ABC)));
     assert_eq!(seen[0].len, 3);
     drop(seen);
 
@@ -1536,6 +1565,138 @@ fn crc32c_dispatch_refuses_a_sha256_permit() {
         PERMIT_MISMATCH_INTERIM,
     );
     nothing_published(&put, &publisher);
+}
+
+/// q143 = B: a CRC-32C PUT of `len` bytes of `body`, posted in 64 KiB windows each with its own CRC-32C, under `limits`,
+/// with `gate` as its pre-publish gate; the publisher's record of it.
+#[cfg(feature = "data-path")]
+fn q143_crc_put(
+    b: &[u8],
+    limits: &EngineLimits,
+    gate: Option<crate::exec::pre_publish::PrePublishGate>,
+) -> (Pub, CommitId) {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    // the d93 reference's [0, 1 MiB) token, under a claim of that range: the standard one's ends at 1024 bytes
+    let mut put = open_crc32c_with(
+        &mut fx,
+        &store,
+        (pv("token-put-a-range-1m"), 1 << 20),
+        b.len() as u64,
+        limits,
+    );
+    put.set_pre_publish(gate);
+    let windows: Vec<&[u8]> = b.chunks(64 << 10).collect();
+    send_windows(&fx, &mut put, &windows);
+    let crc = nv_stx_format::crc32c::crc32c(b);
+    let c = completed(run(
+        &fx,
+        &mut put,
+        &permit_crc32c_len(crc, b.len() as u64),
+        &publisher,
+    ));
+    assert_eq!(committed_put(&c).commit_id, vec![0xC1; 16]);
+    (publisher, put.commit_id())
+}
+
+/// q143 = B (a), the owner's test "a CRC PUT past the bound stores an empty field 21". A CRC-32C PUT of 200 KiB (past
+/// the 128 KiB bound) commits with no whole SHA-256: the verdict the publication receives has no digest (field 21 is
+/// written empty from it) and records the CRC-32C it matched, never a SHA-256. PRESERVE on the same path: the 3-byte
+/// CRC-32C PUT (within the bound) keeps FIPS 180-2's SHA-256("abc").
+#[cfg(feature = "data-path")]
+#[test]
+fn q143_a_crc_put_past_the_bound_publishes_no_whole_sha() {
+    let b: Vec<u8> = (0..200u32 << 10).map(|i| (i % 251) as u8).collect();
+    let (publisher, _) = q143_crc_put(&b, &RECORD_PATH, None);
+    let seen = publisher.seen.borrow();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].len, b.len() as u64);
+    assert_eq!(
+        seen[0].digest, None,
+        "no whole SHA-256, so field 21 is empty"
+    );
+    assert_eq!(
+        seen[0].matched,
+        nv_stx_object_io::pipeline::put::Matched::Crc32c(nv_stx_format::crc32c::crc32c(&b))
+    );
+    drop(seen);
+    let (publisher, _) = q143_crc_put(b"abc", &RECORD_PATH, None);
+    assert_eq!(
+        publisher.seen.borrow()[0].digest.map(|d| d.to_vec()),
+        Some(unhex(SHA256_ABC))
+    );
+}
+
+/// q143 = B (c), the owner's test "an inline CRC PUT stores its SHA". A 3-byte CRC-32C PUT under the server's default
+/// limits (inline bodies on) is published inline with the engine's SHA-256 of its bytes (FIPS 180-2's "abc"), never a
+/// value derived from the CRC-32C, which stays the verdict's matched digest.
+#[cfg(feature = "data-path")]
+#[test]
+fn q143_c_an_inline_crc_put_publishes_its_sha() {
+    let (publisher, _) = q143_crc_put(b"abc", &EngineLimits::DEFAULT, None);
+    let seen = publisher.seen.borrow();
+    assert_eq!(seen[0].inline.as_deref(), Some(&b"abc"[..]));
+    assert_eq!(seen[0].digest.map(|d| d.to_vec()), Some(unhex(SHA256_ABC)));
+    assert_eq!(
+        seen[0].matched,
+        nv_stx_object_io::pipeline::put::Matched::Crc32c(nv_stx_format::crc32c::crc32c(b"abc"))
+    );
+}
+
+/// q143 = B (e), rule 3: a pre-publish gate forces the whole SHA-256 on. The same 200 KiB CRC-32C PUT with an allowing
+/// `object.pre-publish` gate commits with the SHA-256 of its bytes (aws-lc's one-shot digest of the body, not the
+/// session's running one), so the receipt binding is unchanged; without the gate it has none
+/// ([`q143_a_crc_put_past_the_bound_publishes_no_whole_sha`]).
+#[cfg(feature = "data-path")]
+#[test]
+fn q143_e_a_pre_publish_gate_forces_the_whole_sha_on() {
+    use nv_stx_extension_api::dispatch::{
+        CandidateView, HookDispatcher, MetadataView, PrePublishOutcome,
+    };
+    use nv_stx_extension_api::errors::ExtError;
+    use nv_stx_extension_api::hooks::{GateOutcome, HookId};
+    use nv_stx_extension_api::plan::{PlanOperation, PlanRef};
+
+    struct Allow;
+    impl HookDispatcher for Allow {
+        fn plan(&self, _: &RequestContext, _: PlanOperation) -> Result<PlanRef, ExtError> {
+            Ok(PlanRef::Empty)
+        }
+        fn metadata_gate(
+            &self,
+            _: &RequestContext,
+            _: HookId,
+            _: MetadataView<'_>,
+            _: core::time::Duration,
+        ) -> Result<GateOutcome, ExtError> {
+            panic!("W5 never asks put.admit")
+        }
+        fn pre_publish(
+            &self,
+            _: &RequestContext,
+            _: HookId,
+            _: CandidateView<'_>,
+            _: core::time::Duration,
+        ) -> Result<PrePublishOutcome, ExtError> {
+            Ok(PrePublishOutcome::Publish {
+                metadata: Vec::new(),
+            })
+        }
+    }
+    let b: Vec<u8> = (0..200u32 << 10).map(|i| (i % 251) as u8).collect();
+    let gate = crate::exec::pre_publish::PrePublishGate {
+        gate: std::sync::Arc::new(Allow),
+        package: [0x5A; 32],
+        optional: false,
+        receipts: None,
+    };
+    let (publisher, _) = q143_crc_put(&b, &RECORD_PATH, Some(gate));
+    let want = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &b);
+    assert_eq!(
+        publisher.seen.borrow()[0].digest.map(|d| d.to_vec()),
+        Some(want.as_ref().to_vec())
+    );
 }
 
 /// DENY (M7b's target: `check` would move to `Verdict`): a digest that is not the worker's own under a valid MAC, both
@@ -1868,7 +2029,10 @@ fn preserve_a_zero_length_put_publishes() {
     let c = completed(run(&fx, &mut put, &p, &publisher));
     assert_eq!(committed_put(&c).etag, pv("etag-empty"));
     let seen = publisher.seen.borrow();
-    assert_eq!(seen[0].digest.to_vec(), unhex(SHA256_EMPTY));
+    assert_eq!(
+        seen[0].digest.map(|d| d.to_vec()),
+        Some(unhex(SHA256_EMPTY))
+    );
     assert_eq!(seen[0].len, 0);
     assert!(seen[0].records.is_empty());
     assert!(store.written.lock().unwrap().is_empty());
@@ -3302,6 +3466,8 @@ mod bed_rerun {
                 ctxs: Mutex<Vec<RequestContext>>,
                 /// S6.21: whether each background publication carried its body inline (B4).
                 inlined: Mutex<Vec<bool>>,
+                /// q143 = B: each background publication's verdict digest (field 21's source; `None` writes it empty).
+                digests: Mutex<Vec<Option<[u8; 32]>>>,
             }
 
             impl Held {
@@ -3333,6 +3499,10 @@ mod bed_rerun {
                                 .all(|r| l.live().is_live(r.staging_lease_id))
                     });
                     self.inlined.lock().unwrap().push(req.inline.is_some());
+                    self.digests
+                        .lock()
+                        .unwrap()
+                        .push(req.verdict.digest().copied());
                     self.seen.lock().unwrap().push((
                         req.commit_id,
                         req.put.generation,
@@ -3706,8 +3876,8 @@ mod bed_rerun {
             /// q79 slice 3 (SEAM-05 ruling (a) of lane nv-stx on #2169), with `object_meta_one_sync_multi_record` on:
             /// a PUT of three one-byte records writes the first two, then its LAST record carrying the OBJECT_META
             /// that lists them in order (record ID, locator, and since q79 slice 3 option (a) each one's logical length
-            /// and whole-payload CRC-32C: version 7, the CRC-32C/ISCSI of "a" and "b" from a Python bit-loop oracle),
-            /// before the answer; it is published in the background.
+            /// and whole-payload CRC-32C: version 7, since q143 version 9, the CRC-32C/ISCSI of "a" and "b" from a
+            /// Python bit-loop oracle), before the answer; it is published in the background.
             #[cfg(feature = "data-path")]
             #[test]
             fn q79_a_multi_record_put_is_answered_one_sync_with_its_last_record_carrying_v5() {
@@ -3744,10 +3914,13 @@ mod bed_rerun {
                 assert_eq!(payloads, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
                 assert_eq!(metas.len(), 1);
                 assert_eq!(metas[0].0, written[2].0, "the last record carries the mark");
-                // q79 slice 3: the writer emits v7 (CRC entries), never v5
-                assert_eq!(metas[0].1.get(8..10), Some(&[7u8, 0][..]), "a v7 value");
+                // q79 slice 3: CRC entries, never v5's SHA-256 ones; q143 = B: in v9 (v7's carrier-2 shape)
+                assert_eq!(metas[0].1.get(8..10), Some(&[9u8, 0][..]), "a v9 value");
                 let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
-                assert!(!m.carrier_is_object && m.records.is_empty(), "a v7 carrier");
+                assert!(
+                    !m.carrier_is_object && m.records.is_empty(),
+                    "a carrier-2 value"
+                );
                 let ids: Vec<[u8; 16]> = m.earlier.iter().map(|e| e.record_id).collect();
                 assert_eq!(
                     ids,
@@ -3772,6 +3945,130 @@ mod bed_rerun {
                 assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
                 assert_eq!(held.seen().len(), 1, "published in the background");
                 assert_eq!(sync.count(), 0);
+            }
+
+            /// [`serve_bench_wired`]'s one-pool PUT over `store`, admitted as an alg-2 (CRC-32C) PUT of `len` bytes under
+            /// the d93 reference's [0, 1 MiB) token (q143 = B).
+            #[cfg(feature = "data-path")]
+            fn serve_bench_crc32c(
+                script: &mut Script,
+                publisher: &Pub,
+                bench: Option<BenchPut>,
+                rt: &tokio::runtime::Runtime,
+                store: &MemStore,
+                len: u64,
+            ) -> Result<px::Completed, PutFailure> {
+                let stand_ins = bed_view::fixture();
+                let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+                let mut fx = Fx::from(spec());
+                let a = admit_crc32c(&mut fx, (pv("token-put-a-range-1m"), 1 << 20), len);
+                let meters = PutMeters::default();
+                route_put_with(
+                    PutArgs {
+                        session: &fx.s,
+                        admitted: a,
+                        lb: lb_peer(),
+                        lb_admission: lb_service().admission,
+                        reads: &reads,
+                        store,
+                        scope: store_scope(),
+                        reclaim: None,
+                        stripe: None,
+                        ec: None,
+                        publisher,
+                        rt: rt.handle(),
+                        keys: &KeyProviderHandle::Absent,
+                        meters: &meters,
+                        live: None,
+                        limits: RECORD_PATH,
+                        quota_ceilings: &QuotaCeilingCache::default(),
+                        bench,
+                        stamp: crate::stamp::tests::ANY,
+                        early_windows: 0,
+                        pre_publish: None,
+                        put_inspect: None,
+                        part_ready: None,
+                        put_zero_copy: false,
+                    },
+                    script,
+                    Seq(0xC1),
+                )
+            }
+
+            /// q143 = B, the owner's test "a CRC PUT past the bound stores an empty field 21 and is never compared", at
+            /// the carrier: a one-sync (held) CRC-32C PUT of 200 KiB (past the 128 KiB keep bound), posted in 60 KiB
+            /// windows each with its own CRC-32C, writes its OBJECT_META as v9 with the whole-SHA flag (`sections` bit 1)
+            /// clear and the 32 `sha256` bytes zero, which decodes to no digest; its background publication's verdict has
+            /// no digest, so field 21 is written empty. PRESERVE on the same path: the 3-byte CRC-32C PUT's carrier has
+            /// the flag set and FIPS 180-2's SHA-256("abc"), and its verdict carries that digest.
+            #[cfg(feature = "data-path")]
+            #[test]
+            fn q143_a_a_held_crc_put_past_the_bound_writes_v9_with_the_whole_sha_flag_clear() {
+                use nv_stx_format::object_meta::{FIXED, ObjectMetaV1};
+                let carrier = |b: &[u8]| {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let mut s = Script::default();
+                    let mut at = 0u64;
+                    // route_put's MAX_WINDOW is 60 KiB
+                    for (seq, w) in b.chunks(60 << 10).enumerate() {
+                        s.inbox.push_back(ev(Event::WindowPosted(px::WindowPosted {
+                            seq: seq as u32,
+                            logical_offset: at,
+                            len: w.len() as u32,
+                            window: w.to_vec(),
+                            crc32c: crc32c(w),
+                        })));
+                        at += w.len() as u64;
+                    }
+                    s.inbox.extend([
+                        ev(Event::StreamEnd(px::StreamEnd { total_len: at })),
+                        ev(Event::FinalValidationPermit(permit_crc32c_len(
+                            crc32c(b),
+                            at,
+                        ))),
+                    ]);
+                    let c = serve_bench_crc32c(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        &store,
+                        at,
+                    )
+                    .unwrap();
+                    committed_put(&c);
+                    let metas = store.metas.lock().unwrap().clone();
+                    assert_eq!(metas.len(), 1, "one carrier");
+                    held.release();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    assert_eq!(held.seen().len(), 1, "published in the background");
+                    assert_eq!(sync.count(), 0);
+                    let digests = held.digests.lock().unwrap().clone();
+                    (metas[0].1.clone(), digests[0])
+                };
+                let b: Vec<u8> = (0..200u32 << 10).map(|i| (i % 251) as u8).collect();
+                let (value, digest) = carrier(&b);
+                assert_eq!(value.get(8..10), Some(&[9u8, 0][..]), "a v9 value");
+                assert_eq!(value[FIXED] & 0b10, 0, "the whole-SHA flag is clear");
+                assert_eq!(
+                    value.get(112..144),
+                    Some(&[0u8; 32][..]),
+                    "zero bytes, no digest"
+                );
+                let m = ObjectMetaV1::decode(&value).unwrap();
+                assert_eq!((m.sha256, m.logical_length), (None, b.len() as u64));
+                assert_eq!(digest, None, "field 21 empty");
+                // PRESERVE: within the bound the carrier and the verdict keep the body's SHA-256
+                let (value, digest) = carrier(b"abc");
+                assert_eq!(value.get(8..10), Some(&[9u8, 0][..]));
+                assert_eq!(value[FIXED] & 0b10, 0b10, "the whole-SHA flag is set");
+                let m = ObjectMetaV1::decode(&value).unwrap();
+                assert_eq!(m.sha256.map(|d| d.to_vec()), Some(unhex(SHA256_ABC)));
+                assert_eq!(digest.map(|d| d.to_vec()), Some(unhex(SHA256_ABC)));
             }
 
             /// q79, DENY: with `object_meta_one_sync_multi_record = false` (the start never turns it on), the same
@@ -5161,8 +5458,10 @@ mod bed_rerun {
                 let v = crash.store.metas.lock().unwrap()[0].1.clone();
                 let m = ObjectMetaV1::decode(&v).unwrap();
                 assert_eq!(m.tags, tags, "harness: the product wrote the set");
-                // the tag section, by offset (the module table): after the metadata entries, ending the value
+                // the tag section, by offset (the module table): after the metadata entries, ending the value;
+                // the `+ 1` is v9's `sections` byte, always right after `tag_count`
                 let at = FIXED
+                    + 1
                     + m.etag.len()
                     + m.key.len()
                     + m.content_type.len()
@@ -5489,7 +5788,9 @@ mod bed_rerun {
                 let v = crash.store.metas.lock().unwrap()[0].1.clone();
                 let m = ObjectMetaV1::decode(&v).unwrap();
                 assert_eq!(m.tags, tags, "harness: the product wrote the set");
+                // `+ 1`: v9's `sections` byte, always right after `tag_count`
                 let at = FIXED
+                    + 1
                     + m.etag.len()
                     + m.key.len()
                     + m.content_type.len()
@@ -7169,13 +7470,8 @@ mod bed_rerun {
                         storage_format: STORAGE_FORMAT_V2,
                     }),
                     |a| {
-                        let (store, scope, ec, stripe) = route_wiring_auth(
-                            &bed,
-                            &a.ctx,
-                            a.placement,
-                            true,
-                            Some(Arc::clone(&auth)),
-                        );
+                        let (store, scope, ec, stripe) =
+                            route_wiring_auth(&bed, &a.ctx, a.placement, true, Some(&auth));
                         Wiring {
                             store,
                             scope,
@@ -8510,7 +8806,7 @@ mod bed_rerun {
                 put: PutRequest,
                 receipt: DurabilityReceipt,
                 len: u64,
-                sha256: [u8; 32],
+                sha256: Option<[u8; 32]>,
                 etag: Vec<u8>,
                 placement: u64,
                 commit_id: CommitId,
@@ -8528,7 +8824,7 @@ mod bed_rerun {
                         put: req.put.clone(),
                         receipt: req.receipts[0].clone(),
                         len: req.verdict.actual_len(),
-                        sha256: *req.verdict.digest(),
+                        sha256: req.verdict.digest().copied(),
                         etag: req.etag.clone(),
                         placement: req.placement_generation,
                         commit_id: req.commit_id,
@@ -14919,6 +15215,236 @@ mod pre_publish_w5 {
         let publisher = Pub::new(Then::Commit);
         completed(run(&fx, &mut put, &permit_abc(), &publisher));
         assert_eq!(publisher.count(), 1);
+    }
+}
+
+// =====================================================================================================================
+// WP-D2-08 slice 2 (S3.8): the reference plugin CP-007's object.pre-publish gate at W5 on a real PUT
+// =====================================================================================================================
+
+#[cfg(feature = "dev-worker")]
+mod cp007_pre_publish {
+    use nv_stx_errors::ext;
+
+    use super::*;
+    use crate::exec::pre_publish::PrePublishGate;
+
+    /// User metadata as (name, value) bytes.
+    type Metadata = Vec<(Vec<u8>, Vec<u8>)>;
+
+    /// One PUT of "abc" (`text/csv`, user metadata `md`) through `PutExec` with `gate` as its pre-publish gate (`None`:
+    /// no pre-publish gate bound): `Ok` is the user metadata of the one publication (what the version's commit writes),
+    /// `Err` the refusal's status and code, after checking that the refusal is W5's and that nothing was published.
+    fn put(
+        gate: Option<&PrePublishGate>,
+        md: &[(&str, &str)],
+    ) -> Result<Metadata, (RpcStatus, ErrorCode)> {
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let g = reserve_write(&mut fx, A, 1);
+        let mut env = put_with(A, &lb_put_claim(A), v("token-put-stage-a"), GEN, Some(3), g);
+        set_attempt(&mut env, 1);
+        let Some(proto::envelope::Body::Dispatch(d)) = env.body.as_mut() else {
+            unreachable!("put_with builds a Dispatch")
+        };
+        let Some(px::target_identity::Kind::Put(t)) =
+            d.target.as_mut().and_then(|t| t.kind.as_mut())
+        else {
+            unreachable!("put_with targets a PUT")
+        };
+        t.content_type = b"text/csv".to_vec();
+        t.user_metadata = md
+            .iter()
+            .map(|(name, value)| px::UserMetadataEntry {
+                name: name.as_bytes().to_vec(),
+                value: value.as_bytes().to_vec(),
+            })
+            .collect();
+        let a = admitted(fx.admit(&env, fx.at(1)));
+        let mut put = accept(&fx, a, &store, Seq(0xC1));
+        put.set_pre_publish(gate.cloned());
+        send(&fx, &mut put, b"abc");
+        let publisher = Pub::new(Then::Commit);
+        match run(&fx, &mut put, &permit_abc(), &publisher) {
+            PutAnswer::Completed(c) => {
+                assert_eq!(
+                    committed_put(&c).commit_id,
+                    put.commit_id().as_bytes().to_vec()
+                );
+                let seen = publisher.seen.borrow();
+                assert_eq!(seen.len(), 1, "published once");
+                Ok(seen[0].metadata.user_metadata.clone())
+            }
+            PutAnswer::Refused(r) => {
+                assert_eq!(r.check, PutCheck::PrePublish, "{r:?}");
+                nothing_published(&put, &publisher);
+                Err((r.status, r.error.code()))
+            }
+            other => panic!("neither Completed nor Refused: {other:?}"),
+        }
+    }
+
+    fn pairs(md: &[(&str, &str)]) -> Metadata {
+        md.iter()
+            .map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec()))
+            .collect()
+    }
+
+    /// WP-D2-08 slice 2 (S3.8): the checked-in `plugins/cp-007-validator`, built from the nested `plugins/` workspace
+    /// with its committed lock, answers `object.pre-publish` for a PutObject's exact candidate at W5, and storage's
+    /// recheck, prefix and refusal mapping (`exec/pre_publish.rs`) turn its answer into the publication.
+    /// - ALLOW: metadata that matches CP-007's schema publishes once, carrying the request's own metadata plus the
+    ///   proposal stored as `x-nvstx-plugin-dev-schema-version: 1`, in name order.
+    /// - DENY: a missing required key, a non-integer `record-count` and a `classification` outside its enum are each
+    ///   CP-007's veto at pre-publish (`EXT_HOOK_DENIED`), with nothing published. On a full PUT `put.admit` refuses
+    ///   the same metadata first (the same schema); W5 is driven here without it, so the veto is pre-publish's own.
+    /// - ALLOW after a veto: the same worker still serves.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[test]
+    fn s3_8_cp007_pre_publish_proposes_schema_version_or_denies_with_nothing_published() {
+        let (exe, digest) = crate::exec::tests::put_admit_gate::build_cp007();
+        let scratch =
+            std::env::temp_dir().join(format!("nvstx-storage-s3-8-pp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir(&scratch).unwrap();
+        // storage's own `[dev_worker]` route: the supervised gate serve.rs installs for `pre_publish = true`
+        let worker = crate::exec::put_admit::supervised_gate(&crate::config::DevWorkerConfig {
+            exe,
+            scratch: scratch.clone(),
+            release_digest: digest,
+            slot: None,
+            committed: false,
+            pre_publish: true,
+            get_admit: false,
+        })
+        .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
+        let gate = PrePublishGate {
+            gate: worker,
+            package: digest,
+            optional: false,
+            receipts: None,
+        };
+        // ALLOW
+        let valid = [
+            ("classification", "internal"),
+            ("dataset-id", "ds-7"),
+            ("record-count", "42"),
+        ];
+        let mut want = pairs(&valid);
+        want.push((b"x-nvstx-plugin-dev-schema-version".to_vec(), b"1".to_vec()));
+        assert_eq!(put(Some(&gate), &valid), Ok(want));
+        // DENY: each kind of mismatch is CP-007's veto at pre-publish, and nothing is published
+        for md in [
+            &[("classification", "public")][..],
+            &[
+                ("classification", "public"),
+                ("dataset-id", "ds-7"),
+                ("record-count", "many"),
+            ][..],
+            &[("classification", "secret"), ("dataset-id", "ds-7")][..],
+        ] {
+            assert_eq!(
+                put(Some(&gate), md),
+                Err((RpcStatus::Failed, ext::EXT_HOOK_DENIED)),
+                "{md:?}"
+            );
+        }
+        // ALLOW after a veto: the worker still serves
+        let again = [("classification", "restricted"), ("dataset-id", "ds-8")];
+        let mut want = pairs(&again);
+        want.push((b"x-nvstx-plugin-dev-schema-version".to_vec(), b"1".to_vec()));
+        assert_eq!(put(Some(&gate), &again), Ok(want));
+        drop(gate);
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+
+    /// WP-D2-08 slice 4 (S3.8): CP-007's optional `deny-read` feature, its `get.admit` gate, on storage's own
+    /// `[dev_worker]` route with `pre_publish = true` and `get_admit = true`: one supervised worker answers both hooks,
+    /// each a required gate, as serve.rs installs them (`with_pre_publish`, `with_get_admit`). A GET runs
+    /// `put_admit::run_get_admit`, the GET arm's own step before `Accepted`, on the stored head of a version this test
+    /// published through `PutExec`.
+    /// - ALLOW: a version published through CP-007's pre-publish carries `x-nvstx-plugin-dev-schema-version: 1`, and a
+    ///   GET of it is admitted.
+    /// - DENY: a version published with no pre-publish gate bound has no schema-version, and a version whose stored
+    ///   value is another schema version (seeded here: a client cannot write the binding's namespace, see
+    ///   `a_client_put_into_the_plugin_metadata_namespace_is_refused_without_a_gate`); a GET of either is CP-007's veto
+    ///   (`EXT_HOOK_DENIED`), so the GET arm answers before `Accepted`, with no byte.
+    /// - ALLOW after a veto: the same worker still serves.
+    ///
+    /// The bytes of an admitted GET are not read here: no test harness drives the whole GET arm (`ExecHost::get`).
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[test]
+    fn s3_8_cp007_deny_read_admits_a_get_only_of_a_version_with_the_schema_version() {
+        let (exe, digest) = crate::exec::tests::put_admit_gate::build_cp007();
+        let scratch =
+            std::env::temp_dir().join(format!("nvstx-storage-s3-8-dr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir(&scratch).unwrap();
+        let worker = crate::exec::put_admit::supervised_gate(&crate::config::DevWorkerConfig {
+            exe,
+            scratch: scratch.clone(),
+            release_digest: digest,
+            slot: None,
+            committed: false,
+            pre_publish: true,
+            get_admit: true,
+        })
+        .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
+        // as `with_pre_publish` and `with_get_admit` install the one supervised gate: required, no receipts on GET
+        let pre_publish = PrePublishGate {
+            gate: worker.clone(),
+            package: digest,
+            optional: false,
+            receipts: None,
+        };
+        let get_admit = PrePublishGate {
+            gate: worker,
+            package: digest,
+            optional: false,
+            receipts: None,
+        };
+        let ctx = crate::exec::tests::put_admit_gate::put_ctx();
+        let get = |user_metadata: &Metadata| {
+            let head = nv_stx_object_io::pipeline::get::GetHead {
+                etag: b"\"etag\"".to_vec(),
+                content_type: b"text/csv".to_vec(),
+                user_metadata: user_metadata.clone(),
+                tag_count: 0,
+                last_modified_ms: 1,
+                versioned: false,
+            };
+            crate::exec::put_admit::run_get_admit(&get_admit, &ctx, &head)
+        };
+        let denied = Err((RpcStatus::Failed, ext::EXT_HOOK_DENIED));
+        let valid = [("classification", "internal"), ("dataset-id", "ds-7")];
+        let version = (b"x-nvstx-plugin-dev-schema-version".to_vec(), b"1".to_vec());
+        // ALLOW: the version pre-publish annotated
+        let annotated = put(Some(&pre_publish), &valid).expect("published");
+        assert!(annotated.contains(&version), "{annotated:?}");
+        assert_eq!(get(&annotated), Ok(()));
+        // DENY: a version published with no pre-publish gate carries no schema-version
+        let bare = put(None, &valid).expect("published");
+        assert_eq!(bare, pairs(&valid), "no proposal without the gate");
+        assert_eq!(get(&bare), denied);
+        // DENY: another stored schema version
+        let other: Metadata = annotated
+            .iter()
+            .map(|(n, v)| {
+                let v = if *n == version.0 {
+                    b"2".to_vec()
+                } else {
+                    v.clone()
+                };
+                (n.clone(), v)
+            })
+            .collect();
+        assert_ne!(other, annotated, "harness: the value was replaced");
+        assert_eq!(get(&other), denied);
+        // ALLOW after a veto: the worker still serves
+        assert_eq!(get(&annotated), Ok(()));
+        drop((pre_publish, get_admit));
+        let _ = std::fs::remove_dir_all(scratch);
     }
 }
 

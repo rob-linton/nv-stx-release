@@ -136,6 +136,16 @@ pub(crate) struct ClaimHost {
     /// The system-scope metric source behind `GET /v1/system/metrics` (S4.22 step 2); `None` until attached, and the
     /// route answers 503, never an empty exposition.
     pub(crate) metrics: Option<Arc<dyn super::metrics_read::SystemMetricSource>>,
+    /// The lb's per-namespace S3 request metrics, fetched over its SCC (S4.22 task 2 slice 1b, ruling R10); `None`
+    /// until attached. Never part of `metrics` (SEAM-18 INV-TEL-09/-10); no route reads it before slices 2-3.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "S4.22 slices 2-3 serve the namespace exposition routes"
+        )
+    )]
+    pub(crate) ns_metrics: Option<Arc<super::ns_metrics::NamespaceMetricStore>>,
     /// The stored export-sink configuration behind `GET`/`PUT /v1/system/observability/config` (S4.22 S1); `None`
     /// until attached or when its journal history did not fold, and both routes then answer
     /// `ERR_DEPENDENCY_UNAVAILABLE`.
@@ -150,6 +160,11 @@ pub(crate) struct ClaimHost {
     /// The platform resource-ownership registry behind `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-26
     /// §3.26); `None` until attached, and the route answers 503, never an empty list.
     pub(crate) ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
+    /// The admitted preset's ID and `budget.platform_baseline`, taken once at start, behind
+    /// `GET /v1/system/nodes/{node_id}/platform-baseline` (SEAM-26 §3.10, §3.26; S1.6 task 5); `None` until attached or
+    /// when the preset has no baseline, and the route answers 503, never an empty 200.
+    pub(crate) platform_baseline:
+        Option<nv_stx_mgmt_api::platform_baseline::AdmittedPresetBaseline>,
     /// node.toml's label and `[topology]` tags behind `GET /v1/system/nodes/{node_id}/topology` (SEAM-11 §3.6); `None`
     /// until attached, and the route answers 503, never invented tags.
     pub(crate) topology: Option<NodeTopologySource>,
@@ -200,6 +215,9 @@ pub(crate) struct ClaimHost {
     /// The racks routes of a verified cluster session (S4.21): CP-020's management session and storage's SCC; `None`
     /// until attached, and those routes answer 503 `EXT_PROVIDER_UNAVAILABLE` after their authorization.
     pub(crate) racks_dispatch: Option<Arc<super::racks_dispatch::RacksDispatch>>,
+    /// The storage role's SCC behind node `GET /v1/system/nodes/{node_id}/storage-discoveries` (S1.6 task 5): the
+    /// agent's one storage SCC handle; `None` until attached, and the route answers 503 `ERR_DEPENDENCY_UNAVAILABLE`.
+    pub(crate) storage_scc: Option<Arc<dyn super::cluster_session::StorageScc>>,
     /// The device attestation loop (WP-D3-17 L1), behind readiness's `device_attestation_*` reasons; `None` when
     /// `node.toml` has no `[identity]`.
     pub(crate) attester: Option<Arc<crate::attest::Attester>>,
@@ -344,10 +362,12 @@ impl ClaimHost {
                 packages: None,
                 footprint: None,
                 metrics: None,
+                ns_metrics: None,
                 observability: None,
                 desired,
                 alert_clock: super::alerts::AlertClock::default(),
                 ownership: None,
+                platform_baseline: None,
                 topology: None,
                 resource_policy: None,
                 inventory: None,
@@ -364,6 +384,7 @@ impl ClaimHost {
                 cluster_verifier: None,
                 cluster_dispatch: None,
                 racks_dispatch: None,
+                storage_scc: None,
                 attester: None,
                 service_decisions: None,
                 authn: None,
@@ -450,6 +471,15 @@ impl ClaimHost {
         self
     }
 
+    /// The host with the lb's namespace metric store (S4.22 task 2 slice 1b).
+    pub(crate) fn with_ns_metrics(
+        mut self,
+        ns_metrics: Option<Arc<super::ns_metrics::NamespaceMetricStore>>,
+    ) -> Self {
+        self.ns_metrics = ns_metrics;
+        self
+    }
+
     /// The host with its stored export-sink configuration (S4.22 S1).
     pub(crate) fn with_observability(
         mut self,
@@ -465,6 +495,15 @@ impl ClaimHost {
         ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
     ) -> Self {
         self.ownership = ownership;
+        self
+    }
+
+    /// The host with the admitted preset's platform baseline (SEAM-26 §3.10; S1.6 task 5), taken once at start.
+    pub(crate) fn with_platform_baseline(
+        mut self,
+        baseline: Option<nv_stx_mgmt_api::platform_baseline::AdmittedPresetBaseline>,
+    ) -> Self {
+        self.platform_baseline = baseline;
         self
     }
 
@@ -638,6 +677,15 @@ impl ClaimHost {
         dispatch: Option<Arc<super::racks_dispatch::RacksDispatch>>,
     ) -> Self {
         self.racks_dispatch = dispatch;
+        self
+    }
+
+    /// The storage role's SCC behind node `/storage-discoveries` (S1.6 task 5).
+    pub(crate) fn with_storage_scc(
+        mut self,
+        scc: Option<Arc<dyn super::cluster_session::StorageScc>>,
+    ) -> Self {
+        self.storage_scc = scc;
         self
     }
 
@@ -912,7 +960,12 @@ impl ClaimHost {
 
     /// The display wall time of session-clock instant `mono_ms` (no trusted time, SEAM-06).
     pub(crate) fn wall(&self, mono_ms: u64) -> Result<Rfc3339Millis, ()> {
-        Rfc3339Millis::from_unix_millis(self.wall_origin_ms.saturating_add(mono_ms)).ok_or(())
+        Rfc3339Millis::from_unix_millis(self.wall_unix_ms(mono_ms)).ok_or(())
+    }
+
+    /// The display wall time of session-clock instant `mono_ms`, Unix milliseconds (no trusted time, SEAM-06).
+    pub(crate) fn wall_unix_ms(&self, mono_ms: u64) -> u64 {
+        self.wall_origin_ms.saturating_add(mono_ms)
     }
 
     /// Consumes the claim for `admin` (SEAM-17 §3.10.5) and issues the restricted session. The hash runs here, on the

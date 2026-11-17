@@ -149,8 +149,32 @@ fn build_kms() -> (PathBuf, PathBuf) {
 pub(in crate::exec) struct Bed {
     child: Child,
     stdin: Option<ChildStdin>,
+    /// The bed's stdout, line by line (`READY`, then one answer per command).
+    lines: std::sync::mpsc::Receiver<String>,
     /// The bed's output directory, removed on drop.
-    _out: Root,
+    out: Root,
+}
+
+impl Bed {
+    /// (S4.3 PR-B) One offline key-state change (`rotate`, `retire <n>`; the bed's module docs): serve is stopped, the
+    /// change applied and serve restarted. Storage's sessions to the old serve are gone, so the caller takes a fresh
+    /// provider ([`Bed::keys`]).
+    fn command(&mut self, cmd: &str) {
+        use std::io::Write as _;
+        let stdin = self.stdin.as_mut().unwrap();
+        stdin.write_all(format!("{cmd}\n").as_bytes()).unwrap();
+        stdin.flush().unwrap();
+        let answer = self
+            .lines
+            .recv_timeout(BED_WITHIN)
+            .unwrap_or_else(|_| panic!("harness: the bed did not answer {cmd:?} (NO DATA)"));
+        assert_eq!(answer.trim(), "OK", "harness: the bed refused {cmd:?}");
+    }
+
+    /// Storage's provider for the bed's serve, connected afresh.
+    fn keys(&self) -> KeyProviderHandle {
+        keys_for(&self.out.0)
+    }
 }
 
 impl Drop for Bed {
@@ -190,8 +214,9 @@ pub(in crate::exec) struct Fixture {
     pub(in crate::exec) working_id: Option<[u8; 16]>,
 }
 
-fn start_bed() -> (Bed, Fixture) {
-    start_bed_with(None, None)
+/// Starts the bed under a scratch directory named by `tag` (one per test, as tests of one binary share its pid).
+fn start_bed(tag: &str) -> (Bed, Fixture) {
+    start_bed_tagged(tag, None, None)
 }
 
 /// [`start_bed`] with the bed's genesis option (S4.12b C2b-2: `manifest-auth`, `manifest-auth-revoked`) and, with
@@ -200,9 +225,17 @@ pub(in crate::exec) fn start_bed_with(
     option: Option<&str>,
     pin: Option<NamespaceScope>,
 ) -> (Bed, Fixture) {
+    start_bed_tagged("", option, pin)
+}
+
+fn start_bed_tagged(
+    tag: &str,
+    option: Option<&str>,
+    pin: Option<NamespaceScope>,
+) -> (Bed, Fixture) {
     let (serve, example) = build_kms();
     let out = std::env::temp_dir().join(format!(
-        "nvstx-cp011-bed-{}-{}{}",
+        "nvstx-cp011-bed-{tag}-{}-{}{}",
         std::process::id(),
         option.unwrap_or("pool"),
         if pin.is_some() { "-scoped" } else { "" }
@@ -232,16 +265,22 @@ pub(in crate::exec) fn start_bed_with(
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut line = String::new();
-        let _ = BufReader::new(stdout).read_line(&mut line);
-        let _ = tx.send(line);
+        let mut r = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            if !matches!(r.read_line(&mut line), Ok(n) if n > 0) || tx.send(line).is_err() {
+                return;
+            }
+        }
     });
     let bed = Bed {
         child,
         stdin,
-        _out: Root(out.clone()),
+        lines: rx,
+        out: Root(out.clone()),
     };
-    let line = rx
+    let line = bed
+        .lines
         .recv_timeout(BED_WITHIN)
         .expect("harness: the KMS bed did not report READY (NO DATA)");
     assert_eq!(
@@ -250,40 +289,12 @@ pub(in crate::exec) fn start_bed_with(
         "harness: the KMS bed failed to start (NO DATA)"
     );
     let text = std::fs::read_to_string(out.join("bed.txt")).unwrap();
-    let get = |k: &str| {
-        unhex(
-            text.lines()
-                .find_map(|l| l.strip_prefix(&format!("{k}=")))
-                .unwrap_or_else(|| panic!("harness: bed.txt has no {k}")),
-        )
-    };
-    let read = |name: &str| std::fs::read(out.join(name)).unwrap();
+    let get = |k: &str| bed_value(&text, k);
     let scope = NamespaceScope {
         tenant: nv_stx_types::id::TenantId::from_bytes(id16(&get("tenant"))).unwrap(),
         namespace: nv_stx_types::id::NamespaceId::from_bytes(id16(&get("namespace"))).unwrap(),
     };
-    let local = LocalKmsConfig {
-        socket: PathBuf::from(String::from_utf8(get("socket")).unwrap()),
-        pinned_root: CertificateDer::from(read("root.der")),
-        expected_kms_uri: String::from_utf8(get("kms_uri")).unwrap(),
-        chain: vec![CertificateDer::from(read("client.der"))],
-        key: ClientKey::Der(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(read(
-            "client.key",
-        )))),
-        io_timeout: Duration::from_secs(10),
-        call_deadline_ms: 5_000,
-    };
-    // storage's HELLO builder on the bed decision: development, epoch 1 (the fixture decision's key 38)
-    let hello = ProviderHello::storage(
-        NodeId::from_bytes(id16(&get("node"))).unwrap(),
-        InstanceId::from_bytes(id16(&get("instance"))).unwrap(),
-        1,
-        read("admission.cose"),
-        DecisionMode::Development,
-        1,
-    )
-    .unwrap();
-    let keys = KeyProviderHandle::Present(Arc::new(KmsProvider::new(local, hello)));
+    let keys = keys_for(&out);
     let fixture = Fixture {
         scope,
         bep: BucketEncryptionProfileId::from_bytes(id16(&get("bep"))).unwrap(),
@@ -305,6 +316,44 @@ pub(in crate::exec) fn start_bed_with(
     (bed, fixture)
 }
 
+/// One `name=hex` value of the bed's `bed.txt`.
+fn bed_value(text: &str, k: &str) -> Vec<u8> {
+    unhex(
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{k}=")))
+            .unwrap_or_else(|| panic!("harness: bed.txt has no {k}")),
+    )
+}
+
+/// Storage's real `KmsProvider` for the bed whose client materials are in `out`, with storage's `HELLO`.
+fn keys_for(out: &Path) -> KeyProviderHandle {
+    let text = std::fs::read_to_string(out.join("bed.txt")).unwrap();
+    let get = |k: &str| bed_value(&text, k);
+    let read = |name: &str| std::fs::read(out.join(name)).unwrap();
+    let local = LocalKmsConfig {
+        socket: PathBuf::from(String::from_utf8(get("socket")).unwrap()),
+        pinned_root: CertificateDer::from(read("root.der")),
+        expected_kms_uri: String::from_utf8(get("kms_uri")).unwrap(),
+        chain: vec![CertificateDer::from(read("client.der"))],
+        key: ClientKey::Der(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(read(
+            "client.key",
+        )))),
+        io_timeout: Duration::from_secs(10),
+        call_deadline_ms: 5_000,
+    };
+    // storage's HELLO builder on the bed decision: development, epoch 1 (the fixture decision's key 38)
+    let hello = ProviderHello::storage(
+        NodeId::from_bytes(id16(&get("node"))).unwrap(),
+        InstanceId::from_bytes(id16(&get("instance"))).unwrap(),
+        1,
+        read("admission.cose"),
+        DecisionMode::Development,
+        1,
+    )
+    .unwrap();
+    KeyProviderHandle::Present(Arc::new(KmsProvider::new(local, hello)))
+}
+
 /// An encrypted bucket (AES-256-GCM v1) of the bed's namespace under `bep`.
 fn encrypted_ctx(f: &Fixture, bep: BucketEncryptionProfileId) -> Arc<RequestContext> {
     ctx_for(
@@ -317,19 +366,21 @@ fn encrypted_ctx(f: &Fixture, bep: BucketEncryptionProfileId) -> Arc<RequestCont
     )
 }
 
-/// A real CP-014 store over a fresh plain directory holding allocation `alloc` of `scope`, writing and reading with
-/// the `provider-cp-011` registry (raw and AES-256-GCM v1), as `pools::store_repr` builds it.
+/// A real CP-014 store over a fresh plain directory (named by `tag`, one per test) holding allocation `alloc` of
+/// `scope`, writing and reading with the `provider-cp-011` registry (raw and AES-256-GCM v1), as `pools::store_repr`
+/// builds it.
 fn sealed_pool(
     scope: &NamespaceScope,
     pool_id: [u8; 16],
     alloc: [u8; 16],
     ids: &Arc<SegIds>,
+    tag: &str,
 ) -> (Root, XfsStore, Allocation) {
     use nv_stx_cp_014_xfs_store::lane::allocation_dir;
     use nv_stx_format::desc::{
         AllocationDescriptorV1, AllocationState, encode_allocation_descriptor,
     };
-    let path = std::env::temp_dir().join(format!("nvstx-cp011-pool-{}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("nvstx-cp011-pool-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(path.join(allocation_dir(&alloc))).unwrap();
     let a = Allocation {
@@ -408,7 +459,7 @@ fn engine(md: Mem, set: &Arc<DriveSet<XfsStore>>) -> GetEngine<Snaps> {
     )
     .unwrap();
     GetEngine::start(
-        Snaps(md),
+        Snaps(md, None),
         Arc::clone(set),
         slots,
         ReadConfig {
@@ -519,7 +570,7 @@ async fn put_publish(
         s.write(w, &mut rids).await.unwrap();
     }
     let ready = s.finish().unwrap();
-    let sha = *ready.sha256();
+    let sha = *ready.sha256().expect("whole digest");
     let commit = CommitId::from_bytes([0x61 + n; 16]).unwrap();
     let verdict = ready
         .verdict(commit, [0x5A; 16], body.len() as u64, &sha)
@@ -533,6 +584,7 @@ async fn put_publish(
             commit_id: commit,
             manifest_id: ManifestId::from_bytes([0x71 + n; 16]).unwrap(),
             receipts: ready.receipts(),
+            key_refs: ready.key_refs(),
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
@@ -588,11 +640,11 @@ async fn drain(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cp011_e2e_sealed_put_and_get_against_a_real_kms() {
     const RECORD: u64 = 256 << 10;
-    let (bed, f) = start_bed();
+    let (bed, f) = start_bed("seal");
     let ctx = encrypted_ctx(&f, f.bep);
     let ids = Arc::new(SegIds(AtomicU64::new(0)));
     let (pool_id, alloc) = ([0x93; 16], [0xA3; 16]);
-    let (root, store, allocation) = sealed_pool(&f.scope, pool_id, alloc, &ids);
+    let (root, store, allocation) = sealed_pool(&f.scope, pool_id, alloc, &ids, "seal");
     let set = Arc::new(DriveSet::new(vec![store], DriveConfig::GENERIC).unwrap());
     let pools = vec![PoolData {
         id: pool_id,
@@ -832,7 +884,7 @@ async fn cp011_e2e_sealed_put_and_get_against_a_real_kms() {
         if flip_payload {
             buf[1000] ^= 0x01;
         }
-        let r = opener.open(c, &h, &mut buf);
+        let r = opener.open(c, &h, None, &mut buf);
         assert!(matches!(r, Err(OpenError::Authentication)), "{name}: {r:?}");
         assert!(
             buf.iter().all(|b| *b == 0),
@@ -841,8 +893,254 @@ async fn cp011_e2e_sealed_put_and_get_against_a_real_kms() {
     }
     // PRESERVE: the untouched record opens to its plaintext
     let mut buf = stored.clone();
-    opener.open(&ctx, &header, &mut buf).unwrap();
+    opener.open(&ctx, &header, None, &mut buf).unwrap();
     assert!(buf == plain, "the record opens to its plaintext");
+    drop(bed);
+}
+
+/// A copy of `md`'s committed rows, for a GET engine's own snapshot source (the engine owns its double).
+fn rows_of(md: &Mem) -> Mem {
+    let copy = Mem::default();
+    *copy.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+    copy
+}
+
+/// A GET engine over a copy of `md`'s rows with storage's real opener on `keys`.
+fn opening_engine(
+    md: &Mem,
+    set: &Arc<DriveSet<XfsStore>>,
+    keys: &KeyProviderHandle,
+) -> GetEngine<Snaps> {
+    let e = engine(rows_of(md), set);
+    assert!(e.set_record_opener(Arc::new(Cp011Opener::new(keys.clone())) as Arc<dyn RecordOpener>));
+    e
+}
+
+/// SHA-256 of every byte under the pool root (CT-PF-45's oracle: a rewrap changes no stored byte).
+fn pool_sha256(dir: &Path) -> Vec<u8> {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &all_bytes(dir))
+        .as_ref()
+        .to_vec()
+}
+
+/// ALLOW (S4.3 PR-B; SEAM-15 §3.7, §3.13 `RewrapEnvelopes`; SEAM-04 OD-PF-18 (b), CT-PF-45; INV-KEY-32): an object
+/// of three records sealed under key version 1 of the real KMS, then the key rotated (version 1 `DecryptOnly`, version 2
+/// `Active`), is rewrapped to version 2 by `rewrap_object`: one SupersedingEnvelope `0x26` row per record (its
+/// `key_ref` names version 2 of the record's key, its KEY_CONTEXT the record's), and not one byte under the pool root
+/// changes (SHA-256 before and after). A second rewrap finds every record already under version 2 and writes nothing. Version 1 is then retired, and the
+/// object's GET through the engine with storage's opener still returns the body whole. DENY: (b) an object that was
+/// not rewrapped fails closed once version 1 is retired (`IO_INTEGRITY_FAILURE`, no byte); (a) a `0x26` row whose
+/// KEY_CONTEXT is not the record's fails the GET with `IO_INTEGRITY_FAILURE` and no byte, and the rewrap's own read of
+/// it fails closed too, never falling back to the record's own envelope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cp011_e2e_rewrap_then_retire_keeps_the_object_readable_and_the_segment_unchanged() {
+    use nv_stx_kms_client::pool::{KeyDomain, KeyVersion, envelope_key_ref};
+    use nv_stx_kms_client::provider::KeyPurpose;
+    use nv_stx_metadata::authority::{
+        MetadataScope, Record as _, RecordKey as _, ScopePurpose, SupersedingEnvelopeKey,
+    };
+    use nv_stx_metadata::records::record_directory::SupersedingEnvelope;
+    const RECORD: u64 = 256 << 10;
+    let (mut bed, f) = start_bed("rewrap");
+    let ctx = encrypted_ctx(&f, f.bep);
+    let ids = Arc::new(SegIds(AtomicU64::new(0)));
+    let (pool_id, alloc) = ([0x94; 16], [0xA4; 16]);
+    let (root, store, allocation) = sealed_pool(&f.scope, pool_id, alloc, &ids, "rewrap");
+    let set = Arc::new(DriveSet::new(vec![store], DriveConfig::GENERIC).unwrap());
+    let pools = vec![PoolData {
+        id: pool_id,
+        allocations: vec![allocation],
+        placement: None,
+    }];
+    set.bind_allocation(alloc, pool_id).unwrap();
+    let home = write_scopes(&pools, &ctx, CAP).unwrap()[0].1.clone();
+    let limits = EngineLimits {
+        record_size: RECORD,
+        ..EngineLimits::DEFAULT
+    };
+    let len = (2 * RECORD + 777) as usize;
+    let body: Vec<u8> = (0..len)
+        .map(|i| (i % 241) as u8 ^ (i >> 11) as u8)
+        .collect();
+    let md = Mem::default();
+    // both objects sealed under version 1, the key's only version
+    let mut receipts = Vec::new();
+    for (n, key) in [(0u8, b"rewrapped".as_slice()), (1, b"kept".as_slice())] {
+        let sealer = Cp011Sealer::new(f.keys.clone(), &ctx, 3).unwrap();
+        receipts.push(
+            put_publish(
+                &set,
+                home.clone(),
+                &ctx,
+                &md,
+                key,
+                &body,
+                &limits,
+                Box::new(sealer),
+                n,
+            )
+            .await,
+        );
+    }
+    assert_eq!(receipts[0].len(), 3);
+    let get_key = |key: &[u8]| GetRequest {
+        bucket: super::bucket(),
+        key: nv_stx_types::name::ObjectKey::from_wire_bytes(key).unwrap(),
+        version: VersionSelector::Current,
+        range: None.into(),
+    };
+    let scopes = || read_scopes(&pools, &ctx, CAP).unwrap();
+    // PRESERVE before: both read back under version 1
+    let e = opening_engine(&md, &set, &f.keys);
+    for key in [b"rewrapped".as_slice(), b"kept"] {
+        let (bytes, failure) = drain(&e, &ctx, &get_key(key), scopes()).await;
+        assert!(
+            failure.is_none() && bytes == body,
+            "{key:?} before the rotation: {failure:?}"
+        );
+    }
+    drop(e);
+    bed.command("rotate");
+    let keys = bed.keys();
+    let before = pool_sha256(&root.0);
+    let mut n = 0u8;
+    let mut mint = || {
+        n += 1;
+        Ok(CommitId::from_bytes([0xD0 + n; 16]).unwrap())
+    };
+    let v2 = KeyVersion::new(2).unwrap();
+    let reader = opening_engine(&md, &set, &keys);
+    let out = crate::cp011::rewrap_object(
+        &keys,
+        &reader,
+        &md,
+        &*set,
+        &ctx,
+        &get_key(b"rewrapped"),
+        scopes(),
+        v2,
+        &mut mint,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            out.records,
+            out.written,
+            out.present,
+            out.stale,
+            out.refused
+        ),
+        (3, 3, 0, 0, 0),
+        "{out:?}"
+    );
+    // CT-PF-45: the rewrap wrote metadata only; every stored byte is as it was
+    assert_eq!(pool_sha256(&root.0), before, "the pool's bytes changed");
+    // each record has its row: the record's KEY_CONTEXT, a new envelope, under version 2 of the record's key
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    let domain =
+        KeyDomain::new(f.scope, Some(f.security_domain), KeyPurpose::ObjectRecord).unwrap();
+    let sealed = opening_engine(&md, &set, &keys)
+        .sealed_records(&ctx, &get_key(b"rewrapped"), scopes(), &*set)
+        .await
+        .unwrap();
+    assert_eq!(sealed.len(), 3);
+    let mut row_keys = Vec::new();
+    for (r, rc) in sealed.iter().zip(&receipts[0]) {
+        assert_eq!(r.record, rc.record_id);
+        assert!(
+            r.superseded,
+            "the GET's read resolves the record's 0x26 row"
+        );
+        let (v, key_ref) = envelope_key_ref(domain, &r.key_context, &r.wrapped_dek_value).unwrap();
+        assert_eq!(v, v2);
+        let k = SupersedingEnvelopeKey {
+            record: r.record,
+            key_id: key_ref[72..88].try_into().unwrap(),
+            key_version: 2,
+        };
+        let row = md
+            .get::<SupersedingEnvelope>(&scope, &k)
+            .expect("the record's row");
+        assert_eq!(row.key_context, r.key_context);
+        assert_eq!(row.key_ref, key_ref.to_vec());
+        assert_eq!(row.key_of_ref(), Some((k.key_id, 2)));
+        row_keys.push(k);
+    }
+    // a second rewrap finds every record already under version 2: no KMS call, no row written
+    let again = crate::cp011::rewrap_object(
+        &keys,
+        &opening_engine(&md, &set, &keys),
+        &md,
+        &*set,
+        &ctx,
+        &get_key(b"rewrapped"),
+        scopes(),
+        v2,
+        &mut mint,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (again.written, again.present, again.refused),
+        (0, 3, 0),
+        "{again:?}"
+    );
+    assert_eq!(pool_sha256(&root.0), before);
+    bed.command("retire 1");
+    let keys = bed.keys();
+    // ALLOW: version 1 retired, the rewrapped object still opens, whole
+    let e = opening_engine(&md, &set, &keys);
+    let (bytes, failure) = drain(&e, &ctx, &get_key(b"rewrapped"), scopes()).await;
+    assert!(failure.is_none(), "after the retirement: {failure:?}");
+    assert!(
+        bytes == body,
+        "after the retirement: {} bytes back",
+        bytes.len()
+    );
+    // DENY (b): the object that was not rewrapped fails closed under its retired version, no byte
+    let (bytes, failure) = drain(&e, &ctx, &get_key(b"kept"), scopes()).await;
+    assert!(bytes.is_empty(), "kept: {} bytes delivered", bytes.len());
+    let failure = failure.expect("kept: the GET did not fail");
+    assert!(
+        matches!(failure, GetError::Integrity(Integrity::Sealed)),
+        "kept: {failure:?}"
+    );
+    assert_eq!(failure.into_error().code(), io::IO_INTEGRITY_FAILURE);
+    // DENY (a): a 0x26 row whose KEY_CONTEXT is not the record's (one byte flipped, R9 intact)
+    let tampered = rows_of(&md);
+    {
+        let k = &row_keys[0];
+        let mut row = md.get::<SupersedingEnvelope>(&scope, k).unwrap();
+        row.key_context[39] ^= 0x01;
+        let key = k.encode(&scope).unwrap();
+        let mut rows = tampered.rows.lock().unwrap();
+        let (rev, _) = rows.get(&key).cloned().unwrap();
+        let mut b = Vec::new();
+        row.encode_body(&mut b).unwrap();
+        rows.insert(key, (rev, b));
+    }
+    let e = opening_engine(&tampered, &set, &keys);
+    let (bytes, failure) = drain(&e, &ctx, &get_key(b"rewrapped"), scopes()).await;
+    assert!(
+        bytes.is_empty(),
+        "mismatched row: {} bytes delivered",
+        bytes.len()
+    );
+    let failure = failure.expect("mismatched row: the GET did not fail");
+    assert!(
+        matches!(failure, GetError::Integrity(Integrity::Sealed)),
+        "mismatched row: {failure:?}"
+    );
+    assert_eq!(failure.into_error().code(), io::IO_INTEGRITY_FAILURE);
+    let read = e
+        .sealed_records(&ctx, &get_key(b"rewrapped"), scopes(), &*set)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(read, GetError::Integrity(Integrity::Sealed)),
+        "the rewrap's read of a mismatched row: {read:?}"
+    );
     drop(bed);
 }
 
@@ -972,6 +1270,78 @@ fn cp011_e2e_stripe_descriptor_tag_against_a_real_kms() {
             Err(DescriptorRefusal::Integrity(_))
         ),
         "a descriptor tagged under a revoked key is an integrity failure, never verified"
+    );
+    drop(bed);
+}
+
+/// Set in the child process of [`cp011_e2e_od_key_23_a_key_holder_is_not_dumpable_and_still_serves_keys`].
+const OD_KEY_23_CHILD: &str = "NVSTX_OD_KEY_23_CHILD";
+
+/// S4.12b C3, SEAM-15 OD-KEY-23 (a) (XO ruling, 15 November 2026; keys deny + allow) through storage's start step
+/// [`crate::kms::hold`], which `kms::at_start` returns every provider through. Non-dumpable is process-wide, so the
+/// cases run in a fresh process of this test binary that runs this test alone; the parent requires exactly one pass.
+/// PRESERVE: with no key provider (`Absent`, the raw path) the process stays dumpable. DENY: holding the real bed's
+/// provider, the process is not dumpable (`PR_SET_DUMPABLE` = 0: the kernel writes no core and refuses another
+/// user's ptrace or `/proc/<pid>/mem`). ALLOW: the protected process still serves keys, a sealed stripe's descriptor
+/// tagged under a real manifest-auth lease and verified.
+#[test]
+fn cp011_e2e_od_key_23_a_key_holder_is_not_dumpable_and_still_serves_keys() {
+    use nv_stx_object_io::pipeline::stripe_auth::{check_descriptor, encode_descriptor};
+    use rustix::process::{DumpableBehavior, dumpable_behavior};
+    const NAME: &str = "cp011_e2e_od_key_23_a_key_holder_is_not_dumpable_and_still_serves_keys";
+    if std::env::var_os(OD_KEY_23_CHILD).is_none() {
+        let path = module_path!()
+            .split_once("::")
+            .map(|(_, rest)| format!("{rest}::{NAME}"))
+            .unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([path.as_str(), "--exact", "--test-threads=1", "--nocapture"])
+            .env(OD_KEY_23_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "the child failed:\n{stdout}\n{stderr}"
+        );
+        // never vacuous: the child ran exactly this one test, and it passed
+        assert!(
+            stdout.contains("test result: ok. 1 passed; 0 failed"),
+            "harness: NO DATA, the child did not run exactly this test:\n{stdout}\n{stderr}"
+        );
+        return;
+    }
+    assert_eq!(
+        dumpable_behavior().unwrap(),
+        DumpableBehavior::Dumpable,
+        "harness: the child starts dumpable"
+    );
+    // PRESERVE: the raw path changes nothing
+    let absent = crate::kms::hold(KeyProviderHandle::Absent).expect("Absent is held");
+    assert!(matches!(absent, KeyProviderHandle::Absent));
+    assert_eq!(
+        dumpable_behavior().unwrap(),
+        DumpableBehavior::Dumpable,
+        "no key provider: the process stays dumpable"
+    );
+    // DENY: a process holding a key provider is not dumpable
+    let (bed, f) = start_bed_with(Some("manifest-auth"), None);
+    let keys = crate::kms::hold(f.keys.clone()).expect("PR_SET_DUMPABLE is accepted");
+    assert!(keys == f.keys, "the same provider comes back");
+    assert_eq!(
+        dumpable_behavior().unwrap(),
+        DumpableBehavior::NotDumpable,
+        "a key holder is not dumpable"
+    );
+    // ALLOW: the protected process still serves keys
+    let auth = auth_of(&f);
+    let d = descriptor_of(&f, *f.security_domain.as_bytes());
+    let bytes = encode_descriptor(&d, true, Some(&auth)).expect("a sealed stripe is still tagged");
+    assert_eq!(
+        check_descriptor(&bytes, true, Some(&auth)).ok(),
+        Some(d),
+        "and verified"
     );
     drop(bed);
 }
