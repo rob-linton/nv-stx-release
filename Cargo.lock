@@ -2275,7 +2275,11 @@ dependencies = [
 name = "nv-stx-cp-015-nvidia-transport"
 version = "0.1.0"
 dependencies = [
+ "nv-stx-mgmt-api",
  "nv-stx-nvidia",
+ "nv-stx-types",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]
