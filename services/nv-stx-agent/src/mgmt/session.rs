@@ -1050,6 +1050,22 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
             // WP-D3-17 L2b: the advisories below are added after this verdict
             advisories: Vec::new(),
         };
+    } else if let Some(reasons) = host
+        .data_stack
+        .as_ref()
+        .map(|d| d.reasons())
+        .filter(|r| !r.is_empty())
+    {
+        // SEAM-19 INV-DEP-31: storage's own data readiness, folded into the sample (`pools_not_open` only): a
+        // configured role whose pools are not open is `not_ready` and says why, never the empty host's `unconfigured`
+        let names = reasons.iter().map(|r| r.name().to_owned()).collect();
+        let state = nv_stx_config::readiness::DataReady::NotReady { reasons };
+        body.data = discovery::DataReadiness {
+            ready: false,
+            state: state.name().to_owned(),
+            reasons: names,
+            advisories: Vec::new(),
+        };
     }
     // S4.17, the SEAM-19 owner's rule 1: a KMS card whose relay is closed says why
     if let Some(reason) = host
