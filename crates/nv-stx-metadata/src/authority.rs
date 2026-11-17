@@ -484,6 +484,14 @@ pub const OP_DELETE_FOLDER_SECURITY: OperationCode = OperationCode(71);
 /// only the maintenance scope ([`MetadataScope::for_maintenance`]): [`MetadataScope::from_verified`] refuses it, so it
 /// never publishes, deletes or reads as a request.
 pub const OP_PARITY_SCRUB: OperationCode = OperationCode(0x7F01);
+/// (S4.12b part (b), SEAM-14/SEAM-15 owner nv-stx7's yes of 17 November 2026, condition 1, pilot allocation; 0x7F02 is
+/// held by #2873) `ScrubOpen` (0x7F03): internal, no `S3OperationId`; the operation of the kernel's storage-minted
+/// scrub-open context (`mint_scrub_open_context`), under which the parity scrub opens one sealed stripe member to verify
+/// it before repair. Equal to the kernel's `op::SCRUB_OPEN`; the SEAM-07 §3.9 row is owed in the daily docs PR. Like
+/// [`OP_PARITY_SCRUB`] it opens only [`ScopePurpose::ParityScrub`] ([`MetadataScope::for_maintenance`]), which stays
+/// read-only but for a repair's switch; [`MetadataScope::from_verified`] refuses it, and the gate pairs the purpose
+/// with these two operations both ways.
+pub const OP_SCRUB_OPEN: OperationCode = OperationCode(0x7F03);
 /// The three folder-security operations a `FolderSecurityAdmin` scope may carry.
 pub const FOLDER_SECURITY_OPS: [OperationCode; 3] = [
     OP_PUT_FOLDER_SECURITY,
@@ -588,11 +596,12 @@ impl MetadataScope {
     /// # Errors
     /// `MD_SCOPE_VIOLATION` for any purpose other than `ObjectIo` (`BucketAdmin` is built only by
     /// [`MetadataScope::for_bucket_admin`]; the other purposes are deferred, §3.7a), and for a scrub context
-    /// ([`OP_PARITY_SCRUB`]), which opens only the maintenance scope.
+    /// ([`OP_PARITY_SCRUB`]) or a scrub-open context ([`OP_SCRUB_OPEN`]), each of which opens only the maintenance scope.
     pub fn from_verified(ctx: &RequestContext, purpose: ScopePurpose) -> Result<Self, MdError> {
         // SEAM-03 INV-MD-02: (SEAM-14 owner nv-stx7's condition 2, 16 November 2026) the scrub context is read-only by enforcement: it never
         // opens a request scope, so no publication, delete or write guard runs under it
-        if ctx.operation() == OP_PARITY_SCRUB {
+        // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) a scrub-open context opens no request scope either
+        if ctx.operation() == OP_PARITY_SCRUB || ctx.operation() == OP_SCRUB_OPEN {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         // SEAM-03 INV-MD-02: scope comes from the kernel-minted context only, never from a request field
@@ -712,12 +721,39 @@ impl MetadataScope {
         // SEAM-03 INV-MD-02: (SEAM-14 owner nv-stx7's rulings M1 and L2, 16 November 2026) the scrub context is told
         // apart by its operation alone; that is sound because only the kernel's `mint_scrub_context` mints a context
         // of `OP_PARITY_SCRUB` (every other kernel mint refuses it, L2), so no request context reaches this purpose
-        let purpose = if ctx.operation() == OP_PARITY_SCRUB {
+        // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) a scrub-open context, minted only by
+        // `mint_scrub_open_context`, opens ParityScrub too and nothing else
+        let purpose = if ctx.operation() == OP_PARITY_SCRUB || ctx.operation() == OP_SCRUB_OPEN {
             ScopePurpose::ParityScrub
         } else {
             ScopePurpose::GcPlanning
         };
         Self::build(parts, purpose, Some(ctx.operation()))
+    }
+
+    /// (S4.12b part (b)) A test scope of `purpose` carrying `operation`, in `tenant`'s `namespace`: the gate's tests pair
+    /// `ParityScrub` with each operation and each scrub operation with another purpose, which no product constructor
+    /// builds. Never a product path and never evidence of authority.
+    #[cfg(test)]
+    pub(crate) fn for_test_operation(
+        purpose: ScopePurpose,
+        operation: Option<OperationCode>,
+        tenant: TenantId,
+        namespace: NamespaceId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            purpose,
+            operation,
+        )
     }
 
     /// S6.28 L1: whether `other` names the same authority as this scope (domain, tenant, namespace, principal, purpose,
