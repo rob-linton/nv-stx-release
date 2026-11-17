@@ -2654,6 +2654,8 @@ fn dev_gate_output_grant_is_one_grant_id_or_nothing() {
         binding_generation: None,
         receipt_reuse_ms: None,
         output_grant: grant.map(str::to_owned),
+        lineage: false,
+        owner_principal: None,
     };
     let id = "000000000000000000000000000000d8";
     let g = super::output_grant(Some(&gate(Some(id))))
@@ -2678,6 +2680,79 @@ fn dev_gate_output_grant_is_one_grant_id_or_nothing() {
             "{bad}"
         );
     }
+}
+
+/// S3.5 slice 3b-ii, `[dev_gate] lineage`: OFF when absent (no lineage is written), on only for an explicit `true`; a
+/// value that is not a bool refuses the table.
+#[cfg(feature = "dev-gate")]
+#[test]
+fn dev_gate_lineage_is_off_when_absent_and_on_only_when_true() {
+    let values = |lineage: Option<Value>| -> Result<DevGateValues, serde_json::Error> {
+        let mut v = json!({
+            "socket": "/run/g.sock",
+            "release_digest": "ab".repeat(32),
+            "provider_uid": 1000,
+        });
+        if let Some(l) = lineage {
+            v["lineage"] = l;
+        }
+        serde_json::from_value(v)
+    };
+    assert!(!values(None).unwrap().lineage, "off by default");
+    assert!(!values(Some(json!(false))).unwrap().lineage);
+    assert!(values(Some(json!(true))).unwrap().lineage);
+    assert!(values(Some(json!("true"))).is_err(), "a string is no bool");
+}
+
+/// S3.5 slice 4 (XO pre-key item 5), `[dev_gate] owner_principal`. DENY: with `lineage = true`, an absent owner, and
+/// one that is short, upper-case or all zero, each refuses the table (exit 78), so no binding writes lineage without
+/// an owner. ALLOW: a 32-hex PrincipalId with lineage on is the owner, byte for byte; with lineage off there is no
+/// lineage and so no owner, whatever the key says.
+#[cfg(feature = "dev-gate")]
+#[test]
+fn s35_dev_gate_lineage_requires_an_owner_principal() {
+    let values = |lineage: bool, owner: Option<&str>| -> DevGateValues {
+        let mut v = json!({
+            "socket": "/run/g.sock",
+            "release_digest": "ab".repeat(32),
+            "provider_uid": 1000,
+            "lineage": lineage,
+        });
+        if let Some(o) = owner {
+            v["owner_principal"] = json!(o);
+        }
+        serde_json::from_value(v).unwrap()
+    };
+    let id = "000000000000000000000000000000e1";
+    let owner = super::lineage_owner(Some(&values(true, Some(id))))
+        .expect("valid")
+        .expect("lineage on names its owner");
+    let mut want = [0u8; 16];
+    want[15] = 0xe1;
+    assert_eq!(*owner.as_bytes(), want);
+    for bad in [
+        None,
+        Some(&id[1..]),
+        Some("000000000000000000000000000000E1"),
+        Some("00000000000000000000000000000000"),
+    ] {
+        let e = super::lineage_owner(Some(&values(true, bad))).unwrap_err();
+        assert!(
+            matches!(&e, StorageConfigError::Field { key, .. } if *key == super::OWNER_PRINCIPAL_KEY),
+            "{bad:?}: {e:?}"
+        );
+    }
+    assert!(
+        super::lineage_owner(Some(&values(false, Some(id))))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        super::lineage_owner(Some(&values(false, None)))
+            .unwrap()
+            .is_none()
+    );
+    assert!(super::lineage_owner(None).unwrap().is_none());
 }
 
 /// WP-D2-03 task 5: `[dev_gate] optional` names only the bed's gates, each at most once (DENY); a valid list, and no
