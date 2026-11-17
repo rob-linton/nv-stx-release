@@ -28,6 +28,8 @@ use crate::mgmt::local;
 // S1.6 part 3: POST /v1/system/config/apply and what GET /v1/system/config and its export show after it
 mod config_apply;
 
+/// S4.13 slice 1: the node accelerators route over a stand-in storage SCC role (owner rulings R32, R32a).
+mod accelerators;
 /// S1.18 step 6: the cluster session check of `agent.mgmt.cluster` against a stand-in storage SCC role.
 mod cluster;
 /// S1.6 task 5: the node diagnostics, the facts the other routes report in one bounded list (SEAM-17 §3.12).
@@ -1011,6 +1013,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/system/logs",
         "GET /v1/system/metrics",
         "GET /v1/system/nodes/{node_id}",
+        "GET /v1/system/nodes/{node_id}/accelerators",
         "GET /v1/system/nodes/{node_id}/capabilities",
         "GET /v1/system/nodes/{node_id}/inventory",
         "GET /v1/system/nodes/{node_id}/platform-baseline",
@@ -1118,9 +1121,12 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // S4.21's racks snapshot and its SSE twin (RackTelemetry), S4.18's backup-policies create (B4) and interim verify
     // (B3a, ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), S5.8 slice 1's
     // ingress-group view and frontend-config (ProductAdmin) and S4.2's three CP-019 broker rows (Metadata, XO ruling A,
-    // 17 November 2026; their served answers: cluster::broker). By name, one "METHOD path" per line in byte order, as
-    // SERVED above.
+    // 17 November 2026; their served answers: cluster::broker), S4.18 B5's backup-policy get (Backup, CP-005) and S6.23
+    // M9-2/M9-2b's membership read, declare, drain and remove (ProductAdmin). By name, one "METHOD path" per line in
+    // byte order, as SERVED above.
     const DISPATCHED: &[&str] = &[
+        "DELETE /v1/system/membership/members/{node_id}",
+        "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id}",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts",
         "GET /v1/namespaces/{namespace_id}/limits",
@@ -1129,6 +1135,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/namespaces/{namespace_id}/usage",
         "GET /v1/system/ingress-groups/{ingress_group_id}",
         "GET /v1/system/ingress-groups/{ingress_group_id}/frontend-config",
+        "GET /v1/system/membership",
         "GET /v1/tenants/{tenant_id}/limits",
         "GET /v1/tenants/{tenant_id}/usage",
         "PATCH /v1/namespaces/{namespace_id}/limits",
@@ -1140,6 +1147,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/namespaces/{namespace_id}/role-binding-revocations",
         "POST /v1/namespaces/{namespace_id}/role-bindings",
         "POST /v1/search",
+        "POST /v1/system/membership/members/{node_id}/drain",
+        "PUT /v1/system/membership/members/{node_id}",
     ];
     let mut dispatched: Vec<String> = dispatch
         .iter()
@@ -2178,8 +2187,9 @@ fn topology_source(site: bool, rack: bool, server: bool, power: bool) -> local::
 /// topology show` sends it. DENY: no session is 401; the claim's restricted session is 403 `AUZ_DENIED` with no body;
 /// another node's ID, `nd_` and `x` are the concealed 404, body-equal to an unknown route's; a host with no node
 /// configuration is 503, never invented tags. ALLOW: node.admin on this node's own ID gets exactly node.toml's label and
-/// tags, with no entity tag: all four tags unvalidated; rack and power_domain unset missing `["rack"]`; only
-/// power_domain unset still unvalidated.
+/// tags, with no entity tag: all four tags unvalidated, rack pool development_only under (site, rack); rack and
+/// power_domain unset missing `["rack"]`, rack pool excluded with a null key; only power_domain unset still
+/// unvalidated and development_only; site unset missing `["site"]` and excluded. `ha_claim` is null throughout.
 #[test]
 fn the_node_topology_is_self_only_and_needs_node_admin() {
     use nv_stx_mgmt_api::health::get_request;
@@ -2199,15 +2209,27 @@ fn the_node_topology_is_self_only_and_needs_node_admin() {
     let ctl = |target: &str, t: Option<&str>| {
         get_request(target, "node:7443", t, "nv-stxctl/test").unwrap()
     };
-    let expect = |own: &str, rack: Option<&str>, power: Option<&str>, status: serde_json::Value| {
+    let dev_pool = serde_json::json!({
+        "key": {"site": "melbourne-dc1", "rack": "rack-07"},
+        "state": "development_only",
+        "ha_claim": null
+    });
+    let excluded = serde_json::json!({"key": null, "state": "excluded", "ha_claim": null});
+    let expect = |own: &str,
+                  site: Option<&str>,
+                  rack: Option<&str>,
+                  power: Option<&str>,
+                  status: serde_json::Value,
+                  pool: &serde_json::Value| {
         serde_json::json!({
             "node_id": own,
             "authority_scope": "node",
             "instance_label": "bf-instance-017",
             "deployment_profile": "bluefield",
-            "tags": {"site": "melbourne-dc1", "rack": rack, "server": "storage-server-012", "power_domain": power},
+            "tags": {"site": site, "rack": rack, "server": "storage-server-012", "power_domain": power},
             "tag_status": status,
-            "tag_source": "node_config"
+            "tag_source": "node_config",
+            "rack_pool": pool
         })
     };
     let h = open(&d.0, 46, Some(topology_source(true, true, true, true)));
@@ -2256,26 +2278,41 @@ fn the_node_topology_is_self_only_and_needs_node_admin() {
         json(&body),
         expect(
             &own,
+            Some("melbourne-dc1"),
             Some("rack-07"),
             Some("feed-a-b"),
-            serde_json::json!({"state": "unvalidated"})
+            serde_json::json!({"state": "unvalidated"}),
+            &dev_pool
         )
     );
 
-    // ALLOW (b): rack and power_domain unset: missing ["rack"], power_domain null
-    // ALLOW (c): only power_domain unset: still unvalidated (§3.6 step 1 is site, rack and server)
-    for (n, src, rack, status_json) in [
+    // ALLOW (b): rack and power_domain unset: missing ["rack"], power_domain null, rack pool excluded
+    // ALLOW (c): only power_domain unset: still unvalidated (§3.6 step 1 is site, rack and server), development_only
+    // ALLOW (d): site and power_domain unset: missing ["site"], rack pool excluded
+    for (n, src, site, rack, status_json, pool) in [
         (
             48,
             topology_source(true, false, true, false),
+            Some("melbourne-dc1"),
             None,
             serde_json::json!({"state": "missing", "fields": ["rack"]}),
+            &excluded,
         ),
         (
             49,
             topology_source(true, true, true, false),
+            Some("melbourne-dc1"),
             Some("rack-07"),
             serde_json::json!({"state": "unvalidated"}),
+            &dev_pool,
+        ),
+        (
+            50,
+            topology_source(false, true, true, false),
+            None,
+            Some("rack-07"),
+            serde_json::json!({"state": "missing", "fields": ["site"]}),
+            &excluded,
         ),
     ] {
         let dir = tmp(&format!("topology-{n}"));
@@ -2285,7 +2322,10 @@ fn the_node_topology_is_self_only_and_needs_node_admin() {
         let own_n = node(n).to_text();
         let (status, _, body) = ask(&hn, ctl(&topology_path(&own_n), Some(&tn)).as_bytes());
         assert_eq!(status, 200, "{body}");
-        assert_eq!(json(&body), expect(&own_n, rack, None, status_json));
+        assert_eq!(
+            json(&body),
+            expect(&own_n, site, rack, None, status_json, pool)
+        );
     }
 
     // DENY: a host with no node configuration answers 503, never invented tags
@@ -2344,8 +2384,27 @@ fn the_topology_words_and_field_order_are_pinned() {
         v["tag_status"],
         serde_json::json!({"state": "missing", "fields": ["server"]})
     );
+    // an empty site or rack tag is excluded, never development_only; the key keeps the tags' exact case
+    let mut empty = topology_source(true, true, true, true);
+    empty.tags.rack = Some(String::new());
+    assert_eq!(
+        view(empty)["rack_pool"],
+        serde_json::json!({"key": null, "state": "excluded", "ha_claim": null})
+    );
+    let mut mixed = topology_source(true, true, true, true);
+    mixed.tags.site = Some("Site-A".to_owned());
+    mixed.tags.rack = Some("Rack-01".to_owned());
+    assert_eq!(
+        view(mixed)["rack_pool"],
+        serde_json::json!({"key": {"site": "Site-A", "rack": "Rack-01"}, "state": "development_only", "ha_claim": null})
+    );
+    assert_eq!(none["rack_pool"]["state"], "excluded");
     // the reserved words are never emitted
-    for word in RESERVED_STATE_WORDS.iter().chain(&RESERVED_SOURCE_WORDS) {
+    for word in RESERVED_STATE_WORDS
+        .iter()
+        .chain(&RESERVED_SOURCE_WORDS)
+        .chain(&[nv_stx_mgmt_api::topology::RACK_POOL_PRODUCTION])
+    {
         assert!(!v.to_string().contains(&format!("\"{word}\"")), "{word}");
         assert!(!none.to_string().contains(&format!("\"{word}\"")), "{word}");
     }
@@ -2355,7 +2414,9 @@ fn the_topology_words_and_field_order_are_pinned() {
 /// top, `tags` (every tag present, null when unset) and `tag_status` (`fields` only when tags are missing).
 #[test]
 fn the_topology_view_emits_exactly_its_members() {
-    use nv_stx_mgmt_api::topology::{MEMBERS, TAG_STATUS_MEMBERS, TAGS_MEMBERS};
+    use nv_stx_mgmt_api::topology::{
+        MEMBERS, RACK_KEY_MEMBERS, RACK_POOL_MEMBERS, TAG_STATUS_MEMBERS, TAGS_MEMBERS,
+    };
     let view = |s| serde_json::to_value(super::topology_view("nd_x".to_owned(), &s)).unwrap();
     for (src, status_members) in [
         (
@@ -2378,6 +2439,12 @@ fn the_topology_view_emits_exactly_its_members() {
         assert_eq!(got, want, "exactly the tags members: {v}");
         let (got, want) = member_sets(&v["tag_status"], status_members);
         assert_eq!(got, want, "exactly the tag_status members: {v}");
+        let (got, want) = member_sets(&v["rack_pool"], &RACK_POOL_MEMBERS);
+        assert_eq!(got, want, "exactly the rack_pool members: {v}");
+        if !v["rack_pool"]["key"].is_null() {
+            let (got, want) = member_sets(&v["rack_pool"]["key"], &RACK_KEY_MEMBERS);
+            assert_eq!(got, want, "exactly the rack_pool.key members: {v}");
+        }
     }
 }
 
@@ -4272,7 +4339,13 @@ fn s4_17_role_feed_advisories_show_in_readiness_and_never_decide_it() {
             Store::open_settled(&d.0.join(format!("h{i}")), *node(30).as_bytes()).unwrap(),
         ));
         let named2 = named.clone();
-        let ds = DataStack::with_advisories(Arc::new(move || up), Arc::new(move || named2.clone()));
+        let ds = DataStack::with_status(
+            Arc::new(move || up),
+            Arc::new(move || crate::mgmt::data_stack::RoleStatus {
+                advisories: named2.clone(),
+                reasons: Vec::new(),
+            }),
+        );
         ds.sample();
         let h = Arc::new(
             ClaimHost::open(j, node(30), 1_762_400_000_000)
@@ -4298,6 +4371,88 @@ fn s4_17_role_feed_advisories_show_in_readiness_and_never_decide_it() {
             "{body}"
         );
         assert_eq!(r.data.advisories, named, "{body}");
+    }
+}
+
+/// The `pools_not_open` fold at the route: storage's `STATUS=` `data=` token, read through the data-stack sample's real
+/// parser (`role_status` over a fake `systemctl show`), decides `GET /v1/readiness` `data`.
+/// - DENY: units up, storage `data=not_ready (pools_not_open)` (alone, or with `engine_stage_no_worker`): `data` is
+///   exactly `{"ready":false,"state":"not_ready","reasons":["pools_not_open"]}`.
+/// - ALLOW: storage `data=ready`: `data` ready with no reason.
+/// - NO LEAK: a line with no `data=` token or garbage: ready as the units say, and the body never names
+///   `pools_not_open`.
+#[test]
+fn storage_pools_not_open_makes_readiness_data_not_ready_with_that_reason() {
+    use crate::mgmt::data_stack::{DataStack, role_status};
+    use std::io;
+
+    /// storage and lb active, storage's `StatusText` as given
+    struct Show(&'static str);
+    impl crate::footprint::FootprintSources for Show {
+        fn read_file(&self, _: &Path) -> io::Result<String> {
+            Err(io::Error::other("not a source here"))
+        }
+        fn systemctl_show(&self, unit: &str, props: &[&str]) -> io::Result<String> {
+            assert_eq!(props, ["ActiveState", "StatusText"]);
+            let text = if unit == "nv-stx-storage.service" {
+                self.0
+            } else {
+                "serving"
+            };
+            Ok(format!("ActiveState=active\nStatusText={text}\n"))
+        }
+        fn dir_apparent_size(&self, _: &Path) -> Result<u64, &'static str> {
+            Err("missing")
+        }
+        fn monotonic_ms(&self) -> Option<u64> {
+            None
+        }
+        fn wall_unix_millis(&self) -> Option<u64> {
+            None
+        }
+        fn path_exists(&self, _: &Path) -> bool {
+            false
+        }
+    }
+
+    let deny =
+        serde_json::json!({"ready": false, "state": "not_ready", "reasons": ["pools_not_open"]});
+    let allow = serde_json::json!({"ready": true, "state": "ready", "reasons": []});
+    let d = tmp("ready-pools");
+    for (i, (status, want)) in [
+        ("serving; mode=production epoch=1; data=not_ready (pools_not_open)", &deny),
+        (
+            "serving; mode=production epoch=1; data=not_ready (pools_not_open,engine_stage_no_worker)",
+            &deny,
+        ),
+        ("serving; mode=production epoch=1; data=ready", &allow),
+        ("serving; mode=production epoch=1", &allow),
+        ("\u{1}garbage(pools_not_open", &allow),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            Store::open_settled(&d.0.join(format!("h{i}")), *node(31).as_bytes()).unwrap(),
+        ));
+        // the units themselves are up: only the storage line can make the stack not ready
+        let ds = DataStack::with_status(Arc::new(|| true), Arc::new(move || role_status(&Show(status))));
+        ds.sample();
+        let h = Arc::new(
+            ClaimHost::open(j, node(31), 1_762_400_000_000)
+                .unwrap()
+                .0
+                .with_data_stack(Some(ds)),
+        );
+        claim(&h, "admin");
+        let bearer = format!("Bearer {}", login(&h, "admin"));
+        let (code, _, body) = ask(&h, &with_auth("GET", READINESS_PATH, Some(&bearer)));
+        assert_eq!(code, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(&v["data"], want, "{status}: {body}");
+        if want == &allow {
+            assert!(!body.contains("pools_not_open"), "{status}: {body}");
+        }
     }
 }
 

@@ -78,13 +78,20 @@ fn hmac_key(f: &Fx) -> aws_lc_rs::hmac::Key {
     aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA384, &hex(f.meta("key").unwrap()))
 }
 
-/// CT-PF-01: the raw domain's v1 fixture decodes and re-encodes byte for byte, with no auth part.
+/// CT-PF-01: the raw domain's v1 fixtures decode and re-encode byte for byte, with no auth part; one of them carries a
+/// zero group digest (R-F, operator q44; XO ruling of 17 November 2026, option (d): a raw stripe of several has none).
 #[test]
 fn a_v1_descriptor_decodes_without_a_tag_and_re_encodes_byte_for_byte() {
-    for f in load("v1", 1) {
+    for f in load("v1", 2) {
         assert_eq!(f.meta("expect"), Some("ok"));
         let (d, auth) = decode_stripe_descriptor_authenticated(&f.bytes).unwrap();
         assert!(auth.is_none(), "{}", f.name);
+        assert_eq!(
+            d.group_sha256 == [0u8; 32],
+            f.name.contains("no-group"),
+            "{}",
+            f.name
+        );
         assert_eq!(decode_stripe_descriptor(&f.bytes).unwrap(), d);
         assert_eq!(encode_stripe_descriptor(&d).unwrap(), f.bytes, "{}", f.name);
     }

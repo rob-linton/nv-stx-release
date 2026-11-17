@@ -8,7 +8,8 @@
 //! - `api get <path>` (S6-R5): a `GET` of one `/v1/` path, for example `/v1/openapi.json`, checked by `api_path`;
 //! - `api call <operation> [<param>...] [--file <body.json>] [--if-match <generation>] [--idempotency-key <key>]` (S2.14,
 //!   WP-D1-14 generated verbs, [`call`]): one call of any network route of the compiled registry, named by the
-//!   OPERATION `api matrix` prints; method, path, body, `If-Match` and key rules are the registry row's;
+//!   OPERATION `api matrix` prints; method, path, body, `If-Match` and key rules are the registry row's, and so is the
+//!   authority: a cluster-authority row is called at `--authority cluster` (S4.21), a node row at node authority;
 //! - `api matrix` (S0.7 WP-M0-07 task 7): the node's action/role matrix, read from `GET /v1/openapi.json`: one row per
 //!   operation with OPERATION, METHOD, PATH, ACTION (`x-nv-stx-action`) and ROLES (`x-nv-stx-roles`, `-` for none);
 //! - `node footprint` (EX-D0-11): the node's core footprint report, `GET /v1/system/footprint`;
@@ -28,6 +29,8 @@
 //!   hold of it, `GET /v1/system/nodes/{node_id}/reservations`, the ID taken from readiness when absent;
 //! - `node inventory show [--node <node_id>]` (G2-R1): the node's inventory report,
 //!   `GET /v1/system/nodes/{node_id}/inventory`, the ID taken from readiness when absent;
+//! - `node accelerators show [--node <node_id>]` (S4.13 slice 1): the node's accelerator capability facts,
+//!   `GET /v1/system/nodes/{node_id}/accelerators`, the ID taken from readiness when absent;
 //! - `node storage-discoveries show [--node <node_id>]` (S1.6 task 5): what storage's read-only discovery pass found,
 //!   `GET /v1/system/nodes/{node_id}/storage-discoveries`, the ID taken from readiness when absent;
 //! - `platform baseline show [--node <node_id>]` (S1.6 task 5; SEAM-26 §3.10): the admitted preset's platform
@@ -245,7 +248,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      readiness show\n          \
      api get <path>\n          \
      api matrix\n          \
-     api call <operation> [<param>...] [--file <body.json>] [--if-match <generation>] [--idempotency-key <key>]\n          \
+     api call <operation> [<param>...] [--file <body.json>] [--if-match <generation>] [--idempotency-key <key>]   (at the row's authority: a cluster row with --authority cluster)\n          \
      node footprint\n          \
      node show [<node_id>]\n          \
      node roles [<node_id>]\n          \
@@ -256,6 +259,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      node resource-policy get [--node <node_id>]\n          \
      node reservations show [--node <node_id>]\n          \
      node inventory show [--node <node_id>]\n          \
+     node accelerators show [--node <node_id>]\n          \
      node storage-discoveries show [--node <node_id>]\n          \
      platform baseline show [--node <node_id>]   (the admitted preset's platform baseline)\n          \
      system health show\n          \
@@ -319,7 +323,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console grants show <eg_id>   (--authority console)\n          \
      login --username <name> --password-file <path> | --password-ssm <parameter> | --password-prompt   (one source: a 0600 file you own, the profile's ssm_helper on the operator host, or a terminal prompt with echo off only when asked for; no --password; node, console or cluster authority)\n          \
      login --subject <subject> --key-file <path>   (ref-keypair: a 0600 file you own holding a PEM PKCS#8 Ed25519 key; node authority)\n          \
-     logout   (node or console authority)\n          \
+     logout   (node, console or cluster authority)\n          \
      profile list\n          \
      profile show [<name>]\n          \
      schema   (every command, its arguments, transport and operations as one JSON document; no endpoint)";
@@ -364,6 +368,8 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("node reservations show", "system.nodes.reservations.get"),
     ("node inventory show", "discovery.readiness.get"),
     ("node inventory show", "system.nodes.inventory.get"),
+    ("node accelerators show", "discovery.readiness.get"),
+    ("node accelerators show", "system.nodes.accelerators.get"),
     ("node storage-discoveries show", "discovery.readiness.get"),
     (
         "node storage-discoveries show",
@@ -612,6 +618,9 @@ pub(crate) enum Command {
     /// `node inventory show [--node <node_id>]` (G2-R1): `GET /v1/system/nodes/{node_id}/inventory`; `None` reads the
     /// ID from readiness. The table is [`inventory_table`]'s key/value rows.
     NodeInventory(Option<String>),
+    /// `node accelerators show [--node <node_id>]` (S4.13 slice 1): `GET /v1/system/nodes/{node_id}/accelerators`;
+    /// `None` reads the ID from readiness. The table is [`accelerators_table`]'s key/value rows.
+    NodeAccelerators(Option<String>),
     /// `node storage-discoveries show [--node <node_id>]` (S1.6 task 5):
     /// `GET /v1/system/nodes/{node_id}/storage-discoveries`; `None` reads the ID from readiness. The table is
     /// [`storage_discoveries_table`]'s rows.
@@ -816,6 +825,7 @@ impl Command {
             Command::NodeResourcePolicy(None) => Some(Command::NodeResourcePolicy(Some(id))),
             Command::NodeReservations(None) => Some(Command::NodeReservations(Some(id))),
             Command::NodeInventory(None) => Some(Command::NodeInventory(Some(id))),
+            Command::NodeAccelerators(None) => Some(Command::NodeAccelerators(Some(id))),
             Command::NodeStorageDiscoveries(None) => {
                 Some(Command::NodeStorageDiscoveries(Some(id)))
             }
@@ -974,8 +984,10 @@ pub(crate) fn ownership_table(body: &[u8]) -> Option<String> {
 }
 
 /// The `node topology show` table (SEAM-11 §3.6 view v1): key/value rows NODE, INSTANCE-LABEL, PROFILE, SITE, RACK,
-/// SERVER, POWER-DOMAIN (`-` for a null tag), TAG-STATUS (the state, then `: ` and the unset fields when it lists any)
-/// and SOURCE; `None` when the body is not the view, and the raw body is printed instead.
+/// SERVER, POWER-DOMAIN (`-` for a null tag), TAG-STATUS (the state, then `: ` and the unset fields when it lists any),
+/// SOURCE, RACK-POOL (`<site>/<rack>`, `-` for a null key) and RACK-POOL-STATE (the state word); both rack-pool rows
+/// are `-` for an older agent's body without `rack_pool`. `None` when the body is not the view, and the raw body is
+/// printed instead.
 pub(crate) fn topology_table(body: &[u8]) -> Option<String> {
     let v: NodeTopologyView = serde_json::from_slice(body).ok()?;
     let tag = |t: &Option<String>| t.clone().unwrap_or_else(|| "-".to_owned());
@@ -993,6 +1005,19 @@ pub(crate) fn topology_table(body: &[u8]) -> Option<String> {
         ("POWER-DOMAIN", tag(&v.tags.power_domain)),
         ("TAG-STATUS", status),
         ("SOURCE", v.tag_source.clone()),
+        (
+            "RACK-POOL",
+            v.rack_pool
+                .as_ref()
+                .and_then(|p| p.key.as_ref())
+                .map_or_else(|| "-".to_owned(), |k| format!("{}/{}", k.site, k.rack)),
+        ),
+        (
+            "RACK-POOL-STATE",
+            v.rack_pool
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), |p| p.state.clone()),
+        ),
     ];
     let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
     let mut s = String::new();
@@ -1091,6 +1116,41 @@ pub(crate) fn resource_policy_table(body: &[u8]) -> Option<String> {
         s.push('\n');
     }
     Some(s)
+}
+
+/// The `node accelerators show` table (S4.13 slice 1, view v1): key/value rows NODE, STATE, ENGINES (one
+/// `device/kind observed effective` per engine, comma-joined, or `absent`; never 0) and COUNTERS; a control character
+/// is shown as `?`. `None` when the body is not the view, and the raw body is printed instead.
+pub(crate) fn accelerators_table(body: &[u8]) -> Option<String> {
+    use nv_stx_mgmt_api::accelerators::{AcceleratorState, Engines, NodeAccelerators};
+    let v: NodeAccelerators = serde_json::from_slice(body).ok()?;
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect()
+    };
+    let engines = match &v.engines {
+        Engines::Absent(_) => "absent".to_owned(),
+        Engines::Observed(rows) if rows.is_empty() => "none".to_owned(),
+        Engines::Observed(rows) => rows
+            .iter()
+            .map(|e| {
+                clean(&format!(
+                    "{}/{} {} {}",
+                    e.device, e.kind, e.observed, e.effective
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    let state = match v.state {
+        AcceleratorState::Observed => "observed",
+        AcceleratorState::Absent => "absent",
+    };
+    Some(format!(
+        "NODE      {}\nSTATE     {state}\nENGINES   {engines}\nCOUNTERS  absent\n",
+        clean(&v.node_id)
+    ))
 }
 
 /// The `node inventory show` table (owner ruling G2-R2, view v1): key/value rows NODE, SCHEMA, REPORT-SEQ, AGENT-BUILD,
@@ -1639,6 +1699,9 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         }
         Command::NodeReservations(Some(id)) => Some(reservations_path(id)),
         Command::NodeInventory(Some(id)) => Some(nv_stx_mgmt_api::inventory::inventory_path(id)),
+        Command::NodeAccelerators(Some(id)) => {
+            Some(nv_stx_mgmt_api::accelerators::accelerators_path(id))
+        }
         Command::NodeStorageDiscoveries(Some(id)) => {
             Some(nv_stx_mgmt_api::storage_discoveries::storage_discoveries_path(id))
         }
@@ -1703,6 +1766,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::NodeResourcePolicy(None)
         | Command::NodeReservations(None)
         | Command::NodeInventory(None)
+        | Command::NodeAccelerators(None)
         | Command::NodeStorageDiscoveries(None)
         | Command::PlatformBaseline(None)
         | Command::SupportBundleCreate { .. }
@@ -2467,6 +2531,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["node", "inventory", "show"], None) => {
             Command::NodeInventory(node_flag.map(node_id).transpose()?)
         }
+        (["node", "accelerators", "show"], None) => {
+            Command::NodeAccelerators(node_flag.map(node_id).transpose()?)
+        }
         (["node", "storage-discoveries", "show"], None) => {
             Command::NodeStorageDiscoveries(node_flag.map(node_id).transpose()?)
         }
@@ -2872,6 +2939,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `node reservations show [--node <node_id>]`, `node inventory show [--node <node_id>]`, \
+                 `node accelerators show [--node <node_id>]`, \
                  `node storage-discoveries show [--node <node_id>]`, `platform baseline show [--node <node_id>]`, \
                  `system health show`, `system diagnostics show`, `system support-bundle create [--output-file <path>]`, `system audit list [--page-size <n>] [--cursor <cursor>]`, \
                  `system logs list [--page-size <n>] [--cursor <cursor>] [--min-level <level>]`, \
@@ -2985,6 +3053,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 | Command::NodeResourcePolicy(_)
                 | Command::NodeReservations(_)
                 | Command::NodeInventory(_)
+                | Command::NodeAccelerators(_)
                 | Command::NodeStorageDiscoveries(_)
                 | Command::PlatformBaseline(_)
         )
@@ -2992,7 +3061,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         return Err(
             "--node belongs to `node ownership list`, `node topology show`, \
                     `node resource-policy get`, `node reservations show`, `node inventory show`, \
-                    `node storage-discoveries show` and `platform baseline show` only"
+                    `node accelerators show`, `node storage-discoveries show` and `platform baseline show` only"
                 .to_owned(),
         );
     }
@@ -3921,6 +3990,7 @@ pub(crate) fn run_paced(
         | Command::NodeResourcePolicy(None)
         | Command::NodeReservations(None)
         | Command::NodeInventory(None)
+        | Command::NodeAccelerators(None)
         | Command::NodeStorageDiscoveries(None)
         | Command::PlatformBaseline(None) => {
             match readiness_node(r, pin, &host, token.as_deref(), out, err) {
@@ -4483,6 +4553,7 @@ pub(crate) fn run_paced(
                     Command::SystemAuditList { .. } => audit_table(&body),
                     Command::NodeReservations(_) => reservations_table(&body),
                     Command::NodeInventory(_) => inventory_table(&body),
+                    Command::NodeAccelerators(_) => accelerators_table(&body),
                     Command::NodeStorageDiscoveries(_) => storage_discoveries_table(&body),
                     Command::PlatformBaseline(_) => platform_baseline_table(&body),
                     Command::SystemDiagnosticsShow => diagnostics_table(&body),

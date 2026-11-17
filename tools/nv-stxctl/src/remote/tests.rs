@@ -938,6 +938,15 @@ fn cli_calls_resolve_to_their_operations() {
             "node inventory show",
             get(Command::NodeInventory(Some(ND.to_owned()))),
         ),
+        // S4.13 slice 1: node accelerators show without --node reads readiness first, then the item
+        (
+            "node accelerators show",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "node accelerators show",
+            get(Command::NodeAccelerators(Some(ND.to_owned()))),
+        ),
         // S1.6 task 5: node storage-discoveries show without --node reads readiness first, then the item
         (
             "node storage-discoveries show",
@@ -3576,9 +3585,10 @@ fn the_ownership_verb_parses_and_renders_its_table() {
     assert_eq!(ownership_table(br#"{"x":1}"#), None);
 }
 
-/// A topology view v1 body with all four tags: unvalidated.
-const TOPO_FULL: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","instance_label":"bf3-lab-01","deployment_profile":"bluefield","tags":{"site":"syd1","rack":"r07","server":"fsp01","power_domain":"pdu-a"},"tag_status":{"state":"unvalidated"},"tag_source":"node_config"}"#;
-/// A topology view v1 body with rack, server and power_domain unset: missing rack and server.
+/// A topology view v1 body with all four tags: unvalidated, rack pool development_only under syd1/r07.
+const TOPO_FULL: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","instance_label":"bf3-lab-01","deployment_profile":"bluefield","tags":{"site":"syd1","rack":"r07","server":"fsp01","power_domain":"pdu-a"},"tag_status":{"state":"unvalidated"},"tag_source":"node_config","rack_pool":{"key":{"site":"syd1","rack":"r07"},"state":"development_only","ha_claim":null}}"#;
+/// A topology view v1 body with rack, server and power_domain unset: missing rack and server. An older agent's body,
+/// without `rack_pool`.
 const TOPO_MISSING: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","instance_label":"bf3-lab-01","deployment_profile":"generic-host","tags":{"site":"syd1","rack":null,"server":null,"power_domain":null},"tag_status":{"state":"missing","fields":["rack","server"]},"tag_source":"node_config"}"#;
 
 /// The key/value rows of a topology table, split at the first run of blanks.
@@ -3644,6 +3654,8 @@ fn the_topology_verb_parses_and_renders_its_table() {
             row("POWER-DOMAIN", "pdu-a"),
             row("TAG-STATUS", "unvalidated"),
             row("SOURCE", "node_config"),
+            row("RACK-POOL", "syd1/r07"),
+            row("RACK-POOL-STATE", "development_only"),
         ]
     );
     // the values line up in one column
@@ -3667,8 +3679,30 @@ fn the_topology_verb_parses_and_renders_its_table() {
             row("POWER-DOMAIN", "-"),
             row("TAG-STATUS", "missing: rack, server"),
             row("SOURCE", "node_config"),
+            row("RACK-POOL", "-"),
+            row("RACK-POOL-STATE", "-"),
         ]
     );
+    // the same body from a current agent: an excluded pool, null key
+    let excluded = TOPO_MISSING.replacen(
+        r#""tag_source":"node_config"}"#,
+        r#""tag_source":"node_config","rack_pool":{"key":null,"state":"excluded","ha_claim":null}}"#,
+        1,
+    );
+    assert_ne!(excluded, TOPO_MISSING);
+    let rows = topo_rows(&topology_table(excluded.as_bytes()).unwrap());
+    assert_eq!(
+        rows[9..],
+        [row("RACK-POOL", "-"), row("RACK-POOL-STATE", "excluded")]
+    );
+    // mixed-case tags print exactly as the agent sent them
+    let mixed = TOPO_FULL.replacen(
+        r#""key":{"site":"syd1","rack":"r07"}"#,
+        r#""key":{"site":"Site-A","rack":"Rack-01"}"#,
+        1,
+    );
+    let rows = topo_rows(&topology_table(mixed.as_bytes()).unwrap());
+    assert_eq!(rows[9], row("RACK-POOL", "Site-A/Rack-01"));
     // a body that is not the view is not a table (the raw body prints)
     assert_eq!(topology_table(br#"{"x":1}"#), None);
     assert_eq!(topology_table(b"not json"), None);
@@ -8208,7 +8242,7 @@ fn the_observability_apply_and_show_verbs() {
 /// S2.14 (WP-D1-14 generated verbs): `api call <operation> [<param>...]` reaches one registry row with that row's
 /// method, path, body, `If-Match` and key rules, and the node decides who may call it.
 /// - Parse DENY (usage, nothing sent): an operation the registry lacks; a `LocalOnly` row and a `Recovery` row (never on
-///   the network endpoint); the `auth.*` rows (a session token is never printed); a wrong parameter count; a parameter
+///   the network endpoint); a cluster-only row at node authority (S4.21, the profile grammar's); the `auth.*` rows (a session token is never printed); a wrong parameter count; a parameter
 ///   that could leave its segment; `--file` on a bodiless row; a `Json` row without `--file`; `--if-match` missing where
 ///   required or given where not; `--idempotency-key` on a row that reads none; a `Chunk` row.
 /// - Run ALLOW: a node administrator's GET of `system.nodes.get <id>` sends `GET /v1/system/nodes/<id>` with the session
@@ -8252,14 +8286,6 @@ fn s214_api_call_reaches_one_registry_row_and_the_node_decides() {
         &["no.such.operation"][..],
         &["local.node.claim"],
         &["recovery.get"],
-        &[
-            "namespaces.security_profile.update",
-            "ns_1",
-            "--file",
-            "/p.json",
-            "--if-match",
-            "1",
-        ],
         &["auth.sessions.create", "--file", "/l.json"],
         &["auth.sessions.delete_current"],
         &["system.nodes.get"],
@@ -8287,6 +8313,28 @@ fn s214_api_call_reaches_one_registry_row_and_the_node_decides() {
     ] {
         assert!(call(bad).is_err(), "{bad:?}");
     }
+    // DENY (usage, S4.21): a cluster-only row at node authority; the authority is the profile grammar's, so the
+    // refusal is `crate::profile::parse`'s (`remote::racks::tests` has the cluster-authority pairs)
+    let e = crate::profile::parse(
+        &[
+            &g[..],
+            &[
+                "api",
+                "call",
+                "namespaces.security_profile.update",
+                "ns_1",
+                "--file",
+                "/p.json",
+                "--if-match",
+                "1",
+            ],
+        ]
+        .concat(),
+        &|_: &str| None,
+    )
+    .err()
+    .unwrap();
+    assert!(e.contains("is a cluster-authority route"), "{e}");
 
     let d = tmp("apicall");
     std::fs::create_dir_all(&d).unwrap();
@@ -8362,4 +8410,53 @@ fn s214_api_call_reaches_one_registry_row_and_the_node_decides() {
     );
     assert!(err.contains("0600"), "{err}");
     let _ = std::fs::remove_dir_all(d);
+}
+
+/// `node accelerators show [--node <node_id>]` (S4.13 slice 1). ALLOW: it parses with and without `--node`, targets
+/// the item route, and renders the absent view as words only (never 0) and an observed view one engine per entry.
+/// DENY: a bad `--node`, a positional ID or another verb's option is a usage error; a body that is not the view gives
+/// no table.
+#[test]
+fn s413_the_accelerators_verb_parses_and_renders() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["node", "accelerators", "show"]),
+        Ok(Command::NodeAccelerators(None))
+    );
+    assert_eq!(
+        parse(&["node", "accelerators", "show", "--node", ND]),
+        Ok(Command::NodeAccelerators(Some(ND.to_owned())))
+    );
+    for bad in [
+        &["node", "accelerators", "show", "--node", "x"][..],
+        &["node", "accelerators", "show", ND],
+        &["node", "accelerators", "show", "--page-size", "1"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("node accelerators show [--node <node_id>]"));
+    assert_eq!(
+        get_target(&Command::NodeAccelerators(Some(ND.to_owned()))),
+        Some(format!("/v1/system/nodes/{ND}/accelerators"))
+    );
+    assert_eq!(get_target(&Command::NodeAccelerators(None)), None);
+    let absent = format!(
+        r#"{{"schema":"nv-stx.mgmt.node-accelerators/1","node_id":"{ND}","state":"absent","engines":"absent","counters":"absent","report":null}}"#
+    );
+    let t = accelerators_table(absent.as_bytes()).unwrap();
+    assert_eq!(
+        t,
+        format!("NODE      {ND}\nSTATE     absent\nENGINES   absent\nCOUNTERS  absent\n")
+    );
+    assert!(!t.contains('0') || t.matches('0').count() == ND.matches('0').count());
+    let observed = format!(
+        r#"{{"schema":"nv-stx.mgmt.node-accelerators/1","node_id":"{ND}","state":"observed","engines":[{{"device":"mlx5_0","kind":"doca_dma","observed":"absent","effective":"unsupported"}}],"counters":"absent","report":{{}}}}"#
+    );
+    let t = accelerators_table(observed.as_bytes()).unwrap();
+    assert!(
+        t.contains("STATE     observed\nENGINES   mlx5_0/doca_dma absent unsupported\n"),
+        "{t}"
+    );
+    assert!(accelerators_table(b"{\"state\":0}").is_none());
 }

@@ -924,8 +924,8 @@
       "NodeTopology": {
         "type": "object",
         "additionalProperties": false,
-        "description": "GET /v1/system/nodes/{node_id}/topology (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): nv-stx-mgmt-api `topology::NodeTopologyView`. instance_label is node.toml's instance_id, the card's label, never a SEAM-02 InstanceId; every tag is present, null when unset (power_domain is node.toml's power-domain); tag_status is missing with the unset site, rack and server in that order, else unvalidated (valid and conflicting are reserved); tag_source is node_config (operator_edit, operator_inventory, enrollment and fleet_advice are reserved); no ETag",
-        "required": ["node_id", "authority_scope", "instance_label", "deployment_profile", "tags", "tag_status", "tag_source"],
+        "description": "GET /v1/system/nodes/{node_id}/topology (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): nv-stx-mgmt-api `topology::NodeTopologyView`. instance_label is node.toml's instance_id, the card's label, never a SEAM-02 InstanceId; every tag is present, null when unset (power_domain is node.toml's power-domain); tag_status is missing with the unset site, rack and server in that order, else unvalidated (valid and conflicting are reserved); tag_source is node_config (operator_edit, operator_inventory, enrollment and fleet_advice are reserved); rack_pool (SEAM-11 §3.16, additive; an older agent's body lacks it) is the node's rack pool from its site and rack tags taken byte for byte: excluded with a null key when either is unset or empty, else development_only keyed by (site, rack), never a production pool (production is reserved); ha_claim is always null (no HA claim); no ETag",
+        "required": ["node_id", "authority_scope", "instance_label", "deployment_profile", "tags", "tag_status", "tag_source", "rack_pool"],
         "properties": {
           "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
           "authority_scope": { "type": "string", "enum": ["node"] },
@@ -955,7 +955,30 @@
               }
             }
           },
-          "tag_source": { "type": "string", "enum": ["node_config"] }
+          "tag_source": { "type": "string", "enum": ["node_config"] },
+          "rack_pool": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "state", "ha_claim"],
+            "properties": {
+              "key": {
+                "oneOf": [
+                  { "type": "null" },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["site", "rack"],
+                    "properties": {
+                      "site": { "type": "string", "minLength": 1 },
+                      "rack": { "type": "string", "minLength": 1 }
+                    }
+                  }
+                ]
+              },
+              "state": { "type": "string", "enum": ["excluded", "development_only"] },
+              "ha_claim": { "type": "null" }
+            }
+          }
         }
       },
       "NodeResourcePolicy": {
@@ -1215,6 +1238,36 @@
               "wall_clock_advisory": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" }
             }
           }
+        }
+      },
+      "NodeAccelerators": {
+        "type": "object",
+        "description": "GET /v1/system/nodes/{node_id}/accelerators (SEAM-17 §3.12 node routes, self only; §3.20 node /accelerators; S4.13 slice 1, owner rulings R32 and R32a; view v1): nv-stx-mgmt-api `accelerators::NodeAccelerators`. state observed: report is the SEAM-10 §3.12 capability report (schemas/ffi/capability-report.v1.schema.json) storage holds from CP-015's activation, checked by the agent, and engines one row per engine it names. state absent: engines and counters are the word absent and report is null; an engine or counter is never shown as 0 when not observed. counters are absent in this slice. Display only. A response view: clients ignore members they do not know",
+        "required": ["schema", "node_id", "state", "engines", "counters", "report"],
+        "properties": {
+          "schema": { "type": "string", "enum": ["nv-stx.mgmt.node-accelerators/1"] },
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["observed", "absent"] },
+          "engines": {
+            "oneOf": [
+              { "type": "string", "enum": ["absent"] },
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["device", "kind", "observed", "effective"],
+                  "properties": {
+                    "device": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "observed": { "type": "string" },
+                    "effective": { "type": "string" }
+                  }
+                }
+              }
+            ]
+          },
+          "counters": { "type": "string", "enum": ["absent"] },
+          "report": { "type": ["object", "null"] }
         }
       },
       "NodeInventory": {
@@ -2450,6 +2503,68 @@
           }
         }
       },
+      "MembershipView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The cluster's storage membership (S6.23 M9-2, API-B18; SEAM-11 S/membership): the ClusterMembership record's cluster epoch, protocol floor and members, each with its state and instance generation (\"0\" while declared). With no record yet: cluster_epoch \"0\", protocol_floor 0, no members, etag \"r0\". Decimals are strings",
+        "required": ["cluster_epoch", "protocol_floor", "members", "etag"],
+        "properties": {
+          "cluster_epoch": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "protocol_floor": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+          "members": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["node_id", "state", "instance_generation"],
+              "properties": {
+                "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+                "state": {
+                  "type": "string",
+                  "enum": ["declared_seeded", "declared_api", "joining", "active", "draining", "drained", "fenced", "removed"]
+                },
+                "instance_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+              }
+            }
+          },
+          "etag": { "type": "string" }
+        }
+      },
+      "MembershipDeclareRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The declare's body (S6.23 M9-2): the empty object; the node is the path's",
+        "properties": {}
+      },
+      "MembershipDrainRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The drain's body (S6.23 M9-2b): exactly the empty object; the node is the path's",
+        "properties": {}
+      },
+      "MembershipMemberChanged": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A committed (or replayed) drain or remove (S6.23 M9-2b, API-B18): the node, the state the operation names (draining for a drain, removed for a remove) and the record's ETag after it (unchanged for a no-op). Only what a replay can answer byte for byte: no cluster epoch (GET reads the record)",
+        "required": ["node_id", "state", "etag"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["draining", "removed"] },
+          "etag": { "type": "string" }
+        }
+      },
+      "MembershipDeclared": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A committed (or replayed) declare (S6.23 M9-2, API-B18): the node, its state and the record's ETag after the declare (unchanged for a node already declared_api). A replay under the same Idempotency-Key answers the same bytes; GET reads the record",
+        "required": ["node_id", "state", "etag"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["declared_api"] },
+          "etag": { "type": "string" }
+        }
+      },
       "LimitsWritten": {
         "type": "object",
         "additionalProperties": false,
@@ -2663,6 +2778,27 @@
                 "key": { "type": "string", "maxLength": 512 },
                 "reason": { "type": "string", "maxLength": 64 }
               }
+            }
+          }
+        }
+      },
+      "BackupPolicyView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One backup policy's public fields (S4.18 B5, API-B21; SEAM-24 §3.5 BackupPolicy, §3.9 DestinationProfile): its ID, the Destination row it names (dest_id, 32 lowercase hex digits), its one repository and the destination's public profile. Never a credential, SecretRef, account, endpoint secret, egress grant or key",
+        "required": ["policy_id", "dest_id", "repository_id", "destination"],
+        "properties": {
+          "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" },
+          "dest_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+          "repository_id": { "type": "string", "pattern": "^br_[0-9a-hjkmnp-tv-z]{26}$" },
+          "destination": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "bucket", "prefix"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["development_loopback"] },
+              "bucket": { "type": "string", "minLength": 3, "maxLength": 63 },
+              "prefix": { "type": "string", "maxLength": 512, "pattern": "^([A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*)?$" }
             }
           }
         }

@@ -453,18 +453,24 @@ fn the_table_is_well_formed() {
             bad.push(format!("value {}: unused", v.name));
         }
     }
-    // same words twice only for commands at different authorities or with different options (login)
-    let mut by_words: BTreeMap<(&[&str], &str), Vec<&str>> = BTreeMap::new();
+    // same words twice only for commands at different authorities (S4.21: `logout` at node and cluster authority) or
+    // with different options (login)
+    let mut by_words: BTreeMap<(&[&str], &str), Vec<&Command>> = BTreeMap::new();
     for c in COMMANDS {
         by_words
             .entry((c.words, c.transport.name()))
             .or_default()
-            .push(c.id);
+            .push(c);
     }
-    for ((words, _), ids) in by_words.into_iter().filter(|(_, v)| v.len() > 1) {
-        if words != ["login"] {
+    for ((words, _), cs) in by_words.into_iter().filter(|(_, v)| v.len() > 1) {
+        let distinct = cs
+            .iter()
+            .enumerate()
+            .all(|(i, a)| cs[i + 1..].iter().all(|b| a.authority != b.authority));
+        if words != ["login"] && !distinct {
+            let ids: Vec<&str> = cs.iter().map(|c| c.id).collect();
             bad.push(format!(
-                "{words:?}: {ids:?} share their words and transport"
+                "{words:?}: {ids:?} share their words, transport and authority"
             ));
         }
     }

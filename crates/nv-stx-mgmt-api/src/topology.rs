@@ -58,10 +58,23 @@ pub const FIELD_SERVER: &str = "server";
 /// `power_domain` never does.
 pub const REQUIRED_TAG_FIELDS: [&str; 3] = [FIELD_SITE, FIELD_RACK, FIELD_SERVER];
 
+/// `rack_pool.state`: site or rack is unset or empty; the node is in no rack pool and `key` is null.
+pub const RACK_POOL_EXCLUDED: &str = "excluded";
+/// `rack_pool.state`: site and rack are present but unvalidated; a development pool only, never a production one.
+pub const RACK_POOL_DEVELOPMENT_ONLY: &str = "development_only";
+/// `rack_pool.state`, reserved: a validated production rack pool. Never emitted in v1.
+pub const RACK_POOL_PRODUCTION: &str = "production";
+/// The emitted `rack_pool.state` words.
+pub const EMITTED_RACK_POOL_WORDS: [&str; 2] = [RACK_POOL_EXCLUDED, RACK_POOL_DEVELOPMENT_ONLY];
+/// The exact members of `rack_pool` ([`RackPoolView`]), in wire order: every one present.
+pub const RACK_POOL_MEMBERS: [&str; 3] = ["key", "state", "ha_claim"];
+/// The exact members of `rack_pool.key` ([`RackKeyView`]), in wire order.
+pub const RACK_KEY_MEMBERS: [&str; 2] = [FIELD_SITE, FIELD_RACK];
+
 /// The exact v1 members of [`NodeTopologyView`], in their wire order. A response view: a reader tolerates members it
 /// does not know (XO ruling, 8 November 2026), so the view and its parts do not deny unknown fields; these lists pin
-/// what v1 emits.
-pub const MEMBERS: [&str; 7] = [
+/// what v1 emits. `rack_pool` is additive (WP-D3-05): a body from an older agent has the first seven only.
+pub const MEMBERS: [&str; 8] = [
     "node_id",
     "authority_scope",
     "instance_label",
@@ -69,6 +82,7 @@ pub const MEMBERS: [&str; 7] = [
     "tags",
     "tag_status",
     "tag_source",
+    "rack_pool",
 ];
 /// The exact members of `tags` ([`TopologyTagsView`]), in wire order: every one present, null when unset.
 pub const TAGS_MEMBERS: [&str; 4] = [FIELD_SITE, FIELD_RACK, FIELD_SERVER, "power_domain"];
@@ -93,6 +107,55 @@ pub struct NodeTopologyView {
     pub tag_status: TagStatusView,
     /// Where the tags come from: [`SOURCE_NODE_CONFIG`] in v1.
     pub tag_source: String,
+    /// The node's rack-pool key and eligibility (SEAM-11 §3.16). Always present from a current agent; `None` only
+    /// for a body from an older agent, which lacks the member (and re-serialises without it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rack_pool: Option<RackPoolView>,
+}
+
+/// `rack_pool`: `{"key":{"site":..,"rack":..},"state":"development_only","ha_claim":null}` or
+/// `{"key":null,"state":"excluded","ha_claim":null}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RackPoolView {
+    /// The pool's `(site, rack)`, the exact tag strings; null exactly when the state is [`RACK_POOL_EXCLUDED`].
+    pub key: Option<RackKeyView>,
+    /// One of [`EMITTED_RACK_POOL_WORDS`].
+    pub state: String,
+    /// The pool's HA claim: always null in v1, meaning none (a single node is never HA). No route serialises an HA
+    /// claim word yet.
+    pub ha_claim: Option<String>,
+}
+
+/// `rack_pool.key`: a rack's `(site, rack)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RackKeyView {
+    /// The `site` tag, unchanged.
+    pub site: String,
+    /// The `rack` tag, unchanged.
+    pub rack: String,
+}
+
+impl RackPoolView {
+    /// The pool of a node with an unset or empty site or rack: [`RACK_POOL_EXCLUDED`], no key.
+    #[must_use]
+    pub fn excluded() -> Self {
+        Self {
+            key: None,
+            state: RACK_POOL_EXCLUDED.to_owned(),
+            ha_claim: None,
+        }
+    }
+
+    /// The pool of a node with both tags present and unvalidated: [`RACK_POOL_DEVELOPMENT_ONLY`] under `(site, rack)`,
+    /// taken as given.
+    #[must_use]
+    pub fn development_only(site: String, rack: String) -> Self {
+        Self {
+            key: Some(RackKeyView { site, rack }),
+            state: RACK_POOL_DEVELOPMENT_ONLY.to_owned(),
+            ha_claim: None,
+        }
+    }
 }
 
 /// node.toml's `[topology]` tags (SEAM-11 owns their meaning).
@@ -144,14 +207,15 @@ impl TagStatusView {
 }
 
 impl NodeTopologyView {
-    /// The view v1 of node.toml's label and tags: node authority, the status [`TagStatusView::of`] gives and the
-    /// source [`SOURCE_NODE_CONFIG`].
+    /// The view v1 of node.toml's label and tags: node authority, the status [`TagStatusView::of`] gives, the source
+    /// [`SOURCE_NODE_CONFIG`] and the rack pool the caller computed from the same tags.
     #[must_use]
     pub fn from_node_config(
         node_id: String,
         instance_label: String,
         deployment_profile: String,
         tags: TopologyTagsView,
+        rack_pool: RackPoolView,
     ) -> Self {
         let tag_status = TagStatusView::of(&tags);
         Self {
@@ -162,6 +226,7 @@ impl NodeTopologyView {
             tags,
             tag_status,
             tag_source: SOURCE_NODE_CONFIG.to_owned(),
+            rack_pool: Some(rack_pool),
         }
     }
 }
@@ -171,7 +236,9 @@ impl NodeTopologyView {
 mod tests {
     use super::*;
 
-    const FULL: &str = r#"{"node_id":"nd_x","authority_scope":"node","instance_label":"bf-instance-017","deployment_profile":"bluefield","tags":{"site":"melbourne-dc1","rack":"rack-07","server":"storage-server-012","power_domain":"feed-a-b"},"tag_status":{"state":"unvalidated"},"tag_source":"node_config"}"#;
+    /// A body from an agent before `rack_pool`: the seven earlier members.
+    const OLDER: &str = r#"{"node_id":"nd_x","authority_scope":"node","instance_label":"bf-instance-017","deployment_profile":"bluefield","tags":{"site":"melbourne-dc1","rack":"rack-07","server":"storage-server-012","power_domain":"feed-a-b"},"tag_status":{"state":"unvalidated"},"tag_source":"node_config"}"#;
+    const FULL: &str = r#"{"node_id":"nd_x","authority_scope":"node","instance_label":"bf-instance-017","deployment_profile":"bluefield","tags":{"site":"melbourne-dc1","rack":"rack-07","server":"storage-server-012","power_domain":"feed-a-b"},"tag_status":{"state":"unvalidated"},"tag_source":"node_config","rack_pool":{"key":{"site":"melbourne-dc1","rack":"rack-07"},"state":"development_only","ha_claim":null}}"#;
 
     fn tags(site: bool, rack: bool, server: bool, power: bool) -> TopologyTagsView {
         let s = |on: bool, v: &str| on.then(|| v.to_owned());
@@ -189,6 +256,7 @@ mod tests {
             "bf-instance-017".to_owned(),
             "bluefield".to_owned(),
             tags(true, true, true, true),
+            RackPoolView::development_only("melbourne-dc1".to_owned(), "rack-07".to_owned()),
         )
     }
 
@@ -199,15 +267,31 @@ mod tests {
             serde_json::from_str::<NodeTopologyView>(FULL).unwrap(),
             full()
         );
+        // the seven earlier members are byte-identical; rack_pool is appended
+        let (head, tail) = FULL.split_at(OLDER.len() - 1);
+        assert_eq!(head, &OLDER[..OLDER.len() - 1]);
+        assert!(tail.starts_with(r#","rack_pool":"#), "{tail}");
+        // an older agent's body still parses, with no rack pool, and re-serialises byte-identically
+        let older = serde_json::from_str::<NodeTopologyView>(OLDER).unwrap();
+        assert_eq!(older.rack_pool, None);
+        assert_eq!(
+            older,
+            NodeTopologyView {
+                rack_pool: None,
+                ..full()
+            }
+        );
+        assert_eq!(serde_json::to_string(&older).unwrap(), OLDER);
         let missing = NodeTopologyView::from_node_config(
             "nd_x".to_owned(),
             "l".to_owned(),
             "generic-host".to_owned(),
             tags(true, false, true, false),
+            RackPoolView::excluded(),
         );
         let text = serde_json::to_string(&missing).unwrap();
         assert!(
-            text.contains(r#""tags":{"site":"melbourne-dc1","rack":null,"server":"storage-server-012","power_domain":null},"tag_status":{"state":"missing","fields":["rack"]}"#),
+            text.contains(r#""tags":{"site":"melbourne-dc1","rack":null,"server":"storage-server-012","power_domain":null},"tag_status":{"state":"missing","fields":["rack"]},"tag_source":"node_config","rack_pool":{"key":null,"state":"excluded","ha_claim":null}}"#),
             "{text}"
         );
         assert_eq!(
@@ -224,6 +308,12 @@ mod tests {
             FULL.replacen(r#""node_id""#, r#""x":1,"node_id""#, 1),
             FULL.replacen(r#""site""#, r#""x":{"a":[1]},"site""#, 1),
             FULL.replacen(r#""state""#, r#""x":1,"state""#, 1),
+            FULL.replacen(r#""ha_claim""#, r#""x":1,"ha_claim""#, 1),
+            FULL.replacen(
+                r#""site":"melbourne-dc1","rack":"rack-07"}"#,
+                r#""site":"melbourne-dc1","x":[],"rack":"rack-07"}"#,
+                1,
+            ),
         ] {
             assert_ne!(extra, FULL);
             assert_eq!(
@@ -236,6 +326,8 @@ mod tests {
             FULL.replacen(r#""node","#, r#""cluster_x","#, 1),
             FULL.replacen(r#""tag_source":"node_config""#, r#""tag_source":1"#, 1),
             FULL.replacen(r#""instance_label":"bf-instance-017","#, "", 1),
+            FULL.replacen(r#""state":"development_only""#, r#""state":1"#, 1),
+            FULL.replacen(r#""ha_claim":null"#, r#""ha_claim":1"#, 1),
         ] {
             assert_ne!(bad, FULL);
             assert!(
@@ -258,9 +350,12 @@ mod tests {
                 "deployment_profile",
                 "tags",
                 "tag_status",
-                "tag_source"
+                "tag_source",
+                "rack_pool"
             ]
         );
+        assert_eq!(RACK_POOL_MEMBERS, ["key", "state", "ha_claim"]);
+        assert_eq!(RACK_KEY_MEMBERS, ["site", "rack"]);
         assert_eq!(TAGS_MEMBERS, ["site", "rack", "server", "power_domain"]);
         assert_eq!(TAG_STATUS_MEMBERS, ["state", "fields"]);
         let keys = |v: &serde_json::Value| {
@@ -277,14 +372,19 @@ mod tests {
         assert_eq!(keys(&v), sorted(&MEMBERS));
         assert_eq!(keys(&v["tags"]), sorted(&TAGS_MEMBERS));
         assert_eq!(keys(&v["tag_status"]), sorted(&TAG_STATUS_MEMBERS[..1]));
+        assert_eq!(keys(&v["rack_pool"]), sorted(&RACK_POOL_MEMBERS));
+        assert_eq!(keys(&v["rack_pool"]["key"]), sorted(&RACK_KEY_MEMBERS));
         let missing = serde_json::to_value(NodeTopologyView::from_node_config(
             "nd_x".to_owned(),
             "l".to_owned(),
             "bluefield".to_owned(),
             tags(false, true, true, true),
+            RackPoolView::excluded(),
         ))
         .unwrap();
         assert_eq!(keys(&missing["tag_status"]), sorted(&TAG_STATUS_MEMBERS));
+        assert_eq!(keys(&missing["rack_pool"]), sorted(&RACK_POOL_MEMBERS));
+        assert!(missing["rack_pool"]["key"].is_null());
     }
 
     #[test]
@@ -330,5 +430,25 @@ mod tests {
             ]
         );
         assert_eq!(REQUIRED_TAG_FIELDS, ["site", "rack", "server"]);
+        assert_eq!(EMITTED_RACK_POOL_WORDS, ["excluded", "development_only"]);
+        assert_eq!(RACK_POOL_PRODUCTION, "production");
+    }
+
+    /// The exact JSON of both rack-pool states, `ha_claim` an explicit null in each (no route serialises an HA claim
+    /// word yet): a rename, a new state or a dropped null fails here. The tags are carried unchanged, case and all.
+    #[test]
+    fn the_rack_pool_wire_forms_are_pinned() {
+        assert_eq!(
+            serde_json::to_string(&RackPoolView::excluded()).unwrap(),
+            r#"{"key":null,"state":"excluded","ha_claim":null}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&RackPoolView::development_only(
+                "Site-A".to_owned(),
+                "Rack-01".to_owned()
+            ))
+            .unwrap(),
+            r#"{"key":{"site":"Site-A","rack":"Rack-01"},"state":"development_only","ha_claim":null}"#
+        );
     }
 }
