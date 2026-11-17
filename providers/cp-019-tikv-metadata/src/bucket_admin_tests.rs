@@ -203,12 +203,17 @@ pub(crate) struct MemTxn<'a> {
     mem: &'a Mem,
     scope: MetadataScope,
     writes: Vec<Write>,
+    /// (S4.2-B) The real `ScopeGate`, for a tenant target's LimitsAdmin scope only.
+    gate: Option<nv_stx_metadata::scope_gate::ScopeGate>,
 }
 
 impl MemTxn<'_> {
     fn read<R: Record>(&self, k: &R::Key, locked: bool) -> Result<Option<Versioned<R>>, MdError> {
         self.mem.reads.fetch_add(1, Ordering::SeqCst);
         let key = k.encode(&self.scope)?;
+        if let Some(g) = &self.gate {
+            g.get::<R>(&key)?;
+        }
         self.mem
             .read_log
             .lock()
@@ -246,6 +251,20 @@ impl MemTxn<'_> {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         let key = k.encode(&self.scope)?;
+        if let Some(g) = &mut self.gate {
+            match v {
+                Some(v) => g.put::<R>(
+                    &key,
+                    v,
+                    match expect {
+                        Expect::Any => None,
+                        Expect::Absent => Some(None),
+                        Expect::Revision(r) => Some(Some(r)),
+                    },
+                )?,
+                None => g.delete::<R>(&key)?,
+            }
+        }
         // CP-019's header_of: a system-scope administrative value's owner is all-zero, (P9 9b-3) the bootstrap scope's
         // system rows too, whatever tenant the scope carries; a tenant one's names no namespace (WP-D3-19 task 2, a
         // limits scope's 0x09 document)
@@ -300,6 +319,9 @@ impl GuardedTxn for MemTxn<'_> {
         R::Key: nv_stx_metadata::authority::ScanKey,
     {
         use nv_stx_metadata::authority::ScanKey as _;
+        if let Some(g) = &self.gate {
+            g.scan_of::<R>()?;
+        }
         let b = r.bounds(&self.scope)?;
         let rows = self.mem.visible();
         rows.range(b.start..b.end)
@@ -317,6 +339,33 @@ impl GuardedTxn for MemTxn<'_> {
         k: &R::Key,
     ) -> Result<Option<Versioned<R>>, MdError> {
         self.read(k, true)
+    }
+    // (S4.2-B) the T2 append's newest-batch read, as `TikvTxn`'s: one partition of the scope's own 0x22 range, newest
+    // first, through the gate's bounded-range check, read unlocked (the snapshot)
+    async fn last_admin_audit_batch(
+        &mut self,
+        partition: u16,
+    ) -> Result<
+        Option<(
+            nv_stx_metadata::admin_audit::AdminAuditBatchKey,
+            nv_stx_metadata::records::admin_audit::AdminAuditBatch,
+        )>,
+        MdError,
+    > {
+        let r = nv_stx_metadata::admin_audit::admin_audit_batch_range(&self.scope, partition)?;
+        if let Some(g) = &self.gate {
+            g.scan_range::<nv_stx_metadata::records::admin_audit::AdminAuditBatch>(&r)?;
+        }
+        let rows = self.mem.visible();
+        let Some((k, v)) = rows.range(r.start..r.end).next_back() else {
+            return Ok(None);
+        };
+        let key = nv_stx_metadata::admin_audit::AdminAuditBatchKey::decode_under(&self.scope, k)?;
+        let body = crate::authority::decode_record::<
+            nv_stx_metadata::records::admin_audit::AdminAuditBatch,
+        >(k, v)?
+        .record;
+        Ok(Some((key, body)))
     }
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
         self.queue(k, Some(v), Expect::Any)
@@ -476,6 +525,11 @@ impl MetadataAuthority for Mem {
             mem: self,
             scope: scope.clone(),
             writes: Vec::new(),
+            // (S4.2-B) a tenant target's LimitsAdmin transaction asks the real gate before every read and write, as
+            // `TikvTxn` does; the other scopes keep the double's family-only check
+            gate: nv_stx_metadata::admin_audit::is_tenant_limits_admin(scope)
+                .then(|| nv_stx_metadata::scope_gate::ScopeGate::new(scope))
+                .transpose()?,
         })
     }
 

@@ -25,9 +25,26 @@
 //!   next generation recording the scope's CommitId (the commit is self-marked, no marker row), the caller's T1
 //!   `audit.required` event is emitted into partition 0, and the outcome's `0x0B` record is inserted. All of it commits
 //!   together or none of it does; a concurrent change of the tenant's document conflicts instead of passing unseen.
-//! - **Tenant writes (ruling R(2)).** [`put_namespace_limits`] refuses a tenant target `ERR_FEATURE_PLANNED` before
-//!   anything is read: no transactional tenant audit stream exists (T2, the AuditHead family, has no writer), and no
-//!   mutation is acknowledged without its audit in the same commit (SEAM-17 INV-MGT-12). Task 3 adds it.
+//! - **Tenant writes (S4.2-B, WP-D3-02 task 5).** [`put_namespace_limits`] still refuses a tenant target
+//!   (`ERR_FEATURE_PLANNED`, before anything is read); [`put_tenant_limits`] serves it, in ONE transaction under the
+//!   tenant target's `LimitsAdmin` scope:
+//!   1. **Role (SEAM-21 INV-ADM-19: only a super administrator sets a tenant's ceilings; SEAM-14 INV-AUZ-17).** The
+//!      role is never the request's and no owner check grants it. The actor's Principal `0x04` at the SYSTEM home is
+//!      read for update, the System RoleBinding `0x06` rows are read in one bounded range (the System scope at
+//!      `MAX_SCAN_READ` rows is `MD_BOUND_EXCEEDED`, never truncated), and each of them whose subject is the actor is
+//!      read again FOR UPDATE: the facts handed to the caller's SEAM-14 decision are those locked rows, so a binding
+//!      revoked after the range read is decided on as revoked, and one revoked after the locking read conflicts with
+//!      this commit. Only the decision's `Ok` is a super administrator; a tenant-home principal (its tenant's root
+//!      included) has no system-home `0x04` and is refused before anything else is read.
+//!   2. The actor's AdminIdempotency `0x0B` record (same digest: the stored outcome, nothing written; another digest:
+//!      `ERR_IDEMPOTENCY_KEY_REUSED`).
+//!   3. The tenant's `0x09` read for update and compared with `If-Match` (`ERR_REVISION_CONFLICT`), the change checked
+//!      by SEAM-21's `check_scope_patch` (CT-ADM-04's validation, #2317) as the super administrator's, and written at
+//!      the next generation.
+//!   4. The change's T2 administrative audit event appended by [`append_admin_audit`] (its reserve refusal,
+//!      `TEL_AUDIT_RESERVE_FULL`, writes nothing), then the outcome's `0x0B` record naming the event's head seq.
+//!
+//!   All of it commits together or none of it does (SEAM-17 INV-MGT-12).
 //! - **Configured only (SEAM-21 owner ruling, 13 November 2026).** Nothing else is written: no tenant envelope or
 //!   namespace grant (BudgetGrant `0x0A`, task 3), no `limits.changed` event, and nothing admits against the document.
 
@@ -36,18 +53,30 @@ use std::collections::BTreeMap;
 use nv_stx_admission::bucket::LimitsPatch;
 use nv_stx_admission::scope::{AdminRole, LimitsTarget, ParentCeilings, ScopePatchRefusal};
 use nv_stx_admission::{DimensionCode, DimensionRegistry, LimitTerms};
-use nv_stx_errors::{NvStxError, adm, auz, err, md};
+use nv_stx_errors::{ErrorCode, NvStxError, adm, auz, err, md};
+use nv_stx_metadata::admin_audit::{T2_PARTITION, is_tenant_limits_admin};
 use nv_stx_metadata::authority::{
-    GuardedTxn as _, IdempotencyRecordKey, LimitsConfigKey, MdError, MetadataAuthority,
-    MetadataScope, OutboxPosition, ScopePurpose, TxnOptions,
+    AdminIdempotencyKey, AdminIdempotencyRecord, GuardedTxn as _, IdempotencyRecordKey,
+    LimitsConfigKey, MAX_SCAN_READ, MdError, MetadataAuthority, MetadataScope, OutboxPosition,
+    PrincipalKey, ScopePurpose, ScopedRange, TxnOptions,
 };
+use nv_stx_metadata::error::MdCodecError;
+use nv_stx_metadata::key::AdminScope;
+use nv_stx_metadata::records::cluster_session::PrincipalRecord;
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
 use nv_stx_metadata::records::limits_config::LimitsConfigDocument;
 use nv_stx_metadata::records::publication::Body as _;
+use nv_stx_metadata::records::role_binding::{
+    BindingBody as _, RoleBinding, admin_scope_of as role_binding_scope_of,
+    binding_subject::Subject,
+};
+use nv_stx_types::id::PrincipalId;
 
+use crate::audit_t2::{AdminAuditDraft, append_admin_audit};
 use crate::bucket_admin::{BucketAdminTxn, integrity, refuse};
 use crate::bucket_limits::{configured_of_entries, entries_of, patch_error};
 use crate::namespace_profile::{ProfileAudit, ProfileIdempotency, owner_check, owner_check_as};
+use crate::system_authz::{SystemAuthzFacts, facts_digest};
 
 /// A tenant's or namespace's limits as stored: the configured document's generation (0: no document, ETag
 /// `"lim-0"`) and its configured terms (an absent dimension takes its SEAM-21 registry default).
@@ -352,6 +381,266 @@ where
     }
 }
 
+/// A tenant limits change's outcome: the new generation and where its T2 audit event sits; for a replay, the first
+/// commit's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TenantLimitsWritten {
+    /// The generation written (or, for a replay, the one the first request wrote).
+    pub generation: u64,
+    /// The T2 event's head seq in its tenant's administrative stream (partition [`T2_PARTITION`]).
+    pub audit_seq: u64,
+    /// The audit event's SEAM-18 event ID (16 bytes).
+    pub audit_event_id: [u8; 16],
+    /// `true`: a replay of a committed request under the same key and digest; nothing was written now.
+    pub replayed: bool,
+}
+
+/// The actor's system facts as this transaction holds them: the system-home `0x04` read for update, the System `0x06`
+/// rows in one bounded range read, and each of the actor's own bindings read again for update (the locked rows are the
+/// facts). Rows that fail their checks fail the read, never skipped.
+async fn locked_system_facts<T: BucketAdminTxn>(
+    txn: &mut T,
+    actor: PrincipalId,
+) -> Result<SystemAuthzFacts, MdError> {
+    // SEAM-14 INV-AUZ-17: the system home's row only; a tenant-home principal has none here
+    let principal = txn
+        .get_for_update::<PrincipalRecord>(&PrincipalKey {
+            home: None,
+            principal: actor,
+        })
+        .await?;
+    if principal
+        .as_ref()
+        .is_some_and(|p| p.record.principal_id.as_slice() != actor.as_bytes().as_slice())
+    {
+        return Err(MdCodecError::ValueMalformed("system 0x04 names another principal").into());
+    }
+    let rows = txn
+        .scan(&ScopedRange::<RoleBinding>::family(), MAX_SCAN_READ)
+        .await?;
+    // SEAM-03 INV-MD-19: the System scope at the bound is refused, never decided on a truncated read
+    if u32::try_from(rows.len()).unwrap_or(u32::MAX) >= MAX_SCAN_READ {
+        tracing::warn!(
+            limit = MAX_SCAN_READ,
+            "tenant limits: the System role bindings reach the scan bound; refused"
+        );
+        return Err(NvStxError::builder(md::MD_BOUND_EXCEEDED).build());
+    }
+    let mut bindings = Vec::new();
+    for (key, v) in rows {
+        // SEAM-03 INV-MD-05: a System row names the System scope and its own binding_id (as `read_system_authz`)
+        if role_binding_scope_of(&v.record)? != AdminScope::System
+            || v.record.binding_id.as_slice() != key.binding.as_bytes().as_slice()
+        {
+            tracing::warn!(
+                "tenant limits: a System 0x06 row names another scope or binding; refused"
+            );
+            return Err(MdCodecError::ValueMalformed("system 0x06 row outside its key").into());
+        }
+        let own = matches!(
+            v.record.subject(),
+            Some(Subject::PrincipalId(p)) if p.as_slice() == actor.as_bytes().as_slice()
+        );
+        if !own {
+            continue;
+        }
+        // SEAM-21 INV-ADM-19: the decision is taken on the actor's binding as locked now, so a revocation since the
+        // range read is decided on, and one after this read conflicts with the commit
+        if let Some(locked) = txn.get_for_update::<RoleBinding>(&key).await? {
+            bindings.push(locked);
+        }
+    }
+    bindings.sort_unstable_by(|a, b| a.record.binding_id.cmp(&b.record.binding_id));
+    let pairs: Vec<(&[u8], u64)> = bindings
+        .iter()
+        .map(|v| (v.record.binding_id.as_slice(), v.revision))
+        .collect();
+    let digest = facts_digest(&pairs, principal.as_ref().map(|p| p.revision));
+    Ok(SystemAuthzFacts {
+        principal,
+        bindings,
+        snapshot_ts: txn.start_ts(),
+        digest,
+    })
+}
+
+async fn stage_put_tenant<T, D, F>(
+    txn: &mut T,
+    req: &PutScopeLimitsRequest<'_>,
+    super_admin: D,
+    audit: F,
+) -> Result<TenantLimitsWritten, MdError>
+where
+    T: BucketAdminTxn,
+    D: FnOnce(&SystemAuthzFacts) -> Result<(), ErrorCode>,
+    F: FnOnce(u64, u64) -> Result<(AdminAuditDraft, [u8; 16]), MdError>,
+{
+    let scope = req.scope;
+    let idem = req.idem;
+    // (1) SEAM-21 INV-ADM-19: the role first, from the locked System rows, never from the request
+    let facts = locked_system_facts(txn, idem.actor).await?;
+    // SEAM-14 INV-AUZ-17: a principal with no system-home 0x04 (a tenant-home one, its tenant's root included) is never
+    // a super administrator, whatever the caller's decision says
+    if facts.principal.is_none() {
+        tracing::info!("tenant limits: the actor has no system-home principal; refused");
+        return Err(refuse(auz::AUZ_DENIED));
+    }
+    if let Err(code) = super_admin(&facts) {
+        tracing::info!(code = %code, "tenant limits: the system decision refused the actor");
+        return Err(refuse(code));
+    }
+    // (2) SEAM-20 INV-ERR-24: the key's first outcome, or a changed request refused, before the document is read
+    let idem_key = AdminIdempotencyKey {
+        actor_id: *idem.actor.as_bytes(),
+        idem_key: idem_key_of(&idem.key_fingerprint),
+    };
+    if let Some(prior) = txn.get::<AdminIdempotencyRecord>(&idem_key).await? {
+        let r = prior.record.0;
+        if r.binding_digest.as_slice() != idem.binding_digest {
+            return Err(refuse(err::ERR_IDEMPOTENCY_KEY_REUSED));
+        }
+        let (Some(generation), Ok(audit_event_id), true) = (
+            r.etag_revision,
+            <[u8; 16]>::try_from(r.audit_event_id.as_slice()),
+            r.audit_partition == u32::from(T2_PARTITION) && r.audit_commit_order >= 1,
+        ) else {
+            return Err(integrity("idempotency record names no outcome"));
+        };
+        return Ok(TenantLimitsWritten {
+            generation,
+            audit_seq: r.audit_commit_order,
+            audit_event_id,
+            replayed: true,
+        });
+    }
+    // (3) the document, locked, at the caller's If-Match
+    let key = target_key(scope)?;
+    let current = txn.get_for_update::<LimitsConfigDocument>(&key).await?;
+    let stored = current
+        .as_ref()
+        .map_or(0, |v| v.record.configured_generation);
+    // SEAM-20 OD-ERR-04: a write against another generation than the stored one is a revision conflict (412)
+    if stored != req.expected_generation {
+        return Err(refuse(err::ERR_REVISION_CONFLICT));
+    }
+    // SEAM-21 INV-ADM-17 INV-ADM-19: #2317's validation, as the super administrator the locked rows proved
+    req.registry
+        .check_scope_patch(
+            LimitsTarget::Tenant,
+            AdminRole::SuperAdministrator,
+            req.patch,
+        )
+        .map_err(scope_refusal)?;
+    let mut configured = limits_of(current.as_ref().map(|v| &v.record))?.configured;
+    req.patch.apply(&mut configured);
+    let next = stored
+        .checked_add(1)
+        .ok_or_else(|| integrity("the limits generation is exhausted"))?;
+    let commit = scope
+        .self_marked_commit()
+        .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+    let doc = LimitsConfigDocument {
+        scope_kind: u32::from(key.scope_kind),
+        scope_id: key.scope_id.to_vec(),
+        configured_generation: next,
+        entries: entries_of(&configured),
+        commit_id: commit.as_bytes().to_vec(),
+    };
+    // SEAM-03 INV-MD-38: the body's own rules before it is queued
+    doc.check()?;
+    txn.put_if_revision(&key, &doc, current.map(|v| v.revision))?;
+    // (4) SEAM-18 INV-TEL-02: the change's T2 event commits with it or not at all (SEAM-17 INV-MGT-12)
+    let (draft, audit_event_id) = audit(stored, next)?;
+    let at = append_admin_audit(txn, scope, draft).await?;
+    // SEAM-20 INV-ERR-24: the outcome's record, inserted if absent in the same transaction
+    txn.put_if_revision(
+        &idem_key,
+        &AdminIdempotencyRecord(IdempotencyRecord {
+            actor_id: idem.actor.as_bytes().to_vec(),
+            key_fingerprint: idem.key_fingerprint.to_vec(),
+            binding_digest: idem.binding_digest.to_vec(),
+            operation: idem.operation.clone(),
+            status: 200,
+            etag_revision: Some(next),
+            commit_id: commit.as_bytes().to_vec(),
+            audit_event_id: audit_event_id.to_vec(),
+            // a T2 event: its stream's partition and its head seq (SEAM-18 HeadPosition)
+            audit_partition: u32::from(at.partition),
+            audit_commit_order: at.seq,
+            committed_unix_ms: idem.committed_unix_ms,
+            resource_id: Vec::new(),
+        }),
+        None,
+    )?;
+    Ok(TenantLimitsWritten {
+        generation: next,
+        audit_seq: at.seq,
+        audit_event_id,
+        replayed: false,
+    })
+}
+
+/// Applies a TENANT limits change for a super administrator, with its T2 audit event and AdminIdempotency record, in
+/// one transaction, or answers the stored outcome of an earlier commit under the same key and digest (module docs,
+/// "Tenant writes"). `super_admin` is the caller's SEAM-14 system decision over the facts this transaction read and
+/// LOCKED: `Ok` only when the actor holds `mgmt:tenants.limits.update` through an `Active` System-scope binding (the
+/// super administrator), otherwise the code to refuse with. `audit` builds the change's T2 event of the generation
+/// change `from` → `to` and names its SEAM-18 event ID.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`: not a tenant target's self-marked `LimitsAdmin` scope whose actor is `idem.actor`, before
+///   anything is read.
+/// - `ERR_MALFORMED_MESSAGE`: `principal_state_generation` is 0; `ADM_LIMIT_ENCODING_INVALID`: an empty or doubled
+///   change; both before anything is read.
+/// - `super_admin`'s code (`AUZ_DENIED` for any principal that is not a super administrator, the tenant's root
+///   included; `AUZ_TOKEN_INVALID` for a principal moved since its session; a dependency code) before the document
+///   or the idempotency record is read; `MD_BOUND_EXCEEDED` for a System scope at the scan bound.
+/// - `ERR_IDEMPOTENCY_KEY_REUSED`, `ERR_REVISION_CONFLICT`, SEAM-21 §3.5's refusals, `TEL_AUDIT_RESERVE_FULL`, the
+///   store's failure class, `MD_CONFLICT` (a binding or principal changed after its locking read) or
+///   `MD_AMBIGUOUS_COMMIT`. Every refusal writes nothing.
+pub async fn put_tenant_limits<A, D, F>(
+    authority: &A,
+    req: &PutScopeLimitsRequest<'_>,
+    super_admin: D,
+    audit: F,
+) -> Result<TenantLimitsWritten, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+    D: FnOnce(&SystemAuthzFacts) -> Result<(), ErrorCode>,
+    F: FnOnce(u64, u64) -> Result<(AdminAuditDraft, [u8; 16]), MdError>,
+{
+    check_scope(req.scope)?;
+    // SEAM-03 INV-MD-02: the scope's actor is the request's; a tenant target only
+    if req.scope.profile_actor() != Some(&req.idem.actor) || !is_tenant_limits_admin(req.scope) {
+        return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+    }
+    // SEAM-14 INV-AUZ-62: the decision needs the generation the session was verified at; 0 names none
+    if req.idem.principal_state_generation == 0 {
+        return Err(NvStxError::builder(err::ERR_MALFORMED_MESSAGE).build());
+    }
+    req.patch.check().map_err(patch_error)?;
+    let mut txn = authority
+        .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
+        .await?;
+    match stage_put_tenant(&mut txn, req, super_admin, audit).await {
+        // the commit is self-marked (the scope's CommitId, recorded in the document)
+        Ok(w) if !w.replayed => txn.commit(None).await.map(|_| w),
+        Ok(w) => {
+            let _ = txn.rollback().await;
+            Ok(w)
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "scope_limits_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "scope_limits_tenant_tests.rs"]
+mod tenant_tests;
