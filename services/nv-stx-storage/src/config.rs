@@ -972,6 +972,18 @@ struct DevWorkerValues {
     /// worker serves `put.admit` only, as before.
     #[serde(default)]
     committed: bool,
+    /// S4.23 piece B: the capabilities the operator grants the worker's binding, each one the worker unit's session
+    /// implements (`UNIT_PLATFORM_CAPABILITIES`: `log.emit`, `metric.emit`, `egress:https-webhook-v1`). Needs
+    /// `slot_uid`. Absent or empty: no grant, so every host call is denied, as before.
+    #[serde(default)]
+    capabilities: Vec<String>,
+    /// S4.23 piece B: the PEM certificates the webhook destinations' servers must chain to (never the OS store);
+    /// absolute. Required with a destination.
+    #[serde(default)]
+    webhook_trust_anchors: Option<String>,
+    /// S4.23 piece B: the webhook destinations (`[[dev_worker.webhook_destination]]`), each for one namespace.
+    #[serde(default)]
+    webhook_destination: Vec<WebhookDestinationValues>,
     /// S3.8 slice 3: `true` also runs every PutObject's `object.pre-publish` at W5 on this worker (its proposal
     /// rechecked and prefixed by storage, receipts minted on the bed's own node). Absent or `false`: no pre-publish.
     #[serde(default)]
@@ -980,6 +992,53 @@ struct DevWorkerValues {
     /// required gate: a veto or a failure refuses the GET). Absent or `false`: no get.admit gate runs.
     #[serde(default)]
     get_admit: bool,
+}
+
+/// S4.23 piece B: one webhook destination the operator configures for a namespace. A binding's settings name it; the
+/// broker signs with the key (a 0600 or 0400 regular file, never followed through a symlink) and the worker never
+/// sees it.
+#[cfg(feature = "dev-worker")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebhookDestinationValues {
+    /// `[a-z0-9][a-z0-9._-]{0,63}`.
+    name: String,
+    /// `https://host[:port]/path`.
+    url: String,
+    /// The signing key file; absolute.
+    key_file: String,
+    /// The namespace whose bindings may use it (SEAM-02 text, `ns_…`); a binding of another namespace is told it does
+    /// not exist.
+    namespace: String,
+}
+
+/// S4.23 piece B: a validated webhook destination; its key is read at start, by the broker's reader. `Debug` names the
+/// destination and its namespace only (the URL is class S3, the key file's path is not needed in a log).
+#[cfg(feature = "dev-worker")]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct DevWebhookDestination {
+    pub(crate) name: String,
+    pub(crate) url: String,
+    pub(crate) key_file: PathBuf,
+    pub(crate) namespace: [u8; 16],
+}
+
+#[cfg(feature = "dev-worker")]
+impl std::fmt::Debug for DevWebhookDestination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DevWebhookDestination")
+            .field("name", &self.name)
+            .field("namespace", &self.namespace)
+            .finish()
+    }
+}
+
+/// S4.23 piece B: the operator's webhook configuration of `[dev_worker]`.
+#[cfg(feature = "dev-worker")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DevWebhooks {
+    pub(crate) trust_anchors: PathBuf,
+    pub(crate) destinations: Vec<DevWebhookDestination>,
 }
 
 /// The key path of the supervised worker's table.
@@ -1000,6 +1059,10 @@ pub(crate) struct DevWorkerConfig {
     pub(crate) slot: Option<nv_stx_config::worker_slots::SlotUid>,
     /// S3.4: whether the committed feed delivers `object.committed` to this worker too (`[dev_worker] committed`).
     pub(crate) committed: bool,
+    /// S4.23 piece B: the operator's grant to the worker's binding (each in `UNIT_PLATFORM_CAPABILITIES`); empty: none.
+    pub(crate) capabilities: Vec<String>,
+    /// S4.23 piece B: the webhook destinations and their trust anchors; `None`: no destination, no egress.
+    pub(crate) webhooks: Option<DevWebhooks>,
     /// S3.8 slice 3: whether this worker also answers `object.pre-publish` at W5 (`[dev_worker] pre_publish`).
     pub(crate) pre_publish: bool,
     /// S3.8 slice 4: whether this worker also answers `get.admit` on every GET (`[dev_worker] get_admit`).
@@ -1038,15 +1101,96 @@ fn dev_worker(
             })?,
         ),
     };
+    let (capabilities, webhooks) = dev_worker_grant(v, slot.is_some())?;
     Ok(Some(DevWorkerConfig {
         exe,
         scratch,
         release_digest: hex_digest(DEV_WORKER_KEY, &v.release_digest)?,
         slot,
         committed: v.committed,
+        capabilities,
+        webhooks,
         pre_publish: v.pre_publish,
         get_admit: v.get_admit,
     }))
+}
+
+/// S4.23 piece B: `[dev_worker]`'s grant and webhook destinations. DENY (exit 78): a capability the worker unit does
+/// not implement, a grant without a slot (only the unit route applies one), a destination without trust anchors, a
+/// relative path, a namespace that is not an `ns_` ID, or two destinations of one name.
+#[cfg(feature = "dev-worker")]
+fn dev_worker_grant(
+    v: &DevWorkerValues,
+    slot: bool,
+) -> Result<(Vec<String>, Option<DevWebhooks>), StorageConfigError> {
+    use nv_stx_extension::sandbox::unit_launch::UNIT_PLATFORM_CAPABILITIES;
+    if v.capabilities
+        .iter()
+        .any(|c| !UNIT_PLATFORM_CAPABILITIES.contains(&c.as_str()))
+    {
+        return Err(field(
+            DEV_WORKER_KEY,
+            "capabilities: each must be one the worker unit implements (log.emit, metric.emit, \
+             egress:https-webhook-v1)",
+        ));
+    }
+    if !v.capabilities.is_empty() && !slot {
+        return Err(field(
+            DEV_WORKER_KEY,
+            "capabilities need slot_uid: only the worker unit route applies a grant",
+        ));
+    }
+    if v.webhook_destination.is_empty() {
+        return Ok((v.capabilities.clone(), None));
+    }
+    let absolute = |p: &str| {
+        let p = PathBuf::from(p);
+        if p.is_absolute() {
+            Ok(p)
+        } else {
+            Err(field(
+                DEV_WORKER_KEY,
+                "webhook_trust_anchors and every key_file must be absolute paths",
+            ))
+        }
+    };
+    let trust_anchors = match &v.webhook_trust_anchors {
+        Some(p) => absolute(p)?,
+        None => {
+            return Err(field(
+                DEV_WORKER_KEY,
+                "a webhook_destination needs webhook_trust_anchors",
+            ));
+        }
+    };
+    let mut destinations: Vec<DevWebhookDestination> = Vec::new();
+    for d in &v.webhook_destination {
+        if destinations.iter().any(|e| e.name == d.name) {
+            return Err(field(
+                DEV_WORKER_KEY,
+                "webhook_destination: two destinations have one name",
+            ));
+        }
+        let namespace = nv_stx_types::id::NamespaceId::parse_text(&d.namespace).map_err(|_| {
+            field(
+                DEV_WORKER_KEY,
+                "webhook_destination: namespace is not an ns_ ID",
+            )
+        })?;
+        destinations.push(DevWebhookDestination {
+            name: d.name.clone(),
+            url: d.url.clone(),
+            key_file: absolute(&d.key_file)?,
+            namespace: *namespace.as_bytes(),
+        });
+    }
+    Ok((
+        v.capabilities.clone(),
+        Some(DevWebhooks {
+            trust_anchors,
+            destinations,
+        }),
+    ))
 }
 
 /// The validated `[dev_gate] buckets` list (WP-D1-07 task 3, interim); `None` binds every bucket.

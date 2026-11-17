@@ -5173,6 +5173,7 @@ mod put_admit_gate {
                 binding: crate::exec::put_admit::DEV_WORKER_BINDING,
                 generation: 1,
                 digest: D,
+                namespace: None,
             };
             (SupervisedGate::new(L(launches.clone()), key), launches)
         }
@@ -5252,6 +5253,8 @@ mod put_admit_gate {
                         binding: [1; 16],
                         generation: 1,
                         digest: D,
+                        // S4.23 piece B: the PUT's own namespace reaches the launch
+                        namespace: Some(*put_ctx().scope().namespace.as_bytes()),
                     },
                     br#"{"mode":"enforce"}"#.to_vec()
                 )]
@@ -5303,6 +5306,8 @@ mod put_admit_gate {
                 release_digest: digest,
                 slot: None,
                 committed: false,
+                capabilities: Vec::new(),
+                webhooks: None,
                 pre_publish: false,
                 get_admit: false,
             })
@@ -5380,6 +5385,7 @@ mod put_admit_gate {
                     binding: crate::exec::put_admit::DEV_WORKER_BINDING,
                     generation: 1,
                     digest,
+                    namespace: None,
                 },
             ));
             // the probe's default rule admits a PUT carrying `probe-id`
@@ -5775,6 +5781,7 @@ mod put_admit_gate {
             binding: crate::exec::put_admit::DEV_WORKER_BINDING,
             generation: 1,
             digest: DIGEST,
+            namespace: None,
         };
         let gate = SupervisedGate::new(L(AtomicI32::new(0)), key);
         let ctx = put_ctx();
@@ -5814,6 +5821,8 @@ mod put_admit_gate {
             release_digest: DIGEST,
             slot: None,
             committed: false,
+            capabilities: Vec::new(),
+            webhooks: None,
             pre_publish: false,
             get_admit: false,
         })
@@ -5881,6 +5890,8 @@ mod put_admit_gate {
             release_digest,
             slot: None,
             committed: false,
+            capabilities: Vec::new(),
+            webhooks: None,
             pre_publish: false,
             get_admit: false,
         };
@@ -5987,6 +5998,8 @@ mod put_admit_gate {
             release_digest: digest,
             slot: None,
             committed: false,
+            capabilities: Vec::new(),
+            webhooks: None,
             pre_publish: false,
             get_admit: false,
         })
