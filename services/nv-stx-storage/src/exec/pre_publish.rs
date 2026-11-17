@@ -150,6 +150,7 @@ pub(crate) fn run_released(
                 package: g.package,
                 mode: "sync",
                 outcome: "reused",
+                binding_generation: None,
             },
             true,
         );
@@ -187,6 +188,7 @@ pub(crate) fn run_released(
             package: g.package,
             mode: "sync",
             outcome,
+            binding_generation: None,
         },
         out.is_ok(),
     );
