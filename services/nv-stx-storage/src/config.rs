@@ -211,6 +211,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_random_below_bytes: Option<u64>,
+    /// S6.27 read depth ([`DATA_READ_PREFETCH_BYTES_KEY`]): how far a window read of a large record advises `WILLNEED`
+    /// past itself; 0 turns it off. Absent: CP-014's architecture default (4 MiB on x86_64, off elsewhere). `data-path`
+    /// builds only; above 64 MiB refuses the start (exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_read_prefetch_bytes: Option<u64>,
     /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
     /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
     /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
@@ -539,6 +545,10 @@ pub(crate) const DATA_WRITE_DIRECT_KEY: &str = "data_write_direct";
 #[cfg(feature = "data-path")]
 pub(crate) const DATA_RANDOM_BELOW_BYTES_KEY: &str = "data_random_below_bytes";
 
+/// S6.27 read depth: the key of a window read's prefetch past itself (the architecture default when absent, 0 off).
+#[cfg(feature = "data-path")]
+pub(crate) const DATA_READ_PREFETCH_BYTES_KEY: &str = "data_read_prefetch_bytes";
+
 /// q121: the key of the GET segment readers' file advice (`none`, `sequential` or `random`; the architecture default
 /// when absent).
 #[cfg(feature = "data-path")]
@@ -570,6 +580,10 @@ fn direct_min_object_bytes(n: Option<u64>) -> Result<u64, StorageConfigError> {
 /// S6.29: the data I/O the values name, each key refused at start (exit 78) outside its words or bounds, never
 /// clamped or defaulted silently.
 #[cfg(feature = "data-path")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per data I/O key, each checked on its own (S6.27 adds data_read_prefetch_bytes)"
+)]
 fn data_io(
     read_mode: Option<&str>,
     write_dontneed: Option<bool>,
@@ -578,10 +592,11 @@ fn data_io(
     zero_ahead_off: bool,
     read_advice: Option<&str>,
     random_below_bytes: Option<u64>,
+    read_prefetch_bytes: Option<u64>,
 ) -> Result<nv_stx_cp_014_xfs_store::data_io::DataIo, StorageConfigError> {
     use nv_stx_cp_014_xfs_store::data_io::{
         DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, RANDOM_BELOW_BYTES_CEILING,
-        ReadAdvice, ReadMode,
+        READ_PREFETCH_BYTES_CEILING, ReadAdvice, ReadMode,
     };
     let d = DataIo::default();
     let read_mode = match read_mode {
@@ -616,6 +631,16 @@ fn data_io(
             ));
         }
     };
+    let read_prefetch_bytes = match read_prefetch_bytes {
+        None => d.read_prefetch_bytes,
+        Some(n) if n <= READ_PREFETCH_BYTES_CEILING => n,
+        Some(_) => {
+            return Err(field(
+                DATA_READ_PREFETCH_BYTES_KEY,
+                "0 (off) to 67108864 (64 MiB)",
+            ));
+        }
+    };
     Ok(DataIo {
         read_mode,
         write_dontneed: write_dontneed.unwrap_or(d.write_dontneed),
@@ -624,6 +649,7 @@ fn data_io(
         zero_ahead: !zero_ahead_off,
         read_advice,
         random_below_bytes,
+        read_prefetch_bytes,
     })
 }
 
@@ -2669,6 +2695,7 @@ fn parse_inner(
             v.data_zero_ahead_off,
             v.data_read_advice.as_deref(),
             v.data_random_below_bytes,
+            v.data_read_prefetch_bytes,
         )?,
         #[cfg(feature = "data-path")]
         direct_min_object_bytes: direct_min_object_bytes(v.data_direct_min_object_bytes)?,
