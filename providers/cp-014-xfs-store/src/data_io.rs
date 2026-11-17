@@ -17,8 +17,12 @@
 //! - `data_write_dontneed` (on by default): after a batch's covering `fdatasync` returned OK, and before its receipts,
 //!   the batch's span is advised `DONTNEED` (advisory: an error is ignored and counted; never on a failed sync).
 //! - `data_read_advice` ([`ReadAdvice`]; q121, XO order of 13 November 2026): `sequential` advises every segment reader
-//!   `SEQUENTIAL` at open in the page-cache read modes; `none` gives no advice. Absent, the build's architecture decides
-//!   ([`ReadAdvice::platform_default`]: `sequential` on aarch64, `none` elsewhere).
+//!   `SEQUENTIAL` at open in the page-cache read modes; `random` advises it `RANDOM` (no readahead through that
+//!   descriptor: S6.18 L2, the A/B lever for small GETs larger than memory); `none` gives no advice. Absent, the build's
+//!   architecture decides ([`ReadAdvice::platform_default`]: `sequential` on aarch64, `none` elsewhere).
+//! - `data_random_below_bytes` (S6.18 L2 size gate, 1 MiB by default, 0 off): a reader opened for a record whose span on
+//!   disk is below it is advised `RANDOM` whatever `data_read_advice` says, so a small object's GET reads only its own
+//!   pages and a large object's records keep their readahead ([`DEFAULT_RANDOM_BELOW_BYTES`] has the measurements).
 //!
 //! - `data_write_direct` (S6.27 c); on by default since Rob's correction of 13 November 2026, "bypass page cache"
 //!   meaning PUTs): a record whose payload is at least `data_direct_min_bytes`, and whose span starts
@@ -101,11 +105,14 @@ pub enum ReadAdvice {
     None,
     /// `POSIX_FADV_SEQUENTIAL` on every segment reader.
     Sequential,
+    /// `POSIX_FADV_RANDOM` on every segment reader: Linux reads only the pages a read asks for through that descriptor
+    /// (S6.18 L2: small random GETs larger than memory read about two bytes from the disk per byte served without it).
+    Random,
 }
 
 impl ReadAdvice {
     /// Every advice, in config-word order.
-    pub const ALL: [ReadAdvice; 2] = [ReadAdvice::None, ReadAdvice::Sequential];
+    pub const ALL: [ReadAdvice; 3] = [ReadAdvice::None, ReadAdvice::Sequential, ReadAdvice::Random];
 
     /// The config word.
     #[must_use]
@@ -113,6 +120,7 @@ impl ReadAdvice {
         match self {
             ReadAdvice::None => "none",
             ReadAdvice::Sequential => "sequential",
+            ReadAdvice::Random => "random",
         }
     }
 
@@ -141,6 +149,13 @@ pub const DIRECT_MIN_BYTES_FLOOR: u64 = 4096;
 pub const DIRECT_MIN_BYTES_CEILING: u64 = 64 << 20;
 /// `data_direct_min_bytes` when absent: 1 MiB.
 pub const DEFAULT_DIRECT_MIN_BYTES: u64 = 1 << 20;
+/// The largest `data_random_below_bytes`: 64 MiB (0 is off).
+pub const RANDOM_BELOW_BYTES_CEILING: u64 = 64 << 20;
+/// `data_random_below_bytes` when absent: 1 MiB. S6.18 L2 A/B (14 November 2026; q121, the measured-fastest setting per
+/// cell): GET 64 KiB c32 larger than memory read 2.0-2.2 disk bytes per byte served without it and 1.0 with it, +7.6 %
+/// (x86_64) and +6.3 % (aarch64) GET throughput; large-object GETs were slower under RANDOM in every rwx3 cell (64 MiB and
+/// 1 GiB, 13 November 2026), so only small records take it. Records from 64 KiB to 64 MiB in between are unmeasured.
+pub const DEFAULT_RANDOM_BELOW_BYTES: u64 = 1 << 20;
 
 /// A pool's data-file I/O ([`crate::store::XfsStore::with_data_io`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,8 +172,11 @@ pub struct DataIo {
     /// changes (a record's own `fdatasync` still precedes its receipt either way).
     pub zero_ahead: bool,
     /// `data_read_advice`: the advice every segment reader takes at open ([`ReadAdvice::platform_default`] when
-    /// absent).
+    /// absent), except one that `random_below_bytes` gates.
     pub read_advice: ReadAdvice,
+    /// `data_random_below_bytes` (S6.18 L2 size gate, [`DEFAULT_RANDOM_BELOW_BYTES`] when absent; 0 is off): a reader
+    /// opened for a record whose span on disk is below this many bytes is advised `RANDOM`, whatever `read_advice` says.
+    pub random_below_bytes: u64,
 }
 
 impl Default for DataIo {
@@ -173,6 +191,7 @@ impl Default for DataIo {
             write_direct: true,
             zero_ahead: true,
             read_advice: ReadAdvice::platform_default(),
+            random_below_bytes: DEFAULT_RANDOM_BELOW_BYTES,
         }
     }
 }
@@ -192,6 +211,8 @@ pub struct DataIoStats {
     pub fadvise_errors: u64,
     /// Segment readers advised `SEQUENTIAL` at open (`data_read_advice`).
     pub sequential_readers: u64,
+    /// Segment readers advised `RANDOM` at open (`data_read_advice`).
+    pub random_readers: u64,
     /// The pool is latched to buffered reads.
     pub direct_refused: bool,
     /// The direct I/O alignment in use (0 until the first direct open).
@@ -243,6 +264,7 @@ pub(crate) struct PoolIo {
     write_batches: AtomicU64,
     fadvise_errors: AtomicU64,
     sequential_readers: AtomicU64,
+    random_readers: AtomicU64,
     /// S6.27 c): the write side's own latch, set for the pool's life on the first refused direct open or write.
     write_refused: AtomicBool,
     /// Test hook ([`crate::store::XfsStore::refuse_direct_writes_for_tests`]): the next direct write is refused.
@@ -286,6 +308,7 @@ impl PoolIo {
             write_batches: AtomicU64::new(0),
             fadvise_errors: AtomicU64::new(0),
             sequential_readers: AtomicU64::new(0),
+            random_readers: AtomicU64::new(0),
             write_refused: AtomicBool::new(false),
             inject_write_refusal: AtomicBool::new(false),
             direct_write_opens: AtomicU64::new(0),
@@ -375,15 +398,20 @@ impl PoolIo {
         };
     }
 
-    /// `data_read_advice`: advises a segment reader just opened on `fd`, whole file, when the pool's advice is
-    /// `sequential` and its read mode goes through the page cache; an error is ignored and counted.
-    pub(crate) fn advise_reader(&self, fd: BorrowedFd<'_>) {
-        if self.cfg.read_advice != ReadAdvice::Sequential || self.cfg.read_mode == ReadMode::Direct
-        {
-            return;
-        }
-        match fadvise(fd, 0, None, Advice::Sequential) {
-            Ok(()) => self.sequential_readers.fetch_add(1, Ordering::Relaxed),
+    /// `data_read_advice` and `data_random_below_bytes`: advises a segment reader just opened on `fd` for a record of
+    /// `span` bytes on disk, whole file, when its read mode goes through the page cache: `RANDOM` when the span is below
+    /// the size gate, else the pool's advice (`sequential`, `random` or none); an error is ignored and counted.
+    pub(crate) fn advise_reader(&self, fd: BorrowedFd<'_>, span: u64) {
+        let small = span < self.cfg.random_below_bytes;
+        let (advice, count) = match self.cfg.read_advice {
+            _ if self.cfg.read_mode == ReadMode::Direct => return,
+            _ if small => (Advice::Random, &self.random_readers),
+            ReadAdvice::None => return,
+            ReadAdvice::Sequential => (Advice::Sequential, &self.sequential_readers),
+            ReadAdvice::Random => (Advice::Random, &self.random_readers),
+        };
+        match fadvise(fd, 0, None, advice) {
+            Ok(()) => count.fetch_add(1, Ordering::Relaxed),
             Err(_) => self.fadvise_errors.fetch_add(1, Ordering::Relaxed),
         };
     }
@@ -405,6 +433,7 @@ impl PoolIo {
             write_dontneed_batches: self.write_batches.load(Ordering::Relaxed),
             fadvise_errors: self.fadvise_errors.load(Ordering::Relaxed),
             sequential_readers: self.sequential_readers.load(Ordering::Relaxed),
+            random_readers: self.random_readers.load(Ordering::Relaxed),
             direct_refused: self.refused.load(Ordering::Acquire),
             dio_align: self.align.load(Ordering::Acquire),
             dio_align_reported: self.align_reported.load(Ordering::Acquire),
@@ -875,7 +904,8 @@ mod tests {
             Some(ReadAdvice::Sequential)
         );
         assert_eq!(ReadAdvice::parse("none"), Some(ReadAdvice::None));
-        for w in ["", "Sequential", "SEQUENTIAL", "random", "noreuse", "seq"] {
+        assert_eq!(ReadAdvice::parse("random"), Some(ReadAdvice::Random));
+        for w in ["", "Sequential", "SEQUENTIAL", "Random", "noreuse", "seq"] {
             assert_eq!(ReadAdvice::parse(w), None, "{w}");
         }
     }
@@ -890,6 +920,7 @@ mod tests {
                 write_direct: false,
                 zero_ahead: true,
                 read_advice: ReadAdvice::None,
+                random_below_bytes: 0,
             },
             [0xD1; 16],
         );
@@ -898,5 +929,53 @@ mod tests {
         io.refuse(Errno::INVAL, "test");
         assert_eq!(io.mode_for(1 << 20), ReadMode::Buffered);
         assert!(io.stats().direct_refused);
+    }
+
+    /// S6.18 L2 size gate: a record span below `random_below_bytes` takes `RANDOM` whatever the pool's advice; at or
+    /// above it the pool's advice applies (none advises nothing); 0 turns the gate off; `direct` never advises. The
+    /// oracle is each call's expected advice, counted by kind (the kernel's own file mode is not visible to a test).
+    #[test]
+    fn small_records_take_random_and_large_ones_keep_the_pool_advice() {
+        let path = std::env::temp_dir().join(format!("nvstx-cp014-gate-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let io = |read_advice, random_below_bytes, read_mode| {
+            PoolIo::new(
+                DataIo {
+                    read_mode,
+                    random_below_bytes,
+                    read_advice,
+                    ..DataIo::default()
+                },
+                [0xD2; 16],
+            )
+        };
+        let mib = 1u64 << 20;
+        let (seq, none, rand) = (ReadAdvice::Sequential, ReadAdvice::None, ReadAdvice::Random);
+        let (buf, dn, direct) = (ReadMode::Buffered, ReadMode::DontNeed, ReadMode::Direct);
+        for (advice, gate, mode, span, want_rand, want_seq) in [
+            (seq, mib, buf, 69_632, 1, 0),
+            (seq, mib, buf, mib - 1, 1, 0),
+            (seq, mib, buf, mib, 0, 1),
+            (seq, mib, buf, 4 * mib, 0, 1),
+            (none, mib, buf, 69_632, 1, 0),
+            (none, mib, buf, 4 * mib, 0, 0),
+            (seq, 0, buf, 69_632, 0, 1),
+            (none, 0, buf, 69_632, 0, 0),
+            (rand, mib, buf, 4 * mib, 1, 0),
+            (seq, mib, dn, 69_632, 1, 0),
+            (seq, mib, direct, 69_632, 0, 0),
+        ] {
+            let p = io(advice, gate, mode);
+            p.advise_reader(file.as_fd(), span);
+            let s = p.stats();
+            assert_eq!(
+                (s.random_readers, s.sequential_readers, s.fadvise_errors),
+                (want_rand, want_seq, 0),
+                "{advice:?} gate {gate} {mode:?} span {span}"
+            );
+        }
+        assert_eq!(DataIo::default().random_below_bytes, 1 << 20);
+        drop(file);
+        let _ = std::fs::remove_file(path);
     }
 }

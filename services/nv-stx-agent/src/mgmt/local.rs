@@ -136,6 +136,16 @@ pub(crate) struct ClaimHost {
     /// The system-scope metric source behind `GET /v1/system/metrics` (S4.22 step 2); `None` until attached, and the
     /// route answers 503, never an empty exposition.
     pub(crate) metrics: Option<Arc<dyn super::metrics_read::SystemMetricSource>>,
+    /// The lb's per-namespace S3 request metrics, fetched over its SCC (S4.22 task 2 slice 1b, ruling R10); `None`
+    /// until attached. Never part of `metrics` (SEAM-18 INV-TEL-09/-10); no route reads it before slices 2-3.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "S4.22 slices 2-3 serve the namespace exposition routes"
+        )
+    )]
+    pub(crate) ns_metrics: Option<Arc<super::ns_metrics::NamespaceMetricStore>>,
     /// The stored export-sink configuration behind `GET`/`PUT /v1/system/observability/config` (S4.22 S1); `None`
     /// until attached or when its journal history did not fold, and both routes then answer
     /// `ERR_DEPENDENCY_UNAVAILABLE`.
@@ -180,6 +190,12 @@ pub(crate) struct ClaimHost {
     /// The CP-006 provider's last export report (S4.22 S2b-2), left by its supervisor and read only by
     /// `GET /v1/system/observability/config`: empty until a supervisor with an export context attaches one.
     pub(crate) cp006_export: super::observability_store::ExportStatus,
+    /// The read-only DTS adapter's `nvpv/1` session state (S4.28 slice 1), behind node `/capabilities`
+    /// `integrations[]` only: `not_installed` until a supervisor is attached.
+    pub(crate) nvi06: super::providers::ProviderStatus,
+    /// The DTS adapter's last report and session start, left by its supervisor and read only by node `/capabilities`
+    /// (SEAM-26 §3.12: reading status never calls the adapter or DTS).
+    pub(crate) nvi06_ctx: Arc<super::providers::IntegrationContext>,
     /// S4.22 S4: the host's R2 audit delivery, whose per-sink cursors `GET /v1/system/observability/config` reports;
     /// `None` until attached (no `r2` member is shown then).
     pub(crate) audit_export: Option<Arc<super::audit_export::AuditExportHost>>,
@@ -352,6 +368,7 @@ impl ClaimHost {
                 packages: None,
                 footprint: None,
                 metrics: None,
+                ns_metrics: None,
                 observability: None,
                 desired,
                 alert_clock: super::alerts::AlertClock::default(),
@@ -364,6 +381,8 @@ impl ClaimHost {
                 cp020: super::providers::ProviderStatus::not_installed(),
                 cp006: super::providers::ProviderStatus::not_installed(),
                 cp006_export: super::observability_store::ExportStatus::default(),
+                nvi06: super::providers::ProviderStatus::not_installed(),
+                nvi06_ctx: Arc::default(),
                 audit_export: None,
                 devmode: None,
                 console: None,
@@ -460,6 +479,15 @@ impl ClaimHost {
         self
     }
 
+    /// The host with the lb's namespace metric store (S4.22 task 2 slice 1b).
+    pub(crate) fn with_ns_metrics(
+        mut self,
+        ns_metrics: Option<Arc<super::ns_metrics::NamespaceMetricStore>>,
+    ) -> Self {
+        self.ns_metrics = ns_metrics;
+        self
+    }
+
     /// The host with its stored export-sink configuration (S4.22 S1).
     pub(crate) fn with_observability(
         mut self,
@@ -550,6 +578,17 @@ impl ClaimHost {
         status: super::observability_store::ExportStatus,
     ) -> Self {
         self.cp006_export = status;
+        self
+    }
+
+    /// The host reporting the DTS adapter's supervisor state and the report context its session fills (S4.28 slice 1).
+    pub(crate) fn with_nvi06(
+        mut self,
+        status: super::providers::ProviderStatus,
+        ctx: Arc<super::providers::IntegrationContext>,
+    ) -> Self {
+        self.nvi06 = status;
+        self.nvi06_ctx = ctx;
         self
     }
 
