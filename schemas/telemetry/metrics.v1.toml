@@ -382,6 +382,17 @@ key = "media"
 domain = "interned:media"
 bound = 32
 
+[[metric]]
+name = "nvstx_pf_read_ahead_short_pools"
+type = "gauge"
+unit = "count"
+labels = []
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "q134 (S6.27 read depth, XO 17 Nov 2026): pool drives whose read_ahead_kb is below the x86_64 product's 4096 at storage start"
+note = "emitted once per storage start as a field of the INFO line `pool drive read-ahead check`; owed a §3.12 row"
+
 # SEAM-04 rows (owner SEAM-04): background scrub of sealed segments (S4.4 slice 2, WP-D3-04 task 1)
 
 [[metric]]
