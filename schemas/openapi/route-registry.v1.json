@@ -1947,6 +1947,31 @@
       }
     },
     {
+      "operation": "system.plugin_installations.list",
+      "method": "GET",
+      "path_template": "/v1/system/plugin-installations",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.plugin_installations.list" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": true,
+      "channel_group": "observe",
+      "page_bounds": { "min": 1, "max": 500 },
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "InstallationList",
+      "openapi": {
+        "summary": "The node's plugin installations (SEAM-17 §3.14.3 \"GET lists/reads\" and §3.5): each item is the InstallationView GET /v1/system/plugin-installations/{installation_id} answers, built by the same code (current and superseded_by included). Ordered by target_instance (ascending bytes), then generation descending, then installation_id ascending. Query: page_size 1..=500 (default 100; outside the range, or not a decimal, 422 validation_failed, never clamped) and cursor (the opaque next_cursor; a cursor that does not decode, has the wrong version, is bound to another principal, node or list, or names no installation the caller may read is 400 MGT_INVALID_CURSOR, identically); any other parameter is 422. The cursor is the installation the previous page ended with (the journal position of its first record), and the next page starts after it in the order. A page also stops before its items pass 60 KiB (at least one item), so it fits one console channel response; next_cursor is null when nothing followed at the time of reading. Needs an unrestricted node.admin session (every installation), or the console channel's observe group as the console delegate of a binding: only the installations its own binding created (INV-MGT-09; the same created_by check as the item routes), with superseded_by named only when its own binding created the successor; no query crosses the channel, so a delegate reads the first page at the default size. An unreadable store or installation record is 503, never an empty list. No ETag",
+        "success": { "status": 200, "description": "One page of the installations the caller may read" },
+        "problems": [400, 401, 403, 422, 500, 503]
+      }
+    },
+    {
       "operation": "system.plugin_installations.create",
       "method": "POST",
       "path_template": "/v1/system/plugin-installations",
