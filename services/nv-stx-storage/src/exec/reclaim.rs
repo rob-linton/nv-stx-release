@@ -301,7 +301,8 @@ pub(crate) struct Reclaimer {
 }
 
 /// S4.4 slice 3: the most corrupt records one allocation keeps waiting for a pass ([`Reclaimer::suspect`]); a record
-/// over the bound is left to the scrub's next sweep (its segment stays held).
+/// over the bound stays reported and held only: the scrub skips a held segment, so it is routed again only after a
+/// restart (or by a GET that finds it lost).
 pub(crate) const SUSPECTS_PER_ALLOCATION: usize = 64;
 
 /// S1.19 B5-11 (SEAM-04 §3.19 step 3): a torn tail the start's scan found in `segment` of `allocation` at `offset`, of
@@ -1119,7 +1120,7 @@ impl Reclaimer {
                             Err(e) => tracing::warn!(
                                 code = %e.code(),
                                 records = waiting.len(),
-                                "exec: the scrub's corrupt records were not looked up; the next sweep finds them again"
+                                "exec: the scrub's corrupt records were not looked up; they stay held, and a restart's scrub finds them again"
                             ),
                         }
                     }
