@@ -426,6 +426,10 @@ pub(crate) struct Report {
     pub(crate) lb_offered_relay: Option<bool>,
     /// (S5.6-3a) The lb's HELLO `payload_transports`.
     pub(crate) lb_payload_transports: Option<Vec<u32>>,
+    /// (lb_ready L2 stop race) When [`spawn_each`] accepted the connection; `None` for the other acceptors.
+    pub(crate) accepted_at: Option<Instant>,
+    /// (lb_ready L2 stop race) When the lb's HELLO_FINISH proof was checked (the handshake's end, verified or not).
+    pub(crate) handshake_at: Option<Instant>,
 }
 
 /// Storage's offer: as storage's own (#576), `CORE_V1` required; P5-3d-1 scripts may add bit 15 and lower
@@ -697,9 +701,11 @@ pub(crate) fn spawn_each(
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             };
+            let at = Instant::now();
             let (id, script, path) = (id.clone(), make(&id), path.clone());
-            sessions.push(std::thread::spawn(move || {
-                serve(&sock, &path, &id, &script)
+            sessions.push(std::thread::spawn(move || Report {
+                accepted_at: Some(at),
+                ..serve(&sock, &path, &id, &script)
             }));
         }
         sessions
@@ -1110,6 +1116,7 @@ fn serve_on(sock: &dyn Wire, chan: &Chan<'_>, id: &StorageId, s: &Script) -> Rep
     )
     .is_ok();
     r.finish_verified = Some(ok);
+    r.handshake_at = Some(Instant::now());
     if !ok {
         return r;
     }

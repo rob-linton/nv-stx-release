@@ -190,6 +190,12 @@ pub(crate) struct ClaimHost {
     /// The CP-006 provider's last export report (S4.22 S2b-2), left by its supervisor and read only by
     /// `GET /v1/system/observability/config`: empty until a supervisor with an export context attaches one.
     pub(crate) cp006_export: super::observability_store::ExportStatus,
+    /// The read-only DTS adapter's `nvpv/1` session state (S4.28 slice 1), behind node `/capabilities`
+    /// `integrations[]` only: `not_installed` until a supervisor is attached.
+    pub(crate) nvi06: super::providers::ProviderStatus,
+    /// The DTS adapter's last report and session start, left by its supervisor and read only by node `/capabilities`
+    /// (SEAM-26 §3.12: reading status never calls the adapter or DTS).
+    pub(crate) nvi06_ctx: Arc<super::providers::IntegrationContext>,
     /// S4.22 S4: the host's R2 audit delivery, whose per-sink cursors `GET /v1/system/observability/config` reports;
     /// `None` until attached (no `r2` member is shown then).
     pub(crate) audit_export: Option<Arc<super::audit_export::AuditExportHost>>,
@@ -375,6 +381,8 @@ impl ClaimHost {
                 cp020: super::providers::ProviderStatus::not_installed(),
                 cp006: super::providers::ProviderStatus::not_installed(),
                 cp006_export: super::observability_store::ExportStatus::default(),
+                nvi06: super::providers::ProviderStatus::not_installed(),
+                nvi06_ctx: Arc::default(),
                 audit_export: None,
                 devmode: None,
                 console: None,
@@ -570,6 +578,17 @@ impl ClaimHost {
         status: super::observability_store::ExportStatus,
     ) -> Self {
         self.cp006_export = status;
+        self
+    }
+
+    /// The host reporting the DTS adapter's supervisor state and the report context its session fills (S4.28 slice 1).
+    pub(crate) fn with_nvi06(
+        mut self,
+        status: super::providers::ProviderStatus,
+        ctx: Arc<super::providers::IntegrationContext>,
+    ) -> Self {
+        self.nvi06 = status;
+        self.nvi06_ctx = ctx;
         self
     }
 

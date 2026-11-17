@@ -96,7 +96,7 @@
           "additionalProperties": false,
           "required": ["installation"],
           "properties": {
-            "installation": { "enum": ["cp-023", "cp-020", "cp-006", "cp-005", "authn-reference"] }
+            "installation": { "enum": ["cp-023", "cp-020", "cp-006", "cp-005", "nvi-06-dts", "authn-reference"] }
           }
         },
         {
