@@ -237,6 +237,10 @@ pub(crate) struct StorageLauncher {
     /// S1.6 part 3: where the role's effective configuration is written before each launch
     /// (`super::desired_config::RoleConfig::install`); `None` writes nothing (the launch as before S1.6 part 3).
     pub(crate) config: Option<super::desired_config::RoleConfig>,
+    /// S4.13 slice 2 (R34 (2)): the admitted native-shim document written beside the configuration before each launch
+    /// (`super::admitted_native`); `None` writes none (storage then reads no document and a selected shim is
+    /// unavailable).
+    pub(crate) native: Option<super::admitted_native::NativeAdmission>,
     /// The retry state (module doc, "Retry").
     pub(crate) relaunch: Relaunch,
 }
@@ -425,6 +429,11 @@ impl StorageLauncher {
             && let Err(why) = c.install(STORAGE_ROLE.0, &artifact)
         {
             return (self.not_held(why), Miss::NotSent);
+        }
+        // S4.13 slice 2 (R34 (2)): the admitted-native document for the configuration this launch reads; an unresolved
+        // selection removes it and is logged there, and storage then reports its accelerators unavailable (503)
+        if let Some(n) = &self.native {
+            let _ = n.at_launch();
         }
         let token = match InstanceToken::generate() {
             Ok(t) => t,
