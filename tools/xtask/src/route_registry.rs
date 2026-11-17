@@ -12,7 +12,7 @@
 //! It carries no `@generated` header (JSON has no comments); its description names the generator instead.
 
 use crate::codegen::header_for;
-use crate::util::{read, sha256_hex};
+use crate::util::read;
 use anyhow::{Result, bail};
 use regex::Regex;
 use serde::Deserialize;
@@ -772,7 +772,7 @@ fn rust_row(b: &mut String, row: &Row) -> std::fmt::Result {
     writeln!(b, "    }},")
 }
 
-fn render_rust(r: &Registry, source_sha: &str) -> Result<String> {
+fn render_rust(r: &Registry) -> Result<String> {
     let mut b = String::new();
     writeln!(
         b,
@@ -796,7 +796,7 @@ fn render_rust(r: &Registry, source_sha: &str) -> Result<String> {
         rust_row(&mut b, row)?;
     }
     writeln!(b, "];")?;
-    let h = header_for(NAME, VERSION, SOURCE, source_sha, &b);
+    let h = header_for(NAME, VERSION, SOURCE);
     Ok(format!("{h}\n{b}"))
 }
 
@@ -1095,10 +1095,7 @@ pub fn generate_from(registry: &str, components: &str) -> Result<Vec<(String, St
     }
     let _ = (&r.description, &frame.description, &frame.seam_version);
     Ok(vec![
-        (
-            format!("{OUT_DIR}/routes.rs"),
-            render_rust(&r, &sha256_hex(registry.as_bytes()))?,
-        ),
+        (format!("{OUT_DIR}/routes.rs"), render_rust(&r)?),
         (OPENAPI.to_owned(), render_openapi(&r, &frame)?),
     ])
 }

@@ -2231,7 +2231,7 @@
       "ServiceUpgradePlanRequest": {
         "type": "object",
         "additionalProperties": false,
-        "description": "POST /v1/system/service-upgrades (SEAM-17 §3.12; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradePlanRequest`. Both members are required. artifact_kind is a SEAM-02 ArtifactKind, and only native-dependency is served (SEAM-19 joint ruling of 12 November 2026)",
+        "description": "POST /v1/system/service-upgrades (SEAM-17 §3.12; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradePlanRequest`. Both members are required. artifact_kind is a SEAM-02 ArtifactKind, and native-dependency (SEAM-19 joint ruling of 12 November 2026) and data-service (the storage role's first admission, the XO's q134) are served",
         "required": ["artifact_kind", "staged_artifact_digest"],
         "properties": {
           "artifact_kind": { "type": "string", "enum": ["core", "data-service", "kms-service", "management-service", "provider", "plugin", "native-dependency", "third-party-runtime", "profile"] },
@@ -2240,12 +2240,12 @@
       },
       "ServiceUpgradeView": {
         "type": "object",
-        "description": "A native-dependency service upgrade (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradeView`, ResourceMeta flattened in (kind service_upgrade, lifecycle_state = state), the projection of its 0x0040 service_upgrade operation. installed_path is present exactly in installed, failure exactly in failed; there is no activated state. warnings is present exactly in the plan's 201 and the start's 202 (and their replays): the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim, with no confirmation step (INV-MGT-21; a service upgrade is a plugin/provider change, SEAM-17 owner ruling of 13 November 2026); GET carries none",
+        "description": "A native-dependency or data-service service upgrade (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b; storage admission, the XO's q134): nv-stx-mgmt-api `service_upgrade::ServiceUpgradeView`, ResourceMeta flattened in (kind service_upgrade, lifecycle_state = state), the projection of its 0x0040 service_upgrade operation. installed is a native-dependency's end and activated a data-service's (only once the storage role's active RoleActivation record is journalled; SEAM-19 INV-DEP-21), never the other kind's; installed_path is present exactly in installed, failure exactly in failed. warnings is present exactly in the plan's 201 and the start's 202 (and their replays): the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim, with no confirmation step (INV-MGT-21; a service upgrade is a plugin/provider change, SEAM-17 owner ruling of 13 November 2026); GET carries none",
         "required": ["id", "kind", "parents", "authority_scope", "authority_id", "revision", "lifecycle_state", "created_at", "updated_at", "links", "permitted_actions", "upgrade_id", "request", "state", "release", "signature_status", "provenance_status"],
         "properties": {
           "upgrade_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
           "request": { "$ref": "#/components/schemas/ServiceUpgradePlanRequest" },
-          "state": { "type": "string", "enum": ["planned", "installing", "installed", "failed"] },
+          "state": { "type": "string", "enum": ["planned", "installing", "installed", "activated", "failed"] },
           "release": {
             "type": "object",
             "additionalProperties": false,

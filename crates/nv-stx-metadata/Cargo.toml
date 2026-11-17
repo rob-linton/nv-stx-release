@@ -54,6 +54,10 @@ test-doubles = []
 # written and read. Without it R11 still refuses `stripe` ("EC is M2"). In no default set; enabled by
 # nv-stx-object-io's `ec-provisional`, which nv-stx-storage's `data-path` enables.
 ec-provisional = []
+# S4.20 slice 1 (SEAM-03 owner nv-stx5's ruling Q2): the sealed door of the LB adapter's one write,
+# `MetadataScope::for_lb_meter_append` (an `LbAdapter` scope of one namespace's outbox partition 0 and one producer's
+# 0x0B rows). layers.toml [mint] grants it to CP-019 alone (check-layers, SEAM-01 INV-WS-40); in no default set.
+mint-lb-meter = []
 
 # Test-only: tests/ct_md_registry.rs reads schemas/records/md/key-layout.v1.toml (tool-class crate, dev only).
 # Test-only: tests/md_publication_keys.rs hashes the §3.8 stripe input with SHA-256. The library takes the digest from
