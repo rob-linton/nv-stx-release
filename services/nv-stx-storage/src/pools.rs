@@ -393,6 +393,19 @@ pub(crate) struct HostDiscovery {
     plain: Option<Vec<PathBuf>>,
 }
 
+impl HostDiscovery {
+    /// The node's own discovery under `cluster` (the signed catalog's; zero without one, so no descriptor reads as
+    /// ours), reading the host in every build: the supervisor channel's storage discovery query (S1.6 task 5).
+    #[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
+    pub(crate) fn host(cluster: [u8; 16]) -> Self {
+        Self {
+            cluster,
+            #[cfg(feature = "bed-config-source")]
+            plain: None,
+        }
+    }
+}
+
 impl Discover for HostDiscovery {
     fn discover(&self) -> Result<Vec<StorageDiscovery>, NvStxError> {
         use nv_stx_cp_014_xfs_store::discovery::{HostRoots, discover_host};
@@ -1046,6 +1059,7 @@ fn log_data_io(io: &nv_stx_cp_014_xfs_store::data_io::DataIo) {
         write_direct = io.write_direct,
         zero_ahead = io.zero_ahead,
         read_advice = io.read_advice.as_str(),
+        random_below_bytes = io.random_below_bytes,
         "storage data I/O mode"
     );
 }

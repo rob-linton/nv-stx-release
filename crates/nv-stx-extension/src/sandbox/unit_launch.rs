@@ -366,6 +366,30 @@ impl UnitWorker {
         self.session.invoke(hook, context, input, deadline)
     }
 
+    /// Runs one `object.pre-publish` gate on `input` within `deadline` (S3.8 slice 3). `Ok` is the worker's answer, its
+    /// proposal unchecked; an `Err` is never a publish (as [`BrokerSession::pre_publish`]).
+    ///
+    /// # Errors
+    /// The session's own: a typed author error or wrong-kind answer, a timeout, a crash or a broken session.
+    pub fn pre_publish(
+        &mut self,
+        hook: HookId,
+        input: proto::CandidateInput,
+        deadline: Duration,
+    ) -> Result<nv_stx_extension_api::dispatch::PrePublishOutcome, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            // as `invoke`: empty, since this call is handed no ReconcileRef (never a made-up one)
+            correlation: Vec::new(),
+        };
+        self.session.pre_publish(hook, context, input, deadline)
+    }
+
     /// Delivers one `object.committed` event within `deadline` (S4.23 slice 1b), as a job under `lease` when one is
     /// given (the invocation may then heartbeat and checkpoint). `Ok` is the worker's `Ack`; an `Err` never changes the
     /// PUT the event describes (SEAM-16 INV-EXT-24). The correlation is fresh per delivery, as the local worker's is.

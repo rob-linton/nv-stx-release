@@ -263,6 +263,34 @@ pub(crate) fn run_view(
     run_view_bound(gate, package, optional, ctx, hook, view, None)
 }
 
+/// The GET arm's `get.admit` (WP-D2-03 task 8; SEAM-16 §3.9 0x0009, INV-EXT-23, INV-EXT-22): the gate `g` sees the
+/// resolved version's stored `head` (its Content-Type and user metadata, no body, INV-EXT-32). `Err` is the refusal's
+/// status and registered code, which the GET arm answers before `Accepted`, so no transfer authority and no byte is
+/// issued.
+pub(crate) fn run_get_admit(
+    g: &super::pre_publish::PrePublishGate,
+    ctx: &RequestContext,
+    head: &nv_stx_object_io::pipeline::get::GetHead,
+) -> Result<(), (RpcStatus, ErrorCode)> {
+    let md: Vec<(&[u8], &[u8])> = head
+        .user_metadata
+        .iter()
+        .map(|(n, v)| (n.as_slice(), v.as_slice()))
+        .collect();
+    let view = MetadataView {
+        content_type: &head.content_type,
+        user_metadata: &md,
+    };
+    run_view(
+        &*g.gate,
+        Some(g.package),
+        g.optional,
+        ctx,
+        "get.admit",
+        view,
+    )
+}
+
 /// [`run_view`] under the bucket's own binding `binding`, when its records name one (S4.23 slice 1c).
 fn run_view_bound(
     gate: &dyn HookDispatcher,

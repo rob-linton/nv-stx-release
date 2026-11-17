@@ -1630,11 +1630,11 @@ fn s628_data_zero_ahead_off_is_off_by_default() {
 }
 
 /// q121 (XO order of 13 November 2026): `data_read_advice` takes the architecture default when absent (`sequential` on
-/// aarch64, `none` elsewhere). ALLOW: `none` and `sequential` load as given, with the read mode unchanged. DENY: any
-/// other word, or a wrongly typed value, refuses the start (exit 78), never read as either.
+/// aarch64, `none` elsewhere). ALLOW: `none`, `sequential` and `random` (S6.18 L2) load as given, with the read mode
+/// unchanged. DENY: any other word, or a wrongly typed value, refuses the start (exit 78), never read as any of them.
 #[cfg(feature = "data-path")]
 #[test]
-fn q121_data_read_advice_defaults_by_architecture_and_takes_its_two_words() {
+fn q121_data_read_advice_defaults_by_architecture_and_takes_its_three_words() {
     use nv_stx_cp_014_xfs_store::data_io::{ReadAdvice, ReadMode};
     let d = parse_t(&file(values("ra-default"), ROLE)).expect("the default config starts");
     let want = if cfg!(target_arch = "aarch64") {
@@ -1646,6 +1646,7 @@ fn q121_data_read_advice_defaults_by_architecture_and_takes_its_two_words() {
     for (word, advice) in [
         ("none", ReadAdvice::None),
         ("sequential", ReadAdvice::Sequential),
+        ("random", ReadAdvice::Random),
     ] {
         let mut v = values("ra-set");
         v[DATA_READ_ADVICE_KEY] = json!(word);
@@ -1653,16 +1654,48 @@ fn q121_data_read_advice_defaults_by_architecture_and_takes_its_two_words() {
         assert_eq!(c.data_io.read_advice, advice, "{word}");
         assert_eq!(c.data_io.read_mode, ReadMode::Buffered, "{word}");
     }
-    for bad in ["Sequential", "random", "noreuse", "", "seq"] {
+    for bad in ["Sequential", "Random", "noreuse", "", "seq"] {
         let mut v = values("ra-bad");
         v[DATA_READ_ADVICE_KEY] = json!(bad);
         let e = refused(v);
         assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{bad}");
-        assert_eq!(e.to_string(), "`data_read_advice`: none or sequential");
+        assert_eq!(
+            e.to_string(),
+            "`data_read_advice`: none, sequential or random"
+        );
     }
     for bad in [json!(1), json!(true)] {
         let mut v = values("ra-type-bad");
         v[DATA_READ_ADVICE_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
+/// S6.18 L2: `data_random_below_bytes` is 1 MiB when absent. ALLOW: 0 (off), 65536 and 64 MiB load as given, with the
+/// read advice unchanged. DENY: above 64 MiB, negative or wrongly typed refuses the start (exit 78), never clamped.
+#[cfg(feature = "data-path")]
+#[test]
+fn s618_data_random_below_bytes_defaults_to_1_mib_and_is_bounded() {
+    let d = parse_t(&file(values("rb-default"), ROLE)).expect("the default config starts");
+    assert_eq!(d.data_io.random_below_bytes, 1 << 20);
+    for n in [0u64, 65_536, 64 << 20] {
+        let mut v = values("rb-set");
+        v[DATA_RANDOM_BELOW_BYTES_KEY] = json!(n);
+        let c = parse_t(&file(v, ROLE)).expect("in bounds");
+        assert_eq!(c.data_io.random_below_bytes, n);
+        assert_eq!(c.data_io.read_advice, d.data_io.read_advice, "{n}");
+    }
+    let mut v = values("rb-bad");
+    v[DATA_RANDOM_BELOW_BYTES_KEY] = json!((64u64 << 20) + 1);
+    let e = refused(v);
+    assert_eq!(e.rule(), "DEP_CONFIG_INVALID");
+    assert_eq!(
+        e.to_string(),
+        "`data_random_below_bytes`: 0 (off) to 67108864 (64 MiB)"
+    );
+    for bad in [json!(-1), json!("1MiB"), json!(true)] {
+        let mut v = values("rb-type-bad");
+        v[DATA_RANDOM_BELOW_BYTES_KEY] = bad;
         let _ = refused(v);
     }
 }
@@ -2341,6 +2374,52 @@ fn the_dev_worker_table_is_checked_and_exclusive_with_the_dev_gate() {
         )
     );
     assert_eq!(c.slot, None, "no slot_uid: the local-development launch");
+    assert!(!c.pre_publish, "absent pre_publish: no object.pre-publish");
+    // S3.8 slice 3: `pre_publish = true` turns the worker's object.pre-publish on; a non-boolean is refused
+    let mut v = values("dw-pp");
+    v["dev_worker"] =
+        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "pre_publish": true});
+    assert!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .dev_worker
+            .expect("present")
+            .pre_publish
+    );
+    let mut v = values("dw-pp-bad");
+    v["dev_worker"] =
+        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "pre_publish": "yes"});
+    assert!(parse_t(&file(v, ROLE)).is_err());
+    // S3.8 slice 4: absent get_admit runs no get.admit, also beside pre_publish; `get_admit = true` turns it on; a
+    // non-boolean is refused
+    assert!(!c.get_admit, "absent get_admit: no get.admit");
+    let mut v = values("dw-pp-only");
+    v["dev_worker"] =
+        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "pre_publish": true});
+    let pp = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    assert!(
+        pp.pre_publish && !pp.get_admit,
+        "pre_publish alone: no get.admit"
+    );
+    let mut v = values("dw-ga");
+    v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d, "get_admit": true});
+    let ga = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    assert!(
+        ga.get_admit && !ga.pre_publish,
+        "get_admit alone: no pre-publish"
+    );
+    for bad in [json!("yes"), json!(1)] {
+        let mut v = values("dw-ga-bad");
+        v["dev_worker"] =
+            json!({"exe": "/w", "scratch": "/s", "release_digest": d, "get_admit": bad});
+        assert!(parse_t(&file(v, ROLE)).is_err(), "get_admit = {bad}");
+    }
     // t2b-2: ALLOW a slot uid at both ends of the range; DENY one outside it (root included)
     for uid in [1_000_000u32, 1_001_023] {
         let mut v = values("dw-slot");

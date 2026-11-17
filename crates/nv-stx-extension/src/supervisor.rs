@@ -106,6 +106,18 @@ pub trait LiveWorker: Send {
         let _ = (hook, object, deadline, lease);
         Err(ExtError::ProviderUnavailable)
     }
+    /// Runs one `object.pre-publish` gate on the exact candidate (S3.8 slice 3). `Ok` is the worker's answer, its
+    /// proposal unchecked (the caller rechecks and prefixes it, SEAM-16 INV-EXT-26); an `Err` is never a publish. A
+    /// worker whose wire cannot carry it answers `EXT_PROVIDER_UNAVAILABLE` (the default), which fails closed.
+    fn pre_publish(
+        &mut self,
+        hook: HookId,
+        input: CandidateView<'_>,
+        deadline: Duration,
+    ) -> Result<PrePublishOutcome, ExtError> {
+        let _ = (hook, input, deadline);
+        Err(ExtError::ProviderUnavailable)
+    }
     /// Kills and reaps the process now. Idempotent.
     fn kill(&mut self);
 }
@@ -254,6 +266,23 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         lease: Option<&dyn crate::broker::job::JobLease>,
     ) -> Result<(), ExtError> {
         self.serve(key, config, |w| w.observe(hook, object, deadline, lease))
+    }
+
+    /// Runs one `object.pre-publish` gate on the worker for `key` (S3.8 slice 3), starting or replacing it first when
+    /// needed, as [`Self::gate`] does: the same worker that answers the binding's `put.admit` (INV-EXT-29).
+    ///
+    /// # Errors
+    /// As [`Self::gate`]; every `Err` is a refusal, never a publish.
+    pub fn pre_publish(
+        &self,
+        key: &WorkerKey,
+        hook: HookId,
+        input: CandidateView<'_>,
+        deadline: Duration,
+    ) -> Result<PrePublishOutcome, ExtError> {
+        self.serve(key, &BindingConfigOffer::default(), |w| {
+            w.pre_publish(hook, input, deadline)
+        })
     }
 
     /// Runs `call` on the worker for `key` with the settings `config`, starting or replacing it first when needed
@@ -458,16 +487,17 @@ impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
             .gate_configured(&key, &config, hook, input, deadline)
     }
 
+    // S3.8 slice 3: the bound worker answers object.pre-publish as it answers put.admit; a worker that cannot carry it,
+    // or cannot run, fails closed (INV-EXT-18), never as a pass
     fn pre_publish(
         &self,
         _ctx: &RequestContext,
-        _hook: HookId,
-        _input: CandidateView<'_>,
-        _deadline: Duration,
+        hook: HookId,
+        input: CandidateView<'_>,
+        deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
-        // SEAM-16 INV-EXT-18: this supervised gate serves metadata gates only; a candidate gate fails closed here,
-        // never as a pass (merge fix: the trait gained `pre_publish` after the supervisor landed)
-        Err(ExtError::ProviderUnavailable)
+        let key = *self.key.lock().map_err(|_| ExtError::ProviderUnavailable)?;
+        self.supervisor.pre_publish(&key, hook, input, deadline)
     }
 }
 
@@ -581,6 +611,16 @@ impl LiveWorker for crate::sandbox::local_dev::LocalDevWorker {
         }
     }
 
+    fn pre_publish(
+        &mut self,
+        hook: HookId,
+        input: CandidateView<'_>,
+        deadline: Duration,
+    ) -> Result<PrePublishOutcome, ExtError> {
+        let input = candidate_input(input)?;
+        crate::sandbox::local_dev::LocalDevWorker::pre_publish(self, hook, input, deadline)
+    }
+
     fn kill(&mut self) {
         self.stop();
     }
@@ -605,6 +645,25 @@ fn committed_input(
         // the broker session issues the handles (S3.2, S3.4)
         source_handle: Vec::new(),
         job_handle: Vec::new(),
+    })
+}
+
+/// The wire input of one `object.pre-publish` candidate (S3.8 slice 3). As for a gate, text that is not UTF-8 is
+/// refused (`EXT_PROVIDER_UNAVAILABLE`), never passed through altered.
+fn candidate_input(c: CandidateView<'_>) -> Result<crate::rpc::proto::CandidateInput, ExtError> {
+    let text = |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| ExtError::ProviderUnavailable);
+    let mut user_metadata = std::collections::BTreeMap::new();
+    for (k, v) in c.user_metadata {
+        user_metadata.insert(text(k)?, text(v)?);
+    }
+    Ok(crate::rpc::proto::CandidateInput {
+        bucket: text(c.bucket)?,
+        key: text(c.key)?,
+        size: c.size,
+        content_type: text(c.content_type)?,
+        user_metadata,
+        // the broker session issues the Source handle (S3.2)
+        source_handle: Vec::new(),
     })
 }
 
@@ -646,6 +705,17 @@ impl LiveWorker for crate::sandbox::unit_launch::UnitWorker {
     ) -> Result<(), ExtError> {
         let input = committed_input(object)?;
         self.notify(hook, input, deadline, lease)
+    }
+
+    // S3.8 slice 3: the production worker answers object.pre-publish too, as the local worker does
+    fn pre_publish(
+        &mut self,
+        hook: HookId,
+        input: CandidateView<'_>,
+        deadline: Duration,
+    ) -> Result<PrePublishOutcome, ExtError> {
+        let input = candidate_input(input)?;
+        crate::sandbox::unit_launch::UnitWorker::pre_publish(self, hook, input, deadline)
     }
 
     fn kill(&mut self) {

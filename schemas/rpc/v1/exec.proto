@@ -310,6 +310,10 @@ message CompleteTarget {
     bytes expected_generation = 7;            // the head selected this version: exactly 16 bytes, not all zero
     bool expected_none = 8;                   // the head selected nothing (no head, no current version); true only
   }
+  // S3 If-None-Match: the Complete's `If-None-Match: *`, held as PutTarget.if_none_match_any is (SEAM-05 G3
+  // IfNoneMatchAny in Complete's W6 transaction; a conditional Complete never takes an early, pre-W6 answer). Sent true
+  // only on a session that negotiated feature bit 26 exec.put-if-none-match.
+  bool if_none_match_any = 9;
 }
 
 // §3.3 continuation chunk of a CompleteTarget part list (StreamEvent member 8), lb to worker.
@@ -396,6 +400,13 @@ message PutTarget {
     bytes expected_generation = 9;            // the head selected this version: exactly 16 bytes, not all zero
     bool expected_none = 10;                  // the head selected nothing (no head, no current version); true only
   }
+  // S3 If-None-Match (SEAM-07 §3.11): the PutObject's `If-None-Match: *` (create only if absent). Storage publishes only
+  // when the key has no current object (a current delete marker is none), checked in the W6 transaction (SEAM-05 G3
+  // IfNoneMatchAny); otherwise IO_PRECONDITION_FAILED (412) and nothing is published. false: unconditional (zero wire
+  // bytes, byte-identical to before). Sent true only on a session that negotiated feature bit 26
+  // exec.put-if-none-match; a storage without it would drop the unknown field and overwrite. Storage honours it on
+  // PutTarget AND CompleteTarget; a storage advertising 26 honours both.
+  bool if_none_match_any = 11;
 }
 
 // S4.6 (pilot): one S3 tag; the wire shape of SEAM-03's ObjectTags Tag and md-lb-adapter Tag.

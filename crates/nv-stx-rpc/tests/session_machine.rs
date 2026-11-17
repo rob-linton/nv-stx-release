@@ -1155,6 +1155,7 @@ fn complete_parts(n: u32) -> proto::exec::target_identity::Kind {
             .collect(),
         continued: false,
         expected_head: None,
+        if_none_match_any: false,
     })
 }
 
