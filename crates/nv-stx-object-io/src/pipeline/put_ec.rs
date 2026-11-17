@@ -261,6 +261,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             staging_lease,
             sealer,
             scope,
+            key_refs,
             ..
         } = self;
         let Some(s) = ec.as_mut() else {
@@ -298,6 +299,11 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                         record_id,
                         p,
                     )?;
+                    // S4.3 PR-B (SEAM-03 §3.6.3 L809): a sealed data member's creation envelope key, for its directory
+                    // entry, as a flat sealed PUT records it (`PutSession::seal_record`); parity members are raw
+                    if let Some(k) = sealer.last_key_ref() {
+                        key_refs.push((record_id, k));
+                    }
                     sealed.push(SealedMember {
                         record_id,
                         representation,

@@ -76,7 +76,7 @@ use nv_stx_metadata::records::record_directory::{
 use nv_stx_types::context::{BucketContext, EncryptionSummary, RequestContext};
 use nv_stx_types::generation::{BindingSetGeneration, NamespaceEpoch};
 use nv_stx_types::id::{
-    AuditEventId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, UploadId,
+    AuditEventId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, RecordId, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::processing::{ReceiptRef, ReleaseState};
@@ -120,6 +120,10 @@ pub struct PublishRequest<'a> {
     pub manifest_id: ManifestId,
     /// The records, in object order.
     pub receipts: &'a [DurabilityReceipt],
+    /// (S4.3 PR-B) Each sealed record's `KeyRef v1` ([`super::put::PutReady::key_refs`]), written as its RecordDirectory
+    /// entry's `key_ref` (SEAM-03 §3.6.3 L809); empty for a raw body. A key ref naming no record of `receipts` is
+    /// refused.
+    pub key_refs: &'a [(RecordId, [u8; super::seal::KEY_REF_LEN])],
     /// B4: the body carried inline in the version (`PutReady::inline`), with no records (`receipts` and `chunks` are
     /// empty); `None` for a body written as records.
     pub inline: Option<&'a InlineBody>,
@@ -219,6 +223,7 @@ impl<'a> PublishRequest<'a> {
             commit_id: CommitId::from_bytes([0x61; 16]).unwrap(),
             manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
             receipts: &[],
+            key_refs: &[],
             inline: None,
             etag: Vec::new(),
             committed_at_ns: 0,
@@ -1298,14 +1303,29 @@ fn leaf_page(
                     key: req.put.key.clone(),
                     record: r.record_id,
                 },
-                directory_entry(
-                    r,
-                    req.copies.map_or(&[][..], |c| c.of(&r.record_id)),
-                    req.placement_generation,
-                )?,
+                {
+                    let mut entry = directory_entry(
+                        r,
+                        req.copies.map_or(&[][..], |c| c.of(&r.record_id)),
+                        req.placement_generation,
+                    )?;
+                    // S4.3 PR-B (SEAM-03 §3.6.3 L809): the creation envelope's key, for a sealed record only
+                    if let Some((_, k)) = req.key_refs.iter().find(|(id, _)| *id == r.record_id) {
+                        entry.key_ref = k.to_vec();
+                    }
+                    entry
+                },
             ))
         })
         .collect::<Result<Vec<_>, NvStxError>>()?;
+    // S4.3 PR-B: every key ref names a record of this publication, never a stray one
+    if req
+        .key_refs
+        .iter()
+        .any(|(id, _)| !req.receipts.iter().any(|r| r.record_id == *id))
+    {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
     let owners = receipts.iter().map(|r| owner_row(req, r)).collect();
     Ok(StagedManifest {
         root: manifest_root,

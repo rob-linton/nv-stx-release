@@ -347,6 +347,7 @@ mod answered {
                 commit_id: CommitId::from_bytes([0x62; 16]).unwrap(),
                 manifest_id: ManifestId::from_bytes([0x72; 16]).unwrap(),
                 receipts: ready.receipts(),
+                key_refs: &[],
                 chunks: &[],
                 staged_event_id: None,
                 audit_event_id: AuditEventId::from_bytes([0xA4; 16]).unwrap(),

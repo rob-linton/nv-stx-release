@@ -112,7 +112,7 @@ use super::engine::MAX_INLINE_RECORDS;
 use super::engine::{EngineLimits, PutRequest, RecordCutter, admit_put, bind_store_scope};
 #[cfg(feature = "object-meta")]
 use super::publication::{ChunkIds, chunk_count};
-use super::seal::{RecordSealer, check_sealed};
+use super::seal::{KEY_REF_LEN, RecordSealer, check_sealed};
 #[cfg(feature = "object-meta")]
 use nv_stx_format::object_meta::{EntryCheck, MetaEarlierRecord};
 
@@ -282,6 +282,8 @@ pub struct PutReady {
     /// Rob q125: a copied PUT's copies beyond its receipts (`m + 1` copies under an EC layout); `None` for every other
     /// body.
     copies: Option<super::ec::CopyRows>,
+    /// (S4.3 PR-B) Each sealed record's `KeyRef v1`, in write order (empty for every raw body).
+    key_refs: Vec<(RecordId, [u8; KEY_REF_LEN])>,
 }
 
 /// B4: a small object's whole body, carried inline in its ObjectVersion instead of written as a record. Built only by
@@ -389,6 +391,10 @@ impl PutReady {
     /// The records' durability receipts, in object order.
     pub fn receipts(&self) -> &[DurabilityReceipt] {
         &self.receipts
+    }
+    /// (S4.3 PR-B) Each sealed record's `KeyRef v1` (its directory entry's `key_ref`); empty for a raw body.
+    pub fn key_refs(&self) -> &[(RecordId, [u8; KEY_REF_LEN])] {
+        &self.key_refs
     }
     /// S4.12 slice 1: an erasure-coded PUT's stripe rows (descriptor and parity receipts), which its publication
     /// writes beside the data records' rows ([`super::publication::PublishRequest::ec`]); `None` for every other body.
@@ -726,6 +732,8 @@ pub struct PutSession<'s, St: EncodedStore> {
     /// A sealed session writes each record from its own buffer through `store`, sealed in place: never inline, never
     /// held, striped, erasure-coded or gathered from shared windows.
     sealer: Option<Box<dyn RecordSealer + 's>>,
+    /// (S4.3 PR-B) The `KeyRef v1` the sealer reported for each record it sealed ([`RecordSealer::last_key_ref`]).
+    key_refs: Vec<(RecordId, [u8; KEY_REF_LEN])>,
 }
 
 /// S4.12 slice 1: the session half of one-stripe erasure coding (`set_ec`, the stripe's write, its rows).
@@ -954,6 +962,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             #[cfg(feature = "ec-provisional")]
             copies: None,
             sealer: None,
+            key_refs: Vec::new(),
         })
     }
 
@@ -1433,14 +1442,19 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             .sealer
             .as_mut()
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        seal_record_with(
+        let sealed = seal_record_with(
             sealer.as_mut(),
             &self.scope,
             self.security_domain,
             &self.profile_context,
             record_id,
             buf,
-        )
+        )?;
+        // S4.3 PR-B (SEAM-03 §3.6.3 L809): the creation envelope's key, for the record's directory entry
+        if let Some(k) = sealer.last_key_ref() {
+            self.key_refs.push((record_id, k));
+        }
+        Ok(sealed)
     }
 }
 
@@ -1667,6 +1681,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 inline: Some(InlineBody { bytes, sha256 }),
                 ec: None,
                 copies: None,
+                key_refs: Vec::new(),
             });
         }
         // SEAM-05 INV-IO-01: no verdict while any planned record lacks its receipt (a stripe's job in flight included)
@@ -1701,6 +1716,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             inline: None,
             ec,
             copies,
+            key_refs: self.key_refs,
         })
     }
 }
@@ -1891,6 +1907,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     }),
                     ec: None,
                     copies: None,
+                    key_refs: Vec::new(),
                 },
                 Some(DeferredRecord {
                     lane,
@@ -1919,6 +1936,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 inline: None,
                 ec: None,
                 copies: None,
+                key_refs: Vec::new(),
             },
             Some(DeferredRecord {
                 lane: CommitLane {
@@ -2167,6 +2185,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 inline: None,
                 ec: None,
                 copies: None,
+                key_refs: self.key_refs,
             },
             Some(DeferredRecord {
                 lane: CommitLane {
@@ -2393,6 +2412,8 @@ impl PutReady {
                 inline: None,
                 ec: None,
                 copies: None,
+                // a recovered PUT's records were sealed before the crash; their key_ref is not recovered
+                key_refs: Vec::new(),
             },
             PermitVerdict {
                 commit_id,
