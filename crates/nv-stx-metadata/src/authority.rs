@@ -17,9 +17,9 @@ use core::future::Future;
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
     BackupPolicyGrant, ClusterAccountLookupGrant, ClusterBootstrapGrant, ClusterSessionIssueGrant,
-    ClusterSessionReadGrant, IngressGroupReadGrant, LimitsAdminGrant, NamespaceAdminOp,
-    NamespaceAuthzReadGrant, NamespaceProfileGrant, OperationCode, OutboxScanGrant, OutboxScanPass,
-    RequestContext, RoleBindingReadGrant,
+    ClusterSessionReadGrant, ClusterSessionRevokeGrant, IngressGroupReadGrant, LimitsAdminGrant,
+    NamespaceAdminOp, NamespaceAuthzReadGrant, NamespaceProfileGrant, OperationCode,
+    OutboxScanGrant, OutboxScanPass, RequestContext, RoleBindingReadGrant,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
@@ -376,6 +376,16 @@ pub enum ScopePurpose {
     /// partition 0, and the owner check's two exact administrative point gets; every delete, insert of a record, range
     /// read and other family is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its commit is self-marked.
     BucketIntegrityAdmin = 36,
+    /// (S4.21 cluster logout; the SEAM-03 co-owner nv-stx5's conditions of 16 November 2026; 19-31 are allocated on
+    /// main, and open PRs claim 32 (`IngressGroups`, PR/s58-frontend-config) and 33 (`BackupTicket`, `RetireCensus`), so
+    /// 34) One `internal.auz.session_revoke` dispatch's write under a kernel-minted [`ClusterSessionRevokeGrant`]
+    /// ([`MetadataScope::for_cluster_session_revoke`]): a point get of the CredentialHashIndex `0x29` row, a point get
+    /// (CP-019 takes it for update) of the Session `0x28` row, and a compare-and-set of that `0x28` row at the revision
+    /// read (system scope) only; every insert, plain put, delete, range read, marker, `0x29` write, other family or
+    /// namespace key is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its commit is self-marked with the dispatch's
+    /// CommitId, which the row never records (field 24 is the issue's identity): an undetermined revoke is settled by
+    /// re-reading the row's state.
+    ClusterSessionRevoke = 34,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -1031,6 +1041,31 @@ impl MetadataScope {
     pub fn for_cluster_session_issue(grant: ClusterSessionIssueGrant, commit: CommitId) -> Self {
         Self::cluster_admin(
             ScopePurpose::ClusterSessionIssue,
+            grant.deadline(),
+            Some(commit),
+        )
+    }
+
+    /// (S4.21 cluster logout) A test `ClusterSessionRevoke` scope that no kernel minted, self-marked with `commit`, as
+    /// [`MetadataScope::for_cluster_session_revoke`] builds one from a grant. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_cluster_session_revoke(deadline: Deadline, commit: CommitId) -> Self {
+        Self::cluster_admin(ScopePurpose::ClusterSessionRevoke, deadline, Some(commit))
+    }
+
+    /// (S4.21 cluster logout; the SEAM-03 co-owner nv-stx5's conditions of 16 November 2026) The `ClusterSessionRevoke`
+    /// scope of a kernel-minted [`ClusterSessionRevokeGrant`] (consumed: one grant, one dispatch): administrative, no
+    /// tenant, namespace or principal, the grant's deadline, and `commit` (storage-minted for the dispatch) as the
+    /// commit's self-mark. A non-publication write commit needs one (CP-019's `commit_many`), and an administrative
+    /// system scope has no namespace header for a standalone PublicationMarker `0x16`. The revoked row never records it:
+    /// field 24 `commit_id` stays the issue's, and an undetermined revoke is settled by re-reading the row's state. The
+    /// store admits under it only point gets of `0x29` and `0x28` and a compare-and-set of `0x28` at a revision
+    /// ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_cluster_session_revoke(grant: ClusterSessionRevokeGrant, commit: CommitId) -> Self {
+        Self::cluster_admin(
+            ScopePurpose::ClusterSessionRevoke,
             grant.deadline(),
             Some(commit),
         )
@@ -3184,6 +3219,17 @@ fn cluster_session_scope(scope: &MetadataScope) -> Result<(), MdError> {
     Ok(())
 }
 
+/// The scopes that build a Session `0x28` or CredentialHashIndex `0x29` key: [`cluster_session_scope`]'s two, and (S4.21
+/// cluster logout) the `ClusterSessionRevoke` scope, which names these two rows and no other (never a `0x04` or `0x25`).
+fn session_row_scope(scope: &MetadataScope) -> Result<(), MdError> {
+    // SEAM-03 INV-MD-02: (nv-stx5's conditions of 16 November 2026) the revoke scope builds the session and its index
+    // only; the gate pins each to one exact key and admits the 0x28 write as a compare-and-set alone
+    if cluster_admin_of(scope, &[ScopePurpose::ClusterSessionRevoke]) {
+        return Ok(());
+    }
+    cluster_session_scope(scope)
+}
+
 /// (S1.18 issuer, nv-stx5's rulings Q1-Q3) The scopes that name a product-realm account row beyond the bootstrap's
 /// tenant-rows scope: the account lookup (all four rows) and, for the `0x25` row only, the session issue.
 fn account_lookup_scope(scope: &MetadataScope) -> bool {
@@ -3204,7 +3250,7 @@ pub struct ClusterSessionKey {
 
 impl RecordKey for ClusterSessionKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        cluster_session_scope(scope)?;
+        session_row_scope(scope)?;
         let mut k = KeyBuf::administrative(crate::key::AdminScope::System, FAMILY_SESSION)?;
         k.id(self.session_id.as_bytes())?;
         Ok(k.finish()?)
@@ -3221,7 +3267,7 @@ pub struct CredentialHashIndexKey {
 
 impl RecordKey for CredentialHashIndexKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        cluster_session_scope(scope)?;
+        session_row_scope(scope)?;
         let mut k =
             KeyBuf::administrative(crate::key::AdminScope::System, FAMILY_CREDENTIAL_HASH_INDEX)?;
         k.u8(self.credential_kind).digest_sha256(&self.token_hash);

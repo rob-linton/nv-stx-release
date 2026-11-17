@@ -31,6 +31,9 @@
 //! said `executed`. Until then (no admitted storage release, a refused launch, no helper result) it dials nothing and
 //! every lookup is a store failure: 503 `AUZ_DEPENDENCY_UNAVAILABLE` (fail closed).
 //!
+//! **Cache.** None: every dispatch on this listener reads the session again, so a revoke (S4.21's cluster logout,
+//! [`ClusterVerifier::revoke`]) takes effect at the next request (nv-stx7's condition 3).
+//!
 //! **Interim, fail closed.** *Read-only:* the idle deadline is never extended here (the issuer/refresh slice's CAS
 //! write).
 
@@ -40,9 +43,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use nv_stx_auth::AuthError;
+use nv_stx_auth::cluster_session::issue_wire::Revoked;
 use nv_stx_auth::cluster_session::{self, ResolveAnswer, VerifiedClusterSession, wire};
 use nv_stx_auth::local::StoreError;
-use nv_stx_auth::token::TokenHash;
+use nv_stx_auth::token::{self, TokenHash, TokenKind};
 use nv_stx_config::instance_token::InstanceToken;
 use nv_stx_errors::{ErrorCode, auz};
 use nv_stx_mgmt_api::dispatch::{DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse};
@@ -307,6 +311,9 @@ pub(crate) struct SupervisorStorageScc {
     queued: AtomicUsize,
     /// The bound on the wait for `shared` ([`SCC_TIMEOUT`]; a test's shorter one).
     lock_wait: Duration,
+    /// S4.13 slice 1: one capability query at a time on its own fresh session (storage serves at most two agent
+    /// connections, one of them `shared`), waited for at most `lock_wait`.
+    capability_gate: Mutex<()>,
     /// (S1.6 task 5) The next storage discovery query's `request_id`, from 1.
     discovery_ids: AtomicU64,
 }
@@ -339,6 +346,7 @@ impl SupervisorStorageScc {
             shared: Mutex::new(None),
             queued: AtomicUsize::new(0),
             lock_wait: SCC_TIMEOUT,
+            capability_gate: Mutex::new(()),
             discovery_ids: AtomicU64::new(1),
         }
     }
@@ -479,6 +487,31 @@ impl StorageScc for SupervisorStorageScc {
     }
 }
 
+/// S4.13 slice 1 (R32a): the node accelerators route's `CapabilityQuery`, on a fresh session of its own to the storage
+/// launch this handle holds (`HelloAck` checked against that launch's token as storage, and only when it offered
+/// `capability-report.v1`). No launch dials nothing; one query at a time, the wait bounded by `lock_wait`; each send and
+/// receive is bounded by [`SCC_TIMEOUT`] (the dial's socket timeouts).
+impl super::accelerators::StorageCapability for SupervisorStorageScc {
+    fn capability(
+        &self,
+    ) -> Result<nv_stx_mgmt_api::scc::CapabilityAnswer, super::accelerators::CapabilityFailure>
+    {
+        use super::accelerators::CapabilityFailure;
+        let token = self
+            .launch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or(CapabilityFailure::NotLaunched)?;
+        let Some(_one) = lock_within(&self.capability_gate, self.lock_wait) else {
+            return Err(CapabilityFailure::Busy);
+        };
+        let mut t = (self.dial)().map_err(|_| CapabilityFailure::Dial)?;
+        nv_stx_mgmt_api::scc::query_capability_report(&mut *t, &token)
+            .map_err(CapabilityFailure::Query)
+    }
+}
+
 /// The request ID of the session check of HTTP request `request` (KMS 2e (ii-a2), with #2250 review M1): the first 16
 /// bytes of SHA-256("nv-stx/agent/session-resolve/v1" 0x00 ‖ request ID). One shared SCC session refuses a request
 /// ID it has already seen (`DispatchAssembler`, `ClosedRequest`), and the route's own dispatch keeps the request's ID
@@ -570,6 +603,23 @@ impl ClusterVerifier {
         request: &RequestId,
     ) -> Result<VerifiedClusterSession, ErrorCode> {
         self.verify_as(presented, reresolve_id(request))
+    }
+
+    /// (S4.21) Has storage revoke the session `session` that [`ClusterVerifier::verify`] just accepted for `presented`
+    /// (the cluster logout; nv-stx7's condition 1): the key is the hash of that same bearer text and the session ID is
+    /// verify's, never a request field, so only the presented session can be revoked.
+    ///
+    /// # Errors
+    /// As [`super::cluster_login::revoke`]; `AUZ_TOKEN_INVALID` for a text that does not parse (unreachable after a
+    /// verify that accepted it).
+    pub(crate) fn revoke(
+        &self,
+        presented: Option<&str>,
+        session: &VerifiedClusterSession,
+    ) -> Result<Revoked, ErrorCode> {
+        let hash = token::parse(TokenKind::Access, presented.unwrap_or(""))
+            .map_err(|_| auz::AUZ_TOKEN_INVALID)?;
+        super::cluster_login::revoke(self.scc.as_ref(), &hash, &session.session_id)
     }
 
     fn verify_as(

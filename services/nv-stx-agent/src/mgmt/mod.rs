@@ -64,6 +64,8 @@ pub(crate) mod role_launch;
 pub(crate) mod storage_launch;
 // GET /v1/system/nodes/{node_id}/inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5)
 pub(crate) mod inventory;
+// S4.13 slice 1: GET /v1/system/nodes/{node_id}/accelerators, storage's capability answer over the SCC (R32/R32a)
+pub(crate) mod accelerators;
 // GET /v1/system/logs: the agent's own nvstx.log.v1 file (SEAM-17 owner rulings G1-R3..R5)
 pub(crate) mod log_read;
 // S4.22 step 2: GET /v1/system/metrics, the system-scope exposition

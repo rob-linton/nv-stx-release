@@ -3861,3 +3861,64 @@ fn s412b_r1e_consecutive_passes_scrub_consecutive_windows() {
     );
     assert_eq!(scrub_window(&[], 7), (Vec::new(), 0), "none: nothing");
 }
+
+/// WP-D3-04 (XO ruling of 16 November 2026, "24 h / 32"; plan note #2793). The sample per pass is sized so a sweep ends
+/// within 24 h at one pass a minute: ceil(n × 60 / 86,400), at least 8 and at most 32, never more than n. Oracle: the
+/// figures below, worked by hand from that rule (46,000 records: 2,760,000 / 86,400 = 31.9 → 32; 46,081 → 32.0007 → 33,
+/// capped at 32).
+#[test]
+fn wp_d3_04_the_scrub_sample_scales_with_capacity_within_its_bounds() {
+    for (n, per, sweep_s) in [
+        (0usize, 0usize, 0u64),
+        (5, 5, 60),
+        (20, 8, 180),
+        (11_520, 8, 86_400),
+        (11_521, 9, 76_860),
+        (46_000, 32, 86_280),
+        (46_080, 32, 86_400),
+        (46_081, 32, 86_460),
+        (100_000, 32, 187_500),
+    ] {
+        assert_eq!(scrub_per_pass(n), per, "per pass at {n} records");
+        assert_eq!(scrub_sweep_s(n), sweep_s, "sweep seconds at {n} records");
+        assert_eq!(
+            scrub_sweep_s(n) > SCRUB_SWEEP_TARGET_S,
+            n > 46_080,
+            "past the target at {n} records"
+        );
+    }
+}
+
+/// WP-D3-04: at the capped rate the consecutive windows still visit every record of a large allocation, each once per
+/// sweep of ceil(n / 32) passes, and the cursor comes back to where the sweep began.
+#[test]
+fn wp_d3_04_a_capped_sweep_visits_every_record_once() {
+    let n = 50_000usize;
+    let records: Vec<RecordId> = (0..n)
+        .map(|i| {
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            RecordId::from_bytes(b).unwrap()
+        })
+        .collect();
+    let mut seen = vec![0u32; n];
+    let mut cursor = 7;
+    let passes = n.div_ceil(32);
+    for _ in 0..passes {
+        let (w, next) = scrub_window(&records, cursor);
+        assert_eq!(w.len(), 32);
+        for r in w {
+            let i = u64::from_le_bytes(r.as_bytes()[..8].try_into().unwrap()) - 1;
+            seen[i as usize] += 1;
+        }
+        cursor = next;
+    }
+    // 1,563 passes × 32 = 50,016: every record once, the first 16 after the start twice (the wrap)
+    assert_eq!(
+        seen.iter().filter(|&&c| c == 0).count(),
+        0,
+        "every record visited"
+    );
+    assert_eq!(seen.iter().filter(|&&c| c == 2).count(), passes * 32 - n);
+    assert_eq!(cursor, (7 + passes * 32) % n);
+}
