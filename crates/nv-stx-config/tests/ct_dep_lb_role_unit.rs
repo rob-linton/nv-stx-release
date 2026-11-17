@@ -271,6 +271,7 @@ fn ct_dep_lb_role_unit_paths_match_tmpfiles() {
             "nvstx-lb",
             "nvstx-lb",
         ),
+        // S4.22 slice 1b (ruling R11): setgid, as storage's supervisor directory
         (
             "/run/nv-stx/supervisor/lb",
             "2750",
@@ -294,9 +295,11 @@ fn ct_dep_lb_role_unit_paths_match_tmpfiles() {
         .filter(|r| r[0] == "m")
         .map(|r| (r[1].clone(), r[2].clone()))
         .collect();
+    let mut checked = 0;
     for (path, mode, user, group) in &dirs {
         let foreign = group != user && !joined.iter().any(|(u, g)| u == user && g == group);
         if path.starts_with("/run/") && foreign {
+            checked += 1;
             let bits = u32::from_str_radix(mode, 8).expect("an octal mode");
             assert_ne!(
                 bits & 0o2000,
@@ -305,6 +308,7 @@ fn ct_dep_lb_role_unit_paths_match_tmpfiles() {
             );
         }
     }
+    assert_eq!(checked, 1, "non-vacuous: supervisor/lb is checked");
     // DENY: storage's socket directory is storage's (its release tmpfiles), never created or written by the lb
     let live: String = format!(
         "{}{}",

@@ -265,6 +265,10 @@ pub(crate) struct PackageHost {
     /// provider process has a session up from which admitted release (S2.2 task 5d-a); unset (a test's store, or
     /// before they start), no provider process is known to run.
     providers: std::sync::OnceLock<Arc<super::providers::ProviderSet>>,
+    /// Storage admission PR2 (`service_upgrades`, data-service): the storage card's launcher, which the data-service
+    /// service upgrade activates and launches storage through without an agent restart. Unset (not a storage card, or a
+    /// test's store): a data-service upgrade is refused `ERR_FAILED_PREREQUISITE` before any write.
+    storage: std::sync::OnceLock<Arc<super::storage_launch::StorageLauncher>>,
     /// Where the restart reconciliation of an installation left `activating` reads `installations/<instance>/`
     /// (`super::installations::reconcile`): the card's layout unless [`PackageHost::with_release_layout`] sets a bed's.
     release_layout: ReleaseLayout,
@@ -1045,6 +1049,7 @@ impl PackageHost {
                 HELPER_WAIT,
             ),
             providers: std::sync::OnceLock::new(),
+            storage: std::sync::OnceLock::new(),
             release_layout: ReleaseLayout::card(),
             preset_dropins: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner::default()),
@@ -2336,6 +2341,17 @@ impl PackageHost {
         let _ = self.providers.set(set);
     }
 
+    /// Storage admission PR2: the storage card's launcher the data-service service upgrade reaches (set once, at agent
+    /// start, on a storage card only).
+    pub(crate) fn set_storage_launcher(&self, l: Arc<super::storage_launch::StorageLauncher>) {
+        let _ = self.storage.set(l);
+    }
+
+    /// See [`Self::set_storage_launcher`]; `None` on a node that is not a storage card.
+    pub(crate) fn storage_launcher(&self) -> Option<&Arc<super::storage_launch::StorageLauncher>> {
+        self.storage.get()
+    }
+
     /// Sets the admitted preset's drop-ins (S1.4 (a)), once, at agent start.
     pub(crate) fn set_preset_dropins(&self, dropins: super::unit_requests::PresetDropins) {
         let _ = self.preset_dropins.set(dropins);
@@ -2536,6 +2552,33 @@ impl PackageHost {
     pub(crate) fn set_management_ready(&self) {
         self.upgrade_mem().ready = true;
         self.reconcile_upgrades(false);
+    }
+
+    /// The deciding `0x8032` installation record of the provider `instance` with its journal seq (S4.28 slice 1, node
+    /// `/capabilities`): `Ok(None)` when the journal holds none. Takes the journal's lock alone.
+    ///
+    /// # Errors
+    /// Why, when the journal's lock is poisoned or a `0x8032` frame does not decode: which installation decides is
+    /// then unknown, never guessed.
+    pub(crate) fn deciding_installation(
+        &self,
+        instance: &str,
+    ) -> Result<Option<(u64, nv_stx_config::installation_record::InstallationRecord)>, &'static str>
+    {
+        let j = self
+            .journal
+            .lock()
+            .map_err(|_| "the host journal's lock is poisoned")?;
+        let fold = nv_stx_config::provider_run::fold(j.frames().iter().map(|f| {
+            (
+                f.seq,
+                f.record_type,
+                f.payload_version,
+                f.payload.as_slice(),
+            )
+        }))
+        .map_err(|_| "a 0x8032 record does not decode")?;
+        Ok(fold.deciding(instance).map(|(seq, r)| (seq, r.clone())))
     }
 
     /// The package facts a requalification reads (S5.5, SEAM-19 §3.21 `Requalification` keys 5.1-5.3): how many
@@ -4506,6 +4549,8 @@ pub(crate) fn idempotency_key_of(headers: &Headers) -> Result<String, Refusal> {
 
 /// S2.2 task 7b: `/v1/system/service-upgrades` for native-dependency (InstallRelease only).
 pub(crate) mod service_upgrades;
+/// EX-D0-04: `GET /v1/system/plugin-packages/staged/{artifact_digest}`, the staged artifact's configuration descriptor.
+pub(crate) mod staged_get;
 pub(crate) mod staged_manifest;
 pub(crate) mod staged_remove;
 
