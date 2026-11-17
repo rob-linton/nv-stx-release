@@ -151,11 +151,60 @@ impl Drop for JobSlot<'_> {
     }
 }
 
-/// (S3.4 T5) A PutObject's one records read on a resolving host: the `put.admit` and `object.pre-publish` plans and,
-/// when either runs a binding's worker, the bucket's `plugin_jobs` ceiling (`None` when no plan runs).
-pub(crate) struct PutRead {
-    plans: Plans<2>,
+/// (S3.4 T5) A gated write's one records read on a resolving host: its hooks' plans and, when any runs a binding's
+/// worker, the bucket's `plugin_jobs` ceiling (`None` when no plan runs).
+pub(crate) struct GateRead<const N: usize> {
+    plans: Plans<N>,
     jobs: Option<Result<Option<u64>, NvStxError>>,
+}
+
+/// A PutObject's read: the `put.admit` and `object.pre-publish` plans.
+pub(crate) type PutRead = GateRead<2>;
+
+/// A CompleteMultipartUpload's read: the `object.pre-publish` plan.
+pub(crate) type CompleteRead = GateRead<1>;
+
+/// (S3.4 T5, SEAM-21 INV-ADM-48) One records read for `hooks` and, when a plan runs a binding's worker, one of the
+/// bucket's `plugin_jobs` slots, taken before any worker call or staged byte and held by the caller until its
+/// publication ends. At the ceiling: `ADM_RATE_LIMITED` (503 SlowDown); an unreadable ceiling refuses with its read's
+/// code (never unlimited); no plan runs: no slot and no ceiling read.
+fn plans_and_slot<'r, M: MetadataAuthority, const N: usize>(
+    resolver: &'r Resolver,
+    md: &M,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = GateRead<N>>>) -> GateRead<N>,
+    ctx: &RequestContext,
+    hooks: [u32; N],
+) -> Result<(PlanSet<N>, Option<JobSlot<'r>>), (RpcStatus, ErrorCode)> {
+    let (Some(b), Ok(scope)) = (
+        ctx.bucket(),
+        MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo),
+    ) else {
+        return Err((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL));
+    };
+    let bucket = b.bucket;
+    let read = block_on(std::pin::pin!(async {
+        let plans = binding_gate::resolved_plans(md, &scope, bucket, hooks).await;
+        let runs = matches!(&plans, Ok(p) if p.iter().any(|(plan, _)| matches!(plan, Plan::Run)));
+        let jobs = if runs {
+            Some(nv_stx_object_io::pipeline::quota::plugin_jobs_ceiling(md, ctx, bucket).await)
+        } else {
+            None
+        };
+        GateRead { plans, jobs }
+    }));
+    let plans = read.plans.map_err(|e| (RpcStatus::Failed, e.code()))?;
+    // SEAM-21 INV-ADM-48: plugin_jobs at B only (interim; N/P and the principal chain owed)
+    let slot = match read.jobs {
+        None => None,
+        Some(Err(e)) => return Err((RpcStatus::Failed, e.code())),
+        Some(Ok(max)) => Some(
+            resolver
+                .jobs()
+                .take(bucket, max)
+                .ok_or((RpcStatus::Failed, adm::ADM_RATE_LIMITED))?,
+        ),
+    };
+    Ok((plans, slot))
 }
 
 /// (S2.7 3e) A PutObject's gates on a resolving host (a product start, [`Resolver`]): one read of the bucket's records
@@ -179,41 +228,13 @@ pub(crate) fn then_put_resolved<M: MetadataAuthority, R>(
     t: &px::PutTarget,
     put: impl FnOnce(Option<PrePublishGate>) -> R,
 ) -> Result<R, (RpcStatus, ErrorCode)> {
-    let (Some(b), Ok(scope)) = (
-        ctx.bucket(),
-        MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo),
-    ) else {
-        return Err((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL));
-    };
-    let bucket = b.bucket;
-    let read = block_on(std::pin::pin!(async {
-        let plans = binding_gate::resolved_plans(
-            md,
-            &scope,
-            bucket,
-            [binding_gate::PUT_ADMIT, binding_gate::PRE_PUBLISH],
-        )
-        .await;
-        let runs = matches!(&plans, Ok(p) if p.iter().any(|(plan, _)| matches!(plan, Plan::Run)));
-        let jobs = if runs {
-            Some(nv_stx_object_io::pipeline::quota::plugin_jobs_ceiling(md, ctx, bucket).await)
-        } else {
-            None
-        };
-        PutRead { plans, jobs }
-    }));
-    let [admit, pre] = read.plans.map_err(|e| (RpcStatus::Failed, e.code()))?;
-    // SEAM-21 INV-ADM-48: plugin_jobs at B only (interim; N/P and the principal chain owed)
-    let _slot = match read.jobs {
-        None => None,
-        Some(Err(e)) => return Err((RpcStatus::Failed, e.code())),
-        Some(Ok(max)) => Some(
-            resolver
-                .jobs()
-                .take(bucket, max)
-                .ok_or((RpcStatus::Failed, adm::ADM_RATE_LIMITED))?,
-        ),
-    };
+    let ([admit, pre], _slot) = plans_and_slot(
+        resolver,
+        md,
+        block_on,
+        ctx,
+        [binding_gate::PUT_ADMIT, binding_gate::PRE_PUBLISH],
+    )?;
     if let Some((w, b)) = worker_of(resolver, admit)? {
         run_bound(&w, Some(w.release()), false, ctx, t, Some(&b))?;
     }
@@ -223,16 +244,22 @@ pub(crate) fn then_put_resolved<M: MetadataAuthority, R>(
 
 /// (S2.7 3e) A CompleteMultipartUpload's `object.pre-publish` gate on a resolving host, from the bucket's records.
 ///
+/// S3.4 T5 (SEAM-21 INV-ADM-48, the XO's MAJOR on review M1): a Complete whose plan runs a binding's worker takes one
+/// of the bucket's `plugin_jobs` slots at admission, exactly as a PutObject does ([`then_put_resolved`]), so multipart
+/// is no way around the quota: at the ceiling it is refused `ADM_RATE_LIMITED` (503 SlowDown) before anything is
+/// assembled or published. The caller holds the returned slot until the Complete's publication ends; dropping it
+/// returns the slot on every exit.
+///
 /// # Errors
 /// The refusal's status and registered code.
-pub(crate) fn complete_pre_publish_resolved<M: MetadataAuthority>(
-    resolver: &Resolver,
+pub(crate) fn complete_pre_publish_resolved<'r, M: MetadataAuthority>(
+    resolver: &'r Resolver,
     md: &M,
-    block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<1>>>) -> Plans<1>,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = CompleteRead>>) -> CompleteRead,
     ctx: &RequestContext,
-) -> Result<Option<PrePublishGate>, (RpcStatus, ErrorCode)> {
-    let [pre] = resolved(md, ctx, [binding_gate::PRE_PUBLISH], block_on)?;
-    pre_publish_of(resolver, pre)
+) -> Result<(Option<PrePublishGate>, Option<JobSlot<'r>>), (RpcStatus, ErrorCode)> {
+    let ([pre], slot) = plans_and_slot(resolver, md, block_on, ctx, [binding_gate::PRE_PUBLISH])?;
+    Ok((pre_publish_of(resolver, pre)?, slot))
 }
 
 /// (S2.7 3e, the XO's fail-closed ruling on review M1) Whether a CreateMultipartUpload may start on a resolving host.
