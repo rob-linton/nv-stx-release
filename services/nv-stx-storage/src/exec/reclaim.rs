@@ -1112,3 +1112,16 @@ impl Reclaimer {
 mod quota_sweep_tests;
 #[cfg(test)]
 mod trim_tests;
+
+/// WP-D3-04 (XO ruling of 16 November 2026, "24 h / 32"): object-io sizes the scrub rate for one pass every
+/// `SCRUB_PASS_INTERVAL_S`; that must be this reclaimer's tick, or every sweep misses (or overshoots) its target.
+#[cfg(test)]
+mod scrub_rate_tests {
+    #[test]
+    fn the_scrub_rate_is_sized_for_this_reclaimers_tick() {
+        assert_eq!(
+            super::RECLAIM_TICK.as_secs(),
+            nv_stx_object_io::pipeline::reclaim::SCRUB_PASS_INTERVAL_S
+        );
+    }
+}

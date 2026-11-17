@@ -721,10 +721,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         }
         _ => None,
     };
+    // S4.28 slice 1: the DTS adapter's last report, kept for node /capabilities (read there without any call)
+    let nvi06_ctx = std::sync::Arc::new(mgmt::providers::IntegrationContext::default());
     let provider_cfg: mgmt::providers::ConfigFor = {
         let inner = provider_cfg;
+        let nvi06_ctx = std::sync::Arc::clone(&nvi06_ctx);
         Box::new(move |spec: &'static mgmt::providers::ProviderSpec| {
-            inner(spec).with_export(export_ctx.clone())
+            inner(spec)
+                .with_export(export_ctx.clone())
+                .with_integration(Some(std::sync::Arc::clone(&nvi06_ctx)))
         })
     };
     // WP-D3-07 slice 4d: the helper UnitControl requests of this start for each row of the compiled provider-unit
@@ -763,7 +768,14 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     }
     // S4.22 S2a: CP-006 on its nvpv.sock, like CP-023; its state feeds /services and the observability view
     // S4.18 B4: CP-005's management session is supervised for the backup routes; /services does not list it yet
-    let [cp023_status, cp020_status, cp006_status, _cp005_status] = provider_set.statuses();
+    // S4.28 slice 1: the DTS adapter's state and last report feed node /capabilities integrations[]
+    let [
+        cp023_status,
+        cp020_status,
+        cp006_status,
+        _cp005_status,
+        nvi06_status,
+    ] = provider_set.statuses();
     // WP-D3-07 slice 4d (SEAM-19 §3.6): the helper's UnitControl requests of this start, one at a time on their own
     // thread: Start for each hosted provider whose admitted release resolves, Stop for each one not hosted that is
     // installed. Under the persisted development epoch; nothing without the mode state (fail closed). The merged rule
@@ -799,6 +811,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         .with_cp020_provider(cp020_status)
         .with_cp006_provider(cp006_status)
         .with_cp006_export(cp006_export)
+        .with_nvi06(nvi06_status, nvi06_ctx)
         .with_audit_export(audit_export)
         .with_authn(authn);
     let (local, local_path) = match mgmt::local::bind(&runtime_dir) {
@@ -1219,6 +1232,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             })))
             // S4.21: the racks routes: storage's internal.auz.evaluate over the same SCC first, then CP-020's
             // supervised management session, only on its explicit ALLOW
+            // S4.13 slice 1: GET .../accelerators asks the storage launch this handle holds (503 until it holds one)
+            .with_accelerators(Some(std::sync::Arc::clone(&storage_scc)
+                as std::sync::Arc<dyn mgmt::accelerators::StorageCapability>))
             .with_racks_dispatch(Some(std::sync::Arc::new(
                 mgmt::racks_dispatch::RacksDispatch::new(
                     std::sync::Arc::new(mgmt::providers::RackTelemetryRoute(
