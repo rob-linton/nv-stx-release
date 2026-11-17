@@ -652,6 +652,20 @@
         "required": ["release", "expected_generation", "desired_state"],
         "type": "object"
       },
+      "InstallationList": {
+        "additionalProperties": false,
+        "description": "GET /v1/system/plugin-installations (SEAM-17 §3.14.3, §3.5): nv-stx-mgmt-api `installation::InstallationList`. One page of the installations the caller may read, each the InstallationView its own GET answers, ordered by target_instance (ascending bytes), then generation descending, then installation_id ascending. next_cursor is null when nothing followed at the time of reading",
+        "properties": {
+          "items": {
+            "items": { "$ref": "#/components/schemas/InstallationView" },
+            "maxItems": 500,
+            "type": "array"
+          },
+          "next_cursor": { "pattern": "^[0-9a-f]{50}$", "type": ["string", "null"] }
+        },
+        "required": ["items", "next_cursor"],
+        "type": "object"
+      },
       "InstallationPatch": {
         "additionalProperties": false,
         "description": "PATCH /v1/system/plugin-installations/{installation_id}, v1 (SEAM-17 §3.14.3; S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationPatch`. desired_state is required: enabled or disabled, recorded as the desired state only (the effective state follows the provider unit; the release and its generation are kept); removed is unsupported_feature (the DELETE is not served), any other value validation_failed. release and config are refused unsupported_feature when present",
@@ -6517,6 +6531,49 @@
       }
     },
     "/v1/system/plugin-installations": {
+      "get": {
+        "operationId": "system.plugin_installations.list",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": { "default": 100, "maximum": 500, "minimum": 1, "type": "integer" }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/InstallationList" } }
+            },
+            "description": "One page of the installations the caller may read"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The node's plugin installations (SEAM-17 §3.14.3 \"GET lists/reads\" and §3.5): each item is the InstallationView GET /v1/system/plugin-installations/{installation_id} answers, built by the same code (current and superseded_by included). Ordered by target_instance (ascending bytes), then generation descending, then installation_id ascending. Query: page_size 1..=500 (default 100; outside the range, or not a decimal, 422 validation_failed, never clamped) and cursor (the opaque next_cursor; a cursor that does not decode, has the wrong version, is bound to another principal, node or list, or names no installation the caller may read is 400 MGT_INVALID_CURSOR, identically); any other parameter is 422. The cursor is the installation the previous page ended with (the journal position of its first record), and the next page starts after it in the order. A page also stops before its items pass 60 KiB (at least one item), so it fits one console channel response; next_cursor is null when nothing followed at the time of reading. Needs an unrestricted node.admin session (every installation), or the console channel's observe group as the console delegate of a binding: only the installations its own binding created (INV-MGT-09; the same created_by check as the item routes), with superseded_by named only when its own binding created the successor; no query crosses the channel, so a delegate reads the first page at the default size. An unreadable store or installation record is 503, never an empty list. No ETag",
+        "x-nv-stx-action": "mgmt:system.plugin_installations.list",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 1, "name": "observe" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      },
       "post": {
         "operationId": "system.plugin_installations.create",
         "parameters": [
