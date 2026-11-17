@@ -978,6 +978,8 @@ pub(crate) async fn product_prestart(
                 .with_put_zero_copy(cfg.put_zero_copy)
                 // S6.27 (q116, q118): one malloc_trim(0) per idle period, after 60 s by default; 0 is off
                 .with_idle_trim(cfg.idle_trim_after_s)
+                // S4.4 slice 2: the scrub at `[scrub] bytes_per_s` (absent or 0: off)
+                .with_scrub(cfg.scrub_bytes_per_s)
                 // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI
                 // only when the key is set; set with no provider, or one the loader refuses, the start is refused
                 .with_ec(
@@ -1412,6 +1414,8 @@ async fn start_and_serve(
             .with_put_zero_copy(cfg.put_zero_copy)
             // S6.27 (q116, q118): one malloc_trim(0) per idle period, after 60 s by default; 0 is off
             .with_idle_trim(cfg.idle_trim_after_s)
+            // S4.4 slice 2: the scrub at `[scrub] bytes_per_s` (absent or 0: off)
+            .with_scrub(cfg.scrub_bytes_per_s)
             // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI only
             // when the key is set; set with no provider, or one the loader refuses, the start is refused
             .with_ec(
@@ -1557,7 +1561,35 @@ async fn start_and_serve(
             let host = match &cfg.dev_worker {
                 Some(w) => match crate::exec::put_admit::supervised(w) {
                     Ok(s) => {
-                        let host = host.with_gate(s.gate, w.release_digest, None);
+                        let host = host.with_gate(s.gate.clone(), w.release_digest, None);
+                        // S3.8 slice 4 (`[dev_worker] get_admit`): the same supervised worker answers get.admit on
+                        // every GET's resolved version, a required gate before any byte (INV-EXT-23)
+                        let host = if w.get_admit {
+                            host.with_get_admit(s.gate.clone(), w.release_digest)
+                        } else {
+                            host
+                        };
+                        // S3.8 slice 3 (`[dev_worker] pre_publish`): the same supervised worker answers
+                        // object.pre-publish at W5; its answers mint receipts on this node, so no node refuses the start
+                        let host = if w.pre_publish {
+                            let host = host.with_pre_publish(s.gate, w.release_digest);
+                            match bed
+                                .as_ref()
+                                .and_then(|b| nv_stx_types::id::NodeId::from_bytes(b.own_node).ok())
+                            {
+                                Some(node) => host.with_receipts(node, None),
+                                None => {
+                                    rpc.unlink();
+                                    payload.file.unlink();
+                                    return Err(StartError::Config(
+                                        "dev_worker: pre_publish needs the bed's own node to mint receipts"
+                                            .into(),
+                                    ));
+                                }
+                            }
+                        } else {
+                            host
+                        };
                         // S3.4 (`[dev_worker] committed`): the same worker observes object.committed, each event a job
                         // whose lease it heartbeats and checkpoints. S3.2 output methods: with `[dev_worker]
                         // output_grant`, the job's one staged derived output is published through a sink built exactly
@@ -1605,7 +1637,11 @@ async fn start_and_serve(
                         return Err(internal("dev_worker launcher thread", e));
                     }
                 },
-                None => host,
+                None => {
+                    // S3.7: ext.* bed failpoints with no supervisor to arm are logged as dropped
+                    crate::exec::failpoint::ExtArms::warn_unused();
+                    host
+                }
             };
             let host = Arc::new(host);
             // E4c: a node with no pool row of its own serves META reads once its own window rows list nothing

@@ -789,6 +789,7 @@ impl CommittedFeed {
                     package,
                     mode: "async",
                     outcome,
+                    binding_generation: None,
                 },
             ));
         }

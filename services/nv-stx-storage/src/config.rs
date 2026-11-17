@@ -199,11 +199,18 @@ pub(crate) struct Values {
     #[serde(default)]
     data_zero_ahead_off: bool,
     /// q121 ([`DATA_READ_ADVICE_KEY`]; XO order of 13 November 2026): the file advice every GET segment reader takes at
-    /// open, `none` or `sequential`. Absent: CP-014's architecture default (`sequential` on aarch64, `none` elsewhere).
-    /// `data-path` builds only (every other build: unknown key, exit 78); any other word refuses the start (exit 78).
+    /// open, `none`, `sequential` or `random`. Absent: CP-014's architecture default (`sequential` on aarch64, `none`
+    /// elsewhere). `data-path` builds only (every other build: unknown key, exit 78); any other word refuses the start
+    /// (exit 78).
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_read_advice: Option<String>,
+    /// S6.18 L2 ([`DATA_RANDOM_BELOW_BYTES_KEY`]): a reader for a record whose span on disk is below this many bytes is
+    /// advised `RANDOM` whatever `data_read_advice` says; 0 turns the gate off. Absent: CP-014's 1 MiB. `data-path`
+    /// builds only; above 64 MiB refuses the start (exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_random_below_bytes: Option<u64>,
     /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
     /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
     /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
@@ -236,6 +243,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     ec_layout: Option<String>,
+    /// S4.4 slice 2 (`[scrub] bytes_per_s`): the background scrub's byte rate over the sealed segments of every opened
+    /// pool; absent or 0 is off (a new disk reader changes every A/B, so it is opt-in). `data-path` builds only (every
+    /// other build: unknown key, exit 78); a negative or non-integer value refuses the start (exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    scrub: ScrubValues,
     /// S4.12 slice 2 ([`crate::ec::EC_PROVIDER_KEY`]): the CP-012 provider library `ec_layout` codes with, loaded through
     /// the provider C ABI and pinned by its sha256. Only a `data-path` build accepts it; it is refused without
     /// `ec_layout` (the library is loaded only when the EC profile is selected).
@@ -272,6 +285,15 @@ pub(crate) struct Values {
     #[cfg(feature = "provider-cp-018")]
     #[serde(default)]
     authz: Option<AuthzValues>,
+}
+
+/// S4.4 slice 2: the `[scrub]` table.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScrubValues {
+    #[serde(default)]
+    bytes_per_s: u64,
 }
 
 /// S4.2: `authz.cp018_provider`, the SEAM-02 `ProviderRef` (DM-CBE, 64 bytes as 128 lowercase hex digits, as the bed
@@ -480,8 +502,12 @@ pub(crate) const DATA_DIRECT_MIN_BYTES_KEY: &str = "data_direct_min_bytes";
 #[cfg(all(feature = "data-path", test))]
 pub(crate) const DATA_WRITE_DIRECT_KEY: &str = "data_write_direct";
 
-/// q121: the key of the GET segment readers' file advice (`none` or `sequential`; the architecture default when
-/// absent).
+/// S6.18 L2: the key of the size gate below which a record's reader is advised `RANDOM` (1 MiB when absent, 0 off).
+#[cfg(feature = "data-path")]
+pub(crate) const DATA_RANDOM_BELOW_BYTES_KEY: &str = "data_random_below_bytes";
+
+/// q121: the key of the GET segment readers' file advice (`none`, `sequential` or `random`; the architecture default
+/// when absent).
 #[cfg(feature = "data-path")]
 pub(crate) const DATA_READ_ADVICE_KEY: &str = "data_read_advice";
 
@@ -518,9 +544,11 @@ fn data_io(
     write_direct: Option<bool>,
     zero_ahead_off: bool,
     read_advice: Option<&str>,
+    random_below_bytes: Option<u64>,
 ) -> Result<nv_stx_cp_014_xfs_store::data_io::DataIo, StorageConfigError> {
     use nv_stx_cp_014_xfs_store::data_io::{
-        DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, ReadAdvice, ReadMode,
+        DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, RANDOM_BELOW_BYTES_CEILING,
+        ReadAdvice, ReadMode,
     };
     let d = DataIo::default();
     let read_mode = match read_mode {
@@ -531,7 +559,9 @@ fn data_io(
     };
     let read_advice = match read_advice {
         None => d.read_advice,
-        Some(w) => ReadAdvice::parse(w).ok_or(field(DATA_READ_ADVICE_KEY, "none or sequential"))?,
+        Some(w) => {
+            ReadAdvice::parse(w).ok_or(field(DATA_READ_ADVICE_KEY, "none, sequential or random"))?
+        }
     };
     let direct_min_bytes = match direct_min_bytes {
         None => d.direct_min_bytes,
@@ -543,6 +573,16 @@ fn data_io(
             ));
         }
     };
+    let random_below_bytes = match random_below_bytes {
+        None => d.random_below_bytes,
+        Some(n) if n <= RANDOM_BELOW_BYTES_CEILING => n,
+        Some(_) => {
+            return Err(field(
+                DATA_RANDOM_BELOW_BYTES_KEY,
+                "0 (off) to 67108864 (64 MiB)",
+            ));
+        }
+    };
     Ok(DataIo {
         read_mode,
         write_dontneed: write_dontneed.unwrap_or(d.write_dontneed),
@@ -550,6 +590,7 @@ fn data_io(
         write_direct: write_direct.unwrap_or(d.write_direct),
         zero_ahead: !zero_ahead_off,
         read_advice,
+        random_below_bytes,
     })
 }
 
@@ -953,6 +994,14 @@ struct DevWorkerValues {
     /// and the worker's output calls answer `EXT_UNSUPPORTED`.
     #[serde(default)]
     output_grant: Option<String>,
+    /// S3.8 slice 3: `true` also runs every PutObject's `object.pre-publish` at W5 on this worker (its proposal
+    /// rechecked and prefixed by storage, receipts minted on the bed's own node). Absent or `false`: no pre-publish.
+    #[serde(default)]
+    pre_publish: bool,
+    /// S3.8 slice 4: `true` also runs `get.admit` on this worker on every GET's resolved version, before any byte (a
+    /// required gate: a veto or a failure refuses the GET). Absent or `false`: no get.admit gate runs.
+    #[serde(default)]
+    get_admit: bool,
 }
 
 /// The key path of the supervised worker's table.
@@ -980,6 +1029,10 @@ pub(crate) struct DevWorkerConfig {
     /// S3.2 output methods: the DestinationGrant the worker's derived outputs are published under (`[dev_worker]
     /// output_grant`); `None` publishes none.
     pub(crate) output_grant: Option<nv_stx_types::id::DestinationGrantId>,
+    /// S3.8 slice 3: whether this worker also answers `object.pre-publish` at W5 (`[dev_worker] pre_publish`).
+    pub(crate) pre_publish: bool,
+    /// S3.8 slice 4: whether this worker also answers `get.admit` on every GET (`[dev_worker] get_admit`).
+    pub(crate) get_admit: bool,
 }
 
 /// The validated `[dev_worker]` table; `gate_set` is whether `[dev_gate]` is present too (refused).
@@ -1021,6 +1074,8 @@ fn dev_worker(
         slot,
         committed: v.committed,
         output_grant: destination_grant(DEV_WORKER_OUTPUT_GRANT_KEY, v.output_grant.as_deref())?,
+        pre_publish: v.pre_publish,
+        get_admit: v.get_admit,
     }))
 }
 
@@ -1765,6 +1820,9 @@ pub(crate) struct StorageConfig {
     /// S4.12 slice 1: the EC layout ([`crate::ec::EC_LAYOUT_KEY`]); `None` (the default) writes every PUT plain.
     #[cfg(feature = "data-path")]
     pub(crate) ec_layout: Option<crate::ec::EcLayout>,
+    /// S4.4 slice 2: the scrub's bytes per second (`[scrub] bytes_per_s`); 0 (the default) is off.
+    #[cfg(feature = "data-path")]
+    pub(crate) scrub_bytes_per_s: u64,
     /// S4.12 slice 2: the pinned CP-012 library ([`crate::ec::EC_PROVIDER_KEY`]); present only with `ec_layout`.
     #[cfg(feature = "data-path")]
     pub(crate) ec_provider: Option<crate::ec::EcProviderConfig>,
@@ -2412,6 +2470,7 @@ fn parse_inner(
             v.data_write_direct,
             v.data_zero_ahead_off,
             v.data_read_advice.as_deref(),
+            v.data_random_below_bytes,
         )?,
         #[cfg(feature = "data-path")]
         direct_min_object_bytes: direct_min_object_bytes(v.data_direct_min_object_bytes)?,
@@ -2423,6 +2482,8 @@ fn parse_inner(
         object_meta_one_sync_chained: v.object_meta_one_sync_chained,
         #[cfg(feature = "data-path")]
         ec_layout,
+        #[cfg(feature = "data-path")]
+        scrub_bytes_per_s: v.scrub.bytes_per_s,
         #[cfg(feature = "data-path")]
         ec_provider,
         #[cfg(feature = "data-path")]
