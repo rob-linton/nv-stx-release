@@ -1624,15 +1624,16 @@ fn replay_one(
             checksum: (!p.checksum.is_empty()).then(|| p.checksum.clone()),
         }),
     };
+    // S6.23 (XO ruling on Q4): whether the key has no current version (absent, or emptied by a DELETE)
+    let mut no_current = false;
     let decision = if part.is_some() || m.complete.is_some() {
         Decision::Publish
     } else {
-        decide(
-            m.generation,
-            m.committed_at_ns,
-            port.head(&ctx, n.bucket, &n.key)
-                .map_err(|e| step_failed("head", e))?,
-        )
+        let head = port
+            .head(&ctx, n.bucket, &n.key)
+            .map_err(|e| step_failed("head", e))?;
+        no_current = head.is_none();
+        decide(m.generation, m.committed_at_ns, head)
     };
     // S6.23 (XO design B, reconcile on return): a release-era carrier (answered before this node's release) of a
     // version (never a part or a Complete) is published only under the strict guard, at this start and every later one
@@ -1784,9 +1785,10 @@ fn replay_one(
                 MarkerState::Committed => out.settled = out.settled.saturating_add(1),
                 // S6.23 (XO design B): a release-era carrier a newer version supersedes, withdrawn by an earlier pass
                 // of this reconcile (a crash before its FINAL): counted superseded again, never dropped, and kept off
-                // the floor until the FINAL is written
+                // the floor until the FINAL is written. (XO ruling on Q4) Likewise one a later DELETE's order stamp
+                // superseded (its key has no current version: the head read cannot see the stamp, its withdrawal did)
                 MarkerState::Abandoned
-                    if superseded_by_head && reconcile.withdraw && release_era =>
+                    if (superseded_by_head || no_current) && reconcile.withdraw && release_era =>
                 {
                     out.reconciled_superseded = out.reconciled_superseded.saturating_add(1);
                     if reconcile.pending_final {

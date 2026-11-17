@@ -170,19 +170,22 @@ mod tests {
             OrderStamp::None
         );
         assert_eq!(reads.get(), 4);
-        // a failed read: no stamp, nothing cached
+        // a failed read (the interval elapsed again): no stamp, and the old gate is dropped, nothing cached, so the next
+        // DELETE reads again at once
+        let later = t0 + renew + renew;
         let failing =
             || Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build());
         assert_eq!(
-            g.order_stamp(regen, t0 + renew, renew, failing),
+            g.order_stamp(regen, later, renew, failing),
             OrderStamp::None
         );
         assert_eq!(
-            g.order_stamp(regen, t0 + renew, renew, read(gate(true, 8))),
+            g.order_stamp(regen, later, renew, read(gate(true, 8))),
             OrderStamp::Gated {
                 membership_revision: 8
             }
         );
+        assert_eq!(reads.get(), 5);
         assert_eq!(decide(&gate(false, 9)), OrderStamp::None);
     }
 }

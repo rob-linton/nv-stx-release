@@ -777,6 +777,15 @@ fn final_of(port: &Proc<'_>, r: &Replayed) -> FinalCounts {
     port.left.counts()
 }
 
+/// `meta(BUCKET, key, g, at)` of an OLDER version of a key a carrier overwrites, under its own manifest ID (every
+/// `meta` names the same one, and two versions of one key never share a manifest in the product: its pages are written
+/// expected absent).
+fn older(key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityReceipt) {
+    let (mut m, r) = meta(BUCKET, key, g, at);
+    m.manifest_id = [0x4E; 16];
+    (m, r)
+}
+
 /// A read object: (generation, commit, payload SHA-256, length).
 type Obj = ([u8; 16], [u8; 16], Vec<u8>, u64);
 
@@ -809,7 +818,7 @@ fn acked(g: u8) -> Option<Obj> {
 pub(in crate::exec) fn released_node_returns(rejoin: impl FnOnce(FinalCounts) -> bool) -> bool {
     let mem = Mem::default();
     let reader = job_of(meta(BUCKET, b"k1", 1, 100));
-    ReplayPort::publish(&Proc::new(&mem), &job_of(meta(BUCKET, b"k2", 9, 50))).unwrap();
+    ReplayPort::publish(&Proc::new(&mem), &job_of(older(b"k2", 9, 50))).unwrap();
     let carriers = || {
         vec![
             meta(BUCKET, b"k1", 1, 100),
@@ -861,7 +870,7 @@ fn s623_ra_a_returning_node_publishes_every_acked_key() {
     let mem = Mem::default();
     let reader = job_of(meta(BUCKET, b"k1", 1, 100));
     // X's older k2, published before the crash
-    ReplayPort::publish(&Proc::new(&mem), &job_of(meta(BUCKET, b"k2", 9, 50))).unwrap();
+    ReplayPort::publish(&Proc::new(&mem), &job_of(older(b"k2", 9, 50))).unwrap();
     let carriers = || {
         vec![
             meta(BUCKET, b"k1", 1, 100),
@@ -1185,6 +1194,18 @@ fn s623_ra_f_a_delete_after_the_ack_wins_and_an_older_one_orders_the_write_after
     );
     assert_eq!(
         final_of(&first, &r),
+        FinalCounts {
+            late_published: 1,
+            superseded: 1,
+            dropped: 0,
+            held_unresolved: 0,
+        }
+    );
+    // a crash before the FINAL: the next first pass finds k1 withdrawn and counts it superseded again, never dropped
+    let again = released(&mem, release);
+    let r = replay(&again, &live(), carriers(), 15);
+    assert_eq!(
+        final_of(&again, &r),
         FinalCounts {
             late_published: 1,
             superseded: 1,
@@ -1798,5 +1819,441 @@ fn s623_ra_tso_order_ns_is_the_commit_stamp_mapping() {
             crate::exec::route_put::tso_ns(ts),
             "ts {ts}"
         );
+    }
+}
+
+/// S6.23 (the md.cleared_at gate): what CP-019's `md_capability_gate` reads for X and Y, both Active at the
+/// ClusterMembership revision `revision`: each member's (current lease, NodeMdCapabilities row). X's row lists
+/// `md.cleared_at` since `x_since`; Y's as `y` says: its lease generation and capability row (`None`: Y runs a binary from
+/// before the record and writes none), decided by the pure gate (`capability_gate_of`) for `own`'s carriers.
+fn gate_over(
+    revision: u64,
+    x_since: u64,
+    y: (
+        u64,
+        Option<nv_stx_metadata::records::node_md_capabilities::NodeMdCapabilities>,
+    ),
+    own: Option<&[u8; 16]>,
+) -> nv_stx_metadata::records::node_md_capabilities::CapabilityGate {
+    use nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP;
+    use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
+    use nv_stx_metadata::records::node_md_capabilities::{capability_gate_of, row_for};
+    let member = |n: [u8; 16], generation: u64| Member {
+        node: n.to_vec(),
+        state: MemberState::Active as i32,
+        instance_generation: generation,
+        protocol: 1,
+        fenced_at_generation: 0,
+    };
+    let record = ClusterMembership {
+        cluster_epoch: 2,
+        protocol_floor: 1,
+        created_on_empty: false,
+        members: vec![member(X, 1), member(Y, y.0)],
+    };
+    let x_lease = lease_of(X, 1);
+    let x_row = row_for(&x_lease, &[CLEARED_AT_CAP], x_since, None, None).unwrap();
+    let rows = vec![(Some(x_lease), Some(x_row)), (Some(lease_of(Y, y.0)), y.1)];
+    capability_gate_of(Some((&record, revision)), &rows, CLEARED_AT_CAP, own)
+}
+
+/// Node `n`'s MemberLease row at `generation` (instance byte = generation).
+fn lease_of(n: [u8; 16], generation: u64) -> nv_stx_metadata::records::member_lease::MemberLease {
+    nv_stx_metadata::records::member_lease::MemberLease {
+        node: n.to_vec(),
+        instance: vec![u8::try_from(generation).unwrap(); 16],
+        generation,
+        renew_seq: 0,
+        ttl_ms: 20_000,
+        renew_ms: 5_000,
+        ..Default::default()
+    }
+}
+
+/// Y's capability row at generation 1, written by an acquire with no prior row: `md.cleared_at` since `since`.
+fn y_row(since: u64) -> Option<nv_stx_metadata::records::node_md_capabilities::NodeMdCapabilities> {
+    use nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP;
+    use nv_stx_metadata::records::node_md_capabilities::row_for;
+    Some(row_for(&lease_of(Y, 1), &[CLEARED_AT_CAP], since, None, None).unwrap())
+}
+
+/// The stamp a DELETE on X decides over `gate` ([`crate::exec::cleared_at_gate::StampGate::order_stamp`], the one
+/// stamp-or-not function `serve` calls), on a fresh process cache.
+fn stamp_over(
+    gate: nv_stx_metadata::records::node_md_capabilities::CapabilityGate,
+) -> nv_stx_object_io::pipeline::delete::OrderStamp {
+    use crate::exec::cleared_at_gate::{GateKey, StampGate};
+    StampGate::default().order_stamp(
+        GateKey {
+            lease_generation: 1,
+            membership_revision: gate.membership_revision,
+        },
+        Instant::now(),
+        Duration::from_secs(5),
+        || Ok(gate),
+    )
+}
+
+/// X's DELETEs under `stamp`, the store's transactions at PD TSO `ts`: the key DELETE of k1's current version (Y's
+/// older g9, published first) through the product arm (`serve::delete_commit_ordered`), and the blind DELETE of k2, a key
+/// that never existed (`serve`'s `withdraw_only`: nothing given up, so only object-io's `stamp_cleared`). Answers
+/// whether the blind DELETE wrote a stamp.
+fn x_deletes_k1_and_k2(
+    mem: &Mem,
+    ctx: &RequestContext,
+    stamp: nv_stx_object_io::pipeline::delete::OrderStamp,
+    ts: u64,
+) -> bool {
+    use crate::exec::audit_sealer::AuditSealer;
+    use crate::exec::reclaim::Reclaimer;
+    use crate::exec::serve::delete_commit_ordered;
+    use nv_stx_object_io::pipeline::delete::{ClearRequest, DeleteRequest, stamp_cleared};
+    ReplayPort::publish(&Proc::new(mem), &job_of(meta(BUCKET, b"k1", 9, 50))).unwrap();
+    mem.start_ts.store(ts, std::sync::atomic::Ordering::SeqCst);
+    let bucket: BucketId = tid(BUCKET);
+    let k1 = ObjectKey::from_wire_bytes(b"k1").unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    let reclaim = Reclaimer::new(Duration::from_secs(60), crate::stamp::tests::ANY);
+    delete_commit_ordered(
+        mem,
+        rt.handle(),
+        None,
+        &reclaim,
+        &sealer,
+        X,
+        &DeleteRequest {
+            bypass_governance: false,
+            ctx,
+            bucket,
+            key: &k1,
+            generation: InternalGenerationId::from_bytes(gen_id(9)).unwrap(),
+            commit_id: tid(0x65),
+            handoff_event_id: tid(0x66),
+            removed_event_id: None,
+            now_ns: 1_762_000_000_000_000_000,
+            withdraw: &[],
+            withdraw_ids: &[],
+            withdraw_chunks: &[],
+            versioning: None,
+            marker_generation: None,
+        },
+        stamp,
+    )
+    .expect("the key DELETE commits");
+    let wrote = block_on(stamp_cleared(
+        mem,
+        &ClearRequest {
+            ctx,
+            bucket,
+            key: &ObjectKey::from_wire_bytes(b"k2").unwrap(),
+            commit_id: tid(0x78),
+            marker_generation: tid(0x79),
+            stamp,
+        },
+    ))
+    .unwrap();
+    mem.start_ts.store(0, std::sync::atomic::Ordering::SeqCst);
+    wrote
+}
+
+/// The head of `key` as the store holds it.
+fn head_of(mem: &Mem, ctx: &RequestContext, key: &[u8]) -> Option<ObjectHead> {
+    let sc = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    mem.get::<ObjectHead>(
+        &sc,
+        &ObjectHeadKey {
+            bucket: tid(BUCKET),
+            key: ObjectKey::from_wire_bytes(key).unwrap(),
+        },
+    )
+}
+
+/// How a binary from before `md.cleared_at` reads `key`'s head as CP-019 stores it (the value header's required caps
+/// from the record, SEAM-03 INV-MD-39): decoded with its known caps (md.binding-settings, md.lineage).
+fn old_binary_reads(ctx: &RequestContext, key: &[u8], head: &ObjectHead) -> Result<(), NvStxError> {
+    use nv_stx_metadata::authority::Record;
+    use nv_stx_metadata::records::binding_settings::{BINDING_SETTINGS_CAP, LINEAGE_CAP};
+    use nv_stx_metadata::value::{ValueHeader, ValueProtection, decode_value, encode_value};
+    let sc = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let k = nv_stx_metadata::authority::RecordKey::encode(
+        &ObjectHeadKey {
+            bucket: tid(BUCKET),
+            key: ObjectKey::from_wire_bytes(key).unwrap(),
+        },
+        &sc,
+    )
+    .unwrap();
+    let (kh, _) = nv_stx_metadata::families::validate_key(&k).unwrap();
+    let header = ValueHeader {
+        domain: kh.domain,
+        family: kh.record_family,
+        protection: ValueProtection::None,
+        schema_id: <ObjectHead as Record>::SCHEMA_ID,
+        schema_version: <ObjectHead as Record>::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: kh.tenant.unwrap(),
+        owner_namespace: kh.namespace.unwrap(),
+        record_revision: 1,
+        required_caps: Record::required_caps(head),
+        ext: Vec::new(),
+    };
+    let mut body = Vec::new();
+    head.encode_body(&mut body).unwrap();
+    let bytes = encode_value(&kh, &header, &body).unwrap();
+    decode_value(&kh, &bytes, &[BINDING_SETTINGS_CAP, LINEAGE_CAP])
+        .map(|_| ())
+        .map_err(NvStxError::from)
+}
+
+/// S6.23 (the md.cleared_at gate) (m1), a MIXED cluster: Y runs a binary that writes no NodeMdCapabilities row, so the
+/// gate is closed and X's DELETEs write NO order stamp: k1's key DELETE leaves its head emptied with `cleared_at_tso` 0
+/// and no required capability, and k2's blind DELETE writes nothing. An older binary's read of every head of the bucket
+/// (its LIST) succeeds, and k1 reads 404. (m2) ALLOW, every member advertising md.cleared_at: the same DELETEs stamp:
+/// k1's emptied head carries the transaction's TSO and requires md.cleared_at (an older binary answers
+/// `MD_UNKNOWN_REQUIRED_CAPABILITY`: the rolling-upgrade MINOR), and k2's absent head is written emptied and stamped.
+#[test]
+fn s623_m1_m2_a_mixed_cluster_writes_no_stamp_and_an_all_capable_one_stamps() {
+    use nv_stx_metadata::authority::Record;
+    use nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP;
+    use nv_stx_object_io::pipeline::delete::OrderStamp;
+    let ts = (1_763_000_000_000u64 << 18) | 5;
+    for all_capable in [false, true] {
+        let mem = Mem::default();
+        let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+        unversioned_bucket(&mem, &reader.ctx);
+        mem.membership_revision
+            .store(4, std::sync::atomic::Ordering::SeqCst);
+        let y = if all_capable { y_row(1 << 18) } else { None };
+        let gate = gate_over(4, 1 << 18, (1, y), None);
+        assert_eq!(gate.all_capable, all_capable);
+        let stamp = stamp_over(gate);
+        assert_eq!(
+            stamp,
+            if all_capable {
+                OrderStamp::Gated {
+                    membership_revision: 4,
+                }
+            } else {
+                OrderStamp::None
+            }
+        );
+        let wrote = x_deletes_k1_and_k2(&mem, &reader.ctx, stamp, ts);
+        assert_eq!(read_back(&mem, &reader, b"k1"), None, "k1 deleted");
+        let k1 = head_of(&mem, &reader.ctx, b"k1").unwrap();
+        assert!(k1.current.is_empty());
+        if all_capable {
+            assert!(wrote, "the blind DELETE stamped");
+            assert_eq!(k1.cleared_at_tso, ts);
+            assert_eq!(Record::required_caps(&k1), vec![CLEARED_AT_CAP]);
+            let k2 = head_of(&mem, &reader.ctx, b"k2").unwrap();
+            assert_eq!((k2.current.is_empty(), k2.cleared_at_tso), (true, ts));
+            assert_eq!(
+                old_binary_reads(&reader.ctx, b"k1", &k1)
+                    .unwrap_err()
+                    .code(),
+                nv_stx_errors::md::MD_UNKNOWN_REQUIRED_CAPABILITY
+            );
+        } else {
+            assert!(!wrote, "DENY: no stamp in a mixed cluster");
+            assert_eq!(k1.cleared_at_tso, 0, "DENY: no stamp in a mixed cluster");
+            assert!(Record::required_caps(&k1).is_empty());
+            assert_eq!(head_of(&mem, &reader.ctx, b"k2"), None, "nothing written");
+            // the older binary's LIST of the bucket: every head decodes
+            let heads = mem.rows_of::<ObjectHead>();
+            assert!(!heads.is_empty());
+            for h in &heads {
+                old_binary_reads(&reader.ctx, b"k1", h).unwrap();
+            }
+        }
+    }
+}
+
+/// S6.23 (the SEAM-03 owner's C1): the stamping transaction re-reads the ClusterMembership revision. X read the gate
+/// open at revision 4; a join commits (revision 5) before X's DELETEs: their transactions write NO stamp (k1 emptied
+/// with `cleared_at_tso` 0 and no required capability, k2 nothing), so a newcomer on an older binary never meets a
+/// stamped head. POSITIVE CONTROL: at the unchanged revision the same stamp is written (m2 above).
+#[test]
+fn s623_c1_a_join_between_the_gate_read_and_the_stamp_writes_no_stamp() {
+    use nv_stx_metadata::authority::Record;
+    use nv_stx_object_io::pipeline::delete::OrderStamp;
+    let mem = Mem::default();
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    unversioned_bucket(&mem, &reader.ctx);
+    let stamp = stamp_over(gate_over(4, 1 << 18, (1, y_row(1 << 18)), None));
+    assert_eq!(
+        stamp,
+        OrderStamp::Gated {
+            membership_revision: 4
+        }
+    );
+    // the join commits after the gate read
+    mem.membership_revision
+        .store(5, std::sync::atomic::Ordering::SeqCst);
+    let wrote = x_deletes_k1_and_k2(&mem, &reader.ctx, stamp, (1_763_000_000_000u64 << 18) | 5);
+    assert!(!wrote, "DENY: no stamp after the membership moved");
+    let k1 = head_of(&mem, &reader.ctx, b"k1").unwrap();
+    assert_eq!((k1.current.is_empty(), k1.cleared_at_tso), (true, 0));
+    assert!(Record::required_caps(&k1).is_empty());
+    assert_eq!(head_of(&mem, &reader.ctx, b"k2"), None);
+    assert_eq!(
+        read_back(&mem, &reader, b"k1"),
+        None,
+        "the DELETE itself committed"
+    );
+}
+
+/// The released node X's first pass and second pass over `carriers` under the gate bound `absent_after_ns` (release at
+/// order 9 ms): answers each pass's replay.
+fn x_returns_under(
+    mem: &Mem,
+    absent_after_ns: i64,
+    carriers: &dyn Fn() -> Vec<(ObjectMetaV1, DurabilityReceipt)>,
+) -> (Replayed, FinalCounts, Replayed) {
+    let rc = Reconcile {
+        release_ns: 9_000_000,
+        absent_after_ns,
+        ..first_pass()
+    };
+    mem.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = released(mem, rc);
+    let r1 = replay(&first, &live(), carriers(), 10);
+    let counts = final_of(&first, &r1);
+    mem.fenced.store(false, std::sync::atomic::Ordering::SeqCst);
+    let second = released(
+        mem,
+        Reconcile {
+            pending_final: false,
+            ..rc
+        },
+    );
+    let r2 = replay(&second, &live(), carriers(), 20);
+    (r1, counts, r2)
+}
+
+/// S6.23 (the SEAM-03 owner's gate ruling (c)) (m3): a released node's answered PUT of a key with NO head publishes only
+/// when its answer is later than all_capable_since plus the gate's cache bound (renew_ms). Every member capable since
+/// TSO physical 1 ms (order 1_000_000), renew 5 ms: the bound is order 6_000_000. k1, answered AT the bound, may be the
+/// write a not-yet-stamping DELETE removed: held, counted held_unresolved, never published, kept (no Abandoned
+/// marker). k2, answered one ns later, publishes in the second pass and reads back with its own bytes. DENY: a closed
+/// gate (Y without a row) holds both.
+#[test]
+fn s623_m3_an_absent_head_publishes_only_above_all_capable_since_plus_the_bound() {
+    use crate::exec::bench_replay::absent_after_ns;
+    let carriers = || {
+        vec![
+            meta(BUCKET, b"k1", 1, 6_000_000),
+            meta(BUCKET, b"k2", 2, 6_000_001),
+        ]
+    };
+    let open = gate_over(1, 1 << 18, (1, y_row(1 << 18)), Some(&X));
+    assert_eq!((open.all_capable, open.since_tso), (true, 1 << 18));
+    let bound = absent_after_ns(&open, 5);
+    assert_eq!(bound, 6_000_000);
+    let mem = Mem::default();
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    unversioned_bucket(&mem, &reader.ctx);
+    let (r1, counts, r2) = x_returns_under(&mem, bound, &carriers);
+    assert_eq!((r1.held, r1.held_unresolved), (1, 1));
+    assert_eq!(
+        counts,
+        FinalCounts {
+            late_published: 1,
+            held_unresolved: 1,
+            ..FinalCounts::default()
+        }
+    );
+    assert_eq!((r2.published, r2.held_unresolved), (1, 1));
+    assert_eq!(
+        object_of(&mem, &reader, b"k1"),
+        None,
+        "k1 held at the bound"
+    );
+    assert_eq!(
+        ReplayPort::marker(&released(&mem, later_start()), &reader).unwrap(),
+        MarkerState::Absent,
+        "k1 kept, never withdrawn"
+    );
+    assert_eq!(
+        object_of(&mem, &reader, b"k2"),
+        acked(2),
+        "k2 above it publishes"
+    );
+    // DENY: a closed gate holds every absent-head carrier
+    let closed = gate_over(1, 1 << 18, (1, None), Some(&X));
+    assert_eq!(absent_after_ns(&closed, 5), i64::MAX);
+    let mem = Mem::default();
+    unversioned_bucket(&mem, &reader.ctx);
+    let (r1, _, r2) = x_returns_under(&mem, absent_after_ns(&closed, 5), &carriers);
+    assert_eq!((r1.held, r1.held_unresolved), (0, 2));
+    assert_eq!((r2.published, r2.held_unresolved), (0, 2));
+    assert_eq!(object_of(&mem, &reader, b"k2"), None);
+}
+
+/// S6.23 (the SEAM-03 owner's decision: NodeMdCapabilities field 6 `capable_since`) (a): X answered a brand-new key
+/// (order 7 ms) and was released; while X is away, Y restarts on the same capable binary (a new lease generation, its
+/// row rewritten by the acquire with `capable_since` KEPT from its row that was current for the pre-acquire lease). X
+/// returns: the gate over the other members (Y) still dates from 1 ms, so the bound is 6 ms and X's brand-new key
+/// publishes and reads back. (b) DENY: had Y been downgraded in between (its stored row stale for the pre-acquire
+/// lease), its re-acquire resets `capable_since` to the acquire's TSO (8 ms): the bound passes X's answer and the key is
+/// held (held_unresolved), never published over a DELETE an unstamping binary may have committed.
+#[test]
+fn s623_field6_a_restart_of_another_member_while_x_is_away_keeps_its_new_key_publishing() {
+    use crate::exec::bench_replay::absent_after_ns;
+    use nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP;
+    use nv_stx_metadata::records::node_md_capabilities::row_for;
+    let carriers = || vec![meta(BUCKET, b"k1", 1, 7_000_000)];
+    let y1 = lease_of(Y, 1);
+    let y1_row = y_row(1 << 18).unwrap();
+    let y2 = lease_of(Y, 2);
+    let restart_tso = 8u64 << 18;
+    for downgraded in [false, true] {
+        // a downgraded binary's acquire wrote no row: the stored one stays at generation 0, stale for lease 1
+        let stored = if downgraded {
+            row_for(&lease_of(Y, 3), &[CLEARED_AT_CAP], 1 << 18, None, None).unwrap()
+        } else {
+            y1_row.clone()
+        };
+        let y2_row = row_for(
+            &y2,
+            &[CLEARED_AT_CAP],
+            restart_tso,
+            Some(&y1),
+            Some(&stored),
+        )
+        .unwrap();
+        assert_eq!(
+            y2_row.capable_since,
+            if downgraded { restart_tso } else { 1 << 18 },
+            "downgraded {downgraded}"
+        );
+        let gate = gate_over(2, 1 << 18, (2, Some(y2_row)), Some(&X));
+        assert!(gate.all_capable);
+        let mem = Mem::default();
+        let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+        unversioned_bucket(&mem, &reader.ctx);
+        let (_, counts, r2) = x_returns_under(&mem, absent_after_ns(&gate, 5), &carriers);
+        if downgraded {
+            assert_eq!(counts.held_unresolved, 1);
+            assert_eq!((r2.published, r2.held_unresolved), (0, 1));
+            assert_eq!(object_of(&mem, &reader, b"k1"), None);
+        } else {
+            assert_eq!(
+                counts,
+                FinalCounts {
+                    late_published: 1,
+                    ..FinalCounts::default()
+                }
+            );
+            assert_eq!((r2.published, r2.held_unresolved), (1, 0));
+            assert_eq!(
+                object_of(&mem, &reader, b"k1"),
+                acked(1),
+                "the brand-new key reads back"
+            );
+        }
     }
 }
