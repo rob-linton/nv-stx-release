@@ -2411,6 +2411,37 @@
       }
     },
     {
+      "operation": "namespaces.backup_policies.get",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/backup-policies/{policy_id}",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.backup_policies.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B21",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "BackupPolicyView",
+      "openapi": {
+        "summary": "Read one backup policy of a namespace (S4.18 B5; SEAM-24 §3.5, §3.9, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A read: no Idempotency-Key and no If-Match are read, nothing is journaled or written, Cache-Control: no-store. CP-005 forwards storage's metadata.backup_policy.get (0x0101), which is owner-checked: a policy of another namespace, or a caller that is not its owner, gets the same 404 as a missing one. The answer carries public fields only: the policy ID, the Destination ID, the repository ID and the destination's kind, bucket and prefix; never a credential, SecretRef, account, endpoint secret, egress grant or key",
+        "success": {
+          "status": 200,
+          "description": "The policy's public fields",
+          "headers": [
+            { "name": "Cache-Control", "description": "no-store: the answer is never cached or stored" }
+          ]
+        },
+        "problems": [400, 401, 403, 404, 421, 500, 501, 503]
+      }
+    },
+    {
       "operation": "tenants.limits.get",
       "method": "GET",
       "path_template": "/v1/tenants/{tenant_id}/limits",

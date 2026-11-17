@@ -34,9 +34,9 @@
         "no registry attached is 503 ERR_DEPENDENCY_UNAVAILABLE, never an empty list).",
         "`nv-stxctl node ownership list [--node <id>]` reads readiness first without --node.",
         "GET /v1/system/nodes/{node_id}/topology (system.nodes.topology.get, SEAM-11 §3.6 view v1) takes the same self-only check, then node.admin (deny: no session 401, the restricted claim session 403, another node's or a malformed node_id the concealed 404;",
-        "allow: node.admin on its own ID 200 with node.toml's instance_id as instance_label, the deployment profile, the four tags with null when unset, tag_status missing with the unset site, rack and server in that order (an unset power_domain alone stays unvalidated) else unvalidated, tag_source node_config, no ETag;",
+        "allow: node.admin on its own ID 200 with node.toml's instance_id as instance_label, the deployment profile, the four tags with null when unset, tag_status missing with the unset site, rack and server in that order (an unset power_domain alone stays unvalidated) else unvalidated, tag_source node_config, rack_pool {key {site, rack} byte for byte, state development_only, ha_claim null} when site and rack are both set and non-empty, else {key null, state excluded, ha_claim null}, no ETag;",
         "no node configuration attached is 503 ERR_DEPENDENCY_UNAVAILABLE, never invented tags).",
-        "`nv-stxctl node topology show [--node <id>]` reads readiness first without --node and prints key/value rows NODE, INSTANCE-LABEL, PROFILE, SITE, RACK, SERVER, POWER-DOMAIN (`-` for null), TAG-STATUS (unvalidated, or missing: <fields>) and SOURCE;",
+        "`nv-stxctl node topology show [--node <id>]` reads readiness first without --node and prints key/value rows NODE, INSTANCE-LABEL, PROFILE, SITE, RACK, SERVER, POWER-DOMAIN (`-` for null), TAG-STATUS (unvalidated, or missing: <fields>), SOURCE, RACK-POOL (<site>/<rack>, `-` for a null key) and RACK-POOL-STATE (`-` for an older agent's body without rack_pool);",
         "--output json prints the body unchanged.",
         "GET /v1/system/nodes/{node_id}/resource-policy (system.nodes.resource_policy.get, SEAM-19 §3.10 view v1) takes the same self-only check, then node.admin, before it looks at the configuration (deny: no session 401, the restricted claim session 403, another node's or a malformed node_id the concealed 404, also on a host with no configuration, never 503;",
         "allow: node.admin on its own ID 200 with node.toml's [resources] after the parser's defaults, preset <name>@<revision>, state_budget_bytes and staging_budget_bytes as exact decimal strings (the declared values), the additive member enforced = {staging_budget_bytes: min(node.toml staging_budget_bytes, 2 GiB) as a decimal string, the value the agent applies at upload create, to the sum of open and completing reservations and in DirSink;",
@@ -640,11 +640,13 @@
         "Only destination kind development_loopback, and only when storage's own development gate is on.",
         "The feature stays planned (a ProductDispatch row never makes its feature implemented;",
         "the served document omits it) until CP-005's create handler and a bed run land.",
-        "Planned: list, get, update, delete, pause, resume, status;",
+        "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id} (namespaces.backup_policies.get, S4.18 B5): CP-005 forwards storage's owner-checked metadata.backup_policy.get and answers the public fields only.",
+        "Planned: list, update, delete, pause, resume, status;",
         "backups and restores."
       ],
       "operations": [
         "namespaces.backup_policies.create",
+        "namespaces.backup_policies.get",
         "namespaces.backup_policies.verify"
       ],
       "requirement_refs": [
@@ -656,12 +658,15 @@
       "stage": "M1",
       "state": "planned",
       "tests": [
+        "allow_the_owner_gets_exactly_the_public_fields",
         "s418_b3a_repository_get_relays_only_the_open_verifys_own_target",
         "s418_b3a_the_verify_dispatch_is_non_mutating_and_carries_the_policy",
         "s418_b4_a_create_row_needs_no_if_match_but_still_a_key",
         "s418_b4_only_cp005_names_the_backup_policy_create",
         "s418_b4_the_rows_role_picks_the_provider_and_the_relay_origin",
+        "s418_b5_the_policy_get_is_relayed_inside_verify_or_get_only",
         "the_backup_policy_create_row_is_a_cluster_backup_dispatch",
+        "the_backup_policy_get_row_is_a_cluster_backup_read",
         "the_backup_policy_verify_row_is_a_non_mutating_cluster_backup_dispatch"
       ],
       "title": "backup and coherent recovery checkpoints"

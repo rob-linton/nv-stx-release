@@ -27,8 +27,9 @@
 //!   read or bound), the inner hop carries none either, the 2xx needs no `audit_ref`, and an unanswered dispatch is
 //!   `ERR_DEPENDENCY_UNAVAILABLE` (nothing to reconcile). A path parameter outside the chain (`policy_id`) rides as field
 //!   6. A restricted session dispatches nothing (`AUZ_DENIED`; SEAM-14 §3.8 check 6). Inside the verify, CP-005's scope
-//!   is exactly `0x0101` `metadata.backup_policy.get` and `0x0102` `repository.get`; another `0x0101` operation there,
-//!   or that read outside a verify, is a violation and nothing is relayed (nv-stx's verify-ids ruling, condition 3).
+//!   is exactly `0x0101` `metadata.backup_policy.get` and `0x0102` `repository.get`; inside CP-005's policy get (S4.18
+//!   B5, a GET row) exactly that `0x0101` read, with no `0x0102`. Another `0x0101` operation inside either, or that read
+//!   outside both, is a violation and nothing is relayed (nv-stx's verify-ids ruling, condition 3).
 //! - **Answer.** A 2xx carries the handler's body and the `"r<revision>"` ETag. A keyed row's (idempotency required:
 //!   the registry's mutating rows) must carry an `audit_ref` (SEAM-17 INV-MGT-12): a 2xx without one is
 //!   `ERR_OUTCOME_UNKNOWN`. A read (a GET, audited or not) needs none, and one whose answer never came is
@@ -111,9 +112,9 @@ pub(crate) trait RouteHandler: Send + Sync {
 
 /// The host methods one routed `DISPATCH` lists (S4.18 B3a): on CP-005's session (role `backup`) inside a
 /// `namespaces.backup_policies.verify` dispatch, `0x0101` `metadata.dispatch` for the one operation
-/// [`verify_metadata_op_ok`] admits and `0x0102` `repository.get` (nv-stx's CP-005 verify-ids ruling, condition 3);
-/// `0x0101` alone for every other dispatch. A method not listed is answered `ERR_UNSUPPORTED` by the session and nothing
-/// is sent.
+/// [`backup_scope_metadata_op_ok`] admits and `0x0102` `repository.get` (nv-stx's CP-005 verify-ids ruling, condition
+/// 3); `0x0101` alone for every other dispatch, the policy get's (S4.18 B5) included. A method not listed is answered
+/// `ERR_UNSUPPORTED` by the session and nothing is sent.
 pub(crate) fn host_methods_for(role: ProviderRole, operation: &str) -> &'static [u16] {
     // SEAM-16 INV-EXT-80: the repository read exists only for CP-005's open verify (the B3a plan item 2)
     if role == ProviderRole::Backup && operation == dispatch::OPERATION_BACKUP_POLICY_VERIFY {
@@ -126,11 +127,20 @@ pub(crate) fn host_methods_for(role: ProviderRole, operation: &str) -> &'static 
     }
 }
 
+/// Whether a dispatch of `operation` on role `role` opens CP-005's policy-read scope: its
+/// `namespaces.backup_policies.verify` (S4.18 B3a) or `namespaces.backup_policies.get` (S4.18 B5), and no other
+/// operation or role.
+pub(crate) fn policy_read_open(role: ProviderRole, operation: &str) -> bool {
+    role == ProviderRole::Backup
+        && (operation == dispatch::OPERATION_BACKUP_POLICY_VERIFY
+            || operation == dispatch::OPERATION_BACKUP_POLICY_GET_ROUTE)
+}
+
 /// Whether a nested `metadata.dispatch` naming `operation` may be relayed (nv-stx's CP-005 verify-ids ruling,
-/// condition 3): inside an open verify only `metadata.backup_policy.get`, and that operation nowhere else; every other
-/// operation outside a verify is the allowlists' to judge, as before.
-pub(crate) fn verify_metadata_op_ok(verify_open: bool, operation: &str) -> bool {
-    (operation == dispatch::OPERATION_BACKUP_POLICY_GET) == verify_open
+/// condition 3; S4.18 B5): inside an open policy-read scope ([`policy_read_open`]) only `metadata.backup_policy.get`,
+/// and that operation nowhere else; every other operation outside that scope is the allowlists' to judge, as before.
+pub(crate) fn backup_scope_metadata_op_ok(policy_scope: bool, operation: &str) -> bool {
+    (operation == dispatch::OPERATION_BACKUP_POLICY_GET) == policy_scope
 }
 
 /// Whether `key` has the shape of a SEAM-24 §3.10.1 repository-relative key, checked before anything is sent: 1 to
@@ -402,6 +412,8 @@ impl ClusterDispatch {
             .collect();
         let verify_open =
             host_methods_for(role, &outer.operation).contains(&dispatch::METHOD_REPOSITORY_GET);
+        // S4.18 B5: the policy read's scope is the verify's and the policy get's
+        let policy_scope = policy_read_open(role, &outer.operation);
         let storage = Arc::clone(&self.storage);
         let mut relay = move |digest: &[u8; 32], n: NestedRequest<'_>| -> NestedAnswer {
             let repository_get = n.method == dispatch::METHOD_REPOSITORY_GET;
@@ -439,14 +451,15 @@ impl ClusterDispatch {
             if repository_get && let Some(answer) = repository_get_refusal(n.body, &own_chain) {
                 return answer;
             }
-            // nv-stx's CP-005 verify-ids ruling, condition 3: inside a verify the scope is the one policy read (and
-            // 0x0102); that read exists nowhere else. Anything else broke the method's contract: nothing is relayed
+            // nv-stx's CP-005 verify-ids ruling, condition 3 (S4.18 B5): inside a verify or a policy get the scope is
+            // the one policy read (and, in a verify only, 0x0102); that read exists nowhere else. Anything else broke
+            // the method's contract: nothing is relayed
             if !repository_get {
                 let op_ok = dispatch::decode_request(n.body)
-                    .is_ok_and(|r| verify_metadata_op_ok(verify_open, &r.operation));
+                    .is_ok_and(|r| backup_scope_metadata_op_ok(policy_scope, &r.operation));
                 if !op_ok {
                     tracing::warn!(
-                        verify_open,
+                        policy_scope,
                         "cluster dispatch: a metadata.dispatch outside the open dispatch's scope; session closed"
                     );
                     return NestedAnswer::Violation(
@@ -592,7 +605,7 @@ pub(crate) fn outer_request(
         tracing::info!("cluster dispatch: a system principal on a tenant route; refused");
         return Err(Refused::Code(auz::AUZ_DENIED));
     };
-    // the chain is the namespace's; (S4.18 B3a) the verify row's `{policy_id}` rides as field 6: a text that is no
+    // the chain is the namespace's; (S4.18 B3a, B5) the verify and get rows' `{policy_id}` rides as field 6: a text that is no
     // BackupPolicyId is the concealed not-found here, and a policy of another namespace is the handler's
     let namespace_chain = |ns: &str| {
         let ns =

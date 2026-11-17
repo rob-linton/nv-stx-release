@@ -261,6 +261,31 @@
         ],
         "type": "object"
       },
+      "BackupPolicyView": {
+        "additionalProperties": false,
+        "description": "One backup policy's public fields (S4.18 B5, API-B21; SEAM-24 §3.5 BackupPolicy, §3.9 DestinationProfile): its ID, the Destination row it names (dest_id, 32 lowercase hex digits), its one repository and the destination's public profile. Never a credential, SecretRef, account, endpoint secret, egress grant or key",
+        "properties": {
+          "dest_id": { "pattern": "^[0-9a-f]{32}$", "type": "string" },
+          "destination": {
+            "additionalProperties": false,
+            "properties": {
+              "bucket": { "maxLength": 63, "minLength": 3, "type": "string" },
+              "kind": { "enum": ["development_loopback"], "type": "string" },
+              "prefix": {
+                "maxLength": 512,
+                "pattern": "^([A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*)?$",
+                "type": "string"
+              }
+            },
+            "required": ["kind", "bucket", "prefix"],
+            "type": "object"
+          },
+          "policy_id": { "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "repository_id": { "pattern": "^br_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["policy_id", "dest_id", "repository_id", "destination"],
+        "type": "object"
+      },
       "ByteRange": {
         "additionalProperties": false,
         "properties": {
@@ -1609,12 +1634,35 @@
       },
       "NodeTopology": {
         "additionalProperties": false,
-        "description": "GET /v1/system/nodes/{node_id}/topology (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): nv-stx-mgmt-api `topology::NodeTopologyView`. instance_label is node.toml's instance_id, the card's label, never a SEAM-02 InstanceId; every tag is present, null when unset (power_domain is node.toml's power-domain); tag_status is missing with the unset site, rack and server in that order, else unvalidated (valid and conflicting are reserved); tag_source is node_config (operator_edit, operator_inventory, enrollment and fleet_advice are reserved); no ETag",
+        "description": "GET /v1/system/nodes/{node_id}/topology (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): nv-stx-mgmt-api `topology::NodeTopologyView`. instance_label is node.toml's instance_id, the card's label, never a SEAM-02 InstanceId; every tag is present, null when unset (power_domain is node.toml's power-domain); tag_status is missing with the unset site, rack and server in that order, else unvalidated (valid and conflicting are reserved); tag_source is node_config (operator_edit, operator_inventory, enrollment and fleet_advice are reserved); rack_pool (SEAM-11 §3.16, additive; an older agent's body lacks it) is the node's rack pool from its site and rack tags taken byte for byte: excluded with a null key when either is unset or empty, else development_only keyed by (site, rack), never a production pool (production is reserved); ha_claim is always null (no HA claim); no ETag",
         "properties": {
           "authority_scope": { "enum": ["node"], "type": "string" },
           "deployment_profile": { "enum": ["bluefield", "generic-host"], "type": "string" },
           "instance_label": { "type": "string" },
           "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "rack_pool": {
+            "additionalProperties": false,
+            "properties": {
+              "ha_claim": { "type": "null" },
+              "key": {
+                "oneOf": [
+                  { "type": "null" },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "rack": { "minLength": 1, "type": "string" },
+                      "site": { "minLength": 1, "type": "string" }
+                    },
+                    "required": ["site", "rack"],
+                    "type": "object"
+                  }
+                ]
+              },
+              "state": { "enum": ["excluded", "development_only"], "type": "string" }
+            },
+            "required": ["key", "state", "ha_claim"],
+            "type": "object"
+          },
           "tag_source": { "enum": ["node_config"], "type": "string" },
           "tag_status": {
             "additionalProperties": false,
@@ -1648,7 +1696,8 @@
           "deployment_profile",
           "tags",
           "tag_status",
-          "tag_source"
+          "tag_source",
+          "rack_pool"
         ],
         "type": "object"
       },
@@ -3950,6 +3999,58 @@
         "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "ProductDispatch"
       }
+    },
+    "/v1/namespaces/{namespace_id}/backup-policies/{policy_id}": {
+      "get": {
+        "operationId": "namespaces.backup_policies.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BackupPolicyView" } }
+            },
+            "description": "The policy's public fields",
+            "headers": {
+              "Cache-Control": {
+                "description": "no-store: the answer is never cached or stored",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Read one backup policy of a namespace (S4.18 B5; SEAM-24 §3.5, §3.9, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A read: no Idempotency-Key and no If-Match are read, nothing is journaled or written, Cache-Control: no-store. CP-005 forwards storage's metadata.backup_policy.get (0x0101), which is owner-checked: a policy of another namespace, or a caller that is not its owner, gets the same 404 as a missing one. The answer carries public fields only: the policy ID, the Destination ID, the repository ID and the destination's kind, bucket and prefix; never a credential, SecretRef, account, endpoint secret, egress grant or key",
+        "x-nv-stx-action": "mgmt:namespaces.backup_policies.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B21",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "policy_id",
+          "required": true,
+          "schema": { "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
     },
     "/v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify": {
       "parameters": [
