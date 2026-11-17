@@ -1848,6 +1848,33 @@
           "version": { "type": "string" }
         }
       },
+      "StagedPackageView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "GET /v1/system/plugin-packages/staged/{artifact_digest} (EX-D0-04, code first): nv-stx-mgmt-api `package::StagedPackageView`. Every value comes from the kept manifest (its bytes re-checked against the artifact digest) and the staged tree. config is never null",
+        "required": ["artifact_digest", "artifact_kind", "release", "config"],
+        "properties": {
+          "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "artifact_kind": {
+            "type": "string",
+            "enum": ["core", "data-service", "kms-service", "management-service", "provider", "plugin", "native-dependency", "third-party-runtime", "profile"],
+            "description": "SEAM-02 §3.7c `ArtifactKind`"
+          },
+          "release": { "$ref": "#/components/schemas/ReleaseIdentity" },
+          "config": { "$ref": "#/components/schemas/StagedConfig" }
+        }
+      },
+      "StagedConfig": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The manifest's config (SEAM-19 §3.14) and the descriptor file it names: nv-stx-mgmt-api `package::StagedConfig`. schema_sha256 is bare lowercase hex: for a plugin or provider the packed ReleaseDescriptor's schema_digest, the SHA-256 of JCS(scopes) (SEAM-16 V9); for any other kind the SHA-256 of the file's bytes (ruling D2). descriptor is the file parsed as JSON, served only after its bytes matched their files[] entry and schema_sha256; a configless plugin or provider's is its packed configless descriptor (configless true)",
+        "required": ["descriptor_path", "schema_sha256", "descriptor"],
+        "properties": {
+          "descriptor_path": { "type": "string", "description": "Relative to the package root" },
+          "schema_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "descriptor": { "description": "The descriptor file's JSON value" }
+        }
+      },
       "TrustPolicyDocument": {
         "type": "object",
         "description": "A trust-policy.v1 document (schemas/formats/trust-policy.v1.schema.json; SEAM-19 §3.15), sent as its exact JSON bytes, which the node journals unchanged in record 0x8011. Permissive here: the agent parses it with TrustPolicy::from_json and refuses an unparseable, inadmissible or class-changing policy (S1.6 S6-R24)"

@@ -1008,7 +1008,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 70 = S1.6 task 5's GET /v1/system/diagnostics (69 + 1)
     // 67 = S4.2 (XO ruling A, 17 November 2026): POST /v1/search, GET B/metadata-indexes and GET B/version-counts are
     // cluster ProductDispatch(Metadata) now, counted with the ProductDispatch rows below (70 - 3)
-    assert_eq!(ops.len(), 67, "the routes this host serves: {ops:?}");
+    // 68 = EX-D0-04's GET /v1/system/plugin-packages/staged/{artifact_digest} (67 + 1)
+    assert_eq!(ops.len(), 68, "the routes this host serves: {ops:?}");
     // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
     // five; task 7b serves three)
     assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");
@@ -1268,6 +1269,19 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                 );
                 answer
             }
+        } else if method == "GET" && path.contains("{artifact_digest}") {
+            // EX-D0-04: a served staged record, so the inspection reaches its own re-check (an unknown digest is the
+            // concealed 404); with no tree or kept manifest behind it, that re-check answers 500, never the record
+            let digest = nv_stx_types::ArtifactDigest([0x0b; 32]);
+            h.packages
+                .as_ref()
+                .unwrap()
+                .serve_record_without_tree_for_test(
+                    digest,
+                    PrincipalId::from_bytes([0x37; 16]).unwrap(),
+                );
+            let target = path.replace("{artifact_digest}", &digest.to_string());
+            ask(&h, &with_auth(method, &target, Some(&bearer)))
         } else if path.contains("{installation_id}") {
             // S2.2 task 5b: an installation in the journal, so the view answers 200 (an unknown ID is the concealed 404)
             // and the update reaches its own checks (here: no Idempotency-Key, 400)
@@ -3642,7 +3656,8 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
     // 10: S2.2 task 5c's staged-artifact removal
     // 11: S2.2 task 5d-a's installation removal
     // 12: the revoke writer's installation revoke
-    assert_eq!(table.len(), 12);
+    // 13: EX-D0-04's staged-artifact inspection
+    assert_eq!(table.len(), 13);
     for r in table {
         let (status, _, body) = ask(&h, &request(r.method.as_str(), &concrete(r.path_template)));
         assert_eq!(status, 503, "{}: {body}", r.operation.0);

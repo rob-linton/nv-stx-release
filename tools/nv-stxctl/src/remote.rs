@@ -88,6 +88,7 @@
 //! - `plugins upload <file.nvx> [--resume <upload_id>]` (S1.7 PR-3, [`upload`]): reserve, send the missing chunks,
 //!   complete, then wait for the verification;
 //! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`;
+//! - `plugins staged show <sha256:…>` (EX-D0-04): the staged artifact's configuration descriptor, before configure;
 //! - `accounts list`, `accounts create --login <l> --roles <r>[,<r>] --password-file <f> [--idempotency-key <k>]` and
 //!   `accounts disable <principal_id> [--idempotency-key <k>]` (S0.7 WP-M0-07 task 7): the node's local accounts
 //!   (node administrators only); the password is read only from a 0600 file the caller owns, never argv. Without
@@ -279,6 +280,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      plugins import-dir <dir>   (stages a profile bundle: its pinned *.nvx, then the profile; installs nothing)\n          \
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
+     plugins staged show <sha256:…>   (a staged artifact's identity and configuration descriptor)\n          \
      plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]   (default generation 0; key generated when absent)\n          \
      service-upgrades plan <sha256:…> [--idempotency-key <key>]   (a staged native-dependency; key generated when absent)\n          \
      service-upgrades start <upgrade_id> [--idempotency-key <key>]   (key generated when absent)\n          \
@@ -435,6 +437,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ),
     ("plugins import-dir", "system.plugin_packages.uploads.get"),
     ("plugins uploads show", "system.plugin_packages.uploads.get"),
+    ("plugins staged show", "system.plugin_packages.staged.get"),
     (
         "plugins uploads delete",
         "system.plugin_packages.uploads.delete",
@@ -485,6 +488,8 @@ pub(crate) enum Command {
     UploadShow(String),
     /// `plugins uploads delete <upload_id>`.
     UploadDelete(String),
+    /// `plugins staged show <sha256:…>` (EX-D0-04): a staged artifact's identity and configuration descriptor.
+    StagedShow(String),
     /// `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]` (S1.7
     /// PR-2): `POST /v1/system/plugin-installations`.
     Install {
@@ -1642,6 +1647,10 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::MeShow => Some(ME_PATH.to_owned()),
         Command::OperationsList => Some(OPERATIONS_PATH.to_owned()),
         Command::OperationShow(id) => Some(format!("{OPERATIONS_PATH}/{id}")),
+        Command::StagedShow(digest) => Some(format!(
+            "{}/{digest}",
+            nv_stx_mgmt_api::package::STAGED_PATH
+        )),
         Command::IndexList {
             tenant,
             namespace,
@@ -2553,6 +2562,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         },
         (["plugins", "uploads", "show", id], None) => Command::UploadShow(upload_id(id)?),
         (["plugins", "uploads", "delete", id], None) => Command::UploadDelete(upload_id(id)?),
+        (["plugins", "staged", "show", artifact], None) => Command::StagedShow(
+            nv_stx_types::ArtifactDigest::from_str(artifact)
+                .map_err(|_| {
+                    format!("{artifact} is not a sha256:<64 lowercase hex> artifact digest")
+                })?
+                .to_string(),
+        ),
         (["plugins", "install", artifact], None) => {
             let artifact = nv_stx_types::ArtifactDigest::from_str(artifact)
                 .map_err(|_| {

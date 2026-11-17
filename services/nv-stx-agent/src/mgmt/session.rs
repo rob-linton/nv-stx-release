@@ -828,6 +828,10 @@ async fn route<S: AsyncRead + Unpin>(
         "system.plugin_installations.get" => {
             super::installations::get_route(&params, &session, host)
         }
+        // EX-D0-04: one staged artifact's identity and configuration descriptor, for node.admin only
+        "system.plugin_packages.staged.get" => {
+            package::staged_get::get_route(&params, &session, host)
+        }
         // served above, before the body is read; a target with a query string is not that route
         "system.trust.update" => concealed(),
         // S1.6 S6-R11: this node's roles and services, self only, for node.admin only
