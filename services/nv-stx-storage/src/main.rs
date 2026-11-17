@@ -28,8 +28,9 @@ mod product_start;
     )
 )]
 mod stamp;
-// S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host
-#[cfg(feature = "bed-config-source")]
+// S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host of
+// every build that links CP-019 (default and generic: the product META host; the bed's META host)
+#[cfg(feature = "provider-cp-019")]
 mod broker;
 // S1.23 P6 slice 2: the signed metadata catalog and its floor file; the product start loads it once (P7b, step 5 of
 // `product_start`) for the pools' rows and P5b's product META host
@@ -67,6 +68,9 @@ mod first_tenant;
 // Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
 #[cfg(feature = "bed-config-source")]
 mod meta_host;
+// S4.20 slice 1: storage's half of C2 AppendMeterCheckpoint (kernel-minted IDs), wired by the bed's META host only
+#[cfg(feature = "bed-config-source")]
+mod meter_log;
 // S1.23 P3b: the C2 META host's serving rules (CP-019's adapter on the process runtime, behind `acceptor::MetaServe`),
 // shared by the bed's host and the product's
 #[cfg(feature = "provider-cp-019")]

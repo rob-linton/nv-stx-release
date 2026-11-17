@@ -402,6 +402,7 @@ fn t21b_xo_r6_an_encrypted_profile_or_a_bucket_profile_row_is_planned_and_writes
     let profile = |encryption| NamespaceSecurityProfile {
         profile_version: 1,
         defaults: Some(NamespaceDefaults { encryption }),
+        metadata_value_protection: None,
     };
     let pk = NamespaceSecurityProfileKey { profile_version: 1 }
         .encode(&s)

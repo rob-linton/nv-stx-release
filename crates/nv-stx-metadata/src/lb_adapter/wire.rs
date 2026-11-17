@@ -22,7 +22,7 @@ use nv_stx_types::generation::{
 };
 use nv_stx_types::id::{
     BucketId, DerivedArtifactId, EndpointId, InstanceId, InternalGenerationId, NamespaceId,
-    NamespaceProfileId, PrincipalId, UploadId,
+    NamespaceProfileId, PrincipalId, ProducerId, UploadId,
 };
 use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::profile::TrustClass;
@@ -36,6 +36,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use core::num::{NonZeroU16, NonZeroU64};
 
+use super::{AppendMeterCheckpoint, AppendMeterCheckpointResult};
 use super::{
     BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan,
     LbVerifiedContext, LimitsAnswer, ListBuckets, ListBucketsAnswer, ListEntry, ListObjects,
@@ -597,6 +598,57 @@ pub mod pb {
         /// 0: the scope has no limits document.
         #[prost(uint64, tag = "2")]
         pub limits_generation: u64,
+    }
+
+    /// (S4.20) `AppendMeterCheckpointRequest` (C2 method 7). The parts are SEAM-25 evidence: `Debug` shows their
+    /// count and sizes only.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    #[prost(skip_debug)]
+    pub struct AppendMeterCheckpointRequest {
+        #[prost(bytes = "vec", tag = "1")]
+        pub namespace: Vec<u8>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub producer_id: Vec<u8>,
+        #[prost(uint32, tag = "3")]
+        pub producer_kind: u32,
+        #[prost(uint32, tag = "4")]
+        pub producer_index: u32,
+        #[prost(fixed64, tag = "5")]
+        pub boot_epoch: u64,
+        #[prost(uint64, tag = "6")]
+        pub seq: u64,
+        #[prost(bytes = "vec", repeated, tag = "7")]
+        pub parts: Vec<Vec<u8>>,
+    }
+
+    impl core::fmt::Debug for AppendMeterCheckpointRequest {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("AppendMeterCheckpointRequest")
+                .field("producer_kind", &self.producer_kind)
+                .field("producer_index", &self.producer_index)
+                .field("seq", &self.seq)
+                .field("parts", &self.parts.len())
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// (S4.20) `AppendMeterCheckpointAnswer`: exactly one member.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct AppendMeterCheckpointAnswer {
+        #[prost(oneof = "append_meter_checkpoint_answer::Result", tags = "1, 2")]
+        pub result: Option<append_meter_checkpoint_answer::Result>,
+    }
+
+    /// `AppendMeterCheckpointAnswer.result`.
+    pub mod append_meter_checkpoint_answer {
+        /// The answer's one member: the first part's commit order.
+        #[derive(Clone, Copy, PartialEq, Eq, ::prost::Oneof)]
+        pub enum Result {
+            #[prost(uint64, tag = "1")]
+            Committed(u64),
+            #[prost(uint64, tag = "2")]
+            Duplicate(u64),
+        }
     }
 
     /// `UploadEntry`.
@@ -1886,6 +1938,118 @@ pub fn decode_limits_answer(bytes: &[u8]) -> Result<LimitsAnswer, ShapeReject> {
     };
     a.check_shape()?;
     Ok(a)
+}
+
+// --- AppendMeterCheckpoint (C2 method 7; S4.20 slice 1) ---------------------------------------------------------------
+
+const OP_METER: &str = "AppendMeterCheckpoint";
+const OP_METER_ANSWER: &str = "AppendMeterCheckpointAnswer";
+
+/// Encodes an `AppendMeterCheckpointRequest` after its §3.16 shape check.
+///
+/// # Errors
+/// The request's [`ShapeReject`] (a `producer_kind` other than 1 is an evidence rejection).
+pub fn encode_append_meter_checkpoint(r: &AppendMeterCheckpoint) -> Result<Vec<u8>, ShapeReject> {
+    r.check_shape()?;
+    Ok(encode(&pb::AppendMeterCheckpointRequest {
+        namespace: r.namespace.as_bytes().to_vec(),
+        producer_id: r.producer_id.as_bytes().to_vec(),
+        producer_kind: u32::from(r.producer_kind),
+        producer_index: u32::from(r.producer_index),
+        boot_epoch: r.boot_epoch,
+        seq: r.seq,
+        parts: r.parts.clone(),
+    }))
+}
+
+/// Decodes an `AppendMeterCheckpointRequest` and checks its §3.16 shape.
+///
+/// # Errors
+/// [`ShapeReject`] for any wire, field or shape violation. A `producer_kind` other than 1 (`LbRelay`), 0 and any value
+/// above `u8` included, is an evidence rejection ([`ShapeReject::is_evidence_rejection`], SEAM-25
+/// `BIL_EVIDENCE_REJECTED`); every other refusal is a shape refusal.
+pub fn decode_append_meter_checkpoint(bytes: &[u8]) -> Result<AppendMeterCheckpoint, ShapeReject> {
+    let w: pb::AppendMeterCheckpointRequest = wire(bytes, OP_METER)?;
+    // SEAM-03 INV-MD-61: the kind rule is SEAM-25's evidence rule (§3.16): a code that does not fit the u8 SEAM-18
+    // code is no LbRelay either, never narrowed into one
+    let producer_kind = u8::try_from(w.producer_kind)
+        .ok()
+        .filter(|k| *k == super::PRODUCER_KIND_LB_RELAY)
+        .ok_or(ShapeReject {
+            op: OP_METER,
+            why: "producer_kind is not LbRelay (1)",
+            evidence: true,
+            key: false,
+        })?;
+    // SEAM-03 INV-MD-61: the bounds hold before any part is copied (one frame, OD-RPC-19 (a), bounds the bytes too)
+    if w.parts.len() > super::METER_PARTS_MAX {
+        return Err(reject(OP_METER, "more than 52 parts"));
+    }
+    let r = AppendMeterCheckpoint {
+        namespace: id(
+            &w.namespace,
+            NamespaceId::from_bytes,
+            OP_METER,
+            "namespace is not a 16-byte non-zero id",
+        )?,
+        producer_id: id(
+            &w.producer_id,
+            ProducerId::from_bytes,
+            OP_METER,
+            "producer_id is not a 16-byte non-zero id",
+        )?,
+        producer_kind,
+        producer_index: u16::try_from(w.producer_index)
+            .map_err(|_| reject(OP_METER, "producer_index above 65535"))?,
+        boot_epoch: w.boot_epoch,
+        seq: w.seq,
+        parts: w.parts,
+    };
+    r.check_shape()?;
+    Ok(r)
+}
+
+/// Encodes an `AppendMeterCheckpointAnswer`.
+///
+/// # Errors
+/// [`ShapeReject`] for a commit order of 0 (the outbox's orders start at 1, §3.12).
+pub fn encode_append_meter_checkpoint_answer(
+    a: &AppendMeterCheckpointResult,
+) -> Result<Vec<u8>, ShapeReject> {
+    use pb::append_meter_checkpoint_answer::Result as R;
+    let result = match *a {
+        AppendMeterCheckpointResult::Committed { commit_order } => R::Committed(commit_order),
+        AppendMeterCheckpointResult::Duplicate { commit_order } => R::Duplicate(commit_order),
+    };
+    if matches!(result, R::Committed(0) | R::Duplicate(0)) {
+        return Err(reject(OP_METER_ANSWER, "commit_order is 0"));
+    }
+    Ok(encode(&pb::AppendMeterCheckpointAnswer {
+        result: Some(result),
+    }))
+}
+
+/// Decodes an `AppendMeterCheckpointAnswer`.
+///
+/// # Errors
+/// [`ShapeReject`] for bytes that are not the message, no member, or a commit order of 0.
+pub fn decode_append_meter_checkpoint_answer(
+    bytes: &[u8],
+) -> Result<AppendMeterCheckpointResult, ShapeReject> {
+    use pb::append_meter_checkpoint_answer::Result as R;
+    let w: pb::AppendMeterCheckpointAnswer = wire(bytes, OP_METER_ANSWER)?;
+    match w.result {
+        None => Err(reject(OP_METER_ANSWER, "no member")),
+        Some(R::Committed(0) | R::Duplicate(0)) => {
+            Err(reject(OP_METER_ANSWER, "commit_order is 0"))
+        }
+        Some(R::Committed(commit_order)) => {
+            Ok(AppendMeterCheckpointResult::Committed { commit_order })
+        }
+        Some(R::Duplicate(commit_order)) => {
+            Ok(AppendMeterCheckpointResult::Duplicate { commit_order })
+        }
+    }
 }
 
 // --- ListUploads / ListParts (C2 methods 12, 13; pilot multipart listing) ---------------------------------------------

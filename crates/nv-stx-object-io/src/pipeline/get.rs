@@ -709,13 +709,13 @@ struct Window {
     copy_repair: Option<Arc<CopyRepair>>,
 }
 
-/// S4.12b R1e (XO MAJOR, 16 November 2026): the host's parity scrub of stripe `stripe` of the object `(bucket, key)`.
-/// The stripe's descriptor and member entries are read in one read-only transaction of `md` under the maintenance
-/// `scope` (SEAM-03 §3.7b serves snapshots to `ObjectIo` scopes only), rolled back before any record read; then every
-/// parity member on a pool the kernel's READ `scopes` of the context `ctx` (lent for its namespace only) reach is read
-/// whole and checked against its descriptor, and an unreadable one is re-encoded from the stripe's data and offered to
-/// `queue`, as a GET's rebuild offers it (R1b). Returns the parity member indexes found unreadable; `None` when the
-/// stripe does not check out (warned).
+/// S4.12b R1e (XO MAJOR, 16 November 2026; R1e-2, data members too): the host's scrub of stripe `stripe` of the object
+/// `(bucket, key)`. The stripe's descriptor and member entries are read in one read-only transaction of `md` under the
+/// maintenance `scope` (SEAM-03 §3.7b serves snapshots to `ObjectIo` scopes only), rolled back before any record read;
+/// then every member, data and parity, on a pool the kernel's READ `scopes` of the context `ctx` (lent for its
+/// namespace only) reach is read whole and checked against its descriptor, and an unreadable one is rebuilt or
+/// re-encoded from the stripe and offered to `queue`, as a GET's rebuild offers it (R1a, R1b). Returns the member
+/// indexes found unreadable; `None` when the stripe does not check out (warned).
 ///
 /// # Errors
 /// `IO_INTEGRITY_FAILURE` for a stripe of another namespace or with fewer than `k` usable members; metadata failures.
