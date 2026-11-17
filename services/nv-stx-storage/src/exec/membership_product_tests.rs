@@ -293,7 +293,9 @@ fn s623_l1_start_read_fails_twice_then_membership_is_on_and_the_node_renews_befo
             let named = named.clone();
             async move {
                 match n {
-                    0 => Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build()),
+                    0 => Err(
+                        NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build(),
+                    ),
                     1 => {
                         tokio::time::sleep(Duration::from_secs(5)).await;
                         Ok(None)
@@ -306,7 +308,11 @@ fn s623_l1_start_read_fails_twice_then_membership_is_on_and_the_node_renews_befo
         bound,
     ));
     assert!(on, "membership on after two failed reads");
-    assert_eq!(calls.load(Ordering::Relaxed), 3, "two retries, then the answer");
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        3,
+        "two retries, then the answer"
+    );
     let took = started.elapsed();
     assert!(
         took < Duration::from_millis(DEFAULT_RELEASE_AFTER_MS / 10),
@@ -336,7 +342,10 @@ fn s623_l1_start_read_fails_twice_then_membership_is_on_and_the_node_renews_befo
     .unwrap();
     let until = Instant::now() + Duration::from_secs(10);
     while !(lease.held_for_ack() && rows.renewals.load(Ordering::Relaxed) >= 1) {
-        assert!(Instant::now() < until, "the lease was never held and renewed");
+        assert!(
+            Instant::now() < until,
+            "the lease was never held and renewed"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(

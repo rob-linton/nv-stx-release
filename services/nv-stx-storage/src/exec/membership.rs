@@ -916,13 +916,15 @@ pub(crate) async fn product_declared<F>(read: F, node: NodeId, bound: Duration) 
 where
     F: core::future::Future<Output = Result<Option<(ClusterMembership, u64)>, NvStxError>>,
 {
-    declared_once(read, node, bound).await.unwrap_or_else(|why| {
-        tracing::info!(
-            why,
-            "S6.23 M9-1: membership is off for this process (no lease, no fence)"
-        );
-        false
-    })
+    declared_once(read, node, bound)
+        .await
+        .unwrap_or_else(|why| {
+            tracing::info!(
+                why,
+                "S6.23 M9-1: membership is off for this process (no lease, no fence)"
+            );
+            false
+        })
 }
 
 /// The first backoff of [`product_declared_retrying`]; it doubles up to [`DECLARED_RETRY_MAX`].
