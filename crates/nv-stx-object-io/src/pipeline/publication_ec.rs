@@ -77,11 +77,13 @@ pub(crate) fn check(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
         if tag.is_some() != sealed {
             return Err(bad());
         }
+        // q143 = B: a one-stripe raw body is within its session's whole-digest bound, so the verdict has the body's
+        // digest; one without it is refused here, never compared with zeros
         let group_ok = if n == 1 && !sealed {
-            d.group_sha256 == *req.verdict.digest()
+            req.verdict.digest() == Some(&d.group_sha256)
         } else {
             // owner ruling 1(c): the group is the stripe's data; a zero or whole-object digest is refused
-            d.group_sha256 != [0u8; 32] && d.group_sha256 != *req.verdict.digest()
+            d.group_sha256 != [0u8; 32] && req.verdict.digest() != Some(&d.group_sha256)
         };
         if !group_ok {
             return Err(bad());
