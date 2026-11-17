@@ -626,7 +626,7 @@ impl InterimProviderUnit {
         for (var, setting) in self.node_environment {
             let path = setting.path();
             let v = setting.value(bmc).ok_or(NodeEnvError::Missing(path))?;
-            // SEAM-12 INV-NET-28 / SEAM-26 INV-NVP-34: only an https URL on 443 to an IP literal, and only a SHA-256 pin,
+            // SEAM-12 INV-NET-28: only an https URL on 443 to an IP literal, and only a SHA-256 pin (SEAM-26 INV-NVP-34),
             // reach the unit; userinfo (a credential in a URL) and any byte that could end the line are refused
             setting
                 .check(v)
