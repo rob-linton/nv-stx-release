@@ -47,19 +47,26 @@ tracing             = { workspace = true }
 # `DispatchRequest` decoded and checked, the `DispatchResponse` encoded (CP-023's edge; L2 below L5)
 nv-stx-mgmt-api     = { workspace = true }
 prost               = { workspace = true }
+# S4.21 (XO decision (b)): the fast listener's SEAM-12 §3.3 row 0x0013 `lb.telemetry.wt` (its default port) from the
+# generated registry (L5 -> L2; default features only, never `bed-file-identity`)
+nv-stx-net          = { workspace = true }
 
 [features]
-# The QUIC/WebTransport publisher stack. Off by default: CI and the empty core never build it (SEAM-18 OD-TEL-06).
+# S4.21 (XO decision (a), 15 Nov 2026): the 30 Hz fast listener ships on. `quic` is in the default set (the BF3 dist
+# build) and in `generic` below. The empty core still never builds it: no core-only artifact links CP-020 (INV-WS-09).
+default = ["quic"]
+# The QUIC/WebTransport publisher stack (SEAM-18 OD-TEL-06, XO option (B); rustls on aws-lc-rs, no ring).
 quic = ["dep:quinn", "dep:web-transport-quinn", "dep:web-transport-proto", "dep:web-transport-trait", "dep:kio",
         "dep:http", "dep:bytes", "dep:url", "dep:rustls", "dep:tokio"]
 # The reliable 1 Hz baseline prototype (WP-M0-14 task 2a): blocking TLS 1.3 over std sockets, no async runtime.
-# Off by default, like `quic`.
+# Off by default.
 baseline = ["dep:rustls"]
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build (xtask dist
-# --deployment-profile generic-host; S1.7 `package-provider` for the x86 beds). CP-020 links no NVIDIA crate in any
-# feature set, so it is the empty set (neither `quic` nor `baseline`); the dist graph audit (INV-WS-55) checks that it
-# pulls in no CP-015/nv-stx-nvidia*.
-generic = []
+# --deployment-profile generic-host; S1.7 `package-provider` for the x86 beds). XO amends R-H for CP-020, 15 Nov 2026
+# 21:3x (10:3xZ): R-H's purpose is no NVIDIA code in a generic artifact, and the QUIC stack is not NVIDIA code, so the
+# generic-host profile (D35's primary shipped target) carries `quic` as the BF3 build does. Never `baseline`. The dist
+# graph audit (INV-WS-55) still checks that it pulls in no CP-015/nv-stx-nvidia*.
+generic = ["quic"]
 
 [dev-dependencies]
 # test-only certificate for the loopback prototype, generated in memory per run (aws-lc-rs backend, no `ring`)
@@ -70,6 +77,9 @@ nv-stx-extension-api = { workspace = true }
 # AF_UNIX seqpacket and SO_PEERCRED for the prototype's same-card legs (SEAM-18 §3.20; SEAM-12 0x00A0, 0x0015), the
 # same API nv-stx-transport's ipc-probe uses (examples only; the provider's product graph is unchanged)
 rustix = { workspace = true, features = ["net"] }
+# S4.21: tests/fast_addr.rs renders CP-020's fast address from a node.toml with nv-stx-config's own renderer and reads it
+# back with the process's parser. Already in this crate's normal graph through nv-stx-runtime; no crate enters the lock
+nv-stx-config = { workspace = true }
 
 [[example]]
 # WP-M0-14 task 1 smoke prototype: loopback QUIC + WebTransport on the pinned stack (test tooling, MASTER_PLAN §9.2.19)
