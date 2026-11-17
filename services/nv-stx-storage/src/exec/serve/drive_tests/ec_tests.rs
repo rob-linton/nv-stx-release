@@ -299,6 +299,20 @@ async fn put_fed_held(
     shared: bool,
     held: bool,
 ) -> (Mem, PutRequest) {
+    put_fed_digest(bed, key, body, coder, shared, held, false).await
+}
+
+/// [`put_fed_held`]; with `bounded`, the session's whole SHA-256 is bounded first, as storage bounds a CRC-32C permit's
+/// PUT at accept, before its EC plan (q143 = B).
+async fn put_fed_digest(
+    bed: &Bed,
+    key: &[u8],
+    body: &[u8],
+    coder: Option<Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>>,
+    shared: bool,
+    held: bool,
+    bounded: bool,
+) -> (Mem, PutRequest) {
     let ec = coder.is_some();
     let ctx = ctx();
     let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
@@ -318,6 +332,9 @@ async fn put_fed_held(
         StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
     )
     .unwrap();
+    if bounded {
+        assert!(s.bound_whole_digest());
+    }
     if held {
         assert!(
             s.defer_last_record(),
@@ -383,7 +400,7 @@ async fn put_fed_held(
         assert_eq!(d.members.len(), 6);
         assert_eq!(d.stripe_data_length, body.len() as u64);
         assert_eq!(d.fragment_length, body.len().div_ceil(4) as u64);
-        assert_eq!(d.group_sha256, *ready.sha256());
+        assert_eq!(d.group_sha256, *ready.sha256().expect("whole digest"));
     } else {
         // the base path: 4 MiB records, all on the home pool, no stripe
         assert!(ready.ec().is_none());
@@ -430,7 +447,7 @@ async fn publish_ready(
     req: &PutRequest,
     ready: &nv_stx_object_io::pipeline::put::PutReady,
 ) -> Mem {
-    let sha = *ready.sha256();
+    let sha = *ready.sha256().expect("whole digest");
     let commit = CommitId::from_bytes([0x61; 16]).unwrap();
     let verdict = ready.verdict(commit, [0x5A; 16], req.len, &sha).unwrap();
     // S4.12b A2: a body over one page is published in chunks of 16 records, each its own commit and manifest
@@ -760,6 +777,31 @@ async fn s412_a_4_2_stripe_reads_back_with_any_two_pools_lost_and_refuses_a_thir
             let (got, e) = read(&engine, &req, range, scopes_without(&bed.pools, lost)).await;
             refused(&format!("{lost:?} {range:?}"), &got, e);
         }
+    }
+}
+
+/// q143 = B (d): a one-stripe 4+2 PUT whose whole SHA-256 is bounded (a CRC-32C permit) is still hashed whole (the
+/// body is within the one-stripe bound, `k` records of at most 16 MiB), so its descriptor's group digest is the body's
+/// SHA-256 and publication_ec's one-stripe check is unchanged (`put_fed_digest` asserts both); the GET reads the same
+/// bytes healthy and with two pools lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q143_d_a_bounded_one_stripe_put_keeps_its_group_digest_and_reads_back() {
+    let bed = bed("ec-q143");
+    let body = body();
+    let (md, req) = put_fed_digest(
+        &bed,
+        b"ec-q143",
+        &body,
+        Some(crate::ec::tests::test_coder()),
+        false,
+        false,
+        true,
+    )
+    .await;
+    let engine = engine(&bed, md);
+    reads_exact(&engine, &req, &body, &bed.pools, &[]).await;
+    for lost in [&[0, 1][..], &[2, 4], &[4, 5]] {
+        reads_exact(&engine, &req, &body, &bed.pools, lost).await;
     }
 }
 
@@ -1386,7 +1428,7 @@ async fn put_into_with(
         if ec { 6 } else { 1 },
         "harness: the PUT's records"
     );
-    let sha = *ready.sha256();
+    let sha = *ready.sha256().expect("whole digest");
     let commit = CommitId::from_bytes(id16(0x61, tag)).unwrap();
     let verdict = ready
         .verdict(commit, [0x5A; 16], body.len() as u64, &sha)
@@ -3409,7 +3451,7 @@ async fn put_copied_into(
     }
     let ready = s.finish().unwrap();
     let records: Vec<RecordId> = ready.receipts().iter().map(|r| r.record_id).collect();
-    let sha = *ready.sha256();
+    let sha = *ready.sha256().expect("whole digest");
     let commit = CommitId::from_bytes(id16(0x61, tag)).unwrap();
     let verdict = ready
         .verdict(commit, [0x5A; 16], body.len() as u64, &sha)
@@ -3735,7 +3777,7 @@ async fn assert_stripes(
     let rows = ready.ec().expect("acknowledged with its stripes");
     assert_eq!(rows.stripes().len(), stripes);
     let whole = sha256_of(body);
-    assert_eq!(*ready.sha256(), whole);
+    assert_eq!(*ready.sha256().expect("whole digest"), whole);
     let mut stored = 0usize;
     for (j, s) in rows.stripes().iter().enumerate() {
         assert_eq!(
@@ -4751,7 +4793,7 @@ async fn b1_commit(
     use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, commit_part};
     let ctx = ctx();
     let tag = p.tag;
-    let sha = *p.ready.sha256();
+    let sha = *p.ready.sha256().expect("whole digest");
     let commit = CommitId::from_bytes(id16(0x61, tag)).unwrap();
     let verdict = p
         .ready
