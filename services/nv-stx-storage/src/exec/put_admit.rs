@@ -75,8 +75,8 @@ fn worker_of(
     match plan {
         (Plan::NoRecords | Plan::Empty, _) => Ok(None),
         (Plan::Refuse(c), _) => Err((RpcStatus::Failed, c)),
-        // SEAM-16 INV-EXT-22, SEAM-08 INV-RPC-03: storage re-verifies the binding generation itself; the lb's pin alone
-        // never authorizes, and a pin that is not storage's current read refuses
+        // SEAM-16 INV-EXT-22: storage re-verifies the binding generation itself; the lb's pin alone never authorizes
+        // (SEAM-08's INV-RPC-03), and a pin that is not storage's current read refuses
         (Plan::Run, Some(b)) if b.set_generation != pinned => {
             tracing::info!(
                 pinned,

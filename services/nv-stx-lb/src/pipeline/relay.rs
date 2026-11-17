@@ -332,7 +332,7 @@ pub(super) fn pins(d: &Decided, config: u64) -> px::PinnedGenerations {
         bucket_pipeline: d.bucket.pipeline_generation.get(),
         provider_profile: d.view.storage_provider_profile_generation.get(),
         policy: d.view.policy_generation.get(),
-        // SEAM-08 INV-RPC-03, SEAM-16 INV-EXT-22: storage compares it with its own read and refuses a stale pin
+        // SEAM-08 INV-RPC-03: storage compares it with its own read and refuses a stale pin (SEAM-16's INV-EXT-22)
         binding: d.binding_set_generation.max(1),
         placement: 1,
         topology: 1,
