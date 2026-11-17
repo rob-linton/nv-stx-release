@@ -409,6 +409,19 @@ fn the_required_gate_scenario_parses() {
         (s[4].key.as_deref(), 404)
     );
     assert_eq!(s[6].key, s[2].key);
+    // the bind alone carries the precondition: the binding is active, with its own absent reason
+    let pre = s[1].precondition.as_ref().unwrap();
+    assert_eq!(
+        pre.json.get("/effective_state").map(String::as_str),
+        Some("active")
+    );
+    assert_eq!(pre.json.len(), 1);
+    assert_eq!(
+        pre.reason,
+        "binding not active (pending: staged release != CP-007 digest)"
+    );
+    assert!(pre.absent.as_deref().unwrap().contains("#NNNN"));
+    assert!(s.iter().filter(|x| x.precondition.is_some()).count() == 1);
 }
 
 /// The tier-B class's failpoint rule names a failpoint by its owning seam's code (SEAM-17 §3.18.6): its code list is

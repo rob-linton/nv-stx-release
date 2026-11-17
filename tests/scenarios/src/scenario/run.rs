@@ -54,6 +54,13 @@
 //! names a `save` set; never a request or response body, a filled value or the token. Cleanup never undoes a `mgmt`
 //! step: a scenario deletes what it creates.
 //!
+//! A `mgmt` step's `precondition` (S3.3) is judged only once the step held (its status, problem code, `expect.json` and
+//! `save` pointers; a step that failed any of them keeps that result). A required value that is not in the answer, or
+//! a pointer that is absent, makes the step [`StepResult::PreconditionFailed`]: the run stops there as
+//! `HarnessFailure`, its `harness_failure` naming the step and the precondition's `reason` (or `absent`) and pointer,
+//! never a value. Like any stop, every later step is `not-run` and nothing more is sent (no S3 request); the step
+//! records no assertion, its `save`s are not taken, and cleanup runs as always.
+//!
 //! Lock steps (`op = "lock"`, S5.12): one `POST /{bucket}/{key}?x-nv-stx-lock-<lock>` with `Content-Length: 0`, sent
 //! and judged as an S3 step. Its `lock_token`, `expected_counter` and `reason` (and a `put`'s `lock_token`) are filled
 //! from the placeholders first and sent as `x-nv-stx-lock-*` headers, each in SigV4's `SignedHeaders` (SEAM-07
@@ -325,6 +332,9 @@ pub enum StepResult {
     /// The lab fault controller failed (not started, timed out, a non-zero exit, no recognised state, or a postcheck
     /// not showing the action's state): a harness failure.
     ControllerFailed,
+    /// A `mgmt` step answered as expected, but its `precondition` did not hold (a value that is not the required one,
+    /// or an absent pointer): the bed is not set up for the rest of the scenario, a harness failure that stops the run.
+    PreconditionFailed,
     /// A dry run's `fault` step: prechecked, never fired. It does not stop the run, and the run is never `Pass`.
     DryRun,
     /// A `ctl` step's nv-stxctl could not be judged (not started, a usage exit, killed at the step timeout, or ended
@@ -1279,6 +1289,12 @@ async fn mgmt_step(
     }
     match check_answer(s, &q, doc.as_ref(), &r.observed_pointers) {
         Ok(saved) => {
+            // the step held; its precondition decides whether the bed lets the run go on
+            if let Some(d) = precondition_refusal(s, vars, doc.as_ref()) {
+                r.result = StepResult::PreconditionFailed;
+                r.detail = Some(d);
+                return;
+            }
             r.result = StepResult::AsExpected;
             r.saved = saved.iter().map(|(n, _)| n.clone()).collect();
             vars.extend(saved);
@@ -1288,6 +1304,40 @@ async fn mgmt_step(
             r.detail = Some(d);
         }
     }
+}
+
+/// Why a step's `precondition` does not hold in the answer `doc`, or `None` (none, or it holds). A required value
+/// that cannot be filled, a value that is not the required one: `reason`; an absent pointer (or not a string, number
+/// or boolean there): `absent`, else `reason`. An absent pointer never holds. The message names the pointer, never a
+/// value.
+fn precondition_refusal(
+    s: &Step,
+    vars: &BTreeMap<String, String>,
+    doc: Option<&serde_json::Value>,
+) -> Option<String> {
+    let p = s.precondition.as_ref()?;
+    for (ptr, t) in &p.json {
+        let want = match fill(t, |n| vars.get(n).cloned()) {
+            Ok(w) => w,
+            Err(e) => return Some(format!("{}: precondition.json `{ptr}`: {e}", p.reason)),
+        };
+        match scalar_at(doc, ptr) {
+            None => {
+                return Some(format!(
+                    "{}: precondition `{ptr}` is absent or not a string, number or boolean",
+                    p.absent.as_deref().unwrap_or(&p.reason)
+                ));
+            }
+            Some(v) if v != want => {
+                return Some(format!(
+                    "{}: precondition `{ptr}` is not the required value",
+                    p.reason
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    None
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` for `t`, from [`amz_date`]'s `YYYYMMDDTHHMMSSZ`.
@@ -1722,6 +1772,16 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                     s.detail.as_deref().unwrap_or("")
                 )),
             ),
+            Some((StepResult::PreconditionFailed, s)) => (
+                Outcome::HarnessFailure,
+                Some(format!(
+                    "step {} ({} {}): precondition not met, no later step was run: {}",
+                    s.step,
+                    s.op,
+                    s.key,
+                    s.detail.as_deref().unwrap_or("")
+                )),
+            ),
             Some(_) => (Outcome::ProductFailure, None),
         }
     };
@@ -1738,6 +1798,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 | StepResult::NotReached
                 | StepResult::NotSent
                 | StepResult::PrecheckFailed
+                | StepResult::PreconditionFailed
                 | StepResult::ControllerFailed
                 | StepResult::CtlFailed
                 | StepResult::DryRun

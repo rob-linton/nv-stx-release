@@ -76,6 +76,21 @@
 //! `json` (JSON Pointer -> the expected value, a string compared with a string there, or with the JSON text of a number
 //! or boolean). A negative `mgmt` step's `guard` is the problem's `code`, and it names no `expect.code` and no `save`.
 //!
+//! A `mgmt` step's `precondition`, optional and additive (S3.3): what the bed must show before the scenario can say
+//! anything about the product, judged only once the step's `expect` held:
+//!
+//! ```toml
+//! precondition = { json   = { "/effective_state" = "active" },        # 1 or more, the `expect.json` rules
+//!                  reason = "binding not active",                     # why a mismatch is a setup problem
+//!                  absent = "effective_state absent: an older server" }   # optional; default `reason`
+//! ```
+//!
+//! `precondition` is for positive `mgmt` steps only (refused on every other op and on a negative step). `json` names
+//! at least one JSON Pointer -> the required value (placeholders allowed), matched as `expect.json` is. `reason` and
+//! `absent` are 1-[`MAX_REASON_BYTES`] printable ASCII bytes, taken as written (no placeholders). A value that is not
+//! the required one ends the run as `HarnessFailure` with `reason`; a pointer that is absent (or not a string, number or
+//! boolean) ends it with `absent`, else `reason`. An absent pointer never counts as the required value. See [`run`].
+//!
 //! Writer-lock and wait steps, optional and additive (S5.12; SEAM-06 §3.7, the S3 extension operations 58-62):
 //!
 //! ```toml
@@ -509,6 +524,8 @@ pub const MAX_META_KEY_BYTES: usize = 64;
 pub const MAX_META_VALUE_BYTES: usize = 256;
 /// The most bytes a put's `meta` keys and values may hold together (S3's 2 KiB user-metadata limit).
 pub const MAX_META_TOTAL_BYTES: usize = 2048;
+/// The longest `precondition.reason` or `precondition.absent`.
+pub const MAX_REASON_BYTES: usize = 256;
 
 /// A `meta` key: 1-[`MAX_META_KEY_BYTES`] of `[a-z0-9-]`.
 pub fn valid_meta_key(k: &str) -> bool {
@@ -645,6 +662,24 @@ pub struct Step {
     /// `put` only: user metadata, key -> value (with placeholders), each sent as the signed `x-amz-meta-<key>`.
     #[serde(default)]
     pub meta: BTreeMap<String, String>,
+    /// Positive `mgmt` only: what the answer must hold, once `expect` held, for the run to go on; else it ends as
+    /// `HarnessFailure` (a setup problem, never a product verdict).
+    #[serde(default)]
+    pub precondition: Option<Precondition>,
+}
+
+/// A `mgmt` step's `precondition` (module docs).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Precondition {
+    /// JSON Pointer -> the required value (with placeholders), matched as `expect.json`; at least one.
+    #[serde(default)]
+    pub json: BTreeMap<String, String>,
+    /// Why a value that is not the required one is a setup problem; the run's `harness_failure` names it.
+    pub reason: String,
+    /// The `harness_failure` when a pointer is absent; `None` uses `reason`.
+    #[serde(default)]
+    pub absent: Option<String>,
 }
 
 /// A negative step's assertion (`nv_stx_testkit::evidence` negative `AssertionRecord`, SEAM-01 INV-WS-25).
@@ -1026,6 +1061,14 @@ impl Scenario {
                     s.op.as_str()
                 ));
             }
+            match &s.precondition {
+                Some(_) if s.op != Op::Mgmt => e.push(format!(
+                    "step {n}: `precondition` is for mgmt steps only, not {}",
+                    s.op.as_str()
+                )),
+                Some(p) => precondition_errors(n, s, p, &mut e),
+                None => {}
+            }
             if s.op == Op::Ctl {
                 ctl_errors(n, s, self.class, &mut e);
                 continue;
@@ -1248,6 +1291,40 @@ fn header_template(n: usize, field: &str, t: &str, e: &mut Vec<String>) {
     }
     if let Err(why) = fill(t, |_| Some(String::new())) {
         e.push(format!("step {n}: {field}: {why}"));
+    }
+}
+
+/// The rules of a mgmt step's `precondition` (step `n`, 1-based): a positive step, 1 or more `json` entries (valid
+/// pointers, placeholder syntax), and `reason` and `absent` 1-[`MAX_REASON_BYTES`] printable ASCII.
+fn precondition_errors(n: usize, s: &Step, p: &Precondition, e: &mut Vec<String>) {
+    if s.negative.is_some() {
+        e.push(format!(
+            "step {n}: a negative step has no precondition (its answer is a refusal)"
+        ));
+    }
+    if p.json.is_empty() {
+        e.push(format!(
+            "step {n}: precondition.json is empty: name at least one pointer and its required value"
+        ));
+    }
+    for (ptr, v) in &p.json {
+        if !valid_pointer(ptr) {
+            e.push(format!(
+                "step {n}: precondition.json `{ptr}` is not a JSON Pointer with a leading `/`"
+            ));
+        }
+        if let Err(why) = fill(v, |_| Some(String::new())) {
+            e.push(format!("step {n}: precondition.json: {why}"));
+        }
+    }
+    for (field, v) in [("reason", Some(&p.reason)), ("absent", p.absent.as_ref())] {
+        if let Some(v) = v
+            && (!valid_header_text(v) || v.len() > MAX_REASON_BYTES)
+        {
+            e.push(format!(
+                "step {n}: precondition.{field} is not 1-{MAX_REASON_BYTES} printable ASCII bytes"
+            ));
+        }
     }
 }
 
@@ -2053,6 +2130,107 @@ size = 1
         );
         refused(&put("{ record-count = 42 }"), "not a valid");
         refused(&put("\"dataset-id\""), "not a valid");
+    }
+
+    const BIND: &str = "[[step]]\nid = \"bind\"\nop = \"mgmt\"\nmethod = \"POST\"\npath = \"/v1/x\"\n\
+                        expect = { status = 201 }\n";
+
+    /// ALLOW: a `precondition` on a positive mgmt step parses, with a placeholder value and with or without `absent`.
+    #[test]
+    fn a_mgmt_precondition_parses() {
+        let sc = parse(&format!(
+            "{BIND}precondition = {{ json = {{ \"/effective_state\" = \"active\", \"/x\" = \"{{want}}\" }}, \
+             reason = \"binding not active (pending: staged release != CP-007 digest)\", absent = \"no state\" }}\n\
+             [[step]]\nop = \"mgmt\"\nmethod = \"GET\"\npath = \"/v1/y\"\nexpect = {{ status = 200 }}\n\
+             precondition = {{ json = {{ \"/a\" = \"b\" }}, reason = \"r\" }}\n"
+        ))
+        .unwrap();
+        let p = sc.steps[0].precondition.as_ref().unwrap();
+        assert_eq!(
+            p.json.get("/effective_state").map(String::as_str),
+            Some("active")
+        );
+        assert_eq!(p.absent.as_deref(), Some("no state"));
+        assert_eq!(sc.steps[1].precondition.as_ref().unwrap().absent, None);
+    }
+
+    /// DENY: a `precondition` on a put (and every other non-mgmt op) or on a negative mgmt step, an empty or missing
+    /// `json`, a bad pointer or placeholder, a missing, empty, non-printable or over-long `reason` or `absent`, and an
+    /// unknown field; PRESERVE: `a_mgmt_precondition_parses`.
+    #[test]
+    fn precondition_rules() {
+        let pre = "precondition = { json = { \"/s\" = \"active\" }, reason = \"r\" }\n";
+        refused(
+            &format!("[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\n{pre}"),
+            "step 1: `precondition` is for mgmt steps only, not put",
+        );
+        for op in ["get", "head", "delete", "list"] {
+            refused(
+                &format!("[[step]]\nop = \"{op}\"\nkey = \"k\"\n{pre}"),
+                &format!("step 1: `precondition` is for mgmt steps only, not {op}"),
+            );
+        }
+        refused(
+            &format!("[[step]]\nop = \"wait\"\nms = 1\n{pre}"),
+            "step 1: `precondition` is for mgmt steps only, not wait",
+        );
+        refused(
+            &format!(
+                "{BIND}[[step]]\nop = \"mgmt\"\nmethod = \"GET\"\npath = \"/v1/x\"\nexpect = {{ status = 403 }}\n\
+                 negative = {{ paired_positive = \"bind\", pairing = \"denied-vs-permitted-same-fixture\", guard = \
+                 \"permission_denied\", falsified_by = \"known-invalid\" }}\n{pre}"
+            ),
+            "step 2: a negative step has no precondition",
+        );
+        for (p, why) in [
+            (
+                "{ json = {}, reason = \"r\" }",
+                "precondition.json is empty",
+            ),
+            ("{ reason = \"r\" }", "precondition.json is empty"),
+            (
+                "{ json = { \"s\" = \"a\" }, reason = \"r\" }",
+                "precondition.json `s` is not a JSON Pointer",
+            ),
+            (
+                "{ json = { \"/s\" = \"{Bad}\" }, reason = \"r\" }",
+                "precondition.json: placeholder `{Bad}`",
+            ),
+            (
+                "{ json = { \"/s\" = \"a\" }, reason = \"\" }",
+                "precondition.reason is not 1-256 printable ASCII bytes",
+            ),
+            (
+                "{ json = { \"/s\" = \"a\" }, reason = \"a\\tb\" }",
+                "precondition.reason is not 1-256 printable ASCII bytes",
+            ),
+            (
+                "{ json = { \"/s\" = \"a\" }, reason = \"r\", absent = \"\" }",
+                "precondition.absent is not 1-256 printable ASCII bytes",
+            ),
+        ] {
+            refused(
+                &format!("{BIND}precondition = {p}\n"),
+                &format!("step 1: {why}"),
+            );
+        }
+        refused(
+            &format!(
+                "{BIND}precondition = {{ json = {{ \"/s\" = \"a\" }}, reason = \"{}\" }}\n",
+                "r".repeat(MAX_REASON_BYTES + 1)
+            ),
+            "step 1: precondition.reason is not 1-256 printable ASCII bytes",
+        );
+        refused(
+            &format!("{BIND}precondition = {{ json = {{ \"/s\" = \"a\" }} }}\n"),
+            "missing field `reason`",
+        );
+        refused(
+            &format!(
+                "{BIND}precondition = {{ json = {{ \"/s\" = \"a\" }}, reason = \"r\", default = \"active\" }}\n"
+            ),
+            "unknown field `default`",
+        );
     }
 
     /// `expect.retry_after` parses on S3 steps (lock, put and get) and is absent by default; DENY: refused on mgmt.

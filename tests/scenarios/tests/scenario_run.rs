@@ -1417,6 +1417,9 @@ struct MgmtFaults {
     code_override: Option<&'static str>,
     /// Serve another tenant's route to `t1`'s token (a leaking stub).
     foreign_allowed: bool,
+    /// S3.3's bind answers `"effective_state": <this>` (nv-stx's effective_state PR); `None` answers #2581's body
+    /// without it.
+    effective_state: Option<&'static str>,
 }
 
 /// One request the stub served.
@@ -1470,22 +1473,25 @@ fn mgmt_route(d: &MgmtStub, q: &MgmtReq, bearer_ok: bool) -> (u16, Option<serde_
     }
     let parts: Vec<&str> = q.target.split('/').collect();
     // S3.3's bind (#2581 shape: no If-Match, an Idempotency-Key, an installation this stub made, `{"binding_id",
-    // "generation":"1"}`)
+    // "generation":"1"}`, plus `effective_state` when the stub has one: nv-stx's effective_state PR)
     if let ["", "v1", "namespaces", _, "buckets", _, "plugin-bindings"] = parts[..] {
         let installation = q
             .body
             .as_ref()
             .and_then(|b| b.get("installation_id"))
             .and_then(Value::as_str);
+        let mut created = json!({ "binding_id": "pb_1", "generation": "1" });
+        if let Some(st) = d.faults.effective_state {
+            created["effective_state"] = json!(st);
+        }
         return match q.method.as_str() {
             "POST" if q.if_match.is_some() => problem(412, "ERR_REVISION_CONFLICT", None),
             "POST" if q.idempotency_key.is_none() => {
                 problem(428, "ERR_IDEMPOTENCY_KEY_REQUIRED", None)
             }
-            "POST" if installation.is_some_and(|i| d.installs.lock().unwrap().contains_key(i)) => (
-                201,
-                Some(json!({ "binding_id": "pb_1", "generation": "1" })),
-            ),
+            "POST" if installation.is_some_and(|i| d.installs.lock().unwrap().contains_key(i)) => {
+                (201, Some(created))
+            }
             "POST" => problem(422, "MGT_FIELD_INVALID", Some("/installation_id")),
             _ => problem(404, "not_found", None),
         };
@@ -3417,6 +3423,14 @@ fn gate_double() -> Faults {
     }
 }
 
+/// The management stub whose bind answers `effective_state` = `state` (`None`: #2581's body without it).
+fn bind_state(state: Option<&'static str>) -> MgmtFaults {
+    MgmtFaults {
+        effective_state: state,
+        ..MgmtFaults::default()
+    }
+}
+
 /// The independent check of the wire: the request's `Authorization` is re-derived from the headers the double
 /// RECEIVED, the ones its `SignedHeaders` names, with the AWS-vector-checked signer and the shared secret. A header
 /// sent but not signed, or signed with another value than sent, does not reproduce it.
@@ -3580,14 +3594,14 @@ key    = "m/object-1"
     );
 }
 
-/// The shipped scenario: ALLOW (PRESERVE) against a gate that refuses a PUT without `dataset-id`: Pass, the install's
-/// and bind's #2581 shapes sent, the allowed PUT signed with its three meta headers, the denied one refused by
-/// `AccessDenied` and never stored, and nothing left behind.
+/// The shipped scenario: ALLOW (PRESERVE) against a gate that refuses a PUT without `dataset-id` and a bind answering
+/// `effective_state` "active": Pass, the install's and bind's #2581 shapes sent, the allowed PUT signed with its three
+/// meta headers, the denied one refused by `AccessDenied` and never stored, and nothing left behind.
 #[test]
 fn the_required_gate_scenario_passes_against_a_required_gate() {
     let sc = Scenario::load(Path::new(GATE)).unwrap();
     let b = bed(gate_double());
-    let (stub, _, binding, _) = mgmt_stub(&b, MgmtFaults::default());
+    let (stub, _, binding, _) = mgmt_stub(&b, bind_state(Some("active")));
     let o =
         b.rt.block_on(run::run(&sc, &b.ep, &mgmt_opts(&binding, &GATE_VARS)));
     assert_eq!(o.record.outcome, Outcome::Pass, "{:#?}", o.steps);
@@ -3633,6 +3647,8 @@ fn the_required_gate_scenario_passes_against_a_required_gate() {
         );
     }
     assert_eq!(o.steps[0].saved, ["installation_id"]);
+    assert_eq!(o.steps[1].saved, ["binding_id"]);
+    assert!(o.record.harness_failure.is_none());
     let allowed = received_put(&b, ALLOWED);
     for (k, v) in [
         ("x-amz-meta-dataset-id", "ds-7"),
@@ -3689,7 +3705,7 @@ fn the_required_gate_scenario_passes_against_a_required_gate() {
 fn the_required_gate_scenario_fails_when_the_gate_admits_the_omission() {
     let sc = Scenario::load(Path::new(GATE)).unwrap();
     let b = bed(Faults::default());
-    let (_, _, binding, _) = mgmt_stub(&b, MgmtFaults::default());
+    let (_, _, binding, _) = mgmt_stub(&b, bind_state(Some("active")));
     let o =
         b.rt.block_on(run::run(&sc, &b.ep, &mgmt_opts(&binding, &GATE_VARS)));
     assert_eq!(o.record.outcome, Outcome::ProductFailure, "{:#?}", o.steps);
@@ -3715,4 +3731,91 @@ fn the_required_gate_scenario_fails_when_the_gate_admits_the_omission() {
     assert!(o.cleanup.iter().all(|c| c.deleted));
     let (_, verdict) = validated(&o, "gate-accepted");
     assert!(verdict.no_data_reasons.is_empty(), "{verdict:?}");
+}
+
+/// The shipped scenario against a bind answering `state` (`None`: no `effective_state`): the run stops at the bind
+/// (step 2) as HarnessFailure naming `reason`, every later step not run, and the S3 double served ZERO requests (its
+/// probes only connect); nothing to clean up. Returns the record's `harness_failure`.
+fn gate_stops_at_the_bind(state: Option<&'static str>, tag: &str) -> String {
+    let sc = Scenario::load(Path::new(GATE)).unwrap();
+    let b = bed(gate_double());
+    let (stub, _, binding, _) = mgmt_stub(&b, bind_state(state));
+    let o =
+        b.rt.block_on(run::run(&sc, &b.ep, &mgmt_opts(&binding, &GATE_VARS)));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure, "{:#?}", o.steps);
+    assert_eq!(
+        results(&o),
+        [
+            StepResult::AsExpected,
+            StepResult::PreconditionFailed,
+            StepResult::NotRun,
+            StepResult::NotRun,
+            StepResult::NotRun,
+            StepResult::NotRun,
+            StepResult::NotRun,
+        ]
+    );
+    let d = o.deciding_step().unwrap();
+    assert_eq!(
+        (d.id.as_deref(), d.observed_status),
+        (Some("bind"), Some(201))
+    );
+    assert!(
+        b.double.log.lock().unwrap().is_empty(),
+        "an S3 request was sent after the precondition failed"
+    );
+    assert!(b.double.heads.lock().unwrap().is_empty());
+    assert_eq!(stub.log.lock().unwrap().len(), 2, "install and bind only");
+    assert!(o.cleanup.is_empty());
+    // the install's assertion only: the bind records none, the rest never ran
+    let ids: Vec<&str> = o.record.assertions.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["install"]);
+    let why = o.record.harness_failure.clone().unwrap();
+    assert!(
+        why.starts_with("step 2 (mgmt /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings): precondition not met"),
+        "{why}"
+    );
+    let (_, verdict) = validated(&o, tag);
+    assert!(verdict.is_valid());
+    why
+}
+
+/// DENY: a Pending binding (its release not staged) is a setup problem, never a product failure: HarnessFailure with
+/// the scenario's reason, and no S3 request.
+#[test]
+fn a_pending_binding_stops_the_gate_scenario_as_a_harness_failure() {
+    let why = gate_stops_at_the_bind(Some("pending"), "gate-pending");
+    assert!(
+        why.contains(
+            "binding not active (pending: staged release != CP-007 digest): precondition `/effective_state` is \
+             not the required value"
+        ),
+        "{why}"
+    );
+}
+
+/// DENY: any state but active stops the run the same way (a suspended binding).
+#[test]
+fn a_suspended_binding_stops_the_gate_scenario_as_a_harness_failure() {
+    let why = gate_stops_at_the_bind(Some("suspended"), "gate-suspended");
+    assert!(why.contains("binding not active"), "{why}");
+    assert!(
+        !why.contains("suspended"),
+        "the observed value reached the record: {why}"
+    );
+}
+
+/// DENY: a server without nv-stx's effective_state PR (#2581's body, no `effective_state`) never counts as active:
+/// HarnessFailure with the `absent` reason, and no S3 request.
+#[test]
+fn an_absent_effective_state_stops_the_gate_scenario_with_the_absent_reason() {
+    let why = gate_stops_at_the_bind(None, "gate-absent");
+    assert!(
+        why.contains(
+            "effective_state absent: server lacks the effective_state PR (#NNNN): precondition `/effective_state` \
+             is absent"
+        ),
+        "{why}"
+    );
+    assert!(!why.contains("binding not active"), "{why}");
 }
