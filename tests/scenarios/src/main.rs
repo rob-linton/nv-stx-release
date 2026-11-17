@@ -8,7 +8,8 @@
 //! unhealthy probe (`runner::stop_reason`, the window stop rule). `run-host --plan <p> --ssh-config <cfg>
 //! --host-alias <a>` runs one generic-host plan on an EC2 bed over one SSH hop with a pinned host key (D35 phase 1,
 //! SEAM-01 §3.22): a read-only preflight observes the bed's write cache, instance type and virtualization first, and a
-//! bed that differs from the plan runs nothing. Scenarios are never `#[test]` functions, so
+//! bed that differs from the plan runs nothing. `publish-out --dir <out>/<run_id>` publishes a run an earlier `--out`
+//! wrote, through the same `publish` scan and checks as `--publish`. Scenarios are never `#[test]` functions, so
 //! `cargo test --workspace` cannot report a vacuous pass for a missing card.
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
@@ -366,6 +367,72 @@ fn write_out(dir: &std::path::Path, record_json: &str, blobs: &[Blob]) -> std::i
         std::fs::write(dir.join(&b.name), &b.bytes)?;
     }
     Ok(())
+}
+
+/// `publish-out`: publishes, under `root`, a run an earlier `run`/`run-host --out` wrote with `write_out`. The record is
+/// `<dir>/run-record.unpublished.json` and its `run_id` must be the directory's name; every other entry is one blob named
+/// by its file name, byte-exact. A missing or unparsable record, a name mismatch, or a subdirectory, symlink or other
+/// non-regular entry is refused before anything is written; the rest is `publish`'s (scan, `raw_results`,
+/// `secrets_removed`, validate, never rewrite).
+fn publish_out(root: &std::path::Path, dir: &std::path::Path) -> Result<PathBuf, Vec<String>> {
+    const RECORD: &str = "run-record.unpublished.json";
+    let rec_path = dir.join(RECORD);
+    let text = std::fs::read_to_string(&rec_path)
+        .map_err(|e| vec![format!("{}: {e}", rec_path.display())])?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| vec![format!("{}: not JSON: {e}", rec_path.display())])?;
+    let rec = nv_stx_testkit::evidence::parse(&value)
+        .map_err(|e| vec![format!("{}: {e}", rec_path.display())])?;
+    if dir.file_name().and_then(|n| n.to_str()) != Some(rec.run_id.as_str()) {
+        return Err(vec![format!(
+            "run_id `{}` is not the directory name of {}",
+            rec.run_id,
+            dir.display()
+        )]);
+    }
+    let entries = std::fs::read_dir(dir).map_err(|e| vec![format!("{}: {e}", dir.display())])?;
+    let (mut blobs, mut errs) = (Vec::new(), Vec::new());
+    for ent in entries {
+        let ent = match ent {
+            Ok(x) => x,
+            Err(e) => {
+                errs.push(format!("{}: {e}", dir.display()));
+                continue;
+            }
+        };
+        let path = ent.path();
+        // `DirEntry::file_type` does not follow symlinks: a link is refused, never read through.
+        match ent.file_type() {
+            Ok(ft) if ft.is_file() => {}
+            Ok(_) => {
+                errs.push(format!(
+                    "{}: not a regular file (subdirectory, symlink or special file)",
+                    path.display()
+                ));
+                continue;
+            }
+            Err(e) => {
+                errs.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        }
+        let Some(name) = ent.file_name().to_str().map(str::to_owned) else {
+            errs.push(format!("{}: file name is not UTF-8", path.display()));
+            continue;
+        };
+        if name == RECORD {
+            continue;
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => blobs.push(Blob { name, bytes }),
+            Err(e) => errs.push(format!("{}: {e}", path.display())),
+        }
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    blobs.sort_by(|a, b| a.name.cmp(&b.name));
+    publish(root, rec, &blobs)
 }
 
 /// The published name of a fetched or bound file: raw JSON becomes `<name>.json.raw` (SEAM-01 0.65), so `cargo xtask
@@ -960,6 +1027,7 @@ fn main() -> ExitCode {
             "usage: nv-stx-scenarios run --plan <plan.json> --ssh-config <cfg> [--nvme-t2-idle-rate <s/s>] [--out <dir>] [--publish]\n       \
              nv-stx-scenarios run-set --set <file> --ssh-config <cfg> [--nvme-t2-idle-rate <s/s>] [--out <dir>]\n       \
              nv-stx-scenarios run-host --plan <plan.json> --ssh-config <cfg> --host-alias <alias> [--out <dir>] [--publish]\n       \
+             nv-stx-scenarios publish-out --dir <out-dir>/<run_id>\n       \
              nv-stx-scenarios publish-bundle --name <bundle> <local-path>=<published-name> ...\n       \
              nv-stx-scenarios stage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x> <local>=<name> ...\n       \
              nv-stx-scenarios unstage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x>\n       \
@@ -1038,6 +1106,21 @@ fn main() -> ExitCode {
             }
         }
         return ExitCode::SUCCESS;
+    }
+    if sub == Some("publish-out") {
+        let Some(dir) = arg(&args, "--dir") else {
+            return usage();
+        };
+        return match publish_out(std::path::Path::new("."), std::path::Path::new(&dir)) {
+            Ok(published) => {
+                println!("published {}", published.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("nv-stx-scenarios: not published: {}", e.join("; "));
+                ExitCode::from(1)
+            }
+        };
     }
     if args.get(1).map(String::as_str) == Some("publish-bundle") {
         let Some(name) = arg(&args, "--name") else {
@@ -1827,6 +1910,114 @@ mod tests {
         assert!(write_out(&dir.join("r2"), "{}", &bad).is_err());
         assert!(!dir.join("escape").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The SEAM-01 valid run-record fixture as an unpublished `--out` record named `run_id`.
+    fn out_record(run_id: &str) -> String {
+        use nv_stx_testkit::evidence::parse;
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schemas/evidence/fixtures/run-record.valid.json");
+        let mut r =
+            parse(&serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()).unwrap();
+        r.run_id = run_id.to_owned();
+        r.raw_results.clear();
+        r.secrets_removed = false;
+        serde_json::to_string_pretty(&r).unwrap()
+    }
+
+    fn out_blobs() -> [Blob; 2] {
+        [
+            Blob {
+                name: "samples.jsonl".into(),
+                bytes: b"{\"t\":1}\n{\"t\":2}\n".to_vec(),
+            },
+            Blob {
+                name: "result.json.raw".into(),
+                bytes: b"{\"end\":1}".to_vec(),
+            },
+        ]
+    }
+
+    fn scratch(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let base =
+            std::env::temp_dir().join(format!("nvstx-publish-out-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (out, root) = (base.join("out"), base.join("root"));
+        std::fs::create_dir_all(&root).unwrap();
+        (out, root)
+    }
+
+    /// ALLOW: a run written with `--out` publishes; the record validates, names every blob in `raw_results` with its
+    /// digest, and `secrets_removed` is true; the blobs land byte-exact and the source stays as it was.
+    #[test]
+    fn publish_out_publishes_a_run_written_with_out() {
+        use nv_stx_testkit::evidence::{parse, validate};
+        let (out, root) = scratch("allow");
+        let blobs = out_blobs();
+        let src = out.join("fx-publish-out");
+        write_out(&src, &out_record("fx-publish-out"), &blobs).unwrap();
+        let dir = publish_out(&root, &src).unwrap();
+        assert_eq!(dir, root.join("evidence/runs/fx-publish-out"));
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("run-record.json")).unwrap())
+                .unwrap();
+        let rec = parse(&v).unwrap();
+        let verdict = validate(&rec);
+        assert!(verdict.is_valid(), "{:?}", verdict.errors);
+        assert!(rec.secrets_removed);
+        let mut paths: Vec<&str> = rec.raw_results.iter().map(|r| r.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            [
+                "evidence/runs/fx-publish-out/result.json.raw",
+                "evidence/runs/fx-publish-out/samples.jsonl"
+            ]
+        );
+        for b in &blobs {
+            assert_eq!(std::fs::read(dir.join(&b.name)).unwrap(), b.bytes);
+            let r = rec.raw_results.iter().find(|r| r.path.ends_with(&b.name));
+            assert_eq!(r.unwrap().bytes, b.bytes.len() as u64);
+        }
+        assert!(!dir.join("run-record.unpublished.json").exists());
+        assert!(src.join("run-record.unpublished.json").is_file());
+        // DENY: a second publish of the same run never rewrites it.
+        assert!(publish_out(&root, &src).is_err());
+        let _ = std::fs::remove_dir_all(out.parent().unwrap());
+    }
+
+    /// DENY: a record whose run_id is not the directory's name, a subdirectory, a symlink or a missing record is
+    /// refused, and nothing is created under the root.
+    #[test]
+    fn publish_out_refuses_mismatch_subdir_symlink_and_missing_record() {
+        let (out, root) = scratch("deny");
+        let mismatch = out.join("other-name");
+        write_out(&mismatch, &out_record("fx-publish-out"), &out_blobs()).unwrap();
+        let e = publish_out(&root, &mismatch).unwrap_err();
+        assert!(e[0].contains("is not the directory name"), "{e:?}");
+
+        let subdir = out.join("fx-subdir");
+        write_out(&subdir, &out_record("fx-subdir"), &out_blobs()).unwrap();
+        std::fs::create_dir(subdir.join("lfs")).unwrap();
+        let e = publish_out(&root, &subdir).unwrap_err();
+        assert!(e.iter().any(|m| m.contains("not a regular file")), "{e:?}");
+
+        let link = out.join("fx-link");
+        write_out(&link, &out_record("fx-link"), &out_blobs()).unwrap();
+        std::os::unix::fs::symlink(link.join("samples.jsonl"), link.join("alias")).unwrap();
+        let e = publish_out(&root, &link).unwrap_err();
+        assert!(e.iter().any(|m| m.contains("not a regular file")), "{e:?}");
+
+        let missing = out.join("fx-missing");
+        std::fs::create_dir_all(&missing).unwrap();
+        assert!(publish_out(&root, &missing).is_err());
+
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "nothing written"
+        );
+        let _ = std::fs::remove_dir_all(out.parent().unwrap());
     }
 
     /// SEAM-01 0.65: the runner never emits a bare `.json` blob; the guard result, bound build records and the
