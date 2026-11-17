@@ -1,0 +1,203 @@
+//! SEAM-06 §3.18 `KeyRetentionClearance` issuer (key-destruction row; INV-LK-45, CT-LK-37): the kernel's check that
+//! nothing retained depends on one exact SEAM-15 `KeyRef`, read in the caller's ONE SEAM-03 snapshot. nv-stx-kms
+//! refuses a destroy unless a current clearance covers that `KeyRef` (SEAM-22 §3.20 guard 2).
+//!
+//! In order, each read at the snapshot's timestamp:
+//! 1. SEAM-24 backup dependency ([`backup_dependency_in`]): `Found` → [`ClearanceRefusal::BackupDependency`],
+//!    `Unknown` → [`ClearanceRefusal::BackupCoverageUnknown`], `None` → go on.
+//! 2. NamespaceFence `0x0F` `protection_state`: anything but `reconciled` (`uncertain`, an absent or unreadable fence)
+//!    → [`ClearanceRefusal::Uncertain`].
+//! 3. RecordDirectory `0x22` (top level and in object groups): an entry whose `key_ref` equals the key and whose
+//!    `protection_state` is not `Retired` → [`ClearanceRefusal::RetainedRecords`].
+//! 4. SupersedingEnvelope `0x26`: a row whose body `key_ref` equals the key → [`ClearanceRefusal::RetainedRecords`].
+//!
+//! Fail-closed: a snapshot without a read timestamp, a `KeyRef` without a key ID or version, any read or decode failure,
+//! and a walk over [`CLEARANCE_SCAN_MAX_ROWS`] are [`ClearanceRefusal::Uncertain`]; a clearance is never issued on
+//! doubt. Neither `0x22` nor `0x26` is indexed by key, so steps 3 and 4 walk the namespace's ranges.
+
+use nv_stx_errors::Deadline;
+use nv_stx_locks::retention::{ClearanceRefusal, KEY_REF_V1_LEN, KeyRetentionClearance};
+use nv_stx_metadata::authority::{
+    BackupKeyDependencyKey, FAMILY_RECORD_DIRECTORY, FAMILY_SUPERSEDING_ENVELOPE, MdError,
+    NamespaceFenceKey, NamespaceKey as _,
+};
+use nv_stx_metadata::key::{FAMILY_OBJECT_GROUP, ScopeHeader, read_header, strinc};
+use nv_stx_metadata::records::namespace_fence::{
+    NamespaceFence, ProtectionState as NamespaceProtection,
+};
+use nv_stx_metadata::records::record_directory::{
+    ProtectionState as RecordState, RecordDirectoryEntry, SupersedingEnvelope,
+};
+use nv_stx_types::{NamespaceScope, ServiceInstanceRef};
+
+use crate::authority::decode_record;
+use crate::backup_coverage::{Dependency, backup_dependency_in};
+use crate::backup_snapshot::walk;
+use crate::lb_adapter::PolicySnapshot;
+
+/// The most stored rows one clearance walks over its RecordDirectory and SupersedingEnvelope ranges together; past it
+/// the check cannot decide and refuses [`ClearanceRefusal::Uncertain`] (SEAM-03 §3.23: every read is bounded).
+pub const CLEARANCE_SCAN_MAX_ROWS: usize = 100_000;
+
+/// What the RecordDirectory and SupersedingEnvelope walk found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Walk {
+    Clear,
+    Retained,
+    OverBound,
+}
+
+/// The `key_id` and `key_version` of a SEAM-15 `KeyRef v1`, through the one offset table nv-stx-metadata keeps
+/// ([`SupersedingEnvelope::key_of_ref`]); `None` for a zero version (no key version is 0).
+fn key_of(key_ref: &[u8; KEY_REF_V1_LEN]) -> Option<([u8; 16], u64)> {
+    let probe = SupersedingEnvelope {
+        key_ref: key_ref.to_vec(),
+        ..SupersedingEnvelope::default()
+    };
+    probe.key_of_ref().filter(|(_, v)| *v != 0)
+}
+
+/// A `KeyRetentionClearance` for exactly `key_ref` in `scope`, every read in `snap` (one SEAM-03 snapshot), stamped
+/// with the snapshot's read timestamp and `issued_by`. `deadline` bounds the walks.
+///
+/// # Errors
+/// The [`ClearanceRefusal`] of the first check that finds a dependency or cannot decide (module docs).
+pub async fn key_retention_clearance<P: PolicySnapshot>(
+    snap: &mut P,
+    scope: &NamespaceScope,
+    key_ref: &[u8; KEY_REF_V1_LEN],
+    issued_by: ServiceInstanceRef,
+    deadline: Deadline,
+) -> Result<KeyRetentionClearance, ClearanceRefusal> {
+    // SEAM-06 INV-LK-45: the clearance names the one timestamp all of its reads saw; a snapshot without one cannot
+    let Some(at) = snap.read_ts() else {
+        tracing::warn!("cp-019: a key clearance snapshot has no read timestamp; no clearance");
+        return Err(ClearanceRefusal::Uncertain);
+    };
+    let Some((key_id, key_version)) = key_of(key_ref) else {
+        tracing::warn!("cp-019: a key clearance KeyRef names no key version; no clearance");
+        return Err(ClearanceRefusal::Uncertain);
+    };
+    // SEAM-06 INV-LK-45: a backup that must stay restorable keeps its key version (SEAM-24 §3.12.1)
+    match backup_dependency_in(
+        snap,
+        scope,
+        BackupKeyDependencyKey {
+            key_id,
+            key_version,
+        },
+    )
+    .await
+    {
+        Dependency::Found => return Err(ClearanceRefusal::BackupDependency),
+        Dependency::Unknown => return Err(ClearanceRefusal::BackupCoverageUnknown),
+        Dependency::None => {}
+    }
+    namespace_reconciled(snap, scope).await?;
+    match retained_under(snap, scope, key_ref, deadline).await {
+        Ok(Walk::Clear) => Ok(KeyRetentionClearance {
+            key_ref: *key_ref,
+            // SEAM-06 INV-LK-45: no ProtectionGeneration record exists yet to observe (version protection is the
+            // provider's attachment since SEAM-06 0.5), so the check observed none
+            checked_protection_generation_watermark: 0,
+            computed_at_commit_ts: at,
+            issued_by,
+        }),
+        Ok(Walk::Retained) => Err(ClearanceRefusal::RetainedRecords),
+        Ok(Walk::OverBound) => {
+            tracing::warn!(
+                max_rows = CLEARANCE_SCAN_MAX_ROWS,
+                "cp-019: a key clearance walk passed its bound; no clearance"
+            );
+            Err(ClearanceRefusal::Uncertain)
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "cp-019: a key clearance walk does not read; no clearance");
+            Err(ClearanceRefusal::Uncertain)
+        }
+    }
+}
+
+/// `Ok` only when the namespace's NamespaceFence `0x0F` reads and its `protection_state` is `reconciled`.
+async fn namespace_reconciled<P: PolicySnapshot>(
+    snap: &mut P,
+    scope: &NamespaceScope,
+) -> Result<(), ClearanceRefusal> {
+    let fence = match NamespaceFenceKey.encode_in(scope) {
+        Ok(k) => snap.get_decoded::<NamespaceFence>(k).await,
+        Err(e) => Err(e),
+    };
+    match fence {
+        // SEAM-06 INV-LK-45: no clearance while protection_state = uncertain (§3.17)
+        Ok(Some(f)) if f.record.protection_state == NamespaceProtection::Reconciled as i32 => {
+            Ok(())
+        }
+        Ok(Some(_)) => Err(ClearanceRefusal::Uncertain),
+        // SEAM-06 INV-LK-47: an unknown protection state is treated as protected
+        Ok(None) => {
+            tracing::warn!("cp-019: a key clearance namespace has no NamespaceFence; no clearance");
+            Err(ClearanceRefusal::Uncertain)
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "cp-019: a NamespaceFence row does not read; no clearance");
+            Err(ClearanceRefusal::Uncertain)
+        }
+    }
+}
+
+/// Walks the namespace's RecordDirectory `0x22` rows (top level, then in object groups) and its SupersedingEnvelope
+/// `0x26` rows for one held under exactly `key_ref`, at most [`CLEARANCE_SCAN_MAX_ROWS`] rows in all. Every examined
+/// row passes the §3.5 owner check and its body rules.
+async fn retained_under<P: PolicySnapshot>(
+    snap: &mut P,
+    scope: &NamespaceScope,
+    key_ref: &[u8; KEY_REF_V1_LEN],
+    deadline: Deadline,
+) -> Result<Walk, MdError> {
+    let h = ScopeHeader::namespace(scope.tenant.as_bytes(), scope.namespace.as_bytes())?;
+    let mut walked = 0usize;
+    let mut verdict = Walk::Clear;
+    for fam in [
+        FAMILY_RECORD_DIRECTORY,
+        FAMILY_OBJECT_GROUP,
+        FAMILY_SUPERSEDING_ENVELOPE,
+    ] {
+        let lo = h.family(fam);
+        let hi = strinc(&lo)?;
+        walk(snap, lo, hi, deadline, |k, v| {
+            walked += 1;
+            if walked > CLEARANCE_SCAN_MAX_ROWS {
+                verdict = Walk::OverBound;
+                return Ok(false);
+            }
+            let family = read_header(k)?.0.record_family;
+            // SEAM-06 INV-LK-45: exactly this KeyRef's bytes (authority, domain, purpose, key ID and version)
+            let held = if family == FAMILY_RECORD_DIRECTORY {
+                let e = decode_record::<RecordDirectoryEntry>(k, v)?.record;
+                e.key_ref.as_slice() == key_ref.as_slice() && e.state()? != RecordState::Retired
+            } else if family == FAMILY_SUPERSEDING_ENVELOPE {
+                decode_record::<SupersedingEnvelope>(k, v)?
+                    .record
+                    .key_ref
+                    .as_slice()
+                    == key_ref.as_slice()
+            } else {
+                false
+            };
+            if held {
+                verdict = Walk::Retained;
+                return Ok(false);
+            }
+            Ok(true)
+        })
+        .await?;
+        if verdict != Walk::Clear {
+            break;
+        }
+    }
+    Ok(verdict)
+}
+
+#[cfg(test)]
+#[path = "key_clearance_tests.rs"]
+mod tests;

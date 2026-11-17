@@ -108,6 +108,42 @@ pub fn evaluate_retention_change(
     Ok(req.copied())
 }
 
+/// The length of a SEAM-15 `KeyRef v1` (the bytes RecordDirectory `0x22` and SupersedingEnvelope `0x26` store).
+pub const KEY_REF_V1_LEN: usize = 96;
+
+/// SEAM-06 §3.18 `KeyRetentionClearance` (key-destruction row): the kernel's statement that, in one SEAM-03 snapshot,
+/// nothing retained depends on one exact SEAM-15 `KeyRef`. nv-stx-kms refuses a destroy unless a current clearance
+/// covers that `KeyRef` (SEAM-22 §3.20 guard 2). Built only by the metadata provider's issuer, after every check.
+// SEAM-06 INV-LK-45: one exact KeyRef (authority, domain, purpose, key ID and version), never a namespace or a bare
+// version number
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct KeyRetentionClearance {
+    /// The SEAM-15 `KeyRef v1` bytes the clearance covers, exactly as RecordDirectory stores them.
+    pub key_ref: [u8; KEY_REF_V1_LEN],
+    /// The highest `ProtectionGeneration` change the check observed; 0 when it observed none.
+    pub checked_protection_generation_watermark: u64,
+    /// The SEAM-03 snapshot timestamp every dependency read of the check was taken at.
+    pub computed_at_commit_ts: u64,
+    /// The issuing kernel (node and role; SEAM-02).
+    pub issued_by: nv_stx_types::ServiceInstanceRef,
+}
+
+/// Why no [`KeyRetentionClearance`] is issued (the names nv-stx-kms's destroy guard maps 1:1). Every refusal is
+/// fail-closed: the key version stays.
+// SEAM-06 INV-LK-45: any dependency, and any doubt, refuses
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClearanceRefusal {
+    /// A SEAM-24 `BackupKeyDependency` (`0xB0` kind `0x0B`) row names the key version.
+    BackupDependency,
+    /// The namespace's backup coverage is unknown (no or an unreadable coverage row): retryable after a backfill.
+    BackupCoverageUnknown,
+    /// A live RecordDirectory entry, or a SupersedingEnvelope, is wrapped under the key.
+    RetainedRecords,
+    /// The namespace's `protection_state` is `uncertain`, or the check could not decide (a read or decode failure, or a
+    /// scan over its bound).
+    Uncertain,
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

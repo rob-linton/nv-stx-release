@@ -75,6 +75,8 @@ pub mod backup_snapshot;
 pub mod backup_ticket;
 /// S4.7 (WP-D3-07): a bucket's FolderSecurity `0x40` and SecurityDescriptor `0x41` records, owner-only.
 pub mod folder_admin;
+/// SEAM-06 §3.18: the `KeyRetentionClearance` issuer (INV-LK-45), every read in one snapshot.
+pub mod key_clearance;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
 pub mod layout;
 pub mod lb_adapter;
