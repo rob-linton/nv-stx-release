@@ -103,6 +103,7 @@ fn every_reject_names_its_kernel_check() {
         (R::SlotMismatch, 3),
         (R::NotOneNode, 3),
         (R::OverHighWater, 5),
+        (R::ReserveExhausted, 5),
         (R::NamespaceMismatch, 6),
         (R::PoolNotGranted, 6),
     ];
