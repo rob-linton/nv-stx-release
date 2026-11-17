@@ -246,5 +246,8 @@ fn s42c_the_system_grant_action_is_the_registry_operation_and_only_super_admin_h
         &RoleId::from_bytes(catalogue::ROLE_SYSTEM_INFRASTRUCTURE_ADMIN).unwrap(),
     )
     .unwrap();
-    assert!(!infra.allows(&want), "the root's implicit role never holds it");
+    assert!(
+        !infra.allows(&want),
+        "the root's implicit role never holds it"
+    );
 }

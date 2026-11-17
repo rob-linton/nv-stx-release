@@ -218,6 +218,10 @@ pub fn route(
         crate::role_bindings::REVOKE_OPERATION => {
             crate::role_bindings::revoke(&request, &TenantHomePrecheck, forward)
         }
+        // (S4.2-C) the System super-admin grant: a system-home pre-check, then CP-019's in-transaction decision
+        crate::system_role_bindings::OPERATION => {
+            crate::system_role_bindings::create(&request, forward)
+        }
         _ => return handle(family, method, body),
     };
     Ok(prost::Message::encode_to_vec(&answer))
