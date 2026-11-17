@@ -179,6 +179,8 @@ use crate::authority::LimitsConfigKey;
 use crate::authority::MarkerPut;
 use crate::authority::MdError;
 use crate::authority::MetadataScope;
+use crate::authority::OP_PARITY_SCRUB;
+use crate::authority::OP_SCRUB_OPEN;
 use crate::authority::OutboxConsumerKey;
 use crate::authority::PolicyStripeKey;
 use crate::authority::PrincipalKey;
@@ -649,12 +651,20 @@ impl ScopeGate {
     /// The gate of a transaction under `scope`.
     ///
     /// # Errors
-    /// `MD_SCOPE_VIOLATION` for a `FeedDelivery` scope without a consumer (no product constructor builds one); the
-    /// key codec's errors.
+    /// `MD_SCOPE_VIOLATION` for a `FeedDelivery` scope without a consumer (no product constructor builds one), and (S4.12b
+    /// part (b)) for a `ParityScrub` scope whose operation is not a scrub's or a scrub operation under another purpose;
+    /// the key codec's errors.
     pub fn new(scope: &MetadataScope) -> Result<Self, MdError> {
         // (S2.7, nv-stx3's L1) an InstallationAdmin scope is always one tenant's: a tenantless one would take the
         // system audit header, so it is refused outright (only a test can build one)
         if scope.purpose() == ScopePurpose::InstallationAdmin && scope.tenant_id().is_none() {
+            return Err(violation());
+        }
+        // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) the purpose and the scrub operations are paired
+        // both ways: ParityScrub opens only for OP_PARITY_SCRUB or OP_SCRUB_OPEN, and neither opens any other purpose
+        let scrubbing = scope.purpose() == ScopePurpose::ParityScrub;
+        let scrub_op = matches!(scope.operation(), Some(OP_PARITY_SCRUB | OP_SCRUB_OPEN));
+        if scrubbing != scrub_op {
             return Err(violation());
         }
         let own_cursor = match scope.purpose() {

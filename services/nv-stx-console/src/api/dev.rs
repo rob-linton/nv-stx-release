@@ -62,13 +62,15 @@
 //!   durable before the request goes out. Needs the session's `faults` operation. A production console serves none of
 //!   these (the `pdk` role check below).
 //! - `POST /dev/v1/sessions/{ds}/deployments`, `GET …/deployments`, `GET …/deployments/{dj}` (console session;
-//!   [`create_deployment`]; S2.6, WP-D1-06 task 6 slice 1): SEAM-17 §3.18.5 `D/deployments` for `artifact_kind` `core`
-//!   only (another kind is `ERR_UNSUPPORTED`, nothing recorded). A deployment is the ordinary `S/deployment-jobs`
-//!   `core_upgrade` job of the artifact on one of the session's pinned cards (another card is `CON_TARGET_MISMATCH`),
-//!   built and recorded by the same rules with its `con.job.created` record, under the request's `Idempotency-Key`
-//!   (scoped to the session), and linked to the session: its ID is the job's `dj_…`, and only this session's list and
-//!   item show it. Needs the session's `deployments` operation. Activation is the job's own `/v1/system/upgrades` plan
-//!   and start; nothing here changes the card's mode or epoch.
+//!   [`create_deployment`]; S2.6, WP-D1-06 task 6 slice 1 and task 3): SEAM-17 §3.18.5 `D/deployments` for
+//!   `artifact_kind` `core`, `plugin` and `provider` (another kind is `ERR_UNSUPPORTED`, nothing recorded). A
+//!   deployment is the ordinary `S/deployment-jobs` job of the artifact on one of the session's pinned cards (another
+//!   card is `CON_TARGET_MISMATCH`): `core_upgrade` for a core, the request's `install`, `update` or `set_state` for a
+//!   plugin or provider ([`job_body`]). It is built and recorded by the same rules with its `con.job.created` record,
+//!   under the request's `Idempotency-Key` (scoped to the session), and linked to the session: its ID is the job's
+//!   `dj_…`, and only this session's list and item show it. Needs the session's `deployments` operation. Activation
+//!   is the job's own `/v1/system/upgrades` plan and start, or the card's own installation activation; nothing here
+//!   changes the card's mode or epoch, and nothing binds a bucket.
 //!
 //! Operations (SEAM-17 §3.18.5 "permitted_operations"): creating a build needs `builds`, recording an artifact needs
 //! `artifacts`, submitting a run needs `runs` and creating a deployment needs `deployments` in the session's list (else
@@ -122,7 +124,7 @@ use std::sync::{Arc, LazyLock};
 
 use aws_lc_rs::digest::{SHA256, digest};
 use nv_stx_auth::session::VerifiedSession;
-use nv_stx_errors::{ErrorCode, auz, con, err};
+use nv_stx_errors::{ErrorCode, auz, con, err, mgt};
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_types::id::{BucketId, DeploymentJobId, DevSessionId, NamespaceId, NodeId};
 use nv_stx_types::{ArtifactDigest, ArtifactKind, DomainError};
@@ -3461,19 +3463,77 @@ struct DeploymentRequest {
     artifact_digest: String,
     artifact_kind: String,
     target: String,
+    /// `core`: absent or `core_upgrade`. `plugin` and `provider` (S2.6 task 3): `install`, `update` or `set_state`,
+    /// the `S/deployment-jobs` plugin-installation actions.
+    #[serde(default)]
+    action: Option<String>,
+    /// `install` and `update`: the card's v1 `InstallationCreate`, as `S/deployment-jobs` takes it.
+    #[serde(default)]
+    create: Option<serde_json::Value>,
+    /// `set_state`: the installation, its new desired state and the revision it is pinned to.
+    #[serde(default)]
+    installation_id: Option<String>,
+    #[serde(default)]
+    desired_state: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<String>,
 }
 
-/// The `S/deployment-jobs` create body a core deployment runs (SEAM-23 §3.19): the ordinary `core_upgrade` job of the
-/// artifact on the one target, one card at a time (INV-CON-27), with the default drain.
-fn core_job_body(r: &DeploymentRequest) -> Vec<u8> {
-    serde_json::json!({
+impl DeploymentRequest {
+    /// Whether any plugin-installation member is present.
+    fn installation_members(&self) -> bool {
+        self.create.is_some()
+            || self.installation_id.is_some()
+            || self.desired_state.is_some()
+            || self.expected_revision.is_some()
+    }
+}
+
+/// The `S/deployment-jobs` create body a deployment runs, or why the request is refused with nothing recorded:
+/// - `core` (SEAM-23 §3.19): the ordinary `core_upgrade` job of the artifact on the one target, one card at a time
+///   (INV-CON-27), with the default drain; an `action` other than `core_upgrade`, or an installation member, is
+///   `MGT_FIELD_INVALID` (the members of another action are refused, never ignored);
+/// - `plugin` and `provider` (S2.6 task 3; SEAM-17 §3.18.5 "ordinary installation operations"): the job's `install`,
+///   `update` or `set_state` action on the one target with the request's installation members, which
+///   `S/deployment-jobs` checks as it checks its own (`jobs::plugin_spec`); no `action` is `MGT_FIELD_INVALID`, an
+///   unserved one `ERR_UNSUPPORTED`;
+/// - another kind: `ERR_UNSUPPORTED`.
+fn job_body(r: &DeploymentRequest, kind: ArtifactKind) -> Result<Vec<u8>, ErrorCode> {
+    let mut body = serde_json::json!({
         "artifact": r.artifact_digest,
         "targets": {"devices": [r.target]},
-        "action": "core_upgrade",
-        "rollout": {"group_size": 1},
-    })
-    .to_string()
-    .into_bytes()
+    });
+    match kind {
+        ArtifactKind::Core => {
+            if r.action.as_deref().is_some_and(|a| a != "core_upgrade") || r.installation_members()
+            {
+                return Err(mgt::MGT_FIELD_INVALID);
+            }
+            body["action"] = "core_upgrade".into();
+            body["rollout"] = serde_json::json!({"group_size": 1});
+        }
+        ArtifactKind::Plugin | ArtifactKind::Provider => {
+            let action = r.action.as_deref().ok_or(mgt::MGT_FIELD_INVALID)?;
+            if !["install", "update", "set_state"].contains(&action) {
+                return Err(err::ERR_UNSUPPORTED);
+            }
+            body["action"] = action.into();
+            if let Some(c) = &r.create {
+                body["create"] = c.clone();
+            }
+            for (k, v) in [
+                ("installation_id", &r.installation_id),
+                ("desired_state", &r.desired_state),
+                ("expected_revision", &r.expected_revision),
+            ] {
+                if let Some(v) = v {
+                    body[k] = v.as_str().into();
+                }
+            }
+        }
+        _ => return Err(err::ERR_UNSUPPORTED),
+    }
+    Ok(body.to_string().into_bytes())
 }
 
 /// The job's `Idempotency-Key` for the client's `key` in the session `ds`: scoped to the session, so a key reused in
@@ -3502,21 +3562,26 @@ fn deployment_gate(e: &Enrollment, ds: &str, target: &str, now: u64) -> Result<(
     Ok(())
 }
 
-/// `POST /dev/v1/sessions/{ds}/deployments` under `key` (S2.6, WP-D1-06 task 6 slice 1; SEAM-17 §3.18.5 `D/deployments`):
-/// a `core` artifact onto one of the session's cards through the ordinary `S/deployment-jobs` `core_upgrade` job, the
-/// same rules and the same records ([`super::jobs::prepare`], [`super::jobs::records`]); the job is linked to the
-/// session. Activation happens only through that job's `/v1/system/upgrades` plan and start on the card
-/// ([`super::rollout::upgrade`]); nothing here changes a mode or an epoch, and an upload or a lost channel is never
-/// activation. Order, each refusal with nothing recorded:
+/// `POST /dev/v1/sessions/{ds}/deployments` under `key` (S2.6, WP-D1-06 task 6 slice 1 and task 3; SEAM-17 §3.18.5
+/// `D/deployments`): a `core`, `plugin` or `provider` artifact onto one of the session's cards through the ordinary
+/// `S/deployment-jobs` job ([`job_body`]), the same rules and the same records ([`super::jobs::prepare`],
+/// [`super::jobs::records`]); the job is linked to the session. A core activates only through that job's
+/// `/v1/system/upgrades` plan and start on the card ([`super::rollout::upgrade`]), a plugin or provider only through
+/// the card's own installation activation; nothing here changes a mode or an epoch, and an upload or a lost channel is
+/// never activation. Order, each refusal with nothing recorded:
 /// 1. the `pdk` role (else the concealed 404);
-/// 2. the body: `artifact_digest` canonical, `target` a canonical `nd_…`, a SEAM-02 `artifact_kind`, no other member
-///    (`ERR_MALFORMED_MESSAGE`); a kind other than `core` is `ERR_UNSUPPORTED` (profiles come later);
+/// 2. the body: `artifact_digest` canonical, `target` a canonical `nd_…`, a SEAM-02 `artifact_kind`, only the
+///    members of [`DeploymentRequest`] (`ERR_MALFORMED_MESSAGE`); then [`job_body`]'s kind and action rules
+///    (`ERR_UNSUPPORTED` for a kind other than `core`, `plugin` and `provider` or an unserved action,
+///    `MGT_FIELD_INVALID` for a missing plugin action or another action's member);
 /// 3. [`deployment_gate`];
 /// 4. the administrator's `console:jobs.run` ([`super::jobs::rights`]);
 /// 5. the replay: the same key and body answer the same job, another body under the key is
 ///    `ERR_IDEMPOTENCY_KEY_REUSED` (SEAM-20 INV-ERR-14, as `S/deployment-jobs`);
-/// 6. every `S/deployment-jobs` rule (a cached artifact of another kind is `MGT_FIELD_INVALID`, SEAM-23 INV-CON-31,
-///    SEAM-17 INV-MGT-16; the card's `core_upgrade` delegation; an unverified artifact is recorded `failed`);
+/// 6. every `S/deployment-jobs` rule (a cached artifact of a kind the action does not take is `MGT_FIELD_INVALID`,
+///    SEAM-23 INV-CON-31, SEAM-17 INV-MGT-16; the installation members checked by the card's own `InstallationCreate`
+///    rules; the card's delegation of the job's channel groups; an unverified artifact is recorded `failed`), then a
+///    cached artifact whose kind is not the request's `artifact_kind` (`MGT_FIELD_INVALID`);
 /// 7. one batch under the store lock: [`deployment_gate`] again, the replay again, then the job, its rollout and its
 ///    C1 `con.job.created` record (audit code 61).
 pub(crate) async fn create_deployment(
@@ -3535,18 +3600,24 @@ pub(crate) async fn create_deployment(
     }) else {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     };
-    match req.artifact_kind.parse::<ArtifactKind>() {
-        Ok(ArtifactKind::Core) => {}
-        Ok(_) | Err(DomainError::UnsupportedSchema) => {
+    let job = match req.artifact_kind.parse::<ArtifactKind>() {
+        Ok(kind) => job_body(&req, kind),
+        Err(DomainError::UnsupportedSchema) => Err(err::ERR_UNSUPPORTED),
+        Err(_) => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
+    };
+    let job = match job {
+        Ok(j) => j,
+        Err(code) => {
             tracing::info!(
                 f.dev_session_id = %ds,
                 f.artifact_kind = %req.artifact_kind,
-                "console: development deployment of a kind not served yet; nothing recorded"
+                f.action = req.action.as_deref().unwrap_or(""),
+                f.code = %code_name(code),
+                "console: development deployment of a kind or action not served; nothing recorded"
             );
-            return Answer::Problem(err::ERR_UNSUPPORTED, None);
+            return Answer::Problem(code, None);
         }
-        Err(_) => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
-    }
+    };
     let (c, ds, principal, body) = (
         Arc::clone(console),
         ds.to_owned(),
@@ -3555,17 +3626,28 @@ pub(crate) async fn create_deployment(
     );
     let console_session = Some(*session.session_id.as_bytes());
     super::audit::blocking(move || {
-        deployment_blocking(&c, &ds, &req, &principal, console_session, &key, &body)
+        deployment_blocking(
+            &c,
+            &ds,
+            &req,
+            &job,
+            &principal,
+            console_session,
+            &key,
+            &body,
+        )
     })
     .await
     .unwrap_or(Answer::Problem(err::ERR_INTERNAL, None))
 }
 
-/// [`create_deployment`] from step 3, blocking.
+/// [`create_deployment`] from step 3, blocking; `job` is the `S/deployment-jobs` body ([`job_body`]).
+#[allow(clippy::too_many_arguments)] // the request, its job body and the caller's context
 fn deployment_blocking(
     c: &Console,
     ds: &str,
     req: &DeploymentRequest,
+    job: &[u8],
     principal: &str,
     console_session: Option<[u8; 16]>,
     key: &str,
@@ -3591,7 +3673,7 @@ fn deployment_blocking(
         Ok(Ok(None)) => {}
         Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }
-    let mut p = match jobs::prepare(c, principal, &job_key, &core_job_body(req)) {
+    let mut p = match jobs::prepare(c, principal, &job_key, job) {
         Ok(p) => p,
         Err(r) => {
             tracing::info!(
@@ -3604,6 +3686,19 @@ fn deployment_blocking(
             return r.answer();
         }
     };
+    // a cached artifact's kind must be the one the request names (a plugin is never deployed as a provider, nor the
+    // reverse; `core` is the job rules' own check); an uncached digest is recorded by the job rules (`set_state` needs
+    // none, an install records it failed)
+    if !p.job.artifact_kind.is_empty() && p.job.artifact_kind != req.artifact_kind {
+        tracing::info!(
+            f.dev_session_id = %ds,
+            f.artifact = %req.artifact_digest,
+            f.artifact_kind = %req.artifact_kind,
+            f.cached_kind = %p.job.artifact_kind,
+            "console: development deployment names another kind than the cached artifact's; nothing recorded"
+        );
+        return Answer::Problem(mgt::MGT_FIELD_INVALID, None);
+    }
     // the replay compares this request's own bytes, and the job belongs to the session
     p.job.request_sha256 = request_sha;
     p.job.dev_session = Some(ds.to_owned());
@@ -3625,7 +3720,8 @@ fn deployment_blocking(
                 f.node_id = %req.target,
                 f.artifact = %req.artifact_digest,
                 f.state = %p.job.state,
-                "console: development core deployment recorded"
+                f.action = %p.job.action,
+                "console: development deployment recorded"
             );
             jobs::answer_dev_job(201, c, ds, &dj)
         }
