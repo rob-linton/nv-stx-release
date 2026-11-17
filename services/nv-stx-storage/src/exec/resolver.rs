@@ -105,6 +105,8 @@ pub(crate) struct Resolver {
     store: Arc<dyn ReleaseStore>,
     slots: Arc<dyn SlotLaunch>,
     state: Mutex<State>,
+    /// S3.3 (WP-D2-03 task 1): the node bound gates mint receipts on ([`Self::with_node`]); `None` mints none.
+    node: Option<nv_stx_types::id::NodeId>,
 }
 
 impl Resolver {
@@ -125,7 +127,20 @@ impl Resolver {
                 free,
                 tick: 0,
             }),
+            node: None,
         }
+    }
+
+    /// S3.3 (WP-D2-03 task 1): bound `object.pre-publish` gates mint their receipts on `node` (this process's node).
+    #[must_use]
+    pub(crate) fn with_node(mut self, node: nv_stx_types::id::NodeId) -> Self {
+        self.node = Some(node);
+        self
+    }
+
+    /// The node bound gates mint receipts on; `None` mints none.
+    pub(crate) fn node(&self) -> Option<nv_stx_types::id::NodeId> {
+        self.node
     }
 
     /// The product resolver: `store`'s releases on storage's first [`MAX_WORKERS`] slots, through systemd.

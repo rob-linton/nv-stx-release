@@ -82,18 +82,33 @@ fn worker_of(
 }
 
 /// (S2.7 3e) The `object.pre-publish` gate one plan installs on a PUT or a Complete: the binding's worker, a required
-/// gate (`deny`), named by its release on each `ext.hook` span. It mints no receipts: the worker's answer decides,
-/// rechecked by the kernel in the publication (SEAM-16 INV-EXT-26).
+/// gate (`deny`), named by its release on each `ext.hook` span. S3.3 (WP-D2-03 tasks 1-2): on a resolver with a node,
+/// each answer mints a receipt authored by the stored binding at the bucket's binding-set generation, the kernel's
+/// release decision needs it clean for this exact candidate, and the version release row records it
+/// ([`ReceiptBook::for_binding`](super::receipts::ReceiptBook::for_binding)). A resolver with no node mints none: the
+/// worker's answer decides alone, rechecked by the kernel in the publication (SEAM-16 INV-EXT-26).
 fn pre_publish_of(
     resolver: &Resolver,
     plan: (Plan, Option<Bound>),
 ) -> Result<Option<PrePublishGate>, (RpcStatus, ErrorCode)> {
-    Ok(worker_of(resolver, plan)?.map(|(w, b)| PrePublishGate {
-        gate: Arc::new(w),
-        package: b.release,
-        optional: false,
-        receipts: None,
-    }))
+    worker_of(resolver, plan)?
+        .map(|(w, b)| {
+            let receipts = match resolver.node() {
+                None => None,
+                // SEAM-16 INV-EXT-18: a bound gate whose receipts cannot be authored is refused, never run receiptless
+                Some(node) => Some(Arc::new(
+                    super::receipts::ReceiptBook::for_binding(node, &b)
+                        .ok_or((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL))?,
+                )),
+            };
+            Ok(PrePublishGate {
+                gate: Arc::new(w),
+                package: b.release,
+                optional: false,
+                receipts,
+            })
+        })
+        .transpose()
 }
 
 /// (S2.7 3e) A PutObject's gates on a resolving host (a product start, [`Resolver`]): one read of the bucket's records
