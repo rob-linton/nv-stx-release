@@ -391,9 +391,9 @@ fn ct_mgt_80_bucket_chain() {
         id: vec![0; 16],
         ..bucket()
     };
-    // 4 is System since S5.8 slice 1, so the unknown kind is the next undeclared one
+    // 4 is System since S5.8 slice 1 and 5 is Cluster since S6.23 M9-2, so the unknown kind is the next undeclared one
     let unknown = ScopeRef {
-        kind: 5,
+        kind: 6,
         ..bucket()
     };
     for chain in [
