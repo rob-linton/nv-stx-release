@@ -2556,6 +2556,223 @@ fn s35_lineage_capability_exactly_when_field_24_on_write_and_read() {
     assert!(KNOWN_CAPS.contains(&LINEAGE_CAP));
 }
 
+/// (S3.5 key-on M2, SEAM-03 OD-MD-06) A `Guard::PolicyGuards` declared before the lock request puts its keys in that
+/// request after the first key (and after the NoWriterLock key) and before the outbox partition head, which stays last;
+/// held keys are never locked again; one declared after the request is checked at once and adds no key. The oracle for
+/// the guard keys is each record's own typed key builder, not the shared mapping the guard uses.
+#[test]
+fn policy_guard_keys_lock_after_the_first_key_and_before_the_outbox_head() {
+    use nv_stx_metadata::authority::{
+        OutboxPartitionHeadKey, PolicyStripeKey, PrincipalMirrorKey, StripeScope,
+    };
+    use nv_stx_types::{PolicyGuardKey, PolicyGuardSet};
+    let s = scope(1, 1);
+    let ns = NamespaceScope {
+        tenant: TenantId::from_bytes([1; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([1; 16]).unwrap(),
+    };
+    let photos = BucketId::from_bytes([0x30; 16]).unwrap();
+    let owner = PrincipalId::from_bytes([0x0F; 16]).unwrap();
+    let object = ObjectKey::from_wire_bytes(b"out/1").unwrap();
+    let head = ObjectHeadKey {
+        bucket: photos,
+        key: object.clone(),
+    }
+    .encode(&s)
+    .unwrap();
+    let version = ObjectVersionKey {
+        bucket: photos,
+        key: object.clone(),
+        generation: generation(9),
+    }
+    .encode(&s)
+    .unwrap();
+    let outbox = OutboxPartitionHeadKey { partition: 3 }.encode(&s).unwrap();
+    let lock = WriterLockKey {
+        bucket: photos,
+        key: object,
+    }
+    .encode(&s)
+    .unwrap();
+    let g = |n| core::num::NonZeroU64::new(n).unwrap();
+    let set = PolicyGuardSet::new(vec![
+        (PolicyGuardKey::NsPolicy { stripe: 0 }, g(4)),
+        (PolicyGuardKey::BucketPolicy { bucket: photos }, g(7)),
+        (PolicyGuardKey::PrincipalMirror { principal: owner }, g(9)),
+    ])
+    .unwrap();
+    let guarded: Vec<Vec<u8>> = vec![
+        PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        }
+        .encode(&s)
+        .unwrap(),
+        PolicyStripeKey {
+            scope: StripeScope::Bucket(photos),
+            stripe: 0,
+        }
+        .encode(&s)
+        .unwrap(),
+        PrincipalMirrorKey { principal: owner }.encode(&s).unwrap(),
+    ];
+    let mut d = crate::lb_adapter::policy_guards::Deferred::default();
+    assert!(d.declare(&ns, set.clone(), [0; 16]).unwrap().is_none());
+    assert_eq!(d.keys(), guarded.as_slice());
+    let none = std::collections::HashMap::new();
+    let order = ahead_order(
+        vec![head.clone(), version.clone(), outbox.clone()],
+        core::slice::from_ref(&lock),
+        d.keys(),
+        &none,
+    );
+    let at = |k: &Vec<u8>| order.iter().position(|o| o == k).unwrap();
+    assert_eq!(at(&head), 0, "the head stays first: {order:?}");
+    assert_eq!(at(&outbox), order.len() - 1, "the outbox head stays last");
+    for k in &guarded {
+        assert!(at(&lock) < at(k) && at(k) < at(&version) && at(k) < at(&outbox));
+    }
+    // the guard keys follow the NoWriterLock key, in declaration order
+    let lock_at = at(&lock);
+    assert_eq!(
+        order[lock_at + 1..lock_at + 1 + guarded.len()],
+        guarded[..],
+        "{order:?}"
+    );
+    // held keys are never locked again
+    let held: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>> =
+        guarded.iter().map(|k| (k.clone(), None)).collect();
+    let again = ahead_order(vec![head.clone(), outbox.clone()], &[], d.keys(), &held);
+    assert!(guarded.iter().all(|k| !again.contains(k)), "{again:?}");
+    // declared after the lock request: returned to be checked now, with no key added
+    d.mark_taken();
+    assert!(d.declare(&ns, set, [0; 16]).unwrap().is_some());
+    assert_eq!(d.keys(), guarded.as_slice());
+    assert_eq!(
+        d.take_sets().len(),
+        1,
+        "only the guard declared before is left for apply"
+    );
+}
+
+/// (S3.5 key-on L2, nv-stx5's #2342 owner read) `LockedGuardReads` admits a point read only of its own namespace's
+/// PolicyStripe `0x05` family: the NsPolicy and bucket stripes and the principal mirror rows (allow). Another
+/// namespace's or tenant's stripe, another family of its own namespace, the bare prefix and a truncated key are
+/// `MD_SCOPE_VIOLATION` before the store is asked (deny). Its range read (`scan`) refuses with no condition, so it has no
+/// case here. The oracle is each record's own typed key builder, not the prefix the gate is built from.
+#[test]
+fn locked_guard_reads_admit_only_this_namespaces_policy_stripe_point_reads() {
+    use nv_stx_metadata::authority::{
+        OutboxPartitionHeadKey, PolicyStripeKey, PrincipalMirrorKey, StripeScope,
+    };
+    let s = scope(1, 2);
+    let gate = ScopeGate::new(&s).unwrap();
+    let (ns, header) = policy_guard_scope_of(&s).unwrap();
+    assert_eq!(ns.tenant, TenantId::from_bytes([1; 16]).unwrap());
+    assert_eq!(ns.namespace, NamespaceId::from_bytes([2; 16]).unwrap());
+    let photos = BucketId::from_bytes([0x30; 16]).unwrap();
+    let owner = PrincipalId::from_bytes([0x0F; 16]).unwrap();
+    let stripe = |sc: &MetadataScope, of: StripeScope, n: u16| {
+        PolicyStripeKey {
+            scope: of,
+            stripe: n,
+        }
+        .encode(sc)
+        .unwrap()
+    };
+    for own in [
+        stripe(&s, StripeScope::Namespace, 0),
+        stripe(&s, StripeScope::Namespace, 7),
+        stripe(&s, StripeScope::Bucket(photos), 0),
+        PrincipalMirrorKey { principal: owner }.encode(&s).unwrap(),
+    ] {
+        assert_eq!(
+            admit_guard_key(&header, &gate, &own).map_err(|e| e.code()),
+            Ok(()),
+            "{own:?}"
+        );
+    }
+    let object = ObjectKey::from_wire_bytes(b"out/1").unwrap();
+    let ns0 = stripe(&s, StripeScope::Namespace, 0);
+    for foreign in [
+        stripe(&scope(1, 3), StripeScope::Namespace, 0),
+        stripe(&scope(9, 2), StripeScope::Bucket(photos), 0),
+        PrincipalMirrorKey { principal: owner }
+            .encode(&scope(1, 3))
+            .unwrap(),
+        ObjectHeadKey {
+            bucket: photos,
+            key: object,
+        }
+        .encode(&s)
+        .unwrap(),
+        OutboxPartitionHeadKey { partition: 0 }.encode(&s).unwrap(),
+        header.clone(),
+        header[..header.len() - 1].to_vec(),
+        Vec::new(),
+    ] {
+        assert_eq!(
+            admit_guard_key(&header, &gate, &foreign).map_err(|e| e.code()),
+            Err(md::MD_SCOPE_VIOLATION),
+            "{foreign:?} must be refused"
+        );
+    }
+    assert!(ns0.starts_with(&header), "the prefix is the builder's");
+}
+
+/// (S3.5 key-on L1, nv-stx5's #2360 owner read) `apply`'s PolicyGuards check (`held_only`) answers only from the keys
+/// its lock request locked: a held key, present or absent, is answered with the value locked (allow); a key not held is
+/// `ERR_INTERNAL` before any store call, never a lock after the outbox head (deny). The declare-time path (`held_only`
+/// off) answers a held key the same and leaves a key not held to its locking read.
+#[test]
+fn apply_time_guard_reads_answer_only_held_keys() {
+    use nv_stx_metadata::authority::{PolicyStripeKey, PrincipalMirrorKey, StripeScope};
+    let s = scope(1, 2);
+    let ns0 = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    }
+    .encode(&s)
+    .unwrap();
+    let owner = PrincipalMirrorKey {
+        principal: PrincipalId::from_bytes([0x0F; 16]).unwrap(),
+    }
+    .encode(&s)
+    .unwrap();
+    let unheld = PrincipalMirrorKey {
+        principal: PrincipalId::from_bytes([0x10; 16]).unwrap(),
+    }
+    .encode(&s)
+    .unwrap();
+    let locked: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>> = [
+        (ns0.clone(), Some(b"stripe0".to_vec())),
+        (owner.clone(), None),
+    ]
+    .into_iter()
+    .collect();
+    for held_only in [true, false] {
+        assert_eq!(
+            held_answer(&locked, &ns0, held_only).map_err(|e| e.code()),
+            Ok(Some(Some(b"stripe0".to_vec())))
+        );
+        assert_eq!(
+            held_answer(&locked, &owner, held_only).map_err(|e| e.code()),
+            Ok(Some(None)),
+            "a held absent key answers absent"
+        );
+    }
+    assert_eq!(
+        held_answer(&locked, &unheld, true).map_err(|e| e.code()),
+        Err(err::ERR_INTERNAL),
+        "apply never locks a key its lock request did not"
+    );
+    assert_eq!(
+        held_answer(&locked, &unheld, false).map_err(|e| e.code()),
+        Ok(None),
+        "the declare-time path locks it"
+    );
+}
+
 /// One write of a fenced transaction's set as the tests build it: key, put body (`None`: delete), expected absent.
 type FencedSet = Vec<(Vec<u8>, Option<Vec<u8>>, bool)>;
 

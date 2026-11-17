@@ -26,8 +26,21 @@
 //!   `ADM_RESERVATION_FENCED`. `RecordLive` (§3.15, S4.2 task 4) finds the record's grouped RecordDirectory `0x22`
 //!   entry through its RecordOwner `0x2B` row, reads the entry locked and admits only a `Protected` entry at the
 //!   expected live generation (`record_live`); anything else is `MD_CONFLICT`.
-//!   PolicyGuards, BindingGeneration and ProviderProfile need record bodies SEAM-03 does not register yet. They are
-//!   refused with `ERR_FEATURE_DISABLED` (SEAM-20 OD-ERR-11), never accepted silently.
+//!   `PolicyGuards` (S3.5 key-on item 7) accepts a set of `NsPolicy` (stripe), `BucketPolicy` and `PrincipalMirror`
+//!   keys only: each key is built under the transaction's own namespace and its PolicyStripe `0x05` record is read
+//!   locked in this transaction (`get_for_update`, so a concurrent bump conflicts), through the one guard read and
+//!   comparison the lb's re-checks use (`lb_adapter::exec_reads::read_guard_set`, `lb_adapter::compare_guards`), with no
+//!   stand-ins. A moved generation is `AUZ_POLICY_CHANGED` (the lb's `ResolveRead` code, OD-MD-32); a caller-named key
+//!   with no record in this namespace (a bucket or principal of another namespace, deleted or invented) reaches
+//!   nothing outside the scope and is `AUZ_POLICY_CHANGED` too, as the lb answers it; `expected_digest` must equal the SEAM-14 §3.12 digest (`nv_stx_auth::capability::
+//!   guard_digest`) of the pairs as read, else `ERR_INTERNAL`. A set holding any other kind (`Folder`, `Credential`,
+//!   the tenant, system and administrative mirrors) is refused whole with `ERR_FEATURE_DISABLED`, when declared. Every
+//!   refusal comes before the commit, with nothing written. (key-on M2) Declared before the transaction's lock request,
+//!   as `NoWriterLock` is, its keys join that request after the first key, so they are locked before the outbox
+//!   partition head (OD-MD-06), and `apply` checks it from the values that request locked, before the commit request;
+//!   declared after it, it is checked when declared.
+//!   BindingGeneration and ProviderProfile need record bodies SEAM-03 does not register yet. They are refused with
+//!   `ERR_FEATURE_DISABLED` (SEAM-20 OD-ERR-11), never accepted silently.
 //! - `resolve` reads the head, then the version, for `Current` and `Null`. `Id(VersionToken)` needs SEAM-02's
 //!   token-to-generation rule and is refused with `ERR_FEATURE_DISABLED`.
 //! - `read_snapshot` (SEAM-03 0.24 §3.7b) opens one read-only TiKV snapshot at the caller's timestamp or one fresh
@@ -2178,6 +2191,10 @@ pub struct TikvAuthority {
     /// S6.28 step 2: whether ObjectHead rows are stored in their object group (metadata layout 4), set from the
     /// recorded layout by [`TikvAuthority::check_metadata_layout`] before anything is served; layout 3 until then.
     heads_grouped: std::sync::atomic::AtomicBool,
+    /// (S3.5 key-on (c)) Test seam, [`TikvAuthority::set_guard_held_pause_for_test`]: awaited inside a transaction
+    /// that carries a `Guard::PolicyGuards`, while it holds its guard locks. Never in a product or bed build.
+    #[cfg(any(test, feature = "test-doubles"))]
+    guard_held_pause: std::sync::Mutex<Option<GuardHeldPause>>,
     /// S4.15 MV-c (SEAM-03 §3.22): seals the values of a namespace that selected `Sealed` and opens `0x02` values on
     /// every read ([`TikvAuthority::with_value_keys`]); `None` when no key provider is wired, which refuses both.
     sealer: Option<std::sync::Arc<crate::value_seal::ValueSealer>>,
@@ -2294,6 +2311,12 @@ pub(crate) fn fence_write_set(
         Err("no membership fence installed")
     }
 }
+
+/// The [`TikvAuthority::set_guard_held_pause_for_test`] test seam: one future per paused transaction.
+#[cfg(any(test, feature = "test-doubles"))]
+pub type GuardHeldPause = std::sync::Arc<
+    dyn Fn() -> core::pin::Pin<Box<dyn core::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
 
 /// How long after TiKV declined a one-phase commit new transactions commit in two phases (D37; XO, 7 November 2026,
 /// on #1154's review L2): the retry of the declined transaction runs in 2PC, so a write set TiKV always declines can
@@ -3325,9 +3348,21 @@ impl TikvAuthority {
             gc: None,
             time_writer: None,
             heads_grouped: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-doubles"))]
+            guard_held_pause: std::sync::Mutex::new(None),
             sealer: None,
             selections: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             member_fence: OnceLock::new(),
+        }
+    }
+
+    /// (S3.5 key-on (c)) Real-TiKV scenarios only: `pause` (or none) is awaited by every transaction of this authority
+    /// that carries a `Guard::PolicyGuards`, inside `apply`, after its lock request and the guard check and before its
+    /// write set is sent and committed: the window in which a separate transaction races the held guard locks.
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn set_guard_held_pause_for_test(&self, pause: Option<GuardHeldPause>) {
+        if let Ok(mut slot) = self.guard_held_pause.lock() {
+            *slot = pause;
         }
     }
 
@@ -3694,6 +3729,9 @@ pub struct TikvTxn<'a> {
     /// S4.6 slice 3: the holder each `Guard::WriterLockHeld` key in `absent` must name (a key here is checked with
     /// `writer_lock_held`, every other one with `writer_lock_admits`).
     held: std::collections::HashMap<Vec<u8>, nv_stx_metadata::records::writer_lock::LockHolder>,
+    /// (key-on M2) The `Guard::PolicyGuards` declared before the lock request: their keys join it after the first key
+    /// and `apply` checks them from the values it locked.
+    policy: crate::lb_adapter::policy_guards::Deferred,
     /// D37: every key this transaction holds locked, with the value its locking read returned (`None`: absent). A
     /// held key cannot change under the transaction, so a later locking read of it, and `apply`'s check of its
     /// revision, are answered from here with no request.
@@ -3844,6 +3882,7 @@ impl MetadataAuthority for TikvAuthority {
             buf: WriteBuffer::new(&opts),
             absent: Vec::new(),
             held: std::collections::HashMap::new(),
+            policy: crate::lb_adapter::policy_guards::Deferred::default(),
             locked: std::collections::HashMap::new(),
             one_pc: &self.one_pc,
             phases: Phases {
@@ -3958,6 +3997,134 @@ fn not_found() -> MdError {
     NvStxError::builder(err::ERR_CONCEALED_NOT_FOUND).build()
 }
 
+/// The keys one `lock_ahead` request locks, in its order: each of `keys` (encoded, in the caller's lock order) not in
+/// `locked`, then its S6 B1 lease row, and after the first key the `Guard::NoWriterLock` keys (`absent`) and then the
+/// `Guard::PolicyGuards` keys (`policy`) declared so far.
+fn ahead_order(
+    keys: Vec<Vec<u8>>,
+    absent: &[Vec<u8>],
+    policy: &[Vec<u8>],
+    locked: &std::collections::HashMap<Vec<u8>, Option<Vec<u8>>>,
+) -> Vec<Vec<u8>> {
+    let mut fresh = Vec::with_capacity(2 * keys.len() + absent.len() + policy.len());
+    for (i, key) in keys.into_iter().enumerate() {
+        // D37 cut 3, S6 B1 (q40 B): a leased key's lease row joins the same request, right after its key, so the
+        // commit that writes the key revokes from a row it already holds (read under this lock, as the commit's
+        // own locking read would) and takes no lock request of its own
+        let row = crate::read_lease::lease_key(&key);
+        // D37 cut 4: the keys `Guard::NoWriterLock` has required absent so far join the same request, right after
+        // the caller's first key (a publication's head stays the primary lock and first in the lock order, and its
+        // outbox head stays last). `apply` still refuses a present one from the value read here (SEAM-03
+        // INV-MD-16), and a guard declared after this call is locked at commit, as before
+        // SEAM-03 OD-MD-06: (key-on M2) and so do the `Guard::PolicyGuards` keys, so they are locked before the
+        // outbox partition head, never after it
+        let guarded: &[Vec<u8>] = if i == 0 { absent } else { &[] };
+        let guarded_policy: &[Vec<u8>] = if i == 0 { policy } else { &[] };
+        for k in core::iter::once(key)
+            .chain(row)
+            .chain(guarded.iter().cloned())
+            .chain(guarded_policy.iter().cloned())
+        {
+            if !locked.contains_key(&k) && !fresh.contains(&k) {
+                fresh.push(k);
+            }
+        }
+    }
+    fresh
+}
+
+/// (S3.5 key-on item 7) The reads of `Guard::PolicyGuards`: the shared guard read ([`crate::lb_adapter::exec_reads`]'s
+/// `read_guard_set`) over this open transaction, every read a locking point read (`get_for_update`), so each guard
+/// record it reads enters the write set (SEAM-03 §3.8; INV-MD-16). Only PolicyStripe `0x05` keys of the transaction's
+/// own namespace (`header` = its namespace header and that family): the NsPolicy stripes, the bucket stripes and the
+/// principal mirror rows. Any other key, and any range read, is `MD_SCOPE_VIOLATION` before the store is asked.
+struct LockedGuardReads<'t, 'a> {
+    txn: &'t mut TikvTxn<'a>,
+    header: Vec<u8>,
+    /// (key-on L1) `apply`'s check of a set declared before the lock request: every key it reads was locked by that
+    /// request, so a key not held is refused ([`held_answer`]) and nothing is ever locked after the outbox head.
+    held_only: bool,
+}
+
+/// (key-on L1) The answer of a [`LockedGuardReads`] point read from the keys this transaction holds: `Some` with the
+/// value its locking read returned for a held key; `None` for a key not held when `held_only` is off (the caller then
+/// locks it, the declare-time path).
+///
+/// # Errors
+/// `ERR_INTERNAL` for a key not held when `held_only` is on: `apply`'s check read a key its lock request did not lock.
+fn held_answer(
+    locked: &std::collections::HashMap<Vec<u8>, Option<Vec<u8>>>,
+    key: &[u8],
+    held_only: bool,
+) -> Result<Option<Option<Vec<u8>>>, MdError> {
+    if let Some(held) = locked.get(key) {
+        return Ok(Some(held.clone()));
+    }
+    if held_only {
+        // SEAM-03 OD-MD-06: never a lock after the outbox head; the guard keys were all in the lock request
+        tracing::error!(
+            code = "ERR_INTERNAL",
+            "cp-019: a PolicyGuards read at apply was not in the lock request; refused, nothing committed"
+        );
+        return Err(NvStxError::builder(err::ERR_INTERNAL).build());
+    }
+    Ok(None)
+}
+
+/// (S3.5 key-on item 7) The namespace `Guard::PolicyGuards` keys are built under, and the key prefix
+/// [`LockedGuardReads`] admits: `scope`'s namespace header and the PolicyStripe `0x05` family byte.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for a scope with no namespace.
+fn policy_guard_scope_of(scope: &MetadataScope) -> Result<(NamespaceScope, Vec<u8>), MdError> {
+    // SEAM-03 INV-MD-02: every guard key is built under this transaction's own namespace, never from the set
+    // (whose keys carry none)
+    let (Some(tenant), Some(namespace)) = (scope.tenant_id(), scope.namespace_id()) else {
+        return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+    };
+    let mut header =
+        nv_stx_metadata::key::ScopeHeader::namespace(tenant.as_bytes(), namespace.as_bytes())
+            .map_err(MdError::from)?
+            .as_bytes()
+            .to_vec();
+    header.push(nv_stx_metadata::authority::FAMILY_POLICY_STRIPE);
+    Ok((NamespaceScope { tenant, namespace }, header))
+}
+
+/// (key-on L2) The one admission of a [`LockedGuardReads`] point read, before the store is asked: a key strictly longer
+/// than `header` (the namespace's PolicyStripe prefix, [`policy_guard_scope_of`]) that starts with it, and that the
+/// purpose's gate admits as a PolicyStripe get.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for any other key: another family, another namespace, the bare prefix.
+fn admit_guard_key(header: &[u8], gate: &ScopeGate, key: &[u8]) -> Result<(), MdError> {
+    // SEAM-03 INV-MD-02: a point read of this namespace's PolicyStripe family only, through the purpose's gate
+    if key.len() <= header.len() || !key.starts_with(header) {
+        return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+    }
+    gate.get::<nv_stx_metadata::records::publication::PolicyStripe>(key)
+}
+
+impl PolicySnapshot for LockedGuardReads<'_, '_> {
+    async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
+        admit_guard_key(&self.header, &self.txn.gate, &key)?;
+        if let Some(held) = held_answer(&self.txn.locked, &key, self.held_only)? {
+            return Ok(held);
+        }
+        self.txn.read_raw(key, true).await
+    }
+
+    async fn scan(
+        &mut self,
+        _start: Vec<u8>,
+        _end: Vec<u8>,
+        _limit: u32,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+        // SEAM-03 INV-MD-02: the guard reads are point reads; no range is ever read under this guard
+        Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build())
+    }
+}
+
 impl TikvTxn<'_> {
     /// (S6.23 M6b-2, the SEAM-05 owner's four conditions): whether this transaction's whole write set is a
     /// withdraw-only batch, decided from the decoded writes alone ([`crate::fence_exemption::withdraw_only`]) in its own
@@ -4031,12 +4198,18 @@ impl TikvTxn<'_> {
         key: Vec<u8>,
         lock: bool,
     ) -> Result<Option<Versioned<R>>, MdError> {
+        let got = self.read_raw(key.clone(), lock).await?;
+        got.map(|bytes| decode::<R>(&self.scope, &key, &bytes))
+            .transpose()
+    }
+
+    /// The stored bytes at `key` (`None`: absent), read locked (`get_for_update`, its key then in the write set) when
+    /// `lock`, else at the start timestamp. A key this transaction already holds is answered from the value its locking
+    /// read returned.
+    async fn read_raw(&mut self, key: Vec<u8>, lock: bool) -> Result<Option<Vec<u8>>, MdError> {
         if lock && let Some(held) = self.locked.get(&key) {
             // D37: held since an earlier locking read or `lock_ahead`, so the stored value is the one read then
-            return held
-                .as_ref()
-                .map(|bytes| decode::<R>(&self.scope, &key, bytes))
-                .transpose();
+            return Ok(held.clone());
         }
         let t = Instant::now();
         let got = if lock {
@@ -4062,39 +4235,34 @@ impl TikvTxn<'_> {
         .map_err(|e| map_client_error(&e, None))?;
         self.phases.note(lock, t);
         if lock {
-            self.locked.insert(key.clone(), got.clone());
+            self.locked.insert(key, got.clone());
         }
-        got.map(|bytes| decode::<R>(&self.scope, &key, &bytes))
-            .transpose()
+        Ok(got)
     }
 
-    /// The keys one `lock_ahead` request locks, in its order: each of `keys` this transaction does not hold yet, then
-    /// its S6 B1 lease row, and after the first key the `Guard::NoWriterLock` keys declared so far.
-    fn ahead_keys(&self, keys: &[&dyn RecordKey]) -> Result<Vec<Vec<u8>>, MdError> {
+    /// (S3.5 key-on item 7) The namespace `Guard::PolicyGuards` keys are built under, and the key prefix
+    /// [`LockedGuardReads`] admits (its PolicyStripe `0x05` family).
+    fn policy_guard_scope(&self) -> Result<(NamespaceScope, Vec<u8>), MdError> {
+        policy_guard_scope_of(&self.scope)
+    }
+
+    /// The keys one `lock_ahead` request locks, in its order ([`ahead_order`]); once a request with a first key is
+    /// built, a `Guard::PolicyGuards` declared later is checked when declared.
+    fn ahead_keys(&mut self, keys: &[&dyn RecordKey]) -> Result<Vec<Vec<u8>>, MdError> {
         // SEAM-03 INV-MD-02: every key is built under this transaction's scope by its typed builder
-        let mut fresh = Vec::with_capacity(2 * keys.len() + self.absent.len());
-        for (i, k) in keys.iter().enumerate() {
-            let key = k.encode(&self.scope)?;
-            // D37 cut 3, S6 B1 (q40 B): a leased key's lease row joins the same request, right after its key, so the
-            // commit that writes the key revokes from a row it already holds (read under this lock, as the commit's
-            // own locking read would) and takes no lock request of its own
-            let row = crate::read_lease::lease_key(&key);
-            // D37 cut 4: the keys `Guard::NoWriterLock` has required absent so far join the same request, right after
-            // the caller's first key (a publication's head stays the primary lock and first in the lock order, and its
-            // outbox head stays last). `apply` still refuses a present one from the value read here (SEAM-03
-            // INV-MD-16), and a guard declared after this call is locked at commit, as before
-            let guarded = if i == 0 {
-                self.absent.clone()
-            } else {
-                Vec::new()
-            };
-            for k in core::iter::once(key).chain(row).chain(guarded) {
-                if !self.locked.contains_key(&k) && !fresh.contains(&k) {
-                    fresh.push(k);
-                }
-            }
+        let encoded = keys
+            .iter()
+            .map(|k| k.encode(&self.scope))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !encoded.is_empty() {
+            self.policy.mark_taken();
         }
-        Ok(fresh)
+        Ok(ahead_order(
+            encoded,
+            &self.absent,
+            self.policy.keys(),
+            &self.locked,
+        ))
     }
 
     /// At most `limit` OutboxEvent `0x70` rows of `[start, end)`, a range the caller built under this transaction's
@@ -4286,10 +4454,12 @@ impl TikvTxn<'_> {
         // SEAM-03 INV-MD-16: the NoWriterLock keys join the same locking read, so the guard costs no round trip
         // S6 B1 (q40 B): every leased key's lease row joins the same locking read, so the revoke costs no round trip and
         // reads the newest committed holders (a lock, never this transaction's start-timestamp view)
+        // (key-on M2) and the keys of a PolicyGuards declared before a lock request that never came are locked here
         for k in muts
             .iter()
             .map(|m| &m.key)
             .chain(self.absent.iter())
+            .chain(self.policy.keys().iter())
             .chain(self.lease_rows.iter())
         {
             if seen.insert(k.as_slice()) {
@@ -4315,6 +4485,7 @@ impl TikvTxn<'_> {
                         && writes_of.get(m.key.as_slice()) == Some(&1)
                         && !self.locked.contains_key(&m.key)
                         && !self.absent.contains(&m.key)
+                        && !self.policy.keys().contains(&m.key)
                         && !self.lease_rows.contains(&m.key)
                 })
                 .map(|m| m.key.clone())
@@ -4354,6 +4525,41 @@ impl TikvTxn<'_> {
             // inserts as before
             let all: Vec<Vec<u8>> = inserts.drain().collect();
             self.lock_batch(all).await?;
+        }
+        // SEAM-14 INV-AUZ-28: (key-on M2) a PolicyGuards declared before the lock request is checked here, before the
+        // commit request, from the values that request (or the batch above) locked: every key the check reads is held,
+        // so `LockedGuardReads` answers from `locked` with no request (`held_only`: a key not held is refused, never
+        // locked after the outbox head; key-on L1). A refusal returns before the commit, effect
+        // none (the caller's abort rolls the locks back), never MD_AMBIGUOUS_COMMIT
+        let pending = self.policy.take_sets();
+        if !pending.is_empty() {
+            let (ns, header) = self.policy_guard_scope()?;
+            for (set, expected_digest) in pending {
+                crate::lb_adapter::policy_guards::check_policy_guards(
+                    &mut LockedGuardReads {
+                        txn: self,
+                        header: header.clone(),
+                        held_only: true,
+                    },
+                    &ns,
+                    &set,
+                    expected_digest,
+                )
+                .await?;
+            }
+            // (S3.5 key-on (c)) the test seam: the guard keys are held and checked, nothing is sent or committed yet
+            #[cfg(any(test, feature = "test-doubles"))]
+            {
+                let pause = self
+                    .owner
+                    .guard_held_pause
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone());
+                if let Some(pause) = pause {
+                    pause().await;
+                }
+            }
         }
         let stored: std::collections::HashMap<&[u8], &[u8]> = keys
             .iter()
@@ -4800,6 +5006,32 @@ impl GuardedTxn for TikvTxn<'_> {
                     )
                     .await?;
                 record_live(entry.as_ref().map(|e| &e.record), live_generation)
+            }
+            Guard::PolicyGuards {
+                set,
+                expected_digest,
+            } => {
+                let (ns, header) = self.policy_guard_scope()?;
+                // SEAM-03 OD-MD-06: (key-on M2) declared before the lock request, the set is refused whole now if it
+                // must be, its keys join that request after the first key (before the outbox head) and `apply` checks it
+                let Some((set, expected_digest)) =
+                    self.policy.declare(&ns, set, expected_digest)?
+                else {
+                    return Ok(());
+                };
+                // SEAM-14 INV-AUZ-28: the decision's guard records are read locked in this transaction, so a revoke
+                // committed before a read refuses and one racing it conflicts
+                crate::lb_adapter::policy_guards::check_policy_guards(
+                    &mut LockedGuardReads {
+                        txn: self,
+                        header,
+                        held_only: false,
+                    },
+                    &ns,
+                    &set,
+                    expected_digest,
+                )
+                .await
             }
             _ => Err(unsupported()),
         }
