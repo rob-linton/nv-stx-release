@@ -108,6 +108,7 @@ fn s413_a_query_is_answered_explicit_absent_without_a_source() {
     let held = crate::capability::at_activation(
         nv_stx_types::id::NodeId::from_bytes([7; 16]).unwrap(),
         nv_stx_config::devmode::NodeMode::Production,
+        &crate::config::tests::valid_config("s413-no-shim"),
     );
     assert!(matches!(*held, Held::Absent { .. }), "{held:?}");
     let l = SccLaunch::new(token(), [0xd1; 32]).with_capability(held);

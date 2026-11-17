@@ -4,6 +4,8 @@
 
 pub(crate) mod accounts;
 pub(crate) mod admin;
+// S4.13 slice 2 (R34 (2)): the admitted native-shim document written at each storage launch
+pub(crate) mod admitted_native;
 // S4.22 S6: GET /v1/system/observability/alerts, the built-in alerts
 pub(crate) mod alerts;
 pub(crate) mod audit_read;
