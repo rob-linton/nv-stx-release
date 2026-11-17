@@ -360,6 +360,30 @@ pub(crate) trait ScrubMint: Send + Sync {
     fn mint(&self, scope: nv_stx_types::scope::NamespaceScope) -> ScrubMinted<'_>;
 }
 
+/// S4.4 task 4 (WP-D3-04; SEAM-16 INV-EXT-64, CT-EXT-68): admits a planner's selection (CP-017's compaction `chosen`,
+/// CP-016's scrub picks) only as positions in the list the host built for it, from its own scoped scan of one
+/// allocation in this pass: each index in range, once, in the planner's order. A planner sees counts and sizes only and
+/// returns indices, so it cannot name another allocation, a locator or a generation; an index out of range or repeated
+/// is dropped here, and what is applied is rechecked row by row under lock at use (`apply_compaction`, the repair's
+/// switch).
+pub(crate) fn admit_selection(chosen: &[usize], len: usize) -> Vec<usize> {
+    let mut seen = std::collections::HashSet::with_capacity(chosen.len());
+    let admitted: Vec<usize> = chosen
+        .iter()
+        .copied()
+        .filter(|&i| i < len && seen.insert(i))
+        .collect();
+    if admitted.len() != chosen.len() {
+        tracing::warn!(
+            chosen = chosen.len(),
+            admitted = admitted.len(),
+            candidates = len,
+            "exec: a planner's selection named positions out of range or more than once; dropped"
+        );
+    }
+    admitted
+}
+
 fn mint() -> Result<CommitId, NvStxError> {
     // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
     ids::mint::<Storage, CommitKind>(&mut OsEntropy::new())
@@ -1187,7 +1211,9 @@ impl Reclaimer {
                 };
                 run.compact_candidates += proposed.len();
                 run.compact_deferred += selection.deferred;
-                for c in selection.chosen.iter().filter_map(|&i| proposed.get(i)) {
+                // S4.4 task 4 (CT-EXT-68): the planner's indices admitted as positions in this list only
+                let admitted = admit_selection(&selection.chosen, proposed.len());
+                for c in admitted.iter().filter_map(|&i| proposed.get(i)) {
                     let scope = MetadataScope::for_maintenance(&ctx, deadline());
                     match apply_compaction(md, store, &scope, &rc, c, &mut mint).await {
                         Ok(n) => run.relocated_records += n,
@@ -1339,6 +1365,32 @@ mod trim_tests;
 
 /// WP-D3-04 (XO ruling of 16 November 2026, "24 h / 32"): object-io sizes the scrub rate for one pass every
 /// `SCRUB_PASS_INTERVAL_S`; that must be this reclaimer's tick, or every sweep misses (or overshoots) its target.
+/// S4.4 task 4 (WP-D3-04, CT-EXT-68 (a); SEAM-16 INV-EXT-64): a planner's selection is admitted only as positions in
+/// the host's own list.
+#[cfg(test)]
+mod admit_selection_tests {
+    use super::admit_selection;
+
+    /// DENY: a hostile or broken planner's indices out of range and repeated are dropped, so no candidate is applied
+    /// twice and nothing outside the list is reached; an empty list admits nothing whatever is named.
+    #[test]
+    fn ct_ext_68_a_out_of_range_and_repeated_picks_are_dropped() {
+        assert_eq!(
+            admit_selection(&[3, 9, 1, 3, usize::MAX, 1, 0], 4),
+            vec![3, 1, 0]
+        );
+        assert_eq!(admit_selection(&[0, 0, 0], 1), vec![0]);
+        assert!(admit_selection(&[0, 1, 2], 0).is_empty());
+    }
+
+    /// ALLOW: a well-formed selection (in range, once each) is admitted unchanged, in the planner's order (best first).
+    #[test]
+    fn ct_ext_68_a_a_well_formed_selection_is_admitted_unchanged() {
+        assert_eq!(admit_selection(&[2, 0, 3], 4), vec![2, 0, 3]);
+        assert!(admit_selection(&[], 4).is_empty());
+    }
+}
+
 #[cfg(test)]
 mod scrub_rate_tests {
     #[test]

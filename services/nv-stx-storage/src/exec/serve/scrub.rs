@@ -111,7 +111,9 @@ impl Scrubber {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .select(now, &keys);
         let mut run = ScrubRun::default();
-        for (store, scope, segment, _) in chosen.iter().filter_map(|&i| listed.get(i)) {
+        // S4.4 task 4 (CT-EXT-68): CP-016's picks admitted as positions in this list only
+        let admitted = super::super::reclaim::admit_selection(&chosen, listed.len());
+        for (store, scope, segment, _) in admitted.iter().filter_map(|&i| listed.get(i)) {
             let v = match store.verify_segment_blocking(scope, segment) {
                 Ok(v) => v,
                 Err(e) => {
