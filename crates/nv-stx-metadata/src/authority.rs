@@ -1507,7 +1507,9 @@ impl MetadataScope {
     /// the authenticated peer's node, kind and index (never the request's own field, unchecked), `commit` its reconcile
     /// identity (self-marked: the idempotency record names it). The store admits under it only what
     /// [`ScopePurpose::LbAdapter`] names ([`crate::scope_gate`]): outbox partition 0 (event insert-if-absent, head get
-    /// and compare-and-set), `producer`'s own `0x0B` rows (get, insert-if-absent) and the NsPolicy stripe 0 get.
+    /// and compare-and-set), `producer`'s own `0x0B` rows (get, insert-if-absent; and (S4.21 task 5) the retention
+    /// bound's guarded point delete of one such meter row read in the same transaction, beside its own insert) and the
+    /// NsPolicy stripe 0 get.
     ///
     /// **Sealed door.** Compiled only with the `mint-lb-meter` feature, which `layers.toml` `[mint]` grants to CP-019
     /// alone (`check-layers`, SEAM-01 INV-WS-40); CP-019 calls it only inside its adapter's meter path, after the §3.16
