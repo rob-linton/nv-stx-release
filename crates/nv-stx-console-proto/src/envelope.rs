@@ -38,7 +38,9 @@ use std::num::NonZeroU64;
 
 use nv_stx_dcbor::DValue;
 use nv_stx_errors::map::rpc::{ErrorStatus, WireReconcile};
-use nv_stx_types::id::{DevSessionId, NodeId, OperationId, PrincipalId, RequestId};
+use nv_stx_types::id::{
+    CaptureId, DevSessionId, InstallationId, NodeId, OperationId, PrincipalId, RequestId,
+};
 use nv_stx_types::{ArtifactDigest, Id128};
 
 use crate::action_groups::ActionGroup;
@@ -76,6 +78,12 @@ const DEV_FAULT_DISARMED_LAST: u64 = 2;
 const DEV_WORKSPACE_RESET_LAST: u64 = 1;
 /// The `dev.workspace.reset|reseed` answer's highest key.
 const DEV_WORKSPACE_RESULT_LAST: u64 = 3;
+/// The `dev.dumps.capture` request body's highest key.
+const DEV_DUMP_CAPTURE_LAST: u64 = 1;
+/// The `dev.dumps.capture` answer's highest key.
+const DEV_DUMP_CAPTURED_LAST: u64 = 4;
+/// The `dev.dumps.list` answer's highest key.
+const DEV_DUMPS_LAST: u64 = 2;
 /// The most entries in each list of a `dev.capabilities.get` answer.
 pub const MAX_DEV_CAPABILITIES: usize = 64;
 
@@ -138,6 +146,13 @@ pub const DEV_FAULTS_DISARM_OP: &str = "dev.faults.disarm";
 pub const DEV_WORKSPACE_RESET_OP: &str = "dev.workspace.reset";
 /// As [`DEV_WORKSPACE_RESET_OP`], and the workspace's synthetic fixtures are reseeded.
 pub const DEV_WORKSPACE_RESEED_OP: &str = "dev.workspace.reseed";
+/// SEAM-17 §3.18.4 (S2.11 slice 2, WP-D1-11): a controlled core dump of one hosted provider process of an
+/// installation the binding created, written on the card by the helper's dump writer while the process keeps running.
+/// A mutation; its body is [`DevDumpCapture`], its 200 body [`DevDumpCaptured`].
+pub const DEV_DUMPS_CAPTURE_OP: &str = "dev.dumps.capture";
+/// SEAM-17 §3.18.4 (S2.11 slice 2, WP-D1-11): the card's controlled dumps, from their capture labels. A read; its 200
+/// body is [`DevDumps`].
+pub const DEV_DUMPS_LIST_OP: &str = "dev.dumps.list";
 
 /// The fixed action group of a §3.13 console-originated named operation, or of a `dev.*` operation a card serves
 /// (group `dev`, nv-stx3's T6c ruling); `None` for any other name.
@@ -151,7 +166,9 @@ pub fn console_op_group(name: &str) -> Option<ActionGroup> {
         | DEV_FAULTS_ARM_OP
         | DEV_FAULTS_DISARM_OP
         | DEV_WORKSPACE_RESET_OP
-        | DEV_WORKSPACE_RESEED_OP => Some(ActionGroup::Dev),
+        | DEV_WORKSPACE_RESEED_OP
+        | DEV_DUMPS_CAPTURE_OP
+        | DEV_DUMPS_LIST_OP => Some(ActionGroup::Dev),
         _ => None,
     }
 }
@@ -2865,5 +2882,271 @@ impl DevWorkspaceResult {
             )?,
             critical_keys: b.critical.clone(),
         })
+    }
+}
+
+// ---- dev.dumps.capture and dev.dumps.list (S2.11 slice 2, WP-D1-11)
+//
+// The capture request: `{1: installation_id bstr(16)}`. Its 200 body: `{1: capture_id bstr(16), 2: size uint,
+// 3: sha256 bstr(32), 4: truncated_bytes uint}`, the core file's size and SHA-256 and the readable bytes the size cap
+// left out. The list's 200 body: `{1: dumps [* dump], 2: omitted uint}`, `dump = {1: capture_id bstr(16),
+// 2: installation_id bstr(16), 3: instance tstr, 4: size uint, 5: truncated_bytes uint, 6: unreadable_segments uint,
+// 7: development_epoch uint}`, at most [`MAX_DEV_DUMPS`] entries strictly ascending by capture ID (one set, one
+// encoding), `omitted` the labels the bound left out. An entry is a nested map under owner ruling R-C1, as every read
+// answer's: an unsigned-integer key above 7 is ignored, key 0 or a key that is not an unsigned integer is refused.
+
+/// The most entries of a `dev.dumps.list` answer.
+pub const MAX_DEV_DUMPS: usize = 64;
+
+/// The `dev.dumps.capture` request body: the installation whose provider process is dumped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevDumpCapture {
+    /// Key 1.
+    pub installation_id: InstallationId,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevDumpCapture {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        encode_body(
+            vec![(u(1), bytes(self.installation_id.as_bytes()))],
+            &self.critical_keys,
+            DEV_DUMP_CAPTURE_LAST,
+        )
+    }
+
+    /// Decode a `dev.dumps.capture` body.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key or an ID that is not a 16-byte installation ID).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevDumpCapture, BodyError> {
+        const IN: &str = "key 1 installation_id is not a 16-byte installation ID";
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_DUMP_CAPTURE_LAST,
+            "the dump capture body is not a map",
+        )?;
+        let installation_id =
+            InstallationId::from_bytes(id16(b.need(1, "key 1 installation_id is missing")?, IN)?)
+                .map_err(|_| BodyError::Rule(IN))?;
+        Ok(DevDumpCapture {
+            installation_id,
+            critical_keys: b.critical.clone(),
+        })
+    }
+}
+
+/// The `dev.dumps.capture` 200 body: the capture the card wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevDumpCaptured {
+    /// Key 1.
+    pub capture_id: CaptureId,
+    /// Key 2: the core file's size in bytes.
+    pub size: u64,
+    /// Key 3: the core file's SHA-256.
+    pub sha256: [u8; 32],
+    /// Key 4: readable bytes the size cap left out.
+    pub truncated_bytes: u64,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevDumpCaptured {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        encode_body(
+            vec![
+                (u(1), bytes(self.capture_id.as_bytes())),
+                (u(2), u(self.size)),
+                (u(3), bytes(&self.sha256)),
+                (u(4), u(self.truncated_bytes)),
+            ],
+            &self.critical_keys,
+            DEV_DUMP_CAPTURED_LAST,
+        )
+    }
+
+    /// Decode a `dev.dumps.capture` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a wrong type, an ID or digest of the wrong size).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevDumpCaptured, BodyError> {
+        const CP: &str = "key 1 capture_id is not a 16-byte capture ID";
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_DUMP_CAPTURED_LAST,
+            "the dump capture answer is not a map",
+        )?;
+        Ok(DevDumpCaptured {
+            capture_id: CaptureId::from_bytes(id16(b.need(1, "key 1 capture_id is missing")?, CP)?)
+                .map_err(|_| BodyError::Rule(CP))?,
+            size: uint(
+                b.need(2, "key 2 size is missing")?,
+                "key 2 size is not a uint",
+            )?,
+            sha256: fixed::<32>(
+                b.need(3, "key 3 sha256 is missing")?,
+                "key 3 sha256 is not 32 bytes",
+            )?,
+            truncated_bytes: uint(
+                b.need(4, "key 4 truncated_bytes is missing")?,
+                "key 4 truncated_bytes is not a uint",
+            )?,
+            critical_keys: b.critical.clone(),
+        })
+    }
+}
+
+/// One capture of a `dev.dumps.list` answer, from its capture label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevDump {
+    /// Key 1.
+    pub capture_id: CaptureId,
+    /// Key 2: the installation whose provider process was dumped.
+    pub installation_id: InstallationId,
+    /// Key 3: its provider instance, [`valid_instance`].
+    pub instance: String,
+    /// Key 4: the core file's size in bytes (0 when the core file is gone).
+    pub size: u64,
+    /// Key 5: readable bytes the size cap left out.
+    pub truncated_bytes: u64,
+    /// Key 6: mappings whose read failed or came back short (each left empty in the core).
+    pub unreadable_segments: u64,
+    /// Key 7: the development epoch the capture was taken in.
+    pub development_epoch: NonZeroU64,
+}
+
+/// The `dev.dumps.list` 200 body.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DevDumps {
+    /// Key 1, strictly ascending by capture ID.
+    pub dumps: Vec<DevDump>,
+    /// Key 2: labels the [`MAX_DEV_DUMPS`] bound left out.
+    pub omitted: u64,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevDumps {
+    fn check(&self) -> Res<()> {
+        if self.dumps.len() > MAX_DEV_DUMPS {
+            return Err(BodyError::Rule("key 1 dumps has too many entries"));
+        }
+        if !self
+            .dumps
+            .windows(2)
+            .all(|w| matches!(w, [a, b] if a.capture_id.as_bytes() < b.capture_id.as_bytes()))
+        {
+            return Err(BodyError::Rule(
+                "key 1 dumps is not strictly ascending by capture_id",
+            ));
+        }
+        if !self.dumps.iter().all(|d| valid_instance(&d.instance)) {
+            return Err(BodyError::Rule(
+                "a dump instance is not 1-64 bytes of [a-z0-9._-]",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for too many entries, entries out of order or repeated, or a bad instance; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        self.check()?;
+        let entry = |d: &DevDump| {
+            DValue::Map(vec![
+                (u(1), bytes(d.capture_id.as_bytes())),
+                (u(2), bytes(d.installation_id.as_bytes())),
+                (u(3), DValue::Text(d.instance.clone())),
+                (u(4), u(d.size)),
+                (u(5), u(d.truncated_bytes)),
+                (u(6), u(d.unreadable_segments)),
+                (u(7), u(d.development_epoch.get())),
+            ])
+        };
+        encode_body(
+            vec![
+                (u(1), DValue::Array(self.dumps.iter().map(entry).collect())),
+                (u(2), u(self.omitted)),
+            ],
+            &self.critical_keys,
+            DEV_DUMPS_LAST,
+        )
+    }
+
+    /// Decode a `dev.dumps.list` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `UnknownKey` (key 0 or a key that is not an unsigned integer in an entry),
+    /// `Rule` (a missing key, a wrong type, an ID of the wrong size, a list breaking the encode rules).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevDumps, BodyError> {
+        const CP: &str = "a dump capture_id is not a 16-byte capture ID";
+        const IN: &str = "a dump installation_id is not a 16-byte installation ID";
+        let v = decode_value(bytes_in)?;
+        let b = body(&v, DEV_DUMPS_LAST, "the dumps answer is not a map")?;
+        let dumps = array(
+            b.need(1, "key 1 dumps is missing")?,
+            "key 1 dumps is not an array",
+        )?
+        .iter()
+        .map(|d| {
+            let e = nested_map(d, "a dump is not a map")?;
+            Ok(DevDump {
+                capture_id: CaptureId::from_bytes(id16(
+                    need(e, 1, "a dump has no capture_id")?,
+                    CP,
+                )?)
+                .map_err(|_| BodyError::Rule(CP))?,
+                installation_id: InstallationId::from_bytes(id16(
+                    need(e, 2, "a dump has no installation_id")?,
+                    IN,
+                )?)
+                .map_err(|_| BodyError::Rule(IN))?,
+                instance: text(
+                    need(e, 3, "a dump has no instance")?,
+                    "a dump instance is not text",
+                )?
+                .to_owned(),
+                size: uint(
+                    need(e, 4, "a dump has no size")?,
+                    "a dump size is not a uint",
+                )?,
+                truncated_bytes: uint(
+                    need(e, 5, "a dump has no truncated_bytes")?,
+                    "a dump truncated_bytes is not a uint",
+                )?,
+                unreadable_segments: uint(
+                    need(e, 6, "a dump has no unreadable_segments")?,
+                    "a dump unreadable_segments is not a uint",
+                )?,
+                development_epoch: nonzero(
+                    need(e, 7, "a dump has no development_epoch")?,
+                    "a dump development_epoch is not a uint >= 1",
+                )?,
+            })
+        })
+        .collect::<Res<Vec<_>>>()?;
+        let r = DevDumps {
+            dumps,
+            omitted: uint(
+                b.need(2, "key 2 omitted is missing")?,
+                "key 2 omitted is not a uint",
+            )?,
+            critical_keys: b.critical.clone(),
+        };
+        r.check()?;
+        Ok(r)
     }
 }

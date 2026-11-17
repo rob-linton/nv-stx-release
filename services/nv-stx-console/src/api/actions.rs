@@ -245,6 +245,15 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
         DEV_SESSION,
         true,
     ),
+    // S2.11 slice 2: the card's dump list is a read like the two above (capture labels, never core bytes); a capture
+    // writes a core file on the card, so it is not
+    row("GET", "/dev/v1/sessions/*/cards/*/dumps", DEV_SESSION, true),
+    row(
+        "POST",
+        "/dev/v1/sessions/*/cards/*/dumps",
+        DEV_SESSION,
+        false,
+    ),
     row("GET", "/dev/v1/sessions/*/readiness", DEV_SESSION, true),
     row("POST", "/dev/v1/sessions/*/os-actions", DEV_SESSION, false),
     row("GET", "/dev/v1/sessions/*/builds", DEV_SESSION, true),
@@ -516,6 +525,18 @@ mod tests {
             DEV_SESSION,
             true,
         ),
+        (
+            "GET",
+            "/dev/v1/sessions/ds_x/cards/nd_x/dumps",
+            DEV_SESSION,
+            true,
+        ),
+        (
+            "POST",
+            "/dev/v1/sessions/ds_x/cards/nd_x/dumps",
+            DEV_SESSION,
+            false,
+        ),
         ("GET", "/dev/v1/sessions/ds_x/builds", DEV_SESSION, true),
         ("POST", "/dev/v1/sessions/ds_x/builds", DEV_SESSION, false),
         ("GET", "/dev/v1/sessions/ds_x/builds/1", DEV_SESSION, false),
@@ -680,6 +701,9 @@ mod tests {
             ("POST", "/dev/v1/sessions/ds_x/cards/nd_x/state"),
             ("POST", "/dev/v1/sessions/ds_x/cards/nd_x/processes"),
             ("GET", "/dev/v1/sessions/ds_x/cards//processes"),
+            ("DELETE", "/dev/v1/sessions/ds_x/cards/nd_x/dumps"),
+            ("GET", "/dev/v1/sessions/ds_x/cards//dumps"),
+            ("POST", "/dev/v1/sessions/ds_x/cards//dumps"),
             ("GET", "/dev/v1/sessions/ds_x/cards//capabilities"),
         ] {
             let need = required(method, target);
