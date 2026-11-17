@@ -2305,6 +2305,7 @@ dependencies = [
  "nv-stx-admission",
  "nv-stx-auth",
  "nv-stx-backup",
+ "nv-stx-billing",
  "nv-stx-errors",
  "nv-stx-format",
  "nv-stx-identity",
