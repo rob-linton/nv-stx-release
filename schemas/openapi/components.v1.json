@@ -2674,6 +2674,27 @@
           }
         }
       },
+      "BackupPolicyView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One backup policy's public fields (S4.18 B5, API-B21; SEAM-24 §3.5 BackupPolicy, §3.9 DestinationProfile): its ID, the Destination row it names (dest_id, 32 lowercase hex digits), its one repository and the destination's public profile. Never a credential, SecretRef, account, endpoint secret, egress grant or key",
+        "required": ["policy_id", "dest_id", "repository_id", "destination"],
+        "properties": {
+          "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" },
+          "dest_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+          "repository_id": { "type": "string", "pattern": "^br_[0-9a-hjkmnp-tv-z]{26}$" },
+          "destination": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "bucket", "prefix"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["development_loopback"] },
+              "bucket": { "type": "string", "minLength": 3, "maxLength": 63 },
+              "prefix": { "type": "string", "maxLength": 512, "pattern": "^([A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*)?$" }
+            }
+          }
+        }
+      },
       "RacksSessionCreate": {
         "type": "object",
         "additionalProperties": false,

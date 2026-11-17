@@ -1107,9 +1107,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // S4.21's racks snapshot and its SSE twin (RackTelemetry), S4.18's backup-policies create (B4) and interim verify
     // (B3a, ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), S5.8 slice 1's
     // ingress-group view and frontend-config (ProductAdmin) and S4.2's three CP-019 broker rows (Metadata, XO ruling A,
-    // 17 November 2026; their served answers: cluster::broker). By name, one "METHOD path" per line in byte order, as
-    // SERVED above.
+    // 17 November 2026; their served answers: cluster::broker) and S4.18 B5's backup-policy get (Backup, CP-005). By name,
+    // one "METHOD path" per line in byte order, as SERVED above.
     const DISPATCHED: &[&str] = &[
+        "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id}",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts",
         "GET /v1/namespaces/{namespace_id}/limits",

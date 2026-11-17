@@ -640,11 +640,13 @@
         "Only destination kind development_loopback, and only when storage's own development gate is on.",
         "The feature stays planned (a ProductDispatch row never makes its feature implemented;",
         "the served document omits it) until CP-005's create handler and a bed run land.",
-        "Planned: list, get, update, delete, pause, resume, status;",
+        "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id} (namespaces.backup_policies.get, S4.18 B5): CP-005 forwards storage's owner-checked metadata.backup_policy.get and answers the public fields only.",
+        "Planned: list, update, delete, pause, resume, status;",
         "backups and restores."
       ],
       "operations": [
         "namespaces.backup_policies.create",
+        "namespaces.backup_policies.get",
         "namespaces.backup_policies.verify"
       ],
       "requirement_refs": [
@@ -656,12 +658,15 @@
       "stage": "M1",
       "state": "planned",
       "tests": [
+        "allow_the_owner_gets_exactly_the_public_fields",
         "s418_b3a_repository_get_relays_only_the_open_verifys_own_target",
         "s418_b3a_the_verify_dispatch_is_non_mutating_and_carries_the_policy",
         "s418_b4_a_create_row_needs_no_if_match_but_still_a_key",
         "s418_b4_only_cp005_names_the_backup_policy_create",
         "s418_b4_the_rows_role_picks_the_provider_and_the_relay_origin",
+        "s418_b5_the_policy_get_is_relayed_inside_verify_or_get_only",
         "the_backup_policy_create_row_is_a_cluster_backup_dispatch",
+        "the_backup_policy_get_row_is_a_cluster_backup_read",
         "the_backup_policy_verify_row_is_a_non_mutating_cluster_backup_dispatch"
       ],
       "title": "backup and coherent recovery checkpoints"
