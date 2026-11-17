@@ -7,9 +7,11 @@
 //! `PublicationSink`, rechecking the grant, authority, locks, retention, quota and the job fence (INV-EXT-26/33). The
 //! output key is under `.nvstx-derived/`, so the committed feed never dispatches the output itself (no self-trigger).
 //!
-//! The summary is RFC 8785 canonical JSON. Slice 1 summarises what the event carries: bucket, key, length, content
-//! type and the CP-007 `schema-version` user metadata when present. The source bytes' SHA-256, the version kind and
-//! ordinal, and the top-level JSON keys need `source.read` and the version reference on the storage feed: later slices.
+//! The summary is RFC 8785 canonical JSON. It summarises what the event carries: bucket, key, length, content type,
+//! the CP-007 `schema-version` user metadata when present, and the committed version's kind and ordinal
+//! ([`CommittedEvent::version`]). Each version gets its own output key (`<key>/v<seq>.summary.json`, slice 2), so an
+//! overwrite never replaces an older version's summary and two versions delivered out of order never collide. The
+//! source bytes' SHA-256 and the top-level JSON keys need `source.read`: a later slice.
 #![forbid(unsafe_code)]
 
 use nv_stx_plugin_sdk::digest::{Sha256, sha256};
@@ -19,12 +21,12 @@ use nv_stx_plugin_sdk::prelude::*;
 const GENERATED_PREFIX: &str = ".nvstx-derived/";
 /// This package's directory under the generated prefix.
 const OUTPUT_DIR: &str = "cp-008/";
-/// The output key's suffix after the source key.
+/// The output key's suffix after the version ordinal.
 const OUTPUT_SUFFIX: &str = ".summary.json";
 /// The output's content type.
 const CONTENT_TYPE: &str = "application/json";
-/// The summary format, written into every summary so a reader can tell formats apart.
-const FORMAT: &str = "cp-008.summary.v1";
+/// The summary format, written into every summary so a reader can tell formats apart (v2 adds the version members).
+const FORMAT: &str = "cp-008.summary.v2";
 /// The CP-007 user metadata key whose value the summary records when present.
 const SCHEMA_VERSION_KEY: &str = "schema-version";
 
@@ -40,8 +42,13 @@ fn derive_on_commit(ev: &CommittedEvent) -> Result<(), Reason> {
     let Some(grant) = ev.output_grant() else {
         return Err(Reason::new("the job names no destination grant"));
     };
-    let body = summary(ev);
-    let key = output_key(ev.key());
+    let Some((seq, kind)) = ev.version() else {
+        return Err(Reason::new(
+            "the event names no committed version: no per-version output key",
+        ));
+    };
+    let body = summary(ev, seq, kind);
+    let key = output_key(ev.key(), seq);
     let mut idem = Sha256::new();
     idem.update(FORMAT.as_bytes());
     idem.update(&[0]);
@@ -65,16 +72,15 @@ fn refused(e: HostError) -> Reason {
     Reason::new(&format!("output refused: {}", e.code()))
 }
 
-/// The output key of the source `key`: `.nvstx-derived/cp-008/<key>.summary.json`.
-fn output_key(key: &str) -> Vec<u8> {
-    [GENERATED_PREFIX, OUTPUT_DIR, key, OUTPUT_SUFFIX]
-        .concat()
-        .into_bytes()
+/// The output key of version `seq` of the source `key`: `.nvstx-derived/cp-008/<key>/v<seq>.summary.json`.
+fn output_key(key: &str, seq: u64) -> Vec<u8> {
+    format!("{GENERATED_PREFIX}{OUTPUT_DIR}{key}/v{seq}{OUTPUT_SUFFIX}").into_bytes()
 }
 
-/// The summary of `ev` as RFC 8785 canonical JSON: members sorted by key (all ASCII here, so byte order is the UTF-16
-/// order JCS asks for), strings escaped as JCS does, the length an integer (exact as an IEEE double up to 2^53).
-fn summary(ev: &CommittedEvent) -> String {
+/// The summary of version `seq` (kind `kind`) of `ev` as RFC 8785 canonical JSON: members sorted by key (all ASCII
+/// here, so byte order is the UTF-16 order JCS asks for), strings escaped as JCS does, the length and ordinal integers
+/// (exact as an IEEE double up to 2^53).
+fn summary(ev: &CommittedEvent, seq: u64, kind: VersionKind) -> String {
     let mut out = String::with_capacity(256);
     out.push('{');
     out.push_str("\"bucket\":");
@@ -91,6 +97,10 @@ fn summary(ev: &CommittedEvent) -> String {
     }
     out.push_str(",\"size\":");
     out.push_str(&ev.size().to_string());
+    out.push_str(",\"version_kind\":");
+    push_string(&mut out, kind.as_str());
+    out.push_str(",\"version_seq\":");
+    out.push_str(&seq.to_string());
     out.push('}');
     out
 }
@@ -131,18 +141,19 @@ mod author_unit_tests {
         CommittedEvent::new("b1", key, size, md, content_type)
     }
 
-    /// The golden expected output (`tests/golden/summary-v1.json`, no trailing newline): the summary of a 4096-byte
-    /// `application/json` object `data/2026/report.json` of bucket `b1` with CP-007 `schema-version` `3`.
+    /// The golden expected output (`tests/golden/summary-v2.json`, no trailing newline): the summary of version 7
+    /// (versioned) of a 4096-byte `application/json` object `data/2026/report.json` of bucket `b1` with CP-007
+    /// `schema-version` `3`.
     #[test]
     fn unit_summary_matches_the_golden_output() {
-        let golden = include_str!("../tests/golden/summary-v1.json");
+        let golden = include_str!("../tests/golden/summary-v2.json");
         let e = ev(
             "data/2026/report.json",
             4096,
             &[("schema-version", "3"), ("owner", "team-a")],
             "application/json",
         );
-        assert_eq!(summary(&e), golden);
+        assert_eq!(summary(&e, 7, VersionKind::Versioned), golden);
     }
 
     /// Without `schema-version` the member is absent (never `null`), and the members stay sorted.
@@ -150,8 +161,8 @@ mod author_unit_tests {
     fn unit_summary_without_a_schema_version() {
         let e = ev("k", 0, &[], "");
         assert_eq!(
-            summary(&e),
-            r#"{"bucket":"b1","content_type":"","format":"cp-008.summary.v1","key":"k","size":0}"#
+            summary(&e, 1, VersionKind::Null),
+            r#"{"bucket":"b1","content_type":"","format":"cp-008.summary.v2","key":"k","size":0,"version_kind":"null","version_seq":1}"#
         );
     }
 
@@ -164,12 +175,14 @@ mod author_unit_tests {
         assert_eq!(s, "\"a\\\"b\\\\c\\b\\t\\n\\f\\r\\u0001\\u001f\u{7f}é✓\"");
     }
 
+    /// One key per version: two versions of one source key never share an output key.
     #[test]
-    fn unit_output_key_is_under_the_generated_prefix() {
+    fn unit_output_key_is_per_version_under_the_generated_prefix() {
         assert_eq!(
-            output_key("data/x.csv"),
-            b".nvstx-derived/cp-008/data/x.csv.summary.json".to_vec()
+            output_key("data/x.csv", 3),
+            b".nvstx-derived/cp-008/data/x.csv/v3.summary.json".to_vec()
         );
+        assert_ne!(output_key("data/x.csv", 3), output_key("data/x.csv", 4));
     }
 
     /// DENY half: an event that is not a job writes nothing and is an author error (retried, then dead-lettered),

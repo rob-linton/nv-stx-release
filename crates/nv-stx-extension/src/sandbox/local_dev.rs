@@ -752,6 +752,8 @@ fn serve_committed(
         source_handle: Vec::new(),
         job_handle: Vec::new(),
         output_grant: Vec::new(),
+        version_seq: 0,
+        version_kind: 0,
     };
     match worker.notify(hook, input, SERVE_INVOKE_DEADLINE) {
         Ok(()) => Ok(dev_gate::encode_committed_reply(Ok(()))),

@@ -33,7 +33,9 @@ pub mod options;
 pub mod prepublish;
 pub mod validate;
 
-pub use context::{CandidateContext, CommittedEvent, MetadataContext, PartContext, WindowContext};
+pub use context::{
+    CandidateContext, CommittedEvent, MetadataContext, PartContext, VersionKind, WindowContext,
+};
 pub use host::{
     BindingKey, HostError, JobHandle, Level, OutputHandle, PermittedMetadata, ReadChunk,
     SourceHandle,
@@ -210,7 +212,7 @@ pub mod prelude {
         BindingKey, CandidateContext, Choice, CommittedEvent, Finding, HookEntry, HostError,
         JobHandle, Level, MetadataContext, OptionsPage, OptionsQuery, OutputHandle, PartContext,
         PermittedMetadata, PrePublish, ReadChunk, SourceHandle, ValidateQuery, ValidateVerdict,
-        WindowContext,
+        VersionKind, WindowContext,
     };
     pub use crate::{Config, callback, config, hook};
 }

@@ -91,6 +91,8 @@ fn committed(bucket: &str, key: &str, size: u64) -> bp::CommittedInput {
         source_handle: Vec::new(),
         job_handle: Vec::new(),
         output_grant: Vec::new(),
+        version_seq: 0,
+        version_kind: 0,
     }
 }
 fn frame(t: FrameType, stream: u64, body: &[u8]) -> Vec<u8> {

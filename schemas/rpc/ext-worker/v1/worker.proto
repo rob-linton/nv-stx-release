@@ -103,6 +103,9 @@ message CommittedInput {
   bytes job_handle = 7;     // S3.4: this delivery's Job handle (HandleRef kind 3), or empty: not a job (see HeartbeatArgs)
   bytes output_grant = 8;   // S3.9: the 16-byte DestinationGrantId this job's begin_output must name (the host names
                             // it, the worker never picks it), or empty: no Job handle, or a lease with no output grant
+  uint64 version_seq = 9;   // S3.9 slice 2: the source version's place in its key's version order (SEAM-03
+                            // ObjectVersion.version_seq, >= 1), or 0: unknown
+  uint32 version_kind = 10; // S3.9 slice 2: the source version's PublicVersionKind (1 null, 2 versioned), or 0: unknown
 }
 
 // What an `object.pre-publish` gate sees of the exact candidate (WP-D2-02 slice 1, SEAM-16 §3.9 0x0006, W5 before
