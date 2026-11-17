@@ -122,6 +122,76 @@ fn the_header_checks_are_shared_with_exec() {
 }
 
 #[test]
+fn s623_m5a_the_membership_read_is_unscoped_bounded_and_may_answer_empty() {
+    let read = |key: Vec<u8>| {
+        let mut e = envelope(
+            method::READ_CLUSTER_MEMBERSHIP,
+            Req::ReadClusterMembership(key),
+        );
+        e.scope = None;
+        e
+    };
+    // PRESERVE: no scope, a key within its bound
+    assert!(matches!(
+        validate_meta_envelope(&read(vec![0x22; MAX_READ_CLUSTER_MEMBERSHIP]), negotiated()),
+        Ok(MetaRequest::ReadClusterMembership(b)) if b.len() == MAX_READ_CLUSTER_MEMBERSHIP
+    ));
+    // DENY: a scope (an infrastructure read binds no namespace), an empty or oversized key, another method's body,
+    // and every other header rule as on a scoped call
+    type M = fn(&mut proto::Envelope);
+    #[rustfmt::skip]
+    let deny: &[(&str, M, &str)] = &[
+        ("a scope", |e| e.scope = envelope(1, Req::ResolveRead(vec![1])).scope, "Unexpected"),
+        ("empty key", |e| e.body = Some(Req::ReadClusterMembership(vec![])), "Length"),
+        ("key over", |e| e.body = Some(Req::ReadClusterMembership(vec![1; MAX_READ_CLUSTER_MEMBERSHIP + 1])), "Length"),
+        ("foreign body", |e| e.body = Some(Req::ListBuckets(vec![1; 8])), "BodyMismatch"),
+        ("budget 0", |e| e.budget_ms = 0, "Zero"),
+        ("ext", |e| e.ext = vec![1], "Unexpected"),
+    ];
+    for (what, m, name) in deny {
+        let mut e = read(vec![0x22; 4]);
+        m(&mut e);
+        assert_eq!(
+            validate_meta_envelope(&e, negotiated()).map_err(ExecError::name),
+            Err(*name),
+            "{what}"
+        );
+    }
+    // the answer: empty (no record) and at its bound pass, one byte over and a foreign member are refused
+    let answer = |b: Resp| ResponseEnvelope {
+        status: RpcStatus::Ok.to_wire(),
+        error: None,
+        required: None,
+        body: Some(b),
+    };
+    let m = method::READ_CLUSTER_MEMBERSHIP;
+    let mut r = answer(Resp::ClusterMembership(vec![]));
+    assert_eq!(take_response_body(&mut r, m).map(|b| b.len()), Ok(0));
+    let mut r = answer(Resp::ClusterMembership(vec![
+        1;
+        MAX_CLUSTER_MEMBERSHIP_ANSWER
+    ]));
+    assert_eq!(
+        take_response_body(&mut r, m).map(|b| b.len()),
+        Ok(MAX_CLUSTER_MEMBERSHIP_ANSWER)
+    );
+    let mut r = answer(Resp::ClusterMembership(vec![
+        1;
+        MAX_CLUSTER_MEMBERSHIP_ANSWER
+            + 1
+    ]));
+    assert_eq!(
+        take_response_body(&mut r, m).map_err(ExecError::name),
+        Err("Length")
+    );
+    let mut r = answer(Resp::LbReadPlan(vec![1; 8]));
+    assert_eq!(
+        take_response_body(&mut r, m).map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+}
+
+#[test]
 fn a_credential_answer_is_never_printed_and_is_handed_over_wiped() {
     // SEAM-08 INV-RPC-19: the scoped signing key in a CredentialAnswer never reaches a log line
     let key_bytes = vec![0x5Au8; 64];

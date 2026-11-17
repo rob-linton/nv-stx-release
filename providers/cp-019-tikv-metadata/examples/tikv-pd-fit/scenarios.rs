@@ -73,6 +73,10 @@
 //! - S42 (S6.23 J1; bed + test-doubles builds): a window listing committed inside a DeleteBucket transaction (after its
 //!   start, before its reads) makes it refuse or conflict, never commit `Deleting`; drained, it commits; a listing of
 //!   the `Deleting` bucket is refused.
+//! - S44 (S6.23 M6b-1; bed builds): two members race `release_member` of one victim over the same observation:
+//!   exactly one releases, and its PROVISIONAL `top.membership.changed` record is the one infrastructure AuditEvent
+//!   `0x12` the race wrote, at the head's `next_seq` with the head moved by one; the loser (`Changed` or `MD_CONFLICT`)
+//!   writes none.
 //! - S24 (SEAM-03 §3.14, the MVCC GC coordination; test-doubles builds; last, because its GC call cleans up locks
 //!   keyspace-wide): an in-flight leased transaction holds the safe point back and its lock survives the GC call
 //!   (DENY); an idle deployment advances to `ts(now - min_mvcc_history)` (ALLOW); a read pinned below the safe point
@@ -3522,6 +3526,33 @@ pub(crate) async fn run(
         "s42_listing_vs_delete_bucket",
         Box::pin(s42_listing_vs_delete_bucket(auth, raw)).await,
     ));
+    // S43 (S6.23 J1a, #2522 review M1): a listing started after DeleteBucket's bucket lock and window scan never commits
+    #[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+    out.push((
+        "s43_listing_after_delete_bucket_lock",
+        Box::pin(s43_listing_after_delete_bucket_lock(auth, raw)).await,
+    ));
+    // S44 (S6.23 M6b-1): two observers race one release; exactly one PROVISIONAL record commits with it
+    #[cfg(feature = "bed-config-source")]
+    out.push((
+        "s44_release_audit_race",
+        Box::pin(s44_release_audit_race(auth, raw)).await,
+    ));
+    // S45 (S6.23 M9-1): the product member methods and the membership fence, in every build (no feature gate)
+    out.push((
+        "s45_member_methods_product",
+        Box::pin(s45_member_methods_product(auth, raw)).await,
+    ));
+    // S46 (S6.23 M9-2): the cluster administrator's declare and read of the membership record, in every build
+    out.push((
+        "s46_declare_cluster_member",
+        Box::pin(s46_declare_cluster_member(auth, raw)).await,
+    ));
+    // S47 (S6.23 M9-2b): drain, the node's own Drained CAS and remove, with their races, in every build
+    out.push((
+        "s47_drain_remove_cluster_member",
+        Box::pin(s47_drain_remove_cluster_member(auth, raw)).await,
+    ));
     // S30 last: it removes and rewrites the DeploymentDescriptor, restoring the served layout before it returns
     out.push((
         "s30_metadata_layout_refusals",
@@ -4445,6 +4476,1449 @@ async fn s42_listing_vs_delete_bucket(
     result
 }
 
+/// How long S43's hook holds DeleteBucket's commit back while the racing listing runs (well under a lock TTL, so no
+/// reader resolves the DeleteBucket's pessimistic lock as dead).
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+const S43_HOLD: Duration = Duration::from_millis(300);
+
+/// One raw read outside the authority, at a fresh timestamp (rolled back).
+async fn raw_get(raw: &TransactionClient, k: Vec<u8>) -> Result<Option<Vec<u8>>, String> {
+    let opts = TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn);
+    let mut t = raw
+        .begin_with_options(opts)
+        .await
+        .map_err(|e| format!("raw begin: {e}"))?;
+    let v = t.get(k).await.map_err(|e| format!("raw get: {e}"));
+    let _ = t.rollback().await;
+    v
+}
+
+/// S44 (S6.23 M6b-1, the XO's ruling q135): members X and Z race the release of Y (`release_member`, both over
+/// the same record revision and the same observation, run concurrently on this task). Exactly one answers `Released`;
+/// the other answers `Changed` (its locked read saw the winner's record) or `MD_CONFLICT`. The infrastructure stream
+/// then holds exactly one new AuditEvent `0x12`, at the head's `next_seq` before the race, naming the winner as
+/// `released_by` and Y as `member` (PROVISIONAL, the record's new epoch), the head moved by exactly one, and no row at
+/// the next seq: the loser wrote no record. The planted record, the event and the head are removed afterwards.
+#[cfg(feature = "bed-config-source")]
+async fn s44_release_audit_race(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, ReleaseOutcome};
+    use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
+    use nv_stx_metadata::records::cluster_membership::{
+        ClusterMembership, Member, MemberState, cluster_membership_key, encode_cluster_membership,
+    };
+    use nv_stx_metadata::records::infra_audit::{
+        decode_infra_audit_event, decode_infra_audit_head, infra_audit_event_key,
+        infra_audit_head_key,
+    };
+    use nv_stx_telemetry::audit::proto::{TopMembershipStatus, audit_details::Details};
+    use nv_stx_types::id::{AuditEventId, NodeId};
+    let (x, y, z) = ([0x58u8; 16], [0x59u8; 16], [0x5Au8; 16]);
+    let joining = |n: [u8; 16], g: u64| Member {
+        node: n.to_vec(),
+        state: MemberState::Joining as i32,
+        instance_generation: g,
+        protocol: 1,
+        fenced_at_generation: 0,
+    };
+    let rkey = cluster_membership_key().map_err(|e| format!("record key: {e:?}"))?;
+    let hkey = infra_audit_head_key(0).map_err(|e| format!("head key: {e:?}"))?;
+    if raw_get(raw, rkey.clone()).await?.is_some() {
+        return Err(
+            "a ClusterMembership record exists before S44: refusing to plant over it".into(),
+        );
+    }
+    let rec = ClusterMembership {
+        cluster_epoch: 3,
+        protocol_floor: 1,
+        created_on_empty: true,
+        members: vec![joining(x, 1), joining(y, 4), joining(z, 1)],
+    };
+    let rval =
+        encode_cluster_membership(&rkey, &rec, 7).map_err(|e| format!("record value: {e:?}"))?;
+    raw_write(raw, rkey.clone(), Some(rval)).await?;
+    let result = async {
+        let before = match raw_get(raw, hkey.clone()).await? {
+            None => 1,
+            Some(v) => {
+                decode_infra_audit_head(&hkey, &v)
+                    .map_err(|e| format!("head before: {e:?}"))?
+                    .0
+                    .next_seq
+            }
+        };
+        let node = |b: [u8; 16]| ids(NodeId::from_bytes(b), "node");
+        let (xn, yn, zn) = (node(x)?, node(y)?, node(z)?);
+        let seen = MemberActivity {
+            lease: None,
+            windows: Vec::new(),
+        };
+        let mint = |b: u8| -> Result<ReleaseAuditIds, String> {
+            Ok(ReleaseAuditIds {
+                event_id: ids(AuditEventId::from_bytes([b; 16]), "event id")?,
+                occurred_ns: 1_793_000_000_000_000_000,
+            })
+        };
+        let (ix, iz) = (mint(0xE1)?, mint(0xE2)?);
+        let got = join_all(vec![
+            auth.release_member(xn, yn, 7, &seen, &[], &ix),
+            auth.release_member(zn, yn, 7, &seen, &[], &iz),
+        ])
+        .await;
+        let released: Vec<usize> = got
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| matches!(r, Ok(ReleaseOutcome::Released { .. })))
+            .map(|(i, _)| i)
+            .collect();
+        let [winner] = released.as_slice() else {
+            return Err(format!("exactly one release must commit: {got:?}"));
+        };
+        let loser_ok = got.iter().enumerate().all(|(i, r)| {
+            i == *winner
+                || matches!(r, Ok(ReleaseOutcome::Changed))
+                || matches!(r, Err(e) if e.code() == md::MD_CONFLICT)
+        });
+        if !loser_ok {
+            return Err(format!(
+                "the loser must answer Changed or MD_CONFLICT: {got:?}"
+            ));
+        }
+        let Some(Ok(ReleaseOutcome::Released { audit_seq, .. })) = got.get(*winner) else {
+            return Err("no winner".into());
+        };
+        if *audit_seq != before {
+            return Err(format!("audit_seq {audit_seq}, the head was at {before}"));
+        }
+        let head = raw_get(raw, hkey.clone())
+            .await?
+            .ok_or("no infrastructure head after the release")?;
+        let (h, _) = decode_infra_audit_head(&hkey, &head).map_err(|e| format!("head: {e:?}"))?;
+        if h.next_seq != before + 1 {
+            return Err(format!(
+                "head {} after one release from {before}",
+                h.next_seq
+            ));
+        }
+        let next = infra_audit_event_key(0, before + 1).map_err(|e| format!("{e:?}"))?;
+        if raw_get(raw, next).await?.is_some() {
+            return Err("a second event row: the loser wrote a record".into());
+        }
+        let ekey = infra_audit_event_key(0, before).map_err(|e| format!("{e:?}"))?;
+        let ev = raw_get(raw, ekey.clone())
+            .await?
+            .ok_or("no event row at the head's next_seq")?;
+        let (body, _) =
+            decode_infra_audit_event(&ekey, &ev).map_err(|e| format!("event: {e:?}"))?;
+        let d = nv_stx_telemetry::audit::decode(body.as_bytes())
+            .map_err(|e| format!("event decode: {}", e.reason()))?;
+        let Some(Details::TopMembershipChanged(m)) =
+            d.event().details.as_ref().and_then(|d| d.details.as_ref())
+        else {
+            return Err("the event is not top.membership.changed".into());
+        };
+        let by = if *winner == 0 { x } else { z };
+        if m.member != y
+            || m.released_by != by
+            || m.cluster_epoch != 4
+            || m.status != TopMembershipStatus::Provisional as i32
+        {
+            return Err(format!(
+                "the record does not name the winning release: {m:?}"
+            ));
+        }
+        // cleanup: on a stream this scenario started, its event and head go; an older stream keeps them (gap-free)
+        if before == 1 {
+            raw_write(raw, ekey, None).await?;
+            raw_write(raw, hkey.clone(), None).await?;
+        }
+        Ok(())
+    }
+    .await;
+    raw_write(raw, rkey, None).await?;
+    result
+}
+
+/// The infrastructure audit stream's next seq (partition 0), read raw: 1 when it has no head yet.
+async fn infra_next_seq(raw: &TransactionClient) -> Result<u64, String> {
+    use nv_stx_metadata::records::infra_audit::{decode_infra_audit_head, infra_audit_head_key};
+    let hkey = infra_audit_head_key(0).map_err(|e| format!("head key: {e:?}"))?;
+    match raw_get(raw, hkey.clone()).await? {
+        None => Ok(1),
+        Some(v) => Ok(decode_infra_audit_head(&hkey, &v)
+            .map_err(|e| format!("head: {e:?}"))?
+            .0
+            .next_seq),
+    }
+}
+
+/// The `top.membership.changed` details of the infrastructure audit row at `seq`, read raw and decoded.
+async fn infra_membership_event(
+    raw: &TransactionClient,
+    seq: u64,
+) -> Result<nv_stx_telemetry::audit::proto::TopMembershipChanged, String> {
+    use nv_stx_metadata::records::infra_audit::{decode_infra_audit_event, infra_audit_event_key};
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let ekey = infra_audit_event_key(0, seq).map_err(|e| format!("{e:?}"))?;
+    let ev = raw_get(raw, ekey.clone())
+        .await?
+        .ok_or(format!("no infrastructure audit row at seq {seq}"))?;
+    let (body, _) = decode_infra_audit_event(&ekey, &ev).map_err(|e| format!("event: {e:?}"))?;
+    let d = nv_stx_telemetry::audit::decode(body.as_bytes())
+        .map_err(|e| format!("event decode: {}", e.reason()))?;
+    match d.event().details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(Details::TopMembershipChanged(m)) => Ok(m.clone()),
+        _ => Err(format!(
+            "the row at seq {seq} is not top.membership.changed"
+        )),
+    }
+}
+
+/// Cleanup of the infrastructure audit stream: on a stream a scenario started (`before` 1), every row below the head's
+/// next seq and the head go; an older stream keeps them (gap-free).
+async fn infra_cleanup(raw: &TransactionClient, before: u64) -> Result<(), String> {
+    use nv_stx_metadata::records::infra_audit::{infra_audit_event_key, infra_audit_head_key};
+    if before != 1 {
+        return Ok(());
+    }
+    let next = infra_next_seq(raw).await?;
+    for seq in 1..next {
+        let k = infra_audit_event_key(0, seq).map_err(|e| format!("{e:?}"))?;
+        raw_write(raw, k, None).await?;
+    }
+    let hkey = infra_audit_head_key(0).map_err(|e| format!("head key: {e:?}"))?;
+    raw_write(raw, hkey, None).await
+}
+
+/// S45 (S6.23 M9-1 on real TiKV; owed from the M9-1 review): the member methods, product API in every build, through
+/// an authority `fa` with the membership fence of member F installed at freshness 0, so every write commit of `fa`
+/// reads F's MemberLease row at the commit's own X (the fence's read, never its freshness shortcut, decides):
+/// - `acquire_member_lease` writes F's row at generation 1, renew_seq 0; `renew_member_lease` over that revision
+///   writes renew_seq 1 at the next revision; a renew over the stale revision is `Conflict` and writes nothing;
+/// - `put_cluster_membership` by W creates the record (W Joining, F Declared-seeded), F's own put moves F to Joining,
+///   and `cluster_membership` answers each exactly; a put over the stale revision is `MD_CONFLICT`, nothing written;
+/// - F's row unfenced: `fa`'s publication commits;
+/// - `release_member` by W fences F and appends exactly one PROVISIONAL `top.membership.changed` row (F released by W
+///   at the record's new epoch) in its transaction: the head moved by one, no row at the next seq, F's row fenced;
+/// - F fenced: `fa`'s publication is `MD_INSTANCE_FENCED` with nothing written (no head, no marker), F's renew is
+///   `Fenced`, and a pure withdraw (an Abandoned marker expected absent and its `audit.required` event) commits.
+///
+/// The record, F's lease row and (on a stream this scenario started) the audit rows and head are removed afterwards.
+async fn s45_member_methods_product(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::authority::{MemberLeaseCas, ReleaseOutcome};
+    use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
+    use nv_stx_metadata::authority::OutboxEventDraft;
+    use nv_stx_metadata::outbox::EventClass;
+    use nv_stx_metadata::records::cluster_membership::{
+        ClusterMembership, Member, MemberState, cluster_membership_key,
+    };
+    use nv_stx_metadata::records::member_lease::{decode_member_lease, member_lease_key};
+    use nv_stx_telemetry::audit::proto::TopMembershipStatus;
+    use nv_stx_types::id::{AuditEventId, NodeId, OutboxEventId};
+    let (w, f) = (run_bytes(0x45)?, run_bytes(0x46)?);
+    let node = |b: [u8; 16]| ids(NodeId::from_bytes(b), "node");
+    let (wn, fnode) = (node(w)?, node(f)?);
+    let rkey = cluster_membership_key().map_err(|e| format!("record key: {e:?}"))?;
+    let lkey = member_lease_key(&f).map_err(|e| format!("lease key: {e:?}"))?;
+    if raw_get(raw, rkey.clone()).await?.is_some() {
+        return Err(
+            "a ClusterMembership record exists before S45: refusing to plant over it".into(),
+        );
+    }
+    let before = infra_next_seq(raw).await?;
+    let result = async {
+        let fa = TikvAuthority::new(raw.clone());
+        fa.install_member_fence(fnode, 0);
+        let instance = run_bytes(0x47)?;
+        // the lease: acquire, renew over its revision, a stale renew refused
+        let r1 = match fa
+            .acquire_member_lease(fnode, instance, 10_000, 3_000)
+            .await
+        {
+            Ok(MemberLeaseCas::Written {
+                row,
+                revision,
+                took_over: false,
+            }) if row.generation == 1 && row.renew_seq == 0 => revision,
+            r => return Err(format!("acquire: {r:?}")),
+        };
+        let r2 = match fa.renew_member_lease(fnode, instance, 1, Some(r1)).await {
+            Ok(MemberLeaseCas::Written { row, revision, .. })
+                if row.generation == 1 && row.renew_seq == 1 && revision == r1 + 1 =>
+            {
+                revision
+            }
+            r => return Err(format!("renew over revision {r1}: {r:?}")),
+        };
+        match fa.renew_member_lease(fnode, instance, 1, Some(r1)).await {
+            Ok(MemberLeaseCas::Conflict) => {}
+            r => return Err(format!("renew over the stale revision {r1}: {r:?}")),
+        }
+        let lk = &lkey;
+        let lease_row = || async move {
+            let v = raw_get(raw, lk.clone()).await?.ok_or("no lease row of F")?;
+            decode_member_lease(lk, &v).map_err(|e| format!("lease row: {e:?}"))
+        };
+        match lease_row().await? {
+            (row, rev) if rev == r2 && row.renew_seq == 1 && row.fenced_at_generation == 0 => {}
+            got => return Err(format!("F's row after the stale renew: {got:?}")),
+        }
+        // the record: W creates it, F writes its own entry, each read back; a stale put refused
+        let joining = |n: [u8; 16]| Member {
+            node: n.to_vec(),
+            state: MemberState::Joining as i32,
+            instance_generation: 1,
+            protocol: 1,
+            fenced_at_generation: 0,
+        };
+        let created = ClusterMembership {
+            cluster_epoch: 3,
+            protocol_floor: 1,
+            created_on_empty: false,
+            members: vec![joining(w), Member::seeded(f)],
+        };
+        let m1 = fa
+            .put_cluster_membership(wn, None, created.clone())
+            .await
+            .map_err(|e| format!("create: {:?}", e.code()))?;
+        if fa
+            .cluster_membership()
+            .await
+            .map_err(|e| format!("{e:?}"))?
+            != Some((created, m1))
+        {
+            return Err("the created record does not read back".into());
+        }
+        let own = ClusterMembership {
+            cluster_epoch: 3,
+            protocol_floor: 1,
+            created_on_empty: false,
+            members: vec![joining(w), joining(f)],
+        };
+        let m2 = fa
+            .put_cluster_membership(fnode, Some(m1), own.clone())
+            .await
+            .map_err(|e| format!("F's own put: {:?}", e.code()))?;
+        if m2 != m1 + 1
+            || fa
+                .cluster_membership()
+                .await
+                .map_err(|e| format!("{e:?}"))?
+                != Some((own.clone(), m2))
+        {
+            return Err(format!("F's own entry at {m2} does not read back"));
+        }
+        let stored = raw_get(raw, rkey.clone()).await?;
+        expect_code(
+            fa.put_cluster_membership(fnode, Some(m1), own).await,
+            md::MD_CONFLICT,
+        )
+        .map_err(|e| format!("a put over the stale revision: {e}"))?;
+        if raw_get(raw, rkey.clone()).await? != stored {
+            return Err("the stale put wrote the record".into());
+        }
+        // F unfenced: a publication through the fenced authority commits
+        let s = scope(1, 0x45)?;
+        let bucket = ids(BucketId::from_bytes(run_bytes(0xB6)?), "bucket")?;
+        let (ga, ca) = (generation(0xC1)?, run_bytes(0xC1)?);
+        step_ok(
+            publish(&fa, &s, bucket, "s45-a", &ga, &ca, None).await,
+            "unfenced publication",
+        )?;
+        // the release: one PROVISIONAL record in its transaction
+        let (_, seen) = auth
+            .member_activity(&[fnode], &[])
+            .await
+            .map_err(|e| format!("activity: {:?}", e.code()))?;
+        let [seen] = seen.as_slice() else {
+            return Err(format!("activity of one node: {} answers", seen.len()));
+        };
+        let rid = ReleaseAuditIds {
+            event_id: ids(AuditEventId::from_bytes(run_bytes(0xE1)?), "event id")?,
+            occurred_ns: 1_793_000_000_000_000_000,
+        };
+        match auth.release_member(wn, fnode, m2, seen, &[], &rid).await {
+            Ok(ReleaseOutcome::Released {
+                cluster_epoch: 4,
+                audit_seq,
+                ..
+            }) if audit_seq == before => {}
+            r => return Err(format!("release at seq {before}: {r:?}")),
+        }
+        if infra_next_seq(raw).await? != before + 1 {
+            return Err("the release did not move the head by exactly one".into());
+        }
+        let next = nv_stx_metadata::records::infra_audit::infra_audit_event_key(0, before + 1)
+            .map_err(|e| format!("{e:?}"))?;
+        if raw_get(raw, next).await?.is_some() {
+            return Err("a second audit row after one release".into());
+        }
+        let m = infra_membership_event(raw, before).await?;
+        if m.member != f
+            || m.released_by != w
+            || m.cluster_epoch != 4
+            || m.status != TopMembershipStatus::Provisional as i32
+        {
+            return Err(format!("the release's record: {m:?}"));
+        }
+        let lease_rev = match lease_row().await? {
+            (row, rev) if row.fenced_at_generation == 1 => rev,
+            got => return Err(format!("F's row after the release: {got:?}")),
+        };
+        // F fenced: a publication is refused with nothing written
+        let (gb, cb) = (generation(0xC2)?, run_bytes(0xC2)?);
+        expect_code(
+            publish(&fa, &s, bucket, "s45-b", &gb, &cb, None).await,
+            md::MD_INSTANCE_FENCED,
+        )
+        .map_err(|e| format!("fenced publication: {e}"))?;
+        if head_revision(auth, &s, bucket, "s45-b").await?.is_some()
+            || stored_marker(auth, &s, bucket, "s45-b", &cb)
+                .await?
+                .is_some()
+        {
+            return Err("the fenced publication wrote its head or marker".into());
+        }
+        match fa
+            .renew_member_lease(fnode, instance, 1, Some(lease_rev))
+            .await
+        {
+            Ok(MemberLeaseCas::Fenced) => {}
+            r => return Err(format!("renew of the fenced row: {r:?}")),
+        }
+        // F fenced: a pure withdraw (the strict exemption) still commits
+        let (gc, cc) = (generation(0xC3)?, run_bytes(0xC3)?);
+        let commit = ids(CommitId::from_bytes(cc), "commit")?;
+        let mut t = fa
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .map_err(|e| format!("withdraw begin: {:?}", e.code()))?;
+        let ev = OutboxEventDraft {
+            event_id: ids(OutboxEventId::from_bytes(run_bytes(0xE3)?), "outbox event")?,
+            class: EventClass::AuditRequired,
+            partition: 0,
+            time_ns: 1,
+            commit_id: Some(commit),
+            policy_generation: 4,
+            trace_id: None,
+            data: vec![0x45; 8],
+        };
+        if let Err(e) = t.emit(ev).await {
+            let _ = t.rollback().await;
+            return Err(format!("withdraw emit: {:?}", e.code()));
+        }
+        step_ok(
+            t.commit(Some(MarkerPut::withdrawal_of(
+                bucket,
+                key("s45-c")?,
+                commit,
+                gc,
+            )))
+            .await,
+            "fenced pure withdraw",
+        )?;
+        match stored_marker(auth, &s, bucket, "s45-c", &cc).await? {
+            Some(m) if m.outcome == MarkerOutcome::Abandoned as i32 => Ok(()),
+            m => Err(format!("the withdraw's marker: {m:?}")),
+        }
+    }
+    .await;
+    raw_write(raw, rkey, None).await?;
+    raw_write(raw, lkey, None).await?;
+    infra_cleanup(raw, before).await?;
+    result
+}
+
+/// The stored value of the system-home Principal `0x04` row of `actor` in `state` at `generation` (no owner stamp,
+/// revision 1), as `membership_declare_tests.rs` seeds it.
+fn s46_principal(
+    actor: [u8; 16],
+    state: u32,
+    generation: u64,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    use nv_stx_metadata::authority::FAMILY_PRINCIPAL;
+    use nv_stx_metadata::key::AdminScope;
+    use nv_stx_metadata::records::cluster_session::PrincipalRecord;
+    let fail = |e: nv_stx_metadata::MdCodecError| format!("principal row: {e}");
+    let mut k = KeyBuf::administrative(AdminScope::System, FAMILY_PRINCIPAL).map_err(fail)?;
+    k.id(&actor).map_err(fail)?;
+    let key = k.finish().map_err(fail)?;
+    let r = PrincipalRecord {
+        principal_id: actor.to_vec(),
+        kind: 1,
+        home_tenant_id: Vec::new(),
+        state,
+        state_generation: generation,
+    };
+    let mut body = Vec::new();
+    r.encode_body(&mut body)
+        .map_err(|e| format!("principal body: {:?}", e.code()))?;
+    let h = ValueHeader {
+        domain: PrincipalRecord::DOMAIN,
+        family: PrincipalRecord::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: PrincipalRecord::SCHEMA_ID,
+        schema_version: PrincipalRecord::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: [0; 16],
+        owner_namespace: [0; 16],
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let (kh, _) = validate_key(&key).map_err(|e| format!("principal key: {e}"))?;
+    let v = encode_value(&kh, &h, &body).map_err(|e| format!("principal value: {e}"))?;
+    Ok((key, v))
+}
+
+/// One declare of `node` by `actor` at [`S46_PSG`] under the key fingerprint `[fp; 8]` and the binding digest
+/// `[digest; 32]`, with a fresh CommitId.
+fn s46_declare(
+    actor: [u8; 16],
+    fp: u8,
+    digest: u8,
+    if_match: u64,
+    node: [u8; 16],
+    audit: &nv_stx_cp_019_tikv_metadata::membership_audit::DeclareAuditIds,
+) -> Result<nv_stx_cp_019_tikv_metadata::authority::membership_declare::MemberDeclare<'_>, String> {
+    Ok(
+        nv_stx_cp_019_tikv_metadata::authority::membership_declare::MemberDeclare {
+            actor: ids(PrincipalId::from_bytes(actor), "actor")?,
+            principal_state_generation: S46_PSG,
+            key_fingerprint: [fp; 8],
+            binding_digest: [digest; 32],
+            if_match,
+            node: ids(nv_stx_types::id::NodeId::from_bytes(node), "node")?,
+            commit: ids(CommitId::from_bytes(run_bytes(0x4F)?), "commit")?,
+            committed_unix_ms: 1_793_000_000_000,
+            audit,
+        },
+    )
+}
+
+/// S46's principals' `state_generation` (their sessions' `principal_state_generation`).
+const S46_PSG: u64 = 3;
+
+/// S46 (S6.23 M9-2 on real TiKV; owed from the M9-2 review): `declare_cluster_member` and `cluster_membership_for`,
+/// each outcome re-read raw (the record `0x22`, the infrastructure head `0x13` and rows `0x12`, the system-scope
+/// AdminIdempotency `0x0B` rows), with Active system principals A and B and a Suspended one S seeded raw:
+/// 1. "r0" with no record creates it (N1 DeclaredApi, epoch 1), one DECLARED audit row and A's `0x0B` row;
+/// 2. after the tag moved (N2 declared at "r1"), the same key and request answers the stored outcome, nothing written;
+/// 3. the same key with another node and body is `ERR_IDEMPOTENCY_KEY_REUSED`, nothing written;
+/// 4. a stale tag is 412 `ERR_REVISION_CONFLICT`, nothing written;
+/// 5. a no-op (a new key, the matching tag, N1 already DeclaredApi) writes its `0x0B` row and one audit row, and the
+///    record's bytes (its revision) stay;
+/// 6. S (not Active) is `AUZ_DENIED` for the declare and the read, nothing written; A's read at another generation is
+///    `AUZ_DENIED` and at its own answers the record;
+/// 7. with the record removed, A's and B's concurrent "r0" declares of N3 and N4 meet on the absent record's lock:
+///    exactly one commits and the other writes nothing: it is 412 at once, or `MD_CONFLICT` (effect none, retryable;
+///    real TiKV answers this when the lock wait ends in a write conflict) whose same-key retry is then 412.
+///
+/// "Nothing written" compares every key of the scenario (the record, the head, each `0x0B` key, the audit rows from
+/// the stream's next seq) before and after. The record, the principal and `0x0B` rows and (on a stream this scenario
+/// started) the audit rows and head are removed afterwards.
+async fn s46_declare_cluster_member(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::authority::membership_declare::MemberDeclared;
+    use nv_stx_cp_019_tikv_metadata::membership_audit::DeclareAuditIds;
+    use nv_stx_errors::auz;
+    use nv_stx_metadata::records::cluster_membership::{
+        ClusterMembership, Member, cluster_membership_key, decode_cluster_membership,
+    };
+    use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PRINCIPAL_SUSPENDED};
+    use nv_stx_metadata::records::idempotency::{
+        decode_system_idempotency, system_idempotency_key,
+    };
+    use nv_stx_metadata::records::infra_audit::{infra_audit_event_key, infra_audit_head_key};
+    use nv_stx_telemetry::audit::proto::TopMembershipStatus;
+    use nv_stx_types::id::AuditEventId;
+    const PSG: u64 = S46_PSG;
+    // 412: the management status of the kind RevisionConflict (SEAM-20 §3.21; the code has no per-code override)
+    let is_412 = |e: &MdError| e.kind() == nv_stx_errors::ErrorKind::RevisionConflict;
+    let (a, b, s) = (run_bytes(0x48)?, run_bytes(0x49)?, run_bytes(0x4A)?);
+    let n = [
+        run_bytes(0x4B)?,
+        run_bytes(0x4C)?,
+        run_bytes(0x4D)?,
+        run_bytes(0x4E)?,
+    ];
+    let rkey = cluster_membership_key().map_err(|e| format!("record key: {e:?}"))?;
+    let hkey = infra_audit_head_key(0).map_err(|e| format!("head key: {e:?}"))?;
+    if raw_get(raw, rkey.clone()).await?.is_some() {
+        return Err(
+            "a ClusterMembership record exists before S46: refusing to plant over it".into(),
+        );
+    }
+    let ikey = |p: &[u8; 16], fp: u8| {
+        system_idempotency_key(p, &[fp; 8]).map_err(|e| format!("0x0B key: {e:?}"))
+    };
+    let mut ikeys = Vec::new();
+    for fp in 1..=7 {
+        ikeys.push(ikey(&a, fp)?);
+    }
+    ikeys.push(ikey(&b, 7)?);
+    ikeys.push(ikey(&s, 5)?);
+    let mut pkeys = Vec::new();
+    for (p, st) in [
+        (a, PRINCIPAL_ACTIVE),
+        (b, PRINCIPAL_ACTIVE),
+        (s, PRINCIPAL_SUSPENDED),
+    ] {
+        let (k, v) = s46_principal(p, st, PSG)?;
+        raw_write(raw, k.clone(), Some(v)).await?;
+        pkeys.push(k);
+    }
+    let before = infra_next_seq(raw).await?;
+    let mut watched = vec![rkey.clone(), hkey.clone()];
+    watched.extend(ikeys.iter().cloned());
+    for seq in before..before + 8 {
+        watched.push(infra_audit_event_key(0, seq).map_err(|e| format!("{e:?}"))?);
+    }
+    let watched = &watched;
+    let state = || async move {
+        let mut out = Vec::with_capacity(watched.len());
+        for k in watched {
+            out.push(raw_get(raw, k.clone()).await?);
+        }
+        Ok::<_, String>(out)
+    };
+    let audit = |tag: u8| -> Result<DeclareAuditIds, String> {
+        Ok(DeclareAuditIds {
+            event_id: ids(AuditEventId::from_bytes(run_bytes(tag)?), "event id")?,
+            occurred_ns: 1_793_000_000_000_000_000,
+            node: [0x58; 16],
+            boot_epoch: 2,
+            request_id: [0x41; 16],
+            idempotency_digest: Some([0x1D; 32]),
+        })
+    };
+    let declare = s46_declare;
+    let refused = |r: Result<MemberDeclared, MdError>, want: ErrorCode, step: &str| match r {
+        Err(e) if e.code() == want => Ok(e),
+        r => Err(format!(
+            "{step}: want {want:?}, got {:?}",
+            r.map_err(|e| e.code())
+        )),
+    };
+    let result = async {
+        let pa = ids(PrincipalId::from_bytes(a), "actor")?;
+        // 1. "r0" creates the record, one DECLARED row and A's 0x0B row
+        let ids1 = audit(0xA1)?;
+        let d1 = declare(a, 1, 0xD1, 0, n[0], &ids1)?;
+        let out1 = auth
+            .declare_cluster_member(&d1)
+            .await
+            .map_err(|e| format!("1. create: {:?}", e.code()))?;
+        if out1
+            != (MemberDeclared {
+                revision: 1,
+                audit_event_id: *ids1.event_id.as_bytes(),
+                audit_seq: before,
+                replayed: false,
+                changed: true,
+            })
+        {
+            return Err(format!("1. create answered {out1:?}"));
+        }
+        let rv = raw_get(raw, rkey.clone())
+            .await?
+            .ok_or("1. no record after the create")?;
+        let created = ClusterMembership {
+            cluster_epoch: 1,
+            protocol_floor: 1,
+            created_on_empty: false,
+            members: vec![Member::declared_api(n[0])],
+        };
+        match decode_cluster_membership(&rkey, &rv) {
+            Ok((r, 1)) if r == created => {}
+            got => return Err(format!("1. the record: {got:?}")),
+        }
+        if infra_next_seq(raw).await? != before + 1 {
+            return Err("1. the head did not move by exactly one".into());
+        }
+        let m = infra_membership_event(raw, before).await?;
+        if m.member != n[0]
+            || m.cluster_epoch != 1
+            || m.status != TopMembershipStatus::Declared as i32
+        {
+            return Err(format!("1. the DECLARED row: {m:?}"));
+        }
+        let iv = raw_get(raw, ikey(&a, 1)?)
+            .await?
+            .ok_or("1. no 0x0B row after the create")?;
+        let idem = decode_system_idempotency(&ikey(&a, 1)?, &iv)
+            .map_err(|e| format!("1. the 0x0B row: {e:?}"))?;
+        if idem.etag_revision != Some(1)
+            || idem.audit_commit_order != before
+            || idem.audit_event_id != ids1.event_id.as_bytes().to_vec()
+            || idem.binding_digest != vec![0xD1; 32]
+            || idem.resource_id != n[0].to_vec()
+            || idem.status != 200
+        {
+            return Err(format!("1. the 0x0B row: {idem:?}"));
+        }
+        match auth.cluster_membership_for(pa, PSG).await {
+            Ok(Some((r, 1))) if r == created => {}
+            got => return Err(format!("1. the administrator's read: {got:?}")),
+        }
+        // 2. the tag moves (N2 at "r1"), then the same key and request replays the stored answer
+        let ids2 = audit(0xA2)?;
+        let d2 = declare(a, 2, 0xD2, 1, n[1], &ids2)?;
+        match auth.declare_cluster_member(&d2).await {
+            Ok(o) if o.revision == 2 && o.changed => {}
+            r => return Err(format!("2. the tag move: {r:?}")),
+        }
+        let st = state().await?;
+        let replay = auth
+            .declare_cluster_member(&d1)
+            .await
+            .map_err(|e| format!("2. replay: {:?}", e.code()))?;
+        if replay
+            != (MemberDeclared {
+                replayed: true,
+                changed: false,
+                ..out1
+            })
+        {
+            return Err(format!("2. the replay answered {replay:?}, first {out1:?}"));
+        }
+        if state().await? != st {
+            return Err("2. the replay wrote".into());
+        }
+        // 3. the same key with another node and body
+        let d3 = declare(a, 1, 0xD3, 2, n[2], &ids1)?;
+        let _ = refused(
+            auth.declare_cluster_member(&d3).await,
+            err::ERR_IDEMPOTENCY_KEY_REUSED,
+            "3. another body",
+        )?;
+        if state().await? != st {
+            return Err("3. the refused reuse wrote".into());
+        }
+        // 4. a stale tag
+        let ids4 = audit(0xA4)?;
+        let d4 = declare(a, 3, 0xD4, 1, n[2], &ids4)?;
+        let e = refused(
+            auth.declare_cluster_member(&d4).await,
+            err::ERR_REVISION_CONFLICT,
+            "4. a stale tag",
+        )?;
+        if !is_412(&e) {
+            return Err(format!("4. a stale tag is of kind {:?}", e.kind()));
+        }
+        if state().await? != st {
+            return Err("4. the stale tag wrote".into());
+        }
+        // 5. a no-op: its 0x0B row and one audit row, the record's bytes kept
+        let ids5 = audit(0xA5)?;
+        let d5 = declare(a, 4, 0xD5, 2, n[0], &ids5)?;
+        let rec_before = raw_get(raw, rkey.clone()).await?;
+        let out5 = auth
+            .declare_cluster_member(&d5)
+            .await
+            .map_err(|e| format!("5. no-op: {:?}", e.code()))?;
+        if (out5.revision, out5.changed, out5.replayed, out5.audit_seq)
+            != (2, false, false, before + 2)
+        {
+            return Err(format!("5. the no-op answered {out5:?}"));
+        }
+        if raw_get(raw, rkey.clone()).await? != rec_before {
+            return Err("5. the no-op wrote the record".into());
+        }
+        if infra_next_seq(raw).await? != before + 3 {
+            return Err("5. the no-op did not append exactly one audit row".into());
+        }
+        let m = infra_membership_event(raw, before + 2).await?;
+        if m.member != n[0] || m.status != TopMembershipStatus::Declared as i32 {
+            return Err(format!("5. the no-op's row: {m:?}"));
+        }
+        if raw_get(raw, ikey(&a, 4)?).await?.is_none() {
+            return Err("5. no 0x0B row for the no-op".into());
+        }
+        // 6. a principal that is not Active (and A at another generation) is denied, nothing written
+        let st = state().await?;
+        let ids6 = audit(0xA6)?;
+        let d6 = declare(s, 5, 0xD6, 2, n[3], &ids6)?;
+        let _ = refused(
+            auth.declare_cluster_member(&d6).await,
+            auz::AUZ_DENIED,
+            "6. a suspended principal's declare",
+        )?;
+        if state().await? != st {
+            return Err("6. the denied declare wrote".into());
+        }
+        let ps = ids(PrincipalId::from_bytes(s), "actor")?;
+        expect_code(auth.cluster_membership_for(ps, PSG).await, auz::AUZ_DENIED)
+            .map_err(|e| format!("6. a suspended principal's read: {e}"))?;
+        expect_code(
+            auth.cluster_membership_for(pa, PSG + 1).await,
+            auz::AUZ_DENIED,
+        )
+        .map_err(|e| format!("6. a read at another generation: {e}"))?;
+        match auth.cluster_membership_for(pa, PSG).await {
+            Ok(Some((_, 2))) => {}
+            got => return Err(format!("6. the administrator's read: {got:?}")),
+        }
+        // 7. two concurrent "r0" declares on the absent record: one commits, the other is 412 with nothing written
+        raw_write(raw, rkey.clone(), None).await?;
+        let (ids7a, ids7b) = (audit(0xA7)?, audit(0xA8)?);
+        let d7a = declare(a, 6, 0xD7, 0, n[2], &ids7a)?;
+        let d7b = declare(b, 7, 0xD8, 0, n[3], &ids7b)?;
+        let got = join_all(vec![
+            auth.declare_cluster_member(&d7a),
+            auth.declare_cluster_member(&d7b),
+        ])
+        .await;
+        let won: Vec<usize> = got
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| matches!(r, Ok(o) if o.revision == 1 && o.changed))
+            .map(|(i, _)| i)
+            .collect();
+        let codes: Vec<_> = got
+            .iter()
+            .map(|r| r.as_ref().map_err(|e| e.code()))
+            .collect();
+        // the stored state after the race, decoded, for the failure text (read before any verdict)
+        let after = {
+            let rec = raw_get(raw, rkey.clone()).await?.map(|v| {
+                decode_cluster_membership(&rkey, &v).map(|(r, rev)| {
+                    let m: Vec<_> = r.members.iter().map(|m| (hex(&m.node), m.state)).collect();
+                    (rev, r.cluster_epoch, m)
+                })
+            });
+            let rows = (
+                raw_get(raw, ikey(&a, 6)?).await?.is_some(),
+                raw_get(raw, ikey(&b, 7)?).await?.is_some(),
+            );
+            format!(
+                "after: record {rec:?}; 0x0B rows (A's N3 key, B's N4 key) present {rows:?}; head next_seq {} (before \
+                 the race {}); N3 {} N4 {}",
+                infra_next_seq(raw).await?,
+                before + 3,
+                hex(&n[2]),
+                hex(&n[3])
+            )
+        };
+        let [w] = won.as_slice() else {
+            return Err(format!(
+                "7. exactly one r0 declare must commit: {codes:?}; {after}"
+            ));
+        };
+        let l = 1 - *w;
+        // the loser is 412 at once, or MD_CONFLICT (effect none, retry backoff: the method's documented racing-writer
+        // answer when its lock wait ends in a write conflict; SEAM-03 owner ruling, 16 Nov 2026), whose same-key retry
+        // below must then be 412 with nothing written
+        let loser_conflicted = match got.get(l) {
+            Some(Err(e)) if e.code() == err::ERR_REVISION_CONFLICT && is_412(e) => false,
+            Some(Err(e)) if e.code() == md::MD_CONFLICT => true,
+            _ => {
+                return Err(format!(
+                    "7. the loser must be 412 or MD_CONFLICT: {codes:?}; {after}"
+                ));
+            }
+        };
+        let (wnode, lkey) = if *w == 0 {
+            (n[2], ikey(&b, 7)?)
+        } else {
+            (n[3], ikey(&a, 6)?)
+        };
+        let rv = raw_get(raw, rkey.clone())
+            .await?
+            .ok_or("7. no record after the race")?;
+        match decode_cluster_membership(&rkey, &rv) {
+            Ok((r, 1)) if r.members == vec![Member::declared_api(wnode)] => {}
+            got => return Err(format!("7. the record after the race: {got:?}")),
+        }
+        if raw_get(raw, lkey).await?.is_some() {
+            return Err("7. the loser wrote its 0x0B row".into());
+        }
+        if infra_next_seq(raw).await? != before + 4 {
+            return Err("7. the race did not append exactly one audit row".into());
+        }
+        let m = infra_membership_event(raw, before + 3).await?;
+        if m.member != wnode {
+            return Err(format!("7. the race's row names {:?}", m.member));
+        }
+        if loser_conflicted {
+            // the client's retry: the same key and "r0", which is stale now, so 412 with nothing written (its key has
+            // no 0x0B row, so it is no replay)
+            let retry = if l == 0 { &d7a } else { &d7b };
+            match auth.declare_cluster_member(retry).await {
+                Err(e) if e.code() == err::ERR_REVISION_CONFLICT && is_412(&e) => {}
+                got => return Err(format!("7. the loser's retry must be 412: {got:?}")),
+            }
+            let lkey = if l == 0 { ikey(&a, 6)? } else { ikey(&b, 7)? };
+            if raw_get(raw, lkey).await?.is_some() || infra_next_seq(raw).await? != before + 4 {
+                return Err("7. the loser's retry wrote something".into());
+            }
+        }
+        Ok(())
+    }
+    .await;
+    raw_write(raw, rkey, None).await?;
+    for k in pkeys.into_iter().chain(ikeys) {
+        raw_write(raw, k, None).await?;
+    }
+    infra_cleanup(raw, before).await?;
+    result
+}
+
+/// S47 (S6.23 M9-2b on real TiKV; plan §4, nv-stx's SEAM-03 conditions 3b and R28 (e)): `cluster_member_admin`'s drain
+/// and remove beside the nodes' own `put_cluster_membership` CASes, each outcome re-read raw, with Active system
+/// principals A and B seeded raw:
+/// 1. N1..N4 declared (A, "r0".."r3"); N1, N2 and N3 write their own entries Joining then Active, N4 Joining only;
+/// 2. a remove of N1 while Active is 409 `DM_ILLEGAL_TRANSITION` and a drain at "r0" is 412, each nothing written;
+/// 3. a drain of N1 moves its entry to Draining with the epoch + 1, one DRAINING audit row, and a `0x0B` row naming
+///    the drain operation; the administrator's read shows it;
+/// 4. N1's own Draining → Drained CAS and an admin drain of N4 (Joining), both at the same revision, race: exactly one
+///    commits; the loser retries from a fresh read (the CAS after `MD_CONFLICT`, never a blind write; the drain after
+///    412 or `MD_CONFLICT` with a new key), and both moves land: N1 Drained (no audit row of its own), N4 Draining;
+/// 5. drains of N2 and N3, the last two Active members, by A and B at one tag race: exactly one commits; the loser is
+///    409 `DM_ILLEGAL_TRANSITION` with the detail "the last Active member", or 412 / `MD_CONFLICT` whose same-key retry
+///    at the fresh tag is that 409; the loser writes nothing;
+/// 6. a remove of N1 (Drained) writes the Removed tombstone (fenced_at 0, epoch kept), one REMOVED row and a `0x0B` row
+///    naming the remove; a second remove under a new key is a no-op (revision and record bytes kept, its `0x0B` row and
+///    one audit row written);
+/// 7. a re-declare of N1 (Removed) is 409 `DM_ILLEGAL_TRANSITION`, nothing written.
+///
+/// "Nothing written" compares every key of the scenario (the record, the head, each `0x0B` key, the audit rows from the
+/// stream's next seq) before and after. The record, the principal and `0x0B` rows and (on a stream this scenario
+/// started) the audit rows and head are removed afterwards.
+async fn s47_drain_remove_cluster_member(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::authority::membership_declare::{
+        DRAIN_OPERATION, MemberDeclared, REMOVE_OPERATION, membership_detail,
+    };
+    use nv_stx_cp_019_tikv_metadata::membership_audit::DeclareAuditIds;
+    use nv_stx_errors::dm;
+    use nv_stx_metadata::records::cluster_membership::{
+        AdminOp, ClusterMembership, MemberState, cluster_membership_key, decode_cluster_membership,
+    };
+    use nv_stx_metadata::records::cluster_session::PRINCIPAL_ACTIVE;
+    use nv_stx_metadata::records::idempotency::{
+        decode_system_idempotency, system_idempotency_key,
+    };
+    use nv_stx_metadata::records::infra_audit::{infra_audit_event_key, infra_audit_head_key};
+    use nv_stx_telemetry::audit::proto::TopMembershipStatus;
+    use nv_stx_types::id::{AuditEventId, NodeId};
+    use std::future::Future;
+    use std::pin::Pin;
+    const PSG: u64 = S46_PSG;
+    const LAST: &str = "the last Active member";
+    let is_412 = |e: &MdError| {
+        e.code() == err::ERR_REVISION_CONFLICT
+            && e.kind() == nv_stx_errors::ErrorKind::RevisionConflict
+    };
+    let (a, b) = (run_bytes(0x60)?, run_bytes(0x61)?);
+    let n = [
+        run_bytes(0x62)?,
+        run_bytes(0x63)?,
+        run_bytes(0x64)?,
+        run_bytes(0x65)?,
+    ];
+    let rkey = cluster_membership_key().map_err(|e| format!("record key: {e:?}"))?;
+    let hkey = infra_audit_head_key(0).map_err(|e| format!("head key: {e:?}"))?;
+    if raw_get(raw, rkey.clone()).await?.is_some() {
+        return Err(
+            "a ClusterMembership record exists before S47: refusing to plant over it".into(),
+        );
+    }
+    let ikey = |p: &[u8; 16], fp: u8| {
+        system_idempotency_key(p, &[fp; 8]).map_err(|e| format!("0x0B key: {e:?}"))
+    };
+    let mut ikeys = Vec::new();
+    for p in [&a, &b] {
+        for fp in 1..=14 {
+            ikeys.push(ikey(p, fp)?);
+        }
+    }
+    let mut pkeys = Vec::new();
+    for p in [a, b] {
+        let (k, v) = s46_principal(p, PRINCIPAL_ACTIVE, PSG)?;
+        raw_write(raw, k.clone(), Some(v)).await?;
+        pkeys.push(k);
+    }
+    let before = infra_next_seq(raw).await?;
+    let mut watched = vec![rkey.clone(), hkey.clone()];
+    watched.extend(ikeys.iter().cloned());
+    for seq in before..before + 12 {
+        watched.push(infra_audit_event_key(0, seq).map_err(|e| format!("{e:?}"))?);
+    }
+    let watched = &watched;
+    let state = || async move {
+        let mut out = Vec::with_capacity(watched.len());
+        for k in watched {
+            out.push(raw_get(raw, k.clone()).await?);
+        }
+        Ok::<_, String>(out)
+    };
+    let audit = |tag: u8| -> Result<DeclareAuditIds, String> {
+        Ok(DeclareAuditIds {
+            event_id: ids(AuditEventId::from_bytes(run_bytes(tag)?), "event id")?,
+            occurred_ns: 1_793_000_000_000_000_000,
+            node: [0x58; 16],
+            boot_epoch: 2,
+            request_id: [0x47; 16],
+            idempotency_digest: Some([0x1D; 32]),
+        })
+    };
+    let rk = &rkey;
+    let record = || async move {
+        let v = raw_get(raw, rk.clone())
+            .await?
+            .ok_or("no membership record")?;
+        decode_cluster_membership(rk, &v).map_err(|e| format!("the record: {e:?}"))
+    };
+    let entry = |r: &ClusterMembership, node: &[u8; 16]| {
+        r.members
+            .iter()
+            .find(|m| m.node.as_slice() == node)
+            .map(|m| (m.member_state(), m.fenced_at_generation))
+    };
+    // `r` with `node`'s own entry moved to `to` (generation 1 and protocol 1 once it writes), every other entry kept
+    let own_moved = |r: &ClusterMembership, node: &[u8; 16], to: MemberState| {
+        let mut r = r.clone();
+        for m in &mut r.members {
+            if m.node.as_slice() == node {
+                m.state = to as i32;
+                m.instance_generation = m.instance_generation.max(1);
+                m.protocol = m.protocol.max(1);
+            }
+        }
+        r
+    };
+    let node_id = |b: &[u8; 16]| ids(NodeId::from_bytes(*b), "node");
+    let refused = |r: Result<MemberDeclared, MdError>, want: ErrorCode, step: &str| match r {
+        Err(e) if e.code() == want => Ok(e),
+        r => Err(format!(
+            "{step}: want {want:?}, got {:?}",
+            r.map_err(|e| e.code())
+        )),
+    };
+    let ok_row = |seq: u64, node: [u8; 16], status: TopMembershipStatus, epoch: u64| async move {
+        let m = infra_membership_event(raw, seq).await?;
+        if m.member != node.to_vec() || m.status != status as i32 || m.cluster_epoch != epoch {
+            return Err(format!(
+                "the row at {seq}: {m:?}, want {status:?} at epoch {epoch}"
+            ));
+        }
+        Ok::<_, String>(())
+    };
+    let op_row = |p: [u8; 16], fp: u8, want: &'static str| async move {
+        let k = ikey(&p, fp)?;
+        let v = raw_get(raw, k.clone())
+            .await?
+            .ok_or(format!("no 0x0B row for key {fp}"))?;
+        let r = decode_system_idempotency(&k, &v).map_err(|e| format!("0x0B row: {e:?}"))?;
+        if r.operation != want || r.status != 200 {
+            return Err(format!("the 0x0B row of key {fp}: {r:?}, want {want}"));
+        }
+        Ok::<_, String>(())
+    };
+    let result = async {
+        let pa = ids(PrincipalId::from_bytes(a), "actor")?;
+        // 1. four declares, then the nodes' own entries
+        let mut seq = before;
+        for (i, node) in n.iter().enumerate() {
+            let ids_d = audit(0xA1)?;
+            let fp = i as u8 + 1;
+            let d = s46_declare(a, fp, fp, i as u64, *node, &ids_d)?;
+            match auth.cluster_member_admin(AdminOp::Declare, &d).await {
+                Ok(o) if o.changed && o.revision == i as u64 + 1 && o.audit_seq == seq => {}
+                r => return Err(format!("1. declare of N{}: {r:?}", i + 1)),
+            }
+            seq += 1;
+        }
+        let own = |node: [u8; 16], to: MemberState| async move {
+            let (r, rev) = record().await?;
+            let new = own_moved(&r, &node, to);
+            let got = auth
+                .put_cluster_membership(node_id(&node)?, Some(rev), new)
+                .await
+                .map_err(|e| format!("own {to:?}: {:?}", e.code()))?;
+            if got != rev + 1 {
+                return Err(format!("own {to:?} at {got}, read {rev}"));
+            }
+            Ok::<_, String>(got)
+        };
+        for node in &n[..3] {
+            own(*node, MemberState::Joining).await?;
+            own(*node, MemberState::Active).await?;
+        }
+        let mut rev = own(n[3], MemberState::Joining).await?;
+        if rev != 11 {
+            return Err(format!(
+                "1. the record is at {rev} after the own writes, want 11"
+            ));
+        }
+        // 2. remove of an Active member; drain at "r0"
+        let st = state().await?;
+        let ids2 = audit(0xA2)?;
+        let _ = refused(
+            auth.cluster_member_admin(AdminOp::Remove, &s46_declare(a, 5, 5, rev, n[0], &ids2)?)
+                .await,
+            dm::DM_ILLEGAL_TRANSITION,
+            "2. remove of an Active member",
+        )?;
+        let e = refused(
+            auth.cluster_member_admin(AdminOp::Drain, &s46_declare(a, 6, 6, 0, n[0], &ids2)?)
+                .await,
+            err::ERR_REVISION_CONFLICT,
+            "2. drain at r0",
+        )?;
+        if !is_412(&e) || state().await? != st {
+            return Err(format!(
+                "2. the refusals: kind {:?} or something written",
+                e.kind()
+            ));
+        }
+        // 3. drain N1
+        let ids3 = audit(0xA3)?;
+        let out = auth
+            .cluster_member_admin(AdminOp::Drain, &s46_declare(a, 7, 7, rev, n[0], &ids3)?)
+            .await
+            .map_err(|e| format!("3. drain of N1: {:?}", e.code()))?;
+        if (out.revision, out.changed, out.audit_seq) != (rev + 1, true, seq) {
+            return Err(format!("3. the drain answered {out:?}"));
+        }
+        rev += 1;
+        let (r, at) = record().await?;
+        if at != rev || r.cluster_epoch != 2 || entry(&r, &n[0]) != Some((MemberState::Draining, 0))
+        {
+            return Err(format!("3. the record after the drain: {r:?} at {at}"));
+        }
+        ok_row(seq, n[0], TopMembershipStatus::Draining, 2).await?;
+        seq += 1;
+        op_row(a, 7, DRAIN_OPERATION).await?;
+        match auth.cluster_membership_for(pa, PSG).await {
+            Ok(Some((g, at)))
+                if at == rev && entry(&g, &n[0]) == Some((MemberState::Draining, 0)) => {}
+            got => return Err(format!("3. the administrator's read: {got:?}")),
+        }
+        // 4. N1's own Drained CAS against an admin drain of N4, both at `rev`
+        let drained = own_moved(&r, &n[0], MemberState::Drained);
+        let n1 = node_id(&n[0])?;
+        let ids4 = audit(0xA4)?;
+        let d4 = s46_declare(a, 8, 8, rev, n[3], &ids4)?;
+        type Race<'f> = Pin<Box<dyn Future<Output = Result<(), MdError>> + 'f>>;
+        let race: Vec<Race<'_>> = vec![
+            Box::pin(async {
+                auth.put_cluster_membership(n1, Some(rev), drained)
+                    .await
+                    .map(|_| ())
+            }),
+            Box::pin(async {
+                auth.cluster_member_admin(AdminOp::Drain, &d4)
+                    .await
+                    .map(|_| ())
+            }),
+        ];
+        let got = join_all(race).await;
+        let codes: Vec<_> = got
+            .iter()
+            .map(|r| r.as_ref().map_err(|e| e.code()))
+            .collect();
+        match codes.as_slice() {
+            [Ok(_), Err(c)] if *c == md::MD_CONFLICT || *c == err::ERR_REVISION_CONFLICT => {
+                // the drain lost: a new key at the fresh tag
+                let ids4b = audit(0xA5)?;
+                let d = s46_declare(a, 9, 9, rev + 1, n[3], &ids4b)?;
+                auth.cluster_member_admin(AdminOp::Drain, &d)
+                    .await
+                    .map_err(|e| format!("4. the drain's retry: {:?}", e.code()))?;
+            }
+            [Err(c), Ok(_)] if *c == md::MD_CONFLICT => {
+                // the CAS lost: re-read, never a blind write
+                own(n[0], MemberState::Drained)
+                    .await
+                    .map_err(|e| format!("4. the CAS's retry: {e}"))?;
+            }
+            _ => {
+                return Err(format!(
+                    "4. exactly one of the CAS and the drain must commit: {codes:?}"
+                ));
+            }
+        }
+        rev += 2;
+        let (r, at) = record().await?;
+        if at != rev
+            || r.cluster_epoch != 3
+            || entry(&r, &n[0]) != Some((MemberState::Drained, 0))
+            || entry(&r, &n[3]) != Some((MemberState::Draining, 0))
+        {
+            return Err(format!(
+                "4. the record after the race: {r:?} at {at}; {codes:?}"
+            ));
+        }
+        if infra_next_seq(raw).await? != seq + 1 {
+            return Err(format!(
+                "4. the race did not append exactly one audit row: {codes:?}"
+            ));
+        }
+        ok_row(seq, n[3], TopMembershipStatus::Draining, 3).await?;
+        seq += 1;
+        // 5. drains of the last two Active members at one tag
+        let (ids5a, ids5b) = (audit(0xA6)?, audit(0xA7)?);
+        let d5a = s46_declare(a, 11, 11, rev, n[1], &ids5a)?;
+        let d5b = s46_declare(b, 10, 10, rev, n[2], &ids5b)?;
+        let got = join_all(vec![
+            auth.cluster_member_admin(AdminOp::Drain, &d5a),
+            auth.cluster_member_admin(AdminOp::Drain, &d5b),
+        ])
+        .await;
+        let codes: Vec<_> = got
+            .iter()
+            .map(|r| r.as_ref().map(|o| o.revision).map_err(|e| e.code()))
+            .collect();
+        let won: Vec<usize> = (0..2)
+            .filter(|i| matches!(got[*i], Ok(ref o) if o.changed))
+            .collect();
+        let [w] = won.as_slice() else {
+            return Err(format!("5. exactly one drain must commit: {codes:?}"));
+        };
+        let l = 1 - *w;
+        rev += 1;
+        // the loser's same key and body at the fresh tag
+        let (wnode, lnode, retry, lkey) = if *w == 0 {
+            (
+                n[1],
+                n[2],
+                s46_declare(b, 10, 10, rev, n[2], &ids5b)?,
+                ikey(&b, 10)?,
+            )
+        } else {
+            (
+                n[2],
+                n[1],
+                s46_declare(a, 11, 11, rev, n[1], &ids5a)?,
+                ikey(&a, 11)?,
+            )
+        };
+        let st = state().await?;
+        let last = |e: &MdError| {
+            e.code() == dm::DM_ILLEGAL_TRANSITION && membership_detail(e) == Some(LAST)
+        };
+        match got.get(l) {
+            Some(Err(e)) if last(e) => {}
+            Some(Err(e)) if is_412(e) || e.code() == md::MD_CONFLICT => {
+                // the same key at the fresh tag: no stored outcome, so the guard answers
+                match auth.cluster_member_admin(AdminOp::Drain, &retry).await {
+                    Err(e) if last(&e) => {}
+                    r => {
+                        return Err(format!(
+                            "5. the loser's retry must be 409 with the detail: {:?}",
+                            r.map_err(|e| (e.code(), membership_detail(&e).map(str::to_owned)))
+                        ));
+                    }
+                }
+            }
+            _ => return Err(format!("5. the loser: {codes:?}")),
+        }
+        if state().await? != st || raw_get(raw, lkey).await?.is_some() {
+            return Err("5. the loser wrote".into());
+        }
+        let (r, at) = record().await?;
+        if at != rev
+            || r.cluster_epoch != 4
+            || entry(&r, &wnode) != Some((MemberState::Draining, 0))
+            || entry(&r, &lnode) != Some((MemberState::Active, 0))
+        {
+            return Err(format!(
+                "5. the record after the race: {r:?} at {at}; {codes:?}"
+            ));
+        }
+        ok_row(seq, wnode, TopMembershipStatus::Draining, 4).await?;
+        seq += 1;
+        // 6. remove N1, then a no-op remove
+        let ids6 = audit(0xA8)?;
+        let out = auth
+            .cluster_member_admin(AdminOp::Remove, &s46_declare(a, 12, 12, rev, n[0], &ids6)?)
+            .await
+            .map_err(|e| format!("6. remove of N1: {:?}", e.code()))?;
+        if (out.revision, out.changed, out.audit_seq) != (rev + 1, true, seq) {
+            return Err(format!("6. the remove answered {out:?}"));
+        }
+        rev += 1;
+        let (r, at) = record().await?;
+        if at != rev || r.cluster_epoch != 4 || entry(&r, &n[0]) != Some((MemberState::Removed, 0))
+        {
+            return Err(format!("6. the record after the remove: {r:?} at {at}"));
+        }
+        ok_row(seq, n[0], TopMembershipStatus::Removed, 4).await?;
+        seq += 1;
+        op_row(a, 12, REMOVE_OPERATION).await?;
+        let bytes = raw_get(raw, rkey.clone()).await?;
+        let ids6b = audit(0xA9)?;
+        let out = auth
+            .cluster_member_admin(AdminOp::Remove, &s46_declare(a, 13, 13, rev, n[0], &ids6b)?)
+            .await
+            .map_err(|e| format!("6. the no-op remove: {:?}", e.code()))?;
+        if (out.revision, out.changed, out.replayed, out.audit_seq) != (rev, false, false, seq) {
+            return Err(format!("6. the no-op remove answered {out:?}"));
+        }
+        if raw_get(raw, rkey.clone()).await? != bytes || infra_next_seq(raw).await? != seq + 1 {
+            return Err("6. the no-op wrote the record or not exactly one audit row".into());
+        }
+        ok_row(seq, n[0], TopMembershipStatus::Removed, 4).await?;
+        op_row(a, 13, REMOVE_OPERATION).await?;
+        // 7. a re-declare of a Removed member
+        let st = state().await?;
+        let ids7 = audit(0xAA)?;
+        let _ = refused(
+            auth.cluster_member_admin(AdminOp::Declare, &s46_declare(a, 14, 14, rev, n[0], &ids7)?)
+                .await,
+            dm::DM_ILLEGAL_TRANSITION,
+            "7. re-declare of a Removed member",
+        )?;
+        if state().await? != st {
+            return Err("7. the refused re-declare wrote".into());
+        }
+        Ok(())
+    }
+    .await;
+    raw_write(raw, rkey, None).await?;
+    for k in pkeys.into_iter().chain(ikeys) {
+        raw_write(raw, k, None).await?;
+    }
+    infra_cleanup(raw, before).await?;
+    result
+}
+
+/// S43 (S6.23 J1a on real TiKV; XO order closing #2522 review M1): a listing that starts AFTER DeleteBucket locked the
+/// bucket record and its fresh window scan found no listing. In the hook after the scan, a listing of the bucket by
+/// node J (`bed_put_node_window` adding it) is started concurrently (`tokio::join!` on this task) and given
+/// [`S43_HOLD`] to read the bucket `Active` and try to commit; then DeleteBucket commits. DeleteBucket must commit
+/// `Deleting`, and the listing must answer an error and write no row (J's row re-read: the bucket not listed). Red if
+/// J1a's locking read of the bucket record (`authority.rs` `get_for_update`) were a plain get: the listing would read
+/// `Active` and commit a row listing a bucket DeleteBucket deletes.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+async fn s43_listing_after_delete_bucket_lock(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::bucket_admin::{
+        CreateBucketRequest, DeleteBucketRequest, create_bucket,
+        delete_bucket_fenced_racing_after_scan,
+    };
+    use nv_stx_metadata::authority::{
+        NamespaceKey, NodeWindowKey, OP_CREATE_BUCKET, OP_DELETE_BUCKET,
+    };
+    use nv_stx_metadata::records::node_window::NodeWindow;
+    use nv_stx_types::id::{BucketEncryptionProfileId, NodeId, SecurityDomainId};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let code = |e: &MdError| format!("{:?}", e.code());
+    let c = scope_for(1, 0x43, Some(OP_CREATE_BUCKET))?;
+    let d = scope_for(1, 0x43, Some(OP_DELETE_BUCKET))?;
+    let ns = nv_stx_types::NamespaceScope {
+        tenant: d.tenant_id().ok_or("tenant")?,
+        namespace: d.namespace_id().ok_or("namespace")?,
+    };
+    let me = ids(NodeId::from_bytes(run_bytes(0x4D)?), "node M")?;
+    let j = ids(NodeId::from_bytes(run_bytes(0x4A)?), "node J")?;
+    let b = ids(BucketId::from_bytes(run_bytes(0x43)?), "bucket")?;
+    let name: String = b
+        .as_bytes()
+        .iter()
+        .skip(2)
+        .take(6)
+        .map(|x| format!("{x:02x}"))
+        .collect();
+    let name = format!("s43-{name}");
+    step_ok(
+        Box::pin(create_bucket(
+            auth,
+            &CreateBucketRequest {
+                scope: &c,
+                bucket: b,
+                name: name.as_bytes(),
+                encryption_profile: ids(
+                    BucketEncryptionProfileId::from_bytes([0x40; 16]),
+                    "profile",
+                )?,
+                security_domain: ids(SecurityDomainId::from_bytes([0x41; 16]), "domain")?,
+                created_at_ns: 1_700_000_000_000_000_000,
+                commit_id: ids(CommitId::from_bytes(run_bytes(0xC3)?), "commit")?,
+                object_lock: None,
+            },
+        ))
+        .await,
+        "create",
+    )?;
+    let jkey = NodeWindowKey { node: j }
+        .encode_in(&ns)
+        .map_err(|e| format!("key: {}", code(&e)))?;
+    let result: Result<(), String> = async {
+        let listing = NodeWindow {
+            node: j.as_bytes().to_vec(),
+            s: 10,
+            mark: 1,
+            buckets: vec![b.as_bytes().to_vec()],
+            epoch: 1,
+            seen: 0,
+            features: 0,
+        };
+        let req = DeleteBucketRequest {
+            scope: &d,
+            bucket: b,
+            commit_id: ids(CommitId::from_bytes(run_bytes(0xD3)?), "commit")?,
+        };
+        let scanned = AtomicBool::new(false);
+        // the hook: DeleteBucket holds its bucket lock and has scanned; the listing runs, then DeleteBucket commits
+        let hook = async {
+            scanned.store(true, Ordering::SeqCst);
+            tokio::time::sleep(S43_HOLD).await;
+        };
+        let racer = async {
+            while !scanned.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            auth.bed_put_node_window(&ns, &listing, None).await
+        };
+        let (deleted, listed) = tokio::join!(
+            Box::pin(delete_bucket_fenced_racing_after_scan(
+                auth,
+                &req,
+                &[],
+                Some(me),
+                hook,
+            )),
+            racer
+        );
+        if !scanned.load(Ordering::SeqCst) {
+            return Err("harness: DeleteBucket never reached its scan hook".into());
+        }
+        deleted.map_err(|e| format!("DeleteBucket did not commit Deleting: {}", code(&e)))?;
+        if let Ok(rev) = listed {
+            return Err(format!(
+                "a listing that read the bucket after DeleteBucket's lock committed (revision {rev})"
+            ));
+        }
+        let after = auth
+            .bed_node_window(&ns, j)
+            .await
+            .map_err(|e| format!("read J: {}", code(&e)))?;
+        match after {
+            Some((w, _)) if w.lists(b.as_bytes()) => {
+                Err("the refused listing's row lists the deleted bucket".into())
+            }
+            _ => Ok(()),
+        }
+    }
+    .await;
+    raw_write(raw, jkey, None).await?;
+    result
+}
+
 /// S32 (the bench (A) crash replay, XO 9 November 2026), storage's crash-replay reads on real TiKV:
 /// - (A) `head_generations`: one batched read at one timestamp answers a published head's own generation and
 ///   `None` for an absent head (ALLOW); another namespace asking for the same bucket and key gets `None` (DENY);
@@ -5037,6 +6511,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s27_async_commit",
             "s24_mvcc_safe_point",
             "s42_listing_vs_delete_bucket",
+            "s43_listing_after_delete_bucket_lock",
         ]
     }
     #[cfg(all(not(feature = "test-doubles"), not(feature = "bed-config-source")))]
