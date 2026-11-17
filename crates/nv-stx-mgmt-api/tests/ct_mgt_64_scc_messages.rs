@@ -12,6 +12,9 @@
 //!   never produced; exactly 64 KiB passes. An empty envelope is refused.
 //! - **KMS relay.** Only a kms role offering exactly `kms-admin.v1`.
 //! - **Redaction.** `Debug` of `HelloAck`, `KmsAdmin` and `KmsAdminResult` prints no token or payload byte.
+//! - **Capability pair** (S4.13 slice 1). `CapabilityQuery` and `CapabilityReport` decode and re-encode byte for byte;
+//!   every `capability` case is checked with `check_capability_report`, `ok` passing (explicit absent, observed) and
+//!   `reject` refused with the named refusal.
 //! - **Namespace metrics** (S4.22 slice 1b, ruling R9). Golden query and report packets; `ns_report` cases taken by
 //!   `NsMetricsAssembler` as a one-part fetch, an unknown metric name, label key or value tag, a non-canonical
 //!   namespace and a left-out count (ruling R22) refused, the recorder's `unrecorded` carried (#2692 M2); a report over 64 KiB refused before decoding; only an lb offering `ns-metrics.v1` is queried.
@@ -29,13 +32,14 @@ use std::path::PathBuf;
 
 use nv_stx_config::instance_token::InstanceToken;
 use nv_stx_mgmt_api::scc::{
-    CAP_DEV_FAULTS_V1, CAP_KMS_ADMIN_V1, CAP_NS_METRICS_V1, DispatchOrigin, FaultResult,
-    FaultState, HOST_METHOD_METADATA_DISPATCH, HandlerRole, Hello, HelloAck, HostOrigin, KmsAdmin,
+    CAP_DEV_FAULTS_V1, CAP_KMS_ADMIN_V1, CAP_NS_METRICS_V1, CapabilityAnswer, CapabilityQuery,
+    CapabilityRefusal, CapabilityReport, DispatchOrigin, FaultResult, FaultState,
+    HOST_METHOD_METADATA_DISPATCH, HandlerRole, Hello, HelloAck, HostOrigin, KmsAdmin,
     KmsAdminResult, MAX_PACKET_BYTES, NamespaceFamily, NamespaceMetricsQuery,
     NamespaceMetricsReport, NsMetricsAssembler, NsMetricsRefusal, Origin, OriginFrom,
     ProductDispatch, ProductDispatchResult, ProviderOrigin, Role, ScBody, ScMessage, SccRefusal,
-    StorageDiscoveryEntry, StorageDiscoveryQuery, StorageDiscoveryReport, check_hello,
-    check_hello_ack, check_origin, decode_packet, encode_packet, may_product_dispatch,
+    StorageDiscoveryEntry, StorageDiscoveryQuery, StorageDiscoveryReport, check_capability_report,
+    check_hello, check_hello_ack, check_origin, decode_packet, encode_packet, may_product_dispatch,
     may_query_ns_metrics, may_relay_dev_faults, may_relay_kms_admin,
 };
 use nv_stx_telemetry::export::channel::{
@@ -230,7 +234,38 @@ fn expected_body(name: &str) -> ScBody {
             all: true,
             request_id: Vec::new(),
         }),
+        "capability-query" => ScBody::CapabilityQuery(CapabilityQuery {}),
+        "capability-report-absent" => ScBody::CapabilityReport(CapabilityReport::absent(AT_MS)),
+        "capability-report-observed" => ScBody::CapabilityReport(CapabilityReport {
+            report_json: REPORT.to_vec(),
+            provider_generation: 1,
+            reported_at_ms: AT_MS,
+        }),
+        "hello-ack-storage-capability" => ScBody::HelloAck(ack(
+            Role::Storage,
+            &["mgmt-handler.v1:metadata", "capability-report.v1"],
+        )),
         other => panic!("no expected value for ok case {other}"),
+    }
+}
+
+/// The opaque report bytes of the capability fixtures (the wire never parses them).
+const REPORT: &[u8] = br#"{"schema":"nv-stx.ffi.capability-report/1"}"#;
+/// The fixtures' `reported_at_ms`.
+const AT_MS: u64 = 1_762_400_000_000;
+
+/// What each `capability` case's `check_capability_report` gives, built here independently of the reference.
+fn expected_capability(name: &str) -> Result<CapabilityAnswer, CapabilityRefusal> {
+    match name {
+        "cap-absent-bare" => Ok(CapabilityAnswer::Absent { reported_at_ms: 0 }),
+        "cap-observed-gen-7" => Ok(CapabilityAnswer::Observed {
+            report_json: REPORT.to_vec(),
+            provider_generation: 7,
+            reported_at_ms: AT_MS,
+        }),
+        "cap-report-gen-zero" => Err(CapabilityRefusal::GenerationZero),
+        "cap-gen-without-report" => Err(CapabilityRefusal::ReportWithoutGeneration),
+        other => panic!("no expected capability answer for {other}"),
     }
 }
 
@@ -409,8 +444,11 @@ fn ct_mgt_64_golden_fixtures() {
     let all = cases();
     let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
     // Non-vacuity: each decoder and the check see accepted and refused inputs.
-    // 23 = 16 + 4 namespace metrics cases (S4.22) + 3 storage discovery cases (S1.6 task 5)
-    assert_eq!(count("packet", true), 23);
+    // 27 = 16 + 4 namespace metrics cases (S4.22) + 3 storage discovery cases (S1.6 task 5) + S4.13 slice 1's
+    // capability query, two capability reports and the storage HelloAck offering capability-report.v1
+    assert_eq!(count("packet", true), 27);
+    assert_eq!(count("capability", true), 2);
+    assert_eq!(count("capability", false), 2);
     assert_eq!(count("packet", false), 4);
     assert_eq!(count("fault_packet", true), 4);
     assert_eq!(count("hello_ack", true), 3);
@@ -446,6 +484,20 @@ fn ct_mgt_64_golden_fixtures() {
             }
             ("packet", false) => {
                 assert!(decode_packet(&c.bytes).is_err(), "{} decoded", c.name);
+            }
+            ("capability", ok) => {
+                let ScBody::CapabilityReport(r) = decode_packet(&c.bytes).unwrap() else {
+                    panic!("{}: not a CapabilityReport", c.name)
+                };
+                let got = check_capability_report(&r);
+                assert_eq!(got.is_ok(), ok, "{}", c.name);
+                assert_eq!(got, expected_capability(&c.name), "{}", c.name);
+                assert_eq!(
+                    encode_packet(ScBody::CapabilityReport(r)).unwrap(),
+                    c.bytes,
+                    "{}",
+                    c.name
+                );
             }
             ("hello_ack", true) => {
                 let ScBody::HelloAck(a) = decode_packet(&c.bytes).unwrap() else {
@@ -617,9 +669,9 @@ fn ct_mgt_64_hello_major_check() {
 #[test]
 fn ct_mgt_64_deny_empty_envelope() {
     assert_eq!(decode_packet(&[]), Err(SccRefusal::EmptyEnvelope));
-    // An envelope whose only field is a tag this version does not define (15, length-delimited; 7-9 are the S2.13
-    // fault messages).
-    let unknown = [0x7a, 0x02, 0x08, 0x01];
+    // An envelope whose only field is a tag this version does not define (16, length-delimited; 7-9 are the S2.13
+    // fault messages, 14/15 the capability pair).
+    let unknown = [0x82, 0x01, 0x02, 0x08, 0x01];
     assert_eq!(decode_packet(&unknown), Err(SccRefusal::EmptyEnvelope));
     // The ruling's condition 2: a build without dev-failpoints has no decoder for tags 7 and 8 (a FaultArm with only
     // a 20-byte id; a FaultDisarm with only `all`), so they are an empty envelope there.

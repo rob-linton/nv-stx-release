@@ -16,6 +16,10 @@ Each block names its check (`op`):
 - `fault_packet` (S2.13 PR-3): a `FaultArm` or `FaultDisarm` packet. A build with nv-stx-mgmt-api's `dev-failpoints`
   feature decodes it as `packet`/`ok`; a build without it has no decoder for tags 7 and 8 and refuses it as an empty
   envelope.
+- `capability` (S4.13 slice 1): a packet that decodes to a `CapabilityReport`, then `check_capability_report`. `ok`
+  cases pass (the explicit absent answer: empty report and generation 0; an observed one: report and generation set);
+  `reject` cases break one rule each (`why` names it) and are refused. The 61,440-byte report bound is exercised in the
+  Rust tests (a case would make this file 120 KiB larger).
 - `hello_ack`: a packet that decodes to a `HelloAck`, then `check_hello_ack` with the expected token TOKEN below and
   the expected role KMS. `ok` cases pass; `reject` cases break one rule each (`why` names it) and are refused.
 - `ns_report`: a packet that decodes to a `NamespaceMetricsReport`, taken as part 0 of a fetch under request ID RID by
@@ -215,6 +219,19 @@ def storage_discovery_error(rid=7):
     return f_msg(11, f_varint(4, rid) + f_bytes(5, b"ERR_DEPENDENCY_UNAVAILABLE"))
 
 
+REPORT = b'{"schema":"nv-stx.ffi.capability-report/1"}'   # opaque report bytes (the wire never parses them)
+AT_MS = 1762400000000                   # reported_at_ms (display only)
+
+
+def capability_report(report=REPORT, generation=1, at_ms=AT_MS):
+    return f_msg(14, f_bytes(1, report) + f_varint(2, generation) + f_varint(3, at_ms))
+
+
+def capability_query():
+    """CapabilityQuery {}: an empty message field, written because it is set."""
+    return f_msg(15, b"")
+
+
 CASES = [
     # name, op, expect, why, bytes
     ("hello-v1-0", "packet", "ok", "Hello protocol 1.0 (minor 0 omitted)", hello()),
@@ -252,7 +269,7 @@ CASES = [
     ("ns-metrics-report-last", "packet", "ok", "NamespaceMetricsReport part 1, last, no family, 5 points dropped",
      ns_report(part=1, last=True, dropped=5, families=[])),
     ("packet-empty", "packet", "reject", "zero bytes: no body", b""),
-    ("packet-unknown-tag", "packet", "reject", "only tag 15, unknown to this version: no body", f_msg(15, b"\x08\x01")),
+    ("packet-unknown-tag", "packet", "reject", "only tag 16, unknown to this version: no body", f_msg(16, b"\x08\x01")),
     ("packet-truncated", "packet", "reject", "Hello's length prefix 5 with 2 bytes left",
      key(1, 2) + varint(5) + b"\x08\x01"),
     ("packet-wrong-wire-type", "packet", "reject", "tag 1 with the varint wire type", key(1, 0) + varint(1)),
@@ -315,6 +332,24 @@ CASES = [
     ("ns-report-unrecorded", "ns_report", "ok",
      "a last part 0 with unrecorded 2: the lb recorder held its namespace limit",
      ns_report(last=True, unrecorded=2)),
+    # S4.13 slice 1: the accelerator capability pair (tags 14 and 15)
+    ("capability-query", "packet", "ok", "CapabilityQuery (empty, written because it is set)", capability_query()),
+    ("capability-report-absent", "packet", "ok",
+     "CapabilityReport explicit absent: no report, generation 0 (both omitted), reported_at_ms set",
+     capability_report(report=b"", generation=0)),
+    ("capability-report-observed", "packet", "ok", "CapabilityReport with 43 report bytes, generation 1",
+     capability_report()),
+    ("hello-ack-storage-capability", "packet", "ok",
+     "HelloAck storage offering mgmt-handler.v1:metadata and capability-report.v1",
+     hello_ack(role=ROLE_STORAGE, caps=(b"mgmt-handler.v1:metadata", b"capability-report.v1"))),
+    ("cap-absent-bare", "capability", "ok", "explicit absent with every field omitted",
+     capability_report(report=b"", generation=0, at_ms=0)),
+    ("cap-observed-gen-7", "capability", "ok", "a report at generation 7",
+     capability_report(generation=7)),
+    ("cap-report-gen-zero", "capability", "reject", "a report with provider_generation 0",
+     capability_report(generation=0)),
+    ("cap-gen-without-report", "capability", "reject", "provider_generation 1 with no report",
+     capability_report(report=b"", generation=1)),
 ]
 
 

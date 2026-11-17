@@ -7,8 +7,9 @@
 //! flight per session. S4.12b A1: a body of `n` stripes ([`super::super::ec::ec_limits`]'s even cut; A2: over one page
 //! too, the stream lane, whose members still go to each pool's shared lane) writes its stripes in object order and the
 //! session keeps each written one; [`PutSession::finish`] then encodes one
-//! SEAM-04 §3.12 descriptor per stripe, each with its own `group_sha256`: the SHA-256 of that stripe's data bytes (a
-//! second hasher per stripe; for a one-stripe body that is the engine's own SHA-256 of the body, which it reuses). A
+//! SEAM-04 §3.12 descriptor per stripe with its `group_sha256`: for a one-stripe raw body the engine's own SHA-256 of
+//! the body (reused, no second pass); for a sealed stripe the SHA-256 of its stored ciphertext; for a raw stripe of a
+//! body of several, zero (R-F, operator q44: one SHA-256 per PUT byte; XO ruling of 17 November 2026, option (d)). A
 //! stripe whose buffers find no gather budget within [`super::EC_BUDGET_WAIT`] is refused `IO_ADMISSION_REJECTED` (S3
 //! `503 SlowDown`) before any byte, never written plain.
 
@@ -319,8 +320,12 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         // bytes as its group digest, never the whole object's; a one-stripe body's group is the body, whose digest the
         // engine already takes. S4.12b C1 (SEAM-04 owner's ruling on #2514): a sealed stripe's group, at any N, is its k
         // data members' stored ciphertext in member order, unpadded (the bytes parity covers), so key-less repair can
-        // check it and no plaintext digest reaches the descriptor row (§3.12)
-        let group_sha256 = (s.stripes > 1 || !sealed.is_empty()).then(|| {
+        // check it and no plaintext digest reaches the descriptor row (§3.12).
+        // R-F (operator q44, one SHA-256 per PUT byte; XO ruling of 17 November 2026, option (d)): a RAW stripe of a body
+        // of several stripes takes no group digest (zero, absent): the object's payload_sha256 is the PUT's one SHA-256
+        // pass, and the stripe's integrity rests on its fragments' fragment_crc32c. A sealed stripe keeps its ciphertext
+        // SHA-256, the content its descriptor's manifest-auth tag binds ([ARCH] MVP §10 L633, MKT §6 L244)
+        let group_sha256 = (!sealed.is_empty()).then(|| {
             let mut c = Context::new(&SHA256);
             for p in &payloads {
                 c.update(p);
@@ -588,6 +593,8 @@ pub(super) fn rows(
         let group_sha256 = match (w.group_sha256, s.stripes) {
             (Some(g), _) => g,
             (None, 1) => *sha256.ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+            // R-F (XO ruling of 17 November 2026, option (d)): a raw stripe of several has no group digest
+            (None, _) if !sealed => [0u8; 32],
             (None, _) => return Err(refuse(err::ERR_INTERNAL)),
         };
         total = total
