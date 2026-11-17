@@ -47,6 +47,16 @@
 //! names a `save` set; never a request or response body, a filled value or the token. Cleanup never undoes a `mgmt`
 //! step: a scenario deletes what it creates.
 //!
+//! Lock steps (`op = "lock"`, S5.12): one `POST /{bucket}/{key}?x-nv-stx-lock-<lock>` with `Content-Length: 0`, sent
+//! and judged as an S3 step. Its `lock_token`, `expected_counter` and `reason` (and a `put`'s `lock_token`) are filled
+//! from the placeholders first and sent as `x-nv-stx-lock-*` headers, each in SigV4's `SignedHeaders` (SEAM-07
+//! INV-S3-25: an unsigned `x-nv-stx-*` header is refused before lookup); a placeholder with no value sends nothing
+//! and is `HarnessFailure` ([`StepResult::NotSent`]). A lock step answered as expected takes each `save` from the
+//! answer's `<WriterLockResult>` element of that name, else `ProductFailure`. `steps.json.raw` records the names a
+//! `save` set, never a token or any other filled value. On any S3 step, `expect.retry_after` is checked once the
+//! status and guard (or body) held: a `Retry-After` header present when it says `false`, or absent when `true`, is
+//! `ProductFailure`. Wait steps (`op = "wait"`) sleep `ms` and record no assertion.
+//!
 //! Cleanup: a run never silently leaves an object behind, and never deletes one it did not write. A key is live from
 //! a `put` that answered 2xx until a `delete` of it answers 2xx. A `put` answered 4xx wrote nothing, so its key is not
 //! live: an object already there belongs to someone else. A sent `put` with an ambiguous outcome (5xx, another status,
@@ -57,8 +67,8 @@
 //! never changes the outcome. A scenario that deletes its keys, run to `Pass`, has an empty `cleanup`.
 
 use super::{
-    BodyExpect, NegativeFalsification, NegativePairing, Op, Probe, Scenario, Step, fill, fill_json,
-    object_index_for,
+    BodyExpect, LockAction, NegativeFalsification, NegativePairing, Op, Probe, Scenario, Step,
+    fill, fill_json, object_index_for, valid_header_text,
 };
 use crate::mgmt::HttpsClient;
 use crate::s3load::{data as gen_data, driver::amz_date, http1};
@@ -279,9 +289,17 @@ pub struct StepReport {
     /// A `mgmt` answer's problem `field_errors[].pointer`s (non-2xx only).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub observed_pointers: Vec<String>,
-    /// The placeholder names a `mgmt` step's `save` set (never their values).
+    /// The placeholder names a `mgmt` or `lock` step's `save` set (never their values).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub saved: Vec<String>,
+    /// A `lock` step's operation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock: Option<&'static str>,
+    /// `expect.retry_after`, and whether the answer carried `Retry-After` (S3 steps that got an answer).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_retry_after: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_retry_after: Option<bool>,
 }
 
 /// One cleanup `DELETE`, a line of `steps.json.raw`'s `cleanup`.
@@ -399,14 +417,44 @@ async fn probes(
     out
 }
 
+/// One request's head before signing.
+#[derive(Clone, Copy)]
+struct HeadSpec<'a> {
+    method: &'a str,
+    /// The object key; `None` addresses the bucket.
+    key: Option<&'a str>,
+    query: &'a str,
+    /// The `Content-Length`, when the request has one.
+    len: Option<u64>,
+    /// More headers (the `x-nv-stx-lock-*` ones), each signed like the rest.
+    extra: &'a [(&'static str, String)],
+}
+
 /// The signed request head: the request line and its headers (`UNSIGNED-PAYLOAD`, every header signed).
 fn request_head(
     ep: &Endpoint,
-    method: &str,
-    key: Option<&str>,
-    query: &str,
-    len: Option<u64>,
+    spec: &HeadSpec<'_>,
 ) -> Result<(String, Vec<(String, String)>), String> {
+    // x-amz-date is the S3 client's own wall clock by definition (SigV4): the server judges the skew, this test
+    // client decides nothing with it (as `s3load::driver` reasons)
+    #[allow(clippy::disallowed_methods)]
+    let date = amz_date(SystemTime::now());
+    signed_head(ep, spec, &date)
+}
+
+/// [`request_head`] at the SigV4 date `date` (`YYYYMMDDTHHMMSSZ`).
+fn signed_head(
+    ep: &Endpoint,
+    spec: &HeadSpec<'_>,
+    date: &str,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let HeadSpec {
+        method,
+        key,
+        query,
+        len,
+        extra,
+    } = *spec;
     let path = match key {
         Some(k) => format!("/{}/{k}", ep.bucket),
         None => format!("/{}", ep.bucket),
@@ -415,14 +463,12 @@ fn request_head(
     if let Some(n) = len {
         headers.push(("content-length".into(), n.to_string()));
     }
-    // x-amz-date is the S3 client's own wall clock by definition (SigV4): the server judges the skew, this test
-    // client decides nothing with it (as `s3load::driver` reasons)
-    #[allow(clippy::disallowed_methods)]
-    let date = amz_date(SystemTime::now());
+    // SEAM-07 INV-S3-25: every x-nv-stx-* header is signed; `sign` signs every header it is given
+    headers.extend(extra.iter().map(|(k, v)| ((*k).to_owned(), v.clone())));
     let p = SigningParams {
         region: &ep.region,
         service: "s3",
-        amz_date: &date,
+        amz_date: date,
         uri_mode: UriMode::S3,
         content_sha256_header: true,
         omit_session_token: false,
@@ -458,6 +504,10 @@ struct Answer {
     not_implemented: bool,
     /// A non-2xx answer's S3 error `<Code>`, else its `x-nv-stx-error-code` header.
     code: Option<String>,
+    /// The body's first [`ERROR_BODY_KEPT`] bytes (a `<WriterLockResult>`, an error document).
+    head: Vec<u8>,
+    /// The answer carries a `Retry-After` header.
+    retry_after: bool,
 }
 
 /// Why a step got no answer.
@@ -466,14 +516,26 @@ enum Fault {
     Broken(String),
 }
 
+/// What one S3 step asks.
+#[derive(Clone, Copy)]
+struct Ask<'a> {
+    op: Op,
+    key: &'a str,
+    /// A `put`'s size.
+    size: Option<u64>,
+    /// The body length a `same-as-put` GET expects.
+    want_len: Option<u64>,
+    /// A `lock` step's operation.
+    lock: Option<LockAction>,
+    /// The filled `x-nv-stx-lock-*` headers ([`lock_headers`]).
+    headers: &'a [(&'static str, String)],
+}
+
 /// One step's exchange on a fresh connection. `body` is the PUT body's (seed, [`object_index_for`]).
 async fn exchange(
     ep: &Endpoint,
     body: (u64, u64),
-    op: Op,
-    key: &str,
-    size: Option<u64>,
-    want_len: Option<u64>,
+    ask: Ask<'_>,
     timeout: Duration,
 ) -> Result<Answer, Fault> {
     let mut c = match tokio::time::timeout(timeout, connect(ep)).await {
@@ -485,7 +547,7 @@ async fn exchange(
             )));
         }
     };
-    tokio::time::timeout(timeout, talk(&mut c, ep, body, op, key, size, want_len))
+    tokio::time::timeout(timeout, talk(&mut c, ep, body, ask))
         .await
         .map_err(|_| Fault::Broken(format!("no complete answer within {timeout:?}")))?
         .map_err(Fault::Broken)
@@ -495,11 +557,16 @@ async fn talk(
     c: &mut Conn,
     ep: &Endpoint,
     (seed, i): (u64, u64),
-    op: Op,
-    key: &str,
-    size: Option<u64>,
-    want_len: Option<u64>,
+    ask: Ask<'_>,
 ) -> Result<Answer, String> {
+    let Ask {
+        op,
+        key,
+        size,
+        want_len,
+        lock,
+        headers: extra,
+    } = ask;
     let e = |x: std::io::Error| x.to_string();
     let (method, obj, query) = match op {
         Op::Put => ("PUT", Some(key), String::new()),
@@ -512,11 +579,29 @@ async fn talk(
             None,
             format!("list-type=2&prefix={}", key.replace('/', "%2F")),
         ),
-        // `run_bound` sends a mgmt step through `mgmt_step`, never here
-        Op::Mgmt => return Err("a mgmt step is not an S3 request".to_owned()),
+        Op::Lock => match lock {
+            Some(l) => ("POST", Some(key), l.query().to_owned()),
+            None => return Err("a lock step names no `lock`".to_owned()),
+        },
+        // `run_bound` sends a mgmt step through `mgmt_step` and sleeps a wait, never here
+        Op::Mgmt | Op::Wait => return Err(format!("a {} step is not an S3 request", op.as_str())),
     };
-    let body_len = if op == Op::Put { size } else { None };
-    let (first, headers) = request_head(ep, method, obj, &query, body_len)?;
+    let body_len = match op {
+        Op::Put => size,
+        // a lock operation has no body (CP-021 accepts none or a zero length)
+        Op::Lock => Some(0),
+        _ => None,
+    };
+    let (first, headers) = request_head(
+        ep,
+        &HeadSpec {
+            method,
+            key: obj,
+            query: &query,
+            len: body_len,
+            extra,
+        },
+    )?;
     http1::write_head(c, &first, &headers).await.map_err(e)?;
     if let Some(n) = body_len {
         let mut buf = vec![0u8; BLOCK.min(usize::try_from(n).unwrap_or(BLOCK))];
@@ -566,7 +651,52 @@ async fn talk(
         body_sha256,
         not_implemented,
         code,
+        head: kept,
+        retry_after: http1::header(&r.headers, "retry-after").is_some(),
     })
+}
+
+/// The text of the first `<name>...</name>` element in `xml`, trimmed; `None` when absent or empty.
+fn xml_element(xml: &str, name: &str) -> Option<String> {
+    let (_, rest) = xml.split_once(&format!("<{name}>"))?;
+    let (v, _) = rest.split_once(&format!("</{name}>"))?;
+    Some(v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+/// A lock step's `save`s from its answer's `<WriterLockResult>`: (placeholder, value). The error never holds a value
+/// from the answer.
+fn lock_saves(s: &Step, body: &[u8]) -> Result<Vec<(String, String)>, String> {
+    let text = String::from_utf8_lossy(body);
+    let Some((_, result)) = text.split_once("<WriterLockResult>") else {
+        return Err("the answer holds no <WriterLockResult>".to_owned());
+    };
+    s.save
+        .iter()
+        .map(|(var, elem)| {
+            xml_element(result, elem)
+                .map(|v| (var.clone(), v))
+                .ok_or_else(|| format!("save {var}: <WriterLockResult> has no non-empty <{elem}>"))
+        })
+        .collect()
+}
+
+/// A step's `x-nv-stx-lock-*` headers, their placeholders filled from `vars`. The error names the field and
+/// placeholder, never a value.
+fn lock_headers(
+    s: &Step,
+    vars: &BTreeMap<String, String>,
+) -> Result<Vec<(&'static str, String)>, String> {
+    s.lock_fields()
+        .map(|(field, header, t)| {
+            let v = fill(t, |n| vars.get(n).cloned()).map_err(|e| format!("{field}: {e}"))?;
+            if !valid_header_text(&v) {
+                return Err(format!(
+                    "{field}: the filled value is not 1 or more printable ASCII"
+                ));
+            }
+            Ok((header, v))
+        })
+        .collect()
 }
 
 /// Judges one step's answer against its expectation.
@@ -650,6 +780,20 @@ fn judge_negative(
             )),
             a.code.clone(),
         ),
+    }
+}
+
+/// `expect.retry_after` against the answer: why it does not hold, or `None` (also when the step names none).
+fn retry_after_mismatch(want: Option<bool>, a: &Answer) -> Option<String> {
+    match want {
+        Some(w) if w != a.retry_after => Some(format!(
+            "status {} {}: Retry-After {}, expected {}",
+            a.status,
+            a.code.as_deref().unwrap_or("(no error code)"),
+            if a.retry_after { "present" } else { "absent" },
+            if w { "present" } else { "absent" }
+        )),
+        _ => None,
     }
 }
 
@@ -880,6 +1024,8 @@ async fn mgmt_step(
                 body_sha256: [0; 32],
                 not_implemented: false,
                 code,
+                head: Vec::new(),
+                retry_after: false,
             };
             let (result, detail, observed) = judge_negative(r.expected_status, &neg.guard, &answer);
             r.observed_guard = observed;
@@ -998,6 +1144,9 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             observed_code: None,
             observed_pointers: Vec::new(),
             saved: Vec::new(),
+            lock: s.lock.map(LockAction::as_str),
+            expected_retry_after: s.expect.as_ref().and_then(|x| x.retry_after),
+            observed_retry_after: None,
         })
         .collect();
     // the placeholder values: `--var`, then each `save`
@@ -1022,6 +1171,20 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 }
                 continue;
             }
+            if s.op == Op::Wait {
+                // the pause itself: nothing is sent, nothing asserted
+                tokio::time::sleep(Duration::from_millis(s.ms.unwrap_or_default())).await;
+                steps[i].result = StepResult::AsExpected;
+                continue;
+            }
+            let extra = match lock_headers(s, &vars) {
+                Ok(h) => h,
+                Err(d) => {
+                    steps[i].result = StepResult::NotSent;
+                    steps[i].detail = Some(d);
+                    break;
+                }
+            };
             let key = s.key.as_deref().unwrap_or_default();
             let (ai, vi) = (idx(s.actor.as_deref()), idx(s.endpoint_actor()));
             let ep = endpoint(ai, vi);
@@ -1033,19 +1196,17 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 None => None,
             };
             let r = &mut steps[i];
-            match exchange(
-                &ep,
-                (sc.seed, oi),
-                s.op,
+            let ask = Ask {
+                op: s.op,
                 key,
-                s.size,
-                want_body.map(|w| w.0),
-                opts.step_timeout,
-            )
-            .await
-            {
+                size: s.size,
+                want_len: want_body.map(|w| w.0),
+                lock: s.lock,
+                headers: &extra,
+            };
+            match exchange(&ep, (sc.seed, oi), ask, opts.step_timeout).await {
                 Ok(a) => {
-                    let (result, detail) = match &s.negative {
+                    let (mut result, mut detail) = match &s.negative {
                         None => judge(r.expected_status, want_body, &a),
                         Some(neg) => {
                             let (result, detail, observed) =
@@ -1054,8 +1215,29 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                             (result, detail)
                         }
                     };
+                    // `expect.retry_after`, once the status and guard (or body) held
+                    if result == StepResult::AsExpected
+                        && let Some(d) = retry_after_mismatch(r.expected_retry_after, &a)
+                    {
+                        result = StepResult::Mismatch;
+                        detail = Some(d);
+                    }
+                    // a lock step's saves come from the answer it was judged on (a negative one saves nothing)
+                    if result == StepResult::AsExpected && s.op == Op::Lock && !s.save.is_empty() {
+                        match lock_saves(s, &a.head) {
+                            Ok(saved) => {
+                                r.saved = saved.iter().map(|(n, _)| n.clone()).collect();
+                                vars.extend(saved);
+                            }
+                            Err(d) => {
+                                result = StepResult::Mismatch;
+                                detail = Some(d);
+                            }
+                        }
+                    }
                     r.observed_status = Some(a.status);
                     r.observed_body_bytes = Some(a.body_bytes);
+                    r.observed_retry_after = Some(a.retry_after);
                     r.result = result;
                     r.detail = detail;
                 }
@@ -1116,17 +1298,15 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
     for (ai, vi, key) in live {
         let actor = name(ai);
         let ep = endpoint(ai, vi);
-        let report = match exchange(
-            &ep,
-            (sc.seed, 0),
-            Op::Delete,
-            &key,
-            None,
-            None,
-            opts.step_timeout,
-        )
-        .await
-        {
+        let ask = Ask {
+            op: Op::Delete,
+            key: &key,
+            size: None,
+            want_len: None,
+            lock: None,
+            headers: &[],
+        };
+        let report = match exchange(&ep, (sc.seed, 0), ask, opts.step_timeout).await {
             Ok(a) if (200..300).contains(&a.status) => CleanupReport {
                 key,
                 actor,
@@ -1205,6 +1385,8 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
     let assertions = steps
         .iter()
         .zip(&sc.steps)
+        // a wait is a pause, not an assertion
+        .filter(|(_, s)| s.op != Op::Wait)
         .filter_map(|(r, s)| {
             let passed = match r.result {
                 StepResult::AsExpected => true,
@@ -1338,4 +1520,250 @@ pub fn write(out: &Path, o: &RunOutput) -> Result<PathBuf, String> {
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint() -> Endpoint {
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        Endpoint {
+            addr: "127.0.0.1:9".parse().unwrap(),
+            host: "s3.example".to_owned(),
+            tls: Arc::new(tls),
+            bucket: "bkt".to_owned(),
+            region: "us-east-1".to_owned(),
+            creds: Credentials::new("AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"),
+        }
+    }
+
+    fn lock_step(toml: &str) -> Step {
+        let sc = Scenario::parse(&format!(
+            "schema = \"nv-stx.scenario.v1\"\ncode = \"lk\"\nname = \"t\"\nseed = 1\npurpose = \"p\"\n\
+             [health]\nprobes = [\"s3-endpoint-reachable\"]\n[[step]]\nop = \"lock\"\nkey = \"k\"\n{toml}"
+        ))
+        .unwrap();
+        sc.steps[0].clone()
+    }
+
+    const DATE: &str = "20261117T120000Z";
+
+    fn head(extra: &[(&'static str, String)], query: &str) -> (String, Vec<(String, String)>) {
+        signed_head(
+            &endpoint(),
+            &HeadSpec {
+                method: "POST",
+                key: Some("k"),
+                query,
+                len: Some(0),
+                extra,
+            },
+            DATE,
+        )
+        .unwrap()
+    }
+
+    fn authorization(h: &[(String, String)]) -> &str {
+        &h.iter().find(|(k, _)| k == "authorization").unwrap().1
+    }
+
+    /// SEAM-07 INV-S3-25: every `x-nv-stx-lock-*` header is sent and is in SigV4's `SignedHeaders`, and its value is
+    /// covered by the signature (another token value signs differently). PRESERVE: without lock fields none is sent.
+    #[test]
+    fn signer_covers_the_lock_headers() {
+        let s = lock_step(
+            "lock = \"break\"\nlock_token = \"{tok}\"\nexpected_counter = \"{ctr}\"\nreason = \"r {ctr}\"\n",
+        );
+        let vars: BTreeMap<String, String> = [("tok", "T0K"), ("ctr", "7")]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        let extra = lock_headers(&s, &vars).unwrap();
+        let (line, h) = head(&extra, s.lock.unwrap().query());
+        assert_eq!(line, "POST /bkt/k?x-nv-stx-lock-break HTTP/1.1");
+        for (name, value) in [
+            ("x-nv-stx-lock-token", "T0K"),
+            ("x-nv-stx-lock-expected-counter", "7"),
+            ("x-nv-stx-lock-reason", "r 7"),
+            ("content-length", "0"),
+        ] {
+            assert!(
+                h.iter().any(|(k, v)| k == name && v == value),
+                "{name} not sent as {value}: {h:?}"
+            );
+        }
+        let auth = authorization(&h);
+        let signed = auth
+            .split("SignedHeaders=")
+            .nth(1)
+            .and_then(|r| r.split(',').next())
+            .unwrap();
+        let signed: Vec<&str> = signed.split(';').collect();
+        for name in [
+            "x-nv-stx-lock-token",
+            "x-nv-stx-lock-expected-counter",
+            "x-nv-stx-lock-reason",
+            "host",
+        ] {
+            assert!(
+                signed.contains(&name),
+                "{name} not in SignedHeaders {signed:?}"
+            );
+        }
+        // the value is signed, not just listed
+        let other = vec![
+            ("x-nv-stx-lock-token", "T0L".to_owned()),
+            extra[1].clone(),
+            extra[2].clone(),
+        ];
+        let (_, other_head) = head(&other, s.lock.unwrap().query());
+        assert_ne!(auth, authorization(&other_head));
+        // PRESERVE: a step without lock fields sends and signs none
+        let (_, plain) = head(&[], "x-nv-stx-lock-acquire");
+        assert!(!plain.iter().any(|(k, _)| k.starts_with("x-nv-stx-")));
+        assert!(!authorization(&plain).contains("x-nv-stx-"));
+    }
+
+    /// Placeholders fill from the values given; a missing one or a filled value that is no header text is refused,
+    /// naming the field and placeholder, never a value.
+    #[test]
+    fn lock_headers_fill_placeholders() {
+        let s = lock_step("lock = \"heartbeat\"\nlock_token = \"{tok}\"\n");
+        let mut vars = BTreeMap::new();
+        let e = lock_headers(&s, &vars).unwrap_err();
+        assert_eq!(e, "lock_token: placeholder `{tok}` has no value");
+        vars.insert("tok".to_owned(), "secret\nvalue".to_owned());
+        let e = lock_headers(&s, &vars).unwrap_err();
+        assert!(e.starts_with("lock_token:") && !e.contains("secret"), "{e}");
+        vars.insert("tok".to_owned(), "abc_-".to_owned());
+        assert_eq!(
+            lock_headers(&s, &vars).unwrap(),
+            [("x-nv-stx-lock-token", "abc_-".to_owned())]
+        );
+    }
+
+    /// The saves come from the `<WriterLockResult>` CP-021 renders (providers/cp-021-s3/src/adapter.rs, the
+    /// `SuccessOutcome::WriterLock` arm); a missing element is refused without echoing the answer.
+    #[test]
+    fn lock_saves_from_writer_lock_result() {
+        let token = "A".repeat(280);
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><WriterLockResult><State>active</State>\
+             <FencingCounter>42</FencingCounter><NamespaceEpoch>3</NamespaceEpoch><HeartbeatSeq>0</HeartbeatSeq>\
+             <LockToken>{token}</LockToken></WriterLockResult>"
+        );
+        let s = lock_step(
+            "lock = \"acquire\"\nsave = { tok = \"LockToken\", ctr = \"FencingCounter\", st = \"State\" }\n",
+        );
+        let mut saved = lock_saves(&s, body.as_bytes()).unwrap();
+        saved.sort();
+        assert_eq!(
+            saved,
+            [
+                ("ctr".to_owned(), "42".to_owned()),
+                ("st".to_owned(), "active".to_owned()),
+                ("tok".to_owned(), token.clone())
+            ]
+        );
+        // a break's answer has no token
+        let released = "<WriterLockResult><State>released</State><FencingCounter>43</FencingCounter>\
+                        <NamespaceEpoch>3</NamespaceEpoch><HeartbeatSeq>0</HeartbeatSeq></WriterLockResult>";
+        let e = lock_saves(&s, released.as_bytes()).unwrap_err();
+        assert_eq!(
+            e,
+            "save tok: <WriterLockResult> has no non-empty <LockToken>"
+        );
+        let e = lock_saves(&s, b"<Error><Code>OperationAborted</Code></Error>").unwrap_err();
+        assert_eq!(e, "the answer holds no <WriterLockResult>");
+    }
+
+    /// The committed writer-lock race scenario parses: one wait longer than the 60 s orphan delay, and five negative
+    /// steps, each guarded by the renderer's 409 `OperationAborted`.
+    #[test]
+    fn the_lk_race_scenario_parses() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("lk/single-member-race/scenario.toml");
+        let sc = Scenario::load(&path).unwrap();
+        let waits: Vec<_> = sc.steps.iter().filter(|s| s.op == Op::Wait).collect();
+        assert_eq!(waits.len(), 1);
+        assert!(waits[0].ms.unwrap() > 60_000);
+        let negatives: Vec<_> = sc
+            .steps
+            .iter()
+            .filter_map(|s| s.negative.as_ref().map(|n| (s, n)))
+            .collect();
+        assert_eq!(negatives.len(), 5);
+        for (s, n) in negatives {
+            assert_eq!(
+                (s.expected_status(), n.guard.as_str()),
+                (409, "OperationAborted")
+            );
+        }
+    }
+
+    fn answer(status: u16, retry_after: bool) -> Answer {
+        Answer {
+            status,
+            body_bytes: 0,
+            body_sha256: [0; 32],
+            not_implemented: false,
+            code: Some("OperationAborted".to_owned()),
+            head: Vec::new(),
+            retry_after,
+        }
+    }
+
+    /// `expect.retry_after`: ALLOW when the header's presence is the expected one or none is expected; DENY when a
+    /// lock_conflict-style answer (header present) meets `false`, or a fenced-style one (absent) meets `true`.
+    #[test]
+    fn retry_after_is_asserted() {
+        assert_eq!(retry_after_mismatch(None, &answer(409, true)), None);
+        assert_eq!(retry_after_mismatch(None, &answer(409, false)), None);
+        assert_eq!(retry_after_mismatch(Some(true), &answer(409, true)), None);
+        assert_eq!(retry_after_mismatch(Some(false), &answer(409, false)), None);
+        assert_eq!(
+            retry_after_mismatch(Some(false), &answer(409, true)).as_deref(),
+            Some("status 409 OperationAborted: Retry-After present, expected absent")
+        );
+        assert_eq!(
+            retry_after_mismatch(Some(true), &answer(409, false)).as_deref(),
+            Some("status 409 OperationAborted: Retry-After absent, expected present")
+        );
+    }
+
+    /// The race scenario tells lock_conflict (LK_LOCK_HELD, `Retry-After` always) from fenced (LK_FENCED, never).
+    #[test]
+    fn the_lk_race_scenario_tells_held_from_fenced() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("lk/single-member-race/scenario.toml");
+        let sc = Scenario::load(&path).unwrap();
+        let got: Vec<(&str, Option<bool>)> = sc
+            .steps
+            .iter()
+            .filter(|s| s.negative.is_some())
+            .map(|s| {
+                (
+                    s.id.as_deref().unwrap(),
+                    s.expect.as_ref().and_then(|x| x.retry_after),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("b-acquire-held", Some(true)),
+                ("b-put-no-token", Some(true)),
+                ("b-break-fresh", Some(true)),
+                ("a-put-stale", Some(false)),
+                ("a-heartbeat-stale", Some(false)),
+            ]
+        );
+    }
 }

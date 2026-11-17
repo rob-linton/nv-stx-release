@@ -89,14 +89,14 @@
       }
     },
     "activation_target": {
-      "description": "An installation keyed by its instance, from nv_stx_config::bootstrap::HOSTABLE_PROVIDERS in the same order, or a role from nv_stx_config::role_activation::ACTIVATED_ROLES: kms only (the SEAM-19 co-owners' Q2 lift, 13 November 2026); every other role is reserved and refused.",
+      "description": "An installation keyed by its instance, from nv_stx_config::bootstrap::HOSTABLE_PROVIDERS in the same order, or a role from nv_stx_config::role_activation::ACTIVATED_ROLES in the same order: kms (the SEAM-19 co-owners' Q2 lift, 13 November 2026) and storage (the XO's q134); every other role is reserved and refused.",
       "oneOf": [
         {
           "type": "object",
           "additionalProperties": false,
           "required": ["installation"],
           "properties": {
-            "installation": { "enum": ["cp-023", "cp-020", "cp-006", "cp-005", "authn-reference"] }
+            "installation": { "enum": ["cp-023", "cp-020", "cp-006", "cp-005", "nvi-06-dts", "authn-reference"] }
           }
         },
         {
@@ -104,7 +104,7 @@
           "additionalProperties": false,
           "required": ["role"],
           "properties": {
-            "role": { "enum": ["kms"] }
+            "role": { "enum": ["kms", "storage"] }
           }
         }
       ]
