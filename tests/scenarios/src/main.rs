@@ -1227,17 +1227,45 @@ fn run_host_cmd(args: &[String]) -> ExitCode {
         "run-host: {}",
         String::from_utf8_lossy(&window.bytes).trim()
     );
-    match host_preflight(&mut plan, &mut t) {
-        Ok(f) => eprintln!(
-            "run-host: {alias}: write_cache {}, instance type {:?}, virtualization {}",
-            f.write_cache, f.instance_type, f.virtualization
-        ),
+    let facts = match host_preflight(&mut plan, &mut t) {
+        Ok(f) => {
+            eprintln!(
+                "run-host: {alias}: write_cache {}, instance type {:?}, virtualization {}",
+                f.write_cache, f.instance_type, f.virtualization
+            );
+            f
+        }
         Err(e) => {
             eprintln!("nv-stx-scenarios: run-host {alias}: {e}; nothing was run");
             return ExitCode::from(2);
         }
+    };
+    if let Err(e) = cloud_instance_limitation(&plan, facts.instance_type.as_deref()) {
+        eprintln!("nv-stx-scenarios: run-host {alias}: {e}; nothing was run");
+        return ExitCode::from(2);
     }
     run_and_report(&plan, &mut t, args, vec![window])
+}
+
+/// The dev limitation every cloud-instance record must carry (D35.4; SEAM-01 INV-WS-54).
+const CRASH_CONSISTENCY_ONLY: &str = "crash-consistency-only";
+
+/// D35.4 before any run: on a bed that reports a cloud instance type, the plan must carry `crash-consistency-only`,
+/// or its record could never be published. This mirrors `evidence::generic_host_errors` (evidence.rs:722), which keys
+/// on the record's `target.instance_type`; the preflight has already refused a bed whose type differs from the plan's,
+/// and the runner never adds this label (`evidence::required_dev_limitations`), so the plan's list is the record's.
+fn cloud_instance_limitation(plan: &RunPlan, instance_type: Option<&str>) -> Result<(), String> {
+    if instance_type.is_some()
+        && !plan
+            .dev_limitations
+            .iter()
+            .any(|d| d == CRASH_CONSISTENCY_ONLY)
+    {
+        return Err(format!(
+            "plan lacks dev_limitation {CRASH_CONSISTENCY_ONLY} (D35.4: a cloud-instance record must carry it)"
+        ));
+    }
+    Ok(())
 }
 
 /// Applies `--guard-device` (when given) and re-validates the plan, before any connection. Returns the
@@ -2247,6 +2275,91 @@ mod tests {
                 "{arch}: not the T1-37 storage type"
             );
         }
+    }
+
+    /// D35.4 before any run: the S1.19 `-2` probe plan on its i7ie.2xlarge bed. DENY: without `crash-consistency-only`
+    /// the check refuses after the read-only preflight, the only bed call (the run itself never starts). ALLOW: the
+    /// committed plan, which carries it, passes; a bed that reports no instance type does not need it.
+    #[test]
+    fn run_host_refuses_a_cloud_instance_plan_without_crash_consistency_only() {
+        assert!(
+            nv_stx_testkit::evidence::DEV_LIMITATIONS.contains(&CRASH_CONSISTENCY_ONLY),
+            "the label is the registered one"
+        );
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../benchmarks/dev0/runs/dev0-wp-d0-03-probe-generic-x86_64-2.plan.json");
+        let mut g = read_plan(path.to_str().unwrap()).unwrap();
+        interim_provenance(&mut g);
+        apply_instance_store_models(&mut g, vec!["Amazon EC2 NVMe Instance Storage".into()]);
+        let it = g.target.as_ref().unwrap().instance_type.clone().unwrap();
+        let out: &'static str = Box::leak(
+            format!("write_cache=write back\nmodel={IS_RAW}\nproduct_name={it}\nvirt=amazon\n")
+                .into_boxed_str(),
+        );
+        // DENY
+        let mut lacking = g.clone();
+        lacking
+            .dev_limitations
+            .retain(|d| d != CRASH_CONSISTENCY_ONLY);
+        let mut bed = Bed {
+            out,
+            status: Some(0),
+            calls: 0,
+        };
+        let facts = host_preflight(&mut lacking, &mut bed).unwrap();
+        assert_eq!(facts.instance_type.as_deref(), Some(it.as_str()));
+        let e = cloud_instance_limitation(&lacking, facts.instance_type.as_deref()).unwrap_err();
+        assert_eq!(
+            e,
+            "plan lacks dev_limitation crash-consistency-only (D35.4: a cloud-instance record must carry it)"
+        );
+        assert_eq!(bed.calls, 1, "only the read-only preflight reached the bed");
+        // ALLOW
+        let mut carrying = g.clone();
+        let mut bed = Bed {
+            out,
+            status: Some(0),
+            calls: 0,
+        };
+        let facts = host_preflight(&mut carrying, &mut bed).unwrap();
+        assert_eq!(
+            cloud_instance_limitation(&carrying, facts.instance_type.as_deref()),
+            Ok(())
+        );
+        assert_eq!(cloud_instance_limitation(&lacking, None), Ok(()));
+    }
+
+    /// D35.4: every committed dev0 generic plan runs on a cloud instance and carries `crash-consistency-only`, so a
+    /// new or regenerated plan cannot drop it (S1.19 stage 0's records were unpublishable without it, 18 Nov 2026).
+    #[test]
+    fn dev0_generic_plans_carry_crash_consistency_only() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../benchmarks/dev0/runs");
+        let mut seen = 0;
+        for ent in std::fs::read_dir(&dir).unwrap() {
+            let name = ent.unwrap().file_name().into_string().unwrap();
+            if !(name.contains("generic") && name.ends_with(".plan.json")) {
+                continue;
+            }
+            let plan = read_plan(dir.join(&name).to_str().unwrap()).unwrap();
+            assert!(
+                plan.target
+                    .as_ref()
+                    .and_then(|t| t.instance_type.as_ref())
+                    .is_some(),
+                "{name}: a dev0 generic plan targets a cloud instance type"
+            );
+            assert!(
+                plan.dev_limitations
+                    .iter()
+                    .any(|d| d == CRASH_CONSISTENCY_ONLY),
+                "{name}: lacks dev_limitation crash-consistency-only (D35.4)"
+            );
+            seen += 1;
+        }
+        assert!(
+            seen >= 4,
+            "found {seen} dev0 generic plans, expected at least 4"
+        );
     }
 
     /// WP-D0-03's real-target check on the S1.19 generic EC2 node (lane nv-stx2, 15 November 2026). The T1-37 plans pin
