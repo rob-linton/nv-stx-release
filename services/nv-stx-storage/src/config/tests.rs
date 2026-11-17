@@ -2374,6 +2374,22 @@ fn the_dev_worker_table_is_checked_and_exclusive_with_the_dev_gate() {
         )
     );
     assert_eq!(c.slot, None, "no slot_uid: the local-development launch");
+    assert!(!c.pre_publish, "absent pre_publish: no object.pre-publish");
+    // S3.8 slice 3: `pre_publish = true` turns the worker's object.pre-publish on; a non-boolean is refused
+    let mut v = values("dw-pp");
+    v["dev_worker"] =
+        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "pre_publish": true});
+    assert!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .dev_worker
+            .expect("present")
+            .pre_publish
+    );
+    let mut v = values("dw-pp-bad");
+    v["dev_worker"] =
+        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "pre_publish": "yes"});
+    assert!(parse_t(&file(v, ROLE)).is_err());
     // t2b-2: ALLOW a slot uid at both ends of the range; DENY one outside it (root included)
     for uid in [1_000_000u32, 1_001_023] {
         let mut v = values("dw-slot");

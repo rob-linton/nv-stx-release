@@ -997,20 +997,34 @@ mod tests {
 
     /// WP-D2-01 task 2 ("keep the generated manifest and descriptor; do not hand-write what the template generates"):
     /// the first-party CP-007 validator's author manifest and descriptor are byte for byte what `new` renders for its
-    /// name. Its source is the author's (WP-D2-08 grows the template's hook bodies into CP-007's schema check), so it
-    /// is held only to the template's hooks: every `#[hook(…)]` the render declares is still declared. Its `Cargo.toml`
-    /// and toolchain pin are the nested workspace's shape (SEAM-01 §3.1), not compared.
+    /// name, except for the one hook line WP-D2-08 slice 2 adds to the manifest (the required `object.pre-publish`
+    /// gate in the `core` bundle, right after the template's last hook), which the template does not generate. Its
+    /// source is the author's (WP-D2-08 grows the template's hook bodies into CP-007's schema check), so it is held
+    /// only to its hooks: exactly the `#[hook(…)]`s the render declares plus `object.pre-publish`. Its `Cargo.toml` and
+    /// toolchain pin are the nested workspace's shape (SEAM-01 §3.1), not compared.
     #[test]
     fn the_cp007_validator_is_what_the_template_renders() {
+        const HEAD_ADMIT: &str = "\"head.admit\" = { bundle = \"core\", required = true }\n";
+        const PRE_PUBLISH: &str =
+            "\"object.pre-publish\" = { bundle = \"core\", required = true }\n";
         let name = "nv-stx-cp-007-validator";
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/cp-007-validator");
         let f = render(name, TEMPLATE, None).unwrap();
         for rel in ["nv-stx-plugin.toml", "config.schema.json"] {
             let checked_in = std::fs::read(dir.join(rel)).unwrap();
+            let mut rendered = file(&f, rel).to_owned();
+            if rel == "nv-stx-plugin.toml" {
+                assert_eq!(
+                    rendered.matches(HEAD_ADMIT).count(),
+                    1,
+                    "the template's last hook line moved: {rendered}"
+                );
+                rendered = rendered.replace(HEAD_ADMIT, &format!("{HEAD_ADMIT}{PRE_PUBLISH}"));
+            }
             assert_eq!(
                 std::str::from_utf8(&checked_in).unwrap(),
-                file(&f, rel),
-                "plugins/cp-007-validator/{rel} differs from the template's render"
+                rendered,
+                "plugins/cp-007-validator/{rel} differs from the template's render (plus CP-007's pre-publish hook line)"
             );
         }
         let source = std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
@@ -1021,13 +1035,15 @@ mod tests {
                 .map(str::to_owned)
                 .collect()
         };
-        let rendered = hooks(file(&f, "src/main.rs"));
+        let mut rendered = hooks(file(&f, "src/main.rs"));
         assert!(!rendered.is_empty(), "harness: the template declares hooks");
-        // exactly the template's hooks: none dropped, and none the manifest does not list
+        // exactly the template's hooks plus the pre-publish gate the manifest adds: none dropped, and none the
+        // manifest does not list
+        rendered.insert("#[hook(\"object.pre-publish\")]".to_owned());
         assert_eq!(
             hooks(&source),
             rendered,
-            "plugins/cp-007-validator/src/main.rs declares other hooks than the template's"
+            "plugins/cp-007-validator/src/main.rs declares other hooks than the template's and object.pre-publish"
         );
     }
 

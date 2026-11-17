@@ -1107,8 +1107,8 @@ impl<S: ExecSource> ExecHost<S> {
         package: [u8; 32],
     ) -> Self {
         tracing::warn!(
-            "exec: object.pre-publish runs through the development gate (nv-stx-plugin dev --serve; local \
-             development, never isolation evidence)"
+            "exec: object.pre-publish runs through a development gate ([dev_gate]: nv-stx-plugin dev --serve; \
+             [dev_worker]: a supervised local worker; local development, never isolation evidence)"
         );
         self.pre_publish = Some(super::pre_publish::PrePublishGate {
             gate,
