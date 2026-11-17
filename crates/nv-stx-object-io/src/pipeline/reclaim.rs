@@ -287,22 +287,37 @@ type MovedAt = ([u8; 16], [u8; 16]);
 
 /// (PR-2; the XO's safety condition 2) When each row-less record was first seen absent, in this process's memory only.
 /// A record's first sighting is always the sweep's own `now`, never a persisted or earlier time, so a restart starts every
-/// grace again. Only records seen absent in the latest pass are kept.
+/// grace again. Each sighting is tagged with the allocation whose pass made it: one clock serves every pool of a
+/// namespace, and a pass keeps, of its own allocation's sightings, only those it saw again (another allocation's are
+/// kept for that allocation's pass).
 #[derive(Debug, Default)]
 pub struct OrphanClock {
-    first_absent: Mutex<HashMap<[u8; 16], u64>>,
+    first_absent: Mutex<HashMap<[u8; 16], Sighting>>,
     /// S4.3 slice 2: when each (record, segment) was first seen moved: the record's row names a copy elsewhere (a
     /// compaction switched it), so the bytes in this segment are a stale copy. Keyed by the segment too, so a copy left
     /// by a failed switch and the source of a later successful one never share a sighting.
-    first_moved: Mutex<HashMap<MovedAt, u64>>,
+    first_moved: Mutex<HashMap<MovedAt, Sighting>>,
 }
+
+/// A first sighting: when, and the allocation whose pass made it.
+type Sighting = (u64, [u8; 16]);
 
 impl OrphanClock {
     /// The time `record`'s copy in `segment` was first seen moved, recording `now_ms` on its first sighting. `None` on
     /// a poisoned clock.
-    fn observe_moved(&self, record: RecordId, segment: [u8; 16], now_ms: u64) -> Option<u64> {
+    fn observe_moved(
+        &self,
+        record: RecordId,
+        segment: [u8; 16],
+        now_ms: u64,
+        allocation: [u8; 16],
+    ) -> Option<u64> {
         let mut m = self.first_moved.lock().ok()?;
-        Some(*m.entry((*record.as_bytes(), segment)).or_insert(now_ms))
+        Some(
+            m.entry((*record.as_bytes(), segment))
+                .or_insert((now_ms, allocation))
+                .0,
+        )
     }
 
     /// The recorded first moved sighting of `record` in `segment`, without recording one.
@@ -311,19 +326,27 @@ impl OrphanClock {
             .lock()
             .ok()?
             .get(&(*record.as_bytes(), segment))
-            .copied()
+            .map(|s| s.0)
     }
 
-    fn keep_moved(&self, seen: &HashSet<MovedAt>) {
+    /// Keeps, of `allocation`'s moved sightings, only those `seen` again this pass; another allocation's are kept for
+    /// its own pass (one clock serves every pool of a namespace: pruning them restarted every other pool's grace on each
+    /// pass, so a moved copy there never came due). A sighting whose segment is gone is pruned by its own allocation's
+    /// next pass, so the clock holds only what its pools still hold.
+    fn keep_moved(&self, seen: &HashSet<MovedAt>, allocation: [u8; 16]) {
         if let Ok(mut m) = self.first_moved.lock() {
-            m.retain(|k, _| seen.contains(k));
+            m.retain(|k, s| s.1 != allocation || seen.contains(k));
         }
     }
 
     /// The time `record` was first seen absent, recording `now_ms` on its first sighting. `None` on a poisoned clock.
-    fn observe(&self, record: RecordId, now_ms: u64) -> Option<u64> {
+    fn observe(&self, record: RecordId, now_ms: u64, allocation: [u8; 16]) -> Option<u64> {
         let mut m = self.first_absent.lock().ok()?;
-        Some(*m.entry(*record.as_bytes()).or_insert(now_ms))
+        Some(
+            m.entry(*record.as_bytes())
+                .or_insert((now_ms, allocation))
+                .0,
+        )
     }
 
     /// The recorded first sighting of `record`, without recording one.
@@ -332,12 +355,16 @@ impl OrphanClock {
             .lock()
             .ok()?
             .get(record.as_bytes())
-            .copied()
+            .map(|s| s.0)
     }
 
-    fn keep_only(&self, seen: &HashSet<[u8; 16]>) {
+    /// Keeps, of `allocation`'s absent sightings, only those `seen` absent again this pass; another allocation's are
+    /// kept for its own pass (one clock serves every pool of a namespace: pruning them restarted every other pool's grace
+    /// on each pass, so an orphan there was never reclaimed). A record that committed or was unlinked leaves the clock on
+    /// its own allocation's next pass.
+    fn keep_only(&self, seen: &HashSet<[u8; 16]>, allocation: [u8; 16]) {
         if let Ok(mut m) = self.first_absent.lock() {
-            m.retain(|r, _| seen.contains(r));
+            m.retain(|r, s| s.1 != allocation || seen.contains(r));
         }
     }
 }
@@ -2545,7 +2572,7 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
                                 seen_moved.insert(at);
                                 o.due(
                                     o.clock
-                                        .observe_moved(r.record_id, at.1, now_ms),
+                                        .observe_moved(r.record_id, at.1, now_ms, allocation),
                                     now_ms,
                                 )
                             }
@@ -2553,7 +2580,7 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
                 }
                 (None, Some(o)) => {
                     absent.insert(*r.record_id.as_bytes());
-                    let since = o.clock.observe(r.record_id, now_ms);
+                    let since = o.clock.observe(r.record_id, now_ms, allocation);
                     o.taken(r.staging_lease, since, now_ms)
                 }
                 (None, None) => false,
@@ -2636,8 +2663,8 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     let _ = txn.rollback().await;
     if let Some(o) = orphans {
         // a record seen present (it committed) or gone (unlinked) leaves the clock; the rest keep their first sighting
-        o.clock.keep_only(&absent);
-        o.clock.keep_moved(&seen_moved);
+        o.clock.keep_only(&absent, allocation);
+        o.clock.keep_moved(&seen_moved, allocation);
     }
     // S6.28 P3: INFO, so a bench reads every pass's scan size and time (one line per allocation per pass)
     tracing::info!(
