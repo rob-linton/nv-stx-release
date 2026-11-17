@@ -168,6 +168,49 @@ async fn rewrite_chunk(
     Ok(n)
 }
 
+/// One transaction's part of [`TikvAuthority::bed_register_outbox_consumer`]: each consumer row of `chunk` read
+/// locked and judged by `consumer_registration`; an absent one is written at revision 1. Returns how many it wrote.
+#[cfg(feature = "bed-config-source")]
+async fn register_chunk(
+    txn: &mut Transaction,
+    scope: &NamespaceScope,
+    chunk: &[Vec<u8>],
+    consumer_id: &str,
+    mandatory: bool,
+    classes: &[nv_stx_metadata::outbox::EventClass],
+    updated_ns: i64,
+) -> Result<usize, MdError> {
+    use nv_stx_metadata::records::outbox::OutboxConsumer;
+    let mut n = 0usize;
+    for k in chunk {
+        // SEAM-03 INV-MD-16: read locked, then judged and written
+        let stored = txn
+            .get_for_update(k.clone())
+            .await
+            .map_err(|e| map_client_error(&e, None))?
+            .map(|bytes| decode_record::<OutboxConsumer>(k, &bytes))
+            .transpose()?;
+        let Some(row) = nv_stx_metadata::authority::consumer_registration(
+            consumer_id,
+            stored.as_ref().map(|s| &s.record),
+            mandatory,
+            classes,
+            updated_ns,
+        )?
+        else {
+            continue;
+        };
+        let revision = next_revision(None, Expect::Absent)?;
+        // SEAM-03 INV-MD-05: owner-stamped to the scope and read back through this broker's reader before it is written
+        let value = crate::record_value::encode_owned_at(scope, k, &row, revision)?;
+        txn.put(k.clone(), value)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        n = n.saturating_add(1);
+    }
+    Ok(n)
+}
+
 /// What a buffered write expects to find at commit time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Expect {
@@ -3606,6 +3649,79 @@ impl TikvAuthority {
             }
         }
         Ok(rewritten)
+    }
+
+    /// BED ONLY (WP-D3-02 task 2): registers `consumer_id` for `classes` in every outbox partition of `scope`
+    /// (OutboxConsumer `0x72`, one row per partition), and returns how many rows it wrote. A storage node runs it once at
+    /// its start, beside [`Self::bed_rewrite_index_definitions`], for the consumers whose events must be retained before
+    /// their reader first runs (`cp023.metering`). The rule is `nv_stx_metadata::authority::consumer_registration`, the
+    /// one `GuardedTxn::register_outbox_consumer` applies: an absent row is written at revision 1 (cursor 0, fence 1), a
+    /// row of the same classes is kept (its cursor and fence are never reset), a row of other classes is `MD_CONFLICT`.
+    /// The rows commit in pessimistic transactions of at most [`START_REWRITE_BATCH`] keys (INV-MD-08), each read locked
+    /// and passing [`decode_record`] (the §3.5 owner check, INV-MD-05) before it is judged. Like the rewrite, it carries
+    /// no publication marker: a lost commit answer fails the start, and the next start writes nothing it already wrote.
+    ///
+    /// # Errors
+    /// The key codec's refusal of `scope` or `consumer_id`; `MD_CONFLICT`; `MD_VALUE_MALFORMED` for a row that does not
+    /// decode; the broker lease's refusal; the metadata store's.
+    #[cfg(feature = "bed-config-source")]
+    pub async fn bed_register_outbox_consumer(
+        &self,
+        scope: &NamespaceScope,
+        consumer_id: &str,
+        mandatory: bool,
+        classes: &[nv_stx_metadata::outbox::EventClass],
+        updated_ns: i64,
+    ) -> Result<usize, MdError> {
+        let keys = (0..nv_stx_metadata::authority::OUTBOX_PARTITIONS)
+            .map(|partition| {
+                nv_stx_metadata::authority::NamespaceKey::encode_in(
+                    &nv_stx_metadata::authority::OutboxConsumerKey {
+                        consumer_id: consumer_id.into(),
+                        partition,
+                    },
+                    scope,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut written = 0usize;
+        for chunk in keys.chunks(START_REWRITE_BATCH) {
+            let active = self.gc_enter()?;
+            let mut txn = self
+                .client
+                .begin_with_options(
+                    TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn),
+                )
+                .await
+                .map_err(|e| map_client_error(&e, None))?;
+            if let Some(a) = &active {
+                a.started(txn.start_timestamp().version());
+            }
+            let queued = register_chunk(
+                &mut txn,
+                scope,
+                chunk,
+                consumer_id,
+                mandatory,
+                classes,
+                updated_ns,
+            )
+            .await;
+            match queued {
+                Ok(0) => {
+                    let _ = txn.rollback().await;
+                }
+                Ok(n) => {
+                    txn.commit().await.map_err(|e| map_client_error(&e, None))?;
+                    written = written.saturating_add(n);
+                }
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(written)
     }
 
     /// One tick of `coordinator` over this authority's client.
