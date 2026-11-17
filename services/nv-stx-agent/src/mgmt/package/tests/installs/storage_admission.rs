@@ -167,6 +167,7 @@ fn storage_with(
         node: node(),
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
         config: None,
+        native: None,
         relaunch: Relaunch::with_pause(Duration::from_millis(1)),
     });
     if attach {

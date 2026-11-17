@@ -243,6 +243,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     ec_layout: Option<String>,
+    /// S4.4 slice 2 (`[scrub] bytes_per_s`): the background scrub's byte rate over the sealed segments of every opened
+    /// pool; absent or 0 is off (a new disk reader changes every A/B, so it is opt-in). `data-path` builds only (every
+    /// other build: unknown key, exit 78); a negative or non-integer value refuses the start (exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    scrub: ScrubValues,
     /// S4.12 slice 2 ([`crate::ec::EC_PROVIDER_KEY`]): the CP-012 provider library `ec_layout` codes with, loaded through
     /// the provider C ABI and pinned by its sha256. Only a `data-path` build accepts it; it is refused without
     /// `ec_layout` (the library is loaded only when the EC profile is selected).
@@ -279,6 +285,34 @@ pub(crate) struct Values {
     #[cfg(feature = "provider-cp-018")]
     #[serde(default)]
     authz: Option<AuthzValues>,
+    /// S4.13 slice 2 ([`SHIM_RELEASE_KEY`]; the SEAM-19 owner's ruling R34 (1), 16 November 2026): `[accelerators]
+    /// shim_release`, the artifact digest of the installed `nvidia-shim` native-dependency release CP-015 activates
+    /// with. Only a build with CP-015 accepts it (every other build: unknown key, exit 78); absent, CP-015's report is
+    /// the explicit absent one and the agent's admitted-native file is never read.
+    #[cfg(feature = "provider-cp-015")]
+    #[serde(default)]
+    accelerators: Option<AcceleratorsValues>,
+}
+
+/// S4.13 slice 2: `[accelerators]`; the table exists only to name the release, so `shim_release` is required in it.
+#[cfg(feature = "provider-cp-015")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceleratorsValues {
+    shim_release: String,
+}
+
+/// S4.13 slice 2: the key path of the selected shim release (R34 (1): `"sha256:"` + 64 lowercase hex, digest only).
+#[cfg(feature = "provider-cp-015")]
+pub(crate) const SHIM_RELEASE_KEY: &str = nv_stx_config::admitted_native::SELECTOR_KEY;
+
+/// S4.4 slice 2: the `[scrub]` table.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScrubValues {
+    #[serde(default)]
+    bytes_per_s: u64,
 }
 
 /// S4.2: `authz.cp018_provider`, the SEAM-02 `ProviderRef` (DM-CBE, 64 bytes as 128 lowercase hex digits, as the bed
@@ -1742,6 +1776,9 @@ pub(crate) struct StorageConfig {
     /// S4.12 slice 1: the EC layout ([`crate::ec::EC_LAYOUT_KEY`]); `None` (the default) writes every PUT plain.
     #[cfg(feature = "data-path")]
     pub(crate) ec_layout: Option<crate::ec::EcLayout>,
+    /// S4.4 slice 2: the scrub's bytes per second (`[scrub] bytes_per_s`); 0 (the default) is off.
+    #[cfg(feature = "data-path")]
+    pub(crate) scrub_bytes_per_s: u64,
     /// S4.12 slice 2: the pinned CP-012 library ([`crate::ec::EC_PROVIDER_KEY`]); present only with `ec_layout`.
     #[cfg(feature = "data-path")]
     pub(crate) ec_provider: Option<crate::ec::EcProviderConfig>,
@@ -1794,6 +1831,27 @@ pub(crate) struct StorageConfig {
     /// S6.23 C1: the writer lease's renewal interval in ms ([`MEMBERSHIP_LEASE_RENEW_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) membership_lease_renew_ms: u32,
+    /// S4.13 slice 2: the selected shim release ([`SHIM_RELEASE_KEY`]); `None` selects none (CP-015 reports absent).
+    #[cfg(feature = "provider-cp-015")]
+    #[cfg_attr(
+        not(all(feature = "provider-cp-019", feature = "data-path")),
+        allow(
+            dead_code,
+            reason = "read by the capability module, which these builds do not compile"
+        )
+    )]
+    pub(crate) shim_release: Option<nv_stx_types::ArtifactDigest>,
+    /// S4.13 slice 2: where the agent's admitted-native document is (`admitted-native.json` beside the `--config`
+    /// file, R34 (2)); set by [`load`] from the path it read, `None` from [`parse`] alone (no file is then read).
+    #[cfg(feature = "provider-cp-015")]
+    #[cfg_attr(
+        not(all(feature = "provider-cp-019", feature = "data-path")),
+        allow(
+            dead_code,
+            reason = "read by the capability module, which these builds do not compile"
+        )
+    )]
+    pub(crate) admitted_native: Option<PathBuf>,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -2299,6 +2357,20 @@ fn parse_inner(
             "must be a ProviderRef: 128 lowercase hex digits, no all-zero ID",
         ))?),
     };
+    // S4.13 slice 2 (R34 (1)): refused at start when it is not an artifact digest's text, never read as "no shim"
+    #[cfg(feature = "provider-cp-015")]
+    let shim_release = match &v.accelerators {
+        None => None,
+        Some(a) => Some(
+            <nv_stx_types::ArtifactDigest as std::str::FromStr>::from_str(&a.shim_release)
+                .map_err(|_| {
+                    field(
+                        SHIM_RELEASE_KEY,
+                        "must be an artifact digest: \"sha256:\" + 64 lowercase hex digits",
+                    )
+                })?,
+        ),
+    };
     // S4.12 slice 1: refused at load when malformed or inconsistent with the rest of the file, never clamped
     #[cfg(feature = "data-path")]
     let ec_layout = match &v.ec_layout {
@@ -2397,6 +2469,8 @@ fn parse_inner(
         #[cfg(feature = "data-path")]
         ec_layout,
         #[cfg(feature = "data-path")]
+        scrub_bytes_per_s: v.scrub.bytes_per_s,
+        #[cfg(feature = "data-path")]
         ec_provider,
         #[cfg(feature = "data-path")]
         kms: kms_config(v.kms.as_ref())?,
@@ -2434,6 +2508,10 @@ fn parse_inner(
         membership_lease_ttl_ms: v.membership.lease_ttl_ms,
         #[cfg(feature = "bed-config-source")]
         membership_lease_renew_ms: v.membership.lease_renew_ms,
+        #[cfg(feature = "provider-cp-015")]
+        shim_release,
+        #[cfg(feature = "provider-cp-015")]
+        admitted_native: None,
         generation: eff.generation,
     })
 }
@@ -2478,6 +2556,18 @@ pub(crate) fn load(path: &Path) -> Result<StorageConfig, StorageConfigError> {
     f.take(limit)
         .read_to_end(&mut bytes)
         .map_err(|_| field("--config", "cannot be read"))?;
+    #[cfg(feature = "provider-cp-015")]
+    {
+        // S4.13 slice 2 (R34 (2)): the agent writes the document beside the role's `current.json`, the `--config` path
+        let mut cfg = parse(&bytes)?;
+        cfg.admitted_native = Some(
+            path.parent()
+                .unwrap_or(Path::new("."))
+                .join(nv_stx_config::admitted_native::FILE_NAME),
+        );
+        Ok(cfg)
+    }
+    #[cfg(not(feature = "provider-cp-015"))]
     parse(&bytes)
 }
 

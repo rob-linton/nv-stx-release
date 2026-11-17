@@ -28,6 +28,8 @@ use crate::mgmt::local;
 // S1.6 part 3: POST /v1/system/config/apply and what GET /v1/system/config and its export show after it
 mod config_apply;
 
+/// S4.13 slice 1: the node accelerators route over a stand-in storage SCC role (owner rulings R32, R32a).
+mod accelerators;
 /// S1.18 step 6: the cluster session check of `agent.mgmt.cluster` against a stand-in storage SCC role.
 mod cluster;
 /// S1.6 task 5: the node diagnostics, the facts the other routes report in one bounded list (SEAM-17 §3.12).
@@ -1006,6 +1008,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/system/logs",
         "GET /v1/system/metrics",
         "GET /v1/system/nodes/{node_id}",
+        "GET /v1/system/nodes/{node_id}/accelerators",
         "GET /v1/system/nodes/{node_id}/capabilities",
         "GET /v1/system/nodes/{node_id}/inventory",
         "GET /v1/system/nodes/{node_id}/platform-baseline",
@@ -1019,6 +1022,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/system/observability/alerts",
         "GET /v1/system/observability/config",
         "GET /v1/system/plugin-installations/{installation_id}",
+        "GET /v1/system/plugin-packages/staged/{artifact_digest}",
         "GET /v1/system/plugin-packages/uploads/{upload_id}",
         "GET /v1/system/service-upgrades/{upgrade_id}",
         "GET /v1/system/trust",
@@ -1121,6 +1125,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "PATCH /v1/tenants/{tenant_id}/limits",
         "POST /v1/namespaces/{namespace_id}/backup-policies",
         "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
+        "POST /v1/namespaces/{namespace_id}/observability/racks/sessions",
         "POST /v1/namespaces/{namespace_id}/role-binding-revocations",
         "POST /v1/namespaces/{namespace_id}/role-bindings",
         "POST /v1/search",
@@ -1338,6 +1343,19 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                 );
                 answer
             }
+        } else if method == "GET" && path.contains("{artifact_digest}") {
+            // EX-D0-04: a served staged record, so the inspection reaches its own re-check (an unknown digest is the
+            // concealed 404); with no tree or kept manifest behind it, that re-check answers 500, never the record
+            let digest = nv_stx_types::ArtifactDigest([0x0b; 32]);
+            h.packages
+                .as_ref()
+                .unwrap()
+                .serve_record_without_tree_for_test(
+                    digest,
+                    PrincipalId::from_bytes([0x37; 16]).unwrap(),
+                );
+            let target = path.replace("{artifact_digest}", &digest.to_string());
+            ask(&h, &with_auth(method, &target, Some(&bearer)))
         } else if path.contains("{installation_id}") {
             // S2.2 task 5b: an installation in the journal, so the view answers 200 (an unknown ID is the concealed 404)
             // and the update reaches its own checks (here: no Idempotency-Key, 400)
@@ -2882,6 +2900,121 @@ fn the_node_capabilities_reentry_is_the_local_views() {
     assert_eq!(v["integrations"], serde_json::json!([]));
 }
 
+/// S4.28 slice 1 (SEAM-26 §3.12, §3.26): node `/capabilities` `integrations[]`. DENY: with no installation record of
+/// the DTS adapter the list is `[]` even while its supervisor reports a session and a report is kept (nothing is
+/// fabricated). ALLOW: with its active `0x8032` record, a session up and a fresh report, the one entry shows every facet
+/// with its source, observation time and freshness, decoded by the strict SEAM-17 type; it is not effective (not
+/// admitted, not qualified). Two reads give the same body: reading calls nothing.
+#[test]
+fn the_node_capabilities_show_the_installed_dts_integration() {
+    use super::super::providers::{IntegrationContext, ProviderState, ProviderStatus};
+    use nv_stx_config::installation_record::{
+        self as irec, DesiredState, InstallationRecord, InstallationState, Instance,
+    };
+    use nv_stx_mgmt_api::node::{IntegrationEntry, capabilities_path};
+    use nv_stx_platform::status::{FamilyObservation, Observation, ObservationReport};
+    let d = tmp("nodecaps-nvi06");
+    let (h, j) = packages_host(&d.0, 49, None);
+    let ctx = Arc::new(IntegrationContext::default());
+    let h = Arc::new(h.with_nvi06(
+        ProviderStatus::fixed(ProviderState::Running),
+        Arc::clone(&ctx),
+    ));
+    claim(&h, "admin");
+    let bearer = format!("Bearer {}", login(&h, "admin"));
+    let path = capabilities_path(&node(49).to_text());
+    let get = || {
+        let (status, _, body) = ask(&h, &with_auth("GET", &path, Some(&bearer)));
+        assert_eq!(status, 200, "{body}");
+        json(&body)
+    };
+    ctx.set_up(Some(std::time::Instant::now()));
+    ctx.keep(ObservationReport {
+        integration: "nvi-06-dts".to_owned(),
+        declared_cadence_ms: 10_000,
+        measured_cadence_ms: Some(10_003),
+        last_success_age_ms: Some(20),
+        reads_ok: 5,
+        reads_failed: 1,
+        counter_resets: 1,
+        latest: Observation::Observed {
+            families: vec![FamilyObservation {
+                name: "fixture_rx_total".to_owned(),
+                series: 2,
+                resets: 1,
+                update_interval_ms: Some(10_000),
+            }],
+            missing: Vec::new(),
+        },
+    });
+    // DENY: not installed is no entry
+    assert_eq!(get()["integrations"], serde_json::json!([]));
+
+    let rec = InstallationRecord {
+        installation_id: nv_stx_types::id::InstallationId::from_bytes([0x16; 16]).unwrap(),
+        instance: Instance::Hosted("nvi-06-dts".parse().unwrap()),
+        artifact: [0x5a; 32],
+        generation: 1,
+        state: InstallationState::Active,
+        dep_code: None,
+        floor: None,
+        desired: DesiredState::Enabled,
+        removal: None,
+        reason: None,
+    };
+    j.lock()
+        .unwrap()
+        .append_batch(&[(
+            irec::RECORD_TYPE,
+            rec.payload_version(),
+            irec::encode(&rec).unwrap(),
+        )])
+        .unwrap();
+    // ALLOW: the installed adapter's entry
+    let v = get();
+    let list = v["integrations"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{v}");
+    let e: IntegrationEntry = serde_json::from_value(list[0].clone()).unwrap();
+    assert_eq!(e.integration, "nvi-06-dts");
+    assert_eq!(
+        e.installation.as_deref(),
+        Some(rec.installation_id.to_text().as_str())
+    );
+    for (name, f, source) in [
+        ("available", &e.available, "journal"),
+        ("installed", &e.installed, "journal"),
+        ("running", &e.running, "agent"),
+        ("admitted", &e.admitted, "journal"),
+        ("qualified", &e.qualified, "agent"),
+        ("healthy", &e.healthy, "adapter"),
+        ("ownership", &e.ownership, "agent"),
+    ] {
+        assert_eq!(f.source, source, "{name}");
+        assert!(
+            ["fresh", "stale", "static", "unknown"].contains(&f.freshness.as_str()),
+            "{name}"
+        );
+    }
+    assert_eq!(e.installed.detail["generation"], "1");
+    assert_eq!(e.running.state, "running");
+    assert_eq!(
+        (e.healthy.state.as_str(), e.healthy.freshness.as_str()),
+        ("healthy", "fresh")
+    );
+    assert!(e.healthy.observed_boottime_ns.is_some());
+    assert_eq!(e.admitted.state, "not_admitted");
+    assert_eq!(e.qualified.state, "unqualified");
+    assert_eq!(e.effective, "not_effective");
+    assert_eq!(e.blocking, ["admitted", "qualified"]);
+    assert!(e.supported_operations.is_empty());
+    // reading calls nothing: a second read is the same entry but for the clock-derived members
+    let again: IntegrationEntry = serde_json::from_value(get()["integrations"][0].clone()).unwrap();
+    assert_eq!(
+        (again.healthy.state, again.effective, again.blocking),
+        (e.healthy.state, e.effective, e.blocking)
+    );
+}
+
 /// Ruling R24: without a packages store the integration list is unavailable, never empty (SEAM-17 INV-MGT-04), and
 /// the guards run first. DENY: no session 401; the restricted session 403, never 503; another node's or a malformed ID
 /// the concealed 404 for every session, never 503. Then node.admin on its own ID gets 503
@@ -3464,6 +3597,16 @@ fn host_with_packages_and_devmode(
     last: u8,
     dev: Option<Arc<crate::devmode::DevMode>>,
 ) -> Arc<ClaimHost> {
+    Arc::new(packages_host(d, last, dev).0)
+}
+
+/// [`host_with_packages_and_devmode`]'s host before it is shared, with its host journal (S4.28: a test appends
+/// installation records to it).
+fn packages_host(
+    d: &Path,
+    last: u8,
+    dev: Option<Arc<crate::devmode::DevMode>>,
+) -> (ClaimHost, Arc<Mutex<dyn Journal>>) {
     let packages = d.join("packages");
     std::fs::create_dir_all(&packages).unwrap();
     let facts = nv_stx_package::PlatformFacts {
@@ -3492,12 +3635,13 @@ fn host_with_packages_and_devmode(
         Arc::clone(&j),
     )
     .unwrap();
-    Arc::new(
-        ClaimHost::open(j, node(last), 1_762_400_000_000)
+    (
+        ClaimHost::open(Arc::clone(&j), node(last), 1_762_400_000_000)
             .unwrap()
             .0
             .with_packages(Some(Arc::new(store)))
             .with_devmode(dev),
+        j,
     )
 }
 
@@ -3712,7 +3856,8 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
     // 10: S2.2 task 5c's staged-artifact removal
     // 11: S2.2 task 5d-a's installation removal
     // 12: the revoke writer's installation revoke
-    assert_eq!(table.len(), 12);
+    // 13: EX-D0-04's staged-artifact inspection
+    assert_eq!(table.len(), 13);
     for r in table {
         let (status, _, body) = ask(&h, &request(r.method.as_str(), &concrete(r.path_template)));
         assert_eq!(status, 503, "{}: {body}", r.operation.0);
@@ -4112,7 +4257,13 @@ fn s4_17_role_feed_advisories_show_in_readiness_and_never_decide_it() {
             Store::open_settled(&d.0.join(format!("h{i}")), *node(30).as_bytes()).unwrap(),
         ));
         let named2 = named.clone();
-        let ds = DataStack::with_advisories(Arc::new(move || up), Arc::new(move || named2.clone()));
+        let ds = DataStack::with_status(
+            Arc::new(move || up),
+            Arc::new(move || crate::mgmt::data_stack::RoleStatus {
+                advisories: named2.clone(),
+                reasons: Vec::new(),
+            }),
+        );
         ds.sample();
         let h = Arc::new(
             ClaimHost::open(j, node(30), 1_762_400_000_000)
@@ -4138,6 +4289,88 @@ fn s4_17_role_feed_advisories_show_in_readiness_and_never_decide_it() {
             "{body}"
         );
         assert_eq!(r.data.advisories, named, "{body}");
+    }
+}
+
+/// The `pools_not_open` fold at the route: storage's `STATUS=` `data=` token, read through the data-stack sample's real
+/// parser (`role_status` over a fake `systemctl show`), decides `GET /v1/readiness` `data`.
+/// - DENY: units up, storage `data=not_ready (pools_not_open)` (alone, or with `engine_stage_no_worker`): `data` is
+///   exactly `{"ready":false,"state":"not_ready","reasons":["pools_not_open"]}`.
+/// - ALLOW: storage `data=ready`: `data` ready with no reason.
+/// - NO LEAK: a line with no `data=` token or garbage: ready as the units say, and the body never names
+///   `pools_not_open`.
+#[test]
+fn storage_pools_not_open_makes_readiness_data_not_ready_with_that_reason() {
+    use crate::mgmt::data_stack::{DataStack, role_status};
+    use std::io;
+
+    /// storage and lb active, storage's `StatusText` as given
+    struct Show(&'static str);
+    impl crate::footprint::FootprintSources for Show {
+        fn read_file(&self, _: &Path) -> io::Result<String> {
+            Err(io::Error::other("not a source here"))
+        }
+        fn systemctl_show(&self, unit: &str, props: &[&str]) -> io::Result<String> {
+            assert_eq!(props, ["ActiveState", "StatusText"]);
+            let text = if unit == "nv-stx-storage.service" {
+                self.0
+            } else {
+                "serving"
+            };
+            Ok(format!("ActiveState=active\nStatusText={text}\n"))
+        }
+        fn dir_apparent_size(&self, _: &Path) -> Result<u64, &'static str> {
+            Err("missing")
+        }
+        fn monotonic_ms(&self) -> Option<u64> {
+            None
+        }
+        fn wall_unix_millis(&self) -> Option<u64> {
+            None
+        }
+        fn path_exists(&self, _: &Path) -> bool {
+            false
+        }
+    }
+
+    let deny =
+        serde_json::json!({"ready": false, "state": "not_ready", "reasons": ["pools_not_open"]});
+    let allow = serde_json::json!({"ready": true, "state": "ready", "reasons": []});
+    let d = tmp("ready-pools");
+    for (i, (status, want)) in [
+        ("serving; mode=production epoch=1; data=not_ready (pools_not_open)", &deny),
+        (
+            "serving; mode=production epoch=1; data=not_ready (pools_not_open,engine_stage_no_worker)",
+            &deny,
+        ),
+        ("serving; mode=production epoch=1; data=ready", &allow),
+        ("serving; mode=production epoch=1", &allow),
+        ("\u{1}garbage(pools_not_open", &allow),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            Store::open_settled(&d.0.join(format!("h{i}")), *node(31).as_bytes()).unwrap(),
+        ));
+        // the units themselves are up: only the storage line can make the stack not ready
+        let ds = DataStack::with_status(Arc::new(|| true), Arc::new(move || role_status(&Show(status))));
+        ds.sample();
+        let h = Arc::new(
+            ClaimHost::open(j, node(31), 1_762_400_000_000)
+                .unwrap()
+                .0
+                .with_data_stack(Some(ds)),
+        );
+        claim(&h, "admin");
+        let bearer = format!("Bearer {}", login(&h, "admin"));
+        let (code, _, body) = ask(&h, &with_auth("GET", READINESS_PATH, Some(&bearer)));
+        assert_eq!(code, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(&v["data"], want, "{status}: {body}");
+        if want == &allow {
+            assert!(!body.contains("pools_not_open"), "{status}: {body}");
+        }
     }
 }
 
