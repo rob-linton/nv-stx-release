@@ -76,6 +76,15 @@
         "hosted": { "type": "array", "items": { "enum": ["cp-023", "cp-020", "cp-006", "cp-005", "nvi-06-dts", "nvi-11-bmc", "authn-reference"] }, "uniqueItems": true, "default": [] }
       }
     },
+    "bmc": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Interim (S4.28 R2b), like providers: the card's BMC as the read-only BMC inventory adapter nvi-11-bmc dials it. nv-stx-helper writes each value into that adapter's service drop-in (NVSTX_NVI11BMC_BASE_URL, NVSTX_NVI11BMC_TLS_PIN) after checking it again. There is no credential key: the credential stays a 0600 file the adapter reads by reference (SEAM-26 INV-NVP-34).",
+      "properties": {
+        "base_url": { "type": "string", "pattern": "^https://(\\[[0-9A-Fa-f:.]+\\]|[0-9.]+)(:443)?/?$", "description": "https://<IP literal>[:443][/], a unicast address; no name, userinfo, path, query or other port (SEAM-12 E-16)." },
+        "tls_pin": { "type": "string", "pattern": "^(spki|cert)-sha256:[0-9a-f]{64}$", "description": "The BMC certificate's pin: the SHA-256 of its SubjectPublicKeyInfo or of its DER, as 64 lowercase hex digits." }
+      }
+    },
     "identity": {
       "type": "object",
       "additionalProperties": false,

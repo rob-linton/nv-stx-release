@@ -255,10 +255,14 @@ pub struct IntegrationInventory {
     pub system_model: Option<String>,
     /// The system's power state, or `null`.
     pub power_state: Option<String>,
-    /// The firmware inventory: names and versions, at most 64.
+    /// The firmware inventory's first items in the source's order: names and versions, at most 32 (S4.28 R2b).
     pub firmware: Vec<IntegrationFirmware>,
-    /// The managers' (a BMC's own) firmware: names and versions, at most 64.
+    /// The managers' (a BMC's own) firmware: names and versions, at most 4 (S4.28 R2b).
     pub manager_firmware: Vec<IntegrationFirmware>,
+    /// Whether a cap dropped firmware items from either list (S4.28 R2b).
+    pub truncated: bool,
+    /// How many firmware items the source reported before the cap (S4.28 R2b).
+    pub firmware_total: u32,
     /// How old the summary is as of this read: milliseconds since the adapter's last complete read ended, as a
     /// decimal string, or `null` when no complete read is known.
     pub age_ms: Option<String>,

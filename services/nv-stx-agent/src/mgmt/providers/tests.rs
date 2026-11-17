@@ -1146,6 +1146,8 @@ fn the_integration_status_handler_keeps_each_adapters_own_report_only() {
             version: Some("BF-24.04-5".to_owned()),
         }],
         manager_firmware: Vec::new(),
+        truncated: false,
+        firmware_total: 1,
     };
     let bmc = mk("nvi-11-bmc", Some(summary.clone()));
     let body = bmc.encode().unwrap();

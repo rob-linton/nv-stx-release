@@ -843,6 +843,9 @@ pub(crate) enum Plan {
         user: &'static str,
         /// The service drop-in's `Group=`, from the compiled table.
         group: &'static str,
+        /// The service drop-in's `Environment=` lines of the row's node.toml settings, checked (S4.28 R2b;
+        /// [`node_environment`]); empty for a row with none.
+        node_env: String,
     },
     Stop(&'static InterimProviderUnit),
     /// Start or restart a role unit with the launch's instance token in its environment.
@@ -860,6 +863,23 @@ pub(crate) enum Plan {
 /// Whether `[providers] hosted` in the root-owned `/etc/nv-stx/node.toml` names `instance` (the rule for an instance
 /// with no `0x8032` record ever).
 fn hosted(h: &Host, instance: &str) -> Result<bool, Refusal> {
+    Ok(read_node(h)?.providers.hosts(instance))
+}
+
+/// The service drop-in lines of `row`'s node.toml settings (S4.28 R2b; `InterimProviderUnit::node_environment`):
+/// empty, and node.toml not read, for a row with none; otherwise read from the root-owned `/etc/nv-stx/node.toml` and
+/// checked again by the writer. A missing or refused value refuses the Start before anything is written.
+fn node_environment(h: &Host, row: &InterimProviderUnit) -> Result<String, Refusal> {
+    if row.node_environment.is_empty() {
+        return Ok(String::new());
+    }
+    let node = read_node(h)?;
+    row.node_environment(&node.bmc)
+        .map_err(|e| Refusal::refused(format!("Start of {} is refused: {e}", row.instance)))
+}
+
+/// The root-owned `/etc/nv-stx/node.toml`, parsed and validated.
+fn read_node(h: &Host) -> Result<NodeBootstrap, Refusal> {
     let fd = fsview::open_file(&h.root, NODE_TOML_REL).map_err(|e| match e {
         Errno::NOENT => Refusal::refused("/etc/nv-stx/node.toml is missing"),
         e => errno("/etc/nv-stx/node.toml", e),
@@ -877,9 +897,7 @@ fn hosted(h: &Host, instance: &str) -> Result<bool, Refusal> {
         .map_err(|e| errno("/etc/nv-stx/node.toml", e))?;
     let text =
         String::from_utf8(b).map_err(|_| Refusal::refused("/etc/nv-stx/node.toml is not UTF-8"))?;
-    let node = NodeBootstrap::parse(&text)
-        .map_err(|e| Refusal::refused(format!("/etc/nv-stx/node.toml: {e}")))?;
-    Ok(node.providers.hosts(instance))
+    NodeBootstrap::parse(&text).map_err(|e| Refusal::refused(format!("/etc/nv-stx/node.toml: {e}")))
 }
 
 /// The admitted release of `unit`'s instance (R-D; `release.rs`), keyed by the row's entrypoint. The one source of
@@ -1059,6 +1077,7 @@ pub(crate) fn authorize(
         agent_uid: agent.uid,
         user,
         group,
+        node_env: node_environment(h, row)?,
     })
 }
 
@@ -1116,6 +1135,7 @@ fn authorize_unrecorded(
         agent_uid: agent.uid,
         user,
         group,
+        node_env: node_environment(h, row)?,
     })
 }
 
@@ -1352,8 +1372,8 @@ fn release_hex(release: &ArtifactDigest) -> String {
 
 /// The service drop-in's exact text (`InterimProviderUnit::service_dropin`): the one `ExecStart=` (the row's
 /// entrypoint under the admitted release's directory), the service account from the compiled table, the admitted
-/// release (64 lowercase hex, the form the providers parse), the host account's uid and the row's fixed environment,
-/// nothing from the request.
+/// release (64 lowercase hex, the form the providers parse), the host account's uid, the row's fixed environment and
+/// its checked node.toml settings (`node_env`, S4.28 R2b), nothing from the request.
 pub(crate) fn service_dropin(
     unit: &InterimProviderUnit,
     release: &ArtifactDigest,
@@ -1361,8 +1381,16 @@ pub(crate) fn service_dropin(
     agent_uid: u32,
     user: &str,
     group: &str,
+    node_env: &str,
 ) -> String {
-    unit.rendered_service_dropin(&release_hex(release), host_uid, agent_uid, user, group)
+    unit.rendered_service_dropin(
+        &release_hex(release),
+        host_uid,
+        agent_uid,
+        user,
+        group,
+        node_env,
+    )
 }
 
 /// The socket drop-in's exact text: the row's fixed constants (§3.9).
@@ -1644,6 +1672,7 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
             agent_uid,
             user,
             group,
+            node_env,
         } => {
             // a row whose release cannot carry its account (cp-020) gets it from the helper first: the compiled line,
             // idempotent; then it must be usable exactly as a release's account is, before anything is written
@@ -1652,8 +1681,10 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
                 ran(sys.run(call), call)?;
                 service_account(&h.root, h.root_uid, unit.instance)?;
             }
-            // SEAM-19 INV-DEP-34: start runs only after both drop-ins are durably in place and systemd reloaded them
-            let service = service_dropin(unit, release, *host_uid, *agent_uid, user, group);
+            // SEAM-19 INV-DEP-34: start runs only after both drop-ins are durably in place and systemd reloaded them;
+            // S4.28 R2b: a row's node.toml settings, checked at authorization, close its [Service] lines
+            let service =
+                service_dropin(unit, release, *host_uid, *agent_uid, user, group, node_env);
             // An upgrade or reinstall rewrites the service drop-in (its ExecStart names the release); a running
             // service keeps the old one until restarted, so it is restarted only then. A Start that leaves the
             // drop-in unchanged (a socket repair) never bounces a running provider.

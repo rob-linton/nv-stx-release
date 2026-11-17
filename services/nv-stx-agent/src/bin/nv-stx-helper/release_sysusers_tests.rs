@@ -20,10 +20,13 @@ use nv_stx_config::core_layout::{FragmentRule, parse_release_sysusers, parse_sys
 const FRAGMENT: &str = "data/sysusers.d/nv-stx-provider.conf";
 
 /// SEAM-19 §3.4's accounts table, written out: each provider account and its supplementary groups.
-const SEAM_ACCOUNTS: [(&str, &[&str]); 3] = [
+const SEAM_ACCOUNTS: [(&str, &[&str]); 5] = [
     ("nvstx-cp023", &["nvstx-mdadmin"]),
     ("nvstx-authnreference", &[]),
     ("nvstx-cp020", &[]),
+    // S4.28 R2b: the NVIDIA integration adapters' accounts, no supplementary group (owed: SEAM-19 §3.4 table rows)
+    ("nvstx-nvi06dts", &[]),
+    ("nvstx-nvi11bmc", &[]),
 ];
 
 /// A card's account files before any provider release: the core's agent and groups (prepare's output).
@@ -197,6 +200,39 @@ fn ct_dep_40_every_account_the_helper_requires_comes_with_its_releases_shipped_f
             "{user}: the core fragment never declares a provider account"
         );
     }
+}
+
+/// S4.28 R2b, ALLOW: the two NVIDIA integration adapters' accounts are missing on a fresh card and created by
+/// InstallRelease of their releases carrying the shipped fragments (`systemd-sysusers` on the installed file), each
+/// then passing UnitControl's account check. DENY: the BMC adapter's release carrying the DTS adapter's fragment
+/// (another instance's account) is refused and `systemd-sysusers` never runs.
+#[test]
+fn ct_dep_40_s428_the_integration_adapters_accounts_come_with_their_releases() {
+    for (instance, user) in [
+        ("nvi-06-dts", "nvstx-nvi06dts"),
+        ("nvi-11-bmc", "nvstx-nvi11bmc"),
+    ] {
+        assert_eq!(
+            interim_provider_service_account(instance),
+            Some((user, user))
+        );
+        let b = bed();
+        let mut s = Sysusers::new(&b);
+        assert_eq!(
+            account_check(&s, user, user),
+            Err("service_user_missing".to_owned())
+        );
+        let d = stage_with(&b, instance, Some(&shipped(instance)));
+        executed(&b, &op(1), run_sys(&b, &op(1), &install(&d), &mut s));
+        assert_eq!(s.calls, [Call::Sysusers(d)], "{instance}");
+        assert_eq!(account_check(&s, user, user), Ok(()), "{instance}");
+    }
+    let b = bed();
+    let mut s = Sysusers::new(&b);
+    let d = stage_with(&b, "nvi-11-bmc", Some(&shipped("nvi-06-dts")));
+    let r = run_sys(&b, &op(2), &install(&d), &mut s);
+    refused(&b, &op(2), r, "DEP_HELPER_REFUSED", "unknown_account");
+    assert!(s.calls.is_empty());
 }
 
 /// DENY (ii): a fragment declaring another user, a pinned id, a group outside the account's ceiling, another

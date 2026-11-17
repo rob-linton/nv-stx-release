@@ -2986,6 +2986,8 @@ fn the_node_capabilities_show_the_installed_bmc_integration_and_its_inventory() 
                 fw("Bluefield_FW_ERoT", "00.02.0182.0000_n02"),
             ],
             manager_firmware: vec![fw("Bluefield_BMC", "BF-24.04-5")],
+            truncated: false,
+            firmware_total: 2,
         }),
     };
     ctx.set_up(Some(std::time::Instant::now()));
@@ -3067,9 +3069,12 @@ fn the_node_capabilities_show_the_installed_bmc_integration_and_its_inventory() 
         ]
     );
     assert_eq!(inv.manager_firmware, [wfw("Bluefield_BMC", "BF-24.04-5")]);
+    // S4.28 R2b: a small inventory is whole, with its total
+    assert!(!inv.truncated);
+    assert_eq!(inv.firmware_total, 2);
     let age: u64 = inv.age_ms.as_deref().unwrap().parse().unwrap();
     assert!(age >= 30, "{age}");
-    // the summary's members are exactly these five, and none of its texts has an identifier's shape
+    // the summary's members are exactly these seven, and none of its texts has an identifier's shape
     let shown = &v["integrations"][0]["inventory"];
     let mut keys: Vec<&str> = shown
         .as_object()
@@ -3083,9 +3088,11 @@ fn the_node_capabilities_show_the_installed_bmc_integration_and_its_inventory() 
         [
             "age_ms",
             "firmware",
+            "firmware_total",
             "manager_firmware",
             "power_state",
-            "system_model"
+            "system_model",
+            "truncated"
         ]
     );
     let texts = shown.to_string();
@@ -3114,6 +3121,38 @@ fn the_node_capabilities_show_the_installed_bmc_integration_and_its_inventory() 
         ["source_unavailable: system: http_status: 401"]
     );
     assert_eq!(e.inventory.map(|i| i.firmware.len()), Some(2));
+    // S4.28 R2b (XO ruling): an oversize BMC (300 firmware items with long names) reaches the host as the capped
+    // summary, whose report fits REPORT_MAX, and /capabilities shows the first items, truncated, with the total 300
+    let long = |i: usize| fw(&format!("FW_{i}_{}", "n".repeat(56)), "1.0");
+    let mut big = report(
+        Observation::Observed {
+            families: Vec::new(),
+            missing: Vec::new(),
+        },
+        3,
+        1,
+    );
+    big.inventory = Some(InventorySummary::capped(
+        Some("BlueField-3 DPU".to_owned()),
+        Some("On".to_owned()),
+        (0..300).map(long).collect(),
+        300,
+        vec![fw("Bluefield_BMC", "BF-24.04-5")],
+    ));
+    let body = big.encode().unwrap();
+    assert!(body.len() <= nv_stx_platform::status::REPORT_MAX);
+    assert_eq!(integration_answer(&NVI11BMC, &ctx, &body), Ok(Vec::new()));
+    let e: IntegrationEntry =
+        serde_json::from_value(json(&get())["integrations"][0].clone()).unwrap();
+    let inv = e.inventory.expect("the inventory summary");
+    assert!(inv.truncated);
+    assert_eq!(inv.firmware_total, 300);
+    assert_eq!(
+        inv.firmware.len(),
+        nv_stx_platform::status::INVENTORY_FIRMWARE_MAX
+    );
+    assert_eq!(inv.firmware[0].name, long(0).name);
+    assert_eq!(inv.firmware.last().unwrap().name, long(31).name);
 }
 
 /// Ruling R24: without a packages store the integration list is unavailable, never empty (SEAM-17 INV-MGT-04), and

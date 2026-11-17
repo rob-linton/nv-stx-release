@@ -1029,3 +1029,60 @@ fn ct_dep_13_the_production_policy_matrix() {
         assert_eq!(code, want, "{what}: {detail}");
     }
 }
+
+/// S4.28 R2b: the two NVIDIA integration adapters are packaged like any provider. Each instance resolves by its package
+/// name (no `cp` key) to its one `[[bin]]`, which is the entrypoint nv-stx-config's `INTERIM_PROVIDER_ENTRYPOINTS` and
+/// `INTERIM_PROVIDER_UNITS` name (read from that crate's source: xtask may not link it); its kind is
+/// `integration-adapter`; and its release packs its account's `sysusers.d` fragment (the tree's bytes, 0444, at
+/// `SYSUSERS_PATH`), the fragment `nv-stx-helper`'s InstallRelease applies. DENY: an instance not in the table is
+/// unknown, and the BMC adapter's instance resolves only to its neutral binary.
+#[test]
+fn the_integration_adapters_resolve_and_pack_their_account_fragment() {
+    let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+    let config = std::fs::read_to_string(tree("crates/nv-stx-config/src/bootstrap.rs")).unwrap();
+    for (name, pkg_bin) in [
+        ("nvi-06-dts", ("nv-stx-nvi-06-dts", "nv-stx-nvi-06-dts")),
+        ("nvi-11-bmc", (NVI11_PACKAGE, "nv-stx-nvi-11-bmc")),
+    ] {
+        let inst = instance(name).unwrap();
+        assert_eq!(inst.kind, ProductServiceKind::IntegrationAdapter, "{name}");
+        assert_eq!(execution_class(inst.kind), "integration-adapter");
+        assert_eq!(
+            resolve(&ws, inst).unwrap(),
+            (pkg_bin.0.to_owned(), pkg_bin.1.to_owned()),
+            "{name}"
+        );
+        assert!(ws.pkgs[pkg_bin.0].meta_str("cp").is_none(), "{name}");
+        for want in [
+            format!("(\"{name}\", \"{}\"),", pkg_bin.1),
+            format!("entrypoint: \"{}\",", pkg_bin.1),
+            format!("socket: \"nv-stx-provider@{name}.socket\","),
+        ] {
+            assert!(config.contains(&want), "{name}: nv-stx-config lacks {want}");
+        }
+        let (nvx, req, _) = produce(inst, &dist(pkg_bin), &format!("adapter-{name}"));
+        let m: Value =
+            serde_json::from_slice(&b64_decode(req["manifest"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(m["execution_class"], "integration-adapter", "{name}");
+        let want = std::fs::read(tree(&format!(
+            "packaging/providers/{name}/sysusers.d/nv-stx-provider.conf"
+        )))
+        .unwrap();
+        let listed: Vec<&Value> = m["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["path"] == SYSUSERS_PATH)
+            .collect();
+        assert_eq!(listed.len(), 1, "{name}: one fragment");
+        assert_eq!(listed[0]["mode"], "0444", "{name}");
+        assert_eq!(listed[0]["sha256"], sha256_hex(&want).as_str(), "{name}");
+        assert!(
+            nvx.windows(want.len()).any(|w| w == want.as_slice()),
+            "{name}: the .nvx carries the fragment's bytes"
+        );
+    }
+    assert!(instance("nvi-07-flow").is_none());
+    assert!(instance(NVI11_PACKAGE).is_none());
+}

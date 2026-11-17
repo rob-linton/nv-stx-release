@@ -230,6 +230,8 @@ fn inventory(i: &AdapterInputs<'_>) -> Option<IntegrationInventory> {
         power_state: inv.power_state.clone(),
         firmware: items(&inv.firmware),
         manager_firmware: items(&inv.manager_firmware),
+        truncated: inv.truncated,
+        firmware_total: inv.firmware_total,
         age_ms: last
             .report
             .last_success_age_ms

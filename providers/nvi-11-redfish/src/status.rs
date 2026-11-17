@@ -53,8 +53,10 @@ fn millis(d: Duration) -> u64 {
 
 /// The bounded summary of a complete poll's inventory (the report's `inventory`): model, power state, the firmware
 /// inventory's `(ID, Version)` and the managers' `(ID, FirmwareVersion)`. Every text is one the parser kept (printable,
-/// at most [`crate::inventory::TEXT_MAX`], not identifier-shaped), and each list at most
-/// [`crate::inventory::ENTRIES_MAX`] long.
+/// at most [`crate::inventory::TEXT_MAX`], not identifier-shaped). S4.28 R2b (XO ruling): the lists are capped by
+/// [`InventorySummary::capped`], the first items in document order kept, `truncated` set when a cap dropped any, and
+/// `firmware_total` the firmware collection's member count, so the encoded report always fits the platform's
+/// `REPORT_MAX`.
 #[must_use]
 pub fn summary(inv: &Inventory) -> InventorySummary {
     let items = |m: Option<&crate::inventory::Members>| -> Vec<FirmwareVersion> {
@@ -69,12 +71,13 @@ pub fn summary(inv: &Inventory) -> InventorySummary {
         })
         .unwrap_or_default()
     };
-    InventorySummary {
-        system_model: inv.system.as_ref().and_then(|s| s.model.clone()),
-        power_state: inv.system.as_ref().and_then(|s| s.power_state.clone()),
-        firmware: items(inv.firmware.as_ref()),
-        manager_firmware: items(inv.managers.as_ref()),
-    }
+    InventorySummary::capped(
+        inv.system.as_ref().and_then(|s| s.model.clone()),
+        inv.system.as_ref().and_then(|s| s.power_state.clone()),
+        items(inv.firmware.as_ref()),
+        inv.firmware.as_ref().map_or(0, |m| m.count),
+        items(inv.managers.as_ref()),
+    )
 }
 
 impl Observer {

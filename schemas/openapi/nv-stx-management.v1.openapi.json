@@ -856,31 +856,41 @@
         "additionalProperties": false,
         "description": "One firmware item of an IntegrationInventory (S4.28 R2): nv-stx-mgmt-api `node::IntegrationFirmware`",
         "properties": {
-          "name": { "maxLength": 128, "minLength": 1, "type": "string" },
-          "version": { "maxLength": 128, "type": ["string", "null"] }
+          "name": { "maxLength": 64, "minLength": 1, "type": "string" },
+          "version": { "maxLength": 64, "type": ["string", "null"] }
         },
         "required": ["name", "version"],
         "type": "object"
       },
       "IntegrationInventory": {
         "additionalProperties": false,
-        "description": "The read-only inventory summary of an integrations[] entry (S4.28 R2, SEAM-26 §3.16 inventory.read; nvi-11-bmc): nv-stx-mgmt-api `node::IntegrationInventory`, from the adapter's last report, read without any call to the adapter or the BMC. The system's model and power state, firmware names and versions, the managers' firmware, and its age; never a serial number, UUID or MAC address",
+        "description": "The read-only inventory summary of an integrations[] entry (S4.28 R2, SEAM-26 §3.16 inventory.read; nvi-11-bmc): nv-stx-mgmt-api `node::IntegrationInventory`, from the adapter's last report, read without any call to the adapter or the BMC. The system's model and power state, firmware names and versions, the managers' firmware, and its age; never a serial number, UUID or MAC address. S4.28 R2b: each list is capped (the first items in the source's order), truncated says whether a cap dropped any, and firmware_total is the firmware count the source reported",
         "properties": {
           "age_ms": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": ["string", "null"] },
           "firmware": {
             "items": { "$ref": "#/components/schemas/IntegrationFirmware" },
-            "maxItems": 64,
+            "maxItems": 32,
             "type": "array"
           },
+          "firmware_total": { "maximum": 4294967295, "minimum": 0, "type": "integer" },
           "manager_firmware": {
             "items": { "$ref": "#/components/schemas/IntegrationFirmware" },
-            "maxItems": 64,
+            "maxItems": 4,
             "type": "array"
           },
-          "power_state": { "maxLength": 128, "type": ["string", "null"] },
-          "system_model": { "maxLength": 128, "type": ["string", "null"] }
+          "power_state": { "maxLength": 64, "type": ["string", "null"] },
+          "system_model": { "maxLength": 64, "type": ["string", "null"] },
+          "truncated": { "type": "boolean" }
         },
-        "required": ["system_model", "power_state", "firmware", "manager_firmware", "age_ms"],
+        "required": [
+          "system_model",
+          "power_state",
+          "firmware",
+          "manager_firmware",
+          "truncated",
+          "firmware_total",
+          "age_ms"
+        ],
         "type": "object"
       },
       "InventoryClaim": {

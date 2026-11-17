@@ -88,8 +88,10 @@ pub struct Instance {
 /// one family is `nv-stx.mgmt-handler.v1`, so it is a management handler; cp-020's primary family is
 /// `nv-stx.telemetry.v1` (it serves the management family only on its second socket), so it is `general`.
 /// authn-reference (S4.7) serves `nv-stx.authn.v1`, SEAM-14's reference `AuthenticationProvider` (nv-stx6's ruling 3,
-/// 10 November 2026); it is not a CP-numbered component, so it is selected by its package name.
-pub const INSTANCES: [Instance; 3] = [
+/// 10 November 2026); it is not a CP-numbered component, so it is selected by its package name. The two NVIDIA
+/// integration adapters (S4.28 R2b; SEAM-26 §3.14, no CP number) are `integration-adapter`s selected by package name,
+/// each release carrying its own account's fragment.
+pub const INSTANCES: [Instance; 5] = [
     Instance {
         name: "cp-023",
         select: Selector::Cp("CP-023"),
@@ -114,7 +116,27 @@ pub const INSTANCES: [Instance; 3] = [
             "../../../packaging/providers/authn-reference/sysusers.d/nv-stx-provider.conf"
         )),
     },
+    Instance {
+        name: "nvi-06-dts",
+        select: Selector::Package("nv-stx-nvi-06-dts"),
+        kind: ProductServiceKind::IntegrationAdapter,
+        sysusers: Some(include_bytes!(
+            "../../../packaging/providers/nvi-06-dts/sysusers.d/nv-stx-provider.conf"
+        )),
+    },
+    Instance {
+        name: "nvi-11-bmc",
+        // the adapter crate keeps its package name; its one [[bin]] is the neutral entrypoint (S4.28 R2)
+        select: Selector::Package(NVI11_PACKAGE),
+        kind: ProductServiceKind::IntegrationAdapter,
+        sysusers: Some(include_bytes!(
+            "../../../packaging/providers/nvi-11-bmc/sysusers.d/nv-stx-provider.conf"
+        )),
+    },
 ];
+
+/// The BMC inventory adapter's Cargo package (its name keeps the vendor protocol; only the hosting names are neutral).
+const NVI11_PACKAGE: &str = "nv-stx-nvi-11-redfish";
 
 /// Package paths (SEAM-16 §3.5 payload layout, as `nv-stx-plugin pack` writes them).
 pub const DESCRIPTOR_PATH: &str = "config/descriptor.json";

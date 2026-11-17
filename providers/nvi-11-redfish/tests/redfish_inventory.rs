@@ -17,7 +17,9 @@ use nv_stx_nvi_11_redfish::status::{
     DescriptorRefusal, RedfishAdapter, check_descriptor, healthy_facet,
 };
 use nv_stx_platform::descriptor::{InstallationCeiling, SoftwareIntegrationDescriptor};
-use nv_stx_platform::status::{FacetFreshness, Healthy, Observation, ObservationReport};
+use nv_stx_platform::status::{
+    FacetFreshness, Healthy, INVENTORY_FIRMWARE_MAX, Observation, ObservationReport, REPORT_MAX,
+};
 
 fn tight(max_response: usize, request: Duration) -> Bounds {
     Bounds {
@@ -347,6 +349,50 @@ fn allow_six_documents_inventory_and_healthy_facet() {
         assert_eq!(f.value, Healthy::Healthy);
         assert_eq!(f.fresh, FacetFreshness::Fresh);
         assert!(adapter.last_inventory().is_some());
+        // S4.28 R2b: a small inventory is whole; its total is the BMC's member count (the MAC-named member, dropped,
+        // still counts), and nothing was cut by a cap
+        let summary = decoded.inventory.clone().unwrap();
+        assert!(!summary.truncated);
+        assert_eq!((summary.firmware_total, summary.firmware.len()), (3, 2));
+    }
+}
+
+/// S4.28 R2b (XO ruling), ALLOW: an oversize BMC, 300 firmware items with long names and versions, still gives a report
+/// that encodes within `REPORT_MAX`: the summary keeps the first `INVENTORY_FIRMWARE_MAX` items in document order,
+/// says it is truncated, and carries the BMC's total of 300. The host's decoder takes it back unchanged.
+#[test]
+fn allow_an_oversize_firmware_inventory_is_capped_and_its_report_fits() {
+    let name = |i: usize| format!("FW_{i}_{}", "n".repeat(50));
+    let members: Vec<String> = (0..300)
+        .map(|i| {
+            format!(
+                r#"{{"@odata.id":"/redfish/v1/UpdateService/FirmwareInventory/{}","Version":"{}"}}"#,
+                name(i),
+                "v".repeat(64)
+            )
+        })
+        .collect();
+    let doc = format!(
+        r#"{{"@odata.id":"/redfish/v1/UpdateService/FirmwareInventory","Members@odata.count":300,"Members":[{}]}}"#,
+        members.join(",")
+    );
+    let mock = Mock::start(move |p| match p {
+        "/redfish/v1/UpdateService/FirmwareInventory" => Reply::Json(doc.clone()),
+        other => healthy_route(other),
+    });
+    let mut adapter = RedfishAdapter::new(mock.client(mock.spki_pin()), Duration::from_secs(60));
+    adapter.inventory().unwrap();
+    let report = adapter.report();
+    let body = report.encode().expect("the capped report encodes");
+    assert!(body.len() <= REPORT_MAX, "{} bytes", body.len());
+    let decoded = ObservationReport::decode(&body).unwrap();
+    assert_eq!(decoded, report);
+    let inv = decoded.inventory.unwrap();
+    assert!(inv.truncated);
+    assert_eq!(inv.firmware_total, 300);
+    assert_eq!(inv.firmware.len(), INVENTORY_FIRMWARE_MAX);
+    for (i, f) in inv.firmware.iter().enumerate() {
+        assert_eq!(f.name, name(i), "document order");
     }
 }
 

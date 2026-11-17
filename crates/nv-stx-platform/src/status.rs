@@ -514,12 +514,23 @@ pub struct ObservationReport {
     pub inventory: Option<InventorySummary>,
 }
 
-/// The most entries an [`InventorySummary`] list holds.
-pub const INVENTORY_ENTRIES_MAX: usize = 64;
+/// The most firmware items an [`InventorySummary`] lists (S4.28 R2b, XO ruling): with every text at
+/// [`INVENTORY_TEXT_MAX`] (and JSON-escaped at twice that), the summary plus the rest of a BMC adapter's report fits
+/// [`REPORT_MAX`] with margin, which `ct_nvp_15_a_worst_case_inventory_report_fits_report_max` proves by encoding it.
+pub const INVENTORY_FIRMWARE_MAX: usize = 32;
+
+/// The most manager firmware items (a BMC's own) an [`InventorySummary`] lists (S4.28 R2b).
+pub const INVENTORY_MANAGER_FIRMWARE_MAX: usize = 4;
+
+/// The longest inventory text (a model, a power state, a firmware name or version): the BMC adapter's own kept-text
+/// bound (S4.28 R2b).
+pub const INVENTORY_TEXT_MAX: usize = 64;
 
 /// A bounded read-only inventory summary (S4.28 R2, SEAM-26 §3.16 `inventory.read`): the system's model and power
 /// state, and firmware names with versions. Never a serial number, UUID or MAC address: no member names one, and a
-/// text that looks like a hardware identifier ([`looks_like_hardware_id`]) refuses the whole report.
+/// text that looks like a hardware identifier ([`looks_like_hardware_id`]) refuses the whole report. Its lists are
+/// capped (S4.28 R2b) so an encoded report always fits [`REPORT_MAX`]: [`Self::capped`] keeps the first items in
+/// document order and says what it dropped.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InventorySummary {
@@ -527,10 +538,44 @@ pub struct InventorySummary {
     pub system_model: Option<String>,
     /// The system's power state.
     pub power_state: Option<String>,
-    /// The firmware inventory, at most [`INVENTORY_ENTRIES_MAX`].
+    /// The first firmware inventory items in document order, at most [`INVENTORY_FIRMWARE_MAX`].
     pub firmware: Vec<FirmwareVersion>,
-    /// The managers' firmware (a BMC's own), at most [`INVENTORY_ENTRIES_MAX`].
+    /// The first managers' firmware items (a BMC's own), at most [`INVENTORY_MANAGER_FIRMWARE_MAX`].
     pub manager_firmware: Vec<FirmwareVersion>,
+    /// Whether a cap dropped items: the firmware list stopped at [`INVENTORY_FIRMWARE_MAX`] or the manager list at
+    /// [`INVENTORY_MANAGER_FIRMWARE_MAX`] with items left over.
+    pub truncated: bool,
+    /// How many firmware items the source reported before any cap (its member count; at least `firmware`'s length).
+    pub firmware_total: u32,
+}
+
+impl InventorySummary {
+    /// The summary of a read (S4.28 R2b): the first [`INVENTORY_FIRMWARE_MAX`] of `firmware` and the first
+    /// [`INVENTORY_MANAGER_FIRMWARE_MAX`] of `manager_firmware`, in document order, the rest dropped; `truncated` when
+    /// either list was cut; `firmware_total` the source's count `reported` (never below the items given), saturating.
+    #[must_use]
+    pub fn capped(
+        system_model: Option<String>,
+        power_state: Option<String>,
+        mut firmware: Vec<FirmwareVersion>,
+        reported: u64,
+        mut manager_firmware: Vec<FirmwareVersion>,
+    ) -> Self {
+        let given = u64::try_from(firmware.len()).unwrap_or(u64::MAX);
+        let firmware_total = u32::try_from(reported.max(given)).unwrap_or(u32::MAX);
+        let truncated = firmware.len() > INVENTORY_FIRMWARE_MAX
+            || manager_firmware.len() > INVENTORY_MANAGER_FIRMWARE_MAX;
+        firmware.truncate(INVENTORY_FIRMWARE_MAX);
+        manager_firmware.truncate(INVENTORY_MANAGER_FIRMWARE_MAX);
+        Self {
+            system_model,
+            power_state,
+            firmware,
+            manager_firmware,
+            truncated,
+            firmware_total,
+        }
+    }
 }
 
 /// One firmware item: its name (the inventory member's ID) and its version, if the source gave one.
@@ -575,13 +620,15 @@ impl InventorySummary {
         // printable ASCII, bounded, and never an identifier's shape
         let ok = |s: &str| {
             !s.is_empty()
-                && s.len() <= REPORT_TEXT_MAX
+                && s.len() <= INVENTORY_TEXT_MAX
                 && s.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
                 && !looks_like_hardware_id(s)
         };
         let opt = |s: &Option<String>| s.as_deref().is_none_or(ok);
-        if self.firmware.len() > INVENTORY_ENTRIES_MAX
-            || self.manager_firmware.len() > INVENTORY_ENTRIES_MAX
+        let listed = u64::try_from(self.firmware.len()).unwrap_or(u64::MAX);
+        if self.firmware.len() > INVENTORY_FIRMWARE_MAX
+            || self.manager_firmware.len() > INVENTORY_MANAGER_FIRMWARE_MAX
+            || u64::from(self.firmware_total) < listed
             || !opt(&self.system_model)
             || !opt(&self.power_state)
             || !self
