@@ -514,9 +514,9 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
         (None, Some((_, p))) => p.authority,
         (None, None) => Authority::Node,
     };
-    // S7-R4, S7-R8: this build serves node and console authority, and at cluster authority only the S4.21 racks verbs
-    // and the login that gives their session; anything else at cluster authority is refused here, before any
-    // connection
+    // S7-R4, S7-R8: this build serves node and console authority, and at cluster authority only the S4.21 racks verbs,
+    // the S4.2 broker verbs (XO ruling A, 17 November 2026: search, index list, bucket versions) and the login that
+    // gives their session; anything else at cluster authority is refused here, before any connection
     if authority == Authority::Console {
         return console_invocation(&rest, &opts, profile, env);
     }
@@ -524,7 +524,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
     if cluster
         && !matches!(
             words.as_slice(),
-            ["racks", "snapshot" | "watch"] | ["login"]
+            ["racks", "snapshot" | "watch"]
+                | ["search"]
+                | ["index", "list"]
+                | ["bucket", "versions"]
+                | ["login"]
         )
     {
         return Err(CLUSTER_UNSUPPORTED.to_owned());
@@ -534,16 +538,24 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
     // SEAM-17 INV-MGT-03: the endpoint fixes the authority on the wire, so a verb of the other authority is refused
     // here rather than sent to be misdirected
     match (&r.command, cluster) {
-        (remote::Command::RacksSnapshot { .. } | remote::Command::RacksWatch { .. }, false) => {
-            Err(format!(
-                "`{}` is a cluster-authority route (agent.mgmt.cluster): give --authority cluster with the cluster \
-                 endpoint, or a cluster profile",
-                words.join(" ")
-            ))
-        }
         (
             remote::Command::RacksSnapshot { .. }
             | remote::Command::RacksWatch { .. }
+            | remote::Command::Search(_)
+            | remote::Command::IndexList { .. }
+            | remote::Command::BucketVersions { .. },
+            false,
+        ) => Err(format!(
+            "`{}` is a cluster-authority route (agent.mgmt.cluster): give --authority cluster with the cluster \
+                 endpoint, or a cluster profile",
+            words.join(" ")
+        )),
+        (
+            remote::Command::RacksSnapshot { .. }
+            | remote::Command::RacksWatch { .. }
+            | remote::Command::Search(_)
+            | remote::Command::IndexList { .. }
+            | remote::Command::BucketVersions { .. }
             | remote::Command::Login { .. },
             true,
         )
@@ -554,8 +566,8 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
 
 /// The refusal of a verb this build does not serve at cluster authority.
 const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv-stxctl build for this command: at \
-                                   cluster authority it serves `login --username`, `racks snapshot` and `racks watch` \
-                                   only";
+                                   cluster authority it serves `login --username`, `racks snapshot`, `racks watch`, \
+                                   `search`, `index list` and `bucket versions` only";
 
 /// The node and cluster transports' fallback from the selected profile (S7-R2, S7-R3).
 fn remote_fallback(

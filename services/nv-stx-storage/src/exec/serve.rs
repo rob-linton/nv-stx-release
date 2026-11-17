@@ -1115,8 +1115,8 @@ impl<S: ExecSource> ExecHost<S> {
         package: [u8; 32],
     ) -> Self {
         tracing::warn!(
-            "exec: object.pre-publish runs through the development gate (nv-stx-plugin dev --serve; local \
-             development, never isolation evidence)"
+            "exec: object.pre-publish runs through a development gate ([dev_gate]: nv-stx-plugin dev --serve; \
+             [dev_worker]: a supervised local worker; local development, never isolation evidence)"
         );
         self.pre_publish = Some(super::pre_publish::PrePublishGate {
             gate,
@@ -1138,8 +1138,8 @@ impl<S: ExecSource> ExecHost<S> {
         package: [u8; 32],
     ) -> Self {
         tracing::warn!(
-            "exec: get.admit runs through the development gate (nv-stx-plugin dev --serve; local development, never \
-             isolation evidence)"
+            "exec: get.admit runs through a development gate ([dev_gate]: nv-stx-plugin dev --serve; [dev_worker]: a \
+             supervised local worker; local development, never isolation evidence)"
         );
         self.get_admit = Some(super::pre_publish::PrePublishGate {
             gate,
@@ -3690,27 +3690,11 @@ impl<S: ExecSource> SessionExec<S> {
         // WP-D2-03 task 8 (SEAM-16 §3.9 0x0009, INV-EXT-23, INV-EXT-22): get.admit sees the resolved version's
         // Content-Type and x-amz-meta-* (no body, INV-EXT-32), after admission (authentication, ACL), resolution and
         // If-Match; a veto or a failed gate refuses before Accepted, so no transfer authority and no byte is issued
-        if let Some(g) = self.host.get_admit.as_ref() {
-            let md: Vec<(&[u8], &[u8])> = head
-                .user_metadata
-                .iter()
-                .map(|(n, v)| (n.as_slice(), v.as_slice()))
-                .collect();
-            let view = nv_stx_extension_api::dispatch::MetadataView {
-                content_type: &head.content_type,
-                user_metadata: &md,
-            };
-            if let Err((status, c)) = super::put_admit::run_view(
-                &*g.gate,
-                Some(g.package),
-                g.optional,
-                &a.ctx,
-                "get.admit",
-                view,
-            ) {
-                tracing::info!(code = %c, "exec: GET refused by get.admit");
-                return code(status, c);
-            }
+        if let Some(g) = self.host.get_admit.as_ref()
+            && let Err((status, c)) = super::put_admit::run_get_admit(g, &a.ctx, head)
+        {
+            tracing::info!(code = %c, "exec: GET refused by get.admit");
+            return code(status, c);
         }
         // the stored Content-Type passed R3's checks at write; bytes that are not UTF-8 are a damaged record here
         let Ok(content_type) = String::from_utf8(head.content_type.clone()) else {

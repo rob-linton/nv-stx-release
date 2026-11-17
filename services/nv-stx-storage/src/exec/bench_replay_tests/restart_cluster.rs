@@ -415,6 +415,40 @@ fn s623_a_crashed_node_restarts_replays_its_acked_writes_and_never_overwrites_a_
     assert_eq!(mem.rows_of::<ObjectVersion>().len(), 2);
 }
 
+/// q143 = B (h), the replay half: a carrier whose OBJECT_META recorded no whole SHA-256 (v9, its flag clear: a CRC-32C
+/// PUT past the bound) survives the crash as v9 bytes, decodes with no digest and is replayed through the real
+/// publication with field 21 EMPTY, never 32 zero bytes (so a whole GET of it makes no digest comparison, which the
+/// object-io test `q143_a_crc_body_past_the_bound_has_no_whole_sha_and_an_empty_field_21` serves through the real GET
+/// engine). PRESERVE: a carrier with its digest replays it into field 21 unchanged.
+#[test]
+fn q143_h_a_replayed_carrier_without_a_digest_publishes_an_empty_field_21() {
+    let mem = Mem::default();
+    let (mut none, r1) = meta(BUCKET, b"k1", 1, 100);
+    none.sha256 = None;
+    let bytes = none.encode().unwrap();
+    assert_eq!(bytes[8..10], [9, 0], "the writer emits v9");
+    let none = ObjectMetaV1::decode(&bytes).unwrap();
+    assert_eq!(none.sha256, None);
+    let with = meta(BUCKET, b"k2", 2, 110);
+    let x = Proc::new(&mem);
+    let r = replay(&x, &live(), vec![(none, r1), with], 40);
+    assert_eq!((r.published, r.refused), (2, 0));
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    let version = |key: &[u8]| {
+        get(
+            &mem,
+            &reader.ctx,
+            tid(BUCKET),
+            &ObjectKey::from_wire_bytes(key).unwrap(),
+        )
+        .unwrap()
+    };
+    let v1 = version(b"k1");
+    assert!(v1.payload_sha256.is_empty(), "field 21 absent, never zeros");
+    assert_eq!(v1.payload_digest(), None);
+    assert_eq!(version(b"k2").payload_sha256, vec![2u8; 32]);
+}
+
 /// S6.23 DENY (the restart settle must keep what the replay left unpublished): X answered k1 and crashed. Its first
 /// restart cannot publish k1 (its bucket is not in the start's live view, `refused`), so the write waits for a later
 /// start. The replay counts it refused, never published, keeps its segments off the floor and names its bucket; the

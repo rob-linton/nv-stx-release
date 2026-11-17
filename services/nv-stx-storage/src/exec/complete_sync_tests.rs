@@ -215,7 +215,7 @@ fn mp2b_an_assembled_complete_writes_one_v4_carrier_of_its_root_page_and_is_answ
     assert!(m.part.is_none());
     assert!(m.carrier_is_object);
     // SEAM-04 INV-PF-33: the digest is the carrier's payload's (the replay checks the page against it)
-    assert_eq!(m.sha256, page_sha256(PAGE));
+    assert_eq!(m.sha256, Some(page_sha256(PAGE)));
     assert_eq!(m.logical_length, 10 << 20);
     assert_eq!(
         m.audit.unwrap().audit_event_id,

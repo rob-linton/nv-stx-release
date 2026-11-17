@@ -222,7 +222,7 @@ pub(crate) fn complete_early(
         committed_at_ns: req.committed_at_ns,
         logical_length,
         // SEAM-04 INV-PF-33: the carrier's payload is the pinned page; the replay checks it against this digest
-        sha256,
+        sha256: Some(sha256),
         etag: etag.clone(),
         key: req.key.as_bytes().to_vec(),
         content_type: Vec::new(),
@@ -261,7 +261,8 @@ pub(crate) fn complete_early(
     if receipt.record_id != ids.record_id {
         return EarlyComplete::Answer(Err(super::put::commit_ambiguous(req.commit_id)));
     }
-    let Ok((ready, verdict)) = PutReady::recovered(req.commit_id, page_len, sha256, receipt) else {
+    let Ok((ready, verdict)) = PutReady::recovered(req.commit_id, page_len, Some(sha256), receipt)
+    else {
         return EarlyComplete::Answer(Err(super::put::commit_ambiguous(req.commit_id)));
     };
     let n = COMPLETE_EARLY
