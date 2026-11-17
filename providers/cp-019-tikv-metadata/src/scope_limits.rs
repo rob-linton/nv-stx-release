@@ -510,9 +510,10 @@ where
         tracing::info!("tenant limits: the actor has no system-home principal; refused");
         return Err(refuse(auz::AUZ_DENIED));
     }
-    // SEAM-14 INV-AUZ-16/17/59: decided on the rows this transaction read and LOCKED, the snapshot that commits: only
-    // the actor's own Active, unexpired System-scope bindings grant (trusted time only), its system-home 0x04 must be
-    // Active at the session's generation (else AUZ_POLICY_CHANGED), and a tenant-home principal never passes
+    // SEAM-14 INV-AUZ-16: decided on the rows this transaction read and LOCKED, the snapshot that commits: only the
+    // actor's own Active, unexpired System-scope bindings grant (trusted time only), its system-home 0x04 must be Active
+    // at the session's generation (else AUZ_POLICY_CHANGED), and a tenant-home principal never passes (also INV-AUZ-17
+    // and INV-AUZ-59)
     if let Err(code) = super_admin(&facts) {
         tracing::info!(code = %code, "tenant limits: the system decision refused the actor");
         return Err(refuse(code));
