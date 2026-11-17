@@ -280,7 +280,12 @@ pub(crate) fn early_disposition(
     if state == Versioning::Unversioned as i32 || state == Versioning::Unspecified as i32 {
         return Some(UNVERSIONED_PUBLISH);
     }
-    if !super::bench_ack::enabled_one_sync(state) {
+    // a build without the data path has no one-sync window (`bench_ack`), so no versioned state is answered early
+    #[cfg(feature = "data-path")]
+    let one_sync = super::bench_ack::enabled_one_sync(state);
+    #[cfg(not(feature = "data-path"))]
+    let one_sync = false;
+    if !one_sync {
         return None;
     }
     publish_disposition(version_policy(), state).ok()
