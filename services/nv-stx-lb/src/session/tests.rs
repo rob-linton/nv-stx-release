@@ -845,6 +845,9 @@ fn the_lb_offers_the_agreed_features() {
             .with(Feature::EXEC_OBJECT_LOCK_CONFIG)
             // S4.7 folder ACL slice B: bit 25, so a pinned PutTarget goes out only to a storage offering it too
             .with(Feature::EXEC_PUT_PIN)
+            // S3 If-None-Match: bit 26, so a conditional PutTarget or CompleteTarget goes out only to a storage
+            // offering it too
+            .with(Feature::EXEC_PUT_IF_NONE_MATCH)
             .with(Feature::EXEC_COMPLETE_CONTINUATION)
             .with(Feature::PERMIT_CRC32C)
             .with(Feature::EXEC_RESERVE_INLINE)

@@ -1,0 +1,262 @@
+//! S5.8 slice 1, SEAM-14 part I: storage's answer to `internal.auz.evaluate` over the cluster's `[System]` target
+//! (nv-stx7's SEAM-14 owner ruling of 15 November 2026; nv-stx5's SEAM-03 ruling on `RoleBindingRead` (25) of the same
+//! day), beside the namespace path of [`super::evaluate`], which it leaves unchanged.
+//!
+//! - **Who.** As the namespace path: only the agent's own dispatch reaches here (the allowlist), and the kernel's
+//!   [`mint_system_authz_read_grant`](nv_stx_kernel::authority::mint_system_authz_read_grant) refuses any other origin
+//!   again.
+//! - **Order** (each step reads nothing after a refusal): the verified catalog's cluster (none: `UNAVAILABLE`; another
+//!   than the target's: `CONCEALED`, nothing read); the deadline, as the namespace path judges it; this instance's
+//!   admission and the kernel's grant (a refusal is `UNAVAILABLE`); CP-019's one-snapshot
+//!   [`read_system_authz`](nv_stx_cp_019_tikv_metadata::system_authz::read_system_authz) (the subject's system-home
+//!   `0x04` and the System `0x06` rows; a failure is `UNAVAILABLE`, quorum loss keeping `MD_QUORUM_UNAVAILABLE`); then
+//!   the decision.
+//! - **Decision.** On what storage read: no system-home `0x04` for the subject (a tenant-home principal, the tenant root
+//!   included, has none) is `CONCEALED`; a subject not `Active` at the request's `state_generation` is `STALE` (as the
+//!   namespace path); otherwise SEAM-14's [`system_permission`] (assurance 1, no reason; `rbac::effective_permission`
+//!   and `evaluate_permits` unchanged) over the subject's own `Active` System-scope bindings, the Active filtering done
+//!   here, not in the store (nv-stx5's item (e)); a Revoked row, another principal's, a group's (membership is not
+//!   read) and a non-System row grant nothing. The system-home root ([`SessionResolveDeps::system_root`]) holds an
+//!   implicit `system.infrastructure-admin` (`Grounds::ImplicitSystemRoot`). Time-limited bindings count as on the
+//!   namespace path: only on qualified time, at both ends of the reading.
+//! - **Generation token (STALE, nv-stx5).** No System policy stripe exists, so an `ALLOW` carries the read's snapshot TSO
+//!   and CP-019's facts digest (the `(binding_id, record_revision)` of every System `0x06` row read and the subject's
+//!   `0x04` revision) in place of the namespace path's policy generation: the decision is valid for that snapshot, and
+//!   a cache holding it treats it as STALE past the evaluate cache bound or when a newer digest is presented. Any binding
+//!   or subject change moves the digest; the TSO orders two digests of the same rows.
+//! - **Logs.** One `debug` line per decision naming its outcome and reason code; never a key or a row.
+
+use nv_stx_auth::authz_evaluate::{SystemAnswer, SystemEvaluateRequest, Unavailable};
+use nv_stx_auth::cluster_session::wire;
+use nv_stx_auth::rbac::{Condition, HeldBinding, Permission, ResourceScope, system_permission};
+use nv_stx_cp_019_tikv_metadata::system_authz::{SystemAuthzFacts, read_system_authz};
+use nv_stx_errors::{ErrorCode, md};
+use nv_stx_kernel::authority::DispatchOriginRef;
+use nv_stx_metadata::authority::MetadataScope;
+use nv_stx_metadata::records::cluster_session::PRINCIPAL_ACTIVE;
+use nv_stx_metadata::records::role_binding::{
+    BindingBody as _, BindingScopeKind, RoleBinding, RoleBindingState,
+    binding_condition::Condition as C, binding_subject::Subject,
+};
+use nv_stx_mgmt_api::scc::Origin;
+use nv_stx_types::id::{PrincipalId, RoleBindingId, RoleId};
+use nv_stx_types::principal::PrincipalHome;
+
+use super::SessionResolveDeps;
+use super::evaluate::{deadline_of, time_limited};
+
+/// Why a decision is not `ALLOW`: the trace's `reason` field only, never on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reason {
+    OtherCluster,
+    PrincipalOutsideSystem,
+    NoGrant,
+}
+
+impl Reason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::OtherCluster => "other_cluster",
+            Self::PrincipalOutsideSystem => "principal_outside_system",
+            Self::NoGrant => "no_grant",
+        }
+    }
+}
+
+fn concealed(reason: Reason) -> SystemAnswer {
+    tracing::debug!(
+        outcome = "concealed",
+        reason = reason.as_str(),
+        "SCC evaluate (system)"
+    );
+    SystemAnswer::Concealed
+}
+
+fn unavailable(e: ErrorCode) -> SystemAnswer {
+    // quorum loss keeps its own code (SEAM-14 §6); everything else is the dependency's
+    if e == md::MD_QUORUM_UNAVAILABLE {
+        SystemAnswer::Unavailable(Unavailable::Quorum)
+    } else {
+        SystemAnswer::Unavailable(Unavailable::Dependency)
+    }
+}
+
+/// The dispatch origin storage's supervisor endpoint checked, as the kernel's mint reads it.
+fn origin_ref(origin: &Origin) -> DispatchOriginRef<'_> {
+    match origin {
+        Origin::Host => DispatchOriginRef::Host,
+        Origin::Provider { code, provider, .. } => DispatchOriginRef::Provider {
+            code: *code,
+            provider,
+        },
+    }
+}
+
+/// The decision for the System request `rq` (module docs, "Order" and "Decision"). Never `Allow` but from
+/// [`system_permission`]'s `Allow`.
+pub(crate) fn decide<D: SessionResolveDeps>(
+    deps: &D,
+    origin: &Origin,
+    rq: &SystemEvaluateRequest,
+    deadline_unix_ms: u64,
+) -> SystemAnswer {
+    // SEAM-14 INV-AUZ-15: the target is this storage's own verified cluster; another cluster's system scope is never
+    // read, and no verified cluster is a dependency failure, never a guess
+    let Some(cluster) = deps.cluster() else {
+        return SystemAnswer::Unavailable(Unavailable::Dependency);
+    };
+    if cluster != rq.cluster {
+        return concealed(Reason::OtherCluster);
+    }
+    // only a reading of quality Qualified decides a time-limited binding (XO ruling TT-A1)
+    let now = deps.time().filter(|t| t.quality == wire::QUALITY_QUALIFIED);
+    let deadline = match deadline_of(deadline_unix_ms, now.as_ref()) {
+        Ok(d) => d,
+        Err(e) => return unavailable(e),
+    };
+    let live = match deps.live() {
+        Ok(l) => l,
+        Err(e) => return unavailable(e),
+    };
+    // SEAM-03 INV-MD-02: (nv-stx5's RoleBindingRead item (a)) one kernel-minted grant per dispatch, bound to the
+    // subject, its life the dispatch's, never cached
+    let grant = match nv_stx_kernel::authority::mint_system_authz_read_grant(
+        &live,
+        deps.local(),
+        origin_ref(origin),
+        rq.principal,
+        deadline,
+    ) {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::warn!(refusal = ?e, "SCC evaluate (system): grant refused");
+            return SystemAnswer::Unavailable(Unavailable::Dependency);
+        }
+    };
+    let scope = MetadataScope::for_role_binding_read(grant);
+    let facts = match deps.block_on(read_system_authz(deps.authority(), &scope, rq.principal)) {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "SCC evaluate (system): the store was not read");
+            return unavailable(e.code());
+        }
+    };
+    decide_on(rq, &facts, now.as_ref(), deps.system_root())
+}
+
+/// The decision on what was read (module docs, "Decision"); pure.
+fn decide_on(
+    rq: &SystemEvaluateRequest,
+    facts: &SystemAuthzFacts,
+    now: Option<&wire::ServedTime>,
+    system_root: Option<PrincipalId>,
+) -> SystemAnswer {
+    // SEAM-14 INV-AUZ-17: only a system-home principal has a 0x04 at the system home; a tenant-home one (its tenant's
+    // root included) is outside the System target
+    let Some(p) = &facts.principal else {
+        return concealed(Reason::PrincipalOutsideSystem);
+    };
+    if p.record.principal_id.as_slice() != rq.principal.as_bytes().as_slice()
+        || !p.record.home_tenant_id.is_empty()
+    {
+        return concealed(Reason::PrincipalOutsideSystem);
+    }
+    // storage re-reads the subject's 0x04 itself (as the namespace path): a moved generation or a principal no longer
+    // Active is STALE, never a decision on the session's old standing
+    if p.record.state != PRINCIPAL_ACTIVE
+        || p.record.state_generation != rq.principal_state_generation.get()
+    {
+        tracing::debug!(outcome = "stale", "SCC evaluate (system)");
+        return SystemAnswer::Stale;
+    }
+    // a snapshot TSO of 0 cannot stand for the decision's generation token: never an allow on it
+    if facts.snapshot_ts == 0 {
+        return SystemAnswer::Unavailable(Unavailable::Dependency);
+    }
+    let held: Vec<HeldBinding> = facts
+        .bindings
+        .iter()
+        .filter_map(|v| held_binding(&v.record, rq))
+        .collect();
+    let (timeless, timed): (Vec<HeldBinding>, Vec<HeldBinding>) =
+        held.into_iter().partition(|h| !time_limited(h));
+    // SEAM-14 OD-AUZ-30: (nv-stx7's part I interim) the root as an authority record names it, never by name or login
+    let root = system_root == Some(rq.principal);
+    let allows = |bindings: &[HeldBinding], at_ns: u64| {
+        matches!(
+            system_permission(
+                rq.principal,
+                PrincipalHome::System,
+                root,
+                &rq.action,
+                bindings,
+                at_ns
+            ),
+            Permission::Allow(_)
+        )
+    };
+    // SEAM-14 OD-AUZ-05: a timeless grant (or the root's implicit one) needs no clock
+    let granted = if allows(&timeless, 0) {
+        true
+    } else if timed.is_empty() {
+        false
+    } else if let Some(t) = now {
+        // a time-limited grant counts only at both ends of the qualified reading
+        let all: Vec<HeldBinding> = timeless.iter().chain(&timed).cloned().collect();
+        allows(&all, t.lower_ms.saturating_mul(1_000_000))
+            && allows(&all, t.upper_ms.saturating_mul(1_000_000))
+    } else {
+        tracing::debug!(
+            outcome = "unavailable",
+            reason = "time_untrusted",
+            "SCC evaluate (system)"
+        );
+        return SystemAnswer::Unavailable(Unavailable::Dependency);
+    };
+    if granted {
+        tracing::debug!(outcome = "allow", "SCC evaluate (system)");
+        SystemAnswer::Allow {
+            snapshot_ts: facts.snapshot_ts,
+            facts_digest: facts.digest,
+        }
+    } else {
+        concealed(Reason::NoGrant)
+    }
+}
+
+/// `b` as the evaluator reads it: an `Active` System-scope binding whose subject is the request's principal, its ID,
+/// role and conditions parsed whole; anything else (Revoked, another principal's, a group's, another scope, a field
+/// that does not parse) is `None` and grants nothing (nv-stx5's item (e): the Active filtering is here).
+fn held_binding(b: &RoleBinding, rq: &SystemEvaluateRequest) -> Option<HeldBinding> {
+    if b.binding_state()? != RoleBindingState::Active {
+        return None;
+    }
+    match b.subject()? {
+        Subject::PrincipalId(p) if p.as_slice() == rq.principal.as_bytes().as_slice() => {}
+        // a group's binding grants nothing: membership is not read (SEAM-03 ruling item 3)
+        _ => return None,
+    }
+    if BindingScopeKind::try_from(b.scope()?.kind).ok()? != BindingScopeKind::System {
+        return None;
+    }
+    let conditions = b
+        .conditions()
+        .iter()
+        .map(|c| match c.condition? {
+            C::MinAssurance(v) => Some(Condition::MinAssurance(u8::try_from(v).ok()?)),
+            C::RequireReason(_) => Some(Condition::RequireReason),
+            C::NotBeforeMs(ms) => Some(Condition::NotBefore(ms)),
+            C::NotAfterMs(ms) => Some(Condition::NotAfter(ms)),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(HeldBinding {
+        binding: RoleBindingId::from_bytes(b.binding_id().try_into().ok()?).ok()?,
+        principal: rq.principal,
+        role: RoleId::from_bytes(b.role_id().try_into().ok()?).ok()?,
+        scope: ResourceScope::System,
+        conditions,
+        active: true,
+        // the field, never prost's `not_after_ns()` getter, which answers 0 for "no expiry"
+        not_after_ns: b.not_after_ns,
+    })
+}

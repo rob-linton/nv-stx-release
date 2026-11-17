@@ -32,6 +32,10 @@ pub mod bed_audit;
 /// The bed-only metadata source (SEAM-03 OD-MD-29; the XO's Q1 (b) ruling): only with the `bed-config-source` feature.
 #[cfg(feature = "bed-config-source")]
 pub mod bed_source;
+/// S5.8 slice 1 part J: the bed's IngressGroup `0x0B` and System RoleBinding `0x06` seeds, with the system principal's
+/// login rows (`0x05`, `0x25`): only with `bed-config-source`.
+#[cfg(feature = "bed-config-source")]
+pub mod bed_system_seed;
 /// CreateBucket and DeleteBucket metadata, the two `BucketAdmin` transactions (SEAM-03 §3.6.1, 0.32).
 pub mod bucket_admin;
 /// A bucket's limits document, GetBucketLimits and PutBucketLimits (SEAM-21 slice 1; SEAM-03 `0x0A` / `0x0100`).
@@ -54,6 +58,8 @@ pub mod first_tenant;
 pub mod gc_safepoint;
 /// S4.7 (WP-D3-07 task 2): the namespace SID realm, IdentityMapping `0x07`, owner-only (XO ruling (d)).
 pub mod identity_admin;
+/// S5.8 slice 1: one infrastructure IngressGroup `0x0B` row by exact point get, under the `IngressGroups` grant scope.
+pub mod ingress_groups;
 /// P9 9b-3: the shared tenant-create write, a new tenant's 0x01, 0x02 and root 0x04 in the caller's transaction.
 pub mod tenant_create;
 
@@ -91,6 +97,8 @@ pub mod role_binding_admin;
 pub mod scope_limits;
 /// S4.19 slice (c): a namespace's `/usage` (SEAM-21 §3.20, owner ruling (B)).
 pub mod scope_usage;
+/// S5.8 slice 1 (SEAM-14 part I): a `[System]` evaluate's subject `0x04` and System `0x06` rows, one snapshot, read-only.
+pub mod system_authz;
 /// The LB adapter's skeleton fixture: `cfg(test)` or the sealed `test-doubles` feature only (SEAM-01 INV-WS-40).
 #[cfg(any(test, feature = "test-doubles"))]
 pub mod test_doubles;
@@ -102,6 +110,8 @@ pub mod time_state;
 mod time_state_guard;
 /// The scoped-token envelope's sealing and opening (SEAM-03 §3.10, 0.19; D36 D12 part 4a).
 pub mod token_seal;
+/// S4.15 MV-c: metadata-value sealing of a namespace that selected it (SEAM-03 §3.22; OD-KEY-14 interim construction).
+pub mod value_seal;
 
 /// S6.28 step 2: where ObjectHead rows are stored (in their object group under metadata layout 4).
 pub mod head_place;
@@ -208,6 +218,9 @@ mod bed_source_feature_is_bed_only {
             ("[[example]]", "bed-seed-bucket"),
             ("[[example]]", "bed-seed-binding"),
             ("[[example]]", "bed-seed-time-policy"),
+            // S5.8 slice 1 part J: the system seed tool, its login rows included (nv-stx7's condition 1)
+            ("[[example]]", "bed-seed-system"),
+            ("[[test]]", "bed_seed_system_tool"),
             ("[[test]]", "bed_seed"),
             ("[[test]]", "bed_seed_bucket"),
             ("[[test]]", "bed_seed_binding"),
@@ -230,6 +243,43 @@ mod bed_source_feature_is_bed_only {
             t.iter()
                 .any(|(tb, n, rf)| tb == "[[example]]" && n == "tikv-pd-fit" && rf.is_none()),
             "{t:?}"
+        );
+    }
+
+    /// The `(attribute, declaration)` pair of each `pub mod` in `lib`: the nearest line above the declaration that is
+    /// not a doc comment.
+    fn module_attributes(lib: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut attr = String::new();
+        for line in lib.lines().map(str::trim) {
+            if line.starts_with("pub mod ") {
+                out.push((attr.clone(), line.to_string()));
+            }
+            if !line.starts_with("///") {
+                attr = line.to_string();
+            }
+        }
+        out
+    }
+
+    /// S5.8 slice 1 part J (nv-stx7's SEAM-14 condition 1): the bed modules, the system seed with its login rows
+    /// (`bed_system_seed`) among them, are declared only under `#[cfg(feature = "bed-config-source")]`, so a build
+    /// without the feature compiles none of them. Runs in every build, the product's feature set included.
+    #[test]
+    fn the_bed_modules_compile_only_under_the_bed_feature() {
+        const CFG: &str = "#[cfg(feature = \"bed-config-source\")]";
+        let mods = module_attributes(include_str!("lib.rs"));
+        for m in ["bed_audit", "bed_source", "bed_system_seed"] {
+            let decl = format!("pub mod {m};");
+            let found: Vec<_> = mods.iter().filter(|(_, d)| *d == decl).collect();
+            assert_eq!(found.len(), 1, "{m}: {mods:?}");
+            assert_eq!(found.first().map(|(a, _)| a.as_str()), Some(CFG), "{m}");
+        }
+        // PRESERVE pair: the reader sees a product module as declared without the cfg
+        assert!(
+            mods.iter()
+                .any(|(a, d)| d == "pub mod cluster_issue;" && a != CFG),
+            "{mods:?}"
         );
     }
 }

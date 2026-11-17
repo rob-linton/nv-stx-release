@@ -69,7 +69,7 @@
             }
           }
         },
-        "notes": {"type": "string", "description": "What part of the feature the listed operations cover, and what is still planned"}
+        "notes": {"type": "array", "items": {"type": "string"}, "description": "What part of the feature the listed operations cover, and what is still planned: the sentences and clauses, one per element (joined with one space they read as the text), so additions merge line by line (tools/openapi/coverage_manifest.py)"}
       }
     }
   }

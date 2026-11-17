@@ -3481,12 +3481,63 @@ mod bed_rerun {
                 edit: impl FnOnce(&mut px::PutTarget),
                 wire: impl FnOnce(&crate::exec::Admitted) -> Wiring<'w, St>,
             ) -> Result<px::Completed, PutFailure> {
+                serve_bench_keyed(
+                    script, publisher, bench, rt, limits, policy, edit, None, wire,
+                )
+            }
+
+            /// S4.12b C2b-2: what a PUT of an encrypted bucket adds to [`serve_bench_wired`]: the host's key provider,
+            /// the bucket's context (its encryption profile), and the namespace's StorageFormatVersion.
+            #[cfg_attr(not(feature = "provider-cp-011"), allow(dead_code))]
+            struct Keyed<'k> {
+                keys: &'k KeyProviderHandle,
+                bucket: BucketContext,
+                storage_format: u16,
+            }
+
+            /// [`serve_bench_wired`]; with `keyed`, the PUT's bucket and namespace are `keyed`'s in the live authority,
+            /// the lb's claim and the envelope (the three admission compares, `exec.rs` d2), and `PutArgs.keys` is its
+            /// provider.
+            #[allow(clippy::too_many_arguments, reason = "the harness's inputs, one each")]
+            fn serve_bench_keyed<'w, St: EncodedStore, Pb: Publish>(
+                script: &mut Script,
+                publisher: &Pb,
+                bench: Option<BenchPut>,
+                rt: &tokio::runtime::Runtime,
+                limits: EngineLimits,
+                policy: impl nv_stx_cp_019_tikv_metadata::lb_adapter::PolicyStateStore,
+                edit: impl FnOnce(&mut px::PutTarget),
+                keyed: Option<Keyed<'_>>,
+                wire: impl FnOnce(&crate::exec::Admitted) -> Wiring<'w, St>,
+            ) -> Result<px::Completed, PutFailure> {
                 let stand_ins = bed_view::fixture();
                 let reads = ExecReads::new(policy, &stand_ins);
-                let mut fx = Fx::from(spec());
+                let mut sp = spec();
+                let mut claim = lb_put_claim(A);
+                if let Some(k) = &keyed {
+                    let m = sp
+                        .live
+                        .as_mut()
+                        .expect("harness: spec() has a live authority");
+                    m.buckets.insert((ns(A), tid(BUCKET)), k.bucket.clone());
+                    m.namespaces
+                        .get_mut(&ns(A))
+                        .expect("harness: live() holds namespace A")
+                        .storage_format = StorageFormatVersion(k.storage_format);
+                    claim.bucket = Some(k.bucket.clone());
+                    claim.storage_format = StorageFormatVersion(k.storage_format);
+                }
+                let mut fx = Fx::from(sp);
                 let g = reserve_write(&mut fx, A, 1);
-                let mut env =
-                    put_with(A, &lb_put_claim(A), v("token-put-stage-a"), GEN, Some(3), g);
+                let mut env = put_with(A, &claim, v("token-put-stage-a"), GEN, Some(3), g);
+                if let Some(k) = &keyed {
+                    env.scope
+                        .as_mut()
+                        .expect("harness: put_with sets the envelope scope")
+                        .storage_format_version = u32::from(k.storage_format);
+                }
+                let absent = KeyProviderHandle::Absent;
+                let keys = keyed.as_ref().map_or(&absent, |k| k.keys);
                 set_attempt(&mut env, 1);
                 if let Some(proto::envelope::Body::Dispatch(d)) = env.body.as_mut()
                     && let Some(px::target_identity::Kind::Put(t)) =
@@ -3513,7 +3564,7 @@ mod bed_rerun {
                         ec: w.ec,
                         publisher,
                         rt: rt.handle(),
-                        keys: &KeyProviderHandle::Absent,
+                        keys,
                         meters: &meters,
                         live: None,
                         limits,
@@ -6834,6 +6885,7 @@ mod bed_rerun {
                         &mem,
                         &CompleteRequest {
                             expected_head: None,
+                            if_none_match_any: false,
                             ctx: &c,
                             bucket,
                             key: &key,
@@ -6890,6 +6942,17 @@ mod bed_rerun {
                 rt: &tokio::runtime::Runtime,
                 body: &[u8],
                 limits: EngineLimits,
+                wire: impl FnOnce(&crate::exec::Admitted) -> Wiring<'w, St>,
+            ) -> (Result<px::Completed, PutFailure>, Arc<Outbox>) {
+                ec_plain_route_put_keyed(rt, body, limits, None, wire)
+            }
+
+            /// [`ec_plain_route_put`] through [`serve_bench_keyed`] with `keyed` (S4.12b C2b-2).
+            fn ec_plain_route_put_keyed<'w, St: EncodedStore>(
+                rt: &tokio::runtime::Runtime,
+                body: &[u8],
+                limits: EngineLimits,
+                keyed: Option<Keyed<'_>>,
                 wire: impl FnOnce(&crate::exec::Admitted) -> Wiring<'w, St>,
             ) -> (Result<px::Completed, PutFailure>, Arc<Outbox>) {
                 use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
@@ -6963,7 +7026,7 @@ mod bed_rerun {
                     })),
                     ev(Event::FinalValidationPermit(p)),
                 ]);
-                let r = serve_bench_wired(
+                let r = serve_bench_keyed(
                     &mut s,
                     &*md,
                     Some(b),
@@ -6971,6 +7034,7 @@ mod bed_rerun {
                     limits,
                     policy,
                     |t| t.declared_len = Some(len as u64),
+                    keyed,
                     wire,
                 );
                 if r.is_ok() {
@@ -7037,6 +7101,156 @@ mod bed_rerun {
                 assert_eq!(m.copies, 1, "one copy of its bytes on disk: {m:?}");
                 assert_eq!(m.get, "ok", "{m:?}");
                 assert!(m.lost.iter().all(|(_, got)| got == "ok"), "{m:?}");
+            }
+
+            /// S4.12b C2b-2 (XO M3), the product wiring against a real `nv-stx-kms serve` (`cp011_e2e`'s bed, its
+            /// `manifest-auth` genesis pinned to namespace A): the host's ONE authenticator,
+            /// `stripe_auth::for_keys(&keys)` over the bed's `Present` provider, reaches the PUT through the REAL
+            /// `exec::ec::wiring` (`EcWiring.auth`) and the REAL `route_put_with` (`PutArgs.keys` the same provider, so
+            /// `cp011::sealer_for` seals), and the GET engine as `ExecHost` injects it (`set_descriptor_auth`, CP-011's
+            /// opener). The 1000-byte PUT of an encrypted bucket (0x0202, the bed's BEP and security domain) of a
+            /// StorageFormatVersion 2 namespace on six CP-014 pools with CP-011's representations, at
+            /// `record_size = 250`, is exactly one 4+2 stripe and is acknowledged.
+            /// ALLOW (tagged): its one StripeDescriptor row is v2, tagged under the bed's manifest-auth working key
+            /// (`working_id=` of bed.txt, version 1), and verifies under the authenticator; its 4 data records are
+            /// sealed (0x0202), its 2 parity records raw. ALLOW (GET): a GET with the authenticator reads the body back
+            /// byte-identical. DENY: the same stored object read by a GET engine without an authenticator (as
+            /// `ExecHost` runs with no key provider) is refused `IO_INTEGRITY_FAILURE` before any byte.
+            #[cfg(feature = "provider-cp-011")]
+            #[test]
+            fn c2b2_product_wiring_a_coded_sealed_put_is_tagged_and_a_get_verifies_with_the_kms_authenticator()
+             {
+                use nv_stx_format::ec_fragment::STORAGE_FORMAT_V2;
+                use nv_stx_format::stripe::decode_stripe_descriptor_authenticated;
+                use nv_stx_metadata::records::record_directory::{
+                    RecordDirectoryEntry, StripeDescriptorBody,
+                };
+                use nv_stx_object_io::pipeline::get::{GetError, Integrity};
+                use nv_stx_object_io::pipeline::seal::RecordOpener;
+                use nv_stx_object_io::pipeline::stripe_auth::check_descriptor;
+                use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+
+                use crate::exec::audit_sealer::run_tests::{Mem, ctx_for_format};
+                use crate::exec::serve::drive_tests::cp011_e2e::start_bed_with;
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    bed_with_repr, ec_plain_body, read_back_as, route_wiring_auth,
+                };
+
+                let (kms, f) = start_bed_with(Some("manifest-auth"), Some(ns(A)));
+                let auth = crate::stripe_auth::for_keys(&f.keys)
+                    .expect("a Present provider builds the authenticator");
+                let working = f
+                    .working_id
+                    .expect("harness: a manifest-auth bed names its working key");
+                let enc = BucketEncryptionSummary {
+                    id: f.bep,
+                    mode: EncryptionSummary::encrypted(crate::cp011::SUITE).unwrap(),
+                    security_domain: f.security_domain,
+                };
+                let mut bucket = bucket_ctx(BUCKET);
+                bucket.encryption = enc;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let body = ec_plain_body(1000, 0xC2B2_0000_5EA1_ED42);
+                let bed = bed_with_repr("c2b2-route", Arc::new(crate::cp011::Cp011Repr));
+                let (r, md) = ec_plain_route_put_keyed(
+                    &rt,
+                    &body,
+                    EngineLimits {
+                        record_size: 250,
+                        ..RECORD_PATH
+                    },
+                    Some(Keyed {
+                        keys: &f.keys,
+                        bucket,
+                        storage_format: STORAGE_FORMAT_V2,
+                    }),
+                    |a| {
+                        let (store, scope, ec, stripe) =
+                            route_wiring_auth(&bed, &a.ctx, a.placement, true, Some(&auth));
+                        Wiring {
+                            store,
+                            scope,
+                            stripe: Some(stripe),
+                            ec,
+                        }
+                    },
+                );
+                r.expect("acknowledged");
+
+                // ALLOW (tagged): one stripe, its descriptor v2 under the bed's working key, verified by the authenticator
+                let descriptors = md.mem.rows_of::<StripeDescriptorBody>();
+                assert_eq!(descriptors.len(), 1, "exactly one 4+2 stripe");
+                for row in &descriptors {
+                    let (d, tag) = decode_stripe_descriptor_authenticated(row.as_bytes()).unwrap();
+                    let tag = tag.expect("a sealed stripe's descriptor is v2");
+                    assert_eq!((d.k, d.m), (4, 2), "coded 4+2");
+                    assert_eq!(
+                        (tag.key.key_id, tag.key.key_version),
+                        (working, 1),
+                        "tagged under the domain's manifest-auth working key, version 1"
+                    );
+                    assert_eq!(
+                        check_descriptor(row.as_bytes(), true, Some(&*auth)).ok(),
+                        Some(d),
+                        "the tag verifies under the host's authenticator"
+                    );
+                }
+                let entries = md.mem.rows_of::<RecordDirectoryEntry>();
+                assert_eq!(entries.len(), 6, "4 data and 2 parity records");
+                for e in &entries {
+                    let i = e
+                        .stripe
+                        .as_ref()
+                        .map(|s| s.member_index)
+                        .expect("every record names the stripe");
+                    let code = e
+                        .representation
+                        .as_ref()
+                        .and_then(|r| r.encryption.as_ref())
+                        .map(|t| t.code);
+                    let want = if i < 4 { 0x0202 } else { 0x0201 };
+                    assert_eq!(code, Some(want), "member {i}: data sealed, parity raw");
+                }
+
+                let rows = || {
+                    let m = Mem::default();
+                    *m.rows.lock().unwrap() = md.mem.rows.lock().unwrap().clone();
+                    m
+                };
+                let get_ctx = ctx_for_format(ns(A), enc, STORAGE_FORMAT_V2);
+                let opener = || {
+                    Some(Arc::new(crate::cp011::Cp011Opener::new(f.keys.clone()))
+                        as Arc<dyn RecordOpener>)
+                };
+                // ALLOW (GET): the host's authenticator verifies the tag; the body reads back byte-identical
+                let (got, e) = rt.block_on(read_back_as(
+                    &bed,
+                    rows(),
+                    Arc::clone(&get_ctx),
+                    (KEY, body.len() as u64),
+                    opener(),
+                    Some(Arc::clone(&auth)),
+                ));
+                assert!(e.is_none(), "{e:?}");
+                assert!(got == body, "{} bytes back, not the PUT's", got.len());
+                // DENY: no authenticator, the sealed stripe's tag cannot be checked: refused before any byte
+                let (got, e) = rt.block_on(read_back_as(
+                    &bed,
+                    rows(),
+                    get_ctx,
+                    (KEY, body.len() as u64),
+                    opener(),
+                    None,
+                ));
+                assert!(got.is_empty(), "{} bytes handed out", got.len());
+                let e = e.expect("a GET without an authenticator is refused");
+                assert!(matches!(e, GetError::Integrity(Integrity::Stripe)), "{e:?}");
+                assert_eq!(e.into_error().code(), io::IO_INTEGRITY_FAILURE);
+                drop(kms);
             }
 
             /// EC-PLAIN-CASE (a), a body over one page, through the REAL `route_put_with` (`exec::ec::limits` ->
@@ -7755,6 +7969,7 @@ mod bed_rerun {
                     &mem,
                     &CompleteRequest {
                         expected_head: None,
+                        if_none_match_any: false,
                         ctx: &c,
                         bucket,
                         key: &key,
@@ -7836,9 +8051,9 @@ mod bed_rerun {
                     .expect("the bed arm asks may_try_one_sync");
                 assert!(
                     arm[gate..].starts_with(
-                        "may_try_one_sync(\n            self.host.bench.as_ref().is_some_and(|b| b.object_meta()),\n            self.host.pre_publish.is_some(),\n            expected_head.is_some(),\n        )"
+                        "may_try_one_sync(\n            self.host.bench.as_ref().is_some_and(|b| b.object_meta()),\n            self.host.pre_publish.is_some(),\n            expected_head.is_some() || t.if_none_match_any,\n        )"
                     ),
-                    "the bed arm passes the Complete's pin to the gate"
+                    "the bed arm passes the Complete's pin and its If-None-Match to the gate"
                 );
                 assert!(
                     gate < arm
@@ -7859,6 +8074,7 @@ mod bed_rerun {
                 }];
                 let req = |commit: u8, pin| CompleteRequest {
                     expected_head: Some(pin),
+                    if_none_match_any: false,
                     ctx: &c,
                     bucket,
                     key: &key,

@@ -18,9 +18,9 @@ use nv_stx_types::generation::{PolicyGeneration, ProfileVersion};
 use nv_stx_types::id::{NamespaceId, NamespaceProfileId, TenantId};
 use nv_stx_types::profile::{
     AlgId, AlgorithmCapabilities, CapabilityId, CapabilityLevel, CapabilityRequirement,
-    ChangeClass, EncryptionDefault, IMMUTABLE_FIELDS, KeyProfileSelection, NamespaceDefaults,
-    NamespaceSecurityProfile, ProfileRef, ProviderAdmissions, REGISTERED_CAPABILITIES,
-    SchemaVersion, Selection, TransportCapabilities, TrustClass,
+    ChangeClass, EncryptionDefault, IMMUTABLE_FIELDS, KeyProfileSelection, MetadataValueProtection,
+    NamespaceDefaults, NamespaceSecurityProfile, ProfileRef, ProviderAdmissions,
+    REGISTERED_CAPABILITIES, SchemaVersion, Selection, TransportCapabilities, TrustClass,
 };
 use nv_stx_types::repr::ReprTag;
 use nv_stx_types::scope::NamespaceScope;
@@ -97,6 +97,7 @@ fn baseline() -> NamespaceSecurityProfile {
         key_profiles: KeyProfileSelection::None,
         required: [cap("format.record", CapabilityLevel::Required)].into(),
         extensions: Default::default(),
+        metadata_value_protection: MetadataValueProtection::None,
     }
 }
 
@@ -391,5 +392,81 @@ fn capability_registry_matches_the_seam() {
             .unwrap()
             .registered()
             .is_some()
+    );
+}
+
+/// S4.15 MV-b: the metadata-value protection byte round-trips for 0x01 and 0x02 only; 0x00 and every other byte are
+/// refused, never read as none.
+#[test]
+fn metadata_value_protection_codes_round_trip_and_refuse_the_rest() {
+    for p in [
+        MetadataValueProtection::None,
+        MetadataValueProtection::Sealed,
+    ] {
+        assert_eq!(MetadataValueProtection::from_code(p.code()), Ok(p));
+    }
+    assert_eq!(MetadataValueProtection::None.code(), 0x01);
+    assert_eq!(MetadataValueProtection::Sealed.code(), 0x02);
+    for b in (0u8..=0xFF).filter(|b| !matches!(b, 0x01 | 0x02)) {
+        assert_eq!(
+            MetadataValueProtection::from_code(b),
+            Err(DomainError::MalformedEncoding),
+            "{b:#04x}"
+        );
+    }
+}
+
+/// S4.15 MV-b, immutability. DENY: a next version that changes the protection either way is refused, flag or not.
+/// ALLOW: a next version that keeps it (none or sealed) is an ordinary change.
+#[test]
+fn metadata_value_protection_is_immutable() {
+    let none = baseline();
+    let mut sealed = baseline();
+    sealed.metadata_value_protection = MetadataValueProtection::Sealed;
+    for (from, to) in [
+        (&none, MetadataValueProtection::Sealed),
+        (&sealed, MetadataValueProtection::None),
+    ] {
+        let n = next(from, |n| n.metadata_value_protection = to);
+        for flag in [false, true] {
+            assert_eq!(
+                from.check_change(&n, flag),
+                Err(DomainError::ProfileDowngradeForbidden),
+                "{to:?}, flag {flag}"
+            );
+        }
+    }
+    for p in [&none, &sealed] {
+        assert_eq!(
+            p.check_change(&next(p, |_| {}), false),
+            Ok(ChangeClass::Ordinary)
+        );
+    }
+}
+
+/// S4.15 MV-b, SEAM-03 §3.22 row 6. DENY: value-only sealing under the confidential class. ALLOW: sealing under
+/// trusted-infrastructure, and none under either class.
+#[test]
+fn confidential_class_refuses_value_only_sealing() {
+    let sealed = MetadataValueProtection::Sealed;
+    assert_eq!(
+        sealed.admitted_for(TrustClass::ConfidentialNamespace),
+        Err(DomainError::ProfileNotAdmitted)
+    );
+    assert_eq!(
+        sealed.admitted_for(TrustClass::TrustedInfrastructure),
+        Ok(())
+    );
+    for t in [
+        TrustClass::TrustedInfrastructure,
+        TrustClass::ConfidentialNamespace,
+    ] {
+        assert_eq!(MetadataValueProtection::None.admitted_for(t), Ok(()));
+    }
+    let mut c = confidential();
+    c.metadata_value_protection = sealed;
+    assert_eq!(
+        c.check_change(&next(&c, |_| {}), false),
+        Err(DomainError::ProfileNotAdmitted)
     );
 }
