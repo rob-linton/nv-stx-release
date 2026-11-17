@@ -3722,8 +3722,9 @@ async fn ciphertext_groups(
 
 /// A1's oracle for a body of `stripes` 4+2 stripes, each from its own source: the even cut's record size; the
 /// receipts (data record `i` on pool `i mod 4`) and each stripe's rows (parity on pools 4 and 5; a descriptor of k 4,
-/// m 2, its own 4 data records then its parity, its data length, and its `group_sha256` the SHA-256 of exactly its
-/// slice of the body, never the whole object's); no copies; CP-014's own scan (each of the 6 pools holds exactly one
+/// m 2, its own 4 data records then its parity, its data length, and its `group_sha256` zero for a raw stripe of
+/// several (R-F, XO ruling of 17 November 2026, option (d)), the sealed oracle's digest otherwise, never the whole
+/// object's); no copies; CP-014's own scan (each of the 6 pools holds exactly one
 /// member of every stripe: `stripes` records); bytes stored 1.5x the body by the receipts and in [1.5, 1.6) on disk; the
 /// published rows (`stripes` StripeDescriptor rows, each verbatim; every entry one placement and named by its stripe;
 /// member `i` of each stripe placed on pool `i`, so 6 distinct pools per stripe).
@@ -3809,6 +3810,11 @@ async fn assert_stripes(
         // the group is this stripe's data (owner ruling 1(c)), by the test's own digest of its slice; S4.12b C1: a sealed
         // stripe's is of its stored ciphertext (the caller's, from CP-014's own reads), never the plaintext slice's
         match sealed_groups {
+            // R-F (operator q44; XO ruling of 17 November 2026, option (d)): a raw stripe of several has no group digest
+            // (zero), so the PUT hashes its bytes once; a raw one-stripe body's group is its whole digest
+            None if stripes > 1 => {
+                assert_eq!(d.group_sha256, [0u8; 32], "stripe {j}: no group digest")
+            }
             None => assert_eq!(
                 d.group_sha256,
                 sha256_of(&body[a..b]),
@@ -3998,7 +4004,7 @@ async fn reads_stripes(
 
 /// S4.12b A1 ALLOW (review M-1's shape): 16 MiB + 1 at 4+2 on six pools is 2 stripes of the even cut (8 records of
 /// 2 MiB + 1, the last 2 MiB - 6), each stripe's 6 members on 6 distinct pools, no copies, 1.5x bytes, each stripe its
-/// own descriptor row and group digest; GET whole, across the stripe boundary and with every pair of pools lost exact.
+/// own descriptor row (raw: no group digest, R-F); GET whole, across the stripe boundary and with every pair of pools lost exact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s412b_a1_16_mib_plus_1_is_two_4_2_stripes_and_reads_with_every_pair_of_pools_lost() {
     let bed = bed("s412b-a1-16m1");
@@ -4008,8 +4014,62 @@ async fn s412b_a1_16_mib_plus_1_is_two_4_2_stripes_and_reads_with_every_pair_of_
     reads_striped(&bed, md, &req, &body, 2).await;
 }
 
+/// R-F (operator q44, one SHA-256 per PUT byte; XO ruling of 17 November 2026, option (d)): a raw body of two 4+2
+/// stripes publishes with no group digest (zero, [`assert_striped`]), and its integrity still rests on its members' own
+/// CRCs. ALLOW: one pool's members corrupt on disk (a byte flipped in every segment file there, so one member of EACH
+/// stripe) are caught by their CRC and rebuilt: the GET is exact. DENY: with two more pools corrupt the same way, every
+/// stripe has three losses and the GET is refused, no byte of a corrupt member released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf_raw_stripes_without_a_group_digest_still_catch_a_corrupt_member_by_its_crc() {
+    use std::os::unix::fs::FileExt;
+    fn flip_every_segment(root: &Root) {
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                if e.metadata().unwrap().is_dir() {
+                    files(&e.path(), out);
+                } else if e.metadata().unwrap().len() > 1 << 20 {
+                    out.push(e.path());
+                }
+            }
+        }
+        let mut segs = Vec::new();
+        files(&root.0, &mut segs);
+        assert!(!segs.is_empty(), "{}: no segment file", root.0.display());
+        for s in segs {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&s)
+                .unwrap();
+            // inside each of the file's records' payloads: the first record's, then every MiB after it
+            let len = f.metadata().unwrap().len();
+            let mut at = 4096 + 65536;
+            while at < len {
+                let mut b = [0u8; 1];
+                f.read_exact_at(&mut b, at).unwrap();
+                f.write_all_at(&[b[0] ^ 0x5A], at).unwrap();
+                at += 1 << 20;
+            }
+            f.sync_all().unwrap();
+        }
+    }
+    let bed = bed("rf-raw-crc");
+    let body = body_of((16 << 20) + 1);
+    let (md, req, ready) = put_striped(&bed, b"rf-raw-crc", &body, 0xF1).await;
+    assert_striped(&bed, &md, &ready, &body, 2, None).await;
+    let engine = engine(&bed, md);
+    reads_exact(&engine, &req, &body, &bed.pools, &[]).await;
+    flip_every_segment(&bed.roots[1]);
+    reads_exact(&engine, &req, &body, &bed.pools, &[]).await;
+    // record 0's member corrupt too: three losses of stripe 0, refused before its first byte
+    flip_every_segment(&bed.roots[0]);
+    flip_every_segment(&bed.roots[4]);
+    let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[])).await;
+    refused("corrupt [0, 1, 4] in both stripes", &got, e);
+}
+
 /// S4.12b A1 ALLOW: 64 MiB at 4+2 on six pools is 4 stripes of 4 MiB records: 16 data and 8 parity records, 4 per pool
-/// by CP-014's scan, no copies, 1.5x bytes, 4 descriptor rows each with its own group digest; GET whole, across each
+/// by CP-014's scan, no copies, 1.5x bytes, 4 descriptor rows (raw: no group digest, R-F); GET whole, across each
 /// stripe boundary and with every pair of pools lost exact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s412b_a1_64_mib_is_four_4_2_stripes_and_reads_with_every_pair_of_pools_lost() {
@@ -4412,8 +4472,8 @@ fn assert_chunked(md: &Mem, records: usize, chunks: usize) {
 /// copied: `ec_limits`' even cut makes 5 stripes of 20 records of 3355444 bytes; the session takes the stream lane at
 /// `begin` and, coded, writes nothing on it; publication stages 2 chunks (16 + 4 records) under one ASSEMBLY root. A1's
 /// oracle holds per stripe: member `i` on pool `i` (receipts, directory placements, CP-014's scan), one placement each
-/// (0 copies), 1.5x bytes by the receipts and in [1.5, 1.6) on disk, its own group digest by the test's SHA-256 of its
-/// slice, 5 descriptor rows verbatim. GET whole, across every stripe boundary (the chunk boundary at record 16 among
+/// (0 copies), 1.5x bytes by the receipts and in [1.5, 1.6) on disk, no group digest (raw, R-F), 5 descriptor rows
+/// verbatim. GET whole, across every stripe boundary (the chunk boundary at record 16 among
 /// them) and with every one of the 15 pool pairs lost: exact bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s412b_a2_64_mib_plus_1_is_five_4_2_stripes_in_two_chunks_and_reads_with_every_pair_of_pools_lost()
@@ -4509,7 +4569,7 @@ async fn s412b_a2_deny_m_plus_1_members_of_a_second_chunk_stripe_lost_is_refused
 /// S4.12b A2 ALLOW, k that does not divide 16 (plan row A2's 5+2), at a scaled record size (256 KiB, so the debug
 /// build stays quick) on seven real pools: 10 MiB + 7 is 9 stripes of 45 records of 233018 bytes, published in 3 chunks
 /// (16, 16, 13 records), so stripes 3 (records 15..19) and 6 (30..34) span two chunks. Per stripe: member `i` on pool
-/// `i`, 0 copies, 1.4x bytes, its own group digest, 9 descriptor rows; GET whole, across every stripe boundary and with
+/// `i`, 0 copies, 1.4x bytes, no group digest (raw, R-F), 9 descriptor rows; GET whole, across every stripe boundary and with
 /// every one of the 21 pairs of the 7 pools lost: exact. DENY: three pools lost is refused with 0 bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s412b_a2_5_2_spans_chunks_at_a_scaled_record_size_and_reads_with_every_pair_of_seven_pools_lost()
@@ -7190,8 +7250,8 @@ async fn s412_d1_when_the_refused_pool_frees_space_the_next_put_is_4_plus_2_agai
 /// high-water, so `n = 6 - refused.len()` write pools and `k' = n - 2`. The even cut takes the PLAN's k: `stripes`
 /// stripes of `k'` records of `rs = ceil(len / (stripes x k'))` bytes. Oracle (from the body the test sent and the
 /// filesystem, never the session's own digests): `stripes` StripeDescriptor rows, EVERY one k' and m 2 with `k' + 2`
-/// members and fragments of `rs`; their (data length, `group_sha256`) pairs are exactly the test's own SHA-256 of each
-/// stripe's slice of the body, never the whole object's; `stripes x (k' + 2)` directory entries, one placement each,
+/// members and fragments of `rs`; their (data length, `group_sha256`) pairs are exactly each stripe's slice length and
+/// zero (raw, R-F: XO ruling of 17 November 2026, option (d)), never the whole object's digest; `stripes x (k' + 2)` directory entries, one placement each,
 /// member `i` of every stripe on write pool `i`; CP-014's scan finds `stripes` records on each write pool and nothing on
 /// a refused one; the disk holds `(k' + 2) / k'` of the body (+3 % framing). GET: whole, across every stripe boundary,
 /// and with every pair of the write pools lost, exact. DENY: three of them lost is refused, no byte.
@@ -7236,17 +7296,18 @@ async fn d1_multi_stripe(tag: &str, refused_pools: &[usize], want_k: u8, stripes
         got.push((d.stripe_data_length, d.group_sha256));
         stripe_ids.push(d.stripe_id.to_vec());
     }
+    // R-F (operator q44; XO ruling of 17 November 2026, option (d)): a raw stripe of several has no group digest (zero)
     let mut want: Vec<(u64, [u8; 32])> = (0..stripes)
         .map(|j| {
             let (a, b) = (j * kk * rs, ((j + 1) * kk * rs).min(len));
-            ((b - a) as u64, sha256_of(&body[a..b]))
+            ((b - a) as u64, [0u8; 32])
         })
         .collect();
     got.sort_unstable();
     want.sort_unstable();
     assert_eq!(
         got, want,
-        "each stripe's length and group digest, by the test's own SHA-256"
+        "each stripe's length, and no group digest on a raw stripe of several"
     );
     // member i of every stripe on write pool i: k' + m distinct pools per stripe
     let entries = md.rows_of::<RecordDirectoryEntry>();
