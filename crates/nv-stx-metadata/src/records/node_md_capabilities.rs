@@ -103,7 +103,7 @@ impl Body for NodeMdCapabilities {
         if self.caps.len() > CAPS_MAX {
             return Err(bad("more than 64 caps"));
         }
-        // SEAM-02 §3.12: 0 is never a capability, and a compact code is a u16
+        // 0 is never a capability, and a compact code is a u16 (SEAM-02 §3.12)
         if self.caps.iter().any(|c| *c == 0 || *c > 0xFFFF) {
             return Err(bad("a cap outside 1..=0xFFFF"));
         }
