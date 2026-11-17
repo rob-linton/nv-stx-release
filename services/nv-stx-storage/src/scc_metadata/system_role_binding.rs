@@ -553,5 +553,4 @@ impl ProductHandler {
 }
 
 #[cfg(test)]
-#[path = "system_role_binding_tests.rs"]
 mod tests;

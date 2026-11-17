@@ -103,6 +103,9 @@ fn s42c_the_allowlist_names_the_grant_for_cp023_only() {
     }
 }
 
+/// A named change to a well-formed request.
+type Mutation = (&'static str, fn(&mut DispatchRequest));
+
 /// ALLOW: the request parses with its caller, subject and spec (role, scope, conditions and expiry are CP-019's to
 /// refuse, so a non-System scope still parses). DENY before any grant: another chain, If-Match, a path parameter, a
 /// server-assigned field, a group subject, a malformed role, no field 4, 9 or 14 (`ERR_MALFORMED_MESSAGE`); another
@@ -125,7 +128,7 @@ fn s42c_a_grant_request_is_checked_before_any_grant() {
     });
     let i = grant_input(&r, Some(cluster())).unwrap();
     assert_eq!(i.spec.not_after_ns, Some(5));
-    let malformed: [(&str, fn(&mut DispatchRequest)); 13] = [
+    let malformed: [Mutation; 13] = [
         ("tenant chain", |r| {
             r.target_chain[0].kind = ScopeKind::Tenant as i32;
         }),
