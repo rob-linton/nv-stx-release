@@ -636,3 +636,111 @@ fn s45_allow_a_repair_or_migration_write_places_up_to_usable() {
         assert!(WriteGate::placed(placed, Instant::now()).compacts());
     }
 }
+
+/// WP-D3-05 slice 5: a pool `[id; 16]` on a [`Disk`] with `free` bytes free, and its free-bytes knob.
+fn pool_on(id: u8, free: u64) -> (PoolPlacement, Arc<AtomicU64>) {
+    let free = Arc::new(AtomicU64::new(free));
+    let disk = Disk {
+        free: Arc::clone(&free),
+        reads: Arc::new(AtomicUsize::new(0)),
+    };
+    (
+        PoolPlacement::new(node(), OpaquePoolRef::new([id; 16]), Box::new(disk)),
+        free,
+    )
+}
+
+/// WP-D3-05 slice 5 (S11:1160, OD-TOP-11) DENY then ALLOW: pool A filled its own repair reserve (98 % used) and pool B,
+/// which holds the namespace's allocation, is at 70 %. B's own high-water line would take one more record, but the
+/// pools' summed free capacity (32 of 200 GiB) is below the 20 % cluster reserve, so the PUT gets no WRITE scope and
+/// the retryable `PF_NO_CAPACITY` (S3 `ServiceUnavailable`, 503). Once B frees to 50 % (52 of 200 GiB) it writes. While
+/// any open pool's capacity is unknown (here a third pool with no placement) the sum is partial and the per-allocation
+/// verdict stays the authority, as before this slice.
+#[test]
+fn s45_5_a_put_is_refused_while_the_pools_summed_free_space_is_below_the_cluster_reserve() {
+    const CAP: [u8; 16] = [0x5C; 16];
+    let ctx = crate::exec::audit_sealer::run_tests::ctx();
+    let s = ctx.scope();
+    let mut mine = allocation(1);
+    (mine.tenant, mine.namespace) = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    let placed_at = Instant::now().checked_sub(RECHECK_INTERVAL).unwrap();
+    let (a, _) = pool_on(0xA0, 2 * GIB);
+    let (b, free_b) = pool_on(0xB0, 30 * GIB);
+    let mut pools = vec![
+        super::super::PoolData {
+            id: [0xA0; 16],
+            allocations: place_pool(&a, vec![allocation(2)], placed_at),
+            placement: Some(a),
+        },
+        super::super::PoolData {
+            id: [0xB0; 16],
+            allocations: place_pool(&b, vec![mine], placed_at),
+            placement: Some(b),
+        },
+    ];
+    let scopes = |pools: &[super::super::PoolData]| {
+        super::super::write_scopes(pools, &ctx, CAP).map(|v| v.len())
+    };
+    let (r, log) = logged(|| scopes(&pools));
+    let Err(refusal) = r else {
+        panic!("the shared repair reserve was spent and a PUT got a WRITE scope: {r:?}");
+    };
+    assert_eq!(refusal.code(), pf::PF_NO_CAPACITY);
+    let e = NvStxError::builder(refusal.code()).build();
+    let s3 = to_s3(&e, S3Resource::Object);
+    assert_eq!((s3.code, s3.http), ("ServiceUnavailable", 503));
+    assert!(log.contains("cluster-repair-reserve"), "{log}");
+    // a third open pool of unknown capacity: the sum is partial, so B's own verdict decides
+    pools.push(super::super::PoolData {
+        id: [0xC0; 16],
+        allocations: Vec::new(),
+        placement: None,
+    });
+    assert_eq!(scopes(&pools), Ok(1), "a partial sum refuses nothing");
+    pools.pop();
+    assert!(scopes(&pools).is_err());
+    free_b.store(50 * GIB, Ordering::SeqCst);
+    pools[1].placement.as_ref().unwrap().refresh();
+    assert_eq!(scopes(&pools), Ok(1));
+}
+
+/// WP-D3-05 slice 5 (S11 §3.29): the relocation destination of a past-high-water pool's data is the other pool holding
+/// the same namespace's allocation, CP-013's proposal validated by the kernel guard, never a pool of another
+/// namespace (even the emptiest) and never a pool whose capacity is unknown.
+#[test]
+fn s45_5_a_relocation_goes_to_the_namespaces_other_pool_validated_by_the_kernel() {
+    let now = Instant::now();
+    let (a, _) = pool_on(0xA0, 5 * GIB);
+    let (b, _) = pool_on(0xB0, 60 * GIB);
+    let (c, _) = pool_on(0xC0, 95 * GIB);
+    let pools: Vec<super::super::PoolData> = [(a, 1u8, 0xA0u8), (b, 1, 0xB0), (c, 2, 0xC0)]
+        .into_iter()
+        .map(|(p, ns, id)| super::super::PoolData {
+            id: [id; 16],
+            allocations: place_pool(&p, vec![allocation(ns)], now),
+            placement: Some(p),
+        })
+        .collect();
+    let mine = (TENANT, [1; 16]);
+    assert_eq!(relocation_target(&pools, 0, mine, SLOT_BYTES, now), Ok(1));
+    // every reading stale: B's capacity is unknown, so it is no destination
+    let later = now + CAPACITY_STALE + Duration::from_secs(1);
+    assert_eq!(
+        relocation_target(&pools, 0, mine, SLOT_BYTES, later),
+        Err(Refuser::Cp013(PlacementError::NoEligiblePool))
+    );
+    // the other namespace's data on C: no other pool holds that namespace
+    assert_eq!(
+        relocation_target(&pools, 2, (TENANT, [2; 16]), SLOT_BYTES, now),
+        Err(Refuser::Cp013(PlacementError::NoEligiblePool))
+    );
+    // more than B can take even into its reserve: refused, never a weaker destination
+    assert_eq!(
+        relocation_target(&pools, 0, mine, 61 * GIB, now),
+        Err(Refuser::Cp013(PlacementError::OverHighWater))
+    );
+    assert_eq!(
+        relocation_target(&pools, 9, mine, SLOT_BYTES, now),
+        Err(Refuser::NotPlaced)
+    );
+}
