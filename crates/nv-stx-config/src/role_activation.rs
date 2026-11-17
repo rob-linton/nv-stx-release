@@ -2,8 +2,9 @@
 //! 2026, KMS launch token slice (b0); SEAM-19 §3.20 register, its row owed to the daily docs PR; a DEP payload,
 //! **non-critical**). It journals one activation of a role's release: the `roles/<role>/active` link and
 //! `roles/<role>/generation` file (SEAM-19 §3.9) that the helper's `ActivateGeneration { target: Role }` writes, as the
-//! `0x8032` record journals an installation's (§3.17). Only `ServiceRole::Kms` is activated (the co-owners' Q2 lift);
-//! every other role is reserved and refused.
+//! `0x8032` record journals an installation's (§3.17). `ServiceRole::Kms` (the co-owners' Q2 lift) and
+//! `ServiceRole::Storage` (storage admission without an agent restart, PR1; the XO's q134) are activated; every other
+//! role is reserved and refused.
 //!
 //! **The number and the critical bit (ruling 2, condition C1).** The §3.20 frame rule is "bit 15 = critical: an
 //! unknown critical type makes the journal read-only for this version", so criticality is the code itself. The
@@ -18,7 +19,7 @@
 //!
 //! | Key | Field | Rule |
 //! |---|---|---|
-//! | 1 | `role` | uint, a SEAM-02 `ServiceRole` code; only 4 (`kms`) is accepted, every other registered role is reserved |
+//! | 1 | `role` | uint, a SEAM-02 `ServiceRole` code; only 3 (`storage`) and 4 (`kms`) are accepted, every other registered role is reserved |
 //! | 2 | `artifact` | bstr, 32 bytes: the release's `ArtifactDigest`, never all zero |
 //! | 3 | `generation` | uint in 1..=[`MAX_GENERATION`]: the generation the activation writes |
 //! | 4 | `state` | uint, an [`ActivationState`] code: 1 activating, 2 active, 3 failed (append-only, never 0) |
@@ -45,8 +46,9 @@ pub const RECORD_TYPE: u16 = 0x0084;
 /// The one payload version this codec reads and writes.
 pub const PAYLOAD_VERSION: u16 = 1;
 
-/// The roles an activation may name: `kms` only (the co-owners' Q2 lift). Adding a role is a reviewed change.
-pub const ACTIVATED_ROLES: &[ServiceRole] = &[ServiceRole::Kms];
+/// The roles an activation may name: `kms` (the co-owners' Q2 lift) and `storage` (the XO's q134: storage admitted
+/// without an agent restart). Adding a role is a reviewed change.
+pub const ACTIVATED_ROLES: &[ServiceRole] = &[ServiceRole::Kms, ServiceRole::Storage];
 
 /// Whether `role` may be activated ([`ACTIVATED_ROLES`]).
 #[must_use]
@@ -241,9 +243,11 @@ impl RoleActivation {
     /// # Errors
     /// [`RecordError::Rule`] for the first rule broken.
     pub fn validate(&self) -> Result<(), RecordError> {
-        // the co-owners' Q2 lift: kms only; every other role is reserved
+        // the co-owners' Q2 lift and the XO's q134: kms and storage; every other role is reserved
         if !activated(self.role) {
-            return Err(RecordError::Rule("role is reserved: only kms is activated"));
+            return Err(RecordError::Rule(
+                "role is reserved: only kms and storage are activated",
+            ));
         }
         if self.artifact.0 == [0u8; 32] {
             return Err(RecordError::Rule("artifact is the all-zero digest"));
