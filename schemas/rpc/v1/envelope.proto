@@ -177,9 +177,13 @@ message Envelope {
     nvstx.md.lb.v1.ReadPolicyStateRequest read_policy_state = 22;  // META 8 (feature bit 15), <= 2048 bytes
     nvstx.md.lb.v1.ListObjectsRequest list_objects = 23;           // META 10 (XO R1, 6 Nov 2026), <= 8192 bytes
     nvstx.md.lb.v1.ListBucketsRequest list_buckets = 24;           // META 11, <= 4096 bytes
+    nvstx.md.lb.v1.ListUploadsRequest list_uploads = 25;           // META 12 (pilot multipart listing), <= 8192 bytes
+    nvstx.md.lb.v1.ListPartsRequest list_parts = 26;               // META 13 (pilot multipart listing), <= 8192 bytes
+    BindRelayPool bind_relay_pool = 27;                            // EXEC 5 (operator q44 R-E, feature bit 19)
+    // S4.20 slice 1: META 7 (feature bit 14 meta.meter-checkpoint, negotiated and required); one frame (OD-RPC-19 (a))
+    nvstx.md.lb.v1.AppendMeterCheckpointRequest append_meter_checkpoint = 28; // <= 61440 bytes
   }
-  BindRelayPool bind_relay_pool = 27;       // EXEC 5 (operator q44 R-E, feature bit 19)
-  reserved 25, 26, 28 to 63;                  // further meta, load and peer bodies (later slices)
+  reserved 29 to 63;                          // further meta, load and peer bodies (later slices)
   bytes ext = 15;                             // reserved ExtensionContext (CONF §1.3 L74); must be empty in baseline
 }
 
@@ -199,6 +203,9 @@ message ResponseEnvelope {
     nvstx.md.lb.v1.PolicyStateAnswer policy_state_answer = 21;    // META 8, <= 32768 bytes
     nvstx.md.lb.v1.ListObjectsAnswer list_objects_answer = 22;    // META 10, <= 49152 bytes; may be empty (an empty page)
     nvstx.md.lb.v1.ListBucketsAnswer list_buckets_answer = 23;    // META 11, <= 49152 bytes; may be empty (no buckets)
+    nvstx.md.lb.v1.ListUploadsAnswer list_uploads_answer = 24;    // META 12, <= 49152 bytes; may be empty (an empty page)
+    nvstx.md.lb.v1.ListPartsAnswer list_parts_answer = 25;        // META 13, <= 49152 bytes; may be empty (an empty page)
+    nvstx.md.lb.v1.AppendMeterCheckpointAnswer append_meter_checkpoint_answer = 26; // META 7 (S4.20), <= 64 bytes
   }
-  reserved 24 to 63;                          // further meta, load and peer results (later slices)
+  reserved 27 to 63;                          // further meta, load and peer results (later slices)
 }

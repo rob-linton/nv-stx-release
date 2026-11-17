@@ -1,11 +1,17 @@
 //! Role and provider upgrades, `/v1/system/service-upgrades` (SEAM-17 §3.12; mechanics SEAM-19 §3.19), as served for
-//! `native-dependency` only (S2.2 task 7b; the SEAM-19 joint ruling of the owner nv-stx and the co-owner nv-stx3,
-//! accepted by the XO on 12 November 2026).
+//! `native-dependency` (S2.2 task 7b; the SEAM-19 joint ruling of the owner nv-stx and the co-owner nv-stx3, accepted
+//! by the XO on 12 November 2026) and, for the storage role's first admission, `data-service` (storage admission
+//! without an agent restart, PR2; the XO's q134).
 //!
 //! Of SEAM-19 §3.19's per-node steps, (1) staged + verified and the `InstallRelease` half of (4) run. Capacity and
 //! quorum (2), `Drain` (3), `InstallUnit`/`ActivateGeneration` (the rest of 4), the restart (5), the readiness gate (6)
-//! and `Resume` (7) do not apply to a native-dependency. (8) reports the installed release. The result is `installed`,
+//! and `Resume` (7) do not apply to a native-dependency. (8) reports the installed release. Its result is `installed`,
 //! never `activated`: a dependent provider binds the release later, at its own `ActivateGeneration`.
+//!
+//! A data-service upgrade is the storage role's first admission: `InstallRelease`, then the storage role's
+//! `ActivateGeneration` and its launch. Its result is `activated`, and only once the storage role's `active`
+//! `RoleActivation` record is journalled (SEAM-19 INV-DEP-21: an install is never reported as an activation); it is
+//! never `installed`.
 //!
 //! Pure: the plan request, the view, the view's cross-field rules ([`ServiceUpgradeView::check`], which every reader
 //! applies) and the card's rule on the warnings it serves ([`ServiceUpgradeView::check_served`], the server's alone).
@@ -32,24 +38,28 @@ pub const NATIVE_DEPS_ROOT: &str = "/var/lib/nv-stx/releases/native-deps";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceUpgradePlanRequest {
-    /// Must be `native-dependency`, and must be the staged artifact's kind.
+    /// `native-dependency` or `data-service`, and must be the staged artifact's kind.
     pub artifact_kind: ArtifactKind,
     /// A staged, verified artifact on this node (SEAM-02 §3.7b).
     pub staged_artifact_digest: ArtifactDigest,
 }
 
-/// A service upgrade's state. `installed` is the end of a native-dependency upgrade: there is no `activated`.
+/// A service upgrade's state. `installed` is the end of a native-dependency upgrade, `activated` the end of a
+/// data-service one; neither kind ever reaches the other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceUpgradeState {
     /// Planned: nothing has been asked of the helper.
     Planned,
-    /// Started: `InstallRelease` was asked for, and its outcome is not journalled yet (or unknown and reconciled at
-    /// the agent's next start).
+    /// Started: `InstallRelease` (and for a data-service the activation) was asked for, and its outcome is not
+    /// journalled yet (or unknown and reconciled at the agent's next start).
     Installing,
-    /// The helper installed the release (or found it installed and verified).
+    /// A native-dependency: the helper installed the release (or found it installed and verified).
     Installed,
-    /// The helper refused it; `failure` names the code.
+    /// A data-service: the release was installed, the storage role's `active` `RoleActivation` record naming it was
+    /// journalled after the helper's `ActivateGeneration`, and its launch was asked for (SEAM-19 INV-DEP-21).
+    Activated,
+    /// The helper refused it, or the activation was refused or failed; `failure` names the code.
     Failed,
 }
 
@@ -60,12 +70,13 @@ impl ServiceUpgradeState {
             Self::Planned => "planned",
             Self::Installing => "installing",
             Self::Installed => "installed",
+            Self::Activated => "activated",
             Self::Failed => "failed",
         }
     }
 }
 
-/// The release a native-dependency upgrade installs, from its verified manifest (the staged record).
+/// The release a service upgrade installs, from its verified manifest (the staged record).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceRelease {
@@ -93,7 +104,7 @@ pub struct ServiceUpgradeView {
     /// Its wire value is also `meta.lifecycle_state`.
     pub state: ServiceUpgradeState,
     pub release: ServiceRelease,
-    /// Present exactly in `installed`: [`installed_path`] of the release.
+    /// Present exactly in `installed` (a native-dependency): [`installed_path`] of the release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_path: Option<String>,
     /// Present exactly in `failed`.
@@ -118,8 +129,11 @@ pub enum ServiceViewInconsistent {
     Id,
     /// `meta.lifecycle_state` is not `state`'s wire value.
     LifecycleState,
-    /// `request.artifact_kind` is not `native-dependency` (the only kind served).
+    /// `request.artifact_kind` is neither `native-dependency` nor `data-service` (the kinds served).
     ArtifactKind,
+    /// `installed` for a kind other than `native-dependency`, or `activated` for a kind other than `data-service`
+    /// (SEAM-19 INV-DEP-21: an install is never reported as an activation).
+    StateForKind,
     /// `release.artifact_digest` is not the request's staged digest.
     Digest,
     /// `installed_path` outside `installed`, or not the release's path.
@@ -146,8 +160,22 @@ impl ServiceUpgradeView {
         if self.meta.lifecycle_state != self.state.as_str() {
             return Err(ServiceViewInconsistent::LifecycleState);
         }
-        if self.request.artifact_kind != ArtifactKind::NativeDependency {
+        let kind = self.request.artifact_kind;
+        if !matches!(
+            kind,
+            ArtifactKind::NativeDependency | ArtifactKind::DataService
+        ) {
             return Err(ServiceViewInconsistent::ArtifactKind);
+        }
+        // SEAM-19 INV-DEP-21: installed is a native-dependency's end and activated a data-service's, never swapped
+        match self.state {
+            ServiceUpgradeState::Installed if kind != ArtifactKind::NativeDependency => {
+                return Err(ServiceViewInconsistent::StateForKind);
+            }
+            ServiceUpgradeState::Activated if kind != ArtifactKind::DataService => {
+                return Err(ServiceViewInconsistent::StateForKind);
+            }
+            _ => {}
         }
         if self.release.artifact_digest != self.request.staged_artifact_digest {
             return Err(ServiceViewInconsistent::Digest);
@@ -215,7 +243,8 @@ mod tests {
 
     /// ALLOW: planned, installing and installed (with its path) pass, and the wire form round-trips. DENY: an installed
     /// view without its path or with another, a path before installed, a failed view without `failure`, another kind or
-    /// a digest that is not the request's are each refused; `activated` is not a state at all.
+    /// a digest that is not the request's are each refused; `activated` is never a native-dependency's state (SEAM-19
+    /// INV-DEP-21), and an unknown state does not parse.
     #[test]
     fn the_view_rules() {
         for s in ["planned", "installing"] {
@@ -273,8 +302,62 @@ mod tests {
             parse(&view("planned", json!({"kind": "core_upgrade"}))).check(),
             Err(ServiceViewInconsistent::Kind)
         );
-        assert!(
-            serde_json::from_value::<ServiceUpgradeView>(view("activated", json!({}))).is_err()
+        assert_eq!(
+            parse(&view("activated", json!({}))).check(),
+            Err(ServiceViewInconsistent::StateForKind)
+        );
+        assert!(serde_json::from_value::<ServiceUpgradeView>(view("reverted", json!({}))).is_err());
+    }
+
+    /// The data-service view (storage admission, PR2; SEAM-19 INV-DEP-21). ALLOW: planned, installing, activated (no
+    /// `installed_path`: the release is a role's, not a native dependency's) and failed (with `failure`) pass and
+    /// round-trip. DENY: `installed` (an install is never reported as an activation, nor stands for one),
+    /// `installed_path` on `activated`, and a kind that is neither served kind.
+    #[test]
+    fn the_data_service_view_rules() {
+        let ds = json!({"artifact_kind": "data-service", "staged_artifact_digest": DIGEST});
+        for s in ["planned", "installing", "activated"] {
+            let v = view(s, json!({"request": ds}));
+            let parsed = parse(&v);
+            assert_eq!(parsed.check(), Ok(()), "{s}");
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), v, "{s}");
+        }
+        let failure = json!({
+            "type": "urn:nv-stx:problem:validation_failed", "title": "Validation failed", "status": 422,
+            "code": "validation_failed", "detail_code": "DEP_TARGET_MISMATCH",
+            "detail": "The staged core does not match this node's target.",
+            "request_id": "rq_01jbx7q8m2a0n5v3k9t4c6h1pz", "retry": {"class": "after_change"}, "effect": "none"
+        });
+        let failed = view("failed", json!({"request": ds, "failure": failure}));
+        assert_eq!(parse(&failed).check(), Ok(()));
+        assert_eq!(serde_json::to_value(parse(&failed)).unwrap(), failed);
+        assert_eq!(
+            parse(&view("installed", json!({"request": ds}))).check(),
+            Err(ServiceViewInconsistent::StateForKind)
+        );
+        assert_eq!(
+            parse(&view(
+                "installed",
+                json!({"request": ds, "installed_path": "/var/lib/nv-stx/releases/native-deps/libfixture/r1"})
+            ))
+            .check(),
+            Err(ServiceViewInconsistent::StateForKind)
+        );
+        assert_eq!(
+            parse(&view(
+                "activated",
+                json!({"request": ds, "installed_path": "/var/lib/nv-stx/releases/native-deps/libfixture/r1"})
+            ))
+            .check(),
+            Err(ServiceViewInconsistent::InstalledPath)
+        );
+        assert_eq!(
+            parse(&view(
+                "activated",
+                json!({"request": {"artifact_kind": "kms-service", "staged_artifact_digest": DIGEST}})
+            ))
+            .check(),
+            Err(ServiceViewInconsistent::ArtifactKind)
         );
     }
 
@@ -321,8 +404,10 @@ mod tests {
     /// The plan request is strict: both members, no other.
     #[test]
     fn the_plan_request_is_strict() {
-        let ok = json!({"artifact_kind": "native-dependency", "staged_artifact_digest": DIGEST});
-        assert!(serde_json::from_value::<ServiceUpgradePlanRequest>(ok).is_ok());
+        for kind in ["native-dependency", "data-service"] {
+            let ok = json!({"artifact_kind": kind, "staged_artifact_digest": DIGEST});
+            assert!(serde_json::from_value::<ServiceUpgradePlanRequest>(ok).is_ok());
+        }
         for bad in [
             json!({"artifact_kind": "native-dependency"}),
             json!({"staged_artifact_digest": DIGEST}),
