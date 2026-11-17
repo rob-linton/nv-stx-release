@@ -27,3 +27,6 @@ aws-lc-rs    = { workspace = true }
 # the row's JSON instance form (WP-M0-05 task 6 rows as instances)
 serde        = { workspace = true }
 serde_json   = { workspace = true }
+# S4.28 `status`: the §3.12 `IntegrationStatus` names its node (`NodeId`) and its owner references (`ResourceOwnerRef`,
+# declared in nv-stx-types, SEAM-02 §3.7a; OD-NVP-19 (b)). L2 -> L0, a downward edge as nv-stx-auth's
+nv-stx-types = { workspace = true }

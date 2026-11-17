@@ -75,6 +75,17 @@ const NAMESPACE_PROFILE_ALLOWS: &[(u8, FamilyOp)] = &[
     (0xC0, Scan),
     (0xC0, Put),
 ];
+/// LbAdapter (S4.20 slice 1, nv-stx5's ruling Q2): PolicyStripe 0x05 get (stripe 0 only, pinned by `ScopeGate`),
+/// Idempotency 0x0B get and put (own producer, insert-if-absent), OutboxEvent 0x70 put (insert-if-absent) and
+/// OutboxPartitionHead 0x71 get and put (compare-and-set), partition 0 only. No scan, no delete, nothing else.
+const LB_METER_ALLOWS: &[(u8, FamilyOp)] = &[
+    (0x05, Get),
+    (0x0B, Get),
+    (0x0B, Put),
+    (0x70, Put),
+    (0x71, Get),
+    (0x71, Put),
+];
 /// NamespaceProfileAdmin in the administrative domain (KMS 2e (ii-a2), nv-stx5's ruling B and the 0x04 read the owner
 /// check needs): TenantRecord 0x01 and Principal 0x04 point gets only (each pinned to one exact key by `ScopeGate`).
 const NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS: &[(u8, FamilyOp)] = &[(0x01, Get), (0x04, Get)];
@@ -104,11 +115,10 @@ const DOMAINS: [DomainClass; 5] = [
 ];
 const OPS: [FamilyOp; 4] = [Get, Scan, Put, Delete];
 
-/// Every purpose that existed before S6.25 (F) except MeteringReconcile (restricted since S4.2 task 8a): none of them
-/// is restricted by the gate.
-const UNRESTRICTED: [ScopePurpose; 10] = [
+/// Every purpose that existed before S6.25 (F) except MeteringReconcile (restricted since S4.2 task 8a) and LbAdapter
+/// (restricted since S4.20 slice 1): none of them is restricted by the gate.
+const UNRESTRICTED: [ScopePurpose; 9] = [
     ScopePurpose::ObjectIo,
-    ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
     ScopePurpose::Management,
     ScopePurpose::BackupRead,
@@ -197,6 +207,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                         NAMESPACE_PROFILE_ALLOWS,
                     ),
                     (ScopePurpose::RoleBindingAdmin, ROLE_BINDING_ALLOWS),
+                    (ScopePurpose::LbAdapter, LB_METER_ALLOWS),
                 ] {
                     let admin_reads = matches!(
                         purpose,
@@ -229,6 +240,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
             + METERING_RECONCILE_ALLOWS.len()
             + NAMESPACE_PROFILE_ALLOWS.len()
             + ROLE_BINDING_ALLOWS.len()
+            + LB_METER_ALLOWS.len()
             + 2 * NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
     );
     // the same answers by registry name: every registered namespace family outside the lists is refused
@@ -1775,6 +1787,9 @@ mod admin_audit;
 #[path = "tests_namespace_authz.rs"]
 mod namespace_authz;
 
+// (S4.20 slice 1) the LbAdapter meter-append scope (purpose 2)
+#[path = "tests_lb_meter.rs"]
+mod lb_meter;
 // (S5.8 slice 1) the IngressGroups (32) and RoleBindingRead (25) scopes
 #[path = "tests_s58_reads.rs"]
 mod s58_reads;

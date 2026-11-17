@@ -53,7 +53,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use common::*;
-use nv_stx_cp_014_xfs_store::lane::{SegmentOwner, allocation_dir, segment_path};
+use nv_stx_cp_014_xfs_store::lane::{SegmentOwner, TornSeal, allocation_dir, segment_path};
 use nv_stx_cp_014_xfs_store::replay_floor::FloorState;
 use nv_stx_cp_014_xfs_store::store::{ObjectMetaScan, SegmentIdSource, XfsStore, XfsStoreConfig};
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
@@ -212,7 +212,7 @@ fn meta(n: u64, len: usize) -> ObjectMetaV1 {
         placement_generation: 1,
         committed_at_ns: BASE_NS + n as i64,
         logical_length: len as u64,
-        sha256: [0x15; 32],
+        sha256: Some([0x15; 32]),
         etag: b"\"e\"".to_vec(),
         key: format!("key-{n}").into_bytes(),
         content_type: b"application/octet-stream".to_vec(),
@@ -220,7 +220,11 @@ fn meta(n: u64, len: usize) -> ObjectMetaV1 {
         user_metadata: Vec::new(),
         tags: Vec::new(),
         records: Vec::new(),
-        audit: None,
+        // the codec writes v9 only (q143 = B), which carries the audit fields
+        audit: Some(nv_stx_format::object_meta::MetaAudit {
+            request_id: test_id(0x52, n),
+            audit_event_id: test_id(0x45, n),
+        }),
         part: None,
         complete: None,
         earlier: Vec::new(),
@@ -513,10 +517,11 @@ fn a_seeded_crash_loop_finds_every_acknowledged_carrier_exactly_once() {
                 "iteration {i}: the settled segment is skipped"
             );
             // a segment with damage, quarantined records or an unverified tail is never settled (every start reports it
-            // again)
+            // again); B5-11 (pilot review M1): nor is a torn one until the storage kernel seals it
             let reported = !scan.damaged.is_empty()
                 || !scan.quarantined.is_empty()
-                || !scan.tail_unverified.is_empty();
+                || !scan.tail_unverified.is_empty()
+                || !scan.torn.is_empty();
             assert_eq!(
                 scan.scanned,
                 if reported { vec![] } else { vec![s2] },
@@ -1046,7 +1051,8 @@ fn the_tail_is_silent_only_when_the_file_ends_inside_a_span_or_is_all_zero() {
             vec![(seg, last.locator.offset)],
             "cut at {cut}"
         );
-        assert_eq!(scan.scanned, vec![seg], "cut at {cut}");
+        // B5-11 (pilot review M1): a torn segment is not settled until the storage kernel seals it
+        assert!(scan.scanned.is_empty(), "cut at {cut}");
     }
     // PRESERVE: an all-zero tail (the last record's pages never reached the medium): silent, the end of the log
     let mut img = orig.clone();
@@ -1580,4 +1586,156 @@ fn acked_large_records_over_two_lanes_all_survive_a_crash_and_read_back_after_re
             "record {n}"
         );
     }
+}
+
+/// S1.19 B5-11 (XO order, 16 November 2026; CT-PF-12, SEAM-04 §3.19): "recovery truncates to the last complete record
+/// and seals". Three acknowledged records, then a fourth whose write the crash cut inside its header bytes (the bed's
+/// `pf_tail.py truncate --class header`). After the start (a fresh store's crash-replay scan, as storage's start runs
+/// it), the segment must end with a seal block whose `seal_index_offset` is the cut record's start, and the three
+/// acknowledged records must still read back. The oracle is `pf_tail.py sealed`'s: the file's last 4 KiB decode as a
+/// seal block.
+#[test]
+fn ct_pf_12_b5_11_a_tail_cut_inside_its_header_is_truncated_and_sealed_at_the_cut_record_by_the_start()
+ {
+    let pool = pool();
+    let (acked, cut) = {
+        let st = store(&pool, 0x91, TARGET);
+        let acked: Vec<DurabilityReceipt> =
+            (0..3).map(|n| put(&st, 900 + n, 6000, true).0).collect();
+        let (cut, _) = put(&st, 903, 6000, true);
+        st.quiesce_zero_ahead();
+        (acked, cut)
+    };
+    let seg = cut.locator.segment_id;
+    assert!(acked.iter().all(|r| r.locator.segment_id == seg));
+    let path = seg_file(&pool, &seg);
+    // the cut: 16 bytes into the last record's header (the crash never synced the rest)
+    let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.set_len(cut.locator.offset + 16).unwrap();
+    drop(f);
+    let scan = restart_scan(&pool, 0x92);
+    assert_eq!(
+        scan.metas.len(),
+        3,
+        "the three acknowledged carriers are replayed"
+    );
+    // the acknowledged records read back first, so a red seal check below still shows whether anything acked was lost
+    let st = store(&pool, 0x93, TARGET);
+    for (i, r) in acked.iter().enumerate() {
+        let mut buf = vec![0u8; 6000];
+        let back = st
+            .read_blocking(
+                &scope(&OWNER),
+                nv_stx_encoded_store::store::ReadRequest {
+                    record_id: r.record_id,
+                    security_domain: r.security_domain,
+                    locator: r.locator,
+                    range: None,
+                },
+                &mut buf,
+            )
+            .unwrap();
+        assert_eq!(
+            &back.payload[..],
+            &pattern(900 + i as u64, 6000)[..],
+            "record {i}"
+        );
+    }
+    // the start scan names the tear: the cut record's start (the storage kernel's recovery input)
+    let torn = scan
+        .torn
+        .iter()
+        .find(|t| t.segment_id == seg)
+        .expect("the start scan reports the torn tail");
+    assert_eq!(torn.offset, cut.locator.offset);
+    // pilot review M1: a torn tail is not settled, so a restart before the kernel's seal finds it again
+    assert!(
+        !scan.scanned.contains(&seg),
+        "the torn segment stays off the replay floor"
+    );
+    // the cut is inside the header, before its record_id: no directory key survives
+    assert_eq!(
+        st.torn_record_id(&scope(&OWNER), &seg, torn.offset)
+            .unwrap(),
+        None
+    );
+    let before = std::fs::read(&path).unwrap();
+    let mut rc = scope(&OWNER);
+    rc.ops = StoreOps::RECLAIM;
+    // DENY: the truncation is destructive: a scope without RECLAIM writes nothing
+    assert!(
+        st.seal_torn_tail(&scope(&OWNER), &seg, torn.offset)
+            .is_err()
+    );
+    // DENY: a cut that is not where the log of complete records ends writes nothing
+    assert!(st.seal_torn_tail(&rc, &seg, torn.offset - 512).is_err());
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "nothing written by a refusal"
+    );
+    // §3.19 step 3: truncated to the last complete record and sealed there
+    let sealed = st.seal_torn_tail(&rc, &seg, torn.offset).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let size = bytes.len();
+    assert_eq!(sealed, TornSeal::Sealed(size as u64));
+    assert!(
+        size >= 8192 && size.is_multiple_of(4096),
+        "the cut segment is not sealed, {size} bytes long; cut record at {}",
+        cut.locator.offset
+    );
+    let block = nv_stx_format::segment::decode_seal_block(&bytes[size - 4096..])
+        .unwrap_or_else(|e| panic!("the cut segment does not end with a seal block: {e:?}"));
+    assert_eq!(
+        block.seal_index_offset, cut.locator.offset,
+        "sealed at the cut record's start"
+    );
+    // the seal verifies as any sealer's (verify_seal through the reader), a second call changes nothing, and the
+    // acknowledged records still read back from the sealed segment
+    let file = std::fs::File::open(&path).unwrap();
+    let h = nv_stx_format::segment::decode_segment_header(&bytes[..4096], DecodeOptions::default())
+        .unwrap();
+    assert_eq!(
+        nv_stx_cp_014_xfs_store::lane::sealed_tail(
+            std::os::fd::AsFd::as_fd(&file),
+            &h,
+            size as u64,
+            &RawCodes
+        )
+        .unwrap(),
+        nv_stx_cp_014_xfs_store::lane::SealedTail::Sealed(cut.locator.offset)
+    );
+    assert_eq!(
+        st.seal_torn_tail(&rc, &seg, torn.offset).unwrap(),
+        TornSeal::AlreadySealed
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let st = store(&pool, 0x94, TARGET);
+    for (i, r) in acked.iter().enumerate() {
+        let mut buf = vec![0u8; 6000];
+        let back = st
+            .read_blocking(
+                &scope(&OWNER),
+                nv_stx_encoded_store::store::ReadRequest {
+                    record_id: r.record_id,
+                    security_domain: r.security_domain,
+                    locator: r.locator,
+                    range: None,
+                },
+                &mut buf,
+            )
+            .unwrap();
+        assert_eq!(
+            &back.payload[..],
+            &pattern(900 + i as u64, 6000)[..],
+            "sealed: record {i}"
+        );
+    }
+    // once sealed, the next start's scan ends clean and settles the segment
+    let after = restart_scan(&pool, 0x95);
+    assert!(after.torn.iter().all(|t| t.segment_id != seg));
+    assert!(
+        after.scanned.contains(&seg),
+        "the sealed segment is settled"
+    );
 }

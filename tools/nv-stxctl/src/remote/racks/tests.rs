@@ -320,6 +320,63 @@ fn api_call_of_a_cluster_row_runs_over_tls() {
     assert!(out.contains(FORBIDDEN), "the problem prints: {out}");
 }
 
+/// S4.2 (XO ruling A, 17 November 2026): the CP-019 broker verbs follow the racks verbs. ALLOW: `search`, `index list`
+/// and `bucket versions` parse to remote commands at `--authority cluster`. DENY: at node authority each is refused as a
+/// cluster-authority route before any connection.
+#[test]
+fn the_broker_verbs_are_served_only_at_cluster_authority() {
+    let tn = nv_stx_types::id::TenantId::from_bytes([0x11; 16])
+        .unwrap()
+        .to_text();
+    let bk = nv_stx_types::id::BucketId::from_bytes([0x42; 16])
+        .unwrap()
+        .to_text();
+    let (tn, bk) = (tn.as_str(), bk.as_str());
+    let verbs: [&[&str]; 3] = [
+        &[
+            "search",
+            "--tenant",
+            tn,
+            "--namespace",
+            NS,
+            "--bucket",
+            "photos",
+        ],
+        &[
+            "index",
+            "list",
+            "--tenant",
+            tn,
+            "--namespace",
+            NS,
+            "--bucket-id",
+            bk,
+        ],
+        &[
+            "bucket",
+            "versions",
+            "--tenant",
+            tn,
+            "--namespace",
+            NS,
+            "--bucket-id",
+            bk,
+        ],
+    ];
+    for w in verbs {
+        let mut v = node_argv(&["--authority", "cluster"]);
+        v.extend_from_slice(w);
+        let parsed = profile::parse(&v, &no_env);
+        assert!(
+            matches!(parsed, Ok(Invocation::Remote(_))),
+            "{w:?}: {:?}",
+            parsed.err()
+        );
+        let e = profile::parse(&node_argv(w), &no_env).err().unwrap();
+        assert!(e.contains("is a cluster-authority route"), "{w:?}: {e}");
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ the snapshot table
 
 /// The table keeps baseline age and the fast channel apart, says every absence, and lists each edge with its own rate

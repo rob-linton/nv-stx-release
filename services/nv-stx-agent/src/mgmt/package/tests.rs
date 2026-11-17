@@ -5158,3 +5158,6 @@ mod supplied;
 
 /// SEAM-19 §3.28.2 step 7 through the dependencies (the XO's ruling, 12 Nov 2026), over the reference's v15 goldens.
 mod vendor_linked;
+
+/// EX-D0-04: the staged artifact's configuration descriptor, inspected before configure or install.
+mod staged_get;
