@@ -426,9 +426,41 @@ fn no_name_based_signal_or_host_wide_process_refusal() {
     }
 }
 
+/// A stderr subscriber for nv-stx's WARN and ERROR events (targets `nv_stx*`), one line each with every field, so a
+/// scenario failure carries the product's own error-path record. No dependency beyond the crate's `tracing`.
+struct StderrWarn;
+
+impl tracing::Subscriber for StderrWarn {
+    fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+        *m.level() <= tracing::Level::WARN && m.target().starts_with("nv_stx")
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        struct Line(String);
+        impl tracing::field::Visit for Line {
+            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                use std::fmt::Write as _;
+                let _ = write!(self.0, " {}={v:?}", f.name());
+            }
+        }
+        let mut l = Line(String::new());
+        e.record(&mut l);
+        let m = e.metadata();
+        eprintln!("tracing {} {}:{}", m.level(), m.target(), l.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 #[test]
 #[ignore = "real TiKV/PD: downloads the pinned x86_64 v8.5.8 and starts PD and TiKV; run with --ignored (XO GO 3 Nov 2026)"]
 fn tikv_authority_on_pinned_tikv_pd() {
+    // nv-stx's own WARN and ERROR records reach this run's stderr (the product's error-path lines)
+    let _ = tracing::subscriber::set_global_default(StderrWarn);
     // 1.-4. the shared harness: pinned artifacts, claimed ports, run-scoped mTLS, the gated start (NO DATA on any
     // harness failure)
     let t = real_tikv::start(Path::new(env!("CARGO_TARGET_TMPDIR")), "tikv-authority");

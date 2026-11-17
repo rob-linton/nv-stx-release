@@ -106,6 +106,8 @@ use nv_stx_types::guard::PolicyGuardSet;
 
 // WP-D0-15 task 5: CP-013's local-dev proposal and the kernel placement guard before an allocation is used
 mod placement;
+// S4.4 slice 2 (WP-D3-04 task 1): background scrub of every opened pool's sealed segments (`[scrub] bytes_per_s`)
+mod scrub;
 
 // (S4.18 B3a) the SCC repository.get handler's read through this server's GET engine
 #[cfg(feature = "dev-gate")]
@@ -685,6 +687,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// S6.27 (q116, `idle_trim_after_s`): the activity the idle-trim watcher reads, fed by every `Dispatch`; `None`
     /// (the default) keeps no counter and starts no watcher.
     idle: Option<Arc<super::idle_trim::Activity>>,
+    /// S4.4 slice 2 (`[scrub] bytes_per_s`): the scrub's byte rate; 0 (the default) starts no scrub thread.
+    scrub_bytes_per_s: u64,
     /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
     data: Arc<OnceLock<DataPath>>,
     /// Storage's key provider: `Absent` (data-KMS `not_used`, SEAM-15 §3.9; WP-D0-13 task 7) unless `[kms]` is
@@ -1030,6 +1034,7 @@ impl<S: ExecSource> ExecHost<S> {
             descriptor_auth: None,
             put_zero_copy: false,
             idle: None,
+            scrub_bytes_per_s: 0,
             data: Arc::new(OnceLock::new()),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
@@ -1113,8 +1118,8 @@ impl<S: ExecSource> ExecHost<S> {
         package: [u8; 32],
     ) -> Self {
         tracing::warn!(
-            "exec: object.pre-publish runs through the development gate (nv-stx-plugin dev --serve; local \
-             development, never isolation evidence)"
+            "exec: object.pre-publish runs through a development gate ([dev_gate]: nv-stx-plugin dev --serve; \
+             [dev_worker]: a supervised local worker; local development, never isolation evidence)"
         );
         self.pre_publish = Some(super::pre_publish::PrePublishGate {
             gate,
@@ -1136,8 +1141,8 @@ impl<S: ExecSource> ExecHost<S> {
         package: [u8; 32],
     ) -> Self {
         tracing::warn!(
-            "exec: get.admit runs through the development gate (nv-stx-plugin dev --serve; local development, never \
-             isolation evidence)"
+            "exec: get.admit runs through a development gate ([dev_gate]: nv-stx-plugin dev --serve; [dev_worker]: a \
+             supervised local worker; local development, never isolation evidence)"
         );
         self.get_admit = Some(super::pre_publish::PrePublishGate {
             gate,
@@ -1887,6 +1892,13 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// S4.4 slice 2 (`[scrub] bytes_per_s`): above 0, the data path scrubs every opened pool's sealed segments at this
+    /// many bytes per second; 0 changes nothing.
+    pub(crate) fn with_scrub(mut self, bytes_per_s: u64) -> Self {
+        self.scrub_bytes_per_s = bytes_per_s;
+        self
+    }
+
     /// S4.12 slice 1 (`ec_layout`): one-stripe PUTs are erasure coded over the node's pools with the injected coder,
     /// and the GET engine rebuilds a lost record with it. `None` changes nothing.
     pub(crate) fn with_ec(mut self, ec: Option<crate::ec::EcSetup>) -> Self {
@@ -2116,6 +2128,21 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             per_pool.clone(),
             self.rt.clone(),
         );
+        // S4.4 slice 2: the scrub, only when `[scrub] bytes_per_s` is above 0 (off by default: no disk reader is added)
+        if self.scrub_bytes_per_s > 0 {
+            let mut cap = [0u8; 16];
+            if nv_stx_types::id::IdEntropy::fill(&mut OsEntropy::new(), &mut cap).is_ok() {
+                tracing::info!(bytes_per_s = self.scrub_bytes_per_s, "scrub: on");
+                scrub::spawn_scrubber(
+                    scrub::Scrubber::new(self.scrub_bytes_per_s, cap),
+                    self.reclaim.clone(),
+                    drives.clone(),
+                    per_pool.clone(),
+                );
+            } else {
+                tracing::error!("scrub: no capability (entropy); no segment is scrubbed");
+            }
+        }
         // option (A), E5: the replay floor follows the segments this process closes (only after the replay succeeded)
         spawn_replay_floor(drives.clone(), per_pool, self.bench.clone());
         // S4.12 slice 1: the GET engine rebuilds a lost erasure-coded record with the injected coder
@@ -3589,27 +3616,11 @@ impl<S: ExecSource> SessionExec<S> {
         // WP-D2-03 task 8 (SEAM-16 §3.9 0x0009, INV-EXT-23, INV-EXT-22): get.admit sees the resolved version's
         // Content-Type and x-amz-meta-* (no body, INV-EXT-32), after admission (authentication, ACL), resolution and
         // If-Match; a veto or a failed gate refuses before Accepted, so no transfer authority and no byte is issued
-        if let Some(g) = self.host.get_admit.as_ref() {
-            let md: Vec<(&[u8], &[u8])> = head
-                .user_metadata
-                .iter()
-                .map(|(n, v)| (n.as_slice(), v.as_slice()))
-                .collect();
-            let view = nv_stx_extension_api::dispatch::MetadataView {
-                content_type: &head.content_type,
-                user_metadata: &md,
-            };
-            if let Err((status, c)) = super::put_admit::run_view(
-                &*g.gate,
-                Some(g.package),
-                g.optional,
-                &a.ctx,
-                "get.admit",
-                view,
-            ) {
-                tracing::info!(code = %c, "exec: GET refused by get.admit");
-                return code(status, c);
-            }
+        if let Some(g) = self.host.get_admit.as_ref()
+            && let Err((status, c)) = super::put_admit::run_get_admit(g, &a.ctx, head)
+        {
+            tracing::info!(code = %c, "exec: GET refused by get.admit");
+            return code(status, c);
         }
         // the stored Content-Type passed R3's checks at write; bytes that are not UTF-8 are a damaged record here
         let Ok(content_type) = String::from_utf8(head.content_type.clone()) else {

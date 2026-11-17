@@ -675,6 +675,7 @@ fn a_direct_hinted_batch_issues_no_receipt_before_its_covering_sync() {
         zero_ahead: false,
         // q121: no reader advice; this test counts syncs, not reads
         read_advice: ReadAdvice::None,
+        random_below_bytes: 0,
     });
     let rep = Representation {
         representation_version: 1,

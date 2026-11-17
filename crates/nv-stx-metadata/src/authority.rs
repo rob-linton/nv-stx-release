@@ -17,9 +17,9 @@ use core::future::Future;
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
     BackupPolicyGrant, ClusterAccountLookupGrant, ClusterBootstrapGrant, ClusterSessionIssueGrant,
-    ClusterSessionReadGrant, IngressGroupReadGrant, LimitsAdminGrant, NamespaceAdminOp,
-    NamespaceAuthzReadGrant, NamespaceProfileGrant, OperationCode, OutboxScanGrant, OutboxScanPass,
-    RequestContext, RoleBindingReadGrant,
+    ClusterSessionReadGrant, ClusterSessionRevokeGrant, IngressGroupReadGrant, LimitsAdminGrant,
+    NamespaceAdminOp, NamespaceAuthzReadGrant, NamespaceProfileGrant, OperationCode,
+    OutboxScanGrant, OutboxScanPass, RequestContext, RoleBindingReadGrant,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
@@ -368,6 +368,16 @@ pub enum ScopePurpose {
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]), and the reclaimer's retire, sweep, compaction and outbox trim refuse
     /// it outright.
     ParityScrub = 31,
+    /// (S4.21 cluster logout; the SEAM-03 co-owner nv-stx5's conditions of 16 November 2026; 19-31 are allocated on
+    /// main, and open PRs claim 32 (`IngressGroups`, PR/s58-frontend-config) and 33 (`BackupTicket`, `RetireCensus`), so
+    /// 34) One `internal.auz.session_revoke` dispatch's write under a kernel-minted [`ClusterSessionRevokeGrant`]
+    /// ([`MetadataScope::for_cluster_session_revoke`]): a point get of the CredentialHashIndex `0x29` row, a point get
+    /// (CP-019 takes it for update) of the Session `0x28` row, and a compare-and-set of that `0x28` row at the revision
+    /// read (system scope) only; every insert, plain put, delete, range read, marker, `0x29` write, other family or
+    /// namespace key is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its commit is self-marked with the dispatch's
+    /// CommitId, which the row never records (field 24 is the issue's identity): an undetermined revoke is settled by
+    /// re-reading the row's state.
+    ClusterSessionRevoke = 34,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -1023,6 +1033,31 @@ impl MetadataScope {
     pub fn for_cluster_session_issue(grant: ClusterSessionIssueGrant, commit: CommitId) -> Self {
         Self::cluster_admin(
             ScopePurpose::ClusterSessionIssue,
+            grant.deadline(),
+            Some(commit),
+        )
+    }
+
+    /// (S4.21 cluster logout) A test `ClusterSessionRevoke` scope that no kernel minted, self-marked with `commit`, as
+    /// [`MetadataScope::for_cluster_session_revoke`] builds one from a grant. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_cluster_session_revoke(deadline: Deadline, commit: CommitId) -> Self {
+        Self::cluster_admin(ScopePurpose::ClusterSessionRevoke, deadline, Some(commit))
+    }
+
+    /// (S4.21 cluster logout; the SEAM-03 co-owner nv-stx5's conditions of 16 November 2026) The `ClusterSessionRevoke`
+    /// scope of a kernel-minted [`ClusterSessionRevokeGrant`] (consumed: one grant, one dispatch): administrative, no
+    /// tenant, namespace or principal, the grant's deadline, and `commit` (storage-minted for the dispatch) as the
+    /// commit's self-mark. A non-publication write commit needs one (CP-019's `commit_many`), and an administrative
+    /// system scope has no namespace header for a standalone PublicationMarker `0x16`. The revoked row never records it:
+    /// field 24 `commit_id` stays the issue's, and an undetermined revoke is settled by re-reading the row's state. The
+    /// store admits under it only point gets of `0x29` and `0x28` and a compare-and-set of `0x28` at a revision
+    /// ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_cluster_session_revoke(grant: ClusterSessionRevokeGrant, commit: CommitId) -> Self {
+        Self::cluster_admin(
+            ScopePurpose::ClusterSessionRevoke,
             grant.deadline(),
             Some(commit),
         )
@@ -2123,6 +2158,96 @@ impl Record for crate::records::record_directory::RecordPin {
     }
 }
 
+/// SupersedingEnvelope family tag (§3.4.4 `0x26`; SEAM-04 OD-PF-18 (b)).
+pub const FAMILY_SUPERSEDING_ENVELOPE: u8 = 0x26;
+
+/// SupersedingEnvelope `0x26` key (§3.4.4, §3.6.3 L817; S4.3 PR-B): `0x26 ‖ record_id ‖ key_id ‖ inv_u64(key_version)`,
+/// plain (not grouped), so every rewrap of a record lies under one prefix with the newest key version first. It is
+/// keyed by the record's own ID: a stripe member's escrow copy (its creation envelope, byte for byte) resolves through
+/// the member's rows exactly as the record does (nv-stx7's SEAM-15 escrow condition, 15 November 2026).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SupersedingEnvelopeKey {
+    pub record: RecordId,
+    /// The SEAM-15 `KeyId` (16 bytes, never all zero).
+    pub key_id: [u8; 16],
+    /// The key version (never 0).
+    pub key_version: u64,
+}
+
+impl ReadSetKey for SupersedingEnvelopeKey {
+    const FAMILY: u8 = FAMILY_SUPERSEDING_ENVELOPE;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        if self.key_version == 0 {
+            return Err(MdCodecError::KeyMalformed("key_version is 0").into());
+        }
+        k.id(self.record.as_bytes())?;
+        k.id(&self.key_id)?;
+        k.inv_u64(self.key_version);
+        Ok(())
+    }
+}
+
+read_set_key!(SupersedingEnvelopeKey);
+
+impl ScanKey for SupersedingEnvelopeKey {
+    const FAMILY: u8 = FAMILY_SUPERSEDING_ENVELOPE;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        let record =
+            RecordId::from_bytes(r.id()?).map_err(|_| MdCodecError::KeyMalformed("record_id"))?;
+        let key_id = r.id()?;
+        let key_version = r.inv_u64()?;
+        if key_version == 0 {
+            return Err(MdCodecError::KeyMalformed("key_version is 0").into());
+        }
+        Ok(Self {
+            record,
+            key_id,
+            key_version,
+        })
+    }
+}
+
+impl Record for crate::records::record_directory::SupersedingEnvelope {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_SUPERSEDING_ENVELOPE;
+    const SCHEMA_ID: u16 = crate::records::record_directory::SUPERSEDING_ENVELOPE_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 =
+        crate::records::record_directory::SUPERSEDING_ENVELOPE_SCHEMA_VERSION;
+    type Key = SupersedingEnvelopeKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::record_directory::SUPERSEDING_ENVELOPE_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn owns_key(&self, key: &[u8]) -> Result<bool, MdError> {
+        // SEAM-03 INV-MD-38: R9, the row's key names the key ID and version its `key_ref` wraps under (the key's
+        // `key_id ‖ inv_u64(key_version)` tail); the record ID is the key's alone
+        let (id, v) = self
+            .key_of_ref()
+            .ok_or(MdCodecError::ValueMalformed("key_ref"))?;
+        let mut tail = id.to_vec();
+        tail.extend_from_slice(&(!v).to_be_bytes());
+        Ok(key.ends_with(&tail))
+    }
+}
+
+impl ScopedRange<crate::records::record_directory::SupersedingEnvelope> {
+    /// (S4.3 PR-B) The SupersedingEnvelope `0x26` rows of one record, in key order: by key ID, newest version first.
+    #[must_use]
+    pub fn of_record(record: &RecordId) -> Self {
+        Self {
+            lead: Some(Some(*record.as_bytes())),
+            ..Self::family()
+        }
+    }
+}
+
 /// StripeDescriptor family tag (§3.4.4 `0x25`).
 #[cfg(feature = "ec-provisional")]
 pub const FAMILY_STRIPE_DESCRIPTOR: u8 = 0x25;
@@ -3045,6 +3170,17 @@ fn cluster_session_scope(scope: &MetadataScope) -> Result<(), MdError> {
     Ok(())
 }
 
+/// The scopes that build a Session `0x28` or CredentialHashIndex `0x29` key: [`cluster_session_scope`]'s two, and (S4.21
+/// cluster logout) the `ClusterSessionRevoke` scope, which names these two rows and no other (never a `0x04` or `0x25`).
+fn session_row_scope(scope: &MetadataScope) -> Result<(), MdError> {
+    // SEAM-03 INV-MD-02: (nv-stx5's conditions of 16 November 2026) the revoke scope builds the session and its index
+    // only; the gate pins each to one exact key and admits the 0x28 write as a compare-and-set alone
+    if cluster_admin_of(scope, &[ScopePurpose::ClusterSessionRevoke]) {
+        return Ok(());
+    }
+    cluster_session_scope(scope)
+}
+
 /// (S1.18 issuer, nv-stx5's rulings Q1-Q3) The scopes that name a product-realm account row beyond the bootstrap's
 /// tenant-rows scope: the account lookup (all four rows) and, for the `0x25` row only, the session issue.
 fn account_lookup_scope(scope: &MetadataScope) -> bool {
@@ -3065,7 +3201,7 @@ pub struct ClusterSessionKey {
 
 impl RecordKey for ClusterSessionKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        cluster_session_scope(scope)?;
+        session_row_scope(scope)?;
         let mut k = KeyBuf::administrative(crate::key::AdminScope::System, FAMILY_SESSION)?;
         k.id(self.session_id.as_bytes())?;
         Ok(k.finish()?)
@@ -3082,7 +3218,7 @@ pub struct CredentialHashIndexKey {
 
 impl RecordKey for CredentialHashIndexKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        cluster_session_scope(scope)?;
+        session_row_scope(scope)?;
         let mut k =
             KeyBuf::administrative(crate::key::AdminScope::System, FAMILY_CREDENTIAL_HASH_INDEX)?;
         k.u8(self.credential_kind).digest_sha256(&self.token_hash);
@@ -6637,7 +6773,31 @@ snapshot_record!(
     object_tags::ObjectTags,
     // S3.5 slice 2: a GET of a derived version reads its lineage row in the version's snapshot (SEAM-16 INV-EXT-27)
     crate::records::derived_artifact::DerivedArtifact,
+    // S4.3 PR-B: a GET of a sealed record reads its newest superseding envelope in the record's snapshot (SEAM-15
+    // §3.7; SEAM-05 INV-IO-28)
+    crate::records::record_directory::SupersedingEnvelope,
 );
+
+/// §3.7b (S4.3 PR-B) the key range of a [`ReadSnapshot::scan`] under `scope`, checked as [`snapshot_key`] checks a key:
+/// the deadline at `now`, then the family's own header and the range's bounds ([`ScopedRange::bounds`]).
+///
+/// # Errors
+/// `MD_DEADLINE` (before any read) when `scope`'s deadline has passed at `now`; the errors of
+/// [`ScopedRange::bounds`]; `MD_KEY_MALFORMED` for a `limit` outside 1..=[`MAX_SCAN_READ`].
+pub fn snapshot_range<R: SnapshotRecord>(
+    scope: &MetadataScope,
+    r: &ScopedRange<R>,
+    limit: u32,
+    now: std::time::Instant,
+) -> Result<crate::key::KeyRange, MdError> {
+    // SEAM-03 INV-MD-62: a snapshot is read only within its hold bound; past it, no store read
+    if scope.deadline.expired(now) {
+        return Err(NvStxError::builder(md::MD_DEADLINE).build());
+    }
+    check_scan_limit(limit)?;
+    // SEAM-03 INV-MD-07: both bounds lie inside the scope's family header (and the lead when named)
+    r.bounds(scope)
+}
 
 // S4.12 slice 1 (cargo feature `ec-provisional`; OD-PF-14 provisional): a GET of an erasure-coded record reads its
 // stripe's descriptor in the same snapshot as the record's directory entry (SEAM-05 INV-IO-28), to rebuild a lost
@@ -6997,6 +7157,27 @@ pub trait ReadSnapshot: Send {
             }
             Ok(out)
         }
+    }
+
+    /// (S4.3 PR-B) At most `limit` (1..=[`MAX_SCAN_READ`]) rows of `r` in key order as of [`ReadSnapshot::read_ts`],
+    /// over [`snapshot_range`] under this snapshot's scope only (INV-MD-07, INV-MD-62). Every row passes the §3.5 owner
+    /// check and R9 against its key before it is released (INV-MD-05). A short answer means the range is exhausted.
+    /// An implementor without a range read refuses with `ERR_FEATURE_DISABLED` (the default), never an empty answer
+    /// in place of a read (INV-MD-19).
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); the errors of [`snapshot_range`]; the store's failure class;
+    /// `MD_VALUE_MALFORMED` or `MD_OWNERSHIP_MISMATCH` for a row that fails decode.
+    fn scan<R: SnapshotRecord>(
+        &mut self,
+        r: &ScopedRange<R>,
+        limit: u32,
+    ) -> impl Future<Output = Result<ScanRows<R>, MdError>> + Send
+    where
+        R::Key: ScanKey,
+    {
+        let _ = (r, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
 
     /// Resolves `sel` at [`ReadSnapshot::read_ts`]: the head, then the version, so the release row, the manifest and
