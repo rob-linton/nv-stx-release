@@ -1021,6 +1021,7 @@ pub(crate) async fn product_prestart(
                 let capability = crate::capability::at_activation(
                     service.issuer.node,
                     crate::node_mode::at_start().mode,
+                    cfg,
                 );
                 crate::scc_metadata::start(
                     &authority,

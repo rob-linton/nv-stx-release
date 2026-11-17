@@ -1011,7 +1011,17 @@ fn s16_the_role_starts_from_the_current_json_the_writer_installs() {
     assert_eq!(read, gen4);
     let c4 = parse_t(&read).expect("the role starts from the written file");
     #[cfg(not(feature = "bed-file-identity"))]
-    assert_eq!(load(&current).expect("load"), c4);
+    {
+        // S4.13 slice 2: `load` also records where the agent's admitted-native document is, beside the path it read
+        #[cfg(feature = "provider-cp-015")]
+        let want = StorageConfig {
+            admitted_native: Some(d.join(nv_stx_config::admitted_native::FILE_NAME)),
+            ..c4.clone()
+        };
+        #[cfg(not(feature = "provider-cp-015"))]
+        let want = c4.clone();
+        assert_eq!(load(&current).expect("load"), want);
+    }
     let mut v5 = values("s16");
     v5["pools"] = json!(["/mnt/nvme1"]);
     let gen5 =
@@ -2970,4 +2980,71 @@ fn the_recovery_provider_table_is_checked_at_load() {
             );
         }
     }
+}
+
+/// S4.13 slice 2 (R34 (1)), ALLOW and PRESERVE: a build with CP-015 takes `accelerators.shim_release`, an artifact
+/// digest's text (the oracle: SEAM-02's `ArtifactDigest` text form, `"sha256:"` + 64 lowercase hex); absent selects
+/// no shim (`None`). DENY: uppercase hex, a short digest, no prefix, a table without the key and an unknown key in the
+/// table are refused at load (exit 78), never read as "no shim". `parse` alone names no admitted-native file; `load`
+/// names `admitted-native.json` beside the `--config` file it read.
+#[cfg(feature = "provider-cp-015")]
+#[test]
+fn s413_a_cp015_build_takes_the_shim_release_selector() {
+    let digest = format!("sha256:{}", "5a".repeat(32));
+    let mut v = values("shim");
+    v["accelerators"] = json!({ "shim_release": digest });
+    let c = parse_t(&file(v, ROLE)).expect("valid");
+    assert_eq!(
+        c.shim_release,
+        Some(nv_stx_types::ArtifactDigest([0x5a; 32]))
+    );
+    assert_eq!(c.admitted_native, None, "parse alone reads no path");
+    assert_eq!(
+        parse_t(&file(values("shim-absent"), ROLE))
+            .expect("valid")
+            .shim_release,
+        None,
+        "absent: no shim selected"
+    );
+    for bad in [
+        format!("sha256:{}", "5A".repeat(32)),
+        format!("sha256:{}", "5a".repeat(31)),
+        "5a".repeat(32),
+        format!("sha256:{} ", "5a".repeat(32)),
+    ] {
+        let mut v = values("shim-bad");
+        v["accelerators"] = json!({ "shim_release": bad });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field {
+                    key: SHIM_RELEASE_KEY,
+                    ..
+                }
+            ),
+            "{bad}"
+        );
+    }
+    let mut v = values("shim-empty-table");
+    v["accelerators"] = json!({});
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+    let mut v = values("shim-unknown");
+    v["accelerators"] = json!({ "shim_release": digest, "devices": ["mlx5_0"] });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    // load names the document beside the file it read
+    let dir = std::env::temp_dir().join(format!("nvstx-s413-load-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let mut ok = values("shim-load");
+    ok["accelerators"] = json!({ "shim_release": digest });
+    std::fs::write(dir.join("current.json"), file(ok, ROLE)).expect("write");
+    #[cfg(not(feature = "bed-file-identity"))]
+    {
+        let loaded = load(&dir.join("current.json")).expect("loads");
+        assert_eq!(
+            loaded.admitted_native,
+            Some(dir.join(nv_stx_config::admitted_native::FILE_NAME))
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
