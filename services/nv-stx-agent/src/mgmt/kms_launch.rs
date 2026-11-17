@@ -10,6 +10,14 @@
 //!   an older token never stays up beside the new token (slice (a)'s review MED). The previous launch's token is
 //!   released before the request is queued, and the new one is held (`SupervisorScc::hold`) only after the helper's
 //!   result says `executed`; a refusal or no result holds none, and the relay answers 503 without a dial.
+//! - **Adopted at the agent's start, never restarted** (SEAM-19 §3.11 step 8; ruling R14). Each launch writes the
+//!   agent's own copy of its token and release (`super::launch_copy`) before its request is queued, and removes it
+//!   after a launch that did not run or whose outcome is unknown, and before the activation's stop. A token is read
+//!   back only from that copy, and only at the agent's start: when the reconciliation changed nothing, the copy is the
+//!   agent's and names the standing release, systemd reports the unit active, and the running role's `HelloAck`
+//!   returns the copy's token (`SupervisorScc::proves`), the role is adopted: its token is held and nothing is queued.
+//!   Anything else (no copy, an untrusted copy, another release, a unit not active, no answer or another token) is a
+//!   launch with a fresh token as above.
 //! - **Bound to the activation.** A launch's `journal_seq` is the seq of the role's current `active` `RoleActivation`
 //!   record (`0x0084`, `nv_stx_config::role_activation`; the co-owners' Q-a), and its `expected_release` that record's
 //!   artifact. The helper reads the record and `roles/kms/{active,generation}` itself and refuses any mismatch.
@@ -17,8 +25,9 @@
 //!   `roles/kms/generation` read (`crate::release::role_state`), and `role_activation::reconcile` applied (ruling 2,
 //!   C2): `active` or `failed` is journalled as it says, then the standing `active` record's release is launched. On
 //!   `FailClosed` nothing is launched and the state is logged at error; no record of the role means nothing was ever
-//!   activated here, and nothing is launched.
-//! - **Activation, journal first** ([`KmsLauncher::activate`]). nv-stx-kms is **stopped first** (the helper's role
+//!   activated here, and nothing is launched. The bookkeeping is `super::role_launch`'s, shared with storage.
+//! - **Activation, journal first** ([`KmsLauncher::activate`], through `super::role_launch::activate`). nv-stx-kms is
+//!   **stopped first** (the helper's role
 //!   `Stop`, which needs only the compiled row and removes the token file and drop-in): with the unit stopped, systemd's
 //!   `Restart=on-failure` cannot bring up the newly linked release with the old launch's token, and the agent holds no
 //!   token while the link changes ((b0)'s review MED; a refused stop activates nothing). Then one batch journals
@@ -35,34 +44,37 @@
 //! The token is never logged and never journalled: it reaches only the helper's queue file (root and the agent only,
 //! SEAM-19 §3.6) and the relay's memory. Logging is `tracing::` only.
 
-use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use aws_lc_rs::rand::SystemRandom;
-use nv_stx_config::helper::{
-    self, ActivationTarget, HelperAction, HelperRequest, LaunchToken, MAX_GENERATION, Outcome,
-    UnitOp,
-};
+use nv_stx_config::helper::{self, HelperAction, HelperRequest, LaunchToken, Outcome, UnitOp};
 use nv_stx_config::instance_token::InstanceToken;
-use nv_stx_config::role_activation::{
-    self, ActivationState, Frame, PAYLOAD_VERSION, RECORD_TYPE, Reconcile, RoleActivation, Seen,
-};
+use nv_stx_config::role_activation::Reconcile;
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::DevelopmentEpoch;
-use nv_stx_types::id::{NodeId, OperationId};
+use nv_stx_types::id::NodeId;
 use nv_stx_types::topology::ServiceRole;
 
 use super::kms_relay::SupervisorScc;
-use super::listener::OsEntropy;
+use super::launch_copy::{self, LaunchCopies};
+pub(crate) use super::role_launch::Activated;
+use super::role_launch::{self, Decided, RoleLauncher, RoleSpec};
 use super::unit_requests::Answered;
 use crate::bootstrap_store::Journal;
 
 /// The KMS role's unit (the helper's compiled `ROLE_UNITS` row).
 pub(crate) const KMS_UNIT: &str = "nv-stx-kms.service";
 /// The role's directory name under `roles/` (the SEAM-18 `svc` spelling).
-const KMS_ROLE: &str = "kms";
+pub(crate) const KMS_ROLE: &str = "kms";
+/// The kms role, as the shared bookkeeping names it: its link is only ever written by `ActivateGeneration`, so it never
+/// adopts one (`super::role_launch`, "The adopted link").
+pub(crate) static KMS: RoleSpec = RoleSpec {
+    role: ServiceRole::Kms,
+    dir: KMS_ROLE,
+    unit: KMS_UNIT,
+    adopts_link: false,
+};
 /// How long one helper result is waited for (a start or an activation is seconds; the helper's own start limit is
 /// 300 s).
 const RESULT_WAIT: Duration = Duration::from_secs(60);
@@ -104,29 +116,32 @@ impl HelperPort for QueuePort {
     }
 }
 
-/// What `roles/kms/` holds now: the release `active` names (`None` when absent) and the generation (0 when absent).
+/// What `roles/<role>/` holds now: the release `active` names (`None` when absent) and the generation (0 when absent).
 pub(crate) trait RoleDisk: Send + Sync {
-    /// Reads `roles/kms/active` and `roles/kms/generation`.
+    /// Reads `roles/<role>/active` and `roles/<role>/generation`.
     ///
     /// # Errors
     /// Anything but the helper's own form or absence (the text names why).
     fn observe(&self) -> Result<(Option<ArtifactDigest>, u64), String>;
 }
 
-/// `roles/kms/` of the card's state directory, through `crate::release::role_state` (root-owned, no symlink).
+/// `roles/<role>/` of the card's state directory, through `crate::release::role_state` (root-owned, no symlink).
 pub(crate) struct CardRoles {
-    root: PathBuf,
-    state: &'static [&'static str],
-    owner: u32,
+    pub(crate) root: PathBuf,
+    pub(crate) state: &'static [&'static str],
+    pub(crate) owner: u32,
+    /// The role's directory name under `roles/` (`kms`, `storage`).
+    pub(crate) role: &'static str,
 }
 
 impl CardRoles {
-    /// `/var/lib/nv-stx/roles/kms`, every component owned by root.
-    pub(crate) fn production() -> Self {
+    /// `/var/lib/nv-stx/roles/<role>`, every component owned by root.
+    pub(crate) fn production(role: &'static str) -> Self {
         Self {
             root: PathBuf::from("/"),
             state: &crate::release::CARD_STATE,
             owner: 0,
+            role,
         }
     }
 }
@@ -149,7 +164,7 @@ impl RoleDisk for CardRoles {
                 state: self.state,
                 owner_uid: self.owner,
             },
-            KMS_ROLE,
+            self.role,
         )
     }
 }
@@ -184,6 +199,9 @@ impl UnitState for Systemd {
 pub(crate) enum Launched {
     /// The helper ran the launch; its token is held.
     Held,
+    /// At the agent's start, the running role proved it is the agent's earlier launch (its `HelloAck` returned the
+    /// token of the agent's copy): that token is held and nothing was queued (SEAM-19 §3.11 step 8).
+    Adopted,
     /// No launch ran, or its outcome is unknown: no token is held (the text names why).
     NotHeld(String),
 }
@@ -200,19 +218,6 @@ pub(crate) enum AtStart {
     Unavailable(String),
 }
 
-/// What one activation came to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Activated {
-    /// Refused before any journal write (the stop did not run, an activation is in flight, no epoch, ...).
-    Refused(String),
-    /// `active{g}` journalled, then the new release's launch.
-    Active(Launched),
-    /// `failed{g}` journalled (the helper's refusal), then the launch of the release still active, if any.
-    Failed(String, Option<Launched>),
-    /// The outcome is unknown: `activating` stands for the next start's reconciliation; nothing launched.
-    Unknown(String),
-}
-
 /// The development epoch the helper requests carry, read when each request is built (`None`: the mode state did not
 /// load, and nothing is queued).
 pub(crate) type EpochSource = Arc<dyn Fn() -> Option<DevelopmentEpoch> + Send + Sync>;
@@ -224,6 +229,8 @@ pub(crate) struct KmsLauncher {
     pub(crate) helper: Arc<dyn HelperPort>,
     pub(crate) disk: Arc<dyn RoleDisk>,
     pub(crate) units: Arc<dyn UnitState>,
+    /// The agent's copies of its launches' tokens (module doc, "Adopted at the agent's start").
+    pub(crate) copies: Arc<LaunchCopies>,
     pub(crate) node: NodeId,
     pub(crate) epoch: EpochSource,
     /// S1.6 part 3: where the role's effective configuration is written before each launch
@@ -231,18 +238,12 @@ pub(crate) struct KmsLauncher {
     pub(crate) config: Option<super::desired_config::RoleConfig>,
 }
 
-/// The kms role's fold: its last record and its standing `active` record.
-struct KmsFold {
-    last: Seen,
-    last_active: Option<Seen>,
-}
-
 impl KmsLauncher {
     /// The agent's start (module doc, "Reconciliation at start"). Blocking: run it off the async runtime.
     pub(crate) fn start(&self) -> AtStart {
         let decided = {
             let mut j = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
-            self.reconcile_locked(&mut *j)
+            role_launch::reconcile_locked(&mut *j, &KMS, &*self.disk)
         };
         match decided {
             Ok(Decided::Never) => {
@@ -253,7 +254,14 @@ impl KmsLauncher {
                 AtStart::NeverActivated
             }
             Ok(Decided::Row(row, standing)) => {
-                let launched = standing.map(|(seq, artifact)| self.launch(seq, artifact));
+                let launched = standing.map(|(seq, artifact)| {
+                    // only when the reconciliation changed nothing can the running role be the copy's launch
+                    if row == Reconcile::Nothing && self.adopt(artifact) {
+                        Launched::Adopted
+                    } else {
+                        self.launch(seq, artifact)
+                    }
+                });
                 AtStart::Reconciled(row, launched)
             }
             Err(why) => {
@@ -261,57 +269,6 @@ impl KmsLauncher {
                 AtStart::Unavailable(why)
             }
         }
-    }
-
-    /// The fold, the disk, the reconcile row and its journal write, under one hold of the journal.
-    fn reconcile_locked(&self, j: &mut dyn Journal) -> Result<Decided, String> {
-        let Some(f) = fold(j)? else {
-            return Ok(Decided::Never);
-        };
-        // the last active record before the last record (reconcile's previous_active)
-        let previous = f.last_active.as_ref().filter(|a| a.seq != f.last.seq);
-        let (observed, generation) = self.disk.observe()?;
-        let row = role_activation::reconcile(
-            &f.last.record,
-            previous.map(|p| &p.record),
-            observed.as_ref(),
-            generation,
-        );
-        let standing = |s: &Seen| Some((s.seq, s.record.artifact));
-        let launch = match row {
-            Reconcile::JournalActive => {
-                let seq = append(j, &with_state(&f.last.record, ActivationState::Active))?;
-                tracing::info!(f.journal_seq = seq, f.generation = f.last.record.generation.get(), release = %f.last.record.artifact,
-                    "kms launch: the interrupted activation completed on disk; active journalled");
-                Some((seq, f.last.record.artifact))
-            }
-            Reconcile::JournalFailed => {
-                let seq = append(j, &with_state(&f.last.record, ActivationState::Failed))?;
-                tracing::warn!(f.journal_seq = seq, f.generation = f.last.record.generation.get(), release = %f.last.record.artifact,
-                    "kms launch: the interrupted activation changed nothing on disk; failed journalled");
-                previous.and_then(standing)
-            }
-            Reconcile::Nothing if f.last.record.state == ActivationState::Active => {
-                standing(&f.last)
-            }
-            Reconcile::Nothing => previous.and_then(standing),
-            Reconcile::FailClosed => {
-                tracing::error!(
-                    unit = KMS_UNIT,
-                    f.last_seq = f.last.seq,
-                    f.last_state = f.last.record.state.name(),
-                    f.last_generation = f.last.record.generation.get(),
-                    f.last_release = %f.last.record.artifact,
-                    f.previous_seq = ?previous.map(|p| p.seq),
-                    f.observed_release = %observed.map_or_else(|| "absent".to_owned(), |d| d.to_string()),
-                    f.observed_generation = generation,
-                    "kms launch: roles/kms is neither the activation's result nor the state before it; nothing is \
-                     launched until a new activation completes"
-                );
-                None
-            }
-        };
-        Ok(Decided::Row(row, launch))
     }
 
     /// Launches the release `artifact`, bound to the `active` record at `seq` (module doc, "Token per launch").
@@ -347,6 +304,12 @@ impl KmsLauncher {
             Ok(r) => r,
             Err(why) => return self.not_held(why),
         };
+        // the agent's copy, before the request is queued (module doc, "Adopted at the agent's start")
+        if let Err(why) = self.copies.write(launch_copy::KMS, &token, artifact) {
+            tracing::warn!(unit = KMS_UNIT, reason = %why,
+                "kms launch: the launch token's copy was not written; the next agent start launches kms again");
+            self.copies.remove(launch_copy::KMS);
+        }
         match self.helper.submit(&req) {
             Answered::Executed => {
                 // only the launch the helper ran is held, so only its process is managed (SEAM-19 §3.7)
@@ -356,11 +319,13 @@ impl KmsLauncher {
                 Launched::Held
             }
             Answered::Refused(code, detail) => {
+                self.copies.remove(launch_copy::KMS);
                 tracing::warn!(unit = KMS_UNIT, op = op.as_str(), f.journal_seq = seq, code = ?code, detail = %detail,
                     "kms launch: the helper refused the launch; no instance token is held");
                 Launched::NotHeld(format!("refused: {detail}"))
             }
             Answered::NoResult(why) => {
+                self.copies.remove(launch_copy::KMS);
                 tracing::error!(unit = KMS_UNIT, op = op.as_str(), f.journal_seq = seq, reason = %why,
                     "kms launch: no helper result; the launch's outcome is unknown and no instance token is held");
                 Launched::NotHeld(why)
@@ -369,8 +334,54 @@ impl KmsLauncher {
     }
 
     fn not_held(&self, why: String) -> Launched {
+        self.copies.remove(launch_copy::KMS);
         tracing::error!(unit = KMS_UNIT, reason = %why, "kms launch: not launched; no instance token is held");
         Launched::NotHeld(why)
+    }
+
+    /// Adopts the running role at the agent's start when it proves it is the launch of the agent's copy for the
+    /// standing release `artifact` (module doc, "Adopted at the agent's start"); `false` means launch it.
+    fn adopt(&self, artifact: ArtifactDigest) -> bool {
+        let (token, release) = match self.copies.read(launch_copy::KMS) {
+            Ok(Some(copy)) => copy,
+            Ok(None) => {
+                tracing::info!(
+                    unit = KMS_UNIT,
+                    "kms launch: no copy of an earlier launch's token; kms is launched"
+                );
+                return false;
+            }
+            Err(why) => {
+                tracing::warn!(unit = KMS_UNIT, reason = %why,
+                    "kms launch: the earlier launch's token copy is not the agent's; kms is launched with a fresh token");
+                return false;
+            }
+        };
+        if release != artifact {
+            tracing::info!(unit = KMS_UNIT, release = %artifact, f.copy_release = %release,
+                "kms launch: the earlier launch ran another release; the standing release is launched");
+            return false;
+        }
+        if self.units.active(KMS_UNIT) != Some(true) {
+            tracing::info!(
+                unit = KMS_UNIT,
+                "kms launch: the unit is not reported active; kms is launched"
+            );
+            return false;
+        }
+        match self.scc.proves(&token) {
+            Ok(()) => {
+                self.scc.hold(token);
+                tracing::info!(unit = KMS_UNIT, release = %artifact,
+                    "kms launch: the running kms proved the earlier launch's token; adopted, not restarted");
+                true
+            }
+            Err(why) => {
+                tracing::warn!(unit = KMS_UNIT, reason = %why,
+                    "kms launch: the running kms did not prove the earlier launch's token; it is restarted with a fresh token");
+                false
+            }
+        }
     }
 
     /// Activates the installed kms release `artifact` and launches it (module doc, "Activation, journal first").
@@ -383,186 +394,35 @@ impl KmsLauncher {
         )
     )]
     pub(crate) fn activate(&self, artifact: ArtifactDigest) -> Activated {
-        // stop first, under the journal's last seq (a role Stop binds no record): with the unit stopped and its token
-        // file gone, a crash restart can never run the new release under the old launch's token
-        self.scc.release();
-        let head = {
-            let j = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
-            j.frames().last().map(|f| f.seq)
-        };
-        let Some(head) = head.filter(|s| *s != 0) else {
-            return refuse("the host journal has no committed record".into());
-        };
-        let Ok(unit) = KMS_UNIT.parse() else {
-            return refuse("the compiled unit name does not parse".into());
-        };
-        let stop = HelperAction::UnitControl {
-            unit,
-            op: UnitOp::Stop,
-            expected_release: artifact,
-            instance_token: None,
-        };
-        match self.request(head, stop).map(|r| self.helper.submit(&r)) {
-            Ok(Answered::Executed) => {}
-            Ok(other) => return refuse(format!("{KMS_UNIT} was not stopped: {other:?}")),
-            Err(why) => return refuse(why),
-        }
-        // activating{g}, journalled before the helper request that it authorizes
-        let planned = {
-            let mut j = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
-            plan_activation(&mut *j, artifact)
-        };
-        let (seq, record, expected, standing) = match planned {
-            Ok(p) => p,
-            Err(why) => return refuse(why),
-        };
-        let generation = record.generation.get();
-        let action = HelperAction::ActivateGeneration {
-            target: ActivationTarget::Role(ServiceRole::Kms),
-            artifact,
-            generation: expected,
-        };
-        let answer = match self.request(seq, action) {
-            Ok(r) => self.helper.submit(&r),
-            Err(why) => Answered::NoResult(why),
-        };
-        match answer {
-            Answered::Executed => {
-                let written = {
-                    let mut j = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
-                    append(&mut *j, &with_state(&record, ActivationState::Active))
-                };
-                match written {
-                    Ok(active) => {
-                        tracing::info!(f.journal_seq = active, f.generation = generation, release = %artifact,
-                            "kms launch: activated; active journalled");
-                        Activated::Active(self.launch(active, artifact))
-                    }
-                    Err(why) => {
-                        tracing::error!(f.generation = generation, release = %artifact, reason = %why,
-                            "kms launch: activated, but active was not journalled; nothing launched");
-                        Activated::Unknown(why)
-                    }
-                }
-            }
-            Answered::Refused(code, detail) => {
-                let written = {
-                    let mut j = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
-                    append(&mut *j, &with_state(&record, ActivationState::Failed))
-                };
-                tracing::warn!(f.generation = generation, release = %artifact, code = ?code, detail = %detail,
-                    journalled = written.is_ok(), "kms launch: the helper refused the activation; failed journalled");
-                if let Err(why) = written {
-                    return Activated::Unknown(why);
-                }
-                // the release still active comes back up, under its own record
-                let relaunched = standing.map(|(s, a)| self.launch(s, a));
-                Activated::Failed(detail, relaunched)
-            }
-            Answered::NoResult(why) => {
-                tracing::error!(f.journal_seq = seq, f.generation = generation, release = %artifact, reason = %why,
-                    "kms launch: no helper result for the activation; activating stands for the next start");
-                Activated::Unknown(why)
-            }
-        }
+        role_launch::activate(self, artifact)
     }
 
     /// A helper request of this node under the current epoch, bound to `seq`.
     fn request(&self, seq: u64, action: HelperAction) -> Result<HelperRequest, String> {
-        let epoch = (self.epoch)().ok_or("no development epoch (the mode state did not load)")?;
-        let request_id = OperationId::generate(&mut OsEntropy(SystemRandom::new()))
-            .map_err(|_| "the CSPRNG failed".to_owned())?;
-        Ok(HelperRequest {
-            request_id,
-            node_id: self.node,
-            journal_seq: seq,
-            expected_development_epoch: epoch,
-            action,
-        })
+        role_launch::request(self.node, &self.epoch, seq, action)
     }
 }
 
-/// What the start's reconciliation decided.
-enum Decided {
-    Never,
-    /// The row and the standing `active` record's (seq, release) to launch, if any.
-    Row(Reconcile, Option<(u64, ArtifactDigest)>),
-}
-
-fn refuse(why: String) -> Activated {
-    tracing::warn!(unit = KMS_UNIT, reason = %why, "kms launch: activation refused; nothing journalled");
-    Activated::Refused(why)
-}
-
-/// The kms role's fold of `j`, `None` without any record of it.
-fn fold(j: &dyn Journal) -> Result<Option<KmsFold>, String> {
-    // SEAM-19 INV-DEP-07: only a cleanly replayed journal says what was activated
-    if j.read_only() {
-        return Err("the host journal is read-only".into());
+impl RoleLauncher for KmsLauncher {
+    fn spec(&self) -> &'static RoleSpec {
+        &KMS
     }
-    let mut folds = role_activation::fold(j.frames().iter().map(|f| Frame {
-        seq: f.seq,
-        record_type: f.record_type,
-        payload_version: f.payload_version,
-        payload: &f.payload,
-    }))
-    .map_err(|e| e.to_string())?;
-    Ok(folds.remove(&ServiceRole::Kms.code()).map(|f| KmsFold {
-        last: f.last,
-        last_active: f.last_active,
-    }))
-}
-
-fn with_state(record: &RoleActivation, state: ActivationState) -> RoleActivation {
-    RoleActivation {
-        state,
-        ..record.clone()
+    fn journal(&self) -> &Mutex<dyn Journal> {
+        &self.journal
     }
-}
-
-/// Journals `record` as its own batch, acknowledged after its `fdatasync`; returns its seq.
-fn append(j: &mut dyn Journal, record: &RoleActivation) -> Result<u64, String> {
-    let bytes = role_activation::encode(record).map_err(|e| e.to_string())?;
-    j.append_batch(&[(RECORD_TYPE, PAYLOAD_VERSION, bytes)])
-        .map_err(|e| format!("the RoleActivation record was not journalled: {e:?}"))
-}
-
-/// The `activating` record of `artifact`, journalled: generation one past the role's last record's, the expected
-/// current generation the standing `active` record's (0 without one). Returns its seq, the record, the expected
-/// generation and the standing `active` record's (seq, release).
-#[allow(clippy::type_complexity)]
-fn plan_activation(
-    j: &mut dyn Journal,
-    artifact: ArtifactDigest,
-) -> Result<(u64, RoleActivation, u64, Option<(u64, ArtifactDigest)>), String> {
-    let f = fold(j)?;
-    if f.as_ref()
-        .is_some_and(|f| f.last.record.state == ActivationState::Activating)
-    {
-        return Err("an activation of kms is in flight (its last record is activating)".into());
+    fn helper(&self) -> &dyn HelperPort {
+        &*self.helper
     }
-    let next = f
-        .as_ref()
-        .map_or(1, |f| f.last.record.generation.get().saturating_add(1));
-    let generation = NonZeroU64::new(next)
-        .filter(|g| g.get() <= MAX_GENERATION)
-        .ok_or("the next generation is out of range")?;
-    let standing = f
-        .as_ref()
-        .and_then(|f| f.last_active.as_ref())
-        .map(|a| (a.seq, a.record.artifact));
-    let expected = f
-        .as_ref()
-        .and_then(|f| f.last_active.as_ref())
-        .map_or(0, |a| a.record.generation.get());
-    let record = RoleActivation {
-        role: ServiceRole::Kms,
-        artifact,
-        generation,
-        state: ActivationState::Activating,
-    };
-    let seq = append(j, &record)?;
-    Ok((seq, record, expected, standing))
+    fn forget(&self) {
+        self.scc.release();
+        self.copies.remove(launch_copy::KMS);
+    }
+    fn request(&self, seq: u64, action: HelperAction) -> Result<HelperRequest, String> {
+        KmsLauncher::request(self, seq, action)
+    }
+    fn launch(&self, seq: u64, artifact: ArtifactDigest) -> Launched {
+        KmsLauncher::launch(self, seq, artifact)
+    }
 }
 
 #[cfg(test)]

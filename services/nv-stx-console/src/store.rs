@@ -102,10 +102,11 @@ pub(crate) use enrollment::{
     DeploymentJob, DesiredInstallation, DesiredNodeConfig, DesiredReceipt, DesiredState,
     DevArtifact, DevBuild, DevBundle, DevFault, DevRun, DevSession, DevSessionState,
     DeviceAuthorization, DeviceRollout, Enrollment, EnrollmentGrant, ExcludedTarget, FaultAction,
-    FaultCleanup, FaultLifetime, FaultProbability, FaultState, FaultTarget, FaultTrigger,
-    GrantState, HeartbeatSource, OsAction, OsActionKind, PendingDelegation, ProfileDeployment,
-    ProfileFailure, ProfileStep, Rec, ReceiptState, RegisteredDevice, RunHeartbeat, RunOutcome,
-    RunState, TargetWarning, TxnError, WorkspaceReset, WorkspaceResetKind,
+    FaultCleanup, FaultLifetime, FaultProbability, FaultSelector, FaultState, FaultTarget,
+    FaultTrigger, GrantState, HeartbeatSource, OsAction, OsActionKind, PendingDelegation,
+    ProfileDeployment, ProfileFailure, ProfileStep, Rec, ReceiptState, RegisteredDevice,
+    RunHeartbeat, RunOutcome, RunState, SshRecoveryScope, TargetWarning, TxnError, WorkspaceReset,
+    WorkspaceResetKind,
 };
 
 /// The journal's file name in the state directory.

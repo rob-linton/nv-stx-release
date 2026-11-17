@@ -39,6 +39,7 @@ pub(crate) mod identity;
 pub(crate) mod indexes;
 // S4.21: GET N/observability/racks/snapshot: storage's internal.auz.evaluate first, then CP-020's mgmt session
 pub(crate) mod racks_dispatch;
+pub(crate) mod racks_stream;
 // S4.2 C2: a bucket's version counts through the CP-019 broker (the search's client)
 pub(crate) mod version_counts;
 // WP-D0-07 S1.7 PR-2: POST /v1/system/plugin-installations, SEAM-19 §3.17 steps 1-4 through the helper
@@ -47,8 +48,12 @@ pub(crate) mod installations;
 pub(crate) mod kms_launch;
 // WP-M0-20 task 4c slice 2d: POST /v1/system/kms/admin-requests, the KMS card's SCC relay (SEAM-17 §3.21.3)
 pub(crate) mod kms_relay;
+// Ruling R14 (SEAM-19 §3.11 step 8): the agent's copy of each role launch's token, so its restart adopts the role
+pub(crate) mod launch_copy;
 pub(crate) mod listener;
 pub(crate) mod local;
+// The activated roles' shared RoleActivation bookkeeping (kms and storage): fold, reconcile, journal-first activation
+pub(crate) mod role_launch;
 // Storage launch token: the storage card launches nv-stx-storage and holds each launch's instance token (SEAM-19 §3.7)
 pub(crate) mod storage_launch;
 // GET /v1/system/nodes/{node_id}/inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5)

@@ -81,6 +81,18 @@ message ReadPolicyStateRequest {
   // on the read #2 of a GetObject, a HeadObject or a copy's source read only.
   bytes folder_key = 6;
   repeated uint32 folder_lengths = 7; // packed; each in 1..=1,024 (u16 range)
+  // S4.7 task 3 ("owner-at-GET", the orchestrator's ruling of 15 November 2026, agreed with the SEAM-03 owner): the
+  // GET's, HEAD's or lineage source's explicit versionId, PublicVersionId DM-CBE (Null or Versioned); absent: the
+  // current version. Only beside a non-empty folder_lengths (refused otherwise): it names the version whose
+  // owner_principal answers caller_is_owner.
+  optional bytes version_id = 8;
+  // S4.7 folder ACL slice C (the SEAM-03 owner's ruling of 16 November 2026): a delimiter listing's container ask.
+  // folder_key is the listed prefix P, ending in '/', and folder_lengths are exactly every prefix of P ending in '/',
+  // P itself INCLUDED (the object path's self-exclusion is lifted on this path only). The same one-batch point reads
+  // and the nearest present folder's descriptor and caller mapping are answered; no owner and no version is read, so
+  // fields 12, 13 and 14 are never answered. A container with a version_id, a P not ending in '/' (an empty P
+  // included), or lengths that are not exactly P's own, is refused MD_KEY_MALFORMED and nothing is read.
+  bool container = 9;
 }
 
 // S4.7: one requested folder prefix's FolderSecurity 0x40 row, positionally (answer i is request prefix i).
@@ -133,6 +145,29 @@ message PolicyStateAnswer {
   // snapshot and fenced by NsPolicy / BucketPolicy(b). At most 32; more, a revoked or a malformed body is refused. A
   // namespace whose 0x43 family is over the read bound (256) answers none: refused, never truncated.
   repeated bytes role_bindings = 11;
+  // S4.7 task 3 (the SEAM-14 owner's ruling: compare principals, not SIDs): whether the object's owner (the
+  // owner_principal of the version version_id names, or of the current version) is the verified caller's principal,
+  // compared in this snapshot and the endpoint's namespace. No identity row of the owner is read. Answered only when at
+  // least one folder is present, under the gate of caller_mapping (refused otherwise, true and false alike). (The
+  // SEAM-14 rule, the existence-oracle fix) No object (no head, the selector finds no version, or a token naming no
+  // Versioned version) is false ("Other"); a delete marker compares the marker's own owner_principal. Absent: the owner
+  // is unknown (a caller with no principal, or a read error on those rows), which is never false. nv-stx-lb uses it
+  // only to resolve CREATOR OWNER in the Windows layer.
+  optional bool caller_is_owner = 12;
+  // S4.7 task 3 (the orchestrator's MAJOR M1, pin shape agreed with the SEAM-03 owner): what the head selected for
+  // field 12's comparison. Present exactly when field 12 is and the version was selected through the head (no
+  // version_id: the head's current version; Null: its null version, or the current one on a never-versioned bucket);
+  // absent for a Versioned token (already pinned), refused there and wherever field 12 would be refused. nv-stx-lb
+  // pins it into ResolveReadRequest's oneof expected.
+  oneof evaluated {
+    bytes evaluated_generation = 13; // the version selected (an object or a delete marker), exactly 16 bytes, never all zero
+    bool evaluated_none = 14;        // the head selected nothing; true only (false is refused), beside caller_is_owner false only
+  }
+  // S4.7 folder ACL (the SEAM-14 owner's ruling, XO MAJOR): the version field 13 names is a delete marker, so the key
+  // does not visibly exist and nv-stx-lb decides a PUT over it as a creation (FILE_ADD_FILE on the parent, no owner)
+  // while still pinning field 13. True only beside field 13 (refused beside field 14 or without field 13); false (or
+  // absent: an older broker) is an object version. An older nv-stx-lb ignores it.
+  bool evaluated_delete_marker = 15;
 }
 
 // 0.25 (OD-MD-36): the endpoint namespace's authority facts, which nv-stx-lb copies into every SEAM-08 EnvelopeScope
@@ -248,6 +283,16 @@ message ResolveReadRequest {
   // S3.5 slice 3a: the caller guards a derived (lineage) version's GET, HEAD and COPY source itself. When false (a
   // caller from before the field), CP-019 refuses a version carrying lineage with EXT_LINEAGE_DENIED, never planning it
   bool lineage_aware = 7;
+  // S4.7 task 3 (the M1 pin): the PolicyStateAnswer oneof evaluated of the same selector; refused beside a named
+  // version (Id). CP-019 compares it with what its own snapshot's head selects: the same version, or still nothing. Any
+  // difference (another version, a version where none was, none where one was) is refused MD_SELECTION_MOVED and
+  // serves nothing, never the pinned older version; expected nothing and still nothing is the usual no-such-key answer.
+  // Absent: as before the fields. nv-stx-lb sends it only on a session that negotiated SEAM-08 bit 24
+  // meta.resolve-pin (an older storage would drop it as an unknown field).
+  oneof expected {
+    bytes expected_generation = 8; // exactly 16 bytes, never all zero
+    bool expected_none = 9;        // true only (false is refused)
+  }
 }
 
 // SEAM-02 InstanceRef, wire-identical to `nvstx.rpc.v1.InstanceRef` (SEAM-08 `schemas/rpc/v1/envelope.proto`, moving
@@ -315,6 +360,7 @@ message LineageSource {
   bytes key = 2;         // the exact ObjectKey, 1..=1,024 bytes of UTF-8
   string version_id = 3; // the source's public version ID (SEAM-02 external form, never the internal generation); empty: the key's current version
   bytes bucket_name = 4; // the bucket's name in the plan's snapshot (SEAM-07 §3.9.1, 3..=63 bytes), which ReadPolicyState names it by
+  bytes generation = 5;  // S4.7 task 3 (the lineage pin): the source's InternalGenerationId, the exact version the DerivedArtifact row names and CP-019 found Released in this snapshot; 16 bytes non-zero, required (strict); lb-only, never rendered. A source policy read that answers caller_is_owner (12) for a head-selected source must name it in evaluated_generation (13), or nv-stx-lb refuses MD_SELECTION_MOVED (evaluated_none, 14, included: the source vanished since the plan)
 }
 
 // --- LookupLimits (C2 method 6; SEAM-21 slice 1, bucket limits) ------------------------------------------------------
@@ -345,4 +391,28 @@ message LimitTerm {
 message LimitsAnswer {
   repeated LimitTerm terms = 1;
   uint64 limits_generation = 2;   // the scope's limits document generation; 0 (omitted): no document ("lim-0")
+}
+
+// --- AppendMeterCheckpoint (C2 method 7; S4.20 slice 1; SEAM-03 §3.16, OD-MD-22; SEAM-25 §3.9-§3.10) -------------------
+// The adapter's single write: one SEAM-25 counter checkpoint of one namespace, appended as metering.evidence events on
+// that namespace's outbox partition 0 in one transaction. Idempotent on (producer_id, boot_epoch, seq): a resend
+// answers `duplicate` with the first commit's order. The request is one C2 frame (SEAM-08 OD-RPC-19 (a)). Like every
+// other message in this file it carries no extension map: unknown fields are ignored and never echoed. The SEAM-03
+// §3.16 rows for these messages are owed in the daily docs PR.
+message AppendMeterCheckpointRequest {
+  bytes namespace = 1;            // NamespaceId; must be in the peer's ServiceAssignment
+  bytes producer_id = 2;          // ProducerId (SEAM-02 0x00A0); must be the one recorded for (peer node, LbRelay, index)
+  uint32 producer_kind = 3;       // SEAM-18 ProducerKind code; exactly 1 (LbRelay), every other value refused
+  uint32 producer_index = 4;      // 0..=65535
+  fixed64 boot_epoch = 5;         // SEAM-18 ProducerEpoch, (boot_seq << 32) | boot_nonce
+  uint64 seq = 6;                 // the checkpoint's sequence number in its epoch
+  repeated bytes parts = 7;       // 1..=52 encoded SEAM-25 MeteringEvidence parts, each at most 16 KiB
+}
+
+// Exactly one member: the outbox commit order of the checkpoint's first part (>= 1).
+message AppendMeterCheckpointAnswer {
+  oneof result {
+    uint64 committed = 1;         // appended now
+    uint64 duplicate = 2;         // a resend of an appended checkpoint: its first commit's order, nothing written
+  }
 }

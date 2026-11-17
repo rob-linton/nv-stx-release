@@ -2440,6 +2440,116 @@ mod recycling {
         let n = write(&st, 2, d, &pattern(2, 9_000), &tlvs(b"b"));
         assert!(!header_of(&pool, &n.locator.segment_id).is_recycled());
     }
+
+    /// S4.12b R1c (XO MAJOR, 16 November 2026; SEAM-04 INV-PF-18, INV-PF-20). One record stored as two copies, each in a
+    /// RECYCLED segment of its own pool, so each prefix carries its own segment's SEGMENT_BINDING. Copy 1 loses one
+    /// payload byte (its prefix still verifies). The repair rewrites it from copy 2's header as read, whose TLVs differ
+    /// from copy 1's only in SEGMENT_BINDING (physical: per segment, set by the store, never in the AAD).
+    /// - DENY: copy 2's TLVs with any other tag's value changed are still `PF_OWNERSHIP_MISMATCH`; nothing written.
+    /// - ALLOW: rewritten under the same ID; it reads back exact, and its prefix carries its own segment's binding (or
+    ///   none), never copy 2's.
+    #[test]
+    fn a_repair_from_a_copy_in_another_recycled_segment_ignores_only_segment_binding() {
+        fn rewrite<'a>(
+            r: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+            payload: &'a [u8],
+            tlvs: &'a [Tlv],
+        ) -> RewriteRecord<'a> {
+            RewriteRecord {
+                record_id: r.record_id,
+                kind: RecordKind::DataChunk,
+                security_domain: r.security_domain,
+                representation: raw_rep(),
+                logical_length: payload.len() as u64,
+                payload,
+                tlvs,
+                staging_lease: StagingLeaseId::from_bytes(STAGING).unwrap(),
+                replaces: r.locator,
+                expected_payload_crc32c: crc32c_table(0, payload),
+                media: MediaClass::Nvme,
+            }
+        }
+        let binding_of = |h: &RecordHeaderV1| {
+            h.tlvs
+                .iter()
+                .find(|x| x.typ == TLV_SEGMENT_BINDING)
+                .map(|x| x.value.clone())
+        };
+        let d = OWNER.security_domain_id;
+        let payload = pattern(81, 30_000);
+        let t = tlvs(b"copied");
+        // each pool: `rounds` dead segments reclaimed onto the free list in turn, then the record (ID 9) written into
+        // that file (the test's segment IDs count up, so different rounds give the two copies different IDs)
+        let in_recycled = |pool: &Pool, rounds: u64| {
+            let st = recycling(pool);
+            for i in 0..rounds {
+                let f = write(&st, i + 1, d, &pattern(80, 65_536), &t);
+                reclaim(&st, SegmentRef::of(&f), &[i + 1]).unwrap();
+            }
+            let r = write(&st, 9, d, &payload, &t);
+            assert!(
+                header_of(pool, &r.locator.segment_id).is_recycled(),
+                "harness: the copy is in a recycled segment"
+            );
+            (st, r)
+        };
+        let (p1, p2) = (
+            pool_with(AllocationState::Active),
+            pool_with(AllocationState::Active),
+        );
+        let (st1, lost) = in_recycled(&p1, 1);
+        let (st2, good) = in_recycled(&p2, 2);
+        assert_ne!(lost.locator.segment_id, good.locator.segment_id);
+        let sc = scope(&OWNER, rw());
+        let header = |st: &XfsStore, r: &nv_stx_encoded_store::receipt::DurabilityReceipt| {
+            let mut buf = vec![0u8; r.stored_length as usize];
+            let req = ReadRequest {
+                record_id: r.record_id,
+                security_domain: r.security_domain,
+                locator: r.locator,
+                range: None,
+            };
+            block_on(st.read_record(&sc, req, &mut buf)).unwrap().header
+        };
+        // copy 2's header as the repair reads it: the PUT's TLVs plus its own segment's binding
+        let src = header(&st2, &good);
+        assert_eq!(binding_of(&src), Some(good.locator.segment_id.to_vec()));
+        assert_eq!(
+            binding_of(&header(&st1, &lost)),
+            Some(lost.locator.segment_id.to_vec())
+        );
+        flip_payload(&p1, &lost, 11);
+        let mv = scope(&OWNER, rw().union(StoreOps::RELOCATE));
+        let n = segments(&p1);
+
+        // DENY: another tag than SEGMENT_BINDING differs (one PROFILE_CONTEXT byte): still an ownership mismatch
+        let mut other = src.tlvs.clone();
+        let x = other
+            .iter_mut()
+            .find(|x| x.typ != TLV_SEGMENT_BINDING && !x.value.is_empty())
+            .expect("harness: a non-binding TLV");
+        x.value[0] ^= 1;
+        let e = block_on(st1.rewrite_record(&mv, rewrite(&lost, &payload, &other))).unwrap_err();
+        assert_eq!(code(&e), pf::PF_OWNERSHIP_MISMATCH);
+        assert_eq!(segments(&p1), n, "DENY: nothing written");
+
+        // ALLOW: only the binding differs
+        let fixed = block_on(st1.rewrite_record(&mv, rewrite(&lost, &payload, &src.tlvs)))
+            .unwrap_or_else(|e| panic!("ALLOW refused: {:?}", code(&e)));
+        assert_eq!(fixed.copy.record_id, lost.record_id);
+        assert_ne!(fixed.copy.locator.segment_id, lost.locator.segment_id);
+        assert_eq!(read_all(&st1, &sc, &fixed.copy), payload);
+        let b = binding_of(&header(&st1, &fixed.copy));
+        assert_ne!(
+            b,
+            Some(good.locator.segment_id.to_vec()),
+            "never the source's binding"
+        );
+        assert!(
+            b.is_none() || b == Some(fixed.copy.locator.segment_id.to_vec()),
+            "its own segment's binding or none: {b:?}"
+        );
+    }
 }
 
 /// S6.29 (XO-approved design): the data-file read modes and write `DONTNEED` (`nv_stx_cp_014_xfs_store::data_io`).
@@ -2460,12 +2570,55 @@ mod data_io_modes {
             write_direct: false,
             zero_ahead: true,
             read_advice: ReadAdvice::None,
+            random_below_bytes: 0,
         }
     }
 
-    /// q121 `data_read_advice`: `sequential` advises each segment reader once at open in `buffered` and `dontneed`
-    /// (whole, ranged and sealed reads alike), never in `direct`; `none` never advises. Every read stays byte-exact.
-    /// The oracle of each count is the number of reads the test made (one reader per read).
+    /// S6.18 L2 `data_random_below_bytes`: with the gate at 1 MiB and the pool's advice `sequential`, the reader of a
+    /// 3000-byte record is advised `RANDOM` and the reader of a record over 1 MiB keeps `SEQUENTIAL`, in `buffered`
+    /// and `dontneed`; every read stays byte-exact. The oracle is the record each read named (its size is the test's).
+    #[test]
+    fn s618_small_records_are_read_random_and_large_ones_keep_the_pool_advice() {
+        for mode in [ReadMode::Buffered, ReadMode::DontNeed] {
+            let pool = pool_with(AllocationState::Active);
+            let st = store_io(
+                &pool,
+                ALIGN,
+                DataIo {
+                    read_advice: ReadAdvice::Sequential,
+                    random_below_bytes: 1 << 20,
+                    ..io(mode, false)
+                },
+            );
+            let sc = scope(&OWNER, rw());
+            let d = OWNER.security_domain_id;
+            let small = pattern(1, 3000);
+            let big = pattern(2, (1 << 20) + 77);
+            let rs = block_on(st.write_records(
+                &sc,
+                batch(&[
+                    record(1, d, &small, &[profile_context()]),
+                    record(2, d, &big, &[profile_context()]),
+                ]),
+            ))
+            .unwrap();
+            assert_eq!(read_all(&st, &sc, &rs[0]), small, "{mode:?}");
+            let s = st.data_io_stats();
+            let got = (s.random_readers, s.sequential_readers);
+            assert_eq!(got, (1, 0), "{mode:?}: {s:?}");
+            assert_eq!(read_all(&st, &sc, &rs[1]), big, "{mode:?}");
+            // a ranged read of the large record is still the large record's reader
+            check_range(&st, &sc, &rs[1], &big, 12_345, 100_000);
+            let s = st.data_io_stats();
+            let got = (s.random_readers, s.sequential_readers);
+            assert_eq!(got, (1, 2), "{mode:?}: {s:?}");
+            assert_eq!(s.fadvise_errors, 0, "{mode:?}: {s:?}");
+        }
+    }
+
+    /// q121 `data_read_advice`: `sequential` (and S6.18 L2's `random`) advises each segment reader once at open in
+    /// `buffered` and `dontneed` (whole, ranged and sealed reads alike), never in `direct`; `none` never advises. Every
+    /// read stays byte-exact. The oracle of each count is the number of reads the test made (one reader per read).
     #[test]
     fn q121_sequential_advice_advises_every_page_cache_reader_once_and_none_never() {
         for advice in ReadAdvice::ALL {
@@ -2496,11 +2649,18 @@ mod data_io_modes {
                 check_range(&st, &sc, &rs[1], &big, 12_345, 100_000);
                 sealed(&st, &sc, &rs[1], &big);
                 let s = st.data_io_stats();
-                let want = match (advice, mode) {
-                    (ReadAdvice::Sequential, ReadMode::Buffered | ReadMode::DontNeed) => 4,
-                    _ => 0,
-                };
-                assert_eq!(s.sequential_readers, want, "{advice:?} {mode:?}: {s:?}");
+                let page_cache = matches!(mode, ReadMode::Buffered | ReadMode::DontNeed);
+                let want = |a| if advice == a && page_cache { 4 } else { 0 };
+                assert_eq!(
+                    s.sequential_readers,
+                    want(ReadAdvice::Sequential),
+                    "{advice:?} {mode:?}: {s:?}"
+                );
+                assert_eq!(
+                    s.random_readers,
+                    want(ReadAdvice::Random),
+                    "{advice:?} {mode:?}: {s:?}"
+                );
                 assert_eq!(s.fadvise_errors, 0, "{advice:?} {mode:?}: {s:?}");
             }
         }
@@ -2873,6 +3033,7 @@ mod data_io_modes {
                 write_direct,
                 zero_ahead: true,
                 read_advice: ReadAdvice::None,
+                random_below_bytes: 0,
             }
         }
 

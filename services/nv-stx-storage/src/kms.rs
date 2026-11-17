@@ -25,6 +25,21 @@ use crate::config::KmsConfig;
 /// The size cap of the `kms.pinned_root` file (one PEM certificate).
 const MAX_ROOT_FILE: u64 = 64 * 1024;
 
+/// SEAM-15 OD-KEY-23 (a) (S4.12b C3; XO ruling, 15 November 2026): a process that holds a key provider is not dumpable
+/// (`PR_SET_DUMPABLE` = 0), so no core dump, ptrace attach or `/proc/<pid>/mem` read by another user reaches the key
+/// state aws-lc keeps in this process's heap outside the locked arena. With `LimitCORE=0` and `MemorySwapMax=0` (the
+/// unit) that is the whole of (a); there is no `mlockall`. `Absent` changes nothing: the raw path stays debuggable.
+///
+/// # Errors
+/// A start refusal: the kernel refused `PR_SET_DUMPABLE`.
+pub(crate) fn hold(keys: KeyProviderHandle) -> Result<KeyProviderHandle, String> {
+    if matches!(keys, KeyProviderHandle::Present(_)) {
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+            .map_err(|e| format!("kms: PR_SET_DUMPABLE refused ({e})"))?;
+    }
+    Ok(keys)
+}
+
 /// The provider `[kms]` describes, for this storage `instance` on its verified identity, probed on `probe` when storage
 /// serves a namespace at start (otherwise the first namespace used opens its session).
 ///
@@ -70,7 +85,7 @@ pub(crate) async fn at_start(
     };
     let node_mode = hello.node_mode;
     let provider = Arc::new(KmsProvider::new(local, hello));
-    let keys = KeyProviderHandle::Present(Arc::clone(&provider));
+    let keys = hold(KeyProviderHandle::Present(Arc::clone(&provider)))?;
     let Some(scope) = probe else {
         tracing::info!(
             data_kms = keys.status().as_str(),

@@ -206,6 +206,36 @@ fn a_plaintext_tikv_link_to_a_remote_pd_is_refused() {
     }
 }
 
+/// S4.6 (Rob, q140): `[metadata] versioning` is `on` when absent or `on`, `off` only when written, and any other
+/// value is refused at parse naming the key, never read as the default.
+#[test]
+fn the_versioning_switch_defaults_on_and_refuses_an_unknown_word() {
+    assert!(
+        parse_t(&file(values("versioning-absent"), ROLE))
+            .expect("valid")
+            .versioning
+    );
+    for (word, on) in [("on", true), ("off", false)] {
+        let mut v = values("versioning-set");
+        v["metadata"]["versioning"] = json!(word);
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect(word).versioning,
+            on,
+            "{word}"
+        );
+    }
+    for bad in ["disabled", "OFF", ""] {
+        let mut v = values("versioning-bad");
+        v["metadata"]["versioning"] = json!(bad);
+        let e = parse_t(&file(v, ROLE)).expect_err("refused");
+        assert!(e.to_string().contains(VERSIONING_KEY), "{bad}: {e}");
+    }
+    // not a string at all: refused by the schema before the word is read
+    let mut v = values("versioning-bool");
+    v["metadata"]["versioning"] = json!(false);
+    assert!(parse_t(&file(v, ROLE)).is_err());
+}
+
 /// F ALLOW: every PD endpoint on loopback (v4 or v6) takes the plaintext link; `mtls` stays explicit TLS.
 #[test]
 fn a_plaintext_tikv_link_to_a_loopback_pd_is_accepted() {
@@ -1600,11 +1630,11 @@ fn s628_data_zero_ahead_off_is_off_by_default() {
 }
 
 /// q121 (XO order of 13 November 2026): `data_read_advice` takes the architecture default when absent (`sequential` on
-/// aarch64, `none` elsewhere). ALLOW: `none` and `sequential` load as given, with the read mode unchanged. DENY: any
-/// other word, or a wrongly typed value, refuses the start (exit 78), never read as either.
+/// aarch64, `none` elsewhere). ALLOW: `none`, `sequential` and `random` (S6.18 L2) load as given, with the read mode
+/// unchanged. DENY: any other word, or a wrongly typed value, refuses the start (exit 78), never read as any of them.
 #[cfg(feature = "data-path")]
 #[test]
-fn q121_data_read_advice_defaults_by_architecture_and_takes_its_two_words() {
+fn q121_data_read_advice_defaults_by_architecture_and_takes_its_three_words() {
     use nv_stx_cp_014_xfs_store::data_io::{ReadAdvice, ReadMode};
     let d = parse_t(&file(values("ra-default"), ROLE)).expect("the default config starts");
     let want = if cfg!(target_arch = "aarch64") {
@@ -1616,6 +1646,7 @@ fn q121_data_read_advice_defaults_by_architecture_and_takes_its_two_words() {
     for (word, advice) in [
         ("none", ReadAdvice::None),
         ("sequential", ReadAdvice::Sequential),
+        ("random", ReadAdvice::Random),
     ] {
         let mut v = values("ra-set");
         v[DATA_READ_ADVICE_KEY] = json!(word);
@@ -1623,16 +1654,48 @@ fn q121_data_read_advice_defaults_by_architecture_and_takes_its_two_words() {
         assert_eq!(c.data_io.read_advice, advice, "{word}");
         assert_eq!(c.data_io.read_mode, ReadMode::Buffered, "{word}");
     }
-    for bad in ["Sequential", "random", "noreuse", "", "seq"] {
+    for bad in ["Sequential", "Random", "noreuse", "", "seq"] {
         let mut v = values("ra-bad");
         v[DATA_READ_ADVICE_KEY] = json!(bad);
         let e = refused(v);
         assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{bad}");
-        assert_eq!(e.to_string(), "`data_read_advice`: none or sequential");
+        assert_eq!(
+            e.to_string(),
+            "`data_read_advice`: none, sequential or random"
+        );
     }
     for bad in [json!(1), json!(true)] {
         let mut v = values("ra-type-bad");
         v[DATA_READ_ADVICE_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
+/// S6.18 L2: `data_random_below_bytes` is 1 MiB when absent. ALLOW: 0 (off), 65536 and 64 MiB load as given, with the
+/// read advice unchanged. DENY: above 64 MiB, negative or wrongly typed refuses the start (exit 78), never clamped.
+#[cfg(feature = "data-path")]
+#[test]
+fn s618_data_random_below_bytes_defaults_to_1_mib_and_is_bounded() {
+    let d = parse_t(&file(values("rb-default"), ROLE)).expect("the default config starts");
+    assert_eq!(d.data_io.random_below_bytes, 1 << 20);
+    for n in [0u64, 65_536, 64 << 20] {
+        let mut v = values("rb-set");
+        v[DATA_RANDOM_BELOW_BYTES_KEY] = json!(n);
+        let c = parse_t(&file(v, ROLE)).expect("in bounds");
+        assert_eq!(c.data_io.random_below_bytes, n);
+        assert_eq!(c.data_io.read_advice, d.data_io.read_advice, "{n}");
+    }
+    let mut v = values("rb-bad");
+    v[DATA_RANDOM_BELOW_BYTES_KEY] = json!((64u64 << 20) + 1);
+    let e = refused(v);
+    assert_eq!(e.rule(), "DEP_CONFIG_INVALID");
+    assert_eq!(
+        e.to_string(),
+        "`data_random_below_bytes`: 0 (off) to 67108864 (64 MiB)"
+    );
+    for bad in [json!(-1), json!("1MiB"), json!(true)] {
+        let mut v = values("rb-type-bad");
+        v[DATA_RANDOM_BELOW_BYTES_KEY] = bad;
         let _ = refused(v);
     }
 }

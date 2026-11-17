@@ -38,6 +38,13 @@ Output: one case per line, tab-separated: name, message, body hex, verdict.
   fewer than 4 bytes (Malformed); the 4-byte big-endian count, 0 or above 32 (Length), before any decode; the strict
   decode (Malformed); the kinds (BadCode). It adds dispatch-guards-count-1025: a count of 1025 over a one-pair body,
   Length by the count step, which comes before the decode.
+  S4.7 folder ACL slice B adds PutTarget's oneof expected_head (fields 9 expected_generation, 10 expected_none; feature
+  bit 25 exec.put-pin): two ok cases and four refusals (BadId for an empty, all-zero or 15-byte generation;
+  Inconsistent for expected_none = false). CompleteTarget carries the same oneof at fields 7 and 8, with the same
+  rules: a Complete with no pin, three ok cases and three refusals (BadId for an empty, all-zero or 17-byte
+  generation; Inconsistent for expected_none = false).
+  S3 If-None-Match (feature bit 26 exec.put-if-none-match) adds PutTarget field 11 and CompleteTarget field 9
+  if_none_match_any: three ok cases (a PUT, a pinned PUT, a Complete), each byte-identical to before when false.
 Regenerate: python3 -I tools/fixture-ref/nvrpc_exec.py schemas/rpc/v1/fixtures/exec.v1/cases.tsv
 Check:      python3 -I tools/fixture-ref/nvrpc_exec.py --check schemas/rpc/v1/fixtures/exec.v1/cases.tsv
 """
@@ -178,8 +185,34 @@ def read_target(generation=bytes([0x77] * 16), rng=None):
 PUT_GENERATION = bytes([0x5A] * 16)
 
 
-def put_target(declared=None, k=KEY, generation=PUT_GENERATION):
-    return b(1, bytes([0x66] * 16)) + b(2, k) + opt_u(3, declared) + b(4, generation)
+def put_target(declared=None, k=KEY, generation=PUT_GENERATION, pin=None, inm=False):
+    return (b(1, bytes([0x66] * 16)) + b(2, k) + opt_u(3, declared) + b(4, generation) + expected_head(pin)
+            + if_none_match(inm, 11))
+
+
+# S3 If-None-Match (feature bit 26 exec.put-if-none-match): PutTarget field 11 / CompleteTarget field 9, a proto3 bool
+# (implicit presence: false writes nothing, so an unconditional target is byte-identical to before).
+def if_none_match(inm, tag):
+    return key(tag, 0) + varint(1) if inm else b""
+
+
+# S4.7 folder ACL slice B: PutTarget's oneof expected_head. A oneof member has explicit presence, so a set member is
+# written even when it holds its zero value (empty bytes, false): ("gen", bytes) is field 9, ("none", bool) field 10.
+def expected_head(pin, tags=(9, 10)):
+    if pin is None:
+        return b""
+    kind, value = pin
+    if kind == "gen":
+        return ld(tags[0], value)
+    return key(tags[1], 0) + varint(int(value))
+
+
+# S4.7 folder ACL slice B: a CompleteTarget (TargetIdentity field 5) of one part, with CompleteTarget's oneof
+# expected_head at fields 7 (expected_generation) and 8 (expected_none), PutTarget's decode rules.
+def complete_target(pin=None, inm=False):
+    part = u(1, 1) + b(2, b'"a"')
+    return (b(1, bytes([0x66] * 16)) + b(2, KEY) + b(3, bytes([0xAB] * 16)) + b(4, bytes([0x5B] * 16))
+            + ld(5, part) + expected_head(pin, tags=(7, 8)) + if_none_match(inm, 9))
 
 
 def target(kind_tag, body):
@@ -462,6 +495,41 @@ def cases():
          envelope(18, dispatch(tgt=target(2, put_target(declared=0, generation=bytes([0x5A] * 15))))), "BadId"),
         ("dispatch-put-generation-17", "envelope",
          envelope(18, dispatch(tgt=target(2, put_target(declared=0, generation=bytes([0x5A] * 17))))), "BadId"),
+        # S4.7 folder ACL slice B: the oneof expected_head (fields 9/10). A pinned generation is exactly 16 bytes and not
+        # all zeros (BadId, as field 4); "no version" is only true (a false member names nothing: Inconsistent)
+        ("dispatch-put-pin-generation", "envelope",
+         envelope(18, dispatch(tgt=target(2, put_target(declared=0, pin=("gen", bytes([0x7E] * 16)))))), "ok"),
+        ("dispatch-put-pin-none", "envelope",
+         envelope(18, dispatch(tgt=target(2, put_target(declared=0, pin=("none", True))))), "ok"),
+        ("dispatch-put-pin-generation-empty", "envelope",
+         envelope(18, dispatch(tgt=target(2, put_target(declared=0, pin=("gen", b""))))), "BadId"),
+        ("dispatch-put-pin-generation-zero", "envelope",
+         envelope(18, dispatch(tgt=target(2, put_target(declared=0, pin=("gen", bytes(16)))))), "BadId"),
+        ("dispatch-put-pin-generation-15", "envelope",
+         envelope(18, dispatch(tgt=target(2, put_target(declared=0, pin=("gen", bytes([0x7E] * 15)))))), "BadId"),
+        ("dispatch-put-pin-none-false", "envelope",
+         envelope(18, dispatch(tgt=target(2, put_target(declared=0, pin=("none", False))))), "Inconsistent"),
+        # ... and CompleteTarget's (fields 7/8), the same rules
+        ("dispatch-complete-no-pin", "envelope", envelope(18, dispatch(tgt=target(5, complete_target()))), "ok"),
+        ("dispatch-complete-pin-generation", "envelope",
+         envelope(18, dispatch(tgt=target(5, complete_target(pin=("gen", bytes([0x7E] * 16)))))), "ok"),
+        ("dispatch-complete-pin-none", "envelope",
+         envelope(18, dispatch(tgt=target(5, complete_target(pin=("none", True))))), "ok"),
+        ("dispatch-complete-pin-generation-empty", "envelope",
+         envelope(18, dispatch(tgt=target(5, complete_target(pin=("gen", b""))))), "BadId"),
+        ("dispatch-complete-pin-generation-zero", "envelope",
+         envelope(18, dispatch(tgt=target(5, complete_target(pin=("gen", bytes(16)))))), "BadId"),
+        ("dispatch-complete-pin-generation-17", "envelope",
+         envelope(18, dispatch(tgt=target(5, complete_target(pin=("gen", bytes([0x7E] * 17)))))), "BadId"),
+        ("dispatch-complete-pin-none-false", "envelope",
+         envelope(18, dispatch(tgt=target(5, complete_target(pin=("none", False))))), "Inconsistent"),
+        # S3 If-None-Match (bit 26): PutTarget field 11 and CompleteTarget field 9 set, alone and beside a pin
+        ("dispatch-put-if-none-match", "envelope",
+         envelope(18, dispatch(tgt=target(2, put_target(declared=0, inm=True)))), "ok"),
+        ("dispatch-put-if-none-match-pinned", "envelope",
+         envelope(18, dispatch(tgt=target(2, put_target(declared=0, pin=("none", True), inm=True)))), "ok"),
+        ("dispatch-complete-if-none-match", "envelope",
+         envelope(18, dispatch(tgt=target(5, complete_target(inm=True)))), "ok"),
         # SEAM-08 0.14 (§3.28 "The policy guard set"): 1-32 pairs, at most 33668 bytes, kinds 0x0001-0x0006, exactly
         # one canonical SEAM-02 set. Absent reads as empty (proto3), so "missing" and "empty" are one case.
         ("dispatch-guards-one", "envelope", envelope(18, dispatch(guards=guard_set([(gk_ns(0), 1)]))), "ok"),
