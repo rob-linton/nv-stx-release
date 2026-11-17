@@ -293,11 +293,18 @@ mod tests {
     fn generated_rows_are_consistent() {
         assert_eq!(REGISTRY_VERSION, 1);
         assert!(!ROUTES.is_empty());
-        // the generator's SHARED_ACTIONS (tools/xtask route_registry): the racks stream takes the snapshot's read action
-        let shared = [(
-            "namespaces.observability.racks.stream",
-            "namespaces.observability.racks.read",
-        )];
+        // the generator's SHARED_ACTIONS (tools/xtask route_registry): the racks stream and the racks fast-session
+        // ticket take the snapshot's read action
+        let shared = [
+            (
+                "namespaces.observability.racks.stream",
+                "namespaces.observability.racks.read",
+            ),
+            (
+                "namespaces.observability.racks.sessions.create",
+                "namespaces.observability.racks.read",
+            ),
+        ];
         for r in ROUTES {
             let ActionSelector::Fixed(a) = r.action;
             let op = shared
@@ -355,13 +362,15 @@ mod tests {
                     "code 8 is the login family's alone"
                 );
             } else if *code == RACKS_FAMILY {
-                // S4.21 (XO ruling, 15 November 2026): the racks snapshot and its SSE stream are one audited read
+                // S4.21 (XO rulings, 15 November 2026): the racks snapshot, its SSE stream and its fast-session
+                // ticket are one audited read
                 let mut sorted = ops.clone();
                 sorted.sort_unstable();
                 assert_eq!(
                     sorted,
                     [
                         "namespaces.observability.racks.read",
+                        "namespaces.observability.racks.sessions.create",
                         "namespaces.observability.racks.stream"
                     ],
                     "code 102 is the racks family's alone"
