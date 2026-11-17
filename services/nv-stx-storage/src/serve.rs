@@ -1016,11 +1016,12 @@ pub(crate) async fn product_prestart(
                     // the META host's ResolveRead and listing wait for this process's background publications
                     host.set_bench(Arc::clone(ack));
                 }
-                // S6.23 M9-1: membership runs only when the ClusterMembership record names this node (read once,
-                // bounded); no record, a failed read or no entry leaves it off: no lease, no fence, no thread
+                // S6.23 M9-1: membership runs only when the ClusterMembership record names this node; no record or no
+                // entry leaves it off: no lease, no fence, no thread. S6.23 L1: a transient read failure is retried
+                // with backoff until the record answers, so a joined node never starts with membership off
                 let declared = bench.is_some()
-                    && crate::exec::membership::product_declared(
-                        authority.authority().cluster_membership(),
+                    && crate::exec::membership::product_declared_retrying(
+                        || authority.authority().cluster_membership(),
                         service.issuer.node,
                         crate::product_meta::PD_CONNECT_TIMEOUT,
                     )
