@@ -2082,6 +2082,36 @@ fn s47_folder_put_an_admitted_put_carries_its_head_pin() {
     }
 }
 
+/// S3 If-None-Match: `PutTarget.if_none_match_any` (field 11) reaches the admitted PUT target, which `put.rs` turns into
+/// the publication's `PutCondition::IfNoneMatchAny` (G3 in W6). ALLOW: set, it is carried. PRESERVE: unset, the target
+/// carries none, as before field 11.
+#[test]
+fn s3_inm_an_admitted_put_carries_if_none_match_any() {
+    let carried = |inm: bool| {
+        let mut fx = Fx::std();
+        let g = reserve_write(&mut fx, A, 1);
+        let mut env = put(A, "token-put-stage-a", GEN, Some(3), g);
+        let Some(proto::envelope::Body::Dispatch(d)) = env.body.as_mut() else {
+            unreachable!("put() builds a Dispatch")
+        };
+        let Some(px::target_identity::Kind::Put(t)) =
+            d.target.as_mut().and_then(|t| t.kind.as_mut())
+        else {
+            unreachable!("put() targets a PUT")
+        };
+        t.if_none_match_any = inm;
+        let at = fx.at(1);
+        match admitted(fx.admit(&env, at)).target {
+            AdmittedTarget::Put {
+                if_none_match_any, ..
+            } => if_none_match_any,
+            other => panic!("a PUT target, got {other:?}"),
+        }
+    };
+    assert!(carried(true));
+    assert!(!carried(false));
+}
+
 /// WP-D1-07 slice 2 part B, ALLOW: a PUT's `PutTarget` fields 5 and 6 (validated by `validate_envelope`) are what
 /// admission hands the PUT path to store, byte for byte and in wire order; a PUT without them hands on none (the
 /// PRESERVE half is `ct_rpc_53_b_put_generation_match_admitted`'s empty `PutMetadata`).
@@ -2155,6 +2185,7 @@ fn ct_rpc_53_b_put_generation_match_admitted() {
             declared_len: 3,
             metadata: nv_stx_object_io::pipeline::engine::PutMetadata::default(),
             expected_head: None,
+            if_none_match_any: false,
         }
     );
     assert_eq!(fx.s.dedupe_len(), 1);
@@ -2959,6 +2990,7 @@ fn complete_target() -> px::target_identity::Kind {
         }],
         continued: false,
         expected_head: None,
+        if_none_match_any: false,
     })
 }
 
@@ -4626,6 +4658,7 @@ mod put_admit_gate {
         let generation: InternalGenerationId = tid(BUCKET);
         let req = CompleteRequest {
             expected_head: None,
+            if_none_match_any: false,
             versioning: None,
             retention_time: None,
             ctx: &ctx,
@@ -4760,6 +4793,7 @@ mod put_admit_gate {
         let generation: InternalGenerationId = tid(BUCKET);
         let req = CompleteRequest {
             expected_head: None,
+            if_none_match_any: false,
             versioning: None,
             retention_time: None,
             ctx: &ctx,

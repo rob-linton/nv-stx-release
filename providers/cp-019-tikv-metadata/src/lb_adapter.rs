@@ -92,9 +92,13 @@ pub mod backup_read;
 /// value path; not an adapter operation.
 #[path = "exec_reads.rs"]
 pub mod exec_reads;
+/// (S4.20 slice 1) C2 `AppendMeterCheckpoint`, the adapter's one write, and its meter ports.
+#[path = "lb_adapter_meter.rs"]
+pub mod meter;
 /// (S3.5 key-on item 7) The publication commit's `Guard::PolicyGuards` check, over the same guard reads as the re-checks.
 #[path = "policy_guards.rs"]
 pub(crate) mod policy_guards;
+pub use meter::{MeterAcceptance, MeterAppend, MeterFuture, MeterLog, MeterPorts};
 use zeroize::Zeroizing;
 
 /// An endpoint's namespace at its current generation (SEAM-12 §3.8 EndpointRecord; SEAM-03 §3.16 acceptance rule).
@@ -471,6 +475,9 @@ pub struct LbAdapter<E, S, P, G, O, K, R, H> {
     authz_providers: Option<AuthzProviders>,
     /// The heads one search page may examine (SEAM-03 §3.11: [`nv_stx_metadata::list::SEARCH_SCAN_BUDGET`]).
     search_scan_budget: u32,
+    /// (S4.20 slice 1) The meter ports `AppendMeterCheckpoint` is served with; `None`, the default and every product
+    /// build, answers it `ERR_FEATURE_DISABLED`.
+    meter: Option<MeterPorts>,
 }
 
 /// The host's admitted, healthy instance of an authorization provider, if any (`resolve_evaluator`'s `admitted`).
@@ -769,6 +776,7 @@ impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H> {
             ring_missing: AtomicBool::new(false),
             authz_providers: None,
             search_scan_budget: nv_stx_metadata::list::SEARCH_SCAN_BUDGET,
+            meter: None,
         }
     }
 
@@ -1220,8 +1228,8 @@ where
     /// # Errors
     /// - [`ServeMetaError::MethodUnsupported`]: not a C2 method ID (ID 5, reserved, included).
     /// - [`ServeMetaError::Failed`] with `ERR_FEATURE_DISABLED`: a C2 method outside the single-node skeleton subset
-    ///   (OD-MD-29 (a): `PageWindow`, `SubscribeInvalidations`, `AppendMeterCheckpoint`, `ReadTimeState`); refused
-    ///   before any read.
+    ///   (OD-MD-29 (a): `PageWindow`, `SubscribeInvalidations`, `ReadTimeState`), and (S4.20) `AppendMeterCheckpoint`
+    ///   on an adapter without meter ports; refused before any read.
     /// - [`ServeMetaError::Failed`] with the operation's own documented codes otherwise (0.22: `ResolveRead` is served;
     ///   SEAM-21 slice 1: `LookupLimits` is served for a bucket scope).
     pub async fn serve_meta(
@@ -1270,11 +1278,14 @@ where
                 .await
                 .map(Zeroizing::new)
                 .map_err(ServeMetaError::Failed),
+            // (S4.20 slice 1) served only with meter ports; ERR_FEATURE_DISABLED without them
+            method::APPEND_METER_CHECKPOINT => self
+                .append_meter_checkpoint(peer, body)
+                .await
+                .map(Zeroizing::new)
+                .map_err(ServeMetaError::Failed),
             // SEAM-03 INV-MD-34 OD-MD-29: the closed C2 set outside the skeleton subset is refused, never answered
-            method::PAGE_WINDOW
-            | method::SUBSCRIBE_INVALIDATIONS
-            | method::APPEND_METER_CHECKPOINT
-            | method::READ_TIME_STATE => {
+            method::PAGE_WINDOW | method::SUBSCRIBE_INVALIDATIONS | method::READ_TIME_STATE => {
                 Err(ServeMetaError::Failed(error(err::ERR_FEATURE_DISABLED)))
             }
             _ => Err(ServeMetaError::MethodUnsupported),

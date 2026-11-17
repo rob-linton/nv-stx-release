@@ -340,6 +340,29 @@ pub(crate) struct DevSession {
     /// first workspace, generation 1. Left out of the JSON while `None`, so a session never reset encodes unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) workspace_reset: Option<WorkspaceReset>,
+    /// SEAM-17 §3.18.5 `ssh_recovery` (WP-D1-12 task 1): the one card SSH/OS recovery may reach, its pinned SSH host
+    /// key and account, and the actions allowed. `None` grants no SSH recovery. Left out of the JSON while `None`, so a
+    /// record written before the field existed reads unchanged and a session without it encodes unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ssh_recovery: Option<SshRecoveryScope>,
+}
+
+/// A session's SSH recovery scope (SEAM-17 §3.18.5 `SshRecoveryScope`: card host identity pin, account, allowed
+/// actions). It holds no credential: the tool brings its own key, and the console only pins whom it may reach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SshRecoveryScope {
+    /// The card, `nd_…`, one of the session's cards.
+    pub(crate) card: String,
+    /// The card's SSH host key fingerprint, as `ssh-keygen -l -E sha256` prints it (`SHA256:` and 43 base64).
+    pub(crate) host_key_sha256: String,
+    /// The login account on the card.
+    pub(crate) account: String,
+    /// The card's management-key fingerprint (`nvfp1:…`), copied from its registration when the session is created,
+    /// never from the request: the tool refuses a card whose own supervision state names another (SEAM-19 §3.22).
+    pub(crate) management_key_fingerprint: String,
+    /// The allowed actions: a non-empty set, in the order given.
+    pub(crate) actions: Vec<OsActionKind>,
 }
 
 impl DevSession {

@@ -31,6 +31,7 @@
 //                             13 key_profiles      reserved (full v1)
 //                             14 required          reserved (full v1)
 //                             15 extensions        reserved (full v1)
+//                             16 metadata_value_protection  S4.15 MV-b (appended after the full v1)
 //   NamespaceDefaults          1 encryption        2e
 //                              2 compression       reserved (full v1)
 //                              3 dedup             reserved (full v1)
@@ -46,6 +47,12 @@ message NamespaceSecurityProfile {
   reserved 4 to 11;
   NamespaceDefaults defaults = 12; // required
   reserved 13 to 15;
+  // S4.15 MV-b (owner rulings of nv-stx, SEAM-02, and nv-stx5, SEAM-03, 16 November 2026): SEAM-02
+  // MetadataValueProtection, 1 none, 2 sealed (record bodies sealed, SEAM-03 §3.22); 0 and every other value refused,
+  // never read as none. Every profile written since the field carries it explicitly; absent only on a profile written
+  // before it (read as none), and absent is not written, so earlier profiles keep their bytes. Fixed at the namespace's
+  // first profile: a later version that changes it is refused; never 2 for the confidential-namespace trust class.
+  optional uint32 metadata_value_protection = 16;
 }
 
 message NamespaceDefaults {

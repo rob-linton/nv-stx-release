@@ -2972,8 +2972,8 @@ enum MpuSeen {
     Upload(u32),
     /// An UploadPart (a staged part: never visible).
     Part,
-    /// A CompleteMultipartUpload, with its `expected_head`.
-    Complete(Option<px_cpin::ExpectedHead>),
+    /// A CompleteMultipartUpload, with its `expected_head` and its `if_none_match_any` (S3 If-None-Match).
+    Complete(Option<px_cpin::ExpectedHead>, bool),
     /// A PutObject (a publication).
     Put,
     /// Any other target (a copy's source read).
@@ -2983,7 +2983,7 @@ enum MpuSeen {
 impl MpuSeen {
     /// Whether this Dispatch could publish a version of the key.
     fn publishes(&self) -> bool {
-        matches!(self, Self::Complete(_) | Self::Put)
+        matches!(self, Self::Complete(..) | Self::Put)
     }
 }
 
@@ -3004,6 +3004,7 @@ fn mpu_run(
     let mut sc = Script::meta(&storage, Vec::new());
     sc.policy_state = true;
     sc.put_pin = !d.no_put_pin;
+    sc.put_if_none_match = !d.no_put_inm;
     let (dd, log) = (Arc::clone(&d), Arc::clone(&seen));
     sc.responder = Some(Arc::new(
         move |m: &crate::session::tests::acceptor::MetaSeen, _| {
@@ -3035,16 +3036,16 @@ fn mpu_run(
                 Some(px::target_identity::Kind::Upload(u)) => MpuSeen::Upload(u.op),
                 Some(px::target_identity::Kind::Part(_)) => MpuSeen::Part,
                 Some(px::target_identity::Kind::Complete(t)) => {
-                    MpuSeen::Complete(t.expected_head.clone())
+                    MpuSeen::Complete(t.expected_head.clone(), t.if_none_match_any)
                 }
                 Some(px::target_identity::Kind::Put(_)) => MpuSeen::Put,
                 _ => MpuSeen::Other,
             };
             let nth_complete = log
                 .iter()
-                .filter(|s| matches!(s, MpuSeen::Complete(_)))
+                .filter(|s| matches!(s, MpuSeen::Complete(..)))
                 .count();
-            let is_complete = matches!(s, MpuSeen::Complete(_));
+            let is_complete = matches!(s, MpuSeen::Complete(..));
             log.push(s);
             if !is_complete {
                 return refuse(ENDED);
@@ -3118,7 +3119,17 @@ fn mpu_complete(akid: &str, secret: &str) -> (Vec<u8>, Vec<u8>) {
 fn completes_seen(seen: &[MpuSeen]) -> Vec<Option<px_cpin::ExpectedHead>> {
     seen.iter()
         .filter_map(|s| match s {
-            MpuSeen::Complete(p) => Some(p.clone()),
+            MpuSeen::Complete(p, _) => Some(p.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The Complete Dispatches storage saw, their `if_none_match_any` (field 9) in order.
+fn completes_inm(seen: &[MpuSeen]) -> Vec<bool> {
+    seen.iter()
+        .filter_map(|s| match s {
+            MpuSeen::Complete(_, inm) => Some(*inm),
             _ => None,
         })
         .collect()
@@ -3351,6 +3362,111 @@ fn s47_folder_put_complete_pin_moved_head_and_hello_bit() {
         );
         assert_put_dispatched(&a[0], "a Complete in a bucket with no folder");
         assert_eq!(completes_seen(&seen), vec![None], "no pin field");
+    }
+}
+
+/// S3 If-None-Match (HELLO bit 26 `exec.put-if-none-match`) on PutObject and CompleteMultipartUpload, in a bucket with no
+/// folder:
+/// - DENY: `If-None-Match: *` on a session without bit 26 (an older storage) is 501 `NotImplemented`
+///   (`S3_HEADER_UNSUPPORTED`, as before bit 26) with no Dispatch: never sent unconditional;
+/// - ALLOW: with the bit, the PutTarget carries field 11 and the CompleteTarget field 9;
+/// - PRESERVE: the same PUT and Complete without the header carry neither, on either session.
+#[test]
+fn s3_inm_put_and_complete_carry_if_none_match_and_an_unnegotiated_session_refuses_it() {
+    let world = |no_bit: bool| {
+        let mut d = put_world(
+            sd(&[(ALLOW, OI, WRITE, creator_owner())]),
+            vec![put_by(None, OWNER)],
+        );
+        d.folders_ever.clear();
+        d.no_put_inm = no_bit;
+        d
+    };
+    let inm_put = || {
+        signed_query_at(
+            "PUT",
+            NAME,
+            "/own/dir/k",
+            "",
+            &[
+                ("content-length", "5"),
+                ("expect", "100-continue"),
+                ("if-none-match", "*"),
+            ],
+            OWNER_KEY,
+            SECRET,
+            0,
+        )
+    };
+    let inm_complete = || {
+        let (_, body) = mpu_complete(OWNER_KEY, SECRET);
+        let len = body.len().to_string();
+        (
+            signed_query_at(
+                "POST",
+                NAME,
+                "/own/dir/k",
+                "uploadId=up_0123456789abcdefghjkmnpqrs",
+                &[("content-length", len.as_str()), ("if-none-match", "*")],
+                OWNER_KEY,
+                SECRET,
+                0,
+            ),
+            body,
+        )
+    };
+    let unsupported = (501, nv_stx_errors::s3::S3_HEADER_UNSUPPORTED.into());
+    // DENY: no bit 26
+    let (a, seen, _) = put_run("p-inm-put-nobit", world(true), Vec::new(), vec![inm_put()]);
+    assert_eq!(
+        (a[0].response.status, a[0].code),
+        unsupported,
+        "PUT: {}",
+        s3_code(&a[0])
+    );
+    assert!(seen.is_empty(), "a PUT never sent unconditional");
+    let (a, seen, _) = mpu_run(
+        "p-inm-mpu-nobit",
+        world(true),
+        Vec::new(),
+        vec![inm_complete()],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].code),
+        unsupported,
+        "Complete: {}",
+        s3_code(&a[0])
+    );
+    assert!(
+        completes_seen(&seen).is_empty(),
+        "a Complete never sent unconditional"
+    );
+    // ALLOW: bit 26
+    let (a, seen, _) = put_run("p-inm-put", world(false), Vec::new(), vec![inm_put()]);
+    assert_put_dispatched(&a[0], "a PUT with If-None-Match: *");
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].if_none_match_any, "PutTarget field 11");
+    let (a, seen, _) = mpu_run("p-inm-mpu", world(false), Vec::new(), vec![inm_complete()]);
+    assert_put_dispatched(&a[0], "a Complete with If-None-Match: *");
+    assert_eq!(completes_inm(&seen), vec![true], "CompleteTarget field 9");
+    // PRESERVE: no header, either session
+    for no_bit in [true, false] {
+        let (a, seen, _) = put_run(
+            "p-inm-put-none",
+            world(no_bit),
+            Vec::new(),
+            vec![put_owner()],
+        );
+        assert_put_dispatched(&a[0], "a PUT without the header");
+        assert!(!seen[0].if_none_match_any);
+        let (a, seen, _) = mpu_run(
+            "p-inm-mpu-none",
+            world(no_bit),
+            Vec::new(),
+            vec![mpu_complete(OWNER_KEY, SECRET)],
+        );
+        assert_put_dispatched(&a[0], "a Complete without the header");
+        assert_eq!(completes_inm(&seen), vec![false]);
     }
 }
 

@@ -463,6 +463,7 @@ mod desired;
 mod dev;
 mod dev_deployments;
 mod dev_openapi;
+mod dev_ssh_recovery;
 mod enroll;
 mod grants;
 mod groups;

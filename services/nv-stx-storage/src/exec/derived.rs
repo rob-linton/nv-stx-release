@@ -1398,7 +1398,8 @@ impl DerivedSink {
         if let Some(hook) = &self.between {
             hook().await;
         }
-        match publisher.publish(&req).await {
+        // boxed: CP-019's commit future grew with the metadata-value selection read (S4.15 MV-c; clippy large_futures)
+        match Box::pin(publisher.publish(&req)).await {
             Ok(out) if out.generation == generation => Ok(PublishedVersion {
                 generation: *generation.as_bytes(),
                 length: len,
