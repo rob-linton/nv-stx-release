@@ -759,6 +759,95 @@
         ],
         "type": "object"
       },
+      "IntegrationEntry": {
+        "additionalProperties": false,
+        "description": "One SEAM-26 §3.12 integrations[] entry of node /capabilities (S4.28 slice 1): nv-stx-mgmt-api `node::IntegrationEntry`. The seven facets, the desired and effective states (blocking names the effective rule's failing conjuncts), and the §3.12 lists; every u64 is a decimal string",
+        "properties": {
+          "admitted": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "available": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "blocking": {
+            "items": {
+              "enum": [
+                "desired",
+                "available",
+                "installed",
+                "running",
+                "admitted",
+                "qualified",
+                "healthy",
+                "ownership"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "desired": { "enum": ["enabled", "disabled"], "type": "string" },
+          "effective": { "enum": ["effective", "not_effective"], "type": "string" },
+          "failure_reasons": {
+            "items": { "maxLength": 256, "type": "string" },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "healthy": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "installation": { "type": ["string", "null"] },
+          "installed": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "integration": { "pattern": "^[a-z0-9-]{3,48}$", "type": "string" },
+          "observed_config_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": ["string", "null"] },
+          "ownership": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "qualified": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "running": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "supported_operations": { "items": { "type": "string" }, "type": "array" }
+        },
+        "required": [
+          "integration",
+          "installation",
+          "available",
+          "installed",
+          "running",
+          "admitted",
+          "qualified",
+          "healthy",
+          "ownership",
+          "desired",
+          "effective",
+          "blocking",
+          "observed_config_generation",
+          "supported_operations",
+          "failure_reasons"
+        ],
+        "type": "object"
+      },
+      "IntegrationFacet": {
+        "additionalProperties": false,
+        "description": "One SEAM-26 §3.12 status facet (S4.28 slice 1): nv-stx-mgmt-api `node::IntegrationFacet`. state is the facet's value word; reasons the value's reasons; detail its other members as strings; source, the CLOCK_BOOTTIME observation time and the freshness are always present",
+        "properties": {
+          "age_ms": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": ["string", "null"] },
+          "detail": {
+            "additionalProperties": { "maxLength": 256, "type": "string" },
+            "maxProperties": 16,
+            "type": "object"
+          },
+          "freshness": { "enum": ["fresh", "stale", "static", "unknown"], "type": "string" },
+          "observed_boottime_ns": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": ["string", "null"] },
+          "reasons": {
+            "items": { "maxLength": 256, "type": "string" },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "source": { "enum": ["descriptor", "journal", "agent", "adapter"], "type": "string" },
+          "state": { "pattern": "^[a-z_]{1,32}$", "type": "string" }
+        },
+        "required": [
+          "state",
+          "reasons",
+          "detail",
+          "source",
+          "observed_boottime_ns",
+          "freshness",
+          "age_ms"
+        ],
+        "type": "object"
+      },
       "InventoryClaim": {
         "description": "A claimed inventory value's claim (SEAM-11 §3.5; SEAM-02 §3.7 ClaimClass text form): source is agent_probe:<probe> or operator_inventory:<import id>; observed_at carries the observing boot's 16-byte identity as hex, monotonic nanoseconds and an advisory wall clock in Unix milliseconds (null when not recorded), each u64 a decimal string",
         "properties": {
@@ -1034,8 +1123,8 @@
             "type": "object"
           },
           "integrations": {
-            "description": "SEAM-26 §3.12 integrations[]. Empty while no NVIDIA integration provider is hostable; entries arrive with the first nvi-* integration provider, in the SEAM-26 §3.12 facet shape",
-            "items": {},
+            "description": "SEAM-26 §3.12 integrations[] (S4.28 slice 1): one entry per installed NVIDIA integration (nvi-06-dts, the read-only DTS adapter), from the agent's own state only (reading never calls the adapter or DTS); [] when none is installed, never a fabricated entry",
+            "items": { "$ref": "#/components/schemas/IntegrationEntry" },
             "type": "array"
           },
           "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
@@ -1879,6 +1968,42 @@
           "type": { "type": "string" }
         },
         "required": ["type", "title", "status", "code"],
+        "type": "object"
+      },
+      "RacksSessionCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/observability/racks/sessions (S4.21; SEAM-18 §3.22): client_kind native only in this slice (browser is 501 until an origin allowlist exists); publisher_id, when given, must be the publisher's (32 lowercase hex, the snapshot's assignment); shards must be absent or empty until an assignment authority exists",
+        "properties": {
+          "client_kind": { "enum": ["native", "browser"], "type": "string" },
+          "publisher_id": { "pattern": "^[0-9a-f]{32}$", "type": "string" },
+          "shards": { "items": { "type": "string" }, "maxItems": 16, "type": "array" }
+        },
+        "required": ["client_kind"],
+        "type": "object"
+      },
+      "RacksSessionTicket": {
+        "additionalProperties": false,
+        "description": "A racks-session.v1 fast-session ticket (S4.21; SEAM-18 §3.22): ticket is rst1.<hex payload>.<hex Ed25519 signature> (S5: never logged, never in a URL); expires and not_before are decimal nanoseconds on the publisher's monotonic clock (lifetime 300 s); url is the WebTransport endpoint; endpoint_digest the SHA-256 of its current certificate, which a native client pins; publisher_id the publisher's; fast_source live or none (no live producer: no datagrams, the 1 Hz view continues)",
+        "properties": {
+          "endpoint_digest": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+          "expires": { "pattern": "^[0-9]{1,20}$", "type": "string" },
+          "fast_source": { "enum": ["live", "none"], "type": "string" },
+          "lifetime_s": { "type": "integer" },
+          "not_before": { "pattern": "^[0-9]{1,20}$", "type": "string" },
+          "publisher_id": { "pattern": "^[0-9a-f]{32}$", "type": "string" },
+          "ticket": { "type": "string" },
+          "url": { "type": "string" }
+        },
+        "required": [
+          "ticket",
+          "expires",
+          "not_before",
+          "lifetime_s",
+          "url",
+          "endpoint_digest",
+          "publisher_id",
+          "fast_source"
+        ],
         "type": "object"
       },
       "RacksSnapshot": {
@@ -2960,6 +3085,43 @@
           "policy_generation",
           "restricted_host_maintenance"
         ],
+        "type": "object"
+      },
+      "StagedConfig": {
+        "additionalProperties": false,
+        "description": "The manifest's config (SEAM-19 §3.14) and the descriptor file it names: nv-stx-mgmt-api `package::StagedConfig`. schema_sha256 is bare lowercase hex: for a plugin or provider the packed ReleaseDescriptor's schema_digest, the SHA-256 of JCS(scopes) (SEAM-16 V9); for any other kind the SHA-256 of the file's bytes (ruling D2). descriptor is the file parsed as JSON, served only after its bytes matched their files[] entry and schema_sha256; a configless plugin or provider's is its packed configless descriptor (configless true)",
+        "properties": {
+          "descriptor": { "description": "The descriptor file's JSON value" },
+          "descriptor_path": { "description": "Relative to the package root", "type": "string" },
+          "schema_sha256": { "pattern": "^[0-9a-f]{64}$", "type": "string" }
+        },
+        "required": ["descriptor_path", "schema_sha256", "descriptor"],
+        "type": "object"
+      },
+      "StagedPackageView": {
+        "additionalProperties": false,
+        "description": "GET /v1/system/plugin-packages/staged/{artifact_digest} (EX-D0-04, code first): nv-stx-mgmt-api `package::StagedPackageView`. Every value comes from the kept manifest (its bytes re-checked against the artifact digest) and the staged tree. config is never null",
+        "properties": {
+          "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "artifact_kind": {
+            "description": "SEAM-02 §3.7c `ArtifactKind`",
+            "enum": [
+              "core",
+              "data-service",
+              "kms-service",
+              "management-service",
+              "provider",
+              "plugin",
+              "native-dependency",
+              "third-party-runtime",
+              "profile"
+            ],
+            "type": "string"
+          },
+          "config": { "$ref": "#/components/schemas/StagedConfig" },
+          "release": { "$ref": "#/components/schemas/ReleaseIdentity" }
+        },
+        "required": ["artifact_digest", "artifact_kind", "release", "config"],
         "type": "object"
       },
       "SupportBundle": {
@@ -4150,6 +4312,55 @@
         "x-nv-stx-idempotency": "required",
         "x-nv-stx-listener": "agent.mgmt.cluster",
         "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/namespaces/{namespace_id}/observability/racks/sessions": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.observability.racks.sessions.create",
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/RacksSessionCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RacksSessionTicket" } }
+            },
+            "description": "The ticket (an S5 value: present it only in the hello on the first bidirectional stream, never in a URL), its expiry on the publisher's clock, the WebTransport URL and the endpoint certificate's SHA-256 to pin"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "A signed 30 Hz fast-session ticket for this namespace (S4.21 tasks 3-4; SEAM-18 §3.22 racks-session.v1; OD-TEL-19 interim path). Cluster authority only (421 on agent.mgmt). Authorized exactly as the snapshot: the snapshot's action mgmt:namespaces.observability.racks.read on [the caller's home tenant, the path's namespace] through storage's internal.auz.evaluate, concealed 404 otherwise. The agent then sends its per-start issuer key to CP-020 and signs the ticket it answers for (INTERIM: an in-memory Ed25519 key per agent start; CP-020's self-signed endpoint certificate, rotated 2 days before expiry; SEAM-13 issuer keys and endpoint PKI later). Native clients only: client_kind browser is 501 ERR_FEATURE_PLANNED until an origin allowlist exists; shards are 501 until an assignment authority exists; an unknown member or another publisher_id is 422 MGT_FIELD_INVALID. Issues a short-lived credential and changes no product state: audited under the racks family code 102 and never keyed (no Idempotency-Key; the XO ruling of 15 November 2026, the exemption of POST /v1/auth/sessions). 503 EXT_PROVIDER_UNAVAILABLE when CP-020's management session is down, ERR_FEATURE_DISABLED when CP-020 serves no fast listener",
+        "x-nv-stx-action": "mgmt:namespaces.observability.racks.read",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
         "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "ProductDispatch"
       }
@@ -5348,7 +5559,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "This node's capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): the development mode and epoch, the production re-entry requirements (fresh_admission when the mode is production_ineligible, else none) and the NVIDIA integrations (none: no integration provider is hostable). Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no packages store is 503, never an empty list. No ETag",
+        "summary": "This node's capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): the development mode and epoch, the production re-entry requirements (fresh_admission when the mode is production_ineligible, else none) and the NVIDIA integrations (SEAM-26 §3.12 facets of each installed one, read from the agent's own state without calling the adapter; none when none is installed). Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no packages store is 503, never an empty list. No ETag",
         "x-nv-stx-action": "mgmt:system.nodes.capabilities.get",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
@@ -6160,6 +6371,33 @@
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "get": {
+        "operationId": "system.plugin_packages.staged.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/StagedPackageView" } }
+            },
+            "description": "The staged artifact and its configuration descriptor"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Inspect a staged, verified artifact before configure or install (EX-D0-04 step 6; code first): its digest, kind and release identity, and its configuration descriptor: the manifest's config.descriptor_path and config.schema_sha256 with the descriptor file parsed. config is never null (SEAM-19 §3.14 makes it required; a configless plugin or provider carries its packed configless descriptor). Before it is served the descriptor's bytes are re-checked against their files[] entry and against schema_sha256 (a plugin or provider: SEAM-17's admission lint and SHA-256(JCS(scopes)), SEAM-16 V9; any other kind: the SHA-256 of the bytes); a mismatch is 500 and nothing is served. Needs an unrestricted node.admin session; an unknown, removed or malformed digest is the concealed 404 the staged removal gives (INV-MGT-09); no packages store is 503. Not channel-delegable. No ETag",
+        "x-nv-stx-action": "mgmt:system.plugin_packages.staged.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"

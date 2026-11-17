@@ -503,7 +503,7 @@
       "audit_code": null,
       "response_schema": "NodeCapabilities",
       "openapi": {
-        "summary": "This node's capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): the development mode and epoch, the production re-entry requirements (fresh_admission when the mode is production_ineligible, else none) and the NVIDIA integrations (none: no integration provider is hostable). Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no packages store is 503, never an empty list. No ETag",
+        "summary": "This node's capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): the development mode and epoch, the production re-entry requirements (fresh_admission when the mode is production_ineligible, else none) and the NVIDIA integrations (SEAM-26 §3.12 facets of each installed one, read from the agent's own state without calling the adapter; none when none is installed). Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no packages store is 503, never an empty list. No ETag",
         "success": { "status": 200, "description": "The node's capabilities" },
         "problems": [401, 403, 404, 503]
       }
@@ -1673,6 +1673,31 @@
       }
     },
     {
+      "operation": "system.plugin_packages.staged.get",
+      "method": "GET",
+      "path_template": "/v1/system/plugin-packages/staged/{artifact_digest}",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.plugin_packages.staged.get" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "StagedPackageView",
+      "openapi": {
+        "summary": "Inspect a staged, verified artifact before configure or install (EX-D0-04 step 6; code first): its digest, kind and release identity, and its configuration descriptor: the manifest's config.descriptor_path and config.schema_sha256 with the descriptor file parsed. config is never null (SEAM-19 §3.14 makes it required; a configless plugin or provider carries its packed configless descriptor). Before it is served the descriptor's bytes are re-checked against their files[] entry and against schema_sha256 (a plugin or provider: SEAM-17's admission lint and SHA-256(JCS(scopes)), SEAM-16 V9; any other kind: the SHA-256 of the bytes); a mismatch is 500 and nothing is served. Needs an unrestricted node.admin session; an unknown, removed or malformed digest is the concealed 404 the staged removal gives (INV-MGT-09); no packages store is 503. Not channel-delegable. No ETag",
+        "success": { "status": 200, "description": "The staged artifact and its configuration descriptor" },
+        "problems": [401, 403, 404, 500, 503]
+      }
+    },
+    {
       "operation": "system.upgrades.list",
       "method": "GET",
       "path_template": "/v1/system/upgrades",
@@ -2618,6 +2643,32 @@
         "success": { "status": 200, "description": "The namespace's racks-stream.v1 event stream (text/event-stream)" },
         "headers": [{ "name": "Last-Event-ID", "required": false, "schema": { "type": "string" } }],
         "problems": [401, 403, 404, 421, 500, 503]
+      }
+    },
+    {
+      "operation": "namespaces.observability.racks.sessions.create",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/observability/racks/sessions",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "rack_telemetry" },
+      "action": { "fixed": "mgmt:namespaces.observability.racks.read" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 102,
+      "request_schema": "RacksSessionCreate",
+      "response_schema": "RacksSessionTicket",
+      "openapi": {
+        "summary": "A signed 30 Hz fast-session ticket for this namespace (S4.21 tasks 3-4; SEAM-18 §3.22 racks-session.v1; OD-TEL-19 interim path). Cluster authority only (421 on agent.mgmt). Authorized exactly as the snapshot: the snapshot's action mgmt:namespaces.observability.racks.read on [the caller's home tenant, the path's namespace] through storage's internal.auz.evaluate, concealed 404 otherwise. The agent then sends its per-start issuer key to CP-020 and signs the ticket it answers for (INTERIM: an in-memory Ed25519 key per agent start; CP-020's self-signed endpoint certificate, rotated 2 days before expiry; SEAM-13 issuer keys and endpoint PKI later). Native clients only: client_kind browser is 501 ERR_FEATURE_PLANNED until an origin allowlist exists; shards are 501 until an assignment authority exists; an unknown member or another publisher_id is 422 MGT_FIELD_INVALID. Issues a short-lived credential and changes no product state: audited under the racks family code 102 and never keyed (no Idempotency-Key; the XO ruling of 15 November 2026, the exemption of POST /v1/auth/sessions). 503 EXT_PROVIDER_UNAVAILABLE when CP-020's management session is down, ERR_FEATURE_DISABLED when CP-020 serves no fast listener",
+        "success": { "status": 200, "description": "The ticket (an S5 value: present it only in the hello on the first bidirectional stream, never in a URL), its expiry on the publisher's clock, the WebTransport URL and the endpoint certificate's SHA-256 to pin" },
+        "problems": [400, 401, 403, 404, 413, 421, 422, 500, 501, 503]
       }
     },
     {
