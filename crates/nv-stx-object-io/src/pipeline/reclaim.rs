@@ -314,9 +314,12 @@ impl OrphanClock {
             .copied()
     }
 
-    fn keep_moved(&self, seen: &HashSet<MovedAt>) {
+    /// Keeps, of the sightings in the `scanned` segments, only those `seen` again this pass. A sighting in a segment
+    /// the pass did not scan (another allocation's: one clock serves every pool of a namespace) is kept as it is; pruning
+    /// it restarted every other pool's grace on each pass, so a moved copy there never came due.
+    fn keep_moved(&self, seen: &HashSet<MovedAt>, scanned: &HashSet<[u8; 16]>) {
         if let Ok(mut m) = self.first_moved.lock() {
-            m.retain(|k, _| seen.contains(k));
+            m.retain(|k, _| seen.contains(k) || !scanned.contains(&k.1));
         }
     }
 
@@ -335,9 +338,12 @@ impl OrphanClock {
             .copied()
     }
 
-    fn keep_only(&self, seen: &HashSet<[u8; 16]>) {
+    /// Keeps, of the first sightings of records in the `scanned` segments, only those `seen` absent again this pass. A
+    /// record the pass did not scan (another allocation's: one clock serves every pool of a namespace) keeps its
+    /// sighting; pruning it restarted every other pool's grace on each pass, so an orphan there was never reclaimed.
+    fn keep_only(&self, seen: &HashSet<[u8; 16]>, scanned: &HashSet<[u8; 16]>) {
         if let Ok(mut m) = self.first_absent.lock() {
-            m.retain(|r, _| seen.contains(r));
+            m.retain(|r, _| seen.contains(r) || !scanned.contains(r));
         }
     }
 }
@@ -2442,6 +2448,14 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     let scan_started = std::time::Instant::now();
     let segments: Vec<ScannedSegment> = store.scan_segments(read).await?;
     let scan_ms = scan_started.elapsed().as_millis();
+    // the segments and records this pass scanned: the only ones whose sightings it may prune (one clock serves every
+    // pool of the namespace)
+    let scanned_segments: HashSet<[u8; 16]> =
+        segments.iter().map(|s| s.segment.segment_id).collect();
+    let scanned_records: HashSet<[u8; 16]> = segments
+        .iter()
+        .flat_map(|s| s.records.iter().map(|r| *r.record_id.as_bytes()))
+        .collect();
     let records_scanned: usize = segments.iter().map(|s| s.records.len()).sum();
     let allocation = *read.allocation.as_bytes();
     let mut txn = md
@@ -2636,8 +2650,8 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     let _ = txn.rollback().await;
     if let Some(o) = orphans {
         // a record seen present (it committed) or gone (unlinked) leaves the clock; the rest keep their first sighting
-        o.clock.keep_only(&absent);
-        o.clock.keep_moved(&seen_moved);
+        o.clock.keep_only(&absent, &scanned_records);
+        o.clock.keep_moved(&seen_moved, &scanned_segments);
     }
     // S6.28 P3: INFO, so a bench reads every pass's scan size and time (one line per allocation per pass)
     tracing::info!(
