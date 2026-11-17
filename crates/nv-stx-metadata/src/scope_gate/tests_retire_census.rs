@@ -1,4 +1,5 @@
-//! S4.3 PR-C slice C1 (nv-stx5's SEAM-03 ruling R-S43C1 of 16 November 2026): the `RetireCensus` scope (purpose 33).
+//! S4.3 PR-C slice C1 (nv-stx5's SEAM-03 ruling R-S43C1 of 16 November 2026): the `RetireCensus` scope (purpose 37;
+//! 33 is NamespaceAuditSeal's, XO 17 November 2026).
 //! Its table written out by hand (family codes as literals), then one deny and one allow per rule: read only; its own
 //! namespace's RecordDirectory 0x22, StagingLease 0x24 and SupersedingEnvelope 0x26 only; no marker, no unchecked
 //! operation; the one restricted purpose a read snapshot opens under, whose snapshot reads the same table.
@@ -55,7 +56,7 @@ fn head() -> ObjectHeadKey {
 #[test]
 fn s43c1_the_retire_census_table_is_exactly_the_ruled_set() {
     assert!(restricts(ScopePurpose::RetireCensus));
-    assert_eq!(ScopePurpose::RetireCensus as u8, 33);
+    assert_eq!(ScopePurpose::RetireCensus as u8, 37);
     let mut admitted = 0usize;
     for domain in DOMAINS {
         for family in 0..=u8::MAX {

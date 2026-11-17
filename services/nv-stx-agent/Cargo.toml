@@ -116,6 +116,10 @@ nv-stx-cp-020-rack-telemetry = { workspace = true }
 # S4.22 S2b-2: the supervisor's export test drives CP-006's own session loop and exporter round as the provider and
 # the independent decoder of the agent's snapshot. A dev edge only, like CP-023's and CP-020's
 nv-stx-cp-006-telemetry-export = { workspace = true }
+# S4.28 slice 1: the supervisor's DTS-adapter test plays the adapter with the provider SDK's serve loop and requester
+# only; the agent never links the adapter crate (layers.toml INV-WS-09 `nv-stx-nvi-*`). An L2 SDK already in the
+# agent's dev graph through the provider dev edges; no crate enters the lock file
+nv-stx-provider-sdk = { workspace = true }
 # WP-D3-07 slice 4b: the login broker's tests drive the reference AuthenticationProvider's own serve loop
 # (`provider::serve_listener`) on the bed socket. A dev edge only, as CP-023's and CP-020's above
 nv-stx-authn-reference = { workspace = true }
