@@ -565,6 +565,116 @@ fn directory_entry(record: u8) -> RecordDirectoryEntry {
     }
 }
 
+/// B5-18 M1 (SEAM-03 co-owner nv-stx's condition 1, 17 November 2026): the namespace audit sealer's reads check
+/// ownership in the VALUE as well as the key, at this crate's decode site (`decode` → `decode_record` → `decode_value`,
+/// which `outbox_scan` (the T1 rows of `outbox_after`), `last_audit_batch` (0x90) and every point read (the 0x72
+/// cursor) call on each row before it is released). DENY: a row stamped for another namespace of the same tenant, or
+/// for another tenant, placed under the sealer's own key prefix (a T1 OutboxEvent 0x70, a T1 AuditBatch 0x90, the
+/// audit-sealer cursor 0x72) is refused `MD_OWNERSHIP_MISMATCH`, never skipped (a refused row fails the whole read,
+/// since each read returns on the first refusal). ALLOW: the sealer's own rows decode. The scope is the real
+/// `NamespaceAuditSeal` one, paired with `OP_AUDIT_SEAL`.
+#[test]
+fn b518_the_audit_sealers_reads_refuse_a_foreign_stamped_row_under_its_own_prefix() {
+    use nv_stx_metadata::authority::{
+        AuditBatchKey, OP_AUDIT_SEAL, OutboxConsumerKey, OutboxEventKey, ScopePurpose,
+    };
+    use nv_stx_metadata::records::outbox::OutboxConsumer;
+    let sealer = |t: u8, n: u8| {
+        MetadataScope::for_test_paired(
+            ScopePurpose::NamespaceAuditSeal,
+            Some(OP_AUDIT_SEAL),
+            TenantId::from_bytes([t; 16]).unwrap(),
+            NamespaceId::from_bytes([n; 16]).unwrap(),
+            CommitId::from_bytes([0xC5; 16]).unwrap(),
+            Deadline::after(Instant::now(), Duration::from_secs(5)),
+        )
+    };
+    let id = nv_stx_types::id::OutboxEventId::from_bytes([0x0E; 16]).unwrap();
+    let ev_key = |s: &MetadataScope| {
+        OutboxEventKey {
+            partition: 3,
+            commit_order: 7,
+            event: id,
+        }
+        .encode(s)
+        .unwrap()
+    };
+    let batch_key = |s: &MetadataScope| {
+        AuditBatchKey {
+            stream_kind: 1,
+            partition: 3,
+            batch_seq: 1,
+        }
+        .encode(s)
+        .unwrap()
+    };
+    let cursor_key = |s: &MetadataScope| {
+        OutboxConsumerKey {
+            consumer_id: "audit-sealer".into(),
+            partition: 3,
+        }
+        .encode(s)
+        .unwrap()
+    };
+    let event = OutboxEvent {
+        id: id.as_bytes().to_vec(),
+        r#type: nv_stx_metadata::records::outbox::event_type(
+            nv_stx_metadata::outbox::EventClass::AuditRequired,
+        ),
+        time_ns: 1,
+        partition: 3,
+        commit_order: 7,
+        policy_generation: 1,
+        data: vec![0x5A; 40],
+        ..Default::default()
+    };
+    let batch = AuditBatchBody::new(vec![0x0A; 32]).unwrap();
+    let cursor = OutboxConsumer {
+        consumer_id: "audit-sealer".into(),
+        mandatory: true,
+        class_filter: vec!["audit.required".into()],
+        max_evidence_version: 0,
+        acked_order: 6,
+        consumer_fence: 1,
+        updated_ns: 1,
+        bytes_acked: None,
+    };
+    let own = sealer(1, 2);
+    let (ke, kb, kc) = (ev_key(&own), batch_key(&own), cursor_key(&own));
+    // ALLOW: the sealer's own rows decode under its own keys
+    assert_eq!(
+        decode::<OutboxEvent>(&own, &ke, &stored_record(&own, &ke, &event, 0))
+            .unwrap()
+            .record,
+        event
+    );
+    decode::<AuditBatchBody>(&own, &kb, &stored_record(&own, &kb, &batch, 0)).unwrap();
+    decode::<OutboxConsumer>(&own, &kc, &stored_record(&own, &kc, &cursor, 0)).unwrap();
+    // DENY: namespace 3 of the same tenant, and tenant 4's namespace 2 (the same namespace byte): each row as that
+    // owner's writer produced it, placed at the sealer's own key
+    for other in [sealer(1, 3), sealer(4, 2)] {
+        let what = format!("{:?}", other.namespace_id());
+        let foreign = stored_record(&other, &ev_key(&other), &event, 0);
+        assert_eq!(
+            code(&decode::<OutboxEvent>(&own, &ke, &foreign).unwrap_err()),
+            md::MD_OWNERSHIP_MISMATCH,
+            "0x70 {what}"
+        );
+        let foreign = stored_record(&other, &batch_key(&other), &batch, 0);
+        assert_eq!(
+            code(&decode::<AuditBatchBody>(&own, &kb, &foreign).unwrap_err()),
+            md::MD_OWNERSHIP_MISMATCH,
+            "0x90 {what}"
+        );
+        let foreign = stored_record(&other, &cursor_key(&other), &cursor, 0);
+        assert_eq!(
+            code(&decode::<OutboxConsumer>(&own, &kc, &foreign).unwrap_err()),
+            md::MD_OWNERSHIP_MISMATCH,
+            "0x72 {what}"
+        );
+    }
+}
+
 /// The value bytes of `body` (an `R`) stored under `key` for `owner`, with header `flags`.
 fn stored_record<R: Record>(owner: &MetadataScope, key: &[u8], body: &R, flags: u16) -> Vec<u8> {
     let mut header = header_of::<R>(owner).unwrap();

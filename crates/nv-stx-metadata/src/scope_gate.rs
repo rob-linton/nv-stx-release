@@ -127,6 +127,30 @@
 //! every range read must lie inside one partition of the family under that header ([`ScopeGate::scan_range`]): an
 //! unbounded or foreign-prefix range is refused before the store sees it. Every other family and domain, every marker
 //! (both scopes are self-marked) and the unchecked operations are refused.
+//!
+//! (B5-18 M1, design S1; SEAM-03 owner nv-stx5's yes of 17 November 2026 and its conditions; SEAM-14 owner nv-stx7's
+//! condition 3) [`ScopePurpose::NamespaceAuditSeal`], the namespace T1 sealer's scope, reaches exactly what today's
+//! seal transaction (`nv-stx-storage` `exec/audit_sealer.rs`, `queue_seal`) asks of the store, in its own namespace:
+//! - the T1 source rows, OutboxEvent `0x70`: range read only (`outbox_after`), inside ONE partition under the scope's
+//!   own namespace header, by the same [`ScopeGate::scan_range`] rule as `AdminAuditSeal`;
+//! - the sealer's cursor, OutboxConsumer `0x72` of consumer [`AUDIT_SEALER_CONSUMER`] only: get (and get for update),
+//!   and a write only as a compare-and-set at the revision this transaction read, forward of the value it read (the
+//!   owner's AuditStreamHead rule, applied to the family the cursor lives in);
+//! - AuditBatch `0x90` of stream T1: a range read inside one `(T1, partition)` (`last_audit_batch`) and
+//!   insert-if-absent of one exact batch key; never an overwrite.
+//!
+//! Decision on AuditStreamHead `0x91` (settled before the code; SEAM-03 co-owner nv-stx's condition 3): the sealer's
+//! cursor lives in OutboxConsumer `0x72`, not in `0x91`, and the seal transaction neither reads nor writes `0x91`, so
+//! the purpose does not reach `0x91` at all (no get, no put; the owners' ceiling was get only). Ownership in the value
+//! (co-owner condition 1): this gate sees keys only; every row the purpose reads (each T1 `0x70` row of `outbox_after`,
+//! the `0x90` row of `last_audit_batch`, each `0x72` point read) passes CP-019's decode site (`decode` →
+//! `decode_record` → `decode_value`), which refuses a value whose owner stamp differs from the key's tenant and
+//! namespace (`MD_OWNERSHIP_MISMATCH`), failing the whole read, never skipping the row. The page limit per call
+//! (co-owner condition 2) is CP-019's: `outbox_after` refuses a limit of 0 or above `MAX_OUTBOX_READ` (256), and
+//! `last_audit_batch` reads one row. The commit is self-marked with the scope's CommitId, so no PublicationMarker `0x16` (no bucket) is written.
+//! Every other family, every delete, another namespace's key, an unbounded or cross-partition range, a typed `scan`,
+//! and the unchecked operations are refused. The purpose and the operation are paired both ways at [`ScopeGate::new`]:
+//! the purpose opens only for an [`OP_AUDIT_SEAL`] scope, and an [`OP_AUDIT_SEAL`] scope opens no other purpose.
 
 use nv_stx_errors::{NvStxError, md};
 
@@ -135,17 +159,18 @@ use crate::admin_audit::{
     is_admin_audit,
 };
 use crate::authority::{
-    BACKUP_KIND_POLICY, FAMILY_BACKUP_RECORD, FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP,
-    FAMILY_CREDENTIAL_HASH_INDEX, FAMILY_DESTINATION, FAMILY_IDEMPOTENCY, FAMILY_JOB,
-    FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX, FAMILY_LIMITS_CONFIG,
+    BACKUP_KIND_POLICY, FAMILY_AUDIT_BATCH, FAMILY_BACKUP_RECORD, FAMILY_BUCKET_RECORD,
+    FAMILY_CLUSTER_BOOTSTRAP, FAMILY_CREDENTIAL_HASH_INDEX, FAMILY_DESTINATION, FAMILY_IDEMPOTENCY,
+    FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX, FAMILY_LIMITS_CONFIG,
     FAMILY_LOCAL_CREDENTIAL, FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION,
     FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, FAMILY_OUTBOX_PARTITION_HEAD,
     FAMILY_PLUGIN_BINDING, FAMILY_POLICY_STRIPE, FAMILY_PRINCIPAL, FAMILY_PRINCIPAL_BY_LOGIN_NAME,
     FAMILY_PRODUCT_REALM, FAMILY_PUBLICATION_MARKER, FAMILY_RECORD_DIRECTORY, FAMILY_SESSION,
     FAMILY_TENANT_NAME_INDEX, FAMILY_TENANT_RECORD, FAMILY_USAGE_COUNTER_SHARD,
-    FAMILY_USAGE_RECONCILIATION, LimitsConfigKey, MarkerPut, MdError, MetadataScope,
-    OutboxConsumerKey, PolicyStripeKey, PrincipalKey, PublicationMarkerKey, Record, RecordKey,
-    STRIPE_SCOPE_NAMESPACE, ScopePurpose, StripeScope, TenantRecordKey, Versioned,
+    FAMILY_USAGE_RECONCILIATION, LimitsConfigKey, MarkerPut, MdError, MetadataScope, OP_AUDIT_SEAL,
+    OUTBOX_PARTITIONS, OutboxConsumerKey, PolicyStripeKey, PrincipalKey, PublicationMarkerKey,
+    Record, RecordKey, STRIPE_SCOPE_NAMESPACE, ScopePurpose, StripeScope, TenantRecordKey,
+    Versioned,
 };
 use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
 use crate::records::cluster_session::KIND_ACCESS_TOKEN;
@@ -154,6 +179,14 @@ use crate::records::outbox::OutboxConsumer;
 use crate::records::role_binding::{
     FAMILY_NAMESPACE_ROLE_BINDING, FAMILY_ROLE_BINDING, NamespaceRoleBinding, RoleBindingState,
 };
+
+/// (B5-18 M1) The SEAM-03 §3.12 mandatory consumer of the T1 sealer: the only OutboxConsumer `0x72` rows a
+/// [`ScopePurpose::NamespaceAuditSeal`] scope reaches.
+pub const AUDIT_SEALER_CONSUMER: &str = "audit-sealer";
+
+/// (B5-18 M1) SEAM-18 `stream_kind` T1 as the AuditBatch `0x90` key's `u8`: the only stream a
+/// [`ScopePurpose::NamespaceAuditSeal`] scope reads or writes batches of.
+const STREAM_T1: u8 = 1;
 
 /// Whether `purpose` is one of the namespace-admin purposes built from a grant (`NamespaceProfileAdmin`,
 /// `RoleBindingAdmin`, and (S4.18 B4) `BackupPolicyAdmin`): they share the owner check's exact administrative reads,
@@ -210,6 +243,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::IngressGroups
             | ScopePurpose::ParityScrub
             | ScopePurpose::LbAdapter
+            | ScopePurpose::NamespaceAuditSeal
     )
 }
 
@@ -470,6 +504,16 @@ pub fn family_admitted(
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
+        // SEAM-03 INV-MD-02: (B5-18 M1, nv-stx5's yes and conditions of 17 November 2026) exactly the seal
+        // transaction's store calls: the T1 source rows (0x70) by range read, the audit-sealer cursor (0x72) by get and
+        // compare-and-set, the T1 batches (0x90) by range read and insert; `ScopeGate` bounds every range to one
+        // partition and pins every key. No 0x91, no delete, nothing else
+        ScopePurpose::NamespaceAuditSeal => matches!(
+            (family, op),
+            (FAMILY_OUTBOX_EVENT, Scan)
+                | (FAMILY_OUTBOX_CONSUMER, Get | Put)
+                | (FAMILY_AUDIT_BATCH, Scan | Put)
+        ),
         _ => true,
     }
 }
@@ -538,7 +582,24 @@ impl ScopeGate {
     /// `MD_SCOPE_VIOLATION` for a `FeedDelivery` scope without a consumer (no product constructor builds one); the
     /// key codec's errors.
     pub fn new(scope: &MetadataScope) -> Result<Self, MdError> {
+        // SEAM-14 INV-AUZ-13: (B5-18 M1, nv-stx7's condition 3) the purpose and the operation are paired both ways:
+        // NamespaceAuditSeal opens only for an audit-seal scope, and an audit-seal scope opens no other purpose
+        let sealing = scope.purpose() == ScopePurpose::NamespaceAuditSeal;
+        if sealing != (scope.operation() == Some(OP_AUDIT_SEAL)) {
+            return Err(violation());
+        }
         let own_cursor = match scope.purpose() {
+            // SEAM-03 INV-MD-02: (B5-18 M1) the sealer's own cursor rows only, never another consumer's
+            ScopePurpose::NamespaceAuditSeal => {
+                let mut k = OutboxConsumerKey {
+                    consumer_id: AUDIT_SEALER_CONSUMER.to_owned(),
+                    partition: 0,
+                }
+                .encode(scope)?;
+                // the partition is the key's last two bytes (u16): what is left names the consumer
+                k.truncate(k.len().saturating_sub(2));
+                Some(k)
+            }
             ScopePurpose::FeedDelivery => {
                 let consumer = scope.delivery_consumer().ok_or_else(violation)?;
                 let mut k = OutboxConsumerKey {
@@ -847,6 +908,17 @@ impl ScopeGate {
                 Err(violation())
             };
         }
+        if self.purpose == ScopePurpose::NamespaceAuditSeal {
+            // SEAM-03 INV-MD-02: (B5-18 M1, nv-stx5's conditions) one exact key under the scope's own namespace header:
+            // an audit-sealer cursor row, or one T1 batch; another namespace's row, another consumer's cursor, another
+            // stream's batch, a prefix or a widened key never reaches the store
+            let exact = match family {
+                FAMILY_OUTBOX_CONSUMER => self.own_cursor(key),
+                FAMILY_AUDIT_BATCH => exact_t1_batch_key(&self.header, key),
+                _ => false,
+            };
+            return if exact { Ok(()) } else { Err(violation()) };
+        }
         // SEAM-03 INV-MD-02: (S4.21, nv-stx5's items 3 and 5) the stripe and the subject's 0x04 are exact keys; any
         // other stripe, principal or home is refused
         if (self.purpose == ScopePurpose::NamespaceAuthzRead
@@ -932,13 +1004,19 @@ impl ScopeGate {
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
-        if self.purpose == ScopePurpose::FeedDelivery
-            && R::FAMILY == FAMILY_OUTBOX_CONSUMER
-            && !self.own_cursor(key)
-        {
+        if self.cursor_ruled() && R::FAMILY == FAMILY_OUTBOX_CONSUMER && !self.own_cursor(key) {
             return Err(violation());
         }
         Ok(())
+    }
+
+    /// Whether this purpose reaches only its own consumer's cursor rows, written forward by compare-and-set at the
+    /// revision read: `FeedDelivery` (S6.25 (F)) and (B5-18 M1) `NamespaceAuditSeal`.
+    fn cursor_ruled(&self) -> bool {
+        matches!(
+            self.purpose,
+            ScopePurpose::FeedDelivery | ScopePurpose::NamespaceAuditSeal
+        )
     }
 
     /// After a point read of `R` at `key` answered `got`: a `FeedDelivery` gate remembers each own cursor row's value,
@@ -953,7 +1031,7 @@ impl ScopeGate {
             self.bindings.push((key.to_vec(), seen));
             return;
         }
-        if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
+        if !self.cursor_ruled() || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             return;
         }
         let seen = got.and_then(|v| cursor_of(&v.record).map(|c| (c.acked_order, v.revision)));
@@ -976,12 +1054,20 @@ impl ScopeGate {
     /// `MD_SCOPE_VIOLATION` outside the purpose's set.
     // SEAM-03 INV-MD-02: a grant scope range-reads only the ruled families, through `scan` as through the named reads
     pub fn scan_of<R: Record>(&self) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-07: (B5-18 M1, nv-stx5's condition) the audit sealer range-reads only through the named reads
+        // whose bounds `scan_range` checks; a typed scan's bounds are not checked here, so it is refused
+        if self.purpose == ScopePurpose::NamespaceAuditSeal {
+            return Err(violation());
+        }
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)
     }
 
     /// (S1.18 (C)) Before a range read of `R` over `range`: the family's range read must be admitted, and under an
     /// Administrative audit purpose both bounds must lie inside ONE partition of `R`'s family under the scope's own
-    /// header, `[P, strinc(P)]` with `P = header ‖ FAMILY ‖ u16(partition)`, and the range must not be empty.
+    /// header, `[P, strinc(P)]` with `P = header ‖ FAMILY ‖ u16(partition)`, and the range must not be empty. (B5-18
+    /// M1) The same rule under `NamespaceAuditSeal`, over its namespace header: OutboxEvent `0x70` in one partition
+    /// (`P = header ‖ 0x70 ‖ u16(partition)`), AuditBatch `0x90` in one T1 partition (`P = header ‖ 0x90 ‖ u8(T1) ‖
+    /// u16(partition)`), the partition below `OUTBOX_PARTITIONS`.
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` outside the purpose's set, or for an unbounded, empty or foreign-prefix range.
@@ -989,20 +1075,39 @@ impl ScopeGate {
     // SEAM-03 INV-MD-07: (nv-stx5's condition 1) every audit scan is bounded to the scope's own partition prefix
     pub fn scan_range<R: Record>(&self, range: &KeyRange) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
-        if !is_admin_audit(self.purpose) {
+        let sealing = self.purpose == ScopePurpose::NamespaceAuditSeal;
+        if !is_admin_audit(self.purpose) && !sealing {
             return Ok(());
         }
         if self.header.is_empty() {
             return Err(violation());
         }
         let fam_len = self.header.len().saturating_add(1);
-        let part_len = fam_len.saturating_add(2);
+        // a partition: `u16(partition)` after the family byte; (B5-18 M1) a T1 batch's is `u8(stream) ‖ u16(partition)`
+        let part_bytes = if sealing && R::FAMILY == FAMILY_AUDIT_BATCH {
+            3
+        } else {
+            2
+        };
+        let part_len = fam_len.saturating_add(part_bytes);
         let within = |k: &[u8]| {
             k.starts_with(self.header.as_slice()) && k.get(self.header.len()) == Some(&R::FAMILY)
         };
         let Some(prefix) = range.start.get(..part_len) else {
             return Err(violation());
         };
+        // SEAM-03 INV-MD-02: (B5-18 M1) the sealer reads batches of stream T1 only, of one existing outbox partition
+        if sealing {
+            let stream_ok =
+                R::FAMILY != FAMILY_AUDIT_BATCH || prefix.get(fam_len) == Some(&STREAM_T1);
+            let partition = prefix
+                .get(part_len.saturating_sub(2)..part_len)
+                .and_then(|b| <[u8; 2]>::try_from(b).ok())
+                .map(u16::from_be_bytes);
+            if !stream_ok || partition.is_none_or(|p| p >= OUTBOX_PARTITIONS) {
+                return Err(violation());
+            }
+        }
         let Ok(limit) = crate::key::strinc(prefix) else {
             return Err(violation());
         };
@@ -1020,8 +1125,9 @@ impl ScopeGate {
     /// (`Some(None)`: expected absent) and `None` for a plain `put`.
     ///
     /// # Errors
-    /// `MD_SCOPE_VIOLATION` outside the purpose's set; under `FeedDelivery`, a cursor write that is not this scope's own
-    /// consumer's, not a compare-and-set at the revision this transaction read, or not forward of the value it read.
+    /// `MD_SCOPE_VIOLATION` outside the purpose's set; under `FeedDelivery` and (B5-18 M1) `NamespaceAuditSeal`, a cursor
+    /// write that is not this scope's own consumer's, not a compare-and-set at the revision this transaction read, or not
+    /// forward of the value it read; under `NamespaceAuditSeal`, a batch write that is not insert-if-absent.
     // SEAM-03 INV-MD-02: S6.25 (F) condition 2 (SEAM-14), the cursor moves forward only, by compare-and-set
     pub fn put<R: Record>(
         &mut self,
@@ -1122,7 +1228,17 @@ impl ScopeGate {
                 return Err(violation());
             }
         }
-        if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
+        // SEAM-03 INV-MD-02: (B5-18 M1, nv-stx5's condition on 0x90) a sealed batch is inserted only if absent: an
+        // existing row is a refusal at commit, never an overwrite (a plain put or a compare-and-set on a revision)
+        if self.purpose == ScopePurpose::NamespaceAuditSeal
+            && R::FAMILY == FAMILY_AUDIT_BATCH
+            && expected != Some(None)
+        {
+            return Err(violation());
+        }
+        // SEAM-03 INV-MD-16: (B5-18 M1) the audit-sealer cursor moves as FeedDelivery's does, below: its own consumer's
+        // row only, by compare-and-set at the revision this transaction read, forward only; never a plain put
+        if !self.cursor_ruled() || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             self.wrote = true;
             return Ok(());
         }
@@ -1219,7 +1335,10 @@ impl ScopeGate {
             | ScopePurpose::LbAdapter
             // (S5.8 slice 1) both read scopes write nothing
             | ScopePurpose::RoleBindingRead
-            | ScopePurpose::IngressGroups => Err(violation()),
+            | ScopePurpose::IngressGroups
+            // SEAM-03 INV-MD-02: (B5-18 M1) the namespace audit sealer is self-marked: its commit carries its scope's
+            // CommitId and writes no 0x16 row, so no bucket is named
+            | ScopePurpose::NamespaceAuditSeal => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {
@@ -1319,6 +1438,30 @@ fn exact_admin_audit_key(header: &[u8], family: u8, key: &[u8]) -> bool {
         _ => false,
     };
     tuple && r.finish().is_ok()
+}
+
+/// Under `NamespaceAuditSeal` (B5-18 M1): `key` is exactly one AuditBatch `0x90` row of stream T1 under `header` (the
+/// scope's own namespace header): `header ‖ 0x90 ‖ u8(T1) ‖ u16(partition < OUTBOX_PARTITIONS) ‖ u64(batch_seq ≥ 1)`,
+/// with nothing after the tuple.
+// SEAM-03 INV-MD-02: (nv-stx5's conditions) the header is proven to be the scope's before the tuple is parsed, so no other
+// namespace's batch, no other stream's and no prefix is ever written
+fn exact_t1_batch_key(header: &[u8], key: &[u8]) -> bool {
+    if header.is_empty()
+        || !key.starts_with(header)
+        || key.get(header.len()) != Some(&FAMILY_AUDIT_BATCH)
+    {
+        return false;
+    }
+    let Ok((h, mut r)) = read_header(key) else {
+        return false;
+    };
+    h.domain == DomainClass::Namespace
+        && h.family == FAMILY_AUDIT_BATCH
+        && h.record_family == FAMILY_AUDIT_BATCH
+        && r.byte().is_ok_and(|s| s == STREAM_T1)
+        && r.u16().is_ok_and(|p| p < OUTBOX_PARTITIONS)
+        && r.u64().is_ok_and(|s| s != 0)
+        && r.finish().is_ok()
 }
 
 /// Under `ClusterAccountLookup` and `ClusterSessionIssue` (S1.18 issuer): `key` is exactly one row of `family`. A

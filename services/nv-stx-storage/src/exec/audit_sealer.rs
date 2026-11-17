@@ -44,11 +44,18 @@
 //! `audit.t1.after_commit=abort` (after the commit); only a `bed-config-source` build reads them (a product host arms
 //! none). The module compiles in every `data-path` build since P3b-2 S4.
 //!
-//! Residuals: a namespace with no replay carrier at the start (its carriers all below the E5 replay floor, or its
-//! PUTs two-sync) is sealed again only after a PUT notes it in this process (the committed feed's S6.25 (F) outbox
-//! grant does not serve the sealer: neither grant scope may write AuditBatch `0x90`); the commit's
-//! PublicationMarker (the reconcile identity CP-019 requires of every writing commit, SEAM-20 INV-ERR-13) names the
-//! noting PUT's (or the replayed carrier's) bucket, the key `audit-seal` and a fresh generation; no reader resolves it.
+//! B5-18 M1 (design S1; SEAM-03 and SEAM-14 owners' yes of 17 November 2026): a namespace with no replay carrier at the
+//! start (versioned-only, its carriers all below the E5 replay floor, its PUTs two-sync, or its carrier contexts
+//! refused) is queued too: the start hands the sealer every namespace this node serves
+//! ([`AuditSealer::resume_namespace`]), with no context. For such a namespace each pass mints ONE context through the
+//! sealer's [`SealMint`] port (the kernel's `mint_audit_seal_context`, from the live view read then; never held past
+//! the pass, so an admission or epoch change is a fresh mint, never a refresh in place) and seals under the restricted
+//! `NamespaceAuditSeal` scope, self-marked with a fresh CommitId per transaction, so no PublicationMarker and no bucket
+//! is named. A refused mint is a `warn` naming the namespace and the reason, and the namespace leaves the queue. A
+//! namespace a PUT, a replayed carrier or a kick handed a context to keeps the PUT-context path: its commit's
+//! PublicationMarker (the reconcile identity CP-019 requires of every writing commit, SEAM-20 INV-ERR-13) names that
+//! context's bucket, the key `audit-seal` and a fresh generation; no reader resolves it. A PUT's later `committed`
+//! replaces a minted namespace's source with its context.
 use core::future::Future;
 use core::pin::Pin;
 use core::task::Poll;
@@ -75,7 +82,10 @@ use nv_stx_telemetry::audit::proto::{
     AuditStreamRef, ClockQualityStamp, ClockState, ScopeKind, StreamKind, TelemetryScope,
 };
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::{BucketId, CommitKind, InternalGenerationKind};
+use nv_stx_types::id::{
+    BucketId, CommitId, CommitKind, InternalGenerationKind, NamespaceId, TenantId,
+};
+use nv_stx_types::scope::NamespaceScope;
 
 use super::audit_reserve::AuditReserve;
 use super::entropy::OsEntropy;
@@ -400,15 +410,50 @@ pub(crate) fn build(
 /// A namespace's (tenant, namespace) bytes.
 type NsKey = ([u8; 16], [u8; 16]);
 
-/// One claimed partition's queued work: its namespace, the namespace's latest context and bucket, its skip hint and
-/// its claim (a struct, not an alias: check-layers refuses any alias naming `RequestContext`).
+/// One claimed partition's queued work: its namespace, what it is sealed under, its skip hint and its claim (a struct,
+/// not an alias: check-layers refuses any alias naming `RequestContext`).
 struct Job<'a> {
     ns: NsKey,
-    ctx: Arc<RequestContext>,
-    bucket: BucketId,
+    auth: Auth,
     partition: u16,
     hint: Option<(u64, u64)>,
     claim: Claim<'a>,
+}
+
+/// What one pass seals a partition under.
+#[derive(Clone)]
+enum Auth {
+    /// The namespace's latest PUT, carrier or kick context, and its bucket (the commit's marker names it).
+    Put {
+        ctx: Arc<RequestContext>,
+        bucket: BucketId,
+    },
+    /// (B5-18 M1) This pass's kernel-minted audit-seal context: each seal opens the self-marked `NamespaceAuditSeal`
+    /// scope under it, with a fresh CommitId; no marker and no bucket.
+    Minted(Arc<RequestContext>),
+}
+
+/// (B5-18 M1) What a [`SealMint`] answered for one namespace and one pass.
+pub(crate) enum Minted {
+    /// The kernel's audit-seal context for this pass only (never held past it).
+    Context(Arc<RequestContext>),
+    /// The kernel refused the mint (logged by the port with the namespace and the reason): the namespace leaves the
+    /// queue, and only a later resume, PUT or kick queues it again.
+    Refused,
+    /// The live view was not read (logged by the port): the namespace stays queued for the next pass.
+    Unavailable,
+}
+
+/// What [`SealMint::mint`] answers.
+pub(crate) type SealMinted<'a> = Pin<Box<dyn Future<Output = Minted> + Send + 'a>>;
+
+/// (B5-18 M1, design S1; SEAM-14 owner nv-stx7's condition 5) The sealer's mint port for a namespace queued with no
+/// context ([`AuditSealer::resume_namespace`]): the kernel's audit-seal context for `scope`, minted from a live view read
+/// now, with a fresh request ID and a bounded deadline (`nv_stx_kernel::authority::mint_audit_seal_context`). The sealer
+/// asks it once per pass for each such namespace with queued partitions, and never keeps what it answers past that pass.
+pub(crate) trait SealMint: Send + Sync {
+    /// This pass's audit-seal context for `scope` ([`Minted`]).
+    fn mint(&self, scope: NamespaceScope) -> SealMinted<'_>;
 }
 
 /// A partition held by one seal loop ([`AuditSealer::claim`]); released on drop, so a loop that ends, fails or whose
@@ -458,10 +503,20 @@ async fn bounded<F: Future>(cap: usize, mut jobs: impl Iterator<Item = F>) -> Ve
     .await
 }
 
-/// A namespace the sealer has seen, with the latest kernel-minted context and bucket handed over for it.
+/// What a queued namespace is sealed under.
+enum Source {
+    /// The latest kernel-minted context a PUT, a replayed carrier or a kick handed over, with its bucket.
+    Put {
+        ctx: Arc<RequestContext>,
+        bucket: BucketId,
+    },
+    /// (B5-18 M1) No context is held: each pass mints one through the sealer's [`SealMint`] port.
+    Minted,
+}
+
+/// A namespace the sealer has seen, with what it is sealed under.
 struct Space {
-    ctx: RequestContext,
-    bucket: BucketId,
+    source: Source,
     dirty: BTreeSet<u16>,
     /// Each paused partition's skip hint `(acked, to)` ([`scan_from`]); in memory, so a restart reads from the cursor.
     skip: HashMap<u16, (u64, u64)>,
@@ -489,6 +544,8 @@ pub(crate) struct AuditSealer {
     reserve: AuditReserve,
     /// (P3b-2 S2) The batch's and cursor's `sealed_at`/`updated_ns` clock: a tick with no reading skips, sealing nothing.
     stamp: crate::stamp::TickStamp,
+    /// (B5-18 M1) The mint port of the namespaces queued with no context ([`Self::resume_namespace`]); set once at start.
+    mint: std::sync::OnceLock<Box<dyn SealMint>>,
 }
 
 impl core::fmt::Debug for AuditSealer {
@@ -519,7 +576,14 @@ impl AuditSealer {
             inflight: SEAL_INFLIGHT,
             reserve: AuditReserve::default(),
             stamp: crate::stamp::TickStamp::new(stamp, "audit sealer"),
+            mint: std::sync::OnceLock::new(),
         }
+    }
+
+    /// (B5-18 M1) The mint port the namespaces queued by [`Self::resume_namespace`] are sealed through. Set once;
+    /// whether this call set it.
+    pub(crate) fn set_mint(&self, mint: Box<dyn SealMint>) -> bool {
+        self.mint.set(mint).is_ok()
     }
 
     /// The same sealer sealing at most `n` partitions at once (clamped to `1..=PARTITIONS`; tests compare 1, the
@@ -596,15 +660,20 @@ impl AuditSealer {
         let s = ctx.scope();
         let ns = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
         if let Some(space) = spaces.get_mut(&ns) {
-            space.ctx = ctx.clone();
-            space.bucket = bucket;
+            // (B5-18 M1) a minted namespace's source becomes this context: the PUT-context path, as before
+            space.source = Source::Put {
+                ctx: Arc::new(ctx.clone()),
+                bucket,
+            };
             space.dirty.insert(partition);
         } else if spaces.len() < NAMESPACES_CAP {
             spaces.insert(
                 ns,
                 Space {
-                    ctx: ctx.clone(),
-                    bucket,
+                    source: Source::Put {
+                        ctx: Arc::new(ctx.clone()),
+                        bucket,
+                    },
                     dirty: (0..PARTITIONS).collect(),
                     skip: HashMap::new(),
                 },
@@ -623,6 +692,83 @@ impl AuditSealer {
         // SEAM-18 INV-TEL-03: a committed audit event is sealed after a restart without waiting for a write
         tracing::debug!("audit sealer: a replayed namespace's partitions are queued for sealing");
         self.queue_all(ctx, bucket);
+    }
+
+    /// B5-18 M1 (design S1; the resume of a namespace no carrier names): the start hands over `scope`, a namespace this
+    /// node serves, with NO context. Every partition is queued; a namespace already holding a PUT or carrier context
+    /// keeps it (that path is unchanged), and a new one is sealed through the [`SealMint`] port, which mints one context
+    /// per pass ([`Self::run_once`]) and is never asked for one held past it (SEAM-14 owner nv-stx7's condition 5). So a
+    /// versioned-only namespace, one whose carriers are below the replay floor, and one whose carrier contexts were
+    /// refused are sealed on the first tick with no later write. Nothing was committed by this call, so the reserve
+    /// counts nothing. Without a mint port nothing new is queued (logged).
+    pub(crate) fn resume_namespace(&self, scope: NamespaceScope) {
+        // SEAM-18 INV-TEL-03: a committed audit event is sealed after a restart without waiting for a write
+        let ns = (*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
+        let Ok(mut spaces) = self.spaces.lock() else {
+            return;
+        };
+        if let Some(space) = spaces.get_mut(&ns) {
+            space.dirty.extend(0..PARTITIONS);
+        } else if self.mint.get().is_none() {
+            tracing::warn!(
+                namespace = %scope.namespace,
+                "audit sealer: no seal mint; this namespace is resumed only when a PUT or a carrier names it"
+            );
+        } else if spaces.len() < NAMESPACES_CAP {
+            spaces.insert(
+                ns,
+                Space {
+                    source: Source::Minted,
+                    dirty: (0..PARTITIONS).collect(),
+                    skip: HashMap::new(),
+                },
+            );
+        } else {
+            tracing::warn!(
+                namespace = %scope.namespace,
+                "audit sealer: namespace table full; this namespace is not sealed"
+            );
+        }
+    }
+
+    /// B5-18 M1: one mint per namespace this pass seals with no context ([`Source::Minted`], partitions queued). A
+    /// refused mint takes the namespace's partitions off the queue; an unread live view leaves them queued.
+    async fn mint_pass(&self) -> HashMap<NsKey, Arc<RequestContext>> {
+        let mut out = HashMap::new();
+        let Some(port) = self.mint.get() else {
+            return out;
+        };
+        let wanted: Vec<NsKey> = match self.spaces.lock() {
+            Ok(spaces) => spaces
+                .iter()
+                .filter(|(_, s)| matches!(s.source, Source::Minted) && !s.dirty.is_empty())
+                .map(|(ns, _)| *ns)
+                .collect(),
+            Err(_) => return out,
+        };
+        for ns in wanted {
+            let (Ok(tenant), Ok(namespace)) =
+                (TenantId::from_bytes(ns.0), NamespaceId::from_bytes(ns.1))
+            else {
+                continue;
+            };
+            // SEAM-14 INV-AUZ-13: (nv-stx7's condition 5) a fresh context for this pass only, from the live view now
+            match port.mint(NamespaceScope { tenant, namespace }).await {
+                Minted::Context(ctx) => {
+                    out.insert(ns, ctx);
+                }
+                Minted::Refused => {
+                    if let Ok(mut spaces) = self.spaces.lock()
+                        && let Some(s) = spaces.get_mut(&ns)
+                        && matches!(s.source, Source::Minted)
+                    {
+                        s.dirty.clear();
+                    }
+                }
+                Minted::Unavailable => {}
+            }
+        }
+        out
     }
 
     /// After a publication settled as committed by the reconcile, whose outbox position is not known: queue every
@@ -672,11 +818,15 @@ impl AuditSealer {
             // S6.20 E3b-3: the reserve readings due (Unknown, or known for RELOAD_AFTER) load first, one transaction each,
             // so this pass's seals move a known reading
             let now = Instant::now();
+            // (B5-18 M1) a minted namespace holds no context, and no PUT counted it in the reserve: nothing to load
             let loads: Vec<(NsKey, RequestContext)> = match self.spaces.lock() {
                 Ok(spaces) => spaces
                     .iter()
                     .filter(|(ns, _)| self.reserve.due(**ns, now))
-                    .map(|(ns, s)| (*ns, s.ctx.clone()))
+                    .filter_map(|(ns, s)| match &s.source {
+                        Source::Put { ctx, .. } => Some((*ns, RequestContext::clone(ctx))),
+                        Source::Minted => None,
+                    })
                     .collect(),
                 Err(_) => Vec::new(),
             };
@@ -694,18 +844,29 @@ impl AuditSealer {
                 super::reserve_prof::loaded(t, known);
             }
         }
+        // B5-18 M1: this pass's one mint per namespace queued with no context (none is held past the pass)
+        let minted = self.mint_pass().await;
         // each queued partition is claimed before its loop starts; one another pass holds stays queued for the next
         let mut jobs: Vec<Job<'_>> = Vec::new();
         match self.spaces.lock() {
             Ok(mut spaces) => {
                 for (ns, s) in spaces.iter_mut().filter(|(_, s)| !s.dirty.is_empty()) {
-                    let ctx = Arc::new(s.ctx.clone());
+                    let auth = match &s.source {
+                        Source::Put { ctx, bucket } => Auth::Put {
+                            ctx: Arc::clone(ctx),
+                            bucket: *bucket,
+                        },
+                        Source::Minted => match minted.get(ns) {
+                            Some(ctx) => Auth::Minted(Arc::clone(ctx)),
+                            // no context this pass (the live view was not read): stays queued for the next
+                            None => continue,
+                        },
+                    };
                     for p in std::mem::take(&mut s.dirty) {
                         match self.claim(*ns, p) {
                             Some(claim) => jobs.push(Job {
                                 ns: *ns,
-                                ctx: Arc::clone(&ctx),
-                                bucket: s.bucket,
+                                auth: auth.clone(),
                                 partition: p,
                                 hint: s.skip.get(&p).copied(),
                                 claim,
@@ -743,8 +904,7 @@ impl AuditSealer {
     async fn seal_loop<M: MetadataAuthority>(&self, md: &M, job: Job<'_>) -> SealRun {
         let Job {
             ns,
-            ctx,
-            bucket,
+            auth,
             partition: p,
             mut hint,
             claim,
@@ -753,10 +913,25 @@ impl AuditSealer {
         let _busy = super::reserve_prof::busy();
         let mut run = SealRun::default();
         loop {
-            let scope = MetadataScope::for_maintenance(
-                &ctx,
-                Deadline::after(Instant::now(), STEP_DEADLINE),
-            );
+            let step = Deadline::after(Instant::now(), STEP_DEADLINE);
+            let (scope, bucket) = match &auth {
+                Auth::Put { ctx, bucket } => {
+                    (MetadataScope::for_maintenance(ctx, step), Some(*bucket))
+                }
+                // SEAM-03 INV-MD-02: (B5-18 M1) the restricted, self-marked NamespaceAuditSeal scope of this pass's
+                // minted context, with a fresh CommitId per transaction (its reconcile identity; no marker, no bucket)
+                Auth::Minted(ctx) => {
+                    match mint_commit().and_then(|c| MetadataScope::for_audit_seal(ctx, c, step)) {
+                        Ok(s) => (s, None),
+                        Err(e) => {
+                            tracing::warn!(partition = p, code = %e.code(), "audit sealer: no seal scope; retried next tick");
+                            run.failed = run.failed.saturating_add(1);
+                            self.requeue(ns, p);
+                            break;
+                        }
+                    }
+                }
+            };
             let t = super::reserve_prof::stamp();
             // measurement-only: the seal's per-phase wall times, recording only with the stamp `t` (no further load)
             let mut phases = super::reserve_prof::Phases::new(t);
@@ -843,7 +1018,7 @@ impl AuditSealer {
         md: &M,
         scope: &MetadataScope,
         ns: NsKey,
-        bucket: BucketId,
+        bucket: Option<BucketId>,
         partition: u16,
         hint: Option<(u64, u64)>,
         ph: &mut super::reserve_prof::Phases,
@@ -857,18 +1032,25 @@ impl AuditSealer {
         let mut t = begun?;
         match self.queue_seal(&mut t, ns, partition, hint, ph).await {
             Ok(Queued::Batch(batch_seq, n, last_order)) => {
-                // SEAM-20 INV-ERR-13: a writing commit carries its reconcile identity
-                let marker = PublicationMarker {
-                    commit_id: mint_bytes::<CommitKind>()?.to_vec(),
-                    outcome: MarkerOutcome::Committed as i32,
-                    bucket_id: bucket.as_bytes().to_vec(),
-                    key: MARKER_KEY.to_vec(),
-                    generation: mint_bytes::<InternalGenerationKind>()?.to_vec(),
-                    expires_after_ns: 0,
-                };
-                // D37 K1: a seal publishes no object; its marker stays at `0x16 commit_id`
                 let s = ph.start();
-                let committed = commit_placed(t, MarkerPut::standalone, marker).await;
+                let committed = match bucket {
+                    Some(bucket) => {
+                        // SEAM-20 INV-ERR-13: a writing commit carries its reconcile identity
+                        let marker = PublicationMarker {
+                            commit_id: mint_bytes::<CommitKind>()?.to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: bucket.as_bytes().to_vec(),
+                            key: MARKER_KEY.to_vec(),
+                            generation: mint_bytes::<InternalGenerationKind>()?.to_vec(),
+                            expires_after_ns: 0,
+                        };
+                        // D37 K1: a seal publishes no object; its marker stays at `0x16 commit_id`
+                        commit_placed(t, MarkerPut::standalone, marker).await
+                    }
+                    // SEAM-20 INV-ERR-13: (B5-18 M1) the NamespaceAuditSeal scope is self-marked: its CommitId is the
+                    // commit's reconcile identity, and no 0x16 row (no bucket) is written
+                    None => t.commit(None).await,
+                };
                 ph.end(Phase::Commit, s);
                 committed?;
                 if let Some(fp) = self.failpoint {
@@ -1086,6 +1268,12 @@ enum Queued {
 fn mint_bytes<K: ids::IssuedBy<Storage>>() -> Result<[u8; 16], NvStxError> {
     ids::mint::<Storage, K>(&mut OsEntropy::new())
         .map(|id| *id.as_bytes())
+        .map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())
+}
+
+/// (B5-18 M1) A fresh storage-kernel CommitId: one minted-scope seal transaction's reconcile identity.
+fn mint_commit() -> Result<CommitId, NvStxError> {
+    ids::mint::<Storage, CommitKind>(&mut OsEntropy::new())
         .map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())
 }
 

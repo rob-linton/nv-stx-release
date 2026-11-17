@@ -161,6 +161,17 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
     if purpose == ScopePurpose::IngressGroups {
         return MetadataScope::for_test_ingress_groups(deadline());
     }
+    // (B5-18 M1) the namespace audit sealer's scope always carries its paired operation, as `for_audit_seal` builds it
+    if purpose == ScopePurpose::NamespaceAuditSeal {
+        return MetadataScope::for_test_paired(
+            purpose,
+            Some(crate::authority::OP_AUDIT_SEAL),
+            tenant(),
+            ns(n),
+            nv_stx_types::id::CommitId::from_bytes([0xC5; 16]).unwrap(),
+            deadline(),
+        );
+    }
     let consumer = (purpose == ScopePurpose::FeedDelivery).then_some(OWN);
     MetadataScope::for_grant_test(tenant(), ns(n), purpose, consumer, deadline())
 }
@@ -1246,7 +1257,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
 }
 
 /// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
-const EVERY_PURPOSE: [ScopePurpose; 29] = [
+const EVERY_PURPOSE: [ScopePurpose; 30] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
@@ -1276,6 +1287,7 @@ const EVERY_PURPOSE: [ScopePurpose; 29] = [
     ScopePurpose::RoleBindingRead,
     ScopePurpose::IngressGroups,
     ScopePurpose::ParityScrub,
+    ScopePurpose::NamespaceAuditSeal,
 ];
 const fn listed(p: ScopePurpose) -> bool {
     match p {
@@ -1307,7 +1319,8 @@ const fn listed(p: ScopePurpose) -> bool {
         | ScopePurpose::NamespaceAuthzRead
         | ScopePurpose::RoleBindingRead
         | ScopePurpose::IngressGroups
-        | ScopePurpose::ParityScrub => true,
+        | ScopePurpose::ParityScrub
+        | ScopePurpose::NamespaceAuditSeal => true,
     }
 }
 
@@ -1339,8 +1352,9 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
     // WP-D3-19 task 2's LimitsAdmin, which refuses both too; 21 since the S1.18 issuer: ClusterAccountLookup and
     // ClusterSessionIssue refuse both operations too; 22 since S4.21: NamespaceAuthzRead refuses both too; 24 since
     // S1.18 (C): AdminAudit and AdminAuditSeal refuse both too; 25 since S4.18 B4: BackupPolicyAdmin refuses both as
-    // well; 27 since S5.8 slice 1: RoleBindingRead and IngressGroups refuse both too
-    assert_eq!(same, 27);
+    // well; 27 since S5.8 slice 1: RoleBindingRead and IngressGroups refuse both too; 28 since B5-18 M1:
+    // NamespaceAuditSeal refuses both too
+    assert_eq!(same, 28);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
     let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
@@ -1786,3 +1800,6 @@ mod lb_meter;
 // (S5.8 slice 1) the IngressGroups (32) and RoleBindingRead (25) scopes
 #[path = "tests_s58_reads.rs"]
 mod s58_reads;
+// (B5-18 M1) the NamespaceAuditSeal scope (purpose 33): its table, exact keys, bounded ranges and operation pairing
+#[path = "tests_namespace_audit_seal.rs"]
+mod namespace_audit_seal;
