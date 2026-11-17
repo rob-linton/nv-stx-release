@@ -20,6 +20,25 @@ use crate::secret::{Dek, SecretSlot, SingleUseDek};
 
 // The domain a pool caller names (storage's CP-011 sealer, slice 2b), so it needs no edge to nv-stx-kms-proto.
 pub use nv_stx_kms_proto::keyref::KeyDomain;
+// (S4.3 PR-B) The version a rewrap names (storage's `rewrap_object`), for the same reason.
+pub use nv_stx_kms_proto::keyref::KeyVersion;
+
+/// (S4.3 PR-B) The SEAM-15 `KeyRef v1` (96 bytes) of the key `wrapped_dek_value` is wrapped under, in `domain`: the
+/// authority from the record's KEY_CONTEXT (`key_provider`), the key ID and version from the WRAPPED_DEK value itself
+/// (SEAM-15 §3.7.1, §3.7.4). A rewrap's SupersedingEnvelope row names this key, so it is the key of the envelope the
+/// KMS returned, never one the caller assumed. `None` when either value does not decode.
+#[must_use]
+pub fn envelope_key_ref(
+    domain: KeyDomain,
+    key_context: &[u8],
+    wrapped_dek_value: &[u8],
+) -> Option<(KeyVersion, [u8; nv_stx_kms_proto::keyref::KEYREF_LEN])> {
+    use nv_stx_kms_proto::envelope::{KeyContext, WrappedDek};
+    let kc = KeyContext::from_bytes(key_context).ok()?;
+    let w = WrappedDek::from_bytes(wrapped_dek_value).ok()?;
+    let r = nv_stx_kms_proto::keyref::KeyRef::new(kc.key_provider, domain, w.key_id, w.key_version);
+    Some((w.key_version, r.to_bytes()))
+}
 
 /// The SEAM-04 TLV values of one record's envelope (SEAM-15 §3.9 `EnvelopeValues`): KEY_CONTEXT 0x0002 (40 bytes, in
 /// the record AAD) and WRAPPED_DEK 0x0007. Not secret.

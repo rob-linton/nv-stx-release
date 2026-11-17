@@ -32,6 +32,8 @@ use crate::mgmt::cluster_session::{
 
 // S1.18 issuer (P4): the cluster realm's login, end to end on this module's stand-in storage
 mod login;
+// S4.2 (XO ruling A, 17 November 2026): the CP-019 broker rows on agent.mgmt.cluster
+mod broker;
 
 const MINUTE_MS: u64 = 60_000;
 /// The session's authentication time, Unix ms.

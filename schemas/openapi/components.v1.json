@@ -648,12 +648,12 @@
       "InstallationRemoved": {
         "type": "object",
         "additionalProperties": false,
-        "description": "The 200 of DELETE /v1/system/plugin-installations/{installation_id} (S2.2 task 5d-a, code first): nv-stx-mgmt-api `installation::InstallationRemoved`. The installation removed in one host-journal batch with its audit record. prior_state is the effective state read in the removing transaction; teardown the mode asked for (default drain); state_reason release_kept_reclaim_pending: the release directory and active link are kept until a later slice reclaims them. operation (S2.2 task 5d-b-3, plan A4): present only when teardown is drain and a provider session was up from the installation's release; journalled running in the removal's batch, it ends succeeded once the provider closed its session after SHUTDOWN within the drain grace and was stopped, or failed with EXT_PROVIDER_STOP_FORCED when it was stopped without that (the removal is committed either way)",
+        "description": "The 200 of DELETE /v1/system/plugin-installations/{installation_id} (S2.2 task 5d-a, code first): nv-stx-mgmt-api `installation::InstallationRemoved`. The installation removed in one host-journal batch with its audit record. prior_state is the effective state read in the removing transaction; teardown the mode asked for (default drain); state_reason release_kept_reclaim_pending: the release directory and active link are kept until a later slice reclaims them. operation (S2.2 task 5d-b-3, plan A4): present only when teardown is drain and a provider session was up from the installation's release; journalled running in the removal's batch, it ends succeeded once the provider closed its session after SHUTDOWN within the drain grace and was stopped, or failed with EXT_PROVIDER_STOP_FORCED when it was stopped without that (the removal is committed either way). S2.7 3e removal: a plugin installation's removal has prior_state installed (its create settled) or failed and never an operation (a plugin has no provider session)",
         "required": ["installation_id", "state", "prior_state", "teardown", "state_reason", "revision", "warnings"],
         "properties": {
           "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
           "state": { "type": "string", "enum": ["removed"] },
-          "prior_state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked", "installed"], "description": "installed: staged release, never activated (plugin; S2.7 3e B1)" },
+          "prior_state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked", "installed"], "description": "installed: staged release, never activated (plugin; S2.7 3e B1), removed once its create settled (S2.7 3e removal)" },
           "teardown": { "type": "string", "enum": ["drain", "cancel"] },
           "state_reason": { "type": "string", "enum": ["release_kept_reclaim_pending"] },
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
@@ -2238,7 +2238,7 @@
       "ServiceUpgradePlanRequest": {
         "type": "object",
         "additionalProperties": false,
-        "description": "POST /v1/system/service-upgrades (SEAM-17 §3.12; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradePlanRequest`. Both members are required. artifact_kind is a SEAM-02 ArtifactKind, and only native-dependency is served (SEAM-19 joint ruling of 12 November 2026)",
+        "description": "POST /v1/system/service-upgrades (SEAM-17 §3.12; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradePlanRequest`. Both members are required. artifact_kind is a SEAM-02 ArtifactKind, and native-dependency (SEAM-19 joint ruling of 12 November 2026) and data-service (the storage role's first admission, the XO's q134) are served",
         "required": ["artifact_kind", "staged_artifact_digest"],
         "properties": {
           "artifact_kind": { "type": "string", "enum": ["core", "data-service", "kms-service", "management-service", "provider", "plugin", "native-dependency", "third-party-runtime", "profile"] },
@@ -2247,12 +2247,12 @@
       },
       "ServiceUpgradeView": {
         "type": "object",
-        "description": "A native-dependency service upgrade (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradeView`, ResourceMeta flattened in (kind service_upgrade, lifecycle_state = state), the projection of its 0x0040 service_upgrade operation. installed_path is present exactly in installed, failure exactly in failed; there is no activated state. warnings is present exactly in the plan's 201 and the start's 202 (and their replays): the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim, with no confirmation step (INV-MGT-21; a service upgrade is a plugin/provider change, SEAM-17 owner ruling of 13 November 2026); GET carries none",
+        "description": "A native-dependency or data-service service upgrade (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b; storage admission, the XO's q134): nv-stx-mgmt-api `service_upgrade::ServiceUpgradeView`, ResourceMeta flattened in (kind service_upgrade, lifecycle_state = state), the projection of its 0x0040 service_upgrade operation. installed is a native-dependency's end and activated a data-service's (only once the storage role's active RoleActivation record is journalled; SEAM-19 INV-DEP-21), never the other kind's; installed_path is present exactly in installed, failure exactly in failed. warnings is present exactly in the plan's 201 and the start's 202 (and their replays): the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim, with no confirmation step (INV-MGT-21; a service upgrade is a plugin/provider change, SEAM-17 owner ruling of 13 November 2026); GET carries none",
         "required": ["id", "kind", "parents", "authority_scope", "authority_id", "revision", "lifecycle_state", "created_at", "updated_at", "links", "permitted_actions", "upgrade_id", "request", "state", "release", "signature_status", "provenance_status"],
         "properties": {
           "upgrade_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
           "request": { "$ref": "#/components/schemas/ServiceUpgradePlanRequest" },
-          "state": { "type": "string", "enum": ["planned", "installing", "installed", "failed"] },
+          "state": { "type": "string", "enum": ["planned", "installing", "installed", "activated", "failed"] },
           "release": {
             "type": "object",
             "additionalProperties": false,
