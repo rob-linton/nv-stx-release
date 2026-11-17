@@ -620,6 +620,16 @@
           "reason": { "type": "string", "minLength": 1, "description": "A revoked installation's reason, exactly as its revoke received it (0x8032 key 25: 1..256 bytes of UTF-8 without a Unicode Cc or Cf character); absent otherwise, and after its removal" }
         }
       },
+      "InstallationList": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "GET /v1/system/plugin-installations (SEAM-17 §3.14.3, §3.5): nv-stx-mgmt-api `installation::InstallationList`. One page of the installations the caller may read, each the InstallationView its own GET answers, ordered by target_instance (ascending bytes), then generation descending, then installation_id ascending. next_cursor is null when nothing followed at the time of reading",
+        "required": ["items", "next_cursor"],
+        "properties": {
+          "items": { "type": "array", "maxItems": 500, "items": { "$ref": "#/components/schemas/InstallationView" } },
+          "next_cursor": { "type": ["string", "null"], "pattern": "^[0-9a-f]{50}$" }
+        }
+      },
       "RevokeRequest": {
         "type": "object",
         "additionalProperties": false,
@@ -2478,6 +2488,68 @@
               }
             }
           }
+        }
+      },
+      "MembershipView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The cluster's storage membership (S6.23 M9-2, API-B18; SEAM-11 S/membership): the ClusterMembership record's cluster epoch, protocol floor and members, each with its state and instance generation (\"0\" while declared). With no record yet: cluster_epoch \"0\", protocol_floor 0, no members, etag \"r0\". Decimals are strings",
+        "required": ["cluster_epoch", "protocol_floor", "members", "etag"],
+        "properties": {
+          "cluster_epoch": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "protocol_floor": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+          "members": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["node_id", "state", "instance_generation"],
+              "properties": {
+                "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+                "state": {
+                  "type": "string",
+                  "enum": ["declared_seeded", "declared_api", "joining", "active", "draining", "drained", "fenced", "removed"]
+                },
+                "instance_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+              }
+            }
+          },
+          "etag": { "type": "string" }
+        }
+      },
+      "MembershipDeclareRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The declare's body (S6.23 M9-2): the empty object; the node is the path's",
+        "properties": {}
+      },
+      "MembershipDrainRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The drain's body (S6.23 M9-2b): exactly the empty object; the node is the path's",
+        "properties": {}
+      },
+      "MembershipMemberChanged": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A committed (or replayed) drain or remove (S6.23 M9-2b, API-B18): the node, the state the operation names (draining for a drain, removed for a remove) and the record's ETag after it (unchanged for a no-op). Only what a replay can answer byte for byte: no cluster epoch (GET reads the record)",
+        "required": ["node_id", "state", "etag"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["draining", "removed"] },
+          "etag": { "type": "string" }
+        }
+      },
+      "MembershipDeclared": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A committed (or replayed) declare (S6.23 M9-2, API-B18): the node, its state and the record's ETag after the declare (unchanged for a node already declared_api). A replay under the same Idempotency-Key answers the same bytes; GET reads the record",
+        "required": ["node_id", "state", "etag"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["declared_api"] },
+          "etag": { "type": "string" }
         }
       },
       "LimitsWritten": {

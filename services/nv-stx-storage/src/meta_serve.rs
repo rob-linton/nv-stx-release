@@ -113,6 +113,59 @@ pub(crate) struct MetaHost<E, S, P, G, O, K, R, H> {
     /// (P3b-2 S4: every `data-path` build; a product exec host sets it from S5.)
     #[cfg(feature = "data-path")]
     pub(crate) replayed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
+    /// S6.23 M5a (bed only): the authority C2 `ReadClusterMembership` (method 14) reads the ClusterMembership record
+    /// from ([`MetaHost::set_membership`]); unset, the method is `METHOD_UNSUPPORTED` as in every product build.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) membership: std::sync::OnceLock<Arc<TikvAuthority>>,
+}
+
+/// S6.23 M5a: C2 `ReadClusterMembership` over `authority`: the request body must be the record's key; the answer is
+/// the stored value re-encoded through SEAM-03's codec at its revision (empty when no record exists), which the lb
+/// decodes with the same codec. A read only: the lb routes by it, and storage's own gates stay the safety line.
+#[cfg(feature = "bed-config-source")]
+async fn read_cluster_membership(
+    authority: &TikvAuthority,
+    body: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, ServeMetaError> {
+    read_membership_keyed(body, async |key| {
+        use nv_stx_metadata::records::cluster_membership::encode_cluster_membership;
+        match authority
+            .cluster_membership()
+            .await
+            .map_err(ServeMetaError::Failed)?
+        {
+            None => Ok(Zeroizing::new(Vec::new())),
+            Some((record, revision)) => encode_cluster_membership(&key, &record, revision)
+                .map(Zeroizing::new)
+                .map_err(|_| internal()),
+        }
+    })
+    .await
+}
+
+/// [`read_cluster_membership`]'s key check: `read` (the record's read, given its key) runs only when `body` is exactly
+/// the ClusterMembership key; any other body (one byte changed, empty) is `MD_KEY_MALFORMED` with nothing read.
+#[cfg(feature = "bed-config-source")]
+pub(crate) async fn read_membership_keyed<F>(
+    body: &[u8],
+    read: F,
+) -> Result<Zeroizing<Vec<u8>>, ServeMetaError>
+where
+    F: AsyncFnOnce(Vec<u8>) -> Result<Zeroizing<Vec<u8>>, ServeMetaError>,
+{
+    let key = nv_stx_metadata::records::cluster_membership::cluster_membership_key()
+        .map_err(|_| internal())?;
+    if body != key.as_slice() {
+        return Err(ServeMetaError::Failed(
+            NvStxError::builder(nv_stx_errors::md::MD_KEY_MALFORMED).build(),
+        ));
+    }
+    read(key).await
+}
+
+#[cfg(feature = "bed-config-source")]
+fn internal() -> ServeMetaError {
+    ServeMetaError::Failed(NvStxError::builder(err::ERR_INTERNAL).build())
 }
 
 /// BENCH CEILING ONLY: one META call's read barrier (`BenchAck::meta_barrier`), `Err` with the retryable
@@ -176,7 +229,15 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
             bench: std::sync::OnceLock::new(),
             #[cfg(feature = "data-path")]
             replayed: std::sync::OnceLock::new(),
+            #[cfg(feature = "bed-config-source")]
+            membership: std::sync::OnceLock::new(),
         }
+    }
+
+    /// S6.23 M5a (bed only): serves C2 `ReadClusterMembership` from `authority` (set once, at start).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_membership(&self, authority: Arc<TikvAuthority>) {
+        let _ = self.membership.set(authority);
     }
 
     /// Puts the process's background-publication read barrier (option (A) one-sync, or the bed's BENCH CEILING) in front
@@ -254,6 +315,35 @@ pub(crate) fn cp018_providers(
     })
 }
 
+impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H>
+where
+    E: EndpointDirectory + 'static,
+    S: ServiceAssignments + 'static,
+    P: PolicyStateStore + 'static,
+    G: GuardStandIns + 'static,
+    O: SecretOpener + 'static,
+    K: Clock + 'static,
+    R: TokenRootRing + 'static,
+    H: HolderDirectory + 'static,
+{
+    /// One C2 call: S6.23 M5a's `ReadClusterMembership` when the bed set its authority ([`Self::set_membership`]),
+    /// every other method (and method 14 without it, `METHOD_UNSUPPORTED`) through CP-019's adapter.
+    async fn serve_c2(
+        &self,
+        peer: &ServiceInstanceRef,
+        method: u16,
+        body: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, ServeMetaError> {
+        #[cfg(feature = "bed-config-source")]
+        if u32::from(method) == nv_stx_rpc::meta::method::READ_CLUSTER_MEMBERSHIP
+            && let Some(authority) = self.membership.get()
+        {
+            return read_cluster_membership(authority, body).await;
+        }
+        self.adapter.serve_meta(peer, method, body).await
+    }
+}
+
 impl<E, S, P, G, O, K, R, H> MetaServe for MetaHost<E, S, P, G, O, K, R, H>
 where
     E: EndpointDirectory + 'static,
@@ -291,7 +381,7 @@ where
             {
                 return Ok(Err(e));
             }
-            tokio::time::timeout(bound, self.adapter.serve_meta(peer, method, body)).await
+            tokio::time::timeout(bound, self.serve_c2(peer, method, body)).await
         });
         served_outcome(served, method, bound)
     }
@@ -326,8 +416,7 @@ where
                 done(served_outcome(Ok(Err(e)), method, bound));
                 return;
             }
-            let served =
-                tokio::time::timeout(bound, self.adapter.serve_meta(&peer, method, &body)).await;
+            let served = tokio::time::timeout(bound, self.serve_c2(&peer, method, &body)).await;
             done(served_outcome(served, method, bound));
         });
     }
@@ -431,4 +520,4 @@ fn search_barrier(
 }
 
 #[cfg(test)]
-mod search_cp018_tests;
+pub(crate) mod search_cp018_tests;

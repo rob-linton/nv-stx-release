@@ -91,6 +91,39 @@ fn cp007_gates_put_admit_on_its_metadata_schema() {
     }
 }
 
+/// WP-D2-08 observe-committed: the built worker's `object.committed` observer, run with the package's own manifest (its
+/// `metric.emit` and `log.emit` requests and its two declared counters pass V10 and V12 before anything is built).
+/// ALLOW: a conforming object is acknowledged. DENY half: a nonconforming object is acknowledged too, never vetoed
+/// (SEAM-16 INV-EXT-24); its verdict is the counter it adds to, checked by the plugin's unit tests, which `dev` does
+/// not report.
+#[test]
+fn cp007_observes_object_committed_and_never_vetoes() {
+    for metas in [
+        ["dataset-id=ds-7", "classification=internal"],
+        ["owner=team-a", "classification=secret"],
+    ] {
+        let (code, j, err) = dev(&[
+            "--invoke",
+            "object.committed",
+            "--bucket",
+            "datasets",
+            "--key",
+            "in/a.csv",
+            "--size",
+            "4096",
+            "--meta",
+            metas[0],
+            "--meta",
+            metas[1],
+        ]);
+        assert_eq!(code, 0, "{metas:?}: {err}\n{j}");
+        assert_eq!(j["label"], LABEL);
+        assert_eq!(j["hook"], "object.committed");
+        assert_eq!(j["result"]["outcome"], "ack", "{metas:?}: {j}");
+        assert_eq!(j["worker_exit"], "Exited(0)", "{j}");
+    }
+}
+
 #[test]
 fn cp007_restricts_head_admit_of_an_embargoed_version() {
     // ALLOW: no embargo continues
