@@ -295,6 +295,8 @@ pub enum PeerGateError {
     HelloOrder(PeerFrameType),
     /// A consensus, snapshot, unseal or membership frame before the peer admission checks passed (INV-KMS-09).
     NotAdmitted(PeerFrameType),
+    /// An unseal frame on a session whose peer is an approved pending join, not in committed membership.
+    NotCommitted(PeerFrameType),
     /// An `UNSEAL_TRANSFER` that answers no outstanding `UNSEAL_REQUEST` of this session (INV-KMS-10).
     UnsolicitedTransfer,
     /// A second `UNSEAL_REQUEST` while one is outstanding.
@@ -313,6 +315,12 @@ impl fmt::Display for PeerGateError {
             }
             PeerGateError::HelloOrder(t) => write!(f, "nvkms-peer/1: {t:?} out of hello order"),
             PeerGateError::NotAdmitted(t) => write!(f, "nvkms-peer/1: {t:?} before peer admission"),
+            PeerGateError::NotCommitted(t) => {
+                write!(
+                    f,
+                    "nvkms-peer/1: {t:?} to a pending join, not a committed member"
+                )
+            }
             PeerGateError::UnsolicitedTransfer => {
                 f.write_str("nvkms-peer/1: UNSEAL_TRANSFER without a request")
             }
@@ -559,6 +567,8 @@ pub struct PeerSession {
     hello_sent: bool,
     hello_received: bool,
     admitted: bool,
+    /// The peer was admitted as an approved pending join, not a committed member: no unseal frame either way.
+    pending_join: bool,
     /// This side sent an `UNSEAL_REQUEST` that no `UNSEAL_TRANSFER` has answered yet.
     request_sent: bool,
     /// The peer sent an `UNSEAL_REQUEST` that this side has not answered yet.
@@ -574,6 +584,7 @@ impl PeerSession {
             hello_sent: false,
             hello_received: false,
             admitted: false,
+            pending_join: false,
             request_sent: false,
             request_received: false,
             closed: false,
@@ -610,6 +621,7 @@ impl PeerSession {
         match r {
             Ok(a) => {
                 self.admitted = true;
+                self.pending_join = a.pending_join;
                 Ok(a)
             }
             Err(e) => {
@@ -705,6 +717,16 @@ impl PeerSession {
         // SEAM-22 INV-KMS-09: no consensus, snapshot, unseal or membership frame before peer admission
         if t.needs_admission() && !self.admitted {
             return Err(PeerGateError::NotAdmitted(t));
+        }
+        // SEAM-22 §3.13, INV-KMS-10: UNSEAL_TRANSFER goes only to an admitted voter or learner in committed
+        // membership; an approved pending join (not yet committed) gets no unseal frame either way
+        if self.pending_join
+            && matches!(
+                t,
+                PeerFrameType::UnsealRequest | PeerFrameType::UnsealTransfer
+            )
+        {
+            return Err(PeerGateError::NotCommitted(t));
         }
         match (t, outbound) {
             (PeerFrameType::UnsealRequest, true) => {

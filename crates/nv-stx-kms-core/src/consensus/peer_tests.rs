@@ -527,3 +527,39 @@ fn a_refused_admission_closes_the_session_an_admitted_one_opens_it() {
     i.close();
     assert_eq!(i.send(PeerFrameType::Ping), Err(PeerGateError::Closed));
 }
+
+/// Keys (§3.13 `UNSEAL_TRANSFER` row, INV-KMS-10): deny every unseal frame, both ways, on a session whose peer is an
+/// approved pending join (not yet in committed membership), while consensus and snapshots still flow; allow the
+/// unseal exchange for a committed member.
+#[test]
+fn deny_unseal_frames_to_a_pending_join_allow_them_to_a_committed_member() {
+    let mut join = World::ok();
+    join.committed.retain(|m| m.member_id != mid(0x31));
+    join.pending_joins.push(member_31());
+    for (t, outbound) in [
+        (PeerFrameType::UnsealRequest, true),
+        (PeerFrameType::UnsealRequest, false),
+        (PeerFrameType::UnsealTransfer, true),
+        (PeerFrameType::UnsealTransfer, false),
+    ] {
+        let (mut s, _) = after_hello();
+        assert!(s.admit(&join.facts()).unwrap().pending_join);
+        s.send(PeerFrameType::Consensus).unwrap();
+        s.receive(PeerFrameType::SnapshotChunk).unwrap();
+        let got = if outbound { s.send(t) } else { s.receive(t) };
+        assert_eq!(
+            got,
+            Err(PeerGateError::NotCommitted(t)),
+            "{t:?} outbound={outbound}"
+        );
+        assert!(s.is_closed());
+    }
+    // allow: the same peer once committed
+    let (mut sealed, mut peer) = after_hello();
+    sealed.admit(&World::ok().facts()).unwrap();
+    assert!(!peer.admit(&World::ok().facts()).unwrap().pending_join);
+    sealed.send(PeerFrameType::UnsealRequest).unwrap();
+    peer.receive(PeerFrameType::UnsealRequest).unwrap();
+    peer.send(PeerFrameType::UnsealTransfer).unwrap();
+    sealed.receive(PeerFrameType::UnsealTransfer).unwrap();
+}
