@@ -117,6 +117,20 @@ pub const CODES: &[(u32, &str)] = &[
     // 111-117 are on open PR branches (membership 111-115, the KMS unseal share 116, the binding config 117); q143 PR 3
     // takes the next free code
     (118, "namespaces.buckets.integrity.update"),
+    // S6.23 M6b-1 (the XO's register, 16 November 2026): a storage member released by another member, the action of
+    // its top.membership.changed record (CP-019, the release transaction). 106-110 are held by other lanes.
+    (111, "membership.release"),
+    // S6.23 M6b-2 (the XO's register, 16 November 2026): a released member's return, the action of its FINAL
+    // top.membership.changed record and of the io.object.withdrawn records of its start's reconcile.
+    (112, "membership.reconcile"),
+    // S6.23 M9-2 (granted by the XO, 16 November 2026): a cluster administrator's declare of a member, the action of
+    // its DECLARED top.membership.changed record and of the registry row system.membership.members.declare
+    (113, "membership.declare"),
+    // S6.23 M9-2b (granted by the XO, 16 November 2026): a cluster administrator's drain and remove of a member, the
+    // actions of their DRAINING and REMOVED top.membership.changed records and of the registry rows
+    // system.membership.members.drain and .remove
+    (114, "membership.drain"),
+    (115, "membership.remove"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
@@ -124,6 +138,9 @@ pub const CODES: &[(u32, &str)] = &[
 /// - 8 `auth.sessions.create`: completing a login challenge creates the session, the same audited action.
 /// - 102 `namespaces.observability.racks.read`: the racks snapshot, its SSE stream and its fast-session ticket are one
 ///   read of one view under one action (S4.21; the ticket's audit code, XO ruling of 15 November 2026 21:4x).
+/// - 113 `membership.declare` (S6.23 M9-2, XO OK, 16 November 2026): the route of CP-019's declare action.
+/// - 114 `membership.drain`, 115 `membership.remove` (S6.23 M9-2b, XO, 16 November 2026): the routes of CP-019's drain
+///   and remove actions.
 pub const ROUTE_FAMILIES: &[(u32, &[&str])] = &[
     (
         4,
@@ -143,6 +160,9 @@ pub const ROUTE_FAMILIES: &[(u32, &[&str])] = &[
             "namespaces.observability.racks.sessions.create",
         ],
     ),
+    (113, &["system.membership.members.declare"]),
+    (114, &["system.membership.members.drain"]),
+    (115, &["system.membership.members.remove"]),
 ];
 
 /// Every rule `codes`, `families`, the registry's `(audit_code, operation)` rows and the constants'
