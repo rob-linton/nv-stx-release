@@ -934,6 +934,7 @@ mod dev_artifacts;
 mod dev_builds;
 mod dev_bundles;
 mod dev_core_bootstraps;
+mod dev_deployments;
 mod dev_faults;
 mod dev_os_actions;
 mod dev_runs;

@@ -87,13 +87,16 @@ pub struct JobFence {
 }
 
 /// A derived output proposed for publication (SEAM-16 §3.15 `DerivedOutputProposal`, slice 1 subset: inline bytes,
-/// the source object's bucket, no lineage record yet).
+/// the source object's bucket, key and generation; the sink decides whether a lineage record is written).
 #[derive(Clone, Debug)]
 pub struct DerivedOutputProposal {
     /// The source object's bucket, from the committed event (kernel authority, never provider input).
     pub bucket: BucketId,
     /// The source object's key.
     pub source_key: Vec<u8>,
+    /// (S3.5 slice 3b-ii) The source version's InternalGenerationId, from the committed event (kernel authority, never
+    /// provider input): the exact version a lineage record names.
+    pub source_generation: [u8; 16],
     /// The output.
     pub output: DerivedOutput,
     /// The job's §3.18.3 idempotency key.

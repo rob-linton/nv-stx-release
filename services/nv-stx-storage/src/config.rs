@@ -834,11 +834,50 @@ struct DevGateValues {
     /// publication. Absent: every output is refused (`EXT_CAPABILITY_DENIED`) and its job dead-lettered, never `Done`.
     #[serde(default)]
     output_grant: Option<String>,
+    /// (S3.5 slice 3b-ii) Write a lineage record (SEAM-16 §3.17, the DerivedArtifact `0x17` row and ObjectVersion
+    /// field 24) with every derived output, in its publication transaction. Absent or `false`: no lineage is written and
+    /// a derived output publishes exactly as before.
+    #[serde(default)]
+    lineage: bool,
+    /// (S3.5 slice 4, XO pre-key item 5) The owner principal of the gate's binding: its PrincipalId, 32 lower-case hex
+    /// digits. Required with `lineage = true` (absent or malformed refuses the table): a lineage record is written only
+    /// when this principal may read every source it names. Ignored with lineage off.
+    #[serde(default)]
+    owner_principal: Option<String>,
 }
 
 /// The key path of the derived-output grant's ID.
 #[cfg(feature = "dev-gate")]
 pub(crate) const OUTPUT_GRANT_KEY: &str = "dev_gate.output_grant";
+
+/// The key path of the lineage binding's owner principal.
+#[cfg(feature = "dev-gate")]
+pub(crate) const OWNER_PRINCIPAL_KEY: &str = "dev_gate.owner_principal";
+
+/// (S3.5 slice 4) The validated `[dev_gate] lineage` with its `owner_principal`: `None` with lineage off; with it on,
+/// the owner, which must be a PrincipalId (32 lower-case hex digits, not all zero).
+///
+/// # Errors
+/// [`OWNER_PRINCIPAL_KEY`] when lineage is on and the owner is absent or malformed.
+#[cfg(feature = "dev-gate")]
+fn lineage_owner(
+    v: Option<&DevGateValues>,
+) -> Result<Option<nv_stx_types::id::PrincipalId>, StorageConfigError> {
+    let Some(v) = v.filter(|v| v.lineage) else {
+        return Ok(None);
+    };
+    v.owner_principal
+        .as_deref()
+        .and_then(id16)
+        .and_then(|b| nv_stx_types::id::PrincipalId::from_bytes(b).ok())
+        .map(Some)
+        .ok_or_else(|| {
+            field(
+                OWNER_PRINCIPAL_KEY,
+                "is required with lineage = true: a PrincipalId, 32 lower-case hex digits, not all zero",
+            )
+        })
+}
 
 /// A 16-byte opaque ID from 32 lower-case hex digits; `None` for anything else, or all zeros.
 #[cfg(feature = "dev-gate")]
@@ -1955,6 +1994,11 @@ pub(crate) struct StorageConfig {
     /// names none and every output is refused.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_output_grant: Option<nv_stx_types::id::DestinationGrantId>,
+    /// (S3.5 slice 3b-ii) `[dev_gate] lineage = true`: every derived output is published with its lineage record.
+    /// `None` (the default, lineage off): none is written. (S3.5 slice 4) With it on, the binding's owner principal
+    /// (`[dev_gate] owner_principal`, required), who must be allowed to read every source a record names.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_lineage: Option<nv_stx_types::id::PrincipalId>,
     /// WP-D2-02 slice 2: `[dev_gate] pre_publish = true`, the gate also answers `object.pre-publish` at W5.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_pre_publish: bool,
@@ -2648,6 +2692,8 @@ fn parse_inner(
         cp018_provider,
         #[cfg(feature = "dev-gate")]
         dev_gate_output_grant: output_grant(v.dev_gate.as_ref())?,
+        #[cfg(feature = "dev-gate")]
+        dev_gate_lineage: lineage_owner(v.dev_gate.as_ref())?,
         #[cfg(feature = "dev-gate")]
         dev_gate_pre_publish: v.dev_gate.as_ref().is_some_and(|g| g.pre_publish),
         #[cfg(feature = "dev-gate")]
