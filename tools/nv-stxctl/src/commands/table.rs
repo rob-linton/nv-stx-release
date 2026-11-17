@@ -2327,7 +2327,7 @@ pub(crate) const VALUES: &[Value] = &[
     v("profile", "a profile name", "lab"),
     v(
         "profile_install",
-        "<sha256:…>=<instance>: a pinned release and its provider instance",
+        "<sha256:…>[=<instance>]: a pinned release and, for a provider, its instance (a plugin names none)",
         "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff=cp-024",
     ),
     v(

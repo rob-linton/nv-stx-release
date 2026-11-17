@@ -24,7 +24,8 @@
 //!     `ERR_UNSUPPORTED`), its `artifact_digest` the job's `artifact`. `target_instance` follows the card's two forms
 //!     (S2.7 3e B1): required for a provider release (and an uncached digest), absent for a cached `plugin` release,
 //!     which the card installs by the plugin form (a plugin naming an instance is `MGT_FIELD_INVALID`, as the card
-//!     refuses it). `expected_generation` is `"0"` for an
+//!     refuses it). An `update` of a cached `plugin` is `ERR_UNSUPPORTED`: the card serves a plugin at generation 0
+//!     only, with no update route. `expected_generation` is `"0"` for an
 //!     `install` and at least `"1"` for an `update` (the card's activation writes `n + 1`, the job's
 //!     `desired_generation`).
 //!   - `set_state`: `"installation_id"` (`in_…`), `"desired_state"` (`enabled` or `disabled`; `removed` is a later
@@ -494,6 +495,16 @@ fn plugin_spec(
             let target_instance = if kind == Some(PLUGIN_KIND) {
                 if create.target_instance.is_some() {
                     return Err(mgt::MGT_FIELD_INVALID);
+                }
+                // the card serves a plugin at generation 0 only (agent `accept_plugin`: no generation chain, any other
+                // expected generation is DEP_GENERATION_CONFLICT; no plugin update route): an update is refused here,
+                // nothing recorded, rather than recorded and failed on the card (XO S2.6 MAJOR M1, 17 Nov)
+                if action == UPDATE {
+                    tracing::info!(
+                        f.artifact = %req.artifact,
+                        "console: plugin update refused: the card serves no plugin update yet; nothing recorded"
+                    );
+                    return Err(err::ERR_UNSUPPORTED);
                 }
                 None
             } else {
