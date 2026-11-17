@@ -130,6 +130,14 @@ fn upload() -> UploadId {
 
 /// Runs `complete_early` for a two-part list of `upload()` on `bucket()`, key `k`.
 fn run(fake: &Fake) -> EarlyComplete {
+    run_pinned(fake, None)
+}
+
+/// [`run`] for a Complete carrying `expected_head` (S4.7 folder ACL slice B).
+fn run_pinned(
+    fake: &Fake,
+    expected_head: Option<nv_stx_object_io::pipeline::engine::ExpectedHead>,
+) -> EarlyComplete {
     let ctx = ctx();
     let key = ObjectKey::from_wire_bytes(b"k").unwrap();
     let parts = [
@@ -147,6 +155,8 @@ fn run(fake: &Fake) -> EarlyComplete {
         },
     ];
     let req = CompleteRequest {
+        expected_head,
+        if_none_match_any: false,
         versioning: None,
         retention_time: None,
         ctx: &ctx,
@@ -205,7 +215,7 @@ fn mp2b_an_assembled_complete_writes_one_v4_carrier_of_its_root_page_and_is_answ
     assert!(m.part.is_none());
     assert!(m.carrier_is_object);
     // SEAM-04 INV-PF-33: the digest is the carrier's payload's (the replay checks the page against it)
-    assert_eq!(m.sha256, page_sha256(PAGE));
+    assert_eq!(m.sha256, Some(page_sha256(PAGE)));
     assert_eq!(m.logical_length, 10 << 20);
     assert_eq!(
         m.audit.unwrap().audit_event_id,
@@ -416,6 +426,29 @@ fn c10_the_bed_complete_arm_checks_its_membership_before_anything_else() {
         start("self.reclaim.live().set_remote(remote)") < start("let _ = self.data.set(DataPath {"),
         "the barrier is installed before the data path is published"
     );
+}
+
+/// S4.7 folder ACL slice B (nv-stx's SEAM-08 ruling of 16 November 2026): a Complete carrying
+/// `CompleteTarget.expected_head` is never answered early. DENY: `complete_early` answers a pinned request (a version or
+/// "no version") `TwoSync`, with no plan read and no carrier written. ALLOW / PRESERVE: the same request unpinned is
+/// planned and answered early exactly as before.
+#[test]
+fn s47_folder_put_complete_early_never_answers_a_pinned_complete() {
+    use nv_stx_object_io::pipeline::engine::ExpectedHead;
+    for pin in [ExpectedHead::Version(tid(0x99)), ExpectedHead::NoVersion] {
+        let fake = Fake::new(
+            || panic!("a pinned Complete is never planned on the early path"),
+            Store::Durable,
+        );
+        assert!(
+            matches!(run_pinned(&fake, Some(pin)), EarlyComplete::TwoSync),
+            "{pin:?} takes two-sync"
+        );
+        assert!(fake.writes.borrow().is_empty(), "no carrier written");
+    }
+    let fake = Fake::new(assembled, Store::Durable);
+    assert!(matches!(run(&fake), EarlyComplete::Acked(..)));
+    assert_eq!(fake.writes.borrow().len(), 1);
 }
 
 /// S6.23 C1 (check 1, shared by a PUT and a Complete: both take their place through `BenchPut::start`, i.e.

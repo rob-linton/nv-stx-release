@@ -1,11 +1,7 @@
 //! The write placement gate (WP-D0-15 task 5): CP-013's `local-dev` proposal and the kernel guard, the stored
 //! refusal and its log line, the retryable capacity code and the rate-limited capacity re-check.
 
-#[cfg(feature = "bed-config-source")]
-use std::io::Write;
 use std::sync::Arc;
-#[cfg(feature = "bed-config-source")]
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use nv_stx_errors::map::s3::{S3Resource, to_s3};
@@ -13,18 +9,18 @@ use nv_stx_errors::{NvStxError, err, pf};
 
 use super::*;
 
-const GIB: u64 = 1 << 30;
+pub(in crate::exec::serve) const GIB: u64 = 1 << 30;
 const POOL: OpaquePoolRef = OpaquePoolRef::new([0x0b; 16]);
 const TENANT: [u8; 16] = [0x70; 16];
 
-fn node() -> NodeId {
+pub(in crate::exec::serve) fn node() -> NodeId {
     NodeId::from_bytes([1; 16]).unwrap()
 }
 
 /// A 100 GiB disk whose free bytes the test sets, counting every capacity read.
-struct Disk {
-    free: Arc<AtomicU64>,
-    reads: Arc<AtomicUsize>,
+pub(in crate::exec::serve) struct Disk {
+    pub(in crate::exec::serve) free: Arc<AtomicU64>,
+    pub(in crate::exec::serve) reads: Arc<AtomicUsize>,
 }
 
 impl Capacity for Disk {
@@ -69,41 +65,10 @@ fn write(
     write_allocation(all, Some(p), TENANT, [b; 16], now).map(|a| a.id)
 }
 
-/// A writer the test reads back.
-#[cfg(feature = "bed-config-source")]
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-#[cfg(feature = "bed-config-source")]
-impl Write for Log {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// `f`'s result and every line it logged, as plain text: colour is off, because a workspace build with
-/// `--all-features` unifies tracing-subscriber's `ansi` feature on and the escape codes would split `by="cp-013"`.
-#[cfg(feature = "bed-config-source")]
-fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
-    let log = Log::default();
-    let w = log.clone();
-    let sub = tracing_subscriber::fmt()
-        .with_writer(move || w.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .finish();
-    let out = tracing::subscriber::with_default(sub, f);
-    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-    (out, text)
-}
-
-/// `f`'s result and every line it logged at INFO or above, one event per line, in a build with no fmt subscriber
-/// (tracing-subscriber is the bed's): `exec::tests::captured`, filtered to the same levels.
-#[cfg(not(feature = "bed-config-source"))]
+/// `f`'s result and every line it logged at INFO or above, one event per line: `exec::tests::captured` (a process-wide
+/// subscriber, each test reading its own thread's events), filtered to the same levels. Harness, in every build: a
+/// scoped `with_default` subscriber lost the flip's `warn!` 1 run in 3 under `bed-config-source` while the refusal itself
+/// was returned, as the global callsite-interest race documented at `exec::tests::Capture` predicts.
 fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
     let (out, text) = crate::exec::tests::captured(f);
     let text = text
@@ -115,7 +80,7 @@ fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
 }
 
 /// 100 GiB with 20 GiB free is exactly at the 80% high-water, so one more record passes it.
-const AT_HIGH_WATER: u64 = 20 * GIB;
+pub(in crate::exec::serve) const AT_HIGH_WATER: u64 = 20 * GIB;
 
 #[test]
 fn the_local_dev_pool_takes_writes_and_reports_no_ha() {
@@ -291,23 +256,26 @@ fn the_guard_refuses_a_stale_epoch_or_a_pool_no_longer_active() {
     let mut now = seen.clone();
     now.cluster_epoch = now.cluster_epoch.next().unwrap();
     assert_eq!(
-        place_one(&seen, &now, POOL, [1; 16]),
+        place_one(&seen, &now, POOL, [1; 16], WriteClass::Segment),
         Err(Refuser::Kernel(PlacementReject::StaleClusterEpoch))
     );
     let mut now = seen.clone();
     now.pools[0].state = PoolState::Draining;
     assert_eq!(
-        place_one(&seen, &now, POOL, [1; 16]),
+        place_one(&seen, &now, POOL, [1; 16], WriteClass::Segment),
         Err(Refuser::Kernel(PlacementReject::PoolNotActive))
     );
     // the pool filled after CP-013 looked: the kernel's own high-water check refuses it
     let full = local_snapshot(node(), POOL, 100 * GIB, AT_HIGH_WATER);
     assert_eq!(
-        place_one(&seen, &full, POOL, [1; 16]),
+        place_one(&seen, &full, POOL, [1; 16], WriteClass::Segment),
         Err(Refuser::Kernel(PlacementReject::OverHighWater))
     );
     // and both see the same current snapshot accepted
-    assert_eq!(place_one(&seen, &seen, POOL, [1; 16]), Ok(()));
+    assert_eq!(
+        place_one(&seen, &seen, POOL, [1; 16], WriteClass::Segment),
+        Ok(())
+    );
 }
 
 /// WP-D3-05 slice 1: two open pools, `free_a` and `free_b` bytes free, as the data path's pools and write scopes.
@@ -378,5 +346,293 @@ fn equal_pools_rotate_as_before() {
         let pick = home_of(&pools, &scopes, now, cursor);
         assert_eq!(pick.index, cursor % 2);
         assert!(!is_round_robin(&pick));
+    }
+}
+
+/// S4.5 slice 2 DENY then ALLOW: a placed allocation whose pool fills past high-water is refused for capacity on the
+/// first write one interval after its last check, once the capacity thread's reading shows it, and clears on the
+/// re-check after space frees.
+#[test]
+fn a_placed_allocation_is_refused_for_capacity_once_its_pool_fills_and_clears_when_space_frees() {
+    let (p, free, reads) = pool(50 * GIB);
+    let t0 = Instant::now();
+    let all = place_pool(&p, vec![allocation(1)], t0);
+    assert_eq!(write(&all, &p, 1, t0), Ok(all[0].id));
+    // the pool fills past high-water and the capacity thread reads it
+    free.store(10 * GIB, Ordering::SeqCst);
+    p.refresh();
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    // within the interval of the placement the stored verdict answers and nothing is re-placed
+    assert_eq!(write(&all, &p, 1, t0 + RECHECK_INTERVAL / 2), Ok(all[0].id));
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    // one interval on, the write re-places: the capacity refusal, logged once at the flip
+    let t1 = t0 + RECHECK_INTERVAL;
+    let (r, log) = logged(|| write(&all, &p, 1, t1));
+    let Err(WriteRefusal::Refused(refused)) = r else {
+        panic!("a write into a pool past high-water went through: {r:?}");
+    };
+    assert_eq!(refused.by, Refuser::Cp013(PlacementError::OverHighWater));
+    assert_eq!(refused.code(), pf::PF_NO_CAPACITY);
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        log.matches("refused as its pool filled").count(),
+        1,
+        "{log}"
+    );
+    for field in [
+        "by=\"cp-013\"",
+        "reject=\"over-high-water\"",
+        "capacity=true",
+        &format!("free_bytes={}", 10 * GIB),
+        "PF_NO_CAPACITY",
+    ] {
+        assert!(log.contains(field), "{field} missing from: {log}");
+    }
+    let (r, log) = logged(|| write(&all, &p, 1, t1 + RECHECK_INTERVAL / 2));
+    assert!(matches!(r, Err(WriteRefusal::Refused(_))));
+    assert!(!log.contains("refused as its pool filled"), "{log}");
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        3,
+        "no re-check inside the interval"
+    );
+    // space frees: the next re-check after the interval clears it
+    free.store(50 * GIB, Ordering::SeqCst);
+    let (r, log) = logged(|| write(&all, &p, 1, t1 + RECHECK_INTERVAL));
+    assert_eq!(r, Ok(all[0].id));
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    assert!(log.contains("capacity refusal cleared"), "{log}");
+}
+
+/// S4.5 slice 2 PRESERVE: below high-water a placed allocation is never re-placed; a stale or missing reading keeps
+/// it placed; a non-capacity refusal stays as it was on a full pool.
+#[test]
+fn a_placed_allocation_is_kept_below_high_water_and_on_a_stale_or_missing_reading() {
+    // below high-water: the capacity thread's readings and writes over many intervals never re-place
+    let (p, _, reads) = pool(50 * GIB);
+    let t0 = Instant::now();
+    let all = place_pool(&p, vec![allocation(1)], t0);
+    for i in 1..=4u32 {
+        p.refresh();
+        assert_eq!(write(&all, &p, 1, t0 + RECHECK_INTERVAL * i), Ok(all[0].id));
+    }
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        1 + 4,
+        "the placement and the refreshes only"
+    );
+    // a full pool never read: unknown, so the placed allocation keeps taking writes and nothing is read
+    let (p, _, reads) = pool(AT_HIGH_WATER);
+    let mut placed = allocation(1);
+    placed.gate = Arc::new(WriteGate::new(Ok(()), t0));
+    let mut stale = allocation(2);
+    stale.gate = Arc::new(WriteGate::new(
+        Err(Refused {
+            by: Refuser::Kernel(PlacementReject::StaleClusterEpoch),
+            usable_bytes: 100 * GIB,
+            free_bytes: 50 * GIB,
+            needed_bytes: SLOT_BYTES,
+        }),
+        t0,
+    ));
+    let all = vec![placed, stale];
+    assert_eq!(write(&all, &p, 1, t0 + RECHECK_INTERVAL * 2), Ok(all[0].id));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    // read once, then stale: still kept, and not re-placed
+    p.refresh();
+    let read_at = Instant::now();
+    let past_stale = read_at + CAPACITY_STALE + RECHECK_INTERVAL;
+    assert_eq!(write(&all, &p, 1, past_stale), Ok(all[0].id));
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    // the same reading while fresh does refuse it: the staleness alone kept it
+    assert!(matches!(
+        write(&all, &p, 1, read_at + RECHECK_INTERVAL),
+        Err(WriteRefusal::Refused(r)) if r.is_capacity()
+    ));
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    // the sticky refusal on the same full, freshly read pool is unchanged and never re-placed
+    let r = write(&all, &p, 2, read_at + RECHECK_INTERVAL * 3);
+    let Err(WriteRefusal::Refused(refused)) = r else {
+        panic!("a sticky refusal let a write through: {r:?}");
+    };
+    assert_eq!(
+        refused.by,
+        Refuser::Kernel(PlacementReject::StaleClusterEpoch)
+    );
+    assert_eq!(refused.code(), err::ERR_NOT_AVAILABLE);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+}
+
+/// S4.5 slice 2, through `write_scopes` (what `DataPath::write_scope` takes a PUT's WRITE scope from): once its pool's
+/// reading is past high-water a placed namespace gets no WRITE scope, so no PUT session begins and nothing is written,
+/// and the answer is the retryable capacity 503. Its data stays readable and its reclaim keeps compaction (the way
+/// the pool drops below the mark again, XO 16 November 2026). S4.5 slice 3 (XO ruling 17 November 2026) deliberately
+/// reverses slice 2's "never placed: no compaction": an allocation refused for high-water at its first placement
+/// compacts too, and repairs under a scrub context, because the kernel validates its relocation in the repair
+/// reserve; a pool without room for one more record in usable, or a refusal for another reason, reclaims without
+/// compaction.
+#[test]
+fn a_put_into_a_pool_past_high_water_gets_no_write_scope_and_the_retryable_503() {
+    use nv_stx_encoded_store::store::StoreOps;
+    const CAP: [u8; 16] = [0x5C; 16];
+    let ctx = crate::exec::audit_sealer::run_tests::ctx();
+    let s = ctx.scope();
+    let mut a = allocation(1);
+    (a.tenant, a.namespace) = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    let (p, free, _) = pool(50 * GIB);
+    // placed one interval ago, as a running data path's allocation
+    let placed_at = Instant::now().checked_sub(RECHECK_INTERVAL).unwrap();
+    let pools = vec![super::super::PoolData {
+        id: [0xA0; 16],
+        allocations: place_pool(&p, vec![a], placed_at),
+        placement: Some(p),
+    }];
+    let scopes = |pools: &[super::super::PoolData]| {
+        super::super::write_scopes(pools, &ctx, CAP).map(|v| v.len())
+    };
+    assert_eq!(scopes(&pools), Ok(1));
+    free.store(10 * GIB, Ordering::SeqCst);
+    pools[0].placement.as_ref().unwrap().refresh();
+    let r = scopes(&pools);
+    let Err(refusal) = r else {
+        panic!("a pool past high-water gave a WRITE scope: {r:?}");
+    };
+    assert_eq!(refusal.code(), pf::PF_NO_CAPACITY);
+    let e = NvStxError::builder(refusal.code()).build();
+    assert_ne!(e.retry(), nv_stx_errors::RetryClass::No);
+    let s3 = to_s3(&e, S3Resource::Object);
+    assert_eq!((s3.code, s3.http), ("ServiceUnavailable", 503));
+    assert!(super::super::read_scopes(&pools, &ctx, CAP).is_some());
+    let reclaim = super::super::reclaim_scope(&pools[0].allocations, &ctx, CAP).unwrap();
+    assert_eq!(
+        reclaim.ops,
+        nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS
+    );
+    // S4.5 slice 3 reverses slice 2 here (XO-approved): refused for capacity at its first placement, the allocation
+    // still compacts, and repairs under a scrub context, inside the repair reserve; its write stays refused
+    let mut never = allocation(2);
+    (never.tenant, never.namespace) = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    let (full, _, _) = pool(10 * GIB);
+    let never = place_pool(&full, vec![never], placed_at);
+    assert!(never[0].gate.current().is_err_and(|r| r.is_capacity()));
+    let reclaim = super::super::reclaim_scope(&never, &ctx, CAP).unwrap();
+    assert_eq!(
+        reclaim.ops,
+        nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS
+    );
+    let scrub = super::super::drive_tests::ec_tests::scrub_ctx();
+    let repair = super::super::reclaim_scope(&never, &scrub, CAP).unwrap();
+    assert_eq!(repair.ops, nv_stx_object_io::pipeline::reclaim::REPAIR_OPS);
+    // less than one record free: the reserve is spent, so no compaction (plain RECLAIM) and no repair (READ only)
+    let mut spent = allocation(4);
+    (spent.tenant, spent.namespace) = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    let (no_room, _, _) = pool(SLOT_BYTES - 1);
+    let spent = place_pool(&no_room, vec![spent], placed_at);
+    assert!(spent[0].gate.current().is_err_and(|r| r.is_capacity()));
+    let reclaim = super::super::reclaim_scope(&spent, &ctx, CAP).unwrap();
+    assert_eq!(reclaim.ops, StoreOps::RECLAIM);
+    let repair = super::super::reclaim_scope(&spent, &scrub, CAP).unwrap();
+    assert_eq!(repair.ops, StoreOps::READ);
+    // a sticky refusal: no compaction
+    let mut sticky = allocation(3);
+    (sticky.tenant, sticky.namespace) = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    sticky.gate = Arc::new(WriteGate::not_placed(placed_at));
+    let reclaim = super::super::reclaim_scope(&[sticky], &ctx, CAP).unwrap();
+    assert_eq!(reclaim.ops, StoreOps::RECLAIM);
+}
+
+/// S4.5 slice 3 DENY (XO ruling 17 November 2026): an ordinary write is never let into the repair reserve. At the 80 %
+/// high-water (100 GiB, 20 GiB free) a `Segment` placement is refused by CP-013 and by the kernel alone, and a PUT
+/// through `write_scopes` gets no WRITE scope and the retryable `PF_NO_CAPACITY` (S3 `ServiceUnavailable`, 503), also
+/// for an allocation whose relocation the kernel validated in the reserve.
+#[test]
+fn s45_deny_a_segment_write_at_high_water_gets_pf_no_capacity_503() {
+    let ctx = crate::exec::audit_sealer::run_tests::ctx();
+    let s = ctx.scope();
+    let below = local_snapshot(node(), POOL, 100 * GIB, 50 * GIB);
+    let full = local_snapshot(node(), POOL, 100 * GIB, AT_HIGH_WATER);
+    assert_eq!(
+        place_one(&full, &full, POOL, [1; 16], WriteClass::Segment),
+        Err(Refuser::Cp013(PlacementError::OverHighWater))
+    );
+    assert_eq!(
+        place_one(&below, &full, POOL, [1; 16], WriteClass::Segment),
+        Err(Refuser::Kernel(PlacementReject::OverHighWater))
+    );
+    let mut a = allocation(1);
+    (a.tenant, a.namespace) = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    let (p, _, _) = pool(AT_HIGH_WATER);
+    let t0 = Instant::now();
+    let pools = vec![super::super::PoolData {
+        id: [0xA0; 16],
+        allocations: place_pool(&p, vec![a], t0),
+        placement: Some(p),
+    }];
+    assert!(
+        pools[0].allocations[0].gate.compacts(),
+        "harness: the reserve placement is validated"
+    );
+    let r = super::super::write_scopes(&pools, &ctx, [0x5C; 16]).map(|v| v.len());
+    let Err(refusal) = r else {
+        panic!("a write at high-water got a WRITE scope: {r:?}");
+    };
+    assert_eq!(refusal.code(), pf::PF_NO_CAPACITY);
+    let s3 = to_s3(
+        &NvStxError::builder(refusal.code()).build(),
+        S3Resource::Object,
+    );
+    assert_eq!((s3.code, s3.http), ("ServiceUnavailable", 503));
+}
+
+/// S4.5 slice 3 ALLOW (XO ruling 17 November 2026): a `Repair` or `Migration` placement fills the repair reserve up to
+/// usable, through CP-013 and the kernel: at the 80 % high-water, and with exactly one record free; one byte less and
+/// the kernel refuses it `ReserveExhausted` (check 5, still a capacity refusal). The storage gate of such an
+/// allocation takes compaction and repair writes.
+#[test]
+fn s45_allow_a_repair_or_migration_write_places_up_to_usable() {
+    for class in [WriteClass::Repair, WriteClass::Migration] {
+        for free in [AT_HIGH_WATER, SLOT_BYTES] {
+            let at = local_snapshot(node(), POOL, 100 * GIB, free);
+            assert_eq!(
+                place_one(&at, &at, POOL, [1; 16], class),
+                Ok(()),
+                "{class:?} with {free} bytes free"
+            );
+        }
+        let room = local_snapshot(node(), POOL, 100 * GIB, SLOT_BYTES);
+        let spent = local_snapshot(node(), POOL, 100 * GIB, SLOT_BYTES - 1);
+        let reject = place_one(&room, &spent, POOL, [1; 16], class);
+        assert_eq!(
+            reject,
+            Err(Refuser::Kernel(PlacementReject::ReserveExhausted)),
+            "{class:?}"
+        );
+        let refused = Refused {
+            by: reject.unwrap_err(),
+            usable_bytes: 100 * GIB,
+            free_bytes: SLOT_BYTES - 1,
+            needed_bytes: SLOT_BYTES,
+        };
+        // a reserve refusal never reaches a client as anything but the retryable capacity 503
+        assert!(refused.is_capacity());
+        assert_eq!(refused.code(), pf::PF_NO_CAPACITY);
+        let write = WriteRefusal::Refused(refused).code();
+        let s3 = to_s3(&NvStxError::builder(write).build(), S3Resource::Object);
+        assert_eq!((s3.code, s3.http), ("ServiceUnavailable", 503));
+        assert_eq!(
+            place_one(&spent, &spent, POOL, [1; 16], class),
+            Err(Refuser::Cp013(PlacementError::OverHighWater)),
+            "CP-013 proposes no slot past usable"
+        );
+    }
+    for free in [AT_HIGH_WATER, SLOT_BYTES] {
+        let (p, _, _) = pool(free);
+        let placed = p.place([1; 16]);
+        assert!(placed.verdict.is_err_and(|r| r.is_capacity()));
+        assert!(
+            placed.reserve,
+            "{free} bytes free: the reserve is validated"
+        );
+        assert!(WriteGate::placed(placed, Instant::now()).compacts());
     }
 }

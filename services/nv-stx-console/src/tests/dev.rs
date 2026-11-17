@@ -699,6 +699,7 @@ fn the_creator_stops_its_session_and_its_builds_and_no_one_else_can() {
                         created_unix_ms: 1,
                         expires_unix_ms: u64::MAX,
                         workspace_reset: None,
+                        ssh_recovery: None,
                     }),
                 ],
                 (),
@@ -867,6 +868,7 @@ fn a_workspace_reset_bumps_the_generation_and_keeps_pins_binding_and_floors() {
                         created_unix_ms: 1,
                         expires_unix_ms: u64::MAX,
                         workspace_reset: None,
+                        ssh_recovery: None,
                     }),
                 ],
                 (),
@@ -1020,6 +1022,7 @@ fn a_workspace_reset_bumps_the_generation_and_keeps_pins_binding_and_floors() {
         assert_eq!(
             crate::store::DevSession {
                 workspace_reset: None,
+                ssh_recovery: None,
                 ..after_mine.clone()
             },
             before_mine,
@@ -1361,6 +1364,7 @@ fn fault_record(ds: &str, seq: u32, state: crate::store::FaultState) -> crate::s
             expires_ms: 60_000,
         },
         cleanup: FaultCleanup::Auto,
+        selector: None,
         state,
         requested_by: "pr_".to_owned() + &"b".repeat(26),
         created_unix_ms: 1,
@@ -1419,6 +1423,118 @@ fn a_fault_record_is_family_0xc018_round_trips_and_a_tombstone_removes_it() {
     e.apply(Rec::Fault(tomb));
     assert_eq!(e.faults, vec![removed]);
     assert_eq!(e.fault_seqs.get(&ds), Some(&4));
+}
+
+/// The `0xC018` payload of `fault_record(ds_a…, 3, armed)` with `selector` (its JSON text, or nothing) after `cleanup`:
+/// the golden form, written out member by member so a serde change shows as a diff.
+fn fault_golden(selector: &str) -> String {
+    let node = NodeId::from_bytes([0x71; 16]).unwrap().to_text();
+    format!(
+        "{{\"session\":\"ds_{a}\",\"seq\":3,\"failpoint\":\"mgt.journal.after_append_before_fsync\",\
+         \"target\":{{\"node_id\":\"{node}\",\"service\":\"nv-stx-agent\",\"instance\":null}},\
+         \"action\":{{\"delay\":{{\"ms\":40}}}},\
+         \"trigger\":{{\"probability\":{{\"p\":\"0.5\",\"seed\":\"18446744073709551615\"}}}},\
+         \"lifetime\":{{\"max_hits\":2,\"expires_ms\":60000}},\"cleanup\":\"auto\",{selector}\
+         \"state\":\"armed\",\"requested_by\":\"pr_{b}\",\"created_unix_ms\":1,\"armed_id\":7,\
+         \"expires_unix_ms\":60001,\"detail_code\":null,\"hits\":null,\"card_disarm\":null,\
+         \"removed_unix_ms\":null}}",
+        a = "a".repeat(26),
+        b = "b".repeat(26),
+    )
+}
+
+/// S2.13 PR-3, `0xC018`'s optional `selector` (nv-stx3's SEAM-23 conditions):
+/// - COMPAT: a record written before the key (the golden old form) decodes with `selector` `None`, and a record
+///   without one encodes byte-identically to that old form.
+/// - GOLDEN: a record with one encodes to the pinned form (the key after `cleanup`, IDs as text, the prefix as sent)
+///   and decodes back unchanged; an unknown member inside it is refused, never ignored.
+/// - Its `Debug` shows the prefix's length, never the prefix.
+#[test]
+fn a_fault_record_without_a_selector_keeps_the_old_form_and_one_with_it_is_pinned() {
+    use crate::store::{FaultSelector, FaultState};
+    use nv_stx_types::id::{BucketId, NamespaceId};
+    let ds = "ds_".to_owned() + &"a".repeat(26);
+    let old = fault_golden("");
+    let r = fault_record(&ds, 3, FaultState::Armed);
+    assert_eq!(
+        Rec::decode(0xC018, 1, old.as_bytes()),
+        Some(Rec::Fault(r.clone()))
+    );
+    let (_, _, payload) = Rec::Fault(r.clone()).encode().unwrap();
+    assert_eq!(String::from_utf8(payload).unwrap(), old);
+
+    let (ns, bk) = (
+        NamespaceId::from_bytes([0x21; 16]).unwrap().to_text(),
+        BucketId::from_bytes([0x22; 16]).unwrap().to_text(),
+    );
+    let with = FaultSelector {
+        namespace_id: ns.clone(),
+        bucket_id: bk.clone(),
+        key_prefix: "logs/2026/".to_owned(),
+    };
+    let r = crate::store::DevFault {
+        selector: Some(with.clone()),
+        ..r
+    };
+    let golden = fault_golden(&format!(
+        "\"selector\":{{\"namespace_id\":\"{ns}\",\"bucket_id\":\"{bk}\",\"key_prefix\":\"logs/2026/\"}},"
+    ));
+    let (_, _, payload) = Rec::Fault(r.clone()).encode().unwrap();
+    assert_eq!(String::from_utf8(payload).unwrap(), golden);
+    assert_eq!(
+        Rec::decode(0xC018, 1, golden.as_bytes()),
+        Some(Rec::Fault(r))
+    );
+    let extra = golden.replace("\"key_prefix\"", "\"bucket\":\"b\",\"key_prefix\"");
+    assert_eq!(Rec::decode(0xC018, 1, extra.as_bytes()), None);
+    let shown = format!("{with:?}");
+    assert!(
+        shown.contains("key_prefix_len: 10") && !shown.contains("logs/"),
+        "{shown}"
+    );
+}
+
+/// S2.13 PR-3: the relayed `dev.faults.arm` body carries the create's selector unchanged (key 8: the two IDs and the
+/// prefix bytes), through the card's own encoding and decoding; a selector naming an ID that is not SEAM-02 text, or
+/// an empty prefix, builds no body (the create's `ERR_MALFORMED_MESSAGE`).
+#[test]
+fn the_relayed_arm_carries_the_selector_unchanged() {
+    use crate::api::dev::{FaultRequest, wire_arm};
+    use nv_stx_console_proto::envelope::{DevFaultArm, FaultSelector};
+    use nv_stx_types::id::{BucketId, NamespaceId};
+    use std::num::NonZeroU32;
+    let (ns, bk) = (
+        NamespaceId::from_bytes([0x21; 16]).unwrap(),
+        BucketId::from_bytes([0x22; 16]).unwrap(),
+    );
+    let body = serde_json::json!({
+        "failpoint": "io.w6.before_commit",
+        "target": {"node_id": NodeId::from_bytes([0x45; 16]).unwrap().to_text(), "service": "nv-stx-storage"},
+        "action": {"error": {"code": "IO_COMMIT_AMBIGUOUS"}},
+        "trigger": "always",
+        "lifetime": {"max_hits": 1, "expires_ms": 60000},
+        "selector": {"namespace_id": ns.to_text(), "bucket_id": bk.to_text(), "key_prefix": "logs/2026/"},
+    });
+    let req: FaultRequest = serde_json::from_value(body.clone()).unwrap();
+    let arm = wire_arm(NonZeroU32::new(5).unwrap(), &req).unwrap();
+    let want = FaultSelector {
+        namespace_id: ns,
+        bucket_id: bk,
+        key_prefix: b"logs/2026/".to_vec(),
+    };
+    assert_eq!(arm.selector.as_ref(), Some(&want));
+    let relayed = DevFaultArm::decode(&arm.encode().unwrap()).unwrap();
+    assert_eq!(relayed.selector, Some(want));
+    for (ptr, v) in [
+        ("/selector/namespace_id", serde_json::json!(bk.to_text())),
+        ("/selector/bucket_id", serde_json::json!("bk_x")),
+        ("/selector/key_prefix", serde_json::json!("")),
+    ] {
+        let mut b = body.clone();
+        *b.pointer_mut(ptr).unwrap() = v;
+        let req: FaultRequest = serde_json::from_value(b).unwrap();
+        assert!(wire_arm(NonZeroU32::MIN, &req).is_none(), "{ptr}");
+    }
 }
 
 /// S2.13 condition (4): the per-session bound is fixed. At 256 records the next create evicts the session's oldest
@@ -1566,6 +1682,7 @@ fn the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_not
                         created_unix_ms: 1,
                         expires_unix_ms: u64::MAX,
                         workspace_reset: None,
+                        ssh_recovery: None,
                     }),
                     Rec::Run(their_run.clone()),
                 ],
@@ -2250,6 +2367,7 @@ fn readiness_projects_the_registry_and_the_channel_for_the_creator_only() {
                         created_unix_ms: 1,
                         expires_unix_ms: u64::MAX,
                         workspace_reset: None,
+                        ssh_recovery: None,
                     }),
                 ],
                 (),
@@ -2481,6 +2599,7 @@ fn d_faults_are_relayed_audited_and_refused_without_a_live_card_channel() {
                         created_unix_ms: 1,
                         expires_unix_ms: u64::MAX,
                         workspace_reset: None,
+                        ssh_recovery: None,
                     }),
                 ],
                 (),
@@ -2593,6 +2712,21 @@ fn d_faults_are_relayed_audited_and_refused_without_a_live_card_channel() {
             }
             bad.push(b);
         }
+        // S2.13 PR-3: a storage point without a selector, and an agent point with one
+        let selector = serde_json::json!({
+            "namespace_id": nv_stx_types::id::NamespaceId::from_bytes([0x21; 16]).unwrap().to_text(),
+            "bucket_id": nv_stx_types::id::BucketId::from_bytes([0x22; 16]).unwrap().to_text(),
+            "key_prefix": "logs/2026/",
+        });
+        let mut storage = good.clone();
+        storage["failpoint"] = "io.w6.before_commit".into();
+        storage["target"]["service"] = "nv-stx-storage".into();
+        storage["trigger"] = "always".into();
+        let mut agent_selected = good.clone();
+        agent_selected["selector"] = selector.clone();
+        bad.push(storage.clone());
+        bad.push(agent_selected);
+        storage["selector"] = selector.clone();
         for b in &bad {
             let (st, body) = ask(post(&faults(&mine), Some(&admin), b)).await.unwrap();
             assert_eq!((st, code(&body).as_str()), (400, "ERR_MALFORMED_MESSAGE"), "{b}: {body}");
@@ -2640,6 +2774,18 @@ fn d_faults_are_relayed_audited_and_refused_without_a_live_card_channel() {
         let (st, body) = ask(get(&faults(&mine), Some(&admin))).await.unwrap();
         assert_eq!(st, 200, "{body}");
         assert_eq!(val(&body)["items"].as_array().map(Vec::len), Some(1), "{body}");
+        // ALLOW (S2.13 PR-3): a storage point with its selector is recorded with it and relayed (refused here by the
+        // missing channel, as above); the view echoes it to the caller
+        let (st, body) = ask(post(&faults(&mine), Some(&admin), &storage)).await.unwrap();
+        assert_eq!((st, code(&body).as_str()), (504, "CON_CHANNEL_DISCONNECTED"), "{body}");
+        let (st, body) = ask(get(&format!("{}/2", faults(&mine)), Some(&admin)))
+            .await
+            .unwrap();
+        assert_eq!((st, val(&body)["selector"].clone()), (200, selector), "{body}");
+        let (st, body) = ask(get(&format!("{}/1", faults(&mine)), Some(&admin)))
+            .await
+            .unwrap();
+        assert_eq!((st, val(&body)["selector"].clone()), (200, serde_json::Value::Null), "{body}");
         server.abort();
         (mine, admin_pr)
     });
@@ -2647,15 +2793,25 @@ fn d_faults_are_relayed_audited_and_refused_without_a_live_card_channel() {
     let s = ConsoleStore::open(&d).unwrap();
     s.read(|e| {
         let f: Vec<_> = e.faults.iter().filter(|f| f.session == mine).collect();
-        assert_eq!(f.len(), 1);
+        assert_eq!(f.len(), 2);
         assert_eq!(f[0].state, crate::store::FaultState::Removed);
         assert_eq!(f[0].requested_by, admin_pr);
+        assert_eq!(f[0].selector, None);
+        assert_eq!(
+            (
+                f[1].seq,
+                f[1].state,
+                f[1].selector.as_ref().map(|s| s.key_prefix.as_str())
+            ),
+            (2, crate::store::FaultState::Refused, Some("logs/2026/"))
+        );
         let fp = "mgt.journal.after_persist_before_reply".to_owned();
         assert_eq!(
             fault_audits(e),
             vec![
                 (91, 1, 1, fp.clone(), card.clone()),
-                (92, 2, 1, fp, card.clone())
+                (92, 2, 1, fp, card.clone()),
+                (91, 1, 2, "io.w6.before_commit".to_owned(), card.clone())
             ]
         );
     })

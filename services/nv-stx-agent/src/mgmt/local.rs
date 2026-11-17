@@ -1,7 +1,8 @@
 //! `agent.mgmt.local` (SEAM-12 0x0002; SEAM-17 §3.10.4, §3.10.5; WP-D0-05 S1.5 PR-2): the uid-0 Unix socket and its
 //! routes, `POST /local/v1/node/claim`, `POST /local/v1/node/claim-info` (no body: renews the claim secret and returns
 //! it once with the `MK` SPKI SHA-256, its J1 `mgt.claim.renewed` record in the renewal's batch) and (S1.8 task 2)
-//! `GET /local/v1/development`, the read-only development-mode view, and (WP-D1-01 S2.1) the console unregister
+//! `GET /local/v1/development`, the read-only development-mode view, `GET /local/v1/readiness` (the supervision
+//! profile's readiness probe, uid 0; the body of `GET /v1/readiness`), and (WP-D1-01 S2.1) the console unregister
 //! `DELETE /v1/system/console-bindings/{binding_id}` ([`super::console::ConsoleHost::unregister`]; a non-root peer gets
 //! 403 `MGT_LOCAL_ONLY_OPERATION`, not audited, as on the status route). All are local-only: the TLS listeners have no
 //! such route. A non-root peer on the status route gets 403 `MGT_LOCAL_ONLY_OPERATION` and is not audited (no MGT
@@ -87,6 +88,11 @@ pub(crate) const SOCKET: &str = "agent/mgmt.sock";
 pub(crate) const PRODUCTION_RUNTIME_DIR: &str = "/run/nv-stx";
 /// `nv-stxctl development status` (SEAM-17 §3.18.2): uid 0 only, read-only.
 pub(crate) const DEVELOPMENT_STATUS_PATH: &str = "/local/v1/development";
+/// `GET /local/v1/readiness` (S0.8 WP-M0-08 task 7, card row 32's C3 finding): the readiness probe the shipped
+/// supervision profile names (`core.readiness`, SEAM-19 §3.7), the body `GET /v1/readiness` answers on `agent.mgmt`
+/// (`session::readiness_body`, one builder). Node-root only, as every `/local/v1/*` route (SEAM-17 OD-MGT-13): the
+/// supervision tooling that reads the profile runs as root.
+pub(crate) const READINESS_PATH: &str = "/local/v1/readiness";
 /// The factor bit of a uid-0 peer on this socket (SEAM-14 §3.6 `FactorSet` bit 3, `local_peer`).
 const FACTOR_LOCAL_PEER: u16 = 1 << 3;
 
@@ -130,6 +136,16 @@ pub(crate) struct ClaimHost {
     /// The system-scope metric source behind `GET /v1/system/metrics` (S4.22 step 2); `None` until attached, and the
     /// route answers 503, never an empty exposition.
     pub(crate) metrics: Option<Arc<dyn super::metrics_read::SystemMetricSource>>,
+    /// The lb's per-namespace S3 request metrics, fetched over its SCC (S4.22 task 2 slice 1b, ruling R10); `None`
+    /// until attached. Never part of `metrics` (SEAM-18 INV-TEL-09/-10); no route reads it before slices 2-3.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "S4.22 slices 2-3 serve the namespace exposition routes"
+        )
+    )]
+    pub(crate) ns_metrics: Option<Arc<super::ns_metrics::NamespaceMetricStore>>,
     /// The stored export-sink configuration behind `GET`/`PUT /v1/system/observability/config` (S4.22 S1); `None`
     /// until attached or when its journal history did not fold, and both routes then answer
     /// `ERR_DEPENDENCY_UNAVAILABLE`.
@@ -144,6 +160,11 @@ pub(crate) struct ClaimHost {
     /// The platform resource-ownership registry behind `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-26
     /// §3.26); `None` until attached, and the route answers 503, never an empty list.
     pub(crate) ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
+    /// The admitted preset's ID and `budget.platform_baseline`, taken once at start, behind
+    /// `GET /v1/system/nodes/{node_id}/platform-baseline` (SEAM-26 §3.10, §3.26; S1.6 task 5); `None` until attached or
+    /// when the preset has no baseline, and the route answers 503, never an empty 200.
+    pub(crate) platform_baseline:
+        Option<nv_stx_mgmt_api::platform_baseline::AdmittedPresetBaseline>,
     /// node.toml's label and `[topology]` tags behind `GET /v1/system/nodes/{node_id}/topology` (SEAM-11 §3.6); `None`
     /// until attached, and the route answers 503, never invented tags.
     pub(crate) topology: Option<NodeTopologySource>,
@@ -169,6 +190,12 @@ pub(crate) struct ClaimHost {
     /// The CP-006 provider's last export report (S4.22 S2b-2), left by its supervisor and read only by
     /// `GET /v1/system/observability/config`: empty until a supervisor with an export context attaches one.
     pub(crate) cp006_export: super::observability_store::ExportStatus,
+    /// The read-only DTS adapter's `nvpv/1` session state (S4.28 slice 1), behind node `/capabilities`
+    /// `integrations[]` only: `not_installed` until a supervisor is attached.
+    pub(crate) nvi06: super::providers::ProviderStatus,
+    /// The DTS adapter's last report and session start, left by its supervisor and read only by node `/capabilities`
+    /// (SEAM-26 §3.12: reading status never calls the adapter or DTS).
+    pub(crate) nvi06_ctx: Arc<super::providers::IntegrationContext>,
     /// S4.22 S4: the host's R2 audit delivery, whose per-sink cursors `GET /v1/system/observability/config` reports;
     /// `None` until attached (no `r2` member is shown then).
     pub(crate) audit_export: Option<Arc<super::audit_export::AuditExportHost>>,
@@ -194,6 +221,12 @@ pub(crate) struct ClaimHost {
     /// The racks routes of a verified cluster session (S4.21): CP-020's management session and storage's SCC; `None`
     /// until attached, and those routes answer 503 `EXT_PROVIDER_UNAVAILABLE` after their authorization.
     pub(crate) racks_dispatch: Option<Arc<super::racks_dispatch::RacksDispatch>>,
+    /// S4.13 slice 1: storage's held accelerator capability answer behind `GET /v1/system/nodes/{node_id}/accelerators`
+    /// (the storage SCC); `None` until attached, and that route answers 503.
+    pub(crate) accelerators: Option<Arc<dyn super::accelerators::StorageCapability>>,
+    /// The storage role's SCC behind node `GET /v1/system/nodes/{node_id}/storage-discoveries` (S1.6 task 5): the
+    /// agent's one storage SCC handle; `None` until attached, and the route answers 503 `ERR_DEPENDENCY_UNAVAILABLE`.
+    pub(crate) storage_scc: Option<Arc<dyn super::cluster_session::StorageScc>>,
     /// The device attestation loop (WP-D3-17 L1), behind readiness's `device_attestation_*` reasons; `None` when
     /// `node.toml` has no `[identity]`.
     pub(crate) attester: Option<Arc<crate::attest::Attester>>,
@@ -338,10 +371,12 @@ impl ClaimHost {
                 packages: None,
                 footprint: None,
                 metrics: None,
+                ns_metrics: None,
                 observability: None,
                 desired,
                 alert_clock: super::alerts::AlertClock::default(),
                 ownership: None,
+                platform_baseline: None,
                 topology: None,
                 resource_policy: None,
                 inventory: None,
@@ -349,6 +384,8 @@ impl ClaimHost {
                 cp020: super::providers::ProviderStatus::not_installed(),
                 cp006: super::providers::ProviderStatus::not_installed(),
                 cp006_export: super::observability_store::ExportStatus::default(),
+                nvi06: super::providers::ProviderStatus::not_installed(),
+                nvi06_ctx: Arc::default(),
                 audit_export: None,
                 devmode: None,
                 console: None,
@@ -358,6 +395,8 @@ impl ClaimHost {
                 cluster_verifier: None,
                 cluster_dispatch: None,
                 racks_dispatch: None,
+                accelerators: None,
+                storage_scc: None,
                 attester: None,
                 service_decisions: None,
                 authn: None,
@@ -444,6 +483,15 @@ impl ClaimHost {
         self
     }
 
+    /// The host with the lb's namespace metric store (S4.22 task 2 slice 1b).
+    pub(crate) fn with_ns_metrics(
+        mut self,
+        ns_metrics: Option<Arc<super::ns_metrics::NamespaceMetricStore>>,
+    ) -> Self {
+        self.ns_metrics = ns_metrics;
+        self
+    }
+
     /// The host with its stored export-sink configuration (S4.22 S1).
     pub(crate) fn with_observability(
         mut self,
@@ -459,6 +507,15 @@ impl ClaimHost {
         ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
     ) -> Self {
         self.ownership = ownership;
+        self
+    }
+
+    /// The host with the admitted preset's platform baseline (SEAM-26 §3.10; S1.6 task 5), taken once at start.
+    pub(crate) fn with_platform_baseline(
+        mut self,
+        baseline: Option<nv_stx_mgmt_api::platform_baseline::AdmittedPresetBaseline>,
+    ) -> Self {
+        self.platform_baseline = baseline;
         self
     }
 
@@ -525,6 +582,17 @@ impl ClaimHost {
         status: super::observability_store::ExportStatus,
     ) -> Self {
         self.cp006_export = status;
+        self
+    }
+
+    /// The host reporting the DTS adapter's supervisor state and the report context its session fills (S4.28 slice 1).
+    pub(crate) fn with_nvi06(
+        mut self,
+        status: super::providers::ProviderStatus,
+        ctx: Arc<super::providers::IntegrationContext>,
+    ) -> Self {
+        self.nvi06 = status;
+        self.nvi06_ctx = ctx;
         self
     }
 
@@ -632,6 +700,24 @@ impl ClaimHost {
         dispatch: Option<Arc<super::racks_dispatch::RacksDispatch>>,
     ) -> Self {
         self.racks_dispatch = dispatch;
+        self
+    }
+
+    /// Storage's accelerator capability answer over the SCC (S4.13 slice 1).
+    pub(crate) fn with_accelerators(
+        mut self,
+        source: Option<Arc<dyn super::accelerators::StorageCapability>>,
+    ) -> Self {
+        self.accelerators = source;
+        self
+    }
+
+    /// The storage role's SCC behind node `/storage-discoveries` (S1.6 task 5).
+    pub(crate) fn with_storage_scc(
+        mut self,
+        scc: Option<Arc<dyn super::cluster_session::StorageScc>>,
+    ) -> Self {
+        self.storage_scc = scc;
         self
     }
 
@@ -906,7 +992,12 @@ impl ClaimHost {
 
     /// The display wall time of session-clock instant `mono_ms` (no trusted time, SEAM-06).
     pub(crate) fn wall(&self, mono_ms: u64) -> Result<Rfc3339Millis, ()> {
-        Rfc3339Millis::from_unix_millis(self.wall_origin_ms.saturating_add(mono_ms)).ok_or(())
+        Rfc3339Millis::from_unix_millis(self.wall_unix_ms(mono_ms)).ok_or(())
+    }
+
+    /// The display wall time of session-clock instant `mono_ms`, Unix milliseconds (no trusted time, SEAM-06).
+    pub(crate) fn wall_unix_ms(&self, mono_ms: u64) -> u64 {
+        self.wall_origin_ms.saturating_add(mono_ms)
     }
 
     /// Consumes the claim for `admin` (SEAM-17 §3.10.5) and issues the restricted session. The hash runs here, on the
@@ -1375,6 +1466,10 @@ pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
                     .map(|r| Done::Claimed(Box::new(r))),
                 Input::ClaimInfo => host.renew(&rq).map(Done::Renewed),
                 Input::DevelopmentStatus => development_status(&host).map(Done::View),
+                Input::Readiness => super::session::readiness_body(&host)
+                    .and_then(|b| serde_json::to_vec(&b).ok())
+                    .map(Done::View)
+                    .ok_or_else(|| Refusal::problem(err::ERR_INTERNAL)),
                 Input::RecoveryPolicyGet => host.recovery.get().map(Done::Policy),
                 Input::RecoveryPolicySet { if_match, body } => host
                     .recovery
@@ -1495,6 +1590,8 @@ enum Input {
     ClaimInfo,
     /// `GET /local/v1/development`.
     DevelopmentStatus,
+    /// `GET /local/v1/readiness`.
+    Readiness,
     /// `GET /local/v1/recovery/policy`.
     RecoveryPolicyGet,
     /// `POST /local/v1/recovery/policy`: its If-Match values and its body, unparsed (the handler checks If-Match first).
@@ -1582,6 +1679,25 @@ async fn read_request<S: AsyncRead + Unpin>(
             return Err(malformed());
         }
         return Ok(Input::DevelopmentStatus);
+    }
+    // the readiness probe the supervision profile names (SEAM-19 §3.7 `core.readiness`): a bodiless GET from uid 0
+    if target == READINESS_PATH {
+        // SEAM-17 OD-MGT-13: `/local/v1/*` is node-root only (group membership does not authenticate here), and the
+        // TLS `GET /v1/readiness` needs a session; a non-root peer is refused before anything else is checked
+        if uid != 0 {
+            return Err(Refusal::problem(mgt::MGT_LOCAL_ONLY_OPERATION));
+        }
+        if method != "GET" {
+            return Err(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+        }
+        if headers.has("transfer-encoding")
+            || headers.has("expect")
+            || !matches!(headers.all("content-length").as_slice(), [] | ["0"])
+            || buf.len() != head_end.saturating_add(4)
+        {
+            return Err(malformed());
+        }
+        return Ok(Input::Readiness);
     }
     // the recovery policy routes (SEAM-17 §3.10.4, §3.19: LocalOnly, node-root on this socket); logic in crate::recovery
     if target == nv_stx_mgmt_api::recovery::LOCAL_RECOVERY_POLICY_PATH {
@@ -1968,6 +2084,21 @@ pub(crate) fn problem_body_reconciled(
                         }
                         "drain" => {
                             "{\"mode\":\"not_required\"} or {\"mode\":\"required\",\"deadline_s\":1 or more}"
+                                .to_owned()
+                        }
+                        // S2.12: the external-evidence import (agent.admin.local); `params.item` names the item
+                        "items" => "1-16 evidence items".to_owned(),
+                        "items.original_source" => "\"os\" or \"ssh\"".to_owned(),
+                        "items.original_time" => {
+                            "YYYY-MM-DDTHH:MM:SS.sssZ, after 1970 and at most 5 s ahead of the card's clock"
+                                .to_owned()
+                        }
+                        "items.dev_session" => "a DevSessionId (ds_...)".to_owned(),
+                        "items.card" => "this node's NodeId (nd_...)".to_owned(),
+                        "items.action" => "\"inspect\" or \"restart\"".to_owned(),
+                        "items.command" => "1-256 bytes of printable ASCII".to_owned(),
+                        "items.body" => {
+                            "1-16384 bytes of text: no control character but tab, line feed and carriage return"
                                 .to_owned()
                         }
                         // WP-D3-22 task 3: a sink-document path's rule comes from its SEAM-18 owner crate

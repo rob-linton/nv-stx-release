@@ -5,8 +5,9 @@ use super::*;
 use crate::pipeline::ec::{EcRows, EcStripeRows};
 use nv_stx_format::crc32c::crc32c;
 use nv_stx_format::stripe::{
-    CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, StripeDescriptorV1,
-    StripeFragment, StripeMember, encode_stripe_descriptor,
+    CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, STRIPE_AUTH_TAG_LEN,
+    StripeAuthKey, StripeDescriptorV1, StripeFragment, StripeMember, encode_stripe_descriptor,
+    encode_stripe_descriptor_v2,
 };
 use nv_stx_metadata::authority::StripeDescriptorKey;
 use nv_stx_metadata::records::record_directory::{RecordDirectoryEntry, StripeDescriptorBody};
@@ -82,9 +83,26 @@ fn rows_k(
                     .collect(),
                 group_sha256: group(j),
             };
+            // S4.12b C2: a stripe of sealed data members publishes a tagged (v2) descriptor, a raw one an untagged (v1)
+            let sealed = d
+                .iter()
+                .any(|r| r.representation.encryption != crate::pipeline::put::RAW.encryption);
+            let descriptor = if sealed {
+                let key = StripeAuthKey {
+                    key_id: [0x4b; 16],
+                    key_version: 1,
+                };
+                encode_stripe_descriptor_v2(&desc, key, |_| {
+                    Ok::<_, ()>([0x7a; STRIPE_AUTH_TAG_LEN])
+                })
+                .unwrap()
+                .unwrap()
+            } else {
+                encode_stripe_descriptor(&desc).unwrap()
+            };
             EcStripeRows {
                 stripe_id,
-                descriptor: encode_stripe_descriptor(&desc).unwrap(),
+                descriptor,
                 parity,
             }
         })
@@ -165,25 +183,21 @@ fn s412b_a1_two_stripes_publish_their_descriptors_and_stamp_every_member() {
     assert_every_entry_has_its_owner(&md, &ctx, &c.put, &all);
 }
 
-/// DENY (SEAM-04 owner ruling 1(c)): a stripe of a body of several stripes whose group digest is the whole object's
-/// (the verdict's) or zero is refused `ERR_INTERNAL` before any transaction, and so is a stripe set that does not cover
+/// DENY (SEAM-04 owner ruling 1(c)): a raw stripe of a body of several stripes whose group digest is the whole
+/// object's (the verdict's) is refused `ERR_INTERNAL` before any transaction, and so is a stripe set that does not cover
 /// the records; nothing is written. PRESERVE: the same body with each stripe's own digest
-/// publishes (the ALLOW above).
+/// publishes (the ALLOW above); a zero group is R-F's (the test below).
 #[test]
 fn s412b_a1_deny_a_whole_object_or_zero_group_digest_publishes_nothing() {
     let ctx = context();
     let c = Case::new(0x12, 0x62, &[RS; 8]);
-    let whole = *c.verdict.digest();
+    let whole = *c.verdict.digest().expect("whole digest");
     let mut short = rows(&ctx, &c.receipts, own);
     short.stripes.pop();
     for (what, ec) in [
         (
             "whole-object digest",
             rows(&ctx, &c.receipts, |j| if j == 1 { whole } else { own(j) }),
-        ),
-        (
-            "zero digest",
-            rows(&ctx, &c.receipts, |j| if j == 0 { [0; 32] } else { own(j) }),
         ),
         ("a stripe missing", short),
     ] {
@@ -192,6 +206,50 @@ fn s412b_a1_deny_a_whole_object_or_zero_group_digest_publishes_nothing() {
         assert_eq!(e.code(), err::ERR_INTERNAL, "{what}");
         assert_eq!(counts(&md), (0, 0, 0, 0), "{what}: nothing written");
     }
+}
+
+/// R-F (operator q44, one SHA-256 per PUT byte; XO ruling of 17 November 2026, option (d)). ALLOW: a raw body of two
+/// stripes whose groups are zero (no group digest) publishes both descriptors verbatim in one commit; a descriptor
+/// written before the ruling, with each stripe's own SHA-256, still publishes (the A1 ALLOW above). DENY: a SEALED body
+/// of two stripes with a zero group is refused before any transaction (its ciphertext digest is what its tag binds),
+/// and nothing is written.
+#[test]
+fn rf_raw_stripes_publish_without_a_group_digest_and_sealed_ones_never_do() {
+    let ctx = context();
+    let c = Case::new(0x12, 0x62, &[RS; 8]);
+    let md = Mem::default();
+    let ec = rows(&ctx, &c.receipts, |_| [0; 32]);
+    publish_with(&md, &ctx, &c, &ec).unwrap();
+    assert_eq!(counts(&md).1, 1, "one commit");
+    for (j, s) in ec.stripes().iter().enumerate() {
+        let body = read::<StripeDescriptorBody>(
+            &md,
+            &ctx,
+            &StripeDescriptorKey {
+                stripe: s.stripe_id(),
+            },
+        )
+        .unwrap_or_else(|| panic!("stripe {j}'s descriptor row"));
+        assert_eq!(
+            body.record.as_bytes(),
+            s.descriptor(),
+            "stripe {j} verbatim"
+        );
+    }
+    let mut sealed = Case::new(0x12, 0x62, &[RS; 8]);
+    for r in &mut sealed.receipts {
+        r.representation.encryption = nv_stx_types::repr::ReprTag {
+            code: 0x0202,
+            version: 1,
+        };
+    }
+    let md = Mem::default();
+    let zero = rows(&ctx, &sealed.receipts, |j| {
+        if j == 1 { [0; 32] } else { own(j) }
+    });
+    let e = publish_with(&md, &ctx, &sealed, &zero).unwrap_err();
+    assert_eq!(e.code(), err::ERR_INTERNAL, "sealed: zero group");
+    assert_eq!(counts(&md), (0, 0, 0, 0), "sealed: nothing written");
 }
 
 /// S4.12b C1 (SEAM-04 owner's ruling on #2514): the group rule follows the stripe's own data members. ALLOW: a raw
@@ -216,7 +274,7 @@ fn s412b_c1_a_sealed_stripe_never_takes_the_plaintext_digest_and_a_raw_one_strip
     };
     let deny = Err(err::ERR_INTERNAL);
     let mut one = Case::new(0x12, 0x62, &[RS; 4]);
-    let whole = *one.verdict.digest();
+    let whole = *one.verdict.digest().expect("whole digest");
     assert_eq!(
         check(&one, &rows(&ctx, &one.receipts, |_| whole)),
         Ok(()),
@@ -249,7 +307,7 @@ fn s412b_c1_a_sealed_stripe_never_takes_the_plaintext_digest_and_a_raw_one_strip
     assert_eq!(check(&one, &parity), deny, "sealed parity");
     let mut two = Case::new(0x12, 0x62, &[RS; 8]);
     sealed(&mut two);
-    let whole = *two.verdict.digest();
+    let whole = *two.verdict.digest().expect("whole digest");
     assert_eq!(
         check(&two, &rows(&ctx, &two.receipts, own)),
         Ok(()),

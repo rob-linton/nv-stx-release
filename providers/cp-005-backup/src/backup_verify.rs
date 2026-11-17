@@ -111,8 +111,9 @@ fn reason(r: &ObjectRefused) -> &'static str {
     }
 }
 
-/// A problem document for `code`, or a bare 500 if the registry cannot render one (logged; never a success).
-fn refuse(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
+/// A problem document for `code`, or a bare 500 if the registry cannot render one (logged; never a success). Also the
+/// policy get's ([`crate::backup_policy_get`]).
+pub(crate) fn refuse(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
     dispatch::problem_response(code, id).unwrap_or_else(|| {
         tracing::error!(code = %code, "cp-005: a verify refusal rendered no problem document");
         DispatchResponse {
@@ -125,7 +126,7 @@ fn refuse(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
 }
 
 /// The `[tenant, namespace]` a chain names.
-fn scope_of(chain: &[ScopeRef]) -> Option<(TenantId, NamespaceId)> {
+pub(crate) fn scope_of(chain: &[ScopeRef]) -> Option<(TenantId, NamespaceId)> {
     let [t, n] = chain else { return None };
     if t.kind != ScopeKind::Tenant as i32 || n.kind != ScopeKind::Namespace as i32 {
         return None;
@@ -136,7 +137,7 @@ fn scope_of(chain: &[ScopeRef]) -> Option<(TenantId, NamespaceId)> {
 }
 
 /// The caller's home when the agent filled fields 3, 4 and 14 as a cluster dispatch (`None`: a host defect).
-fn home_of(request: &DispatchRequest) -> Option<PrincipalHome> {
+pub(crate) fn home_of(request: &DispatchRequest) -> Option<PrincipalHome> {
     let authority = request.authority.as_ref()?.to_domain()?;
     let principal = request.principal.as_ref()?.to_domain()?;
     (matches!(authority, AuthorityScope::Cluster(_))
@@ -146,8 +147,13 @@ fn home_of(request: &DispatchRequest) -> Option<PrincipalHome> {
 }
 
 /// An inner request of `operation` with `body`, carrying the open dispatch's request ID, chain, deadline and fields 4
-/// and 14 as they are (the agent compares them byte for byte); no field 3, no field 9 (the verify carries none).
-fn inner(request: &DispatchRequest, operation: &str, body: &serde_json::Value) -> DispatchRequest {
+/// and 14 as they are (the agent compares them byte for byte); no field 3, no field 9 (the verify and the policy get
+/// carry none).
+pub(crate) fn inner(
+    request: &DispatchRequest,
+    operation: &str,
+    body: &serde_json::Value,
+) -> DispatchRequest {
     DispatchRequest {
         request_id: request.request_id.clone(),
         operation: operation.to_owned(),

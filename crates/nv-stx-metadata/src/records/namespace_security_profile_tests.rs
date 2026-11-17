@@ -63,13 +63,26 @@ type Edit = fn(&mut EncryptionDefaultBody);
 fn edited(edit: Edit) -> NamespaceSecurityProfile {
     let mut e = selected_default([0x0C; 16]);
     edit(&mut e);
-    NamespaceSecurityProfile::new(2, Some(e))
+    NamespaceSecurityProfile::new(2, Some(e), MetadataValueProtection::None)
 }
+
+/// `b` as a profile written before field 16 (S4.15 MV-b): the protection absent.
+fn legacy(mut b: NamespaceSecurityProfile) -> NamespaceSecurityProfile {
+    b.metadata_value_protection = None;
+    b
+}
+
+const NONE: MetadataValueProtection = MetadataValueProtection::None;
 
 #[test]
 fn golden_selected_decodes_to_the_built_value_and_re_encodes_byte_for_byte() {
+    // a pre-field body (S4.15 MV-b): decoded and re-encoded, its bytes are unchanged and it reads as none
     let bytes = fixture("selected-v2.hex");
-    let built = NamespaceSecurityProfile::new(2, Some(selected_default([0x0C; 16])));
+    let built = legacy(NamespaceSecurityProfile::new(
+        2,
+        Some(selected_default([0x0C; 16])),
+        NONE,
+    ));
     let got: NamespaceSecurityProfile = decode_body(&bytes).unwrap();
     assert_eq!(got, built);
     assert_eq!(encode_body(&built).unwrap(), bytes);
@@ -84,18 +97,67 @@ fn golden_selected_decodes_to_the_built_value_and_re_encodes_byte_for_byte() {
 }
 
 #[test]
-fn golden_none_v1_is_the_namespace_creation_body() {
+fn golden_none_v1_is_the_pre_field_namespace_creation_body() {
+    // S4.15 MV-b: the creation body written before field 16 keeps its canonical bytes and reads as protection none
     let bytes = fixture("none-v1.hex");
-    let initial = NamespaceSecurityProfile::initial_none();
+    let initial = legacy(NamespaceSecurityProfile::initial_none());
     assert_eq!(encode_body(&initial).unwrap(), bytes);
     let got: NamespaceSecurityProfile = decode_body(&bytes).unwrap();
+    assert_eq!(got, initial);
+    assert_eq!(got.metadata_value_protection, None);
+    assert_eq!(got.value_protection_selection().unwrap(), NONE);
     let none = (EncryptionDefault::None, None);
     assert_eq!(got.encryption_default().unwrap(), none);
 }
 
+/// S4.15 MV-b: the namespace-creation body now carries the protection explicitly (0x01 none, 0x02 sealed); each
+/// golden decodes to the built value, re-encodes byte for byte, and differs from the pre-field body only by field 16.
+#[test]
+fn golden_protection_none_and_sealed_round_trip() {
+    let pre = fixture("none-v1.hex");
+    for (name, p, code) in [
+        ("mvp-none-v1.hex", NONE, 0x01u8),
+        ("mvp-sealed-v1.hex", MetadataValueProtection::Sealed, 0x02),
+    ] {
+        let bytes = fixture(name);
+        let built = NamespaceSecurityProfile::initial(p);
+        assert_eq!(encode_body(&built).unwrap(), bytes, "{name}");
+        let got: NamespaceSecurityProfile = decode_body(&bytes).unwrap();
+        assert_eq!(got, built, "{name}");
+        assert_eq!(got.value_protection_selection().unwrap(), p, "{name}");
+        // field 16, varint: tag bytes 0x80 0x01, then the code
+        let mut want = pre.clone();
+        want.extend_from_slice(&[0x80, 0x01, code]);
+        assert_eq!(bytes, want, "{name}");
+    }
+    assert_eq!(
+        NamespaceSecurityProfile::initial_none(),
+        NamespaceSecurityProfile::initial(NONE)
+    );
+}
+
+/// S4.15 MV-b, DENY: a present protection of 0 or an unknown code is refused at decode (`MD_VALUE_MALFORMED`), never
+/// read as none, on the golden bytes and on the writer's path.
+#[test]
+fn deny_protection_zero_or_unknown_is_refused() {
+    for name in ["mvp-zero-v1.hex", "mvp-unknown-v1.hex"] {
+        let r: Result<NamespaceSecurityProfile, _> = decode_body(&fixture(name));
+        assert!(
+            matches!(r, Err(MdCodecError::ValueMalformed(_))),
+            "{name}: {r:?}"
+        );
+    }
+    for code in [0u32, 3, 0xFF, 0x101, u32::MAX] {
+        let mut b = NamespaceSecurityProfile::initial_none();
+        b.metadata_value_protection = Some(code);
+        assert!(refused(&b), "{code:#x}");
+        assert!(b.value_protection_selection().is_err(), "{code:#x}");
+    }
+}
+
 #[test]
 fn an_absent_encryption_message_is_explicit_none() {
-    let b = NamespaceSecurityProfile::new(3, None);
+    let b = NamespaceSecurityProfile::new(3, None, NONE);
     let none = (EncryptionDefault::None, None);
     assert_eq!(b.encryption_default().unwrap(), none);
     let round: NamespaceSecurityProfile = decode_body(&encode_body(&b).unwrap()).unwrap();
@@ -152,15 +214,16 @@ fn deny_a_none_default_with_selection_fields_is_refused() {
         security_domain_id: vec![0x0C; 16],
         ..EncryptionDefaultBody::default()
     };
-    assert!(refused(&NamespaceSecurityProfile::new(2, Some(half))));
+    assert!(refused(&NamespaceSecurityProfile::new(2, Some(half), NONE)));
 }
 
 #[test]
 fn deny_version_zero_or_no_defaults_is_refused() {
-    assert!(refused(&NamespaceSecurityProfile::new(0, None)));
+    assert!(refused(&NamespaceSecurityProfile::new(0, None, NONE)));
     let no_defaults = NamespaceSecurityProfile {
         profile_version: 1,
         defaults: None,
+        metadata_value_protection: Some(1),
     };
     assert!(refused(&no_defaults));
 }

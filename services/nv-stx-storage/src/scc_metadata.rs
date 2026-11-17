@@ -1,7 +1,8 @@
 //! Storage's end of its supervisor channel (SEAM-17 §3.21.1; SEAM-19 §3.7; SEAM-12 `svc.supervisor` 0x0005) for the
 //! linked CP-019 metadata handler: `Hello` → `HelloAck` offering `mgmt-handler.v1:metadata`, then `ProductDispatch`
 //! (role `metadata`) → `ProductDispatchResult` (§3.2.1; KMS slice 2e (ii-a1), nv-stx5's placement of 13 November 2026).
-//! The other SCC messages (`Readiness`, `Drain`, ...) are not served here yet.
+//! It also answers `StorageDiscoveryQuery` with one `StorageDiscoveryReport` from a read-only discovery pass (S1.6
+//! task 5, `crate::scc_discovery`). The other SCC messages (`Readiness`, `Drain`, ...) are not served here yet.
 //!
 //! - **Socket**: `/run/nv-stx/supervisor/storage/supervisor.sock`, `AF_UNIX` `SOCK_SEQPACKET`, bound through the SEAM-12
 //!   `Binder` (registry row 0x0005, role `storage`) with group `nvstx-agent`; the release's `tmpfiles.d` creates
@@ -30,7 +31,11 @@
 //!   is logged with the origin (code, provider, digest) and the operation, never the body.
 //! - **HelloAck**: role `Storage`, this pid, the launch's `NVSTX_INSTANCE_TOKEN` (read once at start, never logged), the
 //!   interim loaded-artifact digest (SHA-256 of this executable, as nv-stx-kms does until the SEAM-19 manifest digest
-//!   reaches the process), this release's version, `mgmt-handler.v1:metadata` and `mgmt-handler.v1:authorization`.
+//!   reaches the process), this release's version, `mgmt-handler.v1:metadata`, `mgmt-handler.v1:authorization` and
+//!   `capability-report.v1`.
+//! - **CapabilityQuery** (S4.13 slice 1; R32/R32a): answered with exactly one `CapabilityReport` from the answer decided
+//!   once at start (`crate::capability`): the held report, or the explicit absent answer; with no definite answer held
+//!   the session is closed unanswered. Discovery never runs per query.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -46,7 +51,7 @@ use nv_stx_mgmt_api::dispatch::{self, DispatchRefusal, DispatchRequest, Dispatch
 use nv_stx_mgmt_api::scc::{
     self, ARTIFACT_DIGEST_LEN, Assembled, DispatchAssembler, HOST_METHOD_METADATA_DISPATCH,
     HandlerRole, HelloAck, MAX_PACKET_BYTES, Origin, PartRefusal, Refused, Role,
-    SCC_PROTOCOL_MAJOR, SCC_PROTOCOL_MINOR, ScBody, split_dispatch_result,
+    SCC_PROTOCOL_MAJOR, SCC_PROTOCOL_MINOR, ScBody, StorageDiscoveryReport, split_dispatch_result,
 };
 use nv_stx_net::bind::{BindPlan, UnixSeqpacketConn, UnixSeqpacketListener, bind_unix_seqpacket};
 use nv_stx_net::proc_ids::{self, ProcessIds};
@@ -137,6 +142,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             limits::OP_TENANT_USAGE_GET,
         ),
+        // S5.8 slice 1 part E: one ingress group's read (nv-stx5's SEAM-03 ruling of 15 November 2026, item 3; the
+        // kernel mints its grant for CP-023 only)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            ingress_groups::OP_INGRESS_GROUP_GET,
+        ),
     ];
     const HOST: &[&str] = &[];
     match origin {
@@ -157,6 +169,9 @@ pub(crate) trait MetadataHandler: Send + Sync {
 pub(crate) struct SccLaunch {
     token: InstanceToken,
     digest: [u8; ARTIFACT_DIGEST_LEN],
+    /// S4.13 slice 1: the accelerator capability answer decided once at start (`crate::capability`); a launch built
+    /// without one holds no definite answer, so a `CapabilityQuery` closes the session (never an absent answer).
+    capability: Arc<crate::capability::Held>,
 }
 
 impl std::fmt::Debug for SccLaunch {
@@ -172,7 +187,17 @@ impl nv_stx_telemetry::scope::NeverEmit for SccLaunch {}
 impl SccLaunch {
     /// The launch from its token and loaded-artifact digest.
     pub(crate) fn new(token: InstanceToken, digest: [u8; ARTIFACT_DIGEST_LEN]) -> Self {
-        Self { token, digest }
+        Self {
+            token,
+            digest,
+            capability: Arc::new(crate::capability::Held::Unavailable),
+        }
+    }
+
+    /// The launch answering `CapabilityQuery` from `held`, the answer decided at start (S4.13 slice 1).
+    pub(crate) fn with_capability(mut self, held: Arc<crate::capability::Held>) -> Self {
+        self.capability = held;
+        self
     }
 
     /// This process's launch: the token from `NVSTX_INSTANCE_TOKEN` and the interim digest of this executable.
@@ -220,15 +245,17 @@ impl SccLaunch {
     }
 }
 
-/// What this build offers in `HelloAck.capabilities`: `mgmt-handler.v1:metadata`, and `dev.faults.v1` only in a
-/// `dev-failpoints` build (the SEAM-17/19 owner's ruling of 13 November 2026, condition 2: a build without it never
-/// offers the capability).
+/// What this build offers in `HelloAck.capabilities`: `mgmt-handler.v1:metadata` and `:authorization`,
+/// `capability-report.v1` in every build (S4.13 slice 1: a generic build answers the explicit absent report), and
+/// `dev.faults.v1` only in a `dev-failpoints` build (the SEAM-17/19 owner's ruling of 13 November 2026, condition 2: a
+/// build without it never offers the capability).
 fn capabilities() -> Vec<String> {
     #[cfg(feature = "dev-failpoints")]
     {
         vec![
             HandlerRole::Metadata.capability(),
             HandlerRole::Authorization.capability(),
+            scc::CAP_CAPABILITY_REPORT_V1.to_owned(),
             scc::CAP_DEV_FAULTS_V1.to_owned(),
         ]
     }
@@ -237,6 +264,7 @@ fn capabilities() -> Vec<String> {
         vec![
             HandlerRole::Metadata.capability(),
             HandlerRole::Authorization.capability(),
+            scc::CAP_CAPABILITY_REPORT_V1.to_owned(),
         ]
     }
 }
@@ -259,6 +287,8 @@ pub(crate) struct Session<'a, H: MetadataHandler + ?Sized> {
     /// S2.13 PR-3: the SCC-armed failpoint registry (the process's; a test may hand its own).
     #[cfg(feature = "dev-failpoints")]
     faults: Arc<crate::exec::failpoint::DevFaults>,
+    /// (S1.6 task 5) The read-only discovery behind `StorageDiscoveryQuery`; `None` answers an error report.
+    discover: Option<&'a dyn crate::pools::Discover>,
 }
 
 impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
@@ -270,6 +300,7 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             parts: DispatchAssembler::new(dispatch::MAX_REQUEST_ENCODED_BYTES),
             #[cfg(feature = "dev-failpoints")]
             faults: crate::exec::failpoint::DevFaults::process(),
+            discover: None,
         }
     }
 
@@ -278,6 +309,51 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
     pub(crate) fn with_faults(mut self, faults: Arc<crate::exec::failpoint::DevFaults>) -> Self {
         self.faults = faults;
         self
+    }
+
+    /// The session answering `StorageDiscoveryQuery` from `discover` (S1.6 task 5).
+    pub(crate) fn with_discovery(
+        mut self,
+        discover: Option<&'a dyn crate::pools::Discover>,
+    ) -> Self {
+        self.discover = discover;
+        self
+    }
+
+    /// One `StorageDiscoveryQuery` (S1.6 task 5; SEAM-17 §3.21.1): a `request_id` of 0 closes the session; otherwise one
+    /// read-only discovery pass answered by one report (`crate::scc_discovery`). It runs on this connection's thread,
+    /// as a dispatch does: the agent serves one exchange at a time on its session and bounds its own wait.
+    fn discovery(&self, request_id: u64) -> Next {
+        if request_id == 0 {
+            return Next::Close("a StorageDiscoveryQuery without a request_id");
+        }
+        let report = match self.discover {
+            Some(d) => crate::scc_discovery::report(
+                request_id,
+                d.discover(),
+                crate::product_start::synced_ms(),
+            ),
+            None => {
+                tracing::warn!(
+                    "storage discovery query: no discovery source; answered an error report"
+                );
+                StorageDiscoveryReport {
+                    request_id,
+                    error: err::ERR_UNSUPPORTED
+                        .name()
+                        .unwrap_or("ERR_INTERNAL")
+                        .to_owned(),
+                    ..StorageDiscoveryReport::default()
+                }
+            }
+        };
+        tracing::info!(
+            entries = report.discoveries.len(),
+            truncated = report.truncated,
+            error = %report.error,
+            "storage discovery query answered"
+        );
+        Next::Answer(vec![ScBody::StorageDiscoveryReport(report)])
     }
 
     /// Takes one received packet.
@@ -352,6 +428,18 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             (true, ScBody::FaultDisarm(d)) => Next::Answer(vec![ScBody::FaultResult(
                 self.faults.disarm(&d, std::time::Instant::now()),
             )]),
+            // S4.13 slice 1 (R32a rule 1): answered from what is held, never a fresh discovery; no definite answer held
+            // (a configured source failed) sends nothing and closes, so the agent answers 503, never absent (rule 2)
+            (true, ScBody::CapabilityQuery(_)) => match self.launch.capability.answer() {
+                Some(r) => Next::Answer(vec![ScBody::CapabilityReport(r)]),
+                None => {
+                    tracing::warn!(
+                        "SCC CapabilityQuery: no capability report held (discovery unavailable); session closed unanswered"
+                    );
+                    Next::Close("no capability report held")
+                }
+            },
+            (true, ScBody::StorageDiscoveryQuery(q)) => self.discovery(q.request_id),
             (true, _) => Next::Close("a message the role does not accept"),
         }
     }
@@ -381,6 +469,22 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
         let request = match dispatch::decode_request(&a.encoded) {
             Ok(r) => r,
             Err(e) => {
+                // SEAM-17 INV-MGT-42: (nv-stx3's ruling) a Param bound breached at this inner hop is an agent defect:
+                // the field and the bound's name, never a value, and the malformed answer (no 422 here)
+                if matches!(e, DispatchRefusal::PathParams)
+                    && let Ok(raw) =
+                        <DispatchRequest as prost::Message>::decode(a.encoded.as_slice())
+                    && let Err(b) = dispatch::params_breach(&raw.path_params, &raw.query)
+                {
+                    tracing::warn!(
+                        field = b.field.path(),
+                        bound = b.bound,
+                        origin_code = code,
+                        provider,
+                        "dispatch Param bounds breached (an agent defect); refused as malformed"
+                    );
+                    return self.refuse(&a.request_id, err::ERR_MALFORMED_MESSAGE);
+                }
                 tracing::warn!(refusal = %e, origin_code = code, provider, "SCC dispatch body refused");
                 let c = match e {
                     DispatchRefusal::Oversize { .. } | DispatchRefusal::BodyTooLarge => {
@@ -538,6 +642,7 @@ pub(crate) fn bind(
 fn serve_agent<H: MetadataHandler + ?Sized>(
     ep: &Endpoint,
     handler: &H,
+    discover: Option<&dyn crate::pools::Discover>,
     conn: &UnixSeqpacketConn,
     peer_uid: u32,
 ) -> Result<u32, String> {
@@ -545,7 +650,7 @@ fn serve_agent<H: MetadataHandler + ?Sized>(
         tracing::warn!(peer_uid, refusal = %why, "supervisor socket peer refused");
         return Err(format!("peer refused: {why}"));
     }
-    let mut session = Session::new(&ep.launch, handler);
+    let mut session = Session::new(&ep.launch, handler).with_discovery(discover);
     let mut buf = vec![0u8; MAX_PACKET_BYTES];
     let mut packets = 0u32;
     loop {
@@ -569,7 +674,11 @@ fn serve_agent<H: MetadataHandler + ?Sized>(
 }
 
 /// Accepts agent connections for ever, one thread each, at most [`MAX_AGENT_CONNECTIONS`] at once.
-pub(crate) fn accept_loop<H: MetadataHandler + 'static>(ep: &Arc<Endpoint>, handler: &Arc<H>) {
+pub(crate) fn accept_loop<H: MetadataHandler + 'static>(
+    ep: &Arc<Endpoint>,
+    handler: &Arc<H>,
+    discover: Option<&Arc<dyn crate::pools::Discover>>,
+) {
     loop {
         let (conn, cred) = match ep.listener.accept() {
             Ok(c) => c,
@@ -585,11 +694,11 @@ pub(crate) fn accept_loop<H: MetadataHandler + 'static>(ep: &Arc<Endpoint>, hand
             tracing::warn!(peer_uid, "supervisor socket busy: connection closed unread");
             continue;
         }
-        let (ep2, h) = (Arc::clone(ep), Arc::clone(handler));
+        let (ep2, h, d) = (Arc::clone(ep), Arc::clone(handler), discover.cloned());
         let spawned = std::thread::Builder::new()
             .name("storage-scc".to_owned())
             .spawn(move || {
-                match serve_agent(&ep2, &*h, &conn, peer_uid) {
+                match serve_agent(&ep2, &*h, d.as_deref(), &conn, peer_uid) {
                     Ok(packets) => tracing::debug!(packets, "supervisor connection ended"),
                     Err(e) => tracing::warn!(error = %e, "supervisor connection closed"),
                 }
@@ -1280,6 +1389,8 @@ impl ProductHandler {
                 &md_scope,
                 if_match,
                 body,
+                // S4.15 MV-b: the forwarded update carries no protection selection; the stored one is kept
+                nv_stx_cp_019_tikv_metadata::namespace_profile::ProtectionRequest::Keep,
                 &idem,
                 move |from, to| event.draft(from, to),
             ),
@@ -1394,6 +1505,16 @@ impl crate::scc_issue::IssueDeps for ProductHandler {
     }
 }
 
+// (S4.21) the one ID a session revoke mints: its commit's self-mark, from the OS entropy source
+impl crate::scc_issue::RevokeDeps for ProductHandler {
+    fn mint_revoke_commit(&self) -> Option<nv_stx_types::id::CommitId> {
+        use crate::exec::entropy::OsEntropy;
+        use nv_stx_kernel::ids::{self, Storage};
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        ids::mint::<Storage, nv_stx_types::id::CommitKind>(&mut OsEntropy::new()).ok()
+    }
+}
+
 // (S1.18 wiring) the realm confirm's one input beyond the verifier's: the product start's verified statement
 impl crate::scc_issue::RealmConfirmDeps for ProductHandler {
     fn statement_digest(&self) -> Option<[u8; 32]> {
@@ -1439,6 +1560,10 @@ impl MetadataHandler for ProductHandler {
             limits::OP_NAMESPACE_LIMITS_UPDATE => self.limits_update(&id, request),
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
             limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
+            // S5.8 slice 1 part E: admitted for CP-023 only (`allowed`, then the kernel's mint)
+            ingress_groups::OP_INGRESS_GROUP_GET => {
+                ingress_groups::answer(self, origin, &id, request, nv_stx_kernel_clock::read())
+            }
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_SESSION_RESOLVE => {
                 crate::scc_session::answer(self, origin, &id, request)
@@ -1449,6 +1574,10 @@ impl MetadataHandler for ProductHandler {
             }
             crate::scc_session::OP_SESSION_ISSUE => {
                 crate::scc_issue::answer_issue(self, origin, &id, request)
+            }
+            // (S4.21) the cluster logout's revoke, admitted the same way
+            crate::scc_session::OP_SESSION_REVOKE => {
+                crate::scc_issue::answer_revoke(self, origin, &id, request)
             }
             // (S1.18 wiring) the agent's start-time realm confirm, admitted the same way
             crate::scc_session::OP_REALM_CONFIRM => {
@@ -1476,7 +1605,7 @@ impl MetadataHandler for ProductHandler {
 /// socket the `Binder` refuses serves no SCC; the start continues and the agent's dispatch finds no role session.
 #[allow(
     clippy::too_many_arguments,
-    reason = "a backup destination switch (S4.18 B4) and the bootstrap statement digest (S1.18) are both start-time inputs of the one handler"
+    reason = "a backup destination switch (S4.18 B4), the bootstrap statement digest (S1.18) and the capability answer (S4.13) are all start-time inputs of the one channel"
 )]
 pub(crate) fn start(
     authority: &crate::meta_serve::SharedAuthority,
@@ -1487,6 +1616,7 @@ pub(crate) fn start(
     time: crate::time_sampler::TimeHandle,
     backup_development: bool,
     statement_digest: Option<[u8; 32]>,
+    capability: Arc<crate::capability::Held>,
     configure: impl FnOnce(ProductHandler) -> ProductHandler,
 ) {
     if boot_epoch.is_none() {
@@ -1494,25 +1624,37 @@ pub(crate) fn start(
             "SCC profile update: no audit boot epoch (the S1 spool did not open); every update will be refused"
         );
     }
-    spawn(configure(
-        ProductHandler::new(
-            authority.clone(),
-            catalog.clone(),
-            Arc::clone(own),
-            local,
-            tokio::runtime::Handle::current(),
-            boot_epoch,
-            time,
-        )
-        .with_backup_development(backup_development)
-        .with_statement_digest(statement_digest),
-    ));
+    // S1.6 task 5: the storage discovery query reads the host under the signed catalog's cluster, as the pool opening
+    // does (zero without a catalog: IDs are never zero, so no descriptor reads as ours)
+    let cluster = catalog.cluster().map_or([0; 16], |c| *c.as_bytes());
+    spawn(
+        configure(
+            ProductHandler::new(
+                authority.clone(),
+                catalog.clone(),
+                Arc::clone(own),
+                local,
+                tokio::runtime::Handle::current(),
+                boot_epoch,
+                time,
+            )
+            .with_backup_development(backup_development)
+            .with_statement_digest(statement_digest),
+        ),
+        capability,
+        Arc::new(crate::pools::HostDiscovery::host(cluster)),
+    );
 }
 
-/// [`start`]'s body over an already built handler.
-fn spawn(handler: ProductHandler) {
+/// [`start`]'s body over an already built handler, the capability answer decided at start and the discovery behind
+/// the storage discovery query.
+fn spawn(
+    handler: ProductHandler,
+    capability: Arc<crate::capability::Held>,
+    discover: Arc<dyn crate::pools::Discover>,
+) {
     let launch = match SccLaunch::from_process() {
-        Ok(l) => l,
+        Ok(l) => l.with_capability(capability),
         Err(e) => {
             tracing::warn!(reason = %e, "storage supervisor channel not served: no launch identity");
             return;
@@ -1539,7 +1681,7 @@ fn spawn(handler: ProductHandler) {
     let handler = Arc::new(handler);
     let spawned = std::thread::Builder::new()
         .name("storage-scc-accept".to_owned())
-        .spawn(move || accept_loop(&ep, &handler));
+        .spawn(move || accept_loop(&ep, &handler, Some(&discover)));
     if let Err(e) = spawned {
         tracing::error!(error = %e, "storage supervisor channel: the accept thread did not start");
     }
@@ -1553,6 +1695,11 @@ pub(crate) mod repository_get;
 mod role_binding;
 // WP-D3-19 task 2: the tenant and namespace limits operations
 mod limits;
+// S5.8 slice 1 part E: the ingress-group read
+mod ingress_groups;
 
 #[cfg(test)]
 mod tests;
+// S4.13 slice 1: the CapabilityQuery answers
+#[cfg(test)]
+mod capability_tests;

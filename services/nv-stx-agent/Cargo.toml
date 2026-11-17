@@ -24,7 +24,8 @@ generic = []
 # `cfg(test)`), `xtask dist` refuses it in every artifact graph (`[mint.dev-only]` key and `forbidden_feature`), and
 # `src/main.rs` refuses it in a release build (`compile_error!` without debug_assertions). Without it both flags are a
 # usage error (exit 64). WP-D0-05 PR-1 adds `--state-root <dir>` (the node identity's directory instead of
-# /var/lib/nv-stx/agent) under the same seals.
+# /var/lib/nv-stx/agent) under the same seals, and B2 adds `--bed-storage-token-file <path>` (the bed launcher's 0600
+# storage instance-token file, held on the storage SCC handle; refused when the storage account is installed).
 bed-probe-root = []
 # Per SEAM-17 §3.18.6 (OD-MGT-21 (a); WP-D1-11): DEVELOPMENT-ONLY. Compiles the card's armed-failpoint registry, so
 # `dev.faults.arm` arms a fault (in memory) instead of answering `unsupported_feature`. Off by default, in neither
@@ -115,6 +116,10 @@ nv-stx-cp-020-rack-telemetry = { workspace = true }
 # S4.22 S2b-2: the supervisor's export test drives CP-006's own session loop and exporter round as the provider and
 # the independent decoder of the agent's snapshot. A dev edge only, like CP-023's and CP-020's
 nv-stx-cp-006-telemetry-export = { workspace = true }
+# S4.28 slice 1: the supervisor's DTS-adapter test plays the adapter with the provider SDK's serve loop and requester
+# only; the agent never links the adapter crate (layers.toml INV-WS-09 `nv-stx-nvi-*`). An L2 SDK already in the
+# agent's dev graph through the provider dev edges; no crate enters the lock file
+nv-stx-provider-sdk = { workspace = true }
 # WP-D3-07 slice 4b: the login broker's tests drive the reference AuthenticationProvider's own serve loop
 # (`provider::serve_listener`) on the bed socket. A dev edge only, as CP-023's and CP-020's above
 nv-stx-authn-reference = { workspace = true }

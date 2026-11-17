@@ -11,6 +11,8 @@
 //! calls one metadata gate on its worker under the local-development sandbox plan (WP-D1-07 slice 1, `dev.rs`; local
 //! development, never isolation evidence). `dev --callback config.options` asks the worker's `#[callback]` for one page
 //! of choices the same way, and `dev --callback config.validate` for its verdict on a candidate (WP-D2-02 task 3).
+//! `core recover --inspect|--restart` inspects (read-only) or restarts a development card's core over SSH, inside
+//! the session's `ssh_recovery` scope with the host key pinned (S2.12, WP-D1-12 tasks 1-4, `recover.rs`).
 //! A non-run failure exits with its SEAM-20 §3.26 code through `failure.rs` (task 8); `test` exits with a run outcome.
 #![forbid(unsafe_code)]
 
@@ -20,6 +22,7 @@ mod core_cmd;
 mod dev;
 mod failure;
 mod pack;
+mod recover;
 mod run;
 mod scaffold;
 
@@ -60,7 +63,9 @@ nv-stx-plugin core bootstrap --package <core.nvx> [--deb <file>] --trust-policy 
 --account <login> --known-hosts <file> --session <ds_…> [--profile <p> | --endpoint <url> --pin <sha256:…> \
 --token-file <f>] [--nv-stxctl <exe>] [--ssh <exe>] [--ssh-keygen <exe>]\n       \
 nv-stx-plugin core update --package <core.nvx> --target <nd_…> [--wait <seconds>] [console flags] \
-[--nv-stxctl <exe>]";
+[--nv-stxctl <exe>]\n       \
+nv-stx-plugin core recover --session <ds_…> --card <nd_…> (--inspect | --restart) --ssh-host <host[:port]> \
+--ssh-key-file <0600 path> [--profile <nv-stxctl profile>] [--nv-stxctl <path>] [--json]";
 
 /// Parsed `pack` arguments.
 #[derive(Debug, PartialEq, Eq)]
@@ -550,10 +555,41 @@ fn main() -> ExitCode {
                 Err(f) => fail("dev", f),
             }
         }
+        // S2.12 (WP-D1-12 tasks 1-4): SSH/OS inspection or restart inside the session's ssh_recovery scope
+        Some((verb, rest)) if verb == "core" && rest.first().is_some_and(|w| w == "recover") => {
+            // the workstation clock only pre-checks the session's expiry; the console decides liveness itself when
+            // the inspection is recorded, so this is not SEAM-06 trusted time
+            #[allow(clippy::disallowed_methods)]
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            match recover::parse_recover(rest.get(1..).unwrap_or_default())
+                .map_err(Failure::usage)
+                .and_then(|mut a| {
+                    a.nv_stxctl = a.nv_stxctl.or_else(|| std::env::var("NV_STX_CTL").ok());
+                    recover::run_recover(&a, &mut recover::System, now_ms)
+                }) {
+                Ok(out) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&out.report).unwrap_or_default()
+                    );
+                    match out.failure {
+                        None => ExitCode::SUCCESS,
+                        Some(f) => {
+                            eprintln!("nv-stx-plugin core recover: {f}");
+                            ExitCode::from(f.exit())
+                        }
+                    }
+                }
+                Err(f) => fail("core recover", f),
+            }
+        }
         _ => fail(
             "",
             Failure::usage(
-                "the verbs are `new`, `pack`, `test` and `dev --invoke`/`dev --callback`/`dev --serve`",
+                "the verbs are `new`, `pack`, `test`, `dev --invoke`/`dev --callback`/`dev --serve` and \
+                 `core recover --inspect|--restart`",
             ),
         ),
     }

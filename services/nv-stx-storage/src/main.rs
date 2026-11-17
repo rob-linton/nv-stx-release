@@ -28,8 +28,9 @@ mod product_start;
     )
 )]
 mod stamp;
-// S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host
-#[cfg(feature = "bed-config-source")]
+// S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host of
+// every build that links CP-019 (default and generic: the product META host; the bed's META host)
+#[cfg(feature = "provider-cp-019")]
 mod broker;
 // S1.23 P6 slice 2: the signed metadata catalog and its floor file; the product start loads it once (P7b, step 5 of
 // `product_start`) for the pools' rows and P5b's product META host
@@ -51,6 +52,9 @@ mod product_rings;
 // started beside the product exec server
 #[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
 mod scc_metadata;
+// S4.13 slice 1 (WP-D3-13 T1): the accelerator capability report decided once at start and answered on that channel
+#[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
+mod capability;
 // S1.18 verifier step 4: the Authorization role's `internal.auz.session_resolve` on that channel
 #[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
 mod scc_session;
@@ -58,12 +62,18 @@ mod scc_session;
 // `internal.auz.realm_confirm` on that channel
 #[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
 mod scc_issue;
+// S1.6 task 5: the storage discovery query on that channel (node /storage-discoveries), one read-only discovery pass
+#[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
+mod scc_discovery;
 // P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
 #[cfg(feature = "first-tenant")]
 mod first_tenant;
 // Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
 #[cfg(feature = "bed-config-source")]
 mod meta_host;
+// S4.20 slice 1: storage's half of C2 AppendMeterCheckpoint (kernel-minted IDs), wired by the bed's META host only
+#[cfg(feature = "bed-config-source")]
+mod meter_log;
 // S1.23 P3b: the C2 META host's serving rules (CP-019's adapter on the process runtime, behind `acceptor::MetaServe`),
 // shared by the bed's host and the product's
 #[cfg(feature = "provider-cp-019")]
@@ -103,7 +113,10 @@ mod kms;
 // WP-M0-20 task 4c slice 2b: CP-011 seal and open of an encrypted bucket's records (off by default)
 #[cfg(feature = "provider-cp-011")]
 mod cp011;
+// S4.12b C2b-2: the manifest-auth stripe-descriptor authenticator over the data-KMS working-key lease
 mod serve;
+#[cfg(feature = "provider-cp-011")]
+mod stripe_auth;
 // TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler and the STATUS `time=` cell; since XO ruling TT-A1 in every
 // build with a data path (the bed's metadata source and the product start alike)
 #[cfg(feature = "data-path")]
@@ -213,8 +226,22 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
                 rpc = %cfg.rpc_socket().display(),
                 payload = %cfg.payload_socket().display(),
                 subtrees = ?cfg.pool_subtrees().collect::<Vec<_>>(),
+                versioning = cfg.versioning,
                 "configuration valid"
             );
+            // S4.6 (Rob, q140): `[metadata] versioning`, set before the first request is served
+            #[cfg(feature = "data-path")]
+            exec::versioning::set_enabled(cfg.versioning);
+            // S4.6 (XO, 15 Nov 2026, F5 MINOR): an off node is named in the log, so a cluster whose nodes disagree shows
+            // there (set it the same on every node)
+            if !cfg.versioning {
+                tracing::warn!(
+                    key = config::VERSIONING_KEY,
+                    value = "off",
+                    "versioning is off on this node: no version-lifecycle provider is bound, DELETE takes no versioning \
+                     fence and PutBucketVersioning answers 501; set the same value on every node of the cluster"
+                );
+            }
             #[cfg(feature = "bed-file-identity")]
             tracing::info!(identity = ?cfg.identity, "bed file identity (paths only)");
             // Quiet placement (SEAM-19 §3.10, default off): storage's load is its session threads holding a request
@@ -628,9 +655,9 @@ mod bed_config_source_feature_is_bed_only {
 
     /// S6.20 E3 (SEAM-05 owner condition (a)): the `io.w7.after_ack` failpoint's feature never reaches a release set.
     /// DENY: neither `default` nor `generic` reaches `dev-failpoints`, and no other entry names it. PRESERVE pair: the
-    /// feature is declared (so the closure check can see it) and names exactly one thing, nv-stx-mgmt-api's feature of
-    /// the same name (S2.13 PR-3: the SCC decoder for the fault messages, refused by dist alike), so it pulls in no
-    /// other code either.
+    /// feature is declared (so the closure check can see it) and names exactly two things, the worker supervisor's
+    /// failpoints (S3.7: `nv-stx-extension/dev-failpoints`) and nv-stx-mgmt-api's feature of the same name (S2.13 PR-3:
+    /// the SCC decoder for the fault messages, refused by dist alike), so it pulls in no other code either.
     #[test]
     fn dev_failpoints_is_never_in_a_release_set() {
         const FP: &str = "dev-failpoints";
@@ -639,19 +666,24 @@ mod bed_config_source_feature_is_bed_only {
             .iter()
             .find(|(k, _)| k == FP)
             .unwrap_or_else(|| panic!("harness: the feature is not declared: {f:?}"));
+        const EXT_FP: &str = "nv-stx-extension/dev-failpoints";
         assert_eq!(
             members(&own.1),
-            ["nv-stx-mgmt-api/dev-failpoints"],
+            [EXT_FP, "nv-stx-mgmt-api/dev-failpoints"],
             "{}",
             own.1
         );
         for set in ["default", "generic"] {
             let c = closure(&f, set);
             assert!(!c.contains(FP), "{set} reaches {FP}: {c:?}");
+            assert!(!c.contains(EXT_FP), "{set} reaches {EXT_FP}: {c:?}");
         }
         for (k, v) in &f {
             if k != FP {
-                assert!(!members(v).iter().any(|m| m == FP), "{k} = {v}");
+                assert!(
+                    !members(v).iter().any(|m| m == FP || m == EXT_FP),
+                    "{k} = {v}"
+                );
                 // the storage/SEAM-05 owner's conditions of 13 November 2026 (S2.13 PR-3): no other feature reaches
                 // nv-stx-mgmt-api's dev-failpoints, nor any crate's `<dep>/dev-failpoints` (`dep?/` included)
                 assert!(

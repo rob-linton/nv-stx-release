@@ -396,6 +396,7 @@ fn request() -> ReadPolicyState {
         guard_keys: vec![PolicyGuardKey::NsPolicy { stripe: 0 }],
         bucket: None,
         folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
+        version_id: None,
     }
 }
 
@@ -1179,7 +1180,14 @@ mod start_order {
         pem.push_str(&pki::cert_pem(extra.cert_der()));
         fs::write(&m.ca, pem).unwrap();
         let rings = ProductRings::from_installed(p.rings).unwrap();
-        let r = block(build(&cfg, &id, p.catalog, std::sync::Arc::new(rings)));
+        // no metadata-value key source (S4.15 MV-c): this test refuses before any dial
+        let r = block(build(
+            &cfg,
+            &id,
+            p.catalog,
+            std::sync::Arc::new(rings),
+            None,
+        ));
         match r {
             Err(ProductRefused::Config(why)) => {
                 assert!(why.starts_with("identity.store.metadata"), "{why}");
@@ -1399,7 +1407,7 @@ mod start_order {
                 &std::sync::Arc::new(crate::time_status::TimeStatus::new(String::new())),
                 Some(&agent.socket),
             ));
-        // the agent counts an exchange just after its answer is written: give its thread a bounded moment
+        // the agent counts an exchange before its answer is written; the bounded wait stays as a guard only
         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while agent.served() == 0 && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(5));

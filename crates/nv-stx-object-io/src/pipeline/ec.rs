@@ -14,15 +14,21 @@
 //! GF(2^8)/0x11D, `OD-PF-14 provisional`: generic-host only, written and read only with the key on, replaceable at M2.
 //!
 //! S4.12b A1: a body of several stripes within one page (at most `max_inline_records` records, so 64 MiB at k = 4 and
-//! 4 MiB records) is coded as several stripes, each its own descriptor, `0x25` row, parity and `group_sha256`
+//! 4 MiB records) is coded as several stripes, each its own descriptor, `0x25` row, parity and `group_sha256` (zero
+//! for a raw stripe, R-F)
 //! ([`ec_limits`]' even cut, [`EcRows::stripes`]). S4.12b A2: so is a body over one page (the stream lane, published in
 //! chunks of 16 records): each stripe's rows commit in the transaction of the chunk that holds its last data record.
 //!
 //! Rob q125 (14 November 2026): anything this slice does not code (a body of more records than its publication holds,
 //! one that cuts into fewer than `k` records, an inline-sized body PD does not keep `m + 1` replicas of, a sealed
-//! session, a multipart part over one stripe, a node without `k + m` write pools) is never written as one copy: it is
+//! session, a multipart part over one stripe, a node without `m + 2` write pools) is never written as one copy: it is
 //! written as `m + 1` full copies on `m + 1` distinct pools ([`CopyPlan`], [`CopyRows`]), logged at debug with its
 //! [`EcPlain`] reason, or refused with fewer than `m + 1` pools.
+//!
+//! S4.12 D1: the plan's `k` is the stripe's own. With fewer write pools than the layout's `k + m` (but at least `m +
+//! 2`), the host plans a narrower `k' = n - m` stripe that keeps all `m` parity; every size rule here ([`ec_limits`]
+//! and its even cut, the session's cut, every stripe's descriptor, publication, the GET rebuild and reclaim) takes `k`
+//! from the plan or the descriptor, never from the layout, so every stripe of a multi-stripe body has the same `k'`.
 //!
 //! S4.12 B1: an UploadPart of one stripe is coded as a whole PUT is; its stripe rows (the data entries' stripe, the
 //! parity entries and owners, the StripeDescriptor `0x25`) commit with its part (`super::multipart::commit_part`), and
@@ -94,8 +100,9 @@ pub trait ParityCoder: Send + Sync {
     ) -> Result<CoderBufs, NvStxError>;
 }
 
-/// The node's EC layout for one PUT ([`super::put::PutSession::set_ec`]): `k` data and `m` parity fragments, the
-/// injected coder, and `k + m` distinct pools with each its kernel-minted WRITE scope (member `i` on `pools[i]`).
+/// The node's EC layout for one PUT ([`super::put::PutSession::set_ec`]): `k` data and `m` parity fragments (S4.12 D1:
+/// `k` is this stripe's own, narrower than the layout's on a node with fewer write pools; `m` never is), the injected
+/// coder, and `k + m` distinct pools with each its kernel-minted WRITE scope (member `i` on `pools[i]`).
 pub struct EcPlan<'s> {
     pub k: u8,
     pub m: u8,
@@ -135,7 +142,8 @@ pub enum EcPlain {
     /// The target is neither a whole-object PUT nor (S4.12 B1) an UploadPart, or the bench path's early answer would
     /// publish without the stripe.
     NotWholeObject,
-    /// Fewer pools take the namespace's writes than `k + m`, or the placement generation is 0.
+    /// Fewer pools take the namespace's writes than `m + 2` (S4.12 D1: with `m + 2 ..= k + m - 1` the host plans a
+    /// narrower `k' = n - m` stripe), or the placement generation is 0.
     Pools,
 }
 

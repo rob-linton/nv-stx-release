@@ -55,7 +55,10 @@ message DispatchRequest {
   // each name snake_case, 1-64 bytes, and at most once; each value 1-128 bytes of printable ASCII other than '/'.
   // Filled by the agent only, from the matched path.
   repeated PathParam path_params = 6;
-  // 7 = query: defined by the slice that first fills it; number fixed, never reused.
+  // S5.8 slice 1 (nv-stx3's SEAM-17 ruling, 15 November 2026): the route's query parameters the agent validated against
+  // the row's query schema, in request order. At most 16 entries, a `name` of 1..=64 bytes and a `value` of at most
+  // 1024 bytes. A handler re-validates each value it reads.
+  repeated PathParam query = 7;
   optional uint64 if_match = 8;
   IdempotencyBinding idempotency = 9;
   bytes body = 10;
@@ -90,6 +93,10 @@ enum ScopeKind {
   SCOPE_KIND_UNSPECIFIED = 0;
   SCOPE_KIND_TENANT = 1;
   SCOPE_KIND_NAMESPACE = 2;
+  // 3 is SCOPE_KIND_BUCKET (#2394); not declared on this branch.
+  // S5.8, nv-stx3 SEAM-17 ruling (15 November 2026; System = 4 in the ruling change of 16 November, Bucket = 3 in
+  // #2394): the cluster's system scope; its id is the cluster ID.
+  SCOPE_KIND_SYSTEM = 4;
 }
 
 // An authority (SEAM-02 AuthorityScope).
