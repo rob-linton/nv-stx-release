@@ -67,6 +67,12 @@ use nv_stx_errors::{ErrorCode, con, err};
 use nv_stx_types::id::NodeId;
 
 use crate::devmode::DevMode;
+#[cfg(feature = "dev-failpoints")]
+use crate::mgmt::console_audit::StorageFaultRelay;
+#[cfg(feature = "dev-failpoints")]
+use nv_stx_mgmt_api::scc::{
+    FaultArm, FaultRelayError, FaultRequest, FaultResult, FaultSelector, FaultState,
+};
 
 /// The most live entries the registry holds.
 #[cfg(feature = "dev-failpoints")]
@@ -128,7 +134,31 @@ pub(crate) const FAILPOINTS: &[Failpoint] = &[
         process: "nv-stx-agent",
         actions: &[ActionKind::Delay, ActionKind::Error, ActionKind::Crash],
     },
+    // S2.13 PR-3: SEAM-05 §3.29 points armed in nv-stx-storage over the SCC (module doc, "Storage points")
+    Failpoint {
+        name: "io.w6.before_commit",
+        process: STORAGE,
+        actions: &[ActionKind::Error],
+    },
+    Failpoint {
+        name: "io.w6.after_commit_before_reply",
+        process: STORAGE,
+        actions: &[ActionKind::Error],
+    },
+    Failpoint {
+        name: "io.w7.after_ack",
+        process: STORAGE,
+        actions: &[ActionKind::Crash],
+    },
 ];
+
+/// The process of the storage points: their faults are relayed to nv-stx-storage over the SCC.
+#[cfg(any(test, feature = "dev-failpoints"))]
+pub(crate) const STORAGE: &str = "nv-stx-storage";
+
+/// The one `error` code a storage W6 point applies: the undetermined commit outcome (SEAM-20 INV-ERR-13).
+#[cfg(feature = "dev-failpoints")]
+const STORAGE_ERROR_CODE: &str = "IO_COMMIT_AMBIGUOUS";
 
 /// The kind of `a`, if a site may apply it at all.
 #[cfg(feature = "dev-failpoints")]
@@ -177,7 +207,14 @@ pub(crate) fn arm(
     if !valid_failpoint(&fault.failpoint) {
         return Err(err::ERR_MALFORMED_MESSAGE);
     }
-    arm_checked(fault, dev, received, now, devmode)
+    arm_checked(
+        fault,
+        dev,
+        *req.request_id.as_bytes(),
+        received,
+        now,
+        devmode,
+    )
 }
 
 /// Per SEAM-17 §3.18.6: a build without `dev-failpoints` rejects arming with kind `unsupported_feature`.
@@ -185,6 +222,7 @@ pub(crate) fn arm(
 fn arm_checked(
     _fault: DevFaultArm,
     _dev: &DevBinding,
+    _req_id: [u8; 16],
     _received: Instant,
     _now: Instant,
     _devmode: Option<&DevMode>,
@@ -198,6 +236,7 @@ fn arm_checked(
 fn arm_checked(
     fault: DevFaultArm,
     dev: &DevBinding,
+    req_id: [u8; 16],
     received: Instant,
     now: Instant,
     devmode: Option<&DevMode>,
@@ -222,13 +261,57 @@ fn arm_checked(
     if fault.target.service != point.process {
         return Err(con::CON_TARGET_MISMATCH);
     }
+    // S2.13 PR-3: a storage point needs its selector, trigger `always` and the W6 outcome's code, and a relay to
+    // storage; an agent point takes no selector
+    let relay = if point.process == STORAGE {
+        if fault.selector.is_none() {
+            return Err(err::ERR_MALFORMED_MESSAGE);
+        }
+        let unsupported_action = matches!(
+            &fault.action,
+            nv_stx_console_proto::envelope::FaultAction::Error { code } if code != STORAGE_ERROR_CODE
+        );
+        if fault.trigger != nv_stx_console_proto::envelope::FaultTrigger::Always
+            || unsupported_action
+        {
+            return Err(err::ERR_UNSUPPORTED);
+        }
+        Some(dm.storage_faults().ok_or(err::ERR_UNSUPPORTED)?)
+    } else {
+        if fault.selector.is_some() {
+            return Err(err::ERR_MALFORMED_MESSAGE);
+        }
+        None
+    };
     let deadline = received + std::time::Duration::from_millis(fault.lifetime.expires_ms);
     let key = ArmKey {
         dev_session: *dev.dev_session_id.as_bytes(),
         seq: fault.seq.get(),
     };
     let (failpoint, seq, lifetime) = (fault.failpoint.clone(), fault.seq.get(), fault.lifetime);
+    // the bound: the registry's 64 live entries and its idempotency, before anything is sent
     let (armed, fresh) = dm.faults().arm(key, fault, received, deadline, now)?;
+    if let (Some(relay), true) = (relay, fresh) {
+        // the ruling's condition 1, under the read lock: the mode was checked above, the bound just passed; the relay
+        // checks this session's capability and writes the audit record before the send
+        let request = storage_arm(key, &armed, req_id, now);
+        let audit = relay_audit(
+            key,
+            &armed.fault,
+            Some(&request),
+            req_id,
+            dev.development_epoch,
+        );
+        let answer = relay_to_storage(dm, relay.as_ref(), FaultRequest::Arm(request), &audit);
+        match answer {
+            Ok(r) if r.state == FaultState::Armed as i32 => {}
+            other => {
+                // nothing stays armed on the card for a fault storage does not hold
+                dm.faults().disarm(&key, now);
+                return Err(other.err().unwrap_or(err::ERR_INTERNAL));
+            }
+        }
+    }
     drop(cell);
     if fresh {
         tracing::info!(
@@ -264,7 +347,7 @@ pub(crate) fn disarm(
         return Err(err::ERR_MALFORMED_MESSAGE);
     };
     let d = DevFaultDisarm::decode(body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
-    disarm_checked(&d, dev, now, devmode)
+    disarm_checked(&d, dev, *req.request_id.as_bytes(), now, devmode)
 }
 
 /// Per SEAM-17 §3.18.6: a build without `dev-failpoints` holds no failpoint to disarm (`unsupported_feature`).
@@ -272,6 +355,7 @@ pub(crate) fn disarm(
 fn disarm_checked(
     _d: &DevFaultDisarm,
     _dev: &DevBinding,
+    _req_id: [u8; 16],
     _now: Instant,
     _devmode: Option<&DevMode>,
 ) -> Result<DevFaultDisarmed, ErrorCode> {
@@ -283,9 +367,12 @@ fn disarm_checked(
 fn disarm_checked(
     d: &DevFaultDisarm,
     dev: &DevBinding,
+    req_id: [u8; 16],
     now: Instant,
     devmode: Option<&DevMode>,
 ) -> Result<DevFaultDisarmed, ErrorCode> {
+    use nv_stx_console_proto::envelope::FaultDisarmState;
+
     let dm = devmode.ok_or(con::CON_MODE_EPOCH_STALE)?;
     let cell = dm.read();
     if cell.mode != nv_stx_config::devmode::NodeMode::Development
@@ -297,7 +384,36 @@ fn disarm_checked(
         dev_session: *dev.dev_session_id.as_bytes(),
         seq: d.seq.get(),
     };
-    let (state, hits) = dm.faults().disarm(&key, now);
+    // S2.13 PR-3: a storage point's entry is disarmed in storage first (its hits are storage's); an agent point's,
+    // or a key the card does not hold, only here
+    let storage = dm
+        .faults()
+        .fault_of(&key, now)
+        .filter(|f| is_storage_point(&f.failpoint));
+    let (state, hits) = match storage {
+        Some(f) => {
+            let relay = dm.storage_faults().ok_or(err::ERR_UNSUPPORTED)?;
+            let request = nv_stx_mgmt_api::scc::FaultDisarm {
+                id: nv_stx_mgmt_api::scc::fault_id(key.dev_session, key.seq).to_vec(),
+                all: false,
+                request_id: req_id.to_vec(),
+            };
+            let audit = relay_audit(key, &f, None, req_id, dev.development_epoch);
+            // a refusal or no answer changes nothing here either: the caller may retry
+            let r = relay_to_storage(dm, relay.as_ref(), FaultRequest::Disarm(request), &audit)?;
+            let (here, _) = dm.faults().disarm(&key, now);
+            match FaultState::try_from(r.state) {
+                Ok(FaultState::Disarmed | FaultState::Ended) => (here, r.hits),
+                // storage restarted since the arm (process memory): the entry ended there with the process
+                Ok(FaultState::NotArmed) if here == FaultDisarmState::Disarmed => {
+                    (FaultDisarmState::Ended, 0)
+                }
+                Ok(FaultState::NotArmed) => (here, 0),
+                _ => return Err(err::ERR_INTERNAL),
+            }
+        }
+        None => dm.faults().disarm(&key, now),
+    };
     drop(cell);
     tracing::info!(
         f.seq = key.seq,
@@ -310,6 +426,138 @@ fn disarm_checked(
         hits,
         critical_keys: Vec::new(),
     })
+}
+
+/// The agent's supervisor-channel end to nv-stx-storage for fault messages (S2.13 PR-3; `dev-failpoints` only): one
+/// fresh session per request, `nv_stx_mgmt_api::scc::relay_fault` (Hello, the checked HelloAck, this session's
+/// `dev.faults.v1`, `audit`, the request, its `FaultResult`). [`crate::mgmt::kms_relay::SupervisorScc`] implements it
+/// over storage's supervisor socket; tests use a double.
+#[cfg(feature = "dev-failpoints")]
+pub(crate) trait StorageFaults: Send + Sync {
+    /// Relays `request` after `audit` returned `true`.
+    ///
+    /// # Errors
+    /// [`FaultRelayError`].
+    fn relay(
+        &self,
+        request: FaultRequest,
+        audit: &mut dyn FnMut() -> bool,
+    ) -> Result<FaultResult, FaultRelayError>;
+}
+
+/// Whether `failpoint` is one of the storage points of [`FAILPOINTS`].
+#[cfg(feature = "dev-failpoints")]
+fn is_storage_point(failpoint: &str) -> bool {
+    FAILPOINTS
+        .iter()
+        .any(|p| p.name == failpoint && p.process == STORAGE)
+}
+
+/// The `FaultArm` of the armed entry `a` under `key` at `now`: its time left (at least 1 ms), never more than the
+/// card's own deadline, and the nvcc/1 request `req_id`.
+#[cfg(feature = "dev-failpoints")]
+fn storage_arm(key: ArmKey, a: &Armed, req_id: [u8; 16], now: Instant) -> FaultArm {
+    let left = u64::try_from(a.deadline.saturating_duration_since(now).as_millis()).unwrap_or(1);
+    FaultArm {
+        id: nv_stx_mgmt_api::scc::fault_id(key.dev_session, key.seq).to_vec(),
+        failpoint: a.fault.failpoint.clone(),
+        selector: a.fault.selector.as_ref().map(|s| FaultSelector {
+            namespace_id: s.namespace_id.as_bytes().to_vec(),
+            bucket_id: s.bucket_id.as_bytes().to_vec(),
+            key_prefix: s.key_prefix.clone(),
+        }),
+        max_hits: a.fault.lifetime.max_hits,
+        expires_ms: left.max(1),
+        request_id: req_id.to_vec(),
+    }
+}
+
+/// The card's `mgt.dev.fault` record of relaying the storage fault `f` under `key` for the nvcc/1 request `req_id`: an
+/// arm when `arm` is the `FaultArm` sent (its lifetime and bound recorded), else a disarm.
+#[cfg(feature = "dev-failpoints")]
+fn relay_audit(
+    key: ArmKey,
+    f: &DevFaultArm,
+    arm: Option<&FaultArm>,
+    req_id: [u8; 16],
+    development_epoch: std::num::NonZeroU64,
+) -> StorageFaultRelay {
+    use crate::mgmt::console_audit::{
+        ACTION_DEV_FAULTS_CREATE, ACTION_DEV_FAULTS_REMOVE, DEV_FAULT_ARM, DEV_FAULT_DISARM,
+    };
+    let (namespace_id, bucket_id, key_prefix_len) =
+        f.selector.as_ref().map_or(([0; 16], [0; 16], 0), |s| {
+            (
+                *s.namespace_id.as_bytes(),
+                *s.bucket_id.as_bytes(),
+                u32::try_from(s.key_prefix.len()).unwrap_or(u32::MAX),
+            )
+        });
+    StorageFaultRelay {
+        action: if arm.is_some() {
+            DEV_FAULT_ARM
+        } else {
+            DEV_FAULT_DISARM
+        },
+        dev_session: key.dev_session,
+        seq: key.seq,
+        failpoint: f.failpoint.clone(),
+        namespace_id,
+        bucket_id,
+        key_prefix_len,
+        expires_ms: arm.map_or(0, |a| a.expires_ms),
+        max_hits: arm.map_or(0, |a| a.max_hits),
+        request_id: req_id,
+        removed: 0,
+        development_epoch: Some(development_epoch),
+        operation: if arm.is_some() {
+            "dev.sessions.faults.create"
+        } else {
+            "dev.sessions.faults.remove"
+        },
+        event_action: if arm.is_some() {
+            ACTION_DEV_FAULTS_CREATE
+        } else {
+            ACTION_DEV_FAULTS_REMOVE
+        },
+    }
+}
+
+/// One relay to storage (the ruling's condition 1; the caller holds the read lock after the mode check and the bound):
+/// the audit record `audit` goes to the journal before the send and no record means no send; storage's answer, or the
+/// code the refusal renders: `ERR_UNSUPPORTED` when this session's HelloAck did not offer `dev.faults.v1` (a release
+/// storage build), `ERR_INTERNAL` when the audit record was not written, `ERR_DEPENDENCY_UNAVAILABLE` when no session
+/// or answer, and storage's own code (by name) when it refused.
+#[cfg(feature = "dev-failpoints")]
+fn relay_to_storage(
+    dm: &DevMode,
+    relay: &dyn StorageFaults,
+    request: FaultRequest,
+    audit: &StorageFaultRelay,
+) -> Result<FaultResult, ErrorCode> {
+    let point = audit.failpoint.clone();
+    match relay.relay(request, &mut || dm.audit_storage_fault(audit)) {
+        Ok(r) if r.state == FaultState::Refused as i32 => {
+            tracing::warn!(
+                f.failpoint = point.as_str(),
+                f.code = r.error_code.as_str(),
+                "dev.faults: nv-stx-storage refused the fault"
+            );
+            Err(nv_stx_errors::registry::lookup_name(&r.error_code)
+                .map_or(err::ERR_INTERNAL, |e| e.code()))
+        }
+        Ok(r) => Ok(r),
+        Err(e) => {
+            tracing::warn!(f.failpoint = point.as_str(), error = %e, "dev.faults: not relayed to nv-stx-storage");
+            Err(match e {
+                FaultRelayError::NotOffered => err::ERR_UNSUPPORTED,
+                FaultRelayError::Audit => err::ERR_INTERNAL,
+                FaultRelayError::Oversize
+                | FaultRelayError::Refused(_)
+                | FaultRelayError::Unavailable => err::ERR_DEPENDENCY_UNAVAILABLE,
+            })
+        }
+    }
 }
 
 /// A registry key: the development session (key 14.4) and the console's `seq` in it.
@@ -399,8 +647,9 @@ pub(crate) struct Fired {
 #[derive(Debug, Default)]
 struct Inner {
     entries: std::collections::BTreeMap<ArmKey, Armed>,
-    /// The last [`MAX_ENDED`] ended entries' hit counts, oldest first.
-    ended: std::collections::VecDeque<(ArmKey, u64)>,
+    /// The last [`MAX_ENDED`] ended entries (their hit counts and, S2.13 PR-3, their faults, so a storage point's
+    /// disarm still reaches storage), oldest first.
+    ended: std::collections::VecDeque<(ArmKey, Armed)>,
     last_id: u64,
 }
 
@@ -423,7 +672,7 @@ impl Inner {
     fn end(&mut self, k: ArmKey) {
         if let Some(a) = self.entries.remove(&k) {
             self.ended.retain(|(e, _)| *e != k);
-            self.ended.push_back((k, a.hits));
+            self.ended.push_back((k, a));
             while self.ended.len() > MAX_ENDED {
                 self.ended.pop_front();
             }
@@ -609,10 +858,22 @@ impl FaultRegistry {
             return (FaultDisarmState::Disarmed, a.hits);
         }
         if let Some(i) = g.ended.iter().position(|(k, _)| k == key) {
-            let hits = g.ended.remove(i).map_or(0, |(_, h)| h);
+            let hits = g.ended.remove(i).map_or(0, |(_, a)| a.hits);
             return (FaultDisarmState::Ended, hits);
         }
         (FaultDisarmState::Absent, 0)
+    }
+
+    /// The fault armed under `key` at `now`, live or among the kept ended entries (S2.13 PR-3: whether a disarm goes
+    /// to storage, and its audit record).
+    #[cfg(feature = "dev-failpoints")]
+    pub(crate) fn fault_of(&self, key: &ArmKey, now: Instant) -> Option<DevFaultArm> {
+        let mut g = self.lock();
+        g.purge(now);
+        g.entries
+            .get(key)
+            .or_else(|| g.ended.iter().find(|(k, _)| k == key).map(|(_, a)| a))
+            .map(|a| a.fault.clone())
     }
 
     /// The live entry under `key` at `now`.
@@ -671,8 +932,10 @@ pub(crate) fn journal_point(
 mod tests {
     use super::*;
 
-    /// The compiled [`FAILPOINTS`] table is `schemas/records/mgmt/failpoints.v1.json`'s list, name for name, process
-    /// for process and action for action (both builds: the table is the registry a `dev-failpoints` build serves).
+    /// The compiled [`FAILPOINTS`] table is `schemas/records/mgmt/failpoints.v1.json`'s list of the points armed by
+    /// `dev.faults.arm`, name for name, process for process and action for action (both builds: the table is the
+    /// registry a `dev-failpoints` build serves). S3.7: every row names how it is armed, `dev.faults.arm` or `bed-env`
+    /// (a process's bed fault path, which this agent never arms), and only the agent's points are armed here.
     #[test]
     fn the_compiled_failpoints_are_the_registry_file_s() {
         let doc: serde_json::Value = serde_json::from_str(include_str!(
@@ -680,10 +943,23 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(doc["x-nv-stx-seam"], "SEAM-17");
-        let file: Vec<(String, String, Vec<String>)> = doc["failpoints"]
-            .as_array()
-            .unwrap()
+        let rows = doc["failpoints"].as_array().unwrap();
+        for p in rows {
+            let by = p["armed_by"].as_str().unwrap_or_else(|| panic!("{p}"));
+            assert!(matches!(by, "dev.faults.arm" | "bed-env"), "{p}");
+            // the agent's points are armed through dev.faults.arm alone; a bed-env point is storage's own (a storage
+            // `io.w*` point is armed through dev.faults.arm too, relayed over the SCC: S2.13 PR-3)
+            if p["process"] == "nv-stx-agent" {
+                assert_eq!(by, "dev.faults.arm", "{p}");
+            }
+            if by == "bed-env" {
+                assert_eq!(p["process"], STORAGE, "{p}");
+            }
+            assert!(valid_failpoint(p["name"].as_str().unwrap()), "{p}");
+        }
+        let file: Vec<(String, String, Vec<String>)> = rows
             .iter()
+            .filter(|p| p["armed_by"] == "dev.faults.arm")
             .map(|p| {
                 (
                     p["name"].as_str().unwrap().to_owned(),
@@ -708,9 +984,14 @@ mod tests {
             })
             .collect();
         assert_eq!(compiled, file);
-        for (name, _, _) in &file {
+        for (name, process, _) in &file {
             assert!(valid_failpoint(name), "{name}");
-            assert!(name.starts_with("mgt.journal."), "{name}");
+            // each process's own domain: the agent's journal, storage's SEAM-05 §3.29 IO steps (S2.13 PR-3)
+            match process.as_str() {
+                "nv-stx-agent" => assert!(name.starts_with("mgt.journal."), "{name}"),
+                STORAGE => assert!(name.starts_with("io.w"), "{name}"),
+                other => panic!("{name}: process {other}"),
+            }
         }
     }
 
@@ -808,6 +1089,7 @@ mod tests {
                     expires_ms: 60_000,
                 },
                 cleanup: FaultCleanup::Auto,
+                selector: None,
                 critical_keys: Vec::new(),
             }
         }

@@ -88,10 +88,74 @@ impl Journal for MemJournal {
     }
 }
 
+/// A host journal that refuses appends and is read-only, as one damaged at open is.
+struct ReadOnlyJournal(Vec<JFrame>);
+
+impl Journal for ReadOnlyJournal {
+    fn append_batch(&mut self, _: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
+        Err(PersistError::ReadOnly)
+    }
+    fn frames(&self) -> &[JFrame] {
+        &self.0
+    }
+    fn read_only(&self) -> bool {
+        true
+    }
+}
+
 struct StubRelease(Result<ArtifactDigest, String>);
 impl StorageRelease for StubRelease {
     fn admitted(&self) -> Result<ArtifactDigest, String> {
         self.0.clone()
+    }
+}
+
+type Observed = Result<(Option<ArtifactDigest>, u64), String>;
+
+/// The stub `roles/storage/{active,generation}` reader.
+struct StubDisk(Mutex<Observed>);
+impl RoleDisk for StubDisk {
+    fn observe(&self) -> Observed {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// A storage `RoleActivation` record.
+fn srec(state: ActivationState, artifact: ArtifactDigest, generation: u64) -> RoleActivation {
+    RoleActivation {
+        role: ServiceRole::Storage,
+        artifact,
+        generation: NonZeroU64::new(generation).unwrap(),
+        state,
+    }
+}
+
+/// The `0x0084` records of `j`, decoded with the one codec (independently of the launcher), with their seqs.
+fn records(j: &Mutex<MemJournal>) -> Vec<(u64, RoleActivation)> {
+    j.lock()
+        .unwrap()
+        .0
+        .iter()
+        .filter(|f| f.record_type == nv_stx_config::role_activation::RECORD_TYPE)
+        .map(|f| {
+            (
+                f.seq,
+                nv_stx_config::role_activation::decode(&f.payload, f.payload_version).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Appends `records` to `j` as the launcher's journal would hold them, one batch each.
+fn journal_records(j: &Mutex<MemJournal>, rs: &[RoleActivation]) {
+    let mut j = j.lock().unwrap();
+    for r in rs {
+        j.append_batch(&[(
+            nv_stx_config::role_activation::RECORD_TYPE,
+            nv_stx_config::role_activation::PAYLOAD_VERSION,
+            nv_stx_config::role_activation::encode(r).unwrap(),
+        )])
+        .unwrap();
     }
 }
 
@@ -113,39 +177,131 @@ impl HelperPort for StubHelper {
     }
 }
 
-/// One storage card: its runtime directory, the stub helper, the production-wired storage SCC and the launcher.
+/// The stub systemd: what it answers for the storage unit's `ActiveState` (`None`: it cannot say).
+struct StubUnits(Mutex<Option<bool>>);
+impl crate::mgmt::kms_launch::UnitState for StubUnits {
+    fn active(&self, _: &str) -> Option<bool> {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// One storage card: its runtime directory, the stub helper, the stub systemd, the production-wired storage SCC and
+/// the launcher.
 struct Card {
     rt: TmpDir,
+    journal: Arc<Mutex<MemJournal>>,
     helper: Arc<StubHelper>,
+    disk: Arc<StubDisk>,
+    units: Arc<StubUnits>,
     scc: Arc<SupervisorStorageScc>,
     launcher: StorageLauncher,
 }
 
+/// The agent's launch-token copies under a card's directory: `<rt>/state/launch` (the agent's state directory's
+/// `launch/` on a card).
+fn copies_dir(rt: &Path) -> PathBuf {
+    rt.join("state/launch")
+}
+
+/// The card's copies, as `lifecycle::serve` builds them: below the state directory (0700), owned by this process.
+fn copies(rt: &Path) -> Arc<LaunchCopies> {
+    std::fs::create_dir_all(rt.join("state")).unwrap();
+    std::fs::set_permissions(rt.join("state"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::new(LaunchCopies::below(
+        &rt.join("state"),
+        Some(nv_stx_net::proc_ids::current().unwrap()),
+    ))
+}
+
+/// The copy a launch left for `role`, read here independently of the code under test: its bytes, after checking it
+/// is a 0600 file in a 0700 directory.
+fn read_copy(rt: &Path, role: &str) -> Vec<u8> {
+    let dir = copies_dir(rt);
+    let file = dir.join(format!("{role}.token"));
+    assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o7777, 0o700);
+    assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o7777, 0o600);
+    std::fs::read(file).unwrap()
+}
+
+/// A previous agent run's copy of the `role` launch's token `token` for release `release`, written here independently
+/// of the code under test: the directory 0700, the file 0600, 32 token bytes then the 32 release digest bytes.
+fn write_copy(rt: &Path, role: &str, token: &[u8], release: ArtifactDigest, mode: u32) {
+    let dir = copies_dir(rt);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(rt.join("state"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join(format!("{role}.token"));
+    let mut bytes = token.to_vec();
+    bytes.extend_from_slice(&release.0);
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The `UnitControl` ops the helper was asked for on nv-stx-storage.service.
+fn unit_ops(reqs: &[HelperRequest]) -> Vec<UnitOp> {
+    reqs.iter()
+        .filter_map(|r| match &r.action {
+            HelperAction::UnitControl { unit, op, .. } if unit.as_str() == STORAGE_UNIT => {
+                Some(*op)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A storage card with no storage `RoleActivation` record (the journal holds the filler at seq 1), whose
+/// `roles/storage/active` the helper's reader admits as `admitted` and whose `roles/storage/` the disk reader sees as
+/// that link with no `generation` file (the hand-laid card).
 fn card(admitted: Result<ArtifactDigest, String>) -> Card {
+    let observed = Ok((admitted.as_ref().ok().copied(), 0));
+    card_with(Arc::new(StubRelease(admitted)), observed)
+}
+
+fn card_with(release: Arc<dyn StorageRelease>, observed: Observed) -> Card {
     let rt = tmp();
     let mut j = MemJournal(Vec::new());
     j.append_batch(&[(FILLER, 1, vec![0xf0])]).unwrap();
-    let journal: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(j));
+    let journal = Arc::new(Mutex::new(j));
+    let dyn_journal: Arc<Mutex<dyn Journal>> = journal.clone();
     let helper = Arc::new(StubHelper::default());
+    let disk = Arc::new(StubDisk(Mutex::new(observed)));
+    let units = Arc::new(StubUnits(Mutex::new(Some(false))));
     // the production constructor: the socket path lifecycle::serve passes, under this card's runtime directory
     let scc = Arc::new(SupervisorStorageScc::new(
         rt.0.join("supervisor/storage/supervisor.sock"),
     ));
     let launcher = StorageLauncher {
         scc: Arc::clone(&scc),
-        journal,
+        journal: dyn_journal,
         helper: helper.clone(),
-        release: Arc::new(StubRelease(admitted)),
+        release,
+        disk: disk.clone(),
+        units: units.clone(),
+        copies: copies(&rt.0),
         node: NodeId::from_bytes([0x4e; 16]).unwrap(),
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
+        config: None,
+        // S4.13 slice 2: no packages store, so a selected shim never resolves; no selector writes nothing
+        native: Some(crate::mgmt::admitted_native::NativeAdmission {
+            packages: None,
+            services_root: rt.0.join("services"),
+            native_deps_root: rt.0.join("native-deps"),
+        }),
+        relaunch: Relaunch::with_pause(Duration::from_millis(1)),
     };
     Card {
         rt,
+        journal,
         helper,
+        disk,
+        units,
         scc,
         launcher,
     }
 }
+
+/// The seq of the adopt-on-start record a first start of `card(Ok(A))` journals: the one after the filler.
+const ADOPTED_SEQ: u64 = 2;
 
 impl Card {
     fn requests(&self) -> Vec<HelperRequest> {
@@ -376,7 +532,8 @@ fn captured<T>(f: impl FnOnce() -> T) -> (T, String) {
 }
 
 /// ALLOW: at the agent's start the storage launch queues one `restart` of nv-stx-storage.service expecting the admitted
-/// release, bound to the journal's head (seq 1), with a fresh 64-hex token T, and holds T once the helper ran it. The
+/// release, bound to the storage `active` record the start journalled for the link (seq 2, after the filler; decoded
+/// here with the one codec), with a fresh 64-hex token T, and holds T once the helper ran it. The
 /// production-wired SCC then reaches a stand-in storage returning T in `HelloAck`: the session check's
 /// `internal.auz.session_resolve` dispatch goes to storage's Authorization role and its 200 comes back. The token is
 /// in no log.
@@ -388,7 +545,11 @@ fn storage_token_allow_launch_holds_t_and_session_resolve_passes() {
     assert_eq!(out, AtStart::Launch(Launched::Held));
     let reqs = c.requests();
     assert_eq!(reqs.len(), 1, "{reqs:?}");
-    assert_eq!(reqs[0].journal_seq, 1);
+    assert_eq!(
+        records(&c.journal),
+        [(ADOPTED_SEQ, srec(ActivationState::Active, A, 1))]
+    );
+    assert_eq!(reqs[0].journal_seq, ADOPTED_SEQ);
     let t = launch_token(&reqs[0]);
     assert!(c.scc.holds_launch());
     assert!(logs.contains("storage launch"), "{logs}");
@@ -414,8 +575,8 @@ fn storage_token_allow_launch_holds_t_and_session_resolve_passes() {
 }
 
 /// DENY (a): before any launch ran, the SCC answers not sent and dials nothing: at the agent's start with no admitted
-/// storage release (nothing queued), after a launch the helper refused or answered nothing for, and with no committed
-/// journal record (nothing queued).
+/// storage release (nothing journalled or queued), after a launch the helper refused or answered nothing for, and with
+/// a read-only journal (nothing journalled or queued: the activation state cannot be read).
 #[test]
 fn storage_token_deny_no_launch_yet_is_unavailable_and_nothing_dialled() {
     // no launch at all
@@ -428,6 +589,7 @@ fn storage_token_deny_no_launch_yet_is_unavailable_and_nothing_dialled() {
     let l = listen(&c.rt.0);
     assert!(matches!(c.launcher.start(), AtStart::NotAdmitted(_)));
     assert!(c.requests().is_empty());
+    assert!(records(&c.journal).is_empty(), "a record was journalled");
     assert!(!c.scc.holds_launch());
     assert!(matches!(c.resolve(), Err(SccFailure::NotSent)));
     assert!(!dialled(&l));
@@ -443,23 +605,34 @@ fn storage_token_deny_no_launch_yet_is_unavailable_and_nothing_dialled() {
         Answered::NoResult("no result within the wait".into()),
     ] {
         c.answer(vec![answer]);
-        assert!(matches!(c.launcher.launch(A), Launched::NotHeld(_)));
+        assert!(matches!(
+            c.launcher.launch(ADOPTED_SEQ, A),
+            Launched::NotHeld(_)
+        ));
         assert!(!c.scc.holds_launch());
         assert!(matches!(c.resolve(), Err(SccFailure::NotSent)));
         assert!(!dialled(&l));
+        // a launch that did not run, or whose outcome is unknown, leaves no copy to adopt
+        assert!(!copies_dir(&c.rt.0).join("storage.token").exists());
     }
-    // a journal with no committed record: nothing queued
+    // a read-only journal: nothing journalled, nothing queued
     let c = card(Ok(A));
-    let empty: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(MemJournal(Vec::new())));
+    let read_only: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(ReadOnlyJournal(Vec::new())));
     let launcher = StorageLauncher {
-        journal: empty,
+        journal: read_only,
         scc: Arc::clone(&c.scc),
         helper: c.helper.clone(),
         release: Arc::new(StubRelease(Ok(A))),
+        disk: c.disk.clone(),
+        units: c.units.clone(),
+        copies: copies(&c.rt.0),
         node: NodeId::from_bytes([0x4e; 16]).unwrap(),
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
+        config: None,
+        native: None,
+        relaunch: Relaunch::default(),
     };
-    assert!(matches!(launcher.launch(A), Launched::NotHeld(_)));
+    assert!(matches!(launcher.start(), AtStart::Unavailable(_)));
     assert!(c.requests().is_empty());
     assert!(!c.scc.holds_launch());
 }
@@ -491,7 +664,7 @@ fn storage_token_deny_stale_t_after_the_agent_holds_t2() {
     // the stale storage serves two connections with T: the first while T is held, the second after T2 is
     let s = serve(listen(&c.rt.0), wire(&t), 2);
     assert_eq!(c.resolve().unwrap().status, 200);
-    assert_eq!(c.launcher.launch(A), Launched::Held);
+    assert_eq!(c.launcher.launch(ADOPTED_SEQ, A), Launched::Held);
     let t2 = launch_token(&c.requests()[1]);
     assert_ne!(t, t2, "a relaunch reused the token");
     assert!(matches!(c.resolve(), Err(SccFailure::NotSent)));
@@ -507,4 +680,732 @@ fn storage_token_deny_stale_t_after_the_agent_holds_t2() {
     drop(c);
     let (_, conns) = s.join().unwrap();
     assert_eq!(conns[0].dispatched.len(), 1);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// An agent restart adopts the running storage it launched (SEAM-19 §3.11 step 8)
+
+/// ALLOW (SEAM-19 §3.11 step 8: "adopt running role units ... Must not: restart running roles"): the agent restarts
+/// while nv-stx-storage runs the admitted release A under the previous agent run's launch token T, whose copy that
+/// run left. systemd reports the unit active and the running storage's `HelloAck` returns T, so storage is adopted:
+/// no `UnitControl` start or restart is queued, T is held, and the session check reaches the storage answering T. T
+/// is in no log.
+#[test]
+fn adopt_storage_agent_restart_adopts_the_running_storage_without_a_restart() {
+    let c = card(Ok(A));
+    *c.units.0.lock().unwrap() = Some(true);
+    let t = InstanceToken::generate().unwrap();
+    write_copy(&c.rt.0, "storage", t.wire_bytes(), A, 0o600);
+    let s = serve(listen(&c.rt.0), t.wire_bytes().to_vec(), 2);
+    let (out, logs) = captured(|| c.launcher.start());
+    assert_eq!(out, AtStart::Launch(Launched::Adopted));
+    let ops = unit_ops(&c.requests());
+    assert!(
+        ops.is_empty(),
+        "an agent restart queued {ops:?} for the running nv-stx-storage (SEAM-19 §3.11 step 8: must not restart \
+         running roles)"
+    );
+    // adopt-on-start (the XO's q134, change 1): the journal had no storage record, so the link's active record was
+    // journalled (generation 1: no generation file), and nothing at all was queued (no route, no activation, no stop)
+    assert!(c.requests().is_empty(), "{:?}", c.requests());
+    assert_eq!(
+        records(&c.journal),
+        [(ADOPTED_SEQ, srec(ActivationState::Active, A, 1))]
+    );
+    assert!(
+        c.scc.holds_launch(),
+        "the adopted launch's token is not held"
+    );
+    assert!(!logs.contains(&t.env_value()), "the token reached a log");
+    assert!(logs.contains("adopted"), "{logs}");
+    // the copy stands for the next agent start
+    let mut want = t.wire_bytes().to_vec();
+    want.extend_from_slice(&A.0);
+    assert_eq!(read_copy(&c.rt.0, "storage"), want);
+    // the held token is the copy's: the storage answering T is used
+    assert_eq!(c.resolve().unwrap().status, 200);
+    drop(c);
+    let (_, conns) = s.join().unwrap();
+    assert_eq!(conns.len(), 2, "{conns:?}");
+    // the adoption's proof was one Hello; the session check came after it
+    hello_only(&conns[0]);
+    assert_eq!(conns[1].dispatched.len(), 1);
+}
+
+/// First launch: with no copy, the agent's start restarts nv-stx-storage with a fresh token whether systemd reports
+/// the unit inactive or active (no copy proves the running process is this agent's launch), and holds it.
+#[test]
+fn adopt_storage_first_launch_without_a_copy_launches_with_a_fresh_token() {
+    for active in [Some(false), Some(true), None] {
+        let c = card(Ok(A));
+        *c.units.0.lock().unwrap() = active;
+        assert_eq!(c.launcher.start(), AtStart::Launch(Launched::Held));
+        let reqs = c.requests();
+        assert_eq!(unit_ops(&reqs), [UnitOp::Restart], "{active:?}");
+        let t = launch_token(&reqs[0]);
+        assert!(c.scc.holds_launch());
+        // the launch left the agent's copy of its token and release
+        let mut want = wire(&t);
+        want.extend_from_slice(&A.0);
+        assert_eq!(read_copy(&c.rt.0, "storage"), want, "{active:?}");
+        let s = serve(listen(&c.rt.0), wire(&t), 1);
+        assert_eq!(c.resolve().unwrap().status, 200);
+        drop(c);
+        s.join().unwrap();
+    }
+}
+
+/// DENY: a copy that does not prove the running storage is the agent's launch is never adopted; storage is restarted
+/// with a fresh token (neither the copy's nor the running storage's): the running storage's `HelloAck` returns another
+/// token T2; no storage answers `Hello` (nothing listens); the copy names another release than the admitted one;
+/// systemd reports the unit inactive.
+#[test]
+fn adopt_storage_deny_mismatched_copy_restarts_with_a_fresh_token() {
+    const B: ArtifactDigest = ArtifactDigest([0xb2; 32]);
+    let t = InstanceToken::generate().unwrap();
+    let t2 = InstanceToken::generate().unwrap();
+    for (case, release, answer, active) in [
+        ("HelloAck T2", A, Some(t2.wire_bytes().to_vec()), Some(true)),
+        ("no Hello answer", A, None, Some(true)),
+        ("copy of release B", B, None, Some(true)),
+        ("unit inactive", A, None, Some(false)),
+    ] {
+        let c = card(Ok(A));
+        *c.units.0.lock().unwrap() = active;
+        write_copy(&c.rt.0, "storage", t.wire_bytes(), release, 0o600);
+        let s = answer.map(|tok| serve(listen(&c.rt.0), tok, 1));
+        assert_eq!(
+            c.launcher.start(),
+            AtStart::Launch(Launched::Held),
+            "{case}"
+        );
+        let reqs = c.requests();
+        assert_eq!(unit_ops(&reqs), [UnitOp::Restart], "{case}");
+        let fresh = launch_token(&reqs[0]);
+        assert_ne!(fresh, t.env_value(), "{case}: the copy's token was reused");
+        assert_ne!(
+            fresh,
+            t2.env_value(),
+            "{case}: the running storage's token was reused"
+        );
+        // the copy now names the fresh launch
+        let mut want = wire(&fresh);
+        want.extend_from_slice(&A.0);
+        assert_eq!(read_copy(&c.rt.0, "storage"), want, "{case}");
+        let l = match s {
+            Some(s) => {
+                // the refused storage got Hello only
+                let (l, conns) = s.join().unwrap();
+                assert_eq!(conns.len(), 1, "{case}: {conns:?}");
+                hello_only(&conns[0]);
+                l
+            }
+            None => listen(&c.rt.0),
+        };
+        // the storage answering the fresh token is used
+        let s = serve(l, wire(&fresh), 1);
+        assert_eq!(c.resolve().unwrap().status, 200, "{case}");
+        drop(c);
+        s.join().unwrap();
+    }
+}
+
+/// DENY (the SEAM-19 co-owner's addendum (1)): a copy that is missing, unreadable, not mode 0600 or not the agent's
+/// counts as a mismatch even though the running storage answers its token T and the unit is active: storage is
+/// restarted with a fresh token and never adopted, and the storage still answering T is refused (Hello only).
+#[test]
+fn adopt_storage_deny_untrusted_copy_restarts_with_a_fresh_token() {
+    let t = InstanceToken::generate().unwrap();
+    let me = nv_stx_net::proc_ids::current().unwrap();
+    let other = nv_stx_net::proc_ids::ProcessIds {
+        euid: me.euid.wrapping_add(1),
+        overflow: me.overflow,
+    };
+    // (case, the copy's file mode, None: no copy at all, the uid the agent trusts)
+    for (case, mode, uid) in [
+        ("missing", None, me),
+        ("mode 0640", Some(0o640), me),
+        ("mode 0644", Some(0o644), me),
+        ("mode 0400", Some(0o400), me),
+        ("unreadable (mode 0000)", Some(0o000), me),
+        ("owned by another uid than the agent's", Some(0o600), other),
+    ] {
+        let mut c = card(Ok(A));
+        *c.units.0.lock().unwrap() = Some(true);
+        if let Some(mode) = mode {
+            write_copy(&c.rt.0, "storage", t.wire_bytes(), A, mode);
+        }
+        c.launcher.copies = Arc::new(LaunchCopies::below(&c.rt.0.join("state"), Some(uid)));
+        let s = serve(listen(&c.rt.0), t.wire_bytes().to_vec(), 1);
+        assert_eq!(
+            c.launcher.start(),
+            AtStart::Launch(Launched::Held),
+            "{case}"
+        );
+        let reqs = c.requests();
+        assert_eq!(unit_ops(&reqs), [UnitOp::Restart], "{case}");
+        let fresh = launch_token(&reqs[0]);
+        assert_ne!(fresh, t.env_value(), "{case}: the copy's token was reused");
+        // the storage answering the copy's token is not used
+        assert!(matches!(c.resolve(), Err(SccFailure::NotSent)), "{case}");
+        drop(c);
+        let (_, conns) = s.join().unwrap();
+        assert_eq!(conns.len(), 1, "{case}: {conns:?}");
+        hello_only(&conns[0]);
+    }
+}
+
+/// S4.13 slice 2 (R34 (2)), DENY: a launch whose storage configuration selects a shim the agent cannot resolve (here no
+/// packages store) removes the document an earlier launch left, names what is missing in one warn, and still launches
+/// storage (whose accelerator report is then unavailable, never absent); PRESERVE: with no selector the launch writes
+/// nothing and removes a stale document.
+#[test]
+fn s413_a_launch_removes_an_unresolved_admitted_native_document() {
+    let c = card(Ok(A));
+    let dir = c.rt.0.join("services/storage");
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc = dir.join(nv_stx_config::admitted_native::FILE_NAME);
+    let config = |generation: u64, values: serde_json::Value| {
+        let provenance = values
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| (k.clone(), "desired".to_owned()))
+            .collect();
+        let bytes = nv_stx_config::effective::render(
+            "storage",
+            generation,
+            &"ab".repeat(32),
+            "empty-core@2",
+            values,
+            &provenance,
+        )
+        .unwrap();
+        nv_stx_runtime::effective_file::install(&dir, generation, &bytes, 0o440, None).unwrap();
+    };
+    config(
+        1,
+        serde_json::json!({ "accelerators": { "shim_release": format!("sha256:{}", "5e".repeat(32)) } }),
+    );
+    std::fs::write(&doc, b"an earlier launch's document").unwrap();
+    let (out, logs) = captured(|| c.launcher.start());
+    assert_eq!(out, AtStart::Launch(Launched::Held));
+    assert!(!doc.exists(), "the unresolved document is removed");
+    assert!(logs.contains("did not resolve"), "{logs}");
+    assert!(logs.contains("packages store"), "{logs}");
+    assert_eq!(unit_ops(&c.requests()), [UnitOp::Restart]);
+    config(2, serde_json::json!({ "pools": [] }));
+    std::fs::write(&doc, b"stale").unwrap();
+    assert_eq!(c.launcher.launch(ADOPTED_SEQ, A), Launched::Held);
+    assert!(!doc.exists(), "no selector: no document");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Storage is an activated role (PR1 of storage admission without an agent restart; the XO's q134): adopt-on-start,
+// the readers' refusals, the start reconciliation and the journal-first activation.
+
+/// The UnitControl launch requests (start or restart) of nv-stx-storage.service: (op, journal_seq, expected_release).
+fn launches(reqs: &[HelperRequest]) -> Vec<(UnitOp, u64, ArtifactDigest)> {
+    reqs.iter()
+        .filter_map(|r| match &r.action {
+            HelperAction::UnitControl {
+                unit,
+                op,
+                expected_release,
+                instance_token: Some(_),
+            } if unit.as_str() == STORAGE_UNIT => Some((*op, r.journal_seq, *expected_release)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// ALLOW (adopt-on-start, the XO's q134 change 1): a card whose `roles/storage/active` names a verified installed
+/// release and whose journal has no storage record journals that link's `active` record and launches it, bound to that
+/// record, with no route call and no `ActivateGeneration` (one `UnitControl` restart only). The record's generation is
+/// the card's `generation` file when it has one (3 here), else 1; a second agent start journals nothing more and
+/// launches bound to the same record.
+#[test]
+fn adopt_on_start_journals_the_link_record_and_launches_with_no_route_call() {
+    for (on_disk, want) in [(0, 1), (3, 3)] {
+        let c = card_with(Arc::new(StubRelease(Ok(A))), Ok((Some(A), on_disk)));
+        let (out, logs) = captured(|| c.launcher.start());
+        assert_eq!(out, AtStart::Launch(Launched::Held), "{on_disk}");
+        assert_eq!(
+            records(&c.journal),
+            [(ADOPTED_SEQ, srec(ActivationState::Active, A, want))]
+        );
+        assert_eq!(c.requests().len(), 1, "{:?}", c.requests());
+        assert_eq!(launches(&c.requests()), [(UnitOp::Restart, ADOPTED_SEQ, A)]);
+        assert!(logs.contains("adopted, no operator step"), "{logs}");
+        // the next agent start: the record stands, nothing is journalled again
+        assert_eq!(c.launcher.start(), AtStart::Launch(Launched::Held));
+        assert_eq!(records(&c.journal).len(), 1);
+        assert_eq!(
+            launches(&c.requests())[1..],
+            [(UnitOp::Restart, ADOPTED_SEQ, A)]
+        );
+    }
+}
+
+/// DENY (fail closed): with no storage record, a link the admitted reader accepts but `roles/storage` the disk reader
+/// sees differently (another release, no link, or unreadable) journals nothing and launches nothing.
+#[test]
+fn adopt_on_start_deny_disagreeing_readers_journal_nothing() {
+    const B: ArtifactDigest = ArtifactDigest([0xb2; 32]);
+    for observed in [
+        Ok((Some(B), 0)),
+        Ok((None, 0)),
+        Err("roles/storage/generation is not trusted".to_owned()),
+    ] {
+        let c = card_with(Arc::new(StubRelease(Ok(A))), observed.clone());
+        assert!(
+            matches!(c.launcher.start(), AtStart::Unavailable(_)),
+            "{observed:?}"
+        );
+        assert!(records(&c.journal).is_empty(), "{observed:?}");
+        assert!(c.requests().is_empty(), "{observed:?}");
+        assert!(!c.scc.holds_launch());
+    }
+}
+
+/// A card directory laid out by hand as `tools/bench/s118-b2/b2-root.sh` lays fsp01 out: the state directory is the
+/// root (owner this process's euid, 0700), `releases/<A>/bin/nv-stx-storage` a 0555 regular file, `roles/storage/`, and
+/// `roles/storage/active -> ../../releases/<A>`; no `generation` file.
+fn hand_laid(rt: &Path) -> PathBuf {
+    let root = rt.join("card");
+    let hex = "a1".repeat(32);
+    let bin = root.join(format!("releases/{hex}/bin"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(root.join("roles/storage")).unwrap();
+    std::fs::write(bin.join("nv-stx-storage"), b"exe").unwrap();
+    std::fs::set_permissions(
+        bin.join("nv-stx-storage"),
+        std::fs::Permissions::from_mode(0o555),
+    )
+    .unwrap();
+    for d in [
+        "",
+        "releases",
+        &format!("releases/{hex}"),
+        &format!("releases/{hex}/bin"),
+        "roles",
+        "roles/storage",
+    ] {
+        let mode = if d.is_empty() { 0o700 } else { 0o755 };
+        std::fs::set_permissions(root.join(d), std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    std::os::unix::fs::symlink(
+        format!("../../releases/{hex}"),
+        root.join("roles/storage/active"),
+    )
+    .unwrap();
+    root
+}
+
+/// A card whose readers are the production ones (`CardStorage`, `CardRoles`) over `root`, expecting `owner`.
+fn real_card(root: &Path, owner: u32) -> Card {
+    let disk = crate::mgmt::kms_launch::CardRoles {
+        root: root.to_path_buf(),
+        state: &[],
+        owner,
+        role: "storage",
+    };
+    let mut c = card_with(
+        Arc::new(CardStorage {
+            root: root.to_path_buf(),
+            state: &[],
+            owner,
+        }),
+        Ok((None, 0)),
+    );
+    c.launcher.disk = Arc::new(disk);
+    c
+}
+
+/// ALLOW and DENY through the production readers over a hand-laid card (the helper's reader decides what is verified).
+/// ALLOW: the hand-laid link is journalled at generation 1 and launched; with a root 0444 `generation` file of 2 the
+/// record takes 2. DENY: an entrypoint that is not a regular file (a directory, a symlink), a component of another
+/// owner, a dangling link (the release directory absent), and no link at all (a fresh install, as before this slice:
+/// one warn) journal nothing, queue nothing and hold no token.
+#[test]
+fn adopt_on_start_through_the_production_readers() {
+    let me = nv_stx_net::proc_ids::current().unwrap().euid;
+    // ALLOW
+    for generation in [None, Some(2)] {
+        let rt = tmp();
+        let root = hand_laid(&rt.0);
+        if let Some(g) = generation {
+            let f = root.join("roles/storage/generation");
+            std::fs::write(&f, format!("{g}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        let c = real_card(&root, me);
+        assert_eq!(
+            c.launcher.start(),
+            AtStart::Launch(Launched::Held),
+            "{generation:?}"
+        );
+        assert_eq!(
+            records(&c.journal),
+            [(
+                ADOPTED_SEQ,
+                srec(ActivationState::Active, A, generation.unwrap_or(1))
+            )]
+        );
+        assert_eq!(launches(&c.requests()), [(UnitOp::Restart, ADOPTED_SEQ, A)]);
+    }
+    // DENY
+    type Spoil = fn(&Path);
+    let cases: [(&str, Spoil, bool); 5] = [
+        (
+            "entrypoint a directory",
+            |r| {
+                let b = r.join(format!("releases/{}/bin/nv-stx-storage", "a1".repeat(32)));
+                std::fs::remove_file(&b).unwrap();
+                std::fs::create_dir(&b).unwrap();
+            },
+            false,
+        ),
+        (
+            "entrypoint a symlink",
+            |r| {
+                let b = r.join(format!("releases/{}/bin/nv-stx-storage", "a1".repeat(32)));
+                std::fs::rename(&b, r.join("elsewhere")).unwrap();
+                std::os::unix::fs::symlink(r.join("elsewhere"), &b).unwrap();
+            },
+            false,
+        ),
+        ("another owner", |_| {}, true),
+        (
+            "dangling link",
+            |r| {
+                let rel = r.join(format!("releases/{}", "a1".repeat(32)));
+                std::fs::set_permissions(&rel, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::remove_dir_all(&rel).unwrap();
+            },
+            false,
+        ),
+        (
+            "no link (fresh install)",
+            |r| std::fs::remove_file(r.join("roles/storage/active")).unwrap(),
+            false,
+        ),
+    ];
+    for (case, spoil, other_owner) in cases {
+        let rt = tmp();
+        let root = hand_laid(&rt.0);
+        spoil(&root);
+        let owner = if other_owner { me.wrapping_add(1) } else { me };
+        let c = real_card(&root, owner);
+        let (out, logs) = captured(|| c.launcher.start());
+        assert!(matches!(out, AtStart::NotAdmitted(_)), "{case}: {out:?}");
+        assert!(records(&c.journal).is_empty(), "{case}: journalled");
+        assert!(c.requests().is_empty(), "{case}: queued");
+        assert!(!c.scc.holds_launch(), "{case}: a token is held");
+        assert_eq!(
+            logs.matches("no admitted storage release").count(),
+            1,
+            "{case}: {logs}"
+        );
+    }
+}
+
+/// The start reconciles an interrupted storage activation as kms's start does (ruling 2, C2), the adopted link
+/// included: `activating` completed on disk journals `active` and launches it bound to that record; `activating` with
+/// nothing changed journals `failed` and launches nothing (no earlier record) or relaunches the adopted release bound
+/// to its record (the adopted link reads its absent `generation` file as generation 1); a link switched to a release
+/// that is neither (a third release C) with no `generation` written fails closed: nothing journalled, nothing queued.
+/// The link switched to the activation's own release B is finished instead
+/// (`interrupted_adoption_after_the_link_moved_is_finished_at_the_next_start`).
+#[test]
+fn reconcile_interrupted_storage_activation_at_start() {
+    use ActivationState::{Activating, Active, Failed};
+    const B: ArtifactDigest = ArtifactDigest([0xb2; 32]);
+    const C: ArtifactDigest = ArtifactDigest([0xc3; 32]);
+    // activating{A,1} completed: active journalled at 3, launched bound to it
+    let c = card_with(Arc::new(StubRelease(Ok(A))), Ok((Some(A), 1)));
+    journal_records(&c.journal, &[srec(Activating, A, 1)]);
+    assert_eq!(
+        c.launcher.start(),
+        AtStart::Reconciled(Reconcile::JournalActive, Some(Launched::Held))
+    );
+    assert_eq!(records(&c.journal)[1], (3, srec(Active, A, 1)));
+    assert_eq!(launches(&c.requests()), [(UnitOp::Restart, 3, A)]);
+    // activating{A,1} changed nothing (no link): failed journalled, nothing launched
+    let c = card_with(Arc::new(StubRelease(Err("no link".into()))), Ok((None, 0)));
+    journal_records(&c.journal, &[srec(Activating, A, 1)]);
+    assert_eq!(
+        c.launcher.start(),
+        AtStart::Reconciled(Reconcile::JournalFailed, None)
+    );
+    assert_eq!(records(&c.journal)[1], (3, srec(Failed, A, 1)));
+    assert!(c.requests().is_empty());
+    // the adopted A (no generation file) and an interrupted activation of B that changed nothing: failed, A relaunched
+    let c = card_with(Arc::new(StubRelease(Ok(A))), Ok((Some(A), 0)));
+    journal_records(&c.journal, &[srec(Active, A, 1), srec(Activating, B, 2)]);
+    assert_eq!(
+        c.launcher.start(),
+        AtStart::Reconciled(Reconcile::JournalFailed, Some(Launched::Held))
+    );
+    assert_eq!(records(&c.journal)[2], (4, srec(Failed, B, 2)));
+    assert_eq!(launches(&c.requests()), [(UnitOp::Restart, 2, A)]);
+    // the adopted A, an activation of B, and the link switched to a third release C with no generation: fail closed
+    let c = card_with(Arc::new(StubRelease(Ok(C))), Ok((Some(C), 0)));
+    journal_records(&c.journal, &[srec(Active, A, 1), srec(Activating, B, 2)]);
+    let (out, logs) = captured(|| c.launcher.start());
+    assert_eq!(out, AtStart::Reconciled(Reconcile::FailClosed, None));
+    assert!(
+        logs.contains("roles/storage is neither the activation's result nor the state before it"),
+        "{logs}"
+    );
+    assert_eq!(records(&c.journal).len(), 2);
+    assert!(c.requests().is_empty());
+}
+
+/// Storage admission PR2, review MAJOR: the adopted card's first activation of B was interrupted after the link moved
+/// to B and before the helper wrote the `generation` file (journal `active{A, 1}`, `activating{B, 2}`; disk: link B,
+/// no file). ALLOW: the next start, with no hand step, asks the helper's `ActivateGeneration { role: storage }` of B
+/// again (expected generation 1, bound to the `activating` record at seq 3), journals `active{B, 2}` and launches B
+/// bound to it; the SCC holds its token. Kms's launcher is not touched (its spec never adopts a link).
+/// DENY: when the helper refuses that re-run, nothing is journalled and nothing is launched; when it gives no result,
+/// nothing is journalled or launched and a launch is owed, so the relaunch ticker's next look asks again and, once
+/// the helper answers, finishes it.
+#[test]
+fn interrupted_adoption_after_the_link_moved_is_finished_at_the_next_start() {
+    use ActivationState::{Activating, Active};
+    use nv_stx_config::helper::ActivationTarget;
+    const B: ArtifactDigest = ArtifactDigest([0xb2; 32]);
+    let finish = |r: &HelperRequest| {
+        matches!(
+            &r.action,
+            HelperAction::ActivateGeneration {
+                target: ActivationTarget::Role(ServiceRole::Storage),
+                artifact,
+                generation: 1,
+            } if *artifact == B
+        ) && r.journal_seq == 3
+    };
+    // ALLOW
+    let c = card_with(Arc::new(StubRelease(Ok(B))), Ok((Some(B), 0)));
+    journal_records(&c.journal, &[srec(Active, A, 1), srec(Activating, B, 2)]);
+    assert_eq!(
+        c.launcher.start(),
+        AtStart::Reconciled(Reconcile::JournalActive, Some(Launched::Held))
+    );
+    let reqs = c.requests();
+    assert_eq!(reqs.len(), 2, "{reqs:?}");
+    assert!(finish(&reqs[0]), "{:?}", reqs[0]);
+    assert_eq!(
+        records(&c.journal),
+        [
+            (2, srec(Active, A, 1)),
+            (3, srec(Activating, B, 2)),
+            (4, srec(Active, B, 2)),
+        ]
+    );
+    assert_eq!(launches(&reqs[1..]), [(UnitOp::Restart, 4, B)]);
+    assert!(c.scc.holds_launch());
+    // DENY: the helper refuses the re-run
+    let c = card_with(Arc::new(StubRelease(Ok(B))), Ok((Some(B), 0)));
+    journal_records(&c.journal, &[srec(Active, A, 1), srec(Activating, B, 2)]);
+    c.answer(vec![Answered::Refused(
+        Some("DEP_HELPER_REFUSED".into()),
+        "roles/storage/active exists without its generation file".into(),
+    )]);
+    assert_eq!(
+        c.launcher.start(),
+        AtStart::Reconciled(Reconcile::FailClosed, None)
+    );
+    assert_eq!(c.requests().len(), 1);
+    assert_eq!(records(&c.journal).len(), 2);
+    assert!(!c.scc.holds_launch());
+    assert!(!c.launcher.launch_is_owed());
+    // no result: owed, and the ticker's next look finishes it
+    let c = card_with(Arc::new(StubRelease(Ok(B))), Ok((Some(B), 0)));
+    journal_records(&c.journal, &[srec(Active, A, 1), srec(Activating, B, 2)]);
+    c.answer(vec![Answered::NoResult("no result within the wait".into())]);
+    assert_eq!(
+        c.launcher.start(),
+        AtStart::Reconciled(Reconcile::FailClosed, None)
+    );
+    assert_eq!(records(&c.journal).len(), 2);
+    assert!(c.launcher.launch_is_owed());
+    assert_eq!(
+        c.launcher.relaunch_owed(),
+        Some(AtStart::Reconciled(
+            Reconcile::JournalActive,
+            Some(Launched::Held)
+        ))
+    );
+    let reqs = c.requests();
+    assert!(finish(&reqs[0]) && finish(&reqs[1]), "{reqs:?}");
+    assert_eq!(records(&c.journal)[2], (4, srec(Active, B, 2)));
+    assert_eq!(launches(&reqs[2..]), [(UnitOp::Restart, 4, B)]);
+    assert!(c.scc.holds_launch());
+}
+
+/// The entry point PR2's route calls: on the adopted card, `activate(B)` stops storage first (a role `Stop`, no token),
+/// journals `activating{storage, B, 2}` before the `ActivateGeneration { role: storage }` bound to it (expected
+/// generation 1, the adopted record's), then `active{B, 2}`, and launches B bound to that record.
+#[test]
+fn storage_activation_is_journal_first_through_the_shared_flow() {
+    use ActivationState::{Activating, Active};
+    use nv_stx_config::helper::ActivationTarget;
+    const B: ArtifactDigest = ArtifactDigest([0xb2; 32]);
+    let c = card(Ok(A));
+    assert_eq!(c.launcher.start(), AtStart::Launch(Launched::Held));
+    let before = c.requests().len();
+    assert_eq!(c.launcher.activate(B), Activated::Active(Launched::Held));
+    let reqs = c.requests()[before..].to_vec();
+    assert_eq!(reqs.len(), 3, "{reqs:?}");
+    assert!(matches!(
+        &reqs[0].action,
+        HelperAction::UnitControl { unit, op: UnitOp::Stop, instance_token: None, .. }
+            if unit.as_str() == STORAGE_UNIT
+    ));
+    assert!(matches!(
+        &reqs[1].action,
+        HelperAction::ActivateGeneration {
+            target: ActivationTarget::Role(ServiceRole::Storage),
+            artifact,
+            generation: 1,
+        } if *artifact == B
+    ));
+    assert_eq!(reqs[1].journal_seq, 3);
+    assert_eq!(launches(&reqs[2..]), [(UnitOp::Restart, 4, B)]);
+    assert_eq!(
+        records(&c.journal),
+        [
+            (ADOPTED_SEQ, srec(Active, A, 1)),
+            (3, srec(Activating, B, 2)),
+            (4, srec(Active, B, 2)),
+        ]
+    );
+}
+
+/// Storage admission PR2, the first-admission check under the operation lock (`StorageLauncher::admit`). DENY: with
+/// systemd reporting nv-stx-storage.service active, or unable to say, `admit` is refused with nothing journalled and
+/// nothing queued (no `Stop`, no `ActivateGeneration`, no launch). ALLOW: with the unit not active, the same call
+/// activates (journal first) and launches, and the SCC holds the launch's token.
+#[test]
+fn storage_admit_refuses_a_running_or_unknown_unit_and_admits_an_inactive_one() {
+    use ActivationState::{Activating, Active};
+    let c = card(Err("no link".into()));
+    assert!(matches!(c.launcher.start(), AtStart::NotAdmitted(_)));
+    for state in [Some(true), None] {
+        *c.units.0.lock().unwrap() = state;
+        assert!(
+            matches!(c.launcher.admit(A), Activated::Refused(_)),
+            "{state:?}"
+        );
+        assert!(c.requests().is_empty(), "{state:?}: {:?}", c.requests());
+        assert!(records(&c.journal).is_empty(), "{state:?}");
+        assert!(!c.scc.holds_launch());
+    }
+    *c.units.0.lock().unwrap() = Some(false);
+    assert_eq!(c.launcher.admit(A), Activated::Active(Launched::Held));
+    assert_eq!(
+        records(&c.journal),
+        [(2, srec(Activating, A, 1)), (3, srec(Active, A, 1))]
+    );
+    assert_eq!(launches(&c.requests()), [(UnitOp::Restart, 3, A)]);
+    assert!(c.scc.holds_launch());
+}
+
+/// Storage admission PR2, "Retry". A launch the helper refused is sent once more (a second `restart` under a new
+/// `request_id`) and holds the token; one with no helper result holds none and owes a launch; the ticker's look
+/// (`relaunch_owed`) then reconciles and launches again once the helper answers, holds the token and owes nothing
+/// more. DENY: an owed launch while a token is held queues nothing (a held storage is never restarted), and a look with
+/// nothing owed queues nothing.
+#[test]
+fn storage_launch_retries_a_refusal_and_owes_a_launch_with_no_result() {
+    let c = card(Ok(A));
+    assert_eq!(c.launcher.start(), AtStart::Launch(Launched::Held));
+    let n = c.requests().len();
+    // refused, then retried under a new request
+    c.answer(vec![Answered::Refused(
+        Some("DEP_HELPER_REFUSED".into()),
+        "torn read".into(),
+    )]);
+    assert_eq!(c.launcher.launch_retrying(ADOPTED_SEQ, A), Launched::Held);
+    let reqs = c.requests()[n..].to_vec();
+    assert_eq!(
+        launches(&reqs),
+        [
+            (UnitOp::Restart, ADOPTED_SEQ, A),
+            (UnitOp::Restart, ADOPTED_SEQ, A)
+        ]
+    );
+    assert_ne!(reqs[0].request_id, reqs[1].request_id);
+    assert!(!c.launcher.launch_is_owed());
+    // no result: nothing held, a launch owed
+    c.answer(vec![Answered::NoResult("no result within the wait".into())]);
+    assert!(matches!(
+        c.launcher.launch_retrying(ADOPTED_SEQ, A),
+        Launched::NotHeld(_)
+    ));
+    assert!(!c.scc.holds_launch());
+    assert!(c.launcher.launch_is_owed());
+    // the ticker's look: the helper answers now, storage is launched bound to the standing record, the token held
+    let n = c.requests().len();
+    assert_eq!(
+        c.launcher.relaunch_owed(),
+        Some(AtStart::Launch(Launched::Held))
+    );
+    assert_eq!(
+        launches(&c.requests()[n..]),
+        [(UnitOp::Restart, ADOPTED_SEQ, A)]
+    );
+    assert!(c.scc.holds_launch());
+    assert!(!c.launcher.launch_is_owed());
+    // nothing owed: nothing queued
+    let n = c.requests().len();
+    assert_eq!(c.launcher.relaunch_owed(), None);
+    assert_eq!(c.requests().len(), n);
+    // owed, but a later launch holds a token: the owed relaunch is dropped and nothing is queued
+    c.answer(vec![Answered::NoResult("no result within the wait".into())]);
+    assert!(matches!(
+        c.launcher.launch_retrying(ADOPTED_SEQ, A),
+        Launched::NotHeld(_)
+    ));
+    assert_eq!(c.launcher.launch(ADOPTED_SEQ, A), Launched::Held);
+    let n = c.requests().len();
+    assert_eq!(c.launcher.relaunch_owed(), None);
+    assert_eq!(c.requests().len(), n, "a held storage was restarted");
+    assert!(!c.launcher.launch_is_owed());
+}
+
+/// Storage admission PR2: the relaunch ticker's own thread (`start_relaunches`) runs the owed relaunch without a call
+/// from the test, and stops queueing once the token is held.
+#[test]
+fn storage_relaunch_ticker_relaunches_on_its_own_thread() {
+    let Card {
+        rt: _rt,
+        helper,
+        scc,
+        launcher,
+        ..
+    } = card(Ok(A));
+    let l = Arc::new(launcher);
+    assert_eq!(l.start(), AtStart::Launch(Launched::Held));
+    *helper.answers.lock().unwrap() = vec![Answered::NoResult("no result".into())].into();
+    assert!(matches!(
+        l.launch_retrying(ADOPTED_SEQ, A),
+        Launched::NotHeld(_)
+    ));
+    assert!(!scc.holds_launch());
+    l.start_relaunches(Duration::from_millis(5));
+    let deadline = Instant::now() + BOUND;
+    while !scc.holds_launch() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(scc.holds_launch(), "the ticker did not relaunch");
+    let n = helper.seen.lock().unwrap().len();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        helper.seen.lock().unwrap().len(),
+        n,
+        "the ticker queued again while the token is held"
+    );
+    assert!(!l.launch_is_owed());
 }

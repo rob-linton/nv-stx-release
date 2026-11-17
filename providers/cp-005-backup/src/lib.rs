@@ -6,8 +6,17 @@
 //!
 //! S4.18 B4 step 7: the management session routes the agent's `ProductDispatch(Backup)` rows ([`route`]):
 //! `namespaces.backup_policies.create` ([`backup_policies`]).
+//!
+//! S4.18 B3a: `namespaces.backup_policies.verify` ([`backup_verify`]) verifies one checkpoint of the policy's repository
+//! against the caller's trust anchor ([`trust_anchor`]), reading through the agent and storage.
+//!
+//! S4.18 B5: `namespaces.backup_policies.get` ([`backup_policy_get`]) answers one policy's public fields to its owner,
+//! through storage's owner-checked policy read.
 #![forbid(unsafe_code)]
 
 pub mod backup_policies;
+pub mod backup_policy_get;
+pub mod backup_verify;
 pub mod provider;
 pub mod route;
+pub mod trust_anchor;

@@ -14,7 +14,12 @@
 //!   (a)-(e) of 14 November 2026) The registry row decides what is read: `If-Match` only on an `IfMatchRequired` row,
 //!   `Idempotency-Key` only on a row whose rule is not `NotApplicable`, never the HTTP method. A `{tenant_id}` row's
 //!   chain is `[tenant]`, built only when the path's tenant is the session's home tenant: a foreign, unparseable or
-//!   missing one is `AUZ_DENIED`, the same answer.
+//!   missing one is `AUZ_DENIED`, the same answer. (S5.8 slice 1 part H) The cluster's System rows take the chain
+//!   `[System(cluster)]` instead, for system principals only, after storage's evaluate allowed them ([`system`]).
+//!   (S6.23 M9-2, owner rulings R17-R21 of 16 November 2026) The `/v1/system/membership*` rows alone
+//!   ([`MEMBERSHIP_OPERATIONS`]) take a system principal and only one: their chain is `[Cluster(the session's
+//!   cluster)]`, the binding's actor scope is the system, `If-Match: "r0"` names no record, and the declare's dispatch
+//!   body names the path's node; a tenant principal there is `AUZ_DENIED` with nothing sent.
 //! - **Inner hop.** The handler's nested request must carry fields 4, 9 and 14 byte for byte as this `DISPATCH`
 //!   carried them (and the same request ID, and no field 3): anything else is a protocol violation, the session is
 //!   closed and nothing is forwarded (the coordinator's ruling (2), nv-stx7's ruling D). A match is relayed byte for
@@ -22,6 +27,13 @@
 //!   digest)`: `cp-023` for a `product_admin` row, `cp-005` for a `backup` row (S4.18 B4; [`instance_of`]).
 //!   Storage's answer goes back as the `RESPONSE`; a relay that sent nothing answers `ERR_DEPENDENCY_UNAVAILABLE`, one
 //!   whose outcome is unknown `ERR_OUTCOME_UNKNOWN`.
+//! - **Non-mutating rows** (S4.18 B3a, the verify row: idempotency `not_applicable`). No field 9 is filled (no key is
+//!   read or bound), the inner hop carries none either, the 2xx needs no `audit_ref`, and an unanswered dispatch is
+//!   `ERR_DEPENDENCY_UNAVAILABLE` (nothing to reconcile). A path parameter outside the chain (`policy_id`) rides as field
+//!   6. A restricted session dispatches nothing (`AUZ_DENIED`; SEAM-14 §3.8 check 6). Inside the verify, CP-005's scope
+//!   is exactly `0x0101` `metadata.backup_policy.get` and `0x0102` `repository.get`; inside CP-005's policy get (S4.18
+//!   B5, a GET row) exactly that `0x0101` read, with no `0x0102`. Another `0x0101` operation inside either, or that read
+//!   outside both, is a violation and nothing is relayed (nv-stx's verify-ids ruling, condition 3).
 //! - **Answer.** A 2xx carries the handler's body and the `"r<revision>"` ETag. A keyed row's (idempotency required:
 //!   the registry's mutating rows) must carry an `audit_ref` (SEAM-17 INV-MGT-12): a 2xx without one is
 //!   `ERR_OUTCOME_UNKNOWN`. A read (a GET, audited or not) needs none, and one whose answer never came is
@@ -33,6 +45,7 @@ use std::sync::Arc;
 
 use nv_stx_auth::cluster_session::VerifiedClusterSession;
 use nv_stx_auth::realm::Audience;
+use nv_stx_auth::session::Restriction;
 use nv_stx_errors::idempotency::{ActorScope, AuthorityScope as BindingAuthority, BindingTuple};
 use nv_stx_errors::map::problem::ProblemReconcile;
 use nv_stx_errors::{ErrorCode, auz, err, ext};
@@ -101,16 +114,37 @@ pub(crate) trait RouteHandler: Send + Sync {
     ) -> Result<DispatchResponse, RouteFailure>;
 }
 
-/// The host methods one routed `DISPATCH` lists (S4.18 B3a): `0x0102` `repository.get` only on CP-005's session
-/// (role `backup`) and only inside a `namespaces.backups.verify` dispatch; `0x0101` `metadata.dispatch` for every other
-/// dispatch. A method not listed is answered `ERR_UNSUPPORTED` by the session and nothing is sent.
+/// The host methods one routed `DISPATCH` lists (S4.18 B3a): on CP-005's session (role `backup`) inside a
+/// `namespaces.backup_policies.verify` dispatch, `0x0101` `metadata.dispatch` for the one operation
+/// [`backup_scope_metadata_op_ok`] admits and `0x0102` `repository.get` (nv-stx's CP-005 verify-ids ruling, condition
+/// 3); `0x0101` alone for every other dispatch, the policy get's (S4.18 B5) included. A method not listed is answered
+/// `ERR_UNSUPPORTED` by the session and nothing is sent.
 pub(crate) fn host_methods_for(role: ProviderRole, operation: &str) -> &'static [u16] {
     // SEAM-16 INV-EXT-80: the repository read exists only for CP-005's open verify (the B3a plan item 2)
-    if role == ProviderRole::Backup && operation == dispatch::OPERATION_BACKUPS_VERIFY {
-        &[dispatch::METHOD_REPOSITORY_GET]
+    if role == ProviderRole::Backup && operation == dispatch::OPERATION_BACKUP_POLICY_VERIFY {
+        &[
+            dispatch::METHOD_METADATA_DISPATCH,
+            dispatch::METHOD_REPOSITORY_GET,
+        ]
     } else {
         &[dispatch::METHOD_METADATA_DISPATCH]
     }
+}
+
+/// Whether a dispatch of `operation` on role `role` opens CP-005's policy-read scope: its
+/// `namespaces.backup_policies.verify` (S4.18 B3a) or `namespaces.backup_policies.get` (S4.18 B5), and no other
+/// operation or role.
+pub(crate) fn policy_read_open(role: ProviderRole, operation: &str) -> bool {
+    role == ProviderRole::Backup
+        && (operation == dispatch::OPERATION_BACKUP_POLICY_VERIFY
+            || operation == dispatch::OPERATION_BACKUP_POLICY_GET_ROUTE)
+}
+
+/// Whether a nested `metadata.dispatch` naming `operation` may be relayed (nv-stx's CP-005 verify-ids ruling,
+/// condition 3; S4.18 B5): inside an open policy-read scope ([`policy_read_open`]) only `metadata.backup_policy.get`,
+/// and that operation nowhere else; every other operation outside that scope is the allowlists' to judge, as before.
+pub(crate) fn backup_scope_metadata_op_ok(policy_scope: bool, operation: &str) -> bool {
+    (operation == dispatch::OPERATION_BACKUP_POLICY_GET) == policy_scope
 }
 
 /// Whether `key` has the shape of a SEAM-24 §3.10.1 repository-relative key, checked before anything is sent: 1 to
@@ -253,6 +287,9 @@ pub(crate) struct RouteInput<'a> {
     pub(crate) idempotency_key: Result<Option<&'a str>, ()>,
     /// The body.
     pub(crate) body: &'a [u8],
+    /// (S5.8 slice 1 part H) The request target's query string, without its `?`; read only by a System row
+    /// ([`system`]), whose query schema checks it.
+    pub(crate) query: Option<&'a str>,
 }
 
 /// Why the route refused before anything was dispatched, or how its dispatch failed.
@@ -264,6 +301,10 @@ pub(crate) enum Refused {
     Status(ErrorCode, u16),
     /// `ERR_OUTCOME_UNKNOWN`, reconciled by this key fingerprint.
     Unknown([u8; 8]),
+    /// (S5.8 slice 1 part H) `MGT_FIELD_INVALID` naming this field (never the value).
+    Field(&'static str),
+    /// (S5.8 slice 1 part H) A re-resolve that refused the session, or a second `STALE`: the 401 of this code.
+    Unauthenticated(ErrorCode),
 }
 
 /// The routed answer.
@@ -303,28 +344,54 @@ impl ClusterDispatch {
         self
     }
 
-    /// Runs `input` for the verified `session` as request `request` (module docs). Blocking.
+    /// Runs `input` for the verified `session` as request `request` (module docs); a System row ([`system`]) is
+    /// authorized by storage's evaluate first, and `reresolve` verifies the session again after a `STALE` answer.
+    /// Blocking.
     ///
     /// # Errors
     /// [`Refused`].
     pub(crate) fn run(
         &self,
         session: &VerifiedClusterSession,
+        reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
         input: &RouteInput<'_>,
         request: &RequestId,
     ) -> Result<Routed, Refused> {
+        if system::is_system_row(input.row) {
+            return self.run_system(session, reresolve, input, request);
+        }
+        let outer = outer_request(session, input, request, self.development_epoch())?;
+        self.send(session, input.row, &outer)
+    }
+
+    /// Field 13: the agent's own persisted mode (SEAM-17 INV-MGT-23: never a request field), 0 = production.
+    pub(super) fn development_epoch(&self) -> u64 {
+        (self.development)().map_or(0, DevelopmentEpoch::get)
+    }
+
+    /// Sends the checked `outer` dispatch of `row` to the product handler, relaying its nested requests under the
+    /// inner-hop check, and reads the answer (module docs).
+    fn send(
+        &self,
+        session: &VerifiedClusterSession,
+        row: &'static RouteSpec,
+        outer: &DispatchRequest,
+    ) -> Result<Routed, Refused> {
         // SEAM-17 INV-MGT-34: a row whose role no hosted provider serves here is planned, before anything is built
-        let RouteClass::ProductDispatch { role } = input.row.class else {
+        let RouteClass::ProductDispatch { role } = row.class else {
             return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
         };
         let instance = instance_of(role).ok_or(Refused::Code(err::ERR_FEATURE_PLANNED))?;
-        // SEAM-17 INV-MGT-23: the mode is the agent's own persisted state, never a request field
-        let development_epoch = (self.development)().map_or(0, DevelopmentEpoch::get);
-        let outer = outer_request(session, input, request, development_epoch)?;
+        // nv-stx7's R6 (SEAM-14 §3.8 check 6): a restricted session's restriction never admits a product dispatch (the
+        // session check already refuses a restricted cluster row; this holds it on the dispatch path too)
+        if session.restriction != Restriction::None {
+            tracing::info!("cluster dispatch: a restricted session on a product route; refused");
+            return Err(Refused::Code(auz::AUZ_DENIED));
+        }
         // SEAM-17 INV-MGT-12: the registry's keyed rows are its mutations (a ProductDispatch POST, PUT, PATCH or DELETE
         // needs idempotency required, a GET not_applicable: the generator's method rule, the XO's ruling of 15 November
         // 2026); each needs its key and its audit row. An audited GET (a read audit) is a read: no key, no audit_ref
-        let mutating = input.row.idempotency == IdempotencyRule::Required;
+        let mutating = row.idempotency == IdempotencyRule::Required;
         let fingerprint = outer
             .idempotency
             .as_ref()
@@ -349,6 +416,8 @@ impl ClusterDispatch {
             .collect();
         let verify_open =
             host_methods_for(role, &outer.operation).contains(&dispatch::METHOD_REPOSITORY_GET);
+        // S4.18 B5: the policy read's scope is the verify's and the policy get's
+        let policy_scope = policy_read_open(role, &outer.operation);
         let storage = Arc::clone(&self.storage);
         let mut relay = move |digest: &[u8; 32], n: NestedRequest<'_>| -> NestedAnswer {
             let repository_get = n.method == dispatch::METHOD_REPOSITORY_GET;
@@ -386,6 +455,22 @@ impl ClusterDispatch {
             if repository_get && let Some(answer) = repository_get_refusal(n.body, &own_chain) {
                 return answer;
             }
+            // nv-stx's CP-005 verify-ids ruling, condition 3 (S4.18 B5): inside a verify or a policy get the scope is
+            // the one policy read (and, in a verify only, 0x0102); that read exists nowhere else. Anything else broke
+            // the method's contract: nothing is relayed
+            if !repository_get {
+                let op_ok = dispatch::decode_request(n.body)
+                    .is_ok_and(|r| backup_scope_metadata_op_ok(policy_scope, &r.operation));
+                if !op_ok {
+                    tracing::warn!(
+                        policy_scope,
+                        "cluster dispatch: a metadata.dispatch outside the open dispatch's scope; session closed"
+                    );
+                    return NestedAnswer::Violation(
+                        "a metadata.dispatch outside the open dispatch's scope",
+                    );
+                }
+            }
             let origin = ProviderOrigin {
                 provider_code: if repository_get {
                     HOST_METHOD_REPOSITORY_GET
@@ -413,7 +498,7 @@ impl ClusterDispatch {
                 Err(SccFailure::Unknown) => NestedAnswer::Respond(Err("ERR_OUTCOME_UNKNOWN")),
             }
         };
-        match self.handler.dispatch(role, &outer, &mut relay) {
+        match self.handler.dispatch(role, outer, &mut relay) {
             Ok(r) if (200..300).contains(&r.status) => {
                 // SEAM-17 INV-MGT-12: a committed mutation carries its audit reference, or it is not a success
                 if let (true, Some(fp)) = (r.audit_ref.is_empty(), fingerprint.filter(|_| mutating))
@@ -496,8 +581,20 @@ pub(crate) fn outer_request(
             return Err(Refused::Code(err::ERR_PRECONDITION_REQUIRED));
         }
     };
+    // S6.23 M9-2 (R17): the `S/membership` rows, the only system-scope cluster rows
+    let membership = MEMBERSHIP_OPERATIONS.contains(&row.operation.0);
+    // (R19 as amended) on the declare row "r0" names no record yet; every other row's revisions start at 1 (M9-2b, R28:
+    // a drain or remove needs an existing record, so its "r0" is 412 with nothing sent)
+    let declare = row.operation.0 == MEMBERSHIP_DECLARE;
     let if_match = if_match_text
-        .map(|t| revision_of(t).ok_or(Refused::Code(err::ERR_REVISION_CONFLICT)))
+        .map(|t| {
+            if declare && t == "\"r0\"" {
+                Some(0)
+            } else {
+                revision_of(t)
+            }
+            .ok_or(Refused::Code(err::ERR_REVISION_CONFLICT))
+        })
         .transpose()?;
     // SEAM-20 INV-ERR-24: the key is required on this route and judged before anything runs (§3.16); a row whose rule
     // is NotApplicable reads none
@@ -519,40 +616,20 @@ pub(crate) fn outer_request(
     let Audience::ClusterMgmt(cluster) = session.audience else {
         return Err(Refused::Code(auz::AUZ_DENIED));
     };
-    // the target chain: a system principal has no tenant to act in (never inferred from the target)
-    let PrincipalHome::Tenant(tenant) = session.principal_home else {
-        tracing::info!("cluster dispatch: a system principal on a tenant route; refused");
-        return Err(Refused::Code(auz::AUZ_DENIED));
-    };
-    let target_chain = match input.params {
-        [("namespace_id", ns)] => {
-            let ns = NamespaceId::parse_text(ns)
-                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
-            vec![
-                ScopeRef {
-                    kind: ScopeKind::Tenant as i32,
-                    id: tenant.as_bytes().to_vec(),
-                },
-                ScopeRef {
-                    kind: ScopeKind::Namespace as i32,
-                    id: ns.as_bytes().to_vec(),
-                },
-            ]
-        }
-        // SEAM-03 INV-MD-02: (WP-D3-19 task 2) a tenant row acts on the session's own home tenant only; a foreign,
-        // unparseable or missing tenant is the same AUZ_DENIED, never a hint of which tenants exist
-        [("tenant_id", t)] => {
-            if nv_stx_types::id::TenantId::parse_text(t).ok() != Some(tenant) {
-                tracing::info!("cluster dispatch: a tenant route for another tenant; refused");
-                return Err(Refused::Code(auz::AUZ_DENIED));
-            }
-            vec![ScopeRef {
-                kind: ScopeKind::Tenant as i32,
-                id: tenant.as_bytes().to_vec(),
-            }]
-        }
-        // SEAM-17 INV-MGT-34: no other cluster target is built yet
-        _ => return Err(Refused::Code(err::ERR_FEATURE_PLANNED)),
+    let (target_chain, path_params, actor_scope, body) = if membership {
+        let (chain, body) = membership_target(session, &cluster, input)?;
+        (chain, Vec::new(), ActorScope::System, body)
+    } else {
+        let (chain, path_params) = tenant_target(session, input)?;
+        (
+            chain,
+            path_params,
+            match session.principal_home {
+                PrincipalHome::Tenant(t) => ActorScope::Tenant(*t.as_bytes()),
+                PrincipalHome::System => return Err(Refused::Code(auz::AUZ_DENIED)),
+            },
+            input.body.to_vec(),
+        )
     };
     let authority = AuthorityScope::Cluster(cluster);
     let generation = CredentialGeneration::new(CLUSTER_SESSION_CREDENTIAL_GENERATION)
@@ -574,7 +651,7 @@ pub(crate) fn outer_request(
             let binding = BindingTuple {
                 authority_scope: BindingAuthority::Cluster,
                 authority_id: *cluster.as_bytes(),
-                actor_scope: ActorScope::Tenant(*tenant.as_bytes()),
+                actor_scope,
                 actor: *session.principal_id.as_bytes(),
                 operation_id: row.operation.0,
                 target: input.path,
@@ -596,17 +673,168 @@ pub(crate) fn outer_request(
         request_id: request.as_bytes().to_vec(),
         operation: row.operation.0.to_owned(),
         target_chain,
+        path_params,
         authority: Some(dispatch::AuthorityScope::from_domain(&authority)),
         principal: Some(dispatch::PrincipalContext::from_domain(&principal)),
         if_match,
         idempotency,
-        body: input.body.to_vec(),
+        body,
         // the agent has no wall clock (XO ruling TT-A1): the handler's and storage's own caps bound it
         deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
         development_epoch,
         principal_state_generation: session.principal_state_generation.get(),
+        // S5.8 slice 1: no tenant, namespace or membership row takes a query (only a System row fills one, in
+        // [`system`])
+        query: Vec::new(),
     })
 }
+
+/// The declare row's registry operation.
+const MEMBERSHIP_DECLARE: &str = "system.membership.members.declare";
+/// S6.23 M9-2b: the drain row's registry operation.
+const MEMBERSHIP_DRAIN: &str = "system.membership.members.drain";
+/// S6.23 M9-2b: the remove row's registry operation.
+const MEMBERSHIP_REMOVE: &str = "system.membership.members.remove";
+
+/// S6.23 M9-2 (M9-2b: drain and remove): the registry operations of the `/v1/system/membership*` rows (R17, R28).
+pub(crate) const MEMBERSHIP_OPERATIONS: [&str; 4] = [
+    "system.membership.get",
+    MEMBERSHIP_DECLARE,
+    MEMBERSHIP_DRAIN,
+    MEMBERSHIP_REMOVE,
+];
+
+/// Whether `body` is the empty JSON object.
+fn empty_object(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .is_some_and(|v| v.as_object().is_some_and(serde_json::Map::is_empty))
+}
+
+/// S6.23 M9-2 (R17, nv-stx3, 16 November 2026; M9-2b, R28): an `S/membership` row's target chain `[Cluster(the
+/// session's cluster)]` and the dispatch body: none for the GET; for a node's declare, drain or remove, the dispatch
+/// body names the path's node, `{"node_id":"nd_…"}` (the binding digest stays over the client's body). The client's
+/// declare body must be the empty JSON object, and so must its drain body; a remove's body is ignored, never parsed.
+///
+/// # Errors
+/// `AUZ_DENIED` for a principal that is not a system principal (nothing sent); `ERR_CONCEALED_NOT_FOUND` for a node ID
+/// that does not parse; `ERR_MALFORMED_MESSAGE` for a declare body other than `{}`; `MGT_FIELD_INVALID` (422) for a drain
+/// body other than `{}` (R28).
+fn membership_target(
+    session: &VerifiedClusterSession,
+    cluster: &nv_stx_types::id::ClusterId,
+    input: &RouteInput<'_>,
+) -> Result<(Vec<ScopeRef>, Vec<u8>), Refused> {
+    // SEAM-17 INV-MGT-08: (R17) the system-principal refusal opens for these rows only, and only for a system
+    // principal: the target is the session's own cluster, never a path, header or body field; a tenant principal is
+    // AUZ_DENIED with nothing sent (R18: CP-019 then checks it is Active at its session's generation)
+    if !matches!(session.principal_home, PrincipalHome::System) {
+        tracing::info!(
+            "cluster dispatch: a tenant principal on a system membership route; refused"
+        );
+        return Err(Refused::Code(auz::AUZ_DENIED));
+    }
+    let chain = vec![ScopeRef {
+        kind: ScopeKind::Cluster as i32,
+        id: cluster.as_bytes().to_vec(),
+    }];
+    let body = match input.params {
+        [] => Vec::new(),
+        [("node_id", n)] => {
+            let node = nv_stx_types::id::NodeId::parse_text(n)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            match input.row.operation.0 {
+                MEMBERSHIP_DECLARE if !empty_object(input.body) => {
+                    return Err(Refused::Code(err::ERR_MALFORMED_MESSAGE));
+                }
+                // (R28) the drain's body is exactly {}, a field error otherwise
+                MEMBERSHIP_DRAIN if !empty_object(input.body) => {
+                    return Err(Refused::Code(nv_stx_errors::mgt::MGT_FIELD_INVALID));
+                }
+                // (R28) the remove's body is ignored, never parsed
+                MEMBERSHIP_DECLARE | MEMBERSHIP_DRAIN | MEMBERSHIP_REMOVE => {}
+                // SEAM-17 INV-MGT-34: no other membership target is built yet
+                _ => return Err(Refused::Code(err::ERR_FEATURE_PLANNED)),
+            }
+            serde_json::json!({ "node_id": node.to_text() })
+                .to_string()
+                .into_bytes()
+        }
+        // SEAM-17 INV-MGT-34: no other membership target is built yet
+        _ => return Err(Refused::Code(err::ERR_FEATURE_PLANNED)),
+    };
+    Ok((chain, body))
+}
+
+/// A tenant or namespace row's target chain (module docs): `[home tenant, namespace]` or `[home tenant]`, and the
+/// path parameters outside the chain (S4.18 B3a: the verify row's `policy_id`, field 6).
+///
+/// # Errors
+/// `AUZ_DENIED` for a system principal (it has no tenant to act in) and for a foreign tenant; the concealed not-found for
+/// a namespace or policy ID that does not parse; `ERR_FEATURE_PLANNED` for any other target.
+fn tenant_target(
+    session: &VerifiedClusterSession,
+    input: &RouteInput<'_>,
+) -> Result<(Vec<ScopeRef>, Vec<dispatch::PathParam>), Refused> {
+    // the target chain: a system principal has no tenant to act in (never inferred from the target)
+    let PrincipalHome::Tenant(tenant) = session.principal_home else {
+        tracing::info!("cluster dispatch: a system principal on a tenant route; refused");
+        return Err(Refused::Code(auz::AUZ_DENIED));
+    };
+    // the chain is the namespace's; (S4.18 B3a, B5) the verify and get rows' `{policy_id}` rides as field 6: a text that is no
+    // BackupPolicyId is the concealed not-found here, and a policy of another namespace is the handler's
+    let namespace_chain = |ns: &str| {
+        let ns =
+            NamespaceId::parse_text(ns).map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+        Ok::<_, Refused>(vec![
+            ScopeRef {
+                kind: ScopeKind::Tenant as i32,
+                id: tenant.as_bytes().to_vec(),
+            },
+            ScopeRef {
+                kind: ScopeKind::Namespace as i32,
+                id: ns.as_bytes().to_vec(),
+            },
+        ])
+    };
+    let (target_chain, rest) = match input.params {
+        [("namespace_id", ns)] => (namespace_chain(ns)?, None),
+        [("namespace_id", ns), ("policy_id", p)] => {
+            let chain = namespace_chain(ns)?;
+            let p = nv_stx_types::id::BackupPolicyId::parse_text(p)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (chain, Some(("policy_id", p.to_text())))
+        }
+        // SEAM-03 INV-MD-02: (WP-D3-19 task 2) a tenant row acts on the session's own home tenant only; a foreign,
+        // unparseable or missing tenant is the same AUZ_DENIED, never a hint of which tenants exist
+        [("tenant_id", t)] => {
+            if nv_stx_types::id::TenantId::parse_text(t).ok() != Some(tenant) {
+                tracing::info!("cluster dispatch: a tenant route for another tenant; refused");
+                return Err(Refused::Code(auz::AUZ_DENIED));
+            }
+            (
+                vec![ScopeRef {
+                    kind: ScopeKind::Tenant as i32,
+                    id: tenant.as_bytes().to_vec(),
+                }],
+                None,
+            )
+        }
+        // SEAM-17 INV-MGT-34: no other cluster target is built yet
+        _ => return Err(Refused::Code(err::ERR_FEATURE_PLANNED)),
+    };
+    let path_params: Vec<dispatch::PathParam> = rest
+        .into_iter()
+        .map(|(name, value)| dispatch::PathParam {
+            name: name.to_owned(),
+            value,
+        })
+        .collect();
+    Ok((target_chain, path_params))
+}
+
+#[path = "cluster_dispatch_system.rs"]
+pub(crate) mod system;
 
 #[cfg(test)]
 #[path = "cluster_dispatch_tests.rs"]

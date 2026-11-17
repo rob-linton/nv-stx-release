@@ -13,6 +13,7 @@ use nv_stx_auth::authz_evaluate::{self, Answer as Decision};
 use nv_stx_config::bootstrap::{Providers, interim_provider_entrypoint, interim_provider_unit};
 use nv_stx_config::helper::HostedInstance;
 use nv_stx_cp_020_rack_telemetry::baseline::{Baseline, BaselineConfig};
+use nv_stx_cp_020_rack_telemetry::fast as cp020_fast;
 use nv_stx_cp_020_rack_telemetry::provider as cp020;
 use nv_stx_types::id::{NamespaceId, TenantId};
 
@@ -27,11 +28,11 @@ use crate::mgmt::providers::{
 use crate::mgmt::racks_dispatch::RacksDispatch;
 
 /// The caller's namespace (storage allows it).
-const NS_A: &str = "ns_01h00000000000000000000035";
+pub(super) const NS_A: &str = "ns_01h00000000000000000000035";
 /// A namespace storage conceals from this caller (another tenant's, another namespace without a binding, or none).
-const NS_B: &str = "ns_01h00000000000000000000036";
+pub(super) const NS_B: &str = "ns_01h00000000000000000000036";
 /// CP-020's admitted digest in these tests.
-const CP020_DIGEST: [u8; 32] = [0xC2; 32];
+pub(super) const CP020_DIGEST: [u8; 32] = [0xC2; 32];
 
 fn racks(ns: &str) -> String {
     format!("/v1/namespaces/{ns}/observability/racks/snapshot")
@@ -49,6 +50,11 @@ struct Cp020 {
 
 impl Cp020 {
     fn up() -> Self {
+        Self::up_with(None)
+    }
+
+    /// CP-020 serving the fast channel `fast` (S4.21 tasks 3-4).
+    fn up_with(fast: Option<Arc<cp020_fast::FastHub>>) -> Self {
         use std::os::unix::fs::MetadataExt as _;
         let (host_end, mut prov) = std::os::unix::net::UnixStream::pair().unwrap();
         let uid = std::fs::metadata("/proc/self").unwrap().uid();
@@ -58,13 +64,15 @@ impl Cp020 {
                 host_uid: uid.wrapping_add(1),
                 agent_uid: uid,
             };
-            let state: cp020::SharedState = Arc::new(Mutex::new(
-                cp020::ProviderState::with_baseline(Baseline::new(
-                    &[0x42; 32],
-                    0x0102_0304_0506_0708,
-                    BaselineConfig::default(),
-                )),
+            let mut st = cp020::ProviderState::with_baseline(Baseline::new(
+                &[0x42; 32],
+                0x0102_0304_0506_0708,
+                BaselineConfig::default(),
             ));
+            if let Some(hub) = fast {
+                st = st.with_fast(hub);
+            }
+            let state: cp020::SharedState = Arc::new(Mutex::new(st));
             cp020::serve_mgmt_one_with(&mut prov, &cfg, &state);
         });
         let s = HostSession::handshake_exclusive(
@@ -117,7 +125,7 @@ impl RouteHandler for Cp020 {
 
 /// Storage: the resolve for `tok`'s session (standing 3), and each evaluate answered ALLOW (policy 9) for the caller's
 /// home tenant and [`NS_A`], CONCEALED for anything else, echoing the request.
-fn racks_storage(tok: &IssuedToken) -> Answer {
+pub(super) fn racks_storage(tok: &IssuedToken) -> Answer {
     let resolve = storage_with(tok, record(tok, 9), 3);
     let ns_a = NamespaceId::parse_text(NS_A).unwrap();
     let home = TenantId::from_bytes(HOME_TENANT).unwrap();
@@ -183,7 +191,7 @@ fn racks_host_with(
 }
 
 /// The evaluate requests storage received, decoded.
-fn evaluated(seen: &Seen) -> Vec<authz_evaluate::EvaluateRequest> {
+pub(super) fn evaluated(seen: &Seen) -> Vec<authz_evaluate::EvaluateRequest> {
     seen.dispatches
         .lock()
         .unwrap()
@@ -332,6 +340,225 @@ fn s421_racks_with_cp020_down_is_503() {
         cp.dispatched.load(Ordering::SeqCst),
         1,
         "only the allowed request was dispatched"
+    );
+}
+
+fn sessions(ns: &str) -> String {
+    format!("/v1/namespaces/{ns}/observability/racks/sessions")
+}
+
+fn post(target: &str, bearer: &str, body: &str) -> Vec<u8> {
+    format!(
+        "POST {target} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// CP-020's fast hub on a fixed clock, with no live producer (main has no collector feeding it).
+fn fast_hub() -> Arc<cp020_fast::FastHub> {
+    let clock = Arc::new(cp020_fast::ManualClock::default());
+    clock.wall.store(1_794_735_000, Ordering::SeqCst);
+    clock.mono.store(42_000_000_000, Ordering::SeqCst);
+    Arc::new(
+        cp020_fast::FastHub::start(
+            "https://192.0.2.10:7480/v1/telemetry/racks/fast".to_owned(),
+            clock,
+            Arc::new(cp020_fast::NoFastSource),
+        )
+        .unwrap(),
+    )
+}
+
+const NATIVE: &str = r#"{"client_kind":"native"}"#;
+
+/// S4.21 tasks 3-4 ALLOW: the caller allowed to read the snapshot gets a signed ticket for [home tenant, path
+/// namespace], authorized by the snapshot's action; CP-020's own verifier (an independent reader of the bytes)
+/// admits it for exactly that scope, with a 300 s lifetime on CP-020's clock and CP-020's current endpoint digest.
+#[test]
+fn s421_sessions_allow_a_native_ticket_that_cp020_admits_for_its_scope() {
+    let d = tmp("racks-sessions-allow");
+    let tok = access();
+    let hub = fast_hub();
+    let cp = Arc::new(Cp020::up_with(Some(Arc::clone(&hub))));
+    let (h, seen) = racks_host(&d.0, &tok, Arc::clone(&cp));
+    let bearer = format!("Bearer {}", tok.text());
+    let (status, _, body) = ask_on(
+        &h,
+        Authority::Cluster,
+        &post(&sessions(NS_A), &bearer, NATIVE),
+    );
+    assert_eq!(status, 200, "{body}");
+    let v = json(&body);
+    assert_eq!(v["url"], hub.url());
+    assert_eq!(
+        v["endpoint_digest"],
+        cp020_fast::hex(&hub.endpoint_digest())
+    );
+    assert_eq!(v["publisher_id"], cp020_fast::hex(&hub.publisher_id()));
+    assert_eq!(v["fast_source"], "none", "no live producer on main");
+    assert_eq!(v["lifetime_s"], 300);
+    let nb: u64 = v["not_before"].as_str().unwrap().parse().unwrap();
+    let ex: u64 = v["expires"].as_str().unwrap().parse().unwrap();
+    assert_eq!((nb, ex - nb), (42_000_000_000, 300_000_000_000));
+    let ticket = v["ticket"].as_str().unwrap();
+    let admitted = hub.verify(ticket).unwrap();
+    assert_eq!(
+        admitted.scope.namespace,
+        *NamespaceId::parse_text(NS_A).unwrap().as_bytes()
+    );
+    assert_eq!(admitted.scope.tenant, HOME_TENANT);
+    assert_eq!(admitted.expires, ex);
+    // one evaluate, of the snapshot's read action on the path's namespace; one dispatch
+    let e = evaluated(&seen);
+    assert_eq!(e.len(), 1);
+    assert_eq!(
+        e[0].action.as_str(),
+        "mgmt:namespaces.observability.racks.read"
+    );
+    assert_eq!(e[0].namespace, NamespaceId::parse_text(NS_A).unwrap());
+    assert_eq!(cp.dispatched.load(Ordering::SeqCst), 1);
+    // XO ruling 2: the snapshot's assignment advertises the same endpoint and digest the ticket binds
+    let (status, _, snap) = ask_on(&h, Authority::Cluster, &get(&racks(NS_A), &bearer));
+    assert_eq!(status, 200, "{snap}");
+    let a = &json(&snap)["assignment"]["endpoints"][0];
+    assert_eq!(a["endpoint_digest"], v["endpoint_digest"]);
+    assert_eq!(a["url"], v["url"]);
+    assert_eq!(a["publisher_id"], v["publisher_id"]);
+}
+
+/// S4.21 DENY: a concealed namespace is the 404 and nothing reaches CP-020; a browser ticket (XO ruling 3) is 501 and a
+/// malformed body 422, both after the ALLOW and before any dispatch, so no key or ticket leaves. PRESERVE: native 200.
+#[test]
+fn s421_sessions_deny_concealed_browser_and_malformed_dispatch_nothing() {
+    let d = tmp("racks-sessions-deny");
+    let tok = access();
+    let hub = fast_hub();
+    let cp = Arc::new(Cp020::up_with(Some(Arc::clone(&hub))));
+    let (h, _) = racks_host(&d.0, &tok, Arc::clone(&cp));
+    let bearer = format!("Bearer {}", tok.text());
+    let (status, _, body) = ask_on(
+        &h,
+        Authority::Cluster,
+        &post(&sessions(NS_B), &bearer, NATIVE),
+    );
+    assert_eq!(status, 404, "{body}");
+    let (status, _, body) = ask_on(
+        &h,
+        Authority::Cluster,
+        &post(&sessions(NS_A), &bearer, r#"{"client_kind":"browser"}"#),
+    );
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (501, "ERR_FEATURE_PLANNED"),
+        "{body}"
+    );
+    let (status, _, body) = ask_on(
+        &h,
+        Authority::Cluster,
+        &post(
+            &sessions(NS_A),
+            &bearer,
+            r#"{"client_kind":"native","x":1}"#,
+        ),
+    );
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (422, "MGT_FIELD_INVALID"),
+        "{body}"
+    );
+    // a publisher that is not this card's: CP-020 was asked (it holds the ID), nothing is issued
+    let (status, _, body) = ask_on(
+        &h,
+        Authority::Cluster,
+        &post(
+            &sessions(NS_A),
+            &bearer,
+            r#"{"client_kind":"native","publisher_id":"ffffffffffffffffffffffffffffffff"}"#,
+        ),
+    );
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (422, "MGT_FIELD_INVALID"),
+        "{body}"
+    );
+    assert_eq!(cp.dispatched.load(Ordering::SeqCst), 1);
+    // the node listener: misdirected before any handler
+    claim(&h, "admin");
+    let admin = format!("Bearer {}", login(&h, "admin"));
+    let (status, _, body) = ask_on(&h, Authority::Node, &post(&sessions(NS_A), &admin, NATIVE));
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (421, "MGT_AUTHORITY_MISMATCH"),
+        "{body}"
+    );
+    assert_eq!(cp.dispatched.load(Ordering::SeqCst), 1);
+    // PRESERVE
+    let (status, _, body) = ask_on(
+        &h,
+        Authority::Cluster,
+        &post(&sessions(NS_A), &bearer, NATIVE),
+    );
+    assert_eq!(status, 200, "{body}");
+}
+
+/// XO ruling 1: an agent restart draws a new issuer key, and its first ticket request installs it at CP-020, so every
+/// ticket the earlier start issued is refused (0x0101). PRESERVE: the new start's ticket is admitted.
+#[test]
+fn s421_sessions_an_agent_restart_invalidates_earlier_tickets() {
+    let d1 = tmp("racks-sessions-start1");
+    let d2 = tmp("racks-sessions-start2");
+    let tok = access();
+    let hub = fast_hub();
+    let bearer = format!("Bearer {}", tok.text());
+    let ticket_of = |h: &Arc<ClaimHost>| {
+        let (status, _, body) = ask_on(
+            h,
+            Authority::Cluster,
+            &post(&sessions(NS_A), &bearer, NATIVE),
+        );
+        assert_eq!(status, 200, "{body}");
+        json(&body)["ticket"].as_str().unwrap().to_owned()
+    };
+    let cp1 = Arc::new(Cp020::up_with(Some(Arc::clone(&hub))));
+    let (first, _) = racks_host(&d1.0, &tok, cp1);
+    let before = ticket_of(&first);
+    assert!(hub.verify(&before).is_ok());
+    // the restarted agent: a new RacksDispatch (a new per-start key) on a new management session
+    let cp2 = Arc::new(Cp020::up_with(Some(Arc::clone(&hub))));
+    let (second, _) = racks_host(&d2.0, &tok, cp2);
+    let after = ticket_of(&second);
+    assert_eq!(hub.verify(&before), Err(cp020_fast::close::TICKET_INVALID));
+    assert!(hub.verify(&after).is_ok());
+}
+
+/// S4.21: CP-020 without a fast listener answers ERR_FEATURE_DISABLED (the fast view unavailable; the 1 Hz view goes on)
+/// and CP-020 down is 503 EXT_PROVIDER_UNAVAILABLE: never a ticket for an endpoint that does not exist.
+#[test]
+fn s421_sessions_without_a_fast_listener_or_cp020_issue_nothing() {
+    let d = tmp("racks-sessions-none");
+    let tok = access();
+    let bearer = format!("Bearer {}", tok.text());
+    let (h, _) = racks_host(&d.0, &tok, Arc::new(Cp020::up()));
+    let (_, _, body) = ask_on(
+        &h,
+        Authority::Cluster,
+        &post(&sessions(NS_A), &bearer, NATIVE),
+    );
+    assert_eq!(detail(&body), "ERR_FEATURE_DISABLED", "{body}");
+    assert!(!body.contains("ticket\""), "{body}");
+    let d = tmp("racks-sessions-down");
+    let (h, _) = racks_host(&d.0, &tok, Arc::new(Cp020::down()));
+    let (status, _, body) = ask_on(
+        &h,
+        Authority::Cluster,
+        &post(&sessions(NS_A), &bearer, NATIVE),
+    );
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (503, "EXT_PROVIDER_UNAVAILABLE"),
+        "{body}"
     );
 }
 
@@ -601,7 +828,9 @@ fn cp020_installed_journal(d: &Path) -> (Arc<Mutex<dyn Journal>>, u64) {
     };
     let rec = InstallationRecord {
         installation_id: nv_stx_types::id::InstallationId::from_bytes([0x20; 16]).unwrap(),
-        instance: CP020_SPEC.instance.parse().unwrap(),
+        instance: nv_stx_config::installation_record::Instance::Hosted(
+            CP020_SPEC.instance.parse().unwrap(),
+        ),
         artifact: CP020_DIGEST,
         generation: 1,
         state: InstallationState::Active,

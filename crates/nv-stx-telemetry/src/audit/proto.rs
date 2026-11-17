@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 589825, 589826, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -582,6 +582,9 @@ pub mod audit_details {
         /// 0x00030005 `lk.writer_lock.broken` (SEAM-06; S4.6 slice 3).
         #[prost(message, tag = "196613")]
         LkWriterLockBroken(super::LkWriterLockBroken),
+        /// 0x00060001 `top.membership.changed` (SEAM-11; S6.23 M6b-1).
+        #[prost(message, tag = "393217")]
+        TopMembershipChanged(super::TopMembershipChanged),
         /// 0x00080004 `ext.installation.activating` (SEAM-16).
         #[prost(message, tag = "524292")]
         ExtInstallationActivating(super::ExtInstallationChange),
@@ -606,12 +609,18 @@ pub mod audit_details {
         /// 0x0008000B `ext.installation.revoked` (SEAM-16; the revoke writer).
         #[prost(message, tag = "524299")]
         ExtInstallationRevoked(super::ExtInstallationRevoked),
+        /// 0x00080011 `ext.installation.installed` (SEAM-16; S2.7 3e B1, a plugin create).
+        #[prost(message, tag = "524305")]
+        ExtInstallationInstalled(super::ExtInstallationChange),
         /// 0x000A0009 `dep.upgrade.planned` (SEAM-19).
         #[prost(message, tag = "655369")]
         DepUpgradePlanned(super::DepUpgradePlanned),
         /// 0x000A000A `dep.upgrade.started` (SEAM-19).
         #[prost(message, tag = "655370")]
         DepUpgradeStarted(super::DepUpgradeStarted),
+        /// 0x000A000C `dev.os_action.reconciled` (SEAM-17 §3.18.7; S2.12).
+        #[prost(message, tag = "655372")]
+        DevOsActionReconciled(super::DevOsActionReconciled),
         /// 0x00070002 `mgt.claim.renewed` (SEAM-17).
         #[prost(message, tag = "458754")]
         MgtClaimRenewed(super::MgtClaimRenewed),
@@ -657,6 +666,9 @@ pub mod audit_details {
         /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
         #[prost(message, tag = "458773")]
         MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
+        /// 0x00070016 `mgt.dev.fault` (SEAM-17; S2.13 PR-3).
+        #[prost(message, tag = "458774")]
+        MgtDevFault(super::MgtDevFault),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -851,6 +863,33 @@ pub struct DepUpgradeStarted {
     pub drain_required: bool,
 }
 
+/// `DevOsActionReconciled` (SEAM-17 §3.18.7; S2.12): one SSH/OS evidence item imported after a core outage. The body is
+/// the `0x0043` record of the same batch, named here by its SHA-256 and length only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DevOsActionReconciled {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 bytes, the `DevSessionId` the action was taken in.
+    #[prost(bytes = "vec", tag = "2")]
+    pub dev_session: Vec<u8>,
+    /// 1 inspect, 2 restart.
+    #[prost(uint32, tag = "3")]
+    pub action: u32,
+    /// 1-256 printable ASCII bytes (0x20-0x7E), the command as reported.
+    #[prost(string, tag = "4")]
+    pub command: String,
+    /// The command's exit status, in the `i32` range; `None` when it has none.
+    #[prost(int64, optional, tag = "5")]
+    pub exit_code: Option<i64>,
+    /// 32 bytes, SHA-256 of the `0x0043` body's bytes.
+    #[prost(bytes = "vec", tag = "6")]
+    pub evidence_sha256: Vec<u8>,
+    /// 1-16,384, the body's length in bytes.
+    #[prost(uint32, tag = "7")]
+    pub evidence_len: u32,
+}
+
 /// `MgtRecoveryPolicySet` (WP-D1-18 slice 1a, D118a-R5): never key bytes, only the keys' SHA-256 digests.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MgtRecoveryPolicySet {
@@ -996,6 +1035,48 @@ pub struct MgtNamespaceLimitsUpdated {
     /// The SEAM-20 8-byte key fingerprint of the request's `Idempotency-Key`.
     #[prost(bytes = "vec", tag = "4")]
     pub key_fingerprint: Vec<u8>,
+}
+
+/// `MgtDevFault` (S2.13 PR-3): the card's relay of a storage failpoint; never the key prefix's bytes, a principal or a
+/// payload.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtDevFault {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 1 arm, 2 disarm, 3 disarm-all.
+    #[prost(uint32, tag = "2")]
+    pub action: u32,
+    /// The development session (16 bytes); empty for a disarm-all.
+    #[prost(bytes = "vec", tag = "3")]
+    pub session_id: Vec<u8>,
+    /// The fault's sequence number in the session (>= 1); 0 for a disarm-all.
+    #[prost(uint64, tag = "4")]
+    pub seq: u64,
+    /// The failpoint name; empty for a disarm-all.
+    #[prost(string, tag = "5")]
+    pub failpoint: String,
+    /// The selector's namespace (16 bytes); empty for a disarm-all.
+    #[prost(bytes = "vec", tag = "6")]
+    pub namespace_id: Vec<u8>,
+    /// The selector's bucket (16 bytes); empty for a disarm-all.
+    #[prost(bytes = "vec", tag = "7")]
+    pub bucket_id: Vec<u8>,
+    /// The selector key prefix's length (1-1024), never its bytes; 0 for a disarm-all.
+    #[prost(uint32, tag = "8")]
+    pub key_prefix_len: u32,
+    /// An arm's lifetime in milliseconds (1-3600000); 0 otherwise.
+    #[prost(uint64, tag = "9")]
+    pub expires_ms: u64,
+    /// An arm's hit bound (1-1000000); 0 otherwise.
+    #[prost(uint64, tag = "10")]
+    pub max_hits: u64,
+    /// The nvcc/1 request (16 bytes); empty for a disarm-all.
+    #[prost(bytes = "vec", tag = "11")]
+    pub request_id: Vec<u8>,
+    /// A disarm-all's count of arms storage removed (>= 1); 0 otherwise.
+    #[prost(uint32, tag = "12")]
+    pub removed: u32,
 }
 
 /// `MgtTrustReprovisioned` (S1.6 S6-R27, C4): never key bytes.
@@ -1586,6 +1667,56 @@ pub struct IoObjectWithdrawn {
     pub withdrawn_by: Vec<u8>,
 }
 
+/// `TopMembershipStatus` (S6.23 M6b; nv-stx3's ruling, 16 November 2026): closed and append-only, 0 refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum TopMembershipStatus {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// Written at the release: what may be lost is not known yet.
+    Provisional = 1,
+    /// Written at the member's return, once its pending acks are reconciled.
+    Final = 2,
+    /// (S6.23 M9-2) Written by a cluster administrator's declare of the member (DeclaredApi): no release, so no release
+    /// field and no count.
+    Declared = 3,
+    /// (S6.23 M9-2b, R28) Written by a cluster administrator's drain of the member: field rules as `Declared`.
+    Draining = 4,
+    /// (S6.23 M9-2b, R28) Written by a cluster administrator's remove of the member: field rules as `Declared`.
+    Removed = 5,
+}
+
+/// `TopMembershipChanged` (S6.23 M6b; SEAM-11 content): a storage member's ClusterMembership entry changed by another
+/// member, on the infrastructure T2 stream, committed with the change. Counts only: never a bucket, key or ack.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TopMembershipChanged {
+    /// 16 bytes, the changed member's `NodeId`; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub member: Vec<u8>,
+    /// The record's cluster epoch the release committed; at least 1 in a PROVISIONAL record.
+    #[prost(uint64, tag = "2")]
+    pub cluster_epoch: u64,
+    /// [`TopMembershipStatus`], required.
+    #[prost(enumeration = "TopMembershipStatus", tag = "3")]
+    pub status: i32,
+    /// PROVISIONAL: the buckets the member's settled window rows listed (a saturating count, never a list).
+    #[prost(uint32, tag = "4")]
+    pub pending_buckets: u32,
+    /// The release transaction's start TSO; at least 1 in a PROVISIONAL record.
+    #[prost(uint64, tag = "5")]
+    pub release_tso: u64,
+    /// FINAL only: covered acks published after the release; 0 in a PROVISIONAL record.
+    #[prost(uint32, tag = "6")]
+    pub late_published: u32,
+    /// FINAL only: covered acks withdrawn; 0 in a PROVISIONAL record.
+    #[prost(uint32, tag = "7")]
+    pub dropped: u32,
+    /// 16 bytes, the releasing member's `NodeId`, never `member`; required in a PROVISIONAL record (a FINAL record
+    /// whose return found no PROVISIONAL may omit the release's fields, M6b-2).
+    #[prost(bytes = "vec", tag = "8")]
+    pub released_by: Vec<u8>,
+}
+
 /// `IoReplayRecordQuarantined` (SEAM-05, option (A) start replay). No object key or payload.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct IoReplayRecordQuarantined {
@@ -1625,8 +1756,9 @@ pub struct IoPublicationSuperseded {
     pub unadmitted: u32,
 }
 
-/// `ExtInstallationChange` (SEAM-16): the one details shape of `ext.installation.activating`, `.activated` and
-/// `.failed`. The installation is the envelope's target. No paths, no principal-supplied text.
+/// `ExtInstallationChange` (SEAM-16): the one details shape of `ext.installation.activating`, `.activated`,
+/// `.failed` and (S2.7 3e B1) `.installed`, a plugin create's (instance `"plugin"`, generation 1). The installation is
+/// the envelope's target. No paths, no principal-supplied text.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ExtInstallationChange {
     /// 1-64 bytes, `[a-z][a-z0-9-]*`: the hosted provider instance (a SEAM-19 `HOSTABLE_PROVIDERS` entry).
@@ -1737,6 +1869,8 @@ pub enum InstallStateCode {
     Removed = 4,
     /// 5: revoked.
     Revoked = 5,
+    /// 6: installed (S2.7 3e B1): a plugin installation's release is installed; never a provider's state.
+    Installed = 6,
 }
 
 /// `ExtTeardownMode` (S2.2 task 5d-a): the `?teardown=` an installation removal was asked for; closed and

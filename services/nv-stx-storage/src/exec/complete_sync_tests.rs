@@ -130,6 +130,14 @@ fn upload() -> UploadId {
 
 /// Runs `complete_early` for a two-part list of `upload()` on `bucket()`, key `k`.
 fn run(fake: &Fake) -> EarlyComplete {
+    run_pinned(fake, None)
+}
+
+/// [`run`] for a Complete carrying `expected_head` (S4.7 folder ACL slice B).
+fn run_pinned(
+    fake: &Fake,
+    expected_head: Option<nv_stx_object_io::pipeline::engine::ExpectedHead>,
+) -> EarlyComplete {
     let ctx = ctx();
     let key = ObjectKey::from_wire_bytes(b"k").unwrap();
     let parts = [
@@ -147,6 +155,8 @@ fn run(fake: &Fake) -> EarlyComplete {
         },
     ];
     let req = CompleteRequest {
+        expected_head,
+        if_none_match_any: false,
         versioning: None,
         retention_time: None,
         ctx: &ctx,
@@ -205,7 +215,7 @@ fn mp2b_an_assembled_complete_writes_one_v4_carrier_of_its_root_page_and_is_answ
     assert!(m.part.is_none());
     assert!(m.carrier_is_object);
     // SEAM-04 INV-PF-33: the digest is the carrier's payload's (the replay checks the page against it)
-    assert_eq!(m.sha256, page_sha256(PAGE));
+    assert_eq!(m.sha256, Some(page_sha256(PAGE)));
     assert_eq!(m.logical_length, 10 << 20);
     assert_eq!(
         m.audit.unwrap().audit_event_id,
@@ -350,40 +360,36 @@ fn c8a_the_complete_hold_precedes_the_plan_and_the_reclaimer_follows_the_replay(
     );
 }
 
-/// q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE and C8d condition 3): a Complete answers one-sync on a start
-/// naming exactly one storage node, or several with CP-017's cross-node barrier installed. DENY: several holders without
-/// the barrier, no window (`None`) or a zero count take two-sync and are counted (the two-sync Complete records its
-/// completion before its answer, `multipart::complete_upload`), barrier or not. ALLOW: one holder (barrier or not), and
-/// two or five holders under the barrier, keep one-sync.
+/// q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE and C8d condition 3), S6.23 M3: a Complete answers one-sync
+/// only on a start that keeps a window and with CP-017's cross-node barrier (installed and advertised); the member
+/// count no longer decides (every bed node keeps rows, M1). DENY: no window, or no barrier, take two-sync and are
+/// counted (the two-sync Complete records its completion before its answer, `multipart::complete_upload`). ALLOW:
+/// a window under the barrier keeps one-sync (a lone node's included: its gate over the record is
+/// `node_window_q4_tests::s623_m3_a_completes_one_sync_follows_the_membership_record`).
 #[test]
 fn c10_a_complete_answers_one_sync_only_where_its_membership_is_covered() {
     use super::complete_sync::{COMPLETE_MULTI_HOLDER, one_sync_membership};
     use std::sync::atomic::Ordering;
-    for (holders, cross_node, one_sync) in [
-        (Some(2), false, false),
-        (Some(5), false, false),
-        (None, false, false),
-        (None, true, false),
-        (Some(0), true, false),
-        (Some(1), false, true),
-        (Some(1), true, true),
-        (Some(2), true, true),
-        (Some(5), true, true),
+    for (window, cross_node, one_sync) in [
+        (true, false, false),
+        (false, false, false),
+        (false, true, false),
+        (true, true, true),
     ] {
         let before = COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed);
         assert_eq!(
-            one_sync_membership(holders, cross_node),
+            one_sync_membership(window, cross_node),
             one_sync,
-            "{holders:?}, barrier {cross_node}"
+            "window {window}, barrier {cross_node}"
         );
         let counted = COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed) > before;
-        assert_eq!(counted, !one_sync, "{holders:?}: a fallback is counted");
+        assert_eq!(counted, !one_sync, "window {window}: a fallback is counted");
     }
 }
 
-/// q79 C10: the bed Complete arm (`SessionExec::complete_one_sync`) consults [`one_sync_membership`] with the source's
-/// holder count and whether the barrier is installed, before the key's place, the carrier and the ceiling probe, so a
-/// multi-node bed's Complete without the barrier writes nothing one-sync. And the start installs the barrier before it
+/// q79 C10: the bed Complete arm (`SessionExec::complete_one_sync`) consults [`one_sync_membership`] with whether the
+/// start keeps a window and whether the barrier is installed and advertised, before the key's place, the carrier and
+/// the ceiling probe, so a bed's Complete without the barrier writes nothing one-sync. And the start installs the barrier before it
 /// publishes its data path, which the arm needs, so a served Complete never sees a barrier still to come. (The arm has
 /// no in-process serve harness; this pins the order in the source, as the metering publisher guard does.)
 #[test]
@@ -398,7 +404,7 @@ fn c10_the_bed_complete_arm_checks_its_membership_before_anything_else() {
             .unwrap_or_else(|| panic!("{needle} not in the arm"))
     };
     let gate = at(
-        "one_sync_membership(\n            holders,\n            self.host.reclaim.live().has_remote()\n                && holders.is_some_and(|n| {\n                    super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope(), n)",
+        "one_sync_membership(\n            window,\n            self.host.reclaim.live().has_remote()\n                && super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope()),",
     );
     assert!(
         at("self.host.data.get()?") < gate,
@@ -416,6 +422,29 @@ fn c10_the_bed_complete_arm_checks_its_membership_before_anything_else() {
         start("self.reclaim.live().set_remote(remote)") < start("let _ = self.data.set(DataPath {"),
         "the barrier is installed before the data path is published"
     );
+}
+
+/// S4.7 folder ACL slice B (nv-stx's SEAM-08 ruling of 16 November 2026): a Complete carrying
+/// `CompleteTarget.expected_head` is never answered early. DENY: `complete_early` answers a pinned request (a version or
+/// "no version") `TwoSync`, with no plan read and no carrier written. ALLOW / PRESERVE: the same request unpinned is
+/// planned and answered early exactly as before.
+#[test]
+fn s47_folder_put_complete_early_never_answers_a_pinned_complete() {
+    use nv_stx_object_io::pipeline::engine::ExpectedHead;
+    for pin in [ExpectedHead::Version(tid(0x99)), ExpectedHead::NoVersion] {
+        let fake = Fake::new(
+            || panic!("a pinned Complete is never planned on the early path"),
+            Store::Durable,
+        );
+        assert!(
+            matches!(run_pinned(&fake, Some(pin)), EarlyComplete::TwoSync),
+            "{pin:?} takes two-sync"
+        );
+        assert!(fake.writes.borrow().is_empty(), "no carrier written");
+    }
+    let fake = Fake::new(assembled, Store::Durable);
+    assert!(matches!(run(&fake), EarlyComplete::Acked(..)));
+    assert_eq!(fake.writes.borrow().len(), 1);
 }
 
 /// S6.23 C1 (check 1, shared by a PUT and a Complete: both take their place through `BenchPut::start`, i.e.

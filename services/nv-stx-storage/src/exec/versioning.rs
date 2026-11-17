@@ -8,8 +8,8 @@
 //! `ERR_PROVIDER_UNAVAILABLE` (503); never a successful configuration that does nothing.
 //!
 //! The provider is static, in this process (SEAM-16 INV-EXT-17, XO ruling Q1): at most one per node, chosen at build
-//! time. Only the `provider-version-lifecycle` feature installs one (the reference provider), and no default, generic
-//! or dist build enables it.
+//! time. Only the `provider-version-lifecycle` feature installs one (the reference provider); `default` and `generic`
+//! enable it, so every dist build ships versioning (XO, 15 November 2026, once #2500 closed S6.25's durability gate).
 
 use nv_stx_errors::{NvStxError, err};
 use nv_stx_extension_api::version_lifecycle::{
@@ -242,8 +242,26 @@ pub(crate) fn installed() -> Option<&'static dyn VersionLifecycleProvider> {
     policy().map(|a| a.0)
 }
 
+/// S4.6 (Rob, q140, 15 Nov 2026): `[metadata] versioning` ([`crate::config::VERSIONING_KEY`]), set once at start
+/// before any request; on until then.
+static ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// The start path's one write of the node's versioning switch.
+pub(crate) fn set_enabled(on: bool) {
+    ENABLED.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// The installed provider as object-io asks it (`PublishRequest.versioning`, `DeleteRequest.versioning`).
 pub(crate) fn policy() -> Option<&'static Adapter> {
+    policy_for(ENABLED.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`policy`] under the switch `enabled`: off binds no provider, so a DELETE takes no stripe fence and a
+/// PutBucketVersioning is `ERR_FEATURE_NOT_INSTALLED` (501), as a build without `provider-version-lifecycle`.
+fn policy_for(enabled: bool) -> Option<&'static Adapter> {
+    if !enabled {
+        return None;
+    }
     #[cfg(feature = "provider-version-lifecycle")]
     {
         Some(&INSTALLED)
@@ -402,16 +420,127 @@ mod tests {
         }
     }
 
-    /// A default build has no provider: a versioning write is 501 NotImplemented, and object-io is given none (so a
-    /// versioned record's PUT or DELETE is 501 there too).
-    #[cfg(not(feature = "provider-version-lifecycle"))]
+    /// S4.6 (XO, 15 November 2026): the default and generic builds install the reference provider (`main.rs`
+    /// `version_lifecycle_is_in_every_release_set` holds both sets to it), so this build decides a versioning write and
+    /// hands object-io the provider for PUT (`put::version_policy`, the release gate) and DELETE alike. DENY pair: with
+    /// no provider (a build without the feature) a versioning write is still 501 NotImplemented, never a default.
+    #[cfg(feature = "provider-version-lifecycle")]
     #[test]
-    fn the_default_build_answers_501_not_installed() {
-        assert!(installed().is_none());
-        assert!(object_policy().is_none());
-        let e = decider(installed()).err().unwrap();
+    fn the_default_build_installs_the_provider_and_none_is_501() {
+        assert!(installed().is_some());
+        assert!(decider(installed()).is_ok());
+        assert!(object_policy().is_some());
+        assert!(super::super::put::version_policy().is_some());
+        let e = decider(None).err().unwrap();
         assert_eq!(e.code(), err::ERR_FEATURE_NOT_INSTALLED);
         assert_eq!(to_s3(&e, S3Resource::Bucket).http, 501);
+    }
+
+    /// S4.6 (Rob, q140, 15 November 2026): `[metadata] versioning = "off"` binds no provider, so object-io gets
+    /// `versioning: None` (its DELETE takes no stripe fence, object-io
+    /// `a_delete_with_no_provider_reads_no_stripe_even_when_stale`) and a PutBucketVersioning is 501, as in a build
+    /// without the feature. ON (absent or `on`, the start default): the installed provider decides, as before.
+    #[test]
+    fn versioning_off_binds_no_provider_and_refuses_a_versioning_write() {
+        // DENY (off): no policy for PUT or DELETE, and the versioning write is 501 NotImplemented
+        assert!(policy_for(false).is_none());
+        let e = decider(policy_for(false).map(|a| a.0)).err().unwrap();
+        assert_eq!(e.code(), err::ERR_FEATURE_NOT_INSTALLED);
+        assert_eq!(to_s3(&e, S3Resource::Bucket).http, 501);
+        // ALLOW (on): the start default, and the installed provider decides
+        assert!(ENABLED.load(core::sync::atomic::Ordering::Relaxed));
+        #[cfg(feature = "provider-version-lifecycle")]
+        {
+            assert!(policy_for(true).is_some());
+            assert!(decider(policy_for(true).map(|a| a.0)).is_ok());
+            assert!(policy().is_some());
+        }
+    }
+
+    /// S4.6 (XO, 15 November 2026), security-relevant: the default build versions a bucket and deletes a named version
+    /// under GOVERNANCE only with the bypass, through the SHIPPED provider (no test-bound policy), on the same object-io
+    /// gates a PutBucketVersioning, a PUT and a DELETE ?versionId run. ALLOW: a lock-enabled bucket goes Enabled, a PUT
+    /// publishes a versioned version, a GOVERNANCE retention is set on it, and the version DELETE with the bypass passes
+    /// the removal gate. DENY: the same DELETE without the bypass is `LK_RETENTION_ACTIVE`; COMPLIANCE refuses even with
+    /// the bypass (`LK_COMPLIANCE_IMMUTABLE`); a legal hold refuses even with the bypass (`LK_LEGAL_HOLD_ACTIVE`).
+    #[cfg(feature = "provider-version-lifecycle")]
+    #[test]
+    fn the_default_build_versions_a_bucket_and_deletes_a_governance_version_only_with_the_bypass() {
+        use nv_stx_errors::lk;
+        use nv_stx_locks::UnixMillis;
+        use nv_stx_object_io::pipeline::versioning::{
+            admit_versioning_change, lock_enabled_at_create, publish_disposition, removal_gate,
+            with_legal_hold, with_retention,
+        };
+        let p: &dyn VersionPolicy =
+            object_policy().expect("the default build installs the provider");
+        assert!(
+            decider(installed()).is_ok(),
+            "PutBucketVersioning is decided, not 501"
+        );
+        // a bucket created with Object Lock (S3: versioning Enabled with it), then versioned
+        let bucket64 = lock_enabled_at_create(Some(p)).unwrap();
+        admit_versioning_change(true, Versioning::Enabled).unwrap();
+        let d = publish_disposition(Some(p), Versioning::Enabled as i32).unwrap();
+        assert_eq!(
+            d.version,
+            PublicVersion::Versioned,
+            "a PUT into an Enabled bucket makes a versioned version"
+        );
+        let until = UnixMillis::from_millis(4_102_444_800_000); // 2100: far in the future
+        let governed = with_retention(
+            Some(p),
+            &bucket64,
+            &[],
+            Some(Retention {
+                mode: RetentionMode::Governance,
+                retain_until: until,
+            }),
+        )
+        .unwrap();
+        // DENY: no bypass
+        let e = removal_gate(Some(p), &governed, false).unwrap_err();
+        assert_eq!(e.code(), lk::LK_RETENTION_ACTIVE);
+        // ALLOW: the version DELETE whose token holds RETENTION_BYPASS
+        removal_gate(Some(p), &governed, true).unwrap();
+        // DENY: a legal hold beside the GOVERNANCE retention holds even with the bypass
+        let held = with_legal_hold(Some(p), &bucket64, &governed, LegalHold::On).unwrap();
+        let e = removal_gate(Some(p), &held, true).unwrap_err();
+        assert_eq!(e.code(), lk::LK_LEGAL_HOLD_ACTIVE);
+        // DENY: COMPLIANCE, bypass or not
+        let compliant = with_retention(
+            Some(p),
+            &bucket64,
+            &[],
+            Some(Retention {
+                mode: RetentionMode::Compliance,
+                retain_until: until,
+            }),
+        )
+        .unwrap();
+        for bypass in [false, true] {
+            let e = removal_gate(Some(p), &compliant, bypass).unwrap_err();
+            assert_eq!(e.code(), lk::LK_COMPLIANCE_IMMUTABLE, "bypass {bypass}");
+        }
+    }
+
+    /// S4.6: installing the provider changes nothing for an unversioned bucket. Its PUT and key DELETE get the same
+    /// decision with the provider as without one (object-io's no-provider answers), so an unversioned bucket's objects
+    /// behave as on a build without the feature.
+    #[cfg(feature = "provider-version-lifecycle")]
+    #[test]
+    fn an_unversioned_bucket_decides_as_with_no_provider() {
+        use nv_stx_object_io::pipeline::versioning::{delete_disposition, publish_disposition};
+        let p = object_policy().unwrap();
+        let unversioned = Versioning::Unversioned as i32;
+        assert_eq!(
+            publish_disposition(Some(p), unversioned).unwrap(),
+            publish_disposition(None, unversioned).unwrap()
+        );
+        assert_eq!(
+            delete_disposition(Some(p), unversioned).unwrap(),
+            delete_disposition(None, unversioned).unwrap()
+        );
     }
 
     /// The feature build installs the reference provider, for the versioning write and for object-io alike.

@@ -8,6 +8,9 @@
 //!   `console_channel`); DENY without it (`CON_ACTION_NOT_DELEGATED`, nothing journalled).
 //! - GET the installation: ALLOW for the binding's own (200, ETag `"r<n>"`, the PATCH's key 10); DENY another
 //!   binding's and the node administrator's (byte for byte an absent one's concealed 404) and without `observe`.
+//! - GET a replaced installation: ALLOW `superseded_by` when the binding's own delegate created the successor; DENY it
+//!   (no member, the ID nowhere in the response) when another binding or the node administrator did. The node
+//!   administrator reads it in every case.
 //! - PATCH: ALLOW with the view's revision as key 10, end to end; DENY with a stale one (`ERR_REVISION_CONFLICT`),
 //!   with none (`ERR_PRECONDITION_REQUIRED`), on another binding's installation (the absent one's 404) and without
 //!   the delegation (`CON_ACTION_NOT_DELEGATED`).
@@ -228,7 +231,7 @@ fn create_body(n: u64) -> Vec<u8> {
             package_id: None,
             release_id: None,
         },
-        target_instance: "cp-023".to_owned(),
+        target_instance: Some("cp-023".to_owned()),
         expected_generation: DesiredGeneration::new(n),
         desired_state: DESIRED_ACTIVE.to_owned(),
         initial_config: None,
@@ -878,6 +881,133 @@ fn the_channel_and_the_local_update_share_one_revision_sequence() {
         effective_and_desired(&h).last(),
         Some(&(InstallationState::Active, DesiredState::Enabled))
     );
+}
+
+/// Who creates the successor of BINDING's installation in [`replaced_by`].
+#[derive(Clone, Copy)]
+enum Successor {
+    /// A binding's console delegate, over the channel.
+    Bound([u8; 16]),
+    /// The node administrator, locally.
+    Admin,
+}
+
+/// BINDING's replaced installation (SEAM-17 INV-MGT-09; nv-stx3's ruling on #2624: a delegate is named the successor
+/// only when its own binding created it, by the routes' own `created_by` check). BINDING installs cp-023 (generation
+/// 1), then `by` installs it again (generation 2), which supersedes BINDING's. Returns BINDING's channel view of its own
+/// installation, the node administrator's local view of it, and the two IDs (BINDING's, the successor's).
+fn replaced_by(tag: &str, by: Successor) -> (ChannelResponse, serde_json::Value, String, String) {
+    let d = tmp(tag);
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (mine, _) = bound_install(&h, &d.0, BINDING);
+    let successor = match by {
+        Successor::Bound(b) => {
+            let groups = [ActionGroup::Observe, ActionGroup::Installations];
+            let (a, op) = session(&h, &d.0, b, &groups, |mut c| async move {
+                let out = c.install("ik_chan_supersede_1", 1).await;
+                (c, out)
+            });
+            assert_eq!(op.state, OperationState::Succeeded);
+            a.installation_id.to_text()
+        }
+        Successor::Admin => {
+            let (s, _, r) = create(
+                &h,
+                &admin,
+                "ik_chan_supersede_1",
+                &body(&provider(), "cp-023", "1"),
+            );
+            assert_eq!(s, 202, "{r}");
+            let v = json(&r);
+            let op = v["operation"]["id"].as_str().unwrap().to_owned();
+            assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+            v["installation_id"].as_str().unwrap().to_owned()
+        }
+    };
+    drop(helper);
+    let target = mine.clone();
+    let delegate = session(
+        &h,
+        &d.0,
+        BINDING,
+        &[ActionGroup::Observe],
+        |mut c| async move {
+            let r = c.view(&target, ActionGroup::Observe).await;
+            (c, r)
+        },
+    );
+    let (s, _, r) = super::updates::view(&h, &admin, &mine);
+    assert_eq!(s, 200, "{r}");
+    (delegate, json(&r), mine, successor)
+}
+
+/// DENY of [`replaced_by`]: BINDING reads its own installation (`mine`) `current: false` with no `superseded_by`
+/// member, and the successor's ID is in neither the body's raw bytes nor the encoded response.
+fn successor_hidden(r: &ChannelResponse, mine: &str, successor: &str) {
+    assert_eq!((r.http_status, code(r)), (200, None), "{r:?}");
+    let v: serde_json::Value = serde_json::from_slice(r.body.bytes()).unwrap();
+    assert_eq!(v["installation_id"], mine, "{v}");
+    assert_eq!(v["current"], false, "{v}");
+    assert!(
+        !v.as_object().unwrap().contains_key("superseded_by"),
+        "a delegate is named a successor its binding did not create: {v}"
+    );
+    let raw = r.body.bytes();
+    assert!(
+        !raw.windows(successor.len())
+            .any(|w| w == successor.as_bytes()),
+        "the successor's ID is in the body: {}",
+        String::from_utf8_lossy(raw)
+    );
+    let wire = r.encode().unwrap();
+    assert!(
+        !wire
+            .windows(successor.len())
+            .any(|w| w == successor.as_bytes()),
+        "the successor's ID is in the response"
+    );
+}
+
+/// DENY: another binding's delegate created the successor. BINDING's delegate reads its replaced installation with
+/// no `superseded_by` and the successor's ID nowhere in the response (its own GET of that ID is the concealed 404).
+/// ALLOW: the node administrator reads `superseded_by` = the successor.
+#[test]
+fn a_delegate_is_not_named_another_bindings_successor() {
+    let (r, admin, mine, successor) = replaced_by("chan-superseded-other", Successor::Bound(OTHER));
+    successor_hidden(&r, &mine, &successor);
+    assert_eq!(admin["current"], false, "{admin}");
+    assert_eq!(admin["superseded_by"], successor.as_str(), "{admin}");
+}
+
+/// DENY: the node administrator created the successor. BINDING's delegate reads its replaced installation with no
+/// `superseded_by` and the successor's ID nowhere in the response. ALLOW: the node administrator reads
+/// `superseded_by` = the successor.
+#[test]
+fn a_delegate_is_not_named_the_node_administrators_successor() {
+    let (r, admin, mine, successor) = replaced_by("chan-superseded-admin", Successor::Admin);
+    successor_hidden(&r, &mine, &successor);
+    assert_eq!(admin["current"], false, "{admin}");
+    assert_eq!(admin["superseded_by"], successor.as_str(), "{admin}");
+}
+
+/// ALLOW: BINDING's own delegate created the successor. BINDING reads its replaced installation `current: false` with
+/// `superseded_by` = the successor, and so does the node administrator.
+#[test]
+fn a_delegate_is_named_its_own_bindings_successor() {
+    let (r, admin, mine, successor) = replaced_by("chan-superseded-own", Successor::Bound(BINDING));
+    assert_eq!((r.http_status, code(&r)), (200, None), "{r:?}");
+    let v: InstallationView = serde_json::from_slice(r.body.bytes()).unwrap();
+    assert_eq!(v.installation_id.to_text(), mine);
+    assert!(!v.current);
+    assert_eq!(
+        v.superseded_by.map(|i| i.to_text()),
+        Some(successor.clone())
+    );
+    assert_eq!(admin["current"], false, "{admin}");
+    assert_eq!(admin["superseded_by"], successor.as_str(), "{admin}");
 }
 
 mod removal;

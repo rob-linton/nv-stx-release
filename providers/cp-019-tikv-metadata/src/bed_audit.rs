@@ -77,6 +77,9 @@ pub async fn read_t1<S: PolicySnapshot>(
     Ok(out)
 }
 
+/// The infrastructure T2 stream read (S6.23 M6b-1), built in every build in [`crate::infra_audit_read`].
+pub use crate::infra_audit_read::read_infra;
+
 fn malformed() -> NvStxError {
     MdCodecError::ValueMalformed("audit read row outside its range").into()
 }

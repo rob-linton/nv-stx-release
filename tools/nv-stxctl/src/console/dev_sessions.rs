@@ -2,9 +2,14 @@
 //! sessions (`/dev/v1/sessions`, per SEAM-17 §3.18.5 and SEAM-23 §3.20.1), through the console client of [`super`].
 //!
 //! - `console dev sessions create --card nd_… [--card nd_…]… --workspace <ws> --operations <a,b,…>
-//!   [--endpoint-allow <e>]… [--ttl <s>]`: `POST /dev/v1/sessions` `{cards, workspace, permitted_operations,
-//!   external_test_endpoints, ttl_s}` (`ttl_s` only when `--ttl` is given; the console's default is 8 h). On 201 the
-//!   session view is printed.
+//!   [--endpoint-allow <e>]… [--ttl <s>] [--ssh-recovery-host-key SHA256:… --ssh-recovery-account <acct>
+//!   --ssh-recovery-actions inspect[,restart] [--ssh-recovery-card nd_…]]`: `POST /dev/v1/sessions` `{cards,
+//!   workspace, permitted_operations, external_test_endpoints, ttl_s, ssh_recovery}` (`ttl_s` only when `--ttl` is
+//!   given; the console's default is 8 h). `ssh_recovery` (SEAM-17 §3.18.5 `SshRecoveryScope`, S2.12) is sent only
+//!   when the `--ssh-recovery-*` options are given, and then the host key, account and actions are all required: the
+//!   one session card SSH/OS recovery may reach (`--ssh-recovery-card`, which may be left out when the session pins
+//!   one card), its pinned SSH host key fingerprint, the login account and the allowed actions. The console adds the
+//!   card's registered management-key fingerprint itself. On 201 the session view is printed.
 //! - `console dev sessions list`: `GET /dev/v1/sessions`, the caller's own sessions.
 //! - `console dev sessions show <ds>`: `GET /dev/v1/sessions/{ds}`.
 //! - `console dev sessions start <ds>`: `POST /dev/v1/sessions/{ds}/start` `{}`. The console pins each session card's
@@ -28,7 +33,10 @@
 //! Every argument is checked to the console's own bounds and forms before any connection (exit 2, nothing sent):
 //! 1-16 distinct cards, each a node ID; a workspace and each operation 1-64 of `[a-z0-9._-]`; 1-64 operations; at most
 //! 16 endpoints, each 1-256 bytes of printable ASCII without spaces; a ttl of 60-86400 seconds; a session ID that is a
-//! `ds_…` ID and a card that is an `nd_…` ID, so no ID can reshape the path. The five create options belong to `create` only.
+//! `ds_…` ID and a card that is an `nd_…` ID, so no ID can reshape the path; an SSH host key fingerprint in OpenSSH's SHA-256 form (`SHA256:` and
+//! 43 base64), a login account (`[a-z_][a-z0-9_-]{0,31}`), 1-2 distinct actions of `inspect` and `restart`, and a
+//! recovery card that is one of the session's cards (named when the session has several). The nine create options
+//! belong to `create` only.
 //!
 //! What the console answers (exits per SEAM-20 §3.26 through `problem_exit`): only a `pdk` console serves `/dev/v1`,
 //! and any other answers the concealed 404 (5); a card the console has not registered is the concealed 404 (5); a
@@ -68,16 +76,24 @@ const MAX_ENDPOINT_LEN: usize = 256;
 const TTL_S: RangeInclusive<u64> = 60..=86_400;
 
 /// The options of `create`; each takes a value, as `profile::parse`'s option scan assumes.
-pub(crate) const FLAGS: [&str; 5] = [
+pub(crate) const FLAGS: [&str; 9] = [
     "--card",
     "--workspace",
     "--operations",
     "--endpoint-allow",
     "--ttl",
+    "--ssh-recovery-card",
+    "--ssh-recovery-host-key",
+    "--ssh-recovery-account",
+    "--ssh-recovery-actions",
 ];
+/// The OS actions an SSH recovery scope may allow (the console's `OsActionKind`).
+const OS_ACTIONS: [&str; 2] = ["inspect", "restart"];
 
-const USAGE: &str = "console dev sessions serves `create --card nd_… [--card …] --workspace <ws> --operations \
-                     <a,b,…> [--endpoint-allow <e>]… [--ttl <s>]`, `list`, `show <ds>`, `readiness <ds>`, \
+pub(super) const USAGE: &str = "console dev sessions serves `create --card nd_… [--card …] --workspace <ws> --operations \
+                     <a,b,…> [--endpoint-allow <e>]… [--ttl <s>] [--ssh-recovery-host-key SHA256:… \
+                     --ssh-recovery-account <acct> --ssh-recovery-actions inspect[,restart] \
+                     [--ssh-recovery-card nd_…]]`, `list`, `show <ds>`, `readiness <ds>`, \
                      `capabilities <ds> <nd>`, `state <ds> <nd>`, `start <ds>`, `stop <ds>`, `reset <ds>` and \
                      `reseed <ds>`";
 
@@ -119,6 +135,100 @@ pub(crate) struct Create {
     endpoints: Vec<String>,
     /// The lifetime; `None` leaves the console's default.
     ttl_s: Option<u64>,
+    /// The SSH recovery scope; `None` grants none.
+    ssh_recovery: Option<SshRecovery>,
+}
+
+/// A checked `ssh_recovery` scope (the console's `SshRecoveryRequest`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SshRecovery {
+    /// The card, canonical `nd_…`; `None` lets the console take the session's only card.
+    card: Option<String>,
+    /// `SHA256:` and 43 base64, as `ssh-keygen -l -E sha256` prints it.
+    host_key_sha256: String,
+    /// The login account on the card.
+    account: String,
+    /// The allowed actions, in the order given.
+    actions: Vec<String>,
+}
+
+/// OpenSSH's SHA-256 fingerprint form: `SHA256:` and 43 unpadded base64 characters.
+fn host_key_fingerprint(s: &str) -> bool {
+    s.strip_prefix("SHA256:").is_some_and(|b| {
+        b.len() == 43
+            && b.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
+    })
+}
+
+/// A login name: `[a-z_][a-z0-9_-]{0,31}`.
+fn account(s: &str) -> bool {
+    (1..=32).contains(&s.len())
+        && s.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// The `--ssh-recovery-*` options, checked against the session's `cards`: `None` when none was given.
+fn ssh_recovery(
+    cards: &[String],
+    card: Option<&str>,
+    host_key: Option<&str>,
+    acct: Option<&str>,
+    actions: Option<&str>,
+) -> Result<Option<SshRecovery>, String> {
+    if card.is_none() && host_key.is_none() && acct.is_none() && actions.is_none() {
+        return Ok(None);
+    }
+    let card = card
+        .map(|c| {
+            NodeId::parse_text(c)
+                .map(|n| n.to_text())
+                .map_err(|_| format!("--ssh-recovery-card {c} is not a node ID (nd_…)"))
+        })
+        .transpose()?;
+    match &card {
+        Some(c) if !cards.contains(c) => {
+            return Err(format!(
+                "--ssh-recovery-card {c} is not one of the session's --card"
+            ));
+        }
+        None if cards.len() > 1 => {
+            return Err("a session with several --card needs --ssh-recovery-card".to_owned());
+        }
+        _ => {}
+    }
+    let host_key_sha256 = host_key
+        .filter(|h| host_key_fingerprint(h))
+        .ok_or("SSH recovery needs --ssh-recovery-host-key SHA256:<43 base64>, as ssh-keygen -l -E sha256 prints it")?
+        .to_owned();
+    let account = acct
+        .filter(|a| account(a))
+        .ok_or("SSH recovery needs --ssh-recovery-account <login>: [a-z_][a-z0-9_-]{0,31}")?
+        .to_owned();
+    let actions: Vec<String> = actions
+        .ok_or("SSH recovery needs --ssh-recovery-actions inspect[,restart]")?
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    let distinct = actions
+        .iter()
+        .enumerate()
+        .all(|(i, a)| !actions.iter().take(i).any(|b| b == a));
+    if !distinct || !actions.iter().all(|a| OS_ACTIONS.contains(&a.as_str())) {
+        return Err(
+            "--ssh-recovery-actions is inspect, restart or both, each once, comma-separated"
+                .to_owned(),
+        );
+    }
+    Ok(Some(SshRecovery {
+        card,
+        host_key_sha256,
+        account,
+        actions,
+    }))
 }
 
 /// The console's name rule for a workspace and an operation: 1-64 of `[a-z0-9._-]`.
@@ -149,6 +259,7 @@ fn card_id(s: &str) -> Result<String, String> {
 fn create(flags: &[(&str, &str)]) -> Result<Create, String> {
     let (mut cards, mut endpoints) = (Vec::new(), Vec::new());
     let (mut workspace, mut operations, mut ttl) = (None, None, None);
+    let (mut rc_card, mut rc_host_key, mut rc_account, mut rc_actions) = (None, None, None, None);
     for &(f, v) in flags {
         let once = match f {
             "--card" => {
@@ -173,6 +284,10 @@ fn create(flags: &[(&str, &str)]) -> Result<Create, String> {
             "--workspace" => &mut workspace,
             "--operations" => &mut operations,
             "--ttl" => &mut ttl,
+            "--ssh-recovery-card" => &mut rc_card,
+            "--ssh-recovery-host-key" => &mut rc_host_key,
+            "--ssh-recovery-account" => &mut rc_account,
+            "--ssh-recovery-actions" => &mut rc_actions,
             _ => {
                 return Err(format!(
                     "{f} does not apply to `console dev sessions create`"
@@ -211,12 +326,14 @@ fn create(flags: &[(&str, &str)]) -> Result<Create, String> {
                 .ok_or_else(|| format!("--ttl is {}-{} seconds", TTL_S.start(), TTL_S.end()))
         })
         .transpose()?;
+    let ssh_recovery = ssh_recovery(&cards, rc_card, rc_host_key, rc_account, rc_actions)?;
     Ok(Create {
         cards,
         workspace: workspace.to_owned(),
         operations,
         endpoints,
         ttl_s,
+        ssh_recovery,
     })
 }
 
@@ -279,6 +396,17 @@ pub(crate) fn run(
             });
             if let (Some(t), Some(m)) = (x.ttl_s, v.as_object_mut()) {
                 m.insert("ttl_s".to_owned(), t.into());
+            }
+            if let (Some(r), Some(m)) = (&x.ssh_recovery, v.as_object_mut()) {
+                let mut scope = serde_json::json!({
+                    "host_key_sha256": r.host_key_sha256,
+                    "account": r.account,
+                    "actions": r.actions,
+                });
+                if let (Some(c), Some(o)) = (&r.card, scope.as_object_mut()) {
+                    o.insert("card".to_owned(), c.clone().into());
+                }
+                m.insert("ssh_recovery".to_owned(), scope);
             }
             (
                 DEV_SESSIONS_PATH.to_owned(),

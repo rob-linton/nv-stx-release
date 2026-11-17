@@ -226,6 +226,73 @@ pub trait BucketAdminTxn: GuardedTxn + Send + sealed::Sealed {
     fn current_namespace_profile(
         &mut self,
     ) -> impl Future<Output = Result<Option<NamespaceSecurityProfile>, MdError>> + Send;
+
+    /// S6.23 J1b: every stored NodeWindow `0x1B` row (key, value bytes) of the transaction's namespace, in key order,
+    /// read at ONE FRESH snapshot taken by this call (never at the transaction's start timestamp: the pessimistic
+    /// transaction's locking reads take later `for_update_ts`, so its start-timestamp view can miss a row committed
+    /// before one of its locks), in pages of [`NODE_WINDOW_PAGE`](crate::authority::NODE_WINDOW_PAGE).
+    ///
+    /// # Errors
+    /// `MD_BOUND_EXCEEDED` past [`NODE_WINDOW_MAX`](crate::authority::NODE_WINDOW_MAX) rows (never a short answer,
+    /// INV-MD-19); the store's failure class otherwise.
+    fn node_windows_fresh(
+        &mut self,
+    ) -> impl Future<Output = Result<crate::lb_adapter::ScanPairs, MdError>> + Send;
+}
+
+/// S6.23 J1b: one scanned page appended to `out`; where the next page starts (`None`: the range is exhausted).
+///
+/// # Errors
+/// `MD_BOUND_EXCEEDED` for a page above [`NODE_WINDOW_PAGE`](crate::authority::NODE_WINDOW_PAGE) or a total above
+/// [`NODE_WINDOW_MAX`](crate::authority::NODE_WINDOW_MAX).
+pub(crate) fn window_page_into(
+    page: crate::lb_adapter::ScanPairs,
+    out: &mut crate::lb_adapter::ScanPairs,
+) -> Result<Option<Vec<u8>>, MdError> {
+    use crate::authority::{NODE_WINDOW_MAX, NODE_WINDOW_PAGE};
+    let full = usize::try_from(NODE_WINDOW_PAGE).unwrap_or(usize::MAX);
+    // SEAM-03 INV-MD-08: bounded; INV-MD-19: never a short answer in place of the whole range
+    if page.len() > full || out.len().saturating_add(page.len()) > NODE_WINDOW_MAX {
+        return Err(refuse(md::MD_BOUND_EXCEEDED));
+    }
+    let next = (page.len() == full)
+        .then(|| page.last().map(|(k, _)| k.clone()))
+        .flatten();
+    out.extend(page);
+    Ok(next)
+}
+
+/// S6.23 J1b: the bounds of one page of [`node_windows_fresh`](BucketAdminTxn::node_windows_fresh): `scope`'s
+/// NodeWindow `0x1B` range, starting strictly after `after` when it is given.
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` when `after` lies outside the range or the scope has no namespace.
+pub(crate) fn node_window_bounds(
+    scope: &MetadataScope,
+    after: Option<&[u8]>,
+) -> Result<KeyRange, MdError> {
+    use nv_stx_metadata::key::{KeyBuf, strinc};
+    let (Some(t), Some(n)) = (scope.tenant_id(), scope.namespace_id()) else {
+        return Err(MdCodecError::ScopeViolation("not a namespace scope").into());
+    };
+    let start = KeyBuf::namespace(
+        t.as_bytes(),
+        n.as_bytes(),
+        nv_stx_metadata::authority::FAMILY_NODE_WINDOW,
+    )
+    .and_then(KeyBuf::finish)?;
+    let end = strinc(&start)?;
+    let mut r = KeyRange { start, end };
+    if let Some(a) = after {
+        // SEAM-03 INV-MD-07: a resume point stays inside the namespace's own window range
+        if a < r.start.as_slice() || a >= r.end.as_slice() {
+            return Err(MdCodecError::KeyMalformed("window resume point outside the range").into());
+        }
+        let mut start = a.to_vec();
+        start.push(0);
+        r.start = start;
+    }
+    Ok(r)
 }
 
 /// The bounds of one [`content_page`](BucketAdminTxn::content_page): `bucket`'s `which` range under `scope`, starting
@@ -594,6 +661,39 @@ async fn fence_windows<T: BucketAdminTxn>(
             .get_for_update::<NodeWindow>(&NodeWindowKey { node: *node })
             .await?;
         if row.is_some_and(|r| r.record.lists(bucket.as_bytes())) {
+            return Err(refuse(md::MD_BUCKET_NOT_EMPTY));
+        }
+    }
+    Ok(())
+}
+
+/// S6.23 J1b (membership-independent): the bucket's record is locked first (a locking read), then every NodeWindow
+/// `0x1B` row of the transaction's namespace is read at one fresh snapshot taken after that lock
+/// ([`BucketAdminTxn::node_windows_fresh`]); `MD_BUCKET_NOT_EMPTY` when a row of any node but `own` lists `bucket`, a
+/// joiner outside the bed's holders included.
+///
+/// Why no listing is missed (J1a: a listing reads the bucket record for update, which leaves a Lock write on it, in its
+/// own optimistic transaction): a listing committed before this lock was granted committed before the fresh snapshot,
+/// so the scan sees it; one that reaches its prewrite after the lock meets this transaction's lock on the bucket key and
+/// then this commit's write of it, a write conflict, so it never commits (its PUT takes two-sync); one whose snapshot
+/// follows this commit reads the bucket `Deleting` and refuses itself.
+async fn scan_windows<T: BucketAdminTxn>(
+    txn: &mut T,
+    bucket: BucketId,
+    own: nv_stx_types::id::NodeId,
+) -> Result<(), MdError> {
+    use nv_stx_metadata::records::node_window::NodeWindow;
+    // SEAM-03 INV-MD-16: the lock that orders every later listing of the bucket after this transaction
+    txn.get_for_update::<BucketRecord>(&BucketRecordKey { bucket })
+        .await?;
+    let rows = txn.node_windows_fresh().await?;
+    // SEAM-03 INV-MD-08: bounded (the implementation refuses past the bound; checked again here)
+    if rows.len() > crate::authority::NODE_WINDOW_MAX {
+        return Err(refuse(md::MD_BOUND_EXCEEDED));
+    }
+    for (k, v) in &rows {
+        let row = crate::authority::decode_record::<NodeWindow>(k, v)?.record;
+        if row.node.as_slice() != own.as_bytes().as_slice() && row.lists(bucket.as_bytes()) {
             return Err(refuse(md::MD_BUCKET_NOT_EMPTY));
         }
     }
@@ -1190,7 +1290,7 @@ where
     A: MetadataAuthority,
     for<'t> A::Txn<'t>: BucketAdminTxn,
 {
-    delete_bucket_fenced(authority, req, &[]).await
+    delete_bucket_fenced(authority, req, &[], None).await
 }
 
 /// [`delete_bucket`] fenced against the other storage nodes' one-sync windows (q90 Q3, XO ruling on review M2): the
@@ -1200,12 +1300,77 @@ where
 /// with this transaction's lock, or it is stamped after this commit and sees the bucket `Deleting`: never an answered
 /// PUT in a bucket this deletes. `others` empty is [`delete_bucket`].
 ///
+/// S6.23 J1b: with `own` (this node), the same transaction also scans every NodeWindow row of the namespace and refuses
+/// with `MD_BUCKET_NOT_EMPTY` when a row of any other node lists the bucket, whether or not that node is among
+/// `others` (a joiner the bed's holders do not name yet); see [`scan_windows`]. `None` scans nothing (a start that keeps
+/// no window).
+///
 /// # Errors
-/// As [`delete_bucket`]; `MD_BUCKET_NOT_EMPTY` also when another node's row lists the bucket.
+/// As [`delete_bucket`]; `MD_BUCKET_NOT_EMPTY` also when another node's row lists the bucket; `MD_BOUND_EXCEEDED` past
+/// the scan bound.
 pub async fn delete_bucket_fenced<A>(
     authority: &A,
     req: &DeleteBucketRequest<'_>,
     others: &[nv_stx_types::id::NodeId],
+    own: Option<nv_stx_types::id::NodeId>,
+) -> Result<CommitOutcome, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
+    delete_bucket_fenced_then(authority, req, others, own, async {}, async {}).await
+}
+
+/// [`delete_bucket_fenced`] that runs `racer` once its transaction has begun (its start timestamp taken) and before its
+/// first read (CP-019's real TiKV test of S6.23 J1: a listing that adds the bucket after this transaction began and
+/// commits before it must make it refuse or conflict, never commit `Deleting`). Test tooling only.
+///
+/// # Errors
+/// As [`delete_bucket_fenced`].
+#[cfg(feature = "test-doubles")]
+pub async fn delete_bucket_fenced_racing<A>(
+    authority: &A,
+    req: &DeleteBucketRequest<'_>,
+    others: &[nv_stx_types::id::NodeId],
+    own: Option<nv_stx_types::id::NodeId>,
+    racer: impl Future<Output = ()>,
+) -> Result<CommitOutcome, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
+    delete_bucket_fenced_then(authority, req, others, own, racer, async {}).await
+}
+
+/// [`delete_bucket_fenced`] that runs `racer` once its transaction has locked the bucket record and its fresh window
+/// scan found no listing ([`scan_windows`]), and before it stages and commits (CP-019's real TiKV test of S6.23 J1a,
+/// closing #2522 review M1: a listing that reads the bucket `Active` after the scan must never commit, because its
+/// locking read meets this transaction's lock and then its write). Test tooling only.
+///
+/// # Errors
+/// As [`delete_bucket_fenced`].
+#[cfg(feature = "test-doubles")]
+pub async fn delete_bucket_fenced_racing_after_scan<A>(
+    authority: &A,
+    req: &DeleteBucketRequest<'_>,
+    others: &[nv_stx_types::id::NodeId],
+    own: Option<nv_stx_types::id::NodeId>,
+    racer: impl Future<Output = ()>,
+) -> Result<CommitOutcome, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
+    delete_bucket_fenced_then(authority, req, others, own, async {}, racer).await
+}
+
+async fn delete_bucket_fenced_then<A>(
+    authority: &A,
+    req: &DeleteBucketRequest<'_>,
+    others: &[nv_stx_types::id::NodeId],
+    own: Option<nv_stx_types::id::NodeId>,
+    after_begin: impl Future<Output = ()>,
+    after_scan: impl Future<Output = ()>,
 ) -> Result<CommitOutcome, MdError>
 where
     A: MetadataAuthority,
@@ -1215,7 +1380,15 @@ where
     let mut txn = authority
         .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
         .await?;
-    let staged = match fence_windows(&mut txn, req.bucket, others).await {
+    after_begin.await;
+    let mut staged = fence_windows(&mut txn, req.bucket, others).await;
+    if let (Ok(()), Some(own)) = (&staged, own) {
+        staged = scan_windows(&mut txn, req.bucket, own).await;
+    }
+    if staged.is_ok() {
+        after_scan.await;
+    }
+    let staged = match staged {
         Ok(()) => stage_delete(&mut txn, req).await,
         Err(e) => Err(e),
     };

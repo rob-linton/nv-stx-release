@@ -620,3 +620,59 @@ impl Clock for &LbAdapterFixture {
         Some(self.now_ms)
     }
 }
+
+/// (S4.18 B3a) One development-loopback backup read's records and stand-ins.
+#[path = "test_doubles_backup_read.rs"]
+pub mod backup_read;
+
+/// (S4.20 slice 1) The `AppendMeterCheckpoint` acceptance stand-in: the lb members' ServiceAssignments and the SEAM-18
+/// `LbRelay` producers recorded for `(node, index)`. A separate fixture from [`LbAdapterFixture`], so an adapter test
+/// wires meter ports only where it means to.
+#[derive(Clone, Debug, Default)]
+pub struct MeterFixture {
+    assignments: Vec<(NodeId, NamespaceScope)>,
+    producers: Vec<(NodeId, u16, nv_stx_types::id::ProducerId)>,
+}
+
+impl MeterFixture {
+    /// The fixture of `assignments` (node, scope) and `producers` (node, index, producer; kind LbRelay).
+    pub fn for_test(
+        assignments: Vec<(NodeId, NamespaceScope)>,
+        producers: Vec<(NodeId, u16, nv_stx_types::id::ProducerId)>,
+    ) -> Self {
+        Self {
+            assignments,
+            producers,
+        }
+    }
+}
+
+impl crate::lb_adapter::seal::Sealed for MeterFixture {}
+
+// SEAM-25 INV-BIL-30: exact rows (SEAM-03 OD-MD-29), as the catalog's (SEAM-11 and SEAM-18 records replace them)
+impl crate::lb_adapter::MeterAcceptance for MeterFixture {
+    fn assigned_scope(
+        &self,
+        peer: &ServiceInstanceRef,
+        namespace: &nv_stx_types::id::NamespaceId,
+    ) -> Option<NamespaceScope> {
+        self.assignments
+            .iter()
+            .find(|(n, s)| *n == peer.node && s.namespace == *namespace)
+            .map(|(_, s)| *s)
+    }
+    fn producer_of(
+        &self,
+        node: &NodeId,
+        kind: u8,
+        index: u16,
+    ) -> Option<nv_stx_types::id::ProducerId> {
+        if kind != nv_stx_metadata::lb_adapter::PRODUCER_KIND_LB_RELAY {
+            return None;
+        }
+        self.producers
+            .iter()
+            .find(|(n, i, _)| n == node && *i == index)
+            .map(|(.., p)| *p)
+    }
+}

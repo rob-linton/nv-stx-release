@@ -122,6 +122,76 @@ fn the_header_checks_are_shared_with_exec() {
 }
 
 #[test]
+fn s623_m5a_the_membership_read_is_unscoped_bounded_and_may_answer_empty() {
+    let read = |key: Vec<u8>| {
+        let mut e = envelope(
+            method::READ_CLUSTER_MEMBERSHIP,
+            Req::ReadClusterMembership(key),
+        );
+        e.scope = None;
+        e
+    };
+    // PRESERVE: no scope, a key within its bound
+    assert!(matches!(
+        validate_meta_envelope(&read(vec![0x22; MAX_READ_CLUSTER_MEMBERSHIP]), negotiated()),
+        Ok(MetaRequest::ReadClusterMembership(b)) if b.len() == MAX_READ_CLUSTER_MEMBERSHIP
+    ));
+    // DENY: a scope (an infrastructure read binds no namespace), an empty or oversized key, another method's body,
+    // and every other header rule as on a scoped call
+    type M = fn(&mut proto::Envelope);
+    #[rustfmt::skip]
+    let deny: &[(&str, M, &str)] = &[
+        ("a scope", |e| e.scope = envelope(1, Req::ResolveRead(vec![1])).scope, "Unexpected"),
+        ("empty key", |e| e.body = Some(Req::ReadClusterMembership(vec![])), "Length"),
+        ("key over", |e| e.body = Some(Req::ReadClusterMembership(vec![1; MAX_READ_CLUSTER_MEMBERSHIP + 1])), "Length"),
+        ("foreign body", |e| e.body = Some(Req::ListBuckets(vec![1; 8])), "BodyMismatch"),
+        ("budget 0", |e| e.budget_ms = 0, "Zero"),
+        ("ext", |e| e.ext = vec![1], "Unexpected"),
+    ];
+    for (what, m, name) in deny {
+        let mut e = read(vec![0x22; 4]);
+        m(&mut e);
+        assert_eq!(
+            validate_meta_envelope(&e, negotiated()).map_err(ExecError::name),
+            Err(*name),
+            "{what}"
+        );
+    }
+    // the answer: empty (no record) and at its bound pass, one byte over and a foreign member are refused
+    let answer = |b: Resp| ResponseEnvelope {
+        status: RpcStatus::Ok.to_wire(),
+        error: None,
+        required: None,
+        body: Some(b),
+    };
+    let m = method::READ_CLUSTER_MEMBERSHIP;
+    let mut r = answer(Resp::ClusterMembership(vec![]));
+    assert_eq!(take_response_body(&mut r, m).map(|b| b.len()), Ok(0));
+    let mut r = answer(Resp::ClusterMembership(vec![
+        1;
+        MAX_CLUSTER_MEMBERSHIP_ANSWER
+    ]));
+    assert_eq!(
+        take_response_body(&mut r, m).map(|b| b.len()),
+        Ok(MAX_CLUSTER_MEMBERSHIP_ANSWER)
+    );
+    let mut r = answer(Resp::ClusterMembership(vec![
+        1;
+        MAX_CLUSTER_MEMBERSHIP_ANSWER
+            + 1
+    ]));
+    assert_eq!(
+        take_response_body(&mut r, m).map_err(ExecError::name),
+        Err("Length")
+    );
+    let mut r = answer(Resp::LbReadPlan(vec![1; 8]));
+    assert_eq!(
+        take_response_body(&mut r, m).map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+}
+
+#[test]
 fn a_credential_answer_is_never_printed_and_is_handed_over_wiped() {
     // SEAM-08 INV-RPC-19: the scoped signing key in a CredentialAnswer never reaches a log line
     let key_bytes = vec![0x5Au8; 64];
@@ -230,6 +300,96 @@ fn response_bounds_and_a_foreign_body_put_back() {
     let mut r = resp(Resp::CreditGrant(crate::proto::exec::CreditGrant::default()));
     assert_eq!(
         take_response_body(&mut r, method::RESOLVE_READ).map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+}
+
+/// S4.20 slice 1, method 7 `AppendMeterCheckpoint` (OD-RPC-19 (a); feature bit 14).
+/// - ALLOW: bit 14 negotiated and required, a body at the one-frame bound.
+/// - DENY: bit 14 not negotiated, or negotiated but not declared required (`RequiredFeatureUnknown`); one byte over the
+///   bound and an empty body (`Length`); another method's body under method 7 (`BodyMismatch`).
+/// - The answer: taken at its bound and refused one over it, and an empty answer is refused (an answer always holds a
+///   member).
+#[test]
+fn s420_append_meter_checkpoint_needs_bit_14_and_one_frame() {
+    let with14 = negotiated().with(Feature::META_METER_CHECKPOINT);
+    let meter = |len: usize, required: FeatureSet| {
+        let mut e = envelope(
+            method::APPEND_METER_CHECKPOINT,
+            Req::AppendMeterCheckpoint(vec![1; len]),
+        );
+        e.required = Some(required.into());
+        e
+    };
+    // ALLOW
+    let e = meter(MAX_APPEND_METER_CHECKPOINT, with14);
+    assert!(matches!(
+        validate_meta_envelope(&e, with14),
+        Ok(MetaRequest::AppendMeterCheckpoint(b)) if b.len() == MAX_APPEND_METER_CHECKPOINT
+    ));
+    // the one-frame bound sits inside the default frame body with room for the envelope
+    let encoded = prost::Message::encoded_len(&e);
+    assert!(encoded <= crate::exec::FRAME_BODY_MAX as usize, "{encoded}");
+    // DENY: no bit 14 negotiated (the lb required it, storage never offered it)
+    assert_eq!(
+        validate_meta_envelope(&meter(64, with14), negotiated()).map_err(ExecError::name),
+        Err("RequiredFeatureUnknown")
+    );
+    // DENY: negotiated, but the envelope does not declare it required
+    assert_eq!(
+        validate_meta_envelope(&meter(64, negotiated()), with14).map_err(ExecError::name),
+        Err("RequiredFeatureUnknown")
+    );
+    // DENY: oversize and empty
+    assert_eq!(
+        validate_meta_envelope(&meter(MAX_APPEND_METER_CHECKPOINT + 1, with14), with14)
+            .map_err(ExecError::name),
+        Err("Length")
+    );
+    assert_eq!(
+        validate_meta_envelope(&meter(0, with14), with14).map_err(ExecError::name),
+        Err("Length")
+    );
+    // DENY: a ListBuckets body under method 7
+    let mut e = envelope(
+        method::APPEND_METER_CHECKPOINT,
+        Req::ListBuckets(vec![1; 8]),
+    );
+    e.required = Some(with14.into());
+    assert_eq!(
+        validate_meta_envelope(&e, with14).map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+    // the answer
+    let resp = |b| ResponseEnvelope {
+        status: 0,
+        error: None,
+        required: None,
+        body: Some(b),
+    };
+    let m = method::APPEND_METER_CHECKPOINT;
+    assert!(
+        take_response_body(
+            &mut resp(Resp::AppendMeterCheckpointAnswer(vec![1; MAX_METER_ANSWER])),
+            m
+        )
+        .is_ok()
+    );
+    for len in [0, MAX_METER_ANSWER + 1] {
+        assert_eq!(
+            take_response_body(
+                &mut resp(Resp::AppendMeterCheckpointAnswer(vec![1; len])),
+                m
+            )
+            .map_err(ExecError::name),
+            Err("Length"),
+            "{len}"
+        );
+    }
+    // a PolicyStateAnswer is never read as a meter answer (the encoder's old fall-through)
+    assert_eq!(
+        take_response_body(&mut resp(Resp::PolicyStateAnswer(vec![1; 4])), m)
+            .map_err(ExecError::name),
         Err("BodyMismatch")
     );
 }

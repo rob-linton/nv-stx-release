@@ -20,7 +20,8 @@ nv-stx-transport = { workspace = true }
 # HostLease::commit (set_written) and HostLease::into_verified (seal_record), and, under feature `relay-slots` (R-E K1,
 # the SEAM-09 owner's ruling of 8 November 2026), HostPool::over_slots (SlotMemory::claim) and HostPool::grant_slot
 # (mint, SlotMemory::lend); a new one needs SEAM-09 owner review; no public item takes, returns or stores a
-# BufferSeal, and this crate never re-exports `issue`, `BufferSeal` or the seal crate, or `#[macro_export]`s a macro
+# BufferSeal (except the never-called `DeviceWindow::sealed` of `ExposedSlot`, the trait's seal, which takes and keeps
+# nothing: S4.13 slice 4), and this crate never re-exports `issue`, `BufferSeal` or the seal crate, or `#[macro_export]`s a macro
 # that issues a seal
 nv-stx-buffer-seal = { workspace = true }
 

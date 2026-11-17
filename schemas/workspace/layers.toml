@@ -34,7 +34,8 @@ L5  = ["nv-stx-cp-005-backup", "nv-stx-cp-006-telemetry-export", "nv-stx-cp-009-
        "nv-stx-cuobject-rdma",   # cuObject direct-client RDMA over dlopened verbs, no CP number (XO ruling (b), 7 Nov 2026)
        "nv-stx-attest-tpm", "nv-stx-attest-bf3",   # attestation providers, no CP number (0.50; SEAM-16 §3.19.6)
        "nv-stx-dev-gate",   # the bed-only development gate, storage's `dev-gate` feature only (check-layers, WP-D1-07)
-       "nv-stx-version-lifecycle-reference"]   # reference version-lifecycle provider (AWS versioning table), no CP number; storage's provider-version-lifecycle feature only (S4.6)
+       "nv-stx-version-lifecycle-reference",   # reference version-lifecycle provider (AWS versioning table), no CP number; storage's provider-version-lifecycle feature only (S4.6)
+       "nv-stx-nvi-06-dts"]   # NVI-06 DTS read-only adapter, no CP number (SEAM-26 §3.14, S4.28); a process provider no service links
 L5p = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-rt", "nv-stx-plugin-sdk-macros"]
 L6  = ["nv-stx-cp-001-notifications", "nv-stx-cp-002-inventory", "nv-stx-cp-003-bulk-jobs",
        "nv-stx-cp-004-lifecycle", "nv-stx-cp-007-validator", "nv-stx-cp-008-derived-output",
@@ -122,6 +123,9 @@ allowed-literals = [
 "nv-stx-types/mint-context" = ["nv-stx-kernel"]
 "nv-stx-types/mint-ids"     = ["nv-stx-kernel", "nv-stx-verifier", "nv-stx-console", "nv-stx-agent"]   # never nv-stx-metadata, CP-019 or a provider
 "*/mint"                    = ["nv-stx-kernel"]   # capabilities, fencing tokens (buffer leases: the seal crate since 0.69)
+# S4.20 slice 1 (SEAM-03 owner's ruling Q2): MetadataScope::for_lb_meter_append, the LB adapter's one write scope
+# (outbox partition 0 of one namespace and one producer's 0x0B rows); only CP-019's adapter builds it, after acceptance
+"nv-stx-metadata/mint-lb-meter" = ["nv-stx-cp-019-tikv-metadata"]
 
 [mint.dev-only]           # SEAM-01 0.30 §3.5, §3.9, INV-WS-40: sealed test features, enabled only by the
                           # [dev-dependencies] of the listed packages; never a normal or build edge, a [features]
@@ -215,10 +219,10 @@ allowed-literals = [
                    "nv-stx-cp-014-xfs-store", "nv-stx-cp-019-tikv-metadata", "nv-stx-cp-013-placement",
                    "nv-stx-cp-015-nvidia-transport", "nv-stx-cp-016-repair", "nv-stx-cp-017-gc", "nv-stx-cp-018-authz",
                    "nv-stx-fabric-transport",   # only under the off-by-default feature provider-fabric (SEAM-01 §3.6)
-                   "nv-stx-cp-011-crypto-at-rest",   # only under the off-by-default feature provider-cp-011 (WP-M0-20 4c slice 2b)
+                   "nv-stx-cp-011-crypto-at-rest",   # feature provider-cp-011, in default and generic since S4.12b C3 (rlib until OD-EXT-03)
                    "nv-stx-dev-gate",           # only under the bed feature dev-gate, never a release graph (check-layers)
                    "nv-stx-journal",            # 0.77: linked through the kernel's audit-spool only, never a direct edge (INV-WS-61)
-                   "nv-stx-version-lifecycle-reference"]   # only under the off-by-default feature provider-version-lifecycle (SEAM-01 §3.6)
+                   "nv-stx-version-lifecycle-reference"]   # under the feature provider-version-lifecycle, in default and generic since 15 Nov 2026 (XO)
 "nv-stx-kms"    = ["nv-stx-runtime", "nv-stx-kms-core", "nv-stx-kms-proto", "nv-stx-identity", "nv-stx-net",
                    "nv-stx-admission", "nv-stx-telemetry", "nv-stx-config", "nv-stx-kernel", "nv-stx-types",
                    "nv-stx-errors", "nv-stx-cp-022-kms-adapters",
@@ -273,7 +277,8 @@ from = ["nv-stx-agent", "nv-stxctl"]
 to = ["nv-stx-cp-*", "nv-stx-authn-reference", "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-fabric", "nv-stx-fabric-sys",
       "nv-stx-fabric-transport", "nv-stx-cuobject-rdma", "nv-stx-kms-core", "tikv-client", "nv-stx-object-io",
       "nv-stx-extension",
-      "nv-stx-attest-*"]   # (0.50) the attestation providers, linked only by nv-stx-verifier (SEAM-16 §3.19.6)
+      "nv-stx-attest-*",   # (0.50) the attestation providers, linked only by nv-stx-verifier (SEAM-16 §3.19.6)
+      "nv-stx-nvi-*"]      # S4.28: NVIDIA integration adapters are processes; the agent links nv-stx-platform only (SEAM-26 §3.1)
 transitive = true
 
 [[forbidden]]

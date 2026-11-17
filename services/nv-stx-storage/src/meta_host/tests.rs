@@ -56,6 +56,11 @@ use nv_stx_types::{
 };
 use prost::Message;
 
+// S4.20 slice 1: the storage half of AppendMeterCheckpoint end to end (the pinned method-7 golden replayed)
+#[cfg(test)]
+#[path = "tests_meter.rs"]
+mod meter;
+
 // the binary tests' bed fixtures and in-process lb, unchanged; declared here (a test-only file) so check-layers reads
 // the included `BedCa::new` as test code (SEAM-01 INV-WS-40)
 #[path = "../../tests/support/mod.rs"]
@@ -228,6 +233,7 @@ fn policy_state(guard_keys: Vec<PolicyGuardKey>) -> Vec<u8> {
         guard_keys,
         bucket: None,
         folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
+        version_id: None,
     })
     .unwrap()
 }
@@ -257,6 +263,7 @@ fn resolve_absent() -> Vec<u8> {
         range: None,
         window_pages: 1,
         lineage_aware: true,
+        expected_selection: None,
     })
     .unwrap()
 }
@@ -268,10 +275,13 @@ fn envelope(method: u32, body: Vec<u8>) -> proto::Envelope {
     proto::Envelope {
         service: nv_stx_rpc::exec::service::META,
         method,
-        required: Some(if method == meta::method::READ_POLICY_STATE {
-            core.with(Feature::META_POLICY_STATE).into()
-        } else {
-            core.into()
+        required: Some(match method {
+            meta::method::READ_POLICY_STATE => core.with(Feature::META_POLICY_STATE).into(),
+            // S4.20 slice 1: method 7 requires bit 14
+            meta::method::APPEND_METER_CHECKPOINT => {
+                core.with(Feature::META_METER_CHECKPOINT).into()
+            }
+            _ => core.into(),
         }),
         ids: Some(proto::RequestIds {
             request_id: vec![0x44; 16],
@@ -295,6 +305,7 @@ fn envelope(method: u32, body: Vec<u8>) -> proto::Envelope {
         body: Some(match method {
             meta::method::RESOLVE_READ => Body::ResolveRead(body),
             meta::method::LOOKUP_CREDENTIAL => Body::LookupCredential(body),
+            meta::method::APPEND_METER_CHECKPOINT => Body::AppendMeterCheckpoint(body),
             _ => Body::ReadPolicyState(body),
         }),
     }
@@ -1051,5 +1062,83 @@ mod bench {
         );
         replayed.store(true, std::sync::atomic::Ordering::Release);
         assert_eq!(h.serve_broker(ServiceRole::Agent, &body), served);
+    }
+}
+
+/// S6.23 M5a, nv-stx's SEAM-08 conditions on C2 method 14 (`ReadClusterMembership`, bed only).
+mod cluster_membership {
+    use super::*;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use zeroize::Zeroizing;
+
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::ServeMetaError;
+    use nv_stx_metadata::records::cluster_membership::cluster_membership_key;
+
+    use crate::acceptor::MetaFailure;
+    use crate::meta_serve::read_membership_keyed;
+
+    /// The code of a refused read (`None`: it answered).
+    fn refused(r: Result<Zeroizing<Vec<u8>>, ServeMetaError>) -> Option<nv_stx_errors::ErrorCode> {
+        match r {
+            Ok(_) => None,
+            Err(ServeMetaError::Failed(e)) => Some(e.code()),
+            Err(ServeMetaError::MethodUnsupported) => panic!("not a key refusal"),
+        }
+    }
+
+    /// DENY: a body other than the ClusterMembership key (one byte changed, a byte more, empty) is `MD_KEY_MALFORMED`
+    /// and the record is never read. ALLOW: the exact key reads it once and answers what the read gave.
+    #[test]
+    fn s623_m5a_a_body_other_than_the_membership_key_is_malformed_and_reads_nothing() {
+        let rt = runtime();
+        let key = cluster_membership_key().unwrap();
+        let reads = AtomicUsize::new(0);
+        let read = async |k: Vec<u8>| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(k, cluster_membership_key().unwrap());
+            Ok(Zeroizing::new(b"members".to_vec()))
+        };
+        let mut changed = key.clone();
+        *changed.last_mut().unwrap() ^= 0x01;
+        let mut longer = key.clone();
+        longer.push(0);
+        for body in [changed, longer, Vec::new()] {
+            assert_eq!(
+                refused(rt.block_on(read_membership_keyed(&body, &read))),
+                Some(md::MD_KEY_MALFORMED)
+            );
+        }
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "no read for a malformed key"
+        );
+        let got = rt
+            .block_on(read_membership_keyed(&key, &read))
+            .ok()
+            .unwrap();
+        assert_eq!(got.as_slice(), b"members");
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    /// PRESERVE: a META host the bed did not give the membership authority (`set_membership` never called, as every
+    /// product start) answers method 14 `METHOD_UNSUPPORTED`, even for the exact key.
+    #[test]
+    fn s623_m5a_a_host_without_the_membership_authority_answers_method_unsupported() {
+        let rt = runtime();
+        let fx = fixture(ASSIGNED);
+        let h = host(fx, store(fx), &rt);
+        let lb = ServiceInstanceRef {
+            node: NodeId::from_bytes(ASSIGNED).unwrap(),
+            role: ServiceRole::Lb,
+        };
+        let method = u16::try_from(meta::method::READ_CLUSTER_MEMBERSHIP).unwrap();
+        let key = cluster_membership_key().unwrap();
+        assert!(matches!(
+            h.serve_meta(&lb, method, &key, Duration::from_secs(5)),
+            Err(MetaFailure::MethodUnsupported)
+        ));
     }
 }

@@ -17,7 +17,8 @@ use nv_stx_types::id::RealmId;
 
 use super::*;
 use crate::mgmt::cluster_login::{
-    ClusterRefusal, LOGIN_QUEUE, OP_ACCOUNT_LOOKUP, OP_SESSION_ISSUE, ProductLogin,
+    ClusterRefusal, LOGIN_QUEUE, OP_ACCOUNT_LOOKUP, OP_SESSION_ISSUE, OP_SESSION_REVOKE,
+    ProductLogin,
 };
 use crate::mgmt::realm_confirm::{self, OP_REALM_CONFIRM, Refusal};
 
@@ -67,6 +68,8 @@ fn phc() -> String {
 }
 
 type Hook = Box<dyn FnOnce(&mut Account, &Stand) + Send>;
+/// (S4.21) A change applied by the stand before it answers a revoke (a concurrent logout committing first).
+type RevokeHook = Box<dyn FnOnce(&Stand) + Send>;
 
 /// The stand-in storage role's state.
 struct Stand {
@@ -94,6 +97,13 @@ struct Stand {
     /// `AUZ_DEPENDENCY_UNAVAILABLE`), `Some(body)` a 200 with that body.
     realm_answer: Mutex<Option<Vec<u8>>>,
     confirms: AtomicUsize,
+    /// (S4.21) Revoke calls, and those that wrote (Active to Revoked (Logout)).
+    revokes: AtomicUsize,
+    revoke_writes: AtomicUsize,
+    /// (S4.21) Storage cannot revoke: 503 `AUZ_DEPENDENCY_UNAVAILABLE`, as an unreachable store answers.
+    revoke_down: AtomicBool,
+    /// (S4.21) Applied once at the start of the next revoke.
+    before_revoke: Mutex<Option<RevokeHook>>,
 }
 
 impl Stand {
@@ -116,7 +126,63 @@ impl Stand {
                 cluster(9).as_bytes(),
             ))),
             confirms: AtomicUsize::new(0),
+            revokes: AtomicUsize::new(0),
+            revoke_writes: AtomicUsize::new(0),
+            revoke_down: AtomicBool::new(false),
+            before_revoke: Mutex::new(None),
         })
+    }
+
+    /// (S4.21) Storage's revoke as CP-019's transaction does it: the row whose hash the request names, and only when it
+    /// is the request's session; Active and within its bounds becomes Revoked (Logout) (`REVOKED`); a row already
+    /// Revoked (Logout) is `ALREADY_REVOKED`; anything else is `REFUSED`; the last two write nothing.
+    fn revoke(&self, req: &DispatchRequest) -> DispatchResponse {
+        self.revokes.fetch_add(1, Ordering::SeqCst);
+        if let Some(hook) = self.before_revoke.lock().unwrap().take() {
+            hook(self);
+        }
+        if !self.trusted.load(Ordering::SeqCst) {
+            return Self::untrusted(req);
+        }
+        if self.revoke_down.load(Ordering::SeqCst) {
+            return nv_stx_mgmt_api::dispatch::problem_response(
+                auz::AUZ_DEPENDENCY_UNAVAILABLE,
+                &<[u8; 16]>::try_from(req.request_id.as_slice()).unwrap(),
+            )
+            .unwrap();
+        }
+        let ask =
+            issue_wire::decode_revoke_request(&req.body).expect("the hash and the session only");
+        let mut sessions = self.sessions.lock().unwrap();
+        let outcome = match sessions
+            .iter_mut()
+            .find(|r| *r.access_hash.as_bytes() == ask.token_hash)
+        {
+            Some(r) if *r.session_id.as_bytes() == ask.session_id => match r.state {
+                SessionState::Active
+                    if NOW < r.access_expires_at_ms
+                        && NOW < r.idle_expires_at_ms
+                        && NOW < r.absolute_expires_at_ms =>
+                {
+                    r.state = SessionState::Revoked {
+                        reason: RevokeReason::Logout,
+                    };
+                    self.revoke_writes.fetch_add(1, Ordering::SeqCst);
+                    issue_wire::Revoked::Revoked
+                }
+                SessionState::Revoked {
+                    reason: RevokeReason::Logout,
+                } => issue_wire::Revoked::AlreadyRevoked,
+                _ => issue_wire::Revoked::Refused,
+            },
+            _ => issue_wire::Revoked::Refused,
+        };
+        ok(issue_wire::encode_revoke_result(outcome))
+    }
+
+    /// (S4.21) The state of the `n`th session issued (from 0).
+    fn state_of(&self, n: usize) -> SessionState {
+        self.sessions.lock().unwrap()[n].state
     }
 
     /// Storage's realm confirm: the request names nothing; the answer is [`Stand::realm_answer`].
@@ -307,6 +373,15 @@ fn issuer_host(
     last: u8,
     stand: &Arc<Stand>,
 ) -> (Arc<ClaimHost>, Arc<Seen>, Arc<ProductLogin>) {
+    issuer_host_on(Arc::clone(store) as Arc<Mutex<dyn Journal>>, last, stand)
+}
+
+/// [`issuer_host`] over any journal `j` (S4.21: one that can refuse an audit record).
+fn issuer_host_on(
+    j: Arc<Mutex<dyn Journal>>,
+    last: u8,
+    stand: &Arc<Stand>,
+) -> (Arc<ClaimHost>, Arc<Seen>, Arc<ProductLogin>) {
     let (scc, seen) = stand_scc(stand);
     let shared = Arc::clone(&scc) as Arc<dyn crate::mgmt::cluster_session::StorageScc>;
     let product = Arc::new(
@@ -318,8 +393,8 @@ fn issuer_host(
         )
         .unwrap(),
     );
-    let h = host_over(store, last, scc)
-        .with_product_login(Some(Arc::clone(&product) as Arc<dyn LocalLogin>));
+    let h =
+        host_on(j, last, scc).with_product_login(Some(Arc::clone(&product) as Arc<dyn LocalLogin>));
     (Arc::new(h), seen, product)
 }
 
@@ -332,6 +407,7 @@ fn stand_scc(stand: &Arc<Stand>) -> (Arc<SupervisorStorageScc>, Arc<Seen>) {
         OP_SESSION_ISSUE => st.issue(req),
         OP_SESSION_RESOLVE => st.resolve(req),
         OP_REALM_CONFIRM => st.realm_confirm(req),
+        OP_SESSION_REVOKE => st.revoke(req),
         _ => profile(req),
     });
     let seen = Arc::new(Seen::default());
@@ -355,13 +431,17 @@ fn stand_scc(stand: &Arc<Stand>) -> (Arc<SupervisorStorageScc>, Arc<Seen>) {
 /// A host of node `last` (journal `store`) whose cluster listener verifies with [`ClusterVerifier`] and dispatches the
 /// security-profile route to a real CP-023 over `scc`, with no product login attached.
 fn host_over(store: &Arc<Mutex<Store>>, last: u8, scc: Arc<SupervisorStorageScc>) -> ClaimHost {
+    host_on(Arc::clone(store) as Arc<Mutex<dyn Journal>>, last, scc)
+}
+
+/// [`host_over`] over any journal `j`.
+fn host_on(j: Arc<Mutex<dyn Journal>>, last: u8, scc: Arc<SupervisorStorageScc>) -> ClaimHost {
     let shared = Arc::clone(&scc) as Arc<dyn crate::mgmt::cluster_session::StorageScc>;
     let verifier = ClusterVerifier::with_monotonic(shared, Arc::new(Mono::default()));
     let dispatch = crate::mgmt::cluster_dispatch::ClusterDispatch::new(
         Arc::new(Cp023(Mutex::new(cp023()))),
         scc,
     );
-    let j: Arc<Mutex<dyn Journal>> = Arc::clone(store) as Arc<Mutex<dyn Journal>>;
     ClaimHost::open(j, node(last), 1_762_400_000_000)
         .unwrap()
         .0
@@ -899,8 +979,9 @@ fn s118_another_mechanism_or_a_named_realm_is_refused_before_any_lookup() {
 }
 
 /// DENY (SCOPE §4 16): a node login on `agent.mgmt` never reads CP-019 (no SCC dispatch) and never computes in the
-/// product realm; a cluster login never reads or writes the host journal's node accounts (no node hash, the journal
-/// unchanged by its success). ALLOW: both logins succeed on their own listener.
+/// product realm; a cluster login never reads or writes the host journal's node accounts (no node hash; its success
+/// adds exactly one frame to the journal, its J1 `mgt.session.created` record of the cluster session (S4.21, SEAM-18
+/// owner ruling R36), and no account record). ALLOW: both logins succeed on their own listener.
 #[test]
 fn s118_node_and_cluster_logins_never_cross_stores() {
     let f = fixture("issuer-stores", 72, root(&phc()));
@@ -909,7 +990,21 @@ fn s118_node_and_cluster_logins_never_cross_stores() {
     let (status, _, body) = f.login(USER, PW);
     assert_eq!(status, 201, "{body}");
     assert_eq!(f.h.node_login.computed(), node_hashes, "no node hash");
-    assert_eq!(f.frames(), frames, "the journal is unchanged");
+    {
+        let s = f.store.lock().unwrap();
+        let added = &s.frames()[frames..];
+        assert_eq!(added.len(), 1, "one frame: the login's audit record");
+        assert_eq!(added[0].record_type, crate::journal::store::AUDIT_RECORD);
+        let ev = nv_stx_telemetry::audit::decode(&added[0].payload)
+            .unwrap()
+            .event()
+            .clone();
+        assert_eq!(
+            ev.kind_code,
+            nv_stx_telemetry::audit::kinds::MGT_SESSION_CREATED
+        );
+        assert_eq!(ev.target.unwrap().resource_kind, "cluster_session");
+    }
     let dispatches = f.seen.dispatches.lock().unwrap().len();
     let product_hashes = f.product.computed();
     let token = login(&f.h, "admin");
@@ -1330,3 +1425,104 @@ fn s118_wiring_another_clusters_realm_or_a_malformed_answer_attaches_nothing() {
     }
     assert_eq!(u.operations().len(), before, "nothing asked of storage");
 }
+
+/// ALLOW then DENY (S1.18; the SEAM-13 owner's ruling of 16 November 2026). The cluster the realm confirm checks is
+/// the one the verified `[identity.store]` bundle names, in a development trust domain as in production: a `dev-t1`
+/// bundle naming cluster 9 gives cluster 9 (never the node's derived development cluster, which device decisions keep),
+/// and storage's answer for cluster 9 attaches. DENY on the same fixture: a bundle naming cluster 8 while storage
+/// confirms its catalog cluster 9 is still `OtherCluster`, and the slot stays unset.
+#[test]
+fn s118_the_login_cluster_is_the_verified_bundles_in_every_trust_domain() {
+    use nv_stx_config::bootstrap::{Identity, IdentityInput, IdentityStore};
+    use nv_stx_identity::cert::bed_pki::{BedCa, LeafUsage, sign_bundle};
+    use nv_stx_identity::cert::dev_root::dev_cluster;
+    use nv_stx_identity::trust::{
+        BundleMember, Capability, Plane, TrustBundleContent, cert_spki_sha256,
+    };
+
+    let now = rustls::pki_types::UnixTime::now().as_secs();
+    let ca = BedCa::new("svc issuing CA", now - 300, now + 86_400).unwrap();
+    let dir = tmp("s118-login-cluster");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let identity_of = |domain: &str, named: ClusterId| {
+        let member = ca
+            .issue_leaf("verifier member", LeafUsage::Both, now - 300, now + 3600)
+            .unwrap()
+            .cert_der;
+        let ca_der = ca.cert_der().to_vec();
+        let (bytes, pin) = sign_bundle(&TrustBundleContent {
+            trust_domain: domain.to_owned(),
+            cluster_id: *named.as_bytes(),
+            generation: 1,
+            issued_at_ms: 1_800_000_000_000,
+            retired: Vec::new(),
+            planes: vec![(Plane::Svc, vec![ca_der])],
+            feed_signers: vec![cert_spki_sha256(&member).unwrap()],
+            members: vec![BundleMember {
+                id: [0x4d; 16],
+                node: [0x11; 16],
+                cert: member,
+                capabilities: vec![Capability::AdmissionSign, Capability::FeedSign],
+            }],
+            min_peer_bundle: 1,
+            nvidia_roots: Vec::new(),
+        })
+        .unwrap();
+        let path = dir.0.join(format!("{domain}-{}.cbor", named.as_bytes()[0]));
+        std::fs::write(&path, bytes).unwrap();
+        Identity {
+            store: IdentityInput::Set(IdentityStore {
+                root_spki_sha256: pin,
+                trust_bundle: path,
+            }),
+            feed: IdentityInput::Absent,
+        }
+    };
+
+    // ALLOW: the bundle's cluster in both trust domains; the development rule would have named another one
+    assert_ne!(
+        dev_cluster(&node(82)).unwrap(),
+        cluster(9),
+        "the fixture tells the two rules apart"
+    );
+    for domain in ["dev-t1", "prod"] {
+        assert_eq!(
+            crate::attest::agent_cluster(&identity_of(domain, cluster(9)), Some(0)),
+            Ok(cluster(9)),
+            "{domain}"
+        );
+    }
+    let u = unwired("s118-login-cluster-wire", 82, root(&phc()));
+    *u.stand.realm_answer.lock().unwrap() = Some(issue_wire::encode_realm_confirmed(
+        &REALM,
+        cluster(9).as_bytes(),
+    ));
+    let mine = crate::attest::agent_cluster(&identity_of("dev-t1", cluster(9)), Some(0)).unwrap();
+    assert_eq!(
+        realm_confirm::attach(&u.slot, &u.scc, mine, PasswordPolicy::FLOOR).unwrap(),
+        RealmId::from_bytes(REALM).unwrap()
+    );
+    assert!(u.slot.is_attached());
+
+    // DENY: a bundle naming another cluster than storage's catalog is still refused
+    let v = unwired("s118-login-cluster-deny", 83, root(&phc()));
+    *v.stand.realm_answer.lock().unwrap() = Some(issue_wire::encode_realm_confirmed(
+        &REALM,
+        cluster(9).as_bytes(),
+    ));
+    let other = crate::attest::agent_cluster(&identity_of("dev-t1", cluster(8)), Some(0)).unwrap();
+    assert_eq!(other, cluster(8));
+    assert_eq!(
+        realm_confirm::attach(&v.slot, &v.scc, other, PasswordPolicy::FLOOR)
+            .unwrap_err()
+            .0,
+        Refusal::OtherCluster
+    );
+    assert!(!v.slot.is_attached());
+    let (status, _, body) = v.login();
+    assert_eq!(status, 503, "{body}");
+}
+
+// S4.21: the cluster logout and the cluster login's audit, over this module's stand-in storage
+#[path = "logout.rs"]
+mod logout;

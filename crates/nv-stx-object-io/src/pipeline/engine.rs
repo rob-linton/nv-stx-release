@@ -106,6 +106,19 @@ pub enum PutCondition {
     HeadOlderThan(i64),
 }
 
+/// (S4.7 folder ACL slice B, nv-stx's SEAM-05 ruling of 16 November 2026) SEAM-05 guard G3 `HeadIs(Selection)`: what
+/// the key's head selected when nv-stx-lb's folder decision was made (SEAM-08 `PutTarget.expected_head`). The
+/// publication holds it on the head it reads for update inside its W6 transaction, after the client's own condition
+/// ([`PutCondition`]): a head that selects anything else refuses `IO_SELECTION_MOVED`, never 412 and never retried as a
+/// guard-key conflict, and nothing is published. Never a magic generation: "no version" is its own variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpectedHead {
+    /// The head's current entry (an object version or a delete marker) is this generation.
+    Version(InternalGenerationId),
+    /// The key has no head, or its head has no current entry.
+    NoVersion,
+}
+
 /// A PUT as the exec server admits it (the API agreed with nv-stx8, 3 November 2026).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PutRequest {
@@ -123,6 +136,9 @@ pub struct PutRequest {
     pub generation: InternalGenerationId,
     /// The client's `Content-Type` and `x-amz-meta-*` the version stores (ObjectVersion fields 10 and 12).
     pub metadata: PutMetadata,
+    /// (S4.7 folder ACL slice B) The SEAM-05 G3 `HeadIs` pin, the SEAM-08 `PutTarget.expected_head` the exec server
+    /// decoded; `None` pins nothing (every PUT outside a folder decision, and every internal publication).
+    pub expected_head: Option<ExpectedHead>,
 }
 
 /// A PUT's stored metadata: SEAM-08 `PutTarget` fields 5 (`content_type`) and 6 (`user_metadata`), which nv-stx-lb fills

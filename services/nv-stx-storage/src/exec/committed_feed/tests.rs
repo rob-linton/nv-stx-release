@@ -180,6 +180,9 @@ fn an_event_is_redelivered_until_taken_and_the_cursor_moves_only_past_delivered_
             generation: [0x31; 16],
             bucket_id: bucket(),
             binding: None,
+            namespace: *c.scope().namespace.as_bytes(),
+            // (S4.7) no version row in the double: no invoking principal
+            invoker: None,
         }
     );
     // the next pass (no new PUT), once k2's `ext.job` backoff (at most 1.2 s) is due: k2 again, now taken; k1 is
@@ -755,6 +758,7 @@ fn s423_the_worker_port_launches_the_buckets_binding_with_its_settings() {
             binding: [0; 16],
             generation: 1,
             digest: DEV,
+            namespace: None,
         },
     ));
     let port = WorkerDeliver::new(gate, DEV).unwrap();
@@ -774,6 +778,8 @@ fn s423_the_worker_port_launches_the_buckets_binding_with_its_settings() {
                 binding: [1; 16],
                 generation: 1,
                 digest: DEV,
+                // S4.23 piece B: the namespace whose outbox the event came from reaches the launch
+                namespace: Some(*c.scope().namespace.as_bytes()),
             },
             br#"{"key_prefix":"in/"}"#.to_vec()
         )]
@@ -798,6 +804,7 @@ fn s423_the_worker_port_launches_the_buckets_binding_with_its_settings() {
                 binding: [1; 16],
                 generation: 2,
                 digest: DEV,
+                namespace: Some(*c.scope().namespace.as_bytes()),
             },
             br#"{"key_suffix":".jpg"}"#.to_vec()
         ))
@@ -1936,6 +1943,77 @@ mod derived_output {
         assert_eq!(j.fence, p.job.fence);
         assert_eq!(j.job_state(), Some(JobState::Succeeded));
         assert_eq!(acked(&mem, &c), 1);
+    }
+
+    /// (S4.7, SEAM-14 §3.16) The proposal names the invoking principal: the source version's own `owner_principal`,
+    /// read with the page (never the context a later PUT handed the namespace, and never the provider's word); with no
+    /// version row there is none, which a bucket with folders refuses.
+    #[test]
+    fn s47_folder_derived_the_proposal_names_the_source_versions_owner() {
+        use nv_stx_metadata::authority::{ObjectVersionKey, Record, RecordKey};
+        use nv_stx_metadata::records::publication::{
+            EntryKind, ManifestRootRef, ObjectVersion, Representation,
+        };
+        for owner in [Some([0x0C; 16]), None] {
+            let (mem, c) = (Mem::default(), ctx());
+            one_event(&mem);
+            if let Some(o) = owner {
+                // the k1 version `one_event`'s event names, as its own publication wrote it
+                let v = ObjectVersion {
+                    generation: vec![0x31; 16],
+                    version_seq: 1,
+                    public_version: 2,
+                    kind: EntryKind::Object as i32,
+                    commit_id: vec![0x21; 16],
+                    committed_at_ns: 1,
+                    logical_length: 5,
+                    etag: b"\"e\"".to_vec(),
+                    manifest_root: Some(ManifestRootRef {
+                        manifest_id: vec![0x34; 16],
+                        page_count: 1,
+                        root_digest: vec![0x35; 32],
+                        page_format_version: 1,
+                    }),
+                    representation: Some(Representation {
+                        encryption_profile: vec![0x36; 16],
+                        pipeline_digest_alg: 1,
+                        pipeline_digest: vec![0x37; 32],
+                        record_format_version: 1,
+                    }),
+                    policy_generation: 4,
+                    owner_principal: o.to_vec(),
+                    ..ObjectVersion::default()
+                };
+                let mut body = Vec::new();
+                v.encode_body(&mut body).unwrap();
+                let k = ObjectVersionKey {
+                    bucket: bucket(),
+                    key: nv_stx_types::name::ObjectKey::from_wire_bytes(b"k1").unwrap(),
+                    generation: committed(b"k1", 0x21, 5).generation,
+                };
+                mem.rows
+                    .lock()
+                    .unwrap()
+                    .insert(k.encode(&scope(&c)).unwrap(), (1, body));
+            }
+            let sink = Arc::new(Sink::default());
+            let (f, s) = feed();
+            let f = f
+                .with_jobs(Jobs::with_holder([0xA1; 16], now))
+                .with_sink(sink.clone());
+            s.outputs.lock().unwrap().push_back(output());
+            f.committed(&c, bucket(), P);
+            block_on(f.run_once(&mem));
+            let seen = sink.seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(
+                seen[0].1.invoker,
+                owner.map(|o| nv_stx_types::id::PrincipalId::from_bytes(o).unwrap()),
+                "{owner:?}"
+            );
+            // never the namespace's handed-over context's principal
+            assert_ne!(seen[0].1.invoker, Some(c.principal().principal));
+        }
     }
 
     /// DENY: an output the sink refuses (here the grant: `EXT_CAPABILITY_DENIED`) dead-letters its job with that code,

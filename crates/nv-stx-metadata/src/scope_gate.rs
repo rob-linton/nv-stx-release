@@ -49,6 +49,13 @@
 //! (S4.7) It also gets and range-reads its own namespace's NamespaceRoleBinding `0x43` rows, read only, for a member's
 //! `namespace.key-admin` grant; no write or delete of them.
 //!
+//! (S4.20 slice 1; SEAM-03 owner nv-stx5's ruling Q2) [`ScopePurpose::LbAdapter`], the scope of the LB adapter's one
+//! write (`AppendMeterCheckpoint`, built only by `MetadataScope::for_lb_meter_append`), reaches outbox partition 0
+//! (OutboxEvent `0x70` insert-if-absent, its OutboxPartitionHead `0x71` get and compare-and-set), its own producer's
+//! Idempotency `0x0B` rows (get, insert-if-absent; another producer's are refused) and a point get of its namespace's
+//! NsPolicy stripe 0 (that exact key; `emit` refuses a policy generation of 0). Every scan, delete, overwrite, marker,
+//! other family, other partition, other stripe and unchecked operation is refused; its commit is self-marked.
+//!
 //! (S4.18 B4; SEAM-03 owner nv-stx5) [`ScopePurpose::BackupPolicyAdmin`] has the same shape with other own rows: its
 //! namespace's BackupPolicy `0xB0` rows of kind `0x01` only and its Destination `0x0E` rows, point gets and
 //! insert-if-absent writes, no range read; never `0xC0`, never another `0xB0` kind (coverage and key-dependency rows are
@@ -83,6 +90,19 @@
 //! marker and unchecked operation, every other family, stripe, principal or home, and every other namespace, staging or
 //! administrative key is refused.
 //!
+//! (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 3) [`ScopePurpose::IngressGroups`] is read-only
+//! and exact: point gets of infrastructure IngressGroup `0x0B` rows, each key exactly `<infrastructure> 0B ‖ group_id`
+//! with no trailing byte. Every range read, put, delete, marker and unchecked operation, every other family and every
+//! other domain is refused.
+//!
+//! (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 4) [`ScopePurpose::RoleBindingRead`] is read-only
+//! and System-scoped: point gets of the System administrative RoleBinding `0x06` rows (each key exactly `01 20 00 06 ‖
+//! binding_id`), the one typed range read of those rows (its bounds are the System `0x06` header, built by
+//! `ScopedRange::bounds` under this scope only, paged by `after` and bounded by the scan limit), and the point get of
+//! its subject's Principal `0x04` row at the system home (that exact key). A tenant's `0x06` row, any other `0x04` row
+//! or home, every write, delete, marker and unchecked operation, every other family and every namespace, staging or
+//! infrastructure key is refused. Which bindings are `Active` is the reader's question, not the gate's.
+//!
 //! (S1.18 cluster session issuer; nv-stx5's SEAM-03 rulings Q2 and Q3 of 13 November 2026) Two more purposes, each
 //! exact ([`exact_account_key`]): [`ScopePurpose::ClusterAccountLookup`] admits point gets of ProductRealm `0x03` and
 //! PrincipalByLoginName `0x05` (system scope) and Principal `0x04` and LocalCredential `0x25` (any administrative
@@ -92,6 +112,14 @@
 //! overwritten. Under both, every range read, delete, other family, namespace key, marker and unchecked operation is
 //! refused. The issue's commit is self-marked with its scope's CommitId (a standalone `0x16` is keyed under a namespace
 //! header, which these administrative system scopes do not have).
+//!
+//! (S4.21 cluster logout; the SEAM-03 co-owner nv-stx5's conditions of 16 November 2026) [`ScopePurpose::ClusterSessionRevoke`]
+//! admits a point get of CredentialHashIndex `0x29`, a point get of Session `0x28` (CP-019 takes it for update) and a
+//! write of `0x28` that is exactly a compare-and-set, at the revision this transaction read, of that row from Active
+//! to Revoked with reason Logout (1), every other field unchanged ([`ScopeGate::put`]): field 24 `commit_id` stays the
+//! issue's. Each key is exact (system scope, as under `ClusterSessionRead`). Every insert, plain put, other state or
+//! reason, `0x29` write, delete, range read, other family, marker and unchecked operation is refused. Its commit is
+//! self-marked (the dispatch's CommitId), which the row never records.
 //!
 //! (S1.18 (C) slice 1; SEAM-03 owner nv-stx5's yes of 14 November 2026, code first under the pilot) The two T2
 //! purposes reach only the Administrative audit families of their own Administrative scope (a tenant's, or the
@@ -114,23 +142,59 @@ use crate::admin_audit::{
     FAMILY_ADMIN_AUDIT_BATCH, FAMILY_ADMIN_AUDIT_EVENT, FAMILY_ADMIN_AUDIT_HEAD, admin_scope_of,
     is_admin_audit,
 };
-use crate::authority::{
-    BACKUP_KIND_POLICY, FAMILY_BACKUP_RECORD, FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP,
-    FAMILY_CREDENTIAL_HASH_INDEX, FAMILY_DESTINATION, FAMILY_IDEMPOTENCY, FAMILY_JOB,
-    FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX, FAMILY_LIMITS_CONFIG,
-    FAMILY_LOCAL_CREDENTIAL, FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION,
-    FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, FAMILY_OUTBOX_PARTITION_HEAD,
-    FAMILY_PLUGIN_BINDING, FAMILY_POLICY_STRIPE, FAMILY_PRINCIPAL, FAMILY_PRINCIPAL_BY_LOGIN_NAME,
-    FAMILY_PRODUCT_REALM, FAMILY_SESSION, FAMILY_TENANT_NAME_INDEX, FAMILY_TENANT_RECORD,
-    FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION, LimitsConfigKey, MarkerPut, MdError,
-    MetadataScope, OutboxConsumerKey, PolicyStripeKey, PrincipalKey, PublicationMarkerKey, Record,
-    RecordKey, STRIPE_SCOPE_NAMESPACE, ScopePurpose, StripeScope, TenantRecordKey, Versioned,
-};
+// One name per `use`, so that two changes importing a new name touch different lines.
+use crate::authority::BACKUP_KIND_POLICY;
+use crate::authority::FAMILY_BACKUP_RECORD;
+use crate::authority::FAMILY_BUCKET_RECORD;
+use crate::authority::FAMILY_CLUSTER_BOOTSTRAP;
+use crate::authority::FAMILY_CREDENTIAL_HASH_INDEX;
+use crate::authority::FAMILY_DESTINATION;
+use crate::authority::FAMILY_IDEMPOTENCY;
+use crate::authority::FAMILY_JOB;
+use crate::authority::FAMILY_JOB_IDEMPOTENCY_INDEX;
+use crate::authority::FAMILY_JOB_QUEUE_INDEX;
+use crate::authority::FAMILY_LIMITS_CONFIG;
+use crate::authority::FAMILY_LOCAL_CREDENTIAL;
+use crate::authority::FAMILY_NAMESPACE_SECURITY_PROFILE;
+use crate::authority::FAMILY_OBJECT_VERSION;
+use crate::authority::FAMILY_OUTBOX_CONSUMER;
+use crate::authority::FAMILY_OUTBOX_EVENT;
+use crate::authority::FAMILY_OUTBOX_PARTITION_HEAD;
+use crate::authority::FAMILY_PLUGIN_BINDING;
+use crate::authority::FAMILY_POLICY_STRIPE;
+use crate::authority::FAMILY_PRINCIPAL;
+use crate::authority::FAMILY_PRINCIPAL_BY_LOGIN_NAME;
+use crate::authority::FAMILY_PRODUCT_REALM;
+use crate::authority::FAMILY_PUBLICATION_MARKER;
+use crate::authority::FAMILY_RECORD_DIRECTORY;
+use crate::authority::FAMILY_SESSION;
+use crate::authority::FAMILY_TENANT_NAME_INDEX;
+use crate::authority::FAMILY_TENANT_RECORD;
+use crate::authority::FAMILY_USAGE_COUNTER_SHARD;
+use crate::authority::FAMILY_USAGE_RECONCILIATION;
+use crate::authority::LimitsConfigKey;
+use crate::authority::MarkerPut;
+use crate::authority::MdError;
+use crate::authority::MetadataScope;
+use crate::authority::OutboxConsumerKey;
+use crate::authority::PolicyStripeKey;
+use crate::authority::PrincipalKey;
+use crate::authority::PublicationMarkerKey;
+use crate::authority::Record;
+use crate::authority::RecordKey;
+use crate::authority::STRIPE_SCOPE_NAMESPACE;
+use crate::authority::ScopePurpose;
+use crate::authority::StripeScope;
+use crate::authority::TenantRecordKey;
+use crate::authority::Versioned;
 use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
-use crate::records::cluster_session::KIND_ACCESS_TOKEN;
+use crate::records::cluster_session::{
+    ClusterSessionRecord, KIND_ACCESS_TOKEN, REVOKE_LOGOUT, STATE_ACTIVE, STATE_REVOKED,
+};
+use crate::records::ingress_group::FAMILY_INGRESS_GROUP;
 use crate::records::outbox::OutboxConsumer;
 use crate::records::role_binding::{
-    FAMILY_NAMESPACE_ROLE_BINDING, NamespaceRoleBinding, RoleBindingState,
+    FAMILY_NAMESPACE_ROLE_BINDING, FAMILY_ROLE_BINDING, NamespaceRoleBinding, RoleBindingState,
 };
 
 /// Whether `purpose` is one of the namespace-admin purposes built from a grant (`NamespaceProfileAdmin`,
@@ -139,9 +203,9 @@ use crate::records::role_binding::{
 fn namespace_admin(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
-        ScopePurpose::NamespaceProfileAdmin
+        ScopePurpose::BackupPolicyAdmin
+            | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::RoleBindingAdmin
-            | ScopePurpose::BackupPolicyAdmin
     )
 }
 
@@ -166,24 +230,29 @@ pub enum FamilyOp {
 }
 
 /// Whether `purpose` restricts families at all: the two outbox-grant purposes, the bootstrap latch and the metering
-/// reconciliation do.
+/// reconciliation do. Listed by name, one per line.
 pub fn restricts(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
-        ScopePurpose::OutboxScan
-            | ScopePurpose::FeedDelivery
-            | ScopePurpose::ClusterBootstrap
-            | ScopePurpose::MeteringReconcile
-            | ScopePurpose::NamespaceProfileAdmin
-            | ScopePurpose::ClusterSessionRead
-            | ScopePurpose::ClusterAccountLookup
-            | ScopePurpose::ClusterSessionIssue
-            | ScopePurpose::AdminAudit
+        ScopePurpose::AdminAudit
             | ScopePurpose::AdminAuditSeal
-            | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::BackupPolicyAdmin
+            | ScopePurpose::ClusterAccountLookup
+            | ScopePurpose::ClusterBootstrap
+            | ScopePurpose::ClusterSessionIssue
+            | ScopePurpose::ClusterSessionRead
+            | ScopePurpose::ClusterSessionRevoke
+            | ScopePurpose::FeedDelivery
+            | ScopePurpose::IngressGroups
+            | ScopePurpose::LbAdapter
             | ScopePurpose::LimitsAdmin
+            | ScopePurpose::MeteringReconcile
             | ScopePurpose::NamespaceAuthzRead
+            | ScopePurpose::NamespaceProfileAdmin
+            | ScopePurpose::OutboxScan
+            | ScopePurpose::ParityScrub
+            | ScopePurpose::RoleBindingAdmin
+            | ScopePurpose::RoleBindingRead
     )
 }
 
@@ -295,6 +364,16 @@ pub fn family_admitted(
                     | (FAMILY_SESSION | FAMILY_CREDENTIAL_HASH_INDEX, Put)
             );
     }
+    if purpose == ScopePurpose::ClusterSessionRevoke {
+        // SEAM-03 INV-MD-02: (S4.21 cluster logout, nv-stx5's conditions of 16 November 2026) a point get of the index,
+        // a point get (CP-019 takes it for update) and a write of the session, narrowed by `ScopeGate::put` to a
+        // compare-and-set at a revision; no 0x29 write, no range read, no delete, nothing else
+        return domain == DomainClass::Administrative
+            && matches!(
+                (family, op),
+                (FAMILY_CREDENTIAL_HASH_INDEX, Get) | (FAMILY_SESSION, Get | Put)
+            );
+    }
     if purpose == ScopePurpose::NamespaceAuthzRead {
         // SEAM-03 INV-MD-02: (S4.21, nv-stx5's ruling of 14 November 2026, items 2, 3 and 5) read only: its own
         // namespace's 0x43 rows (point get, the one bounded range read), its NsPolicy stripe 0 and its subject's 0x04
@@ -307,6 +386,24 @@ pub fn family_admitted(
             ),
             _ => false,
         };
+    }
+    if purpose == ScopePurpose::IngressGroups {
+        // SEAM-03 INV-MD-02: (S5.8 slice 1, nv-stx5's ruling of 15 November 2026, item 3 (b), (c)) infrastructure
+        // IngressGroup 0x0B point gets only (`ScopeGate` pins each to one exact key); no range read, no write, no delete,
+        // no other family or domain
+        return domain == DomainClass::Infrastructure
+            && family == FAMILY_INGRESS_GROUP
+            && op == Get;
+    }
+    if purpose == ScopePurpose::RoleBindingRead {
+        // SEAM-03 INV-MD-02: (S5.8 slice 1, nv-stx5's ruling of 15 November 2026, item 4 (b)-(d)) read only: the System
+        // RoleBinding 0x06 rows by point get and the one range read, and the subject's 0x04 by point get (`ScopeGate`
+        // pins the keys to the System header and the subject's system-home row); no write, no delete, nothing else
+        return domain == DomainClass::Administrative
+            && matches!(
+                (family, op),
+                (FAMILY_ROLE_BINDING, Get | Scan) | (FAMILY_PRINCIPAL, Get)
+            );
     }
     if namespace_admin(purpose) && domain == DomainClass::Administrative {
         // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) the owner check's point gets only: its own tenant's
@@ -344,11 +441,17 @@ pub fn family_admitted(
     if domain != DomainClass::Namespace {
         return false;
     }
+    // Arms listed by purpose name; `_` stays last.
     match purpose {
-        // SEAM-03 INV-MD-02: S6.25 (F) ruling 3 (SEAM-14), outbox partition reads and cursor reads; no write at all
-        ScopePurpose::OutboxScan => matches!(
+        // SEAM-03 INV-MD-02: (S4.18 B4) the namespace's own BackupPolicy 0xB0 (kind 0x01 only, `ScopeGate` narrows)
+        // and Destination 0x0E rows, point get and insert-if-absent; no range read, no delete; plus the same
+        // idempotency record and outbox emit as NamespaceProfileAdmin
+        ScopePurpose::BackupPolicyAdmin => matches!(
             (family, op),
-            (FAMILY_OUTBOX_EVENT, Get | Scan) | (FAMILY_OUTBOX_CONSUMER, Get)
+            (FAMILY_BACKUP_RECORD | FAMILY_DESTINATION, Get | Put)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
         // SEAM-03 INV-MD-02: S6.25 (F) ruling 2 (SEAM-14), the scan's reads, the job rows, the own cursor, and the
         // event's bucket and version read-only
@@ -364,6 +467,17 @@ pub fn family_admitted(
                 // binding head and rows read only, so a delivery under the grant follows the same binding plan as one
                 // under a live context (SEAM-16 INV-EXT-18)
                 | (FAMILY_PLUGIN_BINDING, Get | Scan)
+        ),
+        // SEAM-03 INV-MD-61: (S4.20 slice 1, nv-stx5's ruling Q2) the LB adapter's one write: outbox partition 0 (event
+        // insert-if-absent, head get and compare-and-set), the scope's own producer's 0x0B rows (get,
+        // insert-if-absent) and NsPolicy stripe 0 (get only); `ScopeGate` narrows each key. No scan, no delete, no other
+        // family
+        ScopePurpose::LbAdapter => matches!(
+            (family, op),
+            (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+                | (FAMILY_POLICY_STRIPE, Get)
         ),
         // SEAM-03 INV-MD-02: §3.3 (CT-MD-61), a MeteringReconcile scope reads 0x61 and 0x63 only and writes nothing
         ScopePurpose::MeteringReconcile => matches!(
@@ -386,6 +500,19 @@ pub fn family_admitted(
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
+        // SEAM-03 INV-MD-02: S6.25 (F) ruling 3 (SEAM-14), outbox partition reads and cursor reads; no write at all
+        ScopePurpose::OutboxScan => matches!(
+            (family, op),
+            (FAMILY_OUTBOX_EVENT, Get | Scan) | (FAMILY_OUTBOX_CONSUMER, Get)
+        ),
+        // SEAM-03 INV-MD-02: (S4.12b M3, SEAM-14 owner nv-stx7's ruling M1 of 16 November 2026) the scrub reads its
+        // namespace's rows; a repair writes only its placement switch (RecordDirectory 0x22) and its marker (0x16);
+        // no delete and no other write (no retire, sweep, compaction cursor, outbox or publication)
+        ScopePurpose::ParityScrub => match op {
+            Get | Scan => true,
+            Put => matches!(family, FAMILY_RECORD_DIRECTORY | FAMILY_PUBLICATION_MARKER),
+            Delete => false,
+        },
         // SEAM-03 INV-MD-02: (S4.7 slice 5, nv-stx5's ruling of 14 November 2026) the namespace's own 0x43 rows, read
         // and written (narrowed by `ScopeGate::put` to insert-if-absent or Active -> Revoked), its namespace NsPolicy
         // stripes (the all-stripe bump), the actor's own idempotency record and outbox partition 0; no delete
@@ -393,16 +520,6 @@ pub fn family_admitted(
             (family, op),
             (FAMILY_NAMESPACE_ROLE_BINDING, Get | Scan | Put)
                 | (FAMILY_POLICY_STRIPE, Get | Put)
-                | (FAMILY_IDEMPOTENCY, Get | Put)
-                | (FAMILY_OUTBOX_EVENT, Put)
-                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
-        ),
-        // SEAM-03 INV-MD-02: (S4.18 B4) the namespace's own BackupPolicy 0xB0 (kind 0x01 only, `ScopeGate` narrows)
-        // and Destination 0x0E rows, point get and insert-if-absent; no range read, no delete; plus the same
-        // idempotency record and outbox emit as NamespaceProfileAdmin
-        ScopePurpose::BackupPolicyAdmin => matches!(
-            (family, op),
-            (FAMILY_BACKUP_RECORD | FAMILY_DESTINATION, Get | Put)
                 | (FAMILY_IDEMPOTENCY, Get | Put)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
@@ -448,9 +565,18 @@ pub struct ScopeGate {
     bindings: Vec<(Vec<u8>, BindingSeen)>,
     /// `NamespaceAuthzRead` (S4.21): the exact point-get keys besides the `0x43` rows, each with its family: the
     /// namespace's NsPolicy stripe 0, and the subject's Principal `0x04` under the scope's tenant and under the system
-    /// home.
+    /// home. `RoleBindingRead` (S5.8 slice 1): the subject's Principal `0x04` at the system home.
     authz_exact: Vec<(u8, Vec<u8>)>,
+    /// `ClusterSessionRevoke` (S4.21 cluster logout): each Session `0x28` row this transaction point-read, with its value
+    /// and revision (`None`: absent or not decodable), the base the revoke's compare-and-set must move from.
+    sessions: Vec<(Vec<u8>, SessionSeen)>,
+    /// Whether the scope is the system administrative scope (Administrative, no tenant, no namespace): the only scope a
+    /// `ClusterSessionRevoke` gate admits a key under (S4.21), whatever scope a test double built.
+    system_admin: bool,
 }
+
+/// A `0x28` row a revoke read: its value and revision (`None`: absent).
+type SessionSeen = Option<(ClusterSessionRecord, u64)>;
 
 /// An administrative key header (`01 20 scope [tenant]`): a family key under `scope` less its family byte.
 fn admin_header(scope: AdminScope) -> Result<Vec<u8>, MdError> {
@@ -558,6 +684,17 @@ impl ScopeGate {
                 p.extend_from_slice(actor.as_bytes());
                 Some(p)
             }
+            // SEAM-03 INV-MD-61: (S4.20 slice 1) an LbAdapter meter scope's own producer only, the acceptance rule's
+            // recorded ProducerId; a scope with no producer reaches no 0x0B row
+            (ScopePurpose::LbAdapter, _) => match scope.meter_producer() {
+                Some(producer) if !header.is_empty() => {
+                    let mut p = header.clone();
+                    p.push(FAMILY_IDEMPOTENCY);
+                    p.extend_from_slice(producer.as_bytes());
+                    Some(p)
+                }
+                _ => None,
+            },
             _ => None,
         };
         let mut profile_admin = Vec::new();
@@ -602,6 +739,26 @@ impl ScopeGate {
                 authz_exact.push((FAMILY_PRINCIPAL, k.encode(scope)?));
             }
         }
+        if scope.purpose() == ScopePurpose::LbAdapter && n.is_some() {
+            // SEAM-03 INV-MD-61: (S4.20 slice 1) the one stripe an emit's policy generation is read from, exactly
+            authz_exact.push((
+                FAMILY_POLICY_STRIPE,
+                PolicyStripeKey {
+                    scope: StripeScope::Namespace,
+                    stripe: 0,
+                }
+                .encode(scope)?,
+            ));
+        }
+        if scope.purpose() == ScopePurpose::RoleBindingRead {
+            // SEAM-03 INV-MD-02: (S5.8 slice 1, item 4 (c)) the subject's system-home 0x04, built from the verified scope
+            let subject = scope.binding_subject().copied().ok_or_else(violation)?;
+            let k = PrincipalKey {
+                home: None,
+                principal: subject,
+            };
+            authz_exact.push((FAMILY_PRINCIPAL, k.encode(scope)?));
+        }
         Ok(Self {
             purpose: scope.purpose(),
             header,
@@ -615,6 +772,10 @@ impl ScopeGate {
             boot_tenant_header,
             bindings: Vec::new(),
             authz_exact,
+            sessions: Vec::new(),
+            system_admin: scope.domain() == DomainClass::Administrative
+                && t.is_none()
+                && n.is_none(),
         })
     }
 
@@ -680,6 +841,31 @@ impl ScopeGate {
         if ok { Ok(()) } else { Err(violation()) }
     }
 
+    /// Under `LbAdapter` (S4.20 slice 1): `key` (of `family`, already checked to be this scope's) is one the meter
+    /// append may name: a `0x0B` row of its own producer, outbox partition 0's head or an event in it. NsPolicy stripe 0
+    /// is pinned exactly by [`Self::own_key`].
+    fn meter_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
+        if self.purpose != ScopePurpose::LbAdapter {
+            return Ok(());
+        }
+        let tail = key
+            .get(self.header.len().saturating_add(1)..)
+            .unwrap_or_default();
+        let ok = match family {
+            // SEAM-03 INV-MD-61: only the scope's own producer's idempotency records, never another producer's
+            FAMILY_IDEMPOTENCY => self
+                .profile_idem
+                .as_ref()
+                .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice())),
+            // SEAM-03 INV-MD-30: partition 0 only: its head, its events
+            FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
+            FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
+            FAMILY_POLICY_STRIPE => true,
+            _ => false,
+        };
+        if ok { Ok(()) } else { Err(violation()) }
+    }
+
     /// Under a grant purpose: `key` is a key of this scope's own namespace and names a record of family `family` (the
     /// logical family under an ObjectGroup `0xE7` key, so an object's `0x11` version qualifies) (INV-MD-02). A forged
     /// key of another namespace or family is refused before the store sees it.
@@ -711,8 +897,14 @@ impl ScopeGate {
                 Err(violation())
             };
         }
-        if self.purpose == ScopePurpose::ClusterSessionRead {
-            return if exact_session_key(family, key) {
+        // SEAM-03 INV-MD-02: (S4.21 cluster logout) the revoke's 0x29 and 0x28 keys are exact, as the verifier's, and
+        // only under the system administrative scope its product constructor builds
+        if matches!(
+            self.purpose,
+            ScopePurpose::ClusterSessionRead | ScopePurpose::ClusterSessionRevoke
+        ) {
+            let scoped = self.purpose != ScopePurpose::ClusterSessionRevoke || self.system_admin;
+            return if scoped && exact_session_key(family, key) {
                 Ok(())
             } else {
                 Err(violation())
@@ -730,14 +922,35 @@ impl ScopeGate {
         }
         // SEAM-03 INV-MD-02: (S4.21, nv-stx5's items 3 and 5) the stripe and the subject's 0x04 are exact keys; any
         // other stripe, principal or home is refused
-        if self.purpose == ScopePurpose::NamespaceAuthzRead
-            && matches!(family, FAMILY_POLICY_STRIPE | FAMILY_PRINCIPAL)
+        if (self.purpose == ScopePurpose::NamespaceAuthzRead
+            && matches!(family, FAMILY_POLICY_STRIPE | FAMILY_PRINCIPAL))
+            || (self.purpose == ScopePurpose::LbAdapter && family == FAMILY_POLICY_STRIPE)
         {
             let exact = self
                 .authz_exact
                 .iter()
                 .any(|(f, k)| *f == family && k.as_slice() == key);
             return if exact { Ok(()) } else { Err(violation()) };
+        }
+        // SEAM-03 INV-MD-02: (S5.8 slice 1, item 4 (b), (c)) a System 0x06 row by its exact key, or the subject's
+        // system-home 0x04 (that one key); a tenant's 0x06, another principal or home is refused
+        if self.purpose == ScopePurpose::RoleBindingRead {
+            let exact = match family {
+                FAMILY_ROLE_BINDING => exact_system_binding_key(key),
+                _ => self
+                    .authz_exact
+                    .iter()
+                    .any(|(f, k)| *f == family && k.as_slice() == key),
+            };
+            return if exact { Ok(()) } else { Err(violation()) };
+        }
+        // SEAM-03 INV-MD-02: (S5.8 slice 1, item 3 (b)) one group's exact infrastructure 0x0B key
+        if self.purpose == ScopePurpose::IngressGroups {
+            return if exact_ingress_group_key(key) {
+                Ok(())
+            } else {
+                Err(violation())
+            };
         }
         // SEAM-03 INV-MD-02: a grant scope reaches only its own namespace, and only the family it names
         let named = read_header(key).is_ok_and(|(h, _)| h.record_family == family);
@@ -791,6 +1004,7 @@ impl ScopeGate {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Get)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
+        self.meter_key(R::FAMILY, key)?;
         if self.purpose == ScopePurpose::FeedDelivery
             && R::FAMILY == FAMILY_OUTBOX_CONSUMER
             && !self.own_cursor(key)
@@ -803,6 +1017,13 @@ impl ScopeGate {
     /// After a point read of `R` at `key` answered `got`: a `FeedDelivery` gate remembers each own cursor row's value,
     /// the base its compare-and-set must move forward from.
     pub fn read<R: Record>(&mut self, key: &[u8], got: Option<&Versioned<R>>) {
+        // (S4.21 cluster logout) a ClusterSessionRevoke gate remembers each 0x28 row it point-read: the revoke's base
+        if self.purpose == ScopePurpose::ClusterSessionRevoke && R::FAMILY == FAMILY_SESSION {
+            let seen = got.and_then(|v| session_of(&v.record).map(|s| (s, v.revision)));
+            self.sessions.retain(|(k, _)| k.as_slice() != key);
+            self.sessions.push((key.to_vec(), seen));
+            return;
+        }
         // (S4.7 slice 5) a RoleBindingAdmin gate remembers each 0x43 row it point-read: a revoke's base
         if self.purpose == ScopePurpose::RoleBindingAdmin
             && R::FAMILY == FAMILY_NAMESPACE_ROLE_BINDING
@@ -891,12 +1112,34 @@ impl ScopeGate {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
+        self.meter_key(R::FAMILY, key)?;
+        // SEAM-03 INV-MD-61: (S4.20 slice 1) the meter append inserts its events and its idempotency record, never
+        // overwrites; the partition head moves only by compare-and-set at the revision read (INV-MD-31)
+        if self.purpose == ScopePurpose::LbAdapter {
+            let ok = if R::FAMILY == FAMILY_OUTBOX_PARTITION_HEAD {
+                expected.is_some()
+            } else {
+                expected == Some(None)
+            };
+            if !ok {
+                return Err(violation());
+            }
+        }
         // SEAM-03 INV-MD-02: (KMS 2e, nv-stx5 condition 5) a profile version, an idempotency record and an outbox event
         // are inserted, never overwritten; the partition head moves only by compare-and-set at the revision read
         // (INV-MD-31), never by a plain put
         // SEAM-03 INV-MD-02: (S1.18 issuer, nv-stx5's ruling Q3 (a) and (d)) a session and its index are inserted, never
         // overwritten: an existing 0x29 (another session under the same hash) or 0x28 refuses the commit
         if self.purpose == ScopePurpose::ClusterSessionIssue && expected != Some(None) {
+            return Err(violation());
+        }
+        // SEAM-03 INV-MD-16: (S4.21 cluster logout, nv-stx5's conditions 1 and 2 and nv-stx7's condition 2 of 16
+        // November 2026) a session is revoked only by a compare-and-set of exactly Active -> Revoked (Logout) from the
+        // row this transaction read, every other field (field 24 `commit_id`, the issue's identity, included) unchanged:
+        // an insert, a plain put, another state, another reason or any other change is refused
+        if self.purpose == ScopePurpose::ClusterSessionRevoke
+            && !self.revokes_session(key, v, expected)
+        {
             return Err(violation());
         }
         // SEAM-03 INV-MD-12: (P9 9b-3, nv-stx5's ruling) the bootstrap scope inserts T1's tenant rows, never overwrites
@@ -1013,6 +1256,27 @@ impl ScopeGate {
             && new == want
     }
 
+    /// Under `ClusterSessionRevoke`: whether writing `v` at `key` with compare-and-set `expected` is exactly a logout of
+    /// the `0x28` row this transaction read there: that row Active (reason 0) at revision `r`, `expected`
+    /// `Some(Some(r))`, and `v` the same row with state Revoked and reason Logout (1), nothing else changed.
+    fn revokes_session<R: Record>(&self, key: &[u8], v: &R, expected: Option<Option<u64>>) -> bool {
+        let Some((_, Some((old, revision)))) =
+            self.sessions.iter().find(|(k, _)| k.as_slice() == key)
+        else {
+            return false;
+        };
+        let Some(new) = session_of(v) else {
+            return false;
+        };
+        let mut want = old.clone();
+        want.state = STATE_REVOKED;
+        want.revoke_reason = REVOKE_LOGOUT;
+        old.state == STATE_ACTIVE
+            && old.revoke_reason == 0
+            && expected == Some(Some(*revision))
+            && new == want
+    }
+
     /// Before a delete of `R` at `key`.
     ///
     /// # Errors
@@ -1054,13 +1318,20 @@ impl ScopeGate {
             // bootstrap latch's: a standalone 0x16 needs a namespace header the administrative system scope lacks
             | ScopePurpose::ClusterAccountLookup
             | ScopePurpose::ClusterSessionIssue
+            // (S4.21 cluster logout) self-marked as the issue is
+            | ScopePurpose::ClusterSessionRevoke
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::BackupPolicyAdmin
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::NamespaceAuthzRead
             // (S1.18 (C)) both audit scopes are self-marked: an Administrative scope has no marker row
             | ScopePurpose::AdminAudit
-            | ScopePurpose::AdminAuditSeal => Err(violation()),
+            | ScopePurpose::AdminAuditSeal
+            // (S4.20 slice 1) the meter append is self-marked: its idempotency record names the scope's CommitId
+            | ScopePurpose::LbAdapter
+            // (S5.8 slice 1) both read scopes write nothing
+            | ScopePurpose::RoleBindingRead
+            | ScopePurpose::IngressGroups => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {
@@ -1081,6 +1352,35 @@ pub fn refuse_grant_scope(scope: &MetadataScope) -> Result<(), MdError> {
         return Err(violation());
     }
     Ok(())
+}
+
+/// Under `IngressGroups` (S5.8 slice 1): `key` is exactly one IngressGroup `0x0B` row, `<infrastructure> 0B ‖
+/// group_id`, with nothing after the tuple, so no key names a range or prefix.
+// SEAM-03 INV-MD-02: (nv-stx5's ruling of 15 November 2026, item 3) exact gets only
+fn exact_ingress_group_key(key: &[u8]) -> bool {
+    let Ok((h, mut r)) = read_header(key) else {
+        return false;
+    };
+    h.domain == DomainClass::Infrastructure
+        && h.family == FAMILY_INGRESS_GROUP
+        && h.record_family == FAMILY_INGRESS_GROUP
+        && r.id().is_ok()
+        && r.finish().is_ok()
+}
+
+/// Under `RoleBindingRead` (S5.8 slice 1): `key` is exactly one System administrative RoleBinding `0x06` row, `01 20
+/// 00 06 ‖ binding_id`, with nothing after the tuple; a tenant's `0x06` key is not one.
+// SEAM-03 INV-MD-02: (nv-stx5's ruling of 15 November 2026, item 4 (b)) the System scope's rows only
+fn exact_system_binding_key(key: &[u8]) -> bool {
+    let Ok((h, mut r)) = read_header(key) else {
+        return false;
+    };
+    h.domain == DomainClass::Administrative
+        && h.admin_scope == Some(AdminScope::System)
+        && h.family == FAMILY_ROLE_BINDING
+        && h.record_family == FAMILY_ROLE_BINDING
+        && r.id().is_ok()
+        && r.finish().is_ok()
 }
 
 /// Under `ClusterSessionRead`: `key` is exactly one row of `family` (module doc). A `0x29` key is the system scope's
@@ -1174,6 +1474,20 @@ fn cursor_of<R: Record>(v: &R) -> Option<OutboxConsumer> {
     let mut body = Vec::new();
     v.encode_body(&mut body).ok()?;
     <OutboxConsumer as Record>::decode_body(&body, <OutboxConsumer as Record>::SCHEMA_VERSION).ok()
+}
+
+/// The body of a `0x28` record, through its own codec (`None` for any other record or a body that fails it).
+fn session_of<R: Record>(v: &R) -> Option<ClusterSessionRecord> {
+    if R::FAMILY != FAMILY_SESSION {
+        return None;
+    }
+    let mut body = Vec::new();
+    v.encode_body(&mut body).ok()?;
+    <ClusterSessionRecord as Record>::decode_body(
+        &body,
+        <ClusterSessionRecord as Record>::SCHEMA_VERSION,
+    )
+    .ok()
 }
 
 /// The body of a `0x43` record, through its own codec (`None` for any other record or a body that fails it).

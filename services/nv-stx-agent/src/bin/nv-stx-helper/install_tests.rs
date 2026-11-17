@@ -747,9 +747,11 @@ fn ct_dep_40_an_existing_differing_release_is_never_overwritten() {
 #[test]
 fn ct_dep_40_core_and_other_kinds_are_refused() {
     let fs = files("nv-stx-agent");
+    // data-service left this list for PRESERVE with storage admission PR2 (InstallRelease takes it, inertly);
+    // management-service, still refused, takes its place
     for (kind, class) in [
         ("core", "core"),
-        ("data-service", "data-service"),
+        ("management-service", "management-service"),
         ("profile", "profile"),
     ] {
         let b = bed();
@@ -764,10 +766,11 @@ fn ct_dep_40_core_and_other_kinds_are_refused() {
         );
         no_release(&b, &d);
     }
-    // PRESERVE: provider and plugin install
+    // PRESERVE: provider, plugin and (storage admission PR2) data-service install
     for (kind, class) in [
         ("provider", "product-service-provider"),
         ("plugin", "processing-worker"),
+        ("data-service", "data-service"),
     ] {
         let b = bed();
         let m = manifest(kind, class, "nv-stx-agent", &fs);
@@ -1107,6 +1110,40 @@ fn ct_dep_40_a_plugin_release_is_never_activated_as_a_provider() {
     executed(&b, &op(1), run(&b, &op(1), &install(&d)));
     executed(&b, &op(2), run(&b, &op(2), &activate("cp-023", &d, 0)));
     assert_eq!(reader(&b, CP023), Ok(d));
+}
+
+/// S2.7 3e B1: a plugin installation is `InstallRelease` alone. ALLOW: the plugin's release is left at
+/// `releases/<hex>/` with the manifest's bytes and modes, without reading the `0x8032` records ([`Epoch`] panics if
+/// it does) or running systemctl ([`NoSystemctl`]). DENY: no installation directory or active link is created, and
+/// nothing is admitted by the independent reader.
+#[test]
+fn ct_dep_40_a_plugin_install_leaves_its_release_and_nothing_else() {
+    let b = bed();
+    let fs = files("nv-stx-worker-fixture");
+    let m = manifest("plugin", "processing-worker", "nv-stx-worker-fixture", &fs);
+    let d = stage_as(&b, &m, &fs);
+    executed(&b, &op(1), run(&b, &op(1), &install(&d)));
+    let exe = release(&b, &d).join("bin/nv-stx-worker-fixture");
+    let md = std::fs::symlink_metadata(&exe).unwrap();
+    assert!(
+        md.file_type().is_file(),
+        "the entrypoint is not a regular file"
+    );
+    assert_eq!(md.mode() & 0o7777, 0o555);
+    assert_eq!(std::fs::read(&exe).unwrap(), EXE);
+    assert!(!tmp(&b, &d).exists());
+    // DENY: a plugin is never an installation's active release
+    assert_eq!(
+        std::fs::read_dir(b.state.join("installations"))
+            .unwrap()
+            .count(),
+        0,
+        "an installation directory was created"
+    );
+    assert!(reader(&b, ("cp-023", "nv-stx-worker-fixture")).is_err());
+    // the rerun is idempotent: the release stays as it is
+    executed(&b, &op(2), run(&b, &op(2), &install(&d)));
+    assert_eq!(std::fs::read(&exe).unwrap(), EXE);
 }
 
 #[test]

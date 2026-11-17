@@ -95,8 +95,17 @@ pub mod node_window;
 // MemberLease infrastructure 0x21: one storage node's writer lease and membership heartbeat (S6.23 slice C1; pilot
 // schema 0x033A; CP-019 bed-only access).
 pub mod member_lease;
+// Infrastructure AuditEvent 0x12 and AuditHead 0x13, the infrastructure T2 audit stream (S6.23 M6b-1; the
+// Administrative bodies 0x1202/0x1203 reused; CP-019 bed-only access).
+pub mod infra_audit;
+// ClusterMembership infrastructure 0x22: the cluster's one authoritative member set and the own-entry write rule (S6.23
+// membership slice M2/M8; pilot schema 0x033B; CP-019 bed-only access).
+pub mod cluster_membership;
 // P9 9b-1: the administrative system-scope first-tenant bootstrap latch, ClusterBootstrap 0x2B (pilot schema 0x0324).
 pub mod cluster_bootstrap;
 // S4.7 S1 (WP-D3-07): SEAM-14 §3.9 role bindings, administrative RoleBinding 0x06 and NamespaceRoleBinding 0x43
 // (schemas 0x0E02/0x0E01, the SEAM-03 owner's ruling of 14 November 2026).
 pub mod role_binding;
+// S5.8 slice 1: the infrastructure IngressGroup 0x0B body, SEAM-12 §3.9 `IngressGroupNet` schema 1 plus SEAM-11's
+// revision (schema 0x0340, the SEAM-03 owner nv-stx5's ruling of 15 November 2026), read only under IngressGroups.
+pub mod ingress_group;

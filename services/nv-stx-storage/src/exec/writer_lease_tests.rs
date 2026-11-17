@@ -68,12 +68,13 @@ impl Row {
         &self,
         decide: impl FnOnce(Option<(&MemberLease, u64)>) -> LeaseStep,
     ) -> Result<LeaseCas, NvStxError> {
+        // counted under the row's lock, so a test that saw the count reads the row after this call's write
+        let mut row = self.row.lock().unwrap();
         *self.calls.lock().unwrap() += 1;
         let next = std::mem::replace(&mut *self.next.lock().unwrap(), Next::Apply);
         if next == Next::Fail {
             return Err(NvStxError::builder(nv_stx_errors::md::MD_QUORUM_UNAVAILABLE).build());
         }
-        let mut row = self.row.lock().unwrap();
         let answer = match decide(row.as_ref().map(|(r, rev)| (r, *rev))) {
             LeaseStep::Write {
                 row: new,
@@ -309,16 +310,31 @@ fn c1_the_renewal_thread_renews_each_interval_and_stops_when_lost() {
     let l = Arc::new(lease(&clock, true, A));
     assert_eq!(l.renew_interval(), Duration::from_millis(5_000));
     let calls = || *row.calls.lock().unwrap();
-    super::writer_lease::spawn_renewals(Arc::clone(&l), Arc::clone(&row) as Arc<dyn LeasePort>)
-        .unwrap();
+    super::writer_lease::spawn_renewals(
+        Arc::clone(&l),
+        Arc::clone(&row) as Arc<dyn LeasePort>,
+        None,
+    )
+    .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    // ALLOW: it acquires, then renews at its interval (each sleep moves the fake clock 5 s)
-    while calls() < 3 {
-        assert!(std::time::Instant::now() < deadline, "no renewals");
+    // ALLOW: it acquires, then renews at its interval (each sleep moves the fake clock 5 s). Wait on the row itself:
+    // the port counts a call before it writes the row, so `calls()` can run one write ahead of `renew_seq`
+    // (aarch64 main, 16 Nov 2026: "renewed 1 times" after 3 calls)
+    let renew_seq = || {
+        row.row
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |(r, _)| r.renew_seq)
+    };
+    while renew_seq() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "renewed {} times in 10 s",
+            renew_seq()
+        );
         std::thread::yield_now();
     }
-    let renew_seq = row.row.lock().unwrap().as_ref().unwrap().0.renew_seq;
-    assert!(renew_seq >= 2, "renewed {renew_seq} times");
     // another process takes the row over: the thread's next renewal conflicts, and it stops
     let b = lease(&clock, true, B);
     assert_eq!(b.renew_once(&*row), Renewal::Renewed);

@@ -66,6 +66,7 @@ fn request(operation: &str, namespace: bool, if_match: Option<u64>) -> DispatchR
         request_id: RID.to_vec(),
         operation: operation.into(),
         target_chain,
+        path_params: Vec::new(),
         if_match,
         body: PATCH.as_bytes().to_vec(),
         deadline_unix_ms: 1_800_000_002_000,
@@ -77,6 +78,7 @@ fn request(operation: &str, namespace: bool, if_match: Option<u64>) -> DispatchR
             actor_key_digest: vec![0xa7; 32],
         }),
         principal_state_generation: PSG,
+        query: Vec::new(),
         development_epoch: 0,
     }
 }

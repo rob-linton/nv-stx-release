@@ -39,7 +39,7 @@ use zeroize::Zeroizing;
 
 use crate::envelope::WrappedDek;
 use crate::frame::{DEFAULT_MAX_BODY, Flags, FrameError, FrameType, HARD_MAX_BODY};
-use crate::keyref::{KeyDomain, KeyRef};
+use crate::keyref::{KeyDomain, KeyRef, KeyVersion};
 use crate::lease_types::{
     AuthorityStamp as DmAuthorityStamp, KEY_TRANSPORT_REPORT_SCHEMA_VERSION, KeySelector,
     KeyTransportReport,
@@ -163,11 +163,14 @@ impl Method {
     }
 
     /// Whether this codec carries the method's request and response bodies (WP-D3-14 slice 1: `AcquireLease`;
-    /// WP-M0-20 task 4c slice 2a: `IssueDekBatch` and `UnwrapDeks`).
+    /// WP-M0-20 task 4c slice 2a: `IssueDekBatch` and `UnwrapDeks`; S4.3: `RewrapEnvelopes`).
     pub const fn is_carried(self) -> bool {
         matches!(
             self,
-            Method::AcquireLease | Method::IssueDekBatch | Method::UnwrapDeks
+            Method::AcquireLease
+                | Method::IssueDekBatch
+                | Method::UnwrapDeks
+                | Method::RewrapEnvelopes
         )
     }
 }
@@ -405,8 +408,9 @@ fn mode_fits(purpose: KeyPurpose, mode: ReleaseMode) -> bool {
     (purpose == KeyPurpose::KeyRecordVerify) == (mode == ReleaseMode::PublicOnly)
 }
 
-/// The working-key length a purpose leases (SEAM-15 §3.4 Size column, §3.24), or `None` for public-only.
-const fn working_key_len(purpose: KeyPurpose) -> Option<usize> {
+/// The working-key length a purpose leases (SEAM-15 §3.4 Size column, §3.24), or `None` for public-only. The KMS
+/// unwraps a mode-1 working key into a slot of exactly this length, and the client lands it in one.
+pub const fn working_key_len(purpose: KeyPurpose) -> Option<usize> {
     match purpose {
         KeyPurpose::ManifestAuth => Some(48),
         KeyPurpose::ObjectRecord
@@ -890,7 +894,7 @@ pub struct Request {
     #[prost(message, optional, tag = "5")]
     pub scope: Option<SessionScope>,
     /// The method's body, field 16 + method code.
-    #[prost(oneof = "request::Body", tags = "32, 48, 49")]
+    #[prost(oneof = "request::Body", tags = "32, 48, 49, 50")]
     pub body: Option<request::Body>,
 }
 
@@ -908,6 +912,9 @@ pub mod request {
         /// `UnwrapDeks` (0x0021).
         #[prost(message, tag = "49")]
         UnwrapDeks(super::UnwrapDeks),
+        /// `RewrapEnvelopes` (0x0022).
+        #[prost(message, tag = "50")]
+        RewrapEnvelopes(super::RewrapEnvelopes),
     }
 }
 
@@ -941,6 +948,10 @@ impl Body for Request {
                 b.check()?;
                 b.domain()?
             }
+            (Method::RewrapEnvelopes, Some(request::Body::RewrapEnvelopes(b))) => {
+                b.check()?;
+                b.domain()?
+            }
             _ => return Err(field("body")),
         };
         ensure(scope.as_ref() == Some(domain.scope()), "scope")
@@ -958,7 +969,7 @@ pub struct Response {
     #[prost(message, optional, tag = "2")]
     pub error: Option<errors::ErrorStatus>,
     /// The method's answer, field 16 + method code.
-    #[prost(oneof = "response::Body", tags = "32, 48, 49")]
+    #[prost(oneof = "response::Body", tags = "32, 48, 49, 50")]
     pub body: Option<response::Body>,
 }
 
@@ -977,6 +988,9 @@ pub mod response {
         /// The answer to `UnwrapDeks` (0x0021): one outcome per item, in request order.
         #[prost(message, tag = "49")]
         UnwrappedDeks(super::UnwrapDeksResult),
+        /// The answer to `RewrapEnvelopes` (0x0022): one outcome per item, in request order; never key material.
+        #[prost(message, tag = "50")]
+        RewrappedEnvelopes(super::RewrapEnvelopesResult),
     }
 }
 
@@ -1013,15 +1027,23 @@ impl Response {
         }
     }
 
+    /// The outcomes of a `RewrapEnvelopes` answer.
+    pub fn rewrapped_envelopes(&self) -> Option<&RewrapEnvelopesResult> {
+        match &self.body {
+            Some(response::Body::RewrappedEnvelopes(r)) => Some(r),
+            _ => None,
+        }
+    }
+
     /// Whether the body carries key material (and so travels as a `SECRET_BODY` frame): a grant's material, or at
-    /// least one unwrapped DEK.
+    /// least one unwrapped DEK. A rewrap answer never does: it carries wrapped DEKs only.
     pub fn carries_material(&self) -> bool {
         match &self.body {
             Some(response::Body::LeaseGrant(g) | response::Body::DekBatchGrant(g)) => {
                 g.material.is_some()
             }
             Some(response::Body::UnwrappedDeks(r)) => r.items.iter().any(UnwrappedDek::is_dek),
-            None => false,
+            Some(response::Body::RewrappedEnvelopes(_)) | None => false,
         }
     }
 }
@@ -1052,6 +1074,10 @@ impl Body for Response {
                 g.check_dek_batch()
             }
             Some(response::Body::UnwrappedDeks(r)) => {
+                ensure(ok, "body")?;
+                r.check()
+            }
+            Some(response::Body::RewrappedEnvelopes(r)) => {
                 ensure(ok, "body")?;
                 r.check()
             }
@@ -1406,6 +1432,88 @@ impl Body for UnwrapDeks {
     }
 }
 
+/// `RewrapEnvelopes` (method 0x0022, SEAM-15 §3.13 `{domain, to_version, items[≤64]{key_context, wrapped_dek_value}}`;
+/// SEAM-22 §3.10 "Same-profile rewrap"). Safe to repeat. As for `UnwrapDeks`, the KMS checks each item against its own
+/// records and this codec checks only the fixed sizes, so an item's malformed envelope is that item's refusal.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RewrapEnvelopes {
+    /// `KeyDomain`, the 50-byte embedded DM-CBE form; a purpose bound to a security domain (`object-record`).
+    #[prost(bytes = "vec", tag = "1")]
+    pub domain: Vec<u8>,
+    /// The version of each item's key the DEKs move to, non-zero.
+    #[prost(uint64, tag = "2")]
+    pub to_version: u64,
+    /// 1..=64 items, in order.
+    #[prost(message, repeated, tag = "3")]
+    pub items: Vec<RewrapItem>,
+}
+
+/// One `RewrapEnvelopes` item: a record's envelope as the client read it.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RewrapItem {
+    /// The record's KEY_CONTEXT value, 40 bytes (SEAM-15 §3.7.1); a rewrap leaves it unchanged.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key_context: Vec<u8>,
+    /// The WRAPPED_DEK value to rewrap (SEAM-15 §3.7.1, §3.7.4), 1..=512 bytes.
+    #[prost(bytes = "vec", tag = "2")]
+    pub wrapped_dek_value: Vec<u8>,
+}
+
+impl RewrapEnvelopes {
+    /// The key domain.
+    ///
+    /// # Errors
+    /// `Field("domain")`.
+    pub fn domain(&self) -> Result<KeyDomain, FrameError> {
+        cbe_exact(&self.domain).map_err(|_| field("domain"))
+    }
+
+    /// The target version.
+    ///
+    /// # Errors
+    /// `Field("to_version")` for 0.
+    pub fn to_version(&self) -> Result<KeyVersion, FrameError> {
+        KeyVersion::new(self.to_version).map_err(|_| field("to_version"))
+    }
+}
+
+impl RewrapItem {
+    /// The item's typed values: KEY_CONTEXT, WRAPPED_DEK value.
+    ///
+    /// # Errors
+    /// The first field out of bounds.
+    pub fn parts(&self) -> Result<([u8; 40], &[u8]), FrameError> {
+        let kc = <[u8; 40]>::try_from(self.key_context.as_slice())
+            .map_err(|_| field("item.key_context"))?;
+        ensure(
+            !self.wrapped_dek_value.is_empty()
+                && self.wrapped_dek_value.len() <= MAX_WRAPPED_DEK_VALUE,
+            "item.wrapped_dek_value",
+        )?;
+        Ok((kc, &self.wrapped_dek_value))
+    }
+}
+
+impl Body for RewrapEnvelopes {
+    const REPEATED: &'static [u32] = &[3];
+
+    fn check(&self) -> Result<(), FrameError> {
+        // SEAM-15 INV-KEY-25: a namespace-wide purpose, a zero target version or an item count out of bounds is
+        // refused before the KMS reads any record; the KMS unwraps the source and wraps the target (WRAP | UNWRAP)
+        ensure(
+            pool_purpose(self.domain()?.purpose(), KeyOps::WRAP.union(KeyOps::UNWRAP)),
+            "domain",
+        )?;
+        self.to_version()?;
+        ensure(
+            !self.items.is_empty()
+                && u32::try_from(self.items.len()).is_ok_and(|n| n <= MAX_UNWRAP_BATCH_HARD),
+            "items",
+        )?;
+        self.items.iter().try_for_each(|i| i.parts().map(|_| ()))
+    }
+}
+
 /// `Recipient`: the recipient evidence a grant is bound to; equal to the session's mTLS identity (SEAM-15 §3.11.1).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct Recipient {
@@ -1611,6 +1719,64 @@ impl UnwrapDeksResult {
             match &item.outcome {
                 Some(unwrapped_dek::Outcome::Dek(d)) => ensure(d.len() == DEK_LEN, "item.dek")?,
                 Some(unwrapped_dek::Outcome::Status(s)) => ensure(
+                    u8::try_from(*s)
+                        .ok()
+                        .and_then(KeyStatus::from_code)
+                        .is_some_and(|st| st != KeyStatus::Ok),
+                    "item.status",
+                )?,
+                None => return Err(field("item.outcome")),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The answer to `RewrapEnvelopes` (SEAM-15 §3.13 `{items[{wrapped_dek_value or status}]}`): one outcome per item, in
+/// request order. It carries wrapped DEKs only (not secret), so it never travels as a `SECRET_BODY` frame.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RewrapEnvelopesResult {
+    /// 1..=64 outcomes.
+    #[prost(message, repeated, tag = "1")]
+    pub items: Vec<RewrappedEnvelope>,
+}
+
+/// One `RewrapEnvelopes` outcome: the new WRAPPED_DEK value, or the item's refusal status.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RewrappedEnvelope {
+    /// The outcome.
+    #[prost(oneof = "rewrapped_envelope::Outcome", tags = "1, 2")]
+    pub outcome: Option<rewrapped_envelope::Outcome>,
+}
+
+/// `RewrappedEnvelope.outcome`.
+pub mod rewrapped_envelope {
+    /// The new WRAPPED_DEK value or the item's `KeyStatus` (never OK).
+    #[derive(Clone, PartialEq, Eq, ::prost::Oneof)]
+    pub enum Outcome {
+        /// The new WRAPPED_DEK value (SEAM-15 §3.7.1, §3.7.4), 1..=512 bytes; the record's KEY_CONTEXT is unchanged.
+        #[prost(bytes = "vec", tag = "1")]
+        WrappedDekValue(Vec<u8>),
+        /// The item's refusal (`KeyStatus` code, not OK).
+        #[prost(uint32, tag = "2")]
+        Status(u32),
+    }
+}
+
+impl RewrapEnvelopesResult {
+    fn check(&self) -> Result<(), FrameError> {
+        ensure(
+            !self.items.is_empty()
+                && u32::try_from(self.items.len()).is_ok_and(|n| n <= MAX_UNWRAP_BATCH_HARD),
+            "items",
+        )?;
+        for item in &self.items {
+            match &item.outcome {
+                Some(rewrapped_envelope::Outcome::WrappedDekValue(w)) => ensure(
+                    !w.is_empty() && w.len() <= MAX_WRAPPED_DEK_VALUE,
+                    "item.wrapped_dek_value",
+                )?,
+                Some(rewrapped_envelope::Outcome::Status(s)) => ensure(
                     u8::try_from(*s)
                         .ok()
                         .and_then(KeyStatus::from_code)

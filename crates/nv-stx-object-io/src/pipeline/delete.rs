@@ -52,6 +52,7 @@ use super::publication::{PUBLISH_CONFLICT_RETRIES, RECORD_FORMAT_VERSION, fenced
 use super::removed_event;
 use super::versioning::{DeleteDisposition, PublicVersion, VersionPolicy, delete_disposition};
 use super::withdrawn_audit;
+pub use super::withdrawn_audit::WithdrawActor;
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.delete";
 
@@ -951,6 +952,7 @@ async fn withdraw_given_up<T: GuardedTxn>(
         key: req.key,
         now_ns: req.now_ns,
         txn_commit: req.commit_id,
+        actor: WithdrawActor::Delete,
         withdrawn_by: Some(req.commit_id),
     };
     for p in still_absent(
@@ -1103,6 +1105,30 @@ pub async fn withdraw_given_up_only<Md: MetadataAuthority>(
     md: &Md,
     req: &WithdrawRequest<'_>,
 ) -> Result<Withdrawn, NvStxError> {
+    withdraw_as(md, req, WithdrawActor::Delete).await
+}
+
+/// S6.23 M6b-2 (option R-a): [`withdraw_given_up_only`] by a returning released node's start, which withdraws its own
+/// pending acks: the same transactions, written the same way (CP-019 admits exactly such a write set through the
+/// membership fence), with each `io.object.withdrawn` record naming the node's system principal `service` and the MGT
+/// `action` (112 `membership.reconcile`) instead of the DELETE's, no request ID and no `withdrawn_by`.
+///
+/// # Errors
+/// As [`withdraw_given_up_only`].
+pub async fn withdraw_reconciled<Md: MetadataAuthority>(
+    md: &Md,
+    req: &WithdrawRequest<'_>,
+    service: &'static str,
+    action: u32,
+) -> Result<Withdrawn, NvStxError> {
+    withdraw_as(md, req, WithdrawActor::Reconcile { service, action }).await
+}
+
+async fn withdraw_as<Md: MetadataAuthority>(
+    md: &Md,
+    req: &WithdrawRequest<'_>,
+    actor: WithdrawActor,
+) -> Result<Withdrawn, NvStxError> {
     // SEAM-05 INV-IO-14: the withdrawal never leaves the context's bucket, so never its namespace
     match req.ctx.bucket() {
         Some(b) if b.bucket == req.bucket => {}
@@ -1118,7 +1144,7 @@ pub async fn withdraw_given_up_only<Md: MetadataAuthority>(
         .chunks(WITHDRAW_BATCH)
         .zip(req.withdraw_ids.chunks(WITHDRAW_BATCH))
     {
-        withdrawn.extend(withdraw_batch(md, &scope, req, batch, ids).await?);
+        withdrawn.extend(withdraw_batch(md, &scope, req, batch, ids, actor).await?);
     }
     Ok(Withdrawn { withdrawn })
 }
@@ -1130,6 +1156,7 @@ async fn withdraw_batch<Md: MetadataAuthority>(
     req: &WithdrawRequest<'_>,
     batch: &[(CommitId, InternalGenerationId)],
     ids: &[WithdrawalIds],
+    actor: WithdrawActor,
 ) -> Result<Vec<CommitId>, NvStxError> {
     let mut retries = 0u32;
     loop {
@@ -1173,6 +1200,7 @@ async fn withdraw_batch<Md: MetadataAuthority>(
             key: req.key,
             now_ns: req.now_ns,
             txn_commit: first.commit,
+            actor,
             withdrawn_by: None,
         };
         let mut withdrawn = vec![first.commit];
@@ -1284,4 +1312,4 @@ async fn begin<'m, Md: MetadataAuthority>(
 
 #[cfg(test)]
 #[path = "delete_tests.rs"]
-mod tests;
+pub(crate) mod tests;

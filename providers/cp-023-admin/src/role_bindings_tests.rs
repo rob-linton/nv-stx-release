@@ -46,6 +46,7 @@ fn request(operation: &str, body: &str) -> DispatchRequest {
                 id: NS.to_vec(),
             },
         ],
+        path_params: Vec::new(),
         body: body.as_bytes().to_vec(),
         deadline_unix_ms: 1_800_000_002_000,
         authority: Some(cluster()),
@@ -65,6 +66,7 @@ fn request(operation: &str, body: &str) -> DispatchRequest {
         if_match: None,
         development_epoch: 0,
         principal_state_generation: 7,
+        query: Vec::new(),
     }
 }
 

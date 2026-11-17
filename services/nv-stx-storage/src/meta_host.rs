@@ -25,25 +25,21 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nv_stx_auth::s3cred::Clock;
 use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_cp_019_tikv_metadata::bed_source::{
     BedConfigSource, BedHostClock, DevTrustDomain, SharedBedSource,
 };
 use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaLink, MetaTls};
 use nv_stx_cp_019_tikv_metadata::gc_safepoint::{BrokerLease, GcConfig};
-use nv_stx_cp_019_tikv_metadata::lb_adapter::{
-    AdapterPorts, EndpointDirectory, GuardStandIns, HolderDirectory, PolicyStateStore,
-    ServiceAssignments,
-};
+use nv_stx_cp_019_tikv_metadata::lb_adapter::{AdapterPorts, LbAdapter, MeterPorts};
 use nv_stx_cp_019_tikv_metadata::read_lease::ReadLeases;
-use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
 use nv_stx_identity::cert::{self, CertificateDer, UnixTime};
 use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
 
 use crate::acceptor::{Identity, MetaAnchors, ServiceAnchors, read_identity_file};
 use crate::config::{BED_SOURCE_KEY, StorageConfig};
 use crate::meta_serve::{MetaHost, SharedAuthority};
+use crate::meter_log::StorageMeterLog;
 
 /// The longest the start waits for CP-019's PD connection.
 pub(crate) const PD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -67,75 +63,6 @@ impl core::fmt::Display for HostRefused {
             HostRefused::Config(s) | HostRefused::Internal(s) => f.write_str(s),
         }
     }
-}
-
-impl<E, S, P, G, O, K, R, H> crate::broker::BrokerServe for MetaHost<E, S, P, G, O, K, R, H>
-where
-    E: EndpointDirectory + Send + Sync + 'static,
-    S: ServiceAssignments + Send + Sync + 'static,
-    P: PolicyStateStore + Send + Sync + 'static,
-    G: GuardStandIns + Send + Sync + 'static,
-    O: Send + Sync + 'static,
-    K: Clock + Send + Sync + 'static,
-    R: TokenRootRing + Send + Sync + 'static,
-    H: HolderDirectory + Send + Sync + 'static,
-{
-    /// S4.2 c: one broker call on the process runtime from the connection's own thread (never a runtime worker),
-    /// bounded by [`crate::broker::CALL_BOUND`] (a version count by [`crate::broker::COUNT_CALL_BOUND`]).
-    fn serve_broker(&self, role: nv_stx_types::topology::ServiceRole, body: &[u8]) -> Vec<u8> {
-        let bound = crate::broker::bound_for(body);
-        // S6.25 (q77): a search reads published heads, so it waits for every publication answered before it, as LIST
-        // and ResolveRead do (BENCH CEILING ONLY; this thread is the connection's own, never a runtime worker)
-        #[cfg(feature = "bed-config-source")]
-        if let Err(code) = search_barrier(
-            self.bench.get().map(|b| &**b),
-            self.replayed.get().map(|r| &**r),
-        ) {
-            return crate::broker::refusal(code);
-        }
-        let served = self.rt.block_on(async {
-            tokio::time::timeout(bound, self.adapter.serve_broker(role, body)).await
-        });
-        served.unwrap_or_else(|_| {
-            tracing::warn!(bound_ms = ?bound.as_millis(), "broker call ran out of its bound");
-            crate::broker::deadline_refusal()
-        })
-    }
-}
-
-/// The longest a broker search waits for earlier answered publications: half its [`crate::broker::CALL_BOUND`], so
-/// the search itself keeps the other half.
-#[cfg(feature = "bed-config-source")]
-const SEARCH_BARRIER: Duration = Duration::from_millis(500);
-
-/// S6.25 (q77): the gate of one broker search (`POST /v1/search`). Before the start's crash replay finished it is
-/// refused with the retryable `MD_AUTHORITY_UNAVAILABLE` (the replay may still publish answered PUTs the search would
-/// miss); then it waits for every background publication answered before it arrived, of any bucket (the request names
-/// its bucket by name, which only CP-019 resolves), at most [`SEARCH_BARRIER`] (E4: never for PUTs answered after it),
-/// and is refused the same way when that runs out. So an object a client was answered for before the search is in it.
-#[cfg(feature = "bed-config-source")]
-fn search_barrier(
-    bench: Option<&crate::exec::bench_ack::BenchAck>,
-    replayed: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<(), nv_stx_errors::ErrorCode> {
-    use nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE;
-    let replay_pending = replayed.is_some_and(|r| !r.load(std::sync::atomic::Ordering::Acquire))
-        || bench.is_some_and(crate::exec::bench_ack::BenchAck::replay_pending);
-    if replay_pending {
-        tracing::warn!(
-            "OPTION (A): a broker search before the start's crash replay finished; refused as unavailable"
-        );
-        return Err(MD_AUTHORITY_UNAVAILABLE);
-    }
-    if let Some(b) = bench
-        && !b.settled_before(b.floor_epoch(), SEARCH_BARRIER)
-    {
-        tracing::warn!(
-            "BENCH CEILING: a broker search waited out the read barrier; refused as unavailable"
-        );
-        return Err(MD_AUTHORITY_UNAVAILABLE);
-    }
-    Ok(())
 }
 
 /// What [`build`] returns: the META host, the shared authority for the GET engine, and the bed source whose pool rows
@@ -382,24 +309,31 @@ pub(crate) async fn build(
         trust_domain = domain.as_str(),
         "C2 META host built from the bed metadata source (bed build only)"
     );
-    let host = MetaHost::new(
-        AdapterPorts {
-            endpoints: shared.clone(),
-            assignments: shared.clone(),
-            store: meta.clone(),
-            guards: shared.clone(),
-            opener: shared.clone(),
-            clock: BedHostClock,
-            ring: shared.clone(),
-            holders: shared.clone(),
-            cluster,
-        },
-        tokio::runtime::Handle::current(),
-    );
+    // S4.20 slice 1 (SEAM-03 owner's ruling Q3): the bed host serves AppendMeterCheckpoint, accepting by the bed
+    // source's assignment and producer rows and appending through the one TikvAuthority; the product host
+    // (`product_meta`) wires no meter ports, so it answers method 7 ERR_FEATURE_DISABLED and never offers bit 14
+    let adapter = LbAdapter::new(AdapterPorts {
+        endpoints: shared.clone(),
+        assignments: shared.clone(),
+        store: meta.clone(),
+        guards: shared.clone(),
+        opener: shared.clone(),
+        clock: BedHostClock,
+        ring: shared.clone(),
+        holders: shared.clone(),
+        cluster,
+    })
+    .with_meter(MeterPorts {
+        log: Arc::new(StorageMeterLog::new(meta.0.clone())),
+        accept: Arc::new(shared.clone()),
+    });
+    let host = MetaHost::from_adapter(adapter, tokio::runtime::Handle::current());
     // S4.2: the broker's search decides a CP-018 namespace through the linked evaluator, for the configured release only
     // (S1.17: the product start's step is the same, `product_meta::serve`)
     #[cfg(feature = "provider-cp-018")]
     let host = host.with_configured_cp018(cfg);
+    // S6.23 M5a: the lb routes by the ClusterMembership record it reads through this host (C2 method 14)
+    host.set_membership(Arc::clone(&meta.0));
     let host = Arc::new(host);
     Ok(Some(BedMeta {
         host,

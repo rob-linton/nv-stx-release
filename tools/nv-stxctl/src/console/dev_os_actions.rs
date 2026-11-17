@@ -38,7 +38,7 @@ const ACTIONS: [&str; 2] = ["inspect", "restart"];
 /// The options of `report`; each takes a value, as `profile::parse`'s option scan assumes.
 pub(crate) const FLAGS: [&str; 3] = ["--card", "--action", "--unit"];
 
-const USAGE: &str = "console dev os-actions serves `report <ds> --card nd_… --action inspect|restart --unit <unit>` \
+pub(super) const USAGE: &str = "console dev os-actions serves `report <ds> --card nd_… --action inspect|restart --unit <unit>` \
                      and `list <ds>`";
 
 /// A `console dev os-actions` command.

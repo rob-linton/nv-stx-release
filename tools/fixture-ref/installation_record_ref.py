@@ -45,6 +45,19 @@ table and before every field rule; a value rule of keys 7 and 25 is Rule. A vers
 decodes (accept revoked-floor). Older readers refuse every version-4 body as UnknownPayloadVersion(4): readers of
 versions 1..3, 1..2 and 1 alike (the refuse-reader-v4 lines).
 
+payload_version 5 (S2.7 3e B1, a plugin package installed on a shipped node; nv-stx3's ruling, SEAM-19 co-owner,
+15 November 2026) is a plugin installation's record: version 2's map except that key 2 is the tstr "plugin" (no hosted
+instance) and key 5 is 6 installed (the release staged, never activated) or 3 failed (key 6 present exactly then);
+key 8 is refused. A version-5 body whose key 2 is not the tstr "plugin", with key 8 (any value), or whose key 5 is 4 or 5
+(a plugin's removal and revoke are versions 3 and 4) is VersionShape, checked right after the key table and before
+every field rule; keys 20..25 are UnknownKey there. State 6 exists from this change on: a plugin record in state 1
+(activating) or 2 (active), or a provider record in state 6, is PluginState in any version (a record rule, after the
+field rules that read the bytes: the state-6 and state-6-in-v2 lines are PluginState now). Versions 3 and 4 also take key
+2 "plugin": a plugin removal's key 24 is 6, 3 or 5 (installed, failed, revoked), a provider removal's stays 2, 3 or 5,
+and either outside its set is RemovalShape. Versions 1 and 2 keep refusing "plugin" as an unknown instance (Rule). Older
+readers refuse every version-5 body as UnknownPayloadVersion(5): readers of versions 1..4, 1..3, 1..2 and 1 alike (the
+refuse-reader-v5 lines).
+
 The registered names are read from the `name = "..."` rows of schemas/errors/*.v1.toml, and every code name this
 script uses as accepted (or as the unregistered refusal) is asserted present (or absent) there.
 
@@ -62,6 +75,11 @@ Lines:
   refuse-v4 <label> <class> <bytes>         refused as payload_version 4 (class: RevokedShape, UnknownKey, Rule)
   refuse-key-25 <label> <payload_version> <bytes>   a body with key 25 refused as UnknownKey under payload_version 1..3
   refuse-reader-v4 <label> <max> <bytes>    a payload_version 4 body refused as UnknownPayloadVersion(4) by a reader of
+                                            versions 1..<max> (an older core)
+  accept-v5 <label> <state-code> <bytes>    decoded as payload_version 5
+  refuse-v5 <label> <class> <bytes>         refused as payload_version 5 (class: VersionShape, PluginState, UnknownKey,
+                                            Rule)
+  refuse-reader-v5 <label> <max> <bytes>    a payload_version 5 body refused as UnknownPayloadVersion(5) by a reader of
                                             versions 1..<max> (an older core)
 <bytes> is parts joined by "+": a part is lowercase hex, or "<hh>*<n>" for n >= 64 copies of the byte hh.
 
@@ -106,7 +124,8 @@ IID = bytes(range(0x21, 0x31))
 ART = hashlib.sha256(b"cp-020-release").digest()
 MAX_GEN = (1 << 53) - 1
 
-ACTIVATING, ACTIVE, FAILED, REMOVED, REVOKED = 1, 2, 3, 4, 5
+ACTIVATING, ACTIVE, FAILED, REMOVED, REVOKED, INSTALLED = 1, 2, 3, 4, 5, 6
+PLUGIN = "plugin"  # key 2 of a plugin installation's record (payload_versions 3, 4 and 5 only)
 ENABLED, DISABLED = 1, 2  # key 8, payload_version 2 only, and there only 2 (enabled is version 1, key 8 absent)
 KEPT = 1  # key 22, payload_version 3 only: the release files are kept, their reclaim pending
 DRAIN, CANCEL = 1, 2  # key 23, payload_version 3 only
@@ -160,7 +179,13 @@ REFUSE_VALUES = [
     ("installation-id-15-bytes", "Rule", rec(ACTIVE, {1: IID[:15]})),
     ("installation-id-zero", "Rule", rec(ACTIVE, {1: bytes(16)})),  # SEAM-02 INV-DM-24
     ("state-0", "Rule", rec(0)),
-    ("state-6", "Rule", rec(6)),
+    # state 6 (installed) exists since payload_version 5, and is a plugin record's only
+    ("state-6", "PluginState", rec(INSTALLED)),
+    ("provider-cp-023-installed", "PluginState", rec(INSTALLED, {2: "cp-023"})),
+    ("state-7", "Rule", rec(7)),
+    # versions 1 and 2 keep refusing "plugin" as an unknown instance, whatever the state
+    ("instance-plugin-in-v1", "Rule", rec(INSTALLED, {2: PLUGIN})),
+    ("instance-plugin-active-in-v1", "Rule", rec(ACTIVE, {2: PLUGIN})),
     ("missing-installation-id", "Rule", rec(ACTIVE, {1: None})),
     ("missing-instance", "Rule", rec(ACTIVE, {2: None})),
     ("missing-artifact", "Rule", rec(ACTIVE, {3: None})),
@@ -186,7 +211,8 @@ REFUSE_V2 = [
     ("desired-0-in-v2", "Rule", rec(ACTIVE, {8: 0})),
     ("desired-3-in-v2", "Rule", rec(ACTIVE, {8: 3})),
     ("desired-as-text", "Rule", rec(ACTIVE, {8: "disabled"})),
-    ("state-6-in-v2", "Rule", rec(6, {8: DISABLED})),
+    ("state-6-in-v2", "PluginState", rec(INSTALLED, {8: DISABLED})),
+    ("instance-plugin-in-v2", "Rule", rec(INSTALLED, {2: PLUGIN, 8: DISABLED})),
     ("dep-code-on-active-v2", "Rule", rec(ACTIVE, {6: "DEP_HELPER_REFUSED", 8: DISABLED})),
     ("no-floor-on-revoked-v2", "Rule", rec(REVOKED, {8: DISABLED})),
     ("unknown-key-9", "UnknownKey", {**rec(ACTIVE, {8: DISABLED}), 9: 0}),
@@ -211,6 +237,10 @@ ACCEPT_V3 = [
     ("removed-cp-023-generation-max", REMOVED, removal({2: "cp-023", 4: MAX_GEN})),
     ("removed-prior-failed", REMOVED, removal({24: FAILED})),
     ("removed-prior-revoked-floor", REMOVED, removal({7: FLOOR, 24: REVOKED})),
+    # a plugin installation's removal: key 2 "plugin", key 24 one of 6, 3, 5
+    ("plugin-removed-prior-installed", REMOVED, removal({2: PLUGIN, 4: 1, 24: INSTALLED})),
+    ("plugin-removed-prior-failed", REMOVED, removal({2: PLUGIN, 4: 1, 24: FAILED})),
+    ("plugin-removed-prior-revoked-floor", REMOVED, removal({2: PLUGIN, 4: 1, 7: FLOOR, 24: REVOKED})),
 ]
 
 REFUSE_V3 = [
@@ -256,6 +286,14 @@ REFUSE_V3 = [
     ("prior-revoked-no-floor", "RemovalShape", removal({24: REVOKED})),
     ("prior-removed-generation-0", "RemovalShape", removal({4: 0, 24: REMOVED})),
     ("floor-0-with-prior-active", "RemovalShape", removal({7: 0})),
+    # key 24's set follows key 2: a provider is never removed from installed, a plugin never from active or activating
+    ("provider-cp-023-prior-installed", "RemovalShape", removal({2: "cp-023", 24: INSTALLED})),
+    ("plugin-prior-active", "RemovalShape", removal({2: PLUGIN, 4: 1})),
+    ("plugin-prior-activating", "RemovalShape", removal({2: PLUGIN, 4: 1, 24: ACTIVATING})),
+    ("plugin-prior-removed", "RemovalShape", removal({2: PLUGIN, 4: 1, 24: REMOVED})),
+    ("plugin-prior-installed-floor", "RemovalShape", removal({2: PLUGIN, 4: 1, 7: FLOOR, 24: INSTALLED})),
+    # key 2 "plugin" as a bstr is no plugin: the provider set applies, then key 2's own rule
+    ("plugin-instance-as-bstr-in-v3", "Rule", removal({2: PLUGIN.encode()})),
     # value rules of keys 20 and 21 and the other keys' rules
     ("removed-by-15-bytes", "Rule", removal({20: BY[:15]})),
     ("removed-by-zero", "Rule", removal({20: bytes(16)})),
@@ -321,6 +359,8 @@ ACCEPT_V4 = [
     ("revoked-reason-256-bytes", REVOKED, revoked4({25: "r" * 256})),
     ("revoked-reason-utf8", REVOKED, revoked4({25: REASON_UTF8})),
     ("revoked-reason-cp-023-generation-max", REVOKED, revoked4({2: "cp-023", 4: MAX_GEN, 7: FLOOR})),
+    # a plugin installation's revoke: key 2 "plugin"
+    ("plugin-revoked-reason", REVOKED, revoked4({2: PLUGIN, 4: 1})),
 ]
 
 # reasons the value rule refuses: (label, text); each is checked against reason_ok below
@@ -356,6 +396,7 @@ REFUSE_V4 = [
     ("state-removed-with-reason", "RevokedShape", revoked4(state=REMOVED)),
     ("state-failed-with-reason", "RevokedShape", revoked4({6: "DEP_HELPER_REFUSED"}, state=FAILED)),
     ("state-activating-with-reason", "RevokedShape", revoked4(state=ACTIVATING)),
+    ("plugin-state-installed-with-reason", "RevokedShape", revoked4({2: PLUGIN, 4: 1}, state=INSTALLED)),
     ("no-state-with-reason", "RevokedShape", revoked4({5: None})),
     ("state-text-with-reason", "RevokedShape", revoked4({5: "revoked"})),
     ("desired-1-in-v4", "RevokedShape", revoked4({8: ENABLED})),
@@ -396,6 +437,67 @@ REFUSE_READER_V4 = [
     ("revoked-reason-on-a-v3-only-reader", 3, revoked4()),
     ("revoked-reason-on-a-v2-only-reader", 2, revoked4()),
     ("revoked-reason-on-a-v1-only-reader", 1, revoked4()),
+]
+
+
+def plugin(state=INSTALLED, upd=None):
+    """A version-5 plugin installation record: key 2 "plugin", generation 1, then `upd` (None removes a key)."""
+    return rec(state, {2: PLUGIN, 4: 1, **(upd or {})})
+
+
+# payload_version 5: a plugin installation's installed or failed record
+ACCEPT_V5 = [
+    ("plugin-installed", INSTALLED, plugin()),
+    ("plugin-failed-dep-helper-refused", FAILED, plugin(FAILED, {6: "DEP_HELPER_REFUSED"})),
+    ("plugin-failed-ext-package-rejected", FAILED, plugin(FAILED, {6: "EXT_PACKAGE_REJECTED"})),
+    ("plugin-installed-generation-max", INSTALLED, plugin(INSTALLED, {4: MAX_GEN})),
+]
+
+REFUSE_V5 = [
+    # the exact shape: key 2 the tstr "plugin", no key 8, key 5 not 4 or 5, refused before any field rule (the order
+    # pins also break a field rule or the plugin-state rule, which must not win)
+    ("v1-active-body-in-v5", "VersionShape", rec(ACTIVE)),
+    ("cp-023-installed-in-v5", "VersionShape", plugin(INSTALLED, {2: "cp-023"})),
+    ("cp-020-failed-in-v5", "VersionShape", plugin(FAILED, {2: "cp-020", 6: "DEP_HELPER_REFUSED"})),
+    ("no-instance-in-v5", "VersionShape", plugin(INSTALLED, {2: None})),
+    ("instance-as-bstr-in-v5", "VersionShape", plugin(INSTALLED, {2: PLUGIN.encode()})),
+    ("instance-plugin-uppercase-in-v5", "VersionShape", plugin(INSTALLED, {2: "Plugin"})),
+    ("desired-0-in-v5", "VersionShape", plugin(INSTALLED, {8: 0})),
+    ("desired-1-in-v5", "VersionShape", plugin(INSTALLED, {8: ENABLED})),
+    ("desired-2-in-v5", "VersionShape", plugin(INSTALLED, {8: DISABLED})),
+    ("state-removed-in-v5", "VersionShape", plugin(REMOVED)),
+    ("state-revoked-in-v5", "VersionShape", plugin(REVOKED, {7: 2})),
+    ("desired-2-plugin-active", "VersionShape", plugin(ACTIVE, {8: DISABLED})),
+    ("cp-023-active-in-v5", "VersionShape", plugin(ACTIVE, {2: "cp-023"})),
+    # a plugin record is never activating or active (the rule runs after the bytes read, before the other record rules)
+    ("plugin-active", "PluginState", plugin(ACTIVE)),
+    ("plugin-activating", "PluginState", plugin(ACTIVATING)),
+    ("plugin-active-generation-0", "PluginState", plugin(ACTIVE, {4: 0})),
+    # the other keys' rules
+    ("plugin-installed-dep-code", "Rule", plugin(INSTALLED, {6: "DEP_HELPER_REFUSED"})),
+    ("plugin-failed-no-dep-code", "Rule", plugin(FAILED)),
+    ("plugin-failed-dep-code-unregistered", "Rule", plugin(FAILED, {6: UNREGISTERED_CODE})),
+    ("plugin-installed-floor", "Rule", plugin(INSTALLED, {7: 2})),
+    ("plugin-state-0", "Rule", plugin(0)),
+    ("plugin-state-7", "Rule", plugin(7)),
+    ("plugin-generation-0", "Rule", plugin(INSTALLED, {4: 0})),
+    ("plugin-generation-2-53", "Rule", plugin(INSTALLED, {4: 1 << 53})),
+    ("plugin-installation-id-zero", "Rule", plugin(INSTALLED, {1: bytes(16)})),
+    ("plugin-artifact-31-bytes", "Rule", plugin(INSTALLED, {3: ART[:31]})),
+    ("plugin-missing-state", "Rule", plugin(INSTALLED, {5: None})),
+    # keys 20..25 are versions 3's and 4's only
+    ("removed-by-in-v5", "UnknownKey", plugin(INSTALLED, {20: BY})),
+    ("prior-state-in-v5", "UnknownKey", plugin(INSTALLED, {24: INSTALLED})),
+    ("reason-in-v5", "UnknownKey", plugin(INSTALLED, {25: REASON})),
+    ("unknown-key-9-in-v5", "UnknownKey", {**plugin(), 9: 0}),
+]
+
+# an older core's reader refuses the version-5 plugin record by its version, before reading a byte
+REFUSE_READER_V5 = [
+    ("plugin-installed-on-a-v4-only-reader", 4, plugin()),
+    ("plugin-installed-on-a-v3-only-reader", 3, plugin()),
+    ("plugin-installed-on-a-v2-only-reader", 2, plugin()),
+    ("plugin-installed-on-a-v1-only-reader", 1, plugin()),
 ]
 
 
@@ -444,7 +546,7 @@ def packed(raw: bytes) -> str:
 
 def render() -> str:
     lines = [
-        "# SEAM-19 §3.17/§3.20 0x8032 InstallationRecord payload v1, v2, v3 and v4: generated by "
+        "# SEAM-19 §3.17/§3.20 0x8032 InstallationRecord payload v1, v2, v3, v4 and v5: generated by "
         "tools/fixture-ref/installation_record_ref.py"
     ]
     for label, code, value in ACCEPT:
@@ -453,8 +555,8 @@ def render() -> str:
         lines.append(f"refuse {label} {cls} {packed(enc(value))}")
     for label, cls, raw in noncanonical():
         lines.append(f"refuse {label} {cls} {packed(raw)}")
-    # A valid v1 body under any payload_version but 1, 2, 3 and 4 is refused by type, before its bytes are read (§5).
-    for version in (0, 5):
+    # A valid v1 body under any payload_version but 1..5 is refused by type, before its bytes are read (§5).
+    for version in (0, 6):
         lines.append(f"refuse-version payload-version-{version} {version} {packed(enc(rec(ACTIVE)))}")
     for label, code, value in ACCEPT_V2:
         lines.append(f"accept-v2 {label} {code} {packed(enc(value))}")
@@ -474,6 +576,12 @@ def render() -> str:
         lines.append(f"refuse-key-25 {label} {version} {packed(enc(value))}")
     for label, max_version, value in REFUSE_READER_V4:
         lines.append(f"refuse-reader-v4 {label} {max_version} {packed(enc(value))}")
+    for label, code, value in ACCEPT_V5:
+        lines.append(f"accept-v5 {label} {code} {packed(enc(value))}")
+    for label, cls, value in REFUSE_V5:
+        lines.append(f"refuse-v5 {label} {cls} {packed(enc(value))}")
+    for label, max_version, value in REFUSE_READER_V5:
+        lines.append(f"refuse-reader-v5 {label} {max_version} {packed(enc(value))}")
     return "\n".join(lines) + "\n"
 
 
