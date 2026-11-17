@@ -145,7 +145,7 @@ use Source::Registry;
 /// The operations with no command, each with its reason. A later slice that adds a command removes its entry: the
 /// contract fails while both exist.
 pub(super) const ALLOWLIST: &[Allow] = &[
-    // the route registry: 25
+    // the route registry: 28
     allow(
         Registry,
         "system.plugin_packages.staged.delete",
@@ -241,6 +241,40 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
          slice 11",
     ),
+    // S6.23 M9-2/M9-2b: the S/membership rows are cluster authority only (421 on agent.mgmt, INV-MGT-03), reachable
+    // through `api call --authority cluster` (#2591/#2764) until S2.19 slice 11 adds their verbs
+    allow(
+        Registry,
+        "system.membership.get",
+        ApiCallOnly,
+        Some("slice 11"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
+    ),
+    allow(
+        Registry,
+        "system.membership.members.declare",
+        ApiCallOnly,
+        Some("slice 11"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
+    ),
+    allow(
+        Registry,
+        "system.membership.members.drain",
+        ApiCallOnly,
+        Some("slice 11"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
+    ),
+    allow(
+        Registry,
+        "system.membership.members.remove",
+        ApiCallOnly,
+        Some("slice 11"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
+    ),
     allow(
         Registry,
         "namespaces.limits.get",
@@ -323,6 +357,14 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     allow(
         Registry,
         "namespaces.backup_policies.verify",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
+         slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.backup_policies.get",
         ApiCallOnly,
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \

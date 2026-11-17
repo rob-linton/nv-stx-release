@@ -77,8 +77,18 @@
 //! }
 //! ```
 //!
-//! Host leases carry no `owner_tag` (that is `RegisteredBufferLease`'s, §3.6). Registered (DMA) memory and
-//! `TransferBroker::submit`/`poll` are CP-015's, later.
+//! - **Exposed to a device** (S4.13 slice 4; SEAM-09 INV-TR-03, INV-TR-35). [`HostLease::expose`] turns a heap
+//!   pool's lease into an [`ExposedSlot`] (`Owned` -> `Registered`): no CPU view, only the window's address for CP-015's
+//!   `native_mem`, which registers it with the shim. The slot comes back only when the `ExposedSlot` drops, which CP-015
+//!   lets happen only after the shim's last reference does (a reaped `QUIESCED` completion and a deregistration);
+//!   then `Registered` -> `Owned` -> `Clearing`, the whole window is zeroed, and the slot is `Cleared` and free.
+//! - **A refused release never zeroes or frees** (the same rules). When the ledger refuses a release (the slot is not
+//!   the dropping owner's to release: a device may still reach it, or its state is unknown), its memory is neither
+//!   written nor freed: it is held for the life of the process, the slot never leaves the ledger's hands again, and
+//!   [`PoolStats::quarantined`] counts it.
+//!
+//! Host leases carry no `owner_tag` (that is `RegisteredBufferLease`'s, §3.6). `TransferBroker::submit`/`poll` are
+//! CP-015's, later.
 
 #![forbid(unsafe_code)]
 
@@ -212,6 +222,21 @@ impl SlotMem {
         }
     }
 
+    /// Holds the memory for the life of the process, unwritten (SEAM-09 INV-TR-35): a heap block is leaked, never
+    /// freed; a relay lend never ends, so the relay slot stays lent and this process never writes, clears or lends it
+    /// again.
+    fn hold_forever(self) {
+        match self {
+            Self::Heap(b) => {
+                Box::leak(b);
+            }
+            #[cfg(feature = "relay-slots")]
+            Self::Relay(l) => {
+                let _held = std::mem::ManuallyDrop::new(l);
+            }
+        }
+    }
+
     /// As [`SlotMem::put_back`], for a slot handed off to the peer: a relay lend ends as the peer's (this process can
     /// no longer read, write or clear the slot through the pool), never zeroed.
     fn hand_off(self, entry: &mut Entry) {
@@ -286,6 +311,8 @@ pub struct PoolStats {
     pub refusals: u64,
     /// Grants refused for a stale or skipped ownership generation (`TR_STALE_GENERATION`).
     pub stale_refused: u64,
+    /// Slots whose release the ledger refused: held, never zeroed, freed or granted again (SEAM-09 INV-TR-35).
+    pub quarantined: u64,
 }
 
 /// One slot of the ledger: its state machine, its memory while no lease holds it, and where its aligned window starts.
@@ -339,6 +366,7 @@ struct Inner {
     grants: AtomicU64,
     refusals: AtomicU64,
     stale_refused: AtomicU64,
+    quarantined: AtomicU64,
 }
 
 impl Inner {
@@ -416,6 +444,7 @@ impl HostPool {
                 grants: AtomicU64::new(0),
                 refusals: AtomicU64::new(0),
                 stale_refused: AtomicU64::new(0),
+                quarantined: AtomicU64::new(0),
             }),
         })
     }
@@ -470,6 +499,7 @@ impl HostPool {
                 grants: AtomicU64::new(0),
                 refusals: AtomicU64::new(0),
                 stale_refused: AtomicU64::new(0),
+                quarantined: AtomicU64::new(0),
             }),
         })
     }
@@ -492,6 +522,7 @@ impl HostPool {
             grants: self.inner.grants.load(Ordering::Relaxed),
             refusals: self.inner.refusals.load(Ordering::Relaxed),
             stale_refused: self.inner.stale_refused.load(Ordering::Relaxed),
+            quarantined: self.inner.quarantined.load(Ordering::Relaxed),
         }
     }
 
@@ -695,6 +726,7 @@ impl HostPool {
                         namespace,
                         verified: false,
                         handed_off: false,
+                        exposed: false,
                     },
                     buf,
                     pending: 0,
@@ -737,6 +769,9 @@ struct LeaseCore {
     verified: bool,
     /// Set by [`VerifiedLease::hand_off`]: the drop hands the slot to the peer (`HandedOff`) instead of releasing it.
     handed_off: bool,
+    /// Set by [`HostLease::expose`]: the slot is `Registered`, and the drop first ends the registration
+    /// (`InvalidateConfirmed`).
+    exposed: bool,
 }
 
 /// One leased host slot, owned by one request scope. Dropping it releases the slot (zeroed, then cleared).
@@ -982,6 +1017,96 @@ impl HostLease {
 
     /// Releases the slot now (the same as dropping the lease).
     pub fn release(self) {}
+
+    /// Exposes the slot to a device (S4.13 slice 4): `Owned` -> `Registered`, and the lease becomes an
+    /// [`ExposedSlot`], which gives no CPU view, only the window's address for registration. The device may write any
+    /// byte of the window, so the release that ends the exposure zeroes all of it.
+    ///
+    /// # Errors
+    /// `TR_DESCRIPTOR_INVALID` in a pool over relay slots (heap pools only in this slice); `TR_STALE_GENERATION` when
+    /// the ledger refuses the transition. The lease comes back unchanged with either.
+    #[allow(
+        clippy::result_large_err,
+        reason = "a refusal hands the lease back by value, so its holder keeps the slot; boxing it would allocate on \
+                  the no-allocation data path"
+    )]
+    pub fn expose(self) -> Result<ExposedSlot, (HostLease, TransportError)> {
+        if self.core.pool.backing.is_relay() {
+            return Err((self, TransportError::DescriptorInvalid));
+        }
+        let exposed = {
+            let mut ledger = self.core.pool.ledger();
+            // SEAM-09 INV-TR-31: only the current owner exposes its slot
+            ledger
+                .entries
+                .get_mut(self.core.index as usize)
+                .filter(|e| e.machine.owner_gen() == self.core.owner_gen)
+                .is_some_and(|e| e.machine.apply(Event::Expose).is_ok())
+        };
+        if !exposed {
+            return Err((self, TransportError::StaleGeneration));
+        }
+        let HostLease { mut core, buf, .. } = self;
+        core.exposed = true;
+        // SEAM-09 INV-TR-05: a device may write anywhere in the window, so the release zeroes all of it
+        core.hwm = core.pool.cfg.slot_bytes;
+        Ok(ExposedSlot { core, _buf: buf })
+    }
+}
+
+/// A heap slot exposed to a device (S4.13 slice 4; SEAM-09 INV-TR-03): `Registered` in the ledger, with no CPU view.
+/// Its window's memory never moves and stays allocated while this lives. Dropping it ends the exposure
+/// (`InvalidateConfirmed`), zeroes the whole window and frees the slot; its holder (CP-015's `native_mem`) drops it only
+/// after the device's last reference is gone.
+pub struct ExposedSlot {
+    core: LeaseCore,
+    /// The minted buffer, kept with the slot (its scope and generation) and never read here.
+    _buf: TypedBuf<Raw, Unverified>,
+}
+
+impl std::fmt::Debug for ExposedSlot {
+    // never the bytes: only the ledger facts
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExposedSlot")
+            .field("index", &self.core.index)
+            .field("owner_gen", &self.core.owner_gen)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExposedSlot {
+    /// The slot index (diagnostics).
+    pub fn index(&self) -> u32 {
+        self.core.index
+    }
+
+    /// The window's length in bytes (the pool's `slot_bytes`).
+    pub fn len(&self) -> usize {
+        // from the pool's shape, never a slice over the window (a device may be writing it); it fit `usize` when
+        // the pool was built
+        usize::try_from(self.core.pool.cfg.slot_bytes).unwrap_or(usize::MAX)
+    }
+
+    /// Whether the window is empty (never, for a slot of a built pool).
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The window's address, for the device registration: the pool's `align`-aligned window inside the slot's heap
+    /// block, which never moves while this `ExposedSlot` lives. Taken through `&mut self`, so the pointer derives from
+    /// the unique borrow; the holder takes it once, where the slot will stay, and accesses the bytes only through it.
+    pub fn device_window(&mut self) -> std::ptr::NonNull<[u8]> {
+        std::ptr::NonNull::from(self.core.window_mut())
+    }
+}
+
+impl nv_stx_transport::device::DeviceWindow for ExposedSlot {
+    fn window(&mut self) -> std::ptr::NonNull<[u8]> {
+        self.device_window()
+    }
+
+    // the trait's seal (nv-stx-transport `device`): never called, it takes and keeps nothing
+    fn sealed(&self, _seal: &nv_stx_buffer_seal::BufferSeal) {}
 }
 
 impl LeaseCore {
@@ -1023,42 +1148,65 @@ impl Drop for LeaseCore {
         // SEAM-09 INV-TR-05: (q46, "Allow same-namespace") a verified release from a SameNamespace pool keeps its bytes
         // for the next owner of the same tenant and namespace; the grant zeroes them for any other owner. Every other
         // release (any WipeOnRelease pool, a lease that never verified: a failed or short read, a cancel, an uncertain
-        // state) zeroes every byte this owner could have written or inherited before the slot can be relabelled
-        let keep = self.pool.reuse == Reuse::SameNamespace && self.verified;
+        // state, an exposed slot) zeroes every byte this owner could have written or inherited before the slot can be
+        // relabelled
+        let keep = self.pool.reuse == Reuse::SameNamespace && self.verified && !self.exposed;
         let slot = usize::try_from(self.pool.cfg.slot_bytes).unwrap_or(0);
         let (offset, hwm) = (self.offset, self.hwm);
-        if !keep && let Some(m) = mem.as_mut() {
+        let i = self.index as usize;
+        // The release is decided first, under the ledger: Owned -> Clearing (an exposed slot: Registered -> Owned
+        // first, the device's registration having ended). SEAM-09 INV-TR-31: only the current owner releases; a lease
+        // whose generation is no longer the slot's would be stale (it cannot happen while leases are move-only and
+        // pool-minted)
+        let released = {
+            let mut ledger = self.pool.ledger();
+            ledger
+                .entries
+                .get_mut(i)
+                .filter(|e| e.machine.owner_gen() == self.owner_gen)
+                .is_some_and(|e| {
+                    (!self.exposed || e.machine.apply(Event::InvalidateConfirmed).is_ok())
+                        && e.machine.apply(Event::Release).is_ok()
+                })
+        };
+        let Some(mut m) = mem else {
+            return;
+        };
+        if !released {
+            // SEAM-09 INV-TR-03: (with INV-TR-35) the ledger refused the release: a device may still reach this memory,
+            // or its state is unknown. It is neither zeroed nor freed, and the slot stays out of every grant for the life
+            // of the process (S4.13 slice 4: the old drop zeroed it and freed the block here)
+            m.hold_forever();
+            self.pool.quarantined.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // Clearing: the slot is out of every grant while it is zeroed, outside the ledger lock
+        if !keep {
             zero_window(m.bytes_mut(), offset, slot, hwm);
         }
-        let kept = keep.then_some(Kept {
-            tenant: self.tenant,
-            namespace: self.namespace,
-            dirty: hwm,
-        });
         let mut ledger = self.pool.ledger();
-        let i = self.index as usize;
-        // SEAM-09 INV-TR-31: only the current owner releases; a lease whose generation is no longer the slot's would
-        // be stale, and is dropped, never applied (it cannot happen while leases are move-only and pool-minted)
         if let Some(entry) = ledger.entries.get_mut(i)
-            && entry.machine.owner_gen() == self.owner_gen
+            && entry.machine.apply(Event::Zeroed).is_ok()
         {
-            let cleared = entry.machine.apply(Event::Release).is_ok()
-                && entry.machine.apply(Event::Zeroed).is_ok();
-            if cleared && let Some(m) = mem.take() {
-                // a relay lend ends here, under the ledger lock, so the slot is lendable again before it is free
-                m.put_back(entry);
-                entry.kept = kept;
-                ledger.free.push(self.index);
-                self.pool.in_use.fetch_sub(1, Ordering::Relaxed);
-            }
-            // otherwise the slot stays out of the free list: never re-granted unzeroed or in an unknown state
+            // a relay lend ends here, under the ledger lock, so the slot is lendable again before it is free
+            m.put_back(entry);
+            entry.kept = keep.then_some(Kept {
+                tenant: self.tenant,
+                namespace: self.namespace,
+                dirty: hwm,
+            });
+            ledger.free.push(self.index);
+            self.pool.in_use.fetch_sub(1, Ordering::Relaxed);
+            return;
         }
         drop(ledger);
-        // kept bytes whose slot did not go back to the free list are zeroed before the memory is freed (or, for a relay
-        // slot, before the lend ends)
-        if let Some(m) = mem.as_mut() {
+        // cannot happen (Clearing -> Zeroed is always allowed): the slot stays out of every grant, its kept bytes
+        // zeroed, its memory held
+        if keep {
             zero_window(m.bytes_mut(), offset, slot, hwm);
         }
+        m.hold_forever();
+        self.pool.quarantined.fetch_add(1, Ordering::Relaxed);
     }
 }
 

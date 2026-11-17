@@ -1011,7 +1011,17 @@ fn s16_the_role_starts_from_the_current_json_the_writer_installs() {
     assert_eq!(read, gen4);
     let c4 = parse_t(&read).expect("the role starts from the written file");
     #[cfg(not(feature = "bed-file-identity"))]
-    assert_eq!(load(&current).expect("load"), c4);
+    {
+        // S4.13 slice 2: `load` also records where the agent's admitted-native document is, beside the path it read
+        #[cfg(feature = "provider-cp-015")]
+        let want = StorageConfig {
+            admitted_native: Some(d.join(nv_stx_config::admitted_native::FILE_NAME)),
+            ..c4.clone()
+        };
+        #[cfg(not(feature = "provider-cp-015"))]
+        let want = c4.clone();
+        assert_eq!(load(&current).expect("load"), want);
+    }
     let mut v5 = values("s16");
     v5["pools"] = json!(["/mnt/nvme1"]);
     let gen5 =
@@ -2137,6 +2147,48 @@ fn s623_c1_the_membership_lease_keys_default_and_refuse_both_bounds() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
+/// S6.23 M6a (R2, B2): `membership.release_after_ms` defaults to 600 000; ALLOW 60 000 with the default TTL, and a value
+/// above TTL - 1 s + 10 s with a long TTL. DENY (refused naming the key, never clamped): below 60 000 (59 999, 0), and a
+/// value at or below the self-fence bound plus the margin (TTL 58 999: L = 57 999, so 67 999 is refused, 60 000 too).
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_m6a_release_after_has_a_floor_and_stays_above_the_lease_bound() {
+    let absent = parse_t(&file(values("release-absent"), ROLE)).expect("valid");
+    assert_eq!(absent.membership_release_after_ms, 600_000);
+    for (ttl, release) in [
+        (20_000u32, 60_000u64),
+        (58_999, 68_000),
+        (20_000, 3_600_000),
+    ] {
+        let mut v = values("release-ok");
+        v["membership"] =
+            json!({ "lease_ttl_ms": ttl, "lease_renew_ms": 1, "release_after_ms": release });
+        assert_eq!(
+            parse_t(&file(v, ROLE))
+                .expect("valid")
+                .membership_release_after_ms,
+            release
+        );
+    }
+    for (ttl, release) in [
+        (20_000u32, 59_999u64),
+        (20_000, 0),
+        (58_999, 67_999),
+        (58_999, 60_000),
+    ] {
+        let mut v = values("release-bad");
+        v["membership"] =
+            json!({ "lease_ttl_ms": ttl, "lease_renew_ms": 1, "release_after_ms": release });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field { key, .. } if key == MEMBERSHIP_RELEASE_AFTER_KEY
+            ),
+            "{ttl} {release}"
+        );
+    }
+}
+
 /// S6.23 C1: a build without the bed source (no cluster one-sync) refuses `[membership]` as an unknown key (exit 78).
 /// PRESERVE pair: the same values without it load.
 #[cfg(not(feature = "bed-config-source"))]
@@ -2542,6 +2594,91 @@ fn dev_worker_output_grant_is_one_grant_id_or_nothing() {
             "{bad} was accepted"
         );
     }
+}
+
+/// S4.23 piece B: `[dev_worker]`'s grant and webhook destinations. ALLOW: capabilities the worker unit implements with
+/// a slot, and destinations with absolute paths, an `ns_` namespace and trust anchors; absent, no grant and no
+/// destination. DENY (exit 78): a capability the unit does not implement, a grant without a slot, a destination without
+/// trust anchors, a relative key file, a namespace that is not an `ns_` ID, two destinations of one name, an unknown
+/// destination key.
+#[cfg(feature = "dev-worker")]
+#[test]
+fn s423_the_dev_worker_grant_and_webhook_destinations_are_checked() {
+    let d = "5a".repeat(32);
+    let ns = "ns_00000000000000000000000002";
+    let dest = |name: &str, key_file: &str, namespace: &str| json!({"name": name, "url": "https://hooks.example.com/in", "key_file": key_file, "namespace": namespace});
+    let worker = |extra: serde_json::Value| {
+        let mut w =
+            json!({"exe": "/w", "scratch": "/s", "release_digest": d, "slot_uid": 1_000_000u32});
+        for (k, v) in extra.as_object().unwrap() {
+            w[k] = v.clone();
+        }
+        w
+    };
+    let mut v = values("dw-grant");
+    v["dev_worker"] = worker(json!({
+        "capabilities": ["log.emit", "metric.emit", "egress:https-webhook-v1"],
+        "webhook_trust_anchors": "/etc/nv-stx/anchors.pem",
+        "webhook_destination": [dest("ops-hook", "/etc/nv-stx/ops.key", ns)],
+    }));
+    let c = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    assert_eq!(c.capabilities.len(), 3);
+    let h = c.webhooks.expect("destinations");
+    assert_eq!(h.trust_anchors, PathBuf::from("/etc/nv-stx/anchors.pem"));
+    assert_eq!(h.destinations.len(), 1);
+    assert_eq!(h.destinations[0].name, "ops-hook");
+    assert_eq!(
+        h.destinations[0].key_file,
+        PathBuf::from("/etc/nv-stx/ops.key")
+    );
+    assert_eq!(
+        h.destinations[0].namespace,
+        *nv_stx_types::id::NamespaceId::parse_text(ns)
+            .unwrap()
+            .as_bytes()
+    );
+    // the URL never reaches Debug
+    assert!(!format!("{:?}", h.destinations[0]).contains("hooks.example.com"));
+    // absent: no grant, no destination
+    let mut v = values("dw-nogrant");
+    v["dev_worker"] = worker(json!({}));
+    let c = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    assert!(c.capabilities.is_empty() && c.webhooks.is_none());
+    let anchors = json!("/etc/nv-stx/anchors.pem");
+    for bad in [
+        json!({"capabilities": ["state.private"]}),
+        json!({"capabilities": ["egress:s3-replica-v1"]}),
+        json!({"webhook_destination": [dest("a", "/k", ns)]}),
+        json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "k", ns)]}),
+        json!({"webhook_trust_anchors": "anchors.pem", "webhook_destination": [dest("a", "/k", ns)]}),
+        json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "/k", "tn_00000000000000000000000002")]}),
+        json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "/k", ns), dest("a", "/k2", ns)]}),
+    ] {
+        let mut v = values("dw-grant-bad");
+        v["dev_worker"] = worker(bad.clone());
+        assert!(
+            matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY),
+            "{bad} was accepted"
+        );
+    }
+    // a grant without a slot: only the worker unit route applies one
+    let mut v = values("dw-grant-noslot");
+    v["dev_worker"] =
+        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "capabilities": ["log.emit"]});
+    assert!(matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY));
+    // an unknown destination key refuses the file
+    let mut v = values("dw-grant-unknown");
+    let mut extra = dest("a", "/k", ns);
+    extra["token"] = json!("x");
+    v["dev_worker"] =
+        worker(json!({"webhook_trust_anchors": anchors, "webhook_destination": [extra]}));
+    assert!(parse_t(&file(v, ROLE)).is_err());
 }
 
 /// WP-D2-05 slice D, `[dev_gate] output_grant`. ALLOW: a 32-hex ID names the DestinationGrant, byte for byte. DENY:
@@ -3003,4 +3140,71 @@ fn kms_table_is_all_or_none_and_refuses_malformed_values() {
         matches!(refused(v), StorageConfigError::Effective(_)),
         "an unknown [kms] key is refused"
     );
+}
+
+/// S4.13 slice 2 (R34 (1)), ALLOW and PRESERVE: a build with CP-015 takes `accelerators.shim_release`, an artifact
+/// digest's text (the oracle: SEAM-02's `ArtifactDigest` text form, `"sha256:"` + 64 lowercase hex); absent selects
+/// no shim (`None`). DENY: uppercase hex, a short digest, no prefix, a table without the key and an unknown key in the
+/// table are refused at load (exit 78), never read as "no shim". `parse` alone names no admitted-native file; `load`
+/// names `admitted-native.json` beside the `--config` file it read.
+#[cfg(feature = "provider-cp-015")]
+#[test]
+fn s413_a_cp015_build_takes_the_shim_release_selector() {
+    let digest = format!("sha256:{}", "5a".repeat(32));
+    let mut v = values("shim");
+    v["accelerators"] = json!({ "shim_release": digest });
+    let c = parse_t(&file(v, ROLE)).expect("valid");
+    assert_eq!(
+        c.shim_release,
+        Some(nv_stx_types::ArtifactDigest([0x5a; 32]))
+    );
+    assert_eq!(c.admitted_native, None, "parse alone reads no path");
+    assert_eq!(
+        parse_t(&file(values("shim-absent"), ROLE))
+            .expect("valid")
+            .shim_release,
+        None,
+        "absent: no shim selected"
+    );
+    for bad in [
+        format!("sha256:{}", "5A".repeat(32)),
+        format!("sha256:{}", "5a".repeat(31)),
+        "5a".repeat(32),
+        format!("sha256:{} ", "5a".repeat(32)),
+    ] {
+        let mut v = values("shim-bad");
+        v["accelerators"] = json!({ "shim_release": bad });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field {
+                    key: SHIM_RELEASE_KEY,
+                    ..
+                }
+            ),
+            "{bad}"
+        );
+    }
+    let mut v = values("shim-empty-table");
+    v["accelerators"] = json!({});
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+    let mut v = values("shim-unknown");
+    v["accelerators"] = json!({ "shim_release": digest, "devices": ["mlx5_0"] });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    // load names the document beside the file it read
+    let dir = std::env::temp_dir().join(format!("nvstx-s413-load-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let mut ok = values("shim-load");
+    ok["accelerators"] = json!({ "shim_release": digest });
+    std::fs::write(dir.join("current.json"), file(ok, ROLE)).expect("write");
+    #[cfg(not(feature = "bed-file-identity"))]
+    {
+        let loaded = load(&dir.join("current.json")).expect("loads");
+        assert_eq!(
+            loaded.admitted_native,
+            Some(dir.join(nv_stx_config::admitted_native::FILE_NAME))
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

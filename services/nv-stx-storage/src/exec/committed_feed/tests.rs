@@ -180,6 +180,7 @@ fn an_event_is_redelivered_until_taken_and_the_cursor_moves_only_past_delivered_
             generation: [0x31; 16],
             bucket_id: bucket(),
             binding: None,
+            namespace: *c.scope().namespace.as_bytes(),
             // (S4.7) no version row in the double: no invoking principal
             invoker: None,
         }
@@ -757,6 +758,7 @@ fn s423_the_worker_port_launches_the_buckets_binding_with_its_settings() {
             binding: [0; 16],
             generation: 1,
             digest: DEV,
+            namespace: None,
         },
     ));
     let port = WorkerDeliver::new(gate, DEV).unwrap();
@@ -776,6 +778,8 @@ fn s423_the_worker_port_launches_the_buckets_binding_with_its_settings() {
                 binding: [1; 16],
                 generation: 1,
                 digest: DEV,
+                // S4.23 piece B: the namespace whose outbox the event came from reaches the launch
+                namespace: Some(*c.scope().namespace.as_bytes()),
             },
             br#"{"key_prefix":"in/"}"#.to_vec()
         )]
@@ -800,6 +804,7 @@ fn s423_the_worker_port_launches_the_buckets_binding_with_its_settings() {
                 binding: [1; 16],
                 generation: 2,
                 digest: DEV,
+                namespace: Some(*c.scope().namespace.as_bytes()),
             },
             br#"{"key_suffix":".jpg"}"#.to_vec()
         ))

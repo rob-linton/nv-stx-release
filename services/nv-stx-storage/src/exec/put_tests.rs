@@ -12953,15 +12953,50 @@ mod bed_rerun {
                 ack
             }
 
+            /// S6.23 M3: the bed's fresh row source over the SAME store the lock transaction reads (CP-019's
+            /// `bed_node_windows` on a bed): every NodeWindow row committed to `mem`.
+            #[cfg(feature = "bed-config-source")]
+            struct S625Fresh<'a>(&'a crate::exec::audit_sealer::run_tests::Mem);
+
+            #[cfg(feature = "bed-config-source")]
+            impl core::fmt::Debug for S625Fresh<'_> {
+                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    f.debug_struct("S625Fresh").finish_non_exhaustive()
+                }
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            impl nv_stx_object_io::pipeline::writer_lock::FreshWindows for S625Fresh<'_> {
+                fn rows(
+                    &self,
+                ) -> core::pin::Pin<
+                    Box<
+                        dyn core::future::Future<
+                                Output = Result<
+                                    Vec<nv_stx_metadata::records::node_window::NodeWindow>,
+                                    NvStxError,
+                                >,
+                            > + Send
+                            + '_,
+                    >,
+                > {
+                    let rows = self
+                        .0
+                        .rows_of::<nv_stx_metadata::records::node_window::NodeWindow>();
+                    Box::pin(async move { Ok(rows) })
+                }
+            }
+
             /// S6.25 slice 2b: `op` on (`BUCKET`, `key`) through `writer_lock::lock_change` over `mem` (the bucket seeded
-            /// first), with the bed's `holders` and a deadline `within` from now; the outcome and how long it took.
+            /// first), with the bed's row source `windows` (S6.23 M3; `None`: a product start) and a deadline `within`
+            /// from now; the outcome and how long it took.
             #[allow(clippy::too_many_arguments)]
             fn s625_change(
                 mem: &crate::exec::audit_sealer::run_tests::Mem,
                 ctx: &RequestContext,
                 key: &nv_stx_types::name::ObjectKey,
                 ack: Option<&Arc<BenchAck>>,
-                holders: &[nv_stx_types::id::NodeId],
+                windows: Option<&dyn nv_stx_object_io::pipeline::writer_lock::FreshWindows>,
                 within: Duration,
                 op: &nv_stx_object_io::pipeline::writer_lock::LockOp<'_>,
                 commit: u8,
@@ -12974,7 +13009,7 @@ mod bed_rerun {
                     ctx,
                     key,
                     ack,
-                    holders,
+                    windows,
                     Some(s625_node(1)),
                     within,
                     op,
@@ -12989,7 +13024,7 @@ mod bed_rerun {
                 ctx: &RequestContext,
                 key: &nv_stx_types::name::ObjectKey,
                 ack: Option<&Arc<BenchAck>>,
-                holders: &[nv_stx_types::id::NodeId],
+                windows: Option<&dyn nv_stx_object_io::pipeline::writer_lock::FreshWindows>,
                 own: Option<nv_stx_types::id::NodeId>,
                 within: Duration,
                 op: &nv_stx_object_io::pipeline::writer_lock::LockOp<'_>,
@@ -13023,7 +13058,7 @@ mod bed_rerun {
                     mem,
                     rt.handle(),
                     ack,
-                    holders,
+                    windows,
                     own,
                     nv_stx_errors::Deadline::after(began, within),
                     req,
@@ -13079,7 +13114,7 @@ mod bed_rerun {
                             &a.ctx,
                             &a.put.key,
                             Some(&ack),
-                            &[s625_node(1)],
+                            None,
                             Duration::from_secs(30),
                             &s625_acquire_op(),
                             0x5A,
@@ -13127,7 +13162,7 @@ mod bed_rerun {
                     &a.ctx,
                     &other,
                     Some(&ack),
-                    &[s625_node(1)],
+                    None,
                     Duration::from_secs(30),
                     &s625_acquire_op(),
                     0x5A,
@@ -13137,12 +13172,16 @@ mod bed_rerun {
                 assert!(took < Duration::from_millis(150), "waited {took:?}");
             }
 
-            /// S6.25 slice 2b PRESERVE: with one storage node the barrier and the window check cost nothing. Another
-            /// node's (stale) row listing the bucket is in the store, yet the acquire commits at once: with no window
-            /// (one holder on the bed), and with a window whose only holder is this node.
+            /// S6.23 M3 DENY (supersedes slice 2b's one-node PRESERVE, which skipped every row on a one-holder bed): the
+            /// bed's `holders[]` names node 1 only, yet node 2 (a joiner, or any node outside the seed) lists the bucket
+            /// for a pending one-sync PUT: an acquire through `lock_change` on node 1 is refused `MD_AUTHORITY_UNAVAILABLE`
+            /// (retryable) within its bound and nothing is written, with a window of its own or without. ALLOW: once
+            /// node 2's row lists nothing (its PUT published), the acquire commits at once. No holders[] reaches
+            /// `lock_change` at all: the set is the rows. Red with `lock_change` back on holders[] (the first acquire
+            /// commits over node 2's pending PUT).
             #[cfg(feature = "bed-config-source")]
             #[test]
-            fn s625_2b_one_storage_node_reads_no_window_row() {
+            fn s623_m3_a_node_outside_holders_listing_the_bucket_refuses_the_lock_change() {
                 for windowed in [false, true] {
                     let rt = timed_runtime();
                     let md = Arc::new(Outbox::default());
@@ -13153,13 +13192,40 @@ mod bed_rerun {
                     };
                     let ctx = s625_ctx();
                     let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                    let fresh = S625Fresh(&md.mem);
                     s625_put_window(&md.mem, &ctx, &rt, 2, &[tid(BUCKET)], 5);
                     let (out, took) = s625_change(
                         &md.mem,
                         &ctx,
                         &key,
                         Some(&ack),
-                        &[s625_node(1)],
+                        Some(&fresh),
+                        Duration::from_millis(400),
+                        &s625_acquire_op(),
+                        0x5A,
+                    );
+                    let e = out.expect_err("refused while node 2 lists the bucket");
+                    assert_eq!(
+                        e.code(),
+                        md::MD_AUTHORITY_UNAVAILABLE,
+                        "windowed {windowed}"
+                    );
+                    assert!(
+                        took < Duration::from_secs(2),
+                        "windowed {windowed}: bounded: {took:?}"
+                    );
+                    assert!(
+                        s625_lock_record(&md.mem, &ctx, &key).is_none(),
+                        "windowed {windowed}: nothing written"
+                    );
+                    // node 2's PUT published: its row lists nothing
+                    s625_put_window(&md.mem, &ctx, &rt, 2, &[], 6);
+                    let (out, took) = s625_change(
+                        &md.mem,
+                        &ctx,
+                        &key,
+                        Some(&ack),
+                        Some(&fresh),
                         Duration::from_secs(30),
                         &s625_acquire_op(),
                         0x5A,
@@ -13190,14 +13256,14 @@ mod bed_rerun {
                 let ack = s625_windowed_ack(&md);
                 let ctx = s625_ctx();
                 let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
-                let holders = [s625_node(1), s625_node(2)];
+                let fresh = S625Fresh(&md.mem);
                 s625_put_window(&md.mem, &ctx, &rt, 2, &[tid(BUCKET)], 5);
                 let (out, took) = s625_change(
                     &md.mem,
                     &ctx,
                     &key,
                     Some(&ack),
-                    &holders,
+                    Some(&fresh),
                     Duration::from_millis(400),
                     &s625_acquire_op(),
                     0x5A,
@@ -13219,7 +13285,7 @@ mod bed_rerun {
                     &ctx,
                     &key,
                     Some(&ack),
-                    &holders,
+                    Some(&fresh),
                     Duration::from_secs(30),
                     &s625_acquire_op(),
                     0x5A,
@@ -13241,7 +13307,7 @@ mod bed_rerun {
                     &ctx,
                     &key,
                     Some(&ack),
-                    &holders,
+                    Some(&fresh),
                     Duration::from_millis(400),
                     &LockOp::Heartbeat { presented: &p },
                     0x60,
@@ -13256,7 +13322,7 @@ mod bed_rerun {
                     &ctx,
                     &key,
                     Some(&ack),
-                    &holders,
+                    Some(&fresh),
                     Duration::from_millis(400),
                     &LockOp::Release { presented: &p },
                     0x62,
@@ -13287,7 +13353,7 @@ mod bed_rerun {
                 let md = Arc::new(Outbox::default());
                 let ctx = s625_ctx();
                 let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
-                let holders = [s625_node(1), s625_node(2)];
+                let fresh = S625Fresh(&md.mem);
                 s625_put_window(&md.mem, &ctx, &rt, 2, &[tid(BUCKET)], 5);
                 let two_sync = crate::exec::bench_ack::object_meta_gate(None, true).expect("on");
                 for (what, ack) in [
@@ -13299,7 +13365,7 @@ mod bed_rerun {
                         &ctx,
                         &key,
                         ack,
-                        &holders,
+                        Some(&fresh),
                         Duration::from_millis(400),
                         &s625_acquire_op(),
                         0x5A,
@@ -13320,7 +13386,7 @@ mod bed_rerun {
                     &ctx,
                     &key,
                     None,
-                    &holders,
+                    Some(&fresh),
                     None,
                     Duration::from_secs(30),
                     &s625_acquire_op(),
@@ -13339,7 +13405,7 @@ mod bed_rerun {
                     &ctx,
                     &key,
                     None,
-                    &holders,
+                    Some(&fresh),
                     Duration::from_secs(3),
                     &s625_acquire_op(),
                     0x5A,
@@ -13369,7 +13435,7 @@ mod bed_rerun {
                         &ctx,
                         &key,
                         Some(&ack),
-                        &[s625_node(1), s625_node(2)],
+                        Some(&S625Fresh(&md.mem)),
                         Duration::from_secs(3),
                         &s625_acquire_op(),
                         0x5A,
@@ -15342,6 +15408,7 @@ mod cp007_pre_publish {
                         binding: crate::exec::put_admit::DEV_WORKER_BINDING,
                         generation: 1,
                         digest,
+                        namespace: None,
                     },
                 )),
             )
@@ -15451,6 +15518,8 @@ mod cp007_pre_publish {
             release_digest: digest,
             slot: None,
             committed: false,
+            capabilities: Vec::new(),
+            webhooks: None,
             pre_publish: true,
             get_admit: false,
             output_grant: None,
@@ -15524,6 +15593,8 @@ mod cp007_pre_publish {
             release_digest: digest,
             slot: None,
             committed: false,
+            capabilities: Vec::new(),
+            webhooks: None,
             pre_publish: true,
             get_admit: true,
             output_grant: None,
