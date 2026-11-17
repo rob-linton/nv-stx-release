@@ -834,6 +834,7 @@ impl DerivedSink {
             commit_id,
             manifest_id,
             receipts: &[],
+            key_refs: &[],
             inline: Some(inline),
             etag: etag.clone(),
             committed_at_ns,

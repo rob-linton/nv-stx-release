@@ -691,8 +691,9 @@ where
     let (Some(inline), Some(etag)) = (ready.inline(), ready.inline_etag()) else {
         return Err(err::ERR_LIMIT_EXCEEDED);
     };
-    // SEAM-05 INV-IO-19: the kernel's own digest of the stored bytes is the one CP-005 carried
-    if ready.sha256() != &p.input.sha256 {
+    // SEAM-05 INV-IO-19: the kernel's own digest of the stored bytes is the one CP-005 carried; a session that
+    // computed none (q143) is refused, never published unverified
+    if ready.sha256() != Some(&p.input.sha256) {
         return Err(bak::BAK_REPOSITORY_INTEGRITY);
     }
     let verdict = ready.kernel_verdict(commit_id);
@@ -713,6 +714,9 @@ where
         commit_id,
         manifest_id,
         receipts: &[],
+        // SEAM-05 INV-IO-48: (S4.3 PR-B) the engine's own key refs; with no receipts any ref is refused, so a sealed
+        // repository body fails closed
+        key_refs: ready.key_refs(),
         inline: Some(inline),
         etag: etag.clone(),
         committed_at_ns: p.committed_at_ns,

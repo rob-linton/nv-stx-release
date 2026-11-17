@@ -431,6 +431,78 @@ impl Body for RecordPin {
     }
 }
 
+/// `schema_id` of SupersedingEnvelope v1 (S4.3 PR-B; pilot allocation, nv-stx5 (SEAM-03 owner), 15 November 2026:
+/// 0x033A is MemberLease, 0x033B ClusterMembership, 0x033C TenantInstallation).
+pub const SUPERSEDING_ENVELOPE_SCHEMA_ID: u16 = 0x033D;
+/// `schema_version` of SupersedingEnvelope.
+pub const SUPERSEDING_ENVELOPE_SCHEMA_VERSION: u16 = 1;
+/// The SEAM-04 KEY_CONTEXT TLV value length (SEAM-15 §3.7.1).
+pub const KEY_CONTEXT_LEN: usize = 40;
+/// The largest WRAPPED_DEK value SEAM-15 §3.13 carries (`UnwrapDeks`/`RewrapEnvelopes` items, 1..=512 bytes).
+pub const MAX_WRAPPED_DEK_LEN: usize = 512;
+/// The `key_id` and `key_version` of a SEAM-15 `KeyRef v1` (96 bytes: struct code, schema version, authority, tenant,
+/// namespace, security domain, purpose, reserved, then `key_id` at 72..88 and `version` big-endian at 88..96).
+const KEY_REF_KEY_ID: core::ops::Range<usize> = 72..88;
+const KEY_REF_VERSION: core::ops::Range<usize> = 88..96;
+
+/// SupersedingEnvelope `0x26` v1 (SEAM-03 §3.6.3 L817; SEAM-04 OD-PF-18 (b), INV-PF-19/-20; S4.3 PR-B): a same-profile
+/// rewrap's new envelope of one record, key `0x26 ‖ record_id ‖ key_id ‖ inv_u64(key_version)`, so a record's newest
+/// rewrap sorts first. A rewrap writes only this row; the record and its segment are never rewritten (CT-PF-45). A
+/// reader takes the newest row whose `key_context` equals the record's KEY_CONTEXT byte for byte, else the record's
+/// own envelope (SEAM-15 §3.7).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct SupersedingEnvelope {
+    /// The record's KEY_CONTEXT TLV value (40 bytes), unchanged by a rewrap.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key_context: Vec<u8>,
+    /// The new WRAPPED_DEK TLV value (1..=512 bytes), under `key_ref`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub wrapped_dek_value: Vec<u8>,
+    /// The SEAM-15 `KeyRef v1` (96 bytes) the envelope is wrapped under; its `key_id` and `version` are the key's.
+    #[prost(bytes = "vec", tag = "3")]
+    pub key_ref: Vec<u8>,
+    /// `created_stamp.commit_ts`: the writing transaction's start timestamp (a lower bound of its commit; never 0).
+    #[prost(uint64, tag = "4")]
+    pub commit_ts: u64,
+    /// `created_stamp.at_ms`: the writer's clock, Unix ms (informational; never ordering).
+    #[prost(uint64, tag = "5")]
+    pub at_ms: u64,
+}
+
+impl SupersedingEnvelope {
+    /// The `key_id` and `key_version` the body's `key_ref` names (`None` for a `key_ref` that is not 96 bytes).
+    #[must_use]
+    pub fn key_of_ref(&self) -> Option<([u8; 16], u64)> {
+        let id = <[u8; 16]>::try_from(self.key_ref.get(KEY_REF_KEY_ID)?).ok()?;
+        let v = <[u8; 8]>::try_from(self.key_ref.get(KEY_REF_VERSION)?).ok()?;
+        Some((id, u64::from_be_bytes(v)))
+    }
+}
+
+impl Body for SupersedingEnvelope {
+    const SCHEMA_ID: u16 = SUPERSEDING_ENVELOPE_SCHEMA_ID;
+    fn check(&self) -> Result<(), MdCodecError> {
+        // SEAM-04 INV-PF-20: the record's own KEY_CONTEXT, exactly; a reader compares it byte for byte
+        if self.key_context.len() != KEY_CONTEXT_LEN {
+            return Err(bad("key_context is not 40 bytes"));
+        }
+        if self.wrapped_dek_value.is_empty() || self.wrapped_dek_value.len() > MAX_WRAPPED_DEK_LEN {
+            return Err(bad("wrapped_dek_value outside 1..=512 bytes"));
+        }
+        if self.key_ref.len() != KEY_REF_LEN {
+            return Err(bad("key_ref is not 96 bytes"));
+        }
+        match self.key_of_ref() {
+            Some((id, v)) if id != [0; 16] && v != 0 => {}
+            _ => return Err(bad("key_ref names no key id or version")),
+        }
+        if self.commit_ts == 0 {
+            return Err(bad("commit_ts is 0"));
+        }
+        Ok(())
+    }
+}
+
 /// The ManifestPage `0x20` inline body: the SEAM-04 §3.13 page bytes, stored and returned verbatim (R12). MD checks
 /// only the bound; the reader decodes the page with SEAM-04 and checks its owner and digest.
 #[derive(Clone, Debug, PartialEq, Eq)]
