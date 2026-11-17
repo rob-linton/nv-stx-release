@@ -425,5 +425,9 @@ fn without_a_session_a_report_is_dropped() {
         "{out:?}"
     );
     assert_eq!(a.report().reads_ok, 1);
-    assert_eq!(mock.seen().len(), Document::ALL.len());
+    // the six documents plus the conformant mock's member documents (S4.28 R2b, review M1)
+    assert_eq!(
+        mock.seen().len(),
+        Document::ALL.len() + common::HEALTHY_MEMBER_READS
+    );
 }

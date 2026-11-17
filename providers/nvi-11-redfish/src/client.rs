@@ -1,10 +1,18 @@
-//! The Redfish client: GET only, a closed allowlist of six documents ([`Document`]), one configured BMC, bounded in
-//! size and time.
+//! The Redfish client: GET only, a closed allowlist of six documents ([`Document`]) plus the member documents of two of
+//! its collections ([`MemberPath`]), one configured BMC, bounded in size and time.
 //!
-//! No code path can send another method, host or path: the paths are constants of [`Document`], the host is the
-//! configured IP literal, and [`RedfishClient::request`] (the only entry point taking text) refuses any method but
-//! [`METHOD`] and any path that is not exactly one of the six, before any byte is sent. The request is HTTP/1.1 with
-//! `Connection: close` and `Accept-Encoding: identity`.
+//! No code path can send another method, host or path: the paths are constants of [`Document`] or a [`MemberPath`],
+//! the host is the configured IP literal, and [`RedfishClient::request`] (the only entry point taking a method and a
+//! path as text) refuses any method but [`METHOD`] and any path that is not exactly one of the six, before any byte is
+//! sent. The request is HTTP/1.1 with `Connection: close` and `Accept-Encoding: identity`.
+//!
+//! The one widening (S4.28 R2b, review M1, XO ruling (b)): a DMTF-conformant collection lists each member only by its
+//! `@odata.id`, so a version lives in the member's own document. [`MemberPath::new`] admits exactly
+//! `<collection path>/<id>` for the [`Collection`]s `Managers` and `FirmwareInventory`, `<id>` one path segment that
+//! [`member_segment`] accepts (unreserved characters or `%HH` escapes of safe bytes; no `/`, `..`, query or
+//! fragment); every other text is refused before anything is sent. [`RedfishClient::get_member`] takes only a
+//! [`MemberPath`] and reads it through the same connection path as a document: same pin, grant, credential, bounds and
+//! status rule.
 //!
 //! Every status but `200` ends the request as [`FetchError::Status`] with the code alone: a redirect is never
 //! followed, and the answer's body is never parsed, logged or kept (this BMC echoes a rejected password in its error
@@ -31,6 +39,7 @@ use nv_stx_net::egress::{
 };
 use nv_stx_net::error::NetError;
 use nv_stx_net::plane::NetworkPlane;
+use nv_stx_platform::status::{INVENTORY_FIRMWARE_MAX, INVENTORY_MANAGER_FIRMWARE_MAX};
 use nv_stx_types::generation::ConfigGeneration;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use zeroize::Zeroizing;
@@ -54,8 +63,12 @@ pub const CONNECT_TIMEOUT: Duration = egress::CONNECT_TIMEOUT;
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 /// The deadline of one poll (every request of it).
 pub const POLL_DEADLINE: Duration = Duration::from_secs(30);
-/// The most requests one poll sends: one per [`Document`].
-pub const MAX_REQUESTS_PER_POLL: usize = Document::ALL.len();
+/// The most requests one poll sends: one per [`Document`], plus at most [`Collection::max_members`] member documents of
+/// each [`Collection`] (6 + 4 + 32 = 42).
+pub const MAX_REQUESTS_PER_POLL: usize =
+    Document::ALL.len() + INVENTORY_MANAGER_FIRMWARE_MAX + INVENTORY_FIRMWARE_MAX;
+/// The longest member ID ([`member_segment`]), escapes included: the inventory's kept-text bound.
+pub const MEMBER_ID_MAX: usize = 64;
 
 /// The allowlisted documents, in poll order. Closed: there is no way to name another path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -121,6 +134,126 @@ impl Document {
     #[must_use]
     pub const fn authenticated(self) -> bool {
         !matches!(self, Self::ServiceRoot)
+    }
+}
+
+/// A collection whose member documents a poll may read (S4.28 R2b, review M1): the two that carry versions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Collection {
+    /// `/redfish/v1/Managers`: a member's `FirmwareVersion`.
+    Managers,
+    /// `/redfish/v1/UpdateService/FirmwareInventory`: a member's `Version`.
+    FirmwareInventory,
+}
+
+impl Collection {
+    /// The collection of `doc`, if its members may be read.
+    #[must_use]
+    pub const fn of(doc: Document) -> Option<Self> {
+        match doc {
+            Document::Managers => Some(Self::Managers),
+            Document::FirmwareInventory => Some(Self::FirmwareInventory),
+            _ => None,
+        }
+    }
+
+    /// The collection document.
+    #[must_use]
+    pub const fn document(self) -> Document {
+        match self {
+            Self::Managers => Document::Managers,
+            Self::FirmwareInventory => Document::FirmwareInventory,
+        }
+    }
+
+    /// The most member documents one poll reads: the inventory summary's caps (`nv_stx_platform::status`), so no
+    /// member is read that the report could not carry.
+    #[must_use]
+    pub const fn max_members(self) -> usize {
+        match self {
+            Self::Managers => INVENTORY_MANAGER_FIRMWARE_MAX,
+            Self::FirmwareInventory => INVENTORY_FIRMWARE_MAX,
+        }
+    }
+}
+
+/// A byte a `%HH` escape in a member ID may stand for: printable ASCII except the path, query, fragment, escape and
+/// dot characters (so an escape never spells `/`, `..`, `?`, `#` or a second escape).
+const fn escape_ok(b: u8) -> bool {
+    b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'.' | b'%' | b'?' | b'#')
+}
+
+/// The decoded form of a member ID `seg`, when `seg` is one bounded path segment (S4.28 R2b member rule): 1 to
+/// [`MEMBER_ID_MAX`] bytes, each an RFC 3986 unreserved character (`A-Z a-z 0-9 - . _ ~`) or a `%HH` escape of a byte
+/// [`escape_ok`] admits; never `.`, never containing `..`. A `/`, `?`, `#`, `\`, space, control or non-ASCII byte is
+/// refused. `None` when refused.
+#[must_use]
+pub fn member_segment(seg: &str) -> Option<String> {
+    let b = seg.as_bytes();
+    if b.is_empty() || b.len() > MEMBER_ID_MAX || seg == "." || seg.contains("..") {
+        return None;
+    }
+    let mut out = String::with_capacity(b.len());
+    let mut i = 0usize;
+    while let Some(&c) = b.get(i) {
+        if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(c));
+            i = i.saturating_add(1);
+        } else if c == b'%' {
+            let hex = b.get(i.saturating_add(1)..i.saturating_add(3))?;
+            let v = u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) || !escape_ok(v) {
+                return None;
+            }
+            out.push(char::from(v));
+            i = i.saturating_add(3);
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// A member document path admitted by the member rule: exactly `<the collection's path>/<id>`, `<id>` a
+/// [`member_segment`]. Built only by [`MemberPath::new`], so a [`RedfishClient::get_member`] call can name nothing
+/// else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberPath {
+    collection: Collection,
+    path: String,
+}
+
+impl MemberPath {
+    /// The member path `odata_id` (a member's `@odata.id`, byte for byte) of `collection`.
+    ///
+    /// # Errors
+    /// [`FetchError::Refused`]`(`[`Refusal::Path`]`)` unless `odata_id` is the collection's path, `/`, and one
+    /// [`member_segment`]: another prefix, an absolute URL, a query, a fragment, a further `/`, a trailing `/` or a
+    /// `..` is refused, and nothing is sent.
+    pub fn new(collection: Collection, odata_id: &str) -> Result<Self, FetchError> {
+        // SEAM-26 INV-NVP-35: the only widening of the allowlist is one bounded segment under these two collections
+        let refused = FetchError::Refused(Refusal::Path);
+        let seg = odata_id
+            .strip_prefix(collection.document().path())
+            .and_then(|r| r.strip_prefix('/'))
+            .ok_or_else(|| refused.clone())?;
+        member_segment(seg).ok_or(refused)?;
+        Ok(Self {
+            collection,
+            path: odata_id.to_owned(),
+        })
+    }
+
+    /// The collection.
+    #[must_use]
+    pub const fn collection(&self) -> Collection {
+        self.collection
+    }
+
+    /// The request path.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
     }
 }
 
@@ -335,9 +468,9 @@ impl RedfishClient {
         self.get(doc, Instant::now() + self.bounds.request_deadline)
     }
 
-    /// The request head for `doc`: built from constants, the configured address and (for an authenticated document)
-    /// the credential, in a buffer wiped on drop.
-    fn request_head(&self, doc: Document) -> Zeroizing<Vec<u8>> {
+    /// The request head for `path` (a [`Document`] constant or a [`MemberPath`]): built from that path, the configured
+    /// address and (when `authenticated`) the credential, in a buffer wiped on drop.
+    fn request_head(&self, path: &str, authenticated: bool) -> Zeroizing<Vec<u8>> {
         let host = match self.base.ip {
             std::net::IpAddr::V4(a) => format!("{a}:{}", self.base.port),
             std::net::IpAddr::V6(a) => format!("[{a}]:{}", self.base.port),
@@ -345,12 +478,11 @@ impl RedfishClient {
         let mut h = Zeroizing::new(Vec::with_capacity(512));
         h.extend_from_slice(
             format!(
-                "{METHOD} {} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nOData-Version: 4.0\r\nConnection: close\r\n",
-                doc.path()
+                "{METHOD} {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nOData-Version: 4.0\r\nConnection: close\r\n",
             )
             .as_bytes(),
         );
-        if doc.authenticated() {
+        if authenticated {
             h.extend_from_slice(b"Authorization: ");
             h.extend_from_slice(self.credential.header_value().as_bytes());
             h.extend_from_slice(b"\r\n");
@@ -364,6 +496,29 @@ impl RedfishClient {
     /// # Errors
     /// [`FetchError`]; a non-200 is [`FetchError::Status`] and its body is dropped unread.
     pub fn get(&self, doc: Document, deadline: Instant) -> Result<Vec<u8>, FetchError> {
+        self.fetch(doc.path(), doc.authenticated(), deadline)
+    }
+
+    /// One GET of the member document `member` (always with the credential), as [`RedfishClient::get`]: same pin,
+    /// grant, bounds and status rule.
+    ///
+    /// # Errors
+    /// [`FetchError`]; a non-200 is [`FetchError::Status`] and its body is dropped unread.
+    pub fn get_member(
+        &self,
+        member: &MemberPath,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, FetchError> {
+        self.fetch(member.path(), true, deadline)
+    }
+
+    /// One GET of `path`, which is a [`Document`] constant or a [`MemberPath`]'s (the two callers above).
+    fn fetch(
+        &self,
+        path: &str,
+        authenticated: bool,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, FetchError> {
         let deadline = deadline.min(Instant::now() + self.bounds.request_deadline);
         let left = || {
             deadline
@@ -402,7 +557,7 @@ impl RedfishClient {
             .set_read_timeout(Some(left()?))
             .map_err(|e| FetchError::Read(e.kind()))?;
         // the handshake runs here; a certificate that does not match the pin fails it before the head is sent
-        let head = self.request_head(doc);
+        let head = self.request_head(path, authenticated);
         tls.write_all(&head)
             .and_then(|()| tls.flush())
             .map_err(|e| io_error(&e, FetchError::Write))?;
@@ -638,6 +793,67 @@ mod tests {
         }
         assert!(!Document::ServiceRoot.authenticated());
         assert!(Document::ALL.iter().skip(1).all(|d| d.authenticated()));
+    }
+
+    #[test]
+    fn member_rule_is_one_bounded_segment_under_the_collection() {
+        let fw = Collection::FirmwareInventory;
+        for ok in [
+            "/redfish/v1/UpdateService/FirmwareInventory/BMC_Firmware",
+            "/redfish/v1/UpdateService/FirmwareInventory/Bluefield_FW_ERoT",
+            "/redfish/v1/UpdateService/FirmwareInventory/fw-1.2~a",
+            "/redfish/v1/UpdateService/FirmwareInventory/a%2Bb",
+        ] {
+            assert_eq!(MemberPath::new(fw, ok).unwrap().path(), ok);
+        }
+        assert!(
+            MemberPath::new(Collection::Managers, "/redfish/v1/Managers/Bluefield_BMC").is_ok()
+        );
+        let long = format!(
+            "/redfish/v1/UpdateService/FirmwareInventory/{}",
+            "x".repeat(MEMBER_ID_MAX + 1)
+        );
+        for bad in [
+            "/redfish/v1/Systems/x",
+            "/redfish/v1/UpdateService/FirmwareInventory",
+            "/redfish/v1/UpdateService/FirmwareInventory/",
+            "/redfish/v1/UpdateService/FirmwareInventory/../../AccountService",
+            "/redfish/v1/UpdateService/FirmwareInventory/..",
+            "/redfish/v1/UpdateService/FirmwareInventory/.",
+            "/redfish/v1/UpdateService/FirmwareInventory/a..b",
+            "/redfish/v1/UpdateService/FirmwareInventory/%2E%2E",
+            "/redfish/v1/UpdateService/FirmwareInventory/a%2Fb",
+            "/redfish/v1/UpdateService/FirmwareInventory/a%2fb",
+            "/redfish/v1/UpdateService/FirmwareInventory/a%3Fb",
+            "/redfish/v1/UpdateService/FirmwareInventory/a%25",
+            "/redfish/v1/UpdateService/FirmwareInventory/a%0Ab",
+            "/redfish/v1/UpdateService/FirmwareInventory/a%20b",
+            "/redfish/v1/UpdateService/FirmwareInventory/a%+1",
+            "/redfish/v1/UpdateService/FirmwareInventory/a%",
+            "/redfish/v1/UpdateService/FirmwareInventory/BMC?$expand=*",
+            "/redfish/v1/UpdateService/FirmwareInventory/BMC#x",
+            "/redfish/v1/UpdateService/FirmwareInventory/BMC/Settings",
+            "/redfish/v1/UpdateService/FirmwareInventory/BMC/",
+            "/redfish/v1/UpdateService/FirmwareInventory/a b",
+            "/redfish/v1/UpdateService/FirmwareInventory/a\r\nX: y",
+            "/redfish/v1/UpdateService/FirmwareInventoryX/BMC",
+            "/redfish/v1/UpdateService/FirmwareInventory//BMC",
+            "https://other/redfish/v1/UpdateService/FirmwareInventory/BMC",
+            "/redfish/v1/Managers/Bluefield_BMC",
+            long.as_str(),
+        ] {
+            assert_eq!(
+                MemberPath::new(fw, bad),
+                Err(FetchError::Refused(Refusal::Path)),
+                "{bad}"
+            );
+        }
+        // the six base paths are unchanged: a member path is still not a document
+        assert_eq!(
+            Document::from_path("/redfish/v1/Managers/Bluefield_BMC"),
+            None
+        );
+        assert_eq!(MAX_REQUESTS_PER_POLL, 6 + 4 + 32);
     }
 
     #[test]

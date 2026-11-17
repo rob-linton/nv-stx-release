@@ -56,7 +56,9 @@ fn millis(d: Duration) -> u64 {
 /// at most [`crate::inventory::TEXT_MAX`], not identifier-shaped). S4.28 R2b (XO ruling): the lists are capped by
 /// [`InventorySummary::capped`], the first items in document order kept, `truncated` set when a cap dropped any, and
 /// `firmware_total` the firmware collection's member count, so the encoded report always fits the platform's
-/// `REPORT_MAX`.
+/// `REPORT_MAX`. The poll reads member documents only up to the same caps (review M1), so an item past a cap is
+/// neither requested nor listed: the report's visible cap state is `inventory.truncated = true` with
+/// `inventory.firmware_total` the collection's `Members@odata.count` (else its member list length).
 #[must_use]
 pub fn summary(inv: &Inventory) -> InventorySummary {
     let items = |m: Option<&crate::inventory::Members>| -> Vec<FirmwareVersion> {
@@ -118,11 +120,12 @@ impl Observer {
                 });
                 self.summary = Some(summary(&outcome.inventory));
             }
-            Some(PollStop { document, error }) => {
+            Some(stop) => {
                 self.reads_failed = self.reads_failed.saturating_add(1);
-                // SEAM-26 INV-NVP-34: the reason is the document and the error's short form; a body never reaches it
+                // SEAM-26 INV-NVP-34: the reason is the document (`<label> member` for a member document) and the
+                // error's short form; a body never reaches it
                 self.latest = Some(Observation::Unavailable {
-                    reason: format!("{}: {error}", document.label()),
+                    reason: format!("{}: {}", stop.label(), stop.error),
                 });
             }
         }

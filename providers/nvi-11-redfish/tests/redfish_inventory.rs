@@ -7,9 +7,10 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{BASIC, Capture, FAKE_PASSWORD, Mock, Reply, healthy_route};
+use common::{BASIC, Capture, FAKE_PASSWORD, HEALTHY_PATHS, Mock, Reply, healthy_route};
 use nv_stx_nvi_11_redfish::client::{
-    Bounds, Document, FetchError, MAX_RESPONSE, Refusal, TlsFailure,
+    Bounds, Collection, Document, FetchError, MAX_REQUESTS_PER_POLL, MAX_RESPONSE, MemberPath,
+    Refusal, TlsFailure,
 };
 use nv_stx_nvi_11_redfish::config::CertPin;
 use nv_stx_nvi_11_redfish::inventory::poll;
@@ -18,7 +19,8 @@ use nv_stx_nvi_11_redfish::status::{
 };
 use nv_stx_platform::descriptor::{InstallationCeiling, SoftwareIntegrationDescriptor};
 use nv_stx_platform::status::{
-    FacetFreshness, Healthy, INVENTORY_FIRMWARE_MAX, Observation, ObservationReport, REPORT_MAX,
+    FacetFreshness, FirmwareVersion, Healthy, INVENTORY_FIRMWARE_MAX,
+    INVENTORY_MANAGER_FIRMWARE_MAX, Observation, ObservationReport, REPORT_MAX,
 };
 
 fn tight(max_response: usize, request: Duration) -> Bounds {
@@ -376,9 +378,16 @@ fn allow_an_oversize_firmware_inventory_is_capped_and_its_report_fits() {
         r#"{{"@odata.id":"/redfish/v1/UpdateService/FirmwareInventory","Members@odata.count":300,"Members":[{}]}}"#,
         members.join(",")
     );
+    // S4.28 R2b: the first 32 members' own documents are read too; each carries the same long version
     let mock = Mock::start(move |p| match p {
         "/redfish/v1/UpdateService/FirmwareInventory" => Reply::Json(doc.clone()),
-        other => healthy_route(other),
+        other => match other.strip_prefix("/redfish/v1/UpdateService/FirmwareInventory/") {
+            Some(id) => Reply::Json(format!(
+                r#"{{"@odata.id":"{other}","Id":"{id}","Version":"{}"}}"#,
+                "v".repeat(64)
+            )),
+            None => healthy_route(other),
+        },
     });
     let mut adapter = RedfishAdapter::new(mock.client(mock.spki_pin()), Duration::from_secs(60));
     adapter.inventory().unwrap();
@@ -402,9 +411,11 @@ fn allow_unauthenticated_root_and_credential_only_where_needed() {
     let out = poll(&mock.client(mock.spki_pin()));
     assert!(out.complete(), "{:?}", out.stopped);
     let seen = mock.seen();
-    assert_eq!(seen.len(), 6);
+    // the six documents and the conformant collections' member documents (S4.28 R2b), in order
+    let paths: Vec<&str> = seen.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(paths, HEALTHY_PATHS);
     assert!(seen.iter().all(|s| s.method == "GET"));
-    // the service root carries no credential; the five others carry exactly the configured one
+    // the service root carries no credential; every other request (members too) carries exactly the configured one
     assert_eq!(seen[0].path, "/redfish/v1/");
     assert_eq!(seen[0].authorization, None);
     for s in &seen[1..] {
@@ -442,4 +453,255 @@ fn unknown_and_stale_are_never_healthy() {
     let fresh = RedfishAdapter::new(mock.client(mock.spki_pin()), Duration::from_secs(60));
     let f = healthy_facet(Some((&fresh.report(), Duration::ZERO)));
     assert!(matches!(f.value, Healthy::Unhealthy { .. }), "{f:?}");
+}
+
+// --------------------------------------------- S4.28 R2b, review M1: member documents (XO ruling (b))
+
+fn fw(name: &str, version: &str) -> FirmwareVersion {
+    FirmwareVersion {
+        name: name.to_owned(),
+        version: Some(version.to_owned()),
+    }
+}
+
+const FW_PREFIX: &str = "/redfish/v1/UpdateService/FirmwareInventory/";
+const MGR_PREFIX: &str = "/redfish/v1/Managers/";
+
+/// ALLOW: DMTF-conformant collections (each member only `@odata.id`) and member documents carrying the versions: the
+/// inventory and the report show the firmware and manager versions, read from the member documents (the collections
+/// carry none), each member requested once with the credential; the MAC-named member is never requested.
+#[test]
+fn allow_conformant_collections_read_versions_from_member_documents() {
+    let mock = Mock::start(healthy_route);
+    let mut adapter = RedfishAdapter::new(mock.client(mock.spki_pin()), Duration::from_secs(60));
+    let inv = adapter.inventory().unwrap();
+    let (m, f) = (inv.managers.unwrap(), inv.firmware.unwrap());
+    assert_eq!((m.fetched, f.fetched, f.refused), (1, 2, 0));
+    let summary = adapter.report().inventory.unwrap();
+    assert_eq!(
+        summary.firmware,
+        [
+            fw("BMC_Firmware", "BF-24.04-5"),
+            fw("Bluefield_FW_ERoT", "00.02.0182.0000_n02")
+        ]
+    );
+    assert_eq!(
+        summary.manager_firmware,
+        [fw("Bluefield_BMC", "BF-24.04-5")]
+    );
+    assert!(!summary.truncated);
+    let seen = mock.seen();
+    let members: Vec<&str> = seen
+        .iter()
+        .map(|s| s.path.as_str())
+        .filter(|p| p.starts_with(FW_PREFIX) || p.starts_with(MGR_PREFIX))
+        .collect();
+    assert_eq!(
+        members,
+        [
+            "/redfish/v1/Managers/Bluefield_BMC",
+            "/redfish/v1/UpdateService/FirmwareInventory/BMC_Firmware",
+            "/redfish/v1/UpdateService/FirmwareInventory/Bluefield_FW_ERoT"
+        ]
+    );
+    assert!(seen.iter().all(|s| s.method == "GET"));
+    let body = String::from_utf8(adapter.report().encode().unwrap()).unwrap();
+    // a member document's identifiers are never carried
+    assert!(!body.contains("7c3a1e9b"), "{body}");
+}
+
+/// ALLOW (legacy shape): a collection that inlines the versions, with member documents that carry none, still shows
+/// them (the inline value is the fallback; the member document's value wins when it has one).
+#[test]
+fn allow_legacy_inline_versions_are_the_fallback() {
+    let mock = Mock::start(|p| {
+        match p {
+        "/redfish/v1/Managers" => Reply::Json(r#"{"Members":[{"@odata.id":"/redfish/v1/Managers/Bluefield_BMC","FirmwareVersion":"BF-inline-1"}]}"#.to_owned()),
+        "/redfish/v1/UpdateService/FirmwareInventory" => Reply::Json(
+            r#"{"Members@odata.count":2,"Members":[{"@odata.id":"/redfish/v1/UpdateService/FirmwareInventory/A","Version":"inline-A"},{"@odata.id":"/redfish/v1/UpdateService/FirmwareInventory/B","Version":"inline-B"}]}"#.to_owned(),
+        ),
+        "/redfish/v1/Managers/Bluefield_BMC" => Reply::Json(r#"{"Id":"Bluefield_BMC"}"#.to_owned()),
+        "/redfish/v1/UpdateService/FirmwareInventory/A" => Reply::Json(r#"{"Id":"A"}"#.to_owned()),
+        "/redfish/v1/UpdateService/FirmwareInventory/B" => Reply::Json(r#"{"Id":"B","Version":"member-B"}"#.to_owned()),
+        other => healthy_route(other),
+    }
+    });
+    let mut adapter = RedfishAdapter::new(mock.client(mock.spki_pin()), Duration::from_secs(60));
+    adapter.inventory().unwrap();
+    let summary = adapter.report().inventory.unwrap();
+    assert_eq!(summary.firmware, [fw("A", "inline-A"), fw("B", "member-B")]);
+    assert_eq!(
+        summary.manager_firmware,
+        [fw("Bluefield_BMC", "BF-inline-1")]
+    );
+}
+
+/// CAP: 40 firmware members and 5 managers: exactly 32 and 4 member documents are requested (counted at the mock),
+/// member 33 (and manager 5) never; the report says `truncated = true` and `firmware_total = 40`, lists 32 items with
+/// their member-document versions, and still encodes within `REPORT_MAX`. The poll's requests are 6 + 4 + 32.
+#[test]
+fn cap_forty_firmware_members_read_exactly_thirty_two() {
+    let fw_members: Vec<String> = (0..40)
+        .map(|i| format!(r#"{{"@odata.id":"{FW_PREFIX}FW_{i:02}"}}"#))
+        .collect();
+    let fw_doc = format!(
+        r#"{{"@odata.id":"/redfish/v1/UpdateService/FirmwareInventory","Members@odata.count":40,"Members":[{}]}}"#,
+        fw_members.join(",")
+    );
+    let mgr_members: Vec<String> = (0..5)
+        .map(|i| format!(r#"{{"@odata.id":"{MGR_PREFIX}BMC_{i}"}}"#))
+        .collect();
+    let mgr_doc = format!(r#"{{"Members":[{}]}}"#, mgr_members.join(","));
+    let mock = Mock::start(move |p| {
+        if p == "/redfish/v1/UpdateService/FirmwareInventory" {
+            return Reply::Json(fw_doc.clone());
+        }
+        if p == "/redfish/v1/Managers" {
+            return Reply::Json(mgr_doc.clone());
+        }
+        if let Some(id) = p.strip_prefix(FW_PREFIX) {
+            let n = id.trim_start_matches("FW_");
+            return Reply::Json(format!(r#"{{"Id":"{id}","Version":"1.{n}"}}"#));
+        }
+        if let Some(id) = p.strip_prefix(MGR_PREFIX) {
+            return Reply::Json(format!(r#"{{"Id":"{id}","FirmwareVersion":"m.{id}"}}"#));
+        }
+        healthy_route(p)
+    });
+    let mut adapter = RedfishAdapter::new(mock.client(mock.spki_pin()), Duration::from_secs(60));
+    let inv = adapter.inventory().unwrap();
+    assert_eq!(inv.firmware.as_ref().unwrap().fetched, 32);
+    assert_eq!(inv.managers.as_ref().unwrap().fetched, 4);
+    let seen: Vec<String> = mock.seen().into_iter().map(|s| s.path).collect();
+    let fw_reads: Vec<&String> = seen.iter().filter(|p| p.starts_with(FW_PREFIX)).collect();
+    let mgr_reads = seen.iter().filter(|p| p.starts_with(MGR_PREFIX)).count();
+    assert_eq!(fw_reads.len(), INVENTORY_FIRMWARE_MAX);
+    assert_eq!(mgr_reads, INVENTORY_MANAGER_FIRMWARE_MAX);
+    for i in 32..40 {
+        let p = format!("{FW_PREFIX}FW_{i:02}");
+        assert!(!seen.contains(&p), "{p} requested");
+    }
+    assert!(!seen.contains(&format!("{MGR_PREFIX}BMC_4")));
+    assert_eq!(seen.len(), MAX_REQUESTS_PER_POLL);
+    let report = adapter.report();
+    let body = report.encode().expect("the capped report encodes");
+    assert!(body.len() <= REPORT_MAX, "{} bytes", body.len());
+    let summary = ObservationReport::decode(&body).unwrap().inventory.unwrap();
+    assert!(summary.truncated);
+    assert_eq!(summary.firmware_total, 40);
+    assert_eq!(summary.firmware.len(), INVENTORY_FIRMWARE_MAX);
+    for (i, f) in summary.firmware.iter().enumerate() {
+        assert_eq!(*f, fw(&format!("FW_{i:02}"), &format!("1.{i:02}")));
+    }
+    assert_eq!(
+        summary.manager_firmware.len(),
+        INVENTORY_MANAGER_FIRMWARE_MAX
+    );
+    assert_eq!(summary.manager_firmware[3], fw("BMC_3", "m.BMC_3"));
+}
+
+const BAD_MEMBERS: [&str; 7] = [
+    "/redfish/v1/Systems/x",
+    "/redfish/v1/UpdateService/FirmwareInventory/../../AccountService",
+    "/redfish/v1/UpdateService/FirmwareInventory/BMC?$expand=*",
+    "/redfish/v1/UpdateService/FirmwareInventory/BMC#frag",
+    "/redfish/v1/UpdateService/FirmwareInventory/BMC_Firmware/Settings",
+    "/redfish/v1/UpdateService/FirmwareInventory/%2E%2E",
+    "https://other/redfish/v1/UpdateService/FirmwareInventory/BMC_Firmware",
+];
+
+/// DENY: a member `@odata.id` outside the collection's one-segment rule (another collection, `..`, a query, a
+/// fragment, an extra `/`, an escaped `..`, an absolute URL) is not requested (the mock sees no such request) and is
+/// counted as refused; the client refuses each such path at construction and through its text entry point. The
+/// conformant member next to them is still read (ALLOW half).
+#[test]
+fn deny_member_outside_the_collection_is_not_requested() {
+    let mut members: Vec<String> = BAD_MEMBERS
+        .iter()
+        .map(|p| format!(r#"{{"@odata.id":"{p}"}}"#))
+        .collect();
+    members.push(format!(r#"{{"@odata.id":"{FW_PREFIX}BMC_Firmware"}}"#));
+    let fw_doc = format!(r#"{{"Members":[{}]}}"#, members.join(","));
+    let mgr_doc = r#"{"Members":[{"@odata.id":"/redfish/v1/Managers/../AccountService/Accounts"},{"@odata.id":"/redfish/v1/Managers/Bluefield_BMC"}]}"#;
+    // the mock would answer 200 to anything, so a refused member would succeed if it were ever sent
+    let mock = Mock::start(move |p| match p {
+        "/redfish/v1/UpdateService/FirmwareInventory" => Reply::Json(fw_doc.clone()),
+        "/redfish/v1/Managers" => Reply::Json(mgr_doc.to_owned()),
+        "/redfish/v1/"
+        | "/redfish/v1/Systems/Bluefield"
+        | "/redfish/v1/Chassis"
+        | "/redfish/v1/TaskService/Tasks" => healthy_route(p),
+        _ => Reply::Json(r#"{"Version":"x","FirmwareVersion":"x"}"#.to_owned()),
+    });
+    let client = mock.client(mock.spki_pin());
+    let out = poll(&client);
+    assert!(out.complete(), "{:?}", out.stopped);
+    let f = out.inventory.firmware.unwrap();
+    assert_eq!((f.entries.len(), f.refused, f.fetched), (1, 7, 1));
+    assert_eq!(out.inventory.managers.unwrap().refused, 1);
+    let seen: Vec<String> = mock.seen().into_iter().map(|s| s.path).collect();
+    assert_eq!(
+        seen,
+        [
+            "/redfish/v1/",
+            "/redfish/v1/Systems/Bluefield",
+            "/redfish/v1/Managers",
+            "/redfish/v1/Managers/Bluefield_BMC",
+            "/redfish/v1/Chassis",
+            "/redfish/v1/UpdateService/FirmwareInventory",
+            "/redfish/v1/UpdateService/FirmwareInventory/BMC_Firmware",
+            "/redfish/v1/TaskService/Tasks",
+        ]
+    );
+    let before = seen.len();
+    for bad in BAD_MEMBERS {
+        assert_eq!(
+            MemberPath::new(Collection::FirmwareInventory, bad),
+            Err(FetchError::Refused(Refusal::Path)),
+            "{bad}"
+        );
+        assert_eq!(
+            client.request("GET", bad).unwrap_err(),
+            FetchError::Refused(Refusal::Path),
+            "{bad}"
+        );
+    }
+    assert_eq!(mock.seen().len(), before, "nothing more was sent");
+}
+
+/// DENY: a non-2xx on a member stops the poll as a document's does: recorded by status code only, nothing later
+/// requested, the echoed password never surfaces.
+#[test]
+fn deny_member_non_2xx_stops_the_poll() {
+    let echo = format!(r#"{{"error":{{"message":"rejected credential reader:{FAKE_PASSWORD}"}}}}"#);
+    let mock = Mock::start(move |p| match p {
+        "/redfish/v1/UpdateService/FirmwareInventory/BMC_Firmware" => {
+            Reply::Status(403, echo.clone())
+        }
+        _ => healthy_route(p),
+    });
+    let mut adapter = RedfishAdapter::new(mock.client(mock.spki_pin()), Duration::from_secs(60));
+    let stop = adapter.inventory().unwrap_err();
+    assert_eq!(stop.document, Document::FirmwareInventory);
+    assert!(stop.member);
+    assert_eq!(stop.error, FetchError::Status(403));
+    let seen: Vec<String> = mock.seen().into_iter().map(|s| s.path).collect();
+    assert_eq!(
+        seen.last().map(String::as_str),
+        Some("/redfish/v1/UpdateService/FirmwareInventory/BMC_Firmware")
+    );
+    assert_eq!(seen.len(), 7);
+    let report = adapter.report();
+    assert_eq!(
+        report.latest,
+        Observation::Unavailable {
+            reason: "firmware_inventory member: http_status: 403".to_owned()
+        }
+    );
+    let body = String::from_utf8(report.encode().unwrap()).unwrap();
+    assert!(!body.contains(FAKE_PASSWORD), "{body}");
+    assert!(
+        report.inventory.is_none(),
+        "a stopped poll leaves no partial inventory"
+    );
 }

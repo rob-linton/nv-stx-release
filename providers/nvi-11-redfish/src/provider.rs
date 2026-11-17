@@ -151,11 +151,12 @@ pub fn send_report(requester: &Requester, report: &ObservationReport) -> ReportO
     }
 }
 
-/// One poll of the BMC (at most one GET per allowlisted document), recorded and reported. Returns the delivery outcome.
-/// A stopped poll is logged by its document and error only (never a body, `inventory`'s rule).
+/// One poll of the BMC (at most one GET per allowlisted document, plus the capped member documents of `Managers` and
+/// `FirmwareInventory`), recorded and reported. Returns the delivery outcome. A stopped poll is logged by its document
+/// and error only (never a body, `inventory`'s rule).
 pub fn poll_once(adapter: &mut RedfishAdapter, requester: &Requester) -> ReportOutcome {
     if let Err(stop) = adapter.inventory() {
-        tracing::info!(provider = INTEGRATION, document = stop.document.label(), error = %stop.error, "poll stopped");
+        tracing::info!(provider = INTEGRATION, document = stop.document.label(), member = stop.member, error = %stop.error, "poll stopped");
     }
     let outcome = send_report(requester, &adapter.report());
     if outcome != ReportOutcome::Delivered {

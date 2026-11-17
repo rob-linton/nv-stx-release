@@ -292,12 +292,23 @@ impl Drop for Scratch {
 
 pub const ROOT: &str = r#"{"@odata.id":"/redfish/v1","Id":"RootService","Name":"Root Service","Product":"Nvidia-BMCMezz","Vendor":"Nvidia","RedfishVersion":"1.9.0","UUID":"3d65e173-9468-4d7b-927e-b074a6685e9e","Systems":{"@odata.id":"/redfish/v1/Systems"}}"#;
 pub const SYSTEM: &str = r##"{"@odata.id":"/redfish/v1/Systems/Bluefield","Id":"Bluefield","Model":"BlueField-3 DPU","PowerState":"On","SerialNumber":"SN-FAKE-0001","UUID":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","Status":{"Health":"OK","HealthRollup":"OK","State":"Enabled"},"Actions":{"#ComputerSystem.Reset":{"target":"/redfish/v1/Systems/Bluefield/Actions/ComputerSystem.Reset"}},"MACAddress":"a0:88:c2:01:02:03"}"##;
-pub const MANAGERS: &str = r#"{"@odata.id":"/redfish/v1/Managers","Members@odata.count":1,"Members":[{"@odata.id":"/redfish/v1/Managers/Bluefield_BMC","FirmwareVersion":"BF-24.04-5"}]}"#;
+// S4.28 R2b (review M1): the collections are DMTF-conformant, each member only `{"@odata.id"}`; the versions are in
+// the member documents below.
+pub const MANAGERS: &str = r#"{"@odata.id":"/redfish/v1/Managers","Members@odata.count":1,"Members":[{"@odata.id":"/redfish/v1/Managers/Bluefield_BMC"}]}"#;
 pub const CHASSIS: &str = r#"{"@odata.id":"/redfish/v1/Chassis","Members@odata.count":2,"Members":[{"@odata.id":"/redfish/v1/Chassis/Bluefield_BMC"},{"@odata.id":"/redfish/v1/Chassis/Card1"}]}"#;
-pub const FIRMWARE: &str = r#"{"@odata.id":"/redfish/v1/UpdateService/FirmwareInventory","Members@odata.count":3,"Members":[{"@odata.id":"/redfish/v1/UpdateService/FirmwareInventory/BMC_Firmware","Version":"BF-24.04-5"},{"@odata.id":"/redfish/v1/UpdateService/FirmwareInventory/Bluefield_FW_ERoT","Version":"00.02.0182.0000_n02"},{"@odata.id":"/redfish/v1/UpdateService/FirmwareInventory/a088c2010203","Version":"1.0"}]}"#;
+pub const FIRMWARE: &str = r#"{"@odata.id":"/redfish/v1/UpdateService/FirmwareInventory","Members@odata.count":3,"Members":[{"@odata.id":"/redfish/v1/UpdateService/FirmwareInventory/BMC_Firmware"},{"@odata.id":"/redfish/v1/UpdateService/FirmwareInventory/Bluefield_FW_ERoT"},{"@odata.id":"/redfish/v1/UpdateService/FirmwareInventory/a088c2010203"}]}"#;
 pub const TASKS: &str = r#"{"@odata.id":"/redfish/v1/TaskService/Tasks","Members@odata.count":1,"Members":[{"@odata.id":"/redfish/v1/TaskService/Tasks/0","TaskState":"Completed"}]}"#;
 
-/// The healthy route: the six documents (two of them in the other framings), 404 elsewhere.
+/// The member documents (shapes per DMTF `Manager` and `SoftwareInventory`; identifiers fake). The MAC-named firmware
+/// member has none: it is never requested, and a request for it would be a 404 that stops the poll.
+pub const MANAGER_BMC: &str = r#"{"@odata.id":"/redfish/v1/Managers/Bluefield_BMC","Id":"Bluefield_BMC","FirmwareVersion":"BF-24.04-5","UUID":"7c3a1e9b-0d2f-4e6a-9b8c-1d2e3f4a5b6c","ManagerType":"BMC"}"#;
+pub const FW_BMC: &str = r#"{"@odata.id":"/redfish/v1/UpdateService/FirmwareInventory/BMC_Firmware","Id":"BMC_Firmware","Version":"BF-24.04-5","Updateable":true}"#;
+pub const FW_EROT: &str = r#"{"@odata.id":"/redfish/v1/UpdateService/FirmwareInventory/Bluefield_FW_ERoT","Id":"Bluefield_FW_ERoT","Version":"00.02.0182.0000_n02","SoftwareId":"0x0018"}"#;
+
+/// The member documents [`healthy_route`] serves and a poll reads: one manager and two firmware items.
+pub const HEALTHY_MEMBER_READS: usize = 3;
+
+/// The healthy route: the six documents (two of them in the other framings) and the member documents, 404 elsewhere.
 pub fn healthy_route(path: &str) -> Reply {
     match path {
         "/redfish/v1/" => Reply::Json(ROOT.to_owned()),
@@ -306,9 +317,29 @@ pub fn healthy_route(path: &str) -> Reply {
         "/redfish/v1/Chassis" => Reply::Close(CHASSIS.to_owned()),
         "/redfish/v1/UpdateService/FirmwareInventory" => Reply::Json(FIRMWARE.to_owned()),
         "/redfish/v1/TaskService/Tasks" => Reply::Json(TASKS.to_owned()),
+        "/redfish/v1/Managers/Bluefield_BMC" => Reply::Chunked(MANAGER_BMC.to_owned()),
+        "/redfish/v1/UpdateService/FirmwareInventory/BMC_Firmware" => {
+            Reply::Json(FW_BMC.to_owned())
+        }
+        "/redfish/v1/UpdateService/FirmwareInventory/Bluefield_FW_ERoT" => {
+            Reply::Close(FW_EROT.to_owned())
+        }
         _ => Reply::Status(404, "{}".to_owned()),
     }
 }
+
+/// The paths a poll of [`healthy_route`] requests, in order.
+pub const HEALTHY_PATHS: [&str; 9] = [
+    "/redfish/v1/",
+    "/redfish/v1/Systems/Bluefield",
+    "/redfish/v1/Managers",
+    "/redfish/v1/Managers/Bluefield_BMC",
+    "/redfish/v1/Chassis",
+    "/redfish/v1/UpdateService/FirmwareInventory",
+    "/redfish/v1/UpdateService/FirmwareInventory/BMC_Firmware",
+    "/redfish/v1/UpdateService/FirmwareInventory/Bluefield_FW_ERoT",
+    "/redfish/v1/TaskService/Tasks",
+];
 
 // --- tracing capture ---
 
