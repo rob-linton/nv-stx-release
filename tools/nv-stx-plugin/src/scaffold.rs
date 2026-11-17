@@ -1006,10 +1006,6 @@ mod tests {
     /// compared.
     #[test]
     fn the_cp007_validator_is_what_the_template_renders() {
-        const HEAD_ADMIT: &str = "\"head.admit\" = { bundle = \"core\", required = true }\n";
-        const PRE_PUBLISH: &str =
-            "\"object.pre-publish\" = { bundle = \"core\", required = true }\n";
-        const GET_ADMIT: &str = "\"get.admit\" = { bundle = \"deny-read\", required = false }\n";
         let name = "nv-stx-cp-007-validator";
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/cp-007-validator");
         let f = render(name, TEMPLATE, None).unwrap();
@@ -1035,7 +1031,7 @@ mod tests {
                 .map(str::to_owned)
                 .collect()
         };
-        let mut rendered = hooks(file(&f, "src/main.rs"));
+        let rendered = hooks(file(&f, "src/main.rs"));
         assert!(!rendered.is_empty(), "harness: the template declares hooks");
         let declared = hooks(&source);
         // none of the template's hooks dropped

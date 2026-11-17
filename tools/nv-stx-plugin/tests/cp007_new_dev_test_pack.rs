@@ -98,7 +98,7 @@ fn cp007_runs_new_dev_test_and_pack_check() {
             .split_whitespace()
             .collect();
         assert!(
-            src.contains("#![forbid(unsafe_code)]") && tokens.contains(&plugin_line),
+            src.contains("#![forbid(unsafe_code)]") && src.contains(&plugin_line),
             "{}: not a worker of package {NAME}",
             main.display()
         );
