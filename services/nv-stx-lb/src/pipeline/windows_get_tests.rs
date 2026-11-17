@@ -1525,6 +1525,99 @@ fn s47_creator_owner_lineage_the_compare_follows_fields_12_and_13() {
     );
 }
 
+// --- #2384's merge of main (XO ruling (a), 16 Nov 2026): S3.5's per-folder read cache under S4.7's owner pin. Read #2
+// names one object's owner, so an answer that compared an owner is never decided on for another object in the folder;
+// an owner-free answer is still shared (`tests.rs` s35_b_sixty_four_sources_in_one_bucket_cost_one_policy_read) -------
+
+/// [`creator_owner_world`] serving `/own/k` whose sources are `keys` under folder `dir/` (CREATOR OWNER read), each
+/// current at the plan's generation and written by its own writer.
+fn lineage_folder_world(keys: &[(&str, [u8; 16])]) -> Double {
+    let mut d = creator_owner_world(Vec::new()).serving_lineage_sources(
+        keys.iter()
+            .map(|(k, _)| lineage_source(b"own", k, None))
+            .collect(),
+    );
+    for (k, writer) in keys {
+        d.key_heads.push((
+            A,
+            b"own".to_vec(),
+            k.as_bytes().to_vec(),
+            current_source_generation(),
+            *writer,
+        ));
+    }
+    d
+}
+
+/// DENY: two sources in one folder, the first A's (CREATOR OWNER reads it), the second B's. The first source's read
+/// answered "A owns it"; decided on for the second it would let A in. The second is read for itself and denied: the
+/// lineage deny, no derived byte, and one read #2 per object.
+#[test]
+fn s35_merge_an_owner_answer_is_not_reused_for_another_object_in_the_folder() {
+    let (a, d, written) = served_get(
+        "p-s35own-deny",
+        lineage_folder_world(&[("dir/mine.jpg", OWNER), ("dir/theirs.jpg", OTHER)]),
+        derived_as_owner("GET"),
+    );
+    assert_lineage_denied(
+        &a,
+        "A's derived GET whose second source in the same folder is B's",
+    );
+    assert!(no_served_byte(&written), "no derived byte: {written:?}");
+    let keys: Vec<Vec<u8>> = d
+        .folder_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| p.concat())
+        .collect();
+    assert!(
+        keys.len() >= 2,
+        "each source's folder chain is asked for itself: {keys:?}"
+    );
+}
+
+/// ALLOW: the same folder with both sources A's: each is read for itself (an owner answer is per object) and the
+/// derived output is served whole.
+#[test]
+fn s35_merge_owner_answers_per_object_still_serve_the_derived_output() {
+    let (a, _, written) = served_get(
+        "p-s35own-allow",
+        lineage_folder_world(&[("dir/one.jpg", OWNER), ("dir/two.jpg", OWNER)]),
+        derived_as_owner("GET"),
+    );
+    assert_eq!(a.response.status, 200, "{:?}", a.code.name());
+    assert!(
+        written.ends_with(SERVED_BYTES),
+        "the derived bytes: {written:?}"
+    );
+}
+
+/// The M1 bound on the reads made: 16 owner-answering sources in one folder (one folder slot, so the pre-check passes)
+/// are 16 reads and served; a 17th is refused `EXT_LINEAGE_DENIED` (fail closed, nothing served).
+#[test]
+fn s35_merge_the_sixteen_read_cap_counts_owner_reads_and_fails_closed() {
+    let names: Vec<String> = (0..17).map(|i| format!("dir/s{i}.jpg")).collect();
+    let keys = |n: usize| -> Vec<(&str, [u8; 16])> {
+        names.iter().take(n).map(|k| (k.as_str(), OWNER)).collect()
+    };
+    let (a, _, written) = served_get(
+        "p-s35own-cap16",
+        lineage_folder_world(&keys(16)),
+        derived_as_owner("GET"),
+    );
+    assert_eq!(a.response.status, 200, "16 reads: {:?}", a.code.name());
+    assert!(written.ends_with(SERVED_BYTES));
+    let (a, _, written) = served_get(
+        "p-s35own-cap17",
+        lineage_folder_world(&keys(17)),
+        derived_as_owner("GET"),
+    );
+    assert_lineage_denied(&a, "17 owner-answering sources in one folder");
+    assert!(no_served_byte(&written), "no derived byte: {written:?}");
+}
+
 // --- S4.7 task 3, the existence-oracle fix (graded MAJOR by the XO; ruled by the SEAM-03 and SEAM-14 owners): no object
 // is "Other", never unknown, and the pin holds "nothing" exactly as it holds a version ---------------------------------
 

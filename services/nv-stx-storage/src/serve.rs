@@ -1577,10 +1577,22 @@ async fn start_and_serve(
                             provider_uid: g.provider_uid,
                             binding: [0u8; 16],
                         },
+                        // S3.5 slice 3b-ii: lineage only with `[dev_gate] lineage = true` (absent: none written),
+                        // naming the gate's binding as its receipts do; (slice 4) owned by `[dev_gate]
+                        // owner_principal`, which the config requires with the key
+                        cfg.dev_gate_lineage.map(|owner| {
+                            crate::exec::derived::LineageBinding::dev_gate(
+                                g.release_digest,
+                                cfg.dev_gate_binding_generation,
+                                owner,
+                            )
+                        }),
                         Arc::new(move || {
                             let (q, _) = time.as_ref()?.now().ok()?;
                             Some(crate::exec::derived::window_of(&q))
                         }),
+                        // S3.5 slice 4 and SEAM-14 §3.16: the owner-read check and the invoking principal's product
+                        // decision both resolve through the admitted providers of the broker's search
                         authz,
                     );
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
