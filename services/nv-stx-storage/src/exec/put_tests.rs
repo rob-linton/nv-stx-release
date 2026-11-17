@@ -15014,6 +15014,8 @@ mod cp007_pre_publish {
             release_digest: digest,
             slot: None,
             committed: false,
+            capabilities: Vec::new(),
+            webhooks: None,
             pre_publish: true,
             get_admit: false,
         })
@@ -15086,6 +15088,8 @@ mod cp007_pre_publish {
             release_digest: digest,
             slot: None,
             committed: false,
+            capabilities: Vec::new(),
+            webhooks: None,
             pre_publish: true,
             get_admit: true,
         })
