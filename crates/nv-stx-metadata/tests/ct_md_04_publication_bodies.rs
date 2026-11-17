@@ -922,6 +922,15 @@ fn schema_ids_match_the_generated_registry() {
             "JobIdempotencyEntry",
         ),
         ns(0x90, 0x1201, "AuditBatch"),
+        // S5.8 slice 1 (SEAM-03 owner's ruling of 15 November 2026, item 1): the infrastructure IngressGroup body
+        // (schemas/records/ingress-group.v1.proto), from its code constant
+        (
+            "infrastructure".to_string(),
+            0x0B,
+            nv_stx_metadata::records::ingress_group::INGRESS_GROUP_SCHEMA_ID,
+            1u16,
+            "IngressGroup".to_string(),
+        ),
         // S4.21 5a: the infrastructure assignment bodies (service-assignment.v1.proto, telemetry-assignment.v1.proto),
         // from their code constants
         (

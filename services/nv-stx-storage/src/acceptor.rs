@@ -2012,7 +2012,10 @@ fn local_hello_for(meta_host: bool, meter: bool, relay: bool) -> Option<LocalHel
         .with(Feature::EXEC_OBJECT_LOCK_CONFIG)
         // S4.7 folder ACL slice B: a PutTarget's expected_head is decoded and held by the publication's G3 HeadIs
         // (exec `admit`, object-io `publication`), refused IO_SELECTION_MOVED on a moved head
-        .with(Feature::EXEC_PUT_PIN);
+        .with(Feature::EXEC_PUT_PIN)
+        // S3 If-None-Match: PutTarget field 11 and CompleteTarget field 9 are held by the publication's G3
+        // IfNoneMatchAny (exec `admit` and `complete`, object-io), refused IO_PRECONDITION_FAILED on a current object
+        .with(Feature::EXEC_PUT_IF_NONE_MATCH);
     // SEAM-08 INV-RPC-05: bit 15 is offered only by a storage that serves method 8, and never made required
     if meta_host {
         // S4.6 slice 3b: bit 21 too, since this META host's CP-019 serves ListObjects' versions mode
@@ -4990,6 +4993,8 @@ mod tests {
         assert!(s.contains(Feature::EXEC_OBJECT_LOCK_CONFIG));
         // S4.7 folder ACL slice B: bit 25 (the PutTarget head pin) is supported, never required
         assert!(s.contains(Feature::EXEC_PUT_PIN));
+        // S3 If-None-Match: bit 26 (PutTarget field 11, CompleteTarget field 9) is supported, never required
+        assert!(s.contains(Feature::EXEC_PUT_IF_NONE_MATCH));
         assert!(!s.contains(Feature::META_POLICY_STATE));
         assert!(!s.contains(Feature::META_LIST_VERSIONS));
         assert!(!s.contains(Feature::META_RESOLVE_PIN));

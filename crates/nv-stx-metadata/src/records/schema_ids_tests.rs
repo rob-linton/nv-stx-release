@@ -50,6 +50,7 @@ const BODIES: &[(&str, u16)] = bodies![
     identity_mapping::SidLookup,
     index::IndexDefinition,
     index::IndexEntry,
+    ingress_group::IngressGroup,
     job::Job,
     job::JobIdempotencyEntry,
     job::JobQueueEntry,
@@ -186,4 +187,6 @@ fn every_schema_id_is_unique() {
     assert_eq!(by_id.get(&0x0336), Some(&vec!["LoginNameEntry"]));
     assert_eq!(by_id.get(&0x0337), Some(&vec!["LocalCredentialBody"]));
     assert_eq!(by_id.get(&0x0338), Some(&vec!["ProductRealmBody"]));
+    // nv-stx5's SEAM-03 ruling (15 November 2026, item 1): 0x0340 is the infrastructure IngressGroup 0x0B body
+    assert_eq!(by_id.get(&0x0340), Some(&vec!["IngressGroup"]));
 }

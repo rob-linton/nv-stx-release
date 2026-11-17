@@ -358,6 +358,7 @@ fn opts() -> Options {
         step_timeout: Duration::from_secs(20),
         vars: BTreeMap::new(),
         mgmt: Vec::new(),
+        host_probes: None,
     }
 }
 
@@ -553,6 +554,109 @@ fn a_get_body_mismatch_is_a_product_failure_naming_the_step() {
     assert_eq!(raw_cleanup(&o)[0]["deleted"], true);
     assert!(b.double.objects.lock().unwrap().is_empty());
     validated(&o, "mismatch");
+}
+
+/// WP-D3-01 task 5: a [`run::HostProbes`] whose `n`-th pass (0 before, 1 after) is unhealthy when `bad[n]`; each pass
+/// records the two standard probes a card run needs most, the thermal guard and the clock offset.
+fn host_probes(bad: [bool; 2]) -> run::HostProbes {
+    let pass = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    run::HostProbes(Arc::new(move || {
+        let n = pass.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let unhealthy = bad.get(n).copied().unwrap_or(true);
+        Box::pin(async move {
+            let thermal = if unhealthy {
+                ProbeResult::Unhealthy {
+                    reason: "card-guard: critical temperature".into(),
+                }
+            } else {
+                ProbeResult::Healthy {}
+            };
+            vec![
+                evidence::ProbeRecord {
+                    name: "thermal-guard".into(),
+                    result: thermal,
+                },
+                evidence::ProbeRecord {
+                    name: "clock-offset".into(),
+                    result: ProbeResult::Healthy {},
+                },
+            ]
+        })
+    }))
+}
+
+/// WP-D3-01 task 5: `--probes` joins the standard probes to the scenario's own, before and after. ALLOW: healthy, the
+/// run passes and both passes are recorded. DENY: unhealthy before, no step runs and nothing is sent; unhealthy only
+/// after, the run is NoData although every step was as expected (SEAM-01 §3.20, INV-WS-24).
+#[test]
+fn standard_probes_before_and_after_decide_no_data() {
+    let names = |v: &[evidence::ProbeRecord]| v.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    let with = |bad| Options {
+        host_probes: Some(host_probes(bad)),
+        ..opts()
+    };
+
+    let b = bed(Faults::default());
+    let o =
+        b.rt.block_on(run::run(&shipped(), &b.ep, &with([false, false])));
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    let want = ["s3-endpoint-reachable", "thermal-guard", "clock-offset"];
+    assert_eq!(names(&o.record.health_pre), want);
+    assert_eq!(names(&o.record.health_post), want);
+    validated(&o, "probes-healthy");
+
+    let b = bed(Faults::default());
+    let o =
+        b.rt.block_on(run::run(&shipped(), &b.ep, &with([true, false])));
+    assert_eq!(o.record.outcome, Outcome::NoData);
+    assert_eq!(results(&o), [StepResult::NotRun; 6]);
+    assert!(
+        b.double.log.lock().unwrap().is_empty(),
+        "no request was sent"
+    );
+    let (_, verdict) = validated(&o, "probes-pre");
+    assert!(
+        verdict
+            .no_data_reasons
+            .iter()
+            .any(|r| r.contains("thermal-guard")),
+        "{:?}",
+        verdict.no_data_reasons
+    );
+
+    let b = bed(Faults::default());
+    let o =
+        b.rt.block_on(run::run(&shipped(), &b.ep, &with([false, true])));
+    assert_eq!(o.record.outcome, Outcome::NoData);
+    assert_eq!(results(&o), [StepResult::AsExpected; 6]);
+    let (_, verdict) = validated(&o, "probes-post");
+    assert!(
+        verdict
+            .no_data_reasons
+            .iter()
+            .any(|r| r.contains("thermal-guard")),
+        "{:?}",
+        verdict.no_data_reasons
+    );
+}
+
+/// WP-D3-01 task 5: the CLI's hook from a `probes run` config. An empty config configures nothing, so every standard
+/// probe is Unreachable (never Healthy) and nothing runs; a config that is not TOML is refused before any run.
+#[test]
+fn probes_config_hook_fails_closed() {
+    let h = nv_stx_scenarios::probes::host_probes(String::new()).expect("an empty config is TOML");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let recs = rt.block_on((h.0)());
+    assert_eq!(recs.len(), nv_stx_scenarios::probes::PROBE_NAMES.len());
+    assert!(
+        recs.iter()
+            .all(|r| matches!(r.result, ProbeResult::Unreachable { .. })),
+        "{recs:?}"
+    );
+    assert!(nv_stx_scenarios::probes::host_probes("[[[".into()).is_err());
 }
 
 #[test]

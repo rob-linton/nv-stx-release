@@ -54,7 +54,8 @@ rustls        = { workspace = true }
 tikv-client   = { path = "../../vendor/rust/client-rust-547a216", default-features = false }
 # S6 B1 (q40 B): a writer that revoked a foreign read lease waits it out after its commit returns (read_lease); timers
 # only, already in the graph through tikv-client (L5 provider: INV-WS-07 bars tokio only at L0/L1)
-tokio         = { workspace = true, features = ["time"] }
+# S4.15 MV-c: `rt` for spawn_blocking, the metadata-value working-key lease's blocking KMS call off the runtime workers
+tokio         = { workspace = true, features = ["rt", "time"] }
 zeroize       = { workspace = true }   # the encoded CredentialAnswer holds the signing key
 tracing       = { workspace = true }   # SEAM-18: the adapter's invariant-break record (no key material)
 # S1.23 P6 (SEAM-03 OD-MD-29): the metadata catalog (`catalog`) is in every build. SEAM-13 `trust::verify_catalog`
@@ -62,6 +63,12 @@ tracing       = { workspace = true }   # SEAM-18: the adapter's invariant-break 
 # document's parser is nv-stx-metadata's `catalog` (so serde/serde_json left this list). The bed source's
 # `names::VerifiedLeaf` gate uses the same edge (until P6 optional, bed only)
 nv-stx-identity = { workspace = true }
+# S4.15 MV-c (SEAM-03 §3.22, the L11 edge SEAM-03 names): metadata-value sealing leases the namespace's working key
+# through the client's WorkingKeySource (L5 -> L2); the proto names the purpose, ops and selector (L5 -> L1), and the
+# lease deadline is read on SEAM-06's MonotonicClock (L5 -> L2). CP-019 links no KMS server crate (INV-WS-19)
+nv-stx-kms-client = { workspace = true }
+nv-stx-kms-proto  = { workspace = true }
+nv-stx-locks      = { workspace = true }
 # SEAM-13 0.24 (INV-ID-58): the bed source's key-file owner check takes this process's ids only from SEAM-13's one
 # reader `nv_stx_net::proc_ids` (L5 -> L2, downward); optional, enabled only by `bed-config-source`
 nv-stx-net      = { workspace = true, optional = true }
@@ -94,6 +101,8 @@ serde_json = { workspace = true }
 # D36 WP-D0-14 S2-min-a: `MetadataScope::for_test` for the isolation unit tests and the `tikv-pd-fit authority`
 # scenarios. SEAM-01 INV-WS-40: sealed by layers.toml [mint.dev-only] to this [dev-dependencies] edge only.
 nv-stx-metadata = { workspace = true, features = ["test-doubles"] }
+# S4.15 MV-c: the in-process working-key source of the sealing tests (SEAM-15 TestKeyProvider rule: dev only)
+nv-stx-kms-client = { workspace = true, features = ["test-provider"] }
 # the `authority` scenarios drive the async TiKV client on a runtime of their own (tikv-client enables rt-multi-thread)
 tokio      = { workspace = true, features = ["rt-multi-thread", "time"] }
 
@@ -137,6 +146,19 @@ required-features = ["bed-config-source"]
 [[test]]
 name = "bed_seed_time_policy_tool"
 path = "tests/bed_seed_time_policy_tool.rs"
+required-features = ["bed-config-source"]
+
+# S5.8 slice 1 part J: the bed's IngressGroup 0x0B and System RoleBinding 0x06 seed (bed_system_seed), test tooling
+# never packaged (SEAM-01 INV-WS-50)
+[[example]]
+name = "bed-seed-system"
+path = "examples/bed-seed-system/main.rs"
+required-features = ["bed-config-source"]
+
+# the system seed tool end to end over an in-memory writer: its arguments, group file and trust-domain gate
+[[test]]
+name = "bed_seed_system_tool"
+path = "tests/bed_seed_system_tool.rs"
 required-features = ["bed-config-source"]
 
 # the bed's TiKV readiness probe (a real write and read through PD; tools/bed/bed-meta.py `up`), test tooling never
