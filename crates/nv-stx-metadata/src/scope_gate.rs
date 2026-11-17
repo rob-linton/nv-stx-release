@@ -147,20 +147,52 @@ use crate::admin_audit::{
     FAMILY_ADMIN_AUDIT_BATCH, FAMILY_ADMIN_AUDIT_EVENT, FAMILY_ADMIN_AUDIT_HEAD, admin_scope_of,
     is_admin_audit,
 };
-use crate::authority::{
-    BACKUP_KIND_POLICY, FAMILY_BACKUP_RECORD, FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP,
-    FAMILY_CREDENTIAL_HASH_INDEX, FAMILY_DESTINATION, FAMILY_IDEMPOTENCY, FAMILY_JOB,
-    FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX, FAMILY_LIMITS_CONFIG,
-    FAMILY_LOCAL_CREDENTIAL, FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION,
-    FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, FAMILY_OUTBOX_PARTITION_HEAD,
-    FAMILY_PLUGIN_BINDING, FAMILY_POLICY_STRIPE, FAMILY_PRINCIPAL, FAMILY_PRINCIPAL_BY_LOGIN_NAME,
-    FAMILY_PRODUCT_REALM, FAMILY_PUBLICATION_MARKER, FAMILY_RECORD_DIRECTORY, FAMILY_SESSION,
-    FAMILY_TENANT_NAME_INDEX, FAMILY_TENANT_RECORD, FAMILY_USAGE_COUNTER_SHARD,
-    FAMILY_USAGE_RECONCILIATION, LimitsConfigKey, MarkerPut, MdError, MetadataScope,
-    OutboxConsumerKey, PolicyStripeKey, PrincipalKey, PublicationMarkerKey, Record, RecordKey,
-    STRIPE_SCOPE_BUCKET, STRIPE_SCOPE_NAMESPACE, ScopePurpose, StripeScope, TenantRecordKey,
-    Versioned,
-};
+// One name per `use`, so that two changes importing a new name touch different lines.
+use crate::authority::BACKUP_KIND_POLICY;
+use crate::authority::FAMILY_BACKUP_RECORD;
+use crate::authority::FAMILY_BUCKET_RECORD;
+use crate::authority::FAMILY_CLUSTER_BOOTSTRAP;
+use crate::authority::FAMILY_CREDENTIAL_HASH_INDEX;
+use crate::authority::FAMILY_DESTINATION;
+use crate::authority::FAMILY_IDEMPOTENCY;
+use crate::authority::FAMILY_JOB;
+use crate::authority::FAMILY_JOB_IDEMPOTENCY_INDEX;
+use crate::authority::FAMILY_JOB_QUEUE_INDEX;
+use crate::authority::FAMILY_LIMITS_CONFIG;
+use crate::authority::FAMILY_LOCAL_CREDENTIAL;
+use crate::authority::FAMILY_NAMESPACE_SECURITY_PROFILE;
+use crate::authority::FAMILY_OBJECT_VERSION;
+use crate::authority::FAMILY_OUTBOX_CONSUMER;
+use crate::authority::FAMILY_OUTBOX_EVENT;
+use crate::authority::FAMILY_OUTBOX_PARTITION_HEAD;
+use crate::authority::FAMILY_PLUGIN_BINDING;
+use crate::authority::FAMILY_POLICY_STRIPE;
+use crate::authority::FAMILY_PRINCIPAL;
+use crate::authority::FAMILY_PRINCIPAL_BY_LOGIN_NAME;
+use crate::authority::FAMILY_PRODUCT_REALM;
+use crate::authority::FAMILY_PUBLICATION_MARKER;
+use crate::authority::FAMILY_RECORD_DIRECTORY;
+use crate::authority::FAMILY_SESSION;
+use crate::authority::FAMILY_TENANT_NAME_INDEX;
+use crate::authority::FAMILY_TENANT_RECORD;
+use crate::authority::FAMILY_USAGE_COUNTER_SHARD;
+use crate::authority::FAMILY_USAGE_RECONCILIATION;
+use crate::authority::LimitsConfigKey;
+use crate::authority::MarkerPut;
+use crate::authority::MdError;
+use crate::authority::MetadataScope;
+use crate::authority::OutboxConsumerKey;
+use crate::authority::PolicyStripeKey;
+use crate::authority::PrincipalKey;
+use crate::authority::PublicationMarkerKey;
+use crate::authority::Record;
+use crate::authority::RecordKey;
+use crate::authority::STRIPE_SCOPE_BUCKET;
+use crate::authority::STRIPE_SCOPE_NAMESPACE;
+use crate::authority::ScopePurpose;
+use crate::authority::StripeScope;
+use crate::authority::TenantRecordKey;
+use crate::authority::Versioned;
 use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
 use crate::records::cluster_session::{
     ClusterSessionRecord, KIND_ACCESS_TOKEN, REVOKE_LOGOUT, STATE_ACTIVE, STATE_REVOKED,
@@ -177,10 +209,10 @@ use crate::records::role_binding::{
 fn namespace_admin(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
-        ScopePurpose::NamespaceProfileAdmin
-            | ScopePurpose::RoleBindingAdmin
-            | ScopePurpose::BackupPolicyAdmin
+        ScopePurpose::BackupPolicyAdmin
             | ScopePurpose::BucketIntegrityAdmin
+            | ScopePurpose::NamespaceProfileAdmin
+            | ScopePurpose::RoleBindingAdmin
     )
 }
 
@@ -205,30 +237,30 @@ pub enum FamilyOp {
 }
 
 /// Whether `purpose` restricts families at all: the two outbox-grant purposes, the bootstrap latch and the metering
-/// reconciliation do.
+/// reconciliation do. Listed by name, one per line.
 pub fn restricts(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
-        ScopePurpose::OutboxScan
-            | ScopePurpose::FeedDelivery
-            | ScopePurpose::ClusterBootstrap
-            | ScopePurpose::MeteringReconcile
-            | ScopePurpose::NamespaceProfileAdmin
-            | ScopePurpose::ClusterSessionRead
-            | ScopePurpose::ClusterAccountLookup
-            | ScopePurpose::ClusterSessionIssue
-            | ScopePurpose::AdminAudit
+        ScopePurpose::AdminAudit
             | ScopePurpose::AdminAuditSeal
-            | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::BackupPolicyAdmin
-            | ScopePurpose::LimitsAdmin
-            | ScopePurpose::NamespaceAuthzRead
-            | ScopePurpose::RoleBindingRead
-            | ScopePurpose::IngressGroups
-            | ScopePurpose::ParityScrub
             | ScopePurpose::BucketIntegrityAdmin
+            | ScopePurpose::ClusterAccountLookup
+            | ScopePurpose::ClusterBootstrap
+            | ScopePurpose::ClusterSessionIssue
+            | ScopePurpose::ClusterSessionRead
             | ScopePurpose::ClusterSessionRevoke
+            | ScopePurpose::FeedDelivery
+            | ScopePurpose::IngressGroups
             | ScopePurpose::LbAdapter
+            | ScopePurpose::LimitsAdmin
+            | ScopePurpose::MeteringReconcile
+            | ScopePurpose::NamespaceAuthzRead
+            | ScopePurpose::NamespaceProfileAdmin
+            | ScopePurpose::OutboxScan
+            | ScopePurpose::ParityScrub
+            | ScopePurpose::RoleBindingAdmin
+            | ScopePurpose::RoleBindingRead
     )
 }
 
@@ -417,11 +449,17 @@ pub fn family_admitted(
     if domain != DomainClass::Namespace {
         return false;
     }
+    // Arms listed by purpose name; `_` stays last.
     match purpose {
-        // SEAM-03 INV-MD-02: S6.25 (F) ruling 3 (SEAM-14), outbox partition reads and cursor reads; no write at all
-        ScopePurpose::OutboxScan => matches!(
+        // SEAM-03 INV-MD-02: (S4.18 B4) the namespace's own BackupPolicy 0xB0 (kind 0x01 only, `ScopeGate` narrows)
+        // and Destination 0x0E rows, point get and insert-if-absent; no range read, no delete; plus the same
+        // idempotency record and outbox emit as NamespaceProfileAdmin
+        ScopePurpose::BackupPolicyAdmin => matches!(
             (family, op),
-            (FAMILY_OUTBOX_EVENT, Get | Scan) | (FAMILY_OUTBOX_CONSUMER, Get)
+            (FAMILY_BACKUP_RECORD | FAMILY_DESTINATION, Get | Put)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
         // SEAM-03 INV-MD-02: S6.25 (F) ruling 2 (SEAM-14), the scan's reads, the job rows, the own cursor, and the
         // event's bucket and version read-only
@@ -437,6 +475,17 @@ pub fn family_admitted(
                 // binding head and rows read only, so a delivery under the grant follows the same binding plan as one
                 // under a live context (SEAM-16 INV-EXT-18)
                 | (FAMILY_PLUGIN_BINDING, Get | Scan)
+        ),
+        // SEAM-03 INV-MD-61: (S4.20 slice 1, nv-stx5's ruling Q2) the LB adapter's one write: outbox partition 0 (event
+        // insert-if-absent, head get and compare-and-set), the scope's own producer's 0x0B rows (get,
+        // insert-if-absent) and NsPolicy stripe 0 (get only); `ScopeGate` narrows each key. No scan, no delete, no other
+        // family
+        ScopePurpose::LbAdapter => matches!(
+            (family, op),
+            (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+                | (FAMILY_POLICY_STRIPE, Get)
         ),
         // SEAM-03 INV-MD-02: §3.3 (CT-MD-61), a MeteringReconcile scope reads 0x61 and 0x63 only and writes nothing
         ScopePurpose::MeteringReconcile => matches!(
@@ -459,16 +508,10 @@ pub fn family_admitted(
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
-        // SEAM-03 INV-MD-02: (S4.7 slice 5, nv-stx5's ruling of 14 November 2026) the namespace's own 0x43 rows, read
-        // and written (narrowed by `ScopeGate::put` to insert-if-absent or Active -> Revoked), its namespace NsPolicy
-        // stripes (the all-stripe bump), the actor's own idempotency record and outbox partition 0; no delete
-        ScopePurpose::RoleBindingAdmin => matches!(
+        // SEAM-03 INV-MD-02: S6.25 (F) ruling 3 (SEAM-14), outbox partition reads and cursor reads; no write at all
+        ScopePurpose::OutboxScan => matches!(
             (family, op),
-            (FAMILY_NAMESPACE_ROLE_BINDING, Get | Scan | Put)
-                | (FAMILY_POLICY_STRIPE, Get | Put)
-                | (FAMILY_IDEMPOTENCY, Get | Put)
-                | (FAMILY_OUTBOX_EVENT, Put)
-                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+            (FAMILY_OUTBOX_EVENT, Get | Scan) | (FAMILY_OUTBOX_CONSUMER, Get)
         ),
         // SEAM-03 INV-MD-02: (S4.12b M3, SEAM-14 owner nv-stx7's ruling M1 of 16 November 2026) the scrub reads its
         // namespace's rows; a repair writes only its placement switch (RecordDirectory 0x22) and its marker (0x16);
@@ -478,23 +521,13 @@ pub fn family_admitted(
             Put => matches!(family, FAMILY_RECORD_DIRECTORY | FAMILY_PUBLICATION_MARKER),
             Delete => false,
         },
-        // SEAM-03 INV-MD-61: (S4.20 slice 1, nv-stx5's ruling Q2) the LB adapter's one write: outbox partition 0 (event
-        // insert-if-absent, head get and compare-and-set), the scope's own producer's 0x0B rows (get,
-        // insert-if-absent) and NsPolicy stripe 0 (get only); `ScopeGate` narrows each key. No scan, no delete, no other
-        // family
-        ScopePurpose::LbAdapter => matches!(
+        // SEAM-03 INV-MD-02: (S4.7 slice 5, nv-stx5's ruling of 14 November 2026) the namespace's own 0x43 rows, read
+        // and written (narrowed by `ScopeGate::put` to insert-if-absent or Active -> Revoked), its namespace NsPolicy
+        // stripes (the all-stripe bump), the actor's own idempotency record and outbox partition 0; no delete
+        ScopePurpose::RoleBindingAdmin => matches!(
             (family, op),
-            (FAMILY_IDEMPOTENCY, Get | Put)
-                | (FAMILY_OUTBOX_EVENT, Put)
-                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
-                | (FAMILY_POLICY_STRIPE, Get)
-        ),
-        // SEAM-03 INV-MD-02: (S4.18 B4) the namespace's own BackupPolicy 0xB0 (kind 0x01 only, `ScopeGate` narrows)
-        // and Destination 0x0E rows, point get and insert-if-absent; no range read, no delete; plus the same
-        // idempotency record and outbox emit as NamespaceProfileAdmin
-        ScopePurpose::BackupPolicyAdmin => matches!(
-            (family, op),
-            (FAMILY_BACKUP_RECORD | FAMILY_DESTINATION, Get | Put)
+            (FAMILY_NAMESPACE_ROLE_BINDING, Get | Scan | Put)
+                | (FAMILY_POLICY_STRIPE, Get | Put)
                 | (FAMILY_IDEMPOTENCY, Get | Put)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)

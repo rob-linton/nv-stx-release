@@ -46,12 +46,20 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
 /// S6.25 (F) D1: the sealed read-only outbox grant and its per-page pass live in `nv_stx_types::context` (the
 /// metadata crate names them and cannot depend on the kernel), minted only here with [`SEAL`].
-pub use nv_stx_types::context::{
-    BackupPolicyGrant, ClusterAccountLookupGrant, ClusterSessionIssueGrant,
-    ClusterSessionReadGrant, ClusterSessionRevokeGrant, IngressGroupReadGrant, LimitsAdminGrant,
-    NamespaceAdminOp, NamespaceAuthzReadGrant, NamespaceProfileGrant, OutboxScanGrant,
-    OutboxScanPass, RoleBindingReadGrant,
-};
+// One name per `pub use`, so that two changes re-exporting a new grant touch different lines.
+pub use nv_stx_types::context::BackupPolicyGrant;
+pub use nv_stx_types::context::ClusterAccountLookupGrant;
+pub use nv_stx_types::context::ClusterSessionIssueGrant;
+pub use nv_stx_types::context::ClusterSessionReadGrant;
+pub use nv_stx_types::context::ClusterSessionRevokeGrant;
+pub use nv_stx_types::context::IngressGroupReadGrant;
+pub use nv_stx_types::context::LimitsAdminGrant;
+pub use nv_stx_types::context::NamespaceAdminOp;
+pub use nv_stx_types::context::NamespaceAuthzReadGrant;
+pub use nv_stx_types::context::NamespaceProfileGrant;
+pub use nv_stx_types::context::OutboxScanGrant;
+pub use nv_stx_types::context::OutboxScanPass;
+pub use nv_stx_types::context::RoleBindingReadGrant;
 
 /// The kernel's mint token (SEAM-02 0.27 §3.13). Crate-private: no public kernel item returns or holds one.
 // SEAM-02 INV-DM-32: the token is the seal of the kernel-only constructors
