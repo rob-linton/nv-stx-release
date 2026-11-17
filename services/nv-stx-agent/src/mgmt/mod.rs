@@ -37,6 +37,8 @@ pub(crate) mod idempotency;
 pub(crate) mod identity;
 // S4.2 g: a bucket's typed indexes through the CP-019 broker (the search's client)
 pub(crate) mod indexes;
+// S4.2 (XO ruling A, 17 November 2026): the CP-019 broker rows of agent.mgmt.cluster, ProductDispatch(Metadata)
+pub(crate) mod broker_dispatch;
 // S4.21: GET N/observability/racks/snapshot: storage's internal.auz.evaluate first, then CP-020's mgmt session
 pub(crate) mod racks_dispatch;
 pub(crate) mod racks_stream;
@@ -54,6 +56,8 @@ pub(crate) mod kms_relay;
 pub(crate) mod launch_copy;
 pub(crate) mod listener;
 pub(crate) mod local;
+// The activated roles' shared RoleActivation bookkeeping (kms and storage): fold, reconcile, journal-first activation
+pub(crate) mod role_launch;
 // Storage launch token: the storage card launches nv-stx-storage and holds each launch's instance token (SEAM-19 §3.7)
 pub(crate) mod storage_launch;
 // GET /v1/system/nodes/{node_id}/inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5)
@@ -62,6 +66,8 @@ pub(crate) mod inventory;
 pub(crate) mod log_read;
 // S4.22 step 2: GET /v1/system/metrics, the system-scope exposition
 pub(crate) mod metrics_read;
+// S4.22 task 2 slice 1b: the lb's per-namespace S3 request metrics, fetched over its SCC (never system scope)
+pub(crate) mod ns_metrics;
 // WP-D3-22 task 3: POST /v1/system/observability/config/validate, the export-sink document check
 pub(crate) mod observability;
 // S4.22 S1: the stored export-sink configuration, its 0x80B0 record and PUT/GET /v1/system/observability/config

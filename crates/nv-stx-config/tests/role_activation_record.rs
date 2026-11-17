@@ -149,16 +149,21 @@ fn every_state_and_the_largest_generation_round_trip() {
 }
 
 #[test]
-fn every_role_but_kms_is_reserved_and_refused() {
+fn every_role_but_kms_and_storage_is_reserved_and_refused() {
     for role in ServiceRole::ALL {
         let bytes = with(1, DValue::Uint(u64::from(role.code())));
-        if role == ServiceRole::Kms {
-            assert!(decode(&bytes, 1).is_ok());
+        // the activated roles, spelled out here: kms (code 4) and storage (code 3, the XO's q134)
+        if matches!(role.code(), 3 | 4) {
+            let r = decode(&bytes, 1).unwrap();
+            assert_eq!(r.role, role);
+            assert_eq!(decode(&encode(&r).unwrap(), 1), Ok(r), "{role:?}");
             continue;
         }
         assert_eq!(
             decode(&bytes, 1),
-            Err(RecordError::Rule("role is reserved: only kms is activated")),
+            Err(RecordError::Rule(
+                "role is reserved: only kms and storage are activated"
+            )),
             "{role:?}"
         );
         let mut r = golden_a();

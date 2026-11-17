@@ -643,12 +643,12 @@
       },
       "InstallationRemoved": {
         "additionalProperties": false,
-        "description": "The 200 of DELETE /v1/system/plugin-installations/{installation_id} (S2.2 task 5d-a, code first): nv-stx-mgmt-api `installation::InstallationRemoved`. The installation removed in one host-journal batch with its audit record. prior_state is the effective state read in the removing transaction; teardown the mode asked for (default drain); state_reason release_kept_reclaim_pending: the release directory and active link are kept until a later slice reclaims them. operation (S2.2 task 5d-b-3, plan A4): present only when teardown is drain and a provider session was up from the installation's release; journalled running in the removal's batch, it ends succeeded once the provider closed its session after SHUTDOWN within the drain grace and was stopped, or failed with EXT_PROVIDER_STOP_FORCED when it was stopped without that (the removal is committed either way)",
+        "description": "The 200 of DELETE /v1/system/plugin-installations/{installation_id} (S2.2 task 5d-a, code first): nv-stx-mgmt-api `installation::InstallationRemoved`. The installation removed in one host-journal batch with its audit record. prior_state is the effective state read in the removing transaction; teardown the mode asked for (default drain); state_reason release_kept_reclaim_pending: the release directory and active link are kept until a later slice reclaims them. operation (S2.2 task 5d-b-3, plan A4): present only when teardown is drain and a provider session was up from the installation's release; journalled running in the removal's batch, it ends succeeded once the provider closed its session after SHUTDOWN within the drain grace and was stopped, or failed with EXT_PROVIDER_STOP_FORCED when it was stopped without that (the removal is committed either way). S2.7 3e removal: a plugin installation's removal has prior_state installed (its create settled) or failed and never an operation (a plugin has no provider session)",
         "properties": {
           "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "operation": { "$ref": "#/components/schemas/Operation" },
           "prior_state": {
-            "description": "installed: staged release, never activated (plugin; S2.7 3e B1)",
+            "description": "installed: staged release, never activated (plugin; S2.7 3e B1), removed once its create settled (S2.7 3e removal)",
             "enum": ["activating", "active", "failed", "removed", "revoked", "installed"],
             "type": "string"
           },
@@ -2846,7 +2846,7 @@
       },
       "ServiceUpgradePlanRequest": {
         "additionalProperties": false,
-        "description": "POST /v1/system/service-upgrades (SEAM-17 §3.12; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradePlanRequest`. Both members are required. artifact_kind is a SEAM-02 ArtifactKind, and only native-dependency is served (SEAM-19 joint ruling of 12 November 2026)",
+        "description": "POST /v1/system/service-upgrades (SEAM-17 §3.12; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradePlanRequest`. Both members are required. artifact_kind is a SEAM-02 ArtifactKind, and native-dependency (SEAM-19 joint ruling of 12 November 2026) and data-service (the storage role's first admission, the XO's q134) are served",
         "properties": {
           "artifact_kind": {
             "enum": [
@@ -2868,7 +2868,7 @@
         "type": "object"
       },
       "ServiceUpgradeView": {
-        "description": "A native-dependency service upgrade (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradeView`, ResourceMeta flattened in (kind service_upgrade, lifecycle_state = state), the projection of its 0x0040 service_upgrade operation. installed_path is present exactly in installed, failure exactly in failed; there is no activated state. warnings is present exactly in the plan's 201 and the start's 202 (and their replays): the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim, with no confirmation step (INV-MGT-21; a service upgrade is a plugin/provider change, SEAM-17 owner ruling of 13 November 2026); GET carries none",
+        "description": "A native-dependency or data-service service upgrade (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b; storage admission, the XO's q134): nv-stx-mgmt-api `service_upgrade::ServiceUpgradeView`, ResourceMeta flattened in (kind service_upgrade, lifecycle_state = state), the projection of its 0x0040 service_upgrade operation. installed is a native-dependency's end and activated a data-service's (only once the storage role's active RoleActivation record is journalled; SEAM-19 INV-DEP-21), never the other kind's; installed_path is present exactly in installed, failure exactly in failed. warnings is present exactly in the plan's 201 and the start's 202 (and their replays): the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim, with no confirmation step (INV-MGT-21; a service upgrade is a plugin/provider change, SEAM-17 owner ruling of 13 November 2026); GET carries none",
         "properties": {
           "failure": { "$ref": "#/components/schemas/Problem" },
           "installed_path": { "type": "string" },
@@ -2885,7 +2885,10 @@
           },
           "request": { "$ref": "#/components/schemas/ServiceUpgradePlanRequest" },
           "signature_status": { "type": "string" },
-          "state": { "enum": ["planned", "installing", "installed", "failed"], "type": "string" },
+          "state": {
+            "enum": ["planned", "installing", "installed", "activated", "failed"],
+            "type": "string"
+          },
           "upgrade_id": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "warnings": {
             "items": { "$ref": "#/components/schemas/Warning" },
@@ -3873,22 +3876,22 @@
           },
           "400": { "$ref": "#/components/responses/Problem" },
           "401": { "$ref": "#/components/responses/Problem" },
-          "403": { "$ref": "#/components/responses/Problem" },
           "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
           "500": { "$ref": "#/components/responses/Problem" },
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "ADMIN B/metadata-indexes (ADMIN §9.2 L279): the status of one bucket's typed indexes (S4.2 slice g; SEAM-03 §3.11 index state and watermark, INV-MD-28, through the CP-019 broker, OD-MD-09): each index's field, state (building, ready, failed, dropping), definition generation, required flag and watermark. v1 lists the built-in content_type index, or nothing when the namespace has it switched off. Admitted as POST /v1/search is: the session's principal must be an Active member of the namespace (of tenant tenant_id, required until a namespace record names its tenant, SEAM-03 OD-MD-36) and allowed s3:ListBucket on the bucket, read by ID under that namespace; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; a malformed ID or query 400; no broker reachable is 503",
+        "summary": "ADMIN B/metadata-indexes (ADMIN §9.2 L279): the status of one bucket's typed indexes (S4.2 slice g; SEAM-03 §3.11 index state and watermark, INV-MD-28, through the CP-019 broker, OD-MD-09): each index's field, state (building, ready, failed, dropping), definition generation, required flag and watermark. v1 lists the built-in content_type index, or nothing when the namespace has it switched off. Cluster authority only, served as POST /v1/search is (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03; on agent.mgmt.cluster the verified cluster session's principal goes to the broker). Admitted as POST /v1/search is: the session's principal must be an Active member of the namespace (of tenant tenant_id, required until a namespace record names its tenant, SEAM-03 OD-MD-36) and allowed s3:ListBucket on the bucket, read by ID under that namespace; any scope, bucket or authorization miss is the concealed 404. A malformed ID or query 400; no broker reachable is 503",
         "x-nv-stx-action": "mgmt:namespaces.buckets.metadata_indexes.list",
-        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B09",
         "x-nv-stx-idempotency": "not_applicable",
-        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
         "x-nv-stx-roles": [],
-        "x-nv-stx-route-class": "Builtin"
+        "x-nv-stx-route-class": "ProductDispatch"
       },
       "parameters": [
         {
@@ -3925,23 +3928,23 @@
           },
           "400": { "$ref": "#/components/responses/Problem" },
           "401": { "$ref": "#/components/responses/Problem" },
-          "403": { "$ref": "#/components/responses/Problem" },
           "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
           "500": { "$ref": "#/components/responses/Problem" },
           "503": { "$ref": "#/components/responses/Problem" },
           "504": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "One bucket's whole version counts (S4.2 C2; SEAM-03 §3.7 count_bucket_versions, OD-MD-26 (a), through the CP-019 broker, OD-MD-09): the number of object versions and of delete markers, read at one fresh metadata timestamp under a namespace snapshot lease the broker registers and releases. Counts only: no key, version ID or resume position. Admitted as B/metadata-indexes is, but for s3:ListBucketVersions: the session's principal must be an Active member of the namespace (of tenant tenant_id, required until a namespace record names its tenant, SEAM-03 OD-MD-36) and allowed s3:ListBucketVersions on the bucket, read by ID under that namespace; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; a malformed ID or query 400; no broker reachable, or a store that cannot protect the read, is 503; a count that outruns its bound is 504",
+        "summary": "One bucket's whole version counts (S4.2 C2; SEAM-03 §3.7 count_bucket_versions, OD-MD-26 (a), through the CP-019 broker, OD-MD-09): the number of object versions and of delete markers, read at one fresh metadata timestamp under a namespace snapshot lease the broker registers and releases. Counts only: no key, version ID or resume position. Cluster authority only, served as POST /v1/search is (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03; on agent.mgmt.cluster the verified cluster session's principal goes to the broker). Admitted as B/metadata-indexes is, but for s3:ListBucketVersions: the session's principal must be an Active member of the namespace (of tenant tenant_id, required until a namespace record names its tenant, SEAM-03 OD-MD-36) and allowed s3:ListBucketVersions on the bucket, read by ID under that namespace; any scope, bucket or authorization miss is the concealed 404. A malformed ID or query 400; no broker reachable, or a store that cannot protect the read, is 503; a count that outruns its bound is 504",
         "x-nv-stx-action": "mgmt:namespaces.buckets.version_counts.get",
-        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B09",
         "x-nv-stx-idempotency": "not_applicable",
-        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
         "x-nv-stx-roles": [],
-        "x-nv-stx-route-class": "Builtin"
+        "x-nv-stx-route-class": "ProductDispatch"
       },
       "parameters": [
         {
@@ -4525,27 +4528,33 @@
             "content": {
               "application/json": { "schema": { "$ref": "#/components/schemas/SearchPage" } }
             },
-            "description": "One page of hits and the next cursor"
+            "description": "One page of hits and the next cursor",
+            "headers": {
+              "Cache-Control": {
+                "description": "no-store: the page is never cached or stored",
+                "schema": { "type": "string" }
+              }
+            }
           },
           "400": { "$ref": "#/components/responses/Problem" },
           "401": { "$ref": "#/components/responses/Problem" },
-          "403": { "$ref": "#/components/responses/Problem" },
           "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
           "500": { "$ref": "#/components/responses/Problem" },
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Typed metadata search, v1: one bucket, a key-prefix filter, one page in key order (SEAM-03 §3.11 through the CP-019 broker, OD-MD-09). The session's principal must be an Active member of the named namespace and allowed s3:ListBucket on the bucket; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; no broker reachable is 503",
+        "summary": "Typed metadata search, v1: one bucket, a key-prefix filter, one page in key order (SEAM-03 §3.11 through the CP-019 broker, OD-MD-09). Cluster authority only (S4.2, XO ruling A, 17 November 2026): on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03); on agent.mgmt.cluster the agent serves it from the verified cluster session and forwards that session's principal to the broker. Non-mutating: no Idempotency-Key and no If-Match are read, nothing is written, Cache-Control: no-store. The session's principal must be an Active member of the named namespace and allowed s3:ListBucket on the bucket; any scope, bucket or authorization miss is the concealed 404. A malformed body is 400; no broker reachable is 503",
         "x-nv-stx-action": "mgmt:search.query",
-        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B09",
         "x-nv-stx-idempotency": "not_applicable",
-        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
         "x-nv-stx-max-body-bytes": 16384,
         "x-nv-stx-roles": [],
-        "x-nv-stx-route-class": "Builtin"
+        "x-nv-stx-route-class": "ProductDispatch"
       }
     },
     "/v1/system/accounts": {
@@ -5893,7 +5902,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Remove an installation, draining a running provider first (SEAM-17 §3.14.3; SEAM-16 §3.7.2 Failed/Staged -> Removed; S2.2 task 5d-a, code first). Query: teardown=drain|cancel, at most once, default drain, recorded as given (no other query word; a bad one is 422 MGT_FIELD_INVALID on teardown); over the console channel no query is delegable, so the channel's removal is always drain. No body and no If-Match; Idempotency-Key required, replayed from the journal (the same key on the same installation and mode answers the first removal; another is ERR_IDEMPOTENCY_KEY_REUSED). node.admin locally, or the console delegate of the binding that created the installation (another binding's, an unknown, a malformed or an already removed ID is the same concealed 404). A key this principal used on another operation of the installation (its revoke included) is ERR_IDEMPOTENCY_KEY_REUSED with nothing journalled. Removable: an active installation (desired enabled or disabled), or a failed or revoked one with no provider session from its release; anything else (activating or pending, a failed or revoked installation's live provider) is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. One host-journal batch, the 0x8032 version-3 removed record, for teardown=drain with a provider session up from the release its plugin_installation operation (running), and ext.installation.removed (action 76), before the answer. S2.2 task 5d-b-3 (plan A4): a running provider is then drained (SHUTDOWN, up to the drain grace) and stopped; the operation ends succeeded, or failed EXT_PROVIDER_STOP_FORCED when the provider was stopped without closing its session in time; teardown=cancel stops it at once with no operation. The release directory and active link are kept (state_reason release_kept_reclaim_pending, reclaim in a later slice); the artifact stays staged and DELETE /v1/system/plugin-packages/staged/{artifact_digest} can then remove it",
+        "summary": "Remove an installation, draining a running provider first (SEAM-17 §3.14.3; SEAM-16 §3.7.2 Failed/Staged -> Removed; S2.2 task 5d-a, code first). Query: teardown=drain|cancel, at most once, default drain, recorded as given (no other query word; a bad one is 422 MGT_FIELD_INVALID on teardown); over the console channel no query is delegable, so the channel's removal is always drain. No body and no If-Match; Idempotency-Key required, replayed from the journal (the same key on the same installation and mode answers the first removal; another is ERR_IDEMPOTENCY_KEY_REUSED). node.admin locally, or the console delegate of the binding that created the installation (another binding's, an unknown, a malformed or an already removed ID is the same concealed 404). A key this principal used on another operation of the installation (its revoke included) is ERR_IDEMPOTENCY_KEY_REUSED with nothing journalled. Removable: an active installation (desired enabled or disabled), or a failed or revoked one with no provider session from its release; anything else (activating or pending, a failed or revoked installation's live provider) is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. One host-journal batch, the 0x8032 version-3 removed record, for teardown=drain with a provider session up from the release its plugin_installation operation (running), and ext.installation.removed (action 76), before the answer. S2.2 task 5d-b-3 (plan A4): a running provider is then drained (SHUTDOWN, up to the drain grace) and stopped; the operation ends succeeded, or failed EXT_PROVIDER_STOP_FORCED when the provider was stopped without closing its session in time; teardown=cancel stops it at once with no operation. The release directory and active link are kept (state_reason release_kept_reclaim_pending, reclaim in a later slice); the artifact stays staged and DELETE /v1/system/plugin-packages/staged/{artifact_digest} can then remove it. S2.7 3e removal: a plugin installation (no target_instance) is removable from installed once its create's operation has settled, or from failed; while its create is unsettled (the view's state_reason install_pending) it is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. Its batch is the version-3 record (prior state installed or failed) and ext.installation.removed with the same prior state, with no operation and no drain (a plugin has no provider session; the teardown word is recorded as given). Its release files are kept (storage workers already running from them are not broken), it no longer counts as installed, and the same release may be created again",
         "x-nv-stx-action": "mgmt:system.plugin_installations.delete",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": true,
@@ -6401,7 +6410,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Plan the install of a staged, verified native-dependency artifact (SEAM-17 §3.12; SEAM-19 §3.19, joint ruling of 12 November 2026: InstallRelease only, the result is installed, never activated; S2.2 task 7b). artifact_kind must be native-dependency: core, plugin and provider are 422 MGT_FIELD_INVALID on artifact_kind (they have their own routes), and data-service, kms-service, management-service, third-party-runtime and profile are 501 ERR_UNSUPPORTED. A digest that is not a served staged native-dependency is 422 on staged_artifact_digest; a development artifact outside its epoch is DEP_DEV_ONLY_ARTIFACT. One host-journal batch of the service_upgrade operation (0x0040, queued), its Idempotency-Key record (0x0042) and its dep.upgrade.planned audit record (action 85). Needs an unrestricted node.admin session, or a console channel request in group core_upgrade (as the binding's console delegate, origin console_channel)",
+        "summary": "Plan the install of a staged, verified native-dependency artifact (SEAM-17 §3.12; SEAM-19 §3.19, joint ruling of 12 November 2026: InstallRelease only, the result is installed, never activated; S2.2 task 7b), or the storage role's first admission of a staged, verified data-service artifact (storage admission without an agent restart, the XO's q134: InstallRelease, then the storage role's ActivateGeneration and launch; the result is activated). artifact_kind must be native-dependency or data-service: core, plugin and provider are 422 MGT_FIELD_INVALID on artifact_kind (they have their own routes), and kms-service, management-service, third-party-runtime and profile are 501 ERR_UNSUPPORTED. A digest that is not a served staged artifact of that kind is 422 on staged_artifact_digest; a development artifact outside its epoch is DEP_DEV_ONLY_ARTIFACT. A data-service plan on a node that is not a storage card, or while nv-stx-storage.service is active (a live storage upgrade, SEAM-19 §3.19 Drain/Resume, is not served), is ERR_FAILED_PREREQUISITE. One host-journal batch of the service_upgrade operation (0x0040, queued), its Idempotency-Key record (0x0042) and its dep.upgrade.planned audit record (action 85). Needs an unrestricted node.admin session, or a console channel request in group core_upgrade (as the binding's console delegate, origin console_channel)",
         "x-nv-stx-action": "mgmt:system.service_upgrades.create",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": true,
@@ -6432,7 +6441,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "A native-dependency service upgrade's state (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b): planned, installing (InstallRelease asked for, outcome not yet journalled), installed (with installed_path, /var/lib/nv-stx/releases/native-deps/<name>/<release_id>) or failed (with the helper's code); never activated, a dependent provider binds the release at its own ActivateGeneration. The ETag is the operation's revision. An unknown or malformed ID is the concealed 404. Over the console channel (group core_upgrade) the binding's delegate reads only an upgrade it planned; any other is the same concealed 404",
+        "summary": "A service upgrade's state (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b): planned, installing (InstallRelease, and for a data-service the activation, asked for, outcome not yet journalled), installed (a native-dependency, with installed_path, /var/lib/nv-stx/releases/native-deps/<name>/<release_id>), activated (a data-service, only once the storage role's active RoleActivation record is journalled; SEAM-19 INV-DEP-21) or failed (with the helper's code, or ERR_FAILED_PREREQUISITE for a refused activation); a native-dependency is never activated, a dependent provider binds the release at its own ActivateGeneration. The ETag is the operation's revision. An unknown or malformed ID is the concealed 404. Over the console channel (group core_upgrade) the binding's delegate reads only an upgrade it planned; any other is the same concealed 404",
         "x-nv-stx-action": "mgmt:system.service_upgrades.get",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": true,
@@ -6528,7 +6537,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Start a planned native-dependency service upgrade (SEAM-17 §3.12; SEAM-19 §3.19 steps 1 and 4's InstallRelease; S2.2 task 7b). No body (an empty JSON object is tolerated). An upgrade that is not planned is ERR_FAILED_PREREQUISITE; a development epoch other than the plan's is DEP_MODE_EPOCH_STALE. One host-journal batch of the operation's running revision, its Idempotency-Key record and its dep.upgrade.started audit record (action 86), then one helper InstallRelease; its outcome is journalled as installed or failed. A restart re-asks an unsettled one (InstallRelease verifies an installed tree and never overwrites it). Over the console channel (group core_upgrade) the binding's delegate starts only an upgrade it planned; any other is the same concealed 404",
+        "summary": "Start a planned service upgrade (SEAM-17 §3.12; SEAM-19 §3.19 steps 1 and 4's InstallRelease; S2.2 task 7b). No body (an empty JSON object is tolerated). An upgrade that is not planned is ERR_FAILED_PREREQUISITE, and so is a data-service one on a node that is not a storage card or while nv-stx-storage.service is active (nothing journalled; a running storage is never stopped); a development epoch other than the plan's is DEP_MODE_EPOCH_STALE. One host-journal batch of the operation's running revision, its Idempotency-Key record and its dep.upgrade.started audit record (action 86), then one helper InstallRelease; its outcome is journalled as installed or failed. A data-service release is then activated as the storage role (journal-first RoleActivation records, ActivateGeneration) and launched, and the outcome is journalled as activated or failed. A restart re-asks an unsettled one (InstallRelease verifies an installed tree and never overwrites it). Over the console channel (group core_upgrade) the binding's delegate starts only an upgrade it planned; any other is the same concealed 404",
         "x-nv-stx-action": "mgmt:system.service_upgrades.start",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": true,

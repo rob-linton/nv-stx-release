@@ -328,7 +328,10 @@ fn answer_view(
     target: ArtifactDigest,
 ) -> Option<(ServiceUpgradeView, Vec<String>)> {
     let v: ServiceUpgradeView = serde_json::from_slice(body(r)).ok()?;
+    // the view's `check` admits a data-service view too (SEAM-17; storage admission, the XO's q134); this rollout
+    // plans only its own kind, so a view of another kind is not this job's answer
     (v.check().is_ok()
+        && v.request.artifact_kind == KIND
         && id.is_none_or(|id| v.upgrade_id.to_text() == id)
         && v.request.staged_artifact_digest == target)
         .then(|| {
@@ -522,6 +525,17 @@ fn apply(c: &Console, s: &Snapshot, node: &str, v: &ServiceUpgradeView) -> bool 
                     disconnected: Some(None),
                     ..Move::default()
                 },
+            );
+        }
+        ServiceUpgradeState::Activated => {
+            // a native-dependency is never activated: `answer_view` admits only this job's kind, and SEAM-17's
+            // `check` refuses `activated` for it, so a card that reports it anyway is not trusted
+            uncertain(
+                c,
+                s,
+                node,
+                None,
+                "the card reports a native-dependency activated",
             );
         }
         ServiceUpgradeState::Failed => {

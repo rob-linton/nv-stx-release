@@ -3398,7 +3398,7 @@ pub(crate) async fn run(
     out.push(("s14_outbox_emit", s14));
     out.push((
         "s15_audit_sealer_reads",
-        s15_audit_sealer_reads(auth, raw, &a, &b, bucket, &g1).await,
+        Box::pin(s15_audit_sealer_reads(auth, raw, &a, &b, bucket, &g1)).await,
     ));
     out.push(("s31_scoped_scan", s31_scoped_scan(auth, &a, &b).await));
     out.push((
