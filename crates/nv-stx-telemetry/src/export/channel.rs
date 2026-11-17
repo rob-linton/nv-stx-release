@@ -15,6 +15,9 @@
 //!   [`decode_snapshot`]). Only system-scope samples of metrics the registry exports at system scope are encoded, and
 //!   the decoder rebuilds every family from the registry by name, so an unregistered name, an undeclared label key or
 //!   a value of the wrong kind never becomes a [`Family`] (SEAM-18 INV-TEL-09, INV-TEL-47).
+//! - **One family, any scope** ([`encode_family`], [`decode_family`]): the same family shape and registry rebuild for
+//!   one export scope; S4.22 task 2 slice 1b's SCC namespace-metrics report (`nv_stx_mgmt_api::scc`) carries
+//!   namespace families in it.
 //!
 //! Pure: no I/O and no clock.
 
@@ -23,7 +26,7 @@ use prost::Message;
 use super::prometheus::{ExportScope, Family, Number, Sample, Value};
 use super::sink::{ConfiguredSink, SinkRefusal, SinkSet, SinkSpec};
 use crate::audit::proto::ScopeKind;
-use crate::metric::{MetricType, ScopeClass, metrics};
+use crate::metric::{MetricType, metrics};
 
 /// The family id (ruling Q1).
 pub const FAMILY_ID: &str = "nv-stx.telemetry-export.v1";
@@ -243,7 +246,8 @@ pub enum BodyError {
     UnknownFamily,
     /// A label key the family's row does not declare.
     UndeclaredLabel,
-    /// A value of the wrong kind for the family's type, or a missing value.
+    /// A value of the wrong kind for the family's type, a missing value, or a histogram whose bucket count is not its
+    /// family's registered set's.
     WrongValue,
     /// More than [`MAX_FAMILIES`] families or [`MAX_SAMPLES`] samples in one family.
     TooMany,
@@ -348,6 +352,61 @@ pub fn decode_config(body: &[u8]) -> Result<SinkSet, BodyError> {
     Ok(set)
 }
 
+/// `family`'s samples in `scope` as a [`FamilyValue`] (S4.22 task 2 slice 1b: the SCC namespace-metrics report reuses
+/// this shape). Samples of another scope are left out, uncapped; `None` when the registry does not export the metric in
+/// `scope`'s class or no sample is left.
+#[must_use]
+pub fn encode_family(scope: &ExportScope, family: &Family) -> Option<FamilyValue> {
+    // SEAM-18 INV-TEL-09: only this scope's series of a metric exported in its class
+    if !family.desc.allows(scope.class()) {
+        return None;
+    }
+    let samples: Vec<SampleValue> = family
+        .samples
+        .iter()
+        .filter(|s| s.scope == *scope)
+        .map(sample_value)
+        .collect();
+    (!samples.is_empty()).then(|| FamilyValue {
+        name: family.desc.name.to_owned(),
+        samples,
+    })
+}
+
+/// Reads one [`FamilyValue`] back for `scope`: the name is looked up in the registry (and must be exported in `scope`'s
+/// class), every label key in its row (the row's static key is kept), and every value checked against its type; every
+/// sample gets `scope`.
+///
+/// # Errors
+/// [`BodyError::UnknownFamily`], [`BodyError::UndeclaredLabel`], [`BodyError::WrongValue`] (also a histogram whose
+/// bucket count is not its registered set's), or [`BodyError::TooMany`] for more than [`MAX_SAMPLES`] samples.
+pub fn decode_family(scope: &ExportScope, value: FamilyValue) -> Result<Family, BodyError> {
+    // SEAM-18 INV-TEL-47: only a registered name becomes a family, and only one exported in this scope's class
+    let desc = metrics::ALL
+        .iter()
+        .copied()
+        .find(|d| d.name == value.name)
+        .filter(|d| d.allows(scope.class()))
+        .ok_or(BodyError::UnknownFamily)?;
+    if value.samples.len() > MAX_SAMPLES {
+        return Err(BodyError::TooMany);
+    }
+    let mut samples = Vec::with_capacity(value.samples.len());
+    for s in value.samples {
+        let mut labels = Vec::with_capacity(s.labels.len());
+        for l in s.labels {
+            let key = desc.label(&l.key).ok_or(BodyError::UndeclaredLabel)?.key;
+            labels.push((key, l.value));
+        }
+        samples.push(Sample {
+            scope: scope.clone(),
+            labels,
+            value: value_of(desc.ty, desc.buckets.len(), s.value)?,
+        });
+    }
+    Ok(Family { desc, samples })
+}
+
 /// The `RESPONSE` body of `families`: only the samples in [`ExportScope::System`] of families the registry exports at
 /// system scope; a family left with no sample is omitted.
 #[must_use]
@@ -359,22 +418,12 @@ pub fn encode_snapshot(
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(families.len().min(MAX_FAMILIES));
     // SEAM-18 INV-TEL-09: only system-scope series of system-exported metrics cross to the exporter
-    for f in families
-        .iter()
-        .filter(|f| f.desc.allows(ScopeClass::System))
-    {
-        let samples: Vec<SampleValue> = f
-            .samples
-            .iter()
-            .filter(|s| s.scope == ExportScope::System)
-            .take(MAX_SAMPLES)
-            .map(sample_value)
-            .collect();
-        if !samples.is_empty() && out.len() < MAX_FAMILIES {
-            out.push(FamilyValue {
-                name: f.desc.name.to_owned(),
-                samples,
-            });
+    for f in families {
+        if let Some(mut v) = encode_family(&ExportScope::System, f)
+            && out.len() < MAX_FAMILIES
+        {
+            v.samples.truncate(MAX_SAMPLES);
+            out.push(v);
         }
     }
     MetricsSnapshot {
@@ -437,30 +486,7 @@ pub fn decode_snapshot(body: &[u8]) -> Result<DecodedSnapshot, BodyError> {
     }
     let mut families = Vec::with_capacity(m.families.len());
     for f in m.families {
-        // SEAM-18 INV-TEL-47: only a registered name becomes a family, and only one exported at system scope
-        let desc = metrics::ALL
-            .iter()
-            .copied()
-            .find(|d| d.name == f.name)
-            .filter(|d| d.allows(ScopeClass::System))
-            .ok_or(BodyError::UnknownFamily)?;
-        if f.samples.len() > MAX_SAMPLES {
-            return Err(BodyError::TooMany);
-        }
-        let mut samples = Vec::with_capacity(f.samples.len());
-        for s in f.samples {
-            let mut labels = Vec::with_capacity(s.labels.len());
-            for l in s.labels {
-                let key = desc.label(&l.key).ok_or(BodyError::UndeclaredLabel)?.key;
-                labels.push((key, l.value));
-            }
-            samples.push(Sample {
-                scope: ExportScope::System,
-                labels,
-                value: value_of(desc.ty, s.value)?,
-            });
-        }
-        families.push(Family { desc, samples });
+        families.push(decode_family(&ExportScope::System, f)?);
     }
     Ok(DecodedSnapshot {
         producer_instance: m.producer_instance,
@@ -470,7 +496,13 @@ pub fn decode_snapshot(body: &[u8]) -> Result<DecodedSnapshot, BodyError> {
     })
 }
 
-fn value_of(ty: MetricType, v: Option<sample_value::Value>) -> Result<Value, BodyError> {
+/// `v` checked against `ty`; a histogram's bucket count must be `bucket_count`, its family's registered set (the last
+/// `+Inf`), so a peer cannot make the reader hold buckets past the registry's bound.
+fn value_of(
+    ty: MetricType,
+    bucket_count: usize,
+    v: Option<sample_value::Value>,
+) -> Result<Value, BodyError> {
     use sample_value::Value as V;
     match (ty, v) {
         (MetricType::Counter, Some(V::CounterU64(n))) => Ok(Value::Counter(Number::U64(n))),
@@ -478,10 +510,13 @@ fn value_of(ty: MetricType, v: Option<sample_value::Value>) -> Result<Value, Bod
         (MetricType::Gauge, Some(V::GaugeU64(n))) => Ok(Value::Gauge(Number::U64(n))),
         (MetricType::Gauge, Some(V::GaugeF64(x))) => Ok(Value::Gauge(Number::F64(x))),
         (MetricType::Info, Some(V::Info(true))) => Ok(Value::Info),
-        (MetricType::Histogram, Some(V::Histogram(h))) => Ok(Value::Histogram {
-            buckets: h.buckets,
-            sum: h.sum,
-        }),
+        // SEAM-18 INV-TEL-47: the registered bucket set at decode, before any sample is kept (review M2)
+        (MetricType::Histogram, Some(V::Histogram(h))) if h.buckets.len() == bucket_count => {
+            Ok(Value::Histogram {
+                buckets: h.buckets,
+                sum: h.sum,
+            })
+        }
         _ => Err(BodyError::WrongValue),
     }
 }
@@ -530,6 +565,46 @@ mod tests {
         );
     }
 
+    /// One namespace family round trips in its scope only; a metric not exported at namespace scope is refused there
+    /// (DENY), and so is it at encode time.
+    #[test]
+    fn a_namespace_family_round_trips_in_its_scope_only() {
+        let a = ExportScope::Namespace("ns_a".to_owned());
+        let b = ExportScope::Namespace("ns_b".to_owned());
+        let n = metrics::S3_REQUEST_DURATION_SECONDS.buckets.len();
+        let s = |scope: &ExportScope| Sample {
+            scope: scope.clone(),
+            labels: vec![("op", "GetObject".to_owned()), ("outcome", "ok".to_owned())],
+            value: Value::Histogram {
+                buckets: vec![1; n],
+                sum: 0.5,
+            },
+        };
+        let fam = Family {
+            desc: &metrics::S3_REQUEST_DURATION_SECONDS,
+            samples: vec![s(&a), s(&b)],
+        };
+        let v = encode_family(&a, &fam).unwrap();
+        assert_eq!(v.samples.len(), 1, "B's sample never crosses under A");
+        assert_eq!(
+            decode_family(&a, v).unwrap(),
+            Family {
+                desc: &metrics::S3_REQUEST_DURATION_SECONDS,
+                samples: vec![s(&a)],
+            }
+        );
+        let sys = Family {
+            desc: &metrics::CORE_MEMORY_BYTES,
+            samples: vec![gauge(a.clone(), "rss", 1)],
+        };
+        assert_eq!(encode_family(&a, &sys), None);
+        let smuggled = FamilyValue {
+            name: metrics::CORE_MEMORY_BYTES.name.to_owned(),
+            samples: Vec::new(),
+        };
+        assert_eq!(decode_family(&a, smuggled), Err(BodyError::UnknownFamily));
+    }
+
     /// DENY: an unregistered name, an undeclared key and a wrong value kind never become a family.
     #[test]
     fn an_unregistered_name_key_or_value_kind_is_refused() {
@@ -570,6 +645,67 @@ mod tests {
             Err(BodyError::WrongValue)
         );
         assert_eq!(decode_snapshot(&[0xff, 0xff]), Err(BodyError::Malformed));
+    }
+
+    /// DENY (review M2): a histogram whose bucket count is not its family's registered set's is refused at decode, one
+    /// over and far over, in namespace scope and in the system snapshot; ALLOW: the registered count still decodes.
+    #[test]
+    fn a_histogram_off_its_registered_bucket_count_is_refused_at_decode() {
+        let reg = metrics::S3_REQUEST_DURATION_SECONDS.buckets.len();
+        let sys_reg = metrics::MD_LIST_PAGE_SECONDS.buckets.len();
+        assert!(
+            reg > 0 && sys_reg > 0,
+            "oracle: both are registered histograms"
+        );
+        let fam = |name: &str, labels: &[(&str, &str)], n: usize| FamilyValue {
+            name: name.into(),
+            samples: vec![SampleValue {
+                labels: labels
+                    .iter()
+                    .map(|(k, v)| LabelPair {
+                        key: (*k).into(),
+                        value: (*v).into(),
+                    })
+                    .collect(),
+                value: Some(sample_value::Value::Histogram(HistogramValue {
+                    buckets: vec![1; n],
+                    sum: 0.5,
+                })),
+            }],
+        };
+        let ns = ExportScope::Namespace("ns_a".to_owned());
+        let s3 = |n| {
+            fam(
+                metrics::S3_REQUEST_DURATION_SECONDS.name,
+                &[("op", "GetObject"), ("outcome", "ok")],
+                n,
+            )
+        };
+        assert!(decode_family(&ns, s3(reg)).is_ok());
+        for n in [reg + 1, reg - 1, 0, 1 << 20] {
+            assert_eq!(decode_family(&ns, s3(n)), Err(BodyError::WrongValue), "{n}");
+        }
+        let snapshot = |n| {
+            MetricsSnapshot {
+                producer_instance: 1,
+                service_name: "s".into(),
+                service_instance_id: "i".into(),
+                families: vec![fam(
+                    metrics::MD_LIST_PAGE_SECONDS.name,
+                    &[("acl", "open"), ("cache", "warm")],
+                    n,
+                )],
+            }
+            .encode_to_vec()
+        };
+        assert!(decode_snapshot(&snapshot(sys_reg)).is_ok());
+        for n in [sys_reg + 1, 1 << 20] {
+            assert_eq!(
+                decode_snapshot(&snapshot(n)),
+                Err(BodyError::WrongValue),
+                "{n}"
+            );
+        }
     }
 
     /// The configuration crosses as the export sinks of the set and is re-checked by `configure`; an audit sink or an

@@ -378,8 +378,8 @@ impl SupervisorStorageScc {
             .map_err(|e| e.to_string())
     }
 
-    /// Whether a launch is held (the tests' view of the launch state).
-    #[cfg(test)]
+    /// Whether a launch is held: the storage relaunch ticker's stop condition (`super::storage_launch`, storage
+    /// admission PR2: it never restarts a storage whose token is held), and the tests' view of the launch state.
     pub(crate) fn holds_launch(&self) -> bool {
         self.launch
             .lock()

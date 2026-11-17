@@ -205,14 +205,14 @@ fn sealer_and_opener_fail_closed_when_the_kms_is_unreachable() {
     ]);
     let opener = Cp011Opener::new(keys);
     let mut buf = *b"cipher!!";
-    match opener.open(&gcm, &sealed, &mut buf) {
+    match opener.open(&gcm, &sealed, None, &mut buf) {
         Err(OpenError::Key(e)) => assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE),
         other => panic!("expected a key failure, got {other:?}"),
     }
     assert_eq!(buf, [0; 8], "a failed open leaves zeros");
     let opener_absent = Cp011Opener::new(KeyProviderHandle::Absent);
     let mut buf = *b"cipher!!";
-    match opener_absent.open(&gcm, &sealed, &mut buf) {
+    match opener_absent.open(&gcm, &sealed, None, &mut buf) {
         Err(OpenError::Key(e)) => assert_eq!(e.code(), err::ERR_FEATURE_NOT_INSTALLED),
         other => panic!("expected a key failure, got {other:?}"),
     }
@@ -220,13 +220,13 @@ fn sealer_and_opener_fail_closed_when_the_kms_is_unreachable() {
     // no envelope, or another suite: not authentic here, before any call
     let mut buf = *b"cipher!!";
     assert!(matches!(
-        opener.open(&gcm, &header(8), &mut buf),
+        opener.open(&gcm, &header(8), None, &mut buf),
         Err(OpenError::Authentication)
     ));
     let mut v2 = sealed.clone();
     v2.encryption_version = 2;
     assert!(matches!(
-        opener.open(&gcm, &v2, &mut buf),
+        opener.open(&gcm, &v2, None, &mut buf),
         Err(OpenError::Authentication)
     ));
     assert_eq!(buf, [0; 8]);

@@ -88,8 +88,10 @@ impl Bed {
     }
 
     fn driver(&self, args: &[&str], test_env: bool) -> Output {
+        // 600 s: a full stub session runs 71-101 s, but under builder load 6 of 34 saved runs took 125-290 s and one
+        // took 302.8 s, past the old 300 s limit (exit 124, a red train run on a harness limit; XO, 17 Nov 2026)
         let mut c = Command::new("timeout");
-        c.arg("300")
+        c.arg("600")
             .arg("python3")
             .arg("-I")
             .arg(driver())
