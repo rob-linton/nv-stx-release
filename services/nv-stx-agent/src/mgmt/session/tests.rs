@@ -1121,6 +1121,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "PATCH /v1/tenants/{tenant_id}/limits",
         "POST /v1/namespaces/{namespace_id}/backup-policies",
         "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
+        "POST /v1/namespaces/{namespace_id}/observability/racks/sessions",
         "POST /v1/namespaces/{namespace_id}/role-binding-revocations",
         "POST /v1/namespaces/{namespace_id}/role-bindings",
         "POST /v1/search",

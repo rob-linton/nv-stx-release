@@ -2076,6 +2076,9 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     }
     // S4.21: the racks routes: storage's internal.auz.evaluate first, CP-020 only on its explicit ALLOW
     if racks {
+        // S4.21 tasks 3-4: the sessions row reads its bounded body after the ALLOW; the snapshot and the stream read
+        // none
+        let body = rq.body.clone();
         return racks_route(
             host,
             row,
@@ -2084,6 +2087,7 @@ async fn cluster_route<S: AsyncRead + Unpin>(
             session,
             request,
             reverify,
+            body,
             last_event_id,
         )
         .await;
@@ -2173,9 +2177,10 @@ async fn cluster_route<S: AsyncRead + Unpin>(
 }
 
 /// S4.21: one racks route of a verified cluster session ([`super::racks_dispatch`]): the path's namespace and the
-/// session only (the query and any body are never read), storage's evaluate first, CP-020 on its ALLOW. The stream row
-/// is authorized the same way and answered as a stream ([`super::racks_stream`]).
-#[allow(clippy::too_many_arguments)] // the snapshot's inputs plus the stream's Last-Event-ID
+/// session only (the query is never read; the body only by the sessions row, after the ALLOW), storage's evaluate
+/// first, CP-020 on its ALLOW. The stream row is authorized the same way and answered as a stream
+/// ([`super::racks_stream`]).
+#[allow(clippy::too_many_arguments)] // the snapshot's inputs plus the sessions row's body and the stream's Last-Event-ID
 async fn racks_route(
     host: &Arc<ClaimHost>,
     row: &'static nv_stx_mgmt_api::route::RouteSpec,
@@ -2184,6 +2189,8 @@ async fn racks_route(
     session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
     request: &nv_stx_types::id::RequestId,
     reverify: (Arc<super::cluster_session::ClusterVerifier>, Option<String>),
+    // the request body (the sessions row only)
+    body: Vec<u8>,
     // the request's `Last-Event-ID` (the stream row only)
     last_event_id: Option<String>,
 ) -> Answer {
@@ -2217,7 +2224,7 @@ async fn racks_route(
                 params: &params,
                 if_match: Ok(None),
                 idempotency_key: Ok(None),
-                body: &[],
+                body: &body,
                 query: None,
             };
             let (verifier, presented) = reverify;

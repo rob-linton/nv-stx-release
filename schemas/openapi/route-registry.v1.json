@@ -2618,6 +2618,32 @@
         "headers": [{ "name": "Last-Event-ID", "required": false, "schema": { "type": "string" } }],
         "problems": [401, 403, 404, 421, 500, 503]
       }
+    },
+    {
+      "operation": "namespaces.observability.racks.sessions.create",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/observability/racks/sessions",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "rack_telemetry" },
+      "action": { "fixed": "mgmt:namespaces.observability.racks.read" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 102,
+      "request_schema": "RacksSessionCreate",
+      "response_schema": "RacksSessionTicket",
+      "openapi": {
+        "summary": "A signed 30 Hz fast-session ticket for this namespace (S4.21 tasks 3-4; SEAM-18 §3.22 racks-session.v1; OD-TEL-19 interim path). Cluster authority only (421 on agent.mgmt). Authorized exactly as the snapshot: the snapshot's action mgmt:namespaces.observability.racks.read on [the caller's home tenant, the path's namespace] through storage's internal.auz.evaluate, concealed 404 otherwise. The agent then sends its per-start issuer key to CP-020 and signs the ticket it answers for (INTERIM: an in-memory Ed25519 key per agent start; CP-020's self-signed endpoint certificate, rotated 2 days before expiry; SEAM-13 issuer keys and endpoint PKI later). Native clients only: client_kind browser is 501 ERR_FEATURE_PLANNED until an origin allowlist exists; shards are 501 until an assignment authority exists; an unknown member or another publisher_id is 422 MGT_FIELD_INVALID. Issues a short-lived credential and changes no product state: audited under the racks family code 102 and never keyed (no Idempotency-Key; the XO ruling of 15 November 2026, the exemption of POST /v1/auth/sessions). 503 EXT_PROVIDER_UNAVAILABLE when CP-020's management session is down, ERR_FEATURE_DISABLED when CP-020 serves no fast listener",
+        "success": { "status": 200, "description": "The ticket (an S5 value: present it only in the hello on the first bidirectional stream, never in a URL), its expiry on the publisher's clock, the WebTransport URL and the endpoint certificate's SHA-256 to pin" },
+        "problems": [400, 401, 403, 404, 413, 421, 422, 500, 501, 503]
+      }
     }
   ]
 }
