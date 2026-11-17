@@ -701,6 +701,9 @@ const SCENARIO_USAGE: &str = "nv-stx-scenarios scenario run <scenario.toml> --en
      nv-stx-scenarios scenario run <scenario.toml> --actor <name>=<ip:port>,<sni>,<0600 creds file>,<bucket>... \
      --ca <ca.pem> --out <dir> [same options]  (one --actor per declared [[actor]]; never with --endpoint, --host, \
      --creds or --bucket)\n       \
+     nv-stx-scenarios scenario run <scenario.toml> --ca <ca.pem> --out <dir> --mgmt ... [same options]  (a scenario \
+     with no S3 step: no --endpoint or --actor binds no S3 endpoint, and --host, --creds, --bucket and --region are \
+     then refused as unused; its [health] lists mgmt-endpoint-reachable, never s3-endpoint-reachable)\n       \
      mgmt steps add [--mgmt <https://host[:port]>,<0600 token file>] (no [[actor]]) or \
      [--mgmt-actor <name>=<https://host[:port]>,<0600 token file>]... (with [[actor]]), under the same --ca, and \
      [--var <name>=<value>]...\n       \
@@ -729,7 +732,11 @@ const SCENARIO_USAGE: &str = "nv-stx-scenarios scenario run <scenario.toml> --en
 /// exits 3, never 0 (`scenario::run` module docs). Its `ctl` steps run the nv-stxctl of `--nvstxctl <path>`, required
 /// when the scenario has a ctl step and refused when it has none, with every `--nvstxctl-arg <arg>` (only with it):
 /// those pairs are taken out of the argv before any other flag is read, so a bound `--endpoint` or `--ca` is never
-/// read as this command's own.
+/// read as this command's own. A scenario with no S3 step (only `mgmt`, `ctl`, `fault` and `wait`) needs no S3
+/// binding: given `--endpoint` (or `--actor`) it is bound and probed exactly as for any scenario; given neither, the run
+/// has no S3 endpoint (`run::run_mgmt_only`) and `--host`, `--creds`, `--bucket` and `--region` are refused as unused
+/// (exit 2). A listed health probe with no endpoint bound for it (`s3-endpoint-reachable` without the S3 binding,
+/// `mgmt-endpoint-reachable` without `--mgmt`/`--mgmt-actor`) is a usage error (`run::check_probes`); nothing runs.
 fn scenario_cmd(args: &[String]) -> ExitCode {
     use nv_stx_scenarios::mgmt;
     use nv_stx_scenarios::s3load::tls;
@@ -767,10 +774,12 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
     if let Some(e) = scenario_args_refusal(&args[4..]) {
         return usage(&e);
     }
-    /// The single endpoint, or one per declared `[[actor]]`.
+    /// The single endpoint, one per declared `[[actor]]`, or none (a scenario with no S3 step, run without
+    /// `--endpoint` and `--actor`).
     enum Bound {
         Single(run::Endpoint),
         Actors(Vec<run::ActorEndpoint>),
+        None,
     }
     let parsed = (|| -> Result<(Scenario, Bound, run::Options, PathBuf), String> {
         let sc = Scenario::load(&PathBuf::from(path))?;
@@ -795,7 +804,21 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
             .filter(|(_, a)| *a == "--actor")
             .map(|(i, _)| args.get(i + 1).ok_or("--actor needs a value"))
             .collect::<Result<_, _>>()?;
-        let bound = if actor_args.is_empty() {
+        // WP-D4-02 task 3: a scenario with no S3 step needs no S3 binding; without --endpoint and --actor it runs
+        // with none, and the S3 binding's other flags are refused as unused (they would bind nothing)
+        let no_s3 =
+            !sc.has_s3_step() && actor_args.is_empty() && !args.iter().any(|a| a == "--endpoint");
+        let bound = if no_s3 {
+            if let Some(f) = ["--host", "--creds", "--bucket", "--region"]
+                .into_iter()
+                .find(|f| args.iter().any(|a| a == f))
+            {
+                return Err(format!(
+                    "{f} is unused: the scenario has no S3 step and no --endpoint is given (refused, nothing ran)"
+                ));
+            }
+            Bound::None
+        } else if actor_args.is_empty() {
             if !sc.actors.is_empty() {
                 return Err(
                     "the scenario declares [[actor]]: bind each one with --actor".to_owned(),
@@ -936,6 +959,8 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
             });
         }
         run::check_mgmt(&sc, mgmt_bound.iter().map(|m| m.actor.as_deref()))?;
+        // a listed probe with no endpoint bound for it is a usage error: nothing runs
+        run::check_probes(&sc, !matches!(bound, Bound::None), &mgmt_bound)?;
         let mut vars = std::collections::BTreeMap::new();
         for v in all("--var")? {
             let (name, value) = v
@@ -1054,6 +1079,10 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
     let o = match &bound {
         Bound::Single(ep) => rt.block_on(run::run(&sc, ep, &opts)),
         Bound::Actors(actors) => match rt.block_on(run::run_actors(&sc, actors, &opts)) {
+            Ok(o) => o,
+            Err(e) => return usage(&e),
+        },
+        Bound::None => match rt.block_on(run::run_mgmt_only(&sc, &opts)) {
             Ok(o) => o,
             Err(e) => return usage(&e),
         },
