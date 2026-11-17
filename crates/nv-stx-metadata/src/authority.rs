@@ -17,13 +17,14 @@ use core::future::Future;
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
     BackupPolicyGrant, ClusterAccountLookupGrant, ClusterBootstrapGrant, ClusterSessionIssueGrant,
-    ClusterSessionReadGrant, LimitsAdminGrant, NamespaceAdminOp, NamespaceAuthzReadGrant,
-    NamespaceProfileGrant, OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext,
+    ClusterSessionReadGrant, IngressGroupReadGrant, LimitsAdminGrant, NamespaceAdminOp,
+    NamespaceAuthzReadGrant, NamespaceProfileGrant, OperationCode, OutboxScanGrant, OutboxScanPass,
+    RequestContext, RoleBindingReadGrant,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
     BindingId, BucketId, CommitId, CredentialId, InternalGenerationId, ManifestId, NamespaceId,
-    OutboxEventId, PrincipalId, RecordId, ReservationId, TenantId, UploadId,
+    OutboxEventId, PrincipalId, ProducerId, RecordId, ReservationId, TenantId, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::PrincipalContext;
@@ -346,6 +347,20 @@ pub enum ScopePurpose {
     /// home; every write, delete, other family, other namespace, other principal or staging key is
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Only storage's Authorization role builds it.
     NamespaceAuthzRead = 28,
+    /// (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 4: the number reserved since 14 November, its
+    /// gate rule added here) One dispatch's read-only System role-binding read under a kernel-minted
+    /// [`RoleBindingReadGrant`] ([`MetadataScope::for_role_binding_read`]): administrative, System scope only. It reaches
+    /// the System administrative RoleBinding `0x06` rows by exact point get and by one bounded, paged range read (never a
+    /// tenant's `0x06`), and the exact Principal `0x04` row of its subject at the system home; every write, delete,
+    /// marker, other family, other scope or staging key is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Which bindings
+    /// are `Active` is the reader's question, not the gate's.
+    RoleBindingRead = 25,
+    /// (S5.8 slice 1, `GET S/ingress-groups/{ig}` and `.../frontend-config`; nv-stx5's SEAM-03 ruling of 15 November
+    /// 2026, item 3; 31 is held by another lane) CP-023's read-only ingress-group read under a kernel-minted
+    /// [`IngressGroupReadGrant`] ([`MetadataScope::for_ingress_groups`]): exact point gets of infrastructure
+    /// IngressGroup `0x0B` rows only; every range read, write, delete, marker, other family or other domain is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    IngressGroups = 32,
     /// (S4.12b M3; SEAM-14 owner nv-stx7's ruling M1 of 16 November 2026; 22-28 held by open PRs, so 31) The
     /// maintenance scope of a kernel-minted scrub context (`OP_PARITY_SCRUB`, [`MetadataScope::for_maintenance`]): its
     /// own namespace's rows read by point get or range, and only RecordDirectory `0x22` and PublicationMarker `0x16`
@@ -494,6 +509,9 @@ pub struct MetadataScope {
     /// (WP-D3-19 task 2) A `LimitsAdmin` scope's namespace target: `Some(n)` when the grant was for namespace `n`'s
     /// document (the scope may then also read its tenant's), `None` for the tenant's own and for every other scope.
     limits_namespace: Option<NamespaceId>,
+    /// (S4.20 slice 1) An `LbAdapter` meter-append scope's producer: the only actor whose Idempotency `0x0B` rows it may
+    /// read and insert. `None` for every other scope.
+    meter_producer: Option<ProducerId>,
 }
 
 /// What a scope is built from, all taken from one `RequestContext`.
@@ -828,6 +846,7 @@ impl MetadataScope {
             profile_actor: None,
             binding_subject: None,
             limits_namespace: None,
+            meter_producer: None,
         }
     }
 
@@ -943,6 +962,7 @@ impl MetadataScope {
             profile_actor: None,
             binding_subject: None,
             limits_namespace: None,
+            meter_producer: None,
         }
     }
 
@@ -1040,6 +1060,7 @@ impl MetadataScope {
             profile_actor: None,
             binding_subject: None,
             limits_namespace: None,
+            meter_producer: None,
         }
     }
 
@@ -1069,6 +1090,7 @@ impl MetadataScope {
             profile_actor: None,
             binding_subject: None,
             limits_namespace: None,
+            meter_producer: None,
         }
     }
 
@@ -1260,6 +1282,59 @@ impl MetadataScope {
             profile_actor: None,
             binding_subject: Some(subject),
             limits_namespace: None,
+            meter_producer: None,
+        }
+    }
+
+    /// (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 3) The read-only `IngressGroups` scope of a
+    /// kernel-minted [`IngressGroupReadGrant`] (consumed: one grant, one dispatch): infrastructure domain, no tenant,
+    /// namespace or principal (the actor is the grant's minting instance), the grant's deadline, not self-marked (it
+    /// writes nothing). The store admits under it only exact point gets of IngressGroup `0x0B` rows
+    /// ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_ingress_groups(grant: IngressGroupReadGrant) -> Self {
+        Self::ingress_groups(grant.deadline())
+    }
+
+    /// (S5.8 slice 1) A test `IngressGroups` scope that no kernel minted, as [`MetadataScope::for_ingress_groups`]
+    /// builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_ingress_groups(deadline: Deadline) -> Self {
+        Self::ingress_groups(deadline)
+    }
+
+    fn ingress_groups(deadline: Deadline) -> Self {
+        Self {
+            domain: DomainClass::Infrastructure,
+            purpose: ScopePurpose::IngressGroups,
+            ..Self::cluster_session_read(deadline)
+        }
+    }
+
+    /// (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 4) The read-only `RoleBindingRead` scope of a
+    /// kernel-minted [`RoleBindingReadGrant`] (consumed: one grant, one dispatch): administrative System scope, no
+    /// tenant or namespace, the grant's subject as the one principal whose `0x04` row it reaches (at the system home),
+    /// the grant's deadline, not self-marked (it writes nothing). The store admits under it only what
+    /// [`crate::scope_gate`] lists for the purpose.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_role_binding_read(grant: RoleBindingReadGrant) -> Self {
+        Self::role_binding_read(grant.subject(), grant.deadline())
+    }
+
+    /// (S5.8 slice 1) A test `RoleBindingRead` scope that no kernel minted, as
+    /// [`MetadataScope::for_role_binding_read`] builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_role_binding_read(subject: PrincipalId, deadline: Deadline) -> Self {
+        Self::role_binding_read(subject, deadline)
+    }
+
+    fn role_binding_read(subject: PrincipalId, deadline: Deadline) -> Self {
+        Self {
+            purpose: ScopePurpose::RoleBindingRead,
+            binding_subject: Some(subject),
+            ..Self::cluster_session_read(deadline)
         }
     }
 
@@ -1288,6 +1363,7 @@ impl MetadataScope {
             profile_actor: None,
             binding_subject: None,
             limits_namespace: None,
+            meter_producer: None,
         }
     }
 
@@ -1324,6 +1400,48 @@ impl MetadataScope {
     /// `LimitsAdmin` scope).
     pub fn limits_namespace(&self) -> Option<NamespaceId> {
         self.limits_namespace
+    }
+
+    /// (S4.20 slice 1) An `LbAdapter` meter-append scope's producer, whose Idempotency `0x0B` rows alone it reaches;
+    /// `None` for every other scope.
+    pub fn meter_producer(&self) -> Option<&ProducerId> {
+        self.meter_producer.as_ref()
+    }
+
+    /// (S4.20 slice 1; SEAM-03 owner nv-stx5's ruling Q2) The `LbAdapter` scope of one accepted `AppendMeterCheckpoint`
+    /// (§3.16): `scope` is the namespace the peer's ServiceAssignment names, `producer` the `ProducerId` recorded for
+    /// the authenticated peer's node, kind and index (never the request's own field, unchecked), `commit` its reconcile
+    /// identity (self-marked: the idempotency record names it). The store admits under it only what
+    /// [`ScopePurpose::LbAdapter`] names ([`crate::scope_gate`]): outbox partition 0 (event insert-if-absent, head get
+    /// and compare-and-set), `producer`'s own `0x0B` rows (get, insert-if-absent) and the NsPolicy stripe 0 get.
+    ///
+    /// **Sealed door.** Compiled only with the `mint-lb-meter` feature, which `layers.toml` `[mint]` grants to CP-019
+    /// alone (`check-layers`, SEAM-01 INV-WS-40); CP-019 calls it only inside its adapter's meter path, after the §3.16
+    /// acceptance rule, and exposes no way to build one.
+    // SEAM-03 INV-MD-61: the adapter's one write runs under this narrow scope, built from the acceptance rule's facts
+    #[cfg(any(test, feature = "mint-lb-meter"))]
+    #[doc(hidden)]
+    pub fn for_lb_meter_append(
+        scope: NamespaceScope,
+        producer: ProducerId,
+        deadline: Deadline,
+        commit: CommitId,
+    ) -> Self {
+        let mut s = Self::build(
+            ScopeParts {
+                tenant: scope.tenant,
+                namespace: scope.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            ScopePurpose::LbAdapter,
+            None,
+        );
+        s.self_marked = Some(commit);
+        s.meter_producer = Some(producer);
+        s
     }
 
     /// (WP-D3-19 task 2, S4.19 slice (b)) The `LimitsAdmin` scope of a kernel-minted [`LimitsAdminGrant`] (consumed):
@@ -1391,6 +1509,7 @@ impl MetadataScope {
             profile_actor: actor,
             binding_subject: None,
             limits_namespace: namespace,
+            meter_producer: None,
         }
     }
 
@@ -2001,6 +2120,96 @@ impl Record for crate::records::record_directory::RecordPin {
             crate::records::record_directory::RECORD_PIN_SCHEMA_VERSION,
         )?;
         Ok(bodies::decode_body(body)?)
+    }
+}
+
+/// SupersedingEnvelope family tag (§3.4.4 `0x26`; SEAM-04 OD-PF-18 (b)).
+pub const FAMILY_SUPERSEDING_ENVELOPE: u8 = 0x26;
+
+/// SupersedingEnvelope `0x26` key (§3.4.4, §3.6.3 L817; S4.3 PR-B): `0x26 ‖ record_id ‖ key_id ‖ inv_u64(key_version)`,
+/// plain (not grouped), so every rewrap of a record lies under one prefix with the newest key version first. It is
+/// keyed by the record's own ID: a stripe member's escrow copy (its creation envelope, byte for byte) resolves through
+/// the member's rows exactly as the record does (nv-stx7's SEAM-15 escrow condition, 15 November 2026).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SupersedingEnvelopeKey {
+    pub record: RecordId,
+    /// The SEAM-15 `KeyId` (16 bytes, never all zero).
+    pub key_id: [u8; 16],
+    /// The key version (never 0).
+    pub key_version: u64,
+}
+
+impl ReadSetKey for SupersedingEnvelopeKey {
+    const FAMILY: u8 = FAMILY_SUPERSEDING_ENVELOPE;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        if self.key_version == 0 {
+            return Err(MdCodecError::KeyMalformed("key_version is 0").into());
+        }
+        k.id(self.record.as_bytes())?;
+        k.id(&self.key_id)?;
+        k.inv_u64(self.key_version);
+        Ok(())
+    }
+}
+
+read_set_key!(SupersedingEnvelopeKey);
+
+impl ScanKey for SupersedingEnvelopeKey {
+    const FAMILY: u8 = FAMILY_SUPERSEDING_ENVELOPE;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        let record =
+            RecordId::from_bytes(r.id()?).map_err(|_| MdCodecError::KeyMalformed("record_id"))?;
+        let key_id = r.id()?;
+        let key_version = r.inv_u64()?;
+        if key_version == 0 {
+            return Err(MdCodecError::KeyMalformed("key_version is 0").into());
+        }
+        Ok(Self {
+            record,
+            key_id,
+            key_version,
+        })
+    }
+}
+
+impl Record for crate::records::record_directory::SupersedingEnvelope {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_SUPERSEDING_ENVELOPE;
+    const SCHEMA_ID: u16 = crate::records::record_directory::SUPERSEDING_ENVELOPE_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 =
+        crate::records::record_directory::SUPERSEDING_ENVELOPE_SCHEMA_VERSION;
+    type Key = SupersedingEnvelopeKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::record_directory::SUPERSEDING_ENVELOPE_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn owns_key(&self, key: &[u8]) -> Result<bool, MdError> {
+        // SEAM-03 INV-MD-38: R9, the row's key names the key ID and version its `key_ref` wraps under (the key's
+        // `key_id ‖ inv_u64(key_version)` tail); the record ID is the key's alone
+        let (id, v) = self
+            .key_of_ref()
+            .ok_or(MdCodecError::ValueMalformed("key_ref"))?;
+        let mut tail = id.to_vec();
+        tail.extend_from_slice(&(!v).to_be_bytes());
+        Ok(key.ends_with(&tail))
+    }
+}
+
+impl ScopedRange<crate::records::record_directory::SupersedingEnvelope> {
+    /// (S4.3 PR-B) The SupersedingEnvelope `0x26` rows of one record, in key order: by key ID, newest version first.
+    #[must_use]
+    pub fn of_record(record: &RecordId) -> Self {
+        Self {
+            lead: Some(Some(*record.as_bytes())),
+            ..Self::family()
+        }
     }
 }
 
@@ -3001,9 +3210,19 @@ impl RecordKey for PrincipalKey {
             && scope.domain == DomainClass::Namespace
             && scope.binding_subject() == Some(&self.principal)
             && (self.home.is_none() || self.home == scope.tenant);
+        // SEAM-03 INV-MD-02: (S5.8 slice 1, nv-stx5's ruling of 15 November 2026, item 4 (c)) a RoleBindingRead scope
+        // names exactly its subject's row at the system home: one exact key, never another principal or home
+        let system_subject = self.home.is_none()
+            && cluster_admin_of(scope, &[ScopePurpose::RoleBindingRead])
+            && scope.binding_subject() == Some(&self.principal);
         // SEAM-03 INV-MD-02: (S1.18 issuer, nv-stx5's rulings Q2 and Q3) the account lookup and the session issue read
         // the principal's 0x04 row under the home the 0x05 entry names; the gate pins each read to one exact key
-        if !own_actor && !bootstrap_root && !account_lookup_scope(scope) && !authz_subject {
+        if !own_actor
+            && !bootstrap_root
+            && !account_lookup_scope(scope)
+            && !authz_subject
+            && !system_subject
+        {
             cluster_session_scope(scope)?;
         }
         let admin = match self.home {
@@ -3877,6 +4096,29 @@ impl ReadSetKey for UsageCounterShardKey {
 const QUOTA_SCOPE_BUCKET: u8 = 0x04;
 
 read_set_key!(QuotaReservationKey, UsageCounterShardKey);
+
+/// (S3.4, SEAM-21 F7) a scanned QuotaReservation `0x60` key read back, so storage's expiry sweep can range-read its
+/// namespace's reservations (`ScopedRange::lead_byte(0x04)`, the only scope kind this release keys); any other
+/// scope kind is `MD_KEY_MALFORMED`, never read as a bucket.
+impl ScanKey for QuotaReservationKey {
+    const FAMILY: u8 = FAMILY_QUOTA_RESERVATION;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        if r.byte()? != QUOTA_SCOPE_BUCKET {
+            return Err(MdCodecError::KeyMalformed(
+                "quota reservation of a scope this release does not key",
+            )
+            .into());
+        }
+        let bucket = BucketId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("bucket_id is not a BucketId"))?;
+        let reservation = ReservationId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("reservation_id is not a ReservationId"))?;
+        Ok(Self {
+            bucket,
+            reservation,
+        })
+    }
+}
 
 /// The bucket a bucket-scope quota body names: its scope kind must be Bucket and its scope ID a `BucketId`.
 fn quota_bucket(kind: u32, scope_id: &[u8]) -> Result<BucketId, MdError> {
@@ -5373,11 +5615,22 @@ impl<R: Record> ScopedRange<R> {
     /// `MD_SCOPE_VIOLATION` for a family outside the namespace domain; `MD_KEY_MALFORMED` for an all-zero `Some` lead or a
     /// resume key outside the range (INV-MD-07: refused, never clamped).
     pub fn bounds(&self, scope: &MetadataScope) -> Result<crate::key::KeyRange, MdError> {
-        // SEAM-03 INV-MD-07: both bounds lie inside the scope's family header (and the lead when named)
-        if R::DOMAIN != DomainClass::Namespace {
+        // SEAM-03 INV-MD-07: both bounds lie inside the scope's family header (and the lead when named); (S5.8 slice 1,
+        // nv-stx5's ruling of 15 November 2026, item 4 (b)) the one administrative range: a RoleBindingRead scope's
+        // System RoleBinding 0x06 rows, never a tenant's, with no lead
+        let system_bindings = R::DOMAIN == DomainClass::Administrative
+            && R::FAMILY == crate::records::role_binding::FAMILY_ROLE_BINDING
+            && cluster_admin_of(scope, &[ScopePurpose::RoleBindingRead])
+            && self.lead.is_none()
+            && self.lead_byte.is_none();
+        if R::DOMAIN != DomainClass::Namespace && !system_bindings {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
-        let mut p = scope.key(R::FAMILY)?;
+        let mut p = if system_bindings {
+            KeyBuf::administrative(crate::key::AdminScope::System, R::FAMILY)?
+        } else {
+            scope.key(R::FAMILY)?
+        };
         if let Some(lead) = &self.lead {
             // a named lead is never all-zero; the zero lead only as its family's zero-when-absent value (§3.4.2)
             p.id_or_zero(lead.as_ref())?;
@@ -6474,7 +6727,31 @@ snapshot_record!(
     object_tags::ObjectTags,
     // S3.5 slice 2: a GET of a derived version reads its lineage row in the version's snapshot (SEAM-16 INV-EXT-27)
     crate::records::derived_artifact::DerivedArtifact,
+    // S4.3 PR-B: a GET of a sealed record reads its newest superseding envelope in the record's snapshot (SEAM-15
+    // §3.7; SEAM-05 INV-IO-28)
+    crate::records::record_directory::SupersedingEnvelope,
 );
+
+/// §3.7b (S4.3 PR-B) the key range of a [`ReadSnapshot::scan`] under `scope`, checked as [`snapshot_key`] checks a key:
+/// the deadline at `now`, then the family's own header and the range's bounds ([`ScopedRange::bounds`]).
+///
+/// # Errors
+/// `MD_DEADLINE` (before any read) when `scope`'s deadline has passed at `now`; the errors of
+/// [`ScopedRange::bounds`]; `MD_KEY_MALFORMED` for a `limit` outside 1..=[`MAX_SCAN_READ`].
+pub fn snapshot_range<R: SnapshotRecord>(
+    scope: &MetadataScope,
+    r: &ScopedRange<R>,
+    limit: u32,
+    now: std::time::Instant,
+) -> Result<crate::key::KeyRange, MdError> {
+    // SEAM-03 INV-MD-62: a snapshot is read only within its hold bound; past it, no store read
+    if scope.deadline.expired(now) {
+        return Err(NvStxError::builder(md::MD_DEADLINE).build());
+    }
+    check_scan_limit(limit)?;
+    // SEAM-03 INV-MD-07: both bounds lie inside the scope's family header (and the lead when named)
+    r.bounds(scope)
+}
 
 // S4.12 slice 1 (cargo feature `ec-provisional`; OD-PF-14 provisional): a GET of an erasure-coded record reads its
 // stripe's descriptor in the same snapshot as the record's directory entry (SEAM-05 INV-IO-28), to rebuild a lost
@@ -6836,6 +7113,27 @@ pub trait ReadSnapshot: Send {
         }
     }
 
+    /// (S4.3 PR-B) At most `limit` (1..=[`MAX_SCAN_READ`]) rows of `r` in key order as of [`ReadSnapshot::read_ts`],
+    /// over [`snapshot_range`] under this snapshot's scope only (INV-MD-07, INV-MD-62). Every row passes the §3.5 owner
+    /// check and R9 against its key before it is released (INV-MD-05). A short answer means the range is exhausted.
+    /// An implementor without a range read refuses with `ERR_FEATURE_DISABLED` (the default), never an empty answer
+    /// in place of a read (INV-MD-19).
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); the errors of [`snapshot_range`]; the store's failure class;
+    /// `MD_VALUE_MALFORMED` or `MD_OWNERSHIP_MISMATCH` for a row that fails decode.
+    fn scan<R: SnapshotRecord>(
+        &mut self,
+        r: &ScopedRange<R>,
+        limit: u32,
+    ) -> impl Future<Output = Result<ScanRows<R>, MdError>> + Send
+    where
+        R::Key: ScanKey,
+    {
+        let _ = (r, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+
     /// Resolves `sel` at [`ReadSnapshot::read_ts`]: the head, then the version, so the release row, the manifest and
     /// the directory entries the caller reads next come from the same timestamp (SEAM-05 R1). `Current` and `Null`
     /// only; `Id(VersionToken)` is `ERR_FEATURE_DISABLED` (§3.7a) before any read.
@@ -6913,7 +7211,12 @@ pub trait ReadSnapshot: Send {
 // S4.7 (WP-D3-07): the NamespaceRoleBinding 0x43 key and its Record impl
 #[path = "authority_authz.rs"]
 mod authz;
-pub use authz::NamespaceRoleBindingKey;
+pub use authz::{NamespaceRoleBindingKey, RoleBindingKey};
+
+// S5.8 slice 1: the infrastructure IngressGroup 0x0B key and its Record impl
+#[path = "authority_ingress.rs"]
+mod ingress;
+pub use ingress::IngressGroupKey;
 
 #[cfg(test)]
 #[path = "authority_tests.rs"]

@@ -82,6 +82,9 @@ const USAGE: &str = "usage: cargo xtask <command>
   codegen [--check]                 regenerate / verify committed generated code (§3.17)
   consumers SYMBOL                  tests and reverse dependencies for a verification manifest
   consumers --since REV             the regression consumers a branch must rerun (§3.21)
+  consumers --manifest PATH         the regression consumers a verification manifest's modified_files reach, each
+                                    with a Pass rerun in its consumer_runs or listed as missing/not-pass (fails
+                                    then; WP-D4-02 task 7)
   coverage-check                    API coverage manifest drift (rules owned by SEAM-17)
   evidence validate PATH [--since REV]
                                     validate build records and verification manifests (§3.20); with --since,
@@ -106,9 +109,9 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     the unsigned provider .nvx (SEAM-19 core, SEAM-16 extension) of one dist
                                     output and its signing-request.json for tools/signing/nvx-sign.py (S1.7);
                                     --deployment-profile must equal the build record's
-  package-service --nvx --role kms --dist DIR --out DIR --trust-policy FILE --kernel-min M.N
+  package-service --nvx --role kms|storage --dist DIR --out DIR --trust-policy FILE --kernel-min M.N
        --memory-bytes N --cpu-milli N --security-version N --license SPDX [--deployment-profile P]
-                                    the unsigned role-service .nvx (kms-service: binary, shipped unit, build
+                                    the unsigned role-service .nvx (kms-service or data-service: binary, shipped unit, build
                                     record, SBOM) of one dist output and its signing-request.json for
                                     tools/signing/nvx-sign.py (S5.3, WP-D4-03 task 1)
   package-native-dep --nvx --name nvidia-shim --lib FILE --vendor-pins FILE --release-json FILE --release-id ID
@@ -242,6 +245,8 @@ pub fn run(args: &[String]) -> Result<bool> {
         Some("consumers") => match (args.get(1).map(String::as_str), args.get(2)) {
             (Some("--since"), Some(rev)) => consumers::run_since(&root, rev),
             (Some("--since"), None) => bail!("consumers --since needs a REV"),
+            (Some("--manifest"), Some(path)) => consumers::run_manifest(&root, path),
+            (Some("--manifest"), None) => bail!("consumers --manifest needs a PATH"),
             (Some(s), _) => consumers::run(&root, s),
             (None, _) => bail!("consumers needs a SYMBOL or --since REV"),
         },
