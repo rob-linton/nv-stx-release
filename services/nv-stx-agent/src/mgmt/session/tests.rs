@@ -977,38 +977,86 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 48 = S1.6 task 5's six (42 + 6): POST /v1/system/config/export, group 2's inventory and support bundle, group 1's
-    // reservations, logs and events
-    // 41 and 3 LocalOnly = WP-D1-18 slice 1a's POST and GET /local/v1/recovery/policy (39 + 2) beside local.node.claim
-    // 36 = S1.7 PR-2's POST /v1/system/plugin-installations (35 + 1; without a key it answers its documented 400)
-    // beside WP-D3-22 task 3's POST /v1/system/observability/config/validate (34 + 1) beside S4.22 step 2's GET
-    // /v1/system/metrics (33 + 1) beside WP-D1-03 T6a's core-upgrade plan, view and start (30 + 3) beside S4.2 c's POST /v1/search (30), S5c's GET
-    // /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's topology (26), S6j's
-    // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    // 39 = S0.7 WP-M0-07 task 7's three account routes (36 + 3) beside them
-    // 42 (before S4.2 g's +1) = WP-D1-18 slice 1a's LocalOnly POST and GET /local/v1/recovery/policy and WP-D1-01 S2.1's LocalOnly
-    // DELETE /v1/system/console-bindings/{binding_id} (39 + 3)
-    // 44 = S2.2 task 5b's PATCH and GET /v1/system/plugin-installations/{installation_id} (42 + 2)
-    // 45 = S2.2 task 5c's DELETE /v1/system/plugin-packages/staged/{artifact_digest} (44 + 1)
-    // 46 = S2.2 task 5d-a's DELETE /v1/system/plugin-installations/{installation_id} (45 + 1)
-    // 47 = the revoke writer's POST /v1/system/plugin-installations/{installation_id}/revoke (46 + 1)
-    // 53 = S1.6 task 5's six routes (47 + 6)
-    // 55 = WP-D3-07 slice 4b's POST /v1/auth/challenges and its complete (53 + 2)
-    // 57 = S4.22 S1's GET and PUT /v1/system/observability/config (55 + 2)
-    // 58 = S4.22 S6's GET /v1/system/observability/alerts (57 + 1)
-    // 59 = S4.2 g's GET B/metadata-indexes index status route (58 + 1)
-    // 62 = S2.2 task 7b's native-dependency service-upgrade plan, view and start (59 + 3)
-    // 63 = S4.2 C2's GET B/version-counts (62 + 1)
-    // 64 = S5.5 slice 2's LocalOnly POST /v1/system/console-bindings/{binding_id}/credentials/renew (63 + 1)
-    // 65 = S1.6 part 3's POST /v1/system/config/apply (64 + 1)
-    // 66 = S1.6 task 5's GET /v1/system/nodes/{node_id}/capabilities (65 + 1, ruling R24)
-    // 67 = S1.6 task 5's POST /v1/system/config/validate (66 + 1)
-    // 68 = S1.6 task 5's GET /v1/system/nodes/{node_id}/storage-discoveries (67 + 1)
-    // 69 = S1.6 task 5's GET /v1/system/nodes/{node_id}/platform-baseline (68 + 1)
-    // 70 = S1.6 task 5's GET /v1/system/diagnostics (69 + 1)
-    // 67 = S4.2 (XO ruling A, 17 November 2026): POST /v1/search, GET B/metadata-indexes and GET B/version-counts are
-    // cluster ProductDispatch(Metadata) now, counted with the ProductDispatch rows below (70 - 3)
-    assert_eq!(ops.len(), 67, "the routes this host serves: {ops:?}");
+    // The routes this host serves (LocalOnly included), by name: one "METHOD path" per line in byte order, so a route PR
+    // adds its own line and two PRs merge line by line, and a swapped, renamed or reclassified route fails by name. A
+    // route that moves to ProductDispatch (S4.2, XO ruling A, 17 November 2026: POST /v1/search and GET B/metadata-indexes
+    // and B/version-counts) moves to DISPATCHED below.
+    const SERVED: &[&str] = &[
+        "DELETE /v1/auth/sessions/current",
+        "DELETE /v1/system/console-bindings/{binding_id}",
+        "DELETE /v1/system/plugin-installations/{installation_id}",
+        "DELETE /v1/system/plugin-packages/staged/{artifact_digest}",
+        "DELETE /v1/system/plugin-packages/uploads/{upload_id}",
+        "GET /local/v1/recovery/policy",
+        "GET /v1/capabilities",
+        "GET /v1/events",
+        "GET /v1/health",
+        "GET /v1/me",
+        "GET /v1/openapi.json",
+        "GET /v1/operations",
+        "GET /v1/operations/{operation_id}",
+        "GET /v1/readiness",
+        "GET /v1/system/accounts",
+        "GET /v1/system/audit",
+        "GET /v1/system/config",
+        "GET /v1/system/console-bindings/{binding_id}",
+        "GET /v1/system/diagnostics",
+        "GET /v1/system/footprint",
+        "GET /v1/system/health",
+        "GET /v1/system/logs",
+        "GET /v1/system/metrics",
+        "GET /v1/system/nodes/{node_id}",
+        "GET /v1/system/nodes/{node_id}/capabilities",
+        "GET /v1/system/nodes/{node_id}/inventory",
+        "GET /v1/system/nodes/{node_id}/platform-baseline",
+        "GET /v1/system/nodes/{node_id}/reservations",
+        "GET /v1/system/nodes/{node_id}/resource-ownership",
+        "GET /v1/system/nodes/{node_id}/resource-policy",
+        "GET /v1/system/nodes/{node_id}/roles",
+        "GET /v1/system/nodes/{node_id}/services",
+        "GET /v1/system/nodes/{node_id}/storage-discoveries",
+        "GET /v1/system/nodes/{node_id}/topology",
+        "GET /v1/system/observability/alerts",
+        "GET /v1/system/observability/config",
+        "GET /v1/system/plugin-installations/{installation_id}",
+        "GET /v1/system/plugin-packages/staged/{artifact_digest}",
+        "GET /v1/system/plugin-packages/uploads/{upload_id}",
+        "GET /v1/system/service-upgrades/{upgrade_id}",
+        "GET /v1/system/trust",
+        "GET /v1/system/upgrades/{upgrade_id}",
+        "PATCH /v1/system/plugin-installations/{installation_id}",
+        "POST /local/v1/node/claim",
+        "POST /local/v1/recovery/policy",
+        "POST /v1/auth/challenges",
+        "POST /v1/auth/challenges/{challenge_id}/complete",
+        "POST /v1/auth/sessions",
+        "POST /v1/system/accounts",
+        "POST /v1/system/accounts/{principal_id}/disable",
+        "POST /v1/system/config/apply",
+        "POST /v1/system/config/export",
+        "POST /v1/system/config/validate",
+        "POST /v1/system/console-bindings",
+        "POST /v1/system/console-bindings/{binding_id}/credentials/renew",
+        "POST /v1/system/observability/config/validate",
+        "POST /v1/system/plugin-installations",
+        "POST /v1/system/plugin-installations/{installation_id}/revoke",
+        "POST /v1/system/plugin-packages/uploads",
+        "POST /v1/system/plugin-packages/uploads/{upload_id}/complete",
+        "POST /v1/system/service-upgrades",
+        "POST /v1/system/service-upgrades/{upgrade_id}/start",
+        "POST /v1/system/support-bundles",
+        "POST /v1/system/upgrades",
+        "POST /v1/system/upgrades/{upgrade_id}/start",
+        "PUT /v1/system/observability/config",
+        "PUT /v1/system/plugin-packages/uploads/{upload_id}/chunks/{offset}",
+        "PUT /v1/system/trust",
+    ];
+    let mut served: Vec<String> = ops.iter().map(|(m, p)| format!("{m} {p}")).collect();
+    served.sort();
+    assert_eq!(
+        served, SERVED,
+        "the routes this host serves (sorted METHOD path)"
+    );
     // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
     // five; task 7b serves three)
     assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");
@@ -1052,18 +1100,42 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // document, and routed at both authorities with a status the document lists: on agent.mgmt (node authority, which
     // it lacks) 421 MGT_AUTHORITY_MISMATCH (INV-MGT-03), on agent.mgmt.cluster the realm's 503
     // AUZ_DEPENDENCY_UNAVAILABLE before any routing, until a cluster verifier exists (OD-MGT-27: no route answers
-    // before authentication). 9 with S4.7 slice 5's role-binding create and revoke rows, the same shape; 10 since
-    // S4.21: GET N/observability/racks/snapshot, ProductDispatch(RackTelemetry), the same cluster-only shape
-    // 11 since S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies (ProductDispatch(Backup), CP-005), the same
-    // expectations
-    // 12 with S4.18 B3a's POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify (the interim verify route,
-    // ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), the same (11 + 1)
-    // 13 with S4.21's SSE twin GET N/observability/racks/stream (RackTelemetry), the same cluster-only shape
-    // 15 since S5.8 slice 1: GET S/ingress-groups/{ingress_group_id} and its /frontend-config, ProductDispatch(ProductAdmin),
-    // the same cluster-only shape
-    // 18 since S4.2 (XO ruling A, 17 November 2026): the three CP-019 broker rows, ProductDispatch(Metadata), the same
-    // cluster-only shape (their served answers: cluster::broker)
-    assert_eq!(dispatch.len(), 18, "the ProductDispatch rows: {dispatch:?}");
+    // before authentication). The same cluster-only shape holds for S4.7 slice 5's role-binding create and revoke,
+    // S4.21's racks snapshot and its SSE twin (RackTelemetry), S4.18's backup-policies create (B4) and interim verify
+    // (B3a, ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), S5.8 slice 1's
+    // ingress-group view and frontend-config (ProductAdmin) and S4.2's three CP-019 broker rows (Metadata, XO ruling A,
+    // 17 November 2026; their served answers: cluster::broker). By name, one "METHOD path" per line in byte order, as
+    // SERVED above.
+    const DISPATCHED: &[&str] = &[
+        "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes",
+        "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts",
+        "GET /v1/namespaces/{namespace_id}/limits",
+        "GET /v1/namespaces/{namespace_id}/observability/racks/snapshot",
+        "GET /v1/namespaces/{namespace_id}/observability/racks/stream",
+        "GET /v1/namespaces/{namespace_id}/usage",
+        "GET /v1/system/ingress-groups/{ingress_group_id}",
+        "GET /v1/system/ingress-groups/{ingress_group_id}/frontend-config",
+        "GET /v1/tenants/{tenant_id}/limits",
+        "GET /v1/tenants/{tenant_id}/usage",
+        "PATCH /v1/namespaces/{namespace_id}/limits",
+        "PATCH /v1/namespaces/{namespace_id}/security-profile",
+        "PATCH /v1/tenants/{tenant_id}/limits",
+        "POST /v1/namespaces/{namespace_id}/backup-policies",
+        "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
+        "POST /v1/namespaces/{namespace_id}/observability/racks/sessions",
+        "POST /v1/namespaces/{namespace_id}/role-binding-revocations",
+        "POST /v1/namespaces/{namespace_id}/role-bindings",
+        "POST /v1/search",
+    ];
+    let mut dispatched: Vec<String> = dispatch
+        .iter()
+        .map(|(m, p, _)| format!("{m} {p}"))
+        .collect();
+    dispatched.sort();
+    assert_eq!(
+        dispatched, DISPATCHED,
+        "the ProductDispatch rows (sorted METHOD path)"
+    );
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,
@@ -1268,6 +1340,19 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                 );
                 answer
             }
+        } else if method == "GET" && path.contains("{artifact_digest}") {
+            // EX-D0-04: a served staged record, so the inspection reaches its own re-check (an unknown digest is the
+            // concealed 404); with no tree or kept manifest behind it, that re-check answers 500, never the record
+            let digest = nv_stx_types::ArtifactDigest([0x0b; 32]);
+            h.packages
+                .as_ref()
+                .unwrap()
+                .serve_record_without_tree_for_test(
+                    digest,
+                    PrincipalId::from_bytes([0x37; 16]).unwrap(),
+                );
+            let target = path.replace("{artifact_digest}", &digest.to_string());
+            ask(&h, &with_auth(method, &target, Some(&bearer)))
         } else if path.contains("{installation_id}") {
             // S2.2 task 5b: an installation in the journal, so the view answers 200 (an unknown ID is the concealed 404)
             // and the update reaches its own checks (here: no Idempotency-Key, 400)
@@ -2812,6 +2897,121 @@ fn the_node_capabilities_reentry_is_the_local_views() {
     assert_eq!(v["integrations"], serde_json::json!([]));
 }
 
+/// S4.28 slice 1 (SEAM-26 §3.12, §3.26): node `/capabilities` `integrations[]`. DENY: with no installation record of
+/// the DTS adapter the list is `[]` even while its supervisor reports a session and a report is kept (nothing is
+/// fabricated). ALLOW: with its active `0x8032` record, a session up and a fresh report, the one entry shows every facet
+/// with its source, observation time and freshness, decoded by the strict SEAM-17 type; it is not effective (not
+/// admitted, not qualified). Two reads give the same body: reading calls nothing.
+#[test]
+fn the_node_capabilities_show_the_installed_dts_integration() {
+    use super::super::providers::{IntegrationContext, ProviderState, ProviderStatus};
+    use nv_stx_config::installation_record::{
+        self as irec, DesiredState, InstallationRecord, InstallationState, Instance,
+    };
+    use nv_stx_mgmt_api::node::{IntegrationEntry, capabilities_path};
+    use nv_stx_platform::status::{FamilyObservation, Observation, ObservationReport};
+    let d = tmp("nodecaps-nvi06");
+    let (h, j) = packages_host(&d.0, 49, None);
+    let ctx = Arc::new(IntegrationContext::default());
+    let h = Arc::new(h.with_nvi06(
+        ProviderStatus::fixed(ProviderState::Running),
+        Arc::clone(&ctx),
+    ));
+    claim(&h, "admin");
+    let bearer = format!("Bearer {}", login(&h, "admin"));
+    let path = capabilities_path(&node(49).to_text());
+    let get = || {
+        let (status, _, body) = ask(&h, &with_auth("GET", &path, Some(&bearer)));
+        assert_eq!(status, 200, "{body}");
+        json(&body)
+    };
+    ctx.set_up(Some(std::time::Instant::now()));
+    ctx.keep(ObservationReport {
+        integration: "nvi-06-dts".to_owned(),
+        declared_cadence_ms: 10_000,
+        measured_cadence_ms: Some(10_003),
+        last_success_age_ms: Some(20),
+        reads_ok: 5,
+        reads_failed: 1,
+        counter_resets: 1,
+        latest: Observation::Observed {
+            families: vec![FamilyObservation {
+                name: "fixture_rx_total".to_owned(),
+                series: 2,
+                resets: 1,
+                update_interval_ms: Some(10_000),
+            }],
+            missing: Vec::new(),
+        },
+    });
+    // DENY: not installed is no entry
+    assert_eq!(get()["integrations"], serde_json::json!([]));
+
+    let rec = InstallationRecord {
+        installation_id: nv_stx_types::id::InstallationId::from_bytes([0x16; 16]).unwrap(),
+        instance: Instance::Hosted("nvi-06-dts".parse().unwrap()),
+        artifact: [0x5a; 32],
+        generation: 1,
+        state: InstallationState::Active,
+        dep_code: None,
+        floor: None,
+        desired: DesiredState::Enabled,
+        removal: None,
+        reason: None,
+    };
+    j.lock()
+        .unwrap()
+        .append_batch(&[(
+            irec::RECORD_TYPE,
+            rec.payload_version(),
+            irec::encode(&rec).unwrap(),
+        )])
+        .unwrap();
+    // ALLOW: the installed adapter's entry
+    let v = get();
+    let list = v["integrations"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{v}");
+    let e: IntegrationEntry = serde_json::from_value(list[0].clone()).unwrap();
+    assert_eq!(e.integration, "nvi-06-dts");
+    assert_eq!(
+        e.installation.as_deref(),
+        Some(rec.installation_id.to_text().as_str())
+    );
+    for (name, f, source) in [
+        ("available", &e.available, "journal"),
+        ("installed", &e.installed, "journal"),
+        ("running", &e.running, "agent"),
+        ("admitted", &e.admitted, "journal"),
+        ("qualified", &e.qualified, "agent"),
+        ("healthy", &e.healthy, "adapter"),
+        ("ownership", &e.ownership, "agent"),
+    ] {
+        assert_eq!(f.source, source, "{name}");
+        assert!(
+            ["fresh", "stale", "static", "unknown"].contains(&f.freshness.as_str()),
+            "{name}"
+        );
+    }
+    assert_eq!(e.installed.detail["generation"], "1");
+    assert_eq!(e.running.state, "running");
+    assert_eq!(
+        (e.healthy.state.as_str(), e.healthy.freshness.as_str()),
+        ("healthy", "fresh")
+    );
+    assert!(e.healthy.observed_boottime_ns.is_some());
+    assert_eq!(e.admitted.state, "not_admitted");
+    assert_eq!(e.qualified.state, "unqualified");
+    assert_eq!(e.effective, "not_effective");
+    assert_eq!(e.blocking, ["admitted", "qualified"]);
+    assert!(e.supported_operations.is_empty());
+    // reading calls nothing: a second read is the same entry but for the clock-derived members
+    let again: IntegrationEntry = serde_json::from_value(get()["integrations"][0].clone()).unwrap();
+    assert_eq!(
+        (again.healthy.state, again.effective, again.blocking),
+        (e.healthy.state, e.effective, e.blocking)
+    );
+}
+
 /// Ruling R24: without a packages store the integration list is unavailable, never empty (SEAM-17 INV-MGT-04), and
 /// the guards run first. DENY: no session 401; the restricted session 403, never 503; another node's or a malformed ID
 /// the concealed 404 for every session, never 503. Then node.admin on its own ID gets 503
@@ -3394,6 +3594,16 @@ fn host_with_packages_and_devmode(
     last: u8,
     dev: Option<Arc<crate::devmode::DevMode>>,
 ) -> Arc<ClaimHost> {
+    Arc::new(packages_host(d, last, dev).0)
+}
+
+/// [`host_with_packages_and_devmode`]'s host before it is shared, with its host journal (S4.28: a test appends
+/// installation records to it).
+fn packages_host(
+    d: &Path,
+    last: u8,
+    dev: Option<Arc<crate::devmode::DevMode>>,
+) -> (ClaimHost, Arc<Mutex<dyn Journal>>) {
     let packages = d.join("packages");
     std::fs::create_dir_all(&packages).unwrap();
     let facts = nv_stx_package::PlatformFacts {
@@ -3422,12 +3632,13 @@ fn host_with_packages_and_devmode(
         Arc::clone(&j),
     )
     .unwrap();
-    Arc::new(
-        ClaimHost::open(j, node(last), 1_762_400_000_000)
+    (
+        ClaimHost::open(Arc::clone(&j), node(last), 1_762_400_000_000)
             .unwrap()
             .0
             .with_packages(Some(Arc::new(store)))
             .with_devmode(dev),
+        j,
     )
 }
 
@@ -3642,7 +3853,8 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
     // 10: S2.2 task 5c's staged-artifact removal
     // 11: S2.2 task 5d-a's installation removal
     // 12: the revoke writer's installation revoke
-    assert_eq!(table.len(), 12);
+    // 13: EX-D0-04's staged-artifact inspection
+    assert_eq!(table.len(), 13);
     for r in table {
         let (status, _, body) = ask(&h, &request(r.method.as_str(), &concrete(r.path_template)));
         assert_eq!(status, 503, "{}: {body}", r.operation.0);
