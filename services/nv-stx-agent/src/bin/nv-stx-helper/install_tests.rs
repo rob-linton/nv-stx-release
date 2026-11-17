@@ -747,9 +747,11 @@ fn ct_dep_40_an_existing_differing_release_is_never_overwritten() {
 #[test]
 fn ct_dep_40_core_and_other_kinds_are_refused() {
     let fs = files("nv-stx-agent");
+    // data-service left this list for PRESERVE with storage admission PR2 (InstallRelease takes it, inertly);
+    // management-service, still refused, takes its place
     for (kind, class) in [
         ("core", "core"),
-        ("data-service", "data-service"),
+        ("management-service", "management-service"),
         ("profile", "profile"),
     ] {
         let b = bed();
@@ -764,10 +766,11 @@ fn ct_dep_40_core_and_other_kinds_are_refused() {
         );
         no_release(&b, &d);
     }
-    // PRESERVE: provider and plugin install
+    // PRESERVE: provider, plugin and (storage admission PR2) data-service install
     for (kind, class) in [
         ("provider", "product-service-provider"),
         ("plugin", "processing-worker"),
+        ("data-service", "data-service"),
     ] {
         let b = bed();
         let m = manifest(kind, class, "nv-stx-agent", &fs);
