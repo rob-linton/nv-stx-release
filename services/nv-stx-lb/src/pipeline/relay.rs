@@ -604,11 +604,23 @@ impl<C: MonotonicClock> Pipeline<C> {
             };
             return Ok((pool.pick_put(ns, eh).await.map_err(exec_err)?, None));
         }
+        // S6.23 M5a (C2): a new upload only on a node that takes new writes; the steps of an upload created before
+        // (UploadPart, UploadPartCopy, Complete, Abort) route below as before, to the node that holds it
+        if matches!(op, S3OperationId::CreateMultipartUpload) {
+            let picked = pool.pick_create().ok_or_else(|| {
+                exec_err(super::exec::not_routed(
+                    "S6.23 M5a: no storage node the membership routes takes a new upload",
+                ))
+            })?;
+            return Ok((picked, None));
+        }
         if pool.targets() <= 1 {
             return Ok((pool.pick(), None));
         }
+        // S6.23 M5a (H1): an existing upload's step stays on target 0's node, never repicked onto another (whose answer
+        // would be a non-retryable NoSuchUpload): a 503 to retry when the membership routes nothing there
         if super::multipart::operation_code(op).is_some() {
-            return Ok((pool.pick_target(0).unwrap_or_else(|| pool.pick()), None));
+            return Ok((pool.pick_upload_step().map_err(exec_err)?, None));
         }
         let get = match op {
             S3OperationId::GetObject => true,
