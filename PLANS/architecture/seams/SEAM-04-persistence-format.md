@@ -94,7 +94,7 @@ nv-stx-object-io (SEAM-05) ──calls──▶ ProtectionProvider (cluster: rep
 | Identity fields (tenant, namespace, security domain, record, segment, pool, allocation, node, cluster, manifest, EC group/stripe, staging lease) are the 16 canonical bytes of SEAM-02's `Id128` (all-zero is never a valid ID). An all-zero 16-byte field on disk means "absent" and is legal only in fields this document marks as zero-when-absent (locator kind 2 `pool_id`/`allocation_id`) | [PROPOSED] (width and encoding owned by SEAM-02) | OD-PF-01 |
 | Generations, epochs, sequences, lengths and offsets are `u64`; arithmetic is checked | [ARCH] checked 64-bit-or-wider arithmetic; [PROPOSED] `u64` width | MVP §8 L582 |
 | Integrity checksum is CRC32C (Castagnoli) over defined byte ranges; per-block table for payloads. CRC32C is an integrity check only: it is never a record identity, a dedup key or proof of authenticity | [PROPOSED] algorithm; [ARCH] "never use a noncryptographic checksum as the sole data identity" (MVP §10 L633) and "a checksum is not proof of cryptographic authenticity" (MKT §6 L244) | the architecture requires an integrity checksum without naming it (MVP §5 L375), see OD-PF-02 |
-| Content-binding digests (seal index, manifest pages, EC group) are SHA-256 | [PROPOSED] | OD-PF-02 |
+| Content-binding digests (seal index, manifest pages, EC group) are SHA-256; a raw EC stripe of a body of several stripes carries no group digest (zero; R-F q44, XO ruling of 17 November 2026, option (d); §3.12) | [PROPOSED] | OD-PF-02 |
 | Record IDs are 128-bit values from a CSPRNG, never unkeyed content hashes | [ARCH] unique record/chunk IDs (MVP §5 L375; §10 L631) and, for the confidential layer, random opaque identifiers instead of unkeyed content hashes (CONF §5.2 L202); [PROPOSED] random 128-bit IDs in the baseline too | MVP §5 L375; CONF §5.2 L202 |
 | Code value `0` in every enumerated code field (codec, suite, chunking, checksum, kind, state) means *invalid/missing* and is rejected; `none` has its own non-zero code | [PROPOSED] | enforces "never interpret missing as `none`" [ARCH] (MVP §4 L339) |
 | No wall-clock time is used for ordering, expiry or validity in any on-disk structure; timestamps, if present, are informational | [PROPOSED] | card clock is unreliable (brief §6); clock rules are SEAM-06 |
@@ -1021,6 +1021,12 @@ Stripe descriptor body (kind 4; stored as a metadata value through SEAM-03 and o
 namespace_id[16] security_domain_id[16] stripe_generation u64 topology_generation u64 stripe_data_length u64
 fragment_length u64 member_count u32 reserved u32`, then members `record_id[16] group_offset u64 span u32 reserved u32`,
 then fragments `fragment_index u8 reserved[3] fragment_crc32c u32`, then `group_sha256[32]`, then `crc32c`.
+[PROPOSED] `group_sha256` (R-F, operator q44: one SHA-256 per PUT byte; XO ruling of 17 November 2026, option (d)): a
+sealed stripe's is the SHA-256 of its stored ciphertext, bound by the descriptor's authentication tag below; a raw
+stripe of a one-stripe body has the body's own SHA-256; a raw stripe of a body of several stripes has none and stores
+zero, its members' integrity resting on their record CRCs and the fragment CRC32Cs (a CRC is never authenticity,
+MVP §10 L633). A raw descriptor written before the ruling with its stripe's SHA-256 stays valid. No layout or version
+change: zero was already a well-formed value of the field.
 When the security domain is encrypted, an authentication tag over the descriptor is appended under a key purpose
 defined by SEAM-15 [ARCH] (MVP §10 L639).
 

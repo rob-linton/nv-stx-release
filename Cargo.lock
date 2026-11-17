@@ -2275,7 +2275,14 @@ dependencies = [
 name = "nv-stx-cp-015-nvidia-transport"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "nv-stx-config",
+ "nv-stx-mgmt-api",
  "nv-stx-nvidia",
+ "nv-stx-package",
+ "nv-stx-types",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]
@@ -2867,6 +2874,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-build",
+ "nv-stx-config",
  "nv-stx-mgmt-api",
  "nv-stx-types",
  "ruzstd",

@@ -1035,6 +1035,17 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             node: node.node_id,
             epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
             config: Some(role_config.clone()),
+            // S4.13 slice 2 (R34 (2)): the admitted-native document beside storage's configuration, derived from the
+            // journal and the native-dependency store the helper installs into (<state>/releases/native-deps, beside
+            // <state>/services)
+            native: Some(mgmt::admitted_native::NativeAdmission {
+                packages: packages.clone(),
+                services_root: role_config.services_root.clone(),
+                native_deps_root: root.parent().map_or_else(
+                    || root.join("releases/native-deps"),
+                    |p| p.join("releases/native-deps"),
+                ),
+            }),
             relaunch: mgmt::storage_launch::Relaunch::default(),
         })
     });
@@ -1242,6 +1253,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             )))
             // S4.21: the racks routes: storage's internal.auz.evaluate over the same SCC first, then CP-020's
             // supervised management session, only on its explicit ALLOW
+            // S4.13 slice 1: GET .../accelerators asks the storage launch this handle holds (503 until it holds one)
+            .with_accelerators(Some(std::sync::Arc::clone(&storage_scc)
+                as std::sync::Arc<dyn mgmt::accelerators::StorageCapability>))
             .with_racks_dispatch(Some(std::sync::Arc::new(
                 mgmt::racks_dispatch::RacksDispatch::new(
                     std::sync::Arc::new(mgmt::providers::RackTelemetryRoute(
