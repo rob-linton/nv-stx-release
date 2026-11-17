@@ -15453,6 +15453,7 @@ mod cp007_pre_publish {
             committed: false,
             pre_publish: true,
             get_admit: false,
+            output_grant: None,
         })
         .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
         let gate = PrePublishGate {
@@ -15525,6 +15526,7 @@ mod cp007_pre_publish {
             committed: false,
             pre_publish: true,
             get_admit: true,
+            output_grant: None,
         })
         .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
         // as `with_pre_publish` and `with_get_admit` install the one supervised gate: required, no receipts on GET

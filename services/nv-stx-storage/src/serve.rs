@@ -1596,6 +1596,13 @@ async fn start_and_serve(
                         // as the dev-gate host's (the grant rechecked in each publication); without it, no sink and no
                         // output, as before
                         let sink = w.output_grant.map(|grant| {
+                            // as the dev-gate host's sink (above): the folder window from the bed's qualified time, and
+                            // SEAM-14 INV-AUZ-62's evaluator from the admitted cp-018 release only
+                            let time = bed_time.clone();
+                            #[cfg(feature = "provider-cp-018")]
+                            let authz = cfg.cp018_provider.map(crate::meta_serve::cp018_providers);
+                            #[cfg(not(feature = "provider-cp-018"))]
+                            let authz = None;
                             let sink: Arc<dyn nv_stx_extension_api::publication::PublicationSink> =
                                 host.derived_sink(
                                     Some(grant),
@@ -1612,7 +1619,11 @@ async fn start_and_serve(
                                     },
                                     // no lineage: `[dev_gate] lineage` has no `[dev_worker]` counterpart yet
                                     None,
-                                    derived_authz_providers(cfg),
+                                    Arc::new(move || {
+                                        let (q, _) = time.as_ref()?.now().ok()?;
+                                        Some(crate::exec::derived::window_of(&q))
+                                    }),
+                                    authz,
                                 );
                             sink
                         });
