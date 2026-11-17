@@ -339,16 +339,16 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     allow(
         Registry,
         "namespaces.buckets.integrity.get",
-        ClusterNotServed,
-        Some("slice 11"),
-        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (cluster authority); its nv-stxctl command comes in a later slice",
     ),
     allow(
         Registry,
         "namespaces.buckets.integrity.update",
-        ClusterNotServed,
-        Some("slice 11"),
-        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster. \
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (cluster authority); its nv-stxctl command comes in a later slice. \
          An older release cannot read a bucket with this flag set; clear it before a rollback",
     ),
     // /dev/v1: 15
