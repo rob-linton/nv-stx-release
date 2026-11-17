@@ -12905,9 +12905,9 @@ fn own_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-/// S4.21 5b-2b, fail closed: the product wiring over a storage that keeps answering method 14 `BIL_EVIDENCE_REJECTED`
+/// S4.21 5b-2b, fail closed: the product wiring over a storage that keeps answering method 15 `BIL_EVIDENCE_REJECTED`
 /// (the lb is not assigned yet): no producer is installed, the owner's HeadBucket is still served 200 (no request
-/// waits on metering), and no checkpoint is appended. Every method-14 envelope passed the acceptor's own
+/// waits on metering), and no checkpoint is appended. Every method-15 envelope passed the acceptor's own
 /// `validate_meta_envelope` (no scope).
 #[test]
 fn s421_product_wiring_no_answer_no_metering_and_s3_still_served() {
@@ -12940,13 +12940,13 @@ fn s421_product_wiring_no_answer_no_metering_and_s3_still_served() {
         0,
         "nothing appended"
     );
-    let asks: Vec<_> = report.meta.iter().filter(|s| s.method == 14).collect();
+    let asks: Vec<_> = report.meta.iter().filter(|s| s.method == 15).collect();
     assert!(asks.len() >= 2);
     assert!(asks.iter().all(|s| s.refused.is_none()), "{asks:?}");
 }
 
 /// S4.21 5b-2b, the S4.20 gate (XO, 17 November 2026; `metering.append` off, the default): the product wiring still
-/// asks method 14 and installs the answered producer, which counts the owner's HeadBucket (its cut seals one checkpoint
+/// asks method 15 and installs the answered producer, which counts the owner's HeadBucket (its cut seals one checkpoint
 /// of namespace A), but sends no method 7: the checkpoint is sealed, inspected and discarded (owner ruling B1).
 #[test]
 fn s421_product_wiring_with_append_off_counts_but_never_appends() {
@@ -13001,7 +13001,7 @@ fn s421_product_wiring_with_append_off_counts_but_never_appends() {
     assert_eq!(d.calls(double::APPEND_METER_CHECKPOINT), 0, "no method 7");
 }
 
-/// S4.21 5b-2b end to end over the product wiring: method 14 refused once (not assigned yet), then answered producer
+/// S4.21 5b-2b end to end over the product wiring: method 15 refused once (not assigned yet), then answered producer
 /// 0x5E at index 3. A counted HeadBucket's checkpoint is appended with that producer (kind `LbRelay`). The double then
 /// refuses 0x5E's appends `BIL_EVIDENCE_REJECTED` (superseded by a racing storage node): after three refusals over the
 /// refusal span the lb asks again, is answered 0x5F at index 4, and the next checkpoint goes out with 0x5F.
@@ -13102,9 +13102,9 @@ fn s421_product_wiring_appends_with_the_answered_producer_and_switches_on_lastin
         report
             .meta
             .iter()
-            .filter(|s| s.method == 14)
+            .filter(|s| s.method == 15)
             .all(|s| s.refused.is_none() && s.namespace.is_empty()),
-        "every method-14 envelope unscoped and valid"
+        "every method-15 envelope unscoped and valid"
     );
 }
 
@@ -13350,6 +13350,60 @@ fn s422_requests_are_recorded_per_namespace_with_op_and_outcome() {
             metric: nv_stx_telemetry::metric::metrics::S3_REQUEST_DURATION_SECONDS.name
         })
     );
+}
+
+/// S4.22 task 2 slice 1b end to end, in process: a real served GetObject in namespace A and a HeadBucket in namespace B
+/// through `Pipeline::answer` → the recorder's snapshot → the lb's SCC session (`crate::scc`) → the agent's session code
+/// (`SccSession::namespace_metrics`, the registry rebuild) → A renders its `_count` 1 and no B series.
+#[test]
+fn s422_slice1b_a_served_request_reaches_the_agent_over_the_scc() {
+    use nv_stx_mgmt_api::scc::{Role, SccSession};
+    use nv_stx_telemetry::export::prometheus::{ExportScope, render};
+    let (a, snap) = answers_measured(
+        "p-s3-metrics-scc",
+        vec![
+            (NAME.to_owned(), get_own()),
+            (
+                alias_b(),
+                signed_at(
+                    "HEAD",
+                    &alias_b(),
+                    &format!("/{B_BUCKET}"),
+                    &[],
+                    FOREIGN_KEY,
+                    SECRET,
+                    0,
+                ),
+            ),
+        ],
+    );
+    assert_eq!(
+        (a[0].response.status, a[1].response.status),
+        (200, 200),
+        "harness"
+    );
+    let launch = crate::scc::tests::launch();
+    let mut bridge = crate::scc::tests::Bridge::new(&launch, &snap);
+    let mut s = SccSession::open(&mut bridge, &crate::scc::tests::token(), Role::Lb).unwrap();
+    let got = s.namespace_metrics([0x51; 16]).unwrap();
+    assert_eq!(got.epoch, snap.epoch);
+    let (ns_a, ns_b) = (
+        NamespaceId::from_bytes(A).unwrap(),
+        NamespaceId::from_bytes(B).unwrap(),
+    );
+    let text = render(
+        &ExportScope::Namespace(ns_a.to_text()),
+        &got.namespaces[&ns_a],
+    )
+    .unwrap();
+    assert!(
+        text.contains(
+            "nvstx_s3_request_duration_seconds_count{op=\"GetObject\",outcome=\"ok\"} 1\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("HeadBucket"), "no B series: {text}");
+    assert!(got.namespaces.contains_key(&ns_b), "B crossed too, under B");
 }
 
 // ---- S3.5 slice 3a: lineage versions fail closed on every lb read path (SEAM-16 INV-EXT-27) -----------------------
@@ -13716,6 +13770,130 @@ fn s35_a_source_whose_bucket_name_moved_is_denied() {
         signed("HEAD", "/own/k", &[]),
     );
     assert_lineage_denied(&a, "a source whose name moved");
+}
+
+// ---- S3.5 slice 3b-ii: the M1 bound on the lineage guard's policy reads (SEAM-16 INV-EXT-35) ----------------------
+
+/// The owner's HEAD of the derived `/own/k` in `d`: its status and every `ReadPolicyState` the request made (its own
+/// and the guard's).
+fn lineage_head_reads(tag: &str, d: Double) -> (Answer, usize) {
+    let (a, d) = one(tag, d, signed("HEAD", "/own/k", &[]));
+    let n = d.calls(double::READ_POLICY_STATE);
+    (a, n)
+}
+
+/// [`lineage_world`] with `n` more buckets of namespace A the owner owns (`own-l0`, `own-l1`, …) and one readable source
+/// in each.
+fn lineage_bucket_spread(n: usize) -> Double {
+    let names: Vec<Vec<u8>> = (0..n).map(|i| format!("own-l{i}").into_bytes()).collect();
+    let sources = names
+        .iter()
+        .map(|b| lineage_source(b, "src/a.jpg", None))
+        .collect();
+    let mut d = lineage_world(sources);
+    d.buckets.extend(names.into_iter().map(|b| (A, b, OWNER)));
+    d
+}
+
+/// ALLOW, one read per bucket: a derived version with 64 sources in one bucket (one folder) is served after exactly
+/// the one policy read (`ReadPolicyState` #1 and #2) a single source costs, and each further distinct bucket costs one
+/// more read; two sources in one bucket under different folders are two reads (each key's own folder chain is read,
+/// never another key's).
+#[test]
+fn s35_b_sixty_four_sources_in_one_bucket_cost_one_policy_read() {
+    let (a, one_source) = lineage_head_reads(
+        "lin4-one",
+        lineage_world(vec![lineage_source(b"own", "src/a0.jpg", None)]),
+    );
+    assert_head_served(&a, "ALLOW one source");
+    let many = (0..64)
+        .map(|i| lineage_source(b"own", &format!("src/a{i}.jpg"), None))
+        .collect();
+    let (a, sixty_four) = lineage_head_reads("lin4-64", lineage_world(many));
+    assert_head_served(&a, "ALLOW 64 sources in one bucket");
+    assert_eq!(
+        sixty_four, one_source,
+        "64 sources in one bucket: the one bucket's policy read, once"
+    );
+    let (a, two_buckets) = lineage_head_reads("lin4-two", lineage_world(readable_sources()));
+    assert_head_served(&a, "ALLOW two buckets");
+    assert_eq!(
+        two_buckets,
+        one_source + 2,
+        "a second bucket is one more read (#1 and #2)"
+    );
+    let (a, two_folders) = lineage_head_reads(
+        "lin4-folders",
+        lineage_world(vec![
+            lineage_source(b"own", "src/a.jpg", None),
+            lineage_source(b"own", "other/b.jpg", None),
+        ]),
+    );
+    assert_head_served(&a, "ALLOW two folders in one bucket");
+    assert_eq!(
+        two_folders,
+        one_source + 2,
+        "another folder of the same bucket is its own read"
+    );
+}
+
+/// The cap is one named constant: 8 distinct source buckets.
+#[test]
+fn s35_b_the_source_bucket_cap_is_eight() {
+    assert_eq!(
+        nv_stx_metadata::records::derived_artifact::MAX_LINEAGE_SOURCE_BUCKETS,
+        8
+    );
+}
+
+/// ALLOW at the cap: 8 distinct source buckets are each read once and the version served. DENY over it: 9 are refused
+/// 403 `EXT_LINEAGE_DENIED`, naming no source, before any source's policy is read (never a partial evaluation).
+#[test]
+fn s35_b_nine_source_buckets_are_refused_and_eight_are_evaluated() {
+    let (a, one_source) = lineage_head_reads("lin4-cap-1", lineage_bucket_spread(1));
+    assert_head_served(&a, "ALLOW one bucket");
+    let (a, eight) = lineage_head_reads("lin4-cap-8", lineage_bucket_spread(8));
+    assert_head_served(&a, "ALLOW 8 source buckets");
+    assert_eq!(eight, one_source + 2 * 7, "each of the 8 buckets read once");
+    let (a, nine) = lineage_head_reads("lin4-cap-9", lineage_bucket_spread(9));
+    assert_lineage_denied_quietly(&a, "9 source buckets");
+    assert!(a.head_only && a.response.body.is_empty());
+    assert_eq!(
+        nine,
+        one_source - 2,
+        "refused before any source's policy read"
+    );
+}
+
+/// The M1 bound across folders (SEAM-05 owner's ruling, 13 November 2026): ALLOW at 16 distinct (bucket, folder chain)
+/// evaluations, each read once; DENY at 17, refused 403 `EXT_LINEAGE_DENIED` before any source's policy read, however
+/// few buckets they span.
+#[test]
+fn s35_b_seventeen_source_folders_are_refused_and_sixteen_are_evaluated() {
+    assert_eq!(super::lineage::MAX_LINEAGE_POLICY_READS, 16);
+    let folders = |n: usize| {
+        lineage_world(
+            (0..n)
+                .map(|i| lineage_source(b"own", &format!("f{i}/a.jpg"), None))
+                .collect(),
+        )
+    };
+    let (a, one_source) = lineage_head_reads("lin4-fold-1", folders(1));
+    assert_head_served(&a, "ALLOW one folder");
+    let (a, sixteen) = lineage_head_reads("lin4-fold-16", folders(16));
+    assert_head_served(&a, "ALLOW 16 folders in one bucket");
+    assert_eq!(
+        sixteen,
+        one_source + 2 * 15,
+        "each of the 16 folders read once"
+    );
+    let (a, seventeen) = lineage_head_reads("lin4-fold-17", folders(17));
+    assert_lineage_denied_quietly(&a, "17 source folders");
+    assert_eq!(
+        seventeen,
+        one_source - 2,
+        "refused before any source's policy read"
+    );
 }
 
 /// GetObjectTagging reads the version: ALLOW with readable sources (200, its TagSet), DENY with an unreadable one or

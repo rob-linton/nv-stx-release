@@ -13,8 +13,34 @@ entry     = "bin/nv-stx-cp-007-validator"
 [hooks]
 "put.admit" = { bundle = "core", required = true }
 "head.admit" = { bundle = "core", required = true }
+"object.pre-publish" = { bundle = "core", required = true }
+"get.admit" = { bundle = "deny-read", required = false }
+# WP-D2-08's optional observe-committed feature: it runs after the PUT is acknowledged and never vetoes it (SEAM-16
+# INV-EXT-24).
+"object.committed" = { bundle = "observe-committed", required = false }
 
 # Capabilities gate host methods (SEAM-16 §3.14). The template's hooks read only the context they are
 # given, so they request none; add one only when the code calls the host method it gates.
 [capabilities]
 request = []
+
+# The observe-committed feature's host methods: one counter (0x000A) per committed object, and one log line (0x000B)
+# per nonconforming one.
+[capabilities."log.emit"]
+version = "1"
+reason  = "one bounded log line, the violated schema key and constraint, per nonconforming committed object"
+
+[capabilities."metric.emit"]
+version = "1"
+reason  = "counts of the committed objects whose metadata matches the schema and of those whose metadata does not"
+
+# The approved metrics (SEAM-16 §3.12.4): the binding's approved set is exactly this list.
+[[metrics]]
+name = "objects_conforming"
+kind = "counter"
+help = "committed objects whose user metadata matches the schema"
+
+[[metrics]]
+name = "objects_nonconforming"
+kind = "counter"
+help = "committed objects whose user metadata does not match the schema"

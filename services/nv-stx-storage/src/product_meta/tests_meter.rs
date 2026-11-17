@@ -357,7 +357,7 @@ fn s421_5b1_the_product_host_writes_the_catalog_assignments() {
     let _ = fs::remove_dir_all(&w.dir);
 }
 
-/// S4.21 5b-2: the product meter ports serve C2 `OwnMeterProducer` (method 14) with the storage kernel's minting
+/// S4.21 5b-2: the product meter ports serve C2 `OwnMeterProducer` (method 15) with the storage kernel's minting
 /// ([`StorageProducerIssuer`], the OS CSPRNG) and CP-019's record half over the same store. The oracle is CP-019's
 /// reader: after one refresh, `RecordAcceptance::producer_of(lb node, LbRelay, 0)` is exactly the answered id, so the
 /// lb's appends under it pass the acceptance rule.

@@ -4358,6 +4358,7 @@ mod put_admit_gate {
                     package: PKG,
                     mode: "sync",
                     outcome,
+                    binding_generation: None,
                 })
             );
         }
@@ -4856,6 +4857,11 @@ mod put_admit_gate {
     }
 
     pub(super) fn put_ctx() -> Arc<RequestContext> {
+        put_ctx_for(KEY)
+    }
+
+    /// [`put_ctx`] for the object key `key`.
+    pub(super) fn put_ctx_for(key: &[u8]) -> Arc<RequestContext> {
         let parts = RequestParts {
             request_id: tid(REQUEST),
             target_scope: ns(A),
@@ -4869,7 +4875,7 @@ mod put_admit_gate {
                 context: bucket_ctx(BUCKET),
             }),
             object: Some(ObjectTarget::Unresolved {
-                key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+                key: ObjectKey::from_wire_bytes(key).unwrap(),
                 selector: PublicVersionSelector::Current,
             }),
             authorized_range: None,
@@ -5104,6 +5110,11 @@ mod put_admit_gate {
 
         /// [`bound`], with the gates' release digest `release`.
         fn bound_to(release: [u8; 32], ids: &[u8], settings: &[u8]) -> Mem {
+            bound_at(release, ids, settings, 1)
+        }
+
+        /// [`bound_to`], each binding at `generation`.
+        fn bound_at(release: [u8; 32], ids: &[u8], settings: &[u8], generation: u64) -> Mem {
             let ctx = put_ctx();
             let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
             let mem = Mem::default();
@@ -5121,7 +5132,7 @@ mod put_admit_gate {
             for id in ids {
                 let b = PluginBinding {
                     binding_id: vec![*id; 16],
-                    generation: 1,
+                    generation,
                     bucket_id: raw(BUCKET).to_vec(),
                     installation_id: vec![0x55; 16],
                     installation_generation: 1,
@@ -5142,9 +5153,12 @@ mod put_admit_gate {
                 };
                 let mut body = Vec::new();
                 b.encode_body(&mut body).unwrap();
-                let k =
-                    PluginBindingKey::binding(bucket, BindingId::from_bytes([*id; 16]).unwrap(), 1)
-                        .unwrap();
+                let k = PluginBindingKey::binding(
+                    bucket,
+                    BindingId::from_bytes([*id; 16]).unwrap(),
+                    generation,
+                )
+                .unwrap();
                 mem.rows
                     .lock()
                     .unwrap()
@@ -5159,8 +5173,61 @@ mod put_admit_gate {
                 binding: crate::exec::put_admit::DEV_WORKER_BINDING,
                 generation: 1,
                 digest: D,
+                namespace: None,
             };
             (SupervisedGate::new(L(launches.clone()), key), launches)
+        }
+
+        /// S3.7 gap 1 (SEAM-18 §3.14): a bound `put.admit`'s `ext.hook` line names the generation of the bucket's own
+        /// binding it ran under (7 here, never the dev key's 1), in the record and in the written line. PRESERVE: the
+        /// interim path (a bucket with no binding records) still writes `null`.
+        #[test]
+        fn s37_a_bound_put_admit_s_ext_hook_line_carries_the_binding_generation() {
+            use crate::exec::spans;
+            let (g, _) = gate();
+            let mem = bound_at(D, &[1], b"{}", 7);
+            spans::open();
+            let got = block_on(admit(
+                &g,
+                Some(D),
+                false,
+                None,
+                &mem,
+                &put_ctx(),
+                &target(true),
+            ));
+            let lines = spans::close();
+            assert_eq!(got, Ok(()));
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            let ext = lines[0].ext.expect("an ext.hook line");
+            assert_eq!(
+                (ext.hook, ext.outcome, ext.binding_generation),
+                ("put.admit", "continue", Some(7))
+            );
+            let env = proto::Envelope::default();
+            let l = spans::child_line(&env, [0x34; 8], &lines[0]);
+            let v: serde_json::Value =
+                serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l}"));
+            assert_eq!(v["ext"]["binding_generation"], 7, "{l}");
+            // PRESERVE: no binding records, so no binding is known: null
+            spans::open();
+            let got = block_on(admit(
+                &g,
+                Some(D),
+                false,
+                None,
+                &Mem::default(),
+                &put_ctx(),
+                &target(true),
+            ));
+            let lines = spans::close();
+            assert_eq!(got, Ok(()));
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0].ext.and_then(|e| e.binding_generation), None);
+            let l = spans::child_line(&env, [0x34; 8], &lines[0]);
+            let v: serde_json::Value =
+                serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l}"));
+            assert!(v["ext"]["binding_generation"].is_null(), "{l}");
         }
 
         #[test]
@@ -5186,6 +5253,8 @@ mod put_admit_gate {
                         binding: [1; 16],
                         generation: 1,
                         digest: D,
+                        // S4.23 piece B: the PUT's own namespace reaches the launch
+                        namespace: Some(*put_ctx().scope().namespace.as_bytes()),
                     },
                     br#"{"mode":"enforce"}"#.to_vec()
                 )]
@@ -5237,6 +5306,10 @@ mod put_admit_gate {
                 release_digest: digest,
                 slot: None,
                 committed: false,
+                capabilities: Vec::new(),
+                webhooks: None,
+                pre_publish: false,
+                get_admit: false,
             })
             .unwrap();
             let with = |md: &[(&[u8], &[u8])]| px::PutTarget {
@@ -5280,6 +5353,94 @@ mod put_admit_gate {
                 put(br#"{"mode":"strict"}"#, &[(b"probe-id", b"p-1")]),
                 denied
             );
+            drop(gate);
+            let _ = std::fs::remove_dir_all(scratch);
+        }
+
+        /// S3.7 (WP-D2-07 task 3; EX-D2-02's faults): the bed fault path's `ext.*` points on the `[dev_worker]` route,
+        /// through the PutObject arm's gate step (`then_put`) with the real `plugins/pdk-probe` worker:
+        /// - `ext.hook.timeout` (armed key prefix): the PUT is refused with `EXT_HOOK_TIMEOUT` and the PUT arm never
+        ///   runs (nothing staged or published), and the next PUT is served by a fresh worker;
+        /// - `ext.worker.kill` (armed key prefix): the PUT is refused with `EXT_WORKER_CRASHED`, the arm never runs,
+        ///   and the next PUT is served by a fresh worker;
+        /// - PRESERVE: an unarmed key's PUT is admitted and its arm runs once, on the same worker.
+        ///
+        /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+        #[cfg(feature = "dev-failpoints")]
+        #[test]
+        fn s37_the_ext_failpoints_refuse_a_supervised_put_before_its_arm_and_a_fresh_worker_serves_next()
+         {
+            use nv_stx_extension::supervisor::LocalDevLauncher;
+            let (exe, digest) = super::built_pdk_probe();
+            let scratch =
+                std::env::temp_dir().join(format!("nvstx-storage-s37-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir(&scratch).unwrap();
+            let gate = crate::exec::failpoint::ExtArms::parse(
+                "ext.hook.timeout=c4fault-admit/,ext.worker.kill=c4fault-kill/",
+            )
+            .apply(SupervisedGate::new(
+                LocalDevLauncher::new(exe, scratch.clone()).unwrap(),
+                WorkerKey {
+                    binding: crate::exec::put_admit::DEV_WORKER_BINDING,
+                    generation: 1,
+                    digest,
+                    namespace: None,
+                },
+            ));
+            // the probe's default rule admits a PUT carrying `probe-id`
+            let t = px::PutTarget {
+                user_metadata: vec![px::UserMetadataEntry {
+                    name: b"probe-id".to_vec(),
+                    value: b"p-1".to_vec(),
+                }],
+                ..target(false)
+            };
+            let mem = Mem::default();
+            let arms = std::cell::Cell::new(0);
+            let put = |key: &[u8]| {
+                crate::exec::put_admit::then_put(
+                    &gate,
+                    Some(digest),
+                    false,
+                    Some((None, &mem)),
+                    |f| block_on(f),
+                    &put_ctx_for(key),
+                    &t,
+                    || arms.set(arms.get() + 1),
+                )
+                .map_err(|(_, c)| c)
+            };
+            let pid = || gate.supervisor().worker_pid();
+            // PRESERVE: unarmed keys are admitted on one worker
+            assert_eq!(put(b"plain/a"), Ok(()));
+            let pid1 = pid().expect("a worker serves");
+            assert_eq!(put(b"plain/b"), Ok(()));
+            assert_eq!((pid(), arms.get()), (Some(pid1), 2));
+            // ext.hook.timeout: refused before the arm, the worker replaced
+            assert_eq!(
+                put(b"c4fault-admit/a"),
+                Err(nv_stx_errors::ext::EXT_HOOK_TIMEOUT)
+            );
+            assert_eq!((pid(), arms.get()), (None, 2));
+            assert_eq!(put(b"plain/c"), Ok(()));
+            let pid2 = pid().expect("a fresh worker serves");
+            assert_ne!(pid2, pid1);
+            assert_eq!(arms.get(), 3);
+            // ext.worker.kill: refused before the arm, the worker killed and replaced
+            assert_eq!(
+                put(b"c4fault-kill/a"),
+                Err(nv_stx_errors::ext::EXT_WORKER_CRASHED)
+            );
+            assert_eq!((pid(), arms.get()), (None, 3));
+            assert!(
+                !std::path::Path::new(&format!("/proc/{pid2}")).exists(),
+                "the killed worker is still there"
+            );
+            assert_eq!(put(b"plain/d"), Ok(()));
+            let pid3 = pid().expect("a fresh worker serves");
+            assert!(pid3 != pid1 && pid3 != pid2, "{pid1} {pid2} {pid3}");
+            assert_eq!(arms.get(), 4);
             drop(gate);
             let _ = std::fs::remove_dir_all(scratch);
         }
@@ -5620,6 +5781,7 @@ mod put_admit_gate {
             binding: crate::exec::put_admit::DEV_WORKER_BINDING,
             generation: 1,
             digest: DIGEST,
+            namespace: None,
         };
         let gate = SupervisedGate::new(L(AtomicI32::new(0)), key);
         let ctx = put_ctx();
@@ -5659,6 +5821,10 @@ mod put_admit_gate {
             release_digest: DIGEST,
             slot: None,
             committed: false,
+            capabilities: Vec::new(),
+            webhooks: None,
+            pre_publish: false,
+            get_admit: false,
         })
         .unwrap();
         assert_eq!(
@@ -5724,6 +5890,10 @@ mod put_admit_gate {
             release_digest,
             slot: None,
             committed: false,
+            capabilities: Vec::new(),
+            webhooks: None,
+            pre_publish: false,
+            get_admit: false,
         };
         let with = |md: &[(&[u8], &[u8])]| px::PutTarget {
             user_metadata: md
@@ -5769,19 +5939,11 @@ mod put_admit_gate {
         let _ = std::fs::remove_dir_all(scratch);
     }
 
-    /// WP-D2-08 slice 1 (S3.8): the reference plugin CP-007 validating a PUT's user metadata through storage's own
-    /// `[dev_worker]` gate (`supervised_gate`, the bed route). The test builds the checked-in
-    /// `plugins/cp-007-validator` from the nested `plugins/` workspace with its committed lock (`--offline --locked`),
-    /// pins its bytes, and sends PutObjects to the worker the supervisor starts.
-    /// - ALLOW: metadata that matches CP-007's schema continues, with and without the optional integer key.
-    /// - DENY: a missing required key, an empty one, a value outside the `classification` enum and a non-integer
-    ///   `record-count` are each CP-007's veto (`EXT_HOOK_DENIED`).
-    /// - ALLOW after a veto: the same worker still serves.
-    ///
-    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    /// Builds the checked-in `plugins/cp-007-validator` from the nested `plugins/` workspace with its committed lock
+    /// (`--offline --locked`) into `target/s3-8-cp007`: the worker executable and the SHA-256 of its bytes. Every S3.8
+    /// test builds into the same directory, so cargo's own lock serialises their builds.
     #[cfg(feature = "dev-worker")]
-    #[test]
-    fn s3_8_cp007_validates_put_metadata_through_the_supervised_worker() {
+    pub(super) fn build_cp007() -> (std::path::PathBuf, [u8; 32]) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let cp007 = root.join("plugins/cp-007-validator");
         assert!(
@@ -5809,6 +5971,23 @@ mod put_admit_gate {
         digest.copy_from_slice(
             aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes).as_ref(),
         );
+        (exe, digest)
+    }
+
+    /// WP-D2-08 slice 1 (S3.8): the reference plugin CP-007 validating a PUT's user metadata through storage's own
+    /// `[dev_worker]` gate (`supervised_gate`, the bed route). The test builds the checked-in
+    /// `plugins/cp-007-validator` from the nested `plugins/` workspace with its committed lock (`--offline --locked`),
+    /// pins its bytes, and sends PutObjects to the worker the supervisor starts.
+    /// - ALLOW: metadata that matches CP-007's schema continues, with and without the optional integer key.
+    /// - DENY: a missing required key, an empty one, a value outside the `classification` enum and a non-integer
+    ///   `record-count` are each CP-007's veto (`EXT_HOOK_DENIED`).
+    /// - ALLOW after a veto: the same worker still serves.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[cfg(feature = "dev-worker")]
+    #[test]
+    fn s3_8_cp007_validates_put_metadata_through_the_supervised_worker() {
+        let (exe, digest) = build_cp007();
         let scratch =
             std::env::temp_dir().join(format!("nvstx-storage-s3-8-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
@@ -5819,6 +5998,10 @@ mod put_admit_gate {
             release_digest: digest,
             slot: None,
             committed: false,
+            capabilities: Vec::new(),
+            webhooks: None,
+            pre_publish: false,
+            get_admit: false,
         })
         .unwrap();
         let with = |md: &[(&str, &str)]| px::PutTarget {
@@ -6239,14 +6422,17 @@ mod put_lock {
     }
 }
 
-/// S3.5 slice 2 tripwire (the SEAM-03 owner's condition, 14 Nov 2026). Until slice 3 lands LineageGuard on every read
-/// path (HEAD and the lb's ResolveRead plan included), no product path may write ObjectVersion field 24 `lineage_ref`.
-/// object-io writes it only from `PublishJob::lineage()`, whose default is `None`, and `StorageJob` (in the dev-gate
-/// `exec::derived`) is storage's only `PublishJob`. This scans storage's non-test sources whatever the features, and
-/// fails if any of them overrides `lineage()` or adds another `PublishJob` impl. Slice 3 removes it in the same PR that
-/// adds the guard and the writer.
+/// S3.5 slice 3b-ii tripwire (replaces slice 2's, the SEAM-03 owner's condition of 14 Nov 2026). object-io writes
+/// ObjectVersion field 24 `lineage_ref` only from `PublishJob::lineage()`, whose default is `None`. Storage's one
+/// lineage writer is `StorageJob`'s override in the dev-gate `exec::derived`, and it returns only the record the
+/// `[dev_gate] lineage` key built (`None` unless the key is on: the unit half,
+/// `derived::tests::s35_tripwire_storage_jobs_lineage_is_none_unless_the_key_is_on`). This scans storage's non-test
+/// sources whatever the features and fails on a second `fn lineage(` anywhere, an override whose body is not the
+/// key-built field, a second `PublishJob` impl, a record built other than through the one keyed `lineage_of` call, the
+/// key read anywhere but the sink's wiring, or (pre-key item 3) any mention of `DerivedArtifactKey` or `lineage_ref`,
+/// which would be a direct write of the 0x17 row or field 24 past `PublishJob::lineage()`.
 #[test]
-fn slice2_tripwire_no_product_path_writes_lineage_before_the_guard() {
+fn s35_tripwire_the_only_lineage_writer_is_the_keyed_derived_job() {
     fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
         for e in std::fs::read_dir(dir).unwrap() {
             let p = e.unwrap().path();
@@ -6269,11 +6455,35 @@ fn slice2_tripwire_no_product_path_writes_lineage_before_the_guard() {
     walk(&root, &mut files);
     assert!(files.len() > 10, "the walk found storage's sources");
     let mut impls = Vec::new();
+    let mut overrides = Vec::new();
+    let mut builders = Vec::new();
+    let mut key_reads = Vec::new();
+    let mut direct_writes = Vec::new();
     for (name, src) in &files {
-        assert!(
-            !src.contains("fn lineage("),
-            "{name} defines `fn lineage(`: no product path may write lineage before slice 3's LineageGuard"
-        );
+        for (at, _) in src.match_indices("fn lineage(") {
+            overrides.push((name.clone(), at));
+        }
+        for (at, _) in src.match_indices("lineage_of(") {
+            // the definition (`fn lineage_of(`) is not a call
+            if !src[..at].ends_with("fn ") {
+                let call: String = src[at..]
+                    .chars()
+                    .take(80)
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                builders.push(format!("{name}: {call}"));
+            }
+        }
+        if src.contains(".dev_gate_lineage") {
+            key_reads.push(name.clone());
+        }
+        // (S3.5 pre-key item 3, #2314 review M1) storage never names the lineage record's key or field 24 itself: the
+        // 0x17 row and `lineage_ref` are written only by object-io's publication, from `PublishJob::lineage()`
+        for direct in ["DerivedArtifactKey", "lineage_ref"] {
+            if src.contains(direct) {
+                direct_writes.push(format!("{name}: {direct}"));
+            }
+        }
         for line in src.lines() {
             let l = line.trim_start();
             if l.starts_with("impl") && l.contains("PublishJob for ") {
@@ -6281,6 +6491,157 @@ fn slice2_tripwire_no_product_path_writes_lineage_before_the_guard() {
             }
         }
     }
+    assert!(
+        direct_writes.is_empty(),
+        "storage names the lineage key or field directly: {direct_writes:?}"
+    );
     assert_eq!(impls.len(), 1, "storage's PublishJob impls: {impls:?}");
     assert!(impls[0].contains("PublishJob for StorageJob"), "{impls:?}");
+    // exactly one `fn lineage(` in storage, StorageJob's in exec/derived.rs
+    assert_eq!(overrides.len(), 1, "storage's `fn lineage(`: {overrides:?}");
+    let (file, at) = &overrides[0];
+    assert!(
+        file.ends_with("/src/exec/derived.rs"),
+        "the one lineage writer is exec/derived.rs's: {file}"
+    );
+    // its body returns the field and nothing else
+    let src = &files.iter().find(|(n, _)| n == file).unwrap().1;
+    let body = &src[*at..];
+    let body = &body[..body.find("\n    }").expect("the override's end")];
+    let code: Vec<&str> = body
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("//"))
+        .collect();
+    assert_eq!(
+        code,
+        vec!["self.lineage.clone()"],
+        "StorageJob::lineage returns only the key-built field"
+    );
+    // the field is built only by the one keyed call, from the sink's `[dev_gate] lineage` binding
+    assert_eq!(builders.len(), 1, "lineage_of calls: {builders:?}");
+    assert!(
+        builders[0].contains("/src/exec/derived.rs: lineage_of(self.lineage.as_ref(),"),
+        "{builders:?}"
+    );
+    // and the key is read only where the sink is wired
+    assert_eq!(
+        key_reads,
+        vec![format!("{}/src/serve.rs", env!("CARGO_MANIFEST_DIR"))],
+        "`[dev_gate] lineage` reads"
+    );
+}
+
+/// S3.5 slice 4 tripwire (XO ruling: no binding writes lineage without an owner principal). The one lineage writer
+/// (above) builds its record only from a `LineageBinding`, so this scans storage's non-test sources whatever the
+/// features and fails if a binding can exist, or reach the writer, without an owner: the struct's `owner` field must be
+/// a plain `PrincipalId` (never an `Option`); the struct is built in exactly one place, `LineageBinding::dev_gate`, which
+/// takes the owner; that constructor is called once, in serve.rs, from the config's `dev_gate_lineage`, which is
+/// `Some(owner)` only (the config refuses `lineage = true` without `[dev_gate] owner_principal`:
+/// `config::tests::s35_dev_gate_lineage_requires_an_owner_principal`); and `lineage_of` refuses a key that is on with no
+/// owner read, then decides for `b.owner`. The behavioural half is
+/// `derived::tests::s35_tripwire_lineage_is_decided_for_the_bindings_owner_only`.
+#[test]
+fn s35_tripwire_no_binding_writes_lineage_without_an_owner_principal() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out);
+                continue;
+            }
+            let name = p.to_string_lossy().into_owned();
+            let test_file =
+                name.ends_with("tests.rs") || name.contains("/tests/") || name.contains("_tests/");
+            if name.ends_with(".rs") && !test_file {
+                out.push((name, std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    assert!(files.len() > 10, "the walk found storage's sources");
+    let flat = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let mut literals = Vec::new();
+    let mut constructors = Vec::new();
+    for (name, src) in &files {
+        let code = flat(src);
+        for (at, _) in code.match_indices("LineageBinding{") {
+            // the type's own declaration and impl blocks are not literals
+            let before = &code[..at];
+            if !(before.ends_with("struct") || before.ends_with("impl")) {
+                literals.push((name.clone(), at));
+            }
+        }
+        for (at, _) in code.match_indices("LineageBinding::dev_gate(") {
+            let from_config =
+                code[..at].ends_with("cfg.dev_gate_lineage.map(|owner|{crate::exec::derived::");
+            constructors.push((name.clone(), from_config));
+        }
+    }
+    let derived = flat(
+        &files
+            .iter()
+            .find(|(n, _)| n.ends_with("/src/exec/derived.rs"))
+            .expect("exec/derived.rs")
+            .1,
+    );
+    // the owner is a plain principal, never optional
+    let decl = &derived[derived
+        .find("pub(crate)structLineageBinding{")
+        .expect("the struct")..];
+    let decl = &decl[..decl.find('}').unwrap()];
+    assert!(decl.contains("pub(crate)owner:PrincipalId,"), "{decl}");
+    assert!(!decl.contains("Option<PrincipalId>"), "{decl}");
+    // no literal outside the type's own impl, whose one function is the owner-taking constructor
+    assert!(literals.is_empty(), "LineageBinding literals: {literals:?}");
+    let raw = &files
+        .iter()
+        .find(|(n, _)| n.ends_with("/src/exec/derived.rs"))
+        .unwrap()
+        .1;
+    let imp = &raw[raw.find("\nimpl LineageBinding {").expect("the impl")..];
+    let imp = flat(&imp[..imp.find("\n}\n").expect("the impl's end")]);
+    assert_eq!(imp.matches("fn").count(), 1, "one constructor: {imp}");
+    assert!(
+        imp.contains("fndev_gate(package:[u8;32],generation:u64,owner:PrincipalId)->Self{"),
+        "dev_gate takes the owner: {imp}"
+    );
+    assert!(imp.contains("owner,}"), "and keeps it: {imp}");
+    // called once, from the config's owner
+    assert_eq!(constructors.len(), 1, "dev_gate calls: {constructors:?}");
+    assert!(
+        constructors[0].0.ends_with("/src/serve.rs"),
+        "{constructors:?}"
+    );
+    assert!(constructors[0].1, "from `cfg.dev_gate_lineage`'s owner");
+    let config = flat(
+        &files
+            .iter()
+            .find(|(n, _)| n.ends_with("/src/config.rs"))
+            .expect("config.rs")
+            .1,
+    );
+    assert!(
+        config.contains("pub(crate)dev_gate_lineage:Option<nv_stx_types::id::PrincipalId>,"),
+        "the key carries its owner"
+    );
+    assert!(config.contains("dev_gate_lineage:lineage_owner(v.dev_gate.as_ref())?,"));
+    // the writer refuses a key with no owner read, then decides for the binding's owner
+    let body = &derived[derived.find("pub(crate)fnlineage_of(").expect("lineage_of")..];
+    let no_read = body
+        .find("letSome(read)=ownerelse{")
+        .expect("no owner read refuses");
+    let decided = body
+        .find("owner_may_read(b.owner,")
+        .expect("decided for b.owner");
+    let minted = body
+        .find("ids::mint::<Storage,DerivedArtifactKind>")
+        .expect("the mint");
+    assert!(
+        no_read < decided && decided < minted,
+        "owner checks before the record"
+    );
 }

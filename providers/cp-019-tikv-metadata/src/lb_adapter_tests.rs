@@ -1314,8 +1314,8 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
     let before = a.ports().store.snapshots();
     // DENY: the C2 methods outside the skeleton subset (OD-MD-29 (a)), refused before any read (0.22: method 1,
     // ResolveRead, is served; resolve_read_* tests cover its dispatch; SEAM-21 slice 1: method 6, LookupLimits, is
-    // served below; S4.21 5b-2: method 14, OwnMeterProducer, on an adapter without meter ports like method 7)
-    for m in [2, 3, 7, 9, 14] {
+    // served below; S4.21 5b-2: method 15, OwnMeterProducer, on an adapter without meter ports like method 7)
+    for m in [2, 3, 7, 9, 15] {
         match run(a.serve_meta(&lb(), m, &req)) {
             Err(ServeMetaError::Failed(e)) => {
                 assert_eq!(e.code(), err::ERR_FEATURE_DISABLED, "{m}")
@@ -1340,9 +1340,10 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
             other => panic!("method {m}: {other:?}"),
         }
     }
-    // DENY: reserved ID 5 and IDs that are not C2 methods are SEAM-08's METHOD_UNSUPPORTED, never a SEAM-20 code (15
-    // is the next free ID since S4.21 5b-2 took 14)
-    for m in [0, 5, 15, u16::MAX] {
+    // DENY: reserved ID 5 and IDs that are not C2 methods are SEAM-08's METHOD_UNSUPPORTED, never a SEAM-20 code (14
+    // is S6.23 M5a's bed-only ReadClusterMembership, which this adapter does not serve; 16 is the next free ID since
+    // S4.21 5b-2 took 15)
+    for m in [0, 5, 14, 16, u16::MAX] {
         assert!(
             matches!(
                 run(a.serve_meta(&lb(), m, &req)),
@@ -1355,6 +1356,60 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
         a.ports().store.snapshots(),
         before,
         "no refused method read the store"
+    );
+}
+
+/// S6.23 M9-1, the SEAM-03 owner's D3-a condition 2 as amended to (i) (nv-stx, 16 Nov 2026). The member methods of
+/// families `0x21` (MemberLease) and `0x22` (ClusterMembership) became product API, and they take no request scope.
+/// DENY pin: sweeping every method ID, the scoped dispatch answers only the closed C2 set below, and none of those
+/// methods reads or writes `0x21`/`0x22`. Every other ID is METHOD_UNSUPPORTED before any read. A new method has to
+/// be added here deliberately, and that is where its families get checked. Product builds only: the bed-only
+/// ReadClusterMembership relay (S6.23 M5a) is outside this pin.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s623_m9_scoped_dispatch_reaches_no_member_family() {
+    let fx = fixture();
+    let a = LbAdapter::new(AdapterPorts {
+        endpoints: &fx,
+        assignments: &fx,
+        store: fixture_store_with_stripe0(&fx, 4),
+        guards: &fx,
+        opener: &fx,
+        clock: &fx,
+        ring: &fx,
+        holders: &fx,
+        cluster: fx.cluster(),
+    });
+    // The closed C2 set. None of these touches 0x21 or 0x22:
+    // - 1 ResolveRead, 10 ListObjects, 12 ListUploads and 13 ListParts read namespace families.
+    // - 4 LookupCredential, 6 LookupLimits, 8 ReadPolicyState and 11 ListBuckets read the credential, limit, policy
+    //   and bucket families.
+    // - 2, 3, 7 and 9 are refused before any read.
+    // - 15 OwnMeterProducer (S4.21 5b-2) reads ServiceAssignment 0x0E and reads and writes TelemetryAssignment 0x11
+    //   only; on this adapter (no meter ports) it is refused before any read.
+    let known: [u16; 13] = [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 15];
+    let req = request(0x45, 7, AKID);
+    let before = a.ports().store.snapshots();
+    let mut answered = Vec::new();
+    for m in 0..=u16::MAX {
+        if known.contains(&m) {
+            continue;
+        }
+        if !matches!(
+            run(a.serve_meta(&lb(), m, &req)),
+            Err(ServeMetaError::MethodUnsupported)
+        ) {
+            answered.push(m);
+        }
+    }
+    assert!(
+        answered.is_empty(),
+        "methods outside the pinned C2 set: {answered:?}"
+    );
+    assert_eq!(
+        a.ports().store.snapshots(),
+        before,
+        "no unsupported method read the store"
     );
 }
 

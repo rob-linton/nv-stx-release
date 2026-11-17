@@ -89,20 +89,29 @@ pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
 /// login broker dials on `providers/authn-reference/nvpv.sock`. `cp-006` (S4.22 S2a) is hosted by the agent itself on
 /// `providers/cp-006/nvpv.sock`, as `cp-023` is (SEAM-18 owner ruling Q11). For `cp-005` (S4.18 B4, CP-020's shape)
 /// the agent supervises only its management session on `provider-mgmt/cp-005/mgmt.sock`; nv-stx-storage is its data
-/// host.
+/// host. `nvi-06-dts` (S4.28 slice 1) is the read-only NVIDIA DTS adapter (SEAM-26 §3.14), hosted by the agent itself
+/// on `providers/nvi-06-dts/nvpv.sock`, as `cp-006` is; it is an optional adapter, never started without its
+/// installation record.
 /// `schemas/config/node-bootstrap.v1.schema.json` lists the same names in the same order.
-pub const HOSTABLE_PROVIDERS: &[&str] =
-    &["cp-023", "cp-020", "cp-006", "cp-005", "authn-reference"];
+pub const HOSTABLE_PROVIDERS: &[&str] = &[
+    "cp-023",
+    "cp-020",
+    "cp-006",
+    "cp-005",
+    "nvi-06-dts",
+    "authn-reference",
+];
 
 /// Each [`HOSTABLE_PROVIDERS`] instance's entrypoint below `releases/<d>/bin/`, as `(instance, entrypoint)`, in the
 /// same order (interim, S1.7; replaced by the system installation record). The one table the admitted-release reader
 /// (`nv-stx-helper`'s `release.rs`, the agent's `mgmt::providers`) and the helper's `ActivateGeneration` both read,
 /// so the writer links exactly the entrypoint the reader admits.
-pub const INTERIM_PROVIDER_ENTRYPOINTS: [(&str, &str); 5] = [
+pub const INTERIM_PROVIDER_ENTRYPOINTS: [(&str, &str); 6] = [
     ("cp-023", "nv-stx-cp-023-admin"),
     ("cp-020", "nv-stx-cp-020-rack-telemetry"),
     ("cp-006", "nv-stx-cp-006-telemetry-export"),
     ("cp-005", "nv-stx-cp-005-backup"),
+    ("nvi-06-dts", "nv-stx-nvi-06-dts"),
     ("authn-reference", "nv-stx-authn-reference"),
 ];
 
@@ -213,6 +222,11 @@ pub struct InterimProviderUnit {
     /// q134). `None`: the account comes with the release (§3.4). Held to [`INTERIM_PROVIDER_ACCOUNT_GROUPS`] by
     /// `core_layout::parse_release_sysusers` in a test.
     pub helper_account: Option<&'static str>,
+    /// The SEAM-12 §3.3 listener-registry row name of the instance's fast listener (today only cp-020's 0x0013
+    /// `lb.telemetry.wt`; S4.21, XO decision (b)): at the instance's Start the helper writes [`CP020_FAST_ADDR_ENV`]
+    /// into its service drop-in from node.toml ([`NodeBootstrap::cp020_fast_addr`] with that row's default port).
+    /// `None`: no such line.
+    pub fast_listener: Option<&'static str>,
 }
 
 /// CP-020's account line, which `nv-stx-helper` applies at cp-020's Start: `nvstx-cp020`, no pinned id, no home, the
@@ -278,6 +292,7 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 3] = [
         environment: &[],
         mgmt: None,
         helper_account: None,
+        fast_listener: None,
     },
     InterimProviderUnit {
         instance: INTERIM_AUTHN_REF_INSTANCE,
@@ -292,6 +307,7 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 3] = [
         ],
         mgmt: None,
         helper_account: None,
+        fast_listener: None,
     },
     // CP-020: nv-stx-lb hosts its nvpv/1 socket (group nvstx-lb, §3.9), nv-stx-agent its management socket
     InterimProviderUnit {
@@ -308,6 +324,7 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 3] = [
             data_host: "nvstx-lb",
         }),
         helper_account: Some(INTERIM_CP020_ACCOUNT_LINE),
+        fast_listener: Some("lb.telemetry.wt"),
     },
 ];
 
@@ -317,7 +334,10 @@ impl InterimProviderUnit {
     /// service receives both descriptors, told apart by `LISTEN_FDNAMES`), and in `[Unit]` `Requires=` and `After=`
     /// of the management socket (SEAM-19 §3.5). For such a row `host_uid` is its data host's uid
     /// ([`InterimMgmtSocket::data_host`]), which the provider checks differs from `agent_uid`; for any other row it is
-    /// the agent's and `agent_uid` is not written.
+    /// the agent's and `agent_uid` is not written. For a row with a fast listener ([`Self::fast_listener`]) and an
+    /// address, `fast_addr` (the helper's [`NodeBootstrap::cp020_fast_addr`] of node.toml), it also writes
+    /// [`CP020_FAST_ADDR_ENV`]`=<ip>:<port>` in `[Service]`; with `None` (no usable management bind) no such line, and
+    /// CP-020 serves no fast listener.
     #[must_use]
     pub fn rendered_service_dropin(
         &self,
@@ -326,8 +346,12 @@ impl InterimProviderUnit {
         agent_uid: u32,
         user: &str,
         group: &str,
+        fast_addr: Option<SocketAddr>,
     ) -> String {
         let mut text = self.service_dropin(release_hex, host_uid, user, group);
+        if let Some(addr) = fast_addr.filter(|_| self.fast_listener.is_some()) {
+            text.push_str(&format!("Environment={CP020_FAST_ADDR_ENV}={addr}\n"));
+        }
         if let Some(m) = &self.mgmt {
             text.push_str(&format!(
                 "Environment=NVSTX_PROVIDER_AGENT_UID={agent_uid}\nSockets={} {}\n[Unit]\nRequires={}\nAfter={}\n",
@@ -568,7 +592,35 @@ impl BootstrapError {
 
 impl std::error::Error for BootstrapError {}
 
+/// CP-020's fast-listener variable (SEAM-12 §3.3 0x0013 `lb.telemetry.wt`), which `nv-stx-cp-020-rack-telemetry`
+/// reads at start (S4.21, XO decision (b)). `nv-stx-helper` writes it into cp-020's `50-nv-stx.conf` service drop-in
+/// (§3.9; [`InterimProviderUnit::rendered_service_dropin`]).
+pub const CP020_FAST_ADDR_ENV: &str = "NVSTX_CP020_FAST_ADDR";
+
 impl NodeBootstrap {
+    /// CP-020's fast-listener address from this node's configuration (S4.21, XO decision (b)): the IP address of the
+    /// first `[management] bind`, the node's Management-plane address, which SEAM-12 §3.3 gives `lb.telemetry.wt`
+    /// (0x0013), with `port`, that row's default port. The caller reads the port from `nv_stx_net::registry`
+    /// (nv-stx-config sits below nv-stx-net). The bind addresses were checked at parse, so it is never a wildcard;
+    /// `None` for port 0 (SEAM-12 INV-NET-01).
+    #[must_use]
+    pub fn cp020_fast_addr(&self, port: u16) -> Option<SocketAddr> {
+        let ip = self.management.bind.first()?.ip();
+        (port != 0 && !ip.is_unspecified()).then_some(SocketAddr::new(ip, port))
+    }
+
+    /// CP-020's fast-address environment as a `[Service]` fragment: one
+    /// `Environment=NVSTX_CP020_FAST_ADDR=<ip>:<port>` line from [`NodeBootstrap::cp020_fast_addr`], the line the
+    /// helper writes into cp-020's service drop-in. Nothing in it comes from a request. `None` when there is no
+    /// address.
+    #[must_use]
+    pub fn cp020_fast_dropin(&self, port: u16) -> Option<String> {
+        let addr = self.cp020_fast_addr(port)?;
+        Some(format!(
+            "[Service]\nEnvironment={CP020_FAST_ADDR_ENV}={addr}\n"
+        ))
+    }
+
     /// Parses and validates the text of a `node.toml`.
     ///
     /// # Errors

@@ -798,6 +798,7 @@ fn s625f_condition_3_end_to_end_a_delivery_under_the_grant_equals_one_under_a_li
             generation: [0x45; 16],
             bucket_id: bucket(),
             binding: None,
+            namespace: *ctx().scope().namespace.as_bytes(),
             // (S4.7, SEAM-14 §3.16) the source version's own owner, read with the page
             invoker: Some(nv_stx_types::id::PrincipalId::from_bytes([6; 16]).unwrap()),
         }]

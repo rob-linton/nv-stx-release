@@ -478,7 +478,7 @@ fn s420_deny_no_meter_ports_is_feature_disabled_before_the_body() {
     }
 }
 
-// ---- S4.21 5b-2: C2 OwnMeterProducer (method 14) through `serve_meta` ------------------------------------------------
+// ---- S4.21 5b-2: C2 OwnMeterProducer (method 15) through `serve_meta` ------------------------------------------------
 //
 // The acceptance facts are CP-019's `RecordAcceptance` over ServiceAssignment rows written by `put_service_assignment`
 // into an in-memory assignment store; the record half is `RecordProducers` over the same store with a counting test
@@ -573,7 +573,7 @@ mod own_meter_producer {
             .map(|z| z.to_vec())
             .map_err(|e| match e {
                 ServeMetaError::Failed(e) => e,
-                ServeMetaError::MethodUnsupported => panic!("method 14 is a C2 method"),
+                ServeMetaError::MethodUnsupported => panic!("method 15 is a C2 method"),
             })
     }
 
@@ -695,7 +695,7 @@ mod own_meter_producer {
             own(&bare(&fx), &lb(0x4C), &req).unwrap_err().code(),
             err::ERR_FEATURE_DISABLED
         );
-        // the bed's shape: meter ports with no producer registry (method 7 is served, method 14 is not)
+        // the bed's shape: meter ports with no producer registry (method 7 is served, method 15 is not)
         let (a, _log) = metered(&fx);
         assert!(a.serves_meter());
         for b in [req.clone(), vec![0xFF; 4]] {
@@ -767,7 +767,7 @@ mod own_meter_producer {
             append_4d(&a).unwrap_err().code(),
             bil::BIL_EVIDENCE_REJECTED
         );
-        // ALLOW: method 14 reaches the records and converges them, answering the producer it already has
+        // ALLOW: method 15 reaches the records and converges them, answering the producer it already has
         let answer = decode_own_meter_producer_answer(
             &own(&a, &lb(0x4C), &encode_own_meter_producer()).unwrap(),
         )

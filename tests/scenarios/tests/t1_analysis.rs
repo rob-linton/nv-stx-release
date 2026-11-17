@@ -1124,6 +1124,97 @@ fn a4_5_the_get_read_path_is_measured_not_assumed() {
     done(ob);
 }
 
+/// T1 Addendum 21 (D37, Rob 3 Nov; XO 16 Nov 2026): in a session whose stage record carries `versioning` (Addendum 20
+/// on), a GET row counts only when its drives supplied ≥ 1 % of the bytes it served (else the row is page-cache
+/// NoData), and its D37 comparison is a ratio only when EVERY arm's drives supplied ≥ 90 % (XO ruling (c), Rob's "read
+/// back from disk"). The GET credits 4e11 bytes (see A4.5's test) = 781,250,000 sectors: 1 % is 7,812,500 and 90 %
+/// is 703,125,000. nv-stx reads 100 % unless stated.
+/// - DENY: MinIO at 0.5 %: the MinIO GET is NoData, D37 GET is page-cache NoData and never a ratio; nv-stx meets.
+/// - DENY: MinIO at exactly 1 % keeps its row (no page-cache mark) but D37 GET is still page-cache NoData; one sector
+///   under 90 % is too, and so is nv-stx at 50 % against MinIO at 100 % (every arm).
+/// - ALLOW: both arms at exactly 90 % or more: D37 GET is compared (a CI).
+/// - PRESERVE: MinIO at 0.5 % in a session without `versioning` keeps the old scoring (D37 GET compared).
+#[test]
+fn a21_a_page_cache_get_gives_no_d37_ratio() {
+    let case = |name: &str, nv_sectors: u64, minio_sectors: u64, versioning: bool| {
+        let mut cfgs = get_cfgs(Some(nv_sectors));
+        for c in cfgs
+            .iter_mut()
+            .filter(|c| c.arm == "minio" && c.mix == "get")
+        {
+            c.disk_sectors = Some(minio_sectors);
+        }
+        let ob = outbox(
+            name,
+            &cfgs,
+            |s: &mut Value| {
+                s["stage_a"]["read_gb_per_s"] = json!(4.1);
+                if versioning {
+                    s["nvstx_generic_stage"] = json!({"versioning": "off"});
+                }
+            },
+            &[],
+        );
+        let (rc, a, _) = analyse(&ob);
+        assert_eq!(rc, 0, "{name}");
+        done(ob);
+        a
+    };
+    let page_cache = |f: &Value| {
+        f.as_str()
+            .is_some_and(|s| s.starts_with("NoData: page cache (Addendum 21)"))
+    };
+
+    const FULL: u64 = 781_250_000;
+    const D90: u64 = 703_125_000;
+    let a = case("a21-deny", FULL, 3_906_250, true);
+    let m = conf(&a, "minio", "get");
+    assert_eq!(m["verdict"], "NoData", "{m}");
+    assert!(
+        m["page_cache_nodata"]
+            .as_str()
+            .unwrap()
+            .contains("0.5000 %"),
+        "{m}"
+    );
+    assert!(page_cache(&d37(&a, "get")["forced"]), "{}", d37(&a, "get"));
+    assert!(d37(&a, "get")["ci"].is_null());
+    let n = conf(&a, "nvstx", "get");
+    assert_eq!(n["verdict"], "meets", "{n}");
+    assert!(n.get("page_cache_nodata").is_none(), "{n}");
+
+    let a = case("a21-row-edge", FULL, 7_812_500, true);
+    assert!(conf(&a, "minio", "get").get("page_cache_nodata").is_none());
+    assert_ne!(conf(&a, "minio", "get")["verdict"], "NoData");
+    let f = d37(&a, "get")["forced"].clone();
+    assert!(
+        page_cache(&f)
+            && f.as_str()
+                .unwrap()
+                .contains("minio: its drives supplied 1.0 %"),
+        "{f}"
+    );
+    let a = case("a21-d37-under", FULL, D90 - 1, true);
+    assert!(page_cache(&d37(&a, "get")["forced"]), "{}", d37(&a, "get"));
+    let a = case("a21-d37-nvstx", 390_625_000, FULL, true);
+    let f = d37(&a, "get")["forced"].clone();
+    assert!(
+        page_cache(&f)
+            && f.as_str()
+                .unwrap()
+                .contains("nvstx: its drives supplied 50.0 %"),
+        "{f}"
+    );
+
+    let a = case("a21-allow-edge", D90, D90, true);
+    assert!(d37(&a, "get")["forced"].is_null(), "{}", d37(&a, "get"));
+    assert!(d37(&a, "get")["ci"].is_array());
+
+    let a = case("a21-preserve", FULL, 3_906_250, false);
+    assert!(conf(&a, "minio", "get").get("page_cache_nodata").is_none());
+    assert!(!page_cache(&d37(&a, "get")["forced"]), "{}", d37(&a, "get"));
+}
+
 /// A4.5's measure called directly (`t1_analyse.get_read_path`) on hand-built samples: prints one JSON line per case.
 fn read_path_cases(cases: &str) -> Vec<Value> {
     let d = std::env::temp_dir().join(format!("nvstx-t1ana-{}-a45-unit", std::process::id()));

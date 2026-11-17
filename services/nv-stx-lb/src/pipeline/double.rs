@@ -37,8 +37,8 @@ pub(crate) const LOOKUP_CREDENTIAL: u32 = 4;
 pub(crate) const READ_POLICY_STATE: u32 = 8;
 /// (S4.20) `AppendMeterCheckpoint`.
 pub(crate) const APPEND_METER_CHECKPOINT: u32 = 7;
-/// (S4.21 5b-2b) `OwnMeterProducer`.
-pub(crate) const OWN_METER_PRODUCER: u32 = 14;
+/// (S4.21 5b-2b) `OwnMeterProducer` (15; 14 is S6.23 M5a's `ReadClusterMembership`).
+pub(crate) const OWN_METER_PRODUCER: u32 = 15;
 /// `ListObjects`: the call of an authorized ListObjectsV2 (XO ruling R1).
 pub(crate) const LIST_OBJECTS: u32 = 10;
 /// `ListBuckets`: the call of an authorized ListBuckets (bucket ops PR2a).
@@ -129,7 +129,7 @@ pub(crate) struct Double {
     /// (S4.20) Every `AppendMeterCheckpoint` request body (method 7), exactly as it arrived; each is answered
     /// `Committed` at order 1, 2, ... in arrival order.
     pub(crate) meter_bodies: Mutex<Vec<Vec<u8>>>,
-    /// (S4.21 5b-2b) What the `OwnMeterProducer` requests (method 14) answer, in order: a producer (id bytes, index)
+    /// (S4.21 5b-2b) What the `OwnMeterProducer` requests (method 15) answer, in order: a producer (id bytes, index)
     /// or a refusal code; with none left, `BIL_EVIDENCE_REJECTED` (CP-019's answer to an lb not assigned yet).
     pub(crate) own_answers: Mutex<Vec<OwnAnswer>>,
     /// (S4.21 5b-2b) The producer IDs whose `AppendMeterCheckpoint` is answered `BIL_EVIDENCE_REJECTED` (a superseded
@@ -808,6 +808,12 @@ impl Double {
 
     /// The `ResponseEnvelope` for one META request: `method`, the envelope's `namespace`, the SEAM-03 `body`.
     pub(crate) fn respond(&self, method: u32, namespace: &[u8], body: &[u8]) -> Vec<u8> {
+        // S6.23 M5a: a bed lb's membership poller reads the ClusterMembership record (C2 method 14) from its first
+        // session on; the double holds none, so it answers as a bed storage with no record yet (the lb then routes
+        // every configured target, C1). Not recorded in `seen`: it is no request of the test's.
+        if method == nv_stx_rpc::meta::method::READ_CLUSTER_MEMBERSHIP {
+            return ok(proto::response_envelope::Body::ClusterMembership(Vec::new()));
+        }
         let policy_index = {
             let mut s = self.seen.lock().unwrap();
             s.push((method, namespace.to_vec()));

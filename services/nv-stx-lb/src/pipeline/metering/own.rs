@@ -14,7 +14,7 @@
 //! text is recorded in the daily docs PR. The bed keeps its `metering` table ([`LbMetering::open`]) exactly as before.
 //!
 //! [`start`] (every CP-021 build; the product start calls it) spawns one task, [`run`], that:
-//! 1. asks C2 `OwnMeterProducer` (method 14, [`crate::meta::MetaClient::own_meter_producer`]) with backoff from
+//! 1. asks C2 `OwnMeterProducer` (method 15,[`crate::meta::MetaClient::own_meter_producer`]) with backoff from
 //!    [`Timing::first`] doubling to [`Timing::max`] (1 s to 30 s in the product) until it is answered.
 //!    `BIL_EVIDENCE_REJECTED` (this lb holds no ACTIVE ingress assignment yet) and every transient failure are asked
 //!    again; a storage that does not serve the method (bit 14 not negotiated, so it is never sent, or
@@ -139,7 +139,7 @@ pub(crate) enum AskError {
 pub(crate) type AskFuture<'a> =
     Pin<Box<dyn Future<Output = Result<OwnMeterProducerAnswer, AskError>> + Send + 'a>>;
 
-/// Where the lb's own producer is asked: C2 method 14 ([`MetaSource`]), a scripted double in tests.
+/// Where the lb's own producer is asked: C2 method 15 ([`MetaSource`]), a scripted double in tests.
 pub(crate) trait ProducerSource: Send + Sync {
     /// Asks once.
     fn ask(&self) -> AskFuture<'_>;
@@ -282,7 +282,7 @@ pub(crate) async fn run(
     timing: Timing,
 ) {
     let mut backoff = Backoff::new(timing);
-    // one WARN per process for a storage that does not serve method 14
+    // one WARN per process for a storage that does not serve method 15
     let mut warned_unavailable = false;
     loop {
         // 1. ask until answered

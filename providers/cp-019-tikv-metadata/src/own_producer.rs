@@ -1,4 +1,4 @@
-//! S4.21 task 5, slice 5b-2: the record half of C2 `OwnMeterProducer` (SEAM-08 method 14; SEAM-03 §3.16; SEAM-18
+//! S4.21 task 5, slice 5b-2: the record half of C2 `OwnMeterProducer` (SEAM-08 method 15; SEAM-03 §3.16; SEAM-18
 //! §3.18): an nv-stx-lb's own SEAM-18 `LbRelay` producer (index 0), found in or added to the TelemetryAssignment `0x11`
 //! family, so a product lb learns the `ProducerId` it stamps on its checkpoints with no operator step.
 //!

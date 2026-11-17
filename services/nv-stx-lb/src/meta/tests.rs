@@ -1658,6 +1658,71 @@ fn d503_a_suspect_place_is_passed_over_but_preferred_to_an_ended_one() {
     assert!((0..4).all(|_| m.session().same(&b)));
 }
 
+/// S6.23 M5a (lb owner MED-1): META calls (ListObjects, ResolveRead, the membership read) go only to the places whose
+/// node the membership routes, Joining included (C1: an absent record routes all); a re-established place takes its new
+/// node's route; when the record routes no place, every place serves (the membership read is never starved).
+#[test]
+#[cfg(feature = "provider-cp-021")]
+fn s623_m5a_meta_calls_follow_the_membership_and_fall_back_to_all_when_none_is_routed() {
+    use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
+    let features = nv_stx_rpc::features::FeatureSet::EMPTY.with(Feature::CORE_V1);
+    let (a, _ga) = Client::stalled(features);
+    let (b, _gb) = Client::stalled(features);
+    let view = Arc::new(crate::membership::MembershipView::default());
+    let m = MetaClient::over_targets(vec![(0, a.clone()), (1, b.clone())])
+        .expect("two")
+        .with_membership(Some(Arc::clone(&view)), vec![[1; 16], [2; 16]]);
+    let apply = |members: &[(u8, MemberState)]| {
+        let members = members
+            .iter()
+            .map(|(n, state)| Member {
+                node: vec![*n; 16],
+                state: *state as i32,
+                instance_generation: 1,
+                protocol: 1,
+                fenced_at_generation: u64::from(*state == MemberState::Fenced),
+            })
+            .collect();
+        view.apply(
+            Ok(Some(ClusterMembership {
+                cluster_epoch: 1,
+                protocol_floor: 1,
+                created_on_empty: false,
+                members,
+            })),
+            std::time::Instant::now(),
+        );
+    };
+    let reached = |m: &MetaClient| {
+        let got: Vec<Client> = (0..4).map(|_| m.session()).collect();
+        (
+            got.iter().any(|s| s.same(&a)),
+            got.iter().any(|s| s.same(&b)),
+        )
+    };
+    view.apply(Ok(None), std::time::Instant::now());
+    assert_eq!(reached(&m), (true, true), "C1: an absent record routes all");
+    // DENY: node 2 Fenced, its place takes no META call; Joining node 1 is routed
+    apply(&[(1, MemberState::Joining), (2, MemberState::Fenced)]);
+    assert_eq!(reached(&m), (true, false), "never the fenced node");
+    // place 1 re-established on node 3, which the record names Active: routed again
+    apply(&[
+        (1, MemberState::Joining),
+        (2, MemberState::Fenced),
+        (3, MemberState::Active),
+    ]);
+    assert!(m.set_node(1, [3; 16]));
+    assert!(!m.set_node(2, [3; 16]), "no place 2");
+    assert_eq!(reached(&m), (true, true), "the new node's route");
+    // ALLOW: the record routes no place: every place serves, never a starved membership read
+    apply(&[(9, MemberState::Active)]);
+    assert_eq!(reached(&m), (true, true), "none routed: all");
+    // no membership (every product start): no filter
+    let plain = MetaClient::over_targets(vec![(0, a.clone()), (1, b.clone())]).expect("two");
+    assert!(!plain.set_node(0, [1; 16]));
+    assert_eq!(reached(&plain), (true, true));
+}
+
 /// D503 ALLOW (S5.6 3a: `LookupCredential` and `ReadPolicyState` landing on the down node's session were refused 503
 /// `AUZ_DEPENDENCY_UNAVAILABLE`). The first place in turn is node B's session, whose node is down (every open lost
 /// before any answer, nothing marked); the call is sent once more on node A's live session, at `route_attempt` 2, and
@@ -1730,7 +1795,7 @@ fn d503_a_lost_meta_call_is_retried_at_most_once_and_only_on_another_node() {
     });
 }
 
-// ---- S4.21 5b-2b: OwnMeterProducer (method 14) on a real session ----------------------------------------------------
+// ---- S4.21 5b-2b: OwnMeterProducer (method 15) on a real session ----------------------------------------------------
 
 /// An unscoped header (the infrastructure read's).
 #[cfg(feature = "provider-cp-021")]
@@ -1745,7 +1810,7 @@ fn infra(request_last: u8) -> InfraHeader {
     }
 }
 
-/// The OK `ResponseEnvelope` answering method 14 with `a`, encoded by SEAM-03's encoder and nv-stx-rpc's prost mirror.
+/// The OK `ResponseEnvelope` answering method 15 with `a`, encoded by SEAM-03's encoder and nv-stx-rpc's prost mirror.
 #[cfg(feature = "provider-cp-021")]
 fn own_answer_envelope(a: &OwnMeterProducerAnswer) -> &'static [u8] {
     use prost::Message as _;
@@ -1793,7 +1858,7 @@ fn own_producer_calls(
     (got, r)
 }
 
-/// ALLOW (S4.21 5b-2b): with bit 14 negotiated, method 14 goes out with no `EnvelopeScope` (the acceptor's own
+/// ALLOW (S4.21 5b-2b): with bit 14 negotiated, method 15 goes out with no `EnvelopeScope` (the acceptor's own
 /// `validate_meta_envelope`, whose unscoped rule refuses a present scope, passes it), an empty body and bit 14 declared
 /// required; storage's answer decodes to the producer, through the client and through the asker's source alike.
 #[cfg(feature = "provider-cp-021")]
@@ -1815,7 +1880,7 @@ fn s421_own_meter_producer_goes_out_unscoped_on_bit_14_and_decodes() {
     assert_eq!(r.meta.len(), 2);
     for seen in &r.meta {
         use prost::Message as _;
-        assert_eq!(seen.method, 14);
+        assert_eq!(seen.method, 15);
         assert_eq!(seen.refused, None, "the acceptor's validate_meta_envelope");
         let env = proto::Envelope::decode(seen.envelope.as_slice()).expect("an Envelope");
         assert!(env.scope.is_none(), "no EnvelopeScope");
@@ -1828,7 +1893,7 @@ fn s421_own_meter_producer_goes_out_unscoped_on_bit_14_and_decodes() {
     }
 }
 
-/// DENY (S4.21 5b-2b): storage did not offer bit 14, so method 14 is refused here and never sent; the asker's source
+/// DENY (S4.21 5b-2b): storage did not offer bit 14, so method 15 is refused here and never sent; the asker's source
 /// reads it as "not available on this session" (asked again at the backoff cap).
 #[cfg(feature = "provider-cp-021")]
 #[test]

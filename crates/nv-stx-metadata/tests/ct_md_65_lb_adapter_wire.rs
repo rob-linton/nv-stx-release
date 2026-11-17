@@ -994,7 +994,7 @@ fn run(c: &Case) -> Result<(), String> {
                 c.name
             );
         }
-        // S4.21 5b-2: OwnMeterProducer (C2 method 14)
+        // S4.21 5b-2: OwnMeterProducer (C2 method 15)
         "own-meter-producer" => {
             decode_own_meter_producer(&c.bytes).map_err(e)?;
             assert_eq!(encode_own_meter_producer(), c.bytes, "{}", c.name);
@@ -1133,7 +1133,7 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // S4.20 slice 1 (AppendMeterCheckpoint, C2 method 7) adds four ok cases (two requests, a committed and a duplicate
     // answer) and 13 rejects (am-*, ma-*); S4.20 PR2 adds one ok case (append-meter-checkpoint-lb-capture, the lb
     // half's pinned capture)
-    // S4.21 5b-2 (OwnMeterProducer, C2 method 14) adds three ok cases (the empty request, two answers) and seven
+    // S4.21 5b-2 (OwnMeterProducer, C2 method 15) adds three ok cases (the empty request, two answers) and seven
     // rejects (op-*, opa-*)
     assert_eq!((ok.len(), bad.len()), (60, 247), "case set changed");
     let versioning_rejects = bad.iter().filter(|c| c.name.contains("versioning")).count();
@@ -1328,7 +1328,7 @@ fn ct_md_65_lb_adapter_wire_golden() {
     }
 }
 
-/// S4.21 5b-2: `OwnMeterProducer` (C2 method 14) against the independent reference.
+/// S4.21 5b-2: `OwnMeterProducer` (C2 method 15) against the independent reference.
 /// - ALLOW: the request is the empty message (zero bytes) and both answers round-trip byte for byte (golden above).
 /// - DENY: each answer reject is refused for its own field's reason, so a decoder that read an absent producer, a wide
 ///   index or a 0 generation as a default cannot pass on another rule.

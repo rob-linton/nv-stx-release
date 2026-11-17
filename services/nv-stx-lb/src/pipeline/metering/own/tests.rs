@@ -1,6 +1,6 @@
 //! S4.21 5b-2b: the asker and the slot, in every build (the product's included), against a scripted producer source
 //! (the C2 `OwnMeterProducer` answers) and a scripted checkpoint sink (the C2 `AppendMeterCheckpoint` answers). The
-//! real-session halves (method 14 on the wire, the product wiring over a storage double) are in `meta/tests.rs` and
+//! real-session halves (method 15 on the wire, the product wiring over a storage double) are in `meta/tests.rs` and
 //! `pipeline/tests.rs` (bed harness).
 #![allow(
     clippy::expect_used,
@@ -237,7 +237,7 @@ fn no_answer_means_no_metering_and_nothing_waits() {
     });
 }
 
-/// ALLOW: method 14 refused `BIL_EVIDENCE_REJECTED` twice and failed once, then answered: from the answer on the
+/// ALLOW: method 15 refused `BIL_EVIDENCE_REJECTED` twice and failed once, then answered: from the answer on the
 /// producer is installed with the answered `producer_id` and `producer_index` (kind `LbRelay`), and its checkpoints
 /// go out with them.
 #[test]
@@ -277,7 +277,7 @@ fn refused_then_answered_starts_metering_with_the_answered_producer() {
     });
 }
 
-/// Pilot review MED (q134): a storage that does not serve method 14 (bit 14 not negotiated on its session, or
+/// Pilot review MED (q134): a storage that does not serve method 15 (bit 14 not negotiated on its session, or
 /// `ERR_FEATURE_DISABLED`) is that session's answer only, since the asks rotate over the META sessions (a rolling
 /// upgrade). DENY: while every ask reaches such a storage, no producer is installed, nothing is counted, and the asker
 /// keeps asking at the backoff cap (it never ends while the slot is open). ALLOW: first ask unavailable, a later ask

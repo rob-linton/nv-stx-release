@@ -1,7 +1,7 @@
 //! The lb's C2 META client (WP-D0-16 P5-3d-1; plan `PLANS/implementation/notes/WP-D0-16-P5-3d-s3-pipeline.md` §3
 //! P5-3d-1): `LookupCredential` (method 4), `ReadPolicyState` (method 8, only with feature bit 15 negotiated),
 //! `ResolveRead` (method 1), `ListObjects` (method 10) and `ListBuckets` (method 11), (S4.20)
-//! `AppendMeterCheckpoint` (method 7) and (S4.21 5b-2b) `OwnMeterProducer` (method 14, no envelope scope), each one
+//! `AppendMeterCheckpoint` (method 7) and (S4.21 5b-2b) `OwnMeterProducer` (method 15, no envelope scope), each one
 //! unary stream on the storage session
 //! ([`crate::session::streams`]).
 //!
@@ -32,6 +32,9 @@ use nv_stx_metadata::lb_adapter::{
     ListBucketsAnswer, ListObjects, ListObjectsAnswer, ListParts, ListPartsAnswer, ListUploads,
     ListUploadsAnswer, LookupCredential, OwnMeterProducerAnswer, PolicyStateAnswer,
     ReadPolicyState, ResolveRead,
+};
+use nv_stx_metadata::records::cluster_membership::{
+    ClusterMembership, cluster_membership_key, decode_cluster_membership,
 };
 use nv_stx_rpc::exec::service;
 use nv_stx_rpc::features::{Feature, FeatureSet};
@@ -65,8 +68,8 @@ pub(crate) struct MetaHeader {
     pub(crate) config_generation: NonZeroU64,
 }
 
-/// (S4.21 5b-2b) The request header of a META call that binds no namespace: `OwnMeterProducer` (method 14), an
-/// infrastructure read whose envelope carries no `EnvelopeScope` (SEAM-08 INV-RPC-01; `validate_unscoped_header`).
+/// (S4.21 5b-2b) The request header of a META call that binds no namespace: `OwnMeterProducer` (method 15), an
+/// infrastructure read whose envelope carries no `EnvelopeScope` (SEAM-08 INV-RPC-01; `validate_header_unscoped`).
 /// The other values are as in [`MetaHeader`].
 #[cfg_attr(
     feature = "bed-file-identity",
@@ -447,6 +450,19 @@ pub(crate) struct MetaClient {
     /// place of another node.
     targets: std::sync::Arc<[usize]>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// S6.23 M5a (lb owner MED-1): the membership META places are routed by, and per place its session's storage node
+    /// ([`MetaClient::with_membership`], [`MetaClient::set_node`]); `None`: no filter (every product start). CP-021
+    /// builds only: the membership view lives in the S3 front end.
+    #[cfg(feature = "provider-cp-021")]
+    routing: Option<MetaRouting>,
+}
+
+/// S6.23 M5a: a META client's membership view and each place's storage node.
+#[cfg(feature = "provider-cp-021")]
+#[derive(Clone, Debug)]
+struct MetaRouting {
+    view: std::sync::Arc<crate::membership::MembershipView>,
+    nodes: std::sync::Arc<[std::sync::RwLock<[u8; 16]>]>,
 }
 
 /// The place for turn `turn` of `n`: the turn's own place, or the next one whose session is not lost (#830 review
@@ -507,7 +523,55 @@ impl MetaClient {
                 .map(|(_, c)| std::sync::RwLock::new(c))
                 .collect(),
             next: std::sync::Arc::default(),
+            #[cfg(feature = "provider-cp-021")]
+            routing: None,
         })
+    }
+
+    /// S6.23 M5a: the client whose calls go to the places `view` routes ([`MetaClient::session_at`]), `nodes` naming each
+    /// place's storage node in place order; `None` (every product start), or a count other than the places': no filter.
+    #[cfg(feature = "provider-cp-021")]
+    pub(crate) fn with_membership(
+        mut self,
+        view: Option<std::sync::Arc<crate::membership::MembershipView>>,
+        nodes: Vec<[u8; 16]>,
+    ) -> MetaClient {
+        self.routing = view
+            .filter(|_| nodes.len() == self.sessions.len())
+            .map(|view| MetaRouting {
+                view,
+                nodes: nodes.into_iter().map(std::sync::RwLock::new).collect(),
+            });
+        self
+    }
+
+    /// S6.23 M5a: place `i`'s session is now `node`'s (a re-established session); `false` when there is no place `i` or
+    /// no membership.
+    #[cfg(feature = "provider-cp-021")]
+    pub(crate) fn set_node(&self, i: usize, node: [u8; 16]) -> bool {
+        let Some(n) = self.routing.as_ref().and_then(|r| r.nodes.get(i)) else {
+            return false;
+        };
+        *n.write().unwrap_or_else(std::sync::PoisonError::into_inner) = node;
+        true
+    }
+
+    /// S6.23 M5a: whether the membership routes place `i`'s node (always with no membership).
+    #[cfg(feature = "provider-cp-021")]
+    fn routed(&self, i: usize) -> bool {
+        let Some(r) = &self.routing else {
+            return true;
+        };
+        r.nodes.get(i).is_none_or(|n| {
+            let node = *n.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            r.view.route(&node) != crate::membership::Route::Nothing
+        })
+    }
+
+    /// Without CP-021 there is no membership: every place is routed.
+    #[cfg(not(feature = "provider-cp-021"))]
+    fn routed(&self, _i: usize) -> bool {
+        true
     }
 
     /// Marks place `i`'s session lost: calls pass it over until [`MetaClient::replace`] fills it again. `false` when
@@ -576,15 +640,21 @@ impl MetaClient {
         self.session_at().1
     }
 
-    /// [`MetaClient::session`] and its place.
+    /// [`MetaClient::session`] and its place. S6.23 M5a (lb owner MED-1): among the places whose node the membership
+    /// routes; among all only when it routes none (so the membership read itself is never starved).
     fn session_at(&self) -> (usize, Client) {
         let turn = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let i = live_place(
-            turn,
-            self.sessions.len(),
-            |p| flag(&self.lost, p),
-            |p| flag(&self.ended, p),
-        );
+        let n = self.sessions.len();
+        let i = if (0..n).any(|p| self.routed(p)) {
+            live_place(
+                turn,
+                n,
+                |p| !self.routed(p) || flag(&self.lost, p),
+                |p| !self.routed(p) || flag(&self.ended, p),
+            )
+        } else {
+            live_place(turn, n, |p| flag(&self.lost, p), |p| flag(&self.ended, p))
+        };
         (i, self.client_at(i))
     }
 
@@ -1039,7 +1109,7 @@ impl MetaClient {
         })
     }
 
-    /// C2 `OwnMeterProducer` (method 14, S4.21 5b-2b; SEAM-03 §3.16, SEAM-08 §3.20 rows owed to the docs PR): this lb's
+    /// C2 `OwnMeterProducer` (method 15, S4.21 5b-2b; SEAM-03 §3.16, SEAM-08 §3.20 rows owed to the docs PR): this lb's
     /// own SEAM-18 `LbRelay` producer, which storage answers for the authenticated peer's node (minting and recording it
     /// on the first ask). The request names nothing and its envelope carries no `EnvelopeScope`. Only on a session that
     /// negotiated bit 14 `meta.meter-checkpoint` (declared required, as method 7): without it the call is refused here
@@ -1076,6 +1146,42 @@ impl MetaClient {
                 malformed("the OwnMeterProducerAnswer is outside its SEAM-03 shape"),
             )
         })
+    }
+
+    /// S6.23 M5a: C2 `ReadClusterMembership` (method 14, bed only): the cluster's ClusterMembership `0x22` record as
+    /// storage read it from TiKV (`None`: no record exists), decoded through SEAM-03's own codec. The envelope carries no
+    /// scope (an infrastructure read); `h.scope` is not sent.
+    ///
+    /// # Errors
+    /// [`MetaError`] (a storage that does not serve it answers `METHOD_UNSUPPORTED`).
+    pub(crate) async fn read_cluster_membership(
+        &self,
+        h: &MetaHeader,
+    ) -> Result<Option<ClusterMembership>, MetaError> {
+        let key = cluster_membership_key().map_err(|_| {
+            refused(
+                RpcStatus::ProtocolViolation,
+                "the ClusterMembership key does not encode",
+            )
+        })?;
+        let bytes = self
+            .call(
+                h,
+                method::READ_CLUSTER_MEMBERSHIP,
+                proto::envelope::Body::ReadClusterMembership(key.clone()),
+            )
+            .await?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        decode_cluster_membership(&key, &bytes)
+            .map(|(record, _revision)| Some(record))
+            .map_err(|_| {
+                fail(
+                    method::READ_CLUSTER_MEMBERSHIP,
+                    malformed("the ClusterMembership value is outside its SEAM-03 shape"),
+                )
+            })
     }
 
     /// One unary META call: the envelope checked and sent, the answer's body handed over (module documentation, steps
@@ -1194,8 +1300,12 @@ impl MetaClient {
                 commit_id: Vec::new(),
             }),
             // SEAM-08 INV-RPC-01: every META stream binds the caller's namespace, except an infrastructure read
-            // (`InfraHeader`, method 14), which carries none
-            scope: h.scope.cloned(),
+            // (`InfraHeader`, method 15), which carries none; S6.23 M5a: the membership read (method 14) binds no
+            // namespace either, so its `MetaHeader`'s scope is not sent
+            scope: h
+                .scope
+                .filter(|_| method != method::READ_CLUSTER_MEMBERSHIP)
+                .cloned(),
             budget_ms: budget.millis(),
             trace: h.trace.to_vec(),
             config_generation: h.config_generation.get(),

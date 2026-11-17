@@ -3737,11 +3737,12 @@ fn meta_call(
         | MetaRequest::ListParts(b)
         // S4.20 slice 1: only with bit 14 negotiated and required (validate_meta_envelope)
         | MetaRequest::AppendMeterCheckpoint(b)
+        | MetaRequest::ReadClusterMembership(b)
         // S4.21 5b-2: likewise bit 14, and no EnvelopeScope (the adapter takes the producer's node from `peer` below)
         | MetaRequest::OwnMeterProducer(b) => b,
     };
-    // only 1, 4, 7, 8, 10, 11, 12, 13 and 14 pass validate_meta_envelope, so the conversion cannot fail; never an `as`
-    // cast (L1)
+    // only 1, 4, 7, 8, 10, 11, 12, 13, 14 and 15 pass validate_meta_envelope, so the conversion cannot fail; never an
+    // `as` cast (L1)
     let method = u16::try_from(env.method).map_err(|_| {
         (
             RpcStatus::MethodUnsupported,
@@ -3811,6 +3812,8 @@ fn meta_encode(outcome: Result<(u32, Zeroizing<Vec<u8>>), MetaRefusal>) -> Zeroi
                             .into(),
                     ),
                 ),
+                // S6.23 M5a (bed only): the stored ClusterMembership value, empty for no record; no feature bit
+                meta::method::READ_CLUSTER_MEMBERSHIP => (Body::ClusterMembership(bytes), None),
                 // S4.21 5b-2: the lb's own producer, under bit 14 like method 7
                 meta::method::OWN_METER_PRODUCER => (
                     Body::OwnMeterProducerAnswer(bytes),
@@ -5217,7 +5220,7 @@ mod tests {
         }
     }
 
-    /// S4.21 5b-2: META 14 `OwnMeterProducer` reaches the host for the verified decision's lb node with its (empty)
+    /// S4.21 5b-2: META 15 `OwnMeterProducer` reaches the host for the verified decision's lb node with its (empty)
     /// body, and its answer goes out in its own member under bit 14.
     /// - ALLOW: no scope, bit 14 negotiated and required, zero body bytes: OK, `OwnMeterProducerAnswer`, `required` =
     ///   bit 14, the host called once for `(lb node, Lb)`.
@@ -5273,6 +5276,47 @@ mod tests {
             assert!(r.body.is_none(), "{what}");
         }
         assert_eq!(host.calls.lock().expect("calls").len(), 1, "never called");
+    }
+
+    #[test]
+    fn s623_m5a_the_membership_read_is_served_unscoped_and_an_empty_answer_is_no_record() {
+        use proto::response_envelope::Body;
+        let read = |scoped: bool| {
+            let mut e = envelope(meta::method::READ_CLUSTER_MEMBERSHIP, Vec::new());
+            e.body = Some(proto::envelope::Body::ReadClusterMembership(vec![0x22; 2]));
+            if !scoped {
+                e.scope = None;
+            }
+            e
+        };
+        // PRESERVE: no scope reaches the host; its bytes (and its empty answer: no record) come back in the member
+        for want in [&b"members"[..], &b""[..]] {
+            let host = Recorder::ok(want);
+            let r = decode(&meta_response(
+                &host,
+                Ok(read(false)),
+                negotiated(),
+                node(0x4C),
+            ));
+            assert_eq!(r.status, RpcStatus::Ok.to_wire());
+            assert!(
+                matches!(r.body.as_ref(), Some(Body::ClusterMembership(b)) if b.as_slice() == want),
+                "{:?}",
+                r.body
+            );
+            assert_eq!(host.calls(), 1);
+        }
+        // DENY: a scoped membership read is refused before the host is called
+        let host = Recorder::ok(b"members");
+        let r = decode(&meta_response(
+            &host,
+            Ok(read(true)),
+            negotiated(),
+            node(0x4C),
+        ));
+        assert_ne!(r.status, RpcStatus::Ok.to_wire());
+        assert!(r.body.is_none());
+        assert_eq!(host.calls(), 0);
     }
 
     /// S4.7 (SEAM-08 §3.3, shape (B)): storage holds each META answer to its kind's frame bound before it sends it, as
@@ -5348,10 +5392,10 @@ mod tests {
             RpcStatus::RequiredFeatureUnknown,
             "ERR_UNSUPPORTED",
         );
-        // DENY: C2 methods the skeleton does not carry (2, 5 reserved, 15; 10 is ListObjects since XO ruling R1, 11
-        // ListBuckets since bucket ops PR2a, 12 and 13 the pilot multipart listings, 14 OwnMeterProducer since S4.21
-        // 5b-2) are 8
-        for m in [2, 5, 15] {
+        // DENY: C2 methods the skeleton does not carry (2, 5 reserved, 16; 10 is ListObjects since XO ruling R1, 11
+        // ListBuckets since bucket ops PR2a, 12 and 13 the pilot multipart listings, 14 S6.23 M5a's
+        // ReadClusterMembership, 15 OwnMeterProducer since S4.21 5b-2) are 8
+        for m in [2, 5, 16] {
             refused(
                 &ask(Ok(envelope(m, b"r".to_vec())), negotiated()),
                 RpcStatus::MethodUnsupported,
