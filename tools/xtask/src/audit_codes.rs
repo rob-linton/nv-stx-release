@@ -126,8 +126,8 @@ pub const CODES: &[(u32, &str)] = &[
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
 /// - 4 `package.upload`: the upload session's four routes are one audited action (SEAM-17 §3.2 table row 4).
 /// - 8 `auth.sessions.create`: completing a login challenge creates the session, the same audited action.
-/// - 102 `namespaces.observability.racks.read`: the racks snapshot and its SSE stream are one read of one view under
-///   one action (S4.21).
+/// - 102 `namespaces.observability.racks.read`: the racks snapshot, its SSE stream and its fast-session ticket are one
+///   read of one view under one action (S4.21; the ticket's audit code, XO ruling of 15 November 2026 21:4x).
 pub const ROUTE_FAMILIES: &[(u32, &[&str])] = &[
     (
         4,
@@ -144,6 +144,7 @@ pub const ROUTE_FAMILIES: &[(u32, &[&str])] = &[
         &[
             "namespaces.observability.racks.read",
             "namespaces.observability.racks.stream",
+            "namespaces.observability.racks.sessions.create",
         ],
     ),
 ];
