@@ -1399,3 +1399,34 @@ fn e2_a13_allow_exactly_the_served_key_and_envelope_deny_missing_extra_forged_or
         assert!(!m.writer.writes().contains(&"accept".to_owned()), "{name}");
     }
 }
+
+/// S4.18 T2-1e-2b: the kernel's `key_ref` parser is SEAM-15's strict `KeyRef v1` decoder. ALLOW: a KeyRef of the sealed
+/// key gives every field it names, each of which the served dependency meets. DENY: bytes the decoder refuses (a short
+/// value, a wrong struct code, all zero) give `None`, never a partial key.
+#[test]
+fn t21e2b_the_key_ref_parser_is_the_strict_keyref_decoder() {
+    let k = crate::recovery_methods::needed_key(&key_ref(3)).expect("a KeyRef v1");
+    assert_eq!((k.tenant, k.namespace), (ns(2).tenant, ns(2).namespace));
+    assert_eq!(
+        (
+            k.security_domain,
+            k.purpose,
+            k.key_id,
+            k.key_version,
+            k.provider
+        ),
+        (Some([0x53; 16]), 0x0001, [0x8C; 16], 3, [0xA0; 16])
+    );
+    assert!(k.is_met_by(&SEALED_KEY));
+    assert!(
+        !crate::recovery_methods::needed_key(&key_ref(4))
+            .unwrap()
+            .is_met_by(&SEALED_KEY)
+    );
+    let good = key_ref(3);
+    let mut code = good.clone();
+    code[0] ^= 0xFF;
+    for bad in [&good[..95], &code[..], &[0u8; 96][..]] {
+        assert!(crate::recovery_methods::needed_key(bad).is_none());
+    }
+}

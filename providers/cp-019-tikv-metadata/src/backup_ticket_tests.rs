@@ -20,7 +20,8 @@ mod accept;
 use super::namespace_profile::{actor, idem, selected};
 use super::*;
 use crate::backup_snapshot::{
-    FAMILY_BUCKET_ENCRYPTION_PROFILE, backup_record_at, backup_recount, backup_snapshot_page,
+    FAMILY_BUCKET_ENCRYPTION_PROFILE, FAMILY_SUPERSEDING_ENVELOPE, backup_record_at,
+    backup_recount, backup_snapshot_page,
 };
 use crate::backup_ticket::{
     AbandonCause, ClosedFacts, OpenFacts, TicketClose, TicketOpen, TicketRequest, abandon, open,
@@ -412,13 +413,13 @@ fn r6_refused(row: impl FnOnce(&Mem, &MetadataScope)) -> nv_stx_errors::ErrorCod
     code
 }
 
-/// S4.18 T2-1e-1 (R6 narrowed, the SEAM-24 owner's ruling R-e7). DENY at open, each with nothing written and the lease
-/// released: an encrypted `0x22` row, one that names a key, and a striped one. ALLOW: a plain `0x22` row (a pool-stored
-/// object) opens; a Retired encrypted row is no live record.
+/// S4.18 T2-1e-2b (R6 narrowed again, the SEAM-24 and SEAM-03 owner's rulings of 17 November 2026). DENY at open, each
+/// with nothing written and the lease released: a striped `0x22` row, and any SupersedingEnvelope `0x26` row. ALLOW: a
+/// plain, an encrypted and a keyed `0x22` row each open (encrypted records are backed up as ciphertext).
 #[test]
-fn t21e1_xo_r6_narrowed_an_encrypted_keyed_or_striped_record_row_is_planned_a_plain_one_opens() {
+fn t21e2b_xo_r6_narrowed_a_striped_record_or_a_0x26_row_is_planned_an_encrypted_or_keyed_one_opens()
+{
     let planned = err::ERR_FEATURE_PLANNED;
-    // DENY: encrypted (a non-none 0x02xx code)
     let mut encrypted = r6_entry();
     encrypted
         .representation
@@ -428,14 +429,34 @@ fn t21e1_xo_r6_narrowed_an_encrypted_keyed_or_striped_record_row_is_planned_a_pl
         .as_mut()
         .unwrap()
         .code = 0x0203;
-    let e = encrypted.clone();
-    assert_eq!(r6_refused(|m, s| plant(m, s, r6_key(s), &e)), planned);
-    // DENY: a key_ref (the record's key), even with an explicit-none representation
     let keyed = RecordDirectoryEntry {
         key_ref: vec![0x4B; 96],
-        ..r6_entry()
+        ..encrypted.clone()
     };
-    assert_eq!(r6_refused(|m, s| plant(m, s, r6_key(s), &keyed)), planned);
+    // DENY: a SupersedingEnvelope 0x26 row (record_id ‖ key_id ‖ inverted version), beside an otherwise servable row
+    let e = encrypted.clone();
+    let code = r6_refused(|m, s| {
+        plant(m, s, r6_key(s), &e);
+        let mut k = ScopeHeader::namespace(&[1; 16], &[A; 16])
+            .unwrap()
+            .family(FAMILY_SUPERSEDING_ENVELOPE);
+        k.extend([0x26; 16]);
+        k.extend([0x27; 16]);
+        k.extend((!3u64).to_be_bytes());
+        m.insert_value(k, vec![0; 8]);
+    });
+    assert_eq!(code, planned);
+    // ALLOW: an encrypted (a non-none 0x02xx code) and a keyed row each open, and the ticket is written
+    for row in [encrypted.clone(), keyed] {
+        let mem = seeded(A, 1);
+        let s = tscope(A);
+        plant(&mem, &s, r6_key(&s), &row);
+        assert!(matches!(
+            opened(&mem, &s, 1, 0xC1, 1).unwrap(),
+            TicketOpen::Opened(_)
+        ));
+        assert!(state(&mem, &s, 1).open.is_some());
+    }
     // DENY: striped. The body is the plain row's canonical bytes with field 13 (StripeRef {stripe_id, member_index 1})
     // appended, its last field; a build without `ec-provisional` cannot even decode it, which refuses the open too
     let mut striped = Vec::new();
@@ -457,63 +478,39 @@ fn t21e1_xo_r6_narrowed_an_encrypted_keyed_or_striped_record_row_is_planned_a_pl
         TicketOpen::Opened(_)
     ));
     assert!(state(&mem, &s, 1).open.is_some());
-    // PRESERVE: a Retired encrypted row is no live record
-    let mem = seeded(A, 1);
-    let mut retired = encrypted;
-    retired.protection_state = ProtectionState::Retired as i32;
-    retired.retiring_since_ts = Some(1);
-    plant(&mem, &s, r6_key(&s), &retired);
-    assert!(matches!(
-        opened(&mem, &s, 1, 0xC1, 1).unwrap(),
-        TicketOpen::Opened(_)
-    ));
 }
 
+/// S4.18 T2-1e-2b (R6 narrowed): a non-`none` NamespaceSecurityProfile `0xC0` version and a BucketEncryptionProfile
+/// `0xC1` row no longer refuse the open (the snapshot carries them verbatim); the ticket records the highest `0xC0`
+/// version (A3), a non-`none` one included.
 #[test]
-fn t21b_xo_r6_an_encrypted_profile_or_a_bucket_profile_row_is_planned_and_writes_nothing() {
+fn t21e2b_an_encrypted_profile_and_a_bucket_profile_row_open_and_the_ticket_records_the_version() {
     let s = tscope(A);
-    // a non-none NamespaceSecurityProfile 0xC0 version
     let mem = seeded(A, 1);
-    let profile = |encryption| NamespaceSecurityProfile {
-        profile_version: 1,
+    let profile = |version, encryption| NamespaceSecurityProfile {
+        profile_version: version,
         defaults: Some(NamespaceDefaults {
             encryption,
             compression: None,
         }),
         metadata_value_protection: None,
     };
-    let pk = NamespaceSecurityProfileKey { profile_version: 1 }
-        .encode(&s)
-        .unwrap();
-    plant(&mem, &s, pk.clone(), &profile(Some(selected())));
-    let before = mem.snapshot();
-    assert_eq!(
-        opened(&mem, &s, 1, 0xC1, 1).unwrap_err().code(),
-        err::ERR_FEATURE_PLANNED
-    );
-    assert_eq!(mem.snapshot(), before);
-    assert_eq!(leases(&mem), 0);
-    // any BucketEncryptionProfile 0xC1 row (no codec tells none yet)
-    let mem = seeded(A, 1);
+    for (v, enc) in [(1, None), (2, Some(selected()))] {
+        let pk = NamespaceSecurityProfileKey { profile_version: v }
+            .encode(&s)
+            .unwrap();
+        plant(&mem, &s, pk, &profile(v, enc));
+    }
     let mut k = ScopeHeader::namespace(&[1; 16], &[A; 16])
         .unwrap()
         .family(FAMILY_BUCKET_ENCRYPTION_PROFILE);
     k.extend([0x0E; 16]);
     mem.insert_value(k, vec![0; 8]);
-    let before = mem.snapshot();
-    assert_eq!(
-        opened(&mem, &s, 1, 0xC1, 1).unwrap_err().code(),
-        err::ERR_FEATURE_PLANNED
-    );
-    assert_eq!(mem.snapshot(), before);
-    // PRESERVE: an explicit-none profile opens, and the ticket records its version
-    let mem = seeded(A, 1);
-    plant(&mem, &s, pk, &profile(None));
     assert!(matches!(
         opened(&mem, &s, 1, 0xC1, 1).unwrap(),
         TicketOpen::Opened(_)
     ));
-    assert_eq!(state(&mem, &s, 1).open.unwrap().profile_version, 1);
+    assert_eq!(state(&mem, &s, 1).open.unwrap().profile_version, 2);
 }
 
 #[test]
@@ -622,6 +619,85 @@ fn t21b_abandon_waits_for_the_lease_then_records_abandoned_and_the_next_barrier_
     };
     assert!(abandoned(&mem, &s, 1, 0xC3, bad).is_err());
     assert_eq!(mem.snapshot(), before);
+}
+
+/// S4.18 T2-1e-2b: a namespace with a non-`none` NamespaceSecurityProfile `0xC0` and a BucketEncryptionProfile `0xC1`
+/// row opens, and its snapshot page carries both rows byte-identical to the stored MD values (key and value). (F6) A
+/// carried row whose value header requires a capability this build knows (here the `0xC1` row requires
+/// `LINEAGE_CAP`) is decoded with `KNOWN_CAPS`, as every other read: carried, never refused; one requiring an unknown
+/// capability fails the page.
+#[test]
+fn t21e2b_the_snapshot_carries_0xc0_and_0xc1_rows_verbatim_and_reads_known_capabilities() {
+    let mem = seeded(A, 1);
+    let s = tscope(A);
+    let header = |family, schema_id, caps: Vec<u16>| ValueHeader {
+        domain: nv_stx_metadata::key::DomainClass::Namespace,
+        family,
+        protection: ValueProtection::None,
+        schema_id,
+        schema_version: 1,
+        flags: 0,
+        owner_tenant: [1; 16],
+        owner_namespace: [A; 16],
+        record_revision: 1,
+        required_caps: caps,
+        ext: Vec::new(),
+    };
+    let profile = NamespaceSecurityProfile {
+        profile_version: 1,
+        defaults: Some(NamespaceDefaults {
+            encryption: Some(selected()),
+        }),
+    };
+    let pk = NamespaceSecurityProfileKey { profile_version: 1 }
+        .encode(&s)
+        .unwrap();
+    plant(&mem, &s, pk.clone(), &profile);
+    let mut bk = ScopeHeader::namespace(&[1; 16], &[A; 16])
+        .unwrap()
+        .family(FAMILY_BUCKET_ENCRYPTION_PROFILE);
+    bk.extend([0x0E; 16]);
+    let (kh, _) = validate_key(&bk).unwrap();
+    let c1 = |caps| {
+        encode_value(
+            &kh,
+            &header(FAMILY_BUCKET_ENCRYPTION_PROFILE, 0x0C10, caps),
+            &[0xB1; 12],
+        )
+        .unwrap()
+    };
+    mem.insert_value(
+        bk.clone(),
+        c1(vec![
+            nv_stx_metadata::records::binding_settings::LINEAGE_CAP,
+        ]),
+    );
+    assert!(matches!(
+        opened(&mem, &s, 1, 0xC1, 1).unwrap(),
+        TicketOpen::Opened(_)
+    ));
+    let page = || {
+        block_on(backup_snapshot_page(
+            &mem,
+            &s,
+            pid(1),
+            ck(0xC1),
+            None,
+            1_000,
+            1 << 20,
+        ))
+    };
+    let all = page().unwrap();
+    let stored = mem.snapshot();
+    for k in [&pk, &bk] {
+        assert!(
+            all.rows.contains(&(k.clone(), stored[k].clone())),
+            "carried byte-identical"
+        );
+    }
+    // DENY: an unknown required capability fails the page, never a short or stripped one
+    mem.insert_value(bk.clone(), c1(vec![0x7FFF]));
+    assert!(page().is_err());
 }
 
 #[test]

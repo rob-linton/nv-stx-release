@@ -1,8 +1,9 @@
 //! S4.18 T2-1c: storage's [`RecoveryMethods`], the host side of `nv-stx.recovery.v1`'s `REQUEST`s (SEAM-24 §3.6). The
 //! kernel serves seven of the family's host methods; the other three (`Renew`, `ReadEvents`, `ReadKeysAtBarrier`) are
 //! answered `ERR_FEATURE_PLANNED` (later S4.18 slices). Every refusal before a write writes nothing. Backups cover
-//! unencrypted namespaces, inline and pool-stored objects; namespaces with encrypted objects or encryption profiles are
-//! refused until slice e-2.
+//! every namespace as a Full; encrypted objects are copied as ciphertext and the key versions they need are kept while
+//! the backup is held; backup encryption is not offered (policies are explicit none); a namespace with superseding key
+//! envelopes (0x26) is refused until their codec exists.
 //!
 //! - **`OpenCheckpoint` (0x0211)** adopts the ticket the kernel already opened (T2-1d's `POST N/backups`, builder fence
 //!   0, through `open_backup_ticket`); it never opens one. CP-005 names a policy only: the namespace is the one the
@@ -10,9 +11,10 @@
 //!   namespace's open one, read now. A policy the kernel opened nothing for, a closed ticket or one of another
 //!   namespace is the concealed `ERR_CONCEALED_NOT_FOUND`; a policy generation or builder fence other than the ticket's
 //!   is `ERR_REVISION_CONFLICT`. The adopt draws the attempt's in-memory MAC key ([`seal::AttemptMac`]) and holds the
-//!   attempt; an identical resend answers the same ticket under the same key. XO R6 as narrowed by T2-1e-1 (a live
-//!   encrypted, keyed or striped `0x22`, a non-`none` `0xC0`, any `0xC1`) is refused by the ticket open itself, before any write (CP-019 `backup_ticket` "Open" step 3), so
-//!   no ticket of such a namespace exists to adopt and the adopt adds no second check.
+//!   attempt; an identical resend answers the same ticket under the same key. XO R6 as narrowed by T2-1e-2b (a live
+//!   striped `0x22`, any live SupersedingEnvelope `0x26`) is refused by the ticket open itself, before any write
+//!   (CP-019 `backup_ticket` "Open" step 3), so no ticket of such a namespace exists to adopt and the adopt adds no
+//!   second check.
 //! - **`ReadSnapshot` (0x0214)**: one page of the ticket's snapshot at its barrier (`backup_snapshot_page`), framed as
 //!   §3.10.3 SnapshotPart rows, at most [`PAGE_ROWS`] rows and [`PAGE_BYTES`] row bytes (under the session's default
 //!   `max_body`; a single row past it is `ERR_LIMIT_EXCEEDED`, never sent). Its cursor is tagged under the attempt's
@@ -62,7 +64,7 @@ use std::sync::{Arc, Mutex};
 use nv_stx_backup::container::{self, ObjectKind};
 use nv_stx_backup::inventory::ServedSet;
 use nv_stx_backup::proposal::{
-    BakCode, BakRefusal, CheckpointProposal, CheckpointTicket, ManifestRead, MdReads,
+    BakCode, BakRefusal, CheckpointProposal, CheckpointTicket, ManifestRead, MdReads, NeededKey,
 };
 use nv_stx_backup::receipt::ReceiptMac;
 use nv_stx_backup::recovery_family::{
@@ -292,8 +294,26 @@ impl KernelAcceptance<'_> {
             served: Some(&self.served),
             mac: self.mac,
             sha256: &sha256,
+            key_ref: &needed_key,
         }
     }
+}
+
+/// (S4.18 T2-1e-2b) A RecordDirectory row's `key_ref` as the kernel's [`NeededKey`]: SEAM-15's strict `KeyRef v1`
+/// parser (`nv-stx-kms-proto`, decode only); `None` for bytes it refuses.
+pub(crate) fn needed_key(raw: &[u8]) -> Option<NeededKey> {
+    // SEAM-15 INV-KEY-25: (P1) the strict parser; a refused key_ref is a gap in the kernel, never skipped
+    let r = nv_stx_kms_proto::keyref::KeyRef::from_bytes(raw).ok()?;
+    let d = r.domain();
+    Some(NeededKey {
+        tenant: d.scope().tenant,
+        namespace: d.scope().namespace,
+        security_domain: d.security_domain().map(|s| *s.as_bytes()),
+        purpose: d.purpose().code(),
+        key_id: *r.key_id().as_bytes(),
+        key_version: r.version().get(),
+        provider: *r.authority().as_bytes(),
+    })
 }
 
 impl CheckpointAcceptance for KernelAcceptance<'_> {

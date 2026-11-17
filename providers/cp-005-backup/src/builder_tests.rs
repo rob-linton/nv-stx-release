@@ -10,6 +10,10 @@
 //! - DENY: a `ReadSnapshot` refusal abandons and answers that code; a put refusal abandons and proposes nothing; a single
 //!   frame over the bound is refused with nothing put; a proposal with no answer is `ERR_OUTCOME_UNKNOWN` and abandons
 //!   nothing; a non-`BuildCheckpoint` method or a malformed body calls no host method.
+//! - (S4.18 T2-1e-2b) ALLOW: sealed records' envelopes go in one kind-13 `env/` part and their key versions (two
+//!   providers) are listed with digest v2, bound by the signed manifest; a plaintext checkpoint puts no `env/` part and
+//!   lists no key. DENY: an envelope or key that changes between a record's chunks, or an envelope with no key, fails
+//!   the attempt before any `env/`, inventory or manifest put.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::cell::RefCell;
@@ -24,6 +28,7 @@ use nv_stx_backup::receipt::{ReceiptMac, ReceiptScope, mac_input};
 use nv_stx_backup::snapshot::push_row;
 use nv_stx_backup::verify::{P256_SPKI_PREFIX, TrustAnchor, verify_object};
 use nv_stx_backup::wire::{Barrier, Encryption, Manifest, SnapshotRecord};
+use nv_stx_types::id::CheckpointId;
 
 use super::*;
 
@@ -133,6 +138,10 @@ struct Host {
     images: Vec<(Vec<u8>, [u8; 16], Vec<u8>)>,
     /// `FetchRecords` answers a wrong image digest.
     bad_digest: bool,
+    /// (S4.18 T2-1e-2b) record ID → (envelope, key) a sealed record's answers carry; a record not listed is plaintext.
+    sealed: Vec<([u8; 16], Vec<u8>, Option<KeyDep>)>,
+    /// (T2-1e-2b) Every answer after a record's first changes its envelope (`Some(false)`) or its key (`Some(true)`).
+    drift: Option<bool>,
     fault: Option<(u16, usize, Fault)>,
     calls: RefCell<Vec<(u16, Vec<u8>)>>,
     stored: RefCell<Vec<(String, Vec<u8>)>>,
@@ -148,6 +157,8 @@ impl Host {
             pages,
             images: Vec::new(),
             bad_digest: false,
+            sealed: Vec::new(),
+            drift: None,
             fault: None,
             calls: RefCell::default(),
             stored: RefCell::default(),
@@ -262,17 +273,30 @@ impl RecoveryCalls for Host {
                 if self.bad_digest {
                     digest[0] ^= 1;
                 }
+                // a plaintext record: no envelope, no key (S4.18 T2-1e-2); a sealed one: the host's, every answer
+                let (mut envelope, mut key) = self
+                    .sealed
+                    .iter()
+                    .find(|(r, _, _)| r == rid)
+                    .map(|(_, e, k)| (e.clone(), k.clone()))
+                    .unwrap_or_default();
+                if r.offset > 0 {
+                    match self.drift {
+                        Some(false) => envelope[0] ^= 1,
+                        Some(true) => key.as_mut().unwrap().key_version += 1,
+                        None => {}
+                    }
+                }
                 ok(FetchRecordsAnswer {
                     record_id: rid.to_vec(),
                     offset: r.offset,
                     bytes: image[from..to].to_vec(),
                     image_len: image.len() as u64,
                     image_sha256: if last { digest } else { Vec::new() },
-                    representation: 0x0201,
+                    representation: if envelope.is_empty() { 0x0201 } else { 0x0203 },
                     security_domain: vec![0x53; 16],
-                    // a plaintext record: no envelope, no key (S4.18 T2-1e-2)
-                    envelope: Vec::new(),
-                    key: None,
+                    envelope,
+                    key,
                 }
                 .encode_to_vec())
             }
@@ -815,4 +839,162 @@ fn another_method_or_a_malformed_body_calls_no_host_method() {
         );
     }
     assert!(host.methods().is_empty());
+}
+
+/// (S4.18 T2-1e-2b) A key version of the record's sealed header as storage serves it.
+fn key_of(id: u8, version: u64, provider: u8) -> KeyDep {
+    KeyDep {
+        security_domain: vec![0x53; 16],
+        purpose: 1,
+        key_id: vec![id; 16],
+        key_version: version,
+        bep: vec![0xBE; 16],
+        provider: vec![provider; 16],
+        wrap_alg: 1,
+    }
+}
+
+/// [`host_with_records`] with both records sealed: A under key 0x0A v1 of provider 0xA0, B under key 0x0B v2 of
+/// provider 0xB0, each with its own envelope.
+fn sealed_host() -> Host {
+    let mut host = host_with_records();
+    host.sealed = vec![
+        (RID_A, vec![0xEA; 72], Some(key_of(0x0A, 1, 0xA0))),
+        (RID_B, vec![0xEB; 72], Some(key_of(0x0B, 2, 0xB0))),
+    ];
+    host
+}
+
+/// S4.18 T2-1e-2b ALLOW: two sealed records (A in two chunks) are backed up with their envelopes in one kind-13 `env/`
+/// part (entries ascending by record ID, the stored envelopes verbatim, no key bytes), the proposal lists exactly their
+/// two key versions (two providers, one dependency each) with digest v2, its envelope commitment is that part's root,
+/// count and receipt, and the signed manifest binds the same root and keys (nv-stx7's I3); the receipt index counts
+/// the env/ part.
+#[test]
+fn allow_sealed_records_put_their_envelopes_in_an_env_part_and_list_their_key_versions() {
+    let host = sealed_host();
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Ok(ACCEPTANCE.to_vec())
+    );
+    let stored = host.stored.borrow().clone();
+    let env: Vec<&(String, Vec<u8>)> = stored
+        .iter()
+        .filter(|(k, _)| k.starts_with("env/"))
+        .collect();
+    let ck = CheckpointId::from_bytes(CK).unwrap();
+    assert_eq!(
+        env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        [envelope_part_key(1, &ck, 0)]
+    );
+    let c = container::decode(&env[0].1, &sha256).unwrap();
+    assert_eq!(
+        (
+            c.header.kind,
+            c.header.checkpoint_seq,
+            c.header.encryption_code
+        ),
+        (ObjectKind::EnvelopePart, 1, ENCRYPTION_NONE)
+    );
+    let want = vec![
+        EnvelopeEntry {
+            record_id: RID_A,
+            envelope: vec![0xEA; 72],
+        },
+        EnvelopeEntry {
+            record_id: RID_B,
+            envelope: vec![0xEB; 72],
+        },
+    ];
+    // the oracle: the part body is exactly the two entries laid out by hand (record ID, u16 length, envelope)
+    let mut body = Vec::new();
+    for (rid, fill) in [(RID_A, 0xEA), (RID_B, 0xEB)] {
+        body.extend_from_slice(&rid);
+        body.extend_from_slice(&72u16.to_be_bytes());
+        body.extend_from_slice(&[fill; 72]);
+    }
+    assert_eq!(c.body, body);
+    assert_eq!(envelope::decode_part(&c.body).unwrap(), want);
+    let p = Proposal::decode(host.bodies(PROPOSE_CHECKPOINT)[0].as_slice()).unwrap();
+    let p = CheckpointProposal::try_from(&p).unwrap();
+    let keys = vec![
+        nv_stx_backup::wire::key_dep(&key_of(0x0A, 1, 0xA0)).unwrap(),
+        nv_stx_backup::wire::key_dep(&key_of(0x0B, 2, 0xB0)).unwrap(),
+    ];
+    assert_eq!(p.key_dependencies, keys);
+    assert_eq!(
+        Some(p.key_dependencies_digest),
+        key_dependencies_digest(&keys, &sha256)
+    );
+    assert_eq!(
+        (p.envelopes.merkle_root, p.envelopes.records),
+        (envelope::merkle_root(&want, &sha256).unwrap(), 2)
+    );
+    assert_eq!(p.envelopes.parts.len(), 1);
+    assert_eq!(p.envelopes.parts[0].key, env[0].0);
+    assert_eq!(p.envelopes.parts[0].sha256, sha256(&env[0].1));
+    // one snapshot part, one inventory part and the env/ part come before the manifest
+    assert_eq!(p.manifest_readback.read_after_receipt_index, 2);
+    // the signed manifest binds the same root and key versions
+    let (_, mf) = stored.iter().find(|(k, _)| k.ends_with(".mf")).unwrap();
+    let m = Manifest::decode(container::decode(mf, &sha256).unwrap().body.as_slice()).unwrap();
+    assert_eq!(
+        m.envelopes.unwrap().merkle_root,
+        p.envelopes.merkle_root.to_vec()
+    );
+    assert_eq!(m.key_dependencies.len(), 2);
+}
+
+/// S4.18 T2-1e-2b (SEAM-15 P4): a plaintext checkpoint puts no `env/` part, lists no key version and commits to the
+/// empty envelope root, 0 records and no part.
+#[test]
+fn allow_a_plaintext_checkpoint_puts_no_env_part_and_lists_no_key() {
+    let host = host_with_records();
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Ok(ACCEPTANCE.to_vec())
+    );
+    assert!(
+        host.stored
+            .borrow()
+            .iter()
+            .all(|(k, _)| !k.starts_with("env/"))
+    );
+    let p = Proposal::decode(host.bodies(PROPOSE_CHECKPOINT)[0].as_slice()).unwrap();
+    let p = CheckpointProposal::try_from(&p).unwrap();
+    assert!(p.key_dependencies.is_empty());
+    assert_eq!(p.envelopes, EnvelopeCommitment::empty(&sha256));
+    assert_eq!(
+        Some(p.key_dependencies_digest),
+        key_dependencies_digest(&[], &sha256)
+    );
+}
+
+/// S4.18 T2-1e-2b DENY: a `FetchRecords` answer whose envelope, or whose key version, differs from the record's first
+/// answer fails the attempt (`ERR_MALFORMED_MESSAGE`, abandoned): no `env/` part, no inventory or manifest, no proposal.
+/// So does an envelope without a key version.
+#[test]
+fn deny_an_envelope_or_key_that_changes_between_chunks_or_comes_alone_fails_the_attempt() {
+    for drift in [Some(false), Some(true), None] {
+        let mut host = sealed_host();
+        host.drift = drift;
+        if drift.is_none() {
+            // an envelope with no key version
+            host.sealed[1].2 = None;
+        }
+        assert_eq!(
+            dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+            Err("ERR_MALFORMED_MESSAGE"),
+            "{drift:?}"
+        );
+        assert_eq!(host.methods().last(), Some(&ABANDON_CHECKPOINT));
+        assert!(
+            host.stored
+                .borrow()
+                .iter()
+                .all(|(k, _)| k.starts_with("rec/")),
+            "{drift:?}"
+        );
+        assert!(host.bodies(PROPOSE_CHECKPOINT).is_empty());
+    }
 }

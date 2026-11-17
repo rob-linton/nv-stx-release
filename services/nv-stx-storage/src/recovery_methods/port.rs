@@ -245,17 +245,6 @@ where
         k: &KernelAcceptance<'_>,
     ) -> Result<CheckpointAccept, ErrorCode> {
         use nv_stx_telemetry::audit::kinds::{BAK_CHECKPOINT_ACCEPTED, BAK_CHECKPOINT_REJECTED};
-        // SEAM-24 INV-BAK-28: (S4.18 T2-1e-2) each 0x0B row records its key version's own provider, from the served
-        // header, never an empty one (F2). Until e-2b's accept takes a provider per dependency, one accept writes rows
-        // of one provider: dependencies of two providers are refused before any write, never recorded under the wrong one
-        let provider = match p.key_dependencies.split_first() {
-            None => None,
-            Some((k, rest)) if rest.iter().all(|o| o.provider == k.provider) => Some(k.provider),
-            Some(_) => {
-                tracing::warn!(attempt = ?b.attempt, "recovery: a checkpoint's key versions name two providers; refused until e-2b");
-                return Err(err::ERR_FEATURE_PLANNED);
-            }
-        };
         let ns = b.ticket.scope;
         let s = self.ticket_scope(ns).await?;
         let ck = *b.checkpoint.as_bytes();
@@ -289,11 +278,9 @@ where
             .authority()
             .accept_backup_checkpoint(
                 &s.scope,
-                AcceptRequest {
-                    proposal: p,
-                    // no 0x0B row without a key version (a plaintext checkpoint); else the dependencies' one provider
-                    key_provider: provider.as_ref().map_or(&[][..], |k| &k[..]),
-                },
+                // SEAM-24 INV-BAK-28: (S4.18 T2-1e-2b) each 0x0B row records its own key version's provider, from
+                // the served header (F2); no row without a key version (a plaintext checkpoint)
+                AcceptRequest { proposal: p },
                 k,
                 audit,
             )
