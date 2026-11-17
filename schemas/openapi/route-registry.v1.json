@@ -105,7 +105,7 @@
       "operation": "auth.sessions.delete_current",
       "method": "DELETE",
       "path_template": "/v1/auth/sessions/current",
-      "authorities": ["node"],
+      "authorities": ["node", "cluster"],
       "class": { "kind": "builtin" },
       "action": { "fixed": "mgmt:auth.sessions.delete_current" },
       "roles": [],
@@ -630,6 +630,31 @@
       "openapi": {
         "summary": "This node's inventory report (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.5 NodeInventoryReport, view v1, owner rulings G2-R1..R3): built only by the topology crate's report builder (bluefield) or generic-host builder from the agent's one startup probe snapshot and its startup MemTotal and interface-name probes (nothing is probed at request time, SEAM-11 INV-TOP-43), and passing the report's own validation. schema, node_id, report_seq (the host journal's committed head at startup, a decimal string), agent_build, host, dpu (bluefield) or host_class (generic-host), the other null, nics, each claimed value with its claim {class, source, observed_at}, and content_digest sha256:<hex> of the report's canonical body. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no startup facts held, or a report that fails validation, is 503, never a partial report. No ETag",
         "success": { "status": 200, "description": "The node's inventory report" },
+        "problems": [401, 403, 404, 500, 503]
+      }
+    },
+    {
+      "operation": "system.nodes.accelerators.get",
+      "method": "GET",
+      "path_template": "/v1/system/nodes/{node_id}/accelerators",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.nodes.accelerators.get" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B01",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "NodeAccelerators",
+      "openapi": {
+        "summary": "This node's accelerator capability facts (SEAM-17 §3.12 node routes, self only, and §3.20 node /accelerators; S4.13 slice 1, WP-D3-13 task 1; owner rulings R32 and R32a; view v1): the agent asks nv-stx-storage over the supervisor channel (CapabilityQuery) and storage answers from the SEAM-10 §3.12 capability report CP-015 made once at provider activation; nothing is probed at request time and a request never re-runs discovery. state observed: report is the validated report (schema nv-stx.ffi.capability-report/1, claim_class runtime_observed, node_id this node) and engines one row {device, kind, observed, effective} per engine it names. state absent (a definite answer: no CP-015 in the build, or no discovery source): engines and counters are the word absent and report is null, never 0. counters are absent in this slice. Display only: no decision reads it. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; storage not launched or unreachable, no capability-report.v1 offered, no answer in time, or a malformed report is 503 ERR_DEPENDENCY_UNAVAILABLE, never an absent or partial view. No ETag",
+        "success": { "status": 200, "description": "The node's accelerator capability facts" },
         "problems": [401, 403, 404, 500, 503]
       }
     },

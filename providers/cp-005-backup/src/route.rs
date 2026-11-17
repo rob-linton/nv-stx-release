@@ -8,7 +8,8 @@
 //! `nv-stx-provider-sdk` is a SEAM-16 follow-up.
 //!
 //! Served operations: `namespaces.backup_policies.create` ([`crate::backup_policies`]) and (S4.18 B3a)
-//! `namespaces.backup_policies.verify` ([`crate::backup_verify`], which also reads through host method `0x0102`), and
+//! `namespaces.backup_policies.verify` ([`crate::backup_verify`], which also reads through host method `0x0102`),
+//! (S4.18 B5) `namespaces.backup_policies.get` ([`crate::backup_policy_get`], one `0x0101` read, no `0x0102`), and
 //! (S4.18 T2-1d-3b) `namespaces.backups.create` and `namespaces.backups.get` ([`crate::backups`]).
 //! Every other method or operation answers [`crate::provider::NO_METHOD_STATUS`], as before this slice.
 
@@ -22,7 +23,7 @@ use nv_stx_mgmt_api::dispatch::{
 use nv_stx_provider_sdk::nvpv::{self, HandlerResult, RequestError, Requester};
 
 use crate::provider::NO_METHOD_STATUS;
-use crate::{backup_policies, backup_verify, backups};
+use crate::{backup_policies, backup_policy_get, backup_verify, backups};
 
 /// What became of one forward of an inner request.
 #[derive(Debug)]
@@ -82,6 +83,7 @@ pub fn route(
         backup_verify::OPERATION => backup_verify::verify(&request, forward),
         backups::OPERATION_CREATE => backups::create(&request, forward),
         backups::OPERATION_GET => backups::get(&request, forward),
+        backup_policy_get::OPERATION => backup_policy_get::get(&request, forward),
         _ => return Err(NO_METHOD_STATUS),
     };
     Ok(prost::Message::encode_to_vec(&answer))

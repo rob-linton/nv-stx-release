@@ -10,6 +10,8 @@
 //! S4.18 B3a: `namespaces.backup_policies.verify` ([`backup_verify`]) verifies one checkpoint of the policy's repository
 //! against the caller's trust anchor ([`trust_anchor`]), reading through the agent and storage.
 //!
+//! S4.18 B5: `namespaces.backup_policies.get` ([`backup_policy_get`]) answers one policy's public fields to its owner,
+//! through storage's owner-checked policy read.
 //! S4.18 T2-1d-2: the kernel's `BuildCheckpoint` on `nvpv` runs the checkpoint builder ([`builder`]).
 //!
 //! S4.18 T2-1d-3b: `POST N/backups` and `GET N/backups/{checkpoint_id}` ([`backups`]): the owner opens a checkpoint
@@ -17,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod backup_policies;
+pub mod backup_policy_get;
 pub mod backup_verify;
 pub mod backups;
 pub mod builder;

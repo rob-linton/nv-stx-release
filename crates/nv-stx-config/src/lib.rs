@@ -13,6 +13,8 @@
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-19-deployment-runtime.md`).
 pub const SEAM_VERSION: &str = "1.0";
 
+/// The admitted native-shim document `nv-stx.admitted-native.v1` the agent writes for storage (S4.13 slice 2, R34).
+pub mod admitted_native;
 pub mod advisory;
 pub mod audit_export_cursor_record;
 pub mod bom;

@@ -69,6 +69,11 @@ pub const METHOD_REPOSITORY_GET: u16 = 0x0102;
 /// `POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify` row (S4.18 B3a, the XO and the SEAM-17
 /// owners, 15 November 2026).
 pub const OPERATION_BACKUP_POLICY_VERIFY: &str = "namespaces.backup_policies.verify";
+/// (S4.18 B5, XO-approved 16 November 2026) The route operation of
+/// `GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id}`: CP-005 forwards exactly one
+/// [`OPERATION_BACKUP_POLICY_GET`] and answers its public fields. The second dispatch inside which the agent relays
+/// that read; it never lists [`METHOD_REPOSITORY_GET`].
+pub const OPERATION_BACKUP_POLICY_GET_ROUTE: &str = "namespaces.backup_policies.get";
 /// Most [`DispatchRequest::path_params`] entries.
 pub const MAX_PATH_PARAMS: usize = 8;
 /// Longest [`PathParam::name`], in bytes.
@@ -78,8 +83,9 @@ pub const MAX_PATH_PARAM_VALUE_BYTES: usize = 128;
 /// The operation of a [`METHOD_REPOSITORY_GET`] request's `DispatchRequest`.
 pub const OPERATION_REPOSITORY_GET: &str = "backup.repository.get";
 /// (S4.18 B3a; nv-stx's CP-005 verify-ids ruling (A), 15 November 2026) The one [`METHOD_METADATA_DISPATCH`] operation
-/// the agent relays inside an open [`OPERATION_BACKUP_POLICY_VERIFY`] dispatch, and only there: storage's read-only,
-/// owner-checked answer naming the policy's `dest_id`, `repository_id` and public destination profile.
+/// the agent relays inside an open [`OPERATION_BACKUP_POLICY_VERIFY`] or (S4.18 B5) [`OPERATION_BACKUP_POLICY_GET_ROUTE`]
+/// dispatch, and only there: storage's read-only, owner-checked answer naming the policy's `dest_id`, `repository_id`
+/// and public destination profile.
 pub const OPERATION_BACKUP_POLICY_GET: &str = "metadata.backup_policy.get";
 /// (S4.18 T2-1d-3b) `POST /v1/namespaces/{namespace_id}/backups`: an on-demand checkpoint of one policy.
 pub const OPERATION_BACKUPS_CREATE: &str = "namespaces.backups.create";
@@ -94,9 +100,10 @@ pub const OPERATION_BACKUP_GET: &str = "metadata.backup.get";
 
 /// The route operations whose open dispatch admits exactly one inner [`METHOD_METADATA_DISPATCH`] operation, and that
 /// inner operation, which is relayed inside no other dispatch (nv-stx's CP-005 verify-ids ruling, condition 3, for the
-/// verify; S4.18 T2-1d-3b for the two backup routes).
+/// verify, and S4.18 B5 for the policy get; S4.18 T2-1d-3b for the two backup routes).
 pub const BOUND_INNER_OPERATIONS: &[(&str, &str)] = &[
     (OPERATION_BACKUP_POLICY_VERIFY, OPERATION_BACKUP_POLICY_GET),
+    (OPERATION_BACKUP_POLICY_GET_ROUTE, OPERATION_BACKUP_POLICY_GET),
     (OPERATION_BACKUPS_CREATE, OPERATION_BACKUP_OPEN),
     (OPERATION_BACKUPS_GET, OPERATION_BACKUP_GET),
 ];

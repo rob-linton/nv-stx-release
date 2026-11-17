@@ -981,6 +981,8 @@ pub(crate) async fn product_prestart(
                 .with_put_zero_copy(cfg.put_zero_copy)
                 // S6.27 (q116, q118): one malloc_trim(0) per idle period, after 60 s by default; 0 is off
                 .with_idle_trim(cfg.idle_trim_after_s)
+                // S4.4 slice 2: the scrub at `[scrub] bytes_per_s` (absent or 0: off)
+                .with_scrub(cfg.scrub_bytes_per_s)
                 // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI
                 // only when the key is set; set with no provider, or one the loader refuses, the start is refused
                 .with_ec(
@@ -1021,6 +1023,13 @@ pub(crate) async fn product_prestart(
                 let backups = Arc::new(crate::recovery_host::runs::BackupRuns::default());
                 let starter: Arc<dyn crate::recovery_host::runs::CheckpointStarter> =
                     Arc::clone(&backups) as _;
+                // S4.13 slice 1 (R32a rule 1): the accelerator capability answer, decided once here, before the
+                // supervisor channel is served; a CapabilityQuery is answered from it and never re-runs discovery
+                let capability = crate::capability::at_activation(
+                    service.issuer.node,
+                    crate::node_mode::at_start().mode,
+                    cfg,
+                );
                 crate::scc_metadata::start(
                     &authority,
                     &start.catalog,
@@ -1034,6 +1043,7 @@ pub(crate) async fn product_prestart(
                         .bootstrap
                         .as_ref()
                         .map(crate::product_start::Checked::digest),
+                    capability,
                     // (S4.18 B3a) a dev-gate build serves CP-005's repository read through this exec server, deciding
                     // with the configured CP-018 release only (none admitted: a namespace selecting it is refused)
                     |h| {
@@ -1461,6 +1471,8 @@ async fn start_and_serve(
             .with_put_zero_copy(cfg.put_zero_copy)
             // S6.27 (q116, q118): one malloc_trim(0) per idle period, after 60 s by default; 0 is off
             .with_idle_trim(cfg.idle_trim_after_s)
+            // S4.4 slice 2: the scrub at `[scrub] bytes_per_s` (absent or 0: off)
+            .with_scrub(cfg.scrub_bytes_per_s)
             // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI only
             // when the key is set; set with no provider, or one the loader refuses, the start is refused
             .with_ec(
