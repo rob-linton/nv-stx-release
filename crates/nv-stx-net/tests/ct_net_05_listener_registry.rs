@@ -64,19 +64,54 @@ fn plane_name(p: NetworkPlane) -> String {
 }
 
 /// The §3.3 `Service` cell's binary for a service kind.
-fn service_binary(s: &ServiceKind) -> &'static str {
+fn service_binary(s: &ServiceKind) -> String {
     match s {
-        ServiceKind::Agent => "nv-stx-agent",
-        ServiceKind::Lb => "nv-stx-lb",
-        ServiceKind::Storage => "nv-stx-storage",
-        ServiceKind::Kms => "nv-stx-kms",
-        ServiceKind::Console => "nv-stx-console",
-        ServiceKind::Verifier => "nv-stx-verifier",
-        ServiceKind::Frontend => "nv-stx-frontend",
+        ServiceKind::Agent => "nv-stx-agent".into(),
+        ServiceKind::Lb => "nv-stx-lb".into(),
+        ServiceKind::Storage => "nv-stx-storage".into(),
+        ServiceKind::Kms => "nv-stx-kms".into(),
+        ServiceKind::Console => "nv-stx-console".into(),
+        ServiceKind::Verifier => "nv-stx-verifier".into(),
+        ServiceKind::Frontend => "nv-stx-frontend".into(),
         // the binaries in the parentheses are held to the Binder's role table below
-        ServiceKind::RoleService => "Each role service (",
+        ServiceKind::RoleService => "Each role service (".into(),
+        // the provider process unit, as §3.3 names it: `nv-stx-provider@cp-020` (publisher role) ...
+        ServiceKind::ProviderProcess(u) => format!("`nv-stx-provider@{}`", u.as_str()),
         other => panic!("extend CT-NET-05 for {other:?}"),
     }
+}
+
+/// The TOML `service` value of a service kind: the kebab-case kind, or `provider:<unit>`.
+fn service_toml(s: &ServiceKind) -> String {
+    if let ServiceKind::ProviderProcess(u) = s {
+        return format!("provider:{}", u.as_str());
+    }
+    let mut o = String::new();
+    for (i, ch) in format!("{s:?}").chars().enumerate() {
+        if ch.is_ascii_uppercase() && i > 0 {
+            o.push('-');
+        }
+        o.push(ch.to_ascii_lowercase());
+    }
+    o
+}
+
+/// The listener names SEAM-12 §3.6's row of `policy` lists in its Listeners cell (the second cell): the independent
+/// source of a listener's TLS policy where its §3.3 transport cell does not name it.
+fn tls_policy_listeners(doc: &str, policy: &str) -> Vec<String> {
+    let row = doc
+        .lines()
+        .find(|l| l.starts_with(&format!("| `{policy}` |")))
+        .unwrap_or_else(|| panic!("SEAM-12 §3.6 has no `{policy}` row"));
+    let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+    cells[3]
+        .split(", ")
+        .filter_map(|p| {
+            p.strip_prefix('`')
+                .and_then(|p| p.split_once('`'))
+                .map(|(n, _)| n.to_owned())
+        })
+        .collect()
 }
 
 /// The roles a §3.3 `Each role service (nv-stx-a, nv-stx-b, ...)` cell names, as `<role>` tokens (`nv-stx-kms` →
@@ -160,6 +195,7 @@ fn preauth_name(p: PreAuthClass) -> &'static str {
         PreAuthClass::Service => "service-mtls",
         PreAuthClass::Kms => "kms",
         PreAuthClass::Local => "local",
+        PreAuthClass::Telemetry => "telemetry",
     }
 }
 
@@ -191,6 +227,7 @@ fn ids_are_unique_sorted_and_looked_up() {
         (0x0005, "svc.supervisor"),
         (0x0006, "agent.admin.local"),
         (0x0010, "lb.s3"),
+        (0x0013, "lb.telemetry.wt"),
         (0x0020, "storage.rpc"),
         (0x0021, "storage.rpc.local"),
         (0x0022, "storage.payload.local"),
@@ -229,7 +266,7 @@ fn the_table_matches_the_toml() {
         );
         assert_eq!(
             s("service").map(str::to_owned),
-            Some(kebab(format!("{:?}", l.service)))
+            Some(service_toml(&l.service))
         );
         let (transport, alpn): (&str, &[&str]) = match l.transport {
             ListenerTransport::TcpTls { alpn } => ("tcp-tls", alpn),
@@ -283,7 +320,7 @@ fn the_table_matches_the_seam_12_rows() {
             .unwrap_or_else(|| panic!("§3.3 has no row {id}"));
         let ctx = format!("{id} {r:?}");
         assert!(r[1].starts_with(&format!("`{}`", l.name)), "{ctx}");
-        assert!(r[2].starts_with(service_binary(&l.service)), "{ctx}");
+        assert!(r[2].starts_with(&service_binary(&l.service)), "{ctx}");
         assert_eq!(r[3], plane_name(l.plane), "{ctx}");
         // the transport cell up to its first ';' (later notes are not this row's tokens)
         let t = r[4].split(';').next().expect("cell");
@@ -292,6 +329,19 @@ fn the_table_matches_the_seam_12_rows() {
                 assert!(t.starts_with("TCP, TLS"), "{ctx}");
                 // each ALPN token is a part's leading backticked word; a trailing citation such as
                 // "`nvrpc/1` (SEAM-08)" is not part of the token
+                let ticks: Vec<&str> = t
+                    .split(", ")
+                    .filter_map(|p| {
+                        p.strip_prefix('`')
+                            .and_then(|p| p.split_once('`'))
+                            .map(|(tok, _)| tok)
+                    })
+                    .collect();
+                assert_eq!(ticks, alpn, "{ctx}");
+            }
+            ListenerTransport::UdpQuic { alpn } => {
+                // "UDP, QUIC + HTTP/3 + WebTransport, `h3`": the ALPN tokens are the backticked parts
+                assert!(t.starts_with("UDP, QUIC"), "{ctx}");
                 let ticks: Vec<&str> = t
                     .split(", ")
                     .filter_map(|p| {
@@ -312,10 +362,22 @@ fn the_table_matches_the_seam_12_rows() {
             None => assert!(!t.contains("TLS"), "{ctx}"),
             Some("tls.s3") => assert!(t.contains("TLS (S3 policy)"), "{ctx}"),
             Some("tls.service") => assert!(t.contains("TLS 1.3 mTLS"), "{ctx}"),
+            // the §3.3 transport cell of a QUIC row names no policy: §3.6's `tls.quic` row lists the listener
+            Some("tls.quic") => assert!(
+                tls_policy_listeners(&doc, "tls.quic").contains(&l.name.to_owned()),
+                "{ctx}"
+            ),
             Some(other) => panic!("extend CT-NET-05 for {other}"),
         }
+        // a UDP row's port cell is `<port>/udp`
+        let port_cell = match l.transport {
+            ListenerTransport::UdpQuic { .. } => r[5]
+                .strip_suffix("/udp")
+                .unwrap_or_else(|| panic!("{ctx}: a UDP port is <port>/udp")),
+            _ => r[5].as_str(),
+        };
         match (l.default_port, l.default_socket) {
-            (Some(p), None) => assert_eq!(r[5].parse::<u16>().ok(), Some(p), "{ctx}"),
+            (Some(p), None) => assert_eq!(port_cell.parse::<u16>().ok(), Some(p), "{ctx}"),
             (None, Some(s)) => assert!(r[5].starts_with(&format!("`{s}`")), "{ctx}"),
             other => panic!("{ctx}: port and socket {other:?}"),
         }
