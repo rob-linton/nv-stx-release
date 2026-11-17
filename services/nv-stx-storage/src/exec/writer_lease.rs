@@ -202,6 +202,9 @@ pub(crate) struct WriterLease {
     /// S6.23 M9-2b: this process's own entry was read Draining or Drained: no new one-sync PUT is admitted
     /// ([`Self::draining`]; set only, SeqCst: `super::membership::drain_pass`'s ordering).
     draining: AtomicBool,
+    /// S6.23 (the md.cleared_at gate): the ClusterMembership record revision the lease thread read last (0: none or
+    /// unread); a change drops the DELETE stamp gate's cache (`super::cleared_at_gate`).
+    membership_revision: AtomicU64,
     /// S6.23 M6a: the last loss report this process emitted (tests).
     #[cfg(test)]
     last_release: Mutex<Option<super::membership::LossReport>>,
@@ -275,6 +278,7 @@ impl WriterLease {
             rejoin: AtomicBool::new(false),
             rejoin_counts: Mutex::new(super::bench_replay::FinalCounts::default()),
             draining: AtomicBool::new(false),
+            membership_revision: AtomicU64::new(0),
             #[cfg(test)]
             last_release: Mutex::new(None),
         }
@@ -290,6 +294,16 @@ impl WriterLease {
             0 => None,
             n => usize::try_from(n).ok(),
         }
+    }
+
+    /// S6.23 (the md.cleared_at gate): notes the ClusterMembership record revision this pass read (0: none).
+    pub(crate) fn note_membership_revision(&self, revision: u64) {
+        self.membership_revision.store(revision, Ordering::Release);
+    }
+
+    /// S6.23 (the md.cleared_at gate): the ClusterMembership record revision the lease thread read last (0: none).
+    pub(crate) fn membership_revision(&self) -> u64 {
+        self.membership_revision.load(Ordering::Acquire)
     }
 
     /// S6.23 M3: caches the ack-capable member count of `record` (`None`: unreadable or absent, stored as no snapshot).
@@ -765,6 +779,7 @@ pub(crate) fn renew_and_join(
         match j.port.read() {
             Ok(rec) => {
                 lease.note_members(rec.as_ref().map(|(r, _)| r));
+                lease.note_membership_revision(rec.as_ref().map_or(0, |(_, rev)| *rev));
                 if let Some((r, _)) = &rec
                     && r.protocol_floor > super::membership::MEMBERSHIP_PROTOCOL
                 {
@@ -795,6 +810,7 @@ pub(crate) fn renew_and_join(
             }
             Err(e) => {
                 lease.note_members(None);
+                lease.note_membership_revision(0);
                 if !lease.active() {
                     lease.note_serving(super::membership::Serving::Unread);
                 }

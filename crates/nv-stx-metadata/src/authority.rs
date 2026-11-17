@@ -6256,6 +6256,18 @@ pub trait GuardedTxn: Send {
         let _ = m;
         Err(NvStxError::builder(nv_stx_errors::err::ERR_UNSUPPORTED).build())
     }
+    /// S6.23 (the SEAM-03 owner's condition C1 on the md.cleared_at gate): the record revision of the infrastructure
+    /// ClusterMembership `0x22` row, one plain get in this transaction (at its start timestamp, never locked, so no
+    /// DELETE serialises on the one row). `None`: no record, or an implementor that cannot read it; a DELETE then
+    /// writes no order stamp (fail safe for older readers). Never a body: the revision only.
+    ///
+    /// # Errors
+    /// A stored row that does not decode; the read's.
+    fn cluster_membership_revision(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<u64>, MdError>> + Send {
+        async { Ok(None) }
+    }
     /// Adds a guard; its key enters the write set (INV-MD-16).
     fn guard(&mut self, g: Guard) -> impl Future<Output = Result<(), MdError>> + Send;
     /// Reads `k` and evaluates [`Guard::NamespaceEpoch`] `{ expected }` from one snapshot read of both keys, so the

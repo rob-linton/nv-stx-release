@@ -1631,8 +1631,11 @@ fn s623_c1_member_lease_acquire_and_renew_are_revision_cas_bound_to_a_generation
 /// KNOWN_CAPS (md.cleared_at included) with the transaction's TSO; B's acquire after a restart rewrites it at
 /// generation 2, revision 2; the rejoin over a fenced row writes it at the rejoin's new generation; the gate then
 /// counts the node at its current lease. DENY: a lease answer that wrote nothing (Conflict, Fenced) writes no row; a
-/// stored row that does not decode is refused, never overwritten; after a downgraded binary's acquire (a lease write
-/// with no capabilities row) the stored row is stale and the gate does not count the node (m4).
+/// stored row that does not decode is refused, never overwritten; after a downgraded binary's acquire, or (C2 (i)) its
+/// rejoin at a new generation (a lease write with no capabilities row), the stored row is stale and the gate does not
+/// count the node (m4). Field 6 `capable_since`: kept across B's restart and the rejoin (each found the row current and
+/// listing md.cleared_at), so the gate's since stays the first acquire's; reset to the new TSO by the upgraded acquire
+/// after the downgrade (the field 6 ruling's (b)).
 #[test]
 fn s623_caps_row_is_written_with_each_acquire_and_rejoin_at_its_generation() {
     use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
@@ -1660,7 +1663,8 @@ fn s623_caps_row_is_written_with_each_acquire_and_rejoin_at_its_generation() {
             }
         })
         .unwrap();
-        let w = caps_row_apply(&cas, caps.as_deref(), KNOWN_CAPS, tso).unwrap();
+        // the lease row as it was before this acquire (`lease`, not yet replaced) and the stored capabilities row
+        let w = caps_row_apply(&cas, lease.as_deref(), caps.as_deref(), KNOWN_CAPS, tso).unwrap();
         if let Some(v) = value {
             *lease = Some(v);
             let (k, v) = w.clone().expect("a lease write carries its caps row");
@@ -1689,12 +1693,22 @@ fn s623_caps_row_is_written_with_each_acquire_and_rejoin_at_its_generation() {
     );
     assert_eq!(row.caps, known);
     assert!(row.lists(CLEARED_AT_CAP));
-    // ALLOW: B's acquire after a restart: the next generation, the next revision
+    assert_eq!(
+        row.capable_since, 100,
+        "a new row: capable since its acquire"
+    );
+    // ALLOW: B's acquire after a restart: the next generation, the next revision; capable_since kept (field 6: the
+    // stored row was current for the pre-acquire lease and listed md.cleared_at)
     txn(&mut lease, &mut caps, false, B, 200);
     let (row, rev) = read(&caps);
     assert_eq!(
-        (row.instance.as_slice(), row.generation, rev),
-        (B.as_slice(), 2, 2)
+        (
+            row.instance.as_slice(),
+            row.generation,
+            rev,
+            row.capable_since
+        ),
+        (B.as_slice(), 2, 2, 100)
     );
     // DENY: a fenced row: the acquire writes neither row
     let (mut fenced, lrev) = decode_member_lease(&lkey, lease.as_deref().unwrap()).unwrap();
@@ -1718,7 +1732,8 @@ fn s623_caps_row_is_written_with_each_acquire_and_rejoin_at_its_generation() {
         ),
         (A.as_slice(), 3, 3, 400)
     );
-    // the gate counts the node at its current lease
+    assert_eq!(row.capable_since, 100, "the rejoin keeps it too");
+    // the gate counts the node at its current lease; its since is capable_since, not the rejoin's TSO
     let current = decode_member_lease(&lkey, lease.as_deref().unwrap())
         .unwrap()
         .0;
@@ -1738,26 +1753,61 @@ fn s623_caps_row_is_written_with_each_acquire_and_rejoin_at_its_generation() {
         Some((&record, 5)),
         &[(Some(current.clone()), Some(row.clone()))],
         CLEARED_AT_CAP,
+        None,
     );
-    assert_eq!((gate.all_capable, gate.since_tso), (true, 400));
+    assert_eq!((gate.all_capable, gate.since_tso), (true, 100));
     // DENY (m4): a downgraded binary's acquire bumps the lease generation and writes no caps row: stale, not capable
-    let MemberLeaseCas::Written {
-        row: downgraded, ..
-    } = member_lease_apply(&lkey, lease.as_deref(), |s| {
+    let (downgraded_cas, downgraded_bytes) = member_lease_apply(&lkey, lease.as_deref(), |s| {
         acquire_step(s, &NODE, &B, 20_000, 5_000)
     })
-    .unwrap()
-    .0
+    .unwrap();
+    let MemberLeaseCas::Written {
+        row: downgraded, ..
+    } = downgraded_cas
     else {
         panic!("the downgraded acquire")
     };
     assert!(
         !capability_gate_of(
             Some((&record, 5)),
-            &[(Some(downgraded), Some(row))],
-            CLEARED_AT_CAP
+            &[(Some(downgraded), Some(row.clone()))],
+            CLEARED_AT_CAP,
+            None,
         )
         .all_capable
+    );
+    // C2 (i): a REJOIN at a new generation by a binary that writes no 0x23 row leaves the gate not capable
+    let (mut refenced, rrev) = decode_member_lease(&lkey, lease.as_deref().unwrap()).unwrap();
+    refenced.fenced_at_generation = refenced.generation;
+    let refenced_bytes = encode_member_lease(&lkey, &refenced, rrev + 1).unwrap();
+    let MemberLeaseCas::Written {
+        row: rejoined_old, ..
+    } = member_lease_apply(&lkey, Some(refenced_bytes.as_slice()), |s| {
+        rejoin_step(s, &NODE, &B, 20_000, 5_000)
+    })
+    .unwrap()
+    .0
+    else {
+        panic!("the downgraded rejoin")
+    };
+    assert!(
+        !capability_gate_of(
+            Some((&record, 5)),
+            &[(Some(rejoined_old), Some(row.clone()))],
+            CLEARED_AT_CAP,
+            None,
+        )
+        .all_capable,
+        "a downgraded rejoin leaves the row stale"
+    );
+    // (b) of the field 6 ruling: the upgraded binary's next acquire over the downgraded lease finds the row stale, so
+    // capable_since starts afresh at its own TSO
+    let mut after_downgrade = downgraded_bytes;
+    txn(&mut after_downgrade, &mut caps, false, A, 900);
+    let (row, _) = read(&caps);
+    assert_eq!(
+        (row.generation, row.written_tso, row.capable_since),
+        (5, 900, 900)
     );
     // DENY: a stored row that does not decode is refused, never overwritten
     let written = MemberLeaseCas::Written {
@@ -1765,9 +1815,9 @@ fn s623_caps_row_is_written_with_each_acquire_and_rejoin_at_its_generation() {
         revision: 9,
         took_over: false,
     };
-    assert!(caps_row_apply(&written, Some(b"junk".as_slice()), KNOWN_CAPS, 1).is_err());
+    assert!(caps_row_apply(&written, None, Some(b"junk".as_slice()), KNOWN_CAPS, 1).is_err());
     assert_eq!(
-        caps_row_apply(&MemberLeaseCas::Conflict, None, KNOWN_CAPS, 1).unwrap(),
+        caps_row_apply(&MemberLeaseCas::Conflict, None, None, KNOWN_CAPS, 1).unwrap(),
         None
     );
 }

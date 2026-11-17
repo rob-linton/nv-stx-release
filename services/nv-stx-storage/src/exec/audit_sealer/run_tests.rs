@@ -240,6 +240,9 @@ pub(crate) struct Mem {
     pub(crate) fenced: std::sync::atomic::AtomicBool,
     /// S6.23 (XO ruling on Q4): every transaction's start timestamp (a DELETE's order stamp); 0 answers 1, as before.
     pub(crate) start_ts: std::sync::atomic::AtomicU64,
+    /// S6.23 (the md.cleared_at gate, C1): the ClusterMembership record revision a transaction reads
+    /// (`GuardedTxn::cluster_membership_revision`); 0 answers no record.
+    pub(crate) membership_revision: std::sync::atomic::AtomicU64,
 }
 
 /// One buffered write of [`Mem::last_writes`]: (key, put body or `None` for a delete, expected absent).
@@ -521,6 +524,12 @@ impl MemTxn<'_> {
 impl GuardedTxn for MemTxn<'_> {
     fn start_ts(&self) -> u64 {
         self.mem.start_ts.load(Ordering::SeqCst).max(1)
+    }
+    fn cluster_membership_revision(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<u64>, MdError>> + Send {
+        let r = self.mem.membership_revision.load(Ordering::SeqCst);
+        async move { Ok((r != 0).then_some(r)) }
     }
     fn get<R: Record>(
         &mut self,

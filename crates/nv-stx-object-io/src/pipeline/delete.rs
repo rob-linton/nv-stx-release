@@ -242,6 +242,7 @@ async fn attempt<T: GuardedTxn + Send>(
     version_key: &ObjectVersionKey,
     stage: &mut &'static str,
     events: &mut Vec<OutboxEventDraft>,
+    stamp: OrderStamp,
 ) -> Result<Attempted, NvStxError> {
     *stage = "bucket_read";
     // R2: a key DELETE removes the current version only in an unversioned bucket. A key DELETE's token is the same as a
@@ -327,8 +328,9 @@ async fn attempt<T: GuardedTxn + Send>(
         last_commit_id: req.commit_id.as_bytes().to_vec(),
         payload_inline: false,
         // SEAM-05 INV-IO-45: S6.23 (XO ruling on Q4), the DELETE's order stamp, its transaction's PD TSO, so an answered
-        // one-sync PUT published late is ordered against this DELETE (G3 `HeadOlderThan`): older loses, newer publishes
-        cleared_at_tso: txn.start_ts(),
+        // one-sync PUT published late is ordered against this DELETE (G3 `HeadOlderThan`): older loses, newer publishes.
+        // Only where the md.cleared_at gate is open and still at this transaction's membership revision (C1)
+        cleared_at_tso: stamp_ts(txn, stamp).await?,
     };
     txn.put_if_revision::<ObjectHead>(head_key, &emptied, Some(head.revision))?;
     txn.delete::<ObjectVersion>(version_key)?;
@@ -853,6 +855,21 @@ pub async fn delete_current<Md: MetadataAuthority>(
     md: &Md,
     req: &DeleteRequest<'_>,
 ) -> Result<DeleteOutcome, NvStxError> {
+    delete_current_ordered(md, req, OrderStamp::None).await
+}
+
+/// S6.23 (the SEAM-03 owner's md.cleared_at gate): [`delete_current`], except that an unversioned DELETE that empties
+/// the head writes its order stamp (`ObjectHead.cleared_at_tso`, this transaction's start TSO) when `stamp` says the
+/// gate is open and the transaction still reads the gate's membership revision ([`OrderStamp`]); otherwise it writes
+/// the unstamped emptied head, as [`delete_current`] does.
+///
+/// # Errors
+/// As [`delete_current`]; the membership read's.
+pub async fn delete_current_ordered<Md: MetadataAuthority>(
+    md: &Md,
+    req: &DeleteRequest<'_>,
+    stamp: OrderStamp,
+) -> Result<DeleteOutcome, NvStxError> {
     // SEAM-05 INV-IO-14: the DELETE never leaves the context's bucket, so never its namespace
     match req.ctx.bucket() {
         Some(b) if b.bucket == req.bucket => {}
@@ -898,6 +915,7 @@ pub async fn delete_current<Md: MetadataAuthority>(
             &version_key,
             &mut stage,
             &mut events,
+            stamp,
         )
         .await
         {
@@ -960,6 +978,47 @@ pub struct ClearRequest<'a> {
     pub commit_id: CommitId,
     /// The generation the stamp's marker names (kernel-minted and fresh: it names no version).
     pub marker_generation: InternalGenerationId,
+    /// The md.cleared_at gate's decision ([`OrderStamp`]); [`OrderStamp::None`] writes nothing at all.
+    pub stamp: OrderStamp,
+}
+
+/// S6.23 (the SEAM-03 owner's md.cleared_at gate): whether a DELETE writes its order stamp. The caller (storage's one
+/// stamp-or-not function) decides it from the gate it cached: every cluster member advertises `md.cleared_at`
+/// (SEAM-02 §3.12 0x0006) at its current lease, so every reader can read a stamped head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderStamp {
+    /// No stamp: a cluster member may run a binary that refuses a stamped head (or no gate was read).
+    None,
+    /// Stamp, provided the transaction still reads the ClusterMembership `0x22` record at `membership_revision`, the
+    /// revision the gate was decided at (condition C1: a membership change since, a join included, writes no stamp).
+    Gated {
+        /// The gate's ClusterMembership record revision.
+        membership_revision: u64,
+    },
+}
+
+/// The order stamp `txn` writes under `stamp`: its start TSO when the gate is open and the transaction reads the
+/// ClusterMembership record at the gate's revision (one plain get, `GuardedTxn::cluster_membership_revision`), else 0
+/// (the unstamped clear).
+///
+/// # Errors
+/// The membership read's.
+async fn stamp_ts<T: GuardedTxn + Send>(txn: &mut T, stamp: OrderStamp) -> Result<u64, NvStxError> {
+    let OrderStamp::Gated {
+        membership_revision,
+    } = stamp
+    else {
+        return Ok(0);
+    };
+    // SEAM-03 INV-MD-39: S6.23 C1, the gate is stale once the membership moved: no stamp an older binary could meet
+    if txn.cluster_membership_revision().await? != Some(membership_revision) {
+        tracing::info!(
+            "S6.23: the cluster membership changed since the md.cleared_at gate was read; this DELETE writes no order \
+             stamp"
+        );
+        return Ok(0);
+    }
+    Ok(txn.start_ts())
 }
 
 /// S6.23 (XO ruling on Q4): the order stamp of a DELETE that found no current version ([`ClearRequest`]). In one
@@ -968,6 +1027,8 @@ pub struct ClearRequest<'a> {
 /// rewritten, each with `cleared_at_tso` this transaction's start TSO (never lowered) and `last_commit_id` the stamp's
 /// commit. A head with a current version is left alone (a PUT landed since the lb resolved the key: this DELETE removed
 /// nothing). Nothing else is read or written, so the S3 answer stays the 204 of a key with no current version.
+/// S6.23 (the md.cleared_at gate): only under [`OrderStamp::Gated`] and while the transaction still reads the gate's
+/// membership revision; otherwise nothing is written (the unstamped clear of a head with no current version).
 ///
 /// Answers whether a stamp was written.
 ///
@@ -984,6 +1045,9 @@ pub async fn stamp_cleared<Md: MetadataAuthority>(
     match req.ctx.bucket() {
         Some(b) if b.bucket == req.bucket => {}
         _ => return Err(refuse(err::ERR_CONCEALED_NOT_FOUND)),
+    }
+    if req.stamp == OrderStamp::None {
+        return Ok(false);
     }
     // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
     let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
@@ -1021,7 +1085,12 @@ pub async fn stamp_cleared<Md: MetadataAuthority>(
                 return Ok(false);
             }
             let head = txn.get_for_update::<ObjectHead>(&head_key).await?;
-            let stamp = txn.start_ts();
+            // S6.23 (the md.cleared_at gate, C1): no stamp (the gate closed, or the membership moved since it was
+            // read) writes nothing, as before field 10
+            let stamp = stamp_ts(&mut txn, req.stamp).await?;
+            if stamp == 0 {
+                return Ok(false);
+            }
             let (next, revision) = match head {
                 Some(h) if !h.record.current.is_empty() => return Ok(false),
                 Some(h) => (

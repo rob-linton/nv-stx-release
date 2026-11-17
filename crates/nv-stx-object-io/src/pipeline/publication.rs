@@ -1880,8 +1880,8 @@ pub(crate) fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>
         // BENCH ARM (A): a current version of unknown age is never replaced; S6.23 (XO ruling on Q4): an emptied head
         // is ordered by its DELETE's stamp when it carries one (a strict `<`, as the head's own time)
         #[cfg(feature = "object-meta")]
-        PutCondition::HeadOlderThan(at) | PutCondition::HeadOrderedBefore(at) => {
-            head.is_none_or(|h| {
+        PutCondition::HeadOlderThan(at) | PutCondition::HeadOrderedBefore { at, .. } => head
+            .is_none_or(|h| {
                 if h.record.current.is_empty() {
                     return h.record.cleared_at_tso == 0
                         || tso_order_ns(h.record.cleared_at_tso) < *at;
@@ -1890,18 +1890,22 @@ pub(crate) fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>
                     .summary
                     .as_ref()
                     .is_some_and(|s| s.last_modified_ns < *at)
-            })
-        }
+            }),
     }
 }
 
-/// S6.23 (XO design B): whether `cond` is [`PutCondition::HeadOrderedBefore`] over an emptied head with no DELETE order
-/// stamp (`cleared_at_tso` 0: an older binary's DELETE), which that publication refuses rather than publish over a
-/// DELETE it cannot order.
+/// S6.23 (XO design B): whether `cond` is [`PutCondition::HeadOrderedBefore`] over a head it cannot order against a
+/// DELETE, which that publication refuses rather than publish over the DELETE: an emptied head with no DELETE order
+/// stamp (`cleared_at_tso` 0: an older binary's DELETE, or one written while the md.cleared_at gate was closed), and
+/// (the SEAM-03 owner's gate ruling (c)) an absent head unless the answer is later than `absent_after` (before then a
+/// member may have deleted the never-published key without writing a stamped head).
 pub(crate) fn g3_unordered(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
     #[cfg(feature = "object-meta")]
-    if matches!(cond, PutCondition::HeadOrderedBefore(_)) {
-        return head.is_some_and(|h| h.record.current.is_empty() && h.record.cleared_at_tso == 0);
+    if let PutCondition::HeadOrderedBefore { at, absent_after } = cond {
+        return match head {
+            None => at <= absent_after,
+            Some(h) => h.record.current.is_empty() && h.record.cleared_at_tso == 0,
+        };
     }
     let _ = (cond, head);
     false

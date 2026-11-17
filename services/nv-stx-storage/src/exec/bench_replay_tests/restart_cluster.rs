@@ -732,12 +732,17 @@ fn withdrawn_records(mem: &Mem) -> Vec<nv_stx_telemetry::audit::proto::AuditEven
 /// S6.23 (XO design B): X's release, after every carrier these tests answer (orders 100..300): its TSO as an order time.
 const RELEASE_NS: i64 = 1_000;
 
-/// S6.23 (XO design B): the fenced first pass of X's return (its FINAL not written yet).
+/// S6.23 (the md.cleared_at gate): every member advertised `md.cleared_at` before every carrier these tests answer
+/// (`Reconcile::absent_after_ns` 0: an absent head publishes any of them).
+const GATE_OPEN_LONG_AGO: i64 = 0;
+
+/// S6.23 (XO design B): the fenced first pass of X's return (its FINAL not written yet), the gate open long ago.
 fn first_pass() -> Reconcile {
     Reconcile {
         release_ns: RELEASE_NS,
         withdraw: true,
         pending_final: true,
+        absent_after_ns: GATE_OPEN_LONG_AGO,
     }
 }
 
@@ -1118,8 +1123,11 @@ fn unstamped_delete(mem: &Mem, ctx: &RequestContext, key: &[u8], seq: u64) {
 /// The blind DELETE of `key` on another node (the lb resolved it absent), through object-io's order stamp at PD TSO
 /// `ts` (the store's start timestamp), as `serve`'s `withdraw_only` writes it.
 fn stamped_delete(mem: &Mem, ctx: &RequestContext, key: &[u8], ts: u64) {
-    use nv_stx_object_io::pipeline::delete::{ClearRequest, stamp_cleared};
+    use nv_stx_object_io::pipeline::delete::{ClearRequest, OrderStamp, stamp_cleared};
     mem.start_ts.store(ts, std::sync::atomic::Ordering::SeqCst);
+    // the md.cleared_at gate open at membership revision 1, which the stamping transaction re-reads (C1)
+    mem.membership_revision
+        .store(1, std::sync::atomic::Ordering::SeqCst);
     let key = ObjectKey::from_wire_bytes(key).unwrap();
     let wrote = block_on(stamp_cleared(
         mem,
@@ -1129,6 +1137,9 @@ fn stamped_delete(mem: &Mem, ctx: &RequestContext, key: &[u8], ts: u64) {
             key: &key,
             commit_id: tid(0x78),
             marker_generation: tid(0x79),
+            stamp: OrderStamp::Gated {
+                membership_revision: 1,
+            },
         },
     ))
     .unwrap();

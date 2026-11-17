@@ -50,8 +50,8 @@ use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{CommitOutcome, MetadataScope, ScopePurpose};
 use nv_stx_object_io::pipeline::delete::{
-    DeleteOutcome, DeleteRequest, WithdrawActor, WithdrawRequest, WithdrawalIds, delete_current,
-    withdraw_given_up_only, withdraw_reconciled, written_marker,
+    DeleteOutcome, DeleteRequest, OrderStamp, WithdrawActor, WithdrawRequest, WithdrawalIds,
+    delete_current_ordered, withdraw_given_up_only, withdraw_reconciled, written_marker,
 };
 use nv_stx_object_io::pipeline::drive_io::{DriveId, DynDriveIo};
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
@@ -754,6 +754,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// S6.23 restart replay: the buckets of answered PUTs the start's replay left unpublished for a later start, emptied
     /// at each attempt; a cluster node's window rows keep them listed ([`super::bench_replay::LeftUnpublished`]).
     left_unpublished: Arc<super::bench_replay::LeftUnpublished>,
+    /// S6.23 (the SEAM-03 owner's md.cleared_at gate): the cached gate of this process's DELETE order stamps
+    /// ([`ExecHost::order_stamp`]).
+    stamp_gate: Arc<super::cleared_at_gate::StampGate>,
     /// Option (A), review M1 raised to HIGH by the XO: set once the start's crash replay finished; the META host refuses
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
     /// `object_meta_one_sync` says now.
@@ -1065,6 +1068,7 @@ impl<S: ExecSource> ExecHost<S> {
             bench: None,
             given_up: Arc::default(),
             left_unpublished: Arc::default(),
+            stamp_gate: Arc::default(),
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             metering: nv_stx_kernel::resources::metering::Metering::Disabled,
             pre_publish: None,
@@ -1647,14 +1651,61 @@ impl<S: ExecSource> ExecHost<S> {
         let (last, done) = self
             .rt
             .block_on(self.meta.authority().last_release_of(node))?;
-        Ok(match last {
-            None => super::bench_replay::Reconcile::default(),
-            Some(r) => super::bench_replay::Reconcile {
-                release_ns: super::route_put::tso_ns(r.release_tso),
-                withdraw: !done,
-                pending_final: !done,
-            },
+        let Some(r) = last else {
+            return Ok(super::bench_replay::Reconcile::default());
+        };
+        // S6.23 (the SEAM-03 owner's md.cleared_at gate, ruling (c)): an absent head lets a release-era carrier publish
+        // only above all_capable_since + the gate's cache bound; read here, BEFORE this start's rejoin, so this node is
+        // judged at its last generation, and the second pass reuses it (its first-pass classification stands). A failed
+        // read is a closed gate (every such carrier held, never published over a DELETE it cannot order)
+        // the SEAM-03 owner's ruling: for this node's OWN carriers its own row's capable_since is left out (its row must
+        // still be current and list the capability): its own DELETE of a key whose one-sync ack is unsettled waits for
+        // that ack (`bench_ack::fence_key_writer`, INV-IO-45), and it admits no write before its second pass ends
+        let absent_after_ns = match self.rt.block_on(self.meta.authority().md_capability_gate(
+            nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP,
+            Some(node),
+        )) {
+            Ok(gate) => super::bench_replay::absent_after_ns(&gate, self.member_lease.2),
+            Err(e) => {
+                tracing::warn!(
+                    code = %e.code(),
+                    "S6.23: the md.cleared_at gate could not be read at the start; a released node's answered PUTs on \
+                     absent heads are held"
+                );
+                i64::MAX
+            }
+        };
+        Ok(super::bench_replay::Reconcile {
+            release_ns: super::route_put::tso_ns(r.release_tso),
+            withdraw: !done,
+            pending_final: !done,
+            absent_after_ns,
         })
+    }
+
+    /// S6.23 (the SEAM-03 owner's md.cleared_at gate): THE stamp-or-not decision of this process's DELETEs
+    /// ([`super::cleared_at_gate::StampGate::order_stamp`]): the cached gate, keyed by this process's lease generation and
+    /// the ClusterMembership revision its lease thread read last, re-read at most every renewal interval (CP-019
+    /// `md_capability_gate`, `md.cleared_at`). To stamp unconditionally, this would answer `OrderStamp::Gated` of the
+    /// current revision; never without the gate (old readers).
+    fn order_stamp(&self) -> OrderStamp {
+        use super::cleared_at_gate::GateKey;
+        let lease = self.bench.as_ref().and_then(|b| b.lease());
+        let key = GateKey {
+            lease_generation: lease.as_ref().map_or(0, |l| l.generation()),
+            membership_revision: lease.as_ref().map_or(0, |l| l.membership_revision()),
+        };
+        let renew = lease.as_ref().map_or_else(
+            || std::time::Duration::from_millis(u64::from(self.member_lease.2)),
+            |l| l.renew_interval(),
+        );
+        self.stamp_gate
+            .order_stamp(key, std::time::Instant::now(), renew, || {
+                self.rt.block_on(self.meta.authority().md_capability_gate(
+                    nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP,
+                    None,
+                ))
+            })
     }
 
     /// The start replay of every pool (`bench_replay`), each against its own allocations' floors (S6.27, the SEAM-04
@@ -1739,6 +1790,8 @@ impl<S: ExecSource> ExecHost<S> {
                 None => std::thread::sleep(std::time::Duration::from_millis(50)),
             }
         }
+        // the first pass's gate (`absent_after_ns`, read before the rejoin) is kept: each held record is decided here as
+        // its first pass classified it for the FINAL
         let pass = super::bench_replay::Reconcile {
             withdraw: true,
             pending_final: false,
@@ -2525,6 +2578,20 @@ pub(super) async fn delete_steps<M: nv_stx_metadata::authority::MetadataAuthorit
     Option<nv_stx_metadata::records::publication::ManifestRootRef>,
     Result<DeleteOutcome, NvStxError>,
 ) {
+    delete_steps_ordered(meta, req, fp, OrderStamp::None).await
+}
+
+/// S6.23 (the md.cleared_at gate): [`delete_steps`] whose DELETE writes its order stamp under `stamp`
+/// (`ExecHost::order_stamp`, the one stamp-or-not decision; object-io `delete_current_ordered`).
+pub(super) async fn delete_steps_ordered<M: nv_stx_metadata::authority::MetadataAuthority>(
+    meta: &M,
+    req: &DeleteRequest<'_>,
+    fp: Option<W6>,
+    stamp: OrderStamp,
+) -> (
+    Option<nv_stx_metadata::records::publication::ManifestRootRef>,
+    Result<DeleteOutcome, NvStxError>,
+) {
     let root_before = match MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo) {
         Ok(scope) => {
             let t = super::spans::Timer::start();
@@ -2540,10 +2607,10 @@ pub(super) async fn delete_steps<M: nv_stx_metadata::authority::MetadataAuthorit
     let t = super::spans::Timer::start();
     let deleted = match fp {
         Some(p @ W6::BeforeCommit) => Err(failpoint::ambiguous(p, req.commit_id)),
-        Some(p @ W6::AfterCommitBeforeReply) => delete_current(meta, req)
+        Some(p @ W6::AfterCommitBeforeReply) => delete_current_ordered(meta, req, stamp)
             .await
             .and_then(|_| Err(failpoint::ambiguous(p, req.commit_id))),
-        None => delete_current(meta, req).await,
+        None => delete_current_ordered(meta, req, stamp).await,
     };
     t.end("cp019.delete", deleted.is_ok());
     (root_before, deleted)
@@ -5692,7 +5759,9 @@ impl<S: ExecSource> SessionExec<S> {
                 .contains(nv_stx_auth::capability::CapOps::RETENTION_BYPASS),
         };
         let cap = *a.capability.header().capability_id.as_bytes();
-        let done = delete_commit(
+        // S6.23 (the md.cleared_at gate): the one stamp-or-not decision, under the key writer fence taken above
+        let stamp = self.host.order_stamp();
+        let done = delete_commit_ordered(
             self.host.meta.authority(),
             &self.host.rt,
             self.host.failpoints.at(&a.ctx, bucket, &key),
@@ -5700,6 +5769,7 @@ impl<S: ExecSource> SessionExec<S> {
             &self.host.sealer,
             cap,
             &req,
+            stamp,
         );
         match done {
             Ok((deleted, _root, marker)) => {
@@ -5772,8 +5842,8 @@ impl<S: ExecSource> SessionExec<S> {
     }
 
     /// S6.23 (XO ruling on Q4; the SEAM-03 owner's ObjectHead field 10 and Q-B): the order stamp of a DELETE of `key`
-    /// that found no current version (object-io `stamp_cleared`: on an unversioned bucket only, unconditionally; a
-    /// versioned bucket answers no one-sync PUT), so an answered one-sync PUT a released node publishes late is ordered
+    /// that found no current version (object-io `stamp_cleared`: on an unversioned bucket only, while the md.cleared_at
+    /// gate is open, [`ExecHost::order_stamp`]; a versioned bucket answers no one-sync PUT), so an answered one-sync PUT a released node publishes late is ordered
     /// against this DELETE instead of resurrecting the key. Under the key writer fence the caller holds. Answers whether
     /// a stamp was written.
     ///
@@ -5800,6 +5870,8 @@ impl<S: ExecSource> SessionExec<S> {
                 key,
                 commit_id,
                 marker_generation,
+                // S6.23 (the md.cleared_at gate): the one stamp-or-not decision
+                stamp: self.host.order_stamp(),
             },
         ))
     }
@@ -6582,19 +6654,38 @@ pub(crate) fn delete_commit<Md: nv_stx_metadata::authority::MetadataAuthority>(
     sealer: &AuditSealer,
     cap: [u8; 16],
     req: &DeleteRequest<'_>,
-) -> Result<
-    (
-        InternalGenerationId,
-        Option<nv_stx_metadata::records::publication::ManifestRootRef>,
-        Option<nv_stx_object_io::pipeline::delete::WrittenMarker>,
-    ),
-    NvStxError,
-> {
+) -> Result<DeleteCommitted, NvStxError> {
+    delete_commit_ordered(meta, rt, fp, reclaim, sealer, cap, req, OrderStamp::None)
+}
+
+/// What [`delete_commit`] answers: the removed generation, the version's root and the delete marker written.
+pub(crate) type DeleteCommitted = (
+    InternalGenerationId,
+    Option<nv_stx_metadata::records::publication::ManifestRootRef>,
+    Option<nv_stx_object_io::pipeline::delete::WrittenMarker>,
+);
+
+/// S6.23 (the md.cleared_at gate): [`delete_commit`] whose DELETE writes its order stamp under `stamp`
+/// ([`delete_steps_ordered`]).
+///
+/// # Errors
+/// As [`delete_commit`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn delete_commit_ordered<Md: nv_stx_metadata::authority::MetadataAuthority>(
+    meta: &Md,
+    rt: &Handle,
+    fp: Option<W6>,
+    reclaim: &Reclaimer,
+    sealer: &AuditSealer,
+    cap: [u8; 16],
+    req: &DeleteRequest<'_>,
+    stamp: OrderStamp,
+) -> Result<DeleteCommitted, NvStxError> {
     let (ctx, bucket, key, generation, commit_id) =
         (req.ctx, req.bucket, req.key, req.generation, req.commit_id);
     let done = rt.block_on(async {
         // the version's root read, then the DELETE's transaction, each its own span class (`delete_steps`)
-        let (root_before, deleted) = delete_steps(meta, req, fp).await;
+        let (root_before, deleted) = delete_steps_ordered(meta, req, fp, stamp).await;
         match deleted {
             // SEAM-05 INV-IO-21: D9 S1.13, an undetermined DELETE is settled by its CommitId, never replayed
             Err(e) if e.effect() == Effect::Unknown => {

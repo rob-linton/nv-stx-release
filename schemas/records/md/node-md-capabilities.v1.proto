@@ -22,4 +22,10 @@ message NodeMdCapabilities {
   repeated uint32 caps = 4;          // SEAM-02 §3.12 compact codes the binary supports: each 1..=0xFFFF, strictly
                                      // ascending, at most 64
   uint64 written_tso = 5;            // the PD TSO (start_ts) of the writing transaction, non-zero
+  uint64 capable_since = 6;          // the PD TSO since which the node has run a binary listing md.cleared_at without
+                                     // a break: an acquire or rejoin keeps the stored row's value when that row was
+                                     // current for the pre-acquire lease (same node, instance, generation) and listed
+                                     // md.cleared_at, and writes its own written_tso otherwise; non-zero,
+                                     // <= written_tso. The md.cleared_at gate's all_capable_since is the max over the
+                                     // counted rows (a released node's own row left out for its own carriers)
 }

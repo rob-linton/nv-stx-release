@@ -2809,13 +2809,20 @@ fn settle_with(
     // last writer wins (small-put-parity-replay.md §3): evaluated as G3 on the head the publication locks, so an older
     // answer published late (after a newer PUT of the key committed) never replaces the newer version. S6.23 (XO design
     // B): a released node's held write (the replay sets `HeadOrderedBefore` on a release-era job) is also never
-    // published over an emptied head it cannot order (no DELETE stamp)
-    let ordered = matches!(job.put.conditional, PutCondition::HeadOrderedBefore(_));
+    // published over an emptied head it cannot order (no DELETE stamp), nor over an absent head the md.cleared_at gate
+    // does not vouch for (its `absent_after`, kept as the replay set it)
+    let absent_after = match job.put.conditional {
+        PutCondition::HeadOrderedBefore { absent_after, .. } => Some(absent_after),
+        _ => None,
+    };
+    let ordered = absent_after.is_some();
     let guarded = PutRequest {
-        conditional: if ordered {
-            PutCondition::HeadOrderedBefore(job.committed_at_ns)
-        } else {
-            PutCondition::HeadOlderThan(job.committed_at_ns)
+        conditional: match absent_after {
+            Some(absent_after) => PutCondition::HeadOrderedBefore {
+                at: job.committed_at_ns,
+                absent_after,
+            },
+            None => PutCondition::HeadOlderThan(job.committed_at_ns),
         },
         ..job.put.clone()
     };

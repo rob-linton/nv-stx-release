@@ -616,7 +616,7 @@ pub(crate) struct Replayed {
 
 /// S6.23 (XO design B, reconcile on return): what this start knows of its node's last release, read once per start
 /// attempt from the infrastructure stream (CP-019 `last_release_of`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Reconcile {
     /// The release transaction's TSO as an order time in ns (`route_put::tso_ns`); 0: never released. A carrier whose
     /// `committed_at_ns` is below it is release-era (answered before the release): published only under
@@ -629,6 +629,23 @@ pub(crate) struct Reconcile {
     /// The release's FINAL is not written yet: this start's counts go into it, so a withdrawn superseded carrier stays
     /// off the floor (a crash before the FINAL reads it again and counts it again).
     pub(crate) pending_final: bool,
+    /// S6.23 (the SEAM-03 owner's md.cleared_at gate, ruling (c)): the order time above which an ABSENT head lets a
+    /// release-era carrier publish (`PutCondition::HeadOrderedBefore`'s `absent_after`): `all_capable_since` plus the
+    /// gate's cache bound ([`absent_after_ns`]); `i64::MAX` while the gate is closed or unread (every such carrier on an
+    /// absent head is held, counted `held_unresolved`).
+    pub(crate) absent_after_ns: i64,
+}
+
+impl Default for Reconcile {
+    /// Never released; the gate unread (closed).
+    fn default() -> Self {
+        Self {
+            release_ns: 0,
+            withdraw: false,
+            pending_final: false,
+            absent_after_ns: i64::MAX,
+        }
+    }
 }
 
 impl Reconcile {
@@ -636,6 +653,22 @@ impl Reconcile {
     pub(crate) fn release_era(&self, committed_at_ns: i64) -> bool {
         self.release_ns > 0 && committed_at_ns < self.release_ns
     }
+}
+
+/// S6.23 (the SEAM-03 owner's md.cleared_at gate, ruling (c)): the order time above which an absent head is trusted
+/// as "no DELETE ran": `all_capable_since` (the gate's latest `written_tso`, as an order time,
+/// `nv_stx_object_io::pipeline::publication::tso_order_ns`) plus `renew_ms` in the same terms (ms × 10⁶: how stale a
+/// member's cached gate may be, so from then on every member stamps an absent-key DELETE). A closed gate is `i64::MAX`
+/// (nothing is trusted). Saturating.
+pub(crate) fn absent_after_ns(
+    gate: &nv_stx_metadata::records::node_md_capabilities::CapabilityGate,
+    renew_ms: u32,
+) -> i64 {
+    if !gate.all_capable {
+        return i64::MAX;
+    }
+    nv_stx_object_io::pipeline::publication::tso_order_ns(gate.since_tso)
+        .saturating_add(i64::from(renew_ms).saturating_mul(1_000_000))
 }
 
 /// S6.27: the segments a start replay holds for carriers it did not publish: each carrier's own segment and the segment
@@ -1707,7 +1740,10 @@ fn replay_one(
                     len: m.logical_length,
                     // S6.23 (XO design B, M1): a release-era carrier asks the strict guard (`settle_with` keeps it)
                     conditional: if release_era {
-                        PutCondition::HeadOrderedBefore(m.committed_at_ns)
+                        PutCondition::HeadOrderedBefore {
+                            at: m.committed_at_ns,
+                            absent_after: reconcile.absent_after_ns,
+                        }
                     } else {
                         PutCondition::None
                     },
