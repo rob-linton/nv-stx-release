@@ -969,8 +969,10 @@ pub(crate) fn ownership_table(body: &[u8]) -> Option<String> {
 }
 
 /// The `node topology show` table (SEAM-11 §3.6 view v1): key/value rows NODE, INSTANCE-LABEL, PROFILE, SITE, RACK,
-/// SERVER, POWER-DOMAIN (`-` for a null tag), TAG-STATUS (the state, then `: ` and the unset fields when it lists any)
-/// and SOURCE; `None` when the body is not the view, and the raw body is printed instead.
+/// SERVER, POWER-DOMAIN (`-` for a null tag), TAG-STATUS (the state, then `: ` and the unset fields when it lists any),
+/// SOURCE, RACK-POOL (`<site>/<rack>`, `-` for a null key) and RACK-POOL-STATE (the state word); both rack-pool rows
+/// are `-` for an older agent's body without `rack_pool`. `None` when the body is not the view, and the raw body is
+/// printed instead.
 pub(crate) fn topology_table(body: &[u8]) -> Option<String> {
     let v: NodeTopologyView = serde_json::from_slice(body).ok()?;
     let tag = |t: &Option<String>| t.clone().unwrap_or_else(|| "-".to_owned());
@@ -988,6 +990,19 @@ pub(crate) fn topology_table(body: &[u8]) -> Option<String> {
         ("POWER-DOMAIN", tag(&v.tags.power_domain)),
         ("TAG-STATUS", status),
         ("SOURCE", v.tag_source.clone()),
+        (
+            "RACK-POOL",
+            v.rack_pool
+                .as_ref()
+                .and_then(|p| p.key.as_ref())
+                .map_or_else(|| "-".to_owned(), |k| format!("{}/{}", k.site, k.rack)),
+        ),
+        (
+            "RACK-POOL-STATE",
+            v.rack_pool
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), |p| p.state.clone()),
+        ),
     ];
     let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
     let mut s = String::new();

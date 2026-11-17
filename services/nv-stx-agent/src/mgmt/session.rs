@@ -1681,7 +1681,8 @@ fn node_topology(
 }
 
 /// The view v1 of node.toml's label and tags: the tag status and source are the mgmt-api's
-/// (`nv_stx_mgmt_api::topology`), so every wire word lives there.
+/// (`nv_stx_mgmt_api::topology`), so every wire word lives there; the rack pool is
+/// `nv_stx_topology::node_rack_pool` of the same site and rack tags.
 fn topology_view(
     node_id: String,
     source: &super::local::NodeTopologySource,
@@ -1698,7 +1699,25 @@ fn topology_view(
             server: t.server.clone(),
             power_domain: t.power_domain.clone(),
         },
+        rack_pool_view(&nv_stx_topology::node_rack_pool(
+            t.site.as_deref(),
+            t.rack.as_deref(),
+        )),
     )
+}
+
+/// The `rack_pool` member of the topology view: a development-only pool with its key, else excluded. `ha_claim` is
+/// null, which is `HaClaim::None`, the only claim `node_rack_pool` builds.
+fn rack_pool_view(pool: &nv_stx_topology::NodeRackPool) -> nv_stx_mgmt_api::topology::RackPoolView {
+    use nv_stx_mgmt_api::topology::RackPoolView;
+    use nv_stx_topology::RackPoolState;
+    match (pool.state, &pool.key) {
+        (RackPoolState::DevelopmentOnly, Some(k)) => {
+            RackPoolView::development_only(k.site.clone(), k.rack.clone())
+        }
+        // SEAM-11 INV-TOP-04: anything else, including a state this build does not know, is shown as excluded
+        _ => RackPoolView::excluded(),
+    }
 }
 
 /// `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-17 §3.12, §3.20; SEAM-26 §3.26 view v1): the node's

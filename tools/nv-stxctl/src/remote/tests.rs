@@ -3576,9 +3576,10 @@ fn the_ownership_verb_parses_and_renders_its_table() {
     assert_eq!(ownership_table(br#"{"x":1}"#), None);
 }
 
-/// A topology view v1 body with all four tags: unvalidated.
-const TOPO_FULL: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","instance_label":"bf3-lab-01","deployment_profile":"bluefield","tags":{"site":"syd1","rack":"r07","server":"fsp01","power_domain":"pdu-a"},"tag_status":{"state":"unvalidated"},"tag_source":"node_config"}"#;
-/// A topology view v1 body with rack, server and power_domain unset: missing rack and server.
+/// A topology view v1 body with all four tags: unvalidated, rack pool development_only under syd1/r07.
+const TOPO_FULL: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","instance_label":"bf3-lab-01","deployment_profile":"bluefield","tags":{"site":"syd1","rack":"r07","server":"fsp01","power_domain":"pdu-a"},"tag_status":{"state":"unvalidated"},"tag_source":"node_config","rack_pool":{"key":{"site":"syd1","rack":"r07"},"state":"development_only","ha_claim":null}}"#;
+/// A topology view v1 body with rack, server and power_domain unset: missing rack and server. An older agent's body,
+/// without `rack_pool`.
 const TOPO_MISSING: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","instance_label":"bf3-lab-01","deployment_profile":"generic-host","tags":{"site":"syd1","rack":null,"server":null,"power_domain":null},"tag_status":{"state":"missing","fields":["rack","server"]},"tag_source":"node_config"}"#;
 
 /// The key/value rows of a topology table, split at the first run of blanks.
@@ -3644,6 +3645,8 @@ fn the_topology_verb_parses_and_renders_its_table() {
             row("POWER-DOMAIN", "pdu-a"),
             row("TAG-STATUS", "unvalidated"),
             row("SOURCE", "node_config"),
+            row("RACK-POOL", "syd1/r07"),
+            row("RACK-POOL-STATE", "development_only"),
         ]
     );
     // the values line up in one column
@@ -3667,8 +3670,30 @@ fn the_topology_verb_parses_and_renders_its_table() {
             row("POWER-DOMAIN", "-"),
             row("TAG-STATUS", "missing: rack, server"),
             row("SOURCE", "node_config"),
+            row("RACK-POOL", "-"),
+            row("RACK-POOL-STATE", "-"),
         ]
     );
+    // the same body from a current agent: an excluded pool, null key
+    let excluded = TOPO_MISSING.replacen(
+        r#""tag_source":"node_config"}"#,
+        r#""tag_source":"node_config","rack_pool":{"key":null,"state":"excluded","ha_claim":null}}"#,
+        1,
+    );
+    assert_ne!(excluded, TOPO_MISSING);
+    let rows = topo_rows(&topology_table(excluded.as_bytes()).unwrap());
+    assert_eq!(
+        rows[9..],
+        [row("RACK-POOL", "-"), row("RACK-POOL-STATE", "excluded")]
+    );
+    // mixed-case tags print exactly as the agent sent them
+    let mixed = TOPO_FULL.replacen(
+        r#""key":{"site":"syd1","rack":"r07"}"#,
+        r#""key":{"site":"Site-A","rack":"Rack-01"}"#,
+        1,
+    );
+    let rows = topo_rows(&topology_table(mixed.as_bytes()).unwrap());
+    assert_eq!(rows[9], row("RACK-POOL", "Site-A/Rack-01"));
     // a body that is not the view is not a table (the raw body prints)
     assert_eq!(topology_table(br#"{"x":1}"#), None);
     assert_eq!(topology_table(b"not json"), None);
