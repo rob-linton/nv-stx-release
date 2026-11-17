@@ -347,6 +347,7 @@ fn observe(
             source_handle: Vec::new(),
             // S3.4 (#2109): not a job delivery
             job_handle: Vec::new(),
+            output_grant: Vec::new(),
         };
         let hook = HookId::from_name("object.committed").unwrap();
         let answer = w.notify(hook, input, Duration::from_secs(2));

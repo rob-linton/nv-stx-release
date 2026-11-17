@@ -90,6 +90,7 @@ fn committed(bucket: &str, key: &str, size: u64) -> bp::CommittedInput {
         user_metadata: BTreeMap::new(),
         source_handle: Vec::new(),
         job_handle: Vec::new(),
+        output_grant: Vec::new(),
     }
 }
 fn frame(t: FrameType, stream: u64, body: &[u8]) -> Vec<u8> {
