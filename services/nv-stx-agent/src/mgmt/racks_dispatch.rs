@@ -44,21 +44,41 @@ pub(crate) const OPERATION: &str = "namespaces.observability.racks.read";
 /// [`super::racks_stream`]).
 pub(crate) const STREAM_OPERATION: &str = "namespaces.observability.racks.stream";
 
-/// The agent's side of the racks routes: CP-020's management session and storage's SCC, and the open streams.
+/// S4.21 tasks 3-4: `POST /v1/namespaces/{namespace_id}/observability/racks/sessions` (CP-020's
+/// `fast::SESSIONS_OPERATION`). Authorized exactly as the snapshot (the row takes the snapshot's action); then the
+/// body is checked, the agent's per-start issuer key goes to CP-020 in the dispatch, and the agent signs a ticket for
+/// the endpoint CP-020 answers with ([`super::racks_ticket`]).
+pub(crate) const SESSIONS_OPERATION: &str = "namespaces.observability.racks.sessions.create";
+
+/// The sessions row's body bound (the registry's `max_bytes`).
+const SESSIONS_BODY_MAX: usize = 1_024;
+
+/// The agent's side of the racks routes: CP-020's management session and storage's SCC, the open streams and the
+/// ticket issuer key.
 pub(crate) struct RacksDispatch {
     handler: Arc<dyn RouteHandler>,
     storage: Arc<dyn StorageScc>,
     pub(crate) streams: super::racks_stream::RacksStreams,
+    /// The per-start ticket issuer key (XO ruling 1), in memory only; `None` if the CSPRNG failed at start.
+    ticket_key: Option<super::racks_ticket::TicketKey>,
 }
 
 impl RacksDispatch {
+    /// Draws this agent start's ticket issuer key.
     pub(crate) fn new(handler: Arc<dyn RouteHandler>, storage: Arc<dyn StorageScc>) -> Self {
+        let ticket_key = super::racks_ticket::TicketKey::generate();
+        if ticket_key.is_none() {
+            tracing::error!(
+                "racks route: the ticket issuer key could not be drawn; fast sessions answer 503"
+            );
+        }
         Self {
             handler,
             storage,
             streams: super::racks_stream::RacksStreams::new(
                 super::racks_stream::RacksTiming::PRODUCTION,
             ),
+            ticket_key,
         }
     }
 
@@ -83,14 +103,39 @@ impl RacksDispatch {
         request: &RequestId,
     ) -> Result<Routed, Refused> {
         // SEAM-17 INV-MGT-34: the stream is answered by `racks_stream::open`, never as a one-shot read
-        if input.row.operation.0 != OPERATION {
+        let op = input.row.operation.0;
+        if op != OPERATION && op != SESSIONS_OPERATION {
             return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
         }
-        let outer = self.authorize(session, reresolve, input, request)?;
-        self.send(&outer, input.row.path_template)
+        let (mut outer, tenant, namespace) =
+            self.authorize_scope(session, reresolve, input, request)?;
+        if op != SESSIONS_OPERATION {
+            return self.send(&outer, input.row.path_template);
+        }
+        // S4.21: the sessions row's body, checked only after the ALLOW; the snapshot reads none
+        let req = parse_sessions_body(input.body)?;
+        let Some(key) = &self.ticket_key else {
+            return Err(Refused::Code(ext::EXT_PROVIDER_UNAVAILABLE));
+        };
+        outer.body = serde_json::json!({"issuer_key": super::racks_ticket::hex(&key.public())})
+            .to_string()
+            .into_bytes();
+        match self.send(&outer, input.row.path_template)? {
+            Routed::Ok(_, body, _) => {
+                let grant = Ticketing {
+                    principal: session.principal_id,
+                    tenant,
+                    namespace,
+                };
+                grant
+                    .issue(key, &req, &body)
+                    .map(|b| Routed::Ok(200, b, None))
+            }
+            other => Ok(other),
+        }
     }
 
-    /// The authorization half of [`Self::run`] for either racks row: the evaluate on [home tenant, path namespace],
+    /// The authorization half of [`Self::run`] for every racks row: the evaluate on [home tenant, path namespace],
     /// and on its explicit ALLOW the `DispatchRequest` to send (no body). Blocking.
     ///
     /// # Errors
@@ -102,6 +147,19 @@ impl RacksDispatch {
         input: &RouteInput<'_>,
         request: &RequestId,
     ) -> Result<DispatchRequest, Refused> {
+        self.authorize_scope(session, reresolve, input, request)
+            .map(|(outer, _, _)| outer)
+    }
+
+    /// [`Self::authorize`], also returning the authorized [tenant, namespace] (the sessions row signs its ticket for
+    /// them).
+    fn authorize_scope(
+        &self,
+        session: &VerifiedClusterSession,
+        reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
+        input: &RouteInput<'_>,
+        request: &RequestId,
+    ) -> Result<(DispatchRequest, nv_stx_types::id::TenantId, NamespaceId), Refused> {
         let row = input.row;
         // S1.18 rerun 7 triage: every refusal before the evaluate is named (the agent's sink is fixed at INFO, so a
         // debug line never shows); no token, principal ID or object key, only the reason and the route template
@@ -114,9 +172,12 @@ impl RacksDispatch {
             );
             Refused::Code(code)
         };
-        // SEAM-17 INV-MGT-34: the snapshot and the stream are the racks rows served; another is planned (501), never a
-        // no-op
-        if row.operation.0 != OPERATION && row.operation.0 != STREAM_OPERATION {
+        // SEAM-17 INV-MGT-34: the snapshot, the stream and the fast-session ticket are the racks rows served; another
+        // is planned (501), never a no-op
+        if row.operation.0 != OPERATION
+            && row.operation.0 != STREAM_OPERATION
+            && row.operation.0 != SESSIONS_OPERATION
+        {
             return Err(early("operation_not_served", err::ERR_FEATURE_PLANNED));
         }
         let Audience::ClusterMgmt(cluster) = session.audience else {
@@ -200,7 +261,7 @@ impl RacksDispatch {
             },
             authority,
         };
-        Ok(DispatchRequest {
+        let outer = DispatchRequest {
             request_id: request.as_bytes().to_vec(),
             operation: row.operation.0.to_owned(),
             target_chain: vec![
@@ -226,7 +287,8 @@ impl RacksDispatch {
             // field 13 (S4.18 B4 step 7) states a development epoch for CP-005's dev-only destinations; CP-020 reads none
             development_epoch: 0,
             kms_admin: None,
-        })
+        };
+        Ok((outer, tenant, namespace))
     }
 
     /// Sends one authorized `outer` to CP-020's management session and maps its answer. Blocking.
@@ -292,6 +354,140 @@ impl RacksDispatch {
     }
 }
 
+/// The sessions row's checked body (`RacksSessionCreate`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SessionsRequest {
+    /// The publisher the client asks for, 32 lowercase hex, if it named one.
+    pub(crate) publisher_id: Option<String>,
+}
+
+/// `{"client_kind": "native", "publisher_id"?: <32 hex>, "shards"?: []}` and nothing else, within the row's bound.
+///
+/// # Errors
+/// `ERR_LIMIT_EXCEEDED` over the bound; `MGT_FIELD_INVALID` for a body that is not that object (an unknown member, a
+/// wrong type, an unknown `client_kind`, a malformed `publisher_id`, more than 16 shards); `ERR_FEATURE_PLANNED` for
+/// `client_kind` `browser` (XO ruling 3: until an origin allowlist exists) and for a non-empty `shards` (no
+/// assignment authority yet).
+pub(crate) fn parse_sessions_body(body: &[u8]) -> Result<SessionsRequest, Refused> {
+    use nv_stx_errors::mgt;
+    use serde_json::Value;
+    let invalid = || Refused::Code(mgt::MGT_FIELD_INVALID);
+    if body.len() > SESSIONS_BODY_MAX {
+        return Err(Refused::Code(err::ERR_LIMIT_EXCEEDED));
+    }
+    let v: Value = serde_json::from_slice(body).map_err(|_| invalid())?;
+    let o = v.as_object().ok_or_else(invalid)?;
+    if o.keys()
+        .any(|k| !["client_kind", "publisher_id", "shards"].contains(&k.as_str()))
+    {
+        return Err(invalid());
+    }
+    match o.get("client_kind").and_then(Value::as_str) {
+        Some("native") => {}
+        Some("browser") => return Err(Refused::Code(err::ERR_FEATURE_PLANNED)),
+        _ => return Err(invalid()),
+    }
+    match o.get("shards") {
+        None => {}
+        Some(Value::Array(a)) if a.len() > 16 || a.iter().any(|s| !s.is_string()) => {
+            return Err(invalid());
+        }
+        Some(Value::Array(a)) if a.is_empty() => {}
+        Some(Value::Array(_)) => return Err(Refused::Code(err::ERR_FEATURE_PLANNED)),
+        Some(_) => return Err(invalid()),
+    }
+    let publisher_id = match o.get("publisher_id") {
+        None => None,
+        Some(Value::String(p))
+            if p.len() == 32 && p.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            Some(p.clone())
+        }
+        Some(_) => return Err(invalid()),
+    };
+    Ok(SessionsRequest { publisher_id })
+}
+
+/// The authorized scope a ticket is issued for.
+struct Ticketing {
+    principal: nv_stx_types::id::PrincipalId,
+    tenant: nv_stx_types::id::TenantId,
+    namespace: NamespaceId,
+}
+
+impl Ticketing {
+    /// The ticket answer from CP-020's endpoint description `cp020` (its `fast::FastHub::describe`), signed by `key`.
+    fn issue(
+        &self,
+        key: &super::racks_ticket::TicketKey,
+        req: &SessionsRequest,
+        cp020: &[u8],
+    ) -> Result<Vec<u8>, Refused> {
+        use serde_json::Value;
+        // an answer the agent cannot read is the provider failing, never a ticket for a guessed endpoint
+        let unavailable = || {
+            tracing::warn!("racks sessions: CP-020's endpoint answer does not parse");
+            Refused::Code(ext::EXT_PROVIDER_UNAVAILABLE)
+        };
+        let d: Value = serde_json::from_slice(cp020).map_err(|_| unavailable())?;
+        let text = |k: &str| d.get(k).and_then(Value::as_str).ok_or_else(unavailable);
+        let hex_of = |k: &str, n: usize| {
+            let s = text(k)?;
+            (s.len() == n && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
+                .then_some(s)
+                .ok_or_else(unavailable)
+        };
+        let (publisher_id, boot, digest) = (
+            hex_of("publisher_id", 32)?,
+            hex_of("publisher_boot", 16)?,
+            hex_of("endpoint_digest", 64)?,
+        );
+        let url = text("url")?;
+        let now: u64 = text("now_ns")?.parse().map_err(|_| unavailable())?;
+        let fast_source = match text("fast_source")? {
+            s @ ("live" | "none") => s,
+            _ => return Err(unavailable()),
+        };
+        // the client named another publisher than this card's: that field is wrong, nothing is issued
+        if req
+            .publisher_id
+            .as_deref()
+            .is_some_and(|p| p != publisher_id)
+        {
+            return Err(Refused::Code(nv_stx_errors::mgt::MGT_FIELD_INVALID));
+        }
+        let mut ticket_id = [0u8; 16];
+        aws_lc_rs::rand::fill(&mut ticket_id).map_err(|_| Refused::Code(err::ERR_INTERNAL))?;
+        let grant = super::racks_ticket::Grant {
+            ticket_id,
+            principal: self.principal,
+            tenant: self.tenant,
+            namespace: self.namespace,
+            publisher_id,
+            publisher_boot: boot,
+            endpoint_digest: digest,
+            not_before: now,
+        };
+        let ticket = key.sign(&grant.payload(key));
+        tracing::info!(
+            namespace = %self.namespace.to_text(),
+            key_id = %super::racks_ticket::hex(&key.id()),
+            "racks sessions: fast-session ticket issued"
+        );
+        serde_json::to_vec(&serde_json::json!({
+            "ticket": ticket,
+            "expires": grant.expires().to_string(),
+            "not_before": now.to_string(),
+            "lifetime_s": super::racks_ticket::LIFETIME_NS / 1_000_000_000,
+            "url": url,
+            "endpoint_digest": digest,
+            "publisher_id": publisher_id,
+            "fast_source": fast_source,
+        }))
+        .map_err(|_| Refused::Code(err::ERR_INTERNAL))
+    }
+}
+
 /// The `code` and `detail_code` members of a problem body, for the diagnostic line only: each kept when it is a short
 /// code name (ASCII letters, digits and `_`, at most 64 bytes), else `""`; a body that is not a JSON object gives
 /// `("", "")`. Nothing else of the body is read.
@@ -311,7 +507,69 @@ fn problem_codes(body: &[u8]) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::problem_codes;
+    use super::*;
+
+    fn code(r: Result<SessionsRequest, Refused>) -> Option<ErrorCode> {
+        match r {
+            Err(Refused::Code(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// DENY: browsers and shards are planned, malformed bodies are field errors, an oversize body is over the limit.
+    /// ALLOW: native with or without a publisher and an empty shard list.
+    #[test]
+    fn the_sessions_body_admits_native_only() {
+        assert_eq!(
+            parse_sessions_body(br#"{"client_kind":"native"}"#),
+            Ok(SessionsRequest { publisher_id: None })
+        );
+        let p = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            parse_sessions_body(
+                format!(r#"{{"client_kind":"native","publisher_id":"{p}","shards":[]}}"#)
+                    .as_bytes()
+            ),
+            Ok(SessionsRequest {
+                publisher_id: Some(p.to_owned())
+            })
+        );
+        assert_eq!(
+            code(parse_sessions_body(br#"{"client_kind":"browser"}"#)),
+            Some(err::ERR_FEATURE_PLANNED)
+        );
+        assert_eq!(
+            code(parse_sessions_body(
+                br#"{"client_kind":"native","shards":["hd_01h00000000000000000000051"]}"#
+            )),
+            Some(err::ERR_FEATURE_PLANNED)
+        );
+        for bad in [
+            &b"{}"[..],
+            b"[]",
+            b"not json",
+            br#"{"client_kind":"tablet"}"#,
+            br#"{"client_kind":"native","x":1}"#,
+            br#"{"client_kind":"native","publisher_id":"ABC"}"#,
+            br#"{"client_kind":"native","shards":{}}"#,
+            br#"{"client_kind":"native","shards":[1]}"#,
+        ] {
+            assert_eq!(
+                code(parse_sessions_body(bad)),
+                Some(nv_stx_errors::mgt::MGT_FIELD_INVALID),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        let big = format!(
+            r#"{{"client_kind":"native","pad":"{}"}}"#,
+            "x".repeat(1_100)
+        );
+        assert_eq!(
+            code(parse_sessions_body(big.as_bytes())),
+            Some(err::ERR_LIMIT_EXCEEDED)
+        );
+    }
 
     #[test]
     fn problem_codes_keeps_only_short_code_names() {
