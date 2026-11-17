@@ -415,8 +415,9 @@ pub(crate) fn keyed_post_head(
     Some(format!("{start}Idempotency-Key: {key}\r\n{end}"))
 }
 
-/// The refusal a create answer records (a job `failed` at create), if any: the card's rollout `error_code`.
-fn refused_at_create(body: &[u8]) -> Option<String> {
+/// The refusal a create answer records (a job `failed` at create), if any: the card's rollout `error_code` (also a
+/// `console dev deployments create` answer's, whose view is its job's).
+pub(super) fn refused_at_create(body: &[u8]) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
     if v["state"] != "failed" {
         return None;
