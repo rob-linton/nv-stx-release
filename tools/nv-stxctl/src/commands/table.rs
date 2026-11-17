@@ -688,6 +688,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         "Deletes an upload session.",
     ),
     node(
+        "plugins.staged.show",
+        &["plugins", "staged", "show"],
+        &[R("system.plugin_packages.staged.get")],
+        &[Arg::pos("digest")],
+        "A staged artifact's identity and configuration descriptor.",
+    ),
+    node(
         "plugins.install",
         &["plugins", "install"],
         &[R("system.plugin_installations.create")],
@@ -703,16 +710,50 @@ pub(crate) const COMMANDS: &[Command] = &[
         "service-upgrades.plan",
         &["service-upgrades", "plan"],
         &[R("system.service_upgrades.create")],
-        &[Arg::pos("digest"), KEY],
-        "Plans the upgrade to a staged native dependency.",
+        &[
+            Arg::pos("digest"),
+            Arg::opt("--kind", "service_upgrade_kind"),
+            KEY,
+        ],
+        "Plans the upgrade to a staged native dependency or (--kind data-service) data service; stage it first with \
+         plugins upload.",
     ),
     node(
         "service-upgrades.start",
         &["service-upgrades", "start"],
-        &[R("system.service_upgrades.start")],
-        &[Arg::pos("upgrade_id"), KEY],
-        "Starts a planned service upgrade.",
-    ),
+        &[
+            R("system.service_upgrades.start"),
+            R("system.service_upgrades.get"),
+        ],
+        &[
+            Arg::pos("upgrade_id"),
+            Arg::switch("--wait"),
+            Arg::opt("--wait-timeout-s", "wait_timeout_seconds").cond(),
+            KEY,
+        ],
+        "Starts a planned service upgrade; --wait reads it every 2 s until activated or installed (a limit reached \
+         first exits 17).",
+    )
+    .ex(&[
+        &["service-upgrades", "start", "op_00000000000000000000000001"],
+        &[
+            "service-upgrades",
+            "start",
+            "op_00000000000000000000000001",
+            "--wait",
+            "--wait-timeout-s",
+            "600",
+        ],
+    ])
+    .exits(&[
+        (0, "started; with --wait, activated (data-service) or installed (native-dependency)"),
+        (2, "--wait-timeout-s above 3600 s or below 1 s, or without --wait"),
+        (
+            17,
+            "--wait: still planned or installing at the limit; the upgrade continues on the node and result is the \
+             last view",
+        ),
+    ]),
     node(
         "upgrades.plan",
         &["upgrades", "plan"],
@@ -2298,6 +2339,11 @@ pub(crate) const VALUES: &[Value] = &[
     v("seq", "a record's sequence number, a decimal", "1"),
     v("service", "a service name", "nv-stx-storage"),
     v(
+        "service_upgrade_kind",
+        "native-dependency (the default) or data-service",
+        "data-service",
+    ),
+    v(
         "session_id",
         "a development session ID (ds_…)",
         "ds_00000000000000000000000001",
@@ -2372,6 +2418,11 @@ pub(crate) const VALUES: &[Value] = &[
         "wait_seconds",
         "the wait's limit in whole seconds, 1..=3600 (default 300); --wait alone takes the default",
         "30",
+    ),
+    v(
+        "wait_timeout_seconds",
+        "the wait's limit in whole seconds, 1..=3600 (default 600)",
+        "600",
     ),
     v("workspace", "a workspace name", "ws-lab-1"),
 ];
@@ -2453,6 +2504,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "UploadSession",
     ),
     ("system.plugin_packages.uploads.complete", "UploadSession"),
+    ("system.plugin_packages.staged.get", "StagedPackageView"),
     ("system.upgrades.create", "UpgradeView"),
     ("system.upgrades.get", "UpgradeView"),
     ("system.upgrades.start", "UpgradeView"),
@@ -2485,6 +2537,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("namespaces.limits.get", "LimitsView"),
     ("namespaces.limits.update", "LimitsWritten"),
     ("namespaces.observability.racks.read", "RacksSnapshot"),
+    (
+        "namespaces.observability.racks.sessions.create",
+        "RacksSessionTicket",
+    ),
     ("namespaces.usage.get", "UsageView"),
     ("tenants.limits.get", "LimitsView"),
     ("tenants.limits.update", "LimitsWritten"),
