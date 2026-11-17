@@ -277,8 +277,8 @@ pub struct InstallationRemoved {
     pub installation_id: InstallationId,
     /// `removed`.
     pub state: String,
-    /// The effective state read in the removing transaction (`failed`, or `active` for a disabled installation with
-    /// no provider running from its release).
+    /// The effective state read in the removing transaction (`failed`, `revoked`, `active`, or, for a plugin
+    /// installation whose create has settled, `installed`; S2.7 3e removal).
     pub prior_state: String,
     /// [`TEARDOWN_DRAIN`] or [`TEARDOWN_CANCEL`], as asked for (default drain).
     pub teardown: String,

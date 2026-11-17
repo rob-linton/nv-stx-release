@@ -33,16 +33,22 @@
 //! returned, from that partition's own loop (`AuditReserve::sealed`, a maximum).
 //!
 //! Crash and resume: a process that dies before the commit leaves the cursor and the chain as they were, and the next
-//! seal of the partition re-reads from the same `acked_order`. The first PUT a restarted process sees in a namespace
-//! queues all its partitions once, so events committed before the crash are sealed then. Bed failpoints
+//! seal of the partition re-reads from the same `acked_order`. At the start, the replay hands the sealer every namespace
+//! it holds a carrier of, under the context the kernel minted for that carrier from the live view
+//! (`mint_recovery_context`; `bench_replay`'s `ReplayPort::seen`, the S6.25 (P) hand-off the feeds take too), and
+//! [`AuditSealer::resume`] queues all its partitions: the events committed before the crash are sealed on the first
+//! tick, with no later PUT (B5-18). The first PUT a restarted process sees in a namespace also queues all its
+//! partitions once. Bed failpoints
 //! (`NVSTX_BED_FAILPOINTS`, read once at start) abort the process at the two crash windows of a seal:
 //! `audit.t1.before_commit=abort` (between the batch write and the cursor advance, before the commit) and
 //! `audit.t1.after_commit=abort` (after the commit); only a `bed-config-source` build reads them (a product host arms
 //! none). The module compiles in every `data-path` build since P3b-2 S4.
 //!
-//! Residuals: a namespace is sealed again only after a PUT notes it in this process; the commit's
+//! Residuals: a namespace with no replay carrier at the start (its carriers all below the E5 replay floor, or its
+//! PUTs two-sync) is sealed again only after a PUT notes it in this process (the committed feed's S6.25 (F) outbox
+//! grant does not serve the sealer: neither grant scope may write AuditBatch `0x90`); the commit's
 //! PublicationMarker (the reconcile identity CP-019 requires of every writing commit, SEAM-20 INV-ERR-13) names the
-//! noting PUT's bucket, the key `audit-seal` and a fresh generation; no reader resolves it.
+//! noting PUT's (or the replayed carrier's) bucket, the key `audit-seal` and a fresh generation; no reader resolves it.
 use core::future::Future;
 use core::pin::Pin;
 use core::task::Poll;
@@ -606,6 +612,17 @@ impl AuditSealer {
         } else {
             tracing::warn!("audit sealer: namespace table full; this namespace is not sealed");
         }
+    }
+
+    /// B5-18 (the resume after a restart): the start replay minted `ctx` for a carrier of `bucket` in its namespace
+    /// (the kernel's `mint_recovery_context`, every value from the live view; `bench_replay`'s `ReplayPort::seen`, the
+    /// S6.25 (P) hand-off the feeds take too). Every partition of the namespace is queued, so the `audit.required`
+    /// events the crashed process committed and never sealed are sealed on the next tick, with no later PUT. Nothing
+    /// was committed by this call, so the reserve counts nothing.
+    pub(crate) fn resume(&self, ctx: &RequestContext, bucket: BucketId) {
+        // SEAM-18 INV-TEL-03: a committed audit event is sealed after a restart without waiting for a write
+        tracing::debug!("audit sealer: a replayed namespace's partitions are queued for sealing");
+        self.queue_all(ctx, bucket);
     }
 
     /// After a publication settled as committed by the reconcile, whose outbox position is not known: queue every

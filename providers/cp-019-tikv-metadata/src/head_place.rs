@@ -19,13 +19,14 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::value_seal::{ValueSealer, as_client_error, is_sealed, open_stored};
 use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
 use nv_stx_metadata::key::{DomainClass, FAMILY_OBJECT_GROUP, KEY_FORMAT_V1};
 use nv_stx_metadata::records::deployment_gc::METADATA_LAYOUT_GROUPED;
 use tikv_client::transaction::Mutation;
-use tikv_client::{KvPair, Snapshot, Timestamp, Transaction, Value};
+use tikv_client::{KvPair, Snapshot, Timestamp, TimestampExt, Transaction, Value};
 
 /// The metadata layout with ObjectHead rows inside their object group (S6.28 step 2): layout 3 plus the placement this
 /// module applies. Recorded once per deployment, like layout 3; a store of one layout is never served as the other.
@@ -427,6 +428,9 @@ async fn opened_one(
 pub(crate) struct PlacedTxn {
     inner: Transaction,
     place: Placement,
+    /// S6.23 M6a (stall guard): a monotonic instant at or before the one the fence timestamp X was obtained (taken
+    /// before the request that last raised the latest `for_update_ts`, or before the start timestamp's request).
+    x_at: Instant,
     sealer: Option<Arc<ValueSealer>>,
 }
 
@@ -439,7 +443,34 @@ impl PlacedTxn {
         Self {
             inner,
             place,
+            x_at: Instant::now(),
             sealer,
+        }
+    }
+
+    /// `t`: an instant taken before the start timestamp was requested.
+    pub(crate) fn with_x_at(mut self, t: Instant) -> Self {
+        self.x_at = t;
+        self
+    }
+
+    /// Monotonic time since the fence timestamp X was obtained (an upper bound: from `x_at`).
+    pub(crate) fn x_age(&self) -> Duration {
+        self.x_at.elapsed()
+    }
+
+    /// Before a locking request: the latest `for_update_ts` and the instant.
+    fn x_mark(&self) -> (Option<u64>, Instant) {
+        (
+            self.for_update_timestamp().map(|t| t.version()),
+            Instant::now(),
+        )
+    }
+
+    /// After it: the request raised the latest `for_update_ts`, so X was obtained at or after `t`.
+    fn x_note(&mut self, (before, t): (Option<u64>, Instant)) {
+        if self.for_update_timestamp().map(|t| t.version()) != before {
+            self.x_at = t;
         }
     }
 
@@ -452,11 +483,13 @@ impl PlacedTxn {
         &mut self,
         key: Vec<u8>,
     ) -> tikv_client::Result<Option<Value>> {
-        let got = self
+        let m = self.x_mark();
+        let r = self
             .inner
             .get_for_update(self.place.store_key(key.clone()))
-            .await?;
-        opened_one(self.sealer.as_deref(), &key, got).await
+            .await;
+        self.x_note(m);
+        opened_one(self.sealer.as_deref(), &key, r?).await
     }
 
     pub(crate) async fn batch_get(
@@ -480,13 +513,10 @@ impl PlacedTxn {
     ) -> tikv_client::Result<Vec<KvPair>> {
         let p = self.place;
         let keys: Vec<Vec<u8>> = keys.into_iter().map(|k| p.store_key(k)).collect();
-        let got: Vec<KvPair> = self
-            .inner
-            .batch_get_for_update(keys)
-            .await?
-            .into_iter()
-            .map(|kv| p.store_pair(kv))
-            .collect();
+        let m = self.x_mark();
+        let r = self.inner.batch_get_for_update(keys).await;
+        self.x_note(m);
+        let got: Vec<KvPair> = r?.into_iter().map(|kv| p.store_pair(kv)).collect();
         opened_pairs(self.sealer.as_deref(), got).await
     }
 
@@ -522,17 +552,24 @@ impl PlacedTxn {
 
     pub(crate) async fn batch_mutate(&mut self, muts: Vec<Mutation>) -> tikv_client::Result<()> {
         let p = self.place;
-        self.inner
+        let m = self.x_mark();
+        let r = self
+            .inner
             .batch_mutate(
                 muts.into_iter()
                     .map(|m| p.store_mutation(m))
                     .collect::<Vec<_>>(),
             )
-            .await
+            .await;
+        self.x_note(m);
+        r
     }
 
     pub(crate) async fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> tikv_client::Result<()> {
-        self.inner.put(self.place.store_key(key), value).await
+        let m = self.x_mark();
+        let r = self.inner.put(self.place.store_key(key), value).await;
+        self.x_note(m);
+        r
     }
 
     pub(crate) async fn insert_unlocked(
@@ -555,6 +592,11 @@ impl PlacedTxn {
 
     pub(crate) fn start_timestamp(&self) -> Timestamp {
         self.inner.start_timestamp()
+    }
+
+    /// The transaction's latest `for_update_ts` (vendored patch 0010; `None` before its first lock request).
+    pub(crate) fn for_update_timestamp(&self) -> Option<Timestamp> {
+        self.inner.for_update_timestamp()
     }
 }
 

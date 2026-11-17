@@ -63,6 +63,7 @@ pub(crate) fn supervised_gate(
         binding: DEV_WORKER_BINDING,
         generation: 1,
         digest: w.release_digest,
+        namespace: None,
     };
     // with an lb slot, the worker is an nvstx-lbworker@ unit (SEAM-16 §12.2, OD-EXT-04 (a)), otherwise the
     // local-development launch

@@ -8,6 +8,8 @@
 pub mod adapter;
 pub mod codec;
 pub mod engine;
+// SEAM-22 INV-KMS-09: the nvkms-peer/1 header codec and session gate of §3.13 (the wire, not the library choice)
+pub mod peer;
 
 #[cfg(test)]
 mod harness_tests;

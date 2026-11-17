@@ -212,6 +212,9 @@ pub(crate) struct CommittedEvent {
     /// (S4.23 slice 1b) The bucket's binding the delivery runs under, with its settings; `None` when the bucket has no
     /// binding records (the bed's list decides, and the port's own key and `{}` settings serve it).
     pub(crate) binding: Option<Arc<Bound>>,
+    /// (S4.23 piece B) The namespace whose outbox the event was read from: the binding's, so the worker's egress is
+    /// scoped to it.
+    pub(crate) namespace: [u8; 16],
     /// (S4.7, SEAM-14 §3.16) The invoking principal: the source version's `owner_principal`, read with the page (the
     /// principal whose PUT, COPY or Complete published it); `None` when the version row is absent or names no valid
     /// principal. A derived output in a bucket with folders is decided for it.
@@ -741,6 +744,7 @@ impl CommittedFeed {
                     package,
                     mode: "async",
                     outcome,
+                    binding_generation: None,
                 },
             ));
         }
@@ -1503,7 +1507,7 @@ impl CommittedFeed {
         let mut t = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
-        let page = read_page(&mut t, &ck, partition, self.deliver.package()).await;
+        let page = read_page(&mut t, &ck, partition, self.deliver.package(), ns.1).await;
         // S3.4: under a grant a full page with no object.committed event looks ahead in the same read for one; the
         // bucket is this namespace's own, read from its outbox under the page's FeedDelivery scope
         let ahead = match &page {
@@ -1742,12 +1746,14 @@ struct Page {
     first_bucket: Option<BucketId>,
 }
 
-/// Step 1 for `partition`; `package` is the release the feed's port delivers to (`binding_gate::committed_plan_in`).
+/// Step 1 for `partition`; `package` is the release the feed's port delivers to (`binding_gate::committed_plan_in`),
+/// `namespace` the namespace whose outbox `t` reads (each event carries it).
 async fn read_page<T: GuardedTxn + Send>(
     t: &mut T,
     ck: &OutboxConsumerKey,
     partition: u16,
     package: Option<[u8; 32]>,
+    namespace: [u8; 16],
 ) -> Result<Page, NvStxError> {
     let acked = t
         .get::<OutboxConsumer>(ck)
@@ -1847,6 +1853,7 @@ async fn read_page<T: GuardedTxn + Send>(
                     generation: *c.generation.as_bytes(),
                     bucket_id: c.bucket,
                     binding,
+                    namespace,
                     invoker,
                 },
             )),
@@ -2114,6 +2121,7 @@ impl WorkerDeliver {
                     binding: b.binding,
                     generation: b.generation,
                     digest: self.package,
+                    namespace: Some(ev.namespace),
                 };
                 let config = b.settings.clone().map_or_else(
                     nv_stx_extension::supervisor::BindingConfigOffer::default,
