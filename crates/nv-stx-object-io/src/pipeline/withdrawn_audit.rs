@@ -11,6 +11,11 @@
 //! - Details: the withdrawn PUT's commit ID and internal generation, and `withdrawn_by`: the DELETE's own commit ID on
 //!   `delete_current`'s path, absent for a blind withdraw-only DELETE (D2-3 shape A), which publishes nothing and has no
 //!   commit of its own; the request ID then ties the record to that DELETE (the SEAM-18 owner's rule, 10 November 2026).
+//! - S6.23 M6b-2 (option R-a, the SEAM-18 owner's rule of 16 November 2026): a returning released node's start withdraws
+//!   its own pending acks ([`WithdrawActor::Reconcile`]). Its records never read as a user DELETE: the actor is the
+//!   node's system principal (a SEAM-18 `SystemActor`), the action the MGT code its caller passes (112
+//!   `membership.reconcile`), no request or trace ID (the borrowed context gives scope only, as the replay's
+//!   quarantine record), and `withdrawn_by` absent. Absent `withdrawn_by` with that action means the node's reconcile.
 //! - The two IDs are kernel-minted by the caller ([`WithdrawalIds`](super::delete::WithdrawalIds)): object-io mints
 //!   nothing.
 
@@ -33,7 +38,22 @@ use super::gc_handoff;
 /// The source's `service`, storage's `svc`.
 const SOURCE_SERVICE: &str = "storage";
 
-/// The DELETE that withdraws, as its records name it.
+/// Who withdraws, as its `io.object.withdrawn` records name it (module doc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WithdrawActor {
+    /// A DELETE: its context's principal, operation code and request ID.
+    Delete,
+    /// S6.23 M6b-2: a returning released node's start reconcile: the system actor `service` (the node's own system
+    /// principal), the MGT `action` code, no request or trace ID.
+    Reconcile {
+        /// The SEAM-18 `SystemActor.service`.
+        service: &'static str,
+        /// The SEAM-17 action code (112 `membership.reconcile`).
+        action: u32,
+    },
+}
+
+/// The DELETE (or, S6.23 M6b-2, the node's reconcile) that withdraws, as its records name it.
 pub(crate) struct Withdrawer<'a> {
     /// The DELETE's kernel-minted context: scope, principal, operation, request ID, issuer.
     pub(crate) ctx: &'a RequestContext,
@@ -45,6 +65,8 @@ pub(crate) struct Withdrawer<'a> {
     pub(crate) now_ns: i64,
     /// The commit the carrying transaction commits under (its own marker): each outbox row's `commit_id`.
     pub(crate) txn_commit: CommitId,
+    /// S6.23 M6b-2: the actor of its records.
+    pub(crate) actor: WithdrawActor,
     /// `withdrawn_by`: the DELETE's own commit, or `None` for a blind withdraw-only DELETE (D2-3).
     pub(crate) withdrawn_by: Option<CommitId>,
 }
@@ -59,7 +81,24 @@ pub(crate) fn event(by: &Withdrawer<'_>, p: &Pending, partition: u16) -> AuditEv
         namespace_id: ns.namespace.as_bytes().to_vec(),
         ..Default::default()
     };
-    let request = ctx.request_id().as_bytes().to_vec();
+    // S6.23 M6b-2: a reconcile is never a user DELETE: the node's system principal and its MGT action, no request
+    let (actor, action, request) = match by.actor {
+        WithdrawActor::Delete => (
+            ActorForm::Principal(proto::PrincipalActor {
+                principal_id: ctx.principal().principal.as_bytes().to_vec(),
+                ..Default::default()
+            }),
+            u32::from(ctx.operation().0),
+            ctx.request_id().as_bytes().to_vec(),
+        ),
+        WithdrawActor::Reconcile { service, action } => (
+            ActorForm::System(proto::SystemActor {
+                service: service.into(),
+            }),
+            action,
+            Vec::new(),
+        ),
+    };
     AuditEvent {
         schema_version: nv_stx_telemetry::audit::SCHEMA_VERSION,
         event_id: p.ids.audit_event_id.as_bytes().to_vec(),
@@ -83,18 +122,13 @@ pub(crate) fn event(by: &Withdrawer<'_>, p: &Pending, partition: u16) -> AuditEv
                 console_id: Vec::new(),
             })),
         }),
-        actor: Some(proto::Actor {
-            actor: Some(ActorForm::Principal(proto::PrincipalActor {
-                principal_id: ctx.principal().principal.as_bytes().to_vec(),
-                ..Default::default()
-            })),
-        }),
+        actor: Some(proto::Actor { actor: Some(actor) }),
         target: Some(proto::AuditTarget {
             scope: Some(scope),
             resource_kind: "bucket".into(),
             resource_id: by.bucket.as_bytes().to_vec(),
         }),
-        action: u32::from(ctx.operation().0),
+        action,
         outcome: Some(proto::AuditOutcome {
             outcome: Some(Outcome::Succeeded(proto::Succeeded {})),
         }),
@@ -141,7 +175,10 @@ pub(crate) fn draft(by: &Withdrawer<'_>, p: &Pending) -> Result<OutboxEventDraft
         time_ns: by.now_ns,
         commit_id: Some(by.txn_commit),
         policy_generation: by.ctx.policy_generation().get(),
-        trace_id: Some(*by.ctx.request_id().as_bytes()),
+        trace_id: match by.actor {
+            WithdrawActor::Delete => Some(*by.ctx.request_id().as_bytes()),
+            WithdrawActor::Reconcile { .. } => None,
+        },
         data,
     })
 }
