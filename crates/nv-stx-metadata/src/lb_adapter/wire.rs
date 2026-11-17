@@ -651,7 +651,7 @@ pub mod pb {
         }
     }
 
-    /// (S4.21 5b-2) `OwnMeterProducerRequest` (C2 method 14): no field. The producer is the authenticated peer's node's.
+    /// (S4.21 5b-2) `OwnMeterProducerRequest` (C2 method 15): no field. The producer is the authenticated peer's node's.
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct OwnMeterProducerRequest {}
 
@@ -2066,7 +2066,7 @@ pub fn decode_append_meter_checkpoint_answer(
     }
 }
 
-// --- OwnMeterProducer (C2 method 14; S4.21 5b-2) ----------------------------------------------------------------------
+// --- OwnMeterProducer (C2 method 15; S4.21 5b-2) ----------------------------------------------------------------------
 
 const OP_OWN_PRODUCER: &str = "OwnMeterProducer";
 const OP_OWN_PRODUCER_ANSWER: &str = "OwnMeterProducerAnswer";

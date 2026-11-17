@@ -725,8 +725,9 @@ pub mod method {
     /// Pilot multipart listing: one upload's parts.
     pub const LIST_PARTS: u16 = 13;
     /// (S4.21 5b-2) The calling lb's own SEAM-18 `LbRelay` producer, minted and recorded on its first ask (the next
-    /// free ID after 13; SEAM-08 feature bit 14, like method 7).
-    pub const OWN_METER_PRODUCER: u16 = 14;
+    /// free ID after main's 14, S6.23 M5a's bed-only `ReadClusterMembership`, which storage's bed relay serves and this
+    /// adapter does not; SEAM-08 owner nv-stx, 17 November 2026; SEAM-08 feature bit 14, like method 7).
+    pub const OWN_METER_PRODUCER: u16 = 15;
 }
 
 /// Why `serve_meta` gave no answer.

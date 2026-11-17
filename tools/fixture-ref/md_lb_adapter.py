@@ -597,7 +597,7 @@ def meter_answer(member=1, order=7):
     return b"" if member is None else key(member, 0) + varint(order)
 
 
-# --- OwnMeterProducer (C2 method 14; S4.21 5b-2) ----------------------------------------------------------------------
+# --- OwnMeterProducer (C2 method 15; S4.21 5b-2) ----------------------------------------------------------------------
 
 
 def own_producer_request():
@@ -690,7 +690,7 @@ def cases():
         ("append-meter-checkpoint-lb-capture", AM, "-", "a real lb's checkpoint of one counted HeadBucket: index 7, seq 1 (S4.20 PR2)", append_meter(index=7, seq=1, parts=[LB_CAPTURE_PART])),
         ("meter-answer-committed", MA, "-", "committed at order 7 (S4.20)", meter_answer(1, 7)),
         ("meter-answer-duplicate", MA, "-", "duplicate at order 2^32 + 1, so a 32-bit narrowing reads 1 (S4.20)", meter_answer(2, (1 << 32) + 1)),
-        # S4.21 5b-2: OwnMeterProducer (C2 method 14)
+        # S4.21 5b-2: OwnMeterProducer (C2 method 15)
         ("own-meter-producer", OP, "-", "the empty request, zero bytes (S4.21 5b-2)", own_producer_request()),
         ("own-meter-producer-answer", OPA, "-", "producer 0x4d at index 0 (omitted), generation 1 (S4.21 5b-2)", own_producer_answer()),
         ("own-meter-producer-answer-wide", OPA, "-", "index 7, generation 2^32 + 1, so a 32-bit narrowing reads 1 (S4.21 5b-2)", own_producer_answer(index=7, gen=(1 << 32) + 1)),

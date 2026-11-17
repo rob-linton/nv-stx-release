@@ -258,6 +258,91 @@ fn a_proposal_past_high_water_is_rejected() {
     assert_eq!(f.rejected(), PlacementReject::OverHighWater);
 }
 
+/// Every write class, ordinary ones first: only these two may use the repair reserve.
+const RESERVE_CLASSES: [WriteClass; 2] = [WriteClass::Repair, WriteClass::Migration];
+const ORDINARY_CLASSES: [WriteClass; 3] = [
+    WriteClass::Segment,
+    WriteClass::ActiveIngest,
+    WriteClass::Manifest,
+];
+
+#[test]
+fn every_write_class_is_sorted_into_reserve_or_ordinary() {
+    for c in RESERVE_CLASSES {
+        assert!(c.may_use_repair_reserve(), "{c:?}");
+    }
+    for c in ORDINARY_CLASSES {
+        assert!(!c.may_use_repair_reserve(), "{c:?}");
+    }
+    assert_eq!(
+        nv_stx_topology::placement::POOL_HIGH_WATER_PCT
+            + nv_stx_topology::placement::CLUSTER_REPAIR_RESERVE_PCT,
+        100
+    );
+}
+
+/// S4.5 slice 3 DENY: an ordinary write (every non-reserve class) inside the repair reserve is rejected by check 5,
+/// exactly as before: 50 GiB used of 100, 2 x 20 GiB would reach 90 %.
+#[test]
+fn ct_top_12_s45_deny_an_ordinary_write_inside_the_repair_reserve_is_rejected() {
+    for class in ORDINARY_CLASSES {
+        let mut f = Fixture::new();
+        f.req.class = class;
+        f.req.slot_bytes = 15 * GIB;
+        assert!(f.validate().is_ok(), "{class:?} up to high-water");
+        f.req.slot_bytes = 20 * GIB;
+        assert_eq!(f.rejected(), PlacementReject::OverHighWater, "{class:?}");
+        assert_eq!(f.rejected().check(), 5);
+    }
+}
+
+/// S4.5 slice 3 ALLOW: repair and migration fill the reserve up to usable (2 x 20 GiB to 90 %, 2 x 25 GiB to exactly
+/// 100 %), and one byte past usable is `ReserveExhausted` (check 5). An unknown (zero) or inconsistent (free above
+/// usable) size is still never room.
+#[test]
+fn ct_top_12_s45_allow_repair_and_migration_fill_the_reserve_up_to_usable() {
+    for class in RESERVE_CLASSES {
+        let mut f = Fixture::new();
+        f.req.class = class;
+        f.req.slot_bytes = 20 * GIB;
+        assert!(f.validate().is_ok(), "{class:?} inside the reserve");
+        f.req.slot_bytes = 25 * GIB;
+        assert!(f.validate().is_ok(), "{class:?} up to usable");
+        f.req.slot_bytes = 25 * GIB + 1;
+        assert_eq!(f.rejected(), PlacementReject::ReserveExhausted, "{class:?}");
+        assert_eq!(f.rejected().check(), 5);
+        assert_eq!(f.rejected().as_str(), "reserve-exhausted");
+        let mut f = Fixture::new();
+        f.req.class = class;
+        f.now.pools[0].usable_bytes = 0;
+        f.now.pools[0].free_bytes = 0;
+        assert_eq!(
+            f.rejected(),
+            PlacementReject::ReserveExhausted,
+            "{class:?} unknown size"
+        );
+        let mut f = Fixture::new();
+        f.req.class = class;
+        f.now.pools[0].free_bytes = 101 * GIB;
+        assert_eq!(
+            f.rejected(),
+            PlacementReject::ReserveExhausted,
+            "{class:?} inconsistent size"
+        );
+    }
+}
+
+/// S4.5 slice 3 PRESERVE: below high-water a repair is validated exactly as a segment write is.
+#[test]
+fn ct_top_12_s45_a_repair_below_high_water_validates_as_a_segment_does() {
+    let segment = Fixture::new().validate().unwrap();
+    for class in RESERVE_CLASSES {
+        let mut f = Fixture::new();
+        f.req.class = class;
+        assert_eq!(f.validate().unwrap(), segment, "{class:?}");
+    }
+}
+
 #[test]
 fn ct_top_11_local_dev_slots_on_a_second_node_are_rejected() {
     let mut f = Fixture::new().with_second_node();

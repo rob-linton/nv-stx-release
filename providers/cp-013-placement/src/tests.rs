@@ -115,6 +115,57 @@ fn refuses_a_request_that_would_pass_high_water() {
     );
 }
 
+/// S4.5 slice 3: repair and migration are proposed inside the repair reserve, up to usable, and never past it; every
+/// other class still stops at high-water. An unknown or inconsistent size is still no proposal.
+#[test]
+fn s45_a_reserve_class_is_proposed_up_to_usable_and_an_ordinary_one_stops_at_high_water() {
+    // 50 GiB used of 100: high-water leaves 30 GiB, usable 50 GiB
+    let s = one_node();
+    let class = |c: WriteClass, bytes: u64| AllocationRequest {
+        class: c,
+        ..request(1, bytes)
+    };
+    for c in [
+        WriteClass::Segment,
+        WriteClass::ActiveIngest,
+        WriteClass::Manifest,
+    ] {
+        assert!(propose(&class(c, 30 * GIB), &s, &grants()).is_ok(), "{c:?}");
+        assert_eq!(
+            propose(&class(c, 30 * GIB + 1), &s, &grants()),
+            Err(PlacementError::OverHighWater),
+            "{c:?}"
+        );
+    }
+    for c in [WriteClass::Repair, WriteClass::Migration] {
+        assert!(
+            propose(&class(c, 30 * GIB + 1), &s, &grants()).is_ok(),
+            "{c:?}"
+        );
+        assert!(propose(&class(c, 50 * GIB), &s, &grants()).is_ok(), "{c:?}");
+        assert_eq!(
+            propose(&class(c, 50 * GIB + 1), &s, &grants()),
+            Err(PlacementError::OverHighWater),
+            "{c:?} past usable"
+        );
+        let mut unknown = one_node();
+        unknown.pools[0].usable_bytes = 0;
+        unknown.pools[0].free_bytes = 0;
+        assert_eq!(
+            propose(&class(c, 1), &unknown, &grants()),
+            Err(PlacementError::OverHighWater),
+            "{c:?} unknown size"
+        );
+        let mut inconsistent = one_node();
+        inconsistent.pools[0].free_bytes = 101 * GIB;
+        assert_eq!(
+            propose(&class(c, 1), &inconsistent, &grants()),
+            Err(PlacementError::OverHighWater),
+            "{c:?} inconsistent size"
+        );
+    }
+}
+
 #[test]
 fn refuses_a_pool_of_unknown_or_inconsistent_size() {
     let mut s = one_node();

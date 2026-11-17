@@ -50,7 +50,11 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
            # writer lease and membership heartbeat; tag cleared against main and every open PR branch (15 Nov 2026);
            # the §3.4.5 row follows in the daily docs PR
            dict(domain="infrastructure", tag=0x21, name="MemberLease",
-                tuple=["node_id:id128"], alt=[], shape="plain", optional=False)]
+                tuple=["node_id:id128"], alt=[], shape="plain", optional=False),
+           # S6.23 membership slice M2: the cluster's one ClusterMembership row (tuple none); tag cleared against main
+           # and every origin branch (15 Nov 2026); the §3.4.5 row follows in the daily docs PR
+           dict(domain="infrastructure", tag=0x22, name="ClusterMembership",
+                tuple=[], alt=[], shape="plain", optional=False)]
 # Body schemas the code carries ahead of the §3.6.11 table (order-free, as PENDING): each is used only while the
 # document lists no body for its (domain, tag); the daily docs PR adds the §3.6.11 row and the entry then stops applying.
 # (domain, tag) -> [(schema_id, schema_version, message, file)].
@@ -145,10 +149,10 @@ def rows(exact=True):
     # 135 with the pending ObjectGroup 0xE7 (D37 K-6); 136 with the pending RecordOwner 0x2B (D37 K2); 137 with
     # JobIdempotencyIndex 0x86 (WP-D2-04, #1655; document row since the 10 Nov 2026 docs PR); 138 with the pending
     # NodeWindow 0x1B (q90 Q1); 139 with the pending administrative ClusterBootstrap 0x2B (P9 9b-1); 140 with the
-    # pending infrastructure MemberLease 0x21 (S6.23 C1). --check-lead lets the document lead: more rows there than in
-    # the code is not an error.
+    # pending infrastructure MemberLease 0x21 (S6.23 C1); 141 with the pending infrastructure ClusterMembership 0x22
+    # (S6.23 M2). --check-lead lets the document lead: more rows there than in the code is not an error.
     if exact:
-        assert len(out) == 140, f"expected 140 families, found {len(out)}"
+        assert len(out) == 141, f"expected 141 families, found {len(out)}"
     return out
 
 

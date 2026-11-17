@@ -18,15 +18,22 @@
 //!   the replay command (SEAM-20 §3.26). A `NotApplicable` row refuses the option.
 //! - **Refused before any connection (usage, 2):** an operation the registry does not have; a `LocalOnly` row (served
 //!   only on `agent.mgmt.local` to `node-root`) or a `Recovery` row (only on `agent.recovery.local`): neither is reachable
-//!   over the network endpoint; a row with no node authority (`api call` does not reach cluster authority yet); the
-//!   `auth.*` session rows, which carry a session token, and are `login` and `logout`'s (a token is never printed).
+//!   over the network endpoint; the `auth.*` session rows, which carry a session token, and are `login` and
+//!   `logout`'s (a token is never printed); and (S4.21, [`Call::served_at`]) a row the selected authority does not
+//!   serve: a node-only row at `--authority cluster`, a cluster-only row at node authority (SEAM-17 INV-MGT-03: the
+//!   endpoint fixes the authority, so the call is refused here rather than sent to be misdirected).
+//! - **Cluster authority** (S4.21): a row whose `authorities.cluster` is set is called at `--authority cluster` (or a
+//!   cluster profile) over the same transport as `racks snapshot`: the pinned TLS of `--ca-file`, the endpoint and the
+//!   token file's bearer, which travels in the Authorization header only.
 //! - **Authority:** the node decides. The call carries the session token as every verb does; the node authorizes the
 //!   row's `mgmt:` action for the session's roles and answers a refusal as a problem document, which exits by its kind
 //!   (403 `forbidden` is 4). A `Reserved` row is callable and answers its honest `ERR_FEATURE_PLANNED`.
 
 use std::path::PathBuf;
 
-use nv_stx_mgmt_api::route::{BodyKind, IdempotencyRule, Method, ROUTES, RevisionRule, RouteClass};
+use nv_stx_mgmt_api::route::{
+    AuthoritySet, BodyKind, IdempotencyRule, Method, ROUTES, RevisionRule, RouteClass,
+};
 
 /// The most bytes of one path parameter.
 const MAX_PARAM: usize = 128;
@@ -50,6 +57,32 @@ pub(crate) struct Call {
     pub(crate) key: Option<String>,
     /// The positional parameters as given, for the replay line.
     pub(crate) params: Vec<String>,
+    /// The authorities the row is served at ([`Call::served_at`] checks the selected one against them).
+    pub(crate) authorities: AuthoritySet,
+}
+
+impl Call {
+    /// (S4.21) Whether the row is served at the selected authority: `cluster` for `--authority cluster` (or a cluster
+    /// profile), else node authority.
+    ///
+    /// # Errors
+    /// The usage message for a row of the other authority (module doc, "Refused before any connection").
+    pub(crate) fn served_at(&self, cluster: bool) -> Result<(), String> {
+        let op = self.operation;
+        // SEAM-17 INV-MGT-03: the endpoint fixes the authority on the wire; a row of the other authority is refused
+        // here, before any connection, rather than sent to the wrong listener
+        match (cluster, self.authorities.node, self.authorities.cluster) {
+            (true, _, true) | (false, true, _) => Ok(()),
+            (true, _, false) => Err(format!(
+                "{op} is a node-authority route, not served at --authority cluster (agent.mgmt.cluster): call it at \
+                 node authority, with the node endpoint or a node profile"
+            )),
+            (false, false, _) => Err(format!(
+                "{op} is a cluster-authority route (agent.mgmt.cluster): give --authority cluster with the cluster \
+                 endpoint, or a cluster profile"
+            )),
+        }
+    }
 }
 
 /// A path parameter: 1 to [`MAX_PARAM`] bytes of `[A-Za-z0-9._~-]`, and never `.` or `..`.
@@ -131,10 +164,11 @@ pub(crate) fn parse(
             ));
         }
     }
-    if !route.authorities.node {
+    // which of node and cluster the call is sent at is the caller's authority, checked by `Call::served_at`; a row
+    // served at neither is reachable at no network endpoint
+    if !route.authorities.node && !route.authorities.cluster {
         return Err(format!(
-            "{operation} is a cluster-authority route; `api call` does not reach cluster authority yet (at \
-             cluster authority nv-stxctl serves only `racks snapshot`, `racks watch` and `login`)"
+            "{operation} is served at neither node nor cluster authority"
         ));
     }
     // SEAM-17 INV-MGT-37: a session token is never printed; `login` writes it to the 0600 token file
@@ -185,6 +219,7 @@ pub(crate) fn parse(
         keyed,
         key,
         params: params.iter().map(|p| (*p).to_owned()).collect(),
+        authorities: route.authorities,
     })
 }
 

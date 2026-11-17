@@ -417,7 +417,7 @@ message AppendMeterCheckpointAnswer {
   }
 }
 
-// --- OwnMeterProducer (C2 method 14; S4.21 5b-2; SEAM-03 §3.16; SEAM-18 §3.18) ----------------------------------------
+// --- OwnMeterProducer (C2 method 15; S4.21 5b-2; SEAM-03 §3.16; SEAM-18 §3.18) ----------------------------------------
 // The calling nv-stx-lb's own SEAM-18 LbRelay producer (index 0): the ProducerId the TelemetryAssignment 0x11 record
 // holds for the mTLS-authenticated peer's node, minted and recorded by storage the first time the lb asks. Served only
 // to an nv-stx-lb peer whose node holds an ACTIVE ingress ServiceAssignment row, behind feature bit 14

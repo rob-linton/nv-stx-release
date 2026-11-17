@@ -30,7 +30,9 @@ pub const MAX_NAME: usize = 64;
 /// The outbound requests one binding's worker may make (SEAM-16 INV-EXT-60: the only way out of a worker).
 pub trait Egress: Send {
     /// Sends `body` as delivery `delivery_id` to the destination named `destination`, under `profile`, for the binding
-    /// this egress serves, and returns the destination's HTTP status.
+    /// this egress serves, and returns the destination's HTTP status. Nothing is dialled, sent or awaited past
+    /// `deadline` (S4.23 piece B: the session passes part of what its invocation has left, so a slow destination ends
+    /// as `EXT_DEPENDENCY_UNAVAILABLE` the worker can count, never as the invocation's timeout).
     ///
     /// # Errors
     /// - `EXT_CAPABILITY_DENIED`: an unknown profile, or a destination that is not configured or serves another
@@ -44,6 +46,7 @@ pub trait Egress: Send {
         destination: &str,
         delivery_id: &str,
         body: &[u8],
+        deadline: std::time::Instant,
     ) -> Result<u16, ExtError>;
 }
 
@@ -66,3 +69,7 @@ pub use webhook_egress::{
     DestinationError, EgressNet, IO_TIMEOUT, MAX_DESTINATIONS, MAX_RESPONSE_HEAD, MAX_URL,
     TRUST_ANCHOR, WebhookDestination, WebhookDestinations, WebhookEgress, wall_s,
 };
+
+/// The key and trust-anchor files a webhook configuration names (S4.23 piece B).
+#[cfg(feature = "webhook-egress")]
+pub mod webhook_files;

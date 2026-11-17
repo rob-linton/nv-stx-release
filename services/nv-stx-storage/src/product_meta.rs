@@ -34,7 +34,7 @@
 //! refreshes every [`REFRESH_EVERY`] ([`spawn_assignment_refresh`]). With no record, or no current snapshot, every
 //! append is refused (`BIL_EVIDENCE_REJECTED`); the lb sends none unless its `metering.append` is on (default off).
 //!
-//! S4.21 5b-2: the same ports serve C2 `OwnMeterProducer` (method 14): an lb whose node holds an ACTIVE ingress row
+//! S4.21 5b-2: the same ports serve C2 `OwnMeterProducer` (method 15): an lb whose node holds an ACTIVE ingress row
 //! learns its `LbRelay` producer, which the storage kernel mints and CP-019 records in the cluster's TelemetryAssignment
 //! record on the lb's first ask ([`meter_ports`]).
 //!
@@ -165,7 +165,7 @@ pub(crate) fn adapter<P>(
 /// `accept`, CP-019's cache of the assignment records, supplies the acceptance facts. No stand-in and no
 /// `test-doubles` type is on this path.
 ///
-/// S4.21 5b-2: and C2 `OwnMeterProducer` (method 14): CP-019's [`RecordProducers`] over the same `authority` (its
+/// S4.21 5b-2: and C2 `OwnMeterProducer` (method 15): CP-019's [`RecordProducers`] over the same `authority` (its
 /// TelemetryAssignment `0x11` records) with storage's kernel minting the lb's `ProducerId` and the cluster record's
 /// `ShardId` ([`StorageProducerIssuer`]), so a product lb learns its producer with no operator step.
 pub(crate) fn meter_ports<A, S>(authority: Arc<A>, accept: Arc<RecordAcceptance<S>>) -> MeterPorts

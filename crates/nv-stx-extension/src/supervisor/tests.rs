@@ -29,6 +29,7 @@ fn key(generation: u64) -> WorkerKey {
         binding: [0xB1; 16],
         generation,
         digest: DIGEST,
+        namespace: None,
     }
 }
 
@@ -397,6 +398,7 @@ fn the_real_sdk_worker_is_started_served_and_replaced() {
         binding: [0xB1; 16],
         generation: 1,
         digest,
+        namespace: None,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let s2 = scratch.clone();
@@ -497,5 +499,185 @@ fn the_real_sdk_worker_is_started_served_and_replaced() {
     assert!(
         pid3_gone,
         "the last worker outlived the move to another pin"
+    );
+}
+
+/// An arm of `fault` for any hook on `prefix`.
+#[cfg(feature = "dev-failpoints")]
+fn arm(fault: CallFault, prefix: &[u8]) -> FaultArm {
+    FaultArm {
+        fault,
+        hook: None,
+        prefix: prefix.to_vec(),
+    }
+}
+
+/// S3.7: the failpoints' names are SEAM-20 §3.28's, an empty prefix arms nothing, and a call is matched by its object
+/// key's prefix and, for a qualified arm, its hook (no key, no match). No worker is involved: nothing is signalled.
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn s37_failpoints_are_named_and_armed_by_hook_and_object_key_prefix() {
+    assert_eq!(CallFault::HookTimeout.name(), "ext.hook.timeout");
+    assert_eq!(CallFault::WorkerKill.name(), "ext.worker.kill");
+    for f in CallFault::ALL {
+        assert_eq!(CallFault::parse(f.name()), Some(f));
+    }
+    assert_eq!(CallFault::parse("ext.outbox.duplicate"), None);
+    let pre = HookId::from_name("object.pre-publish").unwrap();
+    let (_, s) = supervisor();
+    let s = s.with_failpoints(vec![
+        arm(CallFault::HookTimeout, b""),
+        FaultArm {
+            hook: Some(pre),
+            ..arm(CallFault::WorkerKill, b"pp/")
+        },
+        arm(CallFault::WorkerKill, b"k/"),
+        arm(CallFault::HookTimeout, b"t/"),
+    ]);
+    assert_eq!(s.faults.len(), 3, "an empty prefix armed");
+    assert_eq!(
+        s.fault_at(hook(), Some(b"k/a")),
+        Some(CallFault::WorkerKill)
+    );
+    assert_eq!(s.fault_at(pre, Some(b"t/a")), Some(CallFault::HookTimeout));
+    // a qualified arm acts on its hook only
+    assert_eq!(s.fault_at(pre, Some(b"pp/a")), Some(CallFault::WorkerKill));
+    assert_eq!(s.fault_at(hook(), Some(b"pp/a")), None);
+    // PRESERVE: another key, or a call on no object, is never matched
+    assert_eq!(s.fault_at(hook(), Some(b"x/k/a")), None);
+    assert_eq!(s.fault_at(hook(), None), None);
+}
+
+/// S3.7: the bed form `<name>[@<hook>]=<prefix>`. The unqualified form arms every hook; a qualified one names a
+/// catalogue hook. DENY: an unknown hook, an unknown point, an empty prefix and an item without `=` arm nothing.
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn s37_a_fault_arm_parses_the_qualified_and_unqualified_forms() {
+    let pre = HookId::from_name("object.pre-publish").unwrap();
+    assert_eq!(
+        FaultArm::parse("ext.worker.kill=c4/"),
+        Ok(arm(CallFault::WorkerKill, b"c4/"))
+    );
+    assert_eq!(
+        FaultArm::parse("ext.worker.kill@object.pre-publish=c4fault-pp/"),
+        Ok(FaultArm {
+            hook: Some(pre),
+            ..arm(CallFault::WorkerKill, b"c4fault-pp/")
+        })
+    );
+    assert_eq!(
+        FaultArm::parse("ext.hook.timeout@get.admit=c4fault-get/").map(|a| a.hook),
+        Ok(HookId::from_name("get.admit"))
+    );
+    for bad in [
+        "ext.worker.kill@object.pre-publsh=c4/",
+        "ext.worker.kill@=c4/",
+        "ext.outbox.duplicate=c4/",
+        "ext.worker.kill@put.admit=",
+        "ext.worker.kill",
+    ] {
+        assert!(FaultArm::parse(bad).is_err(), "{bad}");
+    }
+}
+
+/// S3.7 on the real SDK worker (the `seccomp_worker` example), through the supervisor's one call site:
+/// - `ext.hook.timeout` (armed key): `EXT_HOOK_TIMEOUT`, the worker ended, and the next call served at once by a fresh
+///   process;
+/// - `ext.worker.kill` (armed key): `EXT_WORKER_CRASHED` after the worker was held stopped and killed mid-call (the
+///   call took at least the hold and far less than its deadline, so it was not a timeout), the process gone and
+///   reaped, and the next call served at once by a fresh process;
+/// - PRESERVE: an unarmed key is served normally, on the same worker.
+#[cfg(all(feature = "local-launch", feature = "dev-failpoints"))]
+#[test]
+fn s37_the_failpoints_take_the_real_timeout_and_crash_paths_on_the_real_worker() {
+    #[allow(clippy::duplicate_mod)]
+    #[path = "../../tests/support/dep_info.rs"]
+    mod dep_info;
+
+    let alive = |pid: i32| std::path::Path::new(&format!("/proc/{pid}")).exists();
+    let exe = dep_info::example("seccomp_worker");
+    let bytes = std::fs::read(&exe).unwrap();
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(d.as_ref());
+    let scratch = std::env::temp_dir().join(format!("nvstx-supervisor-fp-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let k1 = WorkerKey {
+        binding: [0xB1; 16],
+        generation: 1,
+        digest,
+        namespace: None,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let s2 = scratch.clone();
+    std::thread::spawn(move || {
+        let gate = SupervisedGate::new(LocalDevLauncher::new(exe, s2).unwrap(), k1)
+            .with_failpoints(vec![
+                arm(CallFault::HookTimeout, b"fp-t/"),
+                arm(CallFault::WorkerKill, b"fp-k/"),
+            ]);
+        let ds: &[(&[u8], &[u8])] = &[(b"dataset-id", b"ds-1")];
+        let call = |object: &[u8]| {
+            gate.supervisor().gate_on(
+                &k1,
+                &BindingConfigOffer::default(),
+                Some(object),
+                hook(),
+                view(ds),
+                DEADLINE,
+            )
+        };
+        let pid = || gate.supervisor().worker_pid();
+        let warm = call(b"plain/a");
+        let pid1 = pid().unwrap();
+        let unarmed = call(b"plain/b");
+        let same = pid() == Some(pid1);
+        let timeout = call(b"fp-t/a");
+        let ended_after_timeout = pid().is_none();
+        let after_timeout = call(b"plain/c");
+        let pid2 = pid().unwrap();
+        let t = std::time::Instant::now();
+        let kill = call(b"fp-k/a");
+        let took = t.elapsed();
+        let ended_after_kill = pid().is_none();
+        let after_kill = call(b"plain/d");
+        let pid3 = pid().unwrap();
+        let _ = tx.send((
+            (warm, unarmed, same),
+            (timeout, ended_after_timeout, after_timeout),
+            (kill, took, ended_after_kill, after_kill),
+            (pid1, pid2, pid3),
+        ));
+    });
+    let (
+        (warm, unarmed, same),
+        (timeout, ended_after_timeout, after_timeout),
+        (kill, took, ended_after_kill, after_kill),
+        (pid1, pid2, pid3),
+    ) = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the supervised run did not finish: a hang");
+    let _ = std::fs::remove_dir_all(&scratch);
+    // PRESERVE: an unarmed key is served, on the same worker
+    assert_eq!(warm, Ok(GateOutcome::Continue));
+    assert_eq!(unarmed, Ok(GateOutcome::Continue));
+    assert!(same, "an unarmed call replaced the worker");
+    // ext.hook.timeout: the real timeout path, then a fresh worker at once
+    assert_eq!(timeout, Err(ExtError::HookTimeout));
+    assert!(ended_after_timeout, "the timed-out worker was kept");
+    assert_eq!(after_timeout, Ok(GateOutcome::Continue));
+    assert!(!alive(pid1), "the timed-out worker was not reaped");
+    // ext.worker.kill: killed mid-call (held at least KILL_AFTER, well inside the deadline), then a fresh worker
+    assert_eq!(kill, Err(ExtError::WorkerCrashed));
+    assert!(
+        took >= KILL_AFTER && took < DEADLINE / 2,
+        "the kill call took {took:?}"
+    );
+    assert!(ended_after_kill, "the killed worker was kept");
+    assert_eq!(after_kill, Ok(GateOutcome::Continue));
+    assert!(!alive(pid2), "the killed worker was not reaped");
+    assert!(
+        pid1 != pid2 && pid2 != pid3 && pid1 != pid3,
+        "{pid1} {pid2} {pid3}"
     );
 }

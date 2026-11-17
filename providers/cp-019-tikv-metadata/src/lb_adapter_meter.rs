@@ -78,8 +78,8 @@ pub trait MeterLog: Send + Sync {
 }
 
 /// The meter ports an adapter serves `AppendMeterCheckpoint` with ([`LbAdapter::with_meter`]); without them method 7
-/// answers `ERR_FEATURE_DISABLED`. (S4.21 5b-2) `producers`, the record half of `OwnMeterProducer` (method 14) with
-/// storage's minting port inside; `None` (the bed's, which keeps its seeded producers) answers method 14
+/// answers `ERR_FEATURE_DISABLED`. (S4.21 5b-2) `producers`, the record half of `OwnMeterProducer` (method 15) with
+/// storage's minting port inside; `None` (the bed's, which keeps its seeded producers) answers method 15
 /// `ERR_FEATURE_DISABLED`.
 #[derive(Clone)]
 pub struct MeterPorts {
@@ -211,7 +211,7 @@ impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H> {
         wire::encode_append_meter_checkpoint_answer(&result).map_err(|_| error(err::ERR_INTERNAL))
     }
 
-    /// (S4.21 5b-2) C2 `OwnMeterProducer` (SEAM-08 method 14): the encoded `OwnMeterProducerAnswer`, the authenticated
+    /// (S4.21 5b-2) C2 `OwnMeterProducer` (SEAM-08 method 15): the encoded `OwnMeterProducerAnswer`, the authenticated
     /// `peer`'s own SEAM-18 `LbRelay` producer (index 0), minted and recorded in the TelemetryAssignment `0x11` family
     /// the first time it asks (`own_producer::own_lb_producer`). The producer is always the peer's node's: the request
     /// names nothing.

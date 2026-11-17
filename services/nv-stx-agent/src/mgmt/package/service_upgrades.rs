@@ -47,6 +47,29 @@
 //! - **Pin** ([`pins`]): a service upgrade that has not failed keeps its staged artifact: removing it is
 //!   `EXT_PACKAGE_REFERENCED` (`super::staged_remove`), since a dependent's `ActivateGeneration` reads the
 //!   dependency's staged manifest.
+//!
+//! **data-service: the storage role's first admission without an agent restart** (storage admission PR2; the XO's
+//! q134, no operator step). The same plan, start and view, with these differences:
+//! - **Who may.** Only a storage card: `lifecycle::serve` attaches the storage launcher to the store
+//!   (`PackageHost::set_storage_launcher`) once the launcher's own start has returned (`StorageLauncher::run_at_start`),
+//!   so no admission's launch lands inside that start's. Only the first admission: nv-stx-storage.service must be reported not
+//!   active (`StorageLauncher::first_admission`, systemd's view). Without a launcher, or with the unit active or its
+//!   state unknown, the plan and the start are `ERR_FAILED_PREREQUISITE` after the replay and staged-artifact checks
+//!   and before any journal write ([`storage_gate`]): nothing is journalled or queued, and a running storage is never
+//!   stopped or restarted. A live data-service upgrade (SEAM-19 §3.19 Drain/Resume) is out of scope.
+//! - **Start's outcome.** After `InstallRelease` is Executed, the worker calls `StorageLauncher::admit`, which checks
+//!   the unit again under the launcher's operation lock, then runs `super::super::role_launch::activate`: the role's
+//!   `Stop` (a no-op on a stopped unit), `activating` journalled, `ActivateGeneration { target: Role(Storage) }`,
+//!   `active` or `failed` journalled, then the launch with a fresh token. The operation's last rev is `succeeded`
+//!   only after `active` is journalled, and the view shows that as `activated` (SEAM-19 INV-DEP-21: an install is never
+//!   reported as an activation; a data-service upgrade is never `installed`). A refused admission is `failed`
+//!   `ERR_FAILED_PREREQUISITE`, a failed activation `failed` `DEP_HELPER_REFUSED` (the helper's detail is logged), and
+//!   an unknown one (`activating` left standing) `awaiting_reconciliation`.
+//! - **Restart** ([`resume_activations`], run by `lifecycle::serve` after the storage launcher's start has reconciled
+//!   an interrupted activation): an unsettled data-service upgrade settles from the storage role's `RoleActivation`
+//!   records journalled since its `running` rev, when there are any: `active` of its release is `succeeded`, `failed`
+//!   of it is `failed`, `activating` stays unsettled, another release's is `failed` `ERR_FAILED_PREREQUISITE`. With none,
+//!   the activation never began, and the job runs again from `InstallRelease` (the gate included).
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
@@ -55,7 +78,8 @@ use std::sync::Arc;
 
 use aws_lc_rs::rand::SystemRandom;
 use nv_stx_config::helper::{self, HelperAction, HelperRequest, Outcome};
-use nv_stx_config::staged_artifact::{CodeTable, StagedArtifactRecord};
+use nv_stx_config::role_activation::{self, ActivationState};
+use nv_stx_config::staged_artifact::{self as staged_rec, CodeTable, StagedArtifactRecord};
 use nv_stx_errors::{ErrorCode, dep, err, registry};
 use nv_stx_journal::frame::Frame;
 use nv_stx_mgmt_api::installation::plugin_change_warning;
@@ -72,6 +96,7 @@ use nv_stx_mgmt_api::service_upgrade::{
 };
 use nv_stx_types::generation::DevelopmentEpoch;
 use nv_stx_types::id::{NodeId, OperationId, PrincipalId, RequestId};
+use nv_stx_types::topology::ServiceRole;
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 use tokio::io::AsyncRead;
 
@@ -81,6 +106,7 @@ use crate::mgmt::idempotency::{self as idem, Prior};
 use crate::mgmt::listener::OsEntropy;
 use crate::mgmt::local::{ClaimHost, MAX_BODY_BYTES, Refusal, request_reconcile};
 use crate::mgmt::operations as ops;
+use crate::mgmt::role_launch::Activated;
 use crate::mgmt::session::{Answer, Head, read_body};
 use crate::mgmt::upgrade_audit::{self, Origin as AuditOrigin, ServiceStep, UpgradeActor};
 
@@ -203,21 +229,65 @@ fn unsupported(field: &'static str) -> Refusal {
     }
 }
 
-/// Why an `artifact_kind` is not this route's (SEAM-17 §3.12, the joint ruling): `None` for `native-dependency`.
-/// `core` has `/v1/system/upgrades` and `plugin`/`provider` the installation routes, so they are `validation_failed`;
-/// the other service kinds belong here but are not served, so they are `unsupported_feature`.
+/// Why an `artifact_kind` is not this route's (SEAM-17 §3.12, the joint ruling): `None` for `native-dependency` and
+/// (storage admission PR2) `data-service`. `core` has `/v1/system/upgrades` and `plugin`/`provider` the installation
+/// routes, so they are `validation_failed`; the other service kinds belong here but are not served, so they are
+/// `unsupported_feature`.
 fn kind_refusal(kind: ArtifactKind) -> Option<Refusal> {
     match kind {
-        ArtifactKind::NativeDependency => None,
+        ArtifactKind::NativeDependency | ArtifactKind::DataService => None,
         ArtifactKind::Core | ArtifactKind::Plugin | ArtifactKind::Provider => {
             Some(Refusal::field("artifact_kind"))
         }
-        ArtifactKind::DataService
-        | ArtifactKind::KmsService
+        ArtifactKind::KmsService
         | ArtifactKind::ManagementService
         | ArtifactKind::ThirdPartyRuntime
         | ArtifactKind::Profile => Some(unsupported("artifact_kind")),
     }
+}
+
+/// Whether a data-service upgrade may be planned or started now (module doc, "data-service"): a storage launcher is
+/// attached and its unit is reported not active. Read before the store's hold (it asks systemd), applied under it after
+/// the replay check. The text names why not.
+fn storage_gate(p: &PackageHost) -> Result<(), String> {
+    let Some(l) = p.storage_launcher() else {
+        return Err(
+            "no storage launcher is attached (not a storage card, or the agent's start of storage has not returned \
+             yet), so no data-service is admitted now"
+                .to_owned(),
+        );
+    };
+    l.first_admission()
+}
+
+/// The refusal of a data-service plan or start the gate closed ([`storage_gate`]), logged with why.
+fn gate_refusal(why: &str, digest: &ArtifactDigest) -> Refusal {
+    tracing::warn!(f.artifact = %digest, reason = %why,
+        "service upgrade: data-service refused before any write (the storage role's first admission only)");
+    Refusal::problem(err::ERR_FAILED_PREREQUISITE)
+}
+
+/// The kind of the staged artifact `digest`: its served record's, else its last `0x8030` record's in `frames` (a
+/// removed artifact's), else `native-dependency` (the only kind served before data-service).
+fn kind_of(
+    staged: Option<&StagedArtifactRecord>,
+    frames: &[Frame],
+    digest: &ArtifactDigest,
+) -> ArtifactKind {
+    if let Some(r) = staged {
+        return r.kind;
+    }
+    frames
+        .iter()
+        .rev()
+        .filter(|f| f.record_type == staged_rec::RECORD_TYPE)
+        .find_map(|f| {
+            staged_rec::decode(&f.payload, f.payload_version)
+                .ok()
+                .filter(|r| r.artifact == digest.0)
+                .map(|r| r.kind)
+        })
+        .unwrap_or(ArtifactKind::NativeDependency)
 }
 
 /// The plan body: each member read first, so a refusal names it; then the strict request.
@@ -308,13 +378,35 @@ pub(crate) fn pins(frames: &[Frame], digest: &[u8; 32]) -> bool {
         .any(|s| !matches!(s, OperationState::Failed | OperationState::Cancelled))
 }
 
-/// The view's state of an operation state.
-const fn state_of(s: OperationState) -> ServiceUpgradeState {
+/// Whether a service upgrade of `digest` has succeeded (its latest rev is `succeeded`): the helper installed the
+/// release (S4.13 slice 2, R34 (2): the agent's admitted-native document names only a release a succeeded service
+/// upgrade installed).
+pub(crate) fn installed(frames: &[Frame], digest: &[u8; 32]) -> bool {
+    let target = staged_target(&ArtifactDigest(*digest));
+    let mut latest: BTreeMap<OperationId, OperationState> = BTreeMap::new();
+    for f in frames.iter().filter(|f| f.record_type == mop::RECORD_TYPE) {
+        if let Ok(r) = mop::decode_operation_record(&f.payload, f.payload_version)
+            && r.kind == OperationKind::ServiceUpgrade
+            && r.target == target
+        {
+            latest.insert(r.operation_id, r.state);
+        }
+    }
+    latest.values().any(|s| *s == OperationState::Succeeded)
+}
+
+/// The view's state of an operation state of an upgrade of `kind`: `succeeded` is a native-dependency's `installed`
+/// and a data-service's `activated` (the worker writes it only after the storage role's `active` record; SEAM-19
+/// INV-DEP-21).
+fn state_of(s: OperationState, kind: ArtifactKind) -> ServiceUpgradeState {
     match s {
         OperationState::Queued => ServiceUpgradeState::Planned,
         OperationState::Running
         | OperationState::Cancelling
         | OperationState::AwaitingReconciliation => ServiceUpgradeState::Installing,
+        OperationState::Succeeded if kind == ArtifactKind::DataService => {
+            ServiceUpgradeState::Activated
+        }
         OperationState::Succeeded => ServiceUpgradeState::Installed,
         OperationState::Failed | OperationState::Cancelled => ServiceUpgradeState::Failed,
     }
@@ -343,10 +435,11 @@ enum Answered {
     Change,
 }
 
-/// The view of rev `op` of a service upgrade on `node`, with its staged record `staged` (when still served), as the
-/// `answered` route serves it, checked by `ServiceUpgradeView::check` before it is served.
+/// The view of rev `op` of a service upgrade of `kind` on `node`, with its staged record `staged` (when still served),
+/// as the `answered` route serves it, checked by `ServiceUpgradeView::check` before it is served.
 fn view(
     op: &OperationRecord,
+    kind: ArtifactKind,
     staged: Option<&StagedArtifactRecord>,
     node: &NodeId,
     request: &RequestId,
@@ -354,7 +447,8 @@ fn view(
 ) -> Result<ServiceUpgradeView, ErrorCode> {
     let id = op.operation_id.to_text();
     let digest = digest_of_target(&op.target).ok_or(err::ERR_INTERNAL)?;
-    let state = state_of(op.state);
+    let artifact_kind = kind;
+    let state = state_of(op.state, artifact_kind);
     let node_text = node.to_text();
     let kind = |k: &str| ResourceKind::new(k).map_err(|_| err::ERR_INTERNAL);
     let at = |ms: u64| Rfc3339Millis::from_unix_millis(ms).ok_or(err::ERR_INTERNAL);
@@ -405,7 +499,7 @@ fn view(
         },
         upgrade_id: op.operation_id,
         request: ServiceUpgradePlanRequest {
-            artifact_kind: ArtifactKind::NativeDependency,
+            artifact_kind,
             staged_artifact_digest: digest,
         },
         state,
@@ -437,12 +531,13 @@ fn view(
 /// The JSON body and entity tag of [`view`].
 fn rendered(
     op: &OperationRecord,
+    kind: ArtifactKind,
     staged: Option<&StagedArtifactRecord>,
     node: &NodeId,
     request: &RequestId,
     answered: Answered,
 ) -> Result<(Vec<u8>, String), ErrorCode> {
-    let v = view(op, staged, node, request, answered)?;
+    let v = view(op, kind, staged, node, request, answered)?;
     let body = serde_json::to_vec(&v).map_err(|_| err::ERR_INTERNAL)?;
     Ok((body, v.meta.revision.etag()))
 }
@@ -467,9 +562,17 @@ fn replay_body(
         .into_iter()
         .find(|(_, r)| r.rev == rev)?;
     let digest = digest_of_target(&op.target)?;
-    rendered(&op, staged.get(&digest.0), node, request, Answered::Change)
-        .ok()
-        .map(|(b, _)| b)
+    let rec = staged.get(&digest.0);
+    rendered(
+        &op,
+        kind_of(rec, frames, &digest),
+        rec,
+        node,
+        request,
+        Answered::Change,
+    )
+    .ok()
+    .map(|(b, _)| b)
 }
 
 /// What a plan or a start decided under the store's hold.
@@ -487,8 +590,15 @@ struct Job {
     node: NodeId,
     artifact: ArtifactDigest,
     epoch: DevelopmentEpoch,
-    /// The seq of the operation's `running` record: the request's `journal_seq`.
+    /// The seq of the operation's latest record (`running` for a fresh start): the request's `journal_seq`.
     seq: u64,
+    /// The staged artifact's kind: a data-service is activated after its install (module doc, "data-service").
+    kind: ArtifactKind,
+    /// The seq of the operation's first `running` record: a data-service activation's `RoleActivation` records come
+    /// after it ([`resume_activations`]).
+    since: u64,
+    /// Asked again at the agent's start: a data-service job first settles from the journal ([`settled_activation`]).
+    resumed: bool,
 }
 
 /// A replay's body renderer: (frames, link, entity tag) to the body, `None` when it cannot be rendered.
@@ -595,6 +705,8 @@ fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8]) -> Answer {
         Ok(r) => r,
         Err(r) => return Answer::Refused(r),
     };
+    // read before the store's hold: it asks systemd (module doc, "data-service")
+    let gate = (req.artifact_kind == ArtifactKind::DataService).then(|| storage_gate(p));
     let decided = decide(p, |mut t| {
         let code = Refusal::problem;
         // S6-R18b: an unreadable store is never appended to
@@ -628,6 +740,11 @@ fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8]) -> Answer {
         if !eligible(rec.mode, rec.development_epoch, Some(t.mode)) {
             return Err(code(dep::DEP_DEV_ONLY_ARTIFACT));
         }
+        // SEAM-19 INV-DEP-21: a data-service is planned only for the storage role's first admission, on a storage card
+        // whose storage is not running; refused before any write
+        if let Some(Err(why)) = &gate {
+            return Err(gate_refusal(why, &req.staged_artifact_digest));
+        }
         // nv-stx ruling (a): the ID comes only from the agent's entropy
         let upgrade_id = OperationId::generate(&mut OsEntropy(SystemRandom::new()))
             .map_err(|_| code(err::ERR_INTERNAL))?;
@@ -646,8 +763,15 @@ fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8]) -> Answer {
             rev: 1,
         };
         // the answer is rendered before the batch, so its idempotency record is in the same batch as the change
-        let (view_body, tag) =
-            rendered(&op, Some(rec), &node_id, &by.request, Answered::Change).map_err(code)?;
+        let (view_body, tag) = rendered(
+            &op,
+            rec.kind,
+            Some(rec),
+            &node_id,
+            &by.request,
+            Answered::Change,
+        )
+        .map_err(code)?;
         commit(p, &mut t, node, by, &b, &op, (201, &view_body, &tag), false)?;
         Ok(Decided::Accepted(Answer::Tagged(201, view_body, tag), None))
     });
@@ -671,6 +795,8 @@ fn start(
     if !empty {
         return Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_FIELD_INVALID));
     }
+    // read before the store's hold (it asks systemd), applied to a data-service only (module doc, "data-service")
+    let gate = storage_gate(p);
     let decided = decide(p, |mut t| {
         let code = Refusal::problem;
         if t.ops.unreadable() {
@@ -724,9 +850,23 @@ fn start(
         if !eligible(rec.mode, rec.development_epoch, Some(t.mode)) {
             return Err(code(dep::DEP_DEV_ONLY_ARTIFACT));
         }
+        // SEAM-19 INV-DEP-21: a data-service starts only as the storage role's first admission, on a storage card
+        // whose storage is not running (nothing journalled, nothing queued, a running storage never stopped)
+        if rec.kind == ArtifactKind::DataService
+            && let Err(why) = &gate
+        {
+            return Err(gate_refusal(why, &digest));
+        }
         let op = ops::next(&prev, OperationState::Running, None, t.now_unix_ms);
-        let (view_body, tag) =
-            rendered(&op, Some(rec), &node_id, &by.request, Answered::Change).map_err(code)?;
+        let (view_body, tag) = rendered(
+            &op,
+            rec.kind,
+            Some(rec),
+            &node_id,
+            &by.request,
+            Answered::Change,
+        )
+        .map_err(code)?;
         let seq = commit(p, &mut t, node, by, &b, &op, (202, &view_body, &tag), true)?;
         let job = Job {
             upgrade_id: id,
@@ -734,6 +874,9 @@ fn start(
             artifact: digest,
             epoch: t.mode.epoch,
             seq,
+            kind: rec.kind,
+            since: seq,
+            resumed: false,
         };
         Ok(Decided::Accepted(
             Answer::Tagged(202, view_body, tag),
@@ -775,9 +918,11 @@ fn get(
             return Err(code(err::ERR_CONCEALED_NOT_FOUND));
         };
         let digest = digest_of_target(&op.target).ok_or_else(|| code(err::ERR_INTERNAL))?;
+        let rec = t.staged.get(&digest.0);
         let (body, tag) = rendered(
             &op,
-            t.staged.get(&digest.0),
+            kind_of(rec, t.journal.frames(), &digest),
+            rec,
             &node_id,
             request,
             Answered::View,
@@ -814,7 +959,7 @@ fn spawn(p: &Arc<PackageHost>, jobs: Vec<Job>) {
         .name("nv-stx-svc-upgrade".to_owned())
         .spawn(move || {
             for job in &jobs {
-                let step = ask(&host, job);
+                let step = run_job(&host, job);
                 finish(&host, job, &step);
             }
         });
@@ -823,6 +968,93 @@ fn spawn(p: &Arc<PackageHost>, jobs: Vec<Job>) {
             "service upgrade: no worker thread; the upgrade stays installing until the next start"
         );
     }
+}
+
+/// What `job` came to: `InstallRelease` ([`ask`]), then for a data-service the storage role's admission
+/// ([`admit`]); a resumed data-service job first settles from the journal when its activation already ran
+/// ([`settled_activation`]).
+fn run_job(p: &PackageHost, job: &Job) -> Step {
+    if job.kind == ArtifactKind::DataService
+        && job.resumed
+        && let Some(step) = settled_activation(p, job)
+    {
+        return step;
+    }
+    let step = ask(p, job);
+    if job.kind == ArtifactKind::DataService && step == Step::Executed {
+        admit(p, job)
+    } else {
+        step
+    }
+}
+
+/// The storage role's admission of the installed data-service release of `job` (module doc, "data-service"):
+/// `succeeded` (the view's `activated`) only once `active` is journalled (SEAM-19 INV-DEP-21).
+fn admit(p: &PackageHost, job: &Job) -> Step {
+    let id = job.upgrade_id.to_text();
+    let Some(l) = p.storage_launcher() else {
+        tracing::warn!(f.upgrade_id = %id, "service upgrade: no storage launcher; the data-service is installed, not activated");
+        return Step::Refused(name(err::ERR_FAILED_PREREQUISITE));
+    };
+    match l.admit(job.artifact) {
+        Activated::Active(launched) => {
+            tracing::info!(f.upgrade_id = %id, f.artifact = %job.artifact, launched = ?launched,
+                "service upgrade: the storage role is activated (active journalled) and launched");
+            Step::Executed
+        }
+        Activated::Refused(why) => {
+            tracing::warn!(f.upgrade_id = %id, reason = %why, "service upgrade: the storage admission was refused; nothing journalled");
+            Step::Refused(name(err::ERR_FAILED_PREREQUISITE))
+        }
+        Activated::Failed(detail, relaunched) => {
+            tracing::warn!(f.upgrade_id = %id, detail = %detail, relaunched = ?relaunched,
+                "service upgrade: the helper refused the storage activation; failed journalled");
+            Step::Refused(name(dep::DEP_HELPER_REFUSED))
+        }
+        Activated::Unknown(why) => {
+            tracing::error!(f.upgrade_id = %id, reason = %why,
+                "service upgrade: the storage activation's outcome is unknown; reconciled at the next agent start");
+            Step::Unknown
+        }
+    }
+}
+
+/// The outcome of a resumed data-service `job` from the storage role's `RoleActivation` records journalled after its
+/// first `running` rev (module doc, "Restart"): `None` when there are none (the activation never began, so the job
+/// runs again).
+fn settled_activation(p: &PackageHost, job: &Job) -> Option<Step> {
+    let latest = p
+        .install_txn(|t| {
+            let mut latest: Option<(ArtifactDigest, ActivationState)> = None;
+            for f in t.journal.frames() {
+                if f.seq <= job.since || f.record_type != role_activation::RECORD_TYPE {
+                    continue;
+                }
+                // an undecodable record: the storage launcher's start failed closed on the same fold
+                let r = role_activation::decode(&f.payload, f.payload_version)
+                    .map_err(|_| err::ERR_INTERNAL)?;
+                if r.role == ServiceRole::Storage {
+                    latest = Some((r.artifact, r.state));
+                }
+            }
+            Ok(latest)
+        })
+        .ok()?;
+    let id = job.upgrade_id.to_text();
+    let step = match latest? {
+        (a, ActivationState::Active) if a == job.artifact => Step::Executed,
+        (a, ActivationState::Failed) if a == job.artifact => {
+            Step::Refused(name(dep::DEP_HELPER_REFUSED))
+        }
+        (a, ActivationState::Activating) if a == job.artifact => Step::Unknown,
+        (a, state) => {
+            tracing::warn!(f.upgrade_id = %id, f.artifact = %job.artifact, f.role_release = %a, f.role_state = state.name(),
+                "service upgrade: another storage activation followed this one; it is not settled as activated");
+            Step::Refused(name(err::ERR_FAILED_PREREQUISITE))
+        }
+    };
+    tracing::info!(f.upgrade_id = %id, outcome = ?step, "service upgrade: the data-service settles from the journal at start");
+    Some(step)
 }
 
 /// Queues `InstallRelease` of `job` and waits for its result (one request in the helper queue at a time). A failed
@@ -928,9 +1160,22 @@ fn finish(p: &PackageHost, job: &Job, step: &Step) {
     }
 }
 
-/// At agent start: every service upgrade left `running` or `awaiting_reconciliation` asks for its `InstallRelease`
-/// again (module doc, "Restart"), bound to its latest record's seq and its plan's epoch, on one worker thread.
+/// At agent start: every native-dependency service upgrade left `running` or `awaiting_reconciliation` asks for its
+/// `InstallRelease` again (module doc, "Restart"), bound to its latest record's seq and its plan's epoch, on one worker
+/// thread. A data-service one is [`resume_activations`]'s.
 pub(crate) fn resume(p: &Arc<PackageHost>) {
+    resume_where(p, |k| k != ArtifactKind::DataService);
+}
+
+/// At agent start, once the storage launcher's start has reconciled an interrupted storage activation (or at once on a
+/// node with no storage launcher): every data-service service upgrade left `running` or `awaiting_reconciliation`
+/// settles from the journal, or runs again when its activation never began (module doc, "data-service", "Restart").
+pub(crate) fn resume_activations(p: &Arc<PackageHost>) {
+    resume_where(p, |k| k == ArtifactKind::DataService);
+}
+
+/// The unsettled service upgrades whose staged artifact's kind `take` accepts, asked again on one worker thread.
+fn resume_where(p: &Arc<PackageHost>, take: impl Fn(ArtifactKind) -> bool) {
     let jobs = p.install_txn(|t| {
         let (_, node) = node_of(&t)?;
         let frames = t.journal.frames();
@@ -944,19 +1189,29 @@ pub(crate) fn resume(p: &Arc<PackageHost>) {
             {
                 continue;
             }
-            let (Some(artifact), Some((seq, _))) = (
-                digest_of_target(&r.target),
-                history(frames, &r.operation_id).pop(),
-            ) else {
+            let revs = history(frames, &r.operation_id);
+            let (Some(artifact), Some((seq, _))) = (digest_of_target(&r.target), revs.last())
+            else {
                 tracing::error!(f.upgrade_id = %r.operation_id.to_text(), "service upgrade: an unsettled upgrade names no artifact; not resumed");
                 continue;
             };
+            let kind = kind_of(t.staged.get(&artifact.0), frames, &artifact);
+            if !take(kind) {
+                continue;
+            }
+            let since = revs
+                .iter()
+                .find(|(_, rev)| rev.state == OperationState::Running)
+                .map_or(*seq, |(s, _)| *s);
             jobs.push(Job {
                 upgrade_id: r.operation_id,
                 node,
                 artifact,
                 epoch: r.development_epoch,
-                seq,
+                seq: *seq,
+                kind,
+                since,
+                resumed: true,
             });
         }
         Ok(jobs)
