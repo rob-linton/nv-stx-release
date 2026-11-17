@@ -453,6 +453,51 @@ fn deny_a_dist_recording_a_bed_only_or_dev_feature_is_refused_by_name() {
     }
 }
 
+/// A clean generic-host x86_64 release record of `nv-stx-lb` with `features`.
+fn lb_dist(features: &[&str]) -> DistOutput {
+    dist_with(
+        ("nv-stx-lb", "nv-stx-lb"),
+        inventory("nv-stx-lb", json!([]), json!([])),
+        |r| r.features = features.iter().map(|f| (*f).to_string()).collect(),
+    )
+    .dist
+}
+
+/// DENY (#2814 review L2): an lb dist recording the DEVELOPMENT-ONLY cuObject direct-client provider is refused by
+/// name beside its release features. ALLOW: the lb's release features alone (`default`, `generic`, and the
+/// non-development `provider-fabric`) pass the check.
+#[test]
+fn deny_an_lb_dist_with_the_development_cuobject_provider_allow_its_release_features() {
+    let lb = role("lb").unwrap();
+    let f = check_dist(
+        &lb_dist(&["default", "generic", "provider-cuobject-rdma"]),
+        lb,
+        None,
+    );
+    assert!(
+        f.has(&format!(
+            "{BED_FEATURE_REFUSED}: nv-stx-lb: feature provider-cuobject-rdma"
+        )),
+        "{:?}",
+        f.errors
+    );
+    assert_eq!(
+        f.errors
+            .iter()
+            .filter(|e| e.contains(BED_FEATURE_REFUSED))
+            .count(),
+        1,
+        "only the development feature is refused: {:?}",
+        f.errors
+    );
+    let f = check_dist(
+        &lb_dist(&["default", "generic", "provider-fabric"]),
+        lb,
+        None,
+    );
+    assert!(f.ok(), "{:?}", f.errors);
+}
+
 /// ALLOW: the KMS's release features (`default`, `generic`, `provider-cp-022`) pass, and the release built from that
 /// record is produced, signed and admitted.
 #[test]
