@@ -28,7 +28,9 @@
 //!   default `drain`). The revoke writer: so is `POST …/{installation_id}/revoke` (group `installations`).
 //!   `GET …/{installation_id}` (group `observe`) answers `installations::view`'s body and ETag. The delegate reads
 //!   and updates only an installation its own binding created, checked before the installation is read: another
-//!   binding's or an unknown one is the same concealed 404 (SEAM-17 INV-MGT-09).
+//!   binding's or an unknown one is the same concealed 404 (SEAM-17 INV-MGT-09). `GET /v1/system/plugin-installations`
+//!   (group `observe`) answers `installations::list`'s body for the delegate: only the installations its own binding
+//!   created; no query crosses check 6, so it is the first page at the default size.
 //! - **Staged removal** (S2.2 task 5c): `DELETE /v1/system/plugin-packages/staged/{artifact_digest}` (group
 //!   `installations`, or `core_upgrade` for a `core` artifact: the group its upload chose by kind, nv-stx6's ruling
 //!   5c-2) is served by `package::staged_remove::serve`, the local route's own handler, as the delegate
@@ -113,6 +115,8 @@ pub(crate) async fn http(
         .flatten()
         .map(str::to_owned);
     let install_view = installations::view_id(call.method, &call.path).map(str::to_owned);
+    // the installation list (group observe; check 6 refused any query, so the first page at the default size)
+    let install_list = installations::is_list_route(call.method, &call.path);
     // S2.2 task 5c: the staged-artifact removal (group installations)
     let staged = staged_remove::is_route(call.method, &call.path);
     if !uploads
@@ -123,6 +127,7 @@ pub(crate) async fn http(
         && !staged
         && operation.is_none()
         && install_view.is_none()
+        && !install_list
     {
         return refusal(request_id, err::ERR_UNSUPPORTED);
     }
@@ -167,6 +172,16 @@ pub(crate) async fn http(
         }
         // SEAM-17 INV-MGT-09: the local route's own body, never as a node administrator
         let answer = installations::view(p.as_ref(), owner, false, Some(&id));
+        return response(request_id, answer);
+    }
+    // the installation list (group observe), for the delegate alone: only the installations its own binding created,
+    // decided before any is read, with a successor named only when its binding created it
+    if install_list {
+        if call.group != ActionGroup::Observe {
+            return refusal(request_id, con::CON_ACTION_NOT_DELEGATED);
+        }
+        // SEAM-17 INV-MGT-09: the local route's own body, never as a node administrator; no query crossed check 6
+        let answer = installations::list(p.as_ref(), owner, false, None);
         return response(request_id, answer);
     }
     // S2.2 task 5b: the installation create and update as the console delegate, through the local routes' own serve
