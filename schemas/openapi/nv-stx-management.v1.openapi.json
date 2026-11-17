@@ -2832,7 +2832,7 @@
       },
       "ServiceUpgradePlanRequest": {
         "additionalProperties": false,
-        "description": "POST /v1/system/service-upgrades (SEAM-17 §3.12; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradePlanRequest`. Both members are required. artifact_kind is a SEAM-02 ArtifactKind, and only native-dependency is served (SEAM-19 joint ruling of 12 November 2026)",
+        "description": "POST /v1/system/service-upgrades (SEAM-17 §3.12; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradePlanRequest`. Both members are required. artifact_kind is a SEAM-02 ArtifactKind, and native-dependency (SEAM-19 joint ruling of 12 November 2026) and data-service (the storage role's first admission, the XO's q134) are served",
         "properties": {
           "artifact_kind": {
             "enum": [
@@ -2854,7 +2854,7 @@
         "type": "object"
       },
       "ServiceUpgradeView": {
-        "description": "A native-dependency service upgrade (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradeView`, ResourceMeta flattened in (kind service_upgrade, lifecycle_state = state), the projection of its 0x0040 service_upgrade operation. installed_path is present exactly in installed, failure exactly in failed; there is no activated state. warnings is present exactly in the plan's 201 and the start's 202 (and their replays): the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim, with no confirmation step (INV-MGT-21; a service upgrade is a plugin/provider change, SEAM-17 owner ruling of 13 November 2026); GET carries none",
+        "description": "A native-dependency or data-service service upgrade (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b; storage admission, the XO's q134): nv-stx-mgmt-api `service_upgrade::ServiceUpgradeView`, ResourceMeta flattened in (kind service_upgrade, lifecycle_state = state), the projection of its 0x0040 service_upgrade operation. installed is a native-dependency's end and activated a data-service's (only once the storage role's active RoleActivation record is journalled; SEAM-19 INV-DEP-21), never the other kind's; installed_path is present exactly in installed, failure exactly in failed. warnings is present exactly in the plan's 201 and the start's 202 (and their replays): the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim, with no confirmation step (INV-MGT-21; a service upgrade is a plugin/provider change, SEAM-17 owner ruling of 13 November 2026); GET carries none",
         "properties": {
           "failure": { "$ref": "#/components/schemas/Problem" },
           "installed_path": { "type": "string" },
@@ -2871,7 +2871,10 @@
           },
           "request": { "$ref": "#/components/schemas/ServiceUpgradePlanRequest" },
           "signature_status": { "type": "string" },
-          "state": { "enum": ["planned", "installing", "installed", "failed"], "type": "string" },
+          "state": {
+            "enum": ["planned", "installing", "installed", "activated", "failed"],
+            "type": "string"
+          },
           "upgrade_id": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "warnings": {
             "items": { "$ref": "#/components/schemas/Warning" },
@@ -6375,7 +6378,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Plan the install of a staged, verified native-dependency artifact (SEAM-17 §3.12; SEAM-19 §3.19, joint ruling of 12 November 2026: InstallRelease only, the result is installed, never activated; S2.2 task 7b). artifact_kind must be native-dependency: core, plugin and provider are 422 MGT_FIELD_INVALID on artifact_kind (they have their own routes), and data-service, kms-service, management-service, third-party-runtime and profile are 501 ERR_UNSUPPORTED. A digest that is not a served staged native-dependency is 422 on staged_artifact_digest; a development artifact outside its epoch is DEP_DEV_ONLY_ARTIFACT. One host-journal batch of the service_upgrade operation (0x0040, queued), its Idempotency-Key record (0x0042) and its dep.upgrade.planned audit record (action 85). Needs an unrestricted node.admin session, or a console channel request in group core_upgrade (as the binding's console delegate, origin console_channel)",
+        "summary": "Plan the install of a staged, verified native-dependency artifact (SEAM-17 §3.12; SEAM-19 §3.19, joint ruling of 12 November 2026: InstallRelease only, the result is installed, never activated; S2.2 task 7b), or the storage role's first admission of a staged, verified data-service artifact (storage admission without an agent restart, the XO's q134: InstallRelease, then the storage role's ActivateGeneration and launch; the result is activated). artifact_kind must be native-dependency or data-service: core, plugin and provider are 422 MGT_FIELD_INVALID on artifact_kind (they have their own routes), and kms-service, management-service, third-party-runtime and profile are 501 ERR_UNSUPPORTED. A digest that is not a served staged artifact of that kind is 422 on staged_artifact_digest; a development artifact outside its epoch is DEP_DEV_ONLY_ARTIFACT. A data-service plan on a node that is not a storage card, or while nv-stx-storage.service is active (a live storage upgrade, SEAM-19 §3.19 Drain/Resume, is not served), is ERR_FAILED_PREREQUISITE. One host-journal batch of the service_upgrade operation (0x0040, queued), its Idempotency-Key record (0x0042) and its dep.upgrade.planned audit record (action 85). Needs an unrestricted node.admin session, or a console channel request in group core_upgrade (as the binding's console delegate, origin console_channel)",
         "x-nv-stx-action": "mgmt:system.service_upgrades.create",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": true,
@@ -6406,7 +6409,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "A native-dependency service upgrade's state (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b): planned, installing (InstallRelease asked for, outcome not yet journalled), installed (with installed_path, /var/lib/nv-stx/releases/native-deps/<name>/<release_id>) or failed (with the helper's code); never activated, a dependent provider binds the release at its own ActivateGeneration. The ETag is the operation's revision. An unknown or malformed ID is the concealed 404. Over the console channel (group core_upgrade) the binding's delegate reads only an upgrade it planned; any other is the same concealed 404",
+        "summary": "A service upgrade's state (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b): planned, installing (InstallRelease, and for a data-service the activation, asked for, outcome not yet journalled), installed (a native-dependency, with installed_path, /var/lib/nv-stx/releases/native-deps/<name>/<release_id>), activated (a data-service, only once the storage role's active RoleActivation record is journalled; SEAM-19 INV-DEP-21) or failed (with the helper's code, or ERR_FAILED_PREREQUISITE for a refused activation); a native-dependency is never activated, a dependent provider binds the release at its own ActivateGeneration. The ETag is the operation's revision. An unknown or malformed ID is the concealed 404. Over the console channel (group core_upgrade) the binding's delegate reads only an upgrade it planned; any other is the same concealed 404",
         "x-nv-stx-action": "mgmt:system.service_upgrades.get",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": true,
@@ -6502,7 +6505,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Start a planned native-dependency service upgrade (SEAM-17 §3.12; SEAM-19 §3.19 steps 1 and 4's InstallRelease; S2.2 task 7b). No body (an empty JSON object is tolerated). An upgrade that is not planned is ERR_FAILED_PREREQUISITE; a development epoch other than the plan's is DEP_MODE_EPOCH_STALE. One host-journal batch of the operation's running revision, its Idempotency-Key record and its dep.upgrade.started audit record (action 86), then one helper InstallRelease; its outcome is journalled as installed or failed. A restart re-asks an unsettled one (InstallRelease verifies an installed tree and never overwrites it). Over the console channel (group core_upgrade) the binding's delegate starts only an upgrade it planned; any other is the same concealed 404",
+        "summary": "Start a planned service upgrade (SEAM-17 §3.12; SEAM-19 §3.19 steps 1 and 4's InstallRelease; S2.2 task 7b). No body (an empty JSON object is tolerated). An upgrade that is not planned is ERR_FAILED_PREREQUISITE, and so is a data-service one on a node that is not a storage card or while nv-stx-storage.service is active (nothing journalled; a running storage is never stopped); a development epoch other than the plan's is DEP_MODE_EPOCH_STALE. One host-journal batch of the operation's running revision, its Idempotency-Key record and its dep.upgrade.started audit record (action 86), then one helper InstallRelease; its outcome is journalled as installed or failed. A data-service release is then activated as the storage role (journal-first RoleActivation records, ActivateGeneration) and launched, and the outcome is journalled as activated or failed. A restart re-asks an unsettled one (InstallRelease verifies an installed tree and never overwrites it). Over the console channel (group core_upgrade) the binding's delegate starts only an upgrade it planned; any other is the same concealed 404",
         "x-nv-stx-action": "mgmt:system.service_upgrades.start",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": true,
