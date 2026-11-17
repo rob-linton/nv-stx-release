@@ -9,10 +9,12 @@
 //
 // This file defines the session start (`Hello`/`HelloAck`), the KMS administration relay (`KmsAdmin`/`KmsAdminResult`)
 // and product dispatch to handlers linked into a role service (`ProductDispatch`/`ProductDispatchResult`, tags 5 and 6,
-// §3.2.1; KMS slice 2e (ii-a1), the owners' assignment of 13 November 2026), and the storage discovery query and its
+// §3.2.1; KMS slice 2e (ii-a1), the owners' assignment of 13 November 2026), the storage discovery query and its
 // `StorageDiscoveryReport` (`StorageDiscoveryQuery`/`StorageDiscoveryReport`, tags 10 and 11, behind node
-// `GET /v1/system/nodes/{node_id}/storage-discoveries`; S1.6 task 5, the SEAM-17 co-owner's ruling of 16 November 2026).
-// Tags 7-9 are assigned to the storage fault messages. The other §3.21.1 messages (`Readiness`,
+// `GET /v1/system/nodes/{node_id}/storage-discoveries`; S1.6 task 5, the SEAM-17 co-owner's ruling of 16 November 2026)
+// and the namespace metrics pull from nv-stx-lb
+// (`NamespaceMetricsQuery`/`NamespaceMetricsReport`, tags 12 and 13; S4.22 task 2 slice 1b, the SEAM-17/SEAM-18 owner's
+// ruling R9 of 16 November 2026). Tags 7-9 are assigned to the storage fault messages. The other §3.21.1 messages (`Readiness`,
 // `ApplyConfig`/`ConfigApplied`, `Drain`/`Resume`/`DrainProgress`, `PrepareStop`/`StopReady`, `FenceEpoch`,
 // `StatusQuery`/`FootprintReport`, `CapabilityReport`, `DiagnosticsQuery`/`DiagnosticsResult`,
 // `DevControl`/`DevControlResult` and the SEAM-26 platform additions `OwnershipView`, `OwnershipRelease`,
@@ -70,12 +72,28 @@
 //   only, `none`, `ours` or `foreign`, never its bytes or IDs; `qualification` `production`, `development-only` or
 //   `unqualified`; `excluded` empty, or the reason `root-or-os-state`, `tray-cache-or-boot`,
 //   `not-enrolled-for-co-hosting` or `other-owner`. A report breaking a rule is refused whole by the agent.
+// - `NamespaceMetricsQuery` / `NamespaceMetricsReport` (ruling R9): the agent sends a query only to an lb role that
+//   offered `ns-metrics.v1` in its checked `HelloAck`. `request_id` is 16 raw bytes, not all zero, the same in every
+//   part of one fetch and echoed in each report. Part 0 carries `snapshot_id` 0: the lb takes one snapshot of its
+//   per-namespace S3 request metrics, keeps its packed parts as session state and answers part 0 with a non-zero
+//   `snapshot_id`; every later query names part `n + 1` and that `snapshot_id`, and the lb closes the session on any
+//   other query. `last` marks the final part. `snapshot_id`, `epoch` (the lb recorder's process-start nonce),
+//   `series_dropped` and `total_families` (the distinct families of the snapshot) are the same in every part; the agent
+//   abandons the fetch when a report's part, request or any of them is not the expected one. Each report is packed to at
+//   most 56 KiB. A `NamespaceFamily` names its namespace by its canonical ID text and carries the family in SEAM-18's
+//   telemetry-channel shape; an entry with the same namespace and name as the entry before it continues that family.
+//   Per snapshot: at most 1,024 families (`MAX_FAMILIES`), 4,096 samples per family (`MAX_SAMPLES`), 65,536 samples
+//   and 512 parts. The agent rebuilds every family from the SEAM-18 metric registry and refuses the report set for an
+//   unregistered name, a metric not exported at namespace scope, an undeclared label key, a value of the wrong kind or a
+//   namespace that is not a canonical ID.
 //
 // The Rust mirror is `nv_stx_mgmt_api::scc`, hand-written from this file and held to it by the golden fixtures in
 // `schemas/rpc/fixtures/mgmt-scc/v1/` (laid by `tools/fixture-ref/mgmt_scc.py`).
 syntax = "proto3";
 
 package nvstx.mgmt.scc.v1;
+
+import "telemetry/telemetry-export.v1.proto";  // include root: schemas (FamilyValue, SEAM-18)
 
 // One SCC packet.
 message ScMessage {
@@ -91,7 +109,9 @@ message ScMessage {
     FaultResult fault_result = 9;            // nv-stx-storage -> agent (§3.18.6)
     StorageDiscoveryQuery storage_discovery_query = 10;    // agent -> nv-stx-storage
     StorageDiscoveryReport storage_discovery_report = 11;  // nv-stx-storage -> agent
-    // 12 and up: reserved for the other §3.21.1 messages (see the header).
+    NamespaceMetricsQuery namespace_metrics_query = 12;    // agent -> nv-stx-lb (ruling R9)
+    NamespaceMetricsReport namespace_metrics_report = 13;  // nv-stx-lb -> agent (ruling R9)
+    // 14 and up: reserved for the other §3.21.1 messages (see the header).
   }
 }
 
@@ -239,6 +259,31 @@ message ProductDispatchResult {
   uint32 part = 2;
   bool last = 3;
   bytes fragment = 4;
+}
+
+// One part of a namespace metrics pull, agent -> nv-stx-lb (ruling R9; the header's rules).
+message NamespaceMetricsQuery {
+  bytes request_id = 1;
+  uint32 part = 2;
+  uint64 snapshot_id = 3;
+}
+
+// One part of the lb's namespace metrics snapshot, nv-stx-lb -> agent (ruling R9; the header's rules).
+message NamespaceMetricsReport {
+  bytes request_id = 1;
+  uint64 snapshot_id = 2;
+  uint32 part = 3;
+  bool last = 4;
+  uint32 total_families = 5;
+  uint64 epoch = 6;
+  uint64 series_dropped = 7;
+  repeated NamespaceFamily families = 8;
+}
+
+// One family of one namespace (or the next samples of the entry before it, when namespace and name repeat).
+message NamespaceFamily {
+  string namespace = 1;                                 // the namespace's canonical ID text
+  nvstx.telemetry.export.v1.FamilyValue family = 2;
 }
 
 // One read-only storage discovery pass, agent -> nv-stx-storage (node /storage-discoveries).

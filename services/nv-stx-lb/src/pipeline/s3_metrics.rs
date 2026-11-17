@@ -164,10 +164,6 @@ struct NsSeries {
 }
 
 /// One namespace's snapshot: its families, every sample of scope `Namespace(<its canonical ID text>)`.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "S4.22 slice 1b carries the snapshot to the agent")
-)]
 #[derive(Clone, Debug)]
 pub(crate) struct NamespaceSnapshot {
     /// The namespace.
@@ -187,11 +183,7 @@ impl NamespaceSnapshot {
     }
 }
 
-/// A snapshot of every held namespace, in namespace order.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "S4.22 slice 1b carries the snapshot to the agent")
-)]
+/// A snapshot of every held namespace, in namespace order (carried to the agent by `crate::scc`, slice 1b).
 #[derive(Clone, Debug)]
 pub(crate) struct Snapshot {
     /// The process-start nonce: values are cumulative within one epoch; a new epoch is a new series.
@@ -389,10 +381,6 @@ impl S3RequestMetrics {
     }
 
     /// Points dropped since start because their new series would pass the total series cap.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "S4.22 slice 1b carries the snapshot to the agent")
-    )]
     pub(crate) fn series_dropped(&self) -> u64 {
         self.series_dropped.load(Ordering::Relaxed)
     }
@@ -447,10 +435,6 @@ impl S3RequestMetrics {
     }
 
     /// Every held namespace's families, with the epoch.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "S4.22 slice 1b carries the snapshot to the agent")
-    )]
     pub(crate) fn snapshot(&self) -> Snapshot {
         let held: Vec<(NamespaceId, Arc<Mutex<NsSeries>>)> = read(&self.namespaces)
             .iter()
