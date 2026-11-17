@@ -12,13 +12,20 @@
 //! card's own `GET /v1/readiness` `data`. The agent's sampler re-reads the units every [`SAMPLE_EVERY`].
 //!
 //! S4.17 (operator ruling q122 follow-up): the same sample reads the revocation-feed advisories nv-stx-lb and
-//! nv-stx-storage name in their systemd `STATUS=` line ([`role_advisories`]), so `GET /v1/readiness` lists them in
+//! nv-stx-storage name in their systemd `STATUS=` line ([`role_status`]), so `GET /v1/readiness` lists them in
 //! `data.advisories`. They are alerts only: they never change the verdict above and never add a reason.
+//!
+//! The `pools_not_open` fold, the one exception to that rule: the same read takes nv-stx-storage's own data readiness
+//! from the `data=` token its `STATUS=` line ends with (storage `engines::status_text`). When an `active` storage
+//! reports `data=not_ready (... pools_not_open ...)`, the verdict is not ready even with every unit up (so HELLO key 20.2
+//! and the live session's reconnect see it too), and `GET /v1/readiness` `data` carries the reason `pools_not_open`
+//! (SEAM-19 §3.11 `ReasonCode` 3). Only that one reason is folded; a line without the token, or one that does not
+//! parse, leaves the unit verdict as it is ([`storage_reasons`]).
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use nv_stx_config::readiness::AdvisoryCode;
+use nv_stx_config::readiness::{AdvisoryCode, ReasonCode};
 
 use tokio::sync::watch;
 
@@ -32,8 +39,21 @@ pub(crate) const METADATA_UNITS: [&str; 2] = ["nv-stx-tikv.service", "nv-stx-pd.
 /// What the channel calls before each HELLO: whether the data stack is up now.
 pub(crate) type DataStackProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// What the sample reads the role units' advisories with.
-pub(crate) type AdvisoryProbe = Arc<dyn Fn() -> Vec<AdvisoryCode> + Send + Sync>;
+/// The data unit whose `STATUS=` line carries the role's data readiness (`data=`).
+const STORAGE_UNIT: &str = "nv-stx-storage.service";
+
+/// What one sample reads from the role units' `STATUS=` lines ([`role_status`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RoleStatus {
+    /// S4.17: the advisories the role units name (alerts only, never a reason).
+    pub(crate) advisories: Vec<AdvisoryCode>,
+    /// The reasons an active nv-stx-storage reports that the agent folds into its verdict ([`storage_reasons`]);
+    /// each one means "not ready".
+    pub(crate) reasons: Vec<ReasonCode>,
+}
+
+/// What the sample reads the role units' `STATUS=` lines with.
+pub(crate) type StatusProbe = Arc<dyn Fn() -> RoleStatus + Send + Sync>;
 
 /// The host's probe: [`data_ready`] over `systemctl show`.
 pub(crate) fn host_probe() -> DataStackProbe {
@@ -47,37 +67,46 @@ pub(crate) const SAMPLE_EVERY: Duration = Duration::from_secs(5);
 pub(crate) struct DataStack {
     probe: DataStackProbe,
     seen: watch::Sender<Option<bool>>,
-    advisory_probe: AdvisoryProbe,
+    status_probe: StatusProbe,
     /// S4.17: the role units' advisories at the last sample (empty before the first).
     advisories: Mutex<Vec<AdvisoryCode>>,
+    /// The folded storage reasons at the last sample (empty before the first).
+    reasons: Mutex<Vec<ReasonCode>>,
 }
 
 impl DataStack {
-    /// A state sampled with `probe`, naming no advisories.
+    /// A state sampled with `probe`, its role units naming nothing in `STATUS=`.
     #[cfg(test)]
     pub(crate) fn new(probe: DataStackProbe) -> Arc<Self> {
-        Self::with_advisories(probe, Arc::new(Vec::new))
+        Self::with_status(probe, Arc::new(RoleStatus::default))
     }
 
-    /// A state sampled with `probe`, reading the role units' advisories with `advisory_probe`.
-    pub(crate) fn with_advisories(
-        probe: DataStackProbe,
-        advisory_probe: AdvisoryProbe,
-    ) -> Arc<Self> {
+    /// A state sampled with `probe`, reading the role units' `STATUS=` lines with `status_probe`.
+    pub(crate) fn with_status(probe: DataStackProbe, status_probe: StatusProbe) -> Arc<Self> {
         Arc::new(Self {
             probe,
             seen: watch::Sender::new(None),
-            advisory_probe,
+            status_probe,
             advisories: Mutex::new(Vec::new()),
+            reasons: Mutex::new(Vec::new()),
         })
     }
 
-    /// The host's state ([`host_probe`], and [`role_advisories`] over `systemctl show`).
+    /// The host's state ([`host_probe`], and [`role_status`] over `systemctl show`).
     pub(crate) fn host() -> Arc<Self> {
-        Self::with_advisories(
+        Self::with_status(
             host_probe(),
-            Arc::new(|| role_advisories(&crate::footprint::HostSources)),
+            Arc::new(|| role_status(&crate::footprint::HostSources)),
         )
+    }
+
+    /// The reasons nv-stx-storage reported at the last sample that make the stack not ready (empty before the first,
+    /// and whenever the verdict is ready).
+    pub(crate) fn reasons(&self) -> Vec<ReasonCode> {
+        self.reasons
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// S4.17: the role units' advisories at the last sample.
@@ -91,17 +120,31 @@ impl DataStack {
     /// Runs the probe (blocking: `systemctl` children), records the sample, and returns it. A changed sample wakes
     /// every [`DataStack::subscribe`]r.
     pub(crate) fn sample(&self) -> bool {
-        let advisories = (self.advisory_probe)();
+        let RoleStatus {
+            advisories,
+            reasons,
+        } = (self.status_probe)();
         *self
             .advisories
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = advisories;
-        let now = (self.probe)();
-        self.seen.send_if_modified(|v| {
+        // SEAM-19 INV-DEP-31: the role's own data readiness decides too: units up is not enough while storage
+        // reports a folded reason (its pools not open), so every reader of this one verdict sees not ready
+        let now = (self.probe)() && reasons.is_empty();
+        let names: Vec<&str> = reasons.iter().map(|r| r.name()).collect();
+        *self.reasons.lock().unwrap_or_else(PoisonError::into_inner) = reasons;
+        let changed = self.seen.send_if_modified(|v| {
             let changed = *v != Some(now);
             *v = Some(now);
             changed
         });
+        if changed {
+            tracing::info!(
+                data_ready = now,
+                storage_reasons = %names.join(","),
+                "data stack: verdict changed"
+            );
+        }
         now
     }
 
@@ -154,11 +197,13 @@ fn unit(src: &dyn FootprintSources, name: &str) -> Option<(bool, bool)> {
     Some((load? == "loaded", active? == "active"))
 }
 
-/// S4.17: the advisories the role units ([`REQUIRED_UNITS`]) name in their `STATUS=` line
-/// ([`AdvisoryCode::from_status`]), in [`AdvisoryCode::ALL`] order without repeats. Only an `active` unit counts (a
-/// stopped unit's last `StatusText` is stale); a unit systemd cannot report, or a reply that does not parse, names none.
-pub(crate) fn role_advisories(src: &dyn FootprintSources) -> Vec<AdvisoryCode> {
+/// What the role units ([`REQUIRED_UNITS`]) say in their `STATUS=` line: S4.17's advisories
+/// ([`AdvisoryCode::from_status`], in [`AdvisoryCode::ALL`] order without repeats), and nv-stx-storage's folded reasons
+/// ([`storage_reasons`]). Only an `active` unit counts (a stopped unit's last `StatusText` is stale, and the unit check
+/// already fails it); a unit systemd cannot report, or a reply that does not parse, names none.
+pub(crate) fn role_status(src: &dyn FootprintSources) -> RoleStatus {
     let mut named = Vec::new();
+    let mut reasons = Vec::new();
     for u in REQUIRED_UNITS {
         let Ok(out) = src.systemctl_show(u, &["ActiveState", "StatusText"]) else {
             continue;
@@ -173,12 +218,42 @@ pub(crate) fn role_advisories(src: &dyn FootprintSources) -> Vec<AdvisoryCode> {
         }
         if let (true, Some(text)) = (active, status) {
             named.extend(AdvisoryCode::from_status(text));
+            if u == STORAGE_UNIT {
+                reasons = storage_reasons(text);
+            }
         }
     }
-    AdvisoryCode::ALL
-        .into_iter()
-        .filter(|a| named.contains(a))
-        .collect()
+    RoleStatus {
+        advisories: AdvisoryCode::ALL
+            .into_iter()
+            .filter(|a| named.contains(a))
+            .collect(),
+        reasons,
+    }
+}
+
+/// The reasons the agent folds from nv-stx-storage's `STATUS=` text: `pools_not_open` when the line's last part is
+/// `data=not_ready (<reasons>)` naming it (the form storage `engines::status_text` writes), and nothing else.
+pub(crate) fn storage_reasons(text: &str) -> Vec<ReasonCode> {
+    // SEAM-19 INV-DEP-31: fail closed toward today's verdict: a line with no `data=` token, or one that does not parse,
+    // invents no reason and leaves the unit verdict as it is, as unparseable advisories do; an older storage build
+    // without the token must not make every card unready
+    let last = text.rsplit(';').next().unwrap_or(text).trim();
+    let Some(list) = last
+        .strip_prefix("data=not_ready (")
+        .and_then(|r| r.strip_suffix(')'))
+    else {
+        return Vec::new();
+    };
+    // SEAM-19 INV-DEP-31: deliberately only `pools_not_open` (a data pool unmounted or unopened); storage's other
+    // reasons (`engine_stage_no_worker`, `engine_stage_capped`, ...) stay display text, so the dev-session HELLO
+    // verdict changes only for pools that are not open
+    let pools = ReasonCode::PoolsNotOpen;
+    if list.split(',').any(|n| n.trim() == pools.name()) {
+        vec![pools]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Whether the card's data stack is up: every required unit loaded and active, and every installed metadata unit
@@ -337,7 +412,7 @@ mod tests {
         assert_eq!(ds.last(), Some(false));
     }
 
-    /// A fake systemd for [`role_advisories`]: each unit's `ActiveState` and `StatusText` reply (`None`: the call
+    /// A fake systemd for [`role_status`]: each unit's `ActiveState` and `StatusText` reply (`None`: the call
     /// fails); an unlisted unit is inactive with no status.
     struct Status(BTreeMap<&'static str, Option<String>>);
 
@@ -394,7 +469,7 @@ mod tests {
             ),
         ]));
         assert_eq!(
-            role_advisories(&units),
+            role_status(&units).advisories,
             vec![
                 RevocationFeedStale,
                 RevocationFeedStalenessNotBelowAdmissionLifetime
@@ -407,7 +482,7 @@ mod tests {
             ),
             ("nv-stx-storage.service", None),
         ]));
-        assert!(role_advisories(&quiet).is_empty());
+        assert!(role_status(&quiet).advisories.is_empty());
         let unknown = Status(BTreeMap::from([
             (
                 "nv-stx-lb.service",
@@ -418,15 +493,18 @@ mod tests {
                 show("active", "serving; data=ready"),
             ),
         ]));
-        assert!(role_advisories(&unknown).is_empty());
+        assert!(role_status(&unknown).advisories.is_empty());
     }
 
     /// S4.17: the sample records the advisories beside the verdict, and they never change it.
     #[test]
     fn s4_17_the_sample_keeps_the_advisories_and_they_never_change_the_verdict() {
-        let ds = DataStack::with_advisories(
+        let ds = DataStack::with_status(
             Arc::new(|| false),
-            Arc::new(|| vec![AdvisoryCode::RevocationFeedStale]),
+            Arc::new(|| RoleStatus {
+                advisories: vec![AdvisoryCode::RevocationFeedStale],
+                reasons: Vec::new(),
+            }),
         );
         assert!(
             ds.advisories().is_empty(),
@@ -435,6 +513,110 @@ mod tests {
         assert!(!ds.sample());
         assert_eq!(ds.last(), Some(false));
         assert_eq!(ds.advisories(), vec![AdvisoryCode::RevocationFeedStale]);
+    }
+
+    /// The `pools_not_open` fold, read from storage's real `STATUS=` shape (`engines::status_text`, pinned in storage's
+    /// `the_status_text_shows_the_data_readiness`).
+    /// - ALLOW: an active storage at `data=ready` folds nothing.
+    /// - DENY: `data=not_ready (pools_not_open)` folds exactly `pools_not_open`; with mixed reasons only it is folded.
+    /// - NO LEAK: another reason alone, no `data=` token, garbage, or a stopped storage's stale text fold nothing.
+    #[test]
+    fn storage_pools_not_open_is_folded_and_nothing_else_is() {
+        let storage = |active: &str, text: &str| {
+            Status(BTreeMap::from([
+                ("nv-stx-lb.service", show("active", "serving")),
+                ("nv-stx-storage.service", show(active, text)),
+            ]))
+        };
+        let base = "bed nvrpc/1 acceptor; mode=production epoch=1; t2 ok";
+        let ready = storage("active", &format!("{base}; data=ready"));
+        assert_eq!(role_status(&ready), RoleStatus::default());
+        for text in [
+            format!("{base}; data=not_ready (pools_not_open)"),
+            format!("{base}; data=not_ready (pools_not_open,engine_stage_no_worker)"),
+            format!(
+                "{base}; advisories: revocation_feed_stale; data=not_ready (engine_stage_capped,pools_not_open)"
+            ),
+        ] {
+            assert_eq!(
+                role_status(&storage("active", &text)).reasons,
+                vec![ReasonCode::PoolsNotOpen],
+                "{text}"
+            );
+        }
+        for (active, text) in [
+            (
+                "active",
+                format!("{base}; data=not_ready (engine_stage_no_worker)"),
+            ),
+            ("active", base.to_owned()),
+            ("active", "serving".to_owned()),
+            ("active", String::new()),
+            ("active", "data=not_ready pools_not_open".to_owned()),
+            ("active", format!("{base}; data=not_ready (pools_not_open")),
+            (
+                "active",
+                format!("{base}; data=unavailable (pools_not_open)"),
+            ),
+            ("active", format!("data=not_ready (pools_not_open); {base}")),
+            (
+                "active",
+                format!("{base}; data=not_ready (pools_not_opened)"),
+            ),
+            (
+                "inactive",
+                format!("{base}; data=not_ready (pools_not_open)"),
+            ),
+            ("failed", format!("{base}; data=not_ready (pools_not_open)")),
+        ] {
+            assert!(
+                role_status(&storage(active, &text)).reasons.is_empty(),
+                "{active}: {text}"
+            );
+        }
+        // the lb's line is never read for a reason
+        let lb = Status(BTreeMap::from([
+            (
+                "nv-stx-lb.service",
+                show("active", "serving; data=not_ready (pools_not_open)"),
+            ),
+            ("nv-stx-storage.service", show("active", "serving")),
+        ]));
+        assert!(role_status(&lb).reasons.is_empty());
+    }
+
+    /// The fold decides the one verdict every reader shares (HELLO key 20.2, the live session, `GET /v1/readiness`).
+    /// - DENY: units up and storage reporting `pools_not_open`: not ready, the reason kept; the change wakes a subscriber.
+    /// - ALLOW: the pools open: ready again with no reason.
+    /// - NO LEAK: units down with no reason stays not ready with no reason (fail closed is unchanged).
+    #[test]
+    fn a_folded_storage_reason_makes_the_verdict_not_ready() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let pools_open = Arc::new(AtomicBool::new(false));
+        let status = {
+            let pools_open = Arc::clone(&pools_open);
+            Arc::new(move || RoleStatus {
+                advisories: Vec::new(),
+                reasons: if pools_open.load(Ordering::SeqCst) {
+                    Vec::new()
+                } else {
+                    vec![ReasonCode::PoolsNotOpen]
+                },
+            })
+        };
+        let ds = DataStack::with_status(Arc::new(|| true), status);
+        let mut rx = ds.subscribe();
+        assert!(!ds.sample());
+        assert_eq!(ds.last(), Some(false));
+        assert_eq!(ds.reasons(), vec![ReasonCode::PoolsNotOpen]);
+        assert_eq!(*rx.borrow_and_update(), Some(false));
+        pools_open.store(true, Ordering::SeqCst);
+        assert!(ds.sample());
+        assert!(rx.has_changed().unwrap());
+        assert!(ds.reasons().is_empty());
+        let down = DataStack::with_status(Arc::new(|| false), Arc::new(RoleStatus::default));
+        assert!(!down.sample());
+        assert!(down.reasons().is_empty());
     }
 
     /// The units are the supervision profile's role units (the profile is what packaging installs; an independent
