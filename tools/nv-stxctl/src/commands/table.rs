@@ -263,7 +263,7 @@ pub(crate) const COMMANDS: &[Command] = &[
             KEY.cond(),
         ],
         "One call of any network route of the compiled registry, by operation; method, path, body, If-Match and key \
-         rules are the row's.",
+         rules are the row's, and so is the authority (a cluster row with --authority cluster).",
     )
     .ex(&[
         &["api", "call", "system.upgrades.list"],
@@ -349,6 +349,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[READINESS, R("system.nodes.inventory.get")],
         &[NODE_OPT],
         "A node's inventory report.",
+    ),
+    node(
+        "node.accelerators.show",
+        &["node", "accelerators", "show"],
+        &[READINESS, R("system.nodes.accelerators.get")],
+        &[NODE_OPT],
+        "A node's accelerator capability facts (absent, never 0, without a report).",
     ),
     node(
         "node.storage-discoveries.show",
@@ -671,7 +678,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         &["plugins", "import-dir"],
         UPLOAD_OPS,
         &[Arg::pos("path")],
-        "Stages a profile bundle directory: its pinned .nvx files, then the profile; installs nothing.",
+        "Stages a profile bundle directory: its pinned .nvx files (core, role or plugin releases), then the profile; installs nothing.",
     ),
     node(
         "plugins.uploads.show",
@@ -686,6 +693,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[R("system.plugin_packages.uploads.delete")],
         &[Arg::pos("upload_id")],
         "Deletes an upload session.",
+    ),
+    node(
+        "plugins.staged.show",
+        &["plugins", "staged", "show"],
+        &[R("system.plugin_packages.staged.get")],
+        &[Arg::pos("digest")],
+        "A staged artifact's identity and configuration descriptor.",
     ),
     node(
         "plugins.install",
@@ -703,16 +717,50 @@ pub(crate) const COMMANDS: &[Command] = &[
         "service-upgrades.plan",
         &["service-upgrades", "plan"],
         &[R("system.service_upgrades.create")],
-        &[Arg::pos("digest"), KEY],
-        "Plans the upgrade to a staged native dependency.",
+        &[
+            Arg::pos("digest"),
+            Arg::opt("--kind", "service_upgrade_kind"),
+            KEY,
+        ],
+        "Plans the upgrade to a staged native dependency or (--kind data-service) data service; stage it first with \
+         plugins upload.",
     ),
     node(
         "service-upgrades.start",
         &["service-upgrades", "start"],
-        &[R("system.service_upgrades.start")],
-        &[Arg::pos("upgrade_id"), KEY],
-        "Starts a planned service upgrade.",
-    ),
+        &[
+            R("system.service_upgrades.start"),
+            R("system.service_upgrades.get"),
+        ],
+        &[
+            Arg::pos("upgrade_id"),
+            Arg::switch("--wait"),
+            Arg::opt("--wait-timeout-s", "wait_timeout_seconds").cond(),
+            KEY,
+        ],
+        "Starts a planned service upgrade; --wait reads it every 2 s until activated or installed (a limit reached \
+         first exits 17).",
+    )
+    .ex(&[
+        &["service-upgrades", "start", "op_00000000000000000000000001"],
+        &[
+            "service-upgrades",
+            "start",
+            "op_00000000000000000000000001",
+            "--wait",
+            "--wait-timeout-s",
+            "600",
+        ],
+    ])
+    .exits(&[
+        (0, "started; with --wait, activated (data-service) or installed (native-dependency)"),
+        (2, "--wait-timeout-s above 3600 s or below 1 s, or without --wait"),
+        (
+            17,
+            "--wait: still planned or installing at the limit; the upgrade continues on the node and result is the \
+             last view",
+        ),
+    ]),
     node(
         "upgrades.plan",
         &["upgrades", "plan"],
@@ -827,6 +875,14 @@ pub(crate) const COMMANDS: &[Command] = &[
             "--password-prompt",
         ],
     ]),
+    // S4.21: the cluster session's logout (SEAM-17 L1113: node and cluster authority)
+    cluster(
+        "logout.cluster",
+        &["logout"],
+        &[R("auth.sessions.delete_current")],
+        &[CLUSTER],
+        "Ends the cluster session on agent.mgmt.cluster; the token file is removed whatever the answer.",
+    ),
     // S4.21: the namespace's reliable rack view, cluster authority only (SEAM-18 L1705)
     cluster(
         "racks.snapshot",
@@ -1909,6 +1965,37 @@ pub(crate) const COMMANDS: &[Command] = &[
         "One core-bootstrap record.",
     ),
     console(
+        "console.dev.deployments.create",
+        &["console", "dev", "deployments", "create"],
+        &[D("dev.sessions.deployments.create")],
+        &[DS, Arg::pos("digest"), Arg::req("--target", "node_id"), KEY],
+        "Deploys a core artifact to one of the session's cards (a core_upgrade deployment job).",
+    )
+    .ex(&[&[
+        "console",
+        "dev",
+        "deployments",
+        "create",
+        "ds_00000000000000000000000001",
+        "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        "--target",
+        "nd_00000000000000000000000001",
+    ]]),
+    console(
+        "console.dev.deployments.list",
+        &["console", "dev", "deployments", "list"],
+        &[D("dev.sessions.deployments.list")],
+        &[DS],
+        "A session's deployments.",
+    ),
+    console(
+        "console.dev.deployments.show",
+        &["console", "dev", "deployments", "show"],
+        &[D("dev.sessions.deployments.get")],
+        &[DS, Arg::pos("job_id")],
+        "One deployment of a session.",
+    ),
+    console(
         "console.dev.builds.request",
         &["console", "dev", "builds", "request"],
         &[D("dev.sessions.builds.create")],
@@ -2298,6 +2385,11 @@ pub(crate) const VALUES: &[Value] = &[
     v("seq", "a record's sequence number, a decimal", "1"),
     v("service", "a service name", "nv-stx-storage"),
     v(
+        "service_upgrade_kind",
+        "native-dependency (the default) or data-service",
+        "data-service",
+    ),
+    v(
         "session_id",
         "a development session ID (ds_…)",
         "ds_00000000000000000000000001",
@@ -2373,6 +2465,11 @@ pub(crate) const VALUES: &[Value] = &[
         "the wait's limit in whole seconds, 1..=3600 (default 300); --wait alone takes the default",
         "30",
     ),
+    v(
+        "wait_timeout_seconds",
+        "the wait's limit in whole seconds, 1..=3600 (default 600)",
+        "600",
+    ),
     v("workspace", "a workspace name", "ws-lab-1"),
 ];
 
@@ -2402,6 +2499,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.nodes.resource_policy.get", "NodeResourcePolicy"),
     ("system.nodes.reservations.get", "NodeReservations"),
     ("system.nodes.inventory.get", "NodeInventory"),
+    ("system.nodes.accelerators.get", "NodeAccelerators"),
     (
         "system.nodes.storage_discoveries.get",
         "NodeStorageDiscoveries",
@@ -2453,6 +2551,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "UploadSession",
     ),
     ("system.plugin_packages.uploads.complete", "UploadSession"),
+    ("system.plugin_packages.staged.get", "StagedPackageView"),
     ("system.upgrades.create", "UpgradeView"),
     ("system.upgrades.get", "UpgradeView"),
     ("system.upgrades.start", "UpgradeView"),
@@ -2480,9 +2579,14 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "namespaces.backup_policies.verify",
         "BackupPolicyVerifyResult",
     ),
+    ("namespaces.backup_policies.get", "BackupPolicyView"),
     ("namespaces.limits.get", "LimitsView"),
     ("namespaces.limits.update", "LimitsWritten"),
     ("namespaces.observability.racks.read", "RacksSnapshot"),
+    (
+        "namespaces.observability.racks.sessions.create",
+        "RacksSessionTicket",
+    ),
     ("namespaces.usage.get", "UsageView"),
     ("tenants.limits.get", "LimitsView"),
     ("tenants.limits.update", "LimitsWritten"),
@@ -2491,6 +2595,13 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     (
         "system.ingress_groups.frontend_config",
         "FrontendConfigView",
+    ),
+    ("system.membership.get", "MembershipView"),
+    ("system.membership.members.declare", "MembershipDeclared"),
+    ("system.membership.members.drain", "MembershipMemberChanged"),
+    (
+        "system.membership.members.remove",
+        "MembershipMemberChanged",
     ),
 ];
 

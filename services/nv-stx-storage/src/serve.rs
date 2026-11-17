@@ -978,6 +978,8 @@ pub(crate) async fn product_prestart(
                 .with_put_zero_copy(cfg.put_zero_copy)
                 // S6.27 (q116, q118): one malloc_trim(0) per idle period, after 60 s by default; 0 is off
                 .with_idle_trim(cfg.idle_trim_after_s)
+                // S4.4 slice 2: the scrub at `[scrub] bytes_per_s` (absent or 0: off)
+                .with_scrub(cfg.scrub_bytes_per_s)
                 // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI
                 // only when the key is set; set with no provider, or one the loader refuses, the start is refused
                 .with_ec(
@@ -1012,8 +1014,24 @@ pub(crate) async fn product_prestart(
                     // the META host's ResolveRead and listing wait for this process's background publications
                     host.set_bench(Arc::clone(ack));
                 }
-                let e = e.with_bench(bench);
+                // S6.23 M9-1: membership runs only when the ClusterMembership record names this node (read once,
+                // bounded); no record, a failed read or no entry leaves it off: no lease, no fence, no thread
+                let declared = bench.is_some()
+                    && crate::exec::membership::product_declared(
+                        authority.authority().cluster_membership(),
+                        service.issuer.node,
+                        crate::product_meta::PD_CONNECT_TIMEOUT,
+                    )
+                    .await;
+                let e = e.with_bench(bench).with_product_membership(declared);
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
+                // S4.13 slice 1 (R32a rule 1): the accelerator capability answer, decided once here, before the
+                // supervisor channel is served; a CapabilityQuery is answered from it and never re-runs discovery
+                let capability = crate::capability::at_activation(
+                    service.issuer.node,
+                    crate::node_mode::at_start().mode,
+                    cfg,
+                );
                 crate::scc_metadata::start(
                     &authority,
                     &start.catalog,
@@ -1027,6 +1045,7 @@ pub(crate) async fn product_prestart(
                         .bootstrap
                         .as_ref()
                         .map(crate::product_start::Checked::digest),
+                    capability,
                     // (S4.18 B3a) a dev-gate build serves CP-005's repository read through this exec server, deciding
                     // with the configured CP-018 release only (none admitted: a namespace selecting it is refused)
                     |h| {
@@ -1172,14 +1191,14 @@ async fn start_and_serve(
     let product = match &cfg.identity_store {
         None => None,
         Some(store) => Some(
-            match product_prestart(
+            match Box::pin(product_prestart(
                 cfg,
                 store,
                 crate::product_start::synced_clock,
                 nv_stx_net::proc_ids::read_account_uid,
                 &time_status,
                 Some(&agent),
-            )
+            ))
             .await
             {
                 Ok(p) => p,
@@ -1251,13 +1270,10 @@ async fn start_and_serve(
                     None
                 }
             });
-    // q90 (pilot review HIGH): with one-sync off on a multi-node bed, a reader-only BenchAck, so this node's reads and
-    // DeleteBucket still wait on the other nodes' windows (`exec::bench_ack::reader_only`)
+    // q90 (pilot review HIGH): with one-sync off on a bed (S6.23 M1: any number of nodes), a reader-only BenchAck, so
+    // this node's reads and DeleteBucket still wait on the other nodes' windows (`exec::bench_ack::reader_only`)
     #[cfg(feature = "bed-config-source")]
-    let bench = crate::exec::bench_ack::reader_only(
-        bench,
-        bed.as_ref().map_or(0, |b| b.source.source().holder_count()),
-    );
+    let bench = crate::exec::bench_ack::reader_only(bench, bed.is_some());
     // BENCH CEILING ONLY: the META host's ResolveRead and listing calls wait on the bench read barrier
     #[cfg(feature = "bed-config-source")]
     if let (Some(b), Some(ack)) = (&bed, &bench) {
@@ -1412,6 +1428,8 @@ async fn start_and_serve(
             .with_put_zero_copy(cfg.put_zero_copy)
             // S6.27 (q116, q118): one malloc_trim(0) per idle period, after 60 s by default; 0 is off
             .with_idle_trim(cfg.idle_trim_after_s)
+            // S4.4 slice 2: the scrub at `[scrub] bytes_per_s` (absent or 0: off)
+            .with_scrub(cfg.scrub_bytes_per_s)
             // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI only
             // when the key is set; set with no provider, or one the loader refuses, the start is refused
             .with_ec(
@@ -1432,6 +1450,8 @@ async fn start_and_serve(
                 cfg.membership_lease_ttl_ms,
                 cfg.membership_lease_renew_ms,
             )
+            // S6.23 M6a: T of the release observer
+            .with_release_after(cfg.membership_release_after_ms)
             // S6.25 item 1(b): `[billing] metering_enabled`, one WARN when on (development-only evidence)
             .with_metering(crate::exec::route_put::metering_at_start(
                 cfg.metering_enabled,
@@ -1526,10 +1546,22 @@ async fn start_and_serve(
                             provider_uid: g.provider_uid,
                             binding: [0u8; 16],
                         },
+                        // S3.5 slice 3b-ii: lineage only with `[dev_gate] lineage = true` (absent: none written),
+                        // naming the gate's binding as its receipts do; (slice 4) owned by `[dev_gate]
+                        // owner_principal`, which the config requires with the key
+                        cfg.dev_gate_lineage.map(|owner| {
+                            crate::exec::derived::LineageBinding::dev_gate(
+                                g.release_digest,
+                                cfg.dev_gate_binding_generation,
+                                owner,
+                            )
+                        }),
                         Arc::new(move || {
                             let (q, _) = time.as_ref()?.now().ok()?;
                             Some(crate::exec::derived::window_of(&q))
                         }),
+                        // S3.5 slice 4 and SEAM-14 §3.16: the owner-read check and the invoking principal's product
+                        // decision both resolve through the admitted providers of the broker's search
                         authz,
                     );
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
@@ -1590,7 +1622,11 @@ async fn start_and_serve(
                         return Err(internal("dev_worker launcher thread", e));
                     }
                 },
-                None => host,
+                None => {
+                    // S3.7: ext.* bed failpoints with no supervisor to arm are logged as dropped
+                    crate::exec::failpoint::ExtArms::warn_unused();
+                    host
+                }
             };
             let host = Arc::new(host);
             // E4c: a node with no pool row of its own serves META reads once its own window rows list nothing

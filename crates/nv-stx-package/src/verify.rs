@@ -51,6 +51,11 @@ pub const MAX_ENVELOPES: usize = 16;
 pub const MAX_BUILD_RECORD_BYTES: u64 = 64 << 10;
 /// Largest zstd window the decoder accepts (bounded memory on the card).
 pub const MAX_ZSTD_WINDOW: u64 = 8 << 20;
+/// Step 11's provenance build type of a first-party Rust build (`cargo xtask dist`), admitted for every kind.
+pub const BUILD_TYPE_XTASK_DIST: &str = "https://nv-stx.invalid/build/xtask-dist/v1";
+/// Step 11's provenance build type of a native CMake build (the NVIDIA shim), admitted only for a
+/// `native-dependency` (owner ruling R37 of nv-stx3 with nv-stx, SEAM-19, 16 November 2026).
+pub const BUILD_TYPE_NATIVE_CMAKE: &str = "https://nv-stx.invalid/build/native-cmake/v1";
 const CHUNK: usize = 64 << 10;
 
 /// The admission mode, computed from the card's persisted mode record, never from a request (SEAM-19 §3.15).
@@ -1979,13 +1984,25 @@ fn check_provenance(
     let [subject] = subjects.as_slice() else {
         return Err("exactly one subject required".into());
     };
+    let build_type = str_at(&st, &["predicate", "buildDefinition", "buildType"]);
     if str_at(&st, &["_type"]) != Some("https://in-toto.io/Statement/v1")
         || str_at(&st, &["predicateType"]) != Some("https://slsa.dev/provenance/v1")
-        || str_at(&st, &["predicate", "buildDefinition", "buildType"])
-            != Some("https://nv-stx.invalid/build/xtask-dist/v1")
+        || !matches!(
+            build_type,
+            Some(BUILD_TYPE_XTASK_DIST | BUILD_TYPE_NATIVE_CMAKE)
+        )
         || !ok_len(str_at(subject, &["name"]), 256)
     {
         return Err("provenance statement does not match the schema".into());
+    }
+    // Rule (SEAM-19 R37, nv-stx3/nv-stx): the native CMake build type is admitted only for a native-dependency
+    if build_type == Some(BUILD_TYPE_NATIVE_CMAKE)
+        && m.artifact_kind != ArtifactKind::NativeDependency
+    {
+        return Err(format!(
+            "build type {BUILD_TYPE_NATIVE_CMAKE} is admitted only for a native-dependency, not {}",
+            m.artifact_kind.as_str()
+        ));
     }
     let subject_sha = str_at(subject, &["digest", "sha256"])
         .and_then(parse_hex64)

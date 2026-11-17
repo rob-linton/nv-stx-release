@@ -46,12 +46,20 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
 /// S6.25 (F) D1: the sealed read-only outbox grant and its per-page pass live in `nv_stx_types::context` (the
 /// metadata crate names them and cannot depend on the kernel), minted only here with [`SEAL`].
-pub use nv_stx_types::context::{
-    BackupPolicyGrant, ClusterAccountLookupGrant, ClusterSessionIssueGrant,
-    ClusterSessionReadGrant, IngressGroupReadGrant, LimitsAdminGrant, NamespaceAdminOp,
-    NamespaceAuthzReadGrant, NamespaceProfileGrant, OutboxScanGrant, OutboxScanPass,
-    RoleBindingReadGrant,
-};
+// One name per `pub use`, so that two changes re-exporting a new grant touch different lines.
+pub use nv_stx_types::context::BackupPolicyGrant;
+pub use nv_stx_types::context::ClusterAccountLookupGrant;
+pub use nv_stx_types::context::ClusterSessionIssueGrant;
+pub use nv_stx_types::context::ClusterSessionReadGrant;
+pub use nv_stx_types::context::ClusterSessionRevokeGrant;
+pub use nv_stx_types::context::IngressGroupReadGrant;
+pub use nv_stx_types::context::LimitsAdminGrant;
+pub use nv_stx_types::context::NamespaceAdminOp;
+pub use nv_stx_types::context::NamespaceAuthzReadGrant;
+pub use nv_stx_types::context::NamespaceProfileGrant;
+pub use nv_stx_types::context::OutboxScanGrant;
+pub use nv_stx_types::context::OutboxScanPass;
+pub use nv_stx_types::context::RoleBindingReadGrant;
 
 /// The kernel's mint token (SEAM-02 0.27 §3.13). Crate-private: no public kernel item returns or holds one.
 // SEAM-02 INV-DM-32: the token is the seal of the kernel-only constructors
@@ -168,6 +176,12 @@ pub mod op {
     /// `S3OperationId`; SEAM-07 §3.9 row owed in the docs PR. The operation of [`super::mint_scrub_context`] only: the
     /// lb's issuer never admits it (it is no SEAM-07 code), and `nv-stx-metadata`'s request scope refuses it.
     pub const PARITY_SCRUB: OperationCode = OperationCode(0x7F01);
+    /// (S4.12b part (b), SEAM-14/SEAM-15 owner nv-stx7's yes of 17 November 2026, condition 1, pilot allocation; 0x7F02
+    /// is held by #2873) internal, no `S3OperationId`; SEAM-07 §3.9 row owed in the docs PR. The operation of
+    /// [`super::mint_scrub_open_context`] only, its one minter: the scrub's open of one sealed stripe member of the
+    /// context's bucket, to verify it before repair. A request (`mint_request_context`) or a claim (`revalidate`)
+    /// naming it is refused, and `nv-stx-metadata` opens only its read-only `ParityScrub` purpose for it.
+    pub const SCRUB_OPEN: OperationCode = OperationCode(0x7F03);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
@@ -412,7 +426,9 @@ pub fn mint_request_context(
     }
     // SEAM-14 INV-AUZ-13: (S4.12b M3, owner nv-stx7's ruling L2) only `mint_scrub_context` mints the internal scrub
     // operation; `nv-stx-metadata`'s maintenance scope tells a scrub context apart by that operation alone
-    if req.operation == op::PARITY_SCRUB {
+    // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) nor the scrub-open operation, whose one minter is
+    // `mint_scrub_open_context`
+    if req.operation == op::PARITY_SCRUB || req.operation == op::SCRUB_OPEN {
         return Err(DomainError::ScopeMismatch);
     }
     // SEAM-14 INV-AUZ-13: a node-maintenance (node authority) session never acts at tenant or namespace scope
@@ -1114,7 +1130,9 @@ pub fn revalidate(
     }
     // SEAM-14 INV-AUZ-13: (S4.12b M3, owner nv-stx7's ruling L2) the internal scrub operation is minted only by
     // `mint_scrub_context`, on the node that scrubs; it never crosses a hop, so a claim naming it is refused
-    if claim.operation == op::PARITY_SCRUB {
+    // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) likewise the scrub-open operation: minted only by
+    // `mint_scrub_open_context` on the node that scrubs, so a claim naming it is refused
+    if claim.operation == op::PARITY_SCRUB || claim.operation == op::SCRUB_OPEN {
         return Err(DomainError::ScopeMismatch);
     }
     // WP-D2-05 slice 1 (SEAM-14, nv-stx7): an extension job's principal is minted only by [`mint_job_context`], on the
@@ -1306,6 +1324,46 @@ pub fn mint_scrub_context(
     request_id: RequestId,
     deadline: Deadline,
 ) -> Result<Arc<RequestContext>, DomainError> {
+    let (ns, principal) = scrub_authority(live, local, scope, cluster)?;
+    let ctx = RequestContext::mint(
+        &SEAL,
+        RequestContextParts {
+            request_id,
+            issuer: local.issuer,
+            scope,
+            endpoint: None,
+            profile: ns.profile,
+            policy_generation: ns.policy_generation,
+            storage_format: ns.storage_format,
+            principal,
+            operation: op::PARITY_SCRUB,
+            access: AccessClass::Read,
+            bucket: None,
+            object: None,
+            authorized_range: None,
+            fencing: FencingRef {
+                namespace_epoch: ns.namespace_epoch,
+                writer: None,
+                placement: None,
+            },
+            admission: local.admission,
+            deadline,
+        },
+    )?;
+    Ok(Arc::new(ctx))
+}
+
+/// The checks and principal both scrub mints share ([`mint_scrub_context`], [`mint_scrub_open_context`]): `local` is a
+/// storage instance whose admission names it, admitted now at that admission; the namespace is `Active` in the live
+/// view; and the principal is this instance's own admitted identity, kind `ServiceIdentity`, under `cluster`'s
+/// authority (never a node's), homed in the scope's tenant.
+#[cfg(any(feature = "recovery-mint", feature = "scrub-open-mint"))]
+fn scrub_authority(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    cluster: ClusterId,
+) -> Result<(LiveNamespace, PrincipalContext), DomainError> {
     if local.admission.service != local.issuer || local.issuer.role != ServiceRole::Storage {
         return Err(DomainError::ScopeMismatch);
     }
@@ -1329,6 +1387,52 @@ pub fn mint_scrub_context(
         },
         authority: AuthorityScope::Cluster(cluster),
     };
+    Ok((ns, principal))
+}
+
+/// (S4.12b part (b)) The longest deadline a scrub-open context may carry: one stripe's open, never a pass's.
+#[cfg(feature = "scrub-open-mint")]
+pub const SCRUB_OPEN_MAX_DEADLINE: core::time::Duration = core::time::Duration::from_secs(60);
+
+/// S4.12b part (b) (XO MAJOR, durability; SEAM-14/SEAM-15 owner nv-stx7's yes of 17 November 2026, conditions 1-3;
+/// kernel feature `scrub-open-mint`, enabled only by nv-stx-storage's data path): the context the storage parity scrub
+/// opens ONE sealed member of a stripe of `bucket` under, to verify its rebuilt ciphertext before it offers it for
+/// repair. Its only minter (condition 1): `mint_request_context` and `revalidate` refuse [`op::SCRUB_OPEN`]. Every
+/// value comes from the live view or this instance's own admission, exactly as for [`mint_scrub_context`] (admitted
+/// storage, live admission, `StaleGeneration`, an `Active` namespace, this instance's own identity under the cluster's
+/// authority, INV-AUZ-13), plus the bucket context the live view answers for a bucket this namespace owns (never
+/// another's, INV-DM-18). The operation is [`op::SCRUB_OPEN`], access `Read`, no endpoint, object, range, writer fence
+/// or placement pin. The caller draws a fresh `request_id` per stripe, and `deadline` is bounded by
+/// [`SCRUB_OPEN_MAX_DEADLINE`]. It is a kernel-internal context: no authorization, bucket policy or folder ACL decision
+/// is taken on it, it opens only the read-only `ParityScrub` metadata purpose, and the plaintext an open under it
+/// produces never leaves the scrub's private buffer.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): as [`mint_scrub_context`]; a bucket the namespace does not own or the live view does
+///   not know; a deadline already passed or further than [`SCRUB_OPEN_MAX_DEADLINE`].
+/// - `StaleGeneration`: this instance's admission is not the live one.
+// SEAM-02 INV-DM-09: a scrub-open context takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-13: the cluster's authority, never a node's, at namespace scope
+#[cfg(feature = "scrub-open-mint")]
+pub fn mint_scrub_open_context(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    cluster: ClusterId,
+    bucket: BucketId,
+    request_id: RequestId,
+    deadline: Deadline,
+) -> Result<Arc<RequestContext>, DomainError> {
+    // SEAM-14 INV-AUZ-13: (nv-stx7's condition 3) a bounded deadline per stripe, never a standing context
+    match deadline.remaining(std::time::Instant::now()) {
+        Some(left) if left <= SCRUB_OPEN_MAX_DEADLINE => {}
+        _ => return Err(DomainError::ScopeMismatch),
+    }
+    let (ns, principal) = scrub_authority(live, local, scope, cluster)?;
+    // SEAM-02 INV-DM-18: (nv-stx7's condition 3) the live view answers only a bucket this namespace owns
+    let bucket = live
+        .bucket(&scope, bucket)
+        .ok_or(DomainError::ScopeMismatch)?;
     let ctx = RequestContext::mint(
         &SEAL,
         RequestContextParts {
@@ -1340,9 +1444,9 @@ pub fn mint_scrub_context(
             policy_generation: ns.policy_generation,
             storage_format: ns.storage_format,
             principal,
-            operation: op::PARITY_SCRUB,
+            operation: op::SCRUB_OPEN,
             access: AccessClass::Read,
-            bucket: None,
+            bucket: Some(bucket),
             object: None,
             authorized_range: None,
             fencing: FencingRef {
@@ -1645,6 +1749,30 @@ pub fn mint_cluster_session_issue_grant(
 ) -> Result<ClusterSessionIssueGrant, DomainError> {
     let deadline = cluster_grant_deadline(live, local, deadline)?;
     Ok(ClusterSessionIssueGrant::mint(
+        &SEAL,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// S4.21 cluster logout (the SEAM-03 co-owner nv-stx5's conditions of 16 November 2026; kernel feature
+/// `cluster-session-mint`, granted to nv-stx-storage alone): the [`ClusterSessionRevokeGrant`] one
+/// `internal.auz.session_revoke` dispatch revokes one cluster session under (`MetadataScope::for_cluster_session_revoke`).
+/// Storage's supervisor endpoint mints it only for a dispatch from the agent role (host origin), once per dispatch, and
+/// never caches or reuses it. It names no principal, tenant, namespace or session; its actor is this storage instance.
+///
+/// # Errors
+/// As [`mint_cluster_session_read_grant`].
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now; nothing else
+#[cfg(feature = "cluster-session-mint")]
+pub fn mint_cluster_session_revoke_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    deadline: Deadline,
+) -> Result<ClusterSessionRevokeGrant, DomainError> {
+    let deadline = cluster_grant_deadline(live, local, deadline)?;
+    Ok(ClusterSessionRevokeGrant::mint(
         &SEAL,
         local.issuer,
         deadline,
@@ -2959,7 +3087,8 @@ mod tests {
         #[cfg(any(
             feature = "recovery-mint",
             feature = "outbox-scan-mint",
-            feature = "backup-policy-mint"
+            feature = "backup-policy-mint",
+            feature = "scrub-open-mint"
         ))]
         fn storage_live() -> Live {
             let mut l = live();
@@ -3211,6 +3340,184 @@ mod tests {
             assert!(scrub(&l, &local(), ns(2)).is_ok());
             let put = recover(&l, &local(), 2, 20, *authority(2, 1).principal()).unwrap();
             assert!(MetadataScope::from_verified(&put, ScopePurpose::ObjectIo).is_ok());
+        }
+
+        /// S4.12b part (b): the scrub-open mint on the same live view, for this instance's cluster and bucket `bucket`.
+        #[cfg(feature = "scrub-open-mint")]
+        fn scrub_open(
+            l: &Live,
+            local: &LocalService,
+            scope: NamespaceScope,
+            bucket: u8,
+            deadline: Deadline,
+        ) -> Result<Arc<RequestContext>, DomainError> {
+            mint_scrub_open_context(
+                l,
+                local,
+                scope,
+                ClusterId::from_bytes([18; 16]).unwrap(),
+                BucketId::from_bytes([bucket; 16]).unwrap(),
+                RequestId::from_bytes([62; 16]).unwrap(),
+                deadline,
+            )
+        }
+
+        /// S4.12b part (b) ALLOW (SEAM-14/SEAM-15 owner nv-stx7's conditions 1 and 3): an admitted storage instance
+        /// mints a scrub-open context for its Active namespace's own bucket: the operation is SCRUB_OPEN (0x7F03, no
+        /// SEAM-07 code), the bucket context the live view's, the principal this instance's admitted identity under the
+        /// cluster's authority, no endpoint, object or fence; its maintenance scope is the read-only ParityScrub
+        /// carrying SCRUB_OPEN, and no request scope opens for it.
+        #[cfg(feature = "scrub-open-mint")]
+        #[test]
+        fn s412b_scrub_open_context_is_this_instances_identity_bound_to_the_namespaces_own_bucket()
+        {
+            use nv_stx_metadata::authority::{MetadataScope, OP_SCRUB_OPEN, ScopePurpose};
+            // independent oracle: the pilot allocation written as a literal; no S3 operation has it, nor #2873's 0x7F02
+            assert_eq!(op::SCRUB_OPEN, OperationCode(0x7F03));
+            assert_eq!(op::SCRUB_OPEN, OP_SCRUB_OPEN);
+            assert_ne!(op::SCRUB_OPEN, op::PARITY_SCRUB);
+            assert!(nv_stx_s3::op::S3OperationId::from_code(0x7F03).is_none());
+            let ctx = scrub_open(&storage_live(), &local(), ns(2), 20, deadline()).unwrap();
+            assert_eq!(*ctx.scope(), ns(2));
+            assert_eq!(ctx.operation(), op::SCRUB_OPEN);
+            assert_eq!(ctx.access(), AccessClass::Read);
+            assert_eq!(ctx.bucket(), Some(&owned_bucket(2, 20).context));
+            let p = ctx.principal();
+            assert_eq!(p.kind, PrincipalKind::ServiceIdentity);
+            assert_eq!(
+                *p.principal.as_bytes(),
+                *local().admission.admission.as_bytes()
+            );
+            assert_eq!(p.home, PrincipalHome::Tenant(ns(2).tenant));
+            assert_eq!(
+                p.authority,
+                AuthorityScope::Cluster(ClusterId::from_bytes([18; 16]).unwrap())
+            );
+            assert!(ctx.object().is_none() && ctx.endpoint().is_none());
+            assert!(ctx.fencing().writer.is_none() && ctx.fencing().placement.is_none());
+            let m = MetadataScope::for_maintenance(&ctx, deadline());
+            assert_eq!(m.purpose(), ScopePurpose::ParityScrub);
+            assert_eq!(m.operation(), Some(op::SCRUB_OPEN));
+            assert_eq!(
+                MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo)
+                    .unwrap_err()
+                    .code(),
+                nv_stx_errors::md::MD_SCOPE_VIOLATION,
+                "a scrub-open context opens no request scope"
+            );
+        }
+
+        /// S4.12b part (b) DENY (nv-stx7's conditions 1 and 3, the design's mint deny): a bucket the namespace does not
+        /// own (namespace 2 naming namespace 3's bucket), a bucket unknown to the live view, a deadline past its bound
+        /// or already passed, another tenant's namespace, an inactive namespace, a stale or absent admission and an lb
+        /// mint nothing; and a request or a claim naming SCRUB_OPEN is refused. PRESERVE on the same fixtures: the
+        /// namespace's own bucket, and the request parts and claim with their own operations.
+        #[cfg(feature = "scrub-open-mint")]
+        #[test]
+        fn s412b_scrub_open_context_is_refused_for_a_bucket_the_namespace_does_not_own() {
+            let l = storage_live();
+            let mut other_ns = l.clone();
+            other_ns
+                .namespaces
+                .insert(ns(3), *l.namespaces.get(&ns(2)).unwrap());
+            other_ns.buckets.insert(
+                (ns(3), owned_bucket(3, 21).scope.bucket),
+                owned_bucket(3, 21).context,
+            );
+            let deny = |r: Result<Arc<RequestContext>, DomainError>, want, what: &str| {
+                assert_eq!(r.unwrap_err(), want, "{what}");
+            };
+            let mismatch = DomainError::ScopeMismatch;
+            deny(
+                scrub_open(&other_ns, &local(), ns(2), 21, deadline()),
+                mismatch,
+                "another namespace's bucket",
+            );
+            deny(
+                scrub_open(&l, &local(), ns(2), 22, deadline()),
+                mismatch,
+                "a bucket the live view does not know",
+            );
+            let now = Instant::now();
+            deny(
+                scrub_open(
+                    &l,
+                    &local(),
+                    ns(2),
+                    20,
+                    Deadline::after(now, SCRUB_OPEN_MAX_DEADLINE + Duration::from_secs(1)),
+                ),
+                mismatch,
+                "an unbounded deadline",
+            );
+            deny(
+                scrub_open(
+                    &l,
+                    &local(),
+                    ns(2),
+                    20,
+                    Deadline::after(now, Duration::ZERO),
+                ),
+                mismatch,
+                "a deadline already passed",
+            );
+            let other_tenant = NamespaceScope {
+                tenant: TenantId::from_bytes([2; 16]).unwrap(),
+                namespace: ns(2).namespace,
+            };
+            deny(
+                scrub_open(&l, &local(), other_tenant, 20, deadline()),
+                mismatch,
+                "another tenant's namespace of the same ID",
+            );
+            let mut inactive = l.clone();
+            inactive.namespaces.remove(&ns(2));
+            deny(
+                scrub_open(&inactive, &local(), ns(2), 20, deadline()),
+                mismatch,
+                "an inactive namespace",
+            );
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            deny(
+                scrub_open(&stale, &local(), ns(2), 20, deadline()),
+                DomainError::StaleGeneration,
+                "a stale admission",
+            );
+            deny(
+                scrub_open(&live(), &local(), ns(2), 20, deadline()),
+                mismatch,
+                "storage not admitted",
+            );
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            deny(
+                scrub_open(&lb_admitted, &lb(), ns(2), 20, deadline()),
+                mismatch,
+                "an lb never mints a scrub-open context",
+            );
+            // (nv-stx7's condition 1, test (d)) the mint is SCRUB_OPEN's only minter
+            let mut p = parts(2);
+            p.operation = op::SCRUB_OPEN;
+            assert_eq!(
+                mint_request_context(&authority(2, 1), &local(), p).unwrap_err(),
+                mismatch,
+                "mint_request_context never mints SCRUB_OPEN"
+            );
+            let mut c = claim();
+            c.operation = op::SCRUB_OPEN;
+            assert_eq!(
+                check(&c, &peer(), &live()).unwrap_err(),
+                mismatch,
+                "a claim never carries SCRUB_OPEN"
+            );
+            // PRESERVE
+            assert!(scrub_open(&l, &local(), ns(2), 20, deadline()).is_ok());
+            assert!(scrub_open(&other_ns, &local(), ns(3), 21, deadline()).is_ok());
+            assert!(mint_request_context(&authority(2, 1), &local(), parts(2)).is_ok());
+            assert!(check(&claim(), &peer(), &live()).is_ok());
         }
 
         /// S6.25 (F) ALLOW: an admitted storage instance mints a grant for an Active namespace; every value is the live
@@ -3628,6 +3935,11 @@ mod tests {
                     mint_cluster_session_issue_grant(live, &who, d).unwrap_err(),
                     want
                 );
+                // S4.21 cluster logout: the revoke grant under the same checks
+                assert_eq!(
+                    mint_cluster_session_revoke_grant(live, &who, d).unwrap_err(),
+                    want
+                );
             }
             let far = Deadline::after(Instant::now(), Duration::from_secs(60));
             let g = mint_cluster_account_lookup_grant(&l, &local(), far).unwrap();
@@ -3645,6 +3957,13 @@ mod tests {
             let g = mint_cluster_account_lookup_grant(&l, &local(), near).unwrap();
             assert_eq!((g.deadline(), g.minted_by()), (near, local().issuer));
             let g = mint_cluster_session_issue_grant(&l, &local(), near).unwrap();
+            assert_eq!((g.deadline(), g.minted_by()), (near, local().issuer));
+            let g = mint_cluster_session_revoke_grant(&l, &local(), far).unwrap();
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + CLUSTER_SESSION_GRANT_MAX)
+            );
+            let g = mint_cluster_session_revoke_grant(&l, &local(), near).unwrap();
             assert_eq!((g.deadline(), g.minted_by()), (near, local().issuer));
         }
 

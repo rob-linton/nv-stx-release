@@ -177,6 +177,67 @@ pub(crate) fn bucket() -> BucketId {
     tid(BUCKET)
 }
 
+/// (S4.12b part (b)) A live view of `base`'s storage instance (admitted now), with namespace `scope` Active at `base`'s
+/// values and `buckets` in it: the view the kernel's scrub mints read in these tests.
+fn scrub_live(
+    base: &RequestContext,
+    scope: NamespaceScope,
+    buckets: &[BucketContext],
+) -> (LocalService, crate::exec::bench_replay::RecoveryLive) {
+    let local = LocalService {
+        issuer: base.issuer(),
+        admission: *base.admission(),
+    };
+    let live = crate::exec::bench_replay::RecoveryLive {
+        local,
+        admission: Some(local.admission),
+        scope,
+        namespace: Some(nv_stx_kernel::authority::LiveNamespace {
+            profile: *base.profile(),
+            policy_generation: base.policy_generation(),
+            storage_format: base.storage_format(),
+            namespace_epoch: base.fencing().namespace_epoch,
+        }),
+        buckets: buckets.iter().map(|b| (b.bucket, b.clone())).collect(),
+    };
+    (local, live)
+}
+
+/// (S4.12b part (b)) The kernel's scrub-open context (`mint_scrub_open_context`, operation SCRUB_OPEN) for `bucket` in
+/// namespace `scope`, from [`scrub_live`] over `base`'s storage instance.
+pub(crate) fn scrub_open_ctx_of(
+    base: &RequestContext,
+    scope: NamespaceScope,
+    bucket: &BucketContext,
+) -> Arc<RequestContext> {
+    let (local, live) = scrub_live(base, scope, core::slice::from_ref(bucket));
+    nv_stx_kernel::authority::mint_scrub_open_context(
+        &live,
+        &local,
+        scope,
+        tid(0x12),
+        bucket.bucket,
+        tid(0x5D),
+        Deadline::after(Instant::now(), Duration::from_secs(30)),
+    )
+    .expect("the kernel mints the scrub-open context")
+}
+
+/// (S4.12b part (b)) The kernel's plain scrub context (`mint_scrub_context`, operation PARITY_SCRUB, no bucket) for
+/// `base`'s namespace.
+pub(crate) fn parity_scrub_ctx_of(base: &RequestContext) -> Arc<RequestContext> {
+    let (local, live) = scrub_live(base, *base.scope(), &[]);
+    nv_stx_kernel::authority::mint_scrub_context(
+        &live,
+        &local,
+        *base.scope(),
+        tid(0x12),
+        tid(0x5C),
+        Deadline::after(Instant::now(), Duration::from_secs(30)),
+    )
+    .expect("the kernel mints the scrub context")
+}
+
 /// The audit event at `order` of partition `p`, as `emit_all` would have written it.
 fn event(p: u16, order: u64) -> (OutboxEventKey, OutboxEvent) {
     let id = OutboxEventId::from_bytes([u8::try_from(order % 250).unwrap() + 1; 16]).unwrap();
@@ -231,7 +292,13 @@ pub(crate) struct Mem {
     /// the oracle that two seals of one partition overlapped.
     clashes: AtomicUsize,
     next_txn: std::sync::atomic::AtomicU64,
+    /// S6.23 M6b-2: the last committed transaction's write set as CP-019 buffers it: (key, put body or `None` for a
+    /// delete, expected absent), its own marker included (the outbox partition head is not modelled).
+    pub(crate) last_writes: Mutex<Vec<BufferedWrite>>,
 }
+
+/// One buffered write of [`Mem::last_writes`]: (key, put body or `None` for a delete, expected absent).
+pub(crate) type BufferedWrite = (Vec<u8>, Option<Vec<u8>>, bool);
 
 /// The double's pacing (concurrency tests only). `yields`: a locking read and a commit are each pending once before
 /// they finish, and a commit once more after it applied (so a dropped future can stop between the store's commit and
@@ -935,6 +1002,20 @@ impl MemTxn<'_> {
                 marker.is_some() || self.scope.self_marked_commit().is_some(),
                 "a sealing commit carries its marker"
             );
+            {
+                let absent = |k: &[u8]| self.reads.iter().any(|(r, rev)| r == k && rev.is_none());
+                let mut set: Vec<_> = self
+                    .writes
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone(), absent(k)))
+                    .collect();
+                if let Some(m) = &marker {
+                    let mut body = Vec::new();
+                    m.body().encode_body(&mut body)?;
+                    set.push((m.key().encode(&self.scope)?, Some(body), true));
+                }
+                *self.mem.last_writes.lock().unwrap() = set;
+            }
             self.mem.markers.lock().unwrap().extend(marker);
             self.mem.types.lock().unwrap().extend(self.typed);
             let mut outbox = self.mem.outbox.lock().unwrap();
@@ -1203,6 +1284,64 @@ fn a_quarantine_audit_with_no_later_put_is_sealed_and_readable() {
         }
         other => panic!("not a quarantine event: {other:?}"),
     }
+}
+
+/// B5-18 (S1.19 run 3, SEAM-18 MAJOR): a restarted sealer seals the `audit.required` events its crashed predecessor
+/// committed and never sealed, with no later PUT, once the start replay hands it the namespace ([`AuditSealer::resume`],
+/// from `ReplayPort::seen`). DENY: a fresh sealer that was handed nothing seals nothing and begins no transaction (the
+/// defect: the events waited for the namespace's next PUT). ALLOW: after `resume` and ONE pass every event is sealed:
+/// each partition's cursor sits at its last event and its chain is whole, the partly sealed one resumed from its old
+/// cursor; the reserve counted nothing (no event was committed by the hand-off).
+#[test]
+fn a_restarted_sealer_seals_unsealed_events_once_the_replay_hands_it_the_namespace() {
+    const Q: u16 = 9;
+    let (mem, c) = (Mem::default(), ctx());
+    let ns = super::super::audit_reserve::ns_key(&c);
+    // the crashed process: partition P sealed through order 2, then 3-4 committed in P and 1-3 in Q, never sealed
+    {
+        let crashed = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+        mem.publish(P, 1);
+        mem.publish(P, 2);
+        crashed.committed(&c, bucket(), P);
+        let run = block_on(crashed.run_once(&mem));
+        assert_eq!((run.batches, run.events, run.failed), (1, 2, 0));
+    }
+    for order in 3..=4 {
+        mem.publish(P, order);
+    }
+    for order in 1..=3 {
+        mem.publish(Q, order);
+    }
+    assert_eq!(chain(&mem, &c, P), (2, vec![(1, 1, 2, 2)]));
+    assert_eq!(chain(&mem, &c, Q), (0, vec![]));
+    // the restarted process: a fresh sealer, and no PUT, so no `committed` call ever names the namespace
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    let _ = mem.counts();
+    // DENY: nothing handed over, nothing sealed (the residual before B5-18)
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (0, 0, 0));
+    assert_eq!(
+        mem.counts(),
+        (0, 0, 0),
+        "an idle sealer began a transaction"
+    );
+    assert!(sealer.queued(ns).is_empty());
+    // the start replay minted a context for one of the namespace's carriers and hands it over
+    sealer.resume(&c, bucket());
+    assert_eq!(sealer.queued(ns), (0..PARTITIONS).collect::<Vec<_>>());
+    // ALLOW: one pass (the first tick) seals every committed event
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (2, 5, 0));
+    assert_eq!(chain(&mem, &c, P), (4, vec![(1, 1, 2, 2), (2, 3, 4, 2)]));
+    assert_eq!(chain(&mem, &c, Q), (3, vec![(1, 1, 3, 3)]));
+    assert_eq!(assert_whole(&mem, &c, P), 4);
+    assert_eq!(assert_whole(&mem, &c, Q), 3);
+    assert!(
+        sealer.queued(ns).is_empty(),
+        "a sealed partition stayed queued"
+    );
+    // the hand-off counted no event in the namespace's T1 reserve
+    assert_eq!(sealer.reserve().backlog(ns), None);
 }
 
 /// D36 (XO finding 1): DENY: a seal with nothing to seal takes no lock, so it rolls none back (on TiKV each was one

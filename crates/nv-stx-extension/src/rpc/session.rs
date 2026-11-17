@@ -984,6 +984,7 @@ impl<T: Transport> BrokerSession<T> {
                             self.egress.as_deref(),
                             &mut self.egress_calls,
                             &mut self.gate,
+                            self.send_until,
                         ),
                         // WP-D2-02 slice 7: a name outside the approved set is a denial the gate counts
                         CallDecision::Allow if m == METHOD_READ_RANGE => {
@@ -1709,11 +1710,16 @@ fn target_of(m: u16, args: &[u8]) -> Option<&str> {
 /// [`Egress`] answers. Its `EXT_CAPABILITY_DENIED` (a destination the binding may not use) is a denial `gate` counts
 /// (the third ends the session), so probing destination names ends the worker as probing methods does. An answer is OK
 /// with an `EgressRequestValue` holding the destination's HTTP status.
+///
+/// S4.23 piece B (review M1 of piece A): the egress gets half of what the invocation has left (`until`), so a slow or
+/// silent destination is an `EXT_DEPENDENCY_UNAVAILABLE` answer the worker still has time to count, never the
+/// invocation's timeout. With no time left (or no invocation deadline) nothing is dialled.
 fn host_egress(
     args: &[u8],
     egress: Option<&dyn Egress>,
     calls: &mut u32,
     gate: &mut CallGate,
+    until: Option<Instant>,
 ) -> Answer {
     let Some(egress) = egress else {
         return Answer::Reply(Err(ExtError::Unsupported));
@@ -1733,8 +1739,19 @@ fn host_egress(
         }
         Ok(_) | Err(_) => return Answer::Reply(Err(ExtError::WorkerResourceExceeded)),
     };
+    let now = Instant::now();
+    let left = until.map_or(Duration::ZERO, |u| u.saturating_duration_since(now));
+    if left.is_zero() {
+        return Answer::Reply(Err(ExtError::DependencyUnavailable));
+    }
     // SEAM-16 INV-EXT-60: the worker's only way out; the broker dials under the binding's grant and signs itself
-    match egress.request(a.profile, a.destination, a.delivery_id, a.body) {
+    match egress.request(
+        a.profile,
+        a.destination,
+        a.delivery_id,
+        a.body,
+        now + left / 2,
+    ) {
         Ok(status) => Answer::Reply(Ok(proto::EgressRequestValue {
             status: u32::from(status),
             extensions: Default::default(),
@@ -2308,6 +2325,7 @@ mod egress_tests {
             destination: &str,
             delivery_id: &str,
             body: &[u8],
+            _deadline: Instant,
         ) -> Result<u16, ExtError> {
             self.0.lock().unwrap().push((
                 profile.to_owned(),
@@ -2349,10 +2367,14 @@ mod egress_tests {
         gate: &mut CallGate,
     ) -> Result<u32, (ExtError, bool)> {
         let answer = match gate.check(allow, METHOD_EGRESS, target_of(METHOD_EGRESS, a)) {
-            CallDecision::Allow => host_egress(a, egress, calls, gate),
+            CallDecision::Allow => host_egress(a, egress, calls, gate, Some(soon())),
             CallDecision::Deny(e) => Answer::Reply(Err(e)),
             CallDecision::Terminate(e) => Answer::Terminate(e),
         };
+        decoded(answer)
+    }
+
+    fn decoded(answer: Answer) -> Result<u32, (ExtError, bool)> {
         match answer {
             Answer::Reply(Ok(v)) => Ok(proto::EgressRequestValue::decode(v.as_slice())
                 .unwrap()
@@ -2361,6 +2383,66 @@ mod egress_tests {
             Answer::Terminate(e) => Err((e, true)),
             Answer::ReplyData(_) => panic!("egress_request never answers with DATA"),
         }
+    }
+
+    /// An invocation deadline no test here reaches.
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    /// Records the deadline each request was given, and answers 204.
+    struct Deadlines(Arc<Mutex<Vec<Instant>>>);
+
+    impl Egress for Deadlines {
+        fn request(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &[u8],
+            deadline: Instant,
+        ) -> Result<u16, ExtError> {
+            self.0.lock().unwrap().push(deadline);
+            Ok(204)
+        }
+    }
+
+    /// S4.23 piece B (review M1): ALLOW, the egress gets half of what the invocation has left, so the worker has time
+    /// to count the outcome; DENY, with no time left or no invocation deadline nothing is asked and the answer is
+    /// `EXT_DEPENDENCY_UNAVAILABLE` (never a dial past the deadline).
+    #[test]
+    fn the_egress_gets_half_of_what_the_invocation_has_left() {
+        let given = Arc::new(Mutex::new(Vec::new()));
+        let e = Deadlines(given.clone());
+        let a = args(PROFILE_HTTPS_WEBHOOK_V1, "ours", "ev-1", b"{}");
+        let mut gate = CallGate::default();
+        let before = Instant::now();
+        let until = before + Duration::from_secs(2);
+        let mut calls = 0;
+        assert_eq!(
+            decoded(host_egress(
+                &a,
+                Some(&e),
+                &mut calls,
+                &mut gate,
+                Some(until)
+            )),
+            Ok(204)
+        );
+        let d = given.lock().unwrap()[0];
+        // half of what was left when it was asked: from 1 s after `before`, and well before `until`
+        assert!(
+            d >= before + Duration::from_secs(1) && d < until - Duration::from_millis(500),
+            "{d:?}"
+        );
+        for until in [Some(Instant::now()), None] {
+            let mut calls = 0;
+            assert_eq!(
+                decoded(host_egress(&a, Some(&e), &mut calls, &mut gate, until)),
+                Err((ExtError::DependencyUnavailable, false))
+            );
+        }
+        assert_eq!(given.lock().unwrap().len(), 1, "no time left: never asked");
     }
 
     #[test]

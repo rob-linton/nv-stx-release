@@ -64,6 +64,9 @@ pub mod rewrap;
 pub mod stripe_auth;
 // WP-M0-20 4c slice 2b: the record sealer and opener an encrypted bucket's PUT and GET take (implemented outside the core)
 pub mod seal;
+// S4.12b part (b): what the host lends the parity scrub to repair a lost data member of a sealed stripe
+#[cfg(feature = "ec-provisional")]
+pub mod scrub_open;
 pub mod stage;
 pub mod tagging;
 // S4.6 slice 2: the publication coupling of a bucket's versioning (SEAM-05 destructive_gate)
