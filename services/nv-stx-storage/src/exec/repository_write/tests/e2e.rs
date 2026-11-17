@@ -119,8 +119,9 @@ pub(crate) struct Real<S> {
     read_scopes: Vec<StoreScope>,
     /// (T2-1e-1b) The real pools `store` is over, kept for the port's life.
     _bed: Option<Bed>,
-    /// (T2-1e-2b) The KMS bed and pool root of a sealed port, kept for its life.
-    _sealed: Option<Box<dyn std::any::Any + Send + Sync>>,
+    /// (T2-1e-2b) The KMS bed and pool root of a sealed port, kept for its life (behind a mutex: the bed's log
+    /// receiver is Send but not Sync).
+    _sealed: Option<Mutex<Box<dyn std::any::Any + Send>>>,
 }
 
 impl<S: EncodedStore> Real<S> {
@@ -251,7 +252,7 @@ impl Pooled {
         real.fake.rows.extend(extra.iter().cloned());
         real.fake.rows.sort();
         real.read_scopes = sealed.read.clone();
-        real._sealed = Some(Box::new(sealed));
+        real._sealed = Some(Mutex::new(Box::new(sealed)));
         (real, rows)
     }
 }
