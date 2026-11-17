@@ -787,13 +787,28 @@ pub async fn scrub_stripe<A: MetadataAuthority, S: EncodedStore>(
 /// S4.12b R1i: the non-physical header fields of a sealed stripe's parity record, as derived from its data members'
 /// headers ([`sealed_parity_header_from_data`]).
 #[cfg(feature = "ec-provisional")]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DerivedParityHeader {
     pub kind: nv_stx_format::record::RecordKind,
     pub representation: nv_stx_encoded_store::store::Representation,
     pub staging_lease: nv_stx_types::id::StagingLeaseId,
     /// PROFILE_CONTEXT, EC_FRAGMENT (this member's index), EC_ESCROW, in that order.
     pub tlvs: Vec<nv_stx_format::record::Tlv>,
+}
+
+// S4.12b R1i (review LOW-2): EC_ESCROW carries the data members' wrapped DEKs, so Debug names each TLV's type and
+// length only, never a value
+#[cfg(feature = "ec-provisional")]
+impl std::fmt::Debug for DerivedParityHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tlvs: Vec<(u16, usize)> = self.tlvs.iter().map(|t| (t.typ, t.value.len())).collect();
+        f.debug_struct("DerivedParityHeader")
+            .field("kind", &self.kind)
+            .field("representation", &self.representation)
+            .field("staging_lease", &self.staging_lease)
+            .field("tlvs_type_len", &tlvs)
+            .finish()
+    }
 }
 
 /// S4.12b R1i (XO MAJOR, 17 November 2026): the header fields parity member `index` of the sealed stripe the decoded
