@@ -15,8 +15,8 @@ use serde_json::{Value as Json, json};
 
 use super::contract::{self, ALLOWLIST, Allow, Reason, Served, Source};
 use super::{
-    Arg, ArgKind, COMMANDS, Command, Op, RESULT_SCHEMAS, SCHEMA_ID, Transport, VALUES, cli,
-    push_arg, schema_json,
+    Arg, ArgKind, Authority, COMMANDS, Command, Op, RESULT_SCHEMAS, SCHEMA_ID, Transport, VALUES,
+    cli, push_arg, schema_json,
 };
 use crate::profile::{self, Invocation};
 
@@ -111,14 +111,16 @@ impl ProfileDir {
             std::env::temp_dir().join(format!("nv-stxctl-commands-{tag}-{}", std::process::id()));
         let conf = dir.join("nv-stxctl");
         std::fs::create_dir_all(&conf).unwrap();
-        // S2.19 slice 2: both profiles name the operator host's SSM helper, which `--password-ssm` needs
+        // S2.19 slice 2: every profile names the operator host's SSM helper, which `--password-ssm` needs
         std::fs::write(
             conf.join("config.toml"),
             "version = 1\n\n[profiles.lab]\nauthority = \"node\"\nendpoint = \"https://10.0.0.5:7443\"\n\
              ca_file = \"/etc/nv-stx/lab-mk.pem\"\nssm_helper = \"/opt/ops/ssm-secrets.py\"\n\n\
              [profiles.con]\nauthority = \"console\"\nendpoint = \"https://console.example:8443\"\n\
              pin = \"sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\"\n\
-             ssm_helper = \"/opt/ops/ssm-secrets.py\"\n",
+             ssm_helper = \"/opt/ops/ssm-secrets.py\"\n\n\
+             [profiles.clu]\nauthority = \"cluster\"\nendpoint = \"https://10.0.0.5:7444\"\n\
+             ca_file = \"/etc/nv-stx/lab-mk.pem\"\nssm_helper = \"/opt/ops/ssm-secrets.py\"\n",
         )
         .unwrap();
         Self(dir)
@@ -148,7 +150,11 @@ fn parse(c: &Command, argv: &[&str], profiles: &ProfileDir) -> Result<(), String
             let console = c.transport == Transport::Console;
             // S2.19 slice 2: `--password-ssm` needs a profile's ssm_helper, so it parses under one
             if argv.contains(&"--password-ssm") {
-                let name = if console { "con" } else { "lab" };
+                let name = match (console, c.authority) {
+                    (true, _) => "con",
+                    (false, Authority::Cluster) => "clu",
+                    (false, _) => "lab",
+                };
                 let full = prefixed(&[
                     "--profile",
                     name,
@@ -447,18 +453,24 @@ fn the_table_is_well_formed() {
             bad.push(format!("value {}: unused", v.name));
         }
     }
-    // same words twice only for commands at different authorities or with different options (login)
-    let mut by_words: BTreeMap<(&[&str], &str), Vec<&str>> = BTreeMap::new();
+    // same words twice only for commands at different authorities (S4.21: `logout` at node and cluster authority) or
+    // with different options (login)
+    let mut by_words: BTreeMap<(&[&str], &str), Vec<&Command>> = BTreeMap::new();
     for c in COMMANDS {
         by_words
             .entry((c.words, c.transport.name()))
             .or_default()
-            .push(c.id);
+            .push(c);
     }
-    for ((words, _), ids) in by_words.into_iter().filter(|(_, v)| v.len() > 1) {
-        if words != ["login"] {
+    for ((words, _), cs) in by_words.into_iter().filter(|(_, v)| v.len() > 1) {
+        let distinct = cs
+            .iter()
+            .enumerate()
+            .all(|(i, a)| cs[i + 1..].iter().all(|b| a.authority != b.authority));
+        if words != ["login"] && !distinct {
+            let ids: Vec<&str> = cs.iter().map(|c| c.id).collect();
             bad.push(format!(
-                "{words:?}: {ids:?} share their words and transport"
+                "{words:?}: {ids:?} share their words, transport and authority"
             ));
         }
     }
@@ -829,7 +841,26 @@ fn schema_prints_one_deterministic_document() {
         "result_schema",
         "args",
         "examples",
+        // S2.19 slice 3
+        "exits",
     ];
+    // every command's own exit is a row of SEAM-20 §3.26's table, as `schema` prints it
+    let table: BTreeSet<u64> = doc["exit_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["code"].as_u64().unwrap())
+        .collect();
+    for c in commands {
+        for e in c["exits"].as_array().unwrap() {
+            assert!(
+                table.contains(&e["code"].as_u64().unwrap()),
+                "{}: {e}",
+                c["id"]
+            );
+            assert!(!e["when"].as_str().unwrap().is_empty(), "{}", c["id"]);
+        }
+    }
     for c in commands {
         let keys: BTreeSet<&str> = c.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(keys, BTreeSet::from(members), "{}", c["id"]);
@@ -880,8 +911,43 @@ fn schema_entry_is_pinned() {
                 {"name": "--wait", "kind": "attached", "value": "wait_seconds", "required": false,
                  "repeat": false, "conditional": false, "secret_source": false}
             ],
-            "examples": [["operations", "show", "op_00000000000000000000000001"]]
+            "examples": [["operations", "show", "op_00000000000000000000000001"]],
+            "exits": [
+                {"code": 0, "when": "read; with --wait, succeeded"},
+                {"code": 2, "when": "--wait above 3600 s or below 1 s"},
+                {"code": 13, "when": "--wait: cancelled"},
+                {"code": 17, "when": "--wait: still not terminal at the limit (awaiting_reconciliation included); \
+        result is the last view and error.state its state"}
+            ]
         })
+    );
+    // S2.19 slice 3: the declarative apply lists --dry-run, its read, validate and write, and its own exits
+    let apply = entry("system.observability.apply");
+    assert!(
+        apply["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["name"] == "--dry-run" && a["kind"] == "switch")
+    );
+    assert_eq!(
+        apply["operations"],
+        json!([
+            {"source": "registry", "id": "system.observability.config.get"},
+            {"source": "registry", "id": "system.observability.config.validate"},
+            {"source": "registry", "id": "system.observability.config.update"}
+        ])
+    );
+    let codes: Vec<u64> = apply["exits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["code"].as_u64().unwrap())
+        .collect();
+    assert_eq!(codes, [0, 2, 6, 12, 13]);
+    assert_eq!(
+        entry("system.observability.get")["operations"],
+        json!([{"source": "registry", "id": "system.observability.config.get"}])
     );
     let claim_info = entry("node.claim-info");
     assert_eq!(claim_info["transport"], "local");

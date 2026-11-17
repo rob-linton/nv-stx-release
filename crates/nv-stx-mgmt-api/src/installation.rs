@@ -277,8 +277,8 @@ pub struct InstallationRemoved {
     pub installation_id: InstallationId,
     /// `removed`.
     pub state: String,
-    /// The effective state read in the removing transaction (`failed`, or `active` for a disabled installation with
-    /// no provider running from its release).
+    /// The effective state read in the removing transaction (`failed`, `revoked`, `active`, or, for a plugin
+    /// installation whose create has settled, `installed`; S2.7 3e removal).
     pub prior_state: String,
     /// [`TEARDOWN_DRAIN`] or [`TEARDOWN_CANCEL`], as asked for (default drain).
     pub teardown: String,
@@ -416,6 +416,15 @@ pub struct InstallationView {
     /// The desired state the operator recorded: [`DESIRED_ENABLED`] or [`DESIRED_DISABLED`]; [`DESIRED_REMOVED`] once
     /// the installation is removed (S2.2 task 5d-a).
     pub desired_state: String,
+    /// Whether this node's run set selects this installation for its instance (the SEAM-17 owner's view-only ruling,
+    /// 16 November 2026): derived, never stored. It is the selection, not liveness: a selected installation whose
+    /// provider is down is still current. `state` and `desired_state` keep the record's truth, so a replaced
+    /// installation reads `active` and `current: false`.
+    pub current: bool,
+    /// The current installation of the same instance, present only when this one is not `current` and the selected
+    /// installation is `active`; absent (never `null`) otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<InstallationId>,
     /// The revision: the number of the installation's journal records, at least 1.
     pub revision: Revision,
     /// `failed` only: the registered SEAM-20 code name that failed it.
@@ -662,5 +671,50 @@ mod tests {
             assert!(!secret_shaped(text), "{text}");
         }
         assert!(secret_shaped(&"a".repeat(43)));
+    }
+
+    /// The SEAM-17 owner's view-only ruling (16 November 2026), the wire form: `current` is required on every view;
+    /// `superseded_by` is an installation ID when present and is left out (never `null`) when `None`.
+    #[test]
+    fn the_view_requires_current_and_omits_an_absent_successor() {
+        let own = InstallationId::from_bytes([0x5a; 16]).unwrap().to_text();
+        let succ = InstallationId::from_bytes([0x6b; 16]).unwrap().to_text();
+        let succ = succ.as_str();
+        let view = |extra: &str| {
+            format!(
+                r#"{{"installation_id":"{own}","target_instance":"cp-023","artifact_digest":"{D}","generation":"1","state":"active","desired_state":"enabled"{extra},"revision":"1"}}"#
+            )
+        };
+        let p = |s: &str| serde_json::from_str::<InstallationView>(s);
+        let current = p(&view(r#","current":true"#)).unwrap();
+        assert!(current.current);
+        assert_eq!(current.superseded_by, None);
+        let out = serde_json::to_value(&current).unwrap();
+        assert_eq!(out["current"], true);
+        assert!(!out.as_object().unwrap().contains_key("superseded_by"));
+        let replaced = p(&view(&format!(
+            r#","current":false,"superseded_by":"{succ}""#
+        )))
+        .unwrap();
+        assert_eq!(
+            replaced.superseded_by.map(|i| i.to_text()).as_deref(),
+            Some(succ)
+        );
+        assert_eq!(
+            serde_json::to_value(&replaced).unwrap()["superseded_by"],
+            succ
+        );
+        // DENY: no current, a successor that is not an installation ID
+        for bad in [
+            view(""),
+            view(r#","current":"true""#),
+            view(&format!(
+                r#","current":false,"superseded_by":"{}""#,
+                succ.replacen("in_", "ab_", 1)
+            )),
+            view(r#","current":false,"superseded_by":7"#),
+        ] {
+            assert!(p(&bad).is_err(), "{bad}");
+        }
     }
 }

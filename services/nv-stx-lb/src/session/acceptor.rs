@@ -306,6 +306,9 @@ pub(crate) struct Script {
     /// (S4.7 folder ACL slice B) Storage offers bit 25 `exec.put-pin`, as every storage of slice B does; off, it is an
     /// older storage that would drop a PutTarget pin as an unknown field and publish unpinned.
     pub(crate) put_pin: bool,
+    /// (S3 If-None-Match) Storage offers bit 26 `exec.put-if-none-match`; off, it is an older storage that would drop
+    /// `PutTarget.if_none_match_any` as an unknown field and overwrite.
+    pub(crate) put_if_none_match: bool,
     /// (S5.6-3a slice 1c) The `instance.id` HELLO_ACK asserts (normally [`STORAGE_INSTANCE`]).
     pub(crate) instance_id: [u8; 16],
 }
@@ -357,6 +360,7 @@ impl Script {
             delete_version: true,
             object_lock: true,
             put_pin: true,
+            put_if_none_match: true,
             instance_id: STORAGE_INSTANCE,
         }
     }
@@ -422,6 +426,10 @@ pub(crate) struct Report {
     pub(crate) lb_offered_relay: Option<bool>,
     /// (S5.6-3a) The lb's HELLO `payload_transports`.
     pub(crate) lb_payload_transports: Option<Vec<u32>>,
+    /// (lb_ready L2 stop race) When [`spawn_each`] accepted the connection; `None` for the other acceptors.
+    pub(crate) accepted_at: Option<Instant>,
+    /// (lb_ready L2 stop race) When the lb's HELLO_FINISH proof was checked (the handshake's end, verified or not).
+    pub(crate) handshake_at: Option<Instant>,
 }
 
 /// Storage's offer: as storage's own (#576), `CORE_V1` required; P5-3d-1 scripts may add bit 15 and lower
@@ -448,6 +456,9 @@ fn storage_hello(s: &Script) -> LocalHello {
     }
     if s.put_pin {
         supported = supported.with(Feature::EXEC_PUT_PIN);
+    }
+    if s.put_if_none_match {
+        supported = supported.with(Feature::EXEC_PUT_IF_NONE_MATCH);
     }
     if s.exec_offer {
         supported = supported.with(Feature::EXEC_COMPLETE_CONTINUATION);
@@ -690,9 +701,11 @@ pub(crate) fn spawn_each(
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             };
+            let at = Instant::now();
             let (id, script, path) = (id.clone(), make(&id), path.clone());
-            sessions.push(std::thread::spawn(move || {
-                serve(&sock, &path, &id, &script)
+            sessions.push(std::thread::spawn(move || Report {
+                accepted_at: Some(at),
+                ..serve(&sock, &path, &id, &script)
             }));
         }
         sessions
@@ -1103,6 +1116,7 @@ fn serve_on(sock: &dyn Wire, chan: &Chan<'_>, id: &StorageId, s: &Script) -> Rep
     )
     .is_ok();
     r.finish_verified = Some(ok);
+    r.handshake_at = Some(Instant::now());
     if !ok {
         return r;
     }

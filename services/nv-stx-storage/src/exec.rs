@@ -717,6 +717,9 @@ pub(crate) enum AdmittedTarget {
         /// (S4.7 folder ACL slice B) `PutTarget` oneof fields 9/10, as validated: the head the lb's folder decision was
         /// made on, which the publication holds (SEAM-05 G3 `HeadIs`); `None` pins nothing.
         expected_head: Option<ExpectedHead>,
+        /// (S3 If-None-Match) `PutTarget` field 11: the PUT's `If-None-Match: *`, which the publication holds (SEAM-05
+        /// G3 `IfNoneMatchAny` in W6); `false`: unconditional.
+        if_none_match_any: bool,
     },
     /// PILOT (XO ruling R2): a unary DELETE of `DeleteTarget.generation`, the head the lb resolved as current.
     Delete {
@@ -1619,6 +1622,9 @@ pub(crate) fn admit(
                     },
                     _ => None,
                 };
+                // S3 If-None-Match: PutTarget field 11, checked by the publication's G3, never by this admission
+                let if_none_match_any =
+                    matches!(put, Some(px::target_identity::Kind::Put(t)) if t.if_none_match_any);
                 match source.version_at(&scope, bucket, &object.key, generation) {
                     Ok(None) => {}
                     Ok(Some(_)) => return Err(generation_exists(&ctx, generation)),
@@ -1636,6 +1642,7 @@ pub(crate) fn admit(
                     declared_len,
                     metadata,
                     expected_head,
+                    if_none_match_any,
                 }
             }
             // validate_envelope tied every other kind to its own target

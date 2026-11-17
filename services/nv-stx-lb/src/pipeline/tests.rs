@@ -6360,6 +6360,8 @@ struct PutSeen {
     capability: Vec<u8>,
     /// (S4.7 folder ACL slice B) `PutTarget.expected_head` (fields 9/10) as storage received it.
     expected_head: Option<nv_stx_rpc::proto::exec::put_target::ExpectedHead>,
+    /// (S3 If-None-Match) `PutTarget.if_none_match_any` (field 11) as storage received it.
+    if_none_match_any: bool,
 }
 
 /// [`script`], also answering the EXEC service as storage answers a PutObject refused at step 6 (`nv-stx-storage`
@@ -6382,6 +6384,7 @@ fn put_script(
     let mut sc = Script::meta(s, Vec::new());
     sc.policy_state = true;
     sc.put_pin = !d.no_put_pin;
+    sc.put_if_none_match = !d.no_put_inm;
     sc.responder = Some(Arc::new(
         move |m: &crate::session::tests::acceptor::MetaSeen, _| {
             let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
@@ -6427,6 +6430,7 @@ fn put_script(
                         lock_token: t.lock_token.clone(),
                         capability: x.capability.clone(),
                         expected_head: t.expected_head.clone(),
+                        if_none_match_any: t.if_none_match_any,
                     });
                     {
                         let mut queued = d.overwrites.lock().unwrap();
@@ -12995,6 +12999,60 @@ fn s422_requests_are_recorded_per_namespace_with_op_and_outcome() {
             metric: nv_stx_telemetry::metric::metrics::S3_REQUEST_DURATION_SECONDS.name
         })
     );
+}
+
+/// S4.22 task 2 slice 1b end to end, in process: a real served GetObject in namespace A and a HeadBucket in namespace B
+/// through `Pipeline::answer` → the recorder's snapshot → the lb's SCC session (`crate::scc`) → the agent's session code
+/// (`SccSession::namespace_metrics`, the registry rebuild) → A renders its `_count` 1 and no B series.
+#[test]
+fn s422_slice1b_a_served_request_reaches_the_agent_over_the_scc() {
+    use nv_stx_mgmt_api::scc::{Role, SccSession};
+    use nv_stx_telemetry::export::prometheus::{ExportScope, render};
+    let (a, snap) = answers_measured(
+        "p-s3-metrics-scc",
+        vec![
+            (NAME.to_owned(), get_own()),
+            (
+                alias_b(),
+                signed_at(
+                    "HEAD",
+                    &alias_b(),
+                    &format!("/{B_BUCKET}"),
+                    &[],
+                    FOREIGN_KEY,
+                    SECRET,
+                    0,
+                ),
+            ),
+        ],
+    );
+    assert_eq!(
+        (a[0].response.status, a[1].response.status),
+        (200, 200),
+        "harness"
+    );
+    let launch = crate::scc::tests::launch();
+    let mut bridge = crate::scc::tests::Bridge::new(&launch, &snap);
+    let mut s = SccSession::open(&mut bridge, &crate::scc::tests::token(), Role::Lb).unwrap();
+    let got = s.namespace_metrics([0x51; 16]).unwrap();
+    assert_eq!(got.epoch, snap.epoch);
+    let (ns_a, ns_b) = (
+        NamespaceId::from_bytes(A).unwrap(),
+        NamespaceId::from_bytes(B).unwrap(),
+    );
+    let text = render(
+        &ExportScope::Namespace(ns_a.to_text()),
+        &got.namespaces[&ns_a],
+    )
+    .unwrap();
+    assert!(
+        text.contains(
+            "nvstx_s3_request_duration_seconds_count{op=\"GetObject\",outcome=\"ok\"} 1\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("HeadBucket"), "no B series: {text}");
+    assert!(got.namespaces.contains_key(&ns_b), "B crossed too, under B");
 }
 
 // ---- S3.5 slice 3a: lineage versions fail closed on every lb read path (SEAM-16 INV-EXT-27) -----------------------

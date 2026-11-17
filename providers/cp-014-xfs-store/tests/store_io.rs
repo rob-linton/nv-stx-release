@@ -1734,7 +1734,7 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             placement_generation: 1,
             committed_at_ns: 1_794_000_000_000_000_000,
             logical_length: 65_536,
-            sha256: [0x15; 32],
+            sha256: Some([0x15; 32]),
             etag: b"\"etag\"".to_vec(),
             key: b"obj-1".to_vec(),
             content_type: b"text/plain".to_vec(),
@@ -1754,7 +1754,33 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             earlier: Vec::new(),
             chain: None,
         };
-        let mtlvs = [profile_context(), object_meta_tlv(meta.encode().unwrap())];
+        // the codec writes v9 only (q143 = B), so the v1 bytes a pre-E3 writer left on pools are built by hand from the
+        // layout table (as the CHUNK_LINK v1 precedent): v9's v1-shaped fixed part with `version` 1, then its variable
+        // parts, without v2's audit IDs, `tag_count` (0) and v9's `sections` byte (whole SHA only)
+        let v1 = {
+            use nv_stx_format::object_meta::{FIXED, FIXED_V1, MetaAudit};
+            let v9 = ObjectMetaV1 {
+                audit: Some(MetaAudit {
+                    request_id: [0x17; 16],
+                    audit_event_id: [0x18; 16],
+                }),
+                ..meta.clone()
+            }
+            .encode()
+            .unwrap();
+            assert_eq!(v9[8..10], 9u16.to_le_bytes());
+            assert_eq!(
+                v9[FIXED - 2..=FIXED],
+                [0, 0, 0b10],
+                "no tags, whole SHA only"
+            );
+            let mut v = v9[..FIXED_V1].to_vec();
+            v[8..10].copy_from_slice(&1u16.to_le_bytes());
+            v.extend_from_slice(&v9[FIXED + 1..]);
+            assert_eq!(ObjectMetaV1::decode(&v).unwrap(), meta, "a v1 value");
+            v
+        };
+        let mtlvs = [profile_context(), object_meta_tlv(v1)];
         let commit = block_on(st.write_records(
             &sc,
             batch(&[record(1, OWNER.security_domain_id, &[], &mtlvs)]),
@@ -1912,7 +1938,7 @@ mod recycling {
             placement_generation: 1,
             committed_at_ns: 1_794_000_000_000_000_000,
             logical_length: 1,
-            sha256: [0x15; 32],
+            sha256: Some([0x15; 32]),
             etag: b"\"etag\"".to_vec(),
             key: key.to_vec(),
             content_type: b"text/plain".to_vec(),
@@ -1921,7 +1947,11 @@ mod recycling {
             tags: Vec::new(),
             records: Vec::new(),
             carrier_is_object: true,
-            audit: None,
+            // the codec writes v9 only (q143 = B), which carries the audit fields
+            audit: Some(nv_stx_format::object_meta::MetaAudit {
+                request_id: [0x17; 16],
+                audit_event_id: [0x18; 16],
+            }),
             part: None,
             complete: None,
             earlier: Vec::new(),
@@ -2570,12 +2600,55 @@ mod data_io_modes {
             write_direct: false,
             zero_ahead: true,
             read_advice: ReadAdvice::None,
+            random_below_bytes: 0,
         }
     }
 
-    /// q121 `data_read_advice`: `sequential` advises each segment reader once at open in `buffered` and `dontneed`
-    /// (whole, ranged and sealed reads alike), never in `direct`; `none` never advises. Every read stays byte-exact.
-    /// The oracle of each count is the number of reads the test made (one reader per read).
+    /// S6.18 L2 `data_random_below_bytes`: with the gate at 1 MiB and the pool's advice `sequential`, the reader of a
+    /// 3000-byte record is advised `RANDOM` and the reader of a record over 1 MiB keeps `SEQUENTIAL`, in `buffered`
+    /// and `dontneed`; every read stays byte-exact. The oracle is the record each read named (its size is the test's).
+    #[test]
+    fn s618_small_records_are_read_random_and_large_ones_keep_the_pool_advice() {
+        for mode in [ReadMode::Buffered, ReadMode::DontNeed] {
+            let pool = pool_with(AllocationState::Active);
+            let st = store_io(
+                &pool,
+                ALIGN,
+                DataIo {
+                    read_advice: ReadAdvice::Sequential,
+                    random_below_bytes: 1 << 20,
+                    ..io(mode, false)
+                },
+            );
+            let sc = scope(&OWNER, rw());
+            let d = OWNER.security_domain_id;
+            let small = pattern(1, 3000);
+            let big = pattern(2, (1 << 20) + 77);
+            let rs = block_on(st.write_records(
+                &sc,
+                batch(&[
+                    record(1, d, &small, &[profile_context()]),
+                    record(2, d, &big, &[profile_context()]),
+                ]),
+            ))
+            .unwrap();
+            assert_eq!(read_all(&st, &sc, &rs[0]), small, "{mode:?}");
+            let s = st.data_io_stats();
+            let got = (s.random_readers, s.sequential_readers);
+            assert_eq!(got, (1, 0), "{mode:?}: {s:?}");
+            assert_eq!(read_all(&st, &sc, &rs[1]), big, "{mode:?}");
+            // a ranged read of the large record is still the large record's reader
+            check_range(&st, &sc, &rs[1], &big, 12_345, 100_000);
+            let s = st.data_io_stats();
+            let got = (s.random_readers, s.sequential_readers);
+            assert_eq!(got, (1, 2), "{mode:?}: {s:?}");
+            assert_eq!(s.fadvise_errors, 0, "{mode:?}: {s:?}");
+        }
+    }
+
+    /// q121 `data_read_advice`: `sequential` (and S6.18 L2's `random`) advises each segment reader once at open in
+    /// `buffered` and `dontneed` (whole, ranged and sealed reads alike), never in `direct`; `none` never advises. Every
+    /// read stays byte-exact. The oracle of each count is the number of reads the test made (one reader per read).
     #[test]
     fn q121_sequential_advice_advises_every_page_cache_reader_once_and_none_never() {
         for advice in ReadAdvice::ALL {
@@ -2606,11 +2679,18 @@ mod data_io_modes {
                 check_range(&st, &sc, &rs[1], &big, 12_345, 100_000);
                 sealed(&st, &sc, &rs[1], &big);
                 let s = st.data_io_stats();
-                let want = match (advice, mode) {
-                    (ReadAdvice::Sequential, ReadMode::Buffered | ReadMode::DontNeed) => 4,
-                    _ => 0,
-                };
-                assert_eq!(s.sequential_readers, want, "{advice:?} {mode:?}: {s:?}");
+                let page_cache = matches!(mode, ReadMode::Buffered | ReadMode::DontNeed);
+                let want = |a| if advice == a && page_cache { 4 } else { 0 };
+                assert_eq!(
+                    s.sequential_readers,
+                    want(ReadAdvice::Sequential),
+                    "{advice:?} {mode:?}: {s:?}"
+                );
+                assert_eq!(
+                    s.random_readers,
+                    want(ReadAdvice::Random),
+                    "{advice:?} {mode:?}: {s:?}"
+                );
                 assert_eq!(s.fadvise_errors, 0, "{advice:?} {mode:?}: {s:?}");
             }
         }
@@ -2983,6 +3063,7 @@ mod data_io_modes {
                 write_direct,
                 zero_ahead: true,
                 read_advice: ReadAdvice::None,
+                random_below_bytes: 0,
             }
         }
 
@@ -3974,6 +4055,95 @@ mod s412b_c0_kind3 {
             (RecordKind::EcFragment, t4.to_vec())
         );
         assert_eq!(read_all(&st, &sc, &moved[0].copy), p4);
+    }
+}
+
+/// CT-PF-19 (S4.4 slice 2, WP-D3-04 task 1): three records in one sealed segment, then one byte flipped inside check
+/// block 1 of record 2. Oracles: the test's own flip offsets and record IDs, and the range and whole reads.
+/// - PRESERVE: the clean sealed segment verifies whole (3 records, seal ok, nothing corrupt); a range read outside
+///   the flipped block still returns the written bytes; an open segment is reported unsealed with nothing read past
+///   its header.
+/// - DENY: the scrub reports exactly record 2 (its ID, offset and `PF_CHECKSUM_MISMATCH`) and verifies the other two;
+///   a range read inside the block and the whole read fail; a flipped seal index byte gives `seal_ok` false; a scope
+///   without READ and a scope of another namespace are refused.
+#[cfg(feature = "object-meta")]
+#[test]
+fn ct_pf_19_scrub_reports_exactly_the_corrupt_record_of_a_sealed_segment() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let ps: Vec<Vec<u8>> = (0..3).map(|i| pattern(90 + i, 3 * 4096 + 100)).collect();
+    let recs: Vec<RecordWrite<'_>> = (0..3)
+        .map(|i| record(900 + i as u64, OWNER.security_domain_id, &ps[i], &tlvs))
+        .collect();
+    let rs = block_on(st.write_records(&sc, batch(&recs))).unwrap();
+    let seg = rs[0].locator.segment_id;
+    assert!(rs.iter().all(|r| r.locator.segment_id == seg));
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert!(
+        !v.sealed && v.corrupt.is_empty() && v.records_ok == 0,
+        "open: {v:?}"
+    );
+    assert_eq!(v.bytes_read, 4096, "an open segment: its header only");
+    assert_eq!(
+        st.seal_lanes_blocking(std::time::Duration::ZERO).unwrap(),
+        1
+    );
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert!(v.sealed && v.seal_ok, "{v:?}");
+    assert_eq!((v.records_ok, v.corrupt.len()), (3, 0), "clean: {v:?}");
+    let seg_len = std::fs::metadata(pool.file(&segment_path(&OWNER.allocation_id, &seg)))
+        .unwrap()
+        .len();
+    assert!(v.bytes_read <= seg_len && v.bytes_read > 3 * 3 * 4096);
+
+    flip_payload(&pool, &rs[1], 4096 + 5);
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert_eq!(
+        v.corrupt,
+        vec![nv_stx_cp_014_xfs_store::lane::CorruptRecord {
+            record_id: Some(*rs[1].record_id.as_bytes()),
+            offset: rs[1].locator.offset,
+            code: pf::PF_CHECKSUM_MISMATCH,
+        }]
+    );
+    assert_eq!(v.records_ok, 2);
+    assert!(v.seal_ok);
+    let mut buf = vec![0u8; ps[1].len()];
+    let rec = block_on(st.read_record(&sc, range_req(&rs[1], 0, 100), &mut buf)).unwrap();
+    assert_eq!(&rec.payload[..100], &ps[1][..100], "outside the block");
+    let rec = block_on(st.read_record(&sc, range_req(&rs[1], 2 * 4096, 100), &mut buf)).unwrap();
+    assert_eq!(&rec.payload[..100], &ps[1][2 * 4096..2 * 4096 + 100]);
+    for req in [range_req(&rs[1], 4096, 10), whole_req(&rs[1])] {
+        let e = block_on(st.read_record(&sc, req, &mut buf)).unwrap_err();
+        assert_eq!(e.code(), pf::PF_CHECKSUM_MISMATCH, "inside the block");
+    }
+    flip_payload(&pool, &rs[1], 4096 + 5);
+
+    // a flipped byte of the seal index record's payload
+    let path = pool.file(&segment_path(&OWNER.allocation_id, &seg));
+    let mut bytes = std::fs::read(&path).unwrap();
+    let len = bytes.len();
+    let b = nv_stx_format::segment::decode_seal_block(&bytes[len - 4096..]).unwrap();
+    let at = b.seal_index_offset as usize;
+    let d = decode_record_prefix(&bytes[at..], &RawCodes, DecodeOptions::default()).unwrap();
+    bytes[at + d.prefix_len + 3] ^= 0x01;
+    std::fs::write(&path, &bytes).unwrap();
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert!(v.sealed && !v.seal_ok, "{v:?}");
+    assert_eq!(v.records_ok, 3);
+    assert_eq!(v.corrupt.len(), 1);
+    assert_eq!(v.corrupt[0].record_id, None);
+
+    for bad in [
+        scope(&OWNER, StoreOps::WRITE),
+        StoreScope {
+            namespace: NamespaceId::from_bytes([0x3E; 16]).unwrap(),
+            ..scope(&OWNER, rw())
+        },
+    ] {
+        assert!(st.verify_segment_blocking(&bad, &seg).is_err());
     }
 }
 

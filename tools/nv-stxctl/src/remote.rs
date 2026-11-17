@@ -8,7 +8,8 @@
 //! - `api get <path>` (S6-R5): a `GET` of one `/v1/` path, for example `/v1/openapi.json`, checked by `api_path`;
 //! - `api call <operation> [<param>...] [--file <body.json>] [--if-match <generation>] [--idempotency-key <key>]` (S2.14,
 //!   WP-D1-14 generated verbs, [`call`]): one call of any network route of the compiled registry, named by the
-//!   OPERATION `api matrix` prints; method, path, body, `If-Match` and key rules are the registry row's;
+//!   OPERATION `api matrix` prints; method, path, body, `If-Match` and key rules are the registry row's, and so is the
+//!   authority: a cluster-authority row is called at `--authority cluster` (S4.21), a node row at node authority;
 //! - `api matrix` (S0.7 WP-M0-07 task 7): the node's action/role matrix, read from `GET /v1/openapi.json`: one row per
 //!   operation with OPERATION, METHOD, PATH, ACTION (`x-nv-stx-action`) and ROLES (`x-nv-stx-roles`, `-` for none);
 //! - `node footprint` (EX-D0-11): the node's core footprint report, `GET /v1/system/footprint`;
@@ -22,10 +23,18 @@
 //! - `node capabilities [<node_id>]` (ruling R24): `GET /v1/system/nodes/{node_id}/capabilities`, the development mode,
 //!   production re-entry requirements and integrations, the ID taken from readiness as for `node show`;
 //! - `system health show` (S6-R12): the node-authority health inventory, `GET /v1/system/health`;
+//! - `system diagnostics show` (S1.6 task 5): the node's diagnostics, one bounded list of what the services, roles and
+//!   health routes report plus the provider and storage SCC states, `GET /v1/system/diagnostics`;
 //! - `node reservations show [--node <node_id>]` (G1-R2): the staging budget the agent enforces and what upload sessions
 //!   hold of it, `GET /v1/system/nodes/{node_id}/reservations`, the ID taken from readiness when absent;
 //! - `node inventory show [--node <node_id>]` (G2-R1): the node's inventory report,
 //!   `GET /v1/system/nodes/{node_id}/inventory`, the ID taken from readiness when absent;
+//! - `node accelerators show [--node <node_id>]` (S4.13 slice 1): the node's accelerator capability facts,
+//!   `GET /v1/system/nodes/{node_id}/accelerators`, the ID taken from readiness when absent;
+//! - `node storage-discoveries show [--node <node_id>]` (S1.6 task 5): what storage's read-only discovery pass found,
+//!   `GET /v1/system/nodes/{node_id}/storage-discoveries`, the ID taken from readiness when absent;
+//! - `platform baseline show [--node <node_id>]` (S1.6 task 5; SEAM-26 §3.10): the admitted preset's platform
+//!   baseline, `GET /v1/system/nodes/{node_id}/platform-baseline`, the ID taken from readiness when absent;
 //! - `system support-bundle create [--output-file <path>]` (G2-R4): `POST /v1/system/support-bundles`; the bundle goes
 //!   to stdout, or with `--output-file` into a new file of mode 0600 (an existing path is refused before anything is
 //!   sent, and the file is written only after a 2xx). `--output` already names the table|json rendering, so the
@@ -36,6 +45,10 @@
 //! - `events watch [--last-event-id <n>] [--max-seconds <s>]` (G1-R6, G1-R7): `GET /v1/events`, one line per event
 //!   (`<id> <event> <data>`, `-` for no ID) as it arrives; exit 0 when the node ends the stream or after `<s>` seconds
 //!   (1..=300, default 300), 13 when the connection fails or stays silent for twice the heartbeat interval;
+//! - `racks snapshot --namespace <ns_…>` and `racks watch --namespace <ns_…> [--count <n>] [--duration <s>]` (S4.21,
+//!   [`racks`]): the namespace's reliable rack view and its 1 Hz event stream, served only at cluster authority
+//!   (`--authority cluster` or a cluster profile, the `agent.mgmt.cluster` endpoint; [`crate::profile`] refuses them
+//!   at node authority before any connection);
 //! - `system observability validate --file <sinks.json>` (WP-D3-22 task 3): `POST
 //!   /v1/system/observability/config/validate` of the file's exact bytes, a candidate `nv-stx.telemetry-sinks.v1`
 //!   export-sink document (node administrators only; no side effects). The file holds no secret (SEAM-18 S5 forbids
@@ -44,7 +57,12 @@
 //! - `system observability apply --file <sinks.json> [--if-match <generation>] [--idempotency-key <key>]` (S4.22 S1):
 //!   `PUT /v1/system/observability/config` of the file's exact bytes (at most 61440), under the key given (checked by
 //!   the §3.14 validator) or one the OS CSPRNG makes, and `If-Match: "<generation>"` when given (the node needs it
-//!   once a configuration is stored: take the generation from `show`); a failed apply names its key on stderr;
+//!   once a configuration is stored: take the generation from `show`); a failed apply names its key on stderr. That is
+//!   `--output json|table`; under `--output agent` (the default) and with `--dry-run [--output …]` it is declarative
+//!   (S2.19 slice 3, [`declarative`]): read, compare, `changed:false` with nothing sent when equal, else the `PUT` with
+//!   `If-Match` set to the generation read; `--dry-run` sends no write, only the validate route, and prints the RFC
+//!   6902 diff;
+//! - `system observability get` (S2.19 slice 3): the same read as `show`, the stored configuration and its generation;
 //! - `system observability alerts` (S4.22 S6): `GET /v1/system/observability/alerts`, the three built-in alerts with
 //!   their state (`firing`, `ok` or `not_evaluated`), since and detail, printed as the JSON body;
 //! - `system observability show` (S4.22 S1): `GET /v1/system/observability/config`, the stored generation and sinks
@@ -57,6 +75,10 @@
 //!   /v1/system/config/apply` of the file's exact bytes (at most 61440), under `If-Match: "<generation>"` (always: the
 //!   generation `config show` reports, `0` before the first apply) and the key given (checked by the §3.14 validator)
 //!   or one the OS CSPRNG makes; the answer prints as any JSON body, and a failed apply names its key on stderr;
+//! - `config validate --file <desired.json>` (S1.6 task 5): `POST /v1/system/config/validate` of the file's exact bytes
+//!   (at most 61440; node administrators only; no side effects, so no `If-Match` and no `Idempotency-Key`); the answer
+//!   (the current generation and the redacted diff against the applied document) prints as any JSON body, and a
+//!   refused document exits by its problem;
 //! - `me show` (S0.7 WP-M0-07 task 7): the caller's own row of the role matrix, `GET /v1/me`; the table is key/value
 //!   rows PRINCIPAL, LOGIN, AUDIENCE, ROLES (comma-joined, `-` for none), RESTRICTED, SESSION and EXPIRES (the access token's);
 //! - `trust show` (S1.6 S6-R21): the package trust policy the node verifies under, `GET /v1/system/trust`
@@ -69,6 +91,7 @@
 //! - `plugins upload <file.nvx> [--resume <upload_id>]` (S1.7 PR-3, [`upload`]): reserve, send the missing chunks,
 //!   complete, then wait for the verification;
 //! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`;
+//! - `plugins staged show <sha256:…>` (EX-D0-04): the staged artifact's configuration descriptor, before configure;
 //! - `accounts list`, `accounts create --login <l> --roles <r>[,<r>] --password-file <f> [--idempotency-key <k>]` and
 //!   `accounts disable <principal_id> [--idempotency-key <k>]` (S0.7 WP-M0-07 task 7): the node's local accounts
 //!   (node administrators only); the password is read only from a 0600 file the caller owns, never argv. Without
@@ -118,11 +141,17 @@
 //!   `HOSTABLE_PROVIDERS` entry. As for `trust update` (SEAM-17 §3.24.1), the key is the one given, else one from the
 //!   OS CSPRNG ([`idem`]); every failure after the request was built ends with one stderr line naming the key and the
 //!   replay command. The 202 names the operation to follow with `operations show <op_id> --wait`.
-//! - `service-upgrades plan <sha256:…> [--idempotency-key <key>]` and `service-upgrades start <upgrade_id>
-//!   [--idempotency-key <key>]` (S2.2 task 7b): `POST /v1/system/service-upgrades` with the body
-//!   `{"artifact_kind":"native-dependency","staged_artifact_digest":…}` (the only kind the route serves), and `POST
-//!   /v1/system/service-upgrades/{upgrade_id}/start` with no body. The key is handled as for `plugins install`; the
-//!   upgrade's state is read with `api get /v1/system/service-upgrades/<upgrade_id>`.
+//! - `service-upgrades plan <sha256:…> [--kind native-dependency|data-service] [--idempotency-key <key>]` and
+//!   `service-upgrades start <upgrade_id> [--wait [--wait-timeout-s <s>]] [--idempotency-key <key>]` (S2.2 task 7b;
+//!   the data-service kind and `--wait`: the storage role's admission by nv-stxctl alone): `POST
+//!   /v1/system/service-upgrades` with the body `{"artifact_kind":<kind>,"staged_artifact_digest":…}` (`--kind`
+//!   defaults to `native-dependency`; any other value is a usage error), and `POST
+//!   /v1/system/service-upgrades/{upgrade_id}/start` with no body. The artifact is staged first with `plugins upload
+//!   <file.nvx>`, which stages any kind. The key is handled as for `plugins install`. Without `--wait` the upgrade's
+//!   state is read with `api get /v1/system/service-upgrades/<upgrade_id>`; with it ([`wait_service_upgrade`]) the
+//!   start is sent once and `GET /v1/system/service-upgrades/{upgrade_id}` follows every 2 s until the view (read with
+//!   `nv-stx-mgmt-api`'s `ServiceUpgradeView` and its `check`) is `activated` or `installed` (0), `failed` (its
+//!   failure's exit), or the limit is reached (17: the upgrade continues on the node).
 //! - `upgrades plan <sha256:…> --expected-core-generation <n> --expected-config-generation <n>
 //!   --expected-development-epoch <n> [--drain-deadline <s>] [--idempotency-key <key>]`, `upgrades start <upgrade_id>
 //!   [--idempotency-key <key>]` and `upgrades show <upgrade_id>` (S2.3, WP-D1-03 G9): the core upgrade, `POST
@@ -148,6 +177,7 @@
 //!   `retry.after_ms` and capped at 30 s; one stderr line announces it. The last attempt prints and exits as without
 //!   `--retry`, and when the attempts ran out the key line ends with " after 3 attempts".
 
+mod declarative;
 pub(crate) mod idem;
 mod import_dir;
 pub(crate) mod upload;
@@ -189,8 +219,12 @@ use nv_stx_mgmt_api::ownership::{NodeOwnershipView, resource_ownership_path};
 use nv_stx_mgmt_api::package::UploadClient;
 use nv_stx_mgmt_api::reservations::{NodeReservationsView, reservations_path};
 use nv_stx_mgmt_api::resource_policy::{NodeResourcePolicyView, resource_policy_path};
+use nv_stx_mgmt_api::service_upgrade::{
+    SERVICE_UPGRADES_PATH, ServiceUpgradeState, ServiceUpgradeView,
+};
 use nv_stx_mgmt_api::topology::{NodeTopologyView, topology_path};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
+use nv_stx_types::ArtifactKind;
 use nv_stx_types::id::{
     BucketId, ConsoleBindingId, NamespaceId, NodeId, OperationId, PackageUploadId, PrincipalId,
     TenantId,
@@ -200,6 +234,8 @@ use rustls::{ClientConnection, StreamOwned};
 
 mod call;
 mod family;
+// S4.21: `racks snapshot` and `racks watch`, the commands this build serves at cluster authority
+pub(crate) mod racks;
 
 /// The usage line.
 pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority node|console|cluster] --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path>] [--output agent|table|json|raw] <command>\n       \
@@ -210,7 +246,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      readiness show\n          \
      api get <path>\n          \
      api matrix\n          \
-     api call <operation> [<param>...] [--file <body.json>] [--if-match <generation>] [--idempotency-key <key>]\n          \
+     api call <operation> [<param>...] [--file <body.json>] [--if-match <generation>] [--idempotency-key <key>]   (at the row's authority: a cluster row with --authority cluster)\n          \
      node footprint\n          \
      node show [<node_id>]\n          \
      node roles [<node_id>]\n          \
@@ -221,26 +257,34 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      node resource-policy get [--node <node_id>]\n          \
      node reservations show [--node <node_id>]\n          \
      node inventory show [--node <node_id>]\n          \
+     node accelerators show [--node <node_id>]\n          \
+     node storage-discoveries show [--node <node_id>]\n          \
+     platform baseline show [--node <node_id>]   (the admitted preset's platform baseline)\n          \
      system health show\n          \
+     system diagnostics show   (services, roles, health, providers and the storage SCC in one list)\n          \
      system support-bundle create [--output-file <path>]   (stdout, or a new 0600 file; an existing path is refused)\n          \
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
      system logs list [--page-size <n>] [--cursor <cursor>] [--min-level error|warn|info]\n          \
      events watch [--last-event-id <n>] [--max-seconds <s>]   (one line per event; 1..=300 s, default 300)\n          \
      system metrics\n          \
      system observability validate --file <sinks.json>\n          \
-     system observability apply --file <sinks.json> [--if-match <generation>] [--idempotency-key <key>]   (--if-match once a configuration is stored)\n          \
+     system observability apply --file <sinks.json> [--dry-run] [--if-match <generation>] [--idempotency-key <key>]   (agent output: reads first, writes only a change under If-Match = the generation read; --dry-run: diff and server validation, no write)\n          \
      system observability show\n          \
+     system observability get\n          \
      system observability alerts\n          \
      config show\n          \
      config export\n          \
      config apply --file <desired.json> --if-match <generation> [--idempotency-key <key>]   (--if-match 0 before the first apply)\n          \
+     config validate --file <desired.json>   (no side effects)\n          \
      accounts list\n          \
      accounts create --login <login> --roles <role>[,<role>] --password-file <file> [--idempotency-key <key>]   (key generated when absent; or --password-ssm <parameter> for the file, through the profile's ssm_helper)\n          \
      accounts disable <principal_id> [--idempotency-key <key>]   (key generated when absent)\n          \
      me show\n          \
-     search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...\n          \
-     index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>\n          \
-     bucket versions --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>\n          \
+     search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...   (--authority cluster: the agent.mgmt.cluster endpoint)\n          \
+     index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster)\n          \
+     bucket versions --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster)\n          \
+     racks snapshot --namespace <namespace_id>   (--authority cluster: the agent.mgmt.cluster endpoint, pinned by the node's MK file)\n          \
+     racks watch --namespace <namespace_id> [--count <n>] [--duration <s>]   (--authority cluster; stops after n baseline events, 1..=1000, default 10, or s seconds, 1..=300, default 300)\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry] [--timestamp <envelope.dsse.json>]   (key generated when absent; --retry: up to 3 attempts, same key; a changed freshness needs its root-signed timestamp)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -250,9 +294,10 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      plugins import-dir <dir>   (stages a profile bundle: its pinned *.nvx, then the profile; installs nothing)\n          \
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
+     plugins staged show <sha256:…>   (a staged artifact's identity and configuration descriptor)\n          \
      plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]   (default generation 0; key generated when absent)\n          \
-     service-upgrades plan <sha256:…> [--idempotency-key <key>]   (a staged native-dependency; key generated when absent)\n          \
-     service-upgrades start <upgrade_id> [--idempotency-key <key>]   (key generated when absent)\n          \
+     service-upgrades plan <sha256:…> [--kind native-dependency|data-service] [--idempotency-key <key>]   (an artifact staged by plugins upload; default kind native-dependency; key generated when absent)\n          \
+     service-upgrades start <upgrade_id> [--wait] [--wait-timeout-s <s>] [--idempotency-key <key>]   (key generated when absent; --wait polls every 2 s until activated or installed, 1..=3600 s, default 600; a timeout exits 17)\n          \
      upgrades plan <sha256:…> --expected-core-generation <n> --expected-config-generation <n> --expected-development-epoch <n> [--drain-deadline <s>] [--idempotency-key <key>]   (a staged core; config 0 = none applied; drain not required unless a deadline is given)\n          \
      upgrades start <upgrade_id> [--idempotency-key <key>]   (key generated when absent)\n          \
      upgrades show <upgrade_id>\n          \
@@ -272,9 +317,9 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console trust set --file <policy.json> --if-match <generation> [--timestamp <envelope.dsse.json>]   (--authority console; a changed freshness needs its root-signed timestamp)\n          \
      console grants list   (--authority console)\n          \
      console grants show <eg_id>   (--authority console)\n          \
-     login --username <name> --password-file <path> | --password-ssm <parameter> | --password-prompt   (one source: a 0600 file you own, the profile's ssm_helper on the operator host, or a terminal prompt with echo off only when asked for; no --password; node or console authority)\n          \
+     login --username <name> --password-file <path> | --password-ssm <parameter> | --password-prompt   (one source: a 0600 file you own, the profile's ssm_helper on the operator host, or a terminal prompt with echo off only when asked for; no --password; node, console or cluster authority)\n          \
      login --subject <subject> --key-file <path>   (ref-keypair: a 0600 file you own holding a PEM PKCS#8 Ed25519 key; node authority)\n          \
-     logout   (node or console authority)\n          \
+     logout   (node, console or cluster authority)\n          \
      profile list\n          \
      profile show [<name>]\n          \
      schema   (every command, its arguments, transport and operations as one JSON document; no endpoint)";
@@ -319,7 +364,20 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("node reservations show", "system.nodes.reservations.get"),
     ("node inventory show", "discovery.readiness.get"),
     ("node inventory show", "system.nodes.inventory.get"),
+    ("node accelerators show", "discovery.readiness.get"),
+    ("node accelerators show", "system.nodes.accelerators.get"),
+    ("node storage-discoveries show", "discovery.readiness.get"),
+    (
+        "node storage-discoveries show",
+        "system.nodes.storage_discoveries.get",
+    ),
+    ("platform baseline show", "discovery.readiness.get"),
+    (
+        "platform baseline show",
+        "system.nodes.platform_baseline.get",
+    ),
     ("system health show", "discovery.system_health.get"),
+    ("system diagnostics show", "system.diagnostics.get"),
     (
         "system support-bundle create",
         "system.support_bundles.create",
@@ -332,6 +390,15 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "system observability validate",
         "system.observability.config.validate",
     ),
+    // S2.19 slice 3: the declarative apply reads first, and its dry run validates
+    (
+        "system observability apply",
+        "system.observability.config.get",
+    ),
+    (
+        "system observability apply",
+        "system.observability.config.validate",
+    ),
     (
         "system observability apply",
         "system.observability.config.update",
@@ -341,12 +408,17 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "system.observability.config.get",
     ),
     (
+        "system observability get",
+        "system.observability.config.get",
+    ),
+    (
         "system observability alerts",
         "system.observability.alerts.list",
     ),
     ("config show", "system.config.get"),
     ("config export", "system.config.export"),
     ("config apply", "system.config.apply"),
+    ("config validate", "system.config.validate"),
     ("accounts list", "system.accounts.list"),
     ("accounts create", "system.accounts.create"),
     ("accounts disable", "system.accounts.disable"),
@@ -354,6 +426,8 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("search", "search.query"),
     ("index list", "namespaces.buckets.metadata_indexes.list"),
     ("bucket versions", "namespaces.buckets.version_counts.get"),
+    ("racks snapshot", "namespaces.observability.racks.read"),
+    ("racks watch", "namespaces.observability.racks.stream"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
@@ -379,6 +453,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ),
     ("plugins import-dir", "system.plugin_packages.uploads.get"),
     ("plugins uploads show", "system.plugin_packages.uploads.get"),
+    ("plugins staged show", "system.plugin_packages.staged.get"),
     (
         "plugins uploads delete",
         "system.plugin_packages.uploads.delete",
@@ -386,6 +461,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("plugins install", "system.plugin_installations.create"),
     ("service-upgrades plan", "system.service_upgrades.create"),
     ("service-upgrades start", "system.service_upgrades.start"),
+    ("service-upgrades start", "system.service_upgrades.get"),
     ("upgrades plan", "system.upgrades.create"),
     ("upgrades start", "system.upgrades.start"),
     ("upgrades show", "system.upgrades.get"),
@@ -429,6 +505,8 @@ pub(crate) enum Command {
     UploadShow(String),
     /// `plugins uploads delete <upload_id>`.
     UploadDelete(String),
+    /// `plugins staged show <sha256:…>` (EX-D0-04): a staged artifact's identity and configuration descriptor.
+    StagedShow(String),
     /// `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]` (S1.7
     /// PR-2): `POST /v1/system/plugin-installations`.
     Install {
@@ -441,16 +519,18 @@ pub(crate) enum Command {
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
     },
-    /// `service-upgrades plan <sha256:…> [--idempotency-key <key>]` (S2.2 task 7b): `POST /v1/system/service-upgrades`
-    /// for a staged native dependency.
+    /// `service-upgrades plan <sha256:…> [--kind native-dependency|data-service] [--idempotency-key <key>]` (S2.2 task
+    /// 7b): `POST /v1/system/service-upgrades` for a staged native dependency or data service.
     ServiceUpgradePlan {
         /// The staged artifact, canonical `sha256:<hex>` text.
         artifact: String,
+        /// `--kind`: `NativeDependency` (the default) or `DataService`, the kinds the route serves.
+        kind: ArtifactKind,
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
     },
-    /// `service-upgrades start <upgrade_id> [--idempotency-key <key>]` (S2.2 task 7b): `POST
-    /// /v1/system/service-upgrades/{upgrade_id}/start`, no body.
+    /// `service-upgrades start <upgrade_id> [--wait [--wait-timeout-s <s>]] [--idempotency-key <key>]` (S2.2 task 7b):
+    /// `POST /v1/system/service-upgrades/{upgrade_id}/start`, no body; `--wait`'s limit is [`Remote::wait`].
     ServiceUpgradeStart {
         /// The canonical `op_…` text.
         upgrade_id: String,
@@ -529,6 +609,17 @@ pub(crate) enum Command {
     /// `node inventory show [--node <node_id>]` (G2-R1): `GET /v1/system/nodes/{node_id}/inventory`; `None` reads the
     /// ID from readiness. The table is [`inventory_table`]'s key/value rows.
     NodeInventory(Option<String>),
+    /// `node accelerators show [--node <node_id>]` (S4.13 slice 1): `GET /v1/system/nodes/{node_id}/accelerators`;
+    /// `None` reads the ID from readiness. The table is [`accelerators_table`]'s key/value rows.
+    NodeAccelerators(Option<String>),
+    /// `node storage-discoveries show [--node <node_id>]` (S1.6 task 5):
+    /// `GET /v1/system/nodes/{node_id}/storage-discoveries`; `None` reads the ID from readiness. The table is
+    /// [`storage_discoveries_table`]'s rows.
+    NodeStorageDiscoveries(Option<String>),
+    /// `platform baseline show [--node <node_id>]` (S1.6 task 5; SEAM-26 §3.10):
+    /// `GET /v1/system/nodes/{node_id}/platform-baseline`; `None` reads the ID from readiness. The table is
+    /// [`platform_baseline_table`]'s key/value rows.
+    PlatformBaseline(Option<String>),
     /// `system support-bundle create [--output-file <path>]` (G2-R4): `POST /v1/system/support-bundles` with an empty
     /// body; the bundle to stdout, or into the new 0600 file `output_file`.
     SupportBundleCreate {
@@ -552,8 +643,27 @@ pub(crate) enum Command {
         /// How long the watch runs at most, `1..=`[`MAX_STREAM_SECONDS`].
         max_seconds: u64,
     },
+    /// `racks snapshot --namespace <ns_…>` (S4.21, [`racks`]): `GET
+    /// /v1/namespaces/{namespace_id}/observability/racks/snapshot`, at cluster authority.
+    RacksSnapshot {
+        /// The canonical `ns_…` text.
+        namespace: String,
+    },
+    /// `racks watch --namespace <ns_…> [--count <n>] [--duration <s>]` (S4.21, [`racks`]): `GET
+    /// /v1/namespaces/{namespace_id}/observability/racks/stream`, at cluster authority, printed as it arrives.
+    RacksWatch {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// `baseline` events to print, `1..=`[`racks::MAX_COUNT`].
+        count: u32,
+        /// How long the watch runs at most, `1..=`[`racks::MAX_DURATION_S`] seconds.
+        duration_s: u64,
+    },
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
+    /// `system diagnostics show` (S1.6 task 5): `GET /v1/system/diagnostics`. The table is [`diagnostics_table`]'s
+    /// rows.
+    SystemDiagnosticsShow,
     /// `system audit list [--page-size <n>] [--cursor <cursor>]` (S6m-R8): `GET /v1/system/audit` with the query words
     /// given. The table is POSITION OCCURRED KIND ACTION OUTCOME ACTOR; the next cursor goes to stderr.
     SystemAuditList {
@@ -580,8 +690,10 @@ pub(crate) enum Command {
         if_match: Option<u64>,
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
+        /// `--dry-run` (S2.19 slice 3): no write, the validate route and the diff ([`declarative`]).
+        dry_run: bool,
     },
-    /// `system observability show` (S4.22 S1): `GET /v1/system/observability/config`.
+    /// `system observability show` (S4.22 S1) and `get` (S2.19 slice 3): `GET /v1/system/observability/config`.
     ObservabilityShow,
     /// `system observability alerts` (S4.22 S6): `GET /v1/system/observability/alerts`.
     ObservabilityAlerts,
@@ -599,6 +711,12 @@ pub(crate) enum Command {
         if_match: u64,
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
+    },
+    /// `config validate --file <desired.json>` (S1.6 task 5): `POST /v1/system/config/validate` of the file's exact
+    /// bytes; no `If-Match`, no `Idempotency-Key`.
+    ConfigValidate {
+        /// The candidate desired-config document.
+        file: PathBuf,
     },
     /// `accounts list` (S0.7 WP-M0-07 task 7): `GET /v1/system/accounts`; the table is LOGIN PRINCIPAL ROLES STATE
     /// GENERATION.
@@ -626,6 +744,7 @@ pub(crate) enum Command {
     /// bucket's Ready content-type index; `--size-min`/`--size-max` S4.2 (h), inclusive byte bounds through the Ready
     /// size index, hits in (size, key) order, never with `--content-type`): `POST /v1/search` with this JSON body. The table is KEY SIZE ETAG
     /// LAST-MODIFIED-MS, then the count and each facet's VALUE COUNT rows when asked; the next cursor goes to stderr.
+    /// Cluster authority only (S4.2, XO ruling A, 17 November 2026), as `index list` and `bucket versions`.
     Search(nv_stx_mgmt_api::search::SearchRequest),
     /// `index list --tenant <id> --namespace <id> --bucket-id <id>` (S4.2 g; ADMIN `GET B/metadata-indexes`):
     /// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes?tenant_id=<id>`, each a checked SEAM-02
@@ -691,6 +810,11 @@ impl Command {
             Command::NodeResourcePolicy(None) => Some(Command::NodeResourcePolicy(Some(id))),
             Command::NodeReservations(None) => Some(Command::NodeReservations(Some(id))),
             Command::NodeInventory(None) => Some(Command::NodeInventory(Some(id))),
+            Command::NodeAccelerators(None) => Some(Command::NodeAccelerators(Some(id))),
+            Command::NodeStorageDiscoveries(None) => {
+                Some(Command::NodeStorageDiscoveries(Some(id)))
+            }
+            Command::PlatformBaseline(None) => Some(Command::PlatformBaseline(Some(id))),
             _ => None,
         }
     }
@@ -845,8 +969,10 @@ pub(crate) fn ownership_table(body: &[u8]) -> Option<String> {
 }
 
 /// The `node topology show` table (SEAM-11 §3.6 view v1): key/value rows NODE, INSTANCE-LABEL, PROFILE, SITE, RACK,
-/// SERVER, POWER-DOMAIN (`-` for a null tag), TAG-STATUS (the state, then `: ` and the unset fields when it lists any)
-/// and SOURCE; `None` when the body is not the view, and the raw body is printed instead.
+/// SERVER, POWER-DOMAIN (`-` for a null tag), TAG-STATUS (the state, then `: ` and the unset fields when it lists any),
+/// SOURCE, RACK-POOL (`<site>/<rack>`, `-` for a null key) and RACK-POOL-STATE (the state word); both rack-pool rows
+/// are `-` for an older agent's body without `rack_pool`. `None` when the body is not the view, and the raw body is
+/// printed instead.
 pub(crate) fn topology_table(body: &[u8]) -> Option<String> {
     let v: NodeTopologyView = serde_json::from_slice(body).ok()?;
     let tag = |t: &Option<String>| t.clone().unwrap_or_else(|| "-".to_owned());
@@ -864,6 +990,19 @@ pub(crate) fn topology_table(body: &[u8]) -> Option<String> {
         ("POWER-DOMAIN", tag(&v.tags.power_domain)),
         ("TAG-STATUS", status),
         ("SOURCE", v.tag_source.clone()),
+        (
+            "RACK-POOL",
+            v.rack_pool
+                .as_ref()
+                .and_then(|p| p.key.as_ref())
+                .map_or_else(|| "-".to_owned(), |k| format!("{}/{}", k.site, k.rack)),
+        ),
+        (
+            "RACK-POOL-STATE",
+            v.rack_pool
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), |p| p.state.clone()),
+        ),
     ];
     let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
     let mut s = String::new();
@@ -964,6 +1103,41 @@ pub(crate) fn resource_policy_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// The `node accelerators show` table (S4.13 slice 1, view v1): key/value rows NODE, STATE, ENGINES (one
+/// `device/kind observed effective` per engine, comma-joined, or `absent`; never 0) and COUNTERS; a control character
+/// is shown as `?`. `None` when the body is not the view, and the raw body is printed instead.
+pub(crate) fn accelerators_table(body: &[u8]) -> Option<String> {
+    use nv_stx_mgmt_api::accelerators::{AcceleratorState, Engines, NodeAccelerators};
+    let v: NodeAccelerators = serde_json::from_slice(body).ok()?;
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect()
+    };
+    let engines = match &v.engines {
+        Engines::Absent(_) => "absent".to_owned(),
+        Engines::Observed(rows) if rows.is_empty() => "none".to_owned(),
+        Engines::Observed(rows) => rows
+            .iter()
+            .map(|e| {
+                clean(&format!(
+                    "{}/{} {} {}",
+                    e.device, e.kind, e.observed, e.effective
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    let state = match v.state {
+        AcceleratorState::Observed => "observed",
+        AcceleratorState::Absent => "absent",
+    };
+    Some(format!(
+        "NODE      {}\nSTATE     {state}\nENGINES   {engines}\nCOUNTERS  absent\n",
+        clean(&v.node_id)
+    ))
+}
+
 /// The `node inventory show` table (owner ruling G2-R2, view v1): key/value rows NODE, SCHEMA, REPORT-SEQ, AGENT-BUILD,
 /// OS, KERNEL, BSP, CPU, MACHINE, MEMORY (the exact byte integer), DPU (`<part number> <class> <mode> <firmware>`, `-`
 /// on a generic host), HOST-CLASS (`-` on a card), NICS (`name:kind`, comma-joined) and DIGEST; an empty value is `-`
@@ -1014,6 +1188,187 @@ pub(crate) fn inventory_table(body: &[u8]) -> Option<String> {
                 .map(|c| if c.is_control() { '?' } else { c })
                 .collect()
         };
+        s.push_str(format!("{k:<w$}  {val}").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
+/// The `node storage-discoveries show` table (S1.6 task 5, view v1): a header row MOUNT, ATTACHMENT, QUALIFICATION,
+/// MEDIA, DESCRIPTOR, OCCUPIED, EXCLUDED, SIZE, FREE (the exact byte integers the body carries) and FS-UUID, then one row
+/// per discovery in the body's order; the attachment carries its transport (`host-exported/rdma`), a null or empty
+/// value is `-`, a control character or a space is shown as `?`, so a value cannot add a row or a column, and a
+/// truncated report ends with a `(truncated)` line. Members the view does not know are ignored; `None` when the body
+/// is not the view, and the raw body is printed instead.
+pub(crate) fn storage_discoveries_table(body: &[u8]) -> Option<String> {
+    let v: nv_stx_mgmt_api::storage_discoveries::NodeStorageDiscoveriesView =
+        serde_json::from_slice(body).ok()?;
+    let cell = |s: &str| -> String {
+        if s.is_empty() {
+            "-".to_owned()
+        } else {
+            s.chars()
+                .map(|c| {
+                    if c.is_control() || c.is_whitespace() {
+                        '?'
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        }
+    };
+    let opt = |s: &Option<String>| cell(s.as_deref().unwrap_or_default());
+    let mut rows: Vec<Vec<String>> = vec![
+        [
+            "MOUNT",
+            "ATTACHMENT",
+            "QUALIFICATION",
+            "MEDIA",
+            "DESCRIPTOR",
+            "OCCUPIED",
+            "EXCLUDED",
+            "SIZE",
+            "FREE",
+            "FS-UUID",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    ];
+    for d in &v.discoveries {
+        let attachment = match &d.transport {
+            Some(t) => format!("{}/{t}", d.attachment),
+            None => d.attachment.clone(),
+        };
+        rows.push(vec![
+            cell(&d.mount_ref),
+            cell(&attachment),
+            cell(&d.qualification),
+            cell(&d.media_class),
+            cell(&d.descriptor),
+            if d.occupied { "yes" } else { "no" }.to_owned(),
+            opt(&d.excluded),
+            cell(&d.size_bytes),
+            cell(&d.free_bytes),
+            opt(&d.fs_uuid),
+        ]);
+    }
+    let mut w = [0usize; 10];
+    for r in &rows {
+        for (wi, c) in w.iter_mut().zip(r) {
+            *wi = (*wi).max(c.chars().count());
+        }
+    }
+    let mut s = String::new();
+    for r in rows {
+        let line: Vec<String> = r.iter().zip(w).map(|(c, wi)| format!("{c:<wi$}")).collect();
+        s.push_str(line.join("  ").trim_end());
+        s.push('\n');
+    }
+    if v.truncated {
+        s.push_str("(truncated)\n");
+    }
+    Some(s)
+}
+
+/// The `system diagnostics show` table (S1.6 task 5, view v1): a header row KIND, NAME, STATE, DETAIL, then one row per
+/// component in the body's order (sorted by kind, then name); an absent detail is `-`, a control character is shown as
+/// `?` (and a space as `?` outside DETAIL, the last column), so a value cannot add a row or a column, and a truncated
+/// view ends with a `(truncated)` line. Members the view does not know are ignored; `None` when the body is not the
+/// view, and the raw body is printed instead.
+pub(crate) fn diagnostics_table(body: &[u8]) -> Option<String> {
+    let v: nv_stx_mgmt_api::diagnostics::NodeDiagnosticsView = serde_json::from_slice(body).ok()?;
+    let cell = |s: &str, space_ok: bool| -> String {
+        if s.is_empty() {
+            "-".to_owned()
+        } else {
+            s.chars()
+                .map(|c| {
+                    if c.is_control() || (!space_ok && c.is_whitespace()) {
+                        '?'
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        }
+    };
+    let mut rows: Vec<[String; 4]> = vec![["KIND", "NAME", "STATE", "DETAIL"].map(str::to_owned)];
+    for c in &v.components {
+        rows.push([
+            cell(&c.kind, false),
+            cell(&c.name, false),
+            cell(&c.state, false),
+            cell(c.detail.as_deref().unwrap_or_default(), true),
+        ]);
+    }
+    let mut w = [0usize; 4];
+    for r in &rows {
+        for (wi, c) in w.iter_mut().zip(r) {
+            *wi = (*wi).max(c.chars().count());
+        }
+    }
+    let mut s = String::new();
+    for r in rows {
+        let line: Vec<String> = r.iter().zip(w).map(|(c, wi)| format!("{c:<wi$}")).collect();
+        s.push_str(line.join("  ").trim_end());
+        s.push('\n');
+    }
+    if v.truncated {
+        s.push_str("(truncated)\n");
+    }
+    Some(s)
+}
+
+/// The `platform baseline show` table (S1.6 task 5; SEAM-26 §3.10, view v1): key/value rows NODE, SOURCE, PRESET (the
+/// admitted preset's `<name>@<revision>`), then the preset baseline's MEMORY (the exact byte integer the body carries),
+/// RESERVED-CPUS, SERVICES (comma-separated), IDLE-MILLICORES, METHOD and EVIDENCE (the measurement's reference), then
+/// DECLARATION and COEXISTENCE-REPORT (`-` for null, as v1 always has them). An absent or null value is `-`; a control
+/// character is shown as `?`, so a value cannot add a row. Members the view does not know are ignored; `None` when the
+/// body is not the view, and the raw body is printed instead.
+pub(crate) fn platform_baseline_table(body: &[u8]) -> Option<String> {
+    let v: nv_stx_mgmt_api::platform_baseline::NodePlatformBaselineView =
+        serde_json::from_slice(body).ok()?;
+    let cell = |s: &str| -> String {
+        if s.is_empty() {
+            "-".to_owned()
+        } else {
+            s.chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect()
+        }
+    };
+    let set = |o: &Option<serde_json::Value>| {
+        if o.as_ref().is_some_and(|v| !v.is_null()) {
+            "(set)".to_owned()
+        } else {
+            "-".to_owned()
+        }
+    };
+    let b = &v.preset_baseline;
+    let m = b.measurement.as_ref();
+    let rows = [
+        ("NODE", cell(&v.node_id)),
+        ("SOURCE", cell(&v.source)),
+        ("PRESET", cell(&v.preset_id)),
+        ("MEMORY", cell(&b.memory_bytes)),
+        (
+            "RESERVED-CPUS",
+            cell(b.reserved_cpus.as_deref().unwrap_or_default()),
+        ),
+        ("SERVICES", cell(&b.services.join(","))),
+        (
+            "IDLE-MILLICORES",
+            m.map_or_else(|| "-".to_owned(), |m| m.cpu_millicores_idle.to_string()),
+        ),
+        ("METHOD", cell(m.map_or("", |m| m.method.as_str()))),
+        ("EVIDENCE", cell(m.map_or("", |m| m.evidence.as_str()))),
+        ("DECLARATION", set(&v.declaration)),
+        ("COEXISTENCE-REPORT", set(&v.coexistence_report)),
+    ];
+    let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    let mut s = String::new();
+    for (k, val) in rows {
         s.push_str(format!("{k:<w$}  {val}").trim_end());
         s.push('\n');
     }
@@ -1315,6 +1670,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::CoreUpgradeShow(id) => {
             Some(format!("{}/{id}", nv_stx_mgmt_api::upgrade::UPGRADES_PATH))
         }
+        Command::RacksSnapshot { namespace } => Some(racks::snapshot_path(namespace)),
         Command::NodeShow(Some(id)) => Some(format!("{NODES_PATH}/{id}")),
         Command::NodeRoles(Some(id)) => Some(roles_path(id)),
         Command::NodeServices(Some(id)) => Some(services_path(id)),
@@ -1323,8 +1679,20 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::NodeTopology(Some(id)) => Some(topology_path(id)),
         Command::NodeResourcePolicy(Some(id)) => Some(resource_policy_path(id)),
         Command::SystemHealthShow => Some(SYSTEM_HEALTH_PATH.to_owned()),
+        Command::SystemDiagnosticsShow => {
+            Some(nv_stx_mgmt_api::diagnostics::DIAGNOSTICS_PATH.to_owned())
+        }
         Command::NodeReservations(Some(id)) => Some(reservations_path(id)),
         Command::NodeInventory(Some(id)) => Some(nv_stx_mgmt_api::inventory::inventory_path(id)),
+        Command::NodeAccelerators(Some(id)) => {
+            Some(nv_stx_mgmt_api::accelerators::accelerators_path(id))
+        }
+        Command::NodeStorageDiscoveries(Some(id)) => {
+            Some(nv_stx_mgmt_api::storage_discoveries::storage_discoveries_path(id))
+        }
+        Command::PlatformBaseline(Some(id)) => Some(
+            nv_stx_mgmt_api::platform_baseline::platform_baseline_path(id),
+        ),
         Command::SystemAuditList { page_size, cursor } => Some(with_query(
             AUDIT_PATH,
             &[
@@ -1355,6 +1723,10 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::MeShow => Some(ME_PATH.to_owned()),
         Command::OperationsList => Some(OPERATIONS_PATH.to_owned()),
         Command::OperationShow(id) => Some(format!("{OPERATIONS_PATH}/{id}")),
+        Command::StagedShow(digest) => Some(format!(
+            "{}/{digest}",
+            nv_stx_mgmt_api::package::STAGED_PATH
+        )),
         Command::IndexList {
             tenant,
             namespace,
@@ -1378,8 +1750,12 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::NodeResourcePolicy(None)
         | Command::NodeReservations(None)
         | Command::NodeInventory(None)
+        | Command::NodeAccelerators(None)
+        | Command::NodeStorageDiscoveries(None)
+        | Command::PlatformBaseline(None)
         | Command::SupportBundleCreate { .. }
         | Command::EventsWatch { .. }
+        | Command::RacksWatch { .. }
         | Command::FamilyStatus(_)
         | Command::Upload { .. }
         | Command::ImportDir { .. }
@@ -1394,6 +1770,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::Search(_)
         | Command::ConfigExport
         | Command::ConfigApply { .. }
+        | Command::ConfigValidate { .. }
         | Command::ObservabilityValidate { .. }
         | Command::ObservabilityApply { .. }
         | Command::Login { .. }
@@ -1549,7 +1926,9 @@ pub(crate) struct Remote {
     pub(crate) command: Command,
     /// `--output` (S6-R9).
     pub(crate) output: Output,
-    /// `--wait[=<seconds>]` (WP-D1-14), `operations show` only (the console's `console deploy` takes it too): how long [`wait_operation`] polls for a terminal state.
+    /// `--wait[=<seconds>]` (WP-D1-14), `operations show` (the console's `console deploy` takes it too): how long
+    /// [`wait_operation`] polls for a terminal state; and `service-upgrades start --wait [--wait-timeout-s <s>]`'s
+    /// limit for [`wait_service_upgrade`].
     pub(crate) wait: Option<Duration>,
 }
 
@@ -1578,6 +1957,59 @@ pub(crate) fn wait_limit(a: &str) -> Result<Duration, String> {
         .filter(|s| n.bytes().all(|b| b.is_ascii_digit()) && (1..=WAIT_MAX_S).contains(s))
         .map(Duration::from_secs)
         .ok_or_else(|| format!("--wait={n}: the limit is whole seconds, 1..={WAIT_MAX_S}"))
+}
+
+/// `service-upgrades start --wait`'s limit when `--wait-timeout-s` is absent.
+pub(crate) const SERVICE_UPGRADE_WAIT_DEFAULT: Duration = Duration::from_secs(600);
+/// The pause between two `GET`s of `service-upgrades start --wait` (never longer than the pace's cap, so the tests'
+/// pacing stays fast).
+pub(crate) const SERVICE_UPGRADE_POLL: Duration = Duration::from_secs(2);
+
+/// `service-upgrades plan`'s `--kind`: `native-dependency` when absent, else one of the two kinds the route serves.
+///
+/// # Errors
+/// A usage message.
+fn service_upgrade_kind(k: Option<&str>) -> Result<ArtifactKind, String> {
+    match k {
+        None => Ok(ArtifactKind::NativeDependency),
+        Some(k) => ArtifactKind::from_str(k)
+            .ok()
+            .filter(|k| {
+                matches!(
+                    k,
+                    ArtifactKind::NativeDependency | ArtifactKind::DataService
+                )
+            })
+            .ok_or_else(|| {
+                format!(
+                    "--kind {k}: service-upgrades plan takes native-dependency or data-service (a core is \
+                     `upgrades plan`, a plugin or provider `plugins install`)"
+                )
+            }),
+    }
+}
+
+/// `service-upgrades start --wait`'s limit: the bare flag only (`--wait=<s>` is `operations show`'s form), with
+/// `--wait-timeout-s <s>` in whole decimal seconds `1..=`[`WAIT_MAX_S`], else [`SERVICE_UPGRADE_WAIT_DEFAULT`].
+///
+/// # Errors
+/// A usage message.
+fn service_upgrade_wait(flag: &str, timeout_s: Option<&str>) -> Result<Duration, String> {
+    if flag != "--wait" {
+        return Err(format!(
+            "{flag}: service-upgrades start takes --wait alone, its limit as --wait-timeout-s <s>"
+        ));
+    }
+    let Some(n) = timeout_s else {
+        return Ok(SERVICE_UPGRADE_WAIT_DEFAULT);
+    };
+    n.parse::<u64>()
+        .ok()
+        .filter(|s| n.bytes().all(|b| b.is_ascii_digit()) && (1..=WAIT_MAX_S).contains(s))
+        .map(Duration::from_secs)
+        .ok_or_else(|| {
+            format!("--wait-timeout-s {n}: the limit is whole seconds, 1..={WAIT_MAX_S}")
+        })
 }
 
 /// A list's `--page-size`: decimal digits only, at most 10. The server owns the `1..=500` range (it refuses, never
@@ -1703,6 +2135,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut file, mut if_match, mut key) = (None, None, None);
     // WP-D1-14: `trust update`'s `--retry`, a bare flag
     let mut retry = false;
+    // S2.19 slice 3: `system observability apply`'s `--dry-run`, a bare flag
+    let mut dry_run = false;
     // F3 of #2150: `trust update`'s trust timestamp envelope file
     let mut timestamp = None;
     let mut node_flag = None;
@@ -1733,10 +2167,26 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     // S2.3 G9: `upgrades plan`'s own options (with --idempotency-key)
     let (mut expected_core, mut expected_config, mut expected_epoch, mut drain_deadline) =
         (None, None, None, None);
+    // S4.21: `racks watch`'s own options; `--count <n>` there, where `search`'s `--count` is a bare flag
+    let (mut count_value, mut duration) = (None, None);
+    // storage admission by nv-stxctl: `service-upgrades plan`'s `--kind`, `service-upgrades start --wait`'s limit
+    let (mut su_kind, mut wait_timeout_s) = (None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
         if a == "--count" {
+            // a decimal right after it is `racks watch`'s value; `search --count` takes none (and no word follows it)
+            if let Some(&v) = it
+                .as_slice()
+                .first()
+                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            {
+                if count_value.replace(v).is_some() {
+                    return Err("--count given twice".to_owned());
+                }
+                it.next();
+                continue;
+            }
             if count {
                 return Err("--count given twice".to_owned());
             }
@@ -1803,6 +2253,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--min-level" => &mut min_level,
             "--last-event-id" => &mut last_event_id,
             "--max-seconds" => &mut max_seconds,
+            "--duration" => &mut duration,
             "--tenant" => &mut tenant,
             "--namespace" => &mut namespace,
             "--bucket" => &mut bucket,
@@ -1816,6 +2267,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                     return Err("--retry given twice".to_owned());
                 }
                 retry = true;
+                continue;
+            }
+            "--dry-run" => {
+                if dry_run {
+                    return Err("--dry-run given twice".to_owned());
+                }
+                dry_run = true;
                 continue;
             }
             "--content-type" => &mut content_type,
@@ -1832,6 +2290,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--expected-config-generation" => &mut expected_config,
             "--expected-development-epoch" => &mut expected_epoch,
             "--drain-deadline" => &mut drain_deadline,
+            "--kind" => &mut su_kind,
+            "--wait-timeout-s" => &mut wait_timeout_s,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -1875,7 +2335,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let update = (file, if_match, key);
     // WP-D3-22 task 3: `system observability validate` takes --file; S1.7 PR-2's `plugins install` and the S0.7
     // account verbs take the key
-    let validate = matches!(words.as_slice(), ["system", "observability", "validate"]);
+    // S1.6 task 5: `config validate` takes --file only, too
+    let validate = matches!(
+        words.as_slice(),
+        ["system", "observability", "validate"] | ["config", "validate"]
+    );
     // S4.22 S1: `system observability apply` takes all three
     // S1.6 part 3: `config apply` takes all three too
     let apply = matches!(
@@ -1901,7 +2365,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     {
         return Err(
             "--if-match belongs to `trust update`, `system observability apply` and `config apply` only, --file to \
-             those and `system observability validate`, and --idempotency-key to `trust update`, `system \
+             those, `system observability validate` and `config validate`, and --idempotency-key to `trust update`, `system \
              observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start`, \
              `console register`, `upgrades plan|start`, `accounts create` and \
              `accounts disable`"
@@ -1928,6 +2392,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     }
     if timestamp.is_some() && !matches!(words.as_slice(), ["trust", "update"]) {
         return Err("--timestamp belongs to `trust update` only".to_owned());
+    }
+    if dry_run && !apply {
+        return Err("--dry-run belongs to `system observability apply` only".to_owned());
     }
     let command = match (words.as_slice(), resume) {
         // WP-D3-22 task 3: the candidate sink document is sent as the file's exact bytes
@@ -1956,9 +2423,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 file: PathBuf::from(file),
                 if_match,
                 key: valid_key(key)?,
+                dry_run,
             }
         }
-        (["system", "observability", "show"], None) => Command::ObservabilityShow,
+        // S2.19 slice 3: `get` is the declarative read, the same request as `show`
+        (["system", "observability", "show" | "get"], None) => Command::ObservabilityShow,
         (["system", "observability", "alerts"], None) => Command::ObservabilityAlerts,
         // S1.6 part 3: the document is sent as the file's exact bytes; --if-match is always required (the generation
         // `config show` reports, 0 before the first apply), a decimal u64
@@ -1978,6 +2447,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 file: PathBuf::from(file),
                 if_match,
                 key: valid_key(key)?,
+            }
+        }
+        // S1.6 task 5: the candidate is sent as the file's exact bytes, with no If-Match and no Idempotency-Key
+        (["config", "validate"], None) => {
+            let Some(file) = file else {
+                return Err("config validate needs --file <desired.json>".to_owned());
+            };
+            Command::ConfigValidate {
+                file: PathBuf::from(file),
             }
         }
         (["trust", "update"], None) => {
@@ -2025,7 +2503,17 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["node", "inventory", "show"], None) => {
             Command::NodeInventory(node_flag.map(node_id).transpose()?)
         }
+        (["node", "accelerators", "show"], None) => {
+            Command::NodeAccelerators(node_flag.map(node_id).transpose()?)
+        }
+        (["node", "storage-discoveries", "show"], None) => {
+            Command::NodeStorageDiscoveries(node_flag.map(node_id).transpose()?)
+        }
+        (["platform", "baseline", "show"], None) => {
+            Command::PlatformBaseline(node_flag.map(node_id).transpose()?)
+        }
         (["system", "health", "show"], None) => Command::SystemHealthShow,
+        (["system", "diagnostics", "show"], None) => Command::SystemDiagnosticsShow,
         (["system", "support-bundle", "create"], None) => Command::SupportBundleCreate {
             output_file: output_file.map(PathBuf::from),
         },
@@ -2068,6 +2556,23 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 .transpose()?
                 .unwrap_or(MAX_STREAM_SECONDS),
         },
+        // S4.21: the namespace is the only path parameter, checked text; the scope's tenant is the caller's home
+        (["racks", "snapshot"], None) => Command::RacksSnapshot {
+            namespace: racks::namespace("snapshot", namespace)?,
+        },
+        (["racks", "watch"], None) => {
+            if count {
+                return Err(format!(
+                    "racks watch --count needs a whole number of baseline events, 1..={}",
+                    racks::MAX_COUNT
+                ));
+            }
+            Command::RacksWatch {
+                namespace: racks::namespace("watch", namespace)?,
+                count: racks::count(count_value)?,
+                duration_s: racks::duration(duration)?,
+            }
+        }
         (["search"], None) => {
             let (Some(t), Some(n), Some(b)) = (tenant, namespace, bucket) else {
                 return Err("search needs --tenant, --namespace and --bucket".to_owned());
@@ -2196,6 +2701,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         },
         (["plugins", "uploads", "show", id], None) => Command::UploadShow(upload_id(id)?),
         (["plugins", "uploads", "delete", id], None) => Command::UploadDelete(upload_id(id)?),
+        (["plugins", "staged", "show", artifact], None) => Command::StagedShow(
+            nv_stx_types::ArtifactDigest::from_str(artifact)
+                .map_err(|_| {
+                    format!("{artifact} is not a sha256:<64 lowercase hex> artifact digest")
+                })?
+                .to_string(),
+        ),
         (["plugins", "install", artifact], None) => {
             let artifact = nv_stx_types::ArtifactDigest::from_str(artifact)
                 .map_err(|_| {
@@ -2241,13 +2753,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 key,
             }
         }
-        // S2.2 task 7b: the native-dependency service upgrade
+        // S2.2 task 7b: the native-dependency service upgrade; `--kind data-service`: the storage role's admission
         (["service-upgrades", "plan", artifact], None) => Command::ServiceUpgradePlan {
             artifact: nv_stx_types::ArtifactDigest::from_str(artifact)
                 .map_err(|_| {
                     format!("{artifact} is not a sha256:<64 lowercase hex> artifact digest")
                 })?
                 .to_string(),
+            kind: service_upgrade_kind(su_kind.take())?,
             key: valid_key(key)?,
         },
         (["service-upgrades", "start", id], None) => Command::ServiceUpgradeStart {
@@ -2388,12 +2901,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `node reservations show [--node <node_id>]`, `node inventory show [--node <node_id>]`, \
-                 `system health show`, `system support-bundle create [--output-file <path>]`, `system audit list [--page-size <n>] [--cursor <cursor>]`, \
+                 `node accelerators show [--node <node_id>]`, \
+                 `node storage-discoveries show [--node <node_id>]`, `platform baseline show [--node <node_id>]`, \
+                 `system health show`, `system diagnostics show`, `system support-bundle create [--output-file <path>]`, `system audit list [--page-size <n>] [--cursor <cursor>]`, \
                  `system logs list [--page-size <n>] [--cursor <cursor>] [--min-level <level>]`, \
                  `events watch [--last-event-id <n>] [--max-seconds <s>]`, `system metrics`, \
                  `system observability validate --file <sinks.json>`, \
                  `system observability apply --file <sinks.json> [--if-match <generation>]`, \
-                 `system observability show`, `system observability alerts`, `config show`, `config export`, `me show`, \
+                 `system observability show`, `system observability alerts`, `config show`, `config export`, \
+                 `config validate --file <desired.json>`, `me show`, \
                  `accounts list|create|disable`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--size-min <bytes>] [--size-max <bytes>] [--count] [--facet <field>]`, \
                  `index list --tenant <id> --namespace <id> --bucket-id <id>`, \
@@ -2401,7 +2917,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `plugins upload <file.nvx> [--resume <upload_id>]`, `plugins import-dir <dir>`, \
                  `plugins uploads show|delete <upload_id>`, \
                  `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>]`, \
-                 `service-upgrades plan <sha256:…>`, `service-upgrades start <upgrade_id>`, \
+                 `service-upgrades plan <sha256:…> [--kind <kind>]`, `service-upgrades start <upgrade_id> [--wait]`, \
                  `upgrades plan <sha256:…> --expected-core-generation <n> --expected-config-generation <n> --expected-development-epoch <n>`, \
                  `upgrades start|show <upgrade_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
@@ -2427,16 +2943,26 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     {
         return Err("--last-event-id and --max-seconds belong to `events watch` only".to_owned());
     }
-    if (tenant.is_some() || namespace.is_some())
+    let racks_verb = matches!(
+        command,
+        Command::RacksSnapshot { .. } | Command::RacksWatch { .. }
+    );
+    if (tenant.is_some() || (namespace.is_some() && !racks_verb))
         && !matches!(
             command,
             Command::Search(_) | Command::IndexList { .. } | Command::BucketVersions { .. }
         )
     {
         return Err(
-            "--tenant and --namespace belong to `search`, `index list` and `bucket versions` only"
+            "--tenant and --namespace belong to `search`, `index list` and `bucket versions` only (--namespace \
+             also to `racks snapshot` and `racks watch`, whose tenant is the caller's own)"
                 .to_owned(),
         );
+    }
+    if (count_value.is_some() || duration.is_some())
+        && !matches!(command, Command::RacksWatch { .. })
+    {
+        return Err("--count <n> and --duration belong to `racks watch` only".to_owned());
     }
     if (bucket.is_some()
         || prefix.is_some()
@@ -2489,21 +3015,44 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 | Command::NodeResourcePolicy(_)
                 | Command::NodeReservations(_)
                 | Command::NodeInventory(_)
+                | Command::NodeAccelerators(_)
+                | Command::NodeStorageDiscoveries(_)
+                | Command::PlatformBaseline(_)
         )
     {
         return Err(
             "--node belongs to `node ownership list`, `node topology show`, \
-                    `node resource-policy get`, `node reservations show` and `node inventory show` only"
+                    `node resource-policy get`, `node reservations show`, `node inventory show`, \
+                    `node accelerators show`, `node storage-discoveries show` and `platform baseline show` only"
                 .to_owned(),
         );
     }
     if output_file.is_some() && !matches!(command, Command::SupportBundleCreate { .. }) {
         return Err("--output-file belongs to `system support-bundle create` only".to_owned());
     }
-    if wait_flag.is_some() && !matches!(command, Command::OperationShow(_)) {
-        return Err("--wait belongs to `operations show <op_id>` only".to_owned());
+    if su_kind.is_some() {
+        return Err("--kind belongs to `service-upgrades plan` only".to_owned());
     }
-    let wait = wait_flag.map(wait_limit).transpose()?;
+    let su_start = matches!(command, Command::ServiceUpgradeStart { .. });
+    if wait_timeout_s.is_some() && !(su_start && wait_flag.is_some()) {
+        return Err(
+            "--wait-timeout-s belongs to `service-upgrades start <upgrade_id> --wait` only"
+                .to_owned(),
+        );
+    }
+    if wait_flag.is_some() && !matches!(command, Command::OperationShow(_)) && !su_start {
+        return Err(
+            "--wait belongs to `operations show <op_id>` and `service-upgrades start <upgrade_id>` only"
+                .to_owned(),
+        );
+    }
+    let wait = if su_start {
+        wait_flag
+            .map(|w| service_upgrade_wait(w, wait_timeout_s))
+            .transpose()?
+    } else {
+        wait_flag.map(wait_limit).transpose()?
+    };
     // S7-R2: an explicit flag overrides the profile's value, one by one
     let output = match output_flag.map(output).transpose()? {
         Some(o) => o,
@@ -2993,6 +3542,11 @@ pub(crate) fn problem_exit(body: &[u8]) -> u8 {
     let Ok(p) = serde_json::from_slice::<Problem>(body) else {
         return EXIT_INTERNAL;
     };
+    problem_exit_of(&p)
+}
+
+/// The exit of the problem `p`: its kind and effect, else 1.
+fn problem_exit_of(p: &Problem) -> u8 {
     (0u16..=255)
         .filter_map(ErrorKind::from_wire)
         .find(|k| k.public_code() == p.code)
@@ -3156,6 +3710,130 @@ fn wait_operation(
     }
 }
 
+/// `service-upgrades start <id> --wait` (storage admission by nv-stxctl): the start's own 2xx answer is the first view;
+/// then `GET /v1/system/service-upgrades/{id}` every [`SERVICE_UPGRADE_POLL`] (at most `pace.cap`), each on its own
+/// verified connection, until the state is terminal or `limit` (counted from the start's answer) is reached. Every
+/// view is read with `nv-stx-mgmt-api`'s `ServiceUpgradeView` and held to its `check`, so the states and their rules
+/// are the route's own. One stderr line per state change; stdout is the last view, printed once.
+///
+/// A `GET` that got no answer, or a 5xx or 429 answer, is retried within the limit (a node restart mid-admission is
+/// normal; one stderr line per distinct failure); any other refusal ends the wait by its problem. The start is never
+/// sent again.
+///
+/// Exits: `activated` (data-service) or `installed` (native-dependency) 0; `failed` by its `failure` problem's kind and
+/// effect, never 0; still `planned` or `installing` at the limit 17 (SEAM-20 INV-ERR-26: accepted, not complete; the
+/// upgrade continues on the node); an answer that is not this upgrade's valid view 1; a refusal by its problem.
+#[allow(clippy::too_many_arguments)]
+fn wait_service_upgrade(
+    r: &Remote,
+    pin: MgmtPin,
+    host: &str,
+    token: Option<&str>,
+    id: &str,
+    started: &[u8],
+    limit: Duration,
+    pace: Pace,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let target = service_upgrade_target(id);
+    let start = Instant::now();
+    let deadline = start.checked_add(limit).unwrap_or(start);
+    let interval = SERVICE_UPGRADE_POLL.min(pace.cap);
+    let mut shown: Option<ServiceUpgradeState> = None;
+    let mut last_view: Vec<u8> = Vec::new();
+    let mut retrying: Option<String> = None;
+    let mut fresh = Some(started.to_vec());
+    loop {
+        if let Some(body) = fresh.take() {
+            let view = serde_json::from_slice::<ServiceUpgradeView>(&body)
+                .ok()
+                .filter(|v| v.check().is_ok() && v.upgrade_id.to_string() == id);
+            let Some(view) = view else {
+                print_body(r, &body, out);
+                let _ = writeln!(
+                    err,
+                    "nv-stxctl: service upgrade {id}: the answer is not this upgrade's valid service-upgrade view"
+                );
+                return EXIT_INTERNAL;
+            };
+            retrying = None;
+            if shown != Some(view.state) {
+                let _ = writeln!(err, "service upgrade {id}: {}", view.state.as_str());
+                shown = Some(view.state);
+            }
+            match view.state {
+                ServiceUpgradeState::Activated | ServiceUpgradeState::Installed => {
+                    print_body(r, &body, out);
+                    return 0;
+                }
+                ServiceUpgradeState::Failed => {
+                    print_body(r, &body, out);
+                    // `check` holds `failure` present exactly in `failed`
+                    let Some(p) = view.failure else {
+                        return EXIT_INTERNAL;
+                    };
+                    let _ = writeln!(
+                        err,
+                        "service upgrade {id}: failed: {}: {}",
+                        p.detail_code.as_deref().unwrap_or(p.code.as_str()),
+                        p.detail
+                    );
+                    return problem_exit_of(&p).max(EXIT_INTERNAL);
+                }
+                ServiceUpgradeState::Planned | ServiceUpgradeState::Installing => {}
+            }
+            last_view = body;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if !last_view.is_empty() {
+                print_body(r, &last_view, out);
+            }
+            let state = shown.map_or("unknown", ServiceUpgradeState::as_str);
+            let _ = writeln!(
+                err,
+                "service upgrade {id}: still {state} after {} s; the upgrade continues on the node (`api get {target}` \
+                 reads it)",
+                limit.as_secs()
+            );
+            // SEAM-20 INV-ERR-26: an accepted upgrade is never reported as complete
+            return EXIT_ACCEPTED;
+        }
+        // never past the deadline: the last look lands on it
+        std::thread::sleep(interval.min(deadline.saturating_duration_since(now)));
+        let req = match get_request(&target, host, token, USER_AGENT) {
+            Ok(q) => q,
+            Err(e) => {
+                let _ = writeln!(err, "nv-stxctl: {}", request_error(e, host));
+                return EXIT_USAGE;
+            }
+        };
+        let failed = match exchange(r, pin, &[req.as_bytes()]) {
+            Ok((status, body)) if (200..300).contains(&status) => {
+                fresh = Some(body);
+                None
+            }
+            Ok((status, _)) if status >= 500 || status == 429 => Some(format!("HTTP {status}")),
+            Ok((status, body)) => {
+                print_body(r, &body, out);
+                let _ = writeln!(err, "HTTP {status}");
+                return problem_exit(&body);
+            }
+            Err(f) => Some(format!("{}:{}: {}", r.host, r.port, f.msg)),
+        };
+        if let Some(why) = failed
+            && retrying.as_deref() != Some(why.as_str())
+        {
+            let _ = writeln!(
+                err,
+                "service upgrade {id}: GET failed ({why}); retrying until the limit"
+            );
+            retrying = Some(why);
+        }
+    }
+}
+
 /// `node show` without an ID (S6-R8): `GET /v1/readiness` with the same token, and the `node_id` it names. A refusal
 /// is printed and exits as any response does; an answer without a valid `nd_…` ID is 1, and nothing more is sent.
 fn readiness_node(
@@ -3273,7 +3951,10 @@ pub(crate) fn run_paced(
         | Command::NodeTopology(None)
         | Command::NodeResourcePolicy(None)
         | Command::NodeReservations(None)
-        | Command::NodeInventory(None) => {
+        | Command::NodeInventory(None)
+        | Command::NodeAccelerators(None)
+        | Command::NodeStorageDiscoveries(None)
+        | Command::PlatformBaseline(None) => {
             match readiness_node(r, pin, &host, token.as_deref(), out, err) {
                 Ok(id) => match r.command.on_node(id) {
                     Some(c) => c,
@@ -3371,7 +4052,22 @@ pub(crate) fn run_paced(
             file,
             if_match,
             key,
+            dry_run,
         } => {
+            // S2.19 slice 3 (plan §2 rule 9): declarative under `agent` output and for every dry run; `json` and
+            // `table` keep the single PUT below, byte for byte
+            if *dry_run || crate::agent::local_output() == Output::Agent {
+                return declarative::observability_apply(
+                    r,
+                    pin,
+                    &client,
+                    &host,
+                    token.as_deref(),
+                    (file, *if_match, key.as_deref(), *dry_run),
+                    out,
+                    err,
+                );
+            }
             payload = match std::fs::read(file) {
                 Ok(b) => b,
                 Err(e) => {
@@ -3440,6 +4136,27 @@ pub(crate) fn run_paced(
                 client.config_apply_head(*if_match, &key, payload.len()),
                 true,
             )
+        }
+        // S1.6 task 5: the candidate's exact bytes within apply's bound; no secret travels (the node refuses one), so no
+        // mode check
+        Command::ConfigValidate { file } => {
+            payload = match std::fs::read(file) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: cannot read {}: {e}", file.display());
+                    return EXIT_USAGE;
+                }
+            };
+            let bound = nv_stx_mgmt_api::config::MAX_APPLY_BYTES;
+            if payload.len() > bound {
+                let _ = writeln!(
+                    err,
+                    "nv-stxctl: {} is larger than {bound} bytes",
+                    file.display()
+                );
+                return EXIT_USAGE;
+            }
+            (client.config_validate_head(payload.len()), false)
         }
         // S0.7 WP-M0-07 task 7: the password comes from its 0600 file, read here, and travels only in the body
         Command::AccountCreate {
@@ -3601,9 +4318,13 @@ pub(crate) fn run_paced(
             ));
             (client.install_head(&key, payload.len()), true)
         }
-        // S2.2 task 7b: the plan's body names the one served kind; the start has none
-        Command::ServiceUpgradePlan { artifact, key } => {
-            payload = match service_upgrade_plan_body(artifact) {
+        // S2.2 task 7b: the plan's body names the kind (`--kind`, native-dependency by default); the start has none
+        Command::ServiceUpgradePlan {
+            artifact,
+            kind,
+            key,
+        } => {
+            payload = match service_upgrade_plan_body(artifact, *kind) {
                 Some(b) => b,
                 None => return EXIT_INTERNAL,
             };
@@ -3614,8 +4335,13 @@ pub(crate) fn run_paced(
                     return EXIT_INTERNAL;
                 }
             };
+            // the default kind's line is unchanged; another kind is named so the replay sends the same body
+            let kind_flag = match kind {
+                ArtifactKind::NativeDependency => String::new(),
+                k => format!(" --kind {}", k.as_str()),
+            };
             replay = Some(format!(
-                "idempotency key: {key} (replay: nv-stxctl ... service-upgrades plan {artifact} --idempotency-key {key})"
+                "idempotency key: {key} (replay: nv-stxctl ... service-upgrades plan {artifact}{kind_flag} --idempotency-key {key})"
             ));
             (client.service_upgrade_plan_head(&key, payload.len()), true)
         }
@@ -3718,6 +4444,23 @@ pub(crate) fn run_paced(
                 err,
             );
         }
+        Command::RacksWatch {
+            namespace,
+            count,
+            duration_s,
+        } => {
+            return racks::watch(
+                r,
+                pin,
+                &host,
+                token.as_deref(),
+                namespace,
+                *count,
+                *duration_s,
+                out,
+                err,
+            );
+        }
         // `--resume` never reaches here (parse refuses it): a rerun resumes through the digest-derived keys
         Command::ImportDir { dir } => {
             return import_dir::run(r, pin, &client, dir, out, err);
@@ -3740,6 +4483,24 @@ pub(crate) fn run_paced(
     match exchange(r, pin, &[req.as_bytes(), &payload]) {
         Ok((status, body)) => {
             print_identity(r, pin, err);
+            // an accepted `service-upgrades start --wait` follows the upgrade by GET; the start is never sent again
+            if let (Command::ServiceUpgradeStart { upgrade_id, .. }, Some(limit)) =
+                (&command, r.wait)
+                && (200..300).contains(&status)
+            {
+                return wait_service_upgrade(
+                    r,
+                    pin,
+                    &host,
+                    token.as_deref(),
+                    upgrade_id,
+                    &body,
+                    limit,
+                    pace,
+                    out,
+                    err,
+                );
+            }
             let table = (r.output == Output::Table && (200..300).contains(&status))
                 .then(|| match command {
                     Command::CapabilitiesShow => capabilities_table(&body),
@@ -3750,6 +4511,10 @@ pub(crate) fn run_paced(
                     Command::SystemAuditList { .. } => audit_table(&body),
                     Command::NodeReservations(_) => reservations_table(&body),
                     Command::NodeInventory(_) => inventory_table(&body),
+                    Command::NodeAccelerators(_) => accelerators_table(&body),
+                    Command::NodeStorageDiscoveries(_) => storage_discoveries_table(&body),
+                    Command::PlatformBaseline(_) => platform_baseline_table(&body),
+                    Command::SystemDiagnosticsShow => diagnostics_table(&body),
                     Command::SystemLogsList { .. } => logs_table(&body),
                     Command::ConfigShow => config_table(&body),
                     Command::AccountsList => accounts_table(&body),
@@ -3757,6 +4522,9 @@ pub(crate) fn run_paced(
                     Command::Search(_) => search_table(&body),
                     Command::IndexList { .. } => index_table(&body),
                     Command::BucketVersions { .. } => versions_table(&body),
+                    Command::RacksSnapshot { .. } => {
+                        racks::snapshot_table(&body, racks::wall_now_ms())
+                    }
                     _ => None,
                 })
                 .flatten();
@@ -3868,13 +4636,19 @@ pub(crate) fn install_body(
     .ok()
 }
 
-/// The `service-upgrades plan` body (S2.2 task 7b): a `ServiceUpgradePlanRequest` for a staged native dependency.
-pub(crate) fn service_upgrade_plan_body(artifact: &str) -> Option<Vec<u8>> {
+/// The `service-upgrades plan` body (S2.2 task 7b): a `ServiceUpgradePlanRequest` for a staged native dependency or
+/// (`--kind data-service`) data service.
+pub(crate) fn service_upgrade_plan_body(artifact: &str, kind: ArtifactKind) -> Option<Vec<u8>> {
     serde_json::to_vec(&serde_json::json!({
-        "artifact_kind": "native-dependency",
+        "artifact_kind": kind.as_str(),
         "staged_artifact_digest": artifact,
     }))
     .ok()
+}
+
+/// `GET /v1/system/service-upgrades/{upgrade_id}`'s target (the ID already checked as `op_…` text).
+pub(crate) fn service_upgrade_target(upgrade_id: &str) -> String {
+    format!("{SERVICE_UPGRADES_PATH}/{upgrade_id}")
 }
 
 /// The `upgrades plan` body (S2.3 G9): a SEAM-17 §3.15 `UpgradePlanRequest` for a staged core, its generations as

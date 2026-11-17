@@ -16,9 +16,9 @@ provider-cp-018 = ["dep:nv-stx-cp-018-authz"]
 # (S1.18 verifier step 4) `cluster-session-mint`: the read-only grant one `internal.auz.session_resolve` dispatch reads
 # its 0x29, 0x28 and 0x04 rows under (`scc_session`); granted to this package in SEAM-01 [kernel-features]
 provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata", "nv-stx-kernel/namespace-profile-mint", "nv-stx-kernel/cluster-session-mint", "nv-stx-kernel/backup-policy-mint"]
-default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path", "first-tenant", "provider-version-lifecycle"]
+default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "provider-cp-011", "data-path", "first-tenant", "provider-version-lifecycle"]
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build; no NVIDIA code (CP-015)
-generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path", "first-tenant", "provider-version-lifecycle"]
+generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "provider-cp-011", "data-path", "first-tenant", "provider-version-lifecycle"]
 # P9 9b-2: the first-tenant driver (`src/first_tenant.rs`) and the kernel's `bootstrap-mint` funnel, granted to this
 # crate alone in SEAM-01 `[kernel-features]`; it needs CP-019's latch
 first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
@@ -41,12 +41,15 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # sampler as the bed (`time_sampler`), whose qualified time `internal.auz.session_resolve` carries to the agent; with
 # no TimePolicy row the sampler dials nothing and time stays unqualified (503 `AUZ_TIME_UNTRUSTED`).
 # S4.4 slice 1 (WP-D3-04): it also names CP-017 (already in `default`, `generic` and `bed-config-source`), whose
-# compaction planner the reclaimer (`exec::reclaim`, a `data-path` module) runs.
-data-path = ["provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-cp-014-xfs-store?/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts"]
+# compaction planner the reclaimer (`exec::reclaim`, a `data-path` module) runs. S4.4 slice 2 (WP-D3-04 task 1): it also
+# names CP-016 (already in `default` and `generic`), whose scrub planner the scrub (`exec::serve::scrub`) runs; the scrub
+# itself is off unless `[scrub] bytes_per_s` is set.
+data-path = ["provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-cp-014-xfs-store?/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts"]
 # WP-M0-20 task 4c slice 2b (zero-plugin core): CP-011 crypto at rest. The PUT seals and the GET opens an encrypted
 # bucket's records with CP-011's software AES-256-GCM engine under DEKs from the configured data-KMS (SEAM-15 §3.8,
-# SEAM-04 §3.10-§3.11; `src/cp011.rs`). In neither `default` nor `generic`: a build without it refuses every PUT to an
-# encrypted bucket with nothing written and reads no encrypted record, as before. No other crate names CP-011.
+# SEAM-04 §3.10-§3.11; `src/cp011.rs`). S4.12b C3 (XO, 15 November 2026): in `default` and `generic`, so every shipped
+# build seals; linked as an rlib (software engine, no `doca`) until SEAM-16 OD-EXT-03 selects cdylib. A build without it
+# refuses every PUT to an encrypted bucket with nothing written and reads no encrypted record. No other crate names CP-011.
 provider-cp-011 = ["data-path", "dep:nv-stx-cp-011-crypto-at-rest"]
 # D35 item 4 (SEAM-10 §3.24; SEAM-01 §3.3 [fabric-providers]): the non-NVIDIA RDMA provider. In neither `default`
 # nor `generic`; with the null-backend fabric shim only, it cannot register on any host.
@@ -92,13 +95,15 @@ dev-worker = ["dev-gate", "nv-stx-extension/local-launch"]
 bench-ack-before-publish = ["bed-config-source"]
 # S6.20 E3 (SEAM-05 §3.29, owner condition (a) of 9 November 2026): the `io.w7.after_ack` failpoint (src/exec/failpoint.rs),
 # compiled only with this feature AND `bed-config-source` (its code sits in bed-only modules), armed only through the bed
-# fault path (`NVSTX_BED_FAILPOINTS`). Names nothing and is named by no other entry, so neither release set reaches it
+# fault path (`NVSTX_BED_FAILPOINTS`). S3.7 (WP-D2-07 task 3): it also forwards nv-stx-extension's `dev-failpoints`,
+# the worker supervisor's `ext.hook.timeout` and `ext.worker.kill` (armed through the same bed fault path, `dev-worker`
+# builds only). It forwards nothing else and is named by no other entry, so neither release set reaches it
 # (`dev_failpoints_is_never_in_a_release_set` in src/main.rs); `xtask dist` refuses it by name in every artifact graph
 # (`nv_stx_build::graph::forbidden_feature`). S2.13 PR-3 (the SEAM-17/19 owner's ruling of 13 November 2026): it also
 # compiles the SCC-armed failpoint registry (`exec::failpoint::DevFaults`, armed by the agent's `FaultArm`, offered as
 # `dev.faults.v1`), and enables only nv-stx-mgmt-api's own `dev-failpoints` (the SCC decoder for tags 7 and 8), a
 # feature of the same name that dist refuses alike.
-dev-failpoints = ["nv-stx-mgmt-api/dev-failpoints"]
+dev-failpoints = ["nv-stx-extension/dev-failpoints", "nv-stx-mgmt-api/dev-failpoints"]
 # q79 slice 5 (E2): CP-014's torn-tail and fdatasync fault points (its `failpoints` feature) for the storage tests that
 # crash a multi-record one-sync PUT at each record and fdatasync boundary (src/exec/serve/drive_tests.rs). Tests only:
 # the `failpoint` prefix makes a build development_only, and `xtask dist` refuses it in every release graph

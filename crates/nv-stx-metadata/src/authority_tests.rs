@@ -3316,3 +3316,141 @@ fn pin_record_and_a_retire_on_the_same_entry_never_both_commit() {
         assert_eq!(pinned, pin_first, "the pin row exists only if the pin won");
     }
 }
+
+// ---- S4.3 PR-B: the SupersedingEnvelope `0x26` codec (SEAM-03 §3.6.3 L817; SEAM-04 OD-PF-18 (b))
+
+use crate::records::record_directory::SupersedingEnvelope;
+
+/// A well-formed row naming key ID `[0x0D; 16]` version `v` (KeyRef v1: key ID at 72..88, version big-endian at 88..96).
+fn superseding(v: u64) -> SupersedingEnvelope {
+    let mut key_ref = vec![0x11u8; 96];
+    key_ref[72..88].copy_from_slice(&[0x0D; 16]);
+    key_ref[88..96].copy_from_slice(&v.to_be_bytes());
+    SupersedingEnvelope {
+        key_context: vec![0x4B; 40],
+        wrapped_dek_value: vec![0x77; 72],
+        key_ref,
+        commit_ts: 9,
+        at_ms: 1,
+    }
+}
+
+fn superseding_key(record: u8, key_id: u8, v: u64) -> SupersedingEnvelopeKey {
+    SupersedingEnvelopeKey {
+        record: RecordId::from_bytes([record; 16]).unwrap(),
+        key_id: [key_id; 16],
+        key_version: v,
+    }
+}
+
+/// ALLOW: a well-formed row round-trips through the body codec. DENY: each malformed body is `MD_VALUE_MALFORMED` on
+/// encode and on decode, never a default: KEY_CONTEXT not 40 bytes, an empty or over-512-byte WRAPPED_DEK, a `key_ref`
+/// that is not 96 bytes or names a zero key ID or version 0, and `commit_ts` 0; an unknown schema version is refused.
+#[test]
+fn superseding_envelope_body_refuses_every_malformed_field() {
+    let good = superseding(2);
+    let mut body = Vec::new();
+    good.encode_body(&mut body).unwrap();
+    assert_eq!(SupersedingEnvelope::decode_body(&body, 1).unwrap(), good);
+    assert!(
+        SupersedingEnvelope::decode_body(&body, 2).is_err(),
+        "an unknown schema version"
+    );
+    type Break = fn(&mut SupersedingEnvelope);
+    let breaks: [(&str, Break); 7] = [
+        ("key_context 39 bytes", |r| {
+            r.key_context.pop();
+        }),
+        ("wrapped_dek_value empty", |r| r.wrapped_dek_value.clear()),
+        ("wrapped_dek_value 513 bytes", |r| {
+            r.wrapped_dek_value = vec![1; 513];
+        }),
+        ("key_ref 95 bytes", |r| {
+            r.key_ref.pop();
+        }),
+        ("key_ref zero key id", |r| r.key_ref[72..88].fill(0)),
+        ("key_ref version 0", |r| r.key_ref[88..96].fill(0)),
+        ("commit_ts 0", |r| r.commit_ts = 0),
+    ];
+    for (name, brk) in breaks {
+        let mut bad = superseding(2);
+        brk(&mut bad);
+        let mut out = Vec::new();
+        assert!(bad.encode_body(&mut out).is_err(), "{name}: encoded");
+        let raw = prost::Message::encode_to_vec(&bad);
+        let e = SupersedingEnvelope::decode_body(&raw, 1).unwrap_err();
+        assert_eq!(code(&e), md::MD_VALUE_MALFORMED, "{name}");
+    }
+}
+
+/// ALLOW: a record's rows sort by key ID and then newest version first, all inside `ScopedRange::of_record`, and a key
+/// decodes back to itself. DENY: another record's row lies outside the range; key version 0 is refused on encode; R9
+/// holds only for the key whose key ID and version the row's `key_ref` names.
+#[test]
+fn superseding_envelope_keys_sort_newest_first_under_their_record_and_obey_r9() {
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    let enc = |k: &SupersedingEnvelopeKey| k.encode(&s).unwrap();
+    let (v3, v2, other) = (
+        enc(&superseding_key(0x31, 0x0D, 3)),
+        enc(&superseding_key(0x31, 0x0D, 2)),
+        enc(&superseding_key(0x32, 0x0D, 3)),
+    );
+    assert!(v3 < v2, "the newer version sorts first");
+    let range =
+        ScopedRange::<SupersedingEnvelope>::of_record(&RecordId::from_bytes([0x31; 16]).unwrap())
+            .bounds(&s)
+            .unwrap();
+    for k in [&v3, &v2] {
+        assert!(
+            range.start <= *k && *k < range.end,
+            "the record's row is in its range"
+        );
+    }
+    assert!(
+        !(range.start <= other && other < range.end),
+        "another record's row is not"
+    );
+    assert_eq!(
+        SupersedingEnvelopeKey::decode_under(&s, &v2).unwrap(),
+        superseding_key(0x31, 0x0D, 2)
+    );
+    assert!(
+        superseding_key(0x31, 0x0D, 0).encode(&s).is_err(),
+        "version 0"
+    );
+    let row = superseding(2);
+    assert!(row.owns_key(&v2).unwrap());
+    assert!(!row.owns_key(&v3).unwrap(), "another version");
+    assert!(
+        !row.owns_key(&enc(&superseding_key(0x31, 0x0E, 2))).unwrap(),
+        "another key id"
+    );
+}
+
+/// DENY (S4.3 PR-B, the trait addition's default; nv-stx's SEAM-03 ruling, 15 November 2026): a `ReadSnapshot` that
+/// implements no range read refuses `scan` with `ERR_FEATURE_DISABLED`, never an empty answer a GET could read as "no
+/// superseding row". The ALLOW half (CP-019's range within one snapshot) is cp-019's
+/// `scan_reads_one_records_rows_newest_first_inside_its_namespace`.
+#[test]
+fn a_snapshot_without_a_range_read_refuses_scan() {
+    struct PointOnly(MetadataScope);
+    impl ReadSnapshot for PointOnly {
+        fn scope(&self) -> &MetadataScope {
+            &self.0
+        }
+        fn snapshot_version(&self) -> core::num::NonZeroU64 {
+            core::num::NonZeroU64::MIN
+        }
+        async fn get<R: SnapshotRecord>(
+            &mut self,
+            _k: &R::Key,
+        ) -> Result<Option<Versioned<R>>, MdError> {
+            Ok(None)
+        }
+    }
+    let mut snap = PointOnly(scope(0x2A, ScopePurpose::ObjectIo).unwrap());
+    let record = RecordId::from_bytes([0x31; 16]).unwrap();
+    let e = block_on(snap.scan::<SupersedingEnvelope>(&ScopedRange::of_record(&record), 1))
+        .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::err::ERR_FEATURE_DISABLED);
+}

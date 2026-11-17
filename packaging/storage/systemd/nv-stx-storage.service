@@ -56,6 +56,9 @@ SystemCallArchitectures=native
 LimitNOFILE=262144
 # production: no core dumps of key-holding roles (§3.5 rules)
 LimitCORE=0
+# S4.12b C3 (SEAM-15 OD-KEY-23 (a), XO 15 November 2026): key state aws-lc holds in this process's heap never reaches swap,
+# as on the workers (R-14); no mlockall, so no memlock budget and no start failure on one
+MemorySwapMax=0
 # IPv4/IPv6 counters for the footprint windows (§3.23, INV-DEP-67)
 IPAccounting=yes
 # No SystemCallFilter=, ProtectClock=, PrivateDevices= or RestrictAddressFamilies=, as the §3.5 sketch has none:
