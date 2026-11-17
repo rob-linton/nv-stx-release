@@ -162,6 +162,7 @@ pub fn release_event_unencoded(f: &ReleaseFacts<'_>, ids: &ReleaseAuditIds) -> A
                 late_published: 0,
                 dropped: 0,
                 released_by: f.writer.to_vec(),
+                superseded: 0,
             })),
         }),
         ..Default::default()

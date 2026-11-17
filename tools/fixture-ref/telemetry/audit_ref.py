@@ -692,14 +692,15 @@ def validate_member(name, m):
             need(m.get("cluster_epoch", 0) >= 1, "details.cluster_epoch")
             need(by == b"", "details.released_by")
             need(m.get("release_tso", 0) == 0, "details.release_tso")
-            need(m.get("pending_buckets", 0) == 0 and m.get("late_published", 0) == 0 and m.get("dropped", 0) == 0,
-                 "details.final_counts")
+            need(m.get("pending_buckets", 0) == 0 and m.get("late_published", 0) == 0 and m.get("dropped", 0) == 0
+                 and m.get("superseded", 0) == 0, "details.final_counts")
             return
         need(id16(by) and by != member, "details.released_by")
         need(m.get("cluster_epoch", 0) >= 1, "details.cluster_epoch")
         need(m.get("release_tso", 0) >= 1, "details.release_tso")
         if st == 1:
-            need(m.get("late_published", 0) == 0 and m.get("dropped", 0) == 0, "details.final_counts")
+            need(m.get("late_published", 0) == 0 and m.get("dropped", 0) == 0 and m.get("superseded", 0) == 0,
+                 "details.final_counts")
     elif name == "io_replay_record_quarantined":
         need(id16(m.get("segment_id", b"")), "details.segment_id")
         need(m.get("reason_code", 0) != 0, "details.reason_code")
@@ -1315,6 +1316,12 @@ def goldens():
               source={"live": {"node_id": PEER, "service": "storage", "boot_epoch": 0}})
     ev["details"]["top_membership_changed"].update(status=2, late_published=0, dropped=3)
     g["top-membership-changed-final"] = ev
+    # S6.23 R-a fix (nv-stx3's field 9 ruling, 17 Nov 2026): a FINAL whose return published some covered acks late,
+    # withdrew others a newer committed version superseded, and dropped none; each ack counted exactly once
+    ev = _copy(ev)
+    ev.update(event_id=eid(76), occurred_unix_ns=T0 + 76)
+    ev["details"]["top_membership_changed"].update(late_published=5, dropped=0, superseded=2)
+    g["top-membership-changed-final-superseded"] = ev
     # S6.23 M9-2: DECLARED, a cluster administrator's PUT /v1/system/membership/members/{node_id}, written by CP-019 on
     # storage in the declare's own transaction: the system principal as the actor, the request and its idempotency
     # digest, action 113 membership.declare (the XO's register); no release, so no releasing member, TSO or count
@@ -2643,8 +2650,12 @@ def refusals(g):
            lambda e: mdd(e).update(pending_buckets=1))
     mutate("refuse-membership-declared-dropped", md_, "Invalid(details.final_counts)",
            lambda e: mdd(e).update(dropped=1))
+    mutate("refuse-membership-declared-superseded", md_, "Invalid(details.final_counts)",
+           lambda e: mdd(e).update(superseded=1))
     mutate("refuse-membership-declared-epoch-zero", md_, "Invalid(details.cluster_epoch)",
            lambda e: mdd(e).update(cluster_epoch=0))
+    mutate("refuse-membership-provisional-superseded", mc, "Invalid(details.final_counts)",
+           lambda e: mcd(e).update(superseded=1))
     mutate("refuse-membership-provisional-dropped", mc, "Invalid(details.final_counts)",
            lambda e: mcd(e).update(dropped=1))
     mutate("refuse-membership-provisional-late-published", mc, "Invalid(details.final_counts)",

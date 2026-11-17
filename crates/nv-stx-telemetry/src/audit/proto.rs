@@ -1715,6 +1715,10 @@ pub struct TopMembershipChanged {
     /// whose return found no PROVISIONAL may omit the release's fields, M6b-2).
     #[prost(bytes = "vec", tag = "8")]
     pub released_by: Vec<u8>,
+    /// FINAL only: covered acks withdrawn because a newer committed version superseded them (CP-019 commit order); 0
+    /// in every other record.
+    #[prost(uint32, tag = "9")]
+    pub superseded: u32,
 }
 
 /// `IoReplayRecordQuarantined` (SEAM-05, option (A) start replay). No object key or payload.
