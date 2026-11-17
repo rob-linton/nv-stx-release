@@ -874,48 +874,9 @@ async fn route<S: AsyncRead + Unpin>(
         }
         // S1.6 S6-R10: the node-authority health inventory, for any session (as readiness)
         "discovery.system_health.get" => system_health(host),
-        // S4.2 c: typed search through the CP-019 broker, for the session's own principal (SEAM-03 OD-MD-09)
-        "search.query" => super::search::search(&rq.body, &session, host).await,
-        // S4.2 g: ADMIN B/metadata-indexes through the CP-019 broker, admitted as the search is (SEAM-03 INV-MD-28)
-        "namespaces.buckets.metadata_indexes.list" => {
-            let param = |name: &str| {
-                params
-                    .iter()
-                    .find_map(|(k, v)| (*k == name).then_some(*v))
-                    .unwrap_or_default()
-            };
-            let query = rq.target.split_once('?').map(|(_, q)| q);
-            super::indexes::list(
-                param("namespace_id"),
-                param("bucket_id"),
-                query,
-                &session,
-                host,
-            )
-            .await
-        }
         // served above, before any session, on a KMS card only (SEAM-17 §3.21.3); off one, or with a query string, the
         // route is absent
         "system.kms.admin_requests.create" => concealed(),
-        // S4.2 C2: a bucket's version counts through the CP-019 broker, admitted as the index list but for
-        // s3:ListBucketVersions (SEAM-03 §3.7 count_bucket_versions)
-        "namespaces.buckets.version_counts.get" => {
-            let param = |name: &str| {
-                params
-                    .iter()
-                    .find_map(|(k, v)| (*k == name).then_some(*v))
-                    .unwrap_or_default()
-            };
-            let query = rq.target.split_once('?').map(|(_, q)| q);
-            super::version_counts::get(
-                param("namespace_id"),
-                param("bucket_id"),
-                query,
-                &session,
-                host,
-            )
-            .await
-        }
         // served above, before the body is read (WP-D3-22 task 3)
         "system.observability.config.validate" => concealed(),
         // S4.22 S1: the stored export-sink configuration, for node.admin only
@@ -2130,6 +2091,13 @@ async fn cluster_route<S: AsyncRead + Unpin>(
             last_event_id,
         )
         .await;
+    }
+    // S4.2 (XO ruling A, 17 November 2026): the CP-019 broker rows, ProductDispatch(Metadata), are the agent's own:
+    // the verified cluster session's principal goes to storage's broker, whose membership check is the tenancy check
+    if super::broker_dispatch::is_broker_row(row) {
+        let query = rq.target.split_once('?').map(|(_, q)| q);
+        return super::broker_dispatch::broker_route(host, row, &params, query, &rq.body, session)
+            .await;
     }
     // SEAM-17 INV-MGT-34: a row with no cluster handler on this host is planned (501), never a silent no-op
     // (S4.18 B4) a row is served when a hosted provider serves its role: CP-023 `product_admin`, CP-005 `backup`

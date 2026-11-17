@@ -31,8 +31,18 @@ fn kms_dist() -> DistOutput {
 
 /// What the producer writes from `d` with the template edited by `edit`: (unsigned `.nvx`, request, `.nvx` name).
 fn produce(d: &DistOutput, tag: &str, edit: impl FnOnce(&mut Value)) -> (Vec<u8>, Value, String) {
+    produce_role(kms(), d, tag, edit)
+}
+
+/// [`produce`] for role `r`.
+fn produce_role(
+    r: &Role,
+    d: &DistOutput,
+    tag: &str,
+    edit: impl FnOnce(&mut Value),
+) -> (Vec<u8>, Value, String) {
     let out = scratch(&format!("svc-{tag}"));
-    let (template, files) = assemble(kms(), d, &ids(), &opts()).unwrap();
+    let (template, files) = assemble(r, d, &ids(), &opts()).unwrap();
     let name = file_name(&template).unwrap();
     let mut v = serde_json::to_value(&template).unwrap();
     edit(&mut v);
@@ -59,7 +69,83 @@ fn the_kms_row_matches_the_helper_role_and_the_shipped_unit() {
         r.unit_text,
         std::fs::read(tree("packaging/kms/systemd/nv-stx-kms.service")).unwrap()
     );
-    assert!(role("storage").is_none(), "storage is a later row");
+    assert!(role("lb").is_none(), "lb is a later row");
+}
+
+const STORAGE: &str = "nv-stx-storage";
+
+/// S5.3 T1: the storage row is `nv-stx-helper`'s storage `ROLE_UNITS` row (data-service, entrypoint `nv-stx-storage`,
+/// unit `nv-stx-storage.service`), and its unit is the shipped file byte for byte.
+#[test]
+fn the_storage_row_matches_the_helper_role_and_the_shipped_unit() {
+    let r = role("storage").unwrap();
+    assert_eq!(
+        (r.package, r.kind, r.class, r.unit),
+        (
+            STORAGE,
+            "data-service",
+            "data-service",
+            "nv-stx-storage.service"
+        )
+    );
+    assert_eq!(
+        r.unit_text,
+        std::fs::read(tree("packaging/storage/systemd/nv-stx-storage.service")).unwrap()
+    );
+}
+
+/// S5.3 T1. ALLOW: a clean release record of `nv-stx-storage`, produced and signed as `nvx-sign.py` signs, is admitted
+/// in production mode as a data-service release with its role unit listed and bound. DENY: the same release unsigned
+/// is refused (`DEP_SIGNATURE_REQUIRED`); a dist of another binary, and one recording a bed-only feature, are refused
+/// before anything is written.
+#[test]
+fn the_produced_and_signed_storage_release_is_admitted_and_its_mutants_are_not() {
+    let r = role("storage").unwrap();
+    let d = dist_with(
+        (STORAGE, STORAGE),
+        inventory(STORAGE, json!([]), json!([])),
+        |_| {},
+    )
+    .dist;
+    assert!(check_dist(&d, r, None).ok());
+    let k = keys();
+    let (_, policy) = fixture_policy(&k);
+    let (unsigned, req, name) = produce_role(r, &d, "storage", |_| {});
+    assert!(name.contains("nv-stx-storage"), "{name}");
+    let v =
+        verdict(&sign(&req, &unsigned, &k), &policy).unwrap_or_else(|e| panic!("refused: {e:?}"));
+    assert_eq!(v.signature_status, SignatureStatus::Verified);
+    assert_eq!(v.provenance_status, ProvenanceStatus::Verified);
+    assert_eq!(v.manifest.artifact_kind, ArtifactKind::DataService);
+    let m: Value =
+        serde_json::from_slice(&b64_decode(req["manifest"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(m["execution_class"], "data-service");
+    assert_eq!(m["entrypoints"][0]["path"], "bin/nv-stx-storage");
+    assert_eq!(
+        m["units"],
+        json!([{"unit": "nv-stx-storage.service", "path": "units/nv-stx-storage.service",
+                "sha256": sha256_hex(r.unit_text)}])
+    );
+    let (code, detail) = refusal(verdict(&unsigned, &policy));
+    assert_eq!(code, DepCode::SignatureRequired, "{detail}");
+
+    let other = kms_dist();
+    assert!(
+        !check_dist(&other, r, None).ok(),
+        "a kms dist is not a storage release"
+    );
+    let bed = dist_with(
+        (STORAGE, STORAGE),
+        inventory(STORAGE, json!([]), json!([])),
+        |rec| rec.features = vec!["default".into(), "bed-config-source".into()],
+    )
+    .dist;
+    let f = check_dist(&bed, r, None);
+    assert!(
+        f.errors.iter().any(|e| e.contains(BED_FEATURE_REFUSED)),
+        "{:?}",
+        f.errors
+    );
 }
 
 /// ALLOW: the produced kms-service release, signed as `nvx-sign.py` signs, is admitted in production mode, with its

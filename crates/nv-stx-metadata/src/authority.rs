@@ -24,7 +24,7 @@ use nv_stx_types::context::{
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
     BindingId, BucketId, CommitId, CredentialId, InternalGenerationId, ManifestId, NamespaceId,
-    OutboxEventId, PrincipalId, RecordId, ReservationId, TenantId, UploadId,
+    OutboxEventId, PrincipalId, ProducerId, RecordId, ReservationId, TenantId, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::PrincipalContext;
@@ -509,6 +509,9 @@ pub struct MetadataScope {
     /// (WP-D3-19 task 2) A `LimitsAdmin` scope's namespace target: `Some(n)` when the grant was for namespace `n`'s
     /// document (the scope may then also read its tenant's), `None` for the tenant's own and for every other scope.
     limits_namespace: Option<NamespaceId>,
+    /// (S4.20 slice 1) An `LbAdapter` meter-append scope's producer: the only actor whose Idempotency `0x0B` rows it may
+    /// read and insert. `None` for every other scope.
+    meter_producer: Option<ProducerId>,
 }
 
 /// What a scope is built from, all taken from one `RequestContext`.
@@ -843,6 +846,7 @@ impl MetadataScope {
             profile_actor: None,
             binding_subject: None,
             limits_namespace: None,
+            meter_producer: None,
         }
     }
 
@@ -958,6 +962,7 @@ impl MetadataScope {
             profile_actor: None,
             binding_subject: None,
             limits_namespace: None,
+            meter_producer: None,
         }
     }
 
@@ -1055,6 +1060,7 @@ impl MetadataScope {
             profile_actor: None,
             binding_subject: None,
             limits_namespace: None,
+            meter_producer: None,
         }
     }
 
@@ -1084,6 +1090,7 @@ impl MetadataScope {
             profile_actor: None,
             binding_subject: None,
             limits_namespace: None,
+            meter_producer: None,
         }
     }
 
@@ -1275,6 +1282,7 @@ impl MetadataScope {
             profile_actor: None,
             binding_subject: Some(subject),
             limits_namespace: None,
+            meter_producer: None,
         }
     }
 
@@ -1355,6 +1363,7 @@ impl MetadataScope {
             profile_actor: None,
             binding_subject: None,
             limits_namespace: None,
+            meter_producer: None,
         }
     }
 
@@ -1391,6 +1400,48 @@ impl MetadataScope {
     /// `LimitsAdmin` scope).
     pub fn limits_namespace(&self) -> Option<NamespaceId> {
         self.limits_namespace
+    }
+
+    /// (S4.20 slice 1) An `LbAdapter` meter-append scope's producer, whose Idempotency `0x0B` rows alone it reaches;
+    /// `None` for every other scope.
+    pub fn meter_producer(&self) -> Option<&ProducerId> {
+        self.meter_producer.as_ref()
+    }
+
+    /// (S4.20 slice 1; SEAM-03 owner nv-stx5's ruling Q2) The `LbAdapter` scope of one accepted `AppendMeterCheckpoint`
+    /// (§3.16): `scope` is the namespace the peer's ServiceAssignment names, `producer` the `ProducerId` recorded for
+    /// the authenticated peer's node, kind and index (never the request's own field, unchecked), `commit` its reconcile
+    /// identity (self-marked: the idempotency record names it). The store admits under it only what
+    /// [`ScopePurpose::LbAdapter`] names ([`crate::scope_gate`]): outbox partition 0 (event insert-if-absent, head get
+    /// and compare-and-set), `producer`'s own `0x0B` rows (get, insert-if-absent) and the NsPolicy stripe 0 get.
+    ///
+    /// **Sealed door.** Compiled only with the `mint-lb-meter` feature, which `layers.toml` `[mint]` grants to CP-019
+    /// alone (`check-layers`, SEAM-01 INV-WS-40); CP-019 calls it only inside its adapter's meter path, after the §3.16
+    /// acceptance rule, and exposes no way to build one.
+    // SEAM-03 INV-MD-61: the adapter's one write runs under this narrow scope, built from the acceptance rule's facts
+    #[cfg(any(test, feature = "mint-lb-meter"))]
+    #[doc(hidden)]
+    pub fn for_lb_meter_append(
+        scope: NamespaceScope,
+        producer: ProducerId,
+        deadline: Deadline,
+        commit: CommitId,
+    ) -> Self {
+        let mut s = Self::build(
+            ScopeParts {
+                tenant: scope.tenant,
+                namespace: scope.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            ScopePurpose::LbAdapter,
+            None,
+        );
+        s.self_marked = Some(commit);
+        s.meter_producer = Some(producer);
+        s
     }
 
     /// (WP-D3-19 task 2, S4.19 slice (b)) The `LimitsAdmin` scope of a kernel-minted [`LimitsAdminGrant`] (consumed):
@@ -1458,6 +1509,7 @@ impl MetadataScope {
             profile_actor: actor,
             binding_subject: None,
             limits_namespace: namespace,
+            meter_producer: None,
         }
     }
 
@@ -2068,6 +2120,96 @@ impl Record for crate::records::record_directory::RecordPin {
             crate::records::record_directory::RECORD_PIN_SCHEMA_VERSION,
         )?;
         Ok(bodies::decode_body(body)?)
+    }
+}
+
+/// SupersedingEnvelope family tag (§3.4.4 `0x26`; SEAM-04 OD-PF-18 (b)).
+pub const FAMILY_SUPERSEDING_ENVELOPE: u8 = 0x26;
+
+/// SupersedingEnvelope `0x26` key (§3.4.4, §3.6.3 L817; S4.3 PR-B): `0x26 ‖ record_id ‖ key_id ‖ inv_u64(key_version)`,
+/// plain (not grouped), so every rewrap of a record lies under one prefix with the newest key version first. It is
+/// keyed by the record's own ID: a stripe member's escrow copy (its creation envelope, byte for byte) resolves through
+/// the member's rows exactly as the record does (nv-stx7's SEAM-15 escrow condition, 15 November 2026).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SupersedingEnvelopeKey {
+    pub record: RecordId,
+    /// The SEAM-15 `KeyId` (16 bytes, never all zero).
+    pub key_id: [u8; 16],
+    /// The key version (never 0).
+    pub key_version: u64,
+}
+
+impl ReadSetKey for SupersedingEnvelopeKey {
+    const FAMILY: u8 = FAMILY_SUPERSEDING_ENVELOPE;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        if self.key_version == 0 {
+            return Err(MdCodecError::KeyMalformed("key_version is 0").into());
+        }
+        k.id(self.record.as_bytes())?;
+        k.id(&self.key_id)?;
+        k.inv_u64(self.key_version);
+        Ok(())
+    }
+}
+
+read_set_key!(SupersedingEnvelopeKey);
+
+impl ScanKey for SupersedingEnvelopeKey {
+    const FAMILY: u8 = FAMILY_SUPERSEDING_ENVELOPE;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        let record =
+            RecordId::from_bytes(r.id()?).map_err(|_| MdCodecError::KeyMalformed("record_id"))?;
+        let key_id = r.id()?;
+        let key_version = r.inv_u64()?;
+        if key_version == 0 {
+            return Err(MdCodecError::KeyMalformed("key_version is 0").into());
+        }
+        Ok(Self {
+            record,
+            key_id,
+            key_version,
+        })
+    }
+}
+
+impl Record for crate::records::record_directory::SupersedingEnvelope {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_SUPERSEDING_ENVELOPE;
+    const SCHEMA_ID: u16 = crate::records::record_directory::SUPERSEDING_ENVELOPE_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 =
+        crate::records::record_directory::SUPERSEDING_ENVELOPE_SCHEMA_VERSION;
+    type Key = SupersedingEnvelopeKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::record_directory::SUPERSEDING_ENVELOPE_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn owns_key(&self, key: &[u8]) -> Result<bool, MdError> {
+        // SEAM-03 INV-MD-38: R9, the row's key names the key ID and version its `key_ref` wraps under (the key's
+        // `key_id ‖ inv_u64(key_version)` tail); the record ID is the key's alone
+        let (id, v) = self
+            .key_of_ref()
+            .ok_or(MdCodecError::ValueMalformed("key_ref"))?;
+        let mut tail = id.to_vec();
+        tail.extend_from_slice(&(!v).to_be_bytes());
+        Ok(key.ends_with(&tail))
+    }
+}
+
+impl ScopedRange<crate::records::record_directory::SupersedingEnvelope> {
+    /// (S4.3 PR-B) The SupersedingEnvelope `0x26` rows of one record, in key order: by key ID, newest version first.
+    #[must_use]
+    pub fn of_record(record: &RecordId) -> Self {
+        Self {
+            lead: Some(Some(*record.as_bytes())),
+            ..Self::family()
+        }
     }
 }
 
@@ -6585,7 +6727,31 @@ snapshot_record!(
     object_tags::ObjectTags,
     // S3.5 slice 2: a GET of a derived version reads its lineage row in the version's snapshot (SEAM-16 INV-EXT-27)
     crate::records::derived_artifact::DerivedArtifact,
+    // S4.3 PR-B: a GET of a sealed record reads its newest superseding envelope in the record's snapshot (SEAM-15
+    // §3.7; SEAM-05 INV-IO-28)
+    crate::records::record_directory::SupersedingEnvelope,
 );
+
+/// §3.7b (S4.3 PR-B) the key range of a [`ReadSnapshot::scan`] under `scope`, checked as [`snapshot_key`] checks a key:
+/// the deadline at `now`, then the family's own header and the range's bounds ([`ScopedRange::bounds`]).
+///
+/// # Errors
+/// `MD_DEADLINE` (before any read) when `scope`'s deadline has passed at `now`; the errors of
+/// [`ScopedRange::bounds`]; `MD_KEY_MALFORMED` for a `limit` outside 1..=[`MAX_SCAN_READ`].
+pub fn snapshot_range<R: SnapshotRecord>(
+    scope: &MetadataScope,
+    r: &ScopedRange<R>,
+    limit: u32,
+    now: std::time::Instant,
+) -> Result<crate::key::KeyRange, MdError> {
+    // SEAM-03 INV-MD-62: a snapshot is read only within its hold bound; past it, no store read
+    if scope.deadline.expired(now) {
+        return Err(NvStxError::builder(md::MD_DEADLINE).build());
+    }
+    check_scan_limit(limit)?;
+    // SEAM-03 INV-MD-07: both bounds lie inside the scope's family header (and the lead when named)
+    r.bounds(scope)
+}
 
 // S4.12 slice 1 (cargo feature `ec-provisional`; OD-PF-14 provisional): a GET of an erasure-coded record reads its
 // stripe's descriptor in the same snapshot as the record's directory entry (SEAM-05 INV-IO-28), to rebuild a lost
@@ -6945,6 +7111,27 @@ pub trait ReadSnapshot: Send {
             }
             Ok(out)
         }
+    }
+
+    /// (S4.3 PR-B) At most `limit` (1..=[`MAX_SCAN_READ`]) rows of `r` in key order as of [`ReadSnapshot::read_ts`],
+    /// over [`snapshot_range`] under this snapshot's scope only (INV-MD-07, INV-MD-62). Every row passes the §3.5 owner
+    /// check and R9 against its key before it is released (INV-MD-05). A short answer means the range is exhausted.
+    /// An implementor without a range read refuses with `ERR_FEATURE_DISABLED` (the default), never an empty answer
+    /// in place of a read (INV-MD-19).
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); the errors of [`snapshot_range`]; the store's failure class;
+    /// `MD_VALUE_MALFORMED` or `MD_OWNERSHIP_MISMATCH` for a row that fails decode.
+    fn scan<R: SnapshotRecord>(
+        &mut self,
+        r: &ScopedRange<R>,
+        limit: u32,
+    ) -> impl Future<Output = Result<ScanRows<R>, MdError>> + Send
+    where
+        R::Key: ScanKey,
+    {
+        let _ = (r, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
 
     /// Resolves `sel` at [`ReadSnapshot::read_ts`]: the head, then the version, so the release row, the manifest and

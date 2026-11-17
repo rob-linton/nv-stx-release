@@ -43,17 +43,30 @@ pub struct Role {
     pub unit_text: &'static [u8],
 }
 
-/// The roles `package-service` packages. kms is the one role `nv-stx-helper` installs (InstallRelease takes
-/// kms-service, the SEAM-19 co-owners' ruling 3, 13 November 2026) and activates (`Activation::Required`). The
-/// data-service roles (storage, lb) are later rows: storage's activation is still `NotYet` and lb has no role row.
-pub const ROLES: [Role; 1] = [Role {
-    name: "kms",
-    package: "nv-stx-kms",
-    kind: "kms-service",
-    class: "kms-service",
-    unit: "nv-stx-kms.service",
-    unit_text: include_bytes!("../../../packaging/kms/systemd/nv-stx-kms.service"),
-}];
+/// The roles `package-service` packages, each a row of `nv-stx-helper`'s `ROLE_UNITS` (kind, class, entrypoint and
+/// unit). kms is the role `nv-stx-helper` installs (InstallRelease takes kms-service, the SEAM-19 co-owners' ruling 3,
+/// 13 November 2026) and activates (`Activation::Required`). storage (S5.3 T1) is packaged and signed so a production
+/// policy can admit its data-service release; the helper's storage row is still `Activation::NotYet` and
+/// InstallRelease does not take data-service yet, so a signed storage release is admission evidence, not an install.
+/// lb has no helper role row and is a later row.
+pub const ROLES: [Role; 2] = [
+    Role {
+        name: "kms",
+        package: "nv-stx-kms",
+        kind: "kms-service",
+        class: "kms-service",
+        unit: "nv-stx-kms.service",
+        unit_text: include_bytes!("../../../packaging/kms/systemd/nv-stx-kms.service"),
+    },
+    Role {
+        name: "storage",
+        package: "nv-stx-storage",
+        kind: "data-service",
+        class: "data-service",
+        unit: "nv-stx-storage.service",
+        unit_text: include_bytes!("../../../packaging/storage/systemd/nv-stx-storage.service"),
+    },
+];
 
 /// Where the unit file sits in the release (the path `nv-stx-helper`'s role tests lay out).
 pub const UNIT_DIR: &str = "units";

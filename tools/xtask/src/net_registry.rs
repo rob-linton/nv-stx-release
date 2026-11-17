@@ -10,7 +10,7 @@
 //! codegen` and `--check`.
 
 use crate::codegen::header_for;
-use crate::util::{read, sha256_hex};
+use crate::util::read;
 use anyhow::{Result, bail};
 use regex::Regex;
 use serde::Deserialize;
@@ -369,9 +369,9 @@ fn opt_str(v: Option<&str>) -> String {
 ///
 /// # Errors
 /// A formatting failure, or a value [`validate`] would have refused.
-pub fn render(r: &Registry, source_sha: &str) -> Result<String> {
+pub fn render(r: &Registry) -> Result<String> {
     let mut b = String::new();
-    // No seam version in the body: the stamp PR rewrites only line 1 of a generated file (seam-derived.toml).
+    // No seam version in the body: the stamp rewrites only the lines seam-derived.toml lists.
     writeln!(
         b,
         "// The listener registry of SEAM-12 §3.3, generated from {SOURCE}."
@@ -450,7 +450,7 @@ pub fn render(r: &Registry, source_sha: &str) -> Result<String> {
         writeln!(b, "    }},")?;
     }
     writeln!(b, "];")?;
-    let h = header_for(NAME, VERSION, SOURCE, source_sha, &b);
+    let h = header_for(NAME, VERSION, SOURCE);
     Ok(format!("{h}\n{b}"))
 }
 
@@ -464,10 +464,7 @@ pub fn generate_from(text: &str) -> Result<Vec<(String, String)>> {
     if !e.is_empty() {
         bail!("{}", e.join("\n"));
     }
-    Ok(vec![(
-        format!("{OUT_DIR}/registry.rs"),
-        render(&r, &sha256_hex(text.as_bytes()))?,
-    )])
+    Ok(vec![(format!("{OUT_DIR}/registry.rs"), render(&r)?)])
 }
 
 /// Reads the registry from the workspace and renders the output.

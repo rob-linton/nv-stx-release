@@ -951,6 +951,12 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let storage_scc = std::sync::Arc::new(mgmt::cluster_session::SupervisorStorageScc::new(
         runtime_dir.join("supervisor/storage/supervisor.sock"),
     ));
+    // S4.22 task 2 slice 1b (ruling R10): the lb's SCC handle behind the namespace metric store. Ruling R13: nothing on
+    // main launches the lb with an instance token yet, so it holds none, dials nothing and the store stays empty
+    // (slice 1b-2 adds the launcher)
+    let lb_scc = std::sync::Arc::new(mgmt::ns_metrics::SupervisorLbScc::new(
+        runtime_dir.join("supervisor/lb/supervisor.sock"),
+    ));
     // KMS launch token slice (b) (SEAM-19 §3.6, §3.7): on a KMS card the agent reconciles the kms role's activation
     // records with roles/kms and launches the standing release itself, holding that launch's instance token for the
     // relay. Off the runtime, after this start's provider UnitControl requests (they queue without the queue's lock).
@@ -974,7 +980,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             scc: std::sync::Arc::clone(scc),
             journal: node.journal.clone(),
             helper: std::sync::Arc::new(mgmt::kms_launch::QueuePort::below(&runtime_dir)),
-            disk: std::sync::Arc::new(mgmt::kms_launch::CardRoles::production()),
+            disk: std::sync::Arc::new(mgmt::kms_launch::CardRoles::production(
+                mgmt::kms_launch::KMS_ROLE,
+            )),
             units: std::sync::Arc::new(mgmt::kms_launch::Systemd),
             copies: std::sync::Arc::clone(&launch_copies),
             node: node.node_id,
@@ -982,10 +990,16 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             config: Some(role_config.clone()),
         }
     });
-    // Storage launch token (SEAM-19 §3.6 interim, nv-stx3's option (B)): on a storage card (the storage unit's account
-    // installed, the helper's role_eligible signal) the agent adopts the nv-stx-storage its earlier run launched, or
-    // restarts it with a fresh instance token, and holds the token on the one storage SCC handle above, shared with the cluster verifier and dispatch; no admitted
-    // release launches nothing and the SCC stays 503. In the same thread, after the KMS launch
+    // Storage launch token (SEAM-19 §3.6, §3.7; storage an activated role since PR1 of the XO's q134): on a storage
+    // card (the storage unit's account installed, the helper's role_eligible signal) the agent reconciles storage's
+    // activation records with roles/storage (journalling a pre-existing verified link's active record when it has
+    // none), adopts the nv-stx-storage its earlier run launched, or restarts it with a fresh instance token bound to
+    // the standing active record, and holds the token on the one storage SCC handle above, shared with the cluster
+    // verifier and dispatch; no record and no admitted release launches nothing and the SCC stays 503. In the same
+    // thread, after the KMS launch. Storage admission PR2: the launcher is kept (an Arc) and attached to the packages
+    // store, so a data-service service upgrade activates and launches storage in this process, without an agent
+    // restart; after its start the role-launch thread runs its relaunch ticker and settles the data-service upgrades an
+    // earlier process left unsettled
     let storage_launcher = crate::service_admission::UnitSource::Passwd(PathBuf::from(
         crate::service_admission::PASSWD,
     ))
@@ -995,23 +1009,33 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     )
     .then(|| {
         let mode = devmode.clone();
-        mgmt::storage_launch::StorageLauncher {
+        std::sync::Arc::new(mgmt::storage_launch::StorageLauncher {
             scc: std::sync::Arc::clone(&storage_scc),
             journal: node.journal.clone(),
             helper: std::sync::Arc::new(mgmt::kms_launch::QueuePort::below(&runtime_dir)),
             release: std::sync::Arc::new(mgmt::storage_launch::CardStorage::production()),
+            disk: std::sync::Arc::new(mgmt::kms_launch::CardRoles::production(
+                mgmt::storage_launch::STORAGE_ROLE.0,
+            )),
             units: std::sync::Arc::new(mgmt::kms_launch::Systemd),
             copies: std::sync::Arc::clone(&launch_copies),
             node: node.node_id,
             epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
             config: Some(role_config.clone()),
-        }
+            relaunch: mgmt::storage_launch::Relaunch::default(),
+        })
     });
+    // the launcher is attached to the packages store only after its start returned, in the role-launch thread below
+    // (StorageLauncher::run_at_start; review L1): before then a data-service admission is refused
     if storage_launcher.is_none() {
         tracing::info!(
             unit = mgmt::storage_launch::STORAGE_UNIT,
             "storage launch: the storage account is not installed; storage is not launched here"
         );
+        // no launcher will reconcile a storage activation: an unsettled data-service upgrade settles now
+        if let Some(p) = &packages {
+            mgmt::package::service_upgrades::resume_activations(p);
+        }
     }
     // bed only (sealed feature `bed-probe-root`): a bench host has no helper or systemd, so the bed launcher starts
     // storage with a token and hands the agent the same token in a 0600 file; never both that and a real launch
@@ -1041,17 +1065,36 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         }
     }
     if kms_launcher.is_some() || storage_launcher.is_some() {
+        let storage_packages = packages.clone();
+        let storage_here = storage_launcher.is_some();
         let spawned = std::thread::Builder::new()
             .name("role-launch".into())
             .spawn(move || {
                 run_role_launches(
                     unit_control,
                     kms_launcher.map(|l| move || drop(l.start())),
-                    storage_launcher.map(|l| move || drop(l.start())),
+                    storage_launcher.map(|l| {
+                        move || {
+                            // storage admission PR2: the start, then the launcher attached (review L1), the
+                            // relaunch ticker, and the data-service upgrades an earlier process left unsettled
+                            drop(l.run_at_start(
+                                storage_packages.as_ref(),
+                                mgmt::storage_launch::RELAUNCH_TICK,
+                            ));
+                        }
+                    }),
                 );
             });
         if let Err(e) = spawned {
             tracing::error!(error = %e, "role launch: the launch thread did not start; nothing launched");
+            // no storage launcher is attached, so an unsettled data-service upgrade settles now (failed with the
+            // prerequisite error unless the journal already shows its activation's outcome)
+            if storage_here && let Some(p) = &packages {
+                tracing::error!(
+                    "storage launch: no storage launcher is attached; data-service upgrades are refused until the next agent start"
+                );
+                mgmt::package::service_upgrades::resume_activations(p);
+            }
         }
     } else {
         drop(unit_control);
@@ -1141,6 +1184,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 mgmt::search::UnixBrokerClient::under(&runtime_dir),
             )))
             .with_kms_relay(kms_relay)
+            // S4.22 slice 1b: the lb's namespace metrics over its SCC, kept apart from the system-scope source above
+            .with_ns_metrics(Some(std::sync::Arc::new(
+                mgmt::ns_metrics::NamespaceMetricStore::new(lb_scc),
+            )))
             // S1.18: agent.mgmt.cluster's cluster session check, asking storage's Authorization role over the SCC,
             // whose answer carries storage's qualified time (XO ruling TT-A1). Fail closed: until the storage launch
             // above holds a launch the helper ran, every cluster request answers 503 (mgmt::cluster_session module docs)

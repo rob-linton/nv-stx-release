@@ -136,6 +136,16 @@ pub(crate) struct ClaimHost {
     /// The system-scope metric source behind `GET /v1/system/metrics` (S4.22 step 2); `None` until attached, and the
     /// route answers 503, never an empty exposition.
     pub(crate) metrics: Option<Arc<dyn super::metrics_read::SystemMetricSource>>,
+    /// The lb's per-namespace S3 request metrics, fetched over its SCC (S4.22 task 2 slice 1b, ruling R10); `None`
+    /// until attached. Never part of `metrics` (SEAM-18 INV-TEL-09/-10); no route reads it before slices 2-3.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "S4.22 slices 2-3 serve the namespace exposition routes"
+        )
+    )]
+    pub(crate) ns_metrics: Option<Arc<super::ns_metrics::NamespaceMetricStore>>,
     /// The stored export-sink configuration behind `GET`/`PUT /v1/system/observability/config` (S4.22 S1); `None`
     /// until attached or when its journal history did not fold, and both routes then answer
     /// `ERR_DEPENDENCY_UNAVAILABLE`.
@@ -352,6 +362,7 @@ impl ClaimHost {
                 packages: None,
                 footprint: None,
                 metrics: None,
+                ns_metrics: None,
                 observability: None,
                 desired,
                 alert_clock: super::alerts::AlertClock::default(),
@@ -457,6 +468,15 @@ impl ClaimHost {
         metrics: Option<Arc<dyn super::metrics_read::SystemMetricSource>>,
     ) -> Self {
         self.metrics = metrics;
+        self
+    }
+
+    /// The host with the lb's namespace metric store (S4.22 task 2 slice 1b).
+    pub(crate) fn with_ns_metrics(
+        mut self,
+        ns_metrics: Option<Arc<super::ns_metrics::NamespaceMetricStore>>,
+    ) -> Self {
+        self.ns_metrics = ns_metrics;
         self
     }
 
