@@ -110,7 +110,8 @@ prost = { workspace = true }
 nv-stx-cp-023-admin = { workspace = true }
 # WP-D3-21 slice 3 (the #1365 precedent): the supervisor's tests drive CP-020's own management session function
 # (`provider::serve_mgmt_one`, which its main's loop runs for every session on `mgmt.sock`) as the independent oracle
-# of the family and the account. Default features only (no quic, no rustls); a dev edge, so no agent artifact links a provider and no
+# of the family and the account. No features (the workspace entry sets default-features = false since S4.21 put
+# `quic` in CP-020's default set: no quic, no rustls); a dev edge, so no agent artifact links a provider and no
 # package enters Cargo.lock
 nv-stx-cp-020-rack-telemetry = { workspace = true }
 # S4.22 S2b-2: the supervisor's export test drives CP-006's own session loop and exporter round as the provider and
