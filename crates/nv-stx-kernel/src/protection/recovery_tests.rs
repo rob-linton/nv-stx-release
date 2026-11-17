@@ -194,6 +194,7 @@ fn fx(created_tso: u64) -> (CheckpointProposal, MdReads, ManifestRead) {
             stored_bytes: 4_096,
         },
         needed_keys: vec![KEY],
+        key_refs: Vec::new(),
     };
     (p, md, read)
 }
@@ -208,6 +209,7 @@ fn session(read: Option<&ManifestRead>) -> SessionFacts<'_> {
         served: None,
         mac: &KeyedMac,
         sha256: &sha,
+        key_ref: &|_| None,
     }
 }
 
@@ -466,4 +468,60 @@ fn t21e2_needed_keys_are_the_snapshots_and_the_served_records() {
         let gap = accept_checkpoint(&p, &s, &md1).unwrap_err();
         assert_eq!((gap.check, gap.code), (Check::A13, BakCode::ProposalGap));
     }
+}
+
+/// S4.18 T2-1e-2b: every live row's `key_ref` (`md.key_refs`) is parsed by the session's strict parser and must name a
+/// key version the proposal lists, agreeing on the security domain (none for a namespace-wide purpose), purpose, key,
+/// version and provider, in the session's tenant and namespace. ALLOW: an agreeing key_ref, and one with no security
+/// domain. DENY (A13 `BAK_PROPOSAL_GAP`): a key_ref the parser refuses, one naming another version, another provider or
+/// another namespace.
+#[test]
+fn t21e2b_each_key_ref_is_parsed_and_must_name_a_listed_key_version() {
+    use nv_stx_backup::proposal::NeededKey;
+    let (p, md, read) = fx(1);
+    let agreeing = NeededKey {
+        tenant: tid(1),
+        namespace: tid(2),
+        security_domain: Some(KEY.security_domain),
+        purpose: KEY.purpose,
+        key_id: KEY.key_id,
+        key_version: KEY.key_version,
+        provider: KEY.provider,
+    };
+    let run = |parsed: Option<NeededKey>| {
+        let mut md = md.clone();
+        md.key_refs = vec![vec![0x4B; 96]];
+        let parse = move |raw: &[u8]| {
+            assert_eq!(raw, [0x4B; 96].as_slice(), "the stored bytes, verbatim");
+            parsed
+        };
+        let mut s = session(Some(&read));
+        s.key_ref = &parse;
+        accept_checkpoint(&p, &s, &md)
+    };
+    assert!(run(Some(agreeing)).is_ok());
+    assert!(
+        run(Some(NeededKey {
+            security_domain: None,
+            ..agreeing
+        }))
+        .is_ok()
+    );
+    let gap = |r: Result<[u8; 32], BakRefusal>| {
+        let e = r.unwrap_err();
+        assert_eq!((e.check, e.code), (Check::A13, BakCode::ProposalGap));
+    };
+    gap(run(None));
+    gap(run(Some(NeededKey {
+        key_version: 4,
+        ..agreeing
+    })));
+    gap(run(Some(NeededKey {
+        provider: [0xB0; 16],
+        ..agreeing
+    })));
+    gap(run(Some(NeededKey {
+        namespace: tid(9),
+        ..agreeing
+    })));
 }

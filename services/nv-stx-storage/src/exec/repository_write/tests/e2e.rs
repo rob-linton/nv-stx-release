@@ -119,6 +119,8 @@ pub(crate) struct Real<S> {
     read_scopes: Vec<StoreScope>,
     /// (T2-1e-1b) The real pools `store` is over, kept for the port's life.
     _bed: Option<Bed>,
+    /// (T2-1e-2b) The KMS bed and pool root of a sealed port, kept for its life.
+    _sealed: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl<S: EncodedStore> Real<S> {
@@ -143,6 +145,7 @@ impl<S: EncodedStore> Real<S> {
             binding: Mutex::new(None),
             read_scopes: Vec::new(),
             _bed: None,
+            _sealed: None,
         }
     }
 }
@@ -202,6 +205,53 @@ impl Pooled {
         real.fake.rows.sort();
         real.read_scopes = crate::exec::serve::drive_tests::ec_tests::read_scopes(&bed);
         real._bed = Some(bed);
+        (real, rows)
+    }
+
+    /// (S4.18 T2-1e-2b) [`Pooled::with_objects`] for SEALED objects: `objects` (key, body) written through the PUT
+    /// path's CP-011 sealer (AES-256-GCM v1, DEKs from the real `nv-stx-kms serve` bed pinned to the home context's
+    /// namespace) in records of `record` bytes onto a real CP-014 pool, published, their rows named by the scripted
+    /// snapshot as `with_objects` names them, beside the extra snapshot rows `extra` (MD key and value, verbatim).
+    /// Record reads are the product's `read_whole` under the namespace's kernel READ scopes. Also answers the rows.
+    #[cfg(feature = "provider-cp-011")]
+    pub(crate) fn with_sealed_objects(
+        objects: &[(&[u8], &[u8])],
+        record: u64,
+        extra: &[(Vec<u8>, Vec<u8>)],
+    ) -> (
+        Self,
+        Vec<(
+            Vec<u8>,
+            nv_stx_metadata::records::record_directory::RecordDirectoryEntry,
+        )>,
+    ) {
+        use nv_stx_cp_019_tikv_metadata::backup_snapshot::SnapshotRecord;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let s = *home_ctx().scope();
+        let sealed =
+            crate::exec::serve::drive_tests::cp011_e2e::sealed_rows(s, objects, record, &rt);
+        drop(rt);
+        let mut real = Self::seeded(Arc::clone(&sealed.set), sealed.write.clone(), s);
+        let rows = sealed.rows.clone();
+        for (k, e) in &rows {
+            real.fake.rows.push((k.clone(), e.snapshot_body()));
+            real.fake.page_records.push(SnapshotRecord {
+                record_id: e.record_id.as_slice().try_into().unwrap(),
+                stored_length: e.stored_length,
+                key: k.clone(),
+            });
+            real.fake.at_t.insert(k.clone(), e.clone());
+            real.fake.recount.0 += 1;
+            real.fake.recount.1 += e.stored_length;
+        }
+        real.fake.rows.extend(extra.iter().cloned());
+        real.fake.rows.sort();
+        real.read_scopes = sealed.read.clone();
+        real._sealed = Some(Box::new(sealed));
         (real, rows)
     }
 }

@@ -4748,7 +4748,6 @@ async fn s43_concurrent_accept(
             let (draft, _) = s43_draft(&s)?;
             let req = AcceptRequest {
                 proposal: &k.proposal,
-                key_provider: b"kms-1",
             };
             Ok::<_, String>(
                 auth.accept_backup_checkpoint(&s, req, k, move |_| Ok(draft))

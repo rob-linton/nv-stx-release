@@ -12,9 +12,13 @@
 //!    depend on the kernel (the caller passes it in) and never decides acceptance itself.
 //! 3. **Accept:** BackupState `accepted = {seq, barrier, manifest_digest}` with `open` cleared (compare-and-set); the
 //!    Checkpoint `Open` → `Accepted` with the digest and the repository bytes; the namespace's BackupCoverage `0x0C`
-//!    moved to accepted and one BackupKeyDependency `0x0B` per listed key version
-//!    (`nv_stx_metadata::authority::upsert_key_dependency`); the caller's `bak.checkpoint.accepted` row; commit, then
-//!    the ticket's lease is released. No outbox acknowledgement here (T2-1 has no `bak:` consumer).
+//!    moved to accepted (written ONCE per accept) and one BackupKeyDependency `0x0B` per listed key version, each
+//!    recording that version's own provider (`nv_stx_metadata::authority::upsert_key_dependencies`); the caller's
+//!    `bak.checkpoint.accepted` row; all in the A-commit's ONE transaction (S4.18 T2-1e-2b, nv-stx8's K2: a committed
+//!    checkpoint never exists without its rows, and a failed commit leaves none); commit, then the ticket's lease is
+//!    released. No outbox acknowledgement here (T2-1 has no `bak:` consumer). Nothing here removes a `0x0B` row: only
+//!    SEAM-24 thinning does (K3). A13's reads also carry every live `0x22` row's non-empty `key_ref` at `T`
+//!    (`MdReads::key_refs`), which the kernel parses and holds to the listed versions.
 //! 4. **A refusal that ends the attempt** ([`ends_attempt`]: barrier, gap, chain, receipt, protection): the
 //!    Checkpoint → `Rejected` with the code, `open` cleared, the caller's `bak.checkpoint.rejected` row; commit, then
 //!    the lease is released. **Any other refusal** (fenced or stale: A1, A3, A4; scope A2; paused A12; not durable A9;
@@ -34,12 +38,12 @@ use nv_stx_backup::proposal::{
 };
 use nv_stx_errors::{NvStxError, err, md};
 use nv_stx_metadata::authority::{
-    BackupCoverageKey, BackupKeyDependencyKey, BackupPolicyKey, BackupStateKey, CheckpointKey,
-    DestinationKey, GuardedTxn, MdError, MetadataAuthority, MetadataScope, OutboxEventDraft,
-    OutboxPosition, TxnOptions, upsert_key_dependency,
+    BackupKeyDependencyKey, BackupPolicyKey, BackupStateKey, CheckpointKey, DestinationKey,
+    GuardedTxn, MdError, MetadataAuthority, MetadataScope, OutboxEventDraft, OutboxPosition,
+    TxnOptions, upsert_key_dependencies,
 };
 use nv_stx_metadata::records::backup::{
-    BackupCoverage, BackupKeyDependency, RepositoryDependency, RepositoryState,
+    BackupKeyDependency, RepositoryDependency, RepositoryState,
 };
 use nv_stx_metadata::records::backup_policy::{BackupPolicy, STATE_ACTIVE};
 use nv_stx_metadata::records::backup_state::{
@@ -52,7 +56,7 @@ use nv_stx_types::id::{
 };
 
 use crate::authority::TikvAuthority;
-use crate::backup_snapshot::{profile_version_at, recount_at, ticket_ns};
+use crate::backup_snapshot::{LiveRecords, profile_version_at, recount_at, ticket_ns};
 use crate::backup_ticket::{ClosedFacts, ReaderLeases, T21_ATTEMPT, release};
 use crate::count_versions::within;
 use crate::gc_safepoint::{NamespaceLease, physical_ms};
@@ -73,11 +77,9 @@ pub trait CheckpointAcceptance: Send + Sync {
 /// What one accept asks for.
 #[derive(Clone, Copy, Debug)]
 pub struct AcceptRequest<'a> {
-    /// The proposal (its policy, checkpoint and attempt name the ticket).
+    /// The proposal (its policy, checkpoint and attempt name the ticket; each listed key version's `provider` is the one
+    /// its `0x0B` row records).
     pub proposal: &'a CheckpointProposal,
-    /// The SEAM-15 provider reference a new `0x0B` row records (no row is written while T2-1 backs up unencrypted
-    /// namespaces only, XO R6, unless the proposal lists a key version anyway).
-    pub key_provider: &'a [u8],
 }
 
 /// What the caller's `bak.checkpoint.accepted` row names (SEAM-18 R35 fields).
@@ -152,9 +154,12 @@ pub const STALE: BakRefusal = BakRefusal {
     code: BakCode::ProposalStale,
 };
 
-const NO_RECOUNT: Recount = Recount {
-    records: 0,
-    stored_bytes: 0,
+const NO_RECOUNT: LiveRecords = LiveRecords {
+    recount: Recount {
+        records: 0,
+        stored_bytes: 0,
+    },
+    key_refs: Vec::new(),
 };
 
 fn malformed(why: &'static str) -> MdError {
@@ -304,7 +309,7 @@ where
         .filter(|o| row.is_some() && o.checkpoint_id.as_slice() == p.checkpoint_id.as_bytes());
     let start = txn.start_ts();
     // SEAM-24 INV-BAK-05: a lease past its expiry or no longer protecting T fails A4; nothing is read at a newer T
-    let (lease_active, recount) = match &ours {
+    let (lease_active, live) = match &ours {
         Some(o) if physical_ms(start) < o.expires_at_tso_ms => {
             match recount_at(store, t, n, o, deadline).await {
                 Ok(r) => (true, r),
@@ -323,9 +328,12 @@ where
         // none is recorded in MD yet (the ticket stored 0 too)
         provider_profile_generation: 0,
         lease_active,
-        recount,
-        // SEAM-24 INV-BAK-28: (XO R6) the ticket opened only on an inline, unencrypted namespace: no record needs a key
+        recount: live.recount,
+        // the served records' keys are the kernel's; MD names none beyond them
         needed_keys: Vec::new(),
+        // SEAM-24 INV-BAK-28: (T2-1e-2b) every live row's non-empty key_ref at T, verbatim: the kernel parses each
+        // strictly (an unparseable one refuses, A13) and holds it to the listed key versions
+        key_refs: live.key_refs,
     };
     // SEAM-24 INV-BAK-01: the kernel alone decides, over what this transaction read
     let verdict = acceptance.accept(&reads);
@@ -370,7 +378,9 @@ where
             c.bytes = Some(bytes);
             c.accepted_commit_ts = Some(start);
             txn.put_if_revision(&ck, &c, Some(row.revision))?;
-            cover(txn, *n, &policy, p, req.key_provider, open.seq)
+            // SEAM-24 INV-BAK-28: (nv-stx8's K2) the coverage and every 0x0B row are staged in THIS transaction, so
+            // they commit with the Accepted rows or not at all
+            cover(txn, *n, &policy, p, open.seq)
                 .await
                 .map_err(at("cover"))?;
             Verdict::Accepted(AcceptedFacts {
@@ -463,35 +473,17 @@ fn repository_bytes(p: &CheckpointProposal) -> Result<u64, MdError> {
         .ok_or_else(|| malformed("checkpoint bytes overflow"))
 }
 
-/// The namespace's BackupCoverage moved to accepted, and each listed key version's `0x0B` row naming this repository
-/// through `seq` (SEAM-24 §3.12.1).
+/// The namespace's BackupCoverage moved to accepted (one write), and each listed key version's `0x0B` row naming this
+/// repository through `seq`, its provider the version's own (SEAM-24 §3.12.1).
 async fn cover<T: GuardedTxn>(
     txn: &mut T,
     n: NamespaceId,
     policy: &BackupPolicy,
     p: &CheckpointProposal,
-    provider: &[u8],
     seq: u64,
 ) -> Result<(), MdError> {
     let accepted = NonZeroU64::new(seq).ok_or_else(|| malformed("accepted seq is 0"))?;
-    // SEAM-24 INV-BAK-28: the coverage says accepted even with no key listed, so an empty 0x0B range is authoritative
-    if p.key_dependencies.is_empty() {
-        let ck = BackupCoverageKey { namespace: n };
-        let held = txn.get_for_update::<BackupCoverage>(&ck).await?;
-        let first = held
-            .as_ref()
-            .and_then(|v| v.record.first_accepted_seq)
-            .unwrap_or(seq);
-        // SEAM-03 INV-MD-02: a ticket scope writes a 0xB0 row only by compare-and-set at the revision this transaction
-        // read, or insert-if-absent; never a plain put (the scope gate refuses one, s43 concurrent-accept)
-        return txn.put_if_revision(
-            &ck,
-            &BackupCoverage {
-                first_accepted_seq: Some(first),
-            },
-            held.map(|v| v.revision),
-        );
-    }
+    let mut rows = Vec::with_capacity(p.key_dependencies.len());
     for k in &p.key_dependencies {
         let dk = BackupKeyDependencyKey {
             key_id: k.key_id,
@@ -503,12 +495,17 @@ async fn cover<T: GuardedTxn>(
                 BackupKeyDependency {
                     security_domain: k.security_domain.to_vec(),
                     purpose: u32::from(k.purpose),
-                    provider: provider.to_vec(),
+                    // SEAM-24 INV-BAK-28: (F2) the provider of THIS key version, from its served header
+                    provider: k.provider.to_vec(),
                     repositories: Vec::new(),
                 },
                 None,
             ),
         };
+        // a key version has one authority: a stored row naming another is a fault, never overwritten
+        if dep.provider.as_slice() != k.provider.as_slice() {
+            return Err(malformed("a 0x0B row names another provider"));
+        }
         match dep
             .repositories
             .iter_mut()
@@ -526,10 +523,13 @@ async fn cover<T: GuardedTxn>(
                     .sort_by(|a, b| a.repository_id.cmp(&b.repository_id));
             }
         }
-        // SEAM-03 INV-MD-02: the 0x0B row by compare-and-set at the revision read above, or insert-if-absent
-        upsert_key_dependency(txn, n, &dk, &dep, rev, accepted).await?;
+        rows.push((dk, dep, rev));
     }
-    Ok(())
+    let rows: Vec<_> = rows.iter().map(|(k, d, r)| (*k, d, *r)).collect();
+    // SEAM-24 INV-BAK-28: (F3) the coverage says accepted, written ONCE, even with no key listed (so an empty 0x0B range
+    // is authoritative); SEAM-03 INV-MD-02: every 0xB0 row by compare-and-set at the revision this transaction read, or
+    // insert-if-absent, never a plain put
+    upsert_key_dependencies(txn, n, &rows, accepted).await
 }
 
 fn barrier_view(b: Option<&BarrierBody>) -> Result<BarrierVector, MdError> {

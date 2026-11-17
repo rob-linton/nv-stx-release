@@ -3605,6 +3605,25 @@ pub async fn upsert_key_dependency<T: GuardedTxn>(
     dep_revision: Option<u64>,
     accepted_seq: core::num::NonZeroU64,
 ) -> Result<(), MdError> {
+    upsert_key_dependencies(txn, namespace, &[(*k, dep, dep_revision)], accepted_seq).await
+}
+
+/// (S4.18 T2-1e-2b, F3) [`upsert_key_dependency`] for every row of `deps` (key, row, the revision of the key the caller
+/// read in this transaction) in one acceptance: the namespace's BackupCoverage is read and put ONCE, as accepted, then
+/// each `0x0B` row by compare-and-set. An empty `deps` writes the coverage only.
+///
+/// # Errors
+/// The transaction's read and write errors.
+pub async fn upsert_key_dependencies<T: GuardedTxn>(
+    txn: &mut T,
+    namespace: nv_stx_types::id::NamespaceId,
+    deps: &[(
+        BackupKeyDependencyKey,
+        &backup::BackupKeyDependency,
+        Option<u64>,
+    )],
+    accepted_seq: core::num::NonZeroU64,
+) -> Result<(), MdError> {
     let ck = BackupCoverageKey { namespace };
     let held = txn.get_for_update::<backup::BackupCoverage>(&ck).await?;
     let first = held
@@ -3620,7 +3639,10 @@ pub async fn upsert_key_dependency<T: GuardedTxn>(
         },
         held.map(|v| v.revision),
     )?;
-    txn.put_if_revision(k, dep, dep_revision)
+    for (k, dep, dep_revision) in deps {
+        txn.put_if_revision(k, *dep, *dep_revision)?;
+    }
+    Ok(())
 }
 
 /// The DestinationGrant family tag (§3.4.4; SEAM-14 §3.16; WP-D2-05 task 2).

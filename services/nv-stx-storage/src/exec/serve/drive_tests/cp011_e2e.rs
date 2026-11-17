@@ -325,11 +325,23 @@ fn sealed_pool(
     alloc: [u8; 16],
     ids: &Arc<SegIds>,
 ) -> (Root, XfsStore, Allocation) {
+    sealed_pool_named("pool", scope, pool_id, alloc, ids)
+}
+
+/// [`sealed_pool`] under directory `nvstx-cp011-<name>-<pid>` (S4.18 T2-1e-2b: a second test of this binary runs beside
+/// the first, so it takes its own).
+fn sealed_pool_named(
+    name: &str,
+    scope: &NamespaceScope,
+    pool_id: [u8; 16],
+    alloc: [u8; 16],
+    ids: &Arc<SegIds>,
+) -> (Root, XfsStore, Allocation) {
     use nv_stx_cp_014_xfs_store::lane::allocation_dir;
     use nv_stx_format::desc::{
         AllocationDescriptorV1, AllocationState, encode_allocation_descriptor,
     };
-    let path = std::env::temp_dir().join(format!("nvstx-cp011-pool-{}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("nvstx-cp011-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(path.join(allocation_dir(&alloc))).unwrap();
     let a = Allocation {
@@ -1046,4 +1058,81 @@ fn cp011_e2e_od_key_23_a_key_holder_is_not_dumpable_and_still_serves_keys() {
         "and verified"
     );
     drop(bed);
+}
+
+/// (S4.18 T2-1e-2b) What the backup e2e (`recovery_host::e2e_tests`) needs of sealed PUTs against the real KMS bed:
+/// the drive set over the one CP-011 pool, its WRITE scope, the namespace's kernel READ scopes, every published
+/// RecordDirectory row with its stored key, and the bed and pool root, kept alive with it.
+pub(in crate::exec) struct SealedBed {
+    pub(in crate::exec) set: Arc<DriveSet<XfsStore>>,
+    pub(in crate::exec) write: nv_stx_encoded_store::store::StoreScope,
+    pub(in crate::exec) read: Vec<nv_stx_encoded_store::store::StoreScope>,
+    pub(in crate::exec) rows: Vec<(
+        Vec<u8>,
+        nv_stx_metadata::records::record_directory::RecordDirectoryEntry,
+    )>,
+    _keep: (Bed, Root),
+}
+
+/// (S4.18 T2-1e-2b) Sealed PUTs (CP-011, AES-256-GCM v1, DEKs from the real `nv-stx-kms serve` bed pinned to `scope`) of
+/// `objects` (key, body), each in records of `record` bytes, onto one real CP-014 pool, published into one [`Mem`]: the
+/// [`SealedBed`]. The KMS is called only here, by the PUT's sealer.
+pub(in crate::exec) fn sealed_rows(
+    scope: NamespaceScope,
+    objects: &[(&[u8], &[u8])],
+    record: u64,
+    rt: &tokio::runtime::Runtime,
+) -> SealedBed {
+    let (bed, f) = start_bed_with(None, Some(scope));
+    let ctx = encrypted_ctx(&f, f.bep);
+    let ids = Arc::new(SegIds(AtomicU64::new(0)));
+    let (pool_id, alloc) = ([0x94; 16], [0xA4; 16]);
+    let (root, store, allocation) =
+        sealed_pool_named("backup-pool", &f.scope, pool_id, alloc, &ids);
+    let set = Arc::new(DriveSet::new(vec![store], DriveConfig::GENERIC).unwrap());
+    let pools = vec![PoolData {
+        id: pool_id,
+        allocations: vec![allocation],
+        placement: None,
+    }];
+    set.bind_allocation(alloc, pool_id).unwrap();
+    let write = write_scopes(&pools, &ctx, CAP).unwrap()[0].1.clone();
+    let limits = EngineLimits {
+        record_size: record,
+        ..EngineLimits::DEFAULT
+    };
+    let md = Mem::default();
+    for (n, (key, body)) in (0u8..).zip(objects) {
+        let records = (body.len() as u64).div_ceil(record);
+        let sealer = Cp011Sealer::new(f.keys.clone(), &ctx, records).unwrap();
+        rt.block_on(put_publish(
+            &set,
+            write.clone(),
+            &ctx,
+            &md,
+            key,
+            body,
+            &limits,
+            Box::new(sealer),
+            n,
+        ));
+    }
+    let read = pools
+        .iter()
+        .filter_map(|p| {
+            crate::exec::serve::store_scope(
+                &p.allocations,
+                &ctx,
+                CAP,
+                nv_stx_encoded_store::store::StoreOps::READ,
+            )
+        })
+        .collect();
+    SealedBed {
+        set,
+        write,
+        read,
+        rows: md.keyed_rows_of(),
+        _keep: (bed, root),
+    }
 }

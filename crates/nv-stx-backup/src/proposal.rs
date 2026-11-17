@@ -366,7 +366,48 @@ pub struct MdReads {
     pub recount: Recount,
     /// A13: every key version the snapshot's metadata needs beyond the served records' (none read yet).
     pub needed_keys: Vec<KeyDependency>,
+    /// A13 (S4.18 T2-1e-2b): the non-empty SEAM-03 `key_ref` (SEAM-15 `KeyRef v1`, 96 bytes) of every live
+    /// RecordDirectory `0x22` row at `barrier_ts`, sorted and without duplicates, verbatim. CP-019 does not parse them
+    /// (it has no SEAM-15 codec); the kernel parses each through the session's [`KeyRefParse`] and requires its key
+    /// version among the ones the proposal must list.
+    pub key_refs: Vec<Vec<u8>>,
 }
+
+/// (S4.18 T2-1e-2b) What a SEAM-03 `key_ref` (SEAM-15 `KeyRef v1`) names: every [`KeyDependency`] field but the two
+/// only the sealed header carries (`bep` from KEY_CONTEXT, `wrap_alg` from WRAPPED_DEK).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NeededKey {
+    /// The KeyRef's tenant.
+    pub tenant: TenantId,
+    /// The KeyRef's namespace.
+    pub namespace: NamespaceId,
+    /// The KeyRef's security domain; `None` for a namespace-wide purpose (SEAM-15 §3.4).
+    pub security_domain: Option<[u8; 16]>,
+    /// SEAM-15 key purpose.
+    pub purpose: u16,
+    /// The key.
+    pub key_id: [u8; 16],
+    /// Its version.
+    pub key_version: u64,
+    /// The key authority (`authority_id`).
+    pub provider: [u8; 16],
+}
+
+impl NeededKey {
+    /// Whether `k` is this key version, agreeing on every field the KeyRef names.
+    #[must_use]
+    pub fn is_met_by(&self, k: &KeyDependency) -> bool {
+        self.security_domain.is_none_or(|d| d == k.security_domain)
+            && self.purpose == k.purpose
+            && self.key_id == k.key_id
+            && self.key_version == k.key_version
+            && self.provider == k.provider
+    }
+}
+
+/// (S4.18 T2-1e-2b) The session's strict SEAM-15 `KeyRef v1` parser (storage's `nv-stx-kms-proto`; the kernel and
+/// this crate link no SEAM-15 codec): `None` for bytes the parser refuses.
+pub type KeyRefParse<'a> = &'a dyn Fn(&[u8]) -> Option<NeededKey>;
 
 /// The §3.8 acceptance check that refused (the table's numbers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
