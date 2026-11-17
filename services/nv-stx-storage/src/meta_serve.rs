@@ -521,4 +521,4 @@ fn search_barrier(
 }
 
 #[cfg(test)]
-mod search_cp018_tests;
+pub(crate) mod search_cp018_tests;
