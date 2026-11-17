@@ -118,6 +118,12 @@ mod repository_read;
 #[cfg(test)]
 pub(in crate::exec) mod drive_tests;
 
+// S3.5 pre-key item 6: the derived-output sink with `[dev_gate] lineage` on, end to end over CP-019's pinned real
+// TiKV/PD (`#[ignore]`, run with `--ignored`), both halves read back from the store
+#[cfg(all(feature = "dev-gate", feature = "provider-cp-018"))]
+#[cfg(test)]
+mod lineage_e2e_tests;
+
 /// The inline window that fits a 64 KiB frame body: 60 KiB, so an encoded `StreamEvent` fits (nv-stx8's pilot framing,
 /// 6 November 2026). A GET now sends the plan's `window_size` where the stream can carry it ([`get_window`]); this is
 /// the window when the plan names none, and the test doubles' [`StreamIo::max_window`].
@@ -1238,6 +1244,7 @@ impl<S: ExecSource> ExecHost<S> {
         &self,
         grant: Option<nv_stx_types::id::DestinationGrantId>,
         ext: super::derived::ExtensionRef,
+        lineage: Option<super::derived::LineageBinding>,
         time: super::derived::FolderClock,
         authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
     ) -> Arc<super::derived::DerivedSink>
@@ -1247,6 +1254,11 @@ impl<S: ExecSource> ExecHost<S> {
         if grant.is_none() {
             tracing::warn!(
                 "exec: no destination grant is named ([dev_gate] output_grant): every derived output is refused"
+            );
+        }
+        if lineage.is_some() {
+            tracing::warn!(
+                "exec: [dev_gate] lineage is on: every derived output is published with its lineage record"
             );
         }
         Arc::new(super::derived::DerivedSink {
@@ -1264,8 +1276,11 @@ impl<S: ExecSource> ExecHost<S> {
             stamp: self.stamp,
             ext,
             bench: self.bench.clone(),
+            lineage,
             time,
             authz,
+            #[cfg(test)]
+            between: None,
         })
     }
 

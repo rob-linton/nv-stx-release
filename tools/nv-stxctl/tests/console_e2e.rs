@@ -23,6 +23,9 @@
 //! - S2.13 `console dev faults`: DENY `create`, `list`, `show` and `remove` (a DELETE with no body) on a session the
 //!   console does not hold are its concealed 404 (5), each equal to the console's own answer to the same request.
 //!   No real ALLOW, for the same reason.
+//! - S2.6 `console dev deployments`: DENY `create` (with its `Idempotency-Key`), `list` and `show` on a session the
+//!   console does not hold are its concealed 404 (5), each equal to the console's own answer to the same request. No
+//!   real ALLOW, for the same reason.
 //! - S2.15 (EX-D1-04): `console dev sessions` through `nv-stxctl` and through `nv-stx-pdk-mcp` give the same outcome
 //!   and the same error kind, the console's own (`cli_and_mcp_give_the_same_outcome_and_kind_against_the_real_console`).
 //!
@@ -1114,6 +1117,76 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
     }
     let (st, _) = console.ask(&faults_before);
     assert_eq!(st, 404, "still no such session's faults");
+    assert_eq!(get("/dev/v1/sessions"), sessions_before, "nothing created");
+
+    // S2.6 `console dev deployments`, DENY: create (with its Idempotency-Key), list and show on a session the console
+    // does not hold (another administrator's is answered alike) are its concealed 404, exit 5, and nothing is
+    // deployed. Each verb's answer equals the console's own answer to the same request over this test's client, the
+    // create's oracle carrying the same three members and a key. No ALLOW, and no real `CON_TARGET_MISMATCH`: both
+    // need a live session, so a registered card whose binding delegates `dev`, which this test cannot enroll without a
+    // card (the double tests pin the 403's exit, 4)
+    let ds = "ds_00000000000000000000000008";
+    let dj = "dj_00000000000000000000000001";
+    let key = "e2e-dev-deployment-key-0001";
+    let deployment_body =
+        serde_json::json!({"artifact_digest": digest, "artifact_kind": "core", "target": nd})
+            .to_string();
+    let deployments_create = [
+        "console",
+        "dev",
+        "deployments",
+        "create",
+        ds,
+        &digest,
+        "--target",
+        nd,
+        "--idempotency-key",
+        key,
+    ];
+    let deployments_list = ["console", "dev", "deployments", "list", ds];
+    let deployments_show = ["console", "dev", "deployments", "show", ds, dj];
+    let keyed_post = |p: &str, body: &str| {
+        format!(
+            "POST {p} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\nidempotency-key: {key}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            console.port,
+            token.trim_end(),
+            body.len()
+        )
+    };
+    for (verb, oracle_req) in [
+        (
+            &deployments_create[..],
+            keyed_post(
+                &format!("/dev/v1/sessions/{ds}/deployments"),
+                &deployment_body,
+            ),
+        ),
+        (
+            &deployments_list[..],
+            get_req(&format!("/dev/v1/sessions/{ds}/deployments")),
+        ),
+        (
+            &deployments_show[..],
+            get_req(&format!("/dev/v1/sessions/{ds}/deployments/{dj}")),
+        ),
+    ] {
+        let o = auth(verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb:?}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb:?}: {stderr}");
+        assert!(!stderr.contains("may have"), "{verb:?}: {stderr}");
+        let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(ours["code"], "not_found", "{ours}");
+        assert!(ours.get("detail_code").is_none(), "concealed: {ours}");
+        let (st, oracle) = console.ask(&oracle_req);
+        assert_eq!(st, 404, "{oracle}");
+        let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+        assert_eq!(
+            (&ours["code"], &ours["status"], &ours["detail"]),
+            (&theirs["code"], &theirs["status"], &theirs["detail"])
+        );
+    }
     assert_eq!(get("/dev/v1/sessions"), sessions_before, "nothing created");
 }
 
