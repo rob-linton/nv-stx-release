@@ -2082,6 +2082,36 @@ fn s47_folder_put_an_admitted_put_carries_its_head_pin() {
     }
 }
 
+/// S3 If-None-Match: `PutTarget.if_none_match_any` (field 11) reaches the admitted PUT target, which `put.rs` turns into
+/// the publication's `PutCondition::IfNoneMatchAny` (G3 in W6). ALLOW: set, it is carried. PRESERVE: unset, the target
+/// carries none, as before field 11.
+#[test]
+fn s3_inm_an_admitted_put_carries_if_none_match_any() {
+    let carried = |inm: bool| {
+        let mut fx = Fx::std();
+        let g = reserve_write(&mut fx, A, 1);
+        let mut env = put(A, "token-put-stage-a", GEN, Some(3), g);
+        let Some(proto::envelope::Body::Dispatch(d)) = env.body.as_mut() else {
+            unreachable!("put() builds a Dispatch")
+        };
+        let Some(px::target_identity::Kind::Put(t)) =
+            d.target.as_mut().and_then(|t| t.kind.as_mut())
+        else {
+            unreachable!("put() targets a PUT")
+        };
+        t.if_none_match_any = inm;
+        let at = fx.at(1);
+        match admitted(fx.admit(&env, at)).target {
+            AdmittedTarget::Put {
+                if_none_match_any, ..
+            } => if_none_match_any,
+            other => panic!("a PUT target, got {other:?}"),
+        }
+    };
+    assert!(carried(true));
+    assert!(!carried(false));
+}
+
 /// WP-D1-07 slice 2 part B, ALLOW: a PUT's `PutTarget` fields 5 and 6 (validated by `validate_envelope`) are what
 /// admission hands the PUT path to store, byte for byte and in wire order; a PUT without them hands on none (the
 /// PRESERVE half is `ct_rpc_53_b_put_generation_match_admitted`'s empty `PutMetadata`).
@@ -2155,6 +2185,7 @@ fn ct_rpc_53_b_put_generation_match_admitted() {
             declared_len: 3,
             metadata: nv_stx_object_io::pipeline::engine::PutMetadata::default(),
             expected_head: None,
+            if_none_match_any: false,
         }
     );
     assert_eq!(fx.s.dedupe_len(), 1);
@@ -2959,6 +2990,7 @@ fn complete_target() -> px::target_identity::Kind {
         }],
         continued: false,
         expected_head: None,
+        if_none_match_any: false,
     })
 }
 
@@ -4626,6 +4658,7 @@ mod put_admit_gate {
         let generation: InternalGenerationId = tid(BUCKET);
         let req = CompleteRequest {
             expected_head: None,
+            if_none_match_any: false,
             versioning: None,
             retention_time: None,
             ctx: &ctx,
@@ -4760,6 +4793,7 @@ mod put_admit_gate {
         let generation: InternalGenerationId = tid(BUCKET);
         let req = CompleteRequest {
             expected_head: None,
+            if_none_match_any: false,
             versioning: None,
             retention_time: None,
             ctx: &ctx,
@@ -5203,6 +5237,8 @@ mod put_admit_gate {
                 release_digest: digest,
                 slot: None,
                 committed: false,
+                pre_publish: false,
+                get_admit: false,
             })
             .unwrap();
             let with = |md: &[(&[u8], &[u8])]| px::PutTarget {
@@ -5625,6 +5661,8 @@ mod put_admit_gate {
             release_digest: DIGEST,
             slot: None,
             committed: false,
+            pre_publish: false,
+            get_admit: false,
         })
         .unwrap();
         assert_eq!(
@@ -5690,6 +5728,8 @@ mod put_admit_gate {
             release_digest,
             slot: None,
             committed: false,
+            pre_publish: false,
+            get_admit: false,
         };
         let with = |md: &[(&[u8], &[u8])]| px::PutTarget {
             user_metadata: md
@@ -5735,19 +5775,11 @@ mod put_admit_gate {
         let _ = std::fs::remove_dir_all(scratch);
     }
 
-    /// WP-D2-08 slice 1 (S3.8): the reference plugin CP-007 validating a PUT's user metadata through storage's own
-    /// `[dev_worker]` gate (`supervised_gate`, the bed route). The test builds the checked-in
-    /// `plugins/cp-007-validator` from the nested `plugins/` workspace with its committed lock (`--offline --locked`),
-    /// pins its bytes, and sends PutObjects to the worker the supervisor starts.
-    /// - ALLOW: metadata that matches CP-007's schema continues, with and without the optional integer key.
-    /// - DENY: a missing required key, an empty one, a value outside the `classification` enum and a non-integer
-    ///   `record-count` are each CP-007's veto (`EXT_HOOK_DENIED`).
-    /// - ALLOW after a veto: the same worker still serves.
-    ///
-    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    /// Builds the checked-in `plugins/cp-007-validator` from the nested `plugins/` workspace with its committed lock
+    /// (`--offline --locked`) into `target/s3-8-cp007`: the worker executable and the SHA-256 of its bytes. Every S3.8
+    /// test builds into the same directory, so cargo's own lock serialises their builds.
     #[cfg(feature = "dev-worker")]
-    #[test]
-    fn s3_8_cp007_validates_put_metadata_through_the_supervised_worker() {
+    pub(super) fn build_cp007() -> (std::path::PathBuf, [u8; 32]) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let cp007 = root.join("plugins/cp-007-validator");
         assert!(
@@ -5775,6 +5807,23 @@ mod put_admit_gate {
         digest.copy_from_slice(
             aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes).as_ref(),
         );
+        (exe, digest)
+    }
+
+    /// WP-D2-08 slice 1 (S3.8): the reference plugin CP-007 validating a PUT's user metadata through storage's own
+    /// `[dev_worker]` gate (`supervised_gate`, the bed route). The test builds the checked-in
+    /// `plugins/cp-007-validator` from the nested `plugins/` workspace with its committed lock (`--offline --locked`),
+    /// pins its bytes, and sends PutObjects to the worker the supervisor starts.
+    /// - ALLOW: metadata that matches CP-007's schema continues, with and without the optional integer key.
+    /// - DENY: a missing required key, an empty one, a value outside the `classification` enum and a non-integer
+    ///   `record-count` are each CP-007's veto (`EXT_HOOK_DENIED`).
+    /// - ALLOW after a veto: the same worker still serves.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[cfg(feature = "dev-worker")]
+    #[test]
+    fn s3_8_cp007_validates_put_metadata_through_the_supervised_worker() {
+        let (exe, digest) = build_cp007();
         let scratch =
             std::env::temp_dir().join(format!("nvstx-storage-s3-8-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
@@ -5785,6 +5834,8 @@ mod put_admit_gate {
             release_digest: digest,
             slot: None,
             committed: false,
+            pre_publish: false,
+            get_admit: false,
         })
         .unwrap();
         let with = |md: &[(&str, &str)]| px::PutTarget {

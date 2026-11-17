@@ -76,7 +76,7 @@ use nv_stx_metadata::records::record_directory::{
 use nv_stx_types::context::{BucketContext, EncryptionSummary, RequestContext};
 use nv_stx_types::generation::{BindingSetGeneration, NamespaceEpoch};
 use nv_stx_types::id::{
-    AuditEventId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, UploadId,
+    AuditEventId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, RecordId, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::processing::{ReceiptRef, ReleaseState};
@@ -120,6 +120,10 @@ pub struct PublishRequest<'a> {
     pub manifest_id: ManifestId,
     /// The records, in object order.
     pub receipts: &'a [DurabilityReceipt],
+    /// (S4.3 PR-B) Each sealed record's `KeyRef v1` ([`super::put::PutReady::key_refs`]), written as its RecordDirectory
+    /// entry's `key_ref` (SEAM-03 §3.6.3 L809); empty for a raw body. A key ref naming no record of `receipts` is
+    /// refused.
+    pub key_refs: &'a [(RecordId, [u8; super::seal::KEY_REF_LEN])],
     /// B4: the body carried inline in the version (`PutReady::inline`), with no records (`receipts` and `chunks` are
     /// empty); `None` for a body written as records.
     pub inline: Option<&'a InlineBody>,
@@ -200,6 +204,50 @@ pub struct PublishRequest<'a> {
     /// S3.3 (WP-D2-03): the kernel's release decision on a gated publication, written into the version release row
     /// ([`ReleaseRecord`]); `None` (every ungated publication) writes `Released`, no receipts and generation 0.
     pub release: Option<&'a ReleaseRecord>,
+}
+
+#[cfg(test)]
+impl<'a> PublishRequest<'a> {
+    /// The one full literal of a request in the tests: fixed non-zero test IDs, no records, `None` and `false` for
+    /// every optional input. A test overrides only the fields it is about with `..PublishRequest::test_default(..)`,
+    /// so a new field breaks this function and nothing else.
+    pub(crate) fn test_default(
+        ctx: &'a RequestContext,
+        put: &'a PutRequest,
+        verdict: &'a PermitVerdict,
+    ) -> Self {
+        Self {
+            ctx,
+            put,
+            verdict,
+            commit_id: CommitId::from_bytes([0x61; 16]).unwrap(),
+            manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
+            receipts: &[],
+            key_refs: &[],
+            inline: None,
+            etag: Vec::new(),
+            committed_at_ns: 0,
+            tso_ordered: false,
+            answered: false,
+            placement_generation: 1,
+            quota: None,
+            chunks: &[],
+            audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+            outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+            staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            committed_event_id: None,
+            metering_event_id: None,
+            gate: None,
+            job: None,
+            versioning: None,
+            retention: RetentionJudgement::default(),
+            writer: None,
+            ec: None,
+            copies: None,
+            release: None,
+        }
+    }
 }
 
 /// S3.3 (WP-D2-03; SEAM-05 §3.13 `ReleaseDecision`, E5): what a gated publication writes into its version release row
@@ -528,7 +576,7 @@ fn tag(t: nv_stx_types::repr::ReprTag) -> ReprTag {
 }
 
 /// `IO_PRECONDITION_FAILED` for guard G3: never retried, never a conflict (SEAM-05 §3.14).
-fn precondition_failed() -> NvStxError {
+pub(crate) fn precondition_failed() -> NvStxError {
     let b = NvStxError::builder(io::IO_PRECONDITION_FAILED).origin(ORIGIN);
     match GuardId::new("io.g3") {
         Some(g) => b.guard(g).build(),
@@ -832,8 +880,9 @@ fn precheck_with<'c>(
     }
     if let Some(body) = req.inline {
         // SEAM-05 INV-IO-19: B4, an inline body is the engine's own bytes (only `PutSession::finish` builds one), and
-        // the verdict matched exactly them: the same SHA-256 and the declared length; it has no record of its own
-        if body.sha256() != req.verdict.digest()
+        // the verdict matched exactly them: the same SHA-256 and the declared length; it has no record of its own.
+        // q143 = B rule 2: an inline body always has its digest, so a verdict without one never publishes it
+        if req.verdict.digest() != Some(body.sha256())
             || u64::try_from(body.bytes().len()).ok() != Some(req.put.len)
             || body.bytes().is_empty()
             || body.bytes().len() > nv_stx_metadata::value::INLINE_PAYLOAD_MAX
@@ -961,8 +1010,9 @@ fn build_over(
         placement_generation: req.placement_generation,
         // SEAM-05 INV-IO-19: R19 field 21 is the engine's own SHA-256, from the only PermitVerdict constructor
         // (PutReady::verdict, which copies PutReady::sha256 after the permit matched); never the permit's or a
-        // client's checksum, which PublishRequest cannot carry
-        payload_sha256: req.verdict.digest().to_vec(),
+        // client's checksum, which PublishRequest cannot carry. q143 = B: a verdict with no digest leaves it empty (no
+        // whole-object digest, as a multipart Complete writes), never 32 zero bytes
+        payload_sha256: req.verdict.digest().map_or_else(Vec::new, |d| d.to_vec()),
         metadata: &req.put.metadata,
         version: disposition.version,
         prior_null: current
@@ -1255,14 +1305,29 @@ fn leaf_page(
                     key: req.put.key.clone(),
                     record: r.record_id,
                 },
-                directory_entry(
-                    r,
-                    req.copies.map_or(&[][..], |c| c.of(&r.record_id)),
-                    req.placement_generation,
-                )?,
+                {
+                    let mut entry = directory_entry(
+                        r,
+                        req.copies.map_or(&[][..], |c| c.of(&r.record_id)),
+                        req.placement_generation,
+                    )?;
+                    // S4.3 PR-B (SEAM-03 §3.6.3 L809): the creation envelope's key, for a sealed record only
+                    if let Some((_, k)) = req.key_refs.iter().find(|(id, _)| *id == r.record_id) {
+                        entry.key_ref = k.to_vec();
+                    }
+                    entry
+                },
             ))
         })
         .collect::<Result<Vec<_>, NvStxError>>()?;
+    // S4.3 PR-B: every key ref names a record of this publication, never a stray one
+    if req
+        .key_refs
+        .iter()
+        .any(|(id, _)| !req.receipts.iter().any(|r| r.record_id == *id))
+    {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
     let owners = receipts.iter().map(|r| owner_row(req, r)).collect();
     Ok(StagedManifest {
         root: manifest_root,
@@ -1787,7 +1852,7 @@ pub(crate) fn version_rows(
 /// Guard G3 on the head read for update (SEAM-05 §3.14; MVP §9 L601). `IfNoneMatchAny` holds when there is no head or
 /// no current version; `IfMatch` holds only for a current object whose stored ETag equals the bytes exactly (an
 /// absent head or a delete marker never matches; how S3 renders that is SEAM-07's).
-fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
+pub(crate) fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
     match cond {
         PutCondition::None => true,
         // S4.6 slice 3a (2a's M1): a key whose current version is a delete marker has no object, as S3 answers it, so

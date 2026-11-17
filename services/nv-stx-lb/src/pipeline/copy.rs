@@ -156,11 +156,11 @@ impl<C: MonotonicClock> Pipeline<C> {
         // under the same fail-closed rules; a Windows deny refuses the whole copy before anything is read or written.
         // (S4.7 folder ACL slice B) The CopyObject destination (PutObject) is decided as a PutObject is: FILE_ADD_FILE on
         // its parent for a new key, FILE_WRITE_DATA on the object for an overwrite, and its write pinned to the
-        // selection decided on. An UploadPartCopy's part write (UploadPart) has no Windows layer (multipart: the
-        // follow-up slice)
+        // selection decided on. An UploadPartCopy's part write (UploadPart) is decided as a PutObject of its key (the
+        // multipart ruling of the SEAM-14 owner; #2666 review L3), unpinned: a part publishes nothing
         let access = match op {
             S3OperationId::GetObject => Some(authz::WindowsAccess::Read),
-            S3OperationId::PutObject => Some(authz::WindowsAccess::Put),
+            S3OperationId::PutObject | S3OperationId::UploadPart => Some(authz::WindowsAccess::Put),
             _ => None,
         };
         // S4.7 task 3: the source read reads the source key's current version (`copy_read`), so its owner is that one's;

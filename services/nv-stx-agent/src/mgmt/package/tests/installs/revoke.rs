@@ -2052,3 +2052,55 @@ fn a_supervised_revoke_sends_no_route_stop() {
     provider.finish();
     drop(helper);
 }
+
+/// SEAM-20 INV-ERR-13, nv-stx's ruling (c), on the revoke: the revoke batch (the `revoked` record, its operation and
+/// `ext.installation.revoked`) lands whole and its `fdatasync` fails. DENY: no 202 and no definite failure; the answer
+/// is the outcome-unknown problem with the key's fingerprint as its reconcile reference. ALLOW, the reconcile (SEAM-18
+/// R31): after a restart the same key replays the 202 of the batch that did land (floor 6) and journals nothing: one
+/// `revoked` record and one `ext.installation.revoked` event.
+#[test]
+fn a_revoke_whose_fdatasync_fails_is_outcome_unknown_and_its_key_reconciles_it() {
+    let d = tmp("install-revoke-sync");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let id = install(&h, &admin, KEY, &a, "cp-023", "0");
+    // harness: the install worker's provider-socket Start is answered before the restart (see the first test)
+    helper.verbs_after(3);
+    drop(helper);
+    let (s, _, r) = with_sync_failing(|| revoke(&h, Some(&admin), Some(RV_KEY), &id));
+    assert_outcome_unknown(s, &r, RV_KEY);
+    drop(h);
+
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let admin = login(&h);
+    let revoked = |h: &Arc<ClaimHost>| {
+        installs(h)
+            .iter()
+            .filter(|r| r.state == InstallationState::Revoked)
+            .count()
+    };
+    assert_eq!(revoked(&h), 1, "the unacknowledged batch is on disk");
+    let journalled = journal_frames(&h).len();
+    let (s, head, r) = revoke(&h, Some(&admin), Some(RV_KEY), &id);
+    assert_eq!(s, 202, "{r}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("idempotent-replayed: true"),
+        "{head}"
+    );
+    let answer: InstallationRevoked = serde_json::from_str(&r).unwrap();
+    assert_eq!(
+        (answer.installation_id.to_text(), answer.state.as_str()),
+        (id, "revoked")
+    );
+    assert_eq!(json(&r)["revocation_floor"], "6", "{r}");
+    assert_eq!(
+        journal_frames(&h).len(),
+        journalled,
+        "the replay journals nothing"
+    );
+    assert_eq!(revoked(&h), 1);
+    assert_eq!(revoked_audits(&h).len(), 1);
+}

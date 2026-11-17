@@ -475,6 +475,40 @@ pub(super) async fn owned_entry_keyed<T: GuardedTxn>(
     Ok(row.map(|r| (entry, r)))
 }
 
+/// S1.19 B5-11 (SEAM-04 §3.19 step 3, XO ruling option (a) of 16 November 2026): `true` when the RecordDirectory entry
+/// of `record` (the torn record's unverified ID) has a placement in `segment` of `allocation` at or past `cut`, the
+/// offset the start scan found torn. Such a tail is corruption, never an incomplete write: the caller alarms and keeps
+/// the bytes. Any row counts, live or retired (fail safe: a kept tail costs space, a cut one loses an answered record).
+///
+/// # Errors
+/// The metadata read's.
+pub async fn torn_tail_referenced<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    record: RecordId,
+    allocation: [u8; 16],
+    segment: [u8; 16],
+    cut: u64,
+) -> Result<bool, NvStxError> {
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let found = owned_entry_keyed(&mut txn, record, false).await;
+    let _ = txn.rollback().await;
+    Ok(found?.is_some_and(|(_, row)| {
+        row.record
+            .placements
+            .iter()
+            .any(|p| match decode_locator(&p.locator) {
+                Ok(l) => {
+                    l.allocation_id == allocation && l.segment_id == segment && l.offset >= cut
+                }
+                // a locator that does not decode cannot be ruled out: referenced
+                Err(_) => true,
+            })
+    }))
+}
+
 fn sha256(bytes: &[u8]) -> [u8; 32] {
     let d = aws_lc_rs::digest::digest(&SHA256, bytes);
     let mut out = [0u8; 32];
@@ -988,7 +1022,7 @@ async fn stripe_parity<T: GuardedTxn>(
     records: &[RecordId],
     owners: &[RecordId],
 ) -> Result<StripeRows, NvStxError> {
-    use nv_stx_format::stripe::decode_stripe_descriptor;
+    use nv_stx_format::stripe::decode_stripe_descriptor_authenticated;
     use nv_stx_metadata::authority::StripeDescriptorKey;
     use nv_stx_metadata::records::record_directory::StripeDescriptorBody;
     use nv_stx_types::id::EcGroupId;
@@ -1045,7 +1079,10 @@ async fn stripe_parity<T: GuardedTxn>(
             }
             continue;
         };
-        let Ok(d) = decode_stripe_descriptor(body.record.as_bytes()) else {
+        // S4.12b C2b-2: a sealed stripe's descriptor is v2 (tagged). Reclamation reads it as it reads a raw stripe's v1:
+        // from the metadata row this namespace's own publication wrote, freeing parity only when every data member is
+        // one of this group's records (below); the tag guards the read path, which hands out bytes
+        let Ok((d, _tag)) = decode_stripe_descriptor_authenticated(body.record.as_bytes()) else {
             parity_kept(raw, "the descriptor does not decode");
             continue;
         };

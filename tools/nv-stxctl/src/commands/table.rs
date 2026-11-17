@@ -24,6 +24,25 @@ const fn node(
     )
 }
 
+/// A cluster-authority command (S4.21): the node transport to `agent.mgmt.cluster`, with `--authority cluster`.
+const fn cluster(
+    id: &'static str,
+    words: &'static [&'static str],
+    ops: &'static [Op],
+    args: &'static [Arg],
+    summary: &'static str,
+) -> Command {
+    with(
+        id,
+        words,
+        Authority::Cluster,
+        Transport::Mgmt,
+        ops,
+        args,
+        summary,
+    )
+}
+
 /// A console command.
 const fn console(
     id: &'static str,
@@ -110,6 +129,7 @@ const fn with(
         args,
         summary,
         examples: &[],
+        exits: &[],
     }
 }
 
@@ -118,11 +138,17 @@ impl Command {
     const fn ex(self, examples: &'static [&'static [&'static str]]) -> Self {
         Self { examples, ..self }
     }
+    /// The same command with its own exits (S2.19 slice 3).
+    const fn exits(self, exits: &'static [(u8, &'static str)]) -> Self {
+        Self { exits, ..self }
+    }
 }
 
 use Socket::{Admin as AdminLocal, Mgmt as MgmtLocal, Recovery as RecoveryLocal};
 
 const KEY: Arg = Arg::opt("--idempotency-key", "idempotency_key");
+/// A cluster command's authority: the flag, or a cluster profile (which the flag may only confirm).
+const CLUSTER: Arg = Arg::req("--authority", "authority_cluster");
 const NODE_OPT: Arg = Arg::opt("--node", "node_id");
 const SOCKET: Arg = Arg::opt("--socket", "socket_path");
 const TOKEN: Arg = Arg::opt("--token-file", "secret_file");
@@ -133,6 +159,24 @@ const S3_SNI: Arg = Arg::req("--sni", "sni");
 const S3_CA: Arg = Arg::req("--ca", "path");
 const S3_CREDENTIALS: Arg = Arg::req("--credentials", "secret_file");
 const READINESS: Op = R("discovery.readiness.get");
+/// `login --username`'s three password sources, one example each (S2.19 slice 2: no default source).
+const LOGIN_EXAMPLES: &[&[&str]] = &[
+    &[
+        "login",
+        "--username",
+        "admin",
+        "--password-file",
+        "/var/tmp/nv-stxctl-example.secret",
+    ],
+    &[
+        "login",
+        "--username",
+        "admin",
+        "--password-ssm",
+        "/nottracked/example/password",
+    ],
+    &["login", "--username", "admin", "--password-prompt"],
+];
 const UPLOAD_OPS: &[Op] = &[
     R("system.plugin_packages.uploads.create"),
     R("system.plugin_packages.uploads.chunks.update"),
@@ -265,6 +309,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         "A node's services.",
     ),
     node(
+        "node.capabilities",
+        &["node", "capabilities"],
+        &[READINESS, R("system.nodes.capabilities.get")],
+        &[Arg::opt_pos("node_id")],
+        "A node's capabilities.",
+    ),
+    node(
         "node.ownership.list",
         &["node", "ownership", "list"],
         &[READINESS, R("system.nodes.resource_ownership.get")],
@@ -300,11 +351,32 @@ pub(crate) const COMMANDS: &[Command] = &[
         "A node's inventory report.",
     ),
     node(
+        "node.storage-discoveries.show",
+        &["node", "storage-discoveries", "show"],
+        &[READINESS, R("system.nodes.storage_discoveries.get")],
+        &[NODE_OPT],
+        "What storage's read-only discovery pass found on a node.",
+    ),
+    node(
+        "platform.baseline.show",
+        &["platform", "baseline", "show"],
+        &[READINESS, R("system.nodes.platform_baseline.get")],
+        &[NODE_OPT],
+        "The admitted preset's platform baseline on a node.",
+    ),
+    node(
         "system.health.show",
         &["system", "health", "show"],
         &[R("discovery.system_health.get")],
         &[],
         "The node-authority health inventory.",
+    ),
+    node(
+        "system.diagnostics.show",
+        &["system", "diagnostics", "show"],
+        &[R("system.diagnostics.get")],
+        &[],
+        "The node's diagnostics: services, roles, health, providers and the storage SCC in one list.",
     ),
     node(
         "system.support-bundle.create",
@@ -361,20 +433,46 @@ pub(crate) const COMMANDS: &[Command] = &[
     node(
         "system.observability.apply",
         &["system", "observability", "apply"],
-        &[R("system.observability.config.update")],
+        &[
+            R("system.observability.config.get"),
+            R("system.observability.config.validate"),
+            R("system.observability.config.update"),
+        ],
         &[
             Arg::req("--file", "path"),
+            Arg::switch("--dry-run"),
             Arg::opt("--if-match", "generation"),
             KEY,
         ],
-        "Stores the export-sink document (--if-match once a configuration is stored).",
-    ),
+        "Stores the export-sink document declaratively: reads it first; nothing is sent when it is unchanged \
+         (result.changed false); else a PUT with If-Match = the generation read (an explicit --if-match wins) and an \
+         Idempotency-Key (the caller's or generated, echoed). A sink endpoint is never served, so a document with any \
+         sink is always written: re-applying an unchanged one is a write (new generation), not a no-op, and \
+         result.unverifiable lists the endpoint paths, never their values. --dry-run: no write; the RFC 6902 \
+         diff and the node's validation \
+         (validated_by server, or none when the route gave no answer). --output json|table without --dry-run: the \
+         single PUT, as before.",
+    )
+    .exits(&[
+        (0, "written, or unchanged with nothing sent (result.changed); a dry run's diff"),
+        (2, "the node refused the document (validation_failed), or the file is unreadable or too large"),
+        (6, "the generation read (or --if-match) is stale (412): re-run apply, which reads again"),
+        (12, "the write's answer was lost: replay with the same key (error.replay)"),
+        (13, "no connection, or the read got no answer: nothing was written"),
+    ]),
     node(
         "system.observability.show",
         &["system", "observability", "show"],
         &[R("system.observability.config.get")],
         &[],
         "The stored export-sink configuration and its provider's state.",
+    ),
+    node(
+        "system.observability.get",
+        &["system", "observability", "get"],
+        &[R("system.observability.config.get")],
+        &[],
+        "The declarative read: the stored export-sink configuration with its generation (the If-Match apply sends).",
     ),
     node(
         "system.observability.alerts",
@@ -409,6 +507,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         "Applies the node's desired configuration document (--if-match 0 before the first apply).",
     ),
     node(
+        "config.validate",
+        &["config", "validate"],
+        &[R("system.config.validate")],
+        &[Arg::req("--file", "path")],
+        "Validates a candidate desired configuration document (no side effects).",
+    ),
+    node(
         "accounts.list",
         &["accounts", "list"],
         &[R("system.accounts.list")],
@@ -422,11 +527,35 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[
             Arg::req("--login", "login"),
             Arg::req("--roles", "node_roles"),
-            Arg::req("--password-file", "secret_file"),
+            Arg::opt("--password-file", "secret_file").cond(),
+            Arg::opt("--password-ssm", "ssm_parameter").cond(),
             KEY,
         ],
-        "Creates a local account; the password only from a 0600 file.",
-    ),
+        "Creates a local account; the password only from a 0600 file or the operator host's SSM helper (one of the \
+         two is required).",
+    )
+    .ex(&[
+        &[
+            "accounts",
+            "create",
+            "--login",
+            "operator",
+            "--roles",
+            "node.read-only",
+            "--password-file",
+            "/var/tmp/nv-stxctl-example.secret",
+        ],
+        &[
+            "accounts",
+            "create",
+            "--login",
+            "operator",
+            "--roles",
+            "node.read-only",
+            "--password-ssm",
+            "/nottracked/example/password",
+        ],
+    ]),
     node(
         "accounts.disable",
         &["accounts", "disable"],
@@ -441,11 +570,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[],
         "The caller's own principal, roles and session.",
     ),
-    node(
+    // S4.2 (XO ruling A, 17 November 2026): the CP-019 broker verbs, cluster authority only
+    cluster(
         "search",
         &["search"],
         &[R("search.query")],
         &[
+            CLUSTER,
             Arg::req("--tenant", "tenant_id"),
             Arg::req("--namespace", "namespace_id"),
             Arg::req("--bucket", "bucket_name"),
@@ -460,22 +591,24 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "A typed metadata search of one bucket (--content-type or a size range, not both).",
     ),
-    node(
+    cluster(
         "index.list",
         &["index", "list"],
         &[R("namespaces.buckets.metadata_indexes.list")],
         &[
+            CLUSTER,
             Arg::req("--tenant", "tenant_id"),
             Arg::req("--namespace", "namespace_id"),
             Arg::req("--bucket-id", "bucket_id"),
         ],
         "A bucket's metadata indexes.",
     ),
-    node(
+    cluster(
         "bucket.versions",
         &["bucket", "versions"],
         &[R("namespaces.buckets.version_counts.get")],
         &[
+            CLUSTER,
             Arg::req("--tenant", "tenant_id"),
             Arg::req("--namespace", "namespace_id"),
             Arg::req("--bucket-id", "bucket_id"),
@@ -515,7 +648,17 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[R("operations.get")],
         &[Arg::pos("op_id"), Arg::attached("--wait", "wait_seconds")],
         "One operation; --wait polls until it is terminal (a limit reached first exits 17).",
-    ),
+    )
+    .exits(&[
+        (0, "read; with --wait, succeeded"),
+        (2, "--wait above 3600 s or below 1 s"),
+        (13, "--wait: cancelled"),
+        (
+            17,
+            "--wait: still not terminal at the limit (awaiting_reconciliation included); result is the last view \
+             and error.state its state",
+        ),
+    ]),
     node(
         "plugins.upload",
         &["plugins", "upload"],
@@ -624,10 +767,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[R("auth.sessions.create")],
         &[
             Arg::req("--username", "login"),
-            Arg::opt("--password-file", "secret_file"),
+            Arg::opt("--password-file", "secret_file").cond(),
+            Arg::opt("--password-ssm", "ssm_parameter").cond(),
+            Arg::switch("--password-prompt").cond(),
         ],
-        "A local-account session; the access token goes to the token file (0600).",
-    ),
+        "A local-account session; the access token goes to the token file (0600). The password comes from exactly \
+         one of a 0600 file, the operator host's SSM helper or, only when asked for, a terminal prompt.",
+    )
+    .ex(LOGIN_EXAMPLES),
     node(
         "login.keypair",
         &["login"],
@@ -637,6 +784,68 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::req("--key-file", "secret_file"),
         ],
         "A ref-keypair session: the challenge signed with the Ed25519 key in the 0600 file.",
+    ),
+    cluster(
+        "login.cluster",
+        &["login"],
+        &[R("auth.sessions.create")],
+        &[
+            CLUSTER,
+            Arg::req("--username", "login"),
+            Arg::opt("--password-file", "secret_file").cond(),
+            Arg::opt("--password-ssm", "ssm_parameter").cond(),
+            Arg::switch("--password-prompt").cond(),
+        ],
+        "A cluster-realm session on agent.mgmt.cluster; the access token goes to the token file (0600). The \
+         password comes from exactly one source, as for the node login (S2.19 slice 2: no default source).",
+    )
+    .ex(&[
+        &[
+            "login",
+            "--authority",
+            "cluster",
+            "--username",
+            "admin",
+            "--password-file",
+            "/var/tmp/nv-stxctl-example.secret",
+        ],
+        &[
+            "login",
+            "--authority",
+            "cluster",
+            "--username",
+            "admin",
+            "--password-ssm",
+            "/nottracked/example/password",
+        ],
+        &[
+            "login",
+            "--authority",
+            "cluster",
+            "--username",
+            "admin",
+            "--password-prompt",
+        ],
+    ]),
+    // S4.21: the namespace's reliable rack view, cluster authority only (SEAM-18 L1705)
+    cluster(
+        "racks.snapshot",
+        &["racks", "snapshot"],
+        &[R("namespaces.observability.racks.read")],
+        &[CLUSTER, Arg::req("--namespace", "namespace_id")],
+        "A namespace's reliable rack view: baseline age and the fast channel apart, each edge's own rate.",
+    ),
+    cluster(
+        "racks.watch",
+        &["racks", "watch"],
+        &[R("namespaces.observability.racks.stream")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::opt("--count", "event_count"),
+            Arg::opt("--duration", "stream_seconds"),
+        ],
+        "A namespace's 1 Hz rack stream, one line per event, until --count baseline events or --duration.",
     ),
     node(
         "logout",
@@ -666,18 +875,25 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[R("local.node.claim")],
         &[
             Arg::req("--admin", "login"),
-            Arg::opt("--password-fd", "secret_fd"),
+            Arg::opt("--password-fd", "secret_fd").cond(),
+            Arg::switch("--password-prompt").cond(),
             SOCKET,
         ],
-        "Claims an unclaimed node and creates its first administrator (root on the card).",
-    ),
+        "Claims an unclaimed node and creates its first administrator (root on the card); the password from \
+         --password-fd, or typed twice on the terminal only with --password-prompt.",
+    )
+    .ex(&[
+        &["node", "claim", "--admin", "admin", "--password-fd", "3"],
+        &["node", "claim", "--admin", "admin", "--password-prompt"],
+    ]),
     local(
         MgmtLocal,
         "node.claim-info",
         &["node", "claim-info"],
         &[L("/local/v1/node/claim-info")],
-        &[SOCKET],
-        "Renews and prints the node's claim secret (root on the card).",
+        &[Arg::opt("--secret-out", "new_file"), SOCKET],
+        "Renews the node's claim secret (root on the card); the secret goes only to --secret-out, a new 0600 file, \
+         which every output but table requires.",
     ),
     local(
         MgmtLocal,
@@ -1011,10 +1227,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[C("POST /v1/auth/sessions")],
         &[
             Arg::req("--username", "login"),
-            Arg::opt("--password-file", "secret_file"),
+            Arg::opt("--password-file", "secret_file").cond(),
+            Arg::opt("--password-ssm", "ssm_parameter").cond(),
+            Arg::switch("--password-prompt").cond(),
         ],
-        "A console administrator's session; the access token goes to the token file (0600).",
-    ),
+        "A console administrator's session; the access token goes to the token file (0600). The password comes from \
+         exactly one of a 0600 file, the operator host's SSM helper or, only when asked for, a terminal prompt.",
+    )
+    .ex(LOGIN_EXAMPLES),
     console(
         "logout.console",
         &["logout"],
@@ -1446,9 +1666,48 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::req("--operations", "dev_operations"),
             Arg::many("--endpoint-allow", "test_endpoint"),
             Arg::opt("--ttl", "seconds"),
+            Arg::opt("--ssh-recovery-card", "node_id").cond(),
+            Arg::opt("--ssh-recovery-host-key", "host_key").cond(),
+            Arg::opt("--ssh-recovery-account", "account").cond(),
+            Arg::opt("--ssh-recovery-actions", "os_actions").cond(),
         ],
-        "Creates a development session over the given cards.",
-    ),
+        "Creates a development session over the given cards (the --ssh-recovery-* options go together: host key, \
+         account and actions, and an optional card).",
+    )
+    .ex(&[
+        &[
+            "console",
+            "dev",
+            "sessions",
+            "create",
+            "--card",
+            "nd_00000000000000000000000001",
+            "--workspace",
+            "ws-lab-1",
+            "--operations",
+            "builds",
+        ],
+        &[
+            "console",
+            "dev",
+            "sessions",
+            "create",
+            "--card",
+            "nd_00000000000000000000000001",
+            "--workspace",
+            "ws-lab-1",
+            "--operations",
+            "builds",
+            "--ssh-recovery-card",
+            "nd_00000000000000000000000001",
+            "--ssh-recovery-host-key",
+            "SHA256:abcdefghijklmnopqrstuvwxyzABCDEFGHIJ+/01234",
+            "--ssh-recovery-account",
+            "ubuntu",
+            "--ssh-recovery-actions",
+            "inspect,restart",
+        ],
+    ]),
     console(
         "console.dev.sessions.list",
         &["console", "dev", "sessions", "list"],
@@ -1777,6 +2036,7 @@ pub(crate) const VALUES: &[Value] = &[
         "a /v1/ path with an optional query, at most 2048 bytes",
         "/v1/openapi.json",
     ),
+    v("authority_cluster", "cluster", "cluster"),
     v("authority_console", "console", "console"),
     v("authority_node", "node", "node"),
     v(
@@ -1836,6 +2096,7 @@ pub(crate) const VALUES: &[Value] = &[
         "an artifact digest, sha256: and 64 lowercase hex digits",
         "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
     ),
+    v("event_count", "baseline events, 1..=1000 (default 10)", "5"),
     v("facet", "a search facet field", "content_type"),
     v(
         "failpoint",
@@ -1969,7 +2230,16 @@ pub(crate) const VALUES: &[Value] = &[
         "system.upgrades.list",
     ),
     v("os_action", "inspect or restart", "restart"),
-    v("output", "table or json", "json"),
+    v(
+        "os_actions",
+        "a comma-separated list of inspect and restart",
+        "inspect,restart",
+    ),
+    v(
+        "output",
+        "agent (the default: one nv-stxctl.v1 envelope), table, json (the body as received) or raw",
+        "json",
+    ),
     v("output_json", "json", "json"),
     v("package", "a package name", "hello-plugin"),
     v(
@@ -2033,6 +2303,12 @@ pub(crate) const VALUES: &[Value] = &[
         "ds_00000000000000000000000001",
     ),
     v("sid", "a Windows SID, S-1-…", "S-1-5-21-1-2-3-1013"),
+    s(
+        "ssm_parameter",
+        "an AWS SSM parameter name (1-2048 of [A-Za-z0-9_.-/], not starting with -; not a secret): the operator \
+         host's SSM helper (the profile's ssm_helper) reads the secret over a pipe; refused on the card",
+        "/nottracked/example/password",
+    ),
     v(
         "sni",
         "the endpoint's DNS name, sent as SNI and verified",
@@ -2109,12 +2385,15 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("me.get", "MeView"),
     ("discovery.health.get", "HealthView"),
     ("system.footprint.get", "FootprintReport"),
+    ("system.diagnostics.get", "NodeDiagnostics"),
     ("system.config.get", "NodeConfigView"),
     ("system.config.export", "NodeConfigExport"),
     ("system.config.apply", "NodeConfigApplied"),
+    ("system.config.validate", "NodeConfigValidation"),
     ("system.nodes.get", "NodeView"),
     ("system.nodes.roles.list", "NodeRoles"),
     ("system.nodes.services.list", "NodeServices"),
+    ("system.nodes.capabilities.get", "NodeCapabilities"),
     (
         "system.nodes.resource_ownership.get",
         "NodeResourceOwnership",
@@ -2123,6 +2402,11 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.nodes.resource_policy.get", "NodeResourcePolicy"),
     ("system.nodes.reservations.get", "NodeReservations"),
     ("system.nodes.inventory.get", "NodeInventory"),
+    (
+        "system.nodes.storage_discoveries.get",
+        "NodeStorageDiscoveries",
+    ),
+    ("system.nodes.platform_baseline.get", "NodePlatformBaseline"),
     ("system.audit.list", "AuditEventList"),
     ("system.logs.list", "LogRecordList"),
     ("system.support_bundles.create", "SupportBundle"),
@@ -2203,6 +2487,11 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("tenants.limits.get", "LimitsView"),
     ("tenants.limits.update", "LimitsWritten"),
     ("tenants.usage.get", "UsageView"),
+    ("system.ingress_groups.get", "IngressGroupView"),
+    (
+        "system.ingress_groups.frontend_config",
+        "FrontendConfigView",
+    ),
 ];
 
 /// A value form.

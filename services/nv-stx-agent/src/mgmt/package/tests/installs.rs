@@ -275,6 +275,100 @@ fn install_audits(h: &Arc<ClaimHost>) -> Vec<(u32, String)> {
         .collect()
 }
 
+/// The reconcile `id` an unknown outcome of a request under `key` must carry, derived here from SEAM-20 §3.22's
+/// formula (the first 8 bytes of SHA-256 over `"nv-stx/idem-key/v1"`, 0x00 and the key; lowercase hex), not through
+/// the agent's helper, so a wrong domain, separator, truncation or key in the route reads as a mismatch.
+fn key_fp_hex(key: &str) -> String {
+    let mut input = b"nv-stx/idem-key/v1\0".to_vec();
+    input.extend_from_slice(key.as_bytes());
+    sha256(&input)[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Runs `f` with every journal append's `fdatasync` failing (the batch lands whole, unacknowledged), then clears the
+/// fault, even when `f` panics.
+fn with_sync_failing<T>(f: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            failpoint::inject(None);
+        }
+    }
+    let _clear = Clear;
+    failpoint::inject(Some(failpoint::Fault::AppendSyncFails));
+    f()
+}
+
+/// SEAM-20 INV-ERR-13, nv-stx's ruling (c): the answer `(status, body)` of a mutation whose batch's `fdatasync` failed
+/// is a rendered problem `ERR_OUTCOME_UNKNOWN` (kind `outcome_unknown`, effect `unknown`, retry `reconcile`) whose
+/// `reconcile` is `{kind: idempotency, id: <key's fingerprint>}`; the key itself is not in it; and the document passes
+/// `Problem::check`, the rule that refused the reference-less one (no bytes, a closed connection).
+fn assert_outcome_unknown(status: u16, body: &str, key: &str) {
+    let v = json(body);
+    assert_eq!(v["detail_code"], "ERR_OUTCOME_UNKNOWN", "{status} {body}");
+    assert_eq!(v["code"], "outcome_unknown", "{body}");
+    assert_eq!(v["effect"], "unknown", "{body}");
+    assert_eq!(v["retry"]["class"], "reconcile", "{body}");
+    assert_eq!(v["reconcile"]["kind"], "idempotency", "{body}");
+    assert_eq!(v["reconcile"]["id"], key_fp_hex(key).as_str(), "{body}");
+    assert!(
+        !body.contains(key),
+        "the key itself is never rendered: {body}"
+    );
+    assert_eq!(v["status"], status, "{body}");
+    assert_eq!(status, 500, "{body}");
+    let p: nv_stx_errors::map::problem::Problem = serde_json::from_str(body).unwrap();
+    assert_eq!(p.check(), Ok(()), "{body}");
+}
+
+/// SEAM-20 INV-ERR-13, nv-stx's ruling (c), on the create: the activating batch (record, operation, audit) lands whole
+/// and its `fdatasync` fails. DENY: no 202 and no definite failure; the answer is the outcome-unknown problem with the
+/// key's fingerprint as its reconcile reference (it used to render nothing). ALLOW, the reconcile (SEAM-18 R31): after a
+/// restart the same key replays the 202 of the batch that did land, with its installation ID, and journals nothing: one
+/// `activating` record and one `ext.installation.activating` event.
+#[test]
+fn a_create_whose_fdatasync_fails_is_outcome_unknown_and_its_key_reconciles_it() {
+    let d = tmp("install-sync-unknown");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let b = body(&provider(), "cp-023", "0");
+    let (s, _, r) = with_sync_failing(|| create(&h, &admin, KEY, &b));
+    assert_outcome_unknown(s, &r, KEY);
+    drop(h);
+
+    // the restart: no helper answers, so the restart reconciliation decides nothing
+    let h = install_host(&d.0, Duration::from_millis(200));
+    let admin = login(&h);
+    let landed = installs(&h);
+    assert_eq!(landed.len(), 1, "the unacknowledged batch is on disk");
+    assert_eq!(landed[0].state, InstallationState::Activating);
+    let journalled = journal_frames(&h).len();
+    let (s, head, r) = create(&h, &admin, KEY, &b);
+    assert_eq!(s, 202, "{r}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("idempotent-replayed: true"),
+        "{head}"
+    );
+    assert_eq!(
+        json(&r)["installation_id"],
+        landed[0].installation_id.to_text().as_str()
+    );
+    assert_eq!(
+        journal_frames(&h).len(),
+        journalled,
+        "the replay journals nothing"
+    );
+    assert_eq!(installs(&h).len(), 1);
+    assert_eq!(
+        install_audits(&h),
+        [(kinds::EXT_INSTALLATION_ACTIVATING, String::new())]
+    );
+}
+
 /// The install records' `action` is the compiled registry row's `audit_code` (SEAM-17 §3.2), never a second copy:
 /// the row moved from 25, which the console's `administrators.role_change` holds, to 73.
 #[test]
@@ -1283,4 +1377,5 @@ mod removal;
 mod restart_reconcile;
 mod revoke;
 mod service_upgrades;
+mod storage_admission;
 mod updates;
