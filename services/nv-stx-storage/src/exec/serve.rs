@@ -1347,8 +1347,8 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
-    /// S6.23 M6a: `membership.release_after_ms`, T of the release observer (checked at load).
-    #[cfg(feature = "bed-config-source")]
+    /// S6.23 M6a: `membership.release_after_ms`, T of the release observer (checked at load; S6.23 L1: the bed's start
+    /// and the product's).
     pub(crate) fn with_release_after(mut self, ms: u64) -> Self {
         self.release_after_ms = ms;
         self

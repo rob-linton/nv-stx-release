@@ -980,6 +980,8 @@ pub(crate) async fn product_prestart(
                 .with_idle_trim(cfg.idle_trim_after_s)
                 // S4.4 slice 2: the scrub at `[scrub] bytes_per_s` (absent or 0: off)
                 .with_scrub(cfg.scrub_bytes_per_s)
+                // S6.23 L1: T of the release observer (`membership.release_after_ms`, default 10 min), as on the bed
+                .with_release_after(cfg.membership_release_after_ms)
                 // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI
                 // only when the key is set; set with no provider, or one the loader refuses, the start is refused
                 .with_ec(
