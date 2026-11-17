@@ -196,6 +196,8 @@ fn the_racks_verbs_are_served_only_at_cluster_authority() {
             "--password-file",
             "/var/tmp/nv-stxctl-example.secret",
         ],
+        // S4.21 cluster logout: `auth.sessions.delete_current` is served at node and cluster authority
+        &["logout"],
         &["api", "call", "namespaces.observability.racks.read", NS],
     ] {
         assert!(
@@ -213,7 +215,6 @@ fn the_racks_verbs_are_served_only_at_cluster_authority() {
     }
     for w in [
         &["health", "show"][..],
-        &["logout"],
         &["login", "--subject", "s", "--key-file", "/k"],
     ] {
         let e = cluster(w).err().unwrap();
@@ -539,6 +540,32 @@ fn run_racks(words: &[&str], output: &str, response: Vec<u8>) -> (u8, String, St
         String::from_utf8(err).unwrap(),
         head,
     )
+}
+
+/// S4.21 cluster logout, end to end over the pinned TLS fixture at cluster authority. ALLOW: `logout` sends one `DELETE
+/// /v1/auth/sessions/current` with the token file's bearer in the Authorization header only (never in the request
+/// line), and the `204` exits 0. DENY, paired: a `503` problem (the session may still be live) exits non-zero and says
+/// the session was not ended. The other `auth.*` rows stay refused at cluster authority
+/// (`api_call_is_served_only_at_the_authority_of_its_row`).
+#[test]
+fn logout_at_cluster_authority_runs_over_tls() {
+    const UNAVAILABLE: &str = "{\"type\":\"urn:nv-stx:problem:unavailable\",\"title\":\"Service Unavailable\",\
+\"status\":503,\"code\":\"unavailable\",\"detail_code\":\"AUZ_DEPENDENCY_UNAVAILABLE\",\"detail\":\"Unavailable.\",\
+\"request_id\":\"rq_00000000000000000000000001\"}";
+    let (code, _, err, head) = run_racks(
+        &["logout"],
+        "table",
+        b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_vec(),
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("logged out; session ended"), "{err}");
+    let line = head.lines().next().unwrap();
+    assert_eq!(line, "DELETE /v1/auth/sessions/current HTTP/1.1");
+    assert!(!line.contains(TOKEN), "a credential in the URL: {line}");
+    assert!(head.contains(&format!("Authorization: Bearer {TOKEN}\r\n")));
+    let (code, _, err, _) = run_racks(&["logout"], "table", json_response(503, UNAVAILABLE));
+    assert_ne!(code, 0, "{err}");
+    assert!(err.contains("did not end the session"), "{err}");
 }
 
 /// ALLOW: over the pinned connection the snapshot is one GET of the namespace's path with the token in the

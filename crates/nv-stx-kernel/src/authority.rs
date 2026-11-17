@@ -48,9 +48,9 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 /// metadata crate names them and cannot depend on the kernel), minted only here with [`SEAL`].
 pub use nv_stx_types::context::{
     BackupPolicyGrant, ClusterAccountLookupGrant, ClusterSessionIssueGrant,
-    ClusterSessionReadGrant, IngressGroupReadGrant, LimitsAdminGrant, NamespaceAdminOp,
-    NamespaceAuthzReadGrant, NamespaceProfileGrant, OutboxScanGrant, OutboxScanPass,
-    RoleBindingReadGrant,
+    ClusterSessionReadGrant, ClusterSessionRevokeGrant, IngressGroupReadGrant, LimitsAdminGrant,
+    NamespaceAdminOp, NamespaceAuthzReadGrant, NamespaceProfileGrant, OutboxScanGrant,
+    OutboxScanPass, RoleBindingReadGrant,
 };
 
 /// The kernel's mint token (SEAM-02 0.27 §3.13). Crate-private: no public kernel item returns or holds one.
@@ -1645,6 +1645,30 @@ pub fn mint_cluster_session_issue_grant(
 ) -> Result<ClusterSessionIssueGrant, DomainError> {
     let deadline = cluster_grant_deadline(live, local, deadline)?;
     Ok(ClusterSessionIssueGrant::mint(
+        &SEAL,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// S4.21 cluster logout (the SEAM-03 co-owner nv-stx5's conditions of 16 November 2026; kernel feature
+/// `cluster-session-mint`, granted to nv-stx-storage alone): the [`ClusterSessionRevokeGrant`] one
+/// `internal.auz.session_revoke` dispatch revokes one cluster session under (`MetadataScope::for_cluster_session_revoke`).
+/// Storage's supervisor endpoint mints it only for a dispatch from the agent role (host origin), once per dispatch, and
+/// never caches or reuses it. It names no principal, tenant, namespace or session; its actor is this storage instance.
+///
+/// # Errors
+/// As [`mint_cluster_session_read_grant`].
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now; nothing else
+#[cfg(feature = "cluster-session-mint")]
+pub fn mint_cluster_session_revoke_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    deadline: Deadline,
+) -> Result<ClusterSessionRevokeGrant, DomainError> {
+    let deadline = cluster_grant_deadline(live, local, deadline)?;
+    Ok(ClusterSessionRevokeGrant::mint(
         &SEAL,
         local.issuer,
         deadline,
@@ -3628,6 +3652,11 @@ mod tests {
                     mint_cluster_session_issue_grant(live, &who, d).unwrap_err(),
                     want
                 );
+                // S4.21 cluster logout: the revoke grant under the same checks
+                assert_eq!(
+                    mint_cluster_session_revoke_grant(live, &who, d).unwrap_err(),
+                    want
+                );
             }
             let far = Deadline::after(Instant::now(), Duration::from_secs(60));
             let g = mint_cluster_account_lookup_grant(&l, &local(), far).unwrap();
@@ -3645,6 +3674,13 @@ mod tests {
             let g = mint_cluster_account_lookup_grant(&l, &local(), near).unwrap();
             assert_eq!((g.deadline(), g.minted_by()), (near, local().issuer));
             let g = mint_cluster_session_issue_grant(&l, &local(), near).unwrap();
+            assert_eq!((g.deadline(), g.minted_by()), (near, local().issuer));
+            let g = mint_cluster_session_revoke_grant(&l, &local(), far).unwrap();
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + CLUSTER_SESSION_GRANT_MAX)
+            );
+            let g = mint_cluster_session_revoke_grant(&l, &local(), near).unwrap();
             assert_eq!((g.deadline(), g.minted_by()), (near, local().issuer));
         }
 

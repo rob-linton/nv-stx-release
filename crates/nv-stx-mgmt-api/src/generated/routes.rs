@@ -68,7 +68,7 @@ pub static ROUTES: &[crate::route::RouteSpec] = &[
         operation: crate::route::OperationName("auth.sessions.delete_current"),
         method: crate::route::Method::Delete,
         path_template: "/v1/auth/sessions/current",
-        authorities: crate::route::AuthoritySet { node: true, cluster: false },
+        authorities: crate::route::AuthoritySet { node: true, cluster: true },
         class: crate::route::RouteClass::Builtin,
         action: crate::route::ActionSelector::Fixed(crate::route::ActionName("mgmt:auth.sessions.delete_current")),
         roles: &[],

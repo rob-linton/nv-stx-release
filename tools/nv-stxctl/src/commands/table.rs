@@ -868,6 +868,14 @@ pub(crate) const COMMANDS: &[Command] = &[
             "--password-prompt",
         ],
     ]),
+    // S4.21: the cluster session's logout (SEAM-17 L1113: node and cluster authority)
+    cluster(
+        "logout.cluster",
+        &["logout"],
+        &[R("auth.sessions.delete_current")],
+        &[CLUSTER],
+        "Ends the cluster session on agent.mgmt.cluster; the token file is removed whatever the answer.",
+    ),
     // S4.21: the namespace's reliable rack view, cluster authority only (SEAM-18 L1705)
     cluster(
         "racks.snapshot",
