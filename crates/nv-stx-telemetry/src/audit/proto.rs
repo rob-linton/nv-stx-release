@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458778, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -669,6 +669,9 @@ pub mod audit_details {
         /// 0x00070016 `mgt.dev.fault` (SEAM-17; S2.13 PR-3).
         #[prost(message, tag = "458774")]
         MgtDevFault(super::MgtDevFault),
+        /// 0x0007001A `mgt.bucket.ownership_transferred` (SEAM-14; S4.19 T3).
+        #[prost(message, tag = "458778")]
+        MgtBucketOwnershipTransferred(super::MgtBucketOwnershipTransferred),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -1077,6 +1080,25 @@ pub struct MgtDevFault {
     /// A disarm-all's count of arms storage removed (>= 1); 0 otherwise.
     #[prost(uint32, tag = "12")]
     pub removed: u32,
+}
+
+/// `MgtBucketOwnershipTransferred` (S4.19 T3; nv-stx3 as SEAM-18 owner, 18 November 2026): a bucket's owner moved
+/// within one namespace, committed by CP-019 in the transfer's own transaction (T1). IDs only: never a bucket name, a
+/// key or a policy; the actor is the event's actor.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtBucketOwnershipTransferred {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The bucket (16 bytes).
+    #[prost(bytes = "vec", tag = "2")]
+    pub bucket_id: Vec<u8>,
+    /// The owner before the transfer (16 bytes).
+    #[prost(bytes = "vec", tag = "3")]
+    pub from_principal_id: Vec<u8>,
+    /// The owner after it (16 bytes).
+    #[prost(bytes = "vec", tag = "4")]
+    pub to_principal_id: Vec<u8>,
 }
 
 /// `MgtTrustReprovisioned` (S1.6 S6-R27, C4): never key bytes.

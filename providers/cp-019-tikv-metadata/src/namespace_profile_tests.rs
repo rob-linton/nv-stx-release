@@ -1176,6 +1176,10 @@ fn s47_namespace_key_admin_updates_the_profile_and_nothing_else_does() {
 #[path = "role_binding_admin_tests.rs"]
 mod role_binding_admin;
 
+// S4.19 T3: the bucket ownership transfer (purpose 35), on these fixtures
+#[path = "bucket_ownership_tests.rs"]
+mod bucket_ownership;
+
 // S4.21: the evaluate's namespace authorization read (purpose 28), on these fixtures
 #[path = "namespace_authz_tests.rs"]
 mod namespace_authz;

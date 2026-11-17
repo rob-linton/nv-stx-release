@@ -109,6 +109,27 @@ const ROLE_BINDING_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x71, Put),
 ];
 
+/// BucketOwnershipAdmin (S4.19 T3, nv-stx5's conditions C1-C6 of 18 November 2026, purpose 35): BucketNameCatalog
+/// 0x02 and BucketRecord 0x03 get and put (pinned to its one bucket, narrowed by `ScopeGate::put` to an owner
+/// compare-and-set), PolicyStripe 0x05 get and put (its bucket's stripes; its target's mirror read only),
+/// Idempotency 0x0B get and put, NamespaceRoleBinding 0x43 get and range read, OutboxEvent 0x70 put and
+/// OutboxPartitionHead 0x71 get and put. No delete, no other family. Its administrative reads are the profile scope's.
+const BUCKET_OWNERSHIP_ALLOWS: &[(u8, FamilyOp)] = &[
+    (0x02, Get),
+    (0x02, Put),
+    (0x03, Get),
+    (0x03, Put),
+    (0x05, Get),
+    (0x05, Put),
+    (0x0B, Get),
+    (0x0B, Put),
+    (0x43, Get),
+    (0x43, Scan),
+    (0x70, Put),
+    (0x71, Get),
+    (0x71, Put),
+];
+
 const DOMAINS: [DomainClass; 5] = [
     DomainClass::Infrastructure,
     DomainClass::Administrative,
@@ -164,6 +185,18 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
     if purpose == ScopePurpose::IngressGroups {
         return MetadataScope::for_test_ingress_groups(deadline());
     }
+    // (S4.19 T3) a transfer's scope always names its bucket and target, as its product constructor does
+    if purpose == ScopePurpose::BucketOwnershipAdmin {
+        return MetadataScope::for_test_bucket_ownership_admin(
+            tenant(),
+            ns(n),
+            nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap(),
+            deadline(),
+            nv_stx_types::id::PrincipalId::from_bytes([0x5A; 16]).unwrap(),
+            nv_stx_types::id::PrincipalId::from_bytes([0x5B; 16]).unwrap(),
+            BucketId::from_bytes([0x3B; 16]).unwrap(),
+        );
+    }
     // (S4.12b part (b)) the scrub's scope always carries a scrub operation, as `for_maintenance` builds it
     if purpose == ScopePurpose::ParityScrub {
         return MetadataScope::for_test_operation(
@@ -213,6 +246,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
             for op in OPS {
                 // listed by purpose name, one per entry
                 for (purpose, allows) in [
+                    (ScopePurpose::BucketOwnershipAdmin, BUCKET_OWNERSHIP_ALLOWS),
                     (ScopePurpose::FeedDelivery, FEED_DELIVERY_ALLOWS),
                     (ScopePurpose::LbAdapter, LB_METER_ALLOWS),
                     (ScopePurpose::MeteringReconcile, METERING_RECONCILE_ALLOWS),
@@ -225,7 +259,9 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                 ] {
                     let admin_reads = matches!(
                         purpose,
-                        ScopePurpose::NamespaceProfileAdmin | ScopePurpose::RoleBindingAdmin
+                        ScopePurpose::BucketOwnershipAdmin
+                            | ScopePurpose::NamespaceProfileAdmin
+                            | ScopePurpose::RoleBindingAdmin
                     ) && domain == DomainClass::Administrative
                         && NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.contains(&(family, op));
                     let want = (domain == DomainClass::Namespace && allows.contains(&(family, op)))
@@ -249,7 +285,8 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
     // the two lists, exactly once each: nothing outside them was admitted
     assert_eq!(
         allowed,
-        2 * NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
+        3 * NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
+            + BUCKET_OWNERSHIP_ALLOWS.len()
             + FEED_DELIVERY_ALLOWS.len()
             + LB_METER_ALLOWS.len()
             + METERING_RECONCILE_ALLOWS.len()
@@ -1281,6 +1318,7 @@ every_purpose! {
     BackupPolicyAdmin,
     BackupRead,
     BucketAdmin,
+    BucketOwnershipAdmin,
     Catalog,
     ClusterAccountLookup,
     ClusterBootstrap,
@@ -1781,6 +1819,10 @@ mod namespace_authz;
 // (S4.7 slice 5) the RoleBindingAdmin scope (purpose 26)
 #[path = "tests_role_binding.rs"]
 mod role_binding;
+
+// (S4.19 T3) the BucketOwnershipAdmin scope (purpose 35)
+#[path = "tests_bucket_ownership.rs"]
+mod bucket_ownership;
 
 // (S5.8 slice 1) the IngressGroups (32) and RoleBindingRead (25) scopes
 #[path = "tests_s58_reads.rs"]

@@ -201,6 +201,12 @@ pub fn route(
             &request, forward,
         )));
     }
+    // S4.19 T3: the owner-only bucket ownership transfer
+    if crate::bucket_ownership::serves(&request.operation) {
+        return Ok(prost::Message::encode_to_vec(
+            &crate::bucket_ownership::route(&request, forward),
+        ));
+    }
     // S5.8 slice 1 part F: the S/ingress-groups reads
     if crate::ingress_groups::serves(&request.operation) {
         return Ok(prost::Message::encode_to_vec(

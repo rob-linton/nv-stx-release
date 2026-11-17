@@ -36,6 +36,13 @@ pub const ACTION_NAMESPACE_RACKS_READ: &str = "mgmt:namespaces.observability.rac
 /// ([`crate::rbac::Grounds::ImplicitSystemRoot`]).
 pub const ACTION_SYSTEM_INGRESS_GROUPS_READ: &str = "mgmt:system.ingress_groups.read";
 
+/// (S4.19 T3; nv-stx7's SEAM-14 conditions of 18 November 2026) A bucket's ownership transfer within its namespace:
+/// `mgmt:` + SEAM-17 `namespaces.buckets.ownership.transfer`. Held by the built-in `namespace.admin` (§3.9: "bucket
+/// administration") and by the bucket's current owner (CP-019's owner check, not a binding); never by `tenant.admin`
+/// alone, nor by `bucket.admin` ("owner actions except ownership transfer"). Ownership confers no data rights (§3.9).
+pub const ACTION_NAMESPACE_BUCKET_OWNERSHIP_TRANSFER: &str =
+    "mgmt:namespaces.buckets.ownership.transfer";
+
 /// SEAM-14 §3.9 `ScopeKind`: the kind of target an action applies to, and the kind of scope a role binds at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopeKind {
@@ -132,6 +139,15 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    ActionRow {
+        id: ACTION_NAMESPACE_BUCKET_OWNERSHIP_TRANSFER,
+        scope_kind: ScopeKind::Bucket,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
 ];
 
 /// The reserved RoleId of the built-in `namespace.key-admin`: fourteen zero bytes, then `01 0D`. Built-in roles take
@@ -192,10 +208,12 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         scope_kind: ScopeKind::Namespace,
         system_only: false,
         // (S4.21) plus the namespace rack-telemetry snapshot read (nv-stx7's ruling of 15 November 2026)
+        // (S4.19 T3) plus the bucket ownership transfer (nv-stx7's conditions of 18 November 2026)
         actions: &[
             ACTION_GET_BUCKET_LIMITS,
             ACTION_PUT_BUCKET_LIMITS,
             ACTION_NAMESPACE_RACKS_READ,
+            ACTION_NAMESPACE_BUCKET_OWNERSHIP_TRANSFER,
         ],
         never_combined_with: &["namespace.key-admin"],
     },

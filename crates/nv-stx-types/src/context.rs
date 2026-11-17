@@ -1590,6 +1590,8 @@ pub enum NamespaceAdminOp {
     SecurityProfileUpdate,
     /// `metadata.namespace_role_binding.create` or `.revoke` (`0x43`).
     RoleBindingWrite,
+    /// (S4.19 T3) `metadata.bucket_ownership.transfer` (`0x03` and `0x02` owner, the bucket's policy stripes).
+    BucketOwnershipTransfer,
 }
 
 impl NamespaceProfileGrant {

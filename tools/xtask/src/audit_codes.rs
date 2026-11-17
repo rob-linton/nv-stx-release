@@ -128,6 +128,9 @@ pub const CODES: &[(u32, &str)] = &[
     // system.membership.members.drain and .remove
     (114, "membership.drain"),
     (115, "membership.remove"),
+    // S4.19 T3 (the code nv-stx3 assigned as SEAM-17/18 owner, 18 November 2026): the owner-only bucket
+    // ownership transfer, POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/ownership
+    (120, "namespaces.buckets.ownership.transfer"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

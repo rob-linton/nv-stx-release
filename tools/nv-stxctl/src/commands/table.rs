@@ -2583,6 +2583,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("namespaces.backup_policies.get", "BackupPolicyView"),
     ("namespaces.limits.get", "LimitsView"),
     ("namespaces.limits.update", "LimitsWritten"),
+    (
+        "namespaces.buckets.ownership.transfer",
+        "BucketOwnershipTransferred",
+    ),
     ("namespaces.observability.racks.read", "RacksSnapshot"),
     (
         "namespaces.observability.racks.sessions.create",
