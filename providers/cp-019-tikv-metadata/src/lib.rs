@@ -52,14 +52,23 @@ pub mod cluster_session;
 /// S4.2 task 8b: `count_bucket_versions`, the metering baseline count under a namespace snapshot lease (SEAM-03 §3.7,
 /// OD-MD-26).
 pub mod count_versions;
+/// S6.23 M6b-2: the withdraw-only write set a released process may still commit through its membership fence (the
+/// SEAM-05 owner's four conditions).
+pub mod fence_exemption;
 /// P9 9b-1: the first-tenant bootstrap's system-scope ClusterBootstrap `0x2B` latch.
 pub mod first_tenant;
 /// MVCC GC coordination: the broker instance lease and the one fenced safe-point coordinator (SEAM-03 §3.14).
 pub mod gc_safepoint;
 /// S4.7 (WP-D3-07 task 2): the namespace SID realm, IdentityMapping `0x07`, owner-only (XO ruling (d)).
 pub mod identity_admin;
+/// S6.23 M6b-1 / M9-1: the infrastructure T2 stream read a released member's rejoin takes its FINAL record over (every
+/// build; the bed-only `bed_audit` re-exports it).
+pub mod infra_audit_read;
 /// S5.8 slice 1: one infrastructure IngressGroup `0x0B` row by exact point get, under the `IngressGroups` grant scope.
 pub mod ingress_groups;
+/// S6.23 M6b-1: a membership release's PROVISIONAL `top.membership.changed` record on the infrastructure T2 stream,
+/// appended in the release's transaction.
+pub mod membership_audit;
 /// P9 9b-3: the shared tenant-create write, a new tenant's 0x01, 0x02 and root 0x04 in the caller's transaction.
 pub mod tenant_create;
 
@@ -71,6 +80,8 @@ pub mod folder_admin;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
 pub mod layout;
 pub mod lb_adapter;
+/// S4.20 slice 1: the LB adapter's one write, `AppendMeterCheckpoint`, under its sealed `LbAdapter` scope.
+pub mod meter_append;
 /// S4.21 `internal.auz.evaluate`: one subject's bindings, NsPolicy stripe 0 and `0x04` row in one namespace, read-only.
 pub mod namespace_authz;
 /// KMS slice 2e (ii-a1): a namespace's next NamespaceSecurityProfile `0xC0` version, under the kernel-minted grant scope.
@@ -102,6 +113,8 @@ pub mod time_state;
 mod time_state_guard;
 /// The scoped-token envelope's sealing and opening (SEAM-03 §3.10, 0.19; D36 D12 part 4a).
 pub mod token_seal;
+/// S4.15 MV-c: metadata-value sealing of a namespace that selected it (SEAM-03 §3.22; OD-KEY-14 interim construction).
+pub mod value_seal;
 
 /// S6.28 step 2: where ObjectHead rows are stored (in their object group under metadata layout 4).
 pub mod head_place;

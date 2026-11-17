@@ -907,7 +907,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         let lease = ids::mint::<Storage, StagingLeaseKind>(&mut entropy).map_err(minted)?;
         // B4: a whole PUT of at most 128 KiB carries its body inline in its version (no record write, no fdatasync:
         // it is durable with the publication's commit); a part is always written as records
-        let ingest = match sealer {
+        let mut ingest = match sealer {
             // WP-M0-20 4c slice 2b: multipart into an encrypted bucket is not served
             Some(_) if part.is_some() => Err(code(err::ERR_UNSUPPORTED)),
             // SEAM-05 INV-IO-09: an encrypted body is sealed record by record, never inline as plaintext
@@ -918,6 +918,14 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             None => PutSession::begin_object(&ctx, store, scope, &req, limits, lease),
         }
         .map_err(engine)?;
+        // q143 = B (16 November 2026): the whole-body SHA-256 is opt-in, and the permit form is the signal. A SHA-256
+        // permit (a signed payload, a SHA-256 checksum trailer, COPY, UploadPart, a direct PUT) is matched against it
+        // (G12), so the session hashes every byte. A CRC-32C permit needs none: the session hashes only while its
+        // running total is within the inline and one-stripe bound, so inline and one-stripe EC bodies keep it.
+        // `set_pre_publish` turns it back on for a gated PUT, whose receipt binds it
+        if admitted.digest_alg == nv_stx_rpc::exec::DIGEST_CRC32C {
+            ingest.bound_whole_digest();
+        }
         let local = session.local;
         let exec = px::ExecutionRef {
             worker: local.instance.id.as_bytes().to_vec(),
@@ -1001,6 +1009,14 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     /// WP-D2-02 slice 2: runs `gate` as this PUT's `object.pre-publish` at W5 (SEAM-16 §3.9 0x0006).
     #[cfg(feature = "data-path")]
     pub(crate) fn set_pre_publish(&mut self, gate: Option<super::pre_publish::PrePublishGate>) {
+        // Rule (SEAM-16 pre-publish receipt binds the whole SHA-256: forced on, q143)
+        if gate.is_some()
+            && let Some(ingest) = self.ingest.as_mut()
+            && let Err(e) = ingest.need_whole_digest()
+        {
+            // called before any window, so never; the session is failed and the PUT is refused at its first byte
+            tracing::error!(err.code = %e.code(), "exec: a gated PUT's whole digest could not be turned on");
+        }
         self.pre_publish = gate;
     }
 
@@ -1638,12 +1654,13 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             Outcome::Resolved => return Ok(None),
             Outcome::Pending => {}
         }
-        // 1. Before StreamEnd there is no digest yet; WorkerPut answers Order without comparing it
-        let own = self.ready.as_ref().map_or([0u8; 32], |r| *r.sha256());
+        // 1. Before StreamEnd there is no digest yet; WorkerPut answers Order without comparing it. q143 = B: a session
+        // that computed no SHA-256 passes None, and a SHA-256 permit against it is refused, never compared with zeros
+        let own = self.ready.as_ref().and_then(PutReady::sha256);
         // SEAM-08 INV-RPC-06: the permit verifies under the session key and matches the worker's own digest
         match self.worker.on_permit_with_crc32c(
             p,
-            &own,
+            own,
             Some(self.received_crc32c),
             session.permit_key(),
             ms(session, at),
@@ -2022,11 +2039,17 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let mut release: Option<nv_stx_object_io::pipeline::publication::ReleaseRecord> = None;
         #[cfg(feature = "data-path")]
         if let (None, Some(g)) = (&self.part, self.pre_publish.as_ref()) {
-            // WP-D2-03 task 1: the receipt binds the exact candidate and its verified logical-byte digest
-            let content = self
-                .ready
-                .as_ref()
-                .map(|r| (self.req.generation, *r.sha256()));
+            // WP-D2-03 task 1: the receipt binds the exact candidate and its verified logical-byte digest. Rule (SEAM-16
+            // pre-publish receipt binds the whole SHA-256: forced on, q143): a gated PUT always has it; one without it
+            // is refused here, never run as an ungated candidate
+            let content = match self.ready.as_ref().map(PutReady::sha256) {
+                Some(Some(d)) => Some((self.req.generation, *d)),
+                Some(None) => {
+                    let r = internal(PutCheck::PrePublish);
+                    return PutAnswer::Refused(self.abandon(r));
+                }
+                None => None,
+            };
             match super::pre_publish::run_released(
                 g,
                 &self.ctx,
@@ -2144,6 +2167,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 commit_id: self.commit_id,
                 manifest_id: self.manifest_id,
                 receipts: ready.receipts(),
+                key_refs: ready.key_refs(),
                 // B4: a part is never inline (it begins with `PutSession::begin`)
                 inline: None,
                 etag: prepared.etag.clone(),
@@ -2273,6 +2297,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             commit_id: self.commit_id,
             manifest_id: self.manifest_id,
             receipts: ready.receipts(),
+            key_refs: ready.key_refs(),
             inline: ready.inline(),
             etag: prepared.etag.clone(),
             committed_at_ns,
@@ -3091,7 +3116,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             placement_generation: self.placement,
             committed_at_ns,
             logical_length: ready.logical_length(),
-            sha256: *ready.sha256(),
+            // q143 = B: v9 records "no whole digest" (flag clear) for a body that computed none, never zero bytes
+            sha256: ready.sha256().copied(),
             etag: etag.to_vec(),
             key: self.req.key.as_bytes().to_vec(),
             content_type: self.req.metadata.content_type.clone(),

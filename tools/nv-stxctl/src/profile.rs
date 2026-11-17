@@ -19,10 +19,11 @@
 //! - Authority (S7-R4): `--authority node|console|cluster` defaults to the profile's, else `node`. The endpoint fixes
 //!   the authority on the wire, so a flag that differs from the profile's is a usage error. This build serves node
 //!   and console authority ([`crate::console`], WP-D1-14; S7-R8): each takes only its own verbs, decided before any
-//!   connection. At `cluster` authority (S4.21) it serves only `racks snapshot`, `racks watch` and the password
-//!   `login` that opens their session, over the node transport's endpoint, CA file and token rules (a cluster
-//!   profile's `ca_file` is the serving node's MK until SEAM-13 OD-ID-23's cluster leaf exists); every other verb is
-//!   refused there, and the racks verbs at node authority, before any connection.
+//!   connection. At `cluster` authority (S4.21) it serves only `racks snapshot`, `racks watch`, `api call` of a
+//!   cluster-authority registry row and the password `login` that opens their session, over the node transport's
+//!   endpoint, CA file and token rules (a cluster profile's `ca_file` is the serving node's MK until SEAM-13
+//!   OD-ID-23's cluster leaf exists); every other verb and an `api call` of a node-only row are refused there, and
+//!   the racks verbs and an `api call` of a cluster-only row at node authority, before any connection.
 //! - Local verbs ignore profiles; `--profile` on one is a usage error (S7-R5).
 //! - `profile list` and `profile show [<name>]` (S7-R6) print the profiles, the token path and whether it exists,
 //!   never a token; `--output json` applies.
@@ -514,9 +515,10 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
         (None, Some((_, p))) => p.authority,
         (None, None) => Authority::Node,
     };
-    // S7-R4, S7-R8: this build serves node and console authority, and at cluster authority only the S4.21 racks verbs
-    // and the login that gives their session; anything else at cluster authority is refused here, before any
-    // connection
+    // S7-R4, S7-R8: this build serves node and console authority, and at cluster authority only the S4.21 racks verbs,
+    // the S4.2 broker verbs (XO ruling A, 17 November 2026: search, index list, bucket versions), `api call` of a
+    // cluster row, and the login that gives their session and the logout that ends it; anything else at cluster
+    // authority is refused here, before any connection
     if authority == Authority::Console {
         return console_invocation(&rest, &opts, profile, env);
     }
@@ -524,7 +526,12 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
     if cluster
         && !matches!(
             words.as_slice(),
-            ["racks", "snapshot" | "watch"] | ["login"]
+            ["racks", "snapshot" | "watch"]
+                | ["search"]
+                | ["index", "list"]
+                | ["bucket", "versions"]
+                | ["login" | "logout"]
+                | ["api", "call", ..]
         )
     {
         return Err(CLUSTER_UNSUPPORTED.to_owned());
@@ -534,17 +541,28 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
     // SEAM-17 INV-MGT-03: the endpoint fixes the authority on the wire, so a verb of the other authority is refused
     // here rather than sent to be misdirected
     match (&r.command, cluster) {
-        (remote::Command::RacksSnapshot { .. } | remote::Command::RacksWatch { .. }, false) => {
-            Err(format!(
-                "`{}` is a cluster-authority route (agent.mgmt.cluster): give --authority cluster with the cluster \
-                 endpoint, or a cluster profile",
-                words.join(" ")
-            ))
-        }
+        // S4.21: `api call` at the authority its registry row is served at, node or cluster (call::Call::served_at)
+        (remote::Command::Call(c), cluster) => c.served_at(cluster).map(|()| Invocation::Remote(r)),
         (
             remote::Command::RacksSnapshot { .. }
             | remote::Command::RacksWatch { .. }
-            | remote::Command::Login { .. },
+            | remote::Command::Search(_)
+            | remote::Command::IndexList { .. }
+            | remote::Command::BucketVersions { .. },
+            false,
+        ) => Err(format!(
+            "`{}` is a cluster-authority route (agent.mgmt.cluster): give --authority cluster with the cluster \
+                 endpoint, or a cluster profile",
+            words.join(" ")
+        )),
+        (
+            remote::Command::RacksSnapshot { .. }
+            | remote::Command::RacksWatch { .. }
+            | remote::Command::Search(_)
+            | remote::Command::IndexList { .. }
+            | remote::Command::BucketVersions { .. }
+            | remote::Command::Login { .. }
+            | remote::Command::Logout,
             true,
         )
         | (_, false) => Ok(Invocation::Remote(r)),
@@ -554,8 +572,9 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
 
 /// The refusal of a verb this build does not serve at cluster authority.
 const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv-stxctl build for this command: at \
-                                   cluster authority it serves `login --username`, `racks snapshot` and `racks watch` \
-                                   only";
+                                   cluster authority it serves `login --username`, `logout`, `racks snapshot`, \
+                                   `racks watch`, `search`, `index list`, `bucket versions` and `api call` of a \
+                                   cluster-authority route only";
 
 /// The node and cluster transports' fallback from the selected profile (S7-R2, S7-R3).
 fn remote_fallback(

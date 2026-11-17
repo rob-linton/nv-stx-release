@@ -20,8 +20,11 @@ package nvstx.md.v1;
 
 // Idempotency `0x0B` body.
 message IdempotencyRecord {
-  bytes actor_id = 1;              // 16 B PrincipalId, non-zero; equal to the key's actor_id
-  bytes key_fingerprint = 2;       // 8 B SEAM-20 key fingerprint; its lowercase hex is the key's idem_key
+  bytes actor_id = 1;              // 16 B PrincipalId, non-zero; equal to the key's actor_id. (S4.20) Under operation
+                                   // "md.lb.append_meter_checkpoint", the checkpoint's 16 B ProducerId
+  bytes key_fingerprint = 2;       // 8 B SEAM-20 key fingerprint; its lowercase hex is the key's idem_key. (S4.20) Under
+                                   // "md.lb.append_meter_checkpoint" exactly 32 B, the SHA-256 of
+                                   // "nvstx.meter-ckpt.v1" || boot_epoch u64 BE || seq u64 BE (a 64-hex idem_key)
   bytes binding_digest = 3;        // 32 B SEAM-20 binding digest, non-zero: what a replay compares
   string operation = 4;            // the committed inner operation, 1-128 bytes
   uint32 status = 5;               // the stored answer's HTTP status: 200..=299 (only a committed success is recorded)

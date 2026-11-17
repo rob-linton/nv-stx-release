@@ -1,6 +1,7 @@
 //! The C2 META service's wire rules (SEAM-08 0.7 §3.20, §3.28 "META bodies"): methods 1 `ResolveRead`,
 //! 4 `LookupCredential`, 8 `ReadPolicyState`, 10 `ListObjects` (XO ruling R1, 6 November 2026), 11 `ListBuckets`,
-//! 12 `ListUploads` and 13 `ListParts`, whose bodies are SEAM-03's `md-lb-adapter.v1` messages.
+//! 12 `ListUploads` and 13 `ListParts`, and (S4.20 slice 1) 7 `AppendMeterCheckpoint` behind feature bit 14, whose
+//! bodies are SEAM-03's `md-lb-adapter.v1` messages.
 //!
 //! `nv-stx-rpc` is L1 and cannot depend on `nv-stx-metadata` (L2), where SEAM-03's prost mirror lives, so it carries
 //! each body as its encoded bytes. That is wire-identical to the embedded message. These checks are structural; the
@@ -33,7 +34,20 @@ pub mod method {
     pub const LIST_UPLOADS: u32 = 12;
     /// `ListParts`: one page of an in-progress upload's parts (pilot multipart listing). No feature bit.
     pub const LIST_PARTS: u32 = 13;
+    /// `AppendMeterCheckpoint` (S4.20 slice 1): the adapter's single write, one SEAM-25 counter checkpoint. It needs
+    /// feature bit 14 `meta.meter-checkpoint` negotiated and declared as required, as method 8 needs bit 15.
+    pub const APPEND_METER_CHECKPOINT: u32 = 7;
+    /// `ReadClusterMembership` (S6.23 M5a, bed only): the cluster's ClusterMembership `0x22` record, which the lb
+    /// routes by. An infrastructure read: like SEAM-08's `ReadTimeState` it carries no `EnvelopeScope`. No feature
+    /// bit: a storage that does not serve it (every product build) answers `METHOD_UNSUPPORTED`.
+    pub const READ_CLUSTER_MEMBERSHIP: u32 = 14;
 }
+
+/// `ReadClusterMembership` request carriage bound: the record's key (`<infrastructure> 22`, a few bytes).
+pub const MAX_READ_CLUSTER_MEMBERSHIP: usize = 64;
+/// `ReadClusterMembership` answer carriage bound: the stored value of at most 256 members within one 64 KiB frame
+/// body; empty when no record exists.
+pub const MAX_CLUSTER_MEMBERSHIP_ANSWER: usize = 48 * 1_024;
 
 /// `ResolveReadRequest` carriage bound: 40 KiB since S4.7, whose context may carry a GET's bound `Folder` guards (the
 /// guard set's own bound, `exec::MAX_POLICY_GUARD_BYTES`, 33,668 bytes, beside a 1,024-byte key); it was 4,096.
@@ -71,6 +85,12 @@ pub const MAX_LIST_BUCKETS_ANSWER: usize = 48 * 1_024;
 pub const MAX_LIST_MULTIPART: usize = 8_192;
 /// `ListUploadsAnswer` / `ListPartsAnswer` carriage bound: the same page budget as `ListObjectsAnswer`.
 pub const MAX_LIST_MULTIPART_ANSWER: usize = 48 * 1_024;
+/// `AppendMeterCheckpointRequest` carriage bound (S4.20 slice 1; OD-RPC-19 (a): a checkpoint crosses as one frame): the
+/// default 64 KiB frame body less 4 KiB for the envelope's own fields (ids, scope, trace: under 200 bytes). SEAM-03's
+/// own bound (52 parts of 16 KiB) is larger; a checkpoint over this one is never sent as one request.
+pub const MAX_APPEND_METER_CHECKPOINT: usize = 60 * 1_024;
+/// `AppendMeterCheckpointAnswer` carriage bound: one oneof member of one varint (at most 11 bytes).
+pub const MAX_METER_ANSWER: usize = 64;
 
 /// A structurally valid META request: the method and its SEAM-03 body bytes, borrowed from the envelope.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,6 +109,10 @@ pub enum MetaRequest<'a> {
     ListUploads(&'a [u8]),
     /// META 13: `nvstx.md.lb.v1.ListPartsRequest`, encoded.
     ListParts(&'a [u8]),
+    /// META 7 (S4.20): `nvstx.md.lb.v1.AppendMeterCheckpointRequest`, encoded.
+    AppendMeterCheckpoint(&'a [u8]),
+    /// META 14 (S6.23 M5a): the ClusterMembership key's bytes; the envelope carries no scope.
+    ReadClusterMembership(&'a [u8]),
 }
 
 impl core::fmt::Debug for MetaRequest<'_> {
@@ -101,6 +125,12 @@ impl core::fmt::Debug for MetaRequest<'_> {
             MetaRequest::ListBuckets(b) => write!(f, "ListBuckets({} bytes)", b.len()),
             MetaRequest::ListUploads(b) => write!(f, "ListUploads({} bytes)", b.len()),
             MetaRequest::ListParts(b) => write!(f, "ListParts({} bytes)", b.len()),
+            MetaRequest::AppendMeterCheckpoint(b) => {
+                write!(f, "AppendMeterCheckpoint({} bytes)", b.len())
+            }
+            MetaRequest::ReadClusterMembership(b) => {
+                write!(f, "ReadClusterMembership({} bytes)", b.len())
+            }
         }
     }
 }
@@ -130,6 +160,8 @@ pub fn validate_meta_envelope(
                 | method::LIST_BUCKETS
                 | method::LIST_UPLOADS
                 | method::LIST_PARTS
+                | method::APPEND_METER_CHECKPOINT
+                | method::READ_CLUSTER_MEMBERSHIP
         )
     {
         return Err(ExecError::MethodUnsupported {
@@ -137,7 +169,13 @@ pub fn validate_meta_envelope(
             method: e.method,
         });
     }
-    let (ids, _scope) = exec::validate_header(e, negotiated)?;
+    // S6.23 M5a: the membership read is an infrastructure read, bound to no namespace: its envelope carries no scope
+    // (as SEAM-08's ReadTimeState), and every other header rule holds
+    let ids = if e.method == method::READ_CLUSTER_MEMBERSHIP {
+        exec::validate_header_unscoped(e, negotiated)?
+    } else {
+        exec::validate_header(e, negotiated)?.0
+    };
     // §3.20: SEAM-03's context fields replace the ContextClaim/capability pair; a META request names no commit
     exec::no_commit_id(ids)?;
     use proto::envelope::Body;
@@ -176,6 +214,22 @@ pub fn validate_meta_envelope(
         (method::LIST_PARTS, Some(Body::ListParts(b))) => {
             bounded(b, MAX_LIST_MULTIPART, "list_parts")?;
             Ok(MetaRequest::ListParts(b))
+        }
+        (method::APPEND_METER_CHECKPOINT, Some(Body::AppendMeterCheckpoint(b))) => {
+            // SEAM-08 INV-RPC-05: (S4.20) the adapter's one write needs bit 14 negotiated and declared as required
+            let required = e.required.map(FeatureSet::from).unwrap_or_default();
+            if !negotiated.contains(Feature::META_METER_CHECKPOINT)
+                || !required.contains(Feature::META_METER_CHECKPOINT)
+            {
+                return Err(ExecError::RequiredFeatureUnknown);
+            }
+            // SEAM-08 INV-RPC-28: one frame (OD-RPC-19 (a)), never reassembled here
+            bounded(b, MAX_APPEND_METER_CHECKPOINT, "append_meter_checkpoint")?;
+            Ok(MetaRequest::AppendMeterCheckpoint(b))
+        }
+        (method::READ_CLUSTER_MEMBERSHIP, Some(Body::ReadClusterMembership(b))) => {
+            bounded(b, MAX_READ_CLUSTER_MEMBERSHIP, "read_cluster_membership")?;
+            Ok(MetaRequest::ReadClusterMembership(b))
         }
         (_, None) => Err(ExecError::Missing { field: "body" }),
         _ => Err(ExecError::BodyMismatch),
@@ -226,6 +280,13 @@ pub fn take_response_body(
         (method::LIST_PARTS, Some(Body::ListPartsAnswer(_))) => {
             (MAX_LIST_MULTIPART_ANSWER, "list_parts_answer", true)
         }
+        (method::APPEND_METER_CHECKPOINT, Some(Body::AppendMeterCheckpointAnswer(_))) => {
+            (MAX_METER_ANSWER, "append_meter_checkpoint_answer", false)
+        }
+        // no record yet is zero bytes
+        (method::READ_CLUSTER_MEMBERSHIP, Some(Body::ClusterMembership(_))) => {
+            (MAX_CLUSTER_MEMBERSHIP_ANSWER, "cluster_membership", true)
+        }
         (_, None) => return Err(ExecError::Missing { field: "body" }),
         // A foreign body stays in place, untouched, and is refused.
         (_, Some(_)) => return Err(ExecError::BodyMismatch),
@@ -238,7 +299,9 @@ pub fn take_response_body(
             | Body::ListObjectsAnswer(b)
             | Body::ListBucketsAnswer(b)
             | Body::ListUploadsAnswer(b)
-            | Body::ListPartsAnswer(b),
+            | Body::ListPartsAnswer(b)
+            | Body::AppendMeterCheckpointAnswer(b)
+            | Body::ClusterMembership(b),
         ) => Zeroizing::new(core::mem::take(b)),
         _ => return Err(ExecError::Missing { field: "body" }),
     };

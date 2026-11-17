@@ -2033,6 +2033,7 @@ dependencies = [
  "nv-stx-net",
  "nv-stx-package",
  "nv-stx-platform",
+ "nv-stx-provider-sdk",
  "nv-stx-runtime",
  "nv-stx-telemetry",
  "nv-stx-testkit",
@@ -2276,8 +2277,12 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "libc",
+ "nv-stx-config",
+ "nv-stx-mgmt-api",
  "nv-stx-nvidia",
+ "nv-stx-package",
  "nv-stx-transport",
+ "nv-stx-types",
  "serde",
  "serde_json",
  "tracing",
@@ -2309,9 +2314,13 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-admission",
  "nv-stx-auth",
+ "nv-stx-billing",
  "nv-stx-errors",
  "nv-stx-format",
  "nv-stx-identity",
+ "nv-stx-kms-client",
+ "nv-stx-kms-proto",
+ "nv-stx-locks",
  "nv-stx-metadata",
  "nv-stx-net",
  "nv-stx-telemetry",
@@ -2801,6 +2810,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-stx-nvi-06-dts"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-extension-api",
+ "nv-stx-platform",
+ "nv-stx-provider-sdk",
+ "nv-stx-runtime",
+ "tracing",
+]
+
+[[package]]
 name = "nv-stx-nvidia"
 version = "0.1.0"
 dependencies = [
@@ -2852,6 +2872,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-build",
+ "nv-stx-config",
  "nv-stx-mgmt-api",
  "nv-stx-types",
  "ruzstd",
@@ -2879,6 +2900,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-dcbor",
+ "nv-stx-types",
  "serde",
  "serde_json",
 ]

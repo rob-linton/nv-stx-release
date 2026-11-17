@@ -26,6 +26,7 @@ mod gate_patterns;
 pub mod identifiers;
 pub mod layers;
 pub mod metrics_registry;
+pub mod native_nvx;
 pub mod net_registry;
 pub mod package_console;
 pub mod package_core;
@@ -108,11 +109,19 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     the unsigned provider .nvx (SEAM-19 core, SEAM-16 extension) of one dist
                                     output and its signing-request.json for tools/signing/nvx-sign.py (S1.7);
                                     --deployment-profile must equal the build record's
-  package-service --nvx --role kms --dist DIR --out DIR --trust-policy FILE --kernel-min M.N
+  package-service --nvx --role kms|storage|lb|verifier|console --dist DIR --out DIR --trust-policy FILE --kernel-min M.N
        --memory-bytes N --cpu-milli N --security-version N --license SPDX [--deployment-profile P]
-                                    the unsigned role-service .nvx (kms-service: binary, shipped unit, build
-                                    record, SBOM) of one dist output and its signing-request.json for
+                                    the unsigned role-service .nvx (kms-, data- or management-service: binary, shipped
+                                    unit if any, build record, SBOM) of one dist output and its signing-request.json for
                                     tools/signing/nvx-sign.py (S5.3, WP-D4-03 task 1)
+  package-native-dep --nvx --name nvidia-shim --lib FILE --vendor-pins FILE --release-json FILE --release-id ID
+       --version V --out DIR --trust-policy FILE --kernel-min M.N --security-version N --license SPDX
+                                    the unsigned native-dependency .nvx (aarch64 shim library + its vendor-pins
+                                    file) and its signing-request.json for tools/signing/nvx-sign.py; --release-json
+                                    is builder_qualify.py --build-release's (its build-release.log beside it);
+                                    refuses a library that is not an AArch64 shared object with the row's
+                                    DT_SONAME, a vendor-pins file other than the one compiled into it, or a
+                                    dirty-tree build (S4.13 slice 3)
   verify-nvx --nvx FILE --trust-policy FILE --platform FILE --now UNIX_S [--expected-digest D]
                                     production verification (node authority, interim node ceilings, installed
                                     host ABIs) of a signed .nvx; exit 0 admitted, 1 refused
@@ -377,6 +386,31 @@ pub fn run(args: &[String]) -> Result<bool> {
                     nvx: nvx_opts(args, "package-service")?,
                 },
             )
+        }
+        Some("package-native-dep") => {
+            if !has("--nvx") {
+                bail!("package-native-dep writes only the .nvx form: pass --nvx\n{USAGE}")
+            }
+            let need = |n: &str| {
+                flag(args, n)
+                    .ok_or_else(|| anyhow::anyhow!("package-native-dep needs {n}\n{USAGE}"))
+            };
+            let sv = need("--security-version")?;
+            native_nvx::run(&native_nvx::Opts {
+                name: need("--name")?,
+                lib: PathBuf::from(need("--lib")?),
+                vendor_pins: PathBuf::from(need("--vendor-pins")?),
+                release_json: PathBuf::from(need("--release-json")?),
+                release_id: need("--release-id")?,
+                version: need("--version")?,
+                out: PathBuf::from(need("--out")?),
+                trust_policy: PathBuf::from(need("--trust-policy")?),
+                kernel_min: need("--kernel-min")?,
+                security_version: sv
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("--security-version {sv:?} is not a u32"))?,
+                license_spdx: need("--license")?,
+            })
         }
         Some("verify-nvx") => {
             let need = |n: &str| {

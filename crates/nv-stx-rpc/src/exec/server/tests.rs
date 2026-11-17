@@ -150,8 +150,8 @@ fn both_arrival_orders_reach_ready_to_publish_only_with_a_durable_verdict() {
     let mut w = body_received();
     let v = matched(&mut w);
     assert_eq!(
-        (v.commit_id.as_slice(), v.actual_len, v.digest),
-        (COMMIT.as_slice(), 10, DIGEST)
+        (v.commit_id.as_slice(), v.actual_len, v.matched),
+        (COMMIT.as_slice(), 10, MatchedDigest::Sha256(DIGEST))
     );
     assert_eq!(v.permit_id, vec![0xDD; 16]);
     assert_eq!(w.state(), PutState::PermitMatched);
@@ -536,7 +536,7 @@ fn crc_permit(crc: u32) -> FinalValidationPermit {
 }
 
 /// Bit 18 on the worker's machine. PRESERVE: on an alg-2 stream, a CRC-32C permit equal to the worker's own CRC-32C
-/// matches, and the verdict's digest is the worker's own SHA-256. DENY: another CRC, or no own CRC (`on_permit`), is
+/// matches, and the verdict persists the CRC-32C it matched (q143: never relabelled as a SHA-256). DENY: another CRC, or no own CRC (`on_permit`), is
 /// a digest mismatch; a SHA-256 permit on the alg-2 stream, and a CRC-32C permit on a SHA-256 stream, are refused by
 /// the binding.
 #[test]
@@ -545,12 +545,12 @@ fn a_crc32c_permit_matches_only_the_workers_own_crc_on_an_alg_2_stream() {
     let mut w = crc_stream();
     match w.on_permit_with_crc32c(
         &crc_permit(0xE306_9283),
-        &DIGEST,
+        Some(&DIGEST),
         Some(0xE306_9283),
         &key(),
         4,
     ) {
-        PutStep::PersistVerdict(v) => assert_eq!(v.digest, DIGEST),
+        PutStep::PersistVerdict(v) => assert_eq!(v.matched, MatchedDigest::Crc32c(0xE306_9283)),
         other => panic!("matched: {other:?}"),
     }
     let digest = |s: PutStep| {
@@ -568,7 +568,7 @@ fn a_crc32c_permit_matches_only_the_workers_own_crc_on_an_alg_2_stream() {
     let mut w = crc_stream();
     assert!(digest(w.on_permit_with_crc32c(
         &crc_permit(1),
-        &DIGEST,
+        Some(&DIGEST),
         Some(0xE306_9283),
         &key(),
         4
@@ -583,7 +583,7 @@ fn a_crc32c_permit_matches_only_the_workers_own_crc_on_an_alg_2_stream() {
     let mut w = crc_stream();
     assert!(refused(w.on_permit_with_crc32c(
         &permit(10, DIGEST, &key()),
-        &DIGEST,
+        Some(&DIGEST),
         Some(1),
         &key(),
         4
@@ -591,9 +591,27 @@ fn a_crc32c_permit_matches_only_the_workers_own_crc_on_an_alg_2_stream() {
     let mut w = body_received();
     assert!(refused(w.on_permit_with_crc32c(
         &crc_permit(7),
-        &DIGEST,
+        Some(&DIGEST),
         Some(7),
         &key(),
         4
     )));
+}
+
+/// q143 = B (owner rule 3). DENY: a SHA-256 permit (the right bytes' digest, a valid MAC) against a worker that computed
+/// no SHA-256 of them is a digest mismatch, refused rather than matched by skipping the comparison. PRESERVE: on an
+/// alg-2 stream, a worker with no SHA-256 matches the CRC-32C permit on its own CRC, and its verdict records the CRC-32C
+/// it matched (never a SHA-256, never 32 zero bytes).
+#[test]
+fn a_sha256_permit_against_a_worker_with_no_own_sha256_is_refused() {
+    let mut w = body_received();
+    assert!(matches!(
+        w.on_permit_with_crc32c(&permit(10, DIGEST, &key()), None, None, &key(), 4),
+        PutStep::Abandon(AbandonReason::PermitMismatch(PermitFailure::Digest))
+    ));
+    let mut w = body_received().with_digest_alg(exec::DIGEST_CRC32C);
+    match w.on_permit_with_crc32c(&crc_permit(0xE306_9283), None, Some(0xE306_9283), &key(), 4) {
+        PutStep::PersistVerdict(v) => assert_eq!(v.matched, MatchedDigest::Crc32c(0xE306_9283)),
+        other => panic!("matched: {other:?}"),
+    }
 }

@@ -693,6 +693,18 @@ fn verify_row() -> &'static RouteSpec {
         .0
 }
 
+/// The policy get's path for the policy `[0xB1; 16]` in the test's namespace (S4.18 B5).
+fn get_path() -> &'static str {
+    verify_path().strip_suffix("/verify").unwrap()
+}
+
+/// The registry's policy get row (S4.18 B5).
+fn get_row() -> &'static RouteSpec {
+    nv_stx_mgmt_api::route::resolve("GET", get_path())
+        .unwrap()
+        .0
+}
+
 /// A verify body: `seq` 1 and a stand-in anchor.
 const VERIFY_BODY: &[u8] = br#"{"seq":"1","trust_anchor":"AA=="}"#;
 
@@ -709,6 +721,19 @@ fn with_input<T>(row: &'static RouteSpec, f: impl FnOnce(&RouteInput<'_>) -> T) 
             if_match: Ok(None),
             idempotency_key: Ok(None),
             body: VERIFY_BODY,
+            query: None,
+        })
+    } else if row.operation.0 == dispatch::OPERATION_BACKUP_POLICY_GET_ROUTE {
+        // S4.18 B5: the policy get, a GET with its two path parameters and no body
+        let path = get_path();
+        let p = nv_stx_mgmt_api::route::resolve("GET", path).unwrap().1;
+        f(&RouteInput {
+            row,
+            path,
+            params: &p,
+            if_match: Ok(None),
+            idempotency_key: Ok(None),
+            body: b"",
             query: None,
         })
     } else {
@@ -1104,6 +1129,133 @@ fn s418_b3a_inside_verify_the_only_metadata_operation_is_the_policy_get() {
     assert!(s.forwards.lock().unwrap().is_empty());
 }
 
+/// S4.18 B5 (XO-approved 16 November 2026). The policy get row goes to CP-005 (role `backup`) as a read: no field 9,
+/// field 6 the path's `policy_id`, only `0x0101` listed. ALLOW: under that dispatch a nested `metadata.backup_policy.get`
+/// with the open dispatch's caller is relayed byte for byte under origin `(0x0101, "cp-005", digest)`, and the verify
+/// keeps it too. DENY (violation, nothing relayed): every other `0x0101` operation under the get dispatch, a
+/// `repository.get` under it (`0x0102` stays verify-only), and the policy read under the create dispatch or a
+/// non-backup dispatch (the profile update).
+#[test]
+fn s418_b5_the_policy_get_is_relayed_inside_verify_or_get_only() {
+    use nv_stx_mgmt_api::dispatch::{METHOD_METADATA_DISPATCH, METHOD_REPOSITORY_GET};
+    let get = get_row();
+    assert_eq!(get.operation.0, dispatch::OPERATION_BACKUP_POLICY_GET_ROUTE);
+    assert_eq!(
+        host_methods_for(ProviderRole::Backup, get.operation.0),
+        &[METHOD_METADATA_DISPATCH]
+    );
+    // the scope is exactly CP-005's verify and get
+    assert!(policy_read_open(ProviderRole::Backup, get.operation.0));
+    assert!(policy_read_open(
+        ProviderRole::Backup,
+        dispatch::OPERATION_BACKUP_POLICY_VERIFY
+    ));
+    for (role, op) in [
+        (
+            ProviderRole::ProductAdmin,
+            dispatch::OPERATION_BACKUP_POLICY_GET_ROUTE,
+        ),
+        (
+            ProviderRole::ProductAdmin,
+            dispatch::OPERATION_BACKUP_POLICY_VERIFY,
+        ),
+        (ProviderRole::Backup, "namespaces.backup_policies.create"),
+        (ProviderRole::Backup, "namespaces.backup_policies.list"),
+    ] {
+        assert!(!policy_read_open(role, op), "{role:?} {op}");
+    }
+    // the outer dispatch: a read carrying the policy, no key
+    let outer = outer_for(get);
+    assert_eq!(outer.operation, dispatch::OPERATION_BACKUP_POLICY_GET_ROUTE);
+    assert_eq!(outer.idempotency, None);
+    assert_eq!(outer.if_match, None);
+    assert!(outer.body.is_empty());
+    assert_eq!(
+        outer.path_param("policy_id"),
+        Some(
+            nv_stx_types::id::BackupPolicyId::from_bytes([0xB1; 16])
+                .unwrap()
+                .to_text()
+                .as_str()
+        )
+    );
+    // ALLOW: the one policy read under the get dispatch
+    let read = metadata_of(&outer, dispatch::OPERATION_BACKUP_POLICY_GET);
+    let (r, h, s) = run_nested(
+        get,
+        METHOD_METADATA_DISPATCH,
+        read.encode_to_vec(),
+        stored(),
+    );
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(h.roles.lock().unwrap().as_slice(), &[ProviderRole::Backup]);
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Respond(Ok(_))]
+    ));
+    let f = s.forwards.lock().unwrap();
+    let [(role, _, bytes, origin)] = f.as_slice() else {
+        panic!("{}", f.len())
+    };
+    assert_eq!(*role, HandlerRole::Metadata);
+    assert_eq!(bytes, &read.encode_to_vec());
+    assert_eq!(origin.provider_code, 0x0101);
+    assert_eq!(origin.provider, "cp-005");
+    drop(f);
+    // DENY: another 0x0101 operation under the get dispatch
+    for op in [
+        "metadata.backup_policy.create",
+        "metadata.namespace_security_profile.update",
+        "metadata.backup_policy.list",
+    ] {
+        let (_, h, s) = run_nested(
+            get,
+            METHOD_METADATA_DISPATCH,
+            metadata_of(&outer, op).encode_to_vec(),
+            stored(),
+        );
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Violation(_)]
+            ),
+            "{op}"
+        );
+        assert!(s.forwards.lock().unwrap().is_empty(), "{op}");
+    }
+    // DENY: repository.get under the get dispatch
+    let (_, h, s) = run_nested(
+        get,
+        METHOD_REPOSITORY_GET,
+        repository_get_of(&outer, &get_body("repository")).encode_to_vec(),
+        stored(),
+    );
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Violation(_)]
+    ));
+    assert!(s.forwards.lock().unwrap().is_empty());
+    // DENY: the policy read under the create dispatch and under a non-backup dispatch
+    let create = row_as(ProviderRole::Backup, "namespaces.backup_policies.create");
+    for (why, open) in [("create", create), ("profile update", row())] {
+        let read = metadata_of(&outer_for(open), dispatch::OPERATION_BACKUP_POLICY_GET);
+        let (_, h, s) = run_nested(
+            open,
+            METHOD_METADATA_DISPATCH,
+            read.encode_to_vec(),
+            stored(),
+        );
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Violation(_)]
+            ),
+            "{why}"
+        );
+        assert!(s.forwards.lock().unwrap().is_empty(), "{why}");
+    }
+}
+
 /// S4.7 slice 5: the `If-Match` rule is the row's. ALLOW: the role-binding create row (`revision: none`) dispatches
 /// with no `If-Match`, field 8 unset, and a tag the client sent anyway is not carried. DENY: the profile row still
 /// refuses a missing one (428), and several tags are refused on either row (412).
@@ -1373,4 +1525,317 @@ fn s419b_an_audited_get_is_relayed_as_a_read_and_an_audited_mutation_needs_its_k
         Routed::Ok(200, br#"{"etag":"\"r1\""}"#.to_vec(), Some(1))
     );
     assert_eq!(*h.calls.lock().unwrap(), 1);
+}
+
+/// S6.23 M9-2: the system membership routes.
+const MEMBERSHIP: &str = "/v1/system/membership";
+
+fn membership_member() -> String {
+    format!(
+        "/v1/system/membership/members/{}",
+        nv_stx_types::id::NodeId::from_bytes([0x4E; 16]).unwrap()
+    )
+}
+
+fn system_session() -> VerifiedClusterSession {
+    let mut s = session();
+    s.principal_home = PrincipalHome::System;
+    s
+}
+
+/// The membership route `method path` as `session` sends it with `if_match`, `key` and `body`, CP-023 answering
+/// `answer` with no nested request.
+fn membership_run(
+    session: &VerifiedClusterSession,
+    method: &str,
+    path: &str,
+    if_match: Option<&str>,
+    body: &[u8],
+    answer: DispatchResponse,
+) -> (Result<Routed, Refused>, Arc<Handler>) {
+    let (row, params) = nv_stx_mgmt_api::route::resolve(method, path).unwrap();
+    let input = RouteInput {
+        row,
+        path,
+        params: &params,
+        if_match: Ok(if_match),
+        idempotency_key: Ok(Some(KEY)),
+        body,
+        query: None,
+    };
+    let h = Arc::new(Handler {
+        nested: Vec::new(),
+        answer: Ok(answer),
+        relayed: Mutex::new(Vec::new()),
+        calls: Mutex::new(0),
+        roles: Mutex::new(Vec::new()),
+        method: dispatch::METHOD_METADATA_DISPATCH,
+    });
+    let s = Arc::new(Storage {
+        forwards: Mutex::new(Vec::new()),
+        answer: Ok(stored()),
+    });
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(session, no_reresolve, &input, &rid()), h)
+}
+
+fn membership_outer(
+    session: &VerifiedClusterSession,
+    method: &str,
+    path: &str,
+    if_match: Option<&str>,
+    body: &[u8],
+) -> Result<DispatchRequest, Refused> {
+    let (row, params) = nv_stx_mgmt_api::route::resolve(method, path).unwrap();
+    outer_request(
+        session,
+        &RouteInput {
+            row,
+            path,
+            params: &params,
+            if_match: Ok(if_match),
+            idempotency_key: Ok(Some(KEY)),
+            body,
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+}
+
+/// R17 ALLOW: a system principal's membership GET and declare are dispatched with the chain `[Cluster(the session's
+/// cluster)]` and the system actor scope; `"r0"` is If-Match 0 on these rows only; the declare's body is the node the
+/// path names, never the client's; the declare is a keyed mutation. DENY: a declare body other than `{}`, no If-Match
+/// (428), and `"r0"` on a tenant row (it is no revision there).
+#[test]
+fn s623_m9_2_a_system_principal_targets_its_own_cluster() {
+    let sys = system_session();
+    let get = membership_outer(&sys, "GET", MEMBERSHIP, None, b"").unwrap();
+    assert_eq!(get.operation, "system.membership.get");
+    assert_eq!(get.target_chain.len(), 1);
+    assert_eq!(
+        (get.target_chain[0].kind, get.target_chain[0].id.as_slice()),
+        (ScopeKind::Cluster as i32, CLUSTER.as_slice())
+    );
+    assert!(get.body.is_empty() && get.if_match.is_none() && get.idempotency.is_none());
+    assert_eq!(
+        get.principal.as_ref().unwrap().to_domain().unwrap().home,
+        PrincipalHome::System
+    );
+    assert!(dispatch::check_request(&get).is_ok());
+
+    let path = membership_member();
+    let d = membership_outer(&sys, "PUT", &path, Some("\"r0\""), b"{}").unwrap();
+    assert_eq!(d.operation, "system.membership.members.declare");
+    assert_eq!(d.if_match, Some(0));
+    assert_eq!(d.target_chain, get.target_chain);
+    let body: serde_json::Value = serde_json::from_slice(&d.body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({ "node_id": path.rsplit('/').next().unwrap() })
+    );
+    assert!(d.idempotency.is_some());
+    assert_eq!(d.principal_state_generation, PSG);
+    assert!(dispatch::check_request(&d).is_ok());
+    let d3 = membership_outer(&sys, "PUT", &path, Some("\"r3\""), b" { } ").unwrap();
+    assert_eq!((d3.if_match, d3.body), (Some(3), d.body.clone()));
+
+    for body in [&br#"{"node_id":"nd_x"}"#[..], b"", b"[]", b"null"] {
+        assert_eq!(
+            membership_outer(&sys, "PUT", &path, Some("\"r0\""), body).unwrap_err(),
+            Refused::Code(err::ERR_MALFORMED_MESSAGE),
+            "{body:?}"
+        );
+    }
+    assert_eq!(
+        membership_outer(&sys, "PUT", &path, None, b"{}").unwrap_err(),
+        Refused::Code(err::ERR_PRECONDITION_REQUIRED)
+    );
+    assert_eq!(
+        membership_outer(
+            &sys,
+            "PUT",
+            "/v1/system/membership/members/nd_not-a-node",
+            Some("\"r0\""),
+            b"{}"
+        )
+        .unwrap_err(),
+        Refused::Code(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    let p = params();
+    assert_eq!(
+        outer_request(
+            &session(),
+            &input(&p, Ok(Some("\"r0\"")), Ok(Some(KEY)), BODY),
+            &rid(),
+            0
+        )
+        .unwrap_err(),
+        Refused::Code(err::ERR_REVISION_CONFLICT),
+        "\"r0\" is a revision on the membership rows only"
+    );
+}
+
+/// R17/R18 DENY: a tenant principal on either membership route is `AUZ_DENIED` with nothing dispatched. PIN (R17):
+/// the system-principal refusal opens for the membership rows only: a system principal on a namespace row and on a
+/// tenant row is still `AUZ_DENIED` with nothing dispatched. ALLOW: the system principal's GET is dispatched once.
+#[test]
+fn s623_m9_2_only_the_membership_rows_take_a_system_principal() {
+    let path = membership_member();
+    for (method, p, tag) in [
+        ("GET", MEMBERSHIP, None),
+        ("PUT", path.as_str(), Some("\"r0\"")),
+    ] {
+        let (r, h) = membership_run(&session(), method, p, tag, b"{}", stored());
+        assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED), "{p}");
+        assert_eq!(*h.calls.lock().unwrap(), 0, "{p}: nothing dispatched");
+    }
+    let sys = system_session();
+    let tenant_limits = format!(
+        "/v1/tenants/{}/limits",
+        TenantId::from_bytes(TENANT).unwrap()
+    );
+    for (method, p, tag) in [
+        ("PATCH", PATH, Some("\"r1\"")),
+        (
+            "GET",
+            "/v1/namespaces/ns_01h00000000000000000000035/limits",
+            None,
+        ),
+        ("GET", tenant_limits.as_str(), None),
+    ] {
+        let (r, h) = membership_run(&sys, method, p, tag, BODY, stored());
+        assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED), "{p}");
+        assert_eq!(*h.calls.lock().unwrap(), 0, "{p}: nothing dispatched");
+    }
+    let (r, h) = membership_run(&sys, "GET", MEMBERSHIP, None, b"", view());
+    assert_eq!(
+        r.unwrap(),
+        Routed::Ok(200, br#"{"etag":"\"r1\""}"#.to_vec(), Some(1))
+    );
+    assert_eq!(*h.calls.lock().unwrap(), 1);
+}
+
+/// A declare's 2xx without its audit reference is an unknown outcome reconciled by the key; with one it is relayed.
+#[test]
+fn s623_m9_2_a_declare_answer_without_its_audit_reference_is_unknown() {
+    let path = membership_member();
+    let sys = system_session();
+    let mut no_ref = stored();
+    no_ref.audit_ref.clear();
+    let (r, _) = membership_run(&sys, "PUT", &path, Some("\"r0\""), b"{}", no_ref);
+    assert!(matches!(r.unwrap_err(), Refused::Unknown(_)));
+    let (r, h) = membership_run(&sys, "PUT", &path, Some("\"r0\""), b"{}", stored());
+    assert_eq!(r.unwrap(), Routed::Ok(200, b"{}".to_vec(), Some(2)));
+    assert_eq!(*h.calls.lock().unwrap(), 1);
+}
+
+/// S6.23 M9-2b (R28) ALLOW: a system principal's drain (`POST …/drain`, body `{}`) and remove (`DELETE`, body ignored,
+/// never parsed) are dispatched with the chain `[Cluster(the session's cluster)]`, the system actor, the stored tag and
+/// a key, the dispatch body naming the path's node; the drain's key binding differs from a declare's under the same
+/// key (operation and target are bound). DENY: a drain body other than `{}` is 422 `MGT_FIELD_INVALID`; `"r0"` on a
+/// drain or remove is 412 (no record to move), no If-Match 428, no key `ERR_IDEMPOTENCY_KEY_REQUIRED`, each with
+/// nothing built.
+#[test]
+fn s623_m9_2b_a_system_principal_drains_and_removes_its_clusters_node() {
+    let sys = system_session();
+    let member = membership_member();
+    let drain_path = format!("{member}/drain");
+    let node = member.rsplit('/').next().unwrap();
+    let declare = membership_outer(&sys, "PUT", &member, Some("\"r0\""), b"{}").unwrap();
+    for (method, path, body, op) in [
+        (
+            "POST",
+            drain_path.as_str(),
+            &b"{}"[..],
+            "system.membership.members.drain",
+        ),
+        (
+            "DELETE",
+            member.as_str(),
+            &b"not json"[..],
+            "system.membership.members.remove",
+        ),
+    ] {
+        let d = membership_outer(&sys, method, path, Some("\"r7\""), body).unwrap();
+        assert_eq!(d.operation, op);
+        assert_eq!(d.if_match, Some(7));
+        assert_eq!(d.target_chain, declare.target_chain);
+        let sent: serde_json::Value = serde_json::from_slice(&d.body).unwrap();
+        assert_eq!(sent, serde_json::json!({ "node_id": node }));
+        let (mine, theirs) = (
+            d.idempotency.as_ref().unwrap(),
+            declare.idempotency.as_ref().unwrap(),
+        );
+        assert_eq!(mine.key_fingerprint, theirs.key_fingerprint);
+        assert_ne!(
+            mine.binding_digest, theirs.binding_digest,
+            "{op}: another binding"
+        );
+        assert!(dispatch::check_request(&d).is_ok(), "{op}");
+        for tag in ["\"r0\"", "\"rx\""] {
+            assert_eq!(
+                membership_outer(&sys, method, path, Some(tag), body).unwrap_err(),
+                Refused::Code(err::ERR_REVISION_CONFLICT),
+                "{op} {tag}"
+            );
+        }
+        assert_eq!(
+            membership_outer(&sys, method, path, None, body).unwrap_err(),
+            Refused::Code(err::ERR_PRECONDITION_REQUIRED),
+            "{op}"
+        );
+        let (row, params) = nv_stx_mgmt_api::route::resolve(method, path).unwrap();
+        let no_key = outer_request(
+            &sys,
+            &RouteInput {
+                row,
+                path,
+                params: &params,
+                if_match: Ok(Some("\"r7\"")),
+                idempotency_key: Ok(None),
+                body,
+                query: None,
+            },
+            &rid(),
+            0,
+        );
+        assert_eq!(
+            no_key.unwrap_err(),
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
+            "{op}"
+        );
+    }
+    for body in [&br#"{"force":true}"#[..], b"", b"[]", b"null"] {
+        assert_eq!(
+            membership_outer(&sys, "POST", &drain_path, Some("\"r7\""), body).unwrap_err(),
+            Refused::Code(nv_stx_errors::mgt::MGT_FIELD_INVALID),
+            "{body:?}"
+        );
+    }
+}
+
+/// S6.23 M9-2b (R17/R18 DENY, security): a tenant principal's drain or remove is `AUZ_DENIED` with nothing dispatched.
+/// ALLOW: the system principal's drain with its stored tag is dispatched once, its 200 relayed; one without its audit
+/// reference is an unknown outcome reconciled by the key.
+#[test]
+fn s623_m9_2b_only_a_system_principal_drains_or_removes() {
+    let member = membership_member();
+    let drain_path = format!("{member}/drain");
+    for (method, p) in [("POST", drain_path.as_str()), ("DELETE", member.as_str())] {
+        let (r, h) = membership_run(&session(), method, p, Some("\"r7\""), b"{}", stored());
+        assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED), "{method}");
+        assert_eq!(*h.calls.lock().unwrap(), 0, "{method}: nothing dispatched");
+    }
+    let sys = system_session();
+    let (r, h) = membership_run(&sys, "POST", &drain_path, Some("\"r7\""), b"{}", stored());
+    assert_eq!(r.unwrap(), Routed::Ok(200, b"{}".to_vec(), Some(2)));
+    assert_eq!(*h.calls.lock().unwrap(), 1);
+    let mut no_ref = stored();
+    no_ref.audit_ref.clear();
+    let (r, _) = membership_run(&sys, "DELETE", &member, Some("\"r7\""), b"", no_ref);
+    assert!(matches!(r.unwrap_err(), Refused::Unknown(_)));
 }

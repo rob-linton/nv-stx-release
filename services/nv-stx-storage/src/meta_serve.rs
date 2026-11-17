@@ -14,8 +14,8 @@ use nv_stx_auth::s3cred::{Clock, SecretOpener};
 use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{HeldScoped, HeldSnapshot};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{
-    AdapterPorts, EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, PolicyStateStore,
-    ServeMetaError, ServiceAssignments,
+    EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, PolicyStateStore, ServeMetaError,
+    ServiceAssignments,
 };
 use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
 use nv_stx_errors::{NvStxError, err};
@@ -113,6 +113,59 @@ pub(crate) struct MetaHost<E, S, P, G, O, K, R, H> {
     /// (P3b-2 S4: every `data-path` build; a product exec host sets it from S5.)
     #[cfg(feature = "data-path")]
     pub(crate) replayed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
+    /// S6.23 M5a (bed only): the authority C2 `ReadClusterMembership` (method 14) reads the ClusterMembership record
+    /// from ([`MetaHost::set_membership`]); unset, the method is `METHOD_UNSUPPORTED` as in every product build.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) membership: std::sync::OnceLock<Arc<TikvAuthority>>,
+}
+
+/// S6.23 M5a: C2 `ReadClusterMembership` over `authority`: the request body must be the record's key; the answer is
+/// the stored value re-encoded through SEAM-03's codec at its revision (empty when no record exists), which the lb
+/// decodes with the same codec. A read only: the lb routes by it, and storage's own gates stay the safety line.
+#[cfg(feature = "bed-config-source")]
+async fn read_cluster_membership(
+    authority: &TikvAuthority,
+    body: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, ServeMetaError> {
+    read_membership_keyed(body, async |key| {
+        use nv_stx_metadata::records::cluster_membership::encode_cluster_membership;
+        match authority
+            .cluster_membership()
+            .await
+            .map_err(ServeMetaError::Failed)?
+        {
+            None => Ok(Zeroizing::new(Vec::new())),
+            Some((record, revision)) => encode_cluster_membership(&key, &record, revision)
+                .map(Zeroizing::new)
+                .map_err(|_| internal()),
+        }
+    })
+    .await
+}
+
+/// [`read_cluster_membership`]'s key check: `read` (the record's read, given its key) runs only when `body` is exactly
+/// the ClusterMembership key; any other body (one byte changed, empty) is `MD_KEY_MALFORMED` with nothing read.
+#[cfg(feature = "bed-config-source")]
+pub(crate) async fn read_membership_keyed<F>(
+    body: &[u8],
+    read: F,
+) -> Result<Zeroizing<Vec<u8>>, ServeMetaError>
+where
+    F: AsyncFnOnce(Vec<u8>) -> Result<Zeroizing<Vec<u8>>, ServeMetaError>,
+{
+    let key = nv_stx_metadata::records::cluster_membership::cluster_membership_key()
+        .map_err(|_| internal())?;
+    if body != key.as_slice() {
+        return Err(ServeMetaError::Failed(
+            NvStxError::builder(nv_stx_errors::md::MD_KEY_MALFORMED).build(),
+        ));
+    }
+    read(key).await
+}
+
+#[cfg(feature = "bed-config-source")]
+fn internal() -> ServeMetaError {
+    ServeMetaError::Failed(NvStxError::builder(err::ERR_INTERNAL).build())
 }
 
 /// BENCH CEILING ONLY: one META call's read barrier (`BenchAck::meta_barrier`), `Err` with the retryable
@@ -153,13 +206,12 @@ async fn bench_barrier(
 }
 
 impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
-    /// A host over `ports`, driven on `rt` (the process runtime; never called from one of its own worker threads).
-    #[cfg_attr(
-        not(feature = "bed-config-source"),
-        allow(dead_code, reason = "only the bed's host is built from its ports")
-    )]
+    /// A host over `ports`, driven on `rt` (the process runtime; never called from one of its own worker threads). Since
+    /// S4.20 slice 1 the bed's start builds its adapter first (`with_meter`) and uses [`Self::from_adapter`]; the
+    /// tests build theirs from ports.
+    #[cfg(test)]
     pub(crate) fn new(
-        ports: AdapterPorts<E, S, P, G, O, K, R, H>,
+        ports: nv_stx_cp_019_tikv_metadata::lb_adapter::AdapterPorts<E, S, P, G, O, K, R, H>,
         rt: tokio::runtime::Handle,
     ) -> Self {
         Self::from_adapter(LbAdapter::new(ports), rt)
@@ -177,7 +229,15 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
             bench: std::sync::OnceLock::new(),
             #[cfg(feature = "data-path")]
             replayed: std::sync::OnceLock::new(),
+            #[cfg(feature = "bed-config-source")]
+            membership: std::sync::OnceLock::new(),
         }
+    }
+
+    /// S6.23 M5a (bed only): serves C2 `ReadClusterMembership` from `authority` (set once, at start).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_membership(&self, authority: Arc<TikvAuthority>) {
+        let _ = self.membership.set(authority);
     }
 
     /// Puts the process's background-publication read barrier (option (A) one-sync, or the bed's BENCH CEILING) in front
@@ -255,6 +315,35 @@ pub(crate) fn cp018_providers(
     })
 }
 
+impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H>
+where
+    E: EndpointDirectory + 'static,
+    S: ServiceAssignments + 'static,
+    P: PolicyStateStore + 'static,
+    G: GuardStandIns + 'static,
+    O: SecretOpener + 'static,
+    K: Clock + 'static,
+    R: TokenRootRing + 'static,
+    H: HolderDirectory + 'static,
+{
+    /// One C2 call: S6.23 M5a's `ReadClusterMembership` when the bed set its authority ([`Self::set_membership`]),
+    /// every other method (and method 14 without it, `METHOD_UNSUPPORTED`) through CP-019's adapter.
+    async fn serve_c2(
+        &self,
+        peer: &ServiceInstanceRef,
+        method: u16,
+        body: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, ServeMetaError> {
+        #[cfg(feature = "bed-config-source")]
+        if u32::from(method) == nv_stx_rpc::meta::method::READ_CLUSTER_MEMBERSHIP
+            && let Some(authority) = self.membership.get()
+        {
+            return read_cluster_membership(authority, body).await;
+        }
+        self.adapter.serve_meta(peer, method, body).await
+    }
+}
+
 impl<E, S, P, G, O, K, R, H> MetaServe for MetaHost<E, S, P, G, O, K, R, H>
 where
     E: EndpointDirectory + 'static,
@@ -292,7 +381,7 @@ where
             {
                 return Ok(Err(e));
             }
-            tokio::time::timeout(bound, self.adapter.serve_meta(peer, method, body)).await
+            tokio::time::timeout(bound, self.serve_c2(peer, method, body)).await
         });
         served_outcome(served, method, bound)
     }
@@ -327,10 +416,14 @@ where
                 done(served_outcome(Ok(Err(e)), method, bound));
                 return;
             }
-            let served =
-                tokio::time::timeout(bound, self.adapter.serve_meta(&peer, method, &body)).await;
+            let served = tokio::time::timeout(bound, self.serve_c2(&peer, method, &body)).await;
             done(served_outcome(served, method, bound));
         });
+    }
+
+    /// (S4.20 slice 1) Only an adapter built `with_meter` (the bed host's, `meta_host::build`) serves method 7.
+    fn serves_meter(&self) -> bool {
+        self.adapter.serves_meter()
     }
 }
 
@@ -355,5 +448,76 @@ fn served_outcome(
 
 // S4.2, S1.17: the broker search in a CP-018 namespace through `with_cp018` and the start's `with_configured_cp018`, in
 // every build with CP-018 linked (the file gates itself on `provider-cp-018`)
+// S4.2 (XO MAJOR, 17 November 2026): storage.broker.local is served by the META host of every build that links
+// CP-019, the product's (`product_meta::serve`) as well as the bed's, so this impl is not bed-only
+impl<E, S, P, G, O, K, R, H> crate::broker::BrokerServe for MetaHost<E, S, P, G, O, K, R, H>
+where
+    E: EndpointDirectory + Send + Sync + 'static,
+    S: ServiceAssignments + Send + Sync + 'static,
+    P: PolicyStateStore + Send + Sync + 'static,
+    G: GuardStandIns + Send + Sync + 'static,
+    O: Send + Sync + 'static,
+    K: Clock + Send + Sync + 'static,
+    R: TokenRootRing + Send + Sync + 'static,
+    H: HolderDirectory + Send + Sync + 'static,
+{
+    /// S4.2 c: one broker call on the process runtime from the connection's own thread (never a runtime worker),
+    /// bounded by [`crate::broker::CALL_BOUND`] (a version count by [`crate::broker::COUNT_CALL_BOUND`]).
+    fn serve_broker(&self, role: nv_stx_types::topology::ServiceRole, body: &[u8]) -> Vec<u8> {
+        let bound = crate::broker::bound_for(body);
+        // S6.25 (q77): a search reads published heads, so it waits for every publication answered before it, as LIST
+        // and ResolveRead do (BENCH CEILING ONLY; this thread is the connection's own, never a runtime worker)
+        #[cfg(feature = "data-path")]
+        if let Err(code) = search_barrier(
+            self.bench.get().map(|b| &**b),
+            self.replayed.get().map(|r| &**r),
+        ) {
+            return crate::broker::refusal(code);
+        }
+        let served = self.rt.block_on(async {
+            tokio::time::timeout(bound, self.adapter.serve_broker(role, body)).await
+        });
+        served.unwrap_or_else(|_| {
+            tracing::warn!(bound_ms = ?bound.as_millis(), "broker call ran out of its bound");
+            crate::broker::deadline_refusal()
+        })
+    }
+}
+
+/// The longest a broker search waits for earlier answered publications: half its [`crate::broker::CALL_BOUND`], so
+/// the search itself keeps the other half.
+#[cfg(feature = "data-path")]
+const SEARCH_BARRIER: Duration = Duration::from_millis(500);
+
+/// S6.25 (q77): the gate of one broker search (`POST /v1/search`). Before the start's crash replay finished it is
+/// refused with the retryable `MD_AUTHORITY_UNAVAILABLE` (the replay may still publish answered PUTs the search would
+/// miss); then it waits for every background publication answered before it arrived, of any bucket (the request names
+/// its bucket by name, which only CP-019 resolves), at most [`SEARCH_BARRIER`] (E4: never for PUTs answered after it),
+/// and is refused the same way when that runs out. So an object a client was answered for before the search is in it.
+#[cfg(feature = "data-path")]
+fn search_barrier(
+    bench: Option<&crate::exec::bench_ack::BenchAck>,
+    replayed: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), nv_stx_errors::ErrorCode> {
+    use nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE;
+    let replay_pending = replayed.is_some_and(|r| !r.load(std::sync::atomic::Ordering::Acquire))
+        || bench.is_some_and(crate::exec::bench_ack::BenchAck::replay_pending);
+    if replay_pending {
+        tracing::warn!(
+            "OPTION (A): a broker search before the start's crash replay finished; refused as unavailable"
+        );
+        return Err(MD_AUTHORITY_UNAVAILABLE);
+    }
+    if let Some(b) = bench
+        && !b.settled_before(b.floor_epoch(), SEARCH_BARRIER)
+    {
+        tracing::warn!(
+            "BENCH CEILING: a broker search waited out the read barrier; refused as unavailable"
+        );
+        return Err(MD_AUTHORITY_UNAVAILABLE);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod search_cp018_tests;
