@@ -186,10 +186,10 @@ pub(crate) struct ClaimHost {
     /// The DTS adapter's last report and session start, left by its supervisor and read only by node `/capabilities`
     /// (SEAM-26 §3.12: reading status never calls the adapter or DTS).
     pub(crate) nvi06_ctx: Arc<super::providers::IntegrationContext>,
-    /// The read-only BMC Redfish adapter's `nvpv/1` session state (S4.28 R2), behind node `/capabilities`
+    /// The read-only BMC inventory adapter's `nvpv/1` session state (S4.28 R2), behind node `/capabilities`
     /// `integrations[]` only: `not_installed` until a supervisor is attached.
     pub(crate) nvi11: super::providers::ProviderStatus,
-    /// The Redfish adapter's last report (with its inventory summary) and session start, left by its supervisor and
+    /// The BMC adapter's last report (with its inventory summary) and session start, left by its supervisor and
     /// read only by node `/capabilities` (reading never calls the adapter or the BMC).
     pub(crate) nvi11_ctx: Arc<super::providers::IntegrationContext>,
     /// S4.22 S4: the host's R2 audit delivery, whose per-sink cursors `GET /v1/system/observability/config` reports;
@@ -580,7 +580,7 @@ impl ClaimHost {
         self
     }
 
-    /// The host reporting the Redfish adapter's supervisor state and the report context its session fills (S4.28 R2).
+    /// The host reporting the BMC adapter's supervisor state and the report context its session fills (S4.28 R2).
     pub(crate) fn with_nvi11(
         mut self,
         status: super::providers::ProviderStatus,

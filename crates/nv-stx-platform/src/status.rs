@@ -508,7 +508,7 @@ pub struct ObservationReport {
     pub counter_resets: u64,
     /// The latest read.
     pub latest: Observation,
-    /// A read-only inventory summary of the last complete read (S4.28 R2: the BMC Redfish adapter's); absent for an
+    /// A read-only inventory summary of the last complete read (S4.28 R2: the BMC inventory adapter's); absent for an
     /// adapter that reads no inventory (the DTS adapter), and absent from the JSON then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory: Option<InventorySummary>,

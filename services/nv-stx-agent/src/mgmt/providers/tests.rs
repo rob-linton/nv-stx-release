@@ -1079,7 +1079,7 @@ fn the_cp006_entry_is_agent_hosted_on_its_nvpv_socket() {
     // S4.28 slice 1: the DTS adapter, CP-006's shape but exclusive to its descriptor's family
     assert_eq!(HOSTED[4], &NVI06DTS);
     assert_eq!(NVI06DTS, NVI06DTS_SHAPE);
-    // S4.28 R2: the Redfish adapter, the DTS adapter's shape on its own socket and account
+    // S4.28 R2: the BMC adapter, the DTS adapter's shape on its own socket and account
     assert_eq!(HOSTED[5], &NVI11BMC);
     assert_eq!(NVI11BMC, NVI11BMC_SHAPE);
     assert_eq!(
@@ -1090,34 +1090,34 @@ fn the_cp006_entry_is_agent_hosted_on_its_nvpv_socket() {
             "cp-006",
             "cp-005",
             "nvi-06-dts",
-            "nvi-11-redfish"
+            "nvi-11-bmc"
         ],
         "an independent spelling of the closed list"
     );
     assert_eq!(
         INTEGRATION_ADAPTERS.map(|s| s.instance),
-        ["nvi-06-dts", "nvi-11-redfish"]
+        ["nvi-06-dts", "nvi-11-bmc"]
     );
 }
 
-/// S4.28 R2: the Redfish adapter's entry, spelled out independently of the table (the account by SEAM-19 §3.2's rule:
+/// S4.28 R2: the BMC adapter's entry, spelled out independently of the table (the account by SEAM-19 §3.2's rule:
 /// `nvstx-` and the instance without its dashes).
 const NVI11BMC_SHAPE: ProviderSpec = ProviderSpec {
-    instance: "nvi-11-redfish",
-    account: "nvstx-nvi11redfish",
+    instance: "nvi-11-bmc",
+    account: "nvstx-nvi11bmc",
     family: ("nv-stx.telemetry.v1", 1),
-    release: ("nvi-11-redfish", "nv-stx-nvi-11-redfish"),
-    socket: "providers/nvi-11-redfish/nvpv.sock",
-    unit_socket: "providers/nvi-11-redfish/nvpv.sock",
+    release: ("nvi-11-bmc", "nv-stx-nvi-11-bmc"),
+    socket: "providers/nvi-11-bmc/nvpv.sock",
+    unit_socket: "providers/nvi-11-bmc/nvpv.sock",
     exclusive: true,
     thread: "nvstx-nvi11-supervisor",
 };
 
 /// S4.28 R2, DENY: `integration_status` is refused to every provider but the two hosted adapters (CP-023, CP-020,
 /// CP-006, CP-005 and the login broker's provider get `ERR_UNSUPPORTED`); each adapter reports only its own entry (the
-/// DTS adapter's session sending the Redfish report, or the Redfish adapter's sending the DTS one, is refused), only
-/// the Redfish adapter may send an inventory, and an identifier-shaped inventory text refuses the report; nothing is
-/// kept. ALLOW: the Redfish adapter's own report with its inventory summary is kept in its own context, and its
+/// DTS adapter's session sending the BMC report, or the BMC adapter's sending the DTS one, is refused), only
+/// the BMC adapter may send an inventory, and an identifier-shaped inventory text refuses the report; nothing is
+/// kept. ALLOW: the BMC adapter's own report with its inventory summary is kept in its own context, and its
 /// configuration carries the context.
 #[test]
 fn the_integration_status_handler_keeps_each_adapters_own_report_only() {
@@ -1147,7 +1147,7 @@ fn the_integration_status_handler_keeps_each_adapters_own_report_only() {
         }],
         manager_firmware: Vec::new(),
     };
-    let bmc = mk("nvi-11-redfish", Some(summary.clone()));
+    let bmc = mk("nvi-11-bmc", Some(summary.clone()));
     let body = bmc.encode().unwrap();
     let ctx = IntegrationContext::default();
     for other in [&CP023, &CP020, &CP006, &CP005, &AUTHN_REF] {
@@ -1158,7 +1158,7 @@ fn the_integration_status_handler_keeps_each_adapters_own_report_only() {
             other.instance
         );
     }
-    // the DTS adapter's session cannot feed the Redfish entry, nor send an inventory for its own
+    // the DTS adapter's session cannot feed the BMC entry, nor send an inventory for its own
     assert_eq!(
         integration_answer(&NVI06DTS, &ctx, &body),
         Err("ERR_MALFORMED_MESSAGE")
@@ -1168,7 +1168,7 @@ fn the_integration_status_handler_keeps_each_adapters_own_report_only() {
         integration_answer(&NVI06DTS, &ctx, &dts_with_inventory),
         Err("ERR_MALFORMED_MESSAGE")
     );
-    // the Redfish adapter's session cannot feed the DTS entry
+    // the BMC adapter's session cannot feed the DTS entry
     let dts = mk("nvi-06-dts", None).encode().unwrap();
     assert_eq!(
         integration_answer(&NVI11BMC, &ctx, &dts),
@@ -1190,7 +1190,7 @@ fn the_integration_status_handler_keeps_each_adapters_own_report_only() {
     assert!(cfg.integration.is_some());
     assert_eq!(
         cfg.socket,
-        Path::new("/run/nv-stx/providers/nvi-11-redfish/nvpv.sock")
+        Path::new("/run/nv-stx/providers/nvi-11-bmc/nvpv.sock")
     );
 }
 

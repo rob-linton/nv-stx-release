@@ -1,7 +1,7 @@
 //! Node `/capabilities` `integrations[]` (S4.28 slice 1; SEAM-26 §3.12, §3.26): the SEAM-26 `IntegrationStatus` of each
 //! installed NVIDIA integration, built from what the agent already holds, then projected to the SEAM-17 wire form.
 //!
-//! The integrations are `nvi-06-dts`, the read-only DTS adapter, and `nvi-11-redfish`, the read-only BMC Redfish
+//! The integrations are `nvi-06-dts`, the read-only DTS adapter, and `nvi-11-bmc`, the read-only BMC
 //! inventory adapter (S4.28 R2). Each entry exists only while the host journal holds a deciding `0x8032` installation
 //! record for that adapter that is not a removal: no record, no entry (never a fabricated one). The facets come from
 //! three sources, each named in its facet:
@@ -13,7 +13,7 @@
 //! | qualified, ownership | agent | `unqualified` (no matrix binding exists); `confirmed` with no reference (the adapter requests no owned resource and holds no delegation) |
 //! | healthy | adapter | its last `integration_status` report: healthy, degraded or unhealthy with reasons; `stale` once the report is older than three declared intervals or the session is gone; `unknown` before any report |
 //!
-//! An entry's `inventory` is the adapter's inventory summary from its last report (only the Redfish adapter sends one),
+//! An entry's `inventory` is the adapter's inventory summary from its last report (only the BMC adapter sends one),
 //! with its age as of the read; `null` otherwise.
 //!
 //! Reading makes no call: no adapter request, no DTS or BMC read, no systemd query (SEAM-26 §3.12, "reading status

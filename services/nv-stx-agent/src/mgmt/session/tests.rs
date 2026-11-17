@@ -2931,10 +2931,10 @@ fn the_node_capabilities_show_the_installed_dts_integration() {
 }
 
 /// S4.28 R2 (operator q147 option A; SEAM-26 §3.12, §3.16 `inventory.read`): node `/capabilities` shows the hosted
-/// BMC Redfish adapter with its inventory summary. The report enters through the host method's own handler
-/// (`integration_answer`, the supervisor's path). DENY: with no installation record of `nvi-11-redfish` there is no
+/// BMC inventory adapter with its inventory summary. The report enters through the host method's own handler
+/// (`integration_answer`, the supervisor's path). DENY: with no installation record of `nvi-11-bmc` there is no
 /// entry although a report is kept; the DTS adapter, not installed, has none either. ALLOW: with its active `0x8032`
-/// record, a session up and a report kept, the one entry is `nvi-11-redfish` with every facet and the summary (model,
+/// record, a session up and a report kept, the one entry is `nvi-11-bmc` with every facet and the summary (model,
 /// power state, firmware names and versions, the BMC's firmware) decoded by the strict SEAM-17 type, and no serial or
 /// MAC. DENY: the next report, a poll stopped by a 401, shows `unhealthy` with the status code only (never a body),
 /// and the last complete inventory stays.
@@ -2970,7 +2970,7 @@ fn the_node_capabilities_show_the_installed_bmc_integration_and_its_inventory() 
         version: Some(v.to_owned()),
     };
     let report = |latest: Observation, ok: u64, failed: u64| ObservationReport {
-        integration: "nvi-11-redfish".to_owned(),
+        integration: "nvi-11-bmc".to_owned(),
         declared_cadence_ms: 60_000,
         measured_cadence_ms: Some(60_004),
         last_success_age_ms: Some(30),
@@ -3006,7 +3006,7 @@ fn the_node_capabilities_show_the_installed_bmc_integration_and_its_inventory() 
 
     let rec = InstallationRecord {
         installation_id: nv_stx_types::id::InstallationId::from_bytes([0x11; 16]).unwrap(),
-        instance: Instance::Hosted("nvi-11-redfish".parse().unwrap()),
+        instance: Instance::Hosted("nvi-11-bmc".parse().unwrap()),
         artifact: [0x5b; 32],
         generation: 1,
         state: InstallationState::Active,
@@ -3030,7 +3030,7 @@ fn the_node_capabilities_show_the_installed_bmc_integration_and_its_inventory() 
     let list = v["integrations"].as_array().unwrap();
     assert_eq!(list.len(), 1, "only the installed adapter: {v}");
     let e: IntegrationEntry = serde_json::from_value(list[0].clone()).unwrap();
-    assert_eq!(e.integration, "nvi-11-redfish");
+    assert_eq!(e.integration, "nvi-11-bmc");
     assert_eq!(
         e.installation.as_deref(),
         Some(rec.installation_id.to_text().as_str())

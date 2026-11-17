@@ -722,7 +722,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         _ => None,
     };
     // S4.28 slice 1: the DTS adapter's last report, kept for node /capabilities (read there without any call); S4.28
-    // R2: the Redfish adapter's in its own context, so neither can stand in the other's entry
+    // R2: the BMC adapter's in its own context, so neither can stand in the other's entry
     let nvi06_ctx = std::sync::Arc::new(mgmt::providers::IntegrationContext::default());
     let nvi11_ctx = std::sync::Arc::new(mgmt::providers::IntegrationContext::default());
     let provider_cfg: mgmt::providers::ConfigFor = {
@@ -778,7 +778,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     }
     // S4.22 S2a: CP-006 on its nvpv.sock, like CP-023; its state feeds /services and the observability view
     // S4.18 B4: CP-005's management session is supervised for the backup routes; /services does not list it yet
-    // S4.28 slice 1: the DTS adapter's state and last report feed node /capabilities integrations[]; R2 the Redfish one's
+    // S4.28 slice 1: the DTS adapter's state and last report feed node /capabilities integrations[]; R2 the BMC one's
     let [
         cp023_status,
         cp020_status,

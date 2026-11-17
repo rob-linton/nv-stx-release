@@ -155,7 +155,7 @@ pub fn poll(client: &RedfishClient) -> PollOutcome {
         };
         match result {
             Ok(()) => {
-                tracing::debug!(document = doc.label(), "nvi-11-redfish: document read");
+                tracing::debug!(document = doc.label(), "nvi-11-bmc: document read");
                 out.read.push(doc);
             }
             Err(error) => {
@@ -163,7 +163,7 @@ pub fn poll(client: &RedfishClient) -> PollOutcome {
                 tracing::warn!(
                     document = doc.label(),
                     error = %error,
-                    "nvi-11-redfish: poll stopped at the first failure"
+                    "nvi-11-bmc: poll stopped at the first failure"
                 );
                 out.stopped = Some(PollStop {
                     document: doc,

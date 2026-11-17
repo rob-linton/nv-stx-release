@@ -91,8 +91,8 @@ pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
 /// the agent supervises only its management session on `provider-mgmt/cp-005/mgmt.sock`; nv-stx-storage is its data
 /// host. `nvi-06-dts` (S4.28 slice 1) is the read-only NVIDIA DTS adapter (SEAM-26 §3.14), hosted by the agent itself
 /// on `providers/nvi-06-dts/nvpv.sock`, as `cp-006` is; it is an optional adapter, never started without its
-/// installation record. `nvi-11-redfish` (S4.28 R2, operator q147 option A) is the read-only BMC Redfish inventory
-/// adapter (SEAM-26 §3.16 `inventory.read`), hosted the same way on `providers/nvi-11-redfish/nvpv.sock`; it dials
+/// installation record. `nvi-11-bmc` (S4.28 R2, operator q147 option A) is the read-only BMC inventory adapter
+/// (SEAM-26 §3.16 `inventory.read`), hosted the same way on `providers/nvi-11-bmc/nvpv.sock`; it dials
 /// only its one configured BMC (SEAM-12 E-16) and reads its credential by reference from a 0600 file.
 /// `schemas/config/node-bootstrap.v1.schema.json` lists the same names in the same order.
 pub const HOSTABLE_PROVIDERS: &[&str] = &[
@@ -101,7 +101,7 @@ pub const HOSTABLE_PROVIDERS: &[&str] = &[
     "cp-006",
     "cp-005",
     "nvi-06-dts",
-    "nvi-11-redfish",
+    "nvi-11-bmc",
     "authn-reference",
 ];
 
@@ -115,17 +115,18 @@ pub const INTERIM_PROVIDER_ENTRYPOINTS: [(&str, &str); 7] = [
     ("cp-006", "nv-stx-cp-006-telemetry-export"),
     ("cp-005", "nv-stx-cp-005-backup"),
     ("nvi-06-dts", "nv-stx-nvi-06-dts"),
-    ("nvi-11-redfish", "nv-stx-nvi-11-redfish"),
+    // S4.28 R2: the BMC adapter crate's neutral `[[bin]]` (XO ruling: no core crate names the vendor protocol, SEAM-01
+    // INV-WS-62)
+    ("nvi-11-bmc", "nv-stx-nvi-11-bmc"),
     ("authn-reference", "nv-stx-authn-reference"),
 ];
 
-/// The SEAM-19 §3.2 account of the `nvi-11-redfish` BMC inventory adapter (S4.28 R2): `nvstx-` and the instance without
-/// its dashes. Kept here, beside its instance name, so the agent's supervisor table names it without a literal of its
-/// own (SEAM-01 INV-WS-62 `[attestation-boundary]`: a BMC adapter's names are allowed in this package only).
-pub const INTERIM_NVI11_ACCOUNT: &str = "nvstx-nvi11redfish";
+/// The SEAM-19 §3.2 account of the `nvi-11-bmc` BMC inventory adapter (S4.28 R2): `nvstx-` and the instance without
+/// its dashes.
+pub const INTERIM_NVI11_ACCOUNT: &str = "nvstx-nvi11bmc";
 
 /// That adapter's `nvpv/1` socket below `/run/nv-stx/` (SEAM-12 0x0062, SEAM-19 §3.9), which nv-stx-agent dials.
-pub const INTERIM_NVI11_SOCKET: &str = "providers/nvi-11-redfish/nvpv.sock";
+pub const INTERIM_NVI11_SOCKET: &str = "providers/nvi-11-bmc/nvpv.sock";
 
 /// The entrypoint [`INTERIM_PROVIDER_ENTRYPOINTS`] lists for exactly `instance`, or `None`.
 #[must_use]

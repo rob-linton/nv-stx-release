@@ -521,7 +521,7 @@ fn the_report_inventory_summary_is_bounded_and_never_an_identifier() {
         manager_firmware: vec![fw("Bluefield_BMC", "BF-24.04-5")],
     };
     let mut r = report(observed(&[]));
-    r.integration = "nvi-11-redfish".to_owned();
+    r.integration = "nvi-11-bmc".to_owned();
     r.inventory = Some(summary.clone());
     let body = r.encode().unwrap();
     assert_eq!(ObservationReport::decode(&body).unwrap(), r);

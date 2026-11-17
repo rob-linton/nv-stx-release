@@ -113,7 +113,7 @@ impl Resolve for NeverResolve {
 // ------------------------------------------------------------------------------------------------- DENY
 
 /// DENY (SEAM-12 INV-NET-28, E-16): the adapter dials no host but its configured BMC. Its one grant names exactly the
-/// configured address on 443 (owner `nvi-11-redfish`, purpose E-16, plane Platform, redirects Deny); `connect` refuses
+/// configured address on 443 (owner `nvi-11-bmc`, purpose E-16, plane Platform, redirects Deny); `connect` refuses
 /// another address, another port or a name under it before any socket; and the client built exactly as the process
 /// builds it (the production policy) refuses even its own configured address when that is loopback, so nothing reaches
 /// the in-test BMC.
@@ -125,7 +125,7 @@ fn deny_the_adapter_dials_nothing_but_its_one_configured_bmc() {
         g.destination,
         Destination::Addr("192.0.2.10:443".parse().unwrap())
     );
-    assert_eq!(g.owner, EgressOwner::Provider("nvi-11-redfish"));
+    assert_eq!(g.owner, EgressOwner::Provider("nvi-11-bmc"));
     assert_eq!(g.purpose, EgressPurpose::E16);
     assert_eq!(g.purpose.as_str(), "E-16");
     assert_eq!(g.plane, NetworkPlane::Platform);
@@ -194,7 +194,7 @@ fn the_environment_gives_the_hosted_configuration() {
     );
     assert_eq!(
         CREDENTIAL_FILE_DEFAULT,
-        "/etc/nv-stx/providers/nvi-11-redfish/bmc-credential"
+        "/etc/nv-stx/providers/nvi-11-bmc/bmc-credential"
     );
     assert_eq!(cfg.redfish.base.port, 443);
     assert_eq!(
@@ -235,9 +235,8 @@ fn the_environment_gives_the_hosted_configuration() {
 #[test]
 fn deny_the_credential_directory_belongs_to_the_adapter_account_only() {
     let account = format!("nvstx-{}", INTEGRATION.replace('-', ""));
-    assert_eq!(account, "nvstx-nvi11redfish");
-    let root =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/providers/nvi-11-redfish");
+    assert_eq!(account, "nvstx-nvi11bmc");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/providers/nvi-11-bmc");
     let lines = |rel: &str| -> Vec<Vec<String>> {
         std::fs::read_to_string(root.join(rel))
             .unwrap_or_else(|e| panic!("harness: {rel}: {e} (NO DATA)"))
@@ -370,7 +369,7 @@ fn allow_the_hosted_adapter_reports_its_inventory_and_never_a_bmc_error_body() {
     }
     // ALLOW: the inventory summary reached the host
     let r0 = ObservationReport::decode(&bodies[0]).unwrap();
-    assert_eq!(r0.integration, "nvi-11-redfish");
+    assert_eq!(r0.integration, "nvi-11-bmc");
     assert_eq!((r0.reads_ok, r0.reads_failed), (1, 0));
     assert!(matches!(r0.latest, Observation::Observed { .. }), "{r0:?}");
     let inv = r0.inventory.clone().expect("the inventory summary");

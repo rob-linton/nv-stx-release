@@ -258,7 +258,7 @@ fn descriptor(operations: &str) -> SoftwareIntegrationDescriptor {
         "/../../schemas/records/nvp/fixtures/integration-descriptor/v1/valid-observe-only.json"
     );
     let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    v["integration"] = "nvi-11-redfish".into();
+    v["integration"] = "nvi-11-bmc".into();
     v["nvi_area"] = 11.into();
     v["api"]["kind"] = "redfish".into();
     v["operations"] = serde_json::from_str(operations).unwrap();

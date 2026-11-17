@@ -13808,9 +13808,23 @@ mod tests {
                 "s-net-redfish",
                 &[("src/lib.rs", "pub enum ApiKind {\n    Redfish,\n}\n")],
             ),
+            // S4.28 R2 (XO ruling: INV-WS-62 is not widened): a hosting name carrying the token, the BMC adapter's
+            // pre-rename account, is refused in the core crate that holds the hosting tables
+            src_pkg(
+                "nv-stx-config",
+                "s-config-redfish",
+                &[(
+                    "src/bootstrap.rs",
+                    "pub const A: &str = \"nvstx-nvi11redfish\";\n",
+                )],
+            ),
             verifier(product),
         ]);
         assert!(f.has("INV-WS-62: (d) nv-stx-agent: src/lib.rs"), "{f:?}");
+        assert!(
+            f.has("INV-WS-62: (d) nv-stx-config: src/bootstrap.rs"),
+            "{f:?}"
+        );
         assert!(
             f.has("INV-WS-62: (c) nv-stx-net: src/lib.rs:2: identifier `Redfish`"),
             "{f:?}"

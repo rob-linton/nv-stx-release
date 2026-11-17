@@ -1,5 +1,5 @@
-//! `nv-stx-nvi-11-redfish` provider process entry point (link-mode "process"; S4.28 R2; SEAM-16 §3.19.5, OD-EXT-36
-//! (a); SEAM-26 §3.14), hosted by nv-stx-agent on `providers/nvi-11-redfish/nvpv.sock` (operator q147 option A).
+//! `nv-stx-nvi-11-bmc` provider process entry point (link-mode "process"; S4.28 R2; SEAM-16 §3.19.5, OD-EXT-36
+//! (a); SEAM-26 §3.14), hosted by nv-stx-agent on `providers/nvi-11-bmc/nvpv.sock` (operator q147 option A).
 //!
 //! The order is fixed, as in the NVI-06 DTS adapter:
 //! 1. adopt the socket unit's `nvpv` listener, first, while this is the only thread; a refusal is exit 69 with
@@ -33,7 +33,7 @@ const EX_SOFTWARE: u8 = 70;
 
 /// One line on stderr, for the unit's journal. A failed write changes nothing: the exit status still says why.
 fn report(line: std::fmt::Arguments<'_>) {
-    let _ = writeln!(std::io::stderr(), "nv-stx-nvi-11-redfish: {line}");
+    let _ = writeln!(std::io::stderr(), "nv-stx-nvi-11-bmc: {line}");
 }
 
 fn main() -> ExitCode {

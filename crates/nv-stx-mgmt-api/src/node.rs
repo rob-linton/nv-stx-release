@@ -241,7 +241,7 @@ pub struct IntegrationEntry {
     pub supported_operations: Vec<String>,
     /// Why it is not healthy or not effective, as reason codes.
     pub failure_reasons: Vec<String>,
-    /// The adapter's read-only inventory summary from its last report (S4.28 R2: `nvi-11-redfish`), or `null` for an
+    /// The adapter's read-only inventory summary from its last report (S4.28 R2: `nvi-11-bmc`), or `null` for an
     /// integration that reads none or has not reported one. Never a serial number, UUID or MAC address.
     pub inventory: Option<IntegrationInventory>,
 }

@@ -37,8 +37,8 @@
 //!   family `nv-stx.telemetry.v1` only (`exclusive`). With an [`IntegrationContext`] its session is served
 //!   ([`serve_integration`]): the one host method `integration_status`, whose report the context keeps for node
 //!   `/capabilities`. The agent links no adapter code; it knows only `nv_stx_platform::status`'s generic report.
-//! - [`NVI11BMC`] (S4.28 R2, operator q147 option A): the read-only BMC Redfish inventory adapter, the DTS
-//!   adapter's shape on `providers/nvi-11-redfish/nvpv.sock`, with its own [`IntegrationContext`]; its reports may carry
+//! - [`NVI11BMC`] (S4.28 R2, operator q147 option A): the read-only BMC inventory adapter, the DTS
+//!   adapter's shape on `providers/nvi-11-bmc/nvpv.sock`, with its own [`IntegrationContext`]; its reports may carry
 //!   an inventory summary. Each of the two adapters reports only its own entry ([`integration_answer`]).
 //!
 //! Every instance's admitted releases come from the same rule and the same layout (SEAM-19 §3.9
@@ -200,12 +200,12 @@ pub(crate) const NVI06DTS: ProviderSpec = ProviderSpec {
     thread: "nvstx-nvi06-supervisor",
 };
 
-/// The read-only NVIDIA BMC Redfish inventory adapter (S4.28 R2, operator q147 option A; SEAM-26 §3.16
-/// `inventory.read`, `nv-stx-provider@nvi-11-redfish`), hosted by the agent itself on its `nvpv/1` socket
-/// `providers/nvi-11-redfish/nvpv.sock` (SEAM-12 0x0062), as the DTS adapter is. Its `HELLO` may list only the
+/// The read-only NVIDIA BMC inventory adapter (S4.28 R2, operator q147 option A; SEAM-26 §3.16
+/// `inventory.read`, `nv-stx-provider@nvi-11-bmc`), hosted by the agent itself on its `nvpv/1` socket
+/// `providers/nvi-11-bmc/nvpv.sock` (SEAM-12 0x0062), as the DTS adapter is. Its `HELLO` may list only the
 /// observe-only family `nv-stx.telemetry.v1` (`exclusive`), whose one host method is `integration_status`. Its admitted
-/// release follows the same rule: `installations/nvi-11-redfish/active -> ../../releases/<d>`, with
-/// `bin/nv-stx-nvi-11-redfish` in it. The agent never talks to the BMC: only the adapter dials it, under its E-16 grant.
+/// release follows the same rule: `installations/nvi-11-bmc/active -> ../../releases/<d>`, with
+/// `bin/nv-stx-nvi-11-bmc` in it. The agent never talks to the BMC: only the adapter dials it, under its E-16 grant.
 // SEAM-26 INV-NVP-40: an optional adapter; supervised only from its installation record, never by installation alone
 pub(crate) const NVI11BMC: ProviderSpec = ProviderSpec {
     instance: nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS[5].0,
@@ -398,7 +398,7 @@ pub(crate) struct SupervisorConfig {
     pub(crate) backoff: Backoff,
     /// What a CP-006 session serves (S4.22 S2b-2): `None` keeps the session idle, watched for its end only.
     pub(crate) export: Option<Arc<ExportContext>>,
-    /// What an integration adapter's session serves (S4.28 slice 1; R2 for the Redfish adapter): `None` keeps the
+    /// What an integration adapter's session serves (S4.28 slice 1; R2 for the BMC adapter): `None` keeps the
     /// session idle, watched for its end only.
     pub(crate) integration: Option<Arc<IntegrationContext>>,
 }
@@ -2359,7 +2359,7 @@ fn serve_integration(spec: &ProviderSpec, ctx: &IntegrationContext, control: &Co
 
 /// The answer to one `integration_status` request: refused unless `spec` is one of the hosted
 /// [`INTEGRATION_ADAPTERS`] and the body is a bounded [`ObservationReport`] of that same integration (an inventory
-/// summary only from the Redfish adapter); otherwise the report is kept for node `/capabilities` and the answer is an
+/// summary only from the BMC adapter); otherwise the report is kept for node `/capabilities` and the answer is an
 /// empty body.
 ///
 /// # Errors

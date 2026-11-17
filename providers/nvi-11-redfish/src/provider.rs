@@ -1,6 +1,6 @@
 //! The adapter's side of `nvpv/1` (S4.28 R2; SEAM-16 §3.19.5; SEAM-26 §3.14): the environment the unit writes, the one
-//! listener its socket unit passes ([`FD_NAME`], `nv-stx-provider@nvi-11-redfish.socket`,
-//! `providers/nvi-11-redfish/nvpv.sock`, SEAM-12 0x0062), the accept loop over [`nvpv::serve_session`], and the poll
+//! listener its socket unit passes ([`FD_NAME`], `nv-stx-provider@nvi-11-bmc.socket`,
+//! `providers/nvi-11-bmc/nvpv.sock`, SEAM-12 0x0062), the accept loop over [`nvpv::serve_session`], and the poll
 //! loop that reports to the host.
 //!
 //! The shape is the NVI-06 DTS adapter's (`providers/nvi-06-dts/src/provider.rs`), copied rather than shared. Its host

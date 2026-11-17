@@ -5,7 +5,7 @@
 //! its inventory summary), which the agent shows in node `/capabilities` `integrations[]`.
 //!
 //! - [`config`]: the base URL (an `https://` IP literal on port 443), the certificate pin and the credential
-//!   *reference* (a path, by default `/etc/nv-stx/providers/nvi-11-redfish/bmc-credential`), from the environment the
+//!   *reference* (a path, by default `/etc/nv-stx/providers/nvi-11-bmc/bmc-credential`), from the environment the
 //!   unit writes. The crate never fetches a secret.
 //! - [`credential`]: the referenced credential file: mode 0600 or tighter, owned by this process's uid, read once;
 //!   its bytes are wiped on drop and no `Debug` or `Display` shows them (SEAM-26 INV-NVP-34).
@@ -34,4 +34,5 @@ pub mod status;
 pub mod tls;
 
 /// The integration this adapter is (its descriptor's `integration`, §3.11 `nvi-NN-<name>`).
-pub const INTEGRATION: &str = "nvi-11-redfish";
+/// S4.28 R2 (XO ruling): the instance `nvi-11-bmc`, so no core crate that names it holds a vendor protocol token.
+pub const INTEGRATION: &str = "nvi-11-bmc";

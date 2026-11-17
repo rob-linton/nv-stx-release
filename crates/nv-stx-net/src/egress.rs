@@ -55,8 +55,8 @@ pub enum EgressPurpose {
     /// E-12: CP-001's notifications to one authenticated HTTPS destination, dialled by the SEAM-16 broker for the
     /// binding (S4.23 slice 2).
     E12,
-    /// E-16: an admitted NVIDIA adapter to its configured platform endpoint (S4.28 R2: `nvi-11-redfish`, owner
-    /// `Provider("nvi-11-redfish")`, to the one configured BMC Redfish address: a literal `Addr`, https on 443,
+    /// E-16: an admitted NVIDIA adapter to its configured platform endpoint (S4.28 R2: `nvi-11-bmc`, owner
+    /// `Provider("nvi-11-bmc")`, to the one configured BMC address: a literal `Addr`, https on 443,
     /// redirects `Deny`; never a `Host` name or a `Cidr`).
     E16,
     /// E-17: nv-stx-console to a marketplace or private registry.
@@ -855,7 +855,7 @@ mod tests {
         assert_eq!(EgressDenial::PrivateByName.as_str(), "private_by_name");
     }
 
-    /// S4.28 R2, the E-16 row (nvi-11-redfish to its one BMC). ALLOW: the configured literal private address on 443 is
+    /// S4.28 R2, the E-16 row (nvi-11-bmc to its one BMC). ALLOW: the configured literal private address on 443 is
     /// dialled under the production policy (a listener on loopback stands in, through the crate's test grant). DENY:
     /// another address, another port, a name, and any redirect are refused before resolution or by the grant.
     #[test]
@@ -863,7 +863,7 @@ mod tests {
         let bmc: SocketAddr = "192.168.20.54:443".parse().unwrap();
         let g = EgressGrant::new(
             None,
-            EgressOwner::Provider("nvi-11-redfish"),
+            EgressOwner::Provider("nvi-11-bmc"),
             EgressPurpose::E16,
             NetworkPlane::Platform,
             Destination::Addr(bmc),

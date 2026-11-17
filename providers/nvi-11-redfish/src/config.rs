@@ -17,13 +17,13 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// The BMC's base URL.
-pub const ENV_BASE_URL: &str = "NVSTX_NVI11REDFISH_BASE_URL";
+pub const ENV_BASE_URL: &str = "NVSTX_NVI11BMC_BASE_URL";
 /// The BMC certificate's pin.
-pub const ENV_TLS_PIN: &str = "NVSTX_NVI11REDFISH_TLS_PIN";
+pub const ENV_TLS_PIN: &str = "NVSTX_NVI11BMC_TLS_PIN";
 /// The credential file's path: a reference the launcher fills, never the secret itself (SEAM-26 INV-NVP-34).
-pub const ENV_CREDENTIAL_FILE: &str = "NVSTX_NVI11REDFISH_CREDENTIAL_FILE";
+pub const ENV_CREDENTIAL_FILE: &str = "NVSTX_NVI11BMC_CREDENTIAL_FILE";
 /// The poll interval in seconds.
-pub const ENV_INTERVAL_S: &str = "NVSTX_NVI11REDFISH_INTERVAL_S";
+pub const ENV_INTERVAL_S: &str = "NVSTX_NVI11BMC_INTERVAL_S";
 
 /// The default poll interval.
 pub const INTERVAL_DEFAULT_S: u64 = 60;
@@ -38,9 +38,9 @@ pub const HTTPS_PORT: u16 = 443;
 
 /// The credential file the adapter reads when [`ENV_CREDENTIAL_FILE`] is absent (S4.28 R2, operator q147 option A): the
 /// `/etc/nv-stx/providers/<instance>/` convention of the reference provider's key file, in a directory the release's
-/// `tmpfiles.d` fragment makes 0700 for `nvstx-nvi11redfish`; the lab launcher installs the file 0600 owned by that
+/// `tmpfiles.d` fragment makes 0700 for `nvstx-nvi11bmc`; the lab launcher installs the file 0600 owned by that
 /// account. Read by reference; its bytes never reach a log, a report or an argument.
-pub const CREDENTIAL_FILE_DEFAULT: &str = "/etc/nv-stx/providers/nvi-11-redfish/bmc-credential";
+pub const CREDENTIAL_FILE_DEFAULT: &str = "/etc/nv-stx/providers/nvi-11-bmc/bmc-credential";
 
 /// sysexits(3) `EX_CONFIG`: every configuration refusal (SEAM-19 §3.5: 78 is never restarted).
 pub const EX_CONFIG: u8 = 78;
@@ -339,7 +339,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             c.credential_file,
-            PathBuf::from("/etc/nv-stx/providers/nvi-11-redfish/bmc-credential")
+            PathBuf::from("/etc/nv-stx/providers/nvi-11-bmc/bmc-credential")
         );
     }
 

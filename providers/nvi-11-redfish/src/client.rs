@@ -15,7 +15,7 @@
 //! basic-authentication header from the referenced credential.
 //!
 //! Every connection goes through `nv_stx_net::egress::connect` under the client's one E-16 grant (S4.28 R2; SEAM-12
-//! §3.5): owner `Provider("nvi-11-redfish")`, the configured address as a literal `Addr` (never a name, never a
+//! §3.5): owner `Provider("nvi-11-bmc")`, the configured address as a literal `Addr` (never a name, never a
 //! network), redirects `Deny`. A target other than that address is refused before any socket is opened, and the
 //! production policy judges the address (loopback, link-local and other non-unicast space are never dialled).
 

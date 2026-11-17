@@ -34,7 +34,7 @@ const RM_KEY: &str = "ik_install_remove_0001";
 
 /// A provider set whose statuses are fixed, in `HOSTED` order (CP-023, CP-020), and that no supervisor writes while
 /// the run set does not name the instance: the removals' "mapped" checks read it through the packages store. CP-006
-/// (S4.22 S2a), CP-005 (S4.18 B4), the DTS adapter (S4.28) and the Redfish adapter (S4.28 R2) are always
+/// (S4.22 S2a), CP-005 (S4.18 B4), the DTS adapter (S4.28) and the BMC adapter (S4.28 R2) are always
 /// `not_installed` here.
 fn fixed_providers(dir: &std::path::Path, statuses: [ProviderStatus; 2]) -> Arc<ProviderSet> {
     let dir = dir.to_path_buf();
