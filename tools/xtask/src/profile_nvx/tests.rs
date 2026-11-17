@@ -21,11 +21,14 @@ use serde_json::Value;
 /// same `service_nvx::assemble`).
 const MGMT: Role = Role {
     name: "verifier",
+    host: None,
     package: "nv-stx-verifier",
     kind: "management-service",
     class: "management-service",
-    unit: "nv-stx-verifier.service",
-    unit_text: b"[Unit]\nDescription=test management-service unit\n",
+    unit: Some((
+        "nv-stx-verifier.service",
+        b"[Unit]\nDescription=test management-service unit\n",
+    )),
 };
 
 /// One pin the test wrote: its file, unsigned bytes and signing request.
