@@ -2160,8 +2160,9 @@ fn topology_source(site: bool, rack: bool, server: bool, power: bool) -> local::
 /// topology show` sends it. DENY: no session is 401; the claim's restricted session is 403 `AUZ_DENIED` with no body;
 /// another node's ID, `nd_` and `x` are the concealed 404, body-equal to an unknown route's; a host with no node
 /// configuration is 503, never invented tags. ALLOW: node.admin on this node's own ID gets exactly node.toml's label and
-/// tags, with no entity tag: all four tags unvalidated; rack and power_domain unset missing `["rack"]`; only
-/// power_domain unset still unvalidated.
+/// tags, with no entity tag: all four tags unvalidated, rack pool development_only under (site, rack); rack and
+/// power_domain unset missing `["rack"]`, rack pool excluded with a null key; only power_domain unset still
+/// unvalidated and development_only; site unset missing `["site"]` and excluded. `ha_claim` is null throughout.
 #[test]
 fn the_node_topology_is_self_only_and_needs_node_admin() {
     use nv_stx_mgmt_api::health::get_request;
@@ -2181,15 +2182,27 @@ fn the_node_topology_is_self_only_and_needs_node_admin() {
     let ctl = |target: &str, t: Option<&str>| {
         get_request(target, "node:7443", t, "nv-stxctl/test").unwrap()
     };
-    let expect = |own: &str, rack: Option<&str>, power: Option<&str>, status: serde_json::Value| {
+    let dev_pool = serde_json::json!({
+        "key": {"site": "melbourne-dc1", "rack": "rack-07"},
+        "state": "development_only",
+        "ha_claim": null
+    });
+    let excluded = serde_json::json!({"key": null, "state": "excluded", "ha_claim": null});
+    let expect = |own: &str,
+                  site: Option<&str>,
+                  rack: Option<&str>,
+                  power: Option<&str>,
+                  status: serde_json::Value,
+                  pool: &serde_json::Value| {
         serde_json::json!({
             "node_id": own,
             "authority_scope": "node",
             "instance_label": "bf-instance-017",
             "deployment_profile": "bluefield",
-            "tags": {"site": "melbourne-dc1", "rack": rack, "server": "storage-server-012", "power_domain": power},
+            "tags": {"site": site, "rack": rack, "server": "storage-server-012", "power_domain": power},
             "tag_status": status,
-            "tag_source": "node_config"
+            "tag_source": "node_config",
+            "rack_pool": pool
         })
     };
     let h = open(&d.0, 46, Some(topology_source(true, true, true, true)));
@@ -2238,26 +2251,41 @@ fn the_node_topology_is_self_only_and_needs_node_admin() {
         json(&body),
         expect(
             &own,
+            Some("melbourne-dc1"),
             Some("rack-07"),
             Some("feed-a-b"),
-            serde_json::json!({"state": "unvalidated"})
+            serde_json::json!({"state": "unvalidated"}),
+            &dev_pool
         )
     );
 
-    // ALLOW (b): rack and power_domain unset: missing ["rack"], power_domain null
-    // ALLOW (c): only power_domain unset: still unvalidated (§3.6 step 1 is site, rack and server)
-    for (n, src, rack, status_json) in [
+    // ALLOW (b): rack and power_domain unset: missing ["rack"], power_domain null, rack pool excluded
+    // ALLOW (c): only power_domain unset: still unvalidated (§3.6 step 1 is site, rack and server), development_only
+    // ALLOW (d): site and power_domain unset: missing ["site"], rack pool excluded
+    for (n, src, site, rack, status_json, pool) in [
         (
             48,
             topology_source(true, false, true, false),
+            Some("melbourne-dc1"),
             None,
             serde_json::json!({"state": "missing", "fields": ["rack"]}),
+            &excluded,
         ),
         (
             49,
             topology_source(true, true, true, false),
+            Some("melbourne-dc1"),
             Some("rack-07"),
             serde_json::json!({"state": "unvalidated"}),
+            &dev_pool,
+        ),
+        (
+            50,
+            topology_source(false, true, true, false),
+            None,
+            Some("rack-07"),
+            serde_json::json!({"state": "missing", "fields": ["site"]}),
+            &excluded,
         ),
     ] {
         let dir = tmp(&format!("topology-{n}"));
@@ -2267,7 +2295,10 @@ fn the_node_topology_is_self_only_and_needs_node_admin() {
         let own_n = node(n).to_text();
         let (status, _, body) = ask(&hn, ctl(&topology_path(&own_n), Some(&tn)).as_bytes());
         assert_eq!(status, 200, "{body}");
-        assert_eq!(json(&body), expect(&own_n, rack, None, status_json));
+        assert_eq!(
+            json(&body),
+            expect(&own_n, site, rack, None, status_json, pool)
+        );
     }
 
     // DENY: a host with no node configuration answers 503, never invented tags
@@ -2326,8 +2357,27 @@ fn the_topology_words_and_field_order_are_pinned() {
         v["tag_status"],
         serde_json::json!({"state": "missing", "fields": ["server"]})
     );
+    // an empty site or rack tag is excluded, never development_only; the key keeps the tags' exact case
+    let mut empty = topology_source(true, true, true, true);
+    empty.tags.rack = Some(String::new());
+    assert_eq!(
+        view(empty)["rack_pool"],
+        serde_json::json!({"key": null, "state": "excluded", "ha_claim": null})
+    );
+    let mut mixed = topology_source(true, true, true, true);
+    mixed.tags.site = Some("Site-A".to_owned());
+    mixed.tags.rack = Some("Rack-01".to_owned());
+    assert_eq!(
+        view(mixed)["rack_pool"],
+        serde_json::json!({"key": {"site": "Site-A", "rack": "Rack-01"}, "state": "development_only", "ha_claim": null})
+    );
+    assert_eq!(none["rack_pool"]["state"], "excluded");
     // the reserved words are never emitted
-    for word in RESERVED_STATE_WORDS.iter().chain(&RESERVED_SOURCE_WORDS) {
+    for word in RESERVED_STATE_WORDS
+        .iter()
+        .chain(&RESERVED_SOURCE_WORDS)
+        .chain(&[nv_stx_mgmt_api::topology::RACK_POOL_PRODUCTION])
+    {
         assert!(!v.to_string().contains(&format!("\"{word}\"")), "{word}");
         assert!(!none.to_string().contains(&format!("\"{word}\"")), "{word}");
     }
@@ -2337,7 +2387,9 @@ fn the_topology_words_and_field_order_are_pinned() {
 /// top, `tags` (every tag present, null when unset) and `tag_status` (`fields` only when tags are missing).
 #[test]
 fn the_topology_view_emits_exactly_its_members() {
-    use nv_stx_mgmt_api::topology::{MEMBERS, TAG_STATUS_MEMBERS, TAGS_MEMBERS};
+    use nv_stx_mgmt_api::topology::{
+        MEMBERS, RACK_KEY_MEMBERS, RACK_POOL_MEMBERS, TAG_STATUS_MEMBERS, TAGS_MEMBERS,
+    };
     let view = |s| serde_json::to_value(super::topology_view("nd_x".to_owned(), &s)).unwrap();
     for (src, status_members) in [
         (
@@ -2360,6 +2412,12 @@ fn the_topology_view_emits_exactly_its_members() {
         assert_eq!(got, want, "exactly the tags members: {v}");
         let (got, want) = member_sets(&v["tag_status"], status_members);
         assert_eq!(got, want, "exactly the tag_status members: {v}");
+        let (got, want) = member_sets(&v["rack_pool"], &RACK_POOL_MEMBERS);
+        assert_eq!(got, want, "exactly the rack_pool members: {v}");
+        if !v["rack_pool"]["key"].is_null() {
+            let (got, want) = member_sets(&v["rack_pool"]["key"], &RACK_KEY_MEMBERS);
+            assert_eq!(got, want, "exactly the rack_pool.key members: {v}");
+        }
     }
 }
 
