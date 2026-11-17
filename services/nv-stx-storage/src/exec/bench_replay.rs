@@ -616,7 +616,7 @@ pub(crate) struct Replayed {
 
 /// S6.23 (XO design B, reconcile on return): what this start knows of its node's last release, read once per start
 /// attempt from the infrastructure stream (CP-019 `last_release_of`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Reconcile {
     /// The release transaction's TSO as an order time in ns (`route_put::tso_ns`); 0: never released. A carrier whose
     /// `committed_at_ns` is below it is release-era (answered before the release): published only under
@@ -632,8 +632,24 @@ pub(crate) struct Reconcile {
     /// S6.23 (the SEAM-03 owner's md.cleared_at gate, ruling (c)): the order time above which an ABSENT head lets a
     /// release-era carrier publish (`PutCondition::HeadOrderedBefore`'s `absent_after`): `all_capable_since` plus the
     /// gate's cache bound ([`absent_after_ns`]); `i64::MAX` while the gate is closed or unread (every such carrier on an
-    /// absent head is held, counted `held_unresolved`).
+    /// absent head is held, counted `held_unresolved`). S6.23 (b2): over the members that always count (the (a)
+    /// bound); the members added under the S6.23 floor are in `late`.
     pub(crate) absent_after_ns: i64,
+    /// S6.23 (b2), the SEAM-03 owner's X bound: the members added under the S6.23 floor, each left out of the bound for
+    /// an answer older than its add ([`Self::absent_after_at`]).
+    pub(crate) late: std::sync::Arc<[LateBound]>,
+    /// S6.23 (b2): the UnstampedDeleteMark window in order ns (this node's renewal interval): over a head with no current
+    /// version a release-era carrier is also held while its bucket's mark is within it of the answer.
+    pub(crate) mark_window_ns: i64,
+}
+
+/// S6.23 (b2): one member added under the S6.23 floor, as a release-era carrier's bound counts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LateBound {
+    /// Its add's order time (`added_tso`): left out for an answer before it.
+    pub(crate) added_ns: i64,
+    /// Its `capable_since` plus the renewal interval, as an order time; `i64::MAX` when it is not capable.
+    pub(crate) after_ns: i64,
 }
 
 impl Default for Reconcile {
@@ -644,6 +660,9 @@ impl Default for Reconcile {
             withdraw: false,
             pending_final: false,
             absent_after_ns: i64::MAX,
+            late: std::sync::Arc::from(Vec::new()),
+            // fail safe: every mark holds
+            mark_window_ns: i64::MAX,
         }
     }
 }
@@ -653,6 +672,39 @@ impl Reconcile {
     pub(crate) fn release_era(&self, committed_at_ns: i64) -> bool {
         self.release_ns > 0 && committed_at_ns < self.release_ns
     }
+
+    /// S6.23 (b2): the absent-head bound of a carrier answered at `at`: the (a) bound, raised by every member added under
+    /// the floor at or before `at` (a member added after the answer is left out: it was not a member when the answer
+    /// was given, and every DELETE it made with no order stamp marked its bucket).
+    pub(crate) fn absent_after_at(&self, at: i64) -> i64 {
+        self.late
+            .iter()
+            // SEAM-03 INV-MD-38: members present at `at` stay in the (a) bound
+            .filter(|m| m.added_ns <= at)
+            .fold(self.absent_after_ns, |b, m| b.max(m.after_ns))
+    }
+}
+
+/// S6.23 (b2): the [`Reconcile`] bound fields of a released node's start over the SEAM-03 owner's X bound `bound`
+/// (CP-019 `md_absent_bound`, own node left out) and this node's renewal interval `renew_ms`: the (a) bound
+/// ([`absent_after_ns`] over `bound.base`) and one [`LateBound`] per member added under the floor.
+pub(crate) fn bound_of(
+    bound: &nv_stx_metadata::records::node_md_capabilities::AbsentBound,
+    renew_ms: u32,
+) -> (i64, std::sync::Arc<[LateBound]>) {
+    use nv_stx_object_io::pipeline::publication::tso_order_ns;
+    let renew_ns = i64::from(renew_ms).saturating_mul(1_000_000);
+    let late: Vec<LateBound> = bound
+        .late
+        .iter()
+        .map(|m| LateBound {
+            added_ns: tso_order_ns(m.added_tso),
+            after_ns: m
+                .capable_since
+                .map_or(i64::MAX, |c| tso_order_ns(c).saturating_add(renew_ns)),
+        })
+        .collect();
+    (absent_after_ns(&bound.base, renew_ms), late.into())
 }
 
 /// S6.23 (the SEAM-03 owner's md.cleared_at gate, ruling (c)): the order time above which an absent head is trusted
@@ -1743,7 +1795,9 @@ fn replay_one(
                     conditional: if release_era {
                         PutCondition::HeadOrderedBefore {
                             at: m.committed_at_ns,
-                            absent_after: reconcile.absent_after_ns,
+                            // S6.23 (b2): this carrier's own bound (members added under the floor after it left out)
+                            absent_after: reconcile.absent_after_at(m.committed_at_ns),
+                            mark_window: reconcile.mark_window_ns,
                         }
                     } else {
                         PutCondition::None
@@ -2214,7 +2268,7 @@ impl ReplayPort for MdReplay<'_> {
         withdraw_reconciling(self.meta.authority(), &self.rt, &self.publisher.sealer, job)
     }
     fn reconcile(&self) -> Reconcile {
-        self.reconcile
+        self.reconcile.clone()
     }
     fn held(&self, m: &ObjectMetaV1, receipt: &DurabilityReceipt) {
         self.held.note(m, receipt);

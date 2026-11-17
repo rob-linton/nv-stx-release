@@ -4610,6 +4610,65 @@ impl crate::records::node_window::NodeWindow {
     }
 }
 
+/// UnstampedDeleteMark `0x1C` key (S6.23 (b2); the §3.4.4 row follows in the daily docs PR): `(bucket_id)`, one row
+/// per bucket in the scope's namespace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnstampedDeleteMarkKey {
+    pub bucket: BucketId,
+}
+
+impl ReadSetKey for UnstampedDeleteMarkKey {
+    const FAMILY: u8 = crate::records::delete_mark::FAMILY_UNSTAMPED_DELETE_MARK;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.bucket.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(UnstampedDeleteMarkKey);
+
+impl Record for crate::records::delete_mark::UnstampedDeleteMark {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = crate::records::delete_mark::FAMILY_UNSTAMPED_DELETE_MARK;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::delete_mark::UNSTAMPED_DELETE_MARK_SCHEMA_VERSION;
+    type Key = UnstampedDeleteMarkKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::delete_mark::UNSTAMPED_DELETE_MARK_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<UnstampedDeleteMarkKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the bucket it is stored under, so one bucket's mark never holds or frees
+        // another's late publications
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::delete_mark::UnstampedDeleteMark {
+    fn own_key(&self) -> Result<UnstampedDeleteMarkKey, MdError> {
+        let id: [u8; 16] = self
+            .bucket
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("bucket is not 16 bytes"))?;
+        Ok(UnstampedDeleteMarkKey {
+            bucket: BucketId::from_bytes(id)
+                .map_err(|_| MdCodecError::ValueMalformed("bucket is not a BucketId"))?,
+        })
+    }
+}
+
 /// The job family tags (§3.4.4; SEAM-16 §3.18; WP-D2-04 task 2).
 pub const FAMILY_JOB: u8 = 0x82;
 pub const FAMILY_JOB_QUEUE_INDEX: u8 = 0x83;
