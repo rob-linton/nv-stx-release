@@ -19,7 +19,7 @@ use nv_stx_object_io::pipeline::ec::{CoderBufs, ParityCoder};
 use super::{EC_PROVIDER_KEY, EcProviderConfig};
 
 /// The most instances of the library one process runs calls on (each its own provider context).
-const MAX_INSTANCES: usize = 8;
+const MAX_INSTANCES: usize = 16;
 
 /// Why a library was not loaded.
 #[derive(Debug)]
