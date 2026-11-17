@@ -1596,8 +1596,8 @@ async fn start_and_serve(
                         // as the dev-gate host's (the grant rechecked in each publication); without it, no sink and no
                         // output, as before
                         let sink = w.output_grant.map(|grant| {
-                            // as the dev-gate host's sink (above): the folder window from the bed's qualified time, and
-                            // SEAM-14 INV-AUZ-62's evaluator from the admitted cp-018 release only
+                            // SEAM-14 INV-AUZ-62: as the dev-gate host's sink (above), the evaluator only from the
+                            // admitted cp-018 release, and the folder window from the bed's qualified time
                             let time = bed_time.clone();
                             #[cfg(feature = "provider-cp-018")]
                             let authz = cfg.cp018_provider.map(crate::meta_serve::cp018_providers);
