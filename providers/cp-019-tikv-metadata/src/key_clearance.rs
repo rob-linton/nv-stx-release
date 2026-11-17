@@ -6,7 +6,9 @@
 //! 1. SEAM-24 backup dependency ([`backup_dependency_in`]): `Found` → [`ClearanceRefusal::BackupDependency`],
 //!    `Unknown` → [`ClearanceRefusal::BackupCoverageUnknown`], `None` → go on. Then any open backup ticket in the
 //!    namespace (a BackupState `0xB0` kind `0x03` row with `open` set: its key versions have no `0x0B` row before the
-//!    A-commit) → [`ClearanceRefusal::BackupCoverageUnknown`].
+//!    A-commit) → [`ClearanceRefusal::BackupCoverageUnknown`]; so does a namespace BackupReader lease (deployment-GC
+//!    `0x05`, Active or Expired) whose `protected_ts` is at or before the snapshot: a ticket takes its read point T with
+//!    that lease before its own row commits.
 //! 2. NamespaceFence `0x0F` `protection_state`: anything but `reconciled` (`uncertain`, an absent or unreadable fence)
 //!    → [`ClearanceRefusal::Uncertain`].
 //! 3. RecordDirectory `0x22` (top level and in object groups): an entry whose `key_ref` equals the key and whose
@@ -26,6 +28,7 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::key::{FAMILY_OBJECT_GROUP, ScopeHeader, read_header, strinc};
 use nv_stx_metadata::records::backup_state::BackupState;
+use nv_stx_metadata::records::deployment_gc::{self as dg, LeaseKind, LeaseState, OwnerScopeKind};
 use nv_stx_metadata::records::namespace_fence::{
     NamespaceFence, ProtectionState as NamespaceProtection,
 };
@@ -38,6 +41,7 @@ use nv_stx_types::{NamespaceScope, ServiceInstanceRef};
 use crate::authority::decode_record;
 use crate::backup_coverage::{Dependency, backup_dependency_in};
 use crate::backup_snapshot::walk;
+use crate::gc_safepoint::MAX_LEASES;
 use crate::lb_adapter::PolicySnapshot;
 
 /// The most stored rows one clearance walks over its RecordDirectory and SupersedingEnvelope ranges together; past it
@@ -126,6 +130,17 @@ pub async fn key_retention_clearance<P: PolicySnapshot>(
             return Err(ClearanceRefusal::Uncertain);
         }
     }
+    // SEAM-06 INV-LK-45: a ticket's read point T is taken with its namespace BackupReader lease before the ticket row
+    // commits, so a held lease with T <= S may back up records this snapshot no longer sees (XO ruling on nv-stx5's
+    // T-gap, 17 Nov 2026)
+    match backup_reader_held(snap, scope, at, deadline).await {
+        Ok(false) => {}
+        Ok(true) => return Err(ClearanceRefusal::BackupCoverageUnknown),
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "cp-019: a key clearance lease walk does not read; no clearance");
+            return Err(ClearanceRefusal::Uncertain);
+        }
+    }
     namespace_reconciled(snap, scope).await?;
     match retained_under(snap, scope, key_ref, deadline).await {
         Ok(Walk::Clear) => Ok(KeyRetentionClearance {
@@ -187,6 +202,43 @@ async fn backup_ticket_open<P: PolicySnapshot>(
     })
     .await?;
     Ok(open)
+}
+
+/// Whether a ProtectedTimestampLease (deployment-GC `0x05`, keyed by lease id, so the whole range is walked, at most
+/// `MAX_LEASES` rows) is a BackupReader lease of `scope`'s namespace, still Active or Expired (not yet Fenced or
+/// Released), protecting a read point at or before `at`. Past the bound the answer is "held" (fail-closed).
+async fn backup_reader_held<P: PolicySnapshot>(
+    snap: &mut P,
+    scope: &NamespaceScope,
+    at: u64,
+    deadline: Deadline,
+) -> Result<bool, MdError> {
+    let (start, end) = dg::lease_range()?;
+    let bound = usize::try_from(MAX_LEASES).unwrap_or(usize::MAX);
+    let mut rows = 0usize;
+    let mut held = false;
+    walk(snap, start, end, deadline, |k, v| {
+        rows += 1;
+        if rows > bound {
+            held = true;
+            return Ok(false);
+        }
+        let (l, _) = dg::decode_lease(k, v)?;
+        let live = l.state == LeaseState::Active as i32 || l.state == LeaseState::Expired as i32;
+        if live
+            && l.kind == LeaseKind::BackupReader as i32
+            && l.owner_scope == OwnerScopeKind::Namespace as i32
+            && l.owner_tenant.as_slice() == scope.tenant.as_bytes().as_slice()
+            && l.owner_namespace.as_slice() == scope.namespace.as_bytes().as_slice()
+            && l.protected_ts <= at
+        {
+            held = true;
+            return Ok(false);
+        }
+        Ok(true)
+    })
+    .await?;
+    Ok(held)
 }
 
 fn refused(why: &'static str) -> MdError {

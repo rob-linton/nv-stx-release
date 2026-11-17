@@ -12,6 +12,7 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::records::backup::{
     BackupCoverage, BackupKeyDependency, RepositoryDependency, RepositoryState,
 };
+use nv_stx_metadata::records::deployment_gc::InstanceRef;
 use nv_stx_metadata::records::record_directory::{Placement, RecordRepresentation, ReprTag};
 use nv_stx_types::ServiceRole;
 use nv_stx_types::id::{BucketId, NamespaceId, NodeId, RecordId, TenantId};
@@ -281,6 +282,108 @@ fn no_open_backup_ticket_and_no_dependency_row_issues_the_clearance() {
     let mut m = store();
     put_backup_state(&mut m, false);
     assert!(clear(&m, &key_ref(3)).0.is_ok());
+}
+
+/// A ProtectedTimestampLease row (deployment-GC `0x05`) of `scope`, `kind`, `state`, protecting `protected_ts`, built by
+/// CP-019's own `namespace_lease` (the row `register_namespace` writes) and then moved to `state`.
+fn put_lease(
+    m: &mut MemPolicyStore,
+    id: u8,
+    scope: &NamespaceScope,
+    kind: LeaseKind,
+    state: LeaseState,
+    protected_ts: u64,
+) {
+    let mut row = crate::gc_safepoint::namespace_lease(
+        [id; 16],
+        scope.tenant.as_bytes(),
+        scope.namespace.as_bytes(),
+        kind,
+        protected_ts,
+        0,
+        60_000,
+        InstanceRef {
+            instance_id: vec![0x1E; 16],
+            generation: 1,
+        },
+    )
+    .unwrap();
+    row.state = state as i32;
+    let k = dg::lease_key(&[id; 16]).unwrap();
+    let v = dg::encode_record(&k, &row, 1).unwrap();
+    m.insert(k, v);
+}
+
+/// The issuing snapshot's read timestamp over `m` (the `S` of the lease rule).
+fn snapshot_ts(m: &MemPolicyStore) -> u64 {
+    run(m.snapshot()).unwrap().read_ts().unwrap()
+}
+
+/// DENY (XO ruling on nv-stx5's T-gap, 17 Nov 2026): a backup ticket's read point T is taken with its namespace
+/// BackupReader lease BEFORE the ticket row commits, so an Active (or Expired, not yet Fenced) lease of this namespace
+/// with `protected_ts <= S` and no BackupState row refuses `BackupCoverageUnknown`.
+#[test]
+fn a_held_backup_reader_lease_without_a_ticket_row_refuses() {
+    for state in [LeaseState::Active, LeaseState::Expired] {
+        let mut m = store();
+        let s = snapshot_ts(&m);
+        put_lease(
+            &mut m,
+            0x31,
+            &ns(),
+            LeaseKind::BackupReader,
+            state,
+            s.saturating_sub(5).max(1),
+        );
+        assert_eq!(
+            clear(&m, &key_ref(3)).0,
+            Err(ClearanceRefusal::BackupCoverageUnknown),
+            "{state:?}"
+        );
+    }
+}
+
+/// ALLOW: no lease, no ticket, no `0x0B` row → issued; and leases that cannot hold a backup read point for this
+/// namespace at or before S (Released, another namespace's, another kind) do not refuse.
+#[test]
+fn no_held_backup_reader_lease_issues_the_clearance() {
+    let m = store();
+    assert!(clear(&m, &key_ref(3)).0.is_ok(), "no lease");
+    let other = NamespaceScope {
+        tenant: ns().tenant,
+        namespace: NamespaceId::from_bytes([0xA2; 16]).unwrap(),
+    };
+    let mut m = store();
+    let s = snapshot_ts(&m);
+    let t = s.saturating_sub(5).max(1);
+    put_lease(
+        &mut m,
+        0x31,
+        &ns(),
+        LeaseKind::BackupReader,
+        LeaseState::Released,
+        t,
+    );
+    put_lease(
+        &mut m,
+        0x32,
+        &other,
+        LeaseKind::BackupReader,
+        LeaseState::Active,
+        t,
+    );
+    put_lease(
+        &mut m,
+        0x33,
+        &ns(),
+        LeaseKind::IndexBuild,
+        LeaseState::Active,
+        t,
+    );
+    assert!(
+        clear(&m, &key_ref(3)).0.is_ok(),
+        "released / foreign / other kind"
+    );
 }
 
 /// DENY: a namespace without a coverage row cannot trust an empty `0x0B` range.
