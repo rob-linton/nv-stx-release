@@ -928,6 +928,10 @@ struct DevWorkerValues {
     /// rechecked and prefixed by storage, receipts minted on the bed's own node). Absent or `false`: no pre-publish.
     #[serde(default)]
     pre_publish: bool,
+    /// S3.8 slice 4: `true` also runs `get.admit` on this worker on every GET's resolved version, before any byte (a
+    /// required gate: a veto or a failure refuses the GET). Absent or `false`: no get.admit gate runs.
+    #[serde(default)]
+    get_admit: bool,
 }
 
 /// The key path of the supervised worker's table.
@@ -950,6 +954,8 @@ pub(crate) struct DevWorkerConfig {
     pub(crate) committed: bool,
     /// S3.8 slice 3: whether this worker also answers `object.pre-publish` at W5 (`[dev_worker] pre_publish`).
     pub(crate) pre_publish: bool,
+    /// S3.8 slice 4: whether this worker also answers `get.admit` on every GET (`[dev_worker] get_admit`).
+    pub(crate) get_admit: bool,
 }
 
 /// The validated `[dev_worker]` table; `gate_set` is whether `[dev_gate]` is present too (refused).
@@ -991,6 +997,7 @@ fn dev_worker(
         slot,
         committed: v.committed,
         pre_publish: v.pre_publish,
+        get_admit: v.get_admit,
     }))
 }
 

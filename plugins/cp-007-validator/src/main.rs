@@ -4,7 +4,8 @@
 //! Each `#[hook("…")]` function handles one catalogued metadata gate and returns a `Decision`. `Continue` means "no
 //! additional veto"; it never grants anything. The worker sees request metadata only, never object bytes.
 //! The required `core` bundle is `put.admit` (before the body) and `object.pre-publish` (the exact candidate, which
-//! publishes with a proposed `schema-version`); `head.admit` restricts embargoed versions.
+//! publishes with a proposed `schema-version`); `head.admit` restricts embargoed versions. The optional `deny-read`
+//! bundle is `get.admit`, which refuses reads of a version published without that `schema-version`.
 //! `plugin!` generates `main`, which speaks `nvwk/1` to the broker on fd 3.
 #![forbid(unsafe_code)]
 
@@ -47,11 +48,30 @@ fn hide_embargoed(ctx: &MetadataContext) -> Decision {
     }
 }
 
+/// The optional `deny-read` feature (WP-D2-08 slice 4): a GET is admitted only when the version's stored metadata
+/// carries the `schema-version` that `object.pre-publish` proposed, exactly [`schema::SCHEMA_VERSION`]. A version
+/// without it (published before the binding, or by a binding without pre-publish) is refused, and so is any other
+/// value: that version was not checked against this schema. The reason names the key and the constraint, never the
+/// stored value.
+#[hook("get.admit")]
+fn deny_unversioned_read(ctx: &MetadataContext) -> Decision {
+    let constraint = match ctx.user_metadata(schema::STORED_SCHEMA_VERSION_NAME) {
+        Some(schema::SCHEMA_VERSION) => return Decision::Continue,
+        Some(_) => format!("must be {}", schema::SCHEMA_VERSION),
+        None => "required".to_owned(),
+    };
+    Decision::deny(&format!(
+        "{}: {constraint}",
+        schema::STORED_SCHEMA_VERSION_NAME
+    ))
+}
+
 nv_stx_plugin_sdk::plugin!(
     "nv-stx-cp-007-validator",
     validate_metadata,
     confirm_and_version,
-    hide_embargoed
+    hide_embargoed,
+    deny_unversioned_read
 );
 
 /// Unit tests of this worker's own decision logic: each declared hook has at least one case that continues and one
@@ -194,6 +214,40 @@ mod author_unit_tests {
         assert_eq!(
             hide_embargoed(&c),
             Decision::Restrict(Reason::new("the version is embargoed"))
+        );
+    }
+
+    #[test]
+    fn unit_get_admit_continue_with_the_schema_version() {
+        let c = ctx(
+            "get.admit",
+            &[
+                ("dataset-id", "ds-7"),
+                ("x-nvstx-plugin-dev-schema-version", "1"),
+            ],
+        );
+        assert_eq!(deny_unversioned_read(&c), Decision::Continue);
+    }
+
+    #[test]
+    fn unit_get_admit_deny_without_the_schema_version() {
+        // the unprefixed name is the client's own metadata, not the binding's annotation
+        let c = ctx(
+            "get.admit",
+            &[("dataset-id", "ds-7"), ("schema-version", "1")],
+        );
+        assert_eq!(
+            deny_unversioned_read(&c),
+            Decision::deny("x-nvstx-plugin-dev-schema-version: required")
+        );
+    }
+
+    #[test]
+    fn unit_get_admit_deny_with_another_schema_version() {
+        let c = ctx("get.admit", &[("x-nvstx-plugin-dev-schema-version", "2")]);
+        assert_eq!(
+            deny_unversioned_read(&c),
+            Decision::deny("x-nvstx-plugin-dev-schema-version: must be 1")
         );
     }
 }

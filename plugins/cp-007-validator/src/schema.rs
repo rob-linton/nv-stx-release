@@ -37,6 +37,11 @@ pub const SCHEMA_VERSION_NAME: &str = "schema-version";
 /// The version of [`DEFAULT`], the schema a published candidate was checked against.
 pub const SCHEMA_VERSION: &str = "1";
 
+/// The stored name of the [`SCHEMA_VERSION_NAME`] proposal, which `get.admit` reads (WP-D2-08 slice 4, `deny-read`).
+/// `dev` is the binding label of storage's development bed, the only binding CP-007 runs under today: the SDK does not
+/// tell a worker its own binding label, so the prefix cannot be built at run time.
+pub const STORED_SCHEMA_VERSION_NAME: &str = "x-nvstx-plugin-dev-schema-version";
+
 /// The allowed `classification` values.
 pub const CLASSIFICATIONS: &[&str] = &["public", "internal", "restricted"];
 

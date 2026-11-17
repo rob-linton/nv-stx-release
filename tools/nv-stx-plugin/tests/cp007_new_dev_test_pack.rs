@@ -58,10 +58,11 @@ fn cp007_runs_new_dev_test_and_pack_check() {
     );
 
     // 1. new: the generator's manifest and descriptor for the package name are the checked-in plugin's, byte for
-    //    byte (MKT §11: kept as generated), except for the one hook line WP-D2-08 slice 2 adds to the manifest: the
-    //    required `object.pre-publish` gate in the `core` bundle, right after the template's last hook. src/main.rs is
-    //    author code and has grown past the template's hooks (WP-D2-08's metadata schema), so it is no longer
-    //    compared; it must still start from the template's header.
+    //    byte (MKT §11: kept as generated), except for the two hook lines WP-D2-08 adds to the manifest right after
+    //    the template's last hook: the required `object.pre-publish` gate in the `core` bundle (slice 2) and the
+    //    optional `deny-read` bundle's `get.admit` (slice 4). src/main.rs is author code and has grown past the
+    //    template's hooks (WP-D2-08's metadata schema), so it is no longer compared; it must still start from the
+    //    template's header.
     let parent = std::env::temp_dir().join(format!("nvstx-cp007-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&parent);
     std::fs::create_dir_all(&parent).unwrap();
@@ -77,6 +78,7 @@ fn cp007_runs_new_dev_test_and_pack_check() {
     assert_eq!(code, 0, "{err}");
     const HEAD_ADMIT: &str = "\"head.admit\" = { bundle = \"core\", required = true }\n";
     const PRE_PUBLISH: &str = "\"object.pre-publish\" = { bundle = \"core\", required = true }\n";
+    const GET_ADMIT: &str = "\"get.admit\" = { bundle = \"deny-read\", required = false }\n";
     for f in ["nv-stx-plugin.toml", "config.schema.json"] {
         let mut generated = std::fs::read_to_string(parent.join(NAME).join(f)).unwrap();
         if f == "nv-stx-plugin.toml" {
@@ -85,12 +87,13 @@ fn cp007_runs_new_dev_test_and_pack_check() {
                 1,
                 "the template's last hook line moved: {generated}"
             );
-            generated = generated.replace(HEAD_ADMIT, &format!("{HEAD_ADMIT}{PRE_PUBLISH}"));
+            generated =
+                generated.replace(HEAD_ADMIT, &format!("{HEAD_ADMIT}{PRE_PUBLISH}{GET_ADMIT}"));
         }
         assert_eq!(
             generated,
             std::fs::read_to_string(Path::new(CP007).join(f)).unwrap(),
-            "{f} is not what `new {NAME}` generates (plus CP-007's pre-publish hook line)"
+            "{f} is not what `new {NAME}` generates (plus CP-007's pre-publish and get.admit hook lines)"
         );
     }
     // compared without whitespace: rustfmt breaks the `plugin!` call over lines once it lists more hooks
@@ -129,8 +132,8 @@ fn cp007_runs_new_dev_test_and_pack_check() {
     assert_eq!(j["outcome"], "Pass", "{j}");
     let host = &j["suites"][0];
     assert_eq!(host["assertions"]["build"], "passed", "{j}");
-    // CP-007's own unit tests: 11 in main.rs (both answers of each hook) and 5 in schema.rs
-    assert_eq!(host["tests_passed"], 16, "{j}");
+    // CP-007's own unit tests: 14 in main.rs (both answers of each hook) and 5 in schema.rs
+    assert_eq!(host["tests_passed"], 19, "{j}");
 
     // 4. pack --check: the extension manifest derives, and its entry is the binary cargo builds for the package
     let (code, out, err) = tool(&["pack", "--dir", CP007, "--check"]);

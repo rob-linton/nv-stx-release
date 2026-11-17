@@ -2390,6 +2390,36 @@ fn the_dev_worker_table_is_checked_and_exclusive_with_the_dev_gate() {
     v["dev_worker"] =
         json!({"exe": "/w", "scratch": "/s", "release_digest": d, "pre_publish": "yes"});
     assert!(parse_t(&file(v, ROLE)).is_err());
+    // S3.8 slice 4: absent get_admit runs no get.admit, also beside pre_publish; `get_admit = true` turns it on; a
+    // non-boolean is refused
+    assert!(!c.get_admit, "absent get_admit: no get.admit");
+    let mut v = values("dw-pp-only");
+    v["dev_worker"] =
+        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "pre_publish": true});
+    let pp = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    assert!(
+        pp.pre_publish && !pp.get_admit,
+        "pre_publish alone: no get.admit"
+    );
+    let mut v = values("dw-ga");
+    v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d, "get_admit": true});
+    let ga = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    assert!(
+        ga.get_admit && !ga.pre_publish,
+        "get_admit alone: no pre-publish"
+    );
+    for bad in [json!("yes"), json!(1)] {
+        let mut v = values("dw-ga-bad");
+        v["dev_worker"] =
+            json!({"exe": "/w", "scratch": "/s", "release_digest": d, "get_admit": bad});
+        assert!(parse_t(&file(v, ROLE)).is_err(), "get_admit = {bad}");
+    }
     // t2b-2: ALLOW a slot uid at both ends of the range; DENY one outside it (root included)
     for uid in [1_000_000u32, 1_001_023] {
         let mut v = values("dw-slot");
