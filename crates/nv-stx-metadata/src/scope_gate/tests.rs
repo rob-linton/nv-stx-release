@@ -198,16 +198,17 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
     for domain in DOMAINS {
         for family in 0..=u8::MAX {
             for op in OPS {
+                // listed by purpose name, one per entry
                 for (purpose, allows) in [
-                    (ScopePurpose::OutboxScan, OUTBOX_SCAN_ALLOWS),
                     (ScopePurpose::FeedDelivery, FEED_DELIVERY_ALLOWS),
+                    (ScopePurpose::LbAdapter, LB_METER_ALLOWS),
                     (ScopePurpose::MeteringReconcile, METERING_RECONCILE_ALLOWS),
                     (
                         ScopePurpose::NamespaceProfileAdmin,
                         NAMESPACE_PROFILE_ALLOWS,
                     ),
+                    (ScopePurpose::OutboxScan, OUTBOX_SCAN_ALLOWS),
                     (ScopePurpose::RoleBindingAdmin, ROLE_BINDING_ALLOWS),
-                    (ScopePurpose::LbAdapter, LB_METER_ALLOWS),
                 ] {
                     let admin_reads = matches!(
                         purpose,
@@ -235,13 +236,13 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
     // the two lists, exactly once each: nothing outside them was admitted
     assert_eq!(
         allowed,
-        OUTBOX_SCAN_ALLOWS.len()
+        2 * NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
             + FEED_DELIVERY_ALLOWS.len()
+            + LB_METER_ALLOWS.len()
             + METERING_RECONCILE_ALLOWS.len()
             + NAMESPACE_PROFILE_ALLOWS.len()
+            + OUTBOX_SCAN_ALLOWS.len()
             + ROLE_BINDING_ALLOWS.len()
-            + LB_METER_ALLOWS.len()
-            + 2 * NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
     );
     // the same answers by registry name: every registered namespace family outside the lists is refused
     for f in crate::families::all()
