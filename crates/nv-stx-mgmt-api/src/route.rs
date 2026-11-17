@@ -293,11 +293,18 @@ mod tests {
     fn generated_rows_are_consistent() {
         assert_eq!(REGISTRY_VERSION, 1);
         assert!(!ROUTES.is_empty());
-        // the generator's SHARED_ACTIONS (tools/xtask route_registry): the racks stream takes the snapshot's read action
-        let shared = [(
-            "namespaces.observability.racks.stream",
-            "namespaces.observability.racks.read",
-        )];
+        // the generator's SHARED_ACTIONS (tools/xtask route_registry): the racks stream and the racks fast-session
+        // ticket take the snapshot's read action
+        let shared = [
+            (
+                "namespaces.observability.racks.stream",
+                "namespaces.observability.racks.read",
+            ),
+            (
+                "namespaces.observability.racks.sessions.create",
+                "namespaces.observability.racks.read",
+            ),
+        ];
         for r in ROUTES {
             let ActionSelector::Fixed(a) = r.action;
             let op = shared
@@ -355,13 +362,15 @@ mod tests {
                     "code 8 is the login family's alone"
                 );
             } else if *code == RACKS_FAMILY {
-                // S4.21 (XO ruling, 15 November 2026): the racks snapshot and its SSE stream are one audited read
+                // S4.21 (XO rulings, 15 November 2026): the racks snapshot, its SSE stream and its fast-session
+                // ticket are one audited read
                 let mut sorted = ops.clone();
                 sorted.sort_unstable();
                 assert_eq!(
                     sorted,
                     [
                         "namespaces.observability.racks.read",
+                        "namespaces.observability.racks.sessions.create",
                         "namespaces.observability.racks.stream"
                     ],
                     "code 102 is the racks family's alone"
@@ -508,5 +517,60 @@ mod tests {
             1
         );
         assert!(resolve("GET", "/v1/namespaces/ns_x/backup-policies/bp_x/verify").is_none());
+    }
+
+    /// S4.18 B5 (XO-approved 16 November 2026): the policy get row is CP-005's (`backup`), cluster authority only, a
+    /// plain read (no body, no Idempotency-Key, no If-Match, no audit code, synchronous), with its two path parameters.
+    /// PRESERVE: the verify row still resolves under POST, and no other method of the item path is served.
+    #[test]
+    fn the_backup_policy_get_row_is_a_cluster_backup_read() {
+        use crate::discovery::ProviderRole;
+        const ITEM: &str = "/v1/namespaces/ns_01h00000000000000000000000/backup-policies/bp_01h00000000000000000000000";
+        let (r, ps) = resolve("GET", ITEM).unwrap();
+        assert_eq!(r.operation.0, "namespaces.backup_policies.get");
+        assert_eq!(
+            r.operation.0,
+            crate::dispatch::OPERATION_BACKUP_POLICY_GET_ROUTE
+        );
+        assert_eq!(
+            r.class,
+            RouteClass::ProductDispatch {
+                role: ProviderRole::Backup
+            }
+        );
+        assert_eq!(
+            r.authorities,
+            AuthoritySet {
+                node: false,
+                cluster: true
+            }
+        );
+        assert_eq!(
+            r.action,
+            ActionSelector::Fixed(ActionName("mgmt:namespaces.backup_policies.get"))
+        );
+        assert_eq!(r.body, BodyKind::None);
+        assert_eq!(r.idempotency, IdempotencyRule::NotApplicable);
+        assert_eq!(r.revision, RevisionRule::None);
+        assert_eq!(r.async_kind, None);
+        assert_eq!(r.audit_code, None);
+        assert_eq!(
+            ps,
+            vec![
+                ("namespace_id", "ns_01h00000000000000000000000"),
+                ("policy_id", "bp_01h00000000000000000000000")
+            ]
+        );
+        assert_eq!(
+            crate::generated::routes::ROUTES
+                .iter()
+                .filter(|r| r.operation.0 == "namespaces.backup_policies.get")
+                .count(),
+            1
+        );
+        assert!(resolve("POST", &format!("{ITEM}/verify")).is_some());
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            assert!(resolve(method, ITEM).is_none(), "{method}");
+        }
     }
 }

@@ -5,7 +5,7 @@
 //! parser's canonical-text rules are the oracle. ALLOW: the allow fixtures (`unit_control`, and since S1.7
 //! `install_release` and `activate_generation`) validate and parse. DENY: an unknown member (top level and in
 //! `action`), another schema string, an unknown verb, a `staged_dir`, an uppercase digest, a negative or oversize
-//! generation and a target other than a hostable installation or the `kms` role (every other role reserved, a role
+//! generation and a target other than a hostable installation or the `kms` or `storage` role (every other role reserved, a role
 //! beside an installation, a `null` role) are refused by both.
 #![allow(
     clippy::unwrap_used,

@@ -299,6 +299,20 @@ async fn put_fed_held(
     shared: bool,
     held: bool,
 ) -> (Mem, PutRequest) {
+    put_fed_digest(bed, key, body, coder, shared, held, false).await
+}
+
+/// [`put_fed_held`]; with `bounded`, the session's whole SHA-256 is bounded first, as storage bounds a CRC-32C permit's
+/// PUT at accept, before its EC plan (q143 = B).
+async fn put_fed_digest(
+    bed: &Bed,
+    key: &[u8],
+    body: &[u8],
+    coder: Option<Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>>,
+    shared: bool,
+    held: bool,
+    bounded: bool,
+) -> (Mem, PutRequest) {
     let ec = coder.is_some();
     let ctx = ctx();
     let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
@@ -318,6 +332,9 @@ async fn put_fed_held(
         StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
     )
     .unwrap();
+    if bounded {
+        assert!(s.bound_whole_digest());
+    }
     if held {
         assert!(
             s.defer_last_record(),
@@ -383,7 +400,7 @@ async fn put_fed_held(
         assert_eq!(d.members.len(), 6);
         assert_eq!(d.stripe_data_length, body.len() as u64);
         assert_eq!(d.fragment_length, body.len().div_ceil(4) as u64);
-        assert_eq!(d.group_sha256, *ready.sha256());
+        assert_eq!(d.group_sha256, *ready.sha256().expect("whole digest"));
     } else {
         // the base path: 4 MiB records, all on the home pool, no stripe
         assert!(ready.ec().is_none());
@@ -430,7 +447,7 @@ async fn publish_ready(
     req: &PutRequest,
     ready: &nv_stx_object_io::pipeline::put::PutReady,
 ) -> Mem {
-    let sha = *ready.sha256();
+    let sha = *ready.sha256().expect("whole digest");
     let commit = CommitId::from_bytes([0x61; 16]).unwrap();
     let verdict = ready.verdict(commit, [0x5A; 16], req.len, &sha).unwrap();
     // S4.12b A2: a body over one page is published in chunks of 16 records, each its own commit and manifest
@@ -456,6 +473,8 @@ async fn publish_ready(
         &PublishRequest {
             commit_id: commit,
             receipts: ready.receipts(),
+            // as storage's route publishes it (`exec::put`): the sealed records' creation keys
+            key_refs: ready.key_refs(),
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
@@ -761,6 +780,31 @@ async fn s412_a_4_2_stripe_reads_back_with_any_two_pools_lost_and_refuses_a_thir
     }
 }
 
+/// q143 = B (d): a one-stripe 4+2 PUT whose whole SHA-256 is bounded (a CRC-32C permit) is still hashed whole (the
+/// body is within the one-stripe bound, `k` records of at most 16 MiB), so its descriptor's group digest is the body's
+/// SHA-256 and publication_ec's one-stripe check is unchanged (`put_fed_digest` asserts both); the GET reads the same
+/// bytes healthy and with two pools lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q143_d_a_bounded_one_stripe_put_keeps_its_group_digest_and_reads_back() {
+    let bed = bed("ec-q143");
+    let body = body();
+    let (md, req) = put_fed_digest(
+        &bed,
+        b"ec-q143",
+        &body,
+        Some(crate::ec::tests::test_coder()),
+        false,
+        false,
+        true,
+    )
+    .await;
+    let engine = engine(&bed, md);
+    reads_exact(&engine, &req, &body, &bed.pools, &[]).await;
+    for lost in [&[0, 1][..], &[2, 4], &[4, 5]] {
+        reads_exact(&engine, &req, &body, &bed.pools, lost).await;
+    }
+}
+
 /// S4.12b C3: an opener a GET of unencrypted records never calls.
 struct NeverOpener;
 
@@ -769,6 +813,7 @@ impl nv_stx_object_io::pipeline::seal::RecordOpener for NeverOpener {
         &self,
         _: &nv_stx_types::context::RequestContext,
         _: &nv_stx_format::record::RecordHeaderV1,
+        _: Option<&nv_stx_object_io::pipeline::seal::Superseding>,
         _: &mut [u8],
     ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
         panic!("an unencrypted record is never opened")
@@ -1383,7 +1428,7 @@ async fn put_into_with(
         if ec { 6 } else { 1 },
         "harness: the PUT's records"
     );
-    let sha = *ready.sha256();
+    let sha = *ready.sha256().expect("whole digest");
     let commit = CommitId::from_bytes(id16(0x61, tag)).unwrap();
     let verdict = ready
         .verdict(commit, [0x5A; 16], body.len() as u64, &sha)
@@ -1394,6 +1439,7 @@ async fn put_into_with(
             commit_id: commit,
             manifest_id: ManifestId::from_bytes(id16(0x71, tag)).unwrap(),
             receipts: ready.receipts(),
+            key_refs: &[],
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: i64::from(tag),
@@ -2048,6 +2094,126 @@ async fn s43_compaction_after_deletes_returns_a_segments_space_and_survivors_rea
     }
 }
 
+/// The S4.3 bed: five plain PUTs in one segment of pool 0 (`tag`), three DELETEd through the exec DELETE arm, so the
+/// segment is mostly dead with two live records.
+struct MostlyDead {
+    bed: Bed,
+    md: Mem,
+    objects: Vec<(PutRequest, Vec<RecordId>)>,
+    bodies: Vec<Vec<u8>>,
+    pool0: StoreScope,
+    source: nv_stx_encoded_store::store::SegmentRef,
+    source_file: std::path::PathBuf,
+}
+
+async fn mostly_dead(tag: &str, reclaim: &crate::exec::reclaim::Reclaimer) -> MostlyDead {
+    use crate::exec::audit_sealer::AuditSealer;
+    use nv_stx_object_io::pipeline::delete::DeleteRequest;
+    let bed = bed(tag);
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let bodies: Vec<Vec<u8>> = (0..5u8)
+        .map(|i| {
+            body_of(300_000)
+                .iter()
+                .map(|b| b ^ i.wrapping_mul(0x5B))
+                .collect()
+        })
+        .collect();
+    let mut objects = Vec::new();
+    for (i, b) in bodies.iter().enumerate() {
+        let i = u8::try_from(i).unwrap();
+        let key = format!("s44-{i}");
+        objects.push(put_into(&bed, &md, key.as_bytes(), b, false, 0xC8 + i, 0x38 + i).await);
+    }
+    let ctx = ctx();
+    let pool0 = store_scope_only(&bed.pools[0], &ctx);
+    let all: Vec<RecordId> = objects.iter().flat_map(|(_, r)| r.clone()).collect();
+    let before = bed.set.scan_segments(&pool0).await.unwrap();
+    let source: Vec<_> = before
+        .iter()
+        .filter(|s| s.records.iter().any(|r| all.contains(&r.record_id)))
+        .collect();
+    assert_eq!(source.len(), 1, "harness: the five PUTs share one segment");
+    let source = source[0].segment;
+    let source_file = bed.roots[0]
+        .0
+        .join(nv_stx_cp_014_xfs_store::lane::segment_path(
+            &bed.pools[0].allocations[0].id,
+            &source.segment_id,
+        ));
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    for (n, (req, _)) in objects.iter().take(3).enumerate() {
+        let tag = 0xD8 + u8::try_from(n).unwrap();
+        tokio::task::block_in_place(|| {
+            super::super::delete_commit(
+                &md,
+                &tokio::runtime::Handle::current(),
+                None,
+                reclaim,
+                &sealer,
+                CAP,
+                &DeleteRequest {
+                    bypass_governance: false,
+                    ctx: &ctx,
+                    bucket: req.bucket,
+                    key: &req.key,
+                    generation: req.generation,
+                    commit_id: CommitId::from_bytes(id16(0x65, tag)).unwrap(),
+                    handoff_event_id: OutboxEventId::from_bytes(id16(0x66, tag)).unwrap(),
+                    now_ns: 0,
+                    removed_event_id: None,
+                    versioning: None,
+                    marker_generation: None,
+                    withdraw: &[],
+                    withdraw_ids: &[],
+                    withdraw_chunks: &[],
+                },
+            )
+        })
+        .expect("the DELETE commits");
+    }
+    MostlyDead {
+        bed,
+        md,
+        objects,
+        bodies,
+        pool0,
+        source,
+        source_file,
+    }
+}
+
+/// `n` product reclaimer passes over `bed`, summed.
+async fn compaction_passes(
+    reclaim: &crate::exec::reclaim::Reclaimer,
+    md: &Mem,
+    bed: &Bed,
+    n: usize,
+) -> crate::exec::reclaim::ReclaimRun {
+    let mut total = crate::exec::reclaim::ReclaimRun::default();
+    for _ in 0..n {
+        let run = reclaim
+            .run_once(md, &*bed.set, |ctx, cap| {
+                bed.pools
+                    .iter()
+                    .filter_map(|p| {
+                        Some((
+                            super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                            super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                        ))
+                    })
+                    .collect()
+            })
+            .await;
+        total.relocated_records += run.relocated_records;
+        total.unlinked_segments += run.unlinked_segments;
+        total.compact_candidates += run.compact_candidates;
+        total.compact_deferred += run.compact_deferred;
+    }
+    total
+}
+
 /// S4.5 slice 2 (XO 16 November 2026, q134: no operator step): a pool held past high-water by partly-live segments
 /// after DELETEs compacts back below the mark and its capacity 503 clears. The S4.3 bed (five plain PUTs in one segment
 /// of pool 0, three DELETEd) on a capacity whose used bytes are the pool's bytes on disk and whose usable bytes put
@@ -2208,110 +2374,23 @@ async fn s45_a_pool_past_high_water_compacts_below_the_mark_and_its_503_clears()
 /// source's file on the pool. Falsifier: with the planner ignored, the held passes relocate 2 and unlink the source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compaction() {
-    use crate::exec::audit_sealer::AuditSealer;
     use crate::exec::reclaim::Reclaimer;
     use nv_stx_cp_017_gc::compaction::CompactionPolicy;
-    use nv_stx_object_io::pipeline::delete::DeleteRequest;
-    let bed = bed("s44-planner");
-    let md = Mem::default();
-    seed_unversioned_bucket(&md);
-    let bodies: Vec<Vec<u8>> = (0..5u8)
-        .map(|i| {
-            body_of(300_000)
-                .iter()
-                .map(|b| b ^ i.wrapping_mul(0x5B))
-                .collect()
-        })
-        .collect();
-    let mut objects = Vec::new();
-    for (i, b) in bodies.iter().enumerate() {
-        let i = u8::try_from(i).unwrap();
-        let key = format!("s44-{i}");
-        objects.push(put_into(&bed, &md, key.as_bytes(), b, false, 0xC8 + i, 0x38 + i).await);
-    }
-    let ctx = ctx();
-    let pool0 = store_scope_only(&bed.pools[0], &ctx);
-    let all: Vec<RecordId> = objects.iter().flat_map(|(_, r)| r.clone()).collect();
-    let before = bed.set.scan_segments(&pool0).await.unwrap();
-    let source: Vec<_> = before
-        .iter()
-        .filter(|s| s.records.iter().any(|r| all.contains(&r.record_id)))
-        .collect();
-    assert_eq!(source.len(), 1, "harness: the five PUTs share one segment");
-    let source = source[0].segment;
-    let source_file = bed.roots[0]
-        .0
-        .join(nv_stx_cp_014_xfs_store::lane::segment_path(
-            &bed.pools[0].allocations[0].id,
-            &source.segment_id,
-        ));
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
     reclaim.set_compaction(CompactionPolicy {
         burst_bytes: 0,
         ..CompactionPolicy::default()
     });
-    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
-    for (n, (req, _)) in objects.iter().take(3).enumerate() {
-        let tag = 0xD8 + u8::try_from(n).unwrap();
-        tokio::task::block_in_place(|| {
-            super::super::delete_commit(
-                &md,
-                &tokio::runtime::Handle::current(),
-                None,
-                &reclaim,
-                &sealer,
-                CAP,
-                &DeleteRequest {
-                    bypass_governance: false,
-                    ctx: &ctx,
-                    bucket: req.bucket,
-                    key: &req.key,
-                    generation: req.generation,
-                    commit_id: CommitId::from_bytes(id16(0x65, tag)).unwrap(),
-                    handoff_event_id: OutboxEventId::from_bytes(id16(0x66, tag)).unwrap(),
-                    now_ns: 0,
-                    removed_event_id: None,
-                    versioning: None,
-                    marker_generation: None,
-                    withdraw: &[],
-                    withdraw_ids: &[],
-                    withdraw_chunks: &[],
-                },
-            )
-        })
-        .expect("the DELETE commits");
-    }
-    let passes = |n: usize| {
-        let (reclaim, md, bed) = (&reclaim, &md, &bed);
-        async move {
-            let mut total = crate::exec::reclaim::ReclaimRun::default();
-            for _ in 0..n {
-                let run = reclaim
-                    .run_once(md, &*bed.set, |ctx, cap| {
-                        bed.pools
-                            .iter()
-                            .filter_map(|p| {
-                                Some((
-                                    super::super::store_scope(
-                                        &p.allocations,
-                                        ctx,
-                                        cap,
-                                        StoreOps::READ,
-                                    )?,
-                                    super::super::reclaim_scope(&p.allocations, ctx, cap)?,
-                                ))
-                            })
-                            .collect()
-                    })
-                    .await;
-                total.relocated_records += run.relocated_records;
-                total.unlinked_segments += run.unlinked_segments;
-                total.compact_candidates += run.compact_candidates;
-                total.compact_deferred += run.compact_deferred;
-            }
-            total
-        }
-    };
+    let MostlyDead {
+        bed,
+        md,
+        objects,
+        bodies,
+        pool0,
+        source,
+        source_file,
+    } = mostly_dead("s44-planner", &reclaim).await;
+    let passes = |n: usize| compaction_passes(&reclaim, &md, &bed, n);
     let held = passes(4).await;
     assert_eq!(held.relocated_records, 0, "HELD: nothing relocated");
     assert_eq!(held.unlinked_segments, 0, "HELD: nothing unlinked");
@@ -2348,6 +2427,101 @@ async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compacti
     for (i, (req, _)) in objects.iter().enumerate().skip(3) {
         reads_back(&bed, &engine, req, &bodies[i], "a surviving object").await;
     }
+}
+
+/// Flips one payload byte of record `record` in the segment file at `path`, found by walking its record prefixes.
+fn flip_record_byte(path: &std::path::Path, record: &RecordId) {
+    use nv_stx_format::record::{DecodeOptions, decode_record_prefix, span_len};
+    use nv_stx_format::segment::{decode_segment_header, first_record_offset};
+    let mut bytes = std::fs::read(path).unwrap();
+    let h = decode_segment_header(&bytes[..4096], DecodeOptions::default()).unwrap();
+    let mut off = usize::try_from(first_record_offset(h.record_alignment)).unwrap();
+    loop {
+        let d =
+            decode_record_prefix(&bytes[off..], &BaselineRepr, DecodeOptions::default()).unwrap();
+        if d.header.record_id == *record.as_bytes() {
+            bytes[off + d.prefix_len + 5_000] ^= 0x5A;
+            break;
+        }
+        let span = span_len(
+            d.prefix_len as u64,
+            d.header.stored_length,
+            h.record_alignment,
+        );
+        off += usize::try_from(span.unwrap()).unwrap();
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// S4.4 slice 2 (WP-D3-04 task 1): the scrub quarantines a corrupt record's segment from CP-017. The S4.3 bed's mostly
+/// dead segment, sealed, with one byte of a surviving record flipped on disk.
+/// - CONTROL: before any scrub, the reclaimer proposes the segment for compaction (its planner, burst 0, defers it).
+/// - OFF (`bytes_per_s` 0, the default): a pass reads nothing (bytes 0), reports nothing and holds nothing.
+/// - ON: one pass reports exactly one corrupt record and holds the segment; the reclaimer, now under the default
+///   policy, never proposes it (0 candidates), relocates nothing and keeps its file; a second scrub pass skips it.
+///
+/// Oracles independent of the scrub: the reclaimer's own candidate count and the source's file on the pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_scrub_holds_a_corrupt_segment_out_of_compaction_and_off_reads_nothing() {
+    use super::super::scrub::Scrubber;
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_cp_017_gc::compaction::CompactionPolicy;
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    reclaim.set_compaction(CompactionPolicy {
+        burst_bytes: 0,
+        ..CompactionPolicy::default()
+    });
+    let m = mostly_dead("s44-scrub", &reclaim).await;
+    for (_, st) in m.bed.set.each() {
+        st.seal_lanes_blocking(Duration::ZERO).unwrap();
+    }
+    flip_record_byte(&m.source_file, &m.objects[3].1[0]);
+    let control = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    assert!(
+        control.compact_candidates >= 1,
+        "CONTROL: proposed: {control:?}"
+    );
+    let pools = || {
+        m.bed
+            .set
+            .each()
+            .map(|(_, s)| s)
+            .zip(m.bed.pools.iter().map(|p| p.allocations.as_slice()))
+    };
+    let off = Scrubber::new(0, CAP);
+    let run =
+        tokio::task::block_in_place(|| off.run_once(pools(), &reclaim, std::time::Instant::now()));
+    assert_eq!(
+        (run.segments, off.bytes_total(), off.corrupt_total()),
+        (0, 0, 0),
+        "OFF"
+    );
+    assert!(!reclaim.is_held(&m.source.segment_id), "OFF: nothing held");
+    let on = Scrubber::new(1 << 30, CAP);
+    let run =
+        tokio::task::block_in_place(|| on.run_once(pools(), &reclaim, std::time::Instant::now()));
+    assert_eq!(
+        (run.corrupt, on.corrupt_total()),
+        (1, 1),
+        "ON: one corrupt record"
+    );
+    assert!(on.bytes_total() > 5 * 300_000, "ON: the segment was read");
+    assert!(
+        reclaim.is_held(&m.source.segment_id),
+        "ON: its segment is held"
+    );
+    reclaim.set_compaction(CompactionPolicy::default());
+    let after = compaction_passes(&reclaim, &m.md, &m.bed, 4).await;
+    assert_eq!(
+        (after.compact_candidates, after.relocated_records),
+        (0, 0),
+        "held: never proposed, nothing relocated"
+    );
+    assert!(m.source_file.exists(), "held: the source's file stays");
+    let again =
+        tokio::task::block_in_place(|| on.run_once(pools(), &reclaim, std::time::Instant::now()));
+    assert_eq!(again.corrupt, 0, "a held segment is not read again");
+    assert_eq!(on.corrupt_total(), 1);
 }
 
 // ---- EC-PLAIN-CASE (Rob q125): the PUTs under `ec_layout` that are not erasure-coded are m + 1 = 3 full copies ----
@@ -2789,6 +2963,7 @@ impl nv_stx_object_io::pipeline::seal::RecordOpener for EcPlainXorOpener {
         &self,
         _ctx: &nv_stx_types::context::RequestContext,
         _header: &nv_stx_format::record::RecordHeaderV1,
+        _superseding: Option<&nv_stx_object_io::pipeline::seal::Superseding>,
         buf: &mut [u8],
     ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
         buf.iter_mut().for_each(|b| *b ^= EC_PLAIN_XOR);
@@ -2937,6 +3112,7 @@ impl nv_stx_object_io::pipeline::seal::RecordOpener for AadXorOpener {
         &self,
         _ctx: &nv_stx_types::context::RequestContext,
         header: &nv_stx_format::record::RecordHeaderV1,
+        _superseding: Option<&nv_stx_object_io::pipeline::seal::Superseding>,
         buf: &mut [u8],
     ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
         use nv_stx_object_io::pipeline::seal::OpenError;
@@ -3068,6 +3244,225 @@ async fn s412b_c1_a_sealed_4_2_stripe_reads_back_with_two_pools_lost_and_refuses
     }
 }
 
+/// The `KeyRef v1` [`KeyRefAadXorSealer`] reports for every record it seals: key `0x0D..` version 1 (SEAM-15 layout,
+/// key ID at 72..88, version at 88..96).
+const EC_KEY_REF: [u8; nv_stx_object_io::pipeline::seal::KEY_REF_LEN] = {
+    let mut k = [0x11u8; nv_stx_object_io::pipeline::seal::KEY_REF_LEN];
+    let mut i = 72;
+    while i < 88 {
+        k[i] = 0x0D;
+        i += 1;
+    }
+    k[95] = 1;
+    k
+};
+
+/// [`AadXorSealer`] that also names the key it sealed under, as CP-011's sealer does (`last_key_ref`).
+struct KeyRefAadXorSealer;
+
+impl nv_stx_object_io::pipeline::seal::RecordSealer for KeyRefAadXorSealer {
+    fn seal(
+        &mut self,
+        header: &mut nv_stx_format::record::RecordHeaderV1,
+        buf: &mut [u8],
+    ) -> Result<(), NvStxError> {
+        AadXorSealer.seal(header, buf)
+    }
+
+    fn last_key_ref(&self) -> Option<[u8; nv_stx_object_io::pipeline::seal::KEY_REF_LEN]> {
+        Some(EC_KEY_REF)
+    }
+}
+
+/// [`AadXorOpener`] that also checks which envelope the GET hands it: with `Some(v)`, every record must come with its
+/// SupersedingEnvelope row, WRAPPED_DEK `v` under the record's own KEY_CONTEXT (a GET that ignored the rewrap's rows
+/// fails); with `None`, no record may come with one.
+struct RewrapCheckingOpener(Option<Vec<u8>>);
+
+impl nv_stx_object_io::pipeline::seal::RecordOpener for RewrapCheckingOpener {
+    fn open(
+        &self,
+        ctx: &nv_stx_types::context::RequestContext,
+        header: &nv_stx_format::record::RecordHeaderV1,
+        superseding: Option<&nv_stx_object_io::pipeline::seal::Superseding>,
+        buf: &mut [u8],
+    ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
+        let own_context = header
+            .tlvs
+            .iter()
+            .find(|t| t.typ == nv_stx_format::record::TLV_KEY_CONTEXT)
+            .map(|t| t.value.as_slice());
+        let envelope_ok = match (&self.0, superseding) {
+            (Some(v), Some(s)) => {
+                s.wrapped_dek_value == *v && Some(s.key_context.as_slice()) == own_context
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !envelope_ok {
+            buf.fill(0);
+            return Err(nv_stx_object_io::pipeline::seal::OpenError::Authentication);
+        }
+        AadXorOpener.open(ctx, header, superseding, buf)
+    }
+}
+
+/// S4.3 PR-B on S4.12b C1 (XO, 16 November 2026, keys): a sealed 4+2 stripe records the creation envelope's key of
+/// each sealed data member, as a flat sealed PUT does, so a key-retirement census counts it. ALLOW: `PutReady` carries
+/// exactly one `key_ref` per sealed data member, the directory entries of the 4 data members name it and the 2 raw
+/// parity members name none; the rewrap's read side ([`GetEngine::sealed_records`]) finds all 4 data members with their
+/// KEY_CONTEXT and WRAPPED_DEK; its write side ([`write_superseding`]) writes one SupersedingEnvelope row per member
+/// (the KMS step between them, `RewrapEnvelopes`, is `cp011_e2e`'s); and the object then reads back exact through the
+/// rows, healthy and with two pools lost (a rebuilt member opens under its row too). DENY: a GET that is handed no row
+/// after the rewrap, or a row before it, is refused by the checking opener, so the reads above prove the rows are used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s43_a_sealed_4_2_stripe_names_its_keys_and_reads_back_after_a_rewrap() {
+    use crate::exec::audit_sealer::run_tests::{ctx_for_format, tid};
+    use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+    use nv_stx_metadata::records::record_directory::SupersedingEnvelope;
+    use nv_stx_object_io::pipeline::rewrap::{RewrapRow, write_superseding};
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+    let bed = ec_plain_sealed_bed("ec-s43-rewrap");
+    let enc = ctx_for_format(
+        *ctx().scope(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::encrypted(nv_stx_types::ReprTag {
+                code: 0x0202,
+                version: 1,
+            })
+            .unwrap(),
+            security_domain: tid(0x0F),
+        },
+        nv_stx_format::ec_fragment::STORAGE_FORMAT_V2,
+    );
+    let body = body();
+    let key = b"ec-s43-rewrap";
+    let req = put_req(LEN as u64, key);
+    let limits = ec_limits(LEN as u64, 4, &EngineLimits::DEFAULT).unwrap();
+    let scopes = write_scopes(&bed.pools, &enc, CAP).unwrap();
+    let w = ec_wiring(&bed, &enc, &scopes, 0, 1, None);
+    let mut s = PutSession::begin_sealed(
+        &enc,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x42; 16]).unwrap(),
+        Box::new(KeyRefAadXorSealer),
+    )
+    .unwrap();
+    assert!(s.set_ec(&enc, w.coded.unwrap()).unwrap(), "coded");
+    // S4.12b C2: a sealed stripe's descriptor is tagged (v2), so the session needs an authenticator
+    assert!(s.set_descriptor_auth(Arc::new(TestDescriptorAuth)));
+    let mut rids = EcIds(Ids(0xC9, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    // one key ref per sealed data member (the receipts), and only those
+    let data: std::collections::BTreeSet<RecordId> =
+        ready.receipts().iter().map(|r| r.record_id).collect();
+    let named: std::collections::BTreeSet<RecordId> =
+        ready.key_refs().iter().map(|(r, _)| *r).collect();
+    assert_eq!(data.len(), 4);
+    assert_eq!(named, data, "every sealed data member names its key");
+    assert_eq!(ready.key_refs().len(), 4);
+    assert!(ready.key_refs().iter().all(|(_, k)| *k == EC_KEY_REF));
+    let md = publish_ready(&enc, &req, &ready).await;
+    let entries = md.rows_of::<RecordDirectoryEntry>();
+    assert_eq!(entries.len(), 6);
+    for e in &entries {
+        let i = e.stripe.as_ref().map(|s| s.member_index).unwrap();
+        if i < 4 {
+            assert_eq!(
+                e.key_ref,
+                EC_KEY_REF.to_vec(),
+                "data member {i} names its key"
+            );
+        } else {
+            assert!(e.key_ref.is_empty(), "parity member {i} is raw");
+        }
+    }
+    let copy = |md: &Mem| {
+        let c = Mem::default();
+        *c.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        c
+    };
+    let get = GetRequest {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        version: VersionSelector::Current,
+        range: None::<ByteRange>.into(),
+    };
+    // the rewrap's read side: the 4 sealed data members, each with its own envelope (no row yet)
+    let before = engine(&bed, copy(&md));
+    assert!(before.set_record_opener(Arc::new(RewrapCheckingOpener(None))));
+    let sealed = before
+        .sealed_records(&ctx(), &get, scopes_without(&bed.pools, &[]), &*bed.set)
+        .await
+        .unwrap();
+    let found: std::collections::BTreeSet<RecordId> = sealed.iter().map(|r| r.record).collect();
+    assert_eq!(found, data, "the rewrap reads every sealed data member");
+    assert!(
+        sealed
+            .iter()
+            .all(|r| !r.superseded && r.wrapped_dek_value == vec![0x77; 60])
+    );
+    reads_exact(&before, &req, &body, &bed.pools, &[]).await;
+    // the rewrap's write side: one SupersedingEnvelope row per member under key version 2
+    let new_value = vec![0x88u8; 60];
+    let mut to = EC_KEY_REF;
+    to[95] = 2;
+    let rows: Vec<RewrapRow> = sealed
+        .iter()
+        .map(|r| RewrapRow {
+            record: r.record,
+            live_generation: r.live_generation,
+            row: SupersedingEnvelope {
+                key_context: r.key_context.clone(),
+                wrapped_dek_value: new_value.clone(),
+                key_ref: to.to_vec(),
+                commit_ts: 0,
+                at_ms: 1,
+            },
+        })
+        .collect();
+    let scope = MetadataScope::from_verified(&enc, ScopePurpose::ObjectIo).unwrap();
+    let written = write_superseding(&md, &scope, req.bucket, &req.key, &rows, || {
+        Ok(CommitId::from_bytes([0xD2; 16]).unwrap())
+    })
+    .await
+    .unwrap();
+    assert_eq!(written.written, 4);
+    // the object reads back through the rows, healthy and with two pools lost
+    let after = engine(&bed, copy(&md));
+    assert!(after.set_record_opener(Arc::new(RewrapCheckingOpener(Some(new_value.clone())))));
+    for lost in [&[][..], &[0, 1], &[2, 4], &[0, 5]] {
+        reads_exact(&after, &req, &body, &bed.pools, lost).await;
+    }
+    let again = after
+        .sealed_records(&ctx(), &get, scopes_without(&bed.pools, &[]), &*bed.set)
+        .await
+        .unwrap();
+    assert!(
+        again
+            .iter()
+            .all(|r| r.superseded && r.wrapped_dek_value == new_value)
+    );
+    // DENY: the pre-rewrap opener refuses the rows, so the reads above used them
+    let stale = engine(&bed, copy(&md));
+    assert!(stale.set_record_opener(Arc::new(RewrapCheckingOpener(None))));
+    let (got, e) = read(&stale, &req, None, scopes_without(&bed.pools, &[])).await;
+    assert!(got.is_empty(), "{} bytes handed out", got.len());
+    let e = e.expect("the pre-rewrap opener refuses a record handed its row");
+    assert!(matches!(e, GetError::Integrity(Integrity::Sealed)), "{e:?}");
+    assert_eq!(
+        e.into_error().code(),
+        nv_stx_errors::io::IO_INTEGRITY_FAILURE
+    );
+}
+
 /// S4.12b C1 on A1's multi-stripe cut, ALLOW: a sealed 16 MiB + 1 PUT of a StorageFormatVersion 2 namespace is 2 sealed
 /// 4+2 stripes (A1's oracle: placement, 1.5x, each stripe's own descriptor and plaintext group digest), each stripe's
 /// parity escrowing its own 4 members; a GET through the AAD-checking opener reads it whole, across the stripe boundary
@@ -3184,7 +3579,7 @@ async fn put_copied_into(
     }
     let ready = s.finish().unwrap();
     let records: Vec<RecordId> = ready.receipts().iter().map(|r| r.record_id).collect();
-    let sha = *ready.sha256();
+    let sha = *ready.sha256().expect("whole digest");
     let commit = CommitId::from_bytes(id16(0x61, tag)).unwrap();
     let verdict = ready
         .verdict(commit, [0x5A; 16], body.len() as u64, &sha)
@@ -3195,6 +3590,7 @@ async fn put_copied_into(
             commit_id: commit,
             manifest_id: ManifestId::from_bytes(id16(0x71, tag)).unwrap(),
             receipts: ready.receipts(),
+            key_refs: &[],
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: i64::from(tag),
@@ -3454,8 +3850,9 @@ async fn ciphertext_groups(
 
 /// A1's oracle for a body of `stripes` 4+2 stripes, each from its own source: the even cut's record size; the
 /// receipts (data record `i` on pool `i mod 4`) and each stripe's rows (parity on pools 4 and 5; a descriptor of k 4,
-/// m 2, its own 4 data records then its parity, its data length, and its `group_sha256` the SHA-256 of exactly its
-/// slice of the body, never the whole object's); no copies; CP-014's own scan (each of the 6 pools holds exactly one
+/// m 2, its own 4 data records then its parity, its data length, and its `group_sha256` zero for a raw stripe of
+/// several (R-F, XO ruling of 17 November 2026, option (d)), the sealed oracle's digest otherwise, never the whole
+/// object's); no copies; CP-014's own scan (each of the 6 pools holds exactly one
 /// member of every stripe: `stripes` records); bytes stored 1.5x the body by the receipts and in [1.5, 1.6) on disk; the
 /// published rows (`stripes` StripeDescriptor rows, each verbatim; every entry one placement and named by its stripe;
 /// member `i` of each stripe placed on pool `i`, so 6 distinct pools per stripe).
@@ -3509,7 +3906,7 @@ async fn assert_stripes(
     let rows = ready.ec().expect("acknowledged with its stripes");
     assert_eq!(rows.stripes().len(), stripes);
     let whole = sha256_of(body);
-    assert_eq!(*ready.sha256(), whole);
+    assert_eq!(*ready.sha256().expect("whole digest"), whole);
     let mut stored = 0usize;
     for (j, s) in rows.stripes().iter().enumerate() {
         assert_eq!(
@@ -3541,6 +3938,11 @@ async fn assert_stripes(
         // the group is this stripe's data (owner ruling 1(c)), by the test's own digest of its slice; S4.12b C1: a sealed
         // stripe's is of its stored ciphertext (the caller's, from CP-014's own reads), never the plaintext slice's
         match sealed_groups {
+            // R-F (operator q44; XO ruling of 17 November 2026, option (d)): a raw stripe of several has no group digest
+            // (zero), so the PUT hashes its bytes once; a raw one-stripe body's group is its whole digest
+            None if stripes > 1 => {
+                assert_eq!(d.group_sha256, [0u8; 32], "stripe {j}: no group digest")
+            }
             None => assert_eq!(
                 d.group_sha256,
                 sha256_of(&body[a..b]),
@@ -3730,7 +4132,7 @@ async fn reads_stripes(
 
 /// S4.12b A1 ALLOW (review M-1's shape): 16 MiB + 1 at 4+2 on six pools is 2 stripes of the even cut (8 records of
 /// 2 MiB + 1, the last 2 MiB - 6), each stripe's 6 members on 6 distinct pools, no copies, 1.5x bytes, each stripe its
-/// own descriptor row and group digest; GET whole, across the stripe boundary and with every pair of pools lost exact.
+/// own descriptor row (raw: no group digest, R-F); GET whole, across the stripe boundary and with every pair of pools lost exact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s412b_a1_16_mib_plus_1_is_two_4_2_stripes_and_reads_with_every_pair_of_pools_lost() {
     let bed = bed("s412b-a1-16m1");
@@ -3740,8 +4142,62 @@ async fn s412b_a1_16_mib_plus_1_is_two_4_2_stripes_and_reads_with_every_pair_of_
     reads_striped(&bed, md, &req, &body, 2).await;
 }
 
+/// R-F (operator q44, one SHA-256 per PUT byte; XO ruling of 17 November 2026, option (d)): a raw body of two 4+2
+/// stripes publishes with no group digest (zero, [`assert_striped`]), and its integrity still rests on its members' own
+/// CRCs. ALLOW: one pool's members corrupt on disk (a byte flipped in every segment file there, so one member of EACH
+/// stripe) are caught by their CRC and rebuilt: the GET is exact. DENY: with two more pools corrupt the same way, every
+/// stripe has three losses and the GET is refused, no byte of a corrupt member released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf_raw_stripes_without_a_group_digest_still_catch_a_corrupt_member_by_its_crc() {
+    use std::os::unix::fs::FileExt;
+    fn flip_every_segment(root: &Root) {
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                if e.metadata().unwrap().is_dir() {
+                    files(&e.path(), out);
+                } else if e.metadata().unwrap().len() > 1 << 20 {
+                    out.push(e.path());
+                }
+            }
+        }
+        let mut segs = Vec::new();
+        files(&root.0, &mut segs);
+        assert!(!segs.is_empty(), "{}: no segment file", root.0.display());
+        for s in segs {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&s)
+                .unwrap();
+            // inside each of the file's records' payloads: the first record's, then every MiB after it
+            let len = f.metadata().unwrap().len();
+            let mut at = 4096 + 65536;
+            while at < len {
+                let mut b = [0u8; 1];
+                f.read_exact_at(&mut b, at).unwrap();
+                f.write_all_at(&[b[0] ^ 0x5A], at).unwrap();
+                at += 1 << 20;
+            }
+            f.sync_all().unwrap();
+        }
+    }
+    let bed = bed("rf-raw-crc");
+    let body = body_of((16 << 20) + 1);
+    let (md, req, ready) = put_striped(&bed, b"rf-raw-crc", &body, 0xF1).await;
+    assert_striped(&bed, &md, &ready, &body, 2, None).await;
+    let engine = engine(&bed, md);
+    reads_exact(&engine, &req, &body, &bed.pools, &[]).await;
+    flip_every_segment(&bed.roots[1]);
+    reads_exact(&engine, &req, &body, &bed.pools, &[]).await;
+    // record 0's member corrupt too: three losses of stripe 0, refused before its first byte
+    flip_every_segment(&bed.roots[0]);
+    flip_every_segment(&bed.roots[4]);
+    let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[])).await;
+    refused("corrupt [0, 1, 4] in both stripes", &got, e);
+}
+
 /// S4.12b A1 ALLOW: 64 MiB at 4+2 on six pools is 4 stripes of 4 MiB records: 16 data and 8 parity records, 4 per pool
-/// by CP-014's scan, no copies, 1.5x bytes, 4 descriptor rows each with its own group digest; GET whole, across each
+/// by CP-014's scan, no copies, 1.5x bytes, 4 descriptor rows (raw: no group digest, R-F); GET whole, across each
 /// stripe boundary and with every pair of pools lost exact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s412b_a1_64_mib_is_four_4_2_stripes_and_reads_with_every_pair_of_pools_lost() {
@@ -4144,8 +4600,8 @@ fn assert_chunked(md: &Mem, records: usize, chunks: usize) {
 /// copied: `ec_limits`' even cut makes 5 stripes of 20 records of 3355444 bytes; the session takes the stream lane at
 /// `begin` and, coded, writes nothing on it; publication stages 2 chunks (16 + 4 records) under one ASSEMBLY root. A1's
 /// oracle holds per stripe: member `i` on pool `i` (receipts, directory placements, CP-014's scan), one placement each
-/// (0 copies), 1.5x bytes by the receipts and in [1.5, 1.6) on disk, its own group digest by the test's SHA-256 of its
-/// slice, 5 descriptor rows verbatim. GET whole, across every stripe boundary (the chunk boundary at record 16 among
+/// (0 copies), 1.5x bytes by the receipts and in [1.5, 1.6) on disk, no group digest (raw, R-F), 5 descriptor rows
+/// verbatim. GET whole, across every stripe boundary (the chunk boundary at record 16 among
 /// them) and with every one of the 15 pool pairs lost: exact bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s412b_a2_64_mib_plus_1_is_five_4_2_stripes_in_two_chunks_and_reads_with_every_pair_of_pools_lost()
@@ -4241,7 +4697,7 @@ async fn s412b_a2_deny_m_plus_1_members_of_a_second_chunk_stripe_lost_is_refused
 /// S4.12b A2 ALLOW, k that does not divide 16 (plan row A2's 5+2), at a scaled record size (256 KiB, so the debug
 /// build stays quick) on seven real pools: 10 MiB + 7 is 9 stripes of 45 records of 233018 bytes, published in 3 chunks
 /// (16, 16, 13 records), so stripes 3 (records 15..19) and 6 (30..34) span two chunks. Per stripe: member `i` on pool
-/// `i`, 0 copies, 1.4x bytes, its own group digest, 9 descriptor rows; GET whole, across every stripe boundary and with
+/// `i`, 0 copies, 1.4x bytes, no group digest (raw, R-F), 9 descriptor rows; GET whole, across every stripe boundary and with
 /// every one of the 21 pairs of the 7 pools lost: exact. DENY: three pools lost is refused with 0 bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s412b_a2_5_2_spans_chunks_at_a_scaled_record_size_and_reads_with_every_pair_of_seven_pools_lost()
@@ -4525,7 +4981,7 @@ async fn b1_commit(
     use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, commit_part};
     let ctx = ctx();
     let tag = p.tag;
-    let sha = *p.ready.sha256();
+    let sha = *p.ready.sha256().expect("whole digest");
     let commit = CommitId::from_bytes(id16(0x61, tag)).unwrap();
     let verdict = p
         .ready
@@ -5359,6 +5815,162 @@ async fn s412b_r1a_b_after_a_restart_a_get_only_namespace_member_is_still_repair
     reads_exact(&get, &req, &body, &bed.pools, &[0, 2]).await;
 }
 
+/// S4.5 slice 3 (XO ruling 17 November 2026: a durability fix). Pool 1 is already past high-water when the data path
+/// places its allocation (as `place_pool` does at the start), on a capacity whose used bytes are other data plus the
+/// pool root's bytes on disk. Data member 1 is corrupt; a degraded GET queues its repair. DENY: with less than one
+/// record free the repair reserve is spent: the reclaimer's scope carries no relocation ops and its pass drops the
+/// repair, nothing written. ALLOW: placed with exactly one record free (99.99 % used, inside the reserve), the PUT path
+/// is still refused with `PF_NO_CAPACITY`, yet the reclaimer's pass KEEPS the queued repair and COMPLETES it: the row
+/// names a new copy on pool 1, the object reads back exact with two other pools lost, and the pool's used bytes rise,
+/// past 80 % and never past usable. Falsifier: main's gate (never placed, so plain RECLAIM) drops the repair with "no
+/// relocation scope", as the DENY half does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s45_a_pool_past_high_water_at_start_keeps_its_queued_repair_and_completes_it_in_the_reserve()
+ {
+    use super::super::placement::tests::node;
+    use super::super::placement::{Capacity, PoolPlacement, WriteRefusal, write_allocation};
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::reclaim::REPAIR_OPS;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    /// `usable` bytes, of which `filler` (other data) and the pool root's bytes on disk are used.
+    struct Filled {
+        root: std::path::PathBuf,
+        usable: u64,
+        filler: Arc<AtomicU64>,
+    }
+    impl Capacity for Filled {
+        fn sizes(&self) -> Option<(u64, u64)> {
+            let used = self.filler.load(Ordering::SeqCst) + walk(&self.root);
+            Some((self.usable, self.usable.saturating_sub(used)))
+        }
+    }
+    let mut bed = bed("s45-reserve");
+    let body = body();
+    let (md, req) = put(&bed, b"s45-reserve", &body, true).await;
+    let member = |md: &Mem, i: u32| {
+        md.rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == i))
+            .expect("the stripe's member")
+    };
+    let copy = |md: &Mem| {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let before = member(&md, 1);
+    let old = decode_locator(&before.placements[0].locator).unwrap();
+    corrupt(&bed.roots[1]);
+    let queue = Arc::new(RepairQueue::new());
+    let get = engine(&bed, copy(&md));
+    assert!(get.set_repair_queue(Arc::clone(&queue)));
+    reads_exact(&get, &req, &body, &bed.pools, &[]).await;
+    assert_eq!(queue.len(), 1, "the degraded GET queued member 1");
+    let intent = queue.take_all().pop().unwrap();
+
+    let slot = EngineLimits::DEFAULT.record_size;
+    let root = bed.roots[1].0.clone();
+    let usable = 64 * slot;
+    let filler = Arc::new(AtomicU64::new(0));
+    bed.pools[1].placement = Some(PoolPlacement::new(
+        node(),
+        nv_stx_topology::placement::OpaquePoolRef::new(bed.pools[1].id),
+        Box::new(Filled {
+            root: root.clone(),
+            usable,
+            filler: Arc::clone(&filler),
+        }),
+    ));
+    // pool 1's allocation placed as the start places it, with `free` bytes free
+    let place_at = |bed: &mut Bed, free: u64| {
+        filler.store(usable - free - walk(&root), Ordering::SeqCst);
+        let allocations = std::mem::take(&mut bed.pools[1].allocations);
+        let p = bed.pools[1].placement.as_ref().unwrap();
+        let placed = placement::place_pool(p, allocations, std::time::Instant::now());
+        bed.pools[1].allocations = placed;
+    };
+    let c = ctx();
+    let (tenant, namespace) = (
+        *c.scope().tenant.as_bytes(),
+        *c.scope().namespace.as_bytes(),
+    );
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    let pass = |bed: &Bed| {
+        bed.pools
+            .iter()
+            .filter_map(|p| {
+                Some((
+                    super::super::store_scope(&p.allocations, &c, CAP, StoreOps::READ)?,
+                    super::super::reclaim_scope(&p.allocations, &c, CAP)?,
+                ))
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // DENY: less than one record free, the reserve is spent: the repair is dropped and nothing is written
+    place_at(&mut bed, slot - 1);
+    let rc = super::super::reclaim_scope(&bed.pools[1].allocations, &c, CAP).unwrap();
+    assert!(!rc.ops.contains(REPAIR_OPS), "DENY: {:?}", rc.ops);
+    let bytes = walk(&root);
+    assert!(queue.offer(intent.clone()));
+    let run = reclaim.run_once(&md, &*bed.set, |_, _| pass(&bed)).await;
+    assert_eq!(run.repaired_members, 0, "DENY: {run:?}");
+    assert!(queue.is_empty(), "DENY: the repair is dropped, never held");
+    assert_eq!(member(&md, 1), before, "DENY: the row is unchanged");
+    assert_eq!(walk(&root), bytes, "DENY: nothing written");
+
+    // ALLOW: exactly one record free, past high-water, inside the reserve
+    place_at(&mut bed, slot);
+    let used_before = filler.load(Ordering::SeqCst) + walk(&root);
+    assert_eq!(used_before, usable - slot, "harness: one record free");
+    assert!(
+        u128::from(used_before) * 100 > u128::from(usable) * 80,
+        "harness: past high-water"
+    );
+    let put = write_allocation(
+        &bed.pools[1].allocations,
+        bed.pools[1].placement.as_ref(),
+        tenant,
+        namespace,
+        std::time::Instant::now(),
+    )
+    .map(|_| ());
+    assert!(
+        matches!(put, Err(WriteRefusal::Refused(r)) if r.code() == nv_stx_errors::pf::PF_NO_CAPACITY),
+        "the PUT path stays refused: {put:?}"
+    );
+    let rc = super::super::reclaim_scope(&bed.pools[1].allocations, &c, CAP).unwrap();
+    assert!(rc.ops.contains(REPAIR_OPS), "{:?}", rc.ops);
+    assert_eq!(
+        rc.allocation.as_bytes(),
+        &bed.pools[1].allocations[0].id,
+        "the reserve scope is the allocation's own, on its own pool"
+    );
+    assert!(queue.offer(intent));
+    let run = reclaim.run_once(&md, &*bed.set, |_, _| pass(&bed)).await;
+    assert_eq!(run.repaired_members, 1, "{run:?}");
+    assert!(queue.is_empty());
+    let after = member(&md, 1);
+    let new = decode_locator(&after.placements[0].locator).unwrap();
+    assert_eq!(after.record_id, before.record_id, "the same record");
+    assert_eq!(new.pool_id, old.pool_id, "placed on its own pool");
+    assert_ne!(new.segment_id, old.segment_id, "in another segment");
+    let used_after = filler.load(Ordering::SeqCst) + walk(&root);
+    assert!(used_after > used_before, "{used_before} -> {used_after}");
+    assert!(
+        u128::from(used_after) * 100 > u128::from(usable) * 80,
+        "past 80 %: {used_after} of {usable}"
+    );
+    assert!(
+        used_after <= usable,
+        "never past usable: {used_after} of {usable}"
+    );
+    let get = engine(&bed, copy(&md));
+    reads_exact(&get, &req, &body, &bed.pools, &[0, 2]).await;
+}
+
 /// S4.12b R1b (plan S4.12b R1). Data member 1 and PARITY member 4 are corrupt on disk. A GET reads the object back
 /// exact: it rebuilds member 1 from members 0, 2, 3 and 5, finding parity member 4 unreadable on the way, and queues
 /// both: member 1 with its rebuilt bytes, member 4 with its parity re-encoded by the stripe's coder. Before the repair,
@@ -5796,7 +6408,7 @@ async fn s412b_r1e_b_the_scrub_of_another_namespace_reaches_no_stripe() {
 
 /// S4.12b M3 (nv-stx7's M1, M2): the kernel's own scrub context for [`ctx`]'s namespace, minted by
 /// `mint_scrub_context` from a live view of this test's storage instance (admitted now, the namespace Active).
-fn scrub_ctx() -> Arc<nv_stx_types::context::RequestContext> {
+pub(in crate::exec) fn scrub_ctx() -> Arc<nv_stx_types::context::RequestContext> {
     use nv_stx_kernel::authority::{LiveNamespace, LocalService, mint_scrub_context};
     let base = ctx();
     let local = LocalService {
@@ -6471,13 +7083,14 @@ impl nv_stx_object_io::pipeline::seal::RecordOpener for TamperedFor {
         &self,
         ctx: &nv_stx_types::context::RequestContext,
         header: &nv_stx_format::record::RecordHeaderV1,
+        superseding: Option<&nv_stx_object_io::pipeline::seal::Superseding>,
         buf: &mut [u8],
     ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
         if header.record_id == self.0 {
             buf.fill(0);
             return Err(nv_stx_object_io::pipeline::seal::OpenError::Authentication);
         }
-        AadXorOpener.open(ctx, header, buf)
+        AadXorOpener.open(ctx, header, superseding, buf)
     }
 }
 
@@ -6921,8 +7534,8 @@ async fn s412_d1_when_the_refused_pool_frees_space_the_next_put_is_4_plus_2_agai
 /// high-water, so `n = 6 - refused.len()` write pools and `k' = n - 2`. The even cut takes the PLAN's k: `stripes`
 /// stripes of `k'` records of `rs = ceil(len / (stripes x k'))` bytes. Oracle (from the body the test sent and the
 /// filesystem, never the session's own digests): `stripes` StripeDescriptor rows, EVERY one k' and m 2 with `k' + 2`
-/// members and fragments of `rs`; their (data length, `group_sha256`) pairs are exactly the test's own SHA-256 of each
-/// stripe's slice of the body, never the whole object's; `stripes x (k' + 2)` directory entries, one placement each,
+/// members and fragments of `rs`; their (data length, `group_sha256`) pairs are exactly each stripe's slice length and
+/// zero (raw, R-F: XO ruling of 17 November 2026, option (d)), never the whole object's digest; `stripes x (k' + 2)` directory entries, one placement each,
 /// member `i` of every stripe on write pool `i`; CP-014's scan finds `stripes` records on each write pool and nothing on
 /// a refused one; the disk holds `(k' + 2) / k'` of the body (+3 % framing). GET: whole, across every stripe boundary,
 /// and with every pair of the write pools lost, exact. DENY: three of them lost is refused, no byte.
@@ -6967,17 +7580,18 @@ async fn d1_multi_stripe(tag: &str, refused_pools: &[usize], want_k: u8, stripes
         got.push((d.stripe_data_length, d.group_sha256));
         stripe_ids.push(d.stripe_id.to_vec());
     }
+    // R-F (operator q44; XO ruling of 17 November 2026, option (d)): a raw stripe of several has no group digest (zero)
     let mut want: Vec<(u64, [u8; 32])> = (0..stripes)
         .map(|j| {
             let (a, b) = (j * kk * rs, ((j + 1) * kk * rs).min(len));
-            ((b - a) as u64, sha256_of(&body[a..b]))
+            ((b - a) as u64, [0u8; 32])
         })
         .collect();
     got.sort_unstable();
     want.sort_unstable();
     assert_eq!(
         got, want,
-        "each stripe's length and group digest, by the test's own SHA-256"
+        "each stripe's length, and no group digest on a raw stripe of several"
     );
     // member i of every stripe on write pool i: k' + m distinct pools per stripe
     let entries = md.rows_of::<RecordDirectoryEntry>();

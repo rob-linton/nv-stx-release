@@ -28,6 +28,31 @@ pub trait RecordSealer: Send {
     /// # Errors
     /// Any failure (no key, a refused batch, an engine error): the session fails and `buf` is never written.
     fn seal(&mut self, header: &mut RecordHeaderV1, buf: &mut [u8]) -> Result<(), NvStxError>;
+
+    /// (S4.3 PR-B) The SEAM-15 `KeyRef v1` (96 bytes) of the key the record sealed last was wrapped under: its
+    /// RecordDirectory entry's `key_ref` (SEAM-03 §3.6.3 L809), the creation envelope's key that a retirement census
+    /// counts. `None` (the default) leaves `key_ref` empty.
+    fn last_key_ref(&self) -> Option<[u8; KEY_REF_LEN]> {
+        None
+    }
+}
+
+/// The length of a SEAM-15 `KeyRef v1` (SEAM-03's RecordDirectory `key_ref`).
+pub const KEY_REF_LEN: usize = 96;
+
+/// (S4.3 PR-B; SEAM-15 §3.7, SEAM-04 OD-PF-18 (b)) A record's newest superseding envelope, read from its SEAM-03
+/// SupersedingEnvelope `0x26` rows in the GET's own snapshot: a same-profile rewrap's new WRAPPED_DEK for the record's
+/// unchanged KEY_CONTEXT. The opener uses it in place of the record's own WRAPPED_DEK only when `key_context` equals the
+/// record's KEY_CONTEXT byte for byte; any other value is an integrity failure, never a silent fallback to either.
+///
+/// The rows are keyed by the record's own ID, so a stripe member's escrow copy of its creation envelope resolves
+/// through the member's rows exactly as the record does (nv-stx7's SEAM-15 escrow condition).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Superseding {
+    /// The row's KEY_CONTEXT (40 bytes as stored; checked against the record's).
+    pub key_context: Vec<u8>,
+    /// The row's WRAPPED_DEK value.
+    pub wrapped_dek_value: Vec<u8>,
 }
 
 /// Why a record did not open.
@@ -47,12 +72,16 @@ pub trait RecordOpener: Send + Sync {
     /// Opens `buf` (the record's whole stored payload) in place under `ctx`'s scope. On success `buf` holds the
     /// plaintext; on any failure the opener has zeroed `buf`.
     ///
+    /// (S4.3 PR-B) `superseding` is the record's newest SupersedingEnvelope `0x26` row from the GET's snapshot, if any
+    /// ([`Superseding`]).
+    ///
     /// # Errors
     /// [`OpenError`].
     fn open(
         &self,
         ctx: &RequestContext,
         header: &RecordHeaderV1,
+        superseding: Option<&Superseding>,
         buf: &mut [u8],
     ) -> Result<(), OpenError>;
 }
