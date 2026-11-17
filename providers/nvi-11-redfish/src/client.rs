@@ -528,6 +528,9 @@ impl RedfishClient {
         };
         let addr = SocketAddr::new(self.base.ip, self.base.port);
         left()?;
+        // SEAM-26 INV-NVP-35: every request's path is logged before it is sent, so the journal shows the allowlist was
+        // kept; the path is an allowlisted constant or a checked MemberPath, never the credential, a header or a body
+        tracing::info!(path, authenticated, "nvi-11-bmc: GET");
         // the grant never expires (`expires_at` is `None`), so no wall clock is read for it (SEAM-06: none is trusted)
         debug_assert!(self.grant.expires_at.is_none());
         // SEAM-12 INV-NET-28: the dial goes through the grant and the policy; nothing else opens a socket here

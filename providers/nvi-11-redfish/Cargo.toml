@@ -41,6 +41,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # the poll's events (SEAM-18 owns the fields): document label and status code only, never a body
 tracing = { workspace = true }
+# the binary's one stderr subscriber (journald captures it), RUST_LOG else `info`: without it every tracing line of
+# this process, its warn lines included, went nowhere (XO ruling of 17 November 2026, option (i); confined in
+# dependency-policy.toml). The version and features already in the lock file (std, fmt, env-filter)
+tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 # tests: the in-test TLS mock's self-signed certificates, generated in memory per run (aws-lc-rs backend, no `ring`;
