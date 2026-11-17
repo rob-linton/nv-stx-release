@@ -4,7 +4,9 @@
 //!
 //! In order, each read at the snapshot's timestamp:
 //! 1. SEAM-24 backup dependency ([`backup_dependency_in`]): `Found` → [`ClearanceRefusal::BackupDependency`],
-//!    `Unknown` → [`ClearanceRefusal::BackupCoverageUnknown`], `None` → go on.
+//!    `Unknown` → [`ClearanceRefusal::BackupCoverageUnknown`], `None` → go on. Then any open backup ticket in the
+//!    namespace (a BackupState `0xB0` kind `0x03` row with `open` set: its key versions have no `0x0B` row before the
+//!    A-commit) → [`ClearanceRefusal::BackupCoverageUnknown`].
 //! 2. NamespaceFence `0x0F` `protection_state`: anything but `reconciled` (`uncertain`, an absent or unreadable fence)
 //!    → [`ClearanceRefusal::Uncertain`].
 //! 3. RecordDirectory `0x22` (top level and in object groups): an entry whose `key_ref` equals the key and whose
@@ -18,16 +20,19 @@
 use nv_stx_errors::Deadline;
 use nv_stx_locks::retention::{ClearanceRefusal, KEY_REF_V1_LEN, KeyRetentionClearance};
 use nv_stx_metadata::authority::{
-    BackupKeyDependencyKey, FAMILY_RECORD_DIRECTORY, FAMILY_SUPERSEDING_ENVELOPE, MdError,
-    NamespaceFenceKey, NamespaceKey as _,
+    BACKUP_KIND_STATE, BackupKeyDependencyKey, BackupStateKey, FAMILY_RECORD_DIRECTORY,
+    FAMILY_SUPERSEDING_ENVELOPE, MdError, NamespaceFenceKey, NamespaceKey as _,
 };
+use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::key::{FAMILY_OBJECT_GROUP, ScopeHeader, read_header, strinc};
+use nv_stx_metadata::records::backup_state::BackupState;
 use nv_stx_metadata::records::namespace_fence::{
     NamespaceFence, ProtectionState as NamespaceProtection,
 };
 use nv_stx_metadata::records::record_directory::{
     ProtectionState as RecordState, RecordDirectoryEntry, SupersedingEnvelope,
 };
+use nv_stx_types::id::BackupPolicyId;
 use nv_stx_types::{NamespaceScope, ServiceInstanceRef};
 
 use crate::authority::decode_record;
@@ -111,6 +116,16 @@ pub async fn key_retention_clearance<P: PolicySnapshot>(
         Dependency::Unknown => return Err(ClearanceRefusal::BackupCoverageUnknown),
         Dependency::None => {}
     }
+    // SEAM-06 INV-LK-45: between a backup's ticket and its A-commit no 0x0B row protects the key version yet, so an
+    // open ticket in the namespace may depend on it (nv-stx5's e-2 review L4; XO, 17 Nov 2026)
+    match backup_ticket_open(snap, scope, deadline).await {
+        Ok(false) => {}
+        Ok(true) => return Err(ClearanceRefusal::BackupCoverageUnknown),
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "cp-019: a key clearance BackupState walk does not read; no clearance");
+            return Err(ClearanceRefusal::Uncertain);
+        }
+    }
     namespace_reconciled(snap, scope).await?;
     match retained_under(snap, scope, key_ref, deadline).await {
         Ok(Walk::Clear) => Ok(KeyRetentionClearance {
@@ -134,6 +149,48 @@ pub async fn key_retention_clearance<P: PolicySnapshot>(
             Err(ClearanceRefusal::Uncertain)
         }
     }
+}
+
+/// The most BackupState rows (one per backup policy) a clearance reads; past it the answer is "open" (fail-closed).
+pub const CLEARANCE_MAX_BACKUP_STATES: usize = 1_024;
+
+/// Whether any of the namespace's BackupState `0xB0` kind `0x03` rows holds an open ticket (`open` set), or the walk
+/// passes [`CLEARANCE_MAX_BACKUP_STATES`]. Every row passes the §3.5 owner check and its body rules.
+async fn backup_ticket_open<P: PolicySnapshot>(
+    snap: &mut P,
+    scope: &NamespaceScope,
+    deadline: Deadline,
+) -> Result<bool, MdError> {
+    // The kind-0x03 prefix: a BackupState key less its 16-byte policy id (`u8(kind).id(policy)`, raw bytes).
+    let any = BackupStateKey {
+        policy: BackupPolicyId::from_bytes([0xFF; 16]).map_err(|_| refused("policy id"))?,
+    }
+    .encode_in(scope)?;
+    let start = any[..any.len() - 16].to_vec();
+    if start.last() != Some(&BACKUP_KIND_STATE) {
+        return Err(refused("BackupState key prefix"));
+    }
+    let end = strinc(&start)?;
+    let mut rows = 0usize;
+    let mut open = false;
+    walk(snap, start, end, deadline, |k, v| {
+        rows += 1;
+        if rows > CLEARANCE_MAX_BACKUP_STATES {
+            open = true;
+            return Ok(false);
+        }
+        if decode_record::<BackupState>(k, v)?.record.open.is_some() {
+            open = true;
+            return Ok(false);
+        }
+        Ok(true)
+    })
+    .await?;
+    Ok(open)
+}
+
+fn refused(why: &'static str) -> MdError {
+    MdCodecError::KeyMalformed(why).into()
 }
 
 /// `Ok` only when the namespace's NamespaceFence `0x0F` reads and its `protection_state` is `reconciled`.

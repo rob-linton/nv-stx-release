@@ -236,6 +236,53 @@ fn a_key_ref_of_another_namespace_refuses_with_uncertain() {
     }
 }
 
+/// The BackupState `0xB0`/`0x03` row of the committed fixture `state-open.hex` (policy `0xB1…`, an open ticket), with
+/// its ticket kept or closed.
+fn put_backup_state(m: &mut MemPolicyStore, ticket_open: bool) {
+    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/records/md/fixtures/backup-state-bodies/v1/state-open.hex");
+    let hex = std::fs::read_to_string(p).unwrap();
+    let bytes: Vec<u8> = hex
+        .trim()
+        .as_bytes()
+        .chunks(2)
+        .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+        .collect();
+    let mut state =
+        nv_stx_metadata::records::publication::decode_body::<BackupState>(&bytes).unwrap();
+    assert!(state.open.is_some(), "the fixture holds an open ticket");
+    if !ticket_open {
+        state.open = None;
+    }
+    let s = ns();
+    let k = BackupStateKey {
+        policy: BackupPolicyId::from_bytes([0xB1; 16]).unwrap(),
+    }
+    .encode_in(&s)
+    .unwrap();
+    m.insert(k.clone(), owned(&s, &k, &state));
+}
+
+/// DENY (XO keys condition, e-2 review L4): an open backup ticket and no `0x0B` row yet (the A-commit has not
+/// written it) → no clearance, `BackupCoverageUnknown`.
+#[test]
+fn an_open_backup_ticket_without_a_dependency_row_refuses() {
+    let mut m = store();
+    put_backup_state(&mut m, true);
+    assert_eq!(
+        clear(&m, &key_ref(3)).0,
+        Err(ClearanceRefusal::BackupCoverageUnknown)
+    );
+}
+
+/// ALLOW: the policy's BackupState with no open ticket and no `0x0B` row → the clearance is issued.
+#[test]
+fn no_open_backup_ticket_and_no_dependency_row_issues_the_clearance() {
+    let mut m = store();
+    put_backup_state(&mut m, false);
+    assert!(clear(&m, &key_ref(3)).0.is_ok());
+}
+
 /// DENY: a namespace without a coverage row cannot trust an empty `0x0B` range.
 #[test]
 fn no_coverage_row_refuses_with_backup_coverage_unknown() {
