@@ -8020,21 +8020,43 @@ async fn s412_d1_a1_four_write_pools_cut_16_mib_plus_1_into_three_2_plus_2_strip
     d1_multi_stripe("d1-a1-four", &[4, 5], 2, 3).await;
 }
 
+/// S4.4 task 5b: one reclaimer pass's rebalance of the context's namespace on `bed`, with a fresh pass budget.
+async fn rebalance_pass(
+    reclaim: &crate::exec::reclaim::Reclaimer,
+    md: &Mem,
+    bed: &Bed,
+    ns: ([u8; 16], [u8; 16]),
+    pairs: &[(StoreScope, StoreScope)],
+) -> usize {
+    let mut b = reclaim.pass_budget().unwrap();
+    reclaim
+        .rebalance_namespace(md, &*bed.set, &ctx(), ns, pairs, &mut b)
+        .await
+}
+
 /// S4.4 task 5b: a rebalance hook whose answers the test sets: the allocations past high-water (with their pool) and
 /// each one's destination (allocation, pool).
 #[derive(Default)]
 struct SetRebalance {
     past: std::sync::Mutex<Vec<([u8; 16], [u8; 16])>>,
     to: std::sync::Mutex<Vec<Destination>>,
+    pools: Vec<([u8; 16], [u8; 16])>,
 }
 
 /// An allocation and the (allocation, pool) its data moves to.
 type Destination = ([u8; 16], ([u8; 16], [u8; 16]));
 
 impl crate::exec::reclaim::Rebalance for SetRebalance {
-    fn past_high_water(&self, allocation: [u8; 16]) -> Option<[u8; 16]> {
+    fn pool_of(&self, allocation: [u8; 16]) -> Option<[u8; 16]> {
+        self.pools
+            .iter()
+            .find(|(a, _)| *a == allocation)
+            .map(|(_, p)| *p)
+    }
+
+    fn past_high_water(&self, allocation: [u8; 16], _shed: u64) -> bool {
         let past = self.past.lock().unwrap();
-        past.iter().find(|(a, _)| *a == allocation).map(|(_, p)| *p)
+        past.iter().any(|(a, _)| *a == allocation)
     }
 
     fn destination(
@@ -8048,6 +8070,28 @@ impl crate::exec::reclaim::Rebalance for SetRebalance {
     }
 }
 
+/// The bed's (allocation, pool) pairs: allocation `[0xA0 + i; 16]` on pool `[0x90 + i; 16]`.
+fn bed_allocations(bed: &Bed) -> Vec<([u8; 16], [u8; 16])> {
+    bed.pools
+        .iter()
+        .flat_map(|p| p.allocations.iter().map(|a| (a.id, p.id)))
+        .collect()
+}
+
+/// The (READ, relocation) scope pairs of the context's namespace on every pool of `bed`, as the reclaimer gets them.
+fn bed_pairs(bed: &Bed) -> Vec<(StoreScope, StoreScope)> {
+    let c = ctx();
+    bed.pools
+        .iter()
+        .map(|p| {
+            (
+                super::super::store_scope(&p.allocations, &c, CAP, StoreOps::READ).unwrap(),
+                super::super::reclaim_scope(&p.allocations, &c, CAP).unwrap(),
+            )
+        })
+        .collect()
+}
+
 /// S4.4 task 5b (WP-D3-04 task 5, rebalance; XO L2 of 17 November 2026), on six real CP-014 pools: a plain object's
 /// records on pool 0 move to pool 1, its rows switch, and it reads back exact with pool 0 lost.
 /// - DENY (no loss window): a migration whose destination scope cannot write moves nothing: every row still names pool
@@ -8055,7 +8099,7 @@ impl crate::exec::reclaim::Rebalance for SetRebalance {
 /// - ALLOW (durable before release): the rebalance moves the segment; pool 1's copies serve the object with pool 0 lost,
 ///   while pool 0's source copy still reads at its old locator (the sweep releases it only after the grace).
 /// - DENY (no ping-pong): with pool 1 now past high-water and pool 0 its destination, nothing moves back within the
-///   window (pool 1 was a destination, pool 0 a source).
+///   window (the reverse of the move just made).
 /// - ALLOW: once the window has passed, pool 1's records move back to pool 0 and the object reads with pool 1 lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_5b_a_rebalance_moves_a_segment_durably_and_never_back_within_the_window() {
@@ -8075,16 +8119,7 @@ async fn s44_5b_a_rebalance_moves_a_segment_durably_and_never_back_within_the_wi
     let c = ctx();
     let s = c.scope();
     let ns = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
-    let pairs: Vec<_> = bed
-        .pools
-        .iter()
-        .map(|p| {
-            (
-                super::super::store_scope(&p.allocations, &c, CAP, StoreOps::READ).unwrap(),
-                super::super::reclaim_scope(&p.allocations, &c, CAP).unwrap(),
-            )
-        })
-        .collect();
+    let pairs = bed_pairs(&bed);
     let (p0, p1, a0, a1) = (bed.pools[0].id, bed.pools[1].id, [0xA0; 16], [0xA1; 16]);
     let (_, e) = read(&snapshot(&md), &req, None, scopes_without(&bed.pools, &[0])).await;
     assert!(e.is_some(), "harness: the object has records on pool 0");
@@ -8114,14 +8149,15 @@ async fn s44_5b_a_rebalance_moves_a_segment_durably_and_never_back_within_the_wi
     reads_exact(&snapshot(&md), &req, &body, &bed.pools, &[]).await;
     // ALLOW (durable before release): the rebalance moves the segment to pool 1
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
-    let hook = Arc::new(SetRebalance::default());
+    let hook = Arc::new(SetRebalance {
+        pools: bed_allocations(&bed),
+        ..SetRebalance::default()
+    });
     *hook.past.lock().unwrap() = vec![(a0, p0)];
     *hook.to.lock().unwrap() = vec![(a0, (a1, p1)), (a1, (a0, p0))];
-    assert!(reclaim.set_rebalance(hook.clone()));
-    let moved = reclaim
-        .rebalance_namespace(&md, &*bed.set, &c, ns, &pairs)
-        .await;
-    assert_eq!(moved, seg.live.len(), "the planned segment moved whole");
+    assert!(reclaim.set_rebalance(hook.clone(), u64::MAX));
+    let moved = rebalance_pass(&reclaim, &md, &bed, ns, &pairs).await;
+    assert_eq!(moved, seg.live.len(), "pool 0's whole-live segment moved");
     reads_exact(&snapshot(&md), &req, &body, &bed.pools, &[0]).await;
     let first = &seg.live[0];
     let mut buf = vec![0u8; usize::try_from(first.locator.span_len).unwrap()];
@@ -8145,23 +8181,156 @@ async fn s44_5b_a_rebalance_moves_a_segment_durably_and_never_back_within_the_wi
     );
     // DENY (no ping-pong): pool 1 past high-water, pool 0 its destination: nothing moves back within the window
     *hook.past.lock().unwrap() = vec![(a1, p1)];
-    assert!(reclaim.rebalanced_within(&p1, std::time::Instant::now()));
-    let back = reclaim
-        .rebalance_namespace(&md, &*bed.set, &c, ns, &pairs)
-        .await;
-    assert_eq!(back, 0, "a pool that was just a destination is no source");
-    reads_exact(&snapshot(&md), &req, &body, &bed.pools, &[0]).await;
-    // ALLOW: once the window has passed, pool 1 may be a source again
-    let long_ago = std::time::Instant::now()
-        .checked_sub(reclaim.rebalance_window() + Duration::from_secs(1))
-        .unwrap();
-    reclaim.note_rebalanced(&[p0, p1], long_ago);
-    let back = reclaim
-        .rebalance_namespace(&md, &*bed.set, &c, ns, &pairs)
-        .await;
+    assert!(reclaim.moves_back(&p1, &p0, std::time::Instant::now()));
     assert!(
-        back > 0,
-        "after the window the pool past high-water is a source"
+        !reclaim.moves_back(&p0, &p1, std::time::Instant::now()),
+        "only the reverse is blocked"
+    );
+    assert_eq!(
+        rebalance_pass(&reclaim, &md, &bed, ns, &pairs).await,
+        0,
+        "no move back against the one just made"
+    );
+    reads_exact(&snapshot(&md), &req, &body, &bed.pools, &[0]).await;
+    // ALLOW: once the window has passed, pool 1 may move to pool 0
+    reclaim.age_moves(reclaim.rebalance_window() + Duration::from_secs(1));
+    assert!(
+        rebalance_pass(&reclaim, &md, &bed, ns, &pairs).await > 0,
+        "after the window the pool past high-water sheds"
     );
     reads_exact(&snapshot(&md), &req, &body, &bed.pools, &[1]).await;
+}
+
+/// S4.4 task 5b: a source pool `over` bytes past high-water, as a capacity reading that counts its shed bytes as free.
+struct OverBy {
+    source: ([u8; 16], [u8; 16]),
+    to: ([u8; 16], [u8; 16]),
+    over: u64,
+    pools: Vec<([u8; 16], [u8; 16])>,
+}
+
+impl crate::exec::reclaim::Rebalance for OverBy {
+    fn pool_of(&self, allocation: [u8; 16]) -> Option<[u8; 16]> {
+        self.pools
+            .iter()
+            .find(|(a, _)| *a == allocation)
+            .map(|(_, p)| *p)
+    }
+
+    fn past_high_water(&self, allocation: [u8; 16], shed: u64) -> bool {
+        allocation == self.source.0 && shed < self.over
+    }
+
+    fn destination(
+        &self,
+        allocation: [u8; 16],
+        _ns: ([u8; 16], [u8; 16]),
+        _need: u64,
+    ) -> Option<([u8; 16], [u8; 16])> {
+        (allocation == self.source.0).then_some(self.to)
+    }
+}
+
+/// S4.4 task 5b (XO MAJOR of 17 November 2026): a pool well past high-water is brought back below it within a bounded
+/// number of passes, each pass moving as many whole-live segments as the per-pass byte budget (`[rebalance]
+/// bytes_per_pass`) allows, and no more than it must. Pool 0 holds six plain objects (segments rolled past 3 MiB) and
+/// is two segments' bytes past high-water; the budget takes one and a half segments a pass. Every pass moves within
+/// the budget, at least two passes move (the budget binds, the source is not capped at one segment), the moved bytes
+/// (counted as shed until the sweep) end at or past the excess, the next pass moves nothing, and pool 0 still holds a
+/// segment (nothing beyond the excess is moved). The objects read back exact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_5b_a_pool_well_past_high_water_is_back_below_it_within_bounded_passes() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_metadata::authority::MetadataScope;
+    use nv_stx_object_io::pipeline::reclaim::plan_migration;
+
+    let bed = bed_sized("s44-5b-drain", M3_SEGMENT);
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let body = body();
+    let plain = &body[..M3_PLAIN];
+    let mut reqs = Vec::new();
+    for k in 0..6u8 {
+        let key = [b'd', b'0' + k];
+        reqs.push(
+            put_into(&bed, &md, &key, plain, false, 0xD0 + k, 0x50 + k)
+                .await
+                .0,
+        );
+    }
+    let c = ctx();
+    let s = c.scope();
+    let ns = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    let pairs = bed_pairs(&bed);
+    // the bytes of pool 0's next whole-live segment, if any
+    async fn probe(md: &Mem, bed: &Bed, read: &StoreScope) -> Option<u64> {
+        let deadline =
+            nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(60));
+        let scope = MetadataScope::for_maintenance(&ctx(), deadline);
+        plan_migration(md, &*bed.set, &scope, read, |_| false)
+            .await
+            .unwrap()
+            .map(|c| c.live_bytes)
+    }
+    let seg = probe(&md, &bed, &pairs[0].0)
+        .await
+        .expect("harness: pool 0 holds whole-live segments");
+    let over = 2 * seg;
+    let per_pass = seg + seg / 2;
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    let hook = Arc::new(OverBy {
+        source: ([0xA0; 16], bed.pools[0].id),
+        to: ([0xA1; 16], bed.pools[1].id),
+        over,
+        pools: bed_allocations(&bed),
+    });
+    assert!(reclaim.set_rebalance(hook.clone(), per_pass));
+    let (mut passes, mut total) = (Vec::new(), 0u64);
+    for _ in 0..6 {
+        let mut b = reclaim.pass_budget().unwrap();
+        reclaim
+            .rebalance_namespace(&md, &*bed.set, &c, ns, &pairs, &mut b)
+            .await;
+        assert!(
+            b.moved <= per_pass,
+            "a pass moved {} > its budget {per_pass}",
+            b.moved
+        );
+        passes.push(b.moved);
+        total += b.moved;
+        if b.moved == 0 {
+            break;
+        }
+    }
+    let moving = passes.iter().filter(|&&m| m > 0).count();
+    assert!(
+        moving >= 2,
+        "the budget binds, the source is not capped: {passes:?}"
+    );
+    assert!(
+        passes.len() <= 4,
+        "back below high-water within bounded passes: {passes:?}"
+    );
+    assert_eq!(passes.last(), Some(&0), "{passes:?}");
+    assert!(total >= over, "the excess is shed: {total} < {over}");
+    assert!(
+        total < over + seg,
+        "nothing beyond the excess moves: {total}"
+    );
+    assert!(
+        probe(&md, &bed, &pairs[0].0).await.is_some(),
+        "pool 0 keeps what it need not shed"
+    );
+    for (k, req) in reqs.iter().enumerate() {
+        let copy = Mem::default();
+        *copy.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        let (got, e) = read(
+            &engine(&bed, copy),
+            req,
+            None,
+            scopes_without(&bed.pools, &[]),
+        )
+        .await;
+        assert!(e.is_none() && got == plain, "object {k} reads back: {e:?}");
+    }
 }

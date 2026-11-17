@@ -783,16 +783,22 @@ fn s44_5b_a_rebalance_destination_stops_at_its_high_water_line() {
         rebalance_destination(&pools, a_alloc, mine, 40 * GIB, now),
         Some((b_alloc, [0xB0; 16]))
     );
-    assert_eq!(rebalance_source(&pools, a_alloc, now), Some([0xA0; 16]));
-    assert_eq!(
-        rebalance_source(&pools, b_alloc, now),
-        None,
+    assert!(
+        rebalance_source(&pools, a_alloc, 0, now),
+        "A, 95 % used, is past high-water"
+    );
+    assert!(
+        !rebalance_source(&pools, b_alloc, 0, now),
         "B is below high-water"
     );
+    assert!(
+        !rebalance_source(&pools, a_alloc, 16 * GIB, now),
+        "A with 16 GiB moved off and not yet reclaimed is below it"
+    );
     let later = now + CAPACITY_STALE + Duration::from_secs(1);
-    assert_eq!(
-        rebalance_source(&pools, a_alloc, later),
-        None,
+    assert!(
+        !rebalance_source(&pools, a_alloc, 0, later),
         "a stale reading is no source"
     );
+    assert_eq!(pool_of(&pools, b_alloc), Some([0xB0; 16]));
 }

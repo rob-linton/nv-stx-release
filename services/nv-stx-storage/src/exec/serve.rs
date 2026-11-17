@@ -371,9 +371,18 @@ struct PoolData {
 struct PoolsRebalance(std::sync::Weak<OnceLock<DataPath>>);
 
 impl super::reclaim::Rebalance for PoolsRebalance {
-    fn past_high_water(&self, allocation: [u8; 16]) -> Option<[u8; 16]> {
+    fn pool_of(&self, allocation: [u8; 16]) -> Option<[u8; 16]> {
         let data = self.0.upgrade()?;
-        placement::rebalance_source(&data.get()?.pools, allocation, Instant::now())
+        placement::pool_of(&data.get()?.pools, allocation)
+    }
+
+    fn past_high_water(&self, allocation: [u8; 16], shed: u64) -> bool {
+        let Some(data) = self.0.upgrade() else {
+            return false;
+        };
+        data.get().is_some_and(|d| {
+            placement::rebalance_source(&d.pools, allocation, shed, Instant::now())
+        })
     }
 
     fn destination(
@@ -708,6 +717,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     idle: Option<Arc<super::idle_trim::Activity>>,
     /// S4.4 slice 2 (`[scrub] bytes_per_s`): the scrub's byte rate; 0 (the default) starts no scrub thread.
     scrub_bytes_per_s: u64,
+    /// S4.4 task 5b (`[rebalance] bytes_per_pass`): the bytes one reclaimer pass may move off pools past high-water; 0
+    /// is no rebalance.
+    rebalance_bytes_per_pass: u64,
     /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
     data: Arc<OnceLock<DataPath>>,
     /// Storage's key provider: `Absent` (data-KMS `not_used`, SEAM-15 §3.9; WP-D0-13 task 7) unless `[kms]` is
@@ -1054,6 +1066,7 @@ impl<S: ExecSource> ExecHost<S> {
             put_zero_copy: false,
             idle: None,
             scrub_bytes_per_s: 0,
+            rebalance_bytes_per_pass: super::reclaim::REBALANCE_BYTES_PER_PASS,
             data: Arc::new(OnceLock::new()),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
@@ -1909,6 +1922,13 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// S4.4 task 5b (`[rebalance] bytes_per_pass`): the bytes one reclaimer pass may move off pools past high-water to
+    /// pools below it (default [`super::reclaim::REBALANCE_BYTES_PER_PASS`]); 0 is no rebalance.
+    pub(crate) fn with_rebalance(mut self, bytes_per_pass: u64) -> Self {
+        self.rebalance_bytes_per_pass = bytes_per_pass;
+        self
+    }
+
     /// S4.12 slice 1 (`ec_layout`): one-stripe PUTs are erasure coded over the node's pools with the injected coder,
     /// and the GET engine rebuilds a lost record with it. `None` changes nothing.
     pub(crate) fn with_ec(mut self, ec: Option<crate::ec::EcSetup>) -> Self {
@@ -2223,10 +2243,11 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             .is_some_and(|d| d.pools.iter().any(|p| p.placement.is_some()))
         {
             placement::spawn_capacity_refresh(Arc::downgrade(&self.data));
-            // S4.4 task 5b: the reclaimer rebalances from the same readings
-            let _ = self
-                .reclaim
-                .set_rebalance(Arc::new(PoolsRebalance(Arc::downgrade(&self.data))));
+            // S4.4 task 5b: the reclaimer rebalances from the same readings, `[rebalance] bytes_per_pass` per pass
+            let _ = self.reclaim.set_rebalance(
+                Arc::new(PoolsRebalance(Arc::downgrade(&self.data))),
+                self.rebalance_bytes_per_pass,
+            );
         }
     }
 

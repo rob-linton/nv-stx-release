@@ -756,18 +756,36 @@ pub(super) fn relocation_target(
         .ok_or(Refuser::NotPlaced)
 }
 
-/// S4.4 task 5b: the ID of the pool holding `allocation` when that pool's fresh reading is past high-water (one more
-/// record would pass it): a rebalance source. Atomic loads only.
+/// S4.4 task 5b: the ID of the pool holding `allocation`.
+pub(super) fn pool_of(pools: &[super::PoolData], allocation: [u8; 16]) -> Option<[u8; 16]> {
+    pools
+        .iter()
+        .find(|p| p.allocations.iter().any(|a| a.id == allocation))
+        .map(|p| p.id)
+}
+
+/// S4.4 task 5b: whether the pool holding `allocation` is past high-water on its fresh reading (one more record would
+/// pass it, the kernel's check 5 arithmetic) once `shed` bytes, moved off it and not yet reclaimed, are counted as
+/// free: a rebalance source. A stale or missing reading is no source. Atomic loads only.
 pub(super) fn rebalance_source(
     pools: &[super::PoolData],
     allocation: [u8; 16],
+    shed: u64,
     now: Instant,
-) -> Option<[u8; 16]> {
-    let p = pools
+) -> bool {
+    let Some(view) = pools
         .iter()
-        .find(|p| p.allocations.iter().any(|a| a.id == allocation))?;
-    let placement = p.placement.as_ref()?;
-    (placement.view(now).is_some() && placement.over_high_water(now)).then_some(p.id)
+        .find(|p| p.allocations.iter().any(|a| a.id == allocation))
+        .and_then(|p| p.placement.as_ref()?.view(now))
+    else {
+        return false;
+    };
+    let Some(used) = view.usable_bytes.checked_sub(view.free_bytes) else {
+        return false;
+    };
+    view.usable_bytes > 0
+        && (u128::from(used.saturating_sub(shed)) + u128::from(SLOT_BYTES)) * 100
+            > u128::from(view.usable_bytes) * u128::from(POOL_HIGH_WATER_PCT)
 }
 
 /// S4.4 task 5b: the allocation of `ns`, and its pool's ID, that `need` bytes of `ns`'s data in `allocation` move to:
