@@ -24,6 +24,8 @@
     clippy::arithmetic_side_effects
 )]
 
+/// S4.13 slice 2: the facts of an installed `nvidia-shim` release for the agent's admitted-native document.
+pub mod admitted_native;
 pub mod assemble;
 pub mod core_deb;
 pub mod digest;
