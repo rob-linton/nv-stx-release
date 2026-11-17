@@ -108,10 +108,10 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     the unsigned provider .nvx (SEAM-19 core, SEAM-16 extension) of one dist
                                     output and its signing-request.json for tools/signing/nvx-sign.py (S1.7);
                                     --deployment-profile must equal the build record's
-  package-service --nvx --role kms|storage --dist DIR --out DIR --trust-policy FILE --kernel-min M.N
+  package-service --nvx --role kms|storage|lb|verifier|console --dist DIR --out DIR --trust-policy FILE --kernel-min M.N
        --memory-bytes N --cpu-milli N --security-version N --license SPDX [--deployment-profile P]
-                                    the unsigned role-service .nvx (kms-service or data-service: binary, shipped unit, build
-                                    record, SBOM) of one dist output and its signing-request.json for
+                                    the unsigned role-service .nvx (kms-, data- or management-service: binary, shipped
+                                    unit if any, build record, SBOM) of one dist output and its signing-request.json for
                                     tools/signing/nvx-sign.py (S5.3, WP-D4-03 task 1)
   verify-nvx --nvx FILE --trust-policy FILE --platform FILE --now UNIX_S [--expected-digest D]
                                     production verification (node authority, interim node ceilings, installed

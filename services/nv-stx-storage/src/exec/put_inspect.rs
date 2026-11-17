@@ -45,6 +45,7 @@ pub(crate) fn run(
             package: g.package,
             mode: "streaming",
             outcome,
+            binding_generation: None,
         },
         out.is_ok(),
     );
