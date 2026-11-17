@@ -2147,6 +2147,48 @@ fn s623_c1_the_membership_lease_keys_default_and_refuse_both_bounds() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
+/// S6.23 M6a (R2, B2): `membership.release_after_ms` defaults to 600 000; ALLOW 60 000 with the default TTL, and a value
+/// above TTL - 1 s + 10 s with a long TTL. DENY (refused naming the key, never clamped): below 60 000 (59 999, 0), and a
+/// value at or below the self-fence bound plus the margin (TTL 58 999: L = 57 999, so 67 999 is refused, 60 000 too).
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_m6a_release_after_has_a_floor_and_stays_above_the_lease_bound() {
+    let absent = parse_t(&file(values("release-absent"), ROLE)).expect("valid");
+    assert_eq!(absent.membership_release_after_ms, 600_000);
+    for (ttl, release) in [
+        (20_000u32, 60_000u64),
+        (58_999, 68_000),
+        (20_000, 3_600_000),
+    ] {
+        let mut v = values("release-ok");
+        v["membership"] =
+            json!({ "lease_ttl_ms": ttl, "lease_renew_ms": 1, "release_after_ms": release });
+        assert_eq!(
+            parse_t(&file(v, ROLE))
+                .expect("valid")
+                .membership_release_after_ms,
+            release
+        );
+    }
+    for (ttl, release) in [
+        (20_000u32, 59_999u64),
+        (20_000, 0),
+        (58_999, 67_999),
+        (58_999, 60_000),
+    ] {
+        let mut v = values("release-bad");
+        v["membership"] =
+            json!({ "lease_ttl_ms": ttl, "lease_renew_ms": 1, "release_after_ms": release });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field { key, .. } if key == MEMBERSHIP_RELEASE_AFTER_KEY
+            ),
+            "{ttl} {release}"
+        );
+    }
+}
+
 /// S6.23 C1: a build without the bed source (no cluster one-sync) refuses `[membership]` as an unknown key (exit 78).
 /// PRESERVE pair: the same values without it load.
 #[cfg(not(feature = "bed-config-source"))]
@@ -2508,6 +2550,91 @@ fn the_dev_worker_table_is_checked_and_exclusive_with_the_dev_gate() {
     );
 }
 
+/// S4.23 piece B: `[dev_worker]`'s grant and webhook destinations. ALLOW: capabilities the worker unit implements with
+/// a slot, and destinations with absolute paths, an `ns_` namespace and trust anchors; absent, no grant and no
+/// destination. DENY (exit 78): a capability the unit does not implement, a grant without a slot, a destination without
+/// trust anchors, a relative key file, a namespace that is not an `ns_` ID, two destinations of one name, an unknown
+/// destination key.
+#[cfg(feature = "dev-worker")]
+#[test]
+fn s423_the_dev_worker_grant_and_webhook_destinations_are_checked() {
+    let d = "5a".repeat(32);
+    let ns = "ns_00000000000000000000000002";
+    let dest = |name: &str, key_file: &str, namespace: &str| json!({"name": name, "url": "https://hooks.example.com/in", "key_file": key_file, "namespace": namespace});
+    let worker = |extra: serde_json::Value| {
+        let mut w =
+            json!({"exe": "/w", "scratch": "/s", "release_digest": d, "slot_uid": 1_000_000u32});
+        for (k, v) in extra.as_object().unwrap() {
+            w[k] = v.clone();
+        }
+        w
+    };
+    let mut v = values("dw-grant");
+    v["dev_worker"] = worker(json!({
+        "capabilities": ["log.emit", "metric.emit", "egress:https-webhook-v1"],
+        "webhook_trust_anchors": "/etc/nv-stx/anchors.pem",
+        "webhook_destination": [dest("ops-hook", "/etc/nv-stx/ops.key", ns)],
+    }));
+    let c = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    assert_eq!(c.capabilities.len(), 3);
+    let h = c.webhooks.expect("destinations");
+    assert_eq!(h.trust_anchors, PathBuf::from("/etc/nv-stx/anchors.pem"));
+    assert_eq!(h.destinations.len(), 1);
+    assert_eq!(h.destinations[0].name, "ops-hook");
+    assert_eq!(
+        h.destinations[0].key_file,
+        PathBuf::from("/etc/nv-stx/ops.key")
+    );
+    assert_eq!(
+        h.destinations[0].namespace,
+        *nv_stx_types::id::NamespaceId::parse_text(ns)
+            .unwrap()
+            .as_bytes()
+    );
+    // the URL never reaches Debug
+    assert!(!format!("{:?}", h.destinations[0]).contains("hooks.example.com"));
+    // absent: no grant, no destination
+    let mut v = values("dw-nogrant");
+    v["dev_worker"] = worker(json!({}));
+    let c = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    assert!(c.capabilities.is_empty() && c.webhooks.is_none());
+    let anchors = json!("/etc/nv-stx/anchors.pem");
+    for bad in [
+        json!({"capabilities": ["state.private"]}),
+        json!({"capabilities": ["egress:s3-replica-v1"]}),
+        json!({"webhook_destination": [dest("a", "/k", ns)]}),
+        json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "k", ns)]}),
+        json!({"webhook_trust_anchors": "anchors.pem", "webhook_destination": [dest("a", "/k", ns)]}),
+        json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "/k", "tn_00000000000000000000000002")]}),
+        json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "/k", ns), dest("a", "/k2", ns)]}),
+    ] {
+        let mut v = values("dw-grant-bad");
+        v["dev_worker"] = worker(bad.clone());
+        assert!(
+            matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY),
+            "{bad} was accepted"
+        );
+    }
+    // a grant without a slot: only the worker unit route applies one
+    let mut v = values("dw-grant-noslot");
+    v["dev_worker"] =
+        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "capabilities": ["log.emit"]});
+    assert!(matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY));
+    // an unknown destination key refuses the file
+    let mut v = values("dw-grant-unknown");
+    let mut extra = dest("a", "/k", ns);
+    extra["token"] = json!("x");
+    v["dev_worker"] =
+        worker(json!({"webhook_trust_anchors": anchors, "webhook_destination": [extra]}));
+    assert!(parse_t(&file(v, ROLE)).is_err());
+}
+
 /// WP-D2-05 slice D, `[dev_gate] output_grant`. ALLOW: a 32-hex ID names the DestinationGrant, byte for byte. DENY:
 /// absent names none (no default: every output refused), and an ID that is short, upper-case or all zero refuses the
 /// whole config (exit 78).
@@ -2527,6 +2654,8 @@ fn dev_gate_output_grant_is_one_grant_id_or_nothing() {
         binding_generation: None,
         receipt_reuse_ms: None,
         output_grant: grant.map(str::to_owned),
+        lineage: false,
+        owner_principal: None,
     };
     let id = "000000000000000000000000000000d8";
     let g = super::output_grant(Some(&gate(Some(id))))
@@ -2551,6 +2680,79 @@ fn dev_gate_output_grant_is_one_grant_id_or_nothing() {
             "{bad}"
         );
     }
+}
+
+/// S3.5 slice 3b-ii, `[dev_gate] lineage`: OFF when absent (no lineage is written), on only for an explicit `true`; a
+/// value that is not a bool refuses the table.
+#[cfg(feature = "dev-gate")]
+#[test]
+fn dev_gate_lineage_is_off_when_absent_and_on_only_when_true() {
+    let values = |lineage: Option<Value>| -> Result<DevGateValues, serde_json::Error> {
+        let mut v = json!({
+            "socket": "/run/g.sock",
+            "release_digest": "ab".repeat(32),
+            "provider_uid": 1000,
+        });
+        if let Some(l) = lineage {
+            v["lineage"] = l;
+        }
+        serde_json::from_value(v)
+    };
+    assert!(!values(None).unwrap().lineage, "off by default");
+    assert!(!values(Some(json!(false))).unwrap().lineage);
+    assert!(values(Some(json!(true))).unwrap().lineage);
+    assert!(values(Some(json!("true"))).is_err(), "a string is no bool");
+}
+
+/// S3.5 slice 4 (XO pre-key item 5), `[dev_gate] owner_principal`. DENY: with `lineage = true`, an absent owner, and
+/// one that is short, upper-case or all zero, each refuses the table (exit 78), so no binding writes lineage without
+/// an owner. ALLOW: a 32-hex PrincipalId with lineage on is the owner, byte for byte; with lineage off there is no
+/// lineage and so no owner, whatever the key says.
+#[cfg(feature = "dev-gate")]
+#[test]
+fn s35_dev_gate_lineage_requires_an_owner_principal() {
+    let values = |lineage: bool, owner: Option<&str>| -> DevGateValues {
+        let mut v = json!({
+            "socket": "/run/g.sock",
+            "release_digest": "ab".repeat(32),
+            "provider_uid": 1000,
+            "lineage": lineage,
+        });
+        if let Some(o) = owner {
+            v["owner_principal"] = json!(o);
+        }
+        serde_json::from_value(v).unwrap()
+    };
+    let id = "000000000000000000000000000000e1";
+    let owner = super::lineage_owner(Some(&values(true, Some(id))))
+        .expect("valid")
+        .expect("lineage on names its owner");
+    let mut want = [0u8; 16];
+    want[15] = 0xe1;
+    assert_eq!(*owner.as_bytes(), want);
+    for bad in [
+        None,
+        Some(&id[1..]),
+        Some("000000000000000000000000000000E1"),
+        Some("00000000000000000000000000000000"),
+    ] {
+        let e = super::lineage_owner(Some(&values(true, bad))).unwrap_err();
+        assert!(
+            matches!(&e, StorageConfigError::Field { key, .. } if *key == super::OWNER_PRINCIPAL_KEY),
+            "{bad:?}: {e:?}"
+        );
+    }
+    assert!(
+        super::lineage_owner(Some(&values(false, Some(id))))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        super::lineage_owner(Some(&values(false, None)))
+            .unwrap()
+            .is_none()
+    );
+    assert!(super::lineage_owner(None).unwrap().is_none());
 }
 
 /// WP-D2-03 task 5: `[dev_gate] optional` names only the bed's gates, each at most once (DENY); a valid list, and no

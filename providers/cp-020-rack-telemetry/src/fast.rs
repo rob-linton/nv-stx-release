@@ -40,9 +40,66 @@ pub mod server;
 /// The routed operation of `POST /v1/namespaces/{namespace_id}/observability/racks/sessions` (SEAM-17 registry row).
 pub const SESSIONS_OPERATION: &str = "namespaces.observability.racks.sessions.create";
 
-/// The unit's environment variable naming the fast listener's one address, `ip:port` (feature `quic`). Unset: no
-/// fast listener, and the sessions route answers `ERR_FEATURE_DISABLED`.
+/// The unit's environment variable naming the fast listener's one address, `ip:port` or a bare `ip` (feature `quic`;
+/// [`listen_addr`]). Unset: no fast listener, and the sessions route answers `ERR_FEATURE_DISABLED`.
 pub const ENV_FAST_ADDR: &str = "NVSTX_CP020_FAST_ADDR";
+
+/// The fast listener's SEAM-12 §3.3 registry row (0x0013): `nv-stx-provider@cp-020`, Management plane, UDP/QUIC `h3`,
+/// `tls.quic`, class `telemetry`.
+pub const LISTENER_NAME: &str = "lb.telemetry.wt";
+
+/// Why an [`ENV_FAST_ADDR`] value is refused. The text names the rule, never the value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddrError {
+    /// Neither `ip:port` nor a bare IP address.
+    Unparsable,
+    /// The unspecified address (`0.0.0.0`, `::`): never a wildcard (SEAM-12 INV-NET-01).
+    Wildcard,
+    /// Port 0: never a chosen port (INV-NET-01).
+    PortZero,
+    /// The registry has no row [`LISTENER_NAME`] with a port (a build defect).
+    NoRegistryRow,
+}
+
+impl std::fmt::Display for AddrError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unparsable => "must be one ip:port or ip address",
+            Self::Wildcard => "must name an explicit address, never a wildcard",
+            Self::PortZero => "must name a port other than 0",
+            Self::NoRegistryRow => "the listener registry has no lb.telemetry.wt port",
+        })
+    }
+}
+
+/// The registry row's default port of the fast listener (7446/udp in SEAM-12 §3.3).
+#[must_use]
+pub fn default_port() -> Option<u16> {
+    nv_stx_net::registry::listener_by_name(LISTENER_NAME).and_then(|l| l.default_port)
+}
+
+/// The fast listener's one address from an [`ENV_FAST_ADDR`] value: `ip:port`, or a bare IP address that takes the
+/// registry row's port ([`default_port`]). An unspecified address or port 0 is refused (SEAM-12 INV-NET-01).
+///
+/// # Errors
+/// [`AddrError`].
+pub fn listen_addr(raw: &str) -> Result<std::net::SocketAddr, AddrError> {
+    let addr = match raw.parse::<std::net::SocketAddr>() {
+        Ok(a) => a,
+        Err(_) => {
+            let ip: std::net::IpAddr = raw.parse().map_err(|_| AddrError::Unparsable)?;
+            std::net::SocketAddr::new(ip, default_port().ok_or(AddrError::NoRegistryRow)?)
+        }
+    };
+    // SEAM-12 INV-NET-01: one explicit address and port, never a wildcard or a port the kernel chooses
+    if addr.ip().is_unspecified() {
+        return Err(AddrError::Wildcard);
+    }
+    if addr.port() == 0 {
+        return Err(AddrError::PortZero);
+    }
+    Ok(addr)
+}
 
 /// The ticket text's prefix: `racks-session.v1`, this encoding.
 pub const TICKET_PREFIX: &str = "rst1.";
@@ -59,8 +116,19 @@ pub const MAX_TICKET_PAYLOAD: usize = 1_024;
 /// The largest hello read from the first bidirectional stream.
 pub const MAX_HELLO: usize = 4_096;
 
-/// A session that sends no valid hello within 5 s is closed `0x0101` (SEAM-18 §3.22, SEAM-12 OD-NET-22).
+/// A session that sends no valid hello within 5 s is closed `0x0101` (SEAM-18 §3.22, SEAM-12 OD-NET-22): the upper
+/// bound. The listener enforces the shorter [`PREAUTH_DEADLINE`] on the whole pre-authentication phase.
 pub const HELLO_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The whole pre-authentication phase of one connection, from the accepted `Incoming` to a verified ticket: the QUIC
+/// handshake, the WebTransport `CONNECT` and its acceptance, then the first bidirectional stream and the hello on it
+/// (#2566 review MED: an unauthenticated connection never holds anything for longer). Past it a connection that is not
+/// established is dropped, and an established session without a verified ticket is closed `0x0101`; neither ever takes
+/// a session slot.
+pub const PREAUTH_DEADLINE: Duration = Duration::from_secs(2);
+
+// the pre-authentication deadline stays within SEAM-18 §3.22's 5 s hello bound
+const _: () = assert!(PREAUTH_DEADLINE.as_millis() <= HELLO_DEADLINE.as_millis());
 
 /// The publication period, 33.333 ms [ARCH] (MVP §16 L1187).
 pub const PERIOD_US: u64 = 33_333;
@@ -72,6 +140,13 @@ pub const MAX_DATAGRAM: usize = nv_stx_telemetry::live::frames::DEFAULT_MAX_DATA
 /// slice, beside WP-M0-14 P-44's measured ceiling).
 pub const MAX_SESSIONS: usize = 64;
 
+/// The most connections at once that have not yet presented a verified ticket (SEAM-12 INV-NET-18: a bounded
+/// pre-authentication budget). One more is refused before its handshake. At least [`MAX_SESSIONS`], so a full set of
+/// sessions can reconnect at once; each holds its pre-authentication slot for at most [`PREAUTH_DEADLINE`] (plus the
+/// 1 s close of a refused session).
+pub const MAX_PREAUTH: usize = 2 * MAX_SESSIONS;
+
+const _: () = assert!(MAX_PREAUTH >= MAX_SESSIONS);
 /// The endpoint certificate's validity: 13 days from one hour before its creation (13 d 1 h in all, <= 14 days).
 pub const CERT_VALIDITY_S: u64 = 13 * 86_400 + 3_600;
 
@@ -414,6 +489,8 @@ pub struct FastHub {
     source: Arc<dyn FastSource>,
     sessions: AtomicUsize,
     max_sessions: usize,
+    preauth: AtomicUsize,
+    max_preauth: usize,
 }
 
 impl std::fmt::Debug for FastHub {
@@ -431,6 +508,36 @@ pub struct SessionSlot(Arc<FastHub>);
 impl Drop for SessionSlot {
     fn drop(&mut self) {
         self.0.sessions.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A pre-authentication slot: held from the accepted `Incoming` until the ticket verifies or the connection ends,
+/// freed on drop.
+#[derive(Debug)]
+pub struct PreAuthSlot(Arc<FastHub>);
+
+impl Drop for PreAuthSlot {
+    fn drop(&mut self) {
+        self.0.preauth.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Takes one unit of `counter` below `max`; `false` at `max`.
+fn take(counter: &AtomicUsize, max: usize) -> bool {
+    let mut cur = counter.load(Ordering::SeqCst);
+    loop {
+        if cur >= max {
+            return false;
+        }
+        match counter.compare_exchange(
+            cur,
+            cur.saturating_add(1),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return true,
+            Err(c) => cur = c,
+        }
     }
 }
 
@@ -460,6 +567,8 @@ impl FastHub {
             source,
             sessions: AtomicUsize::new(0),
             max_sessions: MAX_SESSIONS,
+            preauth: AtomicUsize::new(0),
+            max_preauth: MAX_PREAUTH,
         })
     }
 
@@ -468,6 +577,25 @@ impl FastHub {
     pub fn with_max_sessions(mut self, n: usize) -> Self {
         self.max_sessions = n;
         self
+    }
+
+    /// The same hub with another pre-authentication cap (tests).
+    #[must_use]
+    pub fn with_max_preauth(mut self, n: usize) -> Self {
+        self.max_preauth = n;
+        self
+    }
+
+    /// The session slots in use.
+    #[must_use]
+    pub fn sessions_in_use(&self) -> usize {
+        self.sessions.load(Ordering::SeqCst)
+    }
+
+    /// The pre-authentication slots in use.
+    #[must_use]
+    pub fn preauth_in_use(&self) -> usize {
+        self.preauth.load(Ordering::SeqCst)
     }
 
     /// This publisher's ID.
@@ -573,24 +701,18 @@ impl FastHub {
         })
     }
 
-    /// Takes a session slot, or `None` at the ceiling (close `0x0108`).
+    /// Takes a session slot, or `None` at the ceiling (close `0x0108`). The listener takes it only after a ticket has
+    /// verified.
     #[must_use]
     pub fn try_session(self: &Arc<Self>) -> Option<SessionSlot> {
-        let mut cur = self.sessions.load(Ordering::SeqCst);
-        loop {
-            if cur >= self.max_sessions {
-                return None;
-            }
-            match self.sessions.compare_exchange(
-                cur,
-                cur.saturating_add(1),
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return Some(SessionSlot(Arc::clone(self))),
-                Err(c) => cur = c,
-            }
-        }
+        take(&self.sessions, self.max_sessions).then(|| SessionSlot(Arc::clone(self)))
+    }
+
+    /// Takes a pre-authentication slot, or `None` at the cap ([`MAX_PREAUTH`]): the connection is refused before its
+    /// handshake.
+    #[must_use]
+    pub fn try_preauth(self: &Arc<Self>) -> Option<PreAuthSlot> {
+        take(&self.preauth, self.max_preauth).then(|| PreAuthSlot(Arc::clone(self)))
     }
 
     /// Checks a ticket text at the publisher's `now`: format and signature under the current issuer key first, then

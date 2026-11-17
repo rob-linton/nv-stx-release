@@ -235,6 +235,12 @@ pub fn route_with(
         }
         Ok(None) => {}
     }
+    // S6.23 M9-2: the cluster-membership routes (system principals only)
+    if crate::membership::serves(&request.operation) {
+        return Ok(prost::Message::encode_to_vec(&crate::membership::route(
+            &request, forward,
+        )));
+    }
     // WP-D3-19 task 2: the tenant and namespace /limits routes
     if crate::limits::serves(&request.operation) {
         return Ok(prost::Message::encode_to_vec(&crate::limits::route(

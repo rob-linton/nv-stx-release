@@ -26,8 +26,10 @@ crate = [
   { name = "nv-stx-provider-abi",  policy = "native",     modules = ["generated"],      owner-seam = "SEAM-16", qualification = "CT-EXT-93" },
   # S4.12 (the XO's ruling of 12 November 2026 under SEAM-16 OD-EXT-03 interim (b)): CP-012's export of `nv-stx.ec.v1`,
   # the `export_provider!` expansion only, compiled only under its feature `cabi-export` (an allowlisted export module
-  # per provider, one of OD-EXT-03's two named forms):
-  { name = "nv-stx-cp-012-ec",     policy = "restricted", modules = ["cabi_export"],    owner-seam = "SEAM-16", qualification = "CT-EXT-95" },
+  # per provider, one of OD-EXT-03's two named forms); and (XO GO of 17 November 2026) its `simd` GF(2^8) kernels:
+  # unaligned vector loads/stores within checked bounds and target_feature calls behind runtime detection only,
+  # qualified by the byte-for-byte differential against the scalar kernel (tests/cp012_simd_differential.rs):
+  { name = "nv-stx-cp-012-ec",     policy = "restricted", modules = ["cabi_export", "simd"], owner-seam = "SEAM-16", qualification = "CT-EXT-95, cp012_simd_differential" },
   # SEAM-15 OD-KEY-07 interim ruling (b): the locked, non-dumpable arena of nv-stx-kms-core and nv-stx-kms-client, moved
   # out of nv-stx-kms-core's `secret_memory` (whose entry it replaces); both dependents are forbid(unsafe_code):
   { name = "nv-stx-secret-mem",    policy = "restricted", modules = ["arena"],          owner-seam = "SEAM-15", qualification = "CT-KMS-30, CT-KEY-*" },
