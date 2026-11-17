@@ -450,6 +450,25 @@ fn the_plugins_upload_grammar() {
         parse(&["plugins", "uploads", "delete", PU]),
         Ok(Command::UploadDelete(PU.to_owned()))
     );
+    // EX-D0-04: plugins staged show takes one canonical artifact digest and GETs exactly its staged item
+    let digest = format!("sha256:{}", "0a".repeat(32));
+    assert_eq!(
+        parse(&["plugins", "staged", "show", &digest]),
+        Ok(Command::StagedShow(digest.clone()))
+    );
+    assert_eq!(
+        get_target(&Command::StagedShow(digest.clone())).as_deref(),
+        Some(format!("/v1/system/plugin-packages/staged/{digest}").as_str())
+    );
+    for bad in [
+        &["plugins", "staged", "show"][..],
+        &["plugins", "staged", "show", "sha256:0a"],
+        &["plugins", "staged", "show", "../x"],
+        &["plugins", "staged", "show", &digest, &digest],
+        &["plugins", "staged", "show", &digest, "--resume", PU],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
     for bad in [
         &["plugins", "upload"][..],
         &["plugins", "upload", "a.nvx", "b.nvx"],
@@ -794,6 +813,10 @@ fn cli_calls_resolve_to_their_operations() {
         ("plugins import-dir", client.session(PU).unwrap()),
         ("plugins uploads show", client.session(PU).unwrap()),
         ("plugins uploads delete", client.delete(PU).unwrap()),
+        (
+            "plugins staged show",
+            get(Command::StagedShow(format!("sha256:{}", "0a".repeat(32)))),
+        ),
         ("plugins install", client.install_head(key, 2).unwrap()),
         (
             "service-upgrades plan",
@@ -802,6 +825,11 @@ fn cli_calls_resolve_to_their_operations() {
         (
             "service-upgrades start",
             client.service_upgrade_start(OP, key).unwrap(),
+        ),
+        // --wait: the view's GET after the start
+        (
+            "service-upgrades start",
+            get_request(&service_upgrade_target(OP), "h:1", None, "t").unwrap(),
         ),
         (
             "upgrades plan",
@@ -1679,6 +1707,7 @@ fn service_upgrades_plan_sends_the_native_dependency_body_under_its_key() {
     let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
     let plan = |key: Option<&str>| Command::ServiceUpgradePlan {
         artifact: INSTALL_DIGEST.to_owned(),
+        kind: nv_stx_types::ArtifactKind::NativeDependency,
         key: key.map(str::to_owned),
     };
     assert_eq!(
@@ -2003,6 +2032,500 @@ fn service_upgrades_start_sends_no_body_under_its_key() {
             );
         }
     }
+}
+
+/// `service-upgrades plan --kind` (the storage role's admission by nv-stxctl). ALLOW: `--kind data-service` sends
+/// exactly `{"artifact_kind":"data-service","staged_artifact_digest":…}` under its key, read by the server's strict
+/// `ServiceUpgradePlanRequest`, and its replay line names the kind; `--kind native-dependency` and no `--kind` are the
+/// same command, whose body is the native-dependency one. DENY, each a usage error before any connection: every other
+/// kind (core, plugin, provider, kms-service, a wrong case, empty), `--kind` twice, and `--kind` on another verb.
+#[test]
+fn service_upgrades_plan_kind_data_service_sends_its_body_and_a_bad_kind_is_refused() {
+    use nv_stx_mgmt_api::service_upgrade::ServiceUpgradePlanRequest;
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let plan = |kind: ArtifactKind, key: Option<&str>| Command::ServiceUpgradePlan {
+        artifact: INSTALL_DIGEST.to_owned(),
+        kind,
+        key: key.map(str::to_owned),
+    };
+    let ds = [
+        "service-upgrades",
+        "plan",
+        INSTALL_DIGEST,
+        "--kind",
+        "data-service",
+    ];
+    assert_eq!(parse(&ds), Ok(plan(ArtifactKind::DataService, None)));
+    assert_eq!(
+        parse(&[
+            "--kind",
+            "data-service",
+            "service-upgrades",
+            "plan",
+            INSTALL_DIGEST
+        ]),
+        Ok(plan(ArtifactKind::DataService, None))
+    );
+    let native = Ok(plan(ArtifactKind::NativeDependency, None));
+    assert_eq!(parse(&["service-upgrades", "plan", INSTALL_DIGEST]), native);
+    assert_eq!(
+        parse(&[
+            "service-upgrades",
+            "plan",
+            INSTALL_DIGEST,
+            "--kind",
+            "native-dependency"
+        ]),
+        native
+    );
+    for bad in [
+        "core",
+        "plugin",
+        "provider",
+        "kms-service",
+        "management-service",
+        "profile",
+        "Data-Service",
+        "data_service",
+        "x",
+    ] {
+        let e = parse(&["service-upgrades", "plan", INSTALL_DIGEST, "--kind", bad]).unwrap_err();
+        assert!(
+            e.contains("native-dependency or data-service"),
+            "{bad}: {e}"
+        );
+    }
+    for bad in [
+        &["service-upgrades", "plan", INSTALL_DIGEST, "--kind"][..],
+        &["service-upgrades", "plan", INSTALL_DIGEST, "--kind", ""],
+        &[
+            "service-upgrades",
+            "plan",
+            INSTALL_DIGEST,
+            "--kind=data-service",
+        ],
+        &[
+            "service-upgrades",
+            "plan",
+            INSTALL_DIGEST,
+            "--kind",
+            "data-service",
+            "--kind",
+            "data-service",
+        ],
+        &["service-upgrades", "start", OP, "--kind", "data-service"],
+        &["upgrades", "show", OP, "--kind", "data-service"],
+        &["health", "show", "--kind", "data-service"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+
+    let planned = r#"{"upgrade_id":"op_x","state":"planned"}"#;
+    let key = "ik_service_key_000003";
+    let (code, out, err, req) = run_once(
+        "su-ds",
+        plan(ArtifactKind::DataService, Some(key)),
+        (201, planned.to_owned()),
+    );
+    let text = String::from_utf8(req.clone()).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    assert!(
+        head.starts_with("POST /v1/system/service-upgrades HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("authorization: bearer nvx1a_secretvalue")
+    );
+    assert_eq!(operation_of(&text), "system.service_upgrades.create");
+    assert_eq!(idempotency_key_of(&req).unwrap(), key);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        serde_json::json!({"artifact_kind": "data-service", "staged_artifact_digest": INSTALL_DIGEST})
+    );
+    let parsed: ServiceUpgradePlanRequest = serde_json::from_str(body).unwrap();
+    assert_eq!(parsed.artifact_kind, ArtifactKind::DataService);
+    assert_eq!((code, out.as_str()), (0, planned), "{err}");
+
+    // a refusal's replay line sends the same body again: it names the kind
+    let refused = r#"{"type":"about:blank","title":"t","status":409,"detail_code":"ERR_FAILED_PREREQUISITE"}"#;
+    let (code, _, err, _) = run_once(
+        "su-ds-409",
+        plan(ArtifactKind::DataService, Some(key)),
+        (409, refused.to_owned()),
+    );
+    assert_ne!(code, 0);
+    assert_eq!(
+        key_lines(&err),
+        [format!(
+            "idempotency key: {key} (replay: nv-stxctl ... service-upgrades plan {INSTALL_DIGEST} --kind data-service \
+             --idempotency-key {key})"
+        )
+        .as_str()]
+    );
+}
+
+/// `service-upgrades start --wait [--wait-timeout-s <s>]` grammar. ALLOW: the bare flag (600 s) and
+/// `--wait-timeout-s <n>` for n in 1..=3600 with it, anywhere on the line; without `--wait` the start is the single
+/// POST (`wait` is `None`). DENY, each a usage error: `--wait-timeout-s` without `--wait` or on another verb, 0, 3601,
+/// a non-number, `+5`, an attached value, `--wait=<s>` (`operations show`'s form) and `--wait` twice.
+#[test]
+fn service_upgrades_start_wait_grammar() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat());
+    let start = Command::ServiceUpgradeStart {
+        upgrade_id: OP.to_owned(),
+        key: None,
+    };
+    for (argv, want) in [
+        (&["service-upgrades", "start", OP, "--wait"][..], 600),
+        (&["--wait", "service-upgrades", "start", OP], 600),
+        (
+            &[
+                "service-upgrades",
+                "start",
+                OP,
+                "--wait",
+                "--wait-timeout-s",
+                "30",
+            ],
+            30,
+        ),
+        (
+            &[
+                "service-upgrades",
+                "--wait-timeout-s",
+                "1",
+                "start",
+                OP,
+                "--wait",
+            ],
+            1,
+        ),
+        (
+            &[
+                "service-upgrades",
+                "start",
+                OP,
+                "--wait",
+                "--wait-timeout-s",
+                "3600",
+            ],
+            3600,
+        ),
+    ] {
+        let r = parse(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        assert_eq!(r.command, start, "{argv:?}");
+        assert_eq!(r.wait, Some(Duration::from_secs(want)), "{argv:?}");
+    }
+    assert_eq!(
+        SERVICE_UPGRADE_WAIT_DEFAULT,
+        Duration::from_secs(600),
+        "the brief's default"
+    );
+    assert_eq!(
+        parse(&["service-upgrades", "start", OP]).unwrap().wait,
+        None
+    );
+    for bad in [
+        &["service-upgrades", "start", OP, "--wait-timeout-s", "30"][..],
+        &[
+            "service-upgrades",
+            "start",
+            OP,
+            "--wait",
+            "--wait-timeout-s",
+            "0",
+        ],
+        &[
+            "service-upgrades",
+            "start",
+            OP,
+            "--wait",
+            "--wait-timeout-s",
+            "3601",
+        ],
+        &[
+            "service-upgrades",
+            "start",
+            OP,
+            "--wait",
+            "--wait-timeout-s",
+            "x",
+        ],
+        &[
+            "service-upgrades",
+            "start",
+            OP,
+            "--wait",
+            "--wait-timeout-s",
+            "+5",
+        ],
+        &[
+            "service-upgrades",
+            "start",
+            OP,
+            "--wait",
+            "--wait-timeout-s=30",
+        ],
+        &[
+            "service-upgrades",
+            "start",
+            OP,
+            "--wait",
+            "--wait-timeout-s",
+        ],
+        &["service-upgrades", "start", OP, "--wait=30"],
+        &["service-upgrades", "start", OP, "--wait", "--wait"],
+        &[
+            "service-upgrades",
+            "plan",
+            INSTALL_DIGEST,
+            "--wait",
+            "--wait-timeout-s",
+            "30",
+        ],
+        &["service-upgrades", "plan", INSTALL_DIGEST, "--wait"],
+        &["operations", "show", OP, "--wait", "--wait-timeout-s", "30"],
+        &["upgrades", "start", OP, "--wait"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains(
+        "service-upgrades start <upgrade_id> [--wait] [--wait-timeout-s <s>] [--idempotency-key <key>]"
+    ));
+    assert!(USAGE.contains(
+        "service-upgrades plan <sha256:…> [--kind native-dependency|data-service] [--idempotency-key <key>]"
+    ));
+}
+
+/// A `ServiceUpgradeView` (the route's wire form) of `kind` in `state`, with `more` (`"k": v` members) merged in.
+fn su_view(state: &str, kind: &str, more: serde_json::Value) -> String {
+    let mut v = serde_json::json!({
+        "id": OP,
+        "kind": "service_upgrade",
+        "parents": [{"kind": "node", "id": "nd_00000000000000000000000001"}],
+        "authority_scope": "node",
+        "authority_id": "nd_00000000000000000000000001",
+        "revision": "2",
+        "lifecycle_state": state,
+        "created_at": "2026-11-17T00:00:00.000Z",
+        "updated_at": "2026-11-17T00:00:01.000Z",
+        "links": [{"rel": "self", "href": format!("/v1/system/service-upgrades/{OP}")}],
+        "permitted_actions": [],
+        "upgrade_id": OP,
+        "request": {"artifact_kind": kind, "staged_artifact_digest": INSTALL_DIGEST},
+        "state": state,
+        "release": {"name": "nv-stx-storage", "release_id": "r1", "artifact_digest": INSTALL_DIGEST},
+        "signature_status": "verified",
+        "provenance_status": "verified",
+    });
+    for (k, x) in more.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    v.to_string()
+}
+
+/// The request line of the start and of each view read.
+fn su_lines(gets: usize) -> Vec<String> {
+    let mut v = vec![format!(
+        "POST /v1/system/service-upgrades/{OP}/start HTTP/1.1"
+    )];
+    v.extend(std::iter::repeat_n(
+        format!("GET /v1/system/service-upgrades/{OP} HTTP/1.1"),
+        gets,
+    ));
+    v
+}
+
+/// `service-upgrades start --wait` against a fake node (storage admission by nv-stxctl). ALLOW: started (`installing`)
+/// then `activated` (data-service) exits 0 and names both states once, stdout the activated view; a native-dependency's
+/// `installed` exits 0 the same way; a GET answered 503 once, then `activated`, still exits 0 (the failure named once,
+/// never a second start). DENY: `installing` then `failed` exits by the failure's kind (`DEP_HELPER_REFUSED`,
+/// `permission_denied`: 4) and names its code and detail; still `installing` at the limit exits 17 and says the upgrade
+/// continues on the node; an answer that is not this upgrade's valid view (activated for a native-dependency, SEAM-19
+/// INV-DEP-21) exits 1. In every case exactly one start POST is sent, first.
+#[test]
+fn service_upgrades_start_wait_follows_the_upgrade_to_its_end() {
+    let start = Command::ServiceUpgradeStart {
+        upgrade_id: OP.to_owned(),
+        key: Some("ik_service_key_000004".to_owned()),
+    };
+    let ds = "data-service";
+    let installing = su_view("installing", ds, serde_json::json!({}));
+    let activated = su_view("activated", ds, serde_json::json!({}));
+    let limit = Some(Duration::from_secs(10));
+    let one_start = |lines: &[String]| {
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("POST ")).count(),
+            1,
+            "{lines:?}"
+        );
+        assert_eq!(lines[0], su_lines(0)[0], "{lines:?}");
+    };
+
+    // started → activated
+    let (code, out, lines, err) = run_seq_waiting(
+        start.clone(),
+        Output::Json,
+        limit,
+        FAST,
+        vec![(202, installing.clone()), (200, activated.clone())],
+        "su-wait-ok",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(lines, su_lines(1));
+    assert_eq!(out, activated.clone().into_bytes());
+    for s in ["installing", "activated"] {
+        assert_eq!(
+            count_lines(&err, &format!("service upgrade {OP}: {s}")),
+            1,
+            "{err}"
+        );
+    }
+
+    // a native-dependency's end is installed
+    let nd = "native-dependency";
+    let installed = su_view(
+        "installed",
+        nd,
+        serde_json::json!({"installed_path": "/var/lib/nv-stx/releases/native-deps/nv-stx-storage/r1"}),
+    );
+    let (code, out, lines, err) = run_seq_waiting(
+        start.clone(),
+        Output::Json,
+        limit,
+        FAST,
+        vec![
+            (202, su_view("installing", nd, serde_json::json!({}))),
+            (200, su_view("installing", nd, serde_json::json!({}))),
+            (200, installed.clone()),
+        ],
+        "su-wait-nd",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(lines, su_lines(2));
+    assert_eq!(out, installed.into_bytes());
+    assert_eq!(
+        count_lines(&err, &format!("service upgrade {OP}: installing")),
+        1
+    );
+
+    // a GET error once (a node restart mid-admission), then activated
+    let unavailable =
+        r#"{"type":"about:blank","title":"t","status":503,"code":"dependency_unavailable"}"#;
+    let (code, out, lines, err) = run_seq_waiting(
+        start.clone(),
+        Output::Json,
+        limit,
+        FAST,
+        vec![
+            (202, installing.clone()),
+            (503, unavailable.to_owned()),
+            (200, activated.clone()),
+        ],
+        "su-wait-retry",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(lines, su_lines(2));
+    one_start(&lines);
+    assert_eq!(out, activated.clone().into_bytes());
+    assert_eq!(
+        count_lines(
+            &err,
+            &format!("service upgrade {OP}: GET failed (HTTP 503); retrying until the limit")
+        ),
+        1,
+        "{err}"
+    );
+
+    // started → failed
+    let failure = serde_json::json!({
+        "type": "urn:nv-stx:problem:permission_denied", "title": "Permission denied", "status": 403,
+        "code": "permission_denied", "detail_code": "DEP_HELPER_REFUSED",
+        "detail": "The root helper refused the request or the card's state.",
+        "request_id": "rq_01jbx7q8m2a0n5v3k9t4c6h1pz", "retry": {"class": "no"}, "effect": "none"
+    });
+    let failed = su_view("failed", ds, serde_json::json!({"failure": failure}));
+    let (code, out, lines, err) = run_seq_waiting(
+        start.clone(),
+        Output::Json,
+        limit,
+        FAST,
+        vec![(202, installing.clone()), (200, failed.clone())],
+        "su-wait-failed",
+    );
+    assert_eq!(code, 4, "{err}");
+    assert_eq!(lines, su_lines(1));
+    assert_eq!(out, failed.into_bytes());
+    assert_eq!(
+        count_lines(
+            &err,
+            &format!(
+                "service upgrade {OP}: failed: DEP_HELPER_REFUSED: The root helper refused the request or the card's \
+                 state."
+            )
+        ),
+        1,
+        "{err}"
+    );
+
+    // never activated within the limit: 17, and the upgrade is said to continue
+    let (code, out, lines, err) = run_seq_waiting(
+        start.clone(),
+        Output::Json,
+        Some(Duration::from_millis(150)),
+        FAST,
+        std::iter::once((202, installing.clone()))
+            .chain(std::iter::repeat_n((200, installing.clone()), 400))
+            .collect(),
+        "su-wait-timeout",
+    );
+    assert_eq!(code, EXIT_ACCEPTED, "{err}");
+    assert_eq!(code, 17);
+    one_start(&lines);
+    assert!(lines.len() >= 2, "{lines:?}");
+    assert!(lines[1..].iter().all(|l| *l == su_lines(1)[1]), "{lines:?}");
+    assert_eq!(out, installing.clone().into_bytes());
+    assert_eq!(
+        count_lines(&err, &format!("service upgrade {OP}: installing")),
+        1
+    );
+    assert!(
+        err.lines().any(|l| l.starts_with(&format!(
+            "service upgrade {OP}: still installing after 0 s; the upgrade continues on the node"
+        ))),
+        "{err}"
+    );
+
+    // an answer that breaks the view's rules is not followed
+    let (code, _, lines, err) = run_seq_waiting(
+        start.clone(),
+        Output::Json,
+        limit,
+        FAST,
+        vec![
+            (202, installing.clone()),
+            (200, su_view("activated", nd, serde_json::json!({}))),
+        ],
+        "su-wait-bad-view",
+    );
+    assert_eq!(code, EXIT_INTERNAL, "{err}");
+    assert_eq!(lines, su_lines(1));
+
+    // a refused start is not followed: one POST, its problem's exit
+    let refused = r#"{"type":"about:blank","title":"t","status":409,"code":"failed_precondition","detail_code":"ERR_FAILED_PREREQUISITE"}"#;
+    let (code, _, lines, err) = run_seq_waiting(
+        start,
+        Output::Json,
+        limit,
+        FAST,
+        vec![(409, refused.to_owned()), (200, activated)],
+        "su-wait-refused",
+    );
+    assert_ne!(code, 0, "{err}");
+    assert_eq!(lines, su_lines(0));
 }
 
 /// `upgrades plan`, `upgrades start` and `upgrades show` (S2.3 G9). DENY: a missing expected value, a non-decimal one,
