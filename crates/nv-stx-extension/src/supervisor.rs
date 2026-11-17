@@ -31,6 +31,19 @@
 //!
 //! One lock serialises dispatch to the worker: a worker serves one invocation at a time in this slice (the warm pool
 //! of §3.21 is later).
+//!
+//! **Failpoints** (S3.7, feature `dev-failpoints` only; SEAM-20 §3.28 names): every call through the supervisor names
+//! its hook and the object key it is for, when it has one, and [`WorkerSupervisor::with_failpoints`] arms
+//! [`CallFault`]s ([`FaultArm`]) by key prefix, each for one catalogue hook or for every hook (so a kill meant for a
+//! PUT's `object.pre-publish` leaves its `put.admit` alone). Both act at the one call site every hook shares, on the
+//! real worker, and the real failure path follows:
+//! - `ext.hook.timeout`: the call runs with its deadline already spent, so the session's own deadline check fails the
+//!   `INVOKE` (`EXT_HOOK_TIMEOUT`, the session closed) and the worker is replaced as on any timeout.
+//! - `ext.worker.kill`: the worker is stopped (`SIGSTOP`), the call runs, and the worker is killed (`SIGKILL`) while
+//!   the call waits for its answer (`EXT_WORKER_CRASHED`); the worker is replaced as on any crash. A worker that cannot
+//!   be signalled (another account's unit) is killed through its own [`LiveWorker::kill`] before the call instead.
+//!
+//! A call whose hook and key match no arm, and every call in a build without the feature, runs unchanged.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -49,6 +62,88 @@ use nv_stx_types::context::RequestContext;
 pub const RESTART_BACKOFF_MIN: Duration = Duration::from_millis(100);
 /// The longest wait between launch attempts.
 pub const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// A supervisor failpoint (S3.7; SEAM-20 §3.28 names; module docs, "Failpoints").
+#[cfg(feature = "dev-failpoints")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallFault {
+    /// `ext.hook.timeout`: the call's deadline is spent before it starts.
+    HookTimeout,
+    /// `ext.worker.kill`: the worker is killed while the call waits for its answer.
+    WorkerKill,
+}
+
+#[cfg(feature = "dev-failpoints")]
+impl CallFault {
+    /// Every point, in name order.
+    pub const ALL: [Self; 2] = [Self::HookTimeout, Self::WorkerKill];
+
+    /// The SEAM-20 §3.28 name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::HookTimeout => "ext.hook.timeout",
+            Self::WorkerKill => "ext.worker.kill",
+        }
+    }
+
+    /// The point named `name`, if any.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.name() == name)
+    }
+}
+
+/// One armed supervisor failpoint: the point, the hook it is confined to (`None`: every hook) and the object-key
+/// prefix of the calls it acts on (module docs, "Failpoints").
+#[cfg(feature = "dev-failpoints")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FaultArm {
+    /// The point.
+    pub fault: CallFault,
+    /// The catalogue hook it acts on; `None` for any hook.
+    pub hook: Option<HookId>,
+    /// The object-key prefix; never empty once armed.
+    pub prefix: Vec<u8>,
+}
+
+#[cfg(feature = "dev-failpoints")]
+impl FaultArm {
+    /// Parses one `<name>[@<hook>]=<prefix>` item (a bed fault path's form): `name` a [`CallFault`] name, `hook` a
+    /// §3.9 catalogue hook name.
+    ///
+    /// # Errors
+    /// Why the item arms nothing: not `<name>=<prefix>`, an unknown point, an unknown hook or an empty prefix.
+    pub fn parse(item: &str) -> Result<Self, &'static str> {
+        let (point, prefix) = item.split_once('=').ok_or("not <name>[@<hook>]=<prefix>")?;
+        let (name, hook) = match point.split_once('@') {
+            Some((name, hook)) => (
+                name,
+                Some(HookId::from_name(hook).ok_or("not a catalogue hook name")?),
+            ),
+            None => (point, None),
+        };
+        let fault = CallFault::parse(name).ok_or("not an ext.* supervisor failpoint")?;
+        if prefix.is_empty() {
+            return Err("an empty key prefix");
+        }
+        Ok(Self {
+            fault,
+            hook,
+            prefix: prefix.as_bytes().to_vec(),
+        })
+    }
+
+    /// Whether this arm acts on a call of `hook` on `object`.
+    fn matches(&self, hook: HookId, object: &[u8]) -> bool {
+        self.hook.is_none_or(|h| h == hook) && object.starts_with(&self.prefix)
+    }
+}
+
+/// How long a stopped worker is held before `ext.worker.kill` kills it (at most half the call's deadline), so the
+/// `INVOKE` is sent and the call is waiting for its answer when the worker dies.
+#[cfg(feature = "dev-failpoints")]
+const KILL_AFTER: Duration = Duration::from_millis(50);
 
 /// What a worker process serves: one binding at one generation, from one release (SEAM-16 §3.21).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -161,6 +256,9 @@ impl State {
 pub struct WorkerSupervisor<L> {
     launcher: L,
     state: Mutex<State>,
+    /// The armed failpoints, each with its hook and object-key prefix (module docs, "Failpoints").
+    #[cfg(feature = "dev-failpoints")]
+    faults: Vec<FaultArm>,
 }
 
 /// Whether `e` leaves the worker unusable: everything but a typed answer from the hook's author, and the launcher's
@@ -184,7 +282,31 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
                 backoff: RESTART_BACKOFF_MIN,
                 served: false,
             }),
+            #[cfg(feature = "dev-failpoints")]
+            faults: Vec::new(),
         }
+    }
+
+    /// Arms `faults`, each for the calls of its hook (or of every hook) whose object key starts with its (non-empty)
+    /// prefix; an empty prefix arms nothing (module docs, "Failpoints").
+    #[cfg(feature = "dev-failpoints")]
+    #[must_use]
+    pub fn with_failpoints(mut self, faults: Vec<FaultArm>) -> Self {
+        self.faults = faults
+            .into_iter()
+            .filter(|a| !a.prefix.is_empty())
+            .collect();
+        self
+    }
+
+    /// The failpoint armed for a call of `hook` on `object`, if any (the first matching arm).
+    #[cfg(feature = "dev-failpoints")]
+    fn fault_at(&self, hook: HookId, object: Option<&[u8]>) -> Option<CallFault> {
+        let object = object?;
+        self.faults
+            .iter()
+            .find(|a| a.matches(hook, object))
+            .map(|a| a.fault)
     }
 
     /// The running worker's pid, if one runs (diagnostics and tests).
@@ -222,7 +344,23 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
-        self.serve(key, config, |w| w.gate(hook, input, deadline))
+        self.gate_on(key, config, None, hook, input, deadline)
+    }
+
+    /// As [`Self::gate_configured`], for the request on the object key `object`, when it names one (the failpoints'
+    /// key; module docs).
+    fn gate_on(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+        object: Option<&[u8]>,
+        hook: HookId,
+        input: MetadataView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        self.serve(key, config, hook, object, deadline, |w, d| {
+            w.gate(hook, input, d)
+        })
     }
 
     /// Delivers one `object.committed` event on the worker for `key` (S3.4), as a job under `lease` when one is given,
@@ -261,11 +399,14 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         deadline: Duration,
         lease: Option<&dyn crate::broker::job::JobLease>,
     ) -> Result<(), ExtError> {
-        self.serve(key, config, |w| w.observe(hook, object, deadline, lease))
+        self.serve(key, config, hook, Some(object.key), deadline, |w, d| {
+            w.observe(hook, object, d, lease)
+        })
     }
 
     /// Runs one `object.pre-publish` gate on the worker for `key` (S3.8 slice 3), starting or replacing it first when
-    /// needed, as [`Self::gate`] does: the same worker that answers the binding's `put.admit` (INV-EXT-29).
+    /// needed, as [`Self::gate`] does: the same worker that answers the binding's `put.admit` (INV-EXT-29). The
+    /// candidate's key is the failpoints' object key (module docs, "Failpoints").
     ///
     /// # Errors
     /// As [`Self::gate`]; every `Err` is a refusal, never a publish.
@@ -276,9 +417,14 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         input: CandidateView<'_>,
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
-        self.serve(key, &BindingConfigOffer::default(), |w| {
-            w.pre_publish(hook, input, deadline)
-        })
+        self.serve(
+            key,
+            &BindingConfigOffer::default(),
+            hook,
+            Some(input.key),
+            deadline,
+            |w, d| w.pre_publish(hook, input, d),
+        )
     }
 
     /// As [`Self::pre_publish`], on the worker for `key` launched with the binding's settings `config` (S2.7 3e: the
@@ -294,16 +440,23 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         input: CandidateView<'_>,
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
-        self.serve(key, config, |w| w.pre_publish(hook, input, deadline))
+        self.serve(key, config, hook, Some(input.key), deadline, |w, d| {
+            w.pre_publish(hook, input, d)
+        })
     }
 
-    /// Runs `call` on the worker for `key` with the settings `config`, starting or replacing it first when needed
-    /// (module rules).
+    /// Runs `call` with `deadline` on the worker for `key` with the settings `config`, starting or replacing it first
+    /// when needed (module rules). `hook` and `object` (the object key the call is for, when it has one) name the call
+    /// for the failpoints: one armed for them acts here, the one call site every hook shares (module docs,
+    /// "Failpoints").
     fn serve<O>(
         &self,
         key: &WorkerKey,
         config: &BindingConfigOffer,
-        call: impl FnOnce(&mut dyn LiveWorker) -> Result<O, ExtError>,
+        hook: HookId,
+        object: Option<&[u8]>,
+        deadline: Duration,
+        call: impl FnOnce(&mut dyn LiveWorker, Duration) -> Result<O, ExtError>,
     ) -> Result<O, ExtError> {
         let mut s = self
             .state
@@ -338,7 +491,33 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
             }
         }
         let w = s.worker.as_mut().ok_or(ExtError::ProviderUnavailable)?;
-        let out = call(w.as_mut());
+        #[cfg(feature = "dev-failpoints")]
+        let out = match self.fault_at(hook, object) {
+            Some(f @ CallFault::HookTimeout) => {
+                tracing::warn!(
+                    failpoint = f.name(),
+                    hook = hook.name(),
+                    pid = w.pid(),
+                    "bed failpoint hit: the hook call runs with its deadline spent"
+                );
+                call(w.as_mut(), Duration::ZERO)
+            }
+            Some(f @ CallFault::WorkerKill) => {
+                tracing::warn!(
+                    failpoint = f.name(),
+                    hook = hook.name(),
+                    pid = w.pid(),
+                    "bed failpoint hit: the worker is killed while the hook call waits for its answer"
+                );
+                kill_mid_call(w.as_mut(), deadline, call)
+            }
+            None => call(w.as_mut(), deadline),
+        };
+        #[cfg(not(feature = "dev-failpoints"))]
+        let out = {
+            let _ = (hook, object);
+            call(w.as_mut(), deadline)
+        };
         // SEAM-16 INV-EXT-80: a failed session is never reused; the next dispatch starts a fresh process
         match &out {
             Err(e) if worker_failed(e) => {
@@ -360,6 +539,43 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
     pub fn stop(&self) {
         if let Ok(mut s) = self.state.lock() {
             s.end_worker();
+        }
+    }
+}
+
+/// `ext.worker.kill` (module docs, "Failpoints"): stops `w`'s process, runs `call` (its `INVOKE` is sent and waits for
+/// an answer the stopped worker cannot give) and kills the process from another thread after [`KILL_AFTER`] (at most
+/// half of `deadline`), so the call sees the worker die mid-invocation. A process this one cannot signal is killed
+/// through [`LiveWorker::kill`] before the call instead (logged).
+#[cfg(feature = "dev-failpoints")]
+fn kill_mid_call<O>(
+    w: &mut dyn LiveWorker,
+    deadline: Duration,
+    call: impl FnOnce(&mut dyn LiveWorker, Duration) -> Result<O, ExtError>,
+) -> Result<O, ExtError> {
+    use rustix::process::{Pid, Signal, kill_process};
+    // only a real process id: 0 and a negative id would signal a process group
+    let pid = Some(w.pid()).filter(|p| *p > 0).and_then(Pid::from_raw);
+    match pid.map(|p| kill_process(p, Signal::STOP).map(|()| p)) {
+        Some(Ok(p)) => {
+            let after = KILL_AFTER.min(deadline / 2);
+            let killer = std::thread::spawn(move || {
+                std::thread::sleep(after);
+                kill_process(p, Signal::KILL)
+            });
+            let out = call(w, deadline);
+            if let Ok(Err(e)) = killer.join() {
+                tracing::error!(error = %e, "ext.worker.kill: SIGKILL failed after SIGSTOP");
+            }
+            out
+        }
+        other => {
+            tracing::warn!(
+                error = ?other.and_then(Result::err),
+                "ext.worker.kill: the worker cannot be signalled; killed through its own kill before the call"
+            );
+            w.kill();
+            call(w, deadline)
         }
     }
 }
@@ -389,6 +605,14 @@ impl<L: WorkerLauncher> SupervisedGate<L> {
             supervisor: WorkerSupervisor::new(launcher),
             key: Mutex::new(key),
         }
+    }
+
+    /// Arms `faults` on the gate's supervisor ([`WorkerSupervisor::with_failpoints`]).
+    #[cfg(feature = "dev-failpoints")]
+    #[must_use]
+    pub fn with_failpoints(mut self, faults: Vec<FaultArm>) -> Self {
+        self.supervisor = self.supervisor.with_failpoints(faults);
+        self
     }
 
     /// The supervisor (diagnostics and tests).
@@ -460,19 +684,27 @@ impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
 
     fn metadata_gate(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         hook: HookId,
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
-        self.gate(hook, input, deadline)
+        let key = *self.key.lock().map_err(|_| ExtError::ProviderUnavailable)?;
+        self.supervisor.gate_on(
+            &key,
+            &BindingConfigOffer::default(),
+            object_key(ctx),
+            hook,
+            input,
+            deadline,
+        )
     }
 
     // S4.23 slice 1c: the bucket's own binding, its worker launched with the binding's settings; the binding travels
     // with the call, as `observe_bound`'s does, and the release is the gate's own (the plan checked it pins this one)
     fn metadata_gate_bound(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         hook: HookId,
         input: MetadataView<'_>,
         deadline: Duration,
@@ -494,7 +726,7 @@ impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
                 settings_json: s.to_vec(),
             });
         self.supervisor
-            .gate_configured(&key, &config, hook, input, deadline)
+            .gate_on(&key, &config, object_key(ctx), hook, input, deadline)
     }
 
     // S3.8 slice 3: the bound worker answers object.pre-publish as it answers put.admit; a worker that cannot carry it,
@@ -509,6 +741,16 @@ impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
         let key = *self.key.lock().map_err(|_| ExtError::ProviderUnavailable)?;
         self.supervisor.pre_publish(&key, hook, input, deadline)
     }
+}
+
+/// The object key a request's context names (unresolved or resolved), for the supervisor's failpoints; `None` for a
+/// request on no object.
+fn object_key(ctx: &RequestContext) -> Option<&[u8]> {
+    use nv_stx_types::context::ObjectTarget;
+    Some(match ctx.object()? {
+        ObjectTarget::Unresolved { key, .. } => key.as_bytes(),
+        ObjectTarget::Resolved { version, .. } => version.identity().object().key.as_bytes(),
+    })
 }
 
 /// The local-development launcher: `exe` under `SpawnPlan::local_dev` with `scratch` as its read-write directory,

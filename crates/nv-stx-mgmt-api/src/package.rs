@@ -19,7 +19,8 @@ use crate::meta::Rfc3339Millis;
 
 /// The uploads collection (SEAM-17 §3.14.2).
 pub const UPLOADS_PATH: &str = "/v1/system/plugin-packages/uploads";
-/// The staged artifacts (S2.2 task 5c): `DELETE …/staged/{artifact_digest}` removes one no installation references.
+/// The staged artifacts (S2.2 task 5c): `DELETE …/staged/{artifact_digest}` removes one no installation references;
+/// `GET …/staged/{artifact_digest}` inspects one ([`StagedPackageView`], EX-D0-04).
 pub const STAGED_PATH: &str = "/v1/system/plugin-packages/staged";
 /// The chunk digest header: the lowercase hex SHA-256 of the chunk's bytes.
 pub const CHUNK_SHA256_HEADER: &str = "nv-stx-chunk-sha256";
@@ -125,6 +126,35 @@ pub struct UploadSession {
     /// The `upload_complete` operation (S1.6 S6-R16), once the session has been completed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<nv_stx_types::id::OperationId>,
+}
+
+/// `GET /v1/system/plugin-packages/staged/{artifact_digest}` (`system.plugin_packages.staged.get`, EX-D0-04 step 6
+/// "inspect schema"): a staged, verified artifact's identity and its configuration descriptor, read before configure
+/// or install. Every value comes from the kept manifest (the bytes the artifact digest hashes) and the staged tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagedPackageView {
+    pub artifact_digest: ArtifactDigest,
+    pub artifact_kind: ArtifactKind,
+    /// The manifest's `name`, `release_id` and `version`.
+    pub release: ReleaseIdentity,
+    /// Never absent: SEAM-19 §3.14 makes `config` required, and a configless plugin or provider carries the packed
+    /// configless descriptor (`configless: true`, SEAM-16 INV-EXT-45).
+    pub config: StagedConfig,
+}
+
+/// The manifest's `config` and the descriptor it names, re-checked before it is served.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagedConfig {
+    /// The manifest's `config.descriptor_path`, relative to the package root.
+    pub descriptor_path: String,
+    /// The manifest's `config.schema_sha256`, bare lowercase hex: for a plugin or provider the packed descriptor's
+    /// `schema_digest`, the SHA-256 of JCS(`scopes`) (SEAM-16 V9); for any other kind the SHA-256 of the file's bytes
+    /// (SEAM-19 §3.14, ruling D2).
+    pub schema_sha256: String,
+    /// The descriptor file, parsed as JSON.
+    pub descriptor: serde_json::Value,
 }
 
 /// The requests an upload client sends (S1.7 PR-3; one definition for `nv-stxctl plugins upload` and the agent's router
@@ -899,5 +929,37 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(s).unwrap(), json!(t));
         }
+    }
+
+    /// The staged view's wire form round-trips; an unknown member, a missing `config` or a `null` one is refused.
+    #[test]
+    fn the_staged_package_view_wire_form() {
+        let v = json!({
+            "artifact_digest": format!("sha256:{}", "ab".repeat(32)),
+            "artifact_kind": "native-dependency",
+            "release": {"package_id": "nv-stx-fixture", "release_id": "fixture-0.3.0", "version": "0.3.0"},
+            "config": {"descriptor_path": "share/config.schema.json", "schema_sha256": "cd".repeat(32),
+                       "descriptor": {"type": "object", "additionalProperties": false}},
+        });
+        let s: StagedPackageView = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(s.artifact_kind, ArtifactKind::NativeDependency);
+        assert_eq!(s.config.descriptor["type"], "object");
+        assert_eq!(serde_json::to_value(&s).unwrap(), v);
+        for (member, value) in [("owner", Some(json!("x"))), ("config", None)] {
+            let mut bad = v.clone();
+            match value {
+                Some(x) => bad[member] = x,
+                None => {
+                    bad.as_object_mut().unwrap().remove(member);
+                }
+            }
+            assert!(
+                serde_json::from_value::<StagedPackageView>(bad).is_err(),
+                "{member}"
+            );
+        }
+        let mut null = v;
+        null["config"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<StagedPackageView>(null).is_err());
     }
 }
