@@ -2382,6 +2382,47 @@ mod policy_state {
         );
     }
 
+    /// S3.3 task 6 (answer field 16): the answered bucket's binding-set head row, read in the answer's snapshot and still
+    /// in its two batch round trips (the head key rides round 2 with the bucket record); a bucket with no head row, and
+    /// a request naming no bucket, answer 0.
+    #[test]
+    fn s33_policy_state_answers_the_buckets_binding_set_generation() {
+        use nv_stx_metadata::authority::PluginBindingKey;
+        use nv_stx_metadata::records::plugin_binding::BindingSetHead;
+        let mut m = seeded();
+        let r = req(0x45, 7, all_kinds(), Some(b"photos"));
+        let none = call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &r).unwrap();
+        assert_eq!(none.binding_set_generation, 0, "no head row");
+        let s = ns(NS_A);
+        m.put(
+            s,
+            PluginBindingKey::head(bucket(PHOTOS))
+                .encode_in(&s)
+                .unwrap(),
+            &BindingSetHead {
+                binding_set_generation: 5,
+            },
+        );
+        m.trips.store(0, Ordering::SeqCst);
+        let a = call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &r).unwrap();
+        assert_eq!(a.binding_set_generation, 5, "the stored head row");
+        assert_eq!(
+            m.trips.load(Ordering::SeqCst),
+            2,
+            "no extra round trip for field 16"
+        );
+        let no_bucket = req(0x45, 7, vec![PolicyGuardKey::NsPolicy { stripe: 3 }], None);
+        let a = call(
+            &adapter_both(),
+            &m,
+            &Stand { tenant: true },
+            &lb(),
+            &no_bucket,
+        )
+        .unwrap();
+        assert_eq!(a.binding_set_generation, 0, "no answered bucket");
+    }
+
     /// D37: every guard kind and the owned bucket are answered in 2 store round trips (round 1 the keys known up
     /// front, round 2 the records they name), where the serial reads took one round trip per key. The prefetch lives
     /// for one call on one snapshot: a policy change between two calls is read, never served from an earlier call, and

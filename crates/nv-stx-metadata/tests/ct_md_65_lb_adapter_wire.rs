@@ -286,6 +286,7 @@ fn policy_answer(bucket_ctx: Option<BucketContext>) -> PolicyStateAnswer {
         caller_is_owner: None,
         evaluated_selection: None,
         evaluated_delete_marker: false,
+        binding_set_generation: 0,
     }
 }
 
@@ -344,6 +345,7 @@ fn single_guard_answer(key: PolicyGuardKey, generation: u64, pg: u64) -> PolicyS
         caller_is_owner: None,
         evaluated_selection: None,
         evaluated_delete_marker: false,
+        binding_set_generation: 0,
     }
 }
 
@@ -664,6 +666,18 @@ fn run(c: &Case) -> Result<(), String> {
                         ),
                     }),
                     namespace_owner: Some(PrincipalId::from_bytes(b16(0x5B)).unwrap()),
+                    ..policy_answer(Some(bucket_context(false)))
+                },
+                // S3.3 task 6: field 16, the answered bucket's binding-set head generation (3)
+                "policy-state-answer-binding-set-generation" => PolicyStateAnswer {
+                    bucket_policy: Some(BucketPolicyState {
+                        generation: NonZeroU64::new(12).unwrap(),
+                        document: Some(
+                            br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#.to_vec(),
+                        ),
+                    }),
+                    namespace_owner: Some(PrincipalId::from_bytes(b16(0x5B)).unwrap()),
+                    binding_set_generation: 3,
                     ..policy_answer(Some(bucket_context(false)))
                 },
                 "policy-state-answer-namespace-owner" => PolicyStateAnswer {
@@ -1105,7 +1119,9 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // delete marker) and two rejects (pa-delmarker-*)
     // S4.20 slice 1 (AppendMeterCheckpoint, C2 method 7) adds four ok cases (two requests, a committed and a duplicate
     // answer) and 13 rejects (am-*, ma-*)
-    assert_eq!((ok.len(), bad.len()), (56, 240), "case set changed");
+    // S3.3 task 6 (answer field 16 binding_set_generation) adds one ok case (an answered bucket at head generation 3)
+    // and two rejects (pa-binding-gen-zero, pa-binding-gen-without-bucket)
+    assert_eq!((ok.len(), bad.len()), (57, 242), "case set changed");
     let versioning_rejects = bad.iter().filter(|c| c.name.contains("versioning")).count();
     assert_eq!(versioning_rejects, 4, "the field 7 rejects");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each

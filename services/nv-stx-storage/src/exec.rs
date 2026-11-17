@@ -680,6 +680,9 @@ pub(crate) struct Admitted {
     pub(crate) stage_pass: Option<StagePass>,
     /// `pins.placement`, the placement generation a PUT's records are published under (D9-3 plan §3 D10).
     pub(crate) placement: u64,
+    /// (S3.3 task 6) `pins.binding`, the lb's read of the bucket's binding-set generation: a resolving host runs a bound
+    /// gate only when its own read equals it (`put_admit::worker_of`, SEAM-16 INV-EXT-22).
+    pub(crate) binding: u64,
     /// The consumed grant: the operation's slot in the worker's bound, freed when this admission drops.
     pub(crate) grant: GrantSlot,
     /// The recorded dedupe entry.
@@ -1697,6 +1700,7 @@ pub(crate) fn admit(
         execution,
         stage_pass,
         placement: pins.placement,
+        binding: pins.binding,
         grant,
         dedupe,
         target,

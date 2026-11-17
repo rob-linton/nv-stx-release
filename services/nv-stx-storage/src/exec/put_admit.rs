@@ -64,14 +64,30 @@ fn resolved<M: MetadataAuthority, const N: usize>(
 
 /// (S2.7 3e) The worker one plan runs on: `None` for the empty plan or a bucket with no records (INV-EXT-38: no
 /// lookup, launch or worker RPC), the plan's refusal, or the binding's worker from `resolver`, whose failure refuses
-/// with its code (INV-EXT-18, INV-EXT-39).
+/// with its code (INV-EXT-18, INV-EXT-39). S3.3 task 6: a bound worker runs only when the dispatch's pinned binding
+/// generation (`pinned`, the lb's read of the same head row) equals the bucket's binding-set generation in storage's
+/// own read; a stale pin is refused `StaleGeneration` before any lookup, launch or worker RPC.
 fn worker_of(
     resolver: &Resolver,
     plan: (Plan, Option<Bound>),
+    pinned: u64,
 ) -> Result<Option<(BoundWorker, Bound)>, (RpcStatus, ErrorCode)> {
     match plan {
         (Plan::NoRecords | Plan::Empty, _) => Ok(None),
         (Plan::Refuse(c), _) => Err((RpcStatus::Failed, c)),
+        // SEAM-16 INV-EXT-22, SEAM-08 INV-RPC-03: storage re-verifies the binding generation itself; the lb's pin alone
+        // never authorizes, and a pin that is not storage's current read refuses
+        (Plan::Run, Some(b)) if b.set_generation != pinned => {
+            tracing::info!(
+                pinned,
+                current = b.set_generation,
+                "exec: stale binding-set pin refused before a bound gate"
+            );
+            Err((
+                RpcStatus::StaleGeneration,
+                nv_stx_errors::dm::DM_STALE_GENERATION,
+            ))
+        }
         (Plan::Run, Some(b)) => resolver
             .bound(&b)
             .map(|w| Some((w, b)))
@@ -90,8 +106,9 @@ fn worker_of(
 fn pre_publish_of(
     resolver: &Resolver,
     plan: (Plan, Option<Bound>),
+    pinned: u64,
 ) -> Result<Option<PrePublishGate>, (RpcStatus, ErrorCode)> {
-    worker_of(resolver, plan)?
+    worker_of(resolver, plan, pinned)?
         .map(|(w, b)| {
             let receipts = match resolver.node() {
                 None => None,
@@ -114,7 +131,8 @@ fn pre_publish_of(
 /// (S2.7 3e) A PutObject's gates on a resolving host (a product start, [`Resolver`]): one read of the bucket's records
 /// gives the `put.admit` and `object.pre-publish` plans; `put.admit` runs on the bound binding's worker, then `put`
 /// runs with the pre-publish gate its plan installs. Every refusal answers before `put` is called, so no byte is
-/// staged (D36 (c)); an unbound bucket runs no gate.
+/// staged (D36 (c)); an unbound bucket runs no gate. `pinned`: the dispatch's pinned binding generation
+/// ([`worker_of`]).
 ///
 /// # Errors
 /// The refusal's status and registered code.
@@ -123,6 +141,7 @@ pub(crate) fn then_put_resolved<M: MetadataAuthority, R>(
     md: &M,
     block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<2>>>) -> Plans<2>,
     ctx: &RequestContext,
+    pinned: u64,
     t: &px::PutTarget,
     put: impl FnOnce(Option<PrePublishGate>) -> R,
 ) -> Result<R, (RpcStatus, ErrorCode)> {
@@ -132,14 +151,15 @@ pub(crate) fn then_put_resolved<M: MetadataAuthority, R>(
         [binding_gate::PUT_ADMIT, binding_gate::PRE_PUBLISH],
         block_on,
     )?;
-    if let Some((w, b)) = worker_of(resolver, admit)? {
+    if let Some((w, b)) = worker_of(resolver, admit, pinned)? {
         run_bound(&w, Some(w.release()), false, ctx, t, Some(&b))?;
     }
-    let pre = pre_publish_of(resolver, pre)?;
+    let pre = pre_publish_of(resolver, pre, pinned)?;
     Ok(put(pre))
 }
 
 /// (S2.7 3e) A CompleteMultipartUpload's `object.pre-publish` gate on a resolving host, from the bucket's records.
+/// `pinned`: the dispatch's pinned binding generation ([`worker_of`]).
 ///
 /// # Errors
 /// The refusal's status and registered code.
@@ -148,9 +168,10 @@ pub(crate) fn complete_pre_publish_resolved<M: MetadataAuthority>(
     md: &M,
     block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<1>>>) -> Plans<1>,
     ctx: &RequestContext,
+    pinned: u64,
 ) -> Result<Option<PrePublishGate>, (RpcStatus, ErrorCode)> {
     let [pre] = resolved(md, ctx, [binding_gate::PRE_PUBLISH], block_on)?;
-    pre_publish_of(resolver, pre)
+    pre_publish_of(resolver, pre, pinned)
 }
 
 /// (S2.7 3e, the XO's fail-closed ruling on review M1) Whether a CreateMultipartUpload may start on a resolving host.
@@ -186,10 +207,11 @@ pub(crate) fn get_admit_resolved<M: MetadataAuthority>(
     md: &M,
     block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<1>>>) -> Plans<1>,
     ctx: &RequestContext,
+    pinned: u64,
     view: MetadataView<'_>,
 ) -> Result<(), (RpcStatus, ErrorCode)> {
     let [plan] = resolved(md, ctx, [binding_gate::GET_ADMIT], block_on)?;
-    match worker_of(resolver, plan)? {
+    match worker_of(resolver, plan, pinned)? {
         Some((w, b)) => run_view_bound(
             &w,
             Some(w.release()),

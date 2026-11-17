@@ -325,13 +325,15 @@ pub(super) fn evidence(
 }
 
 /// The generations the dispatch pins (SEAM-08 §3.8): the decision's view and the bucket's pipeline; the bed has no
-/// placement, topology or binding counters (generation 1, as the session's HELLO).
+/// placement or topology counters (generation 1, as the session's HELLO). The binding pin is the bucket's binding-set
+/// generation from the decision's own read (S3.3 task 6), or 1, the HELLO's, for a bucket with no head row.
 pub(super) fn pins(d: &Decided, config: u64) -> px::PinnedGenerations {
     px::PinnedGenerations {
         bucket_pipeline: d.bucket.pipeline_generation.get(),
         provider_profile: d.view.storage_provider_profile_generation.get(),
         policy: d.view.policy_generation.get(),
-        binding: 1,
+        // SEAM-08 INV-RPC-03, SEAM-16 INV-EXT-22: storage compares it with its own read and refuses a stale pin
+        binding: d.binding_set_generation.max(1),
         placement: 1,
         topology: 1,
         configuration: config,
