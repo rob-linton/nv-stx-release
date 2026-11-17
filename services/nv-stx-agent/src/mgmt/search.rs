@@ -1,7 +1,9 @@
 //! `POST /v1/search` (SEAM-17 API-B09; SEAM-03 §3.11, OD-MD-09): typed metadata search v1, one bucket and a key-prefix
 //! filter, answered by the CP-019 broker in nv-stx-storage over `storage.broker.local` (SEAM-12 0x0026).
 //!
-//! - **Principal.** The session's own principal is forwarded, never a body field. The namespace named in the body is a
+//! - **Authority.** Cluster only (S4.2, XO ruling A, 17 November 2026): the row is `ProductDispatch(Metadata)` and the
+//!   agent serves it from the verified cluster session ([`super::broker_dispatch`]); on `agent.mgmt` it is 421.
+//! - **Principal.** The cluster session's own principal is forwarded, never a body field. The namespace named in the body is a
 //!   selection: the broker admits it only through that principal's `Active` membership, then `s3:ListBucket` on the
 //!   bucket. Every scope, bucket or authorization miss comes back as the one concealed 404.
 //! - **Count and facets** (S4.2 slice f). `want_count` and `facets` pass through; the broker rechecks `s3:GetObject`
@@ -9,8 +11,7 @@
 //!   fit the request (a count not asked for, another facet) is a broker fault: 503, never forwarded.
 //! - **Size range** (S4.2 slice h). `size {min, max}` becomes the broker's `size_range`; a bound that is not canonical
 //!   decimal, a filter with neither bound, or min above max is a 400 before any call.
-//! - **Order.** The session (the caller, 401); the claim's restricted host-maintenance session is 403 before the body
-//!   is parsed; the body (400 on any shape error); no broker attached, or none reachable, is 503; then the broker's
+//! - **Order.** The cluster session (the caller, 401, before this handler); the body (400 on any shape error); no broker attached, or none reachable, is 503; then the broker's
 //!   answer: a page (200), or its refusal code rendered as a problem.
 //! - **Transport.** A blocking Unix-socket call on the runtime's blocking pool, bounded by [`CALL_TIMEOUT`] per read
 //!   and write; one connection per request.
@@ -20,8 +21,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use nv_stx_auth::session::{Restriction, VerifiedSession};
-use nv_stx_errors::{auz, err};
+use nv_stx_errors::err;
 use nv_stx_metadata::broker::{
     self, ANSWER_MAX, BrokerAnswer, BrokerOp, BrokerRequest, CONTENT_TYPE_MAX, FRAME_HEADER_LEN,
     REQUEST_MAX, SearchKeyPrefix, SizeRange,
@@ -32,7 +32,7 @@ use nv_stx_mgmt_api::search::{
     size_bound,
 };
 use nv_stx_types::NamespaceScope;
-use nv_stx_types::id::{NamespaceId, TenantId};
+use nv_stx_types::id::{NamespaceId, PrincipalId, TenantId};
 use nv_stx_types::name::BucketName;
 
 use super::local::{ClaimHost, Refusal};
@@ -117,8 +117,8 @@ fn malformed() -> Answer {
     Answer::Refused(Refusal::problem(err::ERR_MALFORMED_MESSAGE))
 }
 
-/// The broker request for `body` on behalf of `v`'s principal, or the 400 a malformed body gets.
-fn request_of(body: &[u8], v: &VerifiedSession) -> Result<BrokerRequest, Answer> {
+/// The broker request for `body` on behalf of `principal`, or the 400 a malformed body gets.
+fn request_of(body: &[u8], principal: PrincipalId) -> Result<BrokerRequest, Answer> {
     let r: SearchRequest = serde_json::from_slice(body).map_err(|_| malformed())?;
     let tenant = TenantId::parse_text(&r.tenant_id).map_err(|_| malformed())?;
     let namespace = NamespaceId::parse_text(&r.namespace_id).map_err(|_| malformed())?;
@@ -155,8 +155,8 @@ fn request_of(body: &[u8], v: &VerifiedSession) -> Result<BrokerRequest, Answer>
         }
     };
     Ok(BrokerRequest {
-        // SEAM-03 INV-MD-02: the verified session's principal, never a body field
-        principal: v.principal_id,
+        // SEAM-03 INV-MD-02: the verified cluster session's principal, never a body field
+        principal,
         scope: NamespaceScope { tenant, namespace },
         trace: None,
         op: BrokerOp::Search(SearchKeyPrefix {
@@ -172,13 +172,9 @@ fn request_of(body: &[u8], v: &VerifiedSession) -> Result<BrokerRequest, Answer>
     })
 }
 
-/// `POST /v1/search` for the verified session `v`.
-pub(crate) async fn search(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -> Answer {
-    // SEAM-14 INV-AUZ-13: the claim's restricted host-maintenance session reaches no tenant data
-    if v.restriction == Restriction::HostMaintenance {
-        return Answer::Refused(Refusal::problem(auz::AUZ_DENIED));
-    }
-    let request = match request_of(body, v) {
+/// `POST /v1/search` for `principal`, the verified cluster session's.
+pub(crate) async fn search(body: &[u8], principal: PrincipalId, host: &ClaimHost) -> Answer {
+    let request = match request_of(body, principal) {
         Ok(r) => r,
         Err(a) => return a,
     };
