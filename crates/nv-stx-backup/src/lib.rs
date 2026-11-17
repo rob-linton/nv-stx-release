@@ -7,7 +7,17 @@
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-24-backup-recovery.md`).
 pub const SEAM_VERSION: &str = "1.0";
 
+pub mod barrier;
 pub mod container;
 pub mod destination;
 pub mod destination_codec;
+pub mod envelope;
+pub mod families;
+pub mod inventory;
+pub mod manifest;
+pub mod proposal;
+pub mod receipt;
+pub mod recovery_family;
+pub mod snapshot;
 pub mod verify;
+pub mod wire;

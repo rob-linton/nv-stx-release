@@ -37,7 +37,7 @@ use nv_stx_metadata::records::tenant_record::{
 };
 use nv_stx_types::id::{OutboxEventId, PrincipalId};
 
-fn selected() -> EncryptionDefaultBody {
+pub(super) fn selected() -> EncryptionDefaultBody {
     let pr = |id: &str| {
         Some(ProfileRefBody {
             id: id.to_string(),

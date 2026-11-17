@@ -54,6 +54,13 @@
 //! insert-if-absent writes, no range read; never `0xC0`, never another `0xB0` kind (coverage and key-dependency rows are
 //! the kernel's acceptance's alone).
 //!
+//! (S4.18 T2-1b; SEAM-03 owner nv-stx5) [`ScopePurpose::BackupTicket`], CP-019's backup ticket and acceptance: its
+//! namespace's `0xB0` rows of kinds `0x01` (point get only), `0x03` BackupState, `0x04` Checkpoint, `0x0B`
+//! BackupKeyDependency (which the acceptance alone writes, SEAM-24 INV-BAK-28; SEAM-03/SEAM-24 owner ruling of 17
+//! November 2026) and `0x0C` BackupCoverage (point get; insert-if-absent or compare-and-set, never a plain put), its
+//! Destination `0x0E` rows (point get only), its actor's Idempotency `0x0B` rows and outbox partition 0 as the profile
+//! update reaches them. No range read, no delete, no marker (self-marked), never any other `0xB0` kind.
+//!
 //! (WP-D3-19 task 2, S4.19 slice (b)) [`ScopePurpose::LimitsAdmin`] is restricted to the LimitsConfig `0x09` documents
 //! under its tenant's administrative header `01 20 01 tenant`: point gets of the grant's target document and, for a
 //! namespace target, of its tenant's (the key codec builds no other), and a compare-and-set put of the target's only.
@@ -128,7 +135,8 @@ use crate::admin_audit::{
     is_admin_audit,
 };
 use crate::authority::{
-    BACKUP_KIND_POLICY, FAMILY_BACKUP_RECORD, FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP,
+    BACKUP_KIND_CHECKPOINT, BACKUP_KIND_COVERAGE, BACKUP_KIND_KEY_DEPENDENCY, BACKUP_KIND_POLICY,
+    BACKUP_KIND_STATE, FAMILY_BACKUP_RECORD, FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP,
     FAMILY_CREDENTIAL_HASH_INDEX, FAMILY_DESTINATION, FAMILY_IDEMPOTENCY, FAMILY_JOB,
     FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX, FAMILY_LIMITS_CONFIG,
     FAMILY_LOCAL_CREDENTIAL, FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION,
@@ -202,6 +210,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::RoleBindingRead
             | ScopePurpose::IngressGroups
             | ScopePurpose::ParityScrub
+            | ScopePurpose::BackupTicket
     )
 }
 
@@ -451,6 +460,17 @@ pub fn family_admitted(
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
+        // SEAM-03 INV-MD-02: (S4.18 T2-1b) the namespace's own 0xB0 rows (kinds narrowed by `ScopeGate`), its
+        // Destination 0x0E rows read only, the actor's idempotency record and outbox partition 0; no range read, no
+        // delete
+        ScopePurpose::BackupTicket => matches!(
+            (family, op),
+            (FAMILY_BACKUP_RECORD, Get | Put)
+                | (FAMILY_DESTINATION, Get)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
         _ => true,
     }
 }
@@ -494,6 +514,9 @@ pub struct ScopeGate {
     /// namespace's NsPolicy stripe 0, and the subject's Principal `0x04` under the scope's tenant and under the system
     /// home. `RoleBindingRead` (S5.8 slice 1): the subject's Principal `0x04` at the system home.
     authz_exact: Vec<(u8, Vec<u8>)>,
+    /// `BackupTicket` (S4.18 T2-1b; owner ruling of 17 November 2026): each BackupRecord `0xB0` row this transaction
+    /// point-read, with its revision (`None`: absent), the only revision a write of that row may expect.
+    ticket_rows: Vec<(Vec<u8>, Option<u64>)>,
 }
 
 /// An administrative key header (`01 20 scope [tenant]`): a family key under `scope` less its family byte.
@@ -589,7 +612,11 @@ impl ScopeGate {
             _ => None,
         };
         let profile_idem = match (scope.purpose(), scope.profile_actor()) {
-            (p, Some(actor)) if namespace_admin(p) && !header.is_empty() => {
+            // (S4.18 T2-1b) a ticket open's actor too
+            (p, Some(actor))
+                if (namespace_admin(p) || p == ScopePurpose::BackupTicket)
+                    && !header.is_empty() =>
+            {
                 let mut p = header.clone();
                 p.push(FAMILY_IDEMPOTENCY);
                 p.extend_from_slice(actor.as_bytes());
@@ -668,6 +695,7 @@ impl ScopeGate {
             boot_tenant_header,
             bindings: Vec::new(),
             authz_exact,
+            ticket_rows: Vec::new(),
         })
     }
 
@@ -687,6 +715,9 @@ impl ScopeGate {
     /// [`Self::own_key`]); a `0x0B` row of its own actor; outbox partition 0's head, or an event in it; (limits only) a
     /// `0x03` bucket record or `0x61` usage counter of its namespace.
     fn profile_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
+        if self.purpose == ScopePurpose::BackupTicket {
+            return self.ticket_key(family, key, false);
+        }
         if !owner_checked(self.purpose) {
             return Ok(());
         }
@@ -728,6 +759,40 @@ impl ScopeGate {
             FAMILY_BUCKET_RECORD | FAMILY_USAGE_COUNTER_SHARD => {
                 self.purpose == ScopePurpose::LimitsAdmin
             }
+            _ => false,
+        };
+        if ok { Ok(()) } else { Err(violation()) }
+    }
+
+    /// Under `BackupTicket` (S4.18 T2-1b): `key` (of `family`, already checked to be this scope's) is one the scope may
+    /// name, for a write when `write`: a `0xB0` row of kind `0x03`, `0x04`, `0x0B` or `0x0C` (and `0x01` read only); a
+    /// `0x0E` row read only; an Idempotency `0x0B` row of its own actor; outbox partition 0's head, or an event in it.
+    fn ticket_key(&self, family: u8, key: &[u8], write: bool) -> Result<(), MdError> {
+        let tail = key
+            .get(self.header.len().saturating_add(1)..)
+            .unwrap_or_default();
+        let ok = match family {
+            // SEAM-03 INV-MD-02: (S4.18 T2-1b) the ticket's own kinds, with the key-dependency 0x0B kind the acceptance
+            // alone writes (SEAM-24 INV-BAK-28; owner ruling of 17 November 2026) under the coverage 0x0C rules; the
+            // policy and destination read only
+            FAMILY_BACKUP_RECORD => match tail.first().copied() {
+                Some(
+                    BACKUP_KIND_STATE
+                    | BACKUP_KIND_CHECKPOINT
+                    | BACKUP_KIND_KEY_DEPENDENCY
+                    | BACKUP_KIND_COVERAGE,
+                ) => true,
+                Some(BACKUP_KIND_POLICY) => !write,
+                _ => false,
+            },
+            FAMILY_DESTINATION => !write,
+            FAMILY_IDEMPOTENCY => self
+                .profile_idem
+                .as_ref()
+                .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice())),
+            // SEAM-03 INV-MD-30: the namespace-level partition 0 only: its head, its events
+            FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
+            FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
             _ => false,
         };
         if ok { Ok(()) } else { Err(violation()) }
@@ -885,6 +950,13 @@ impl ScopeGate {
             self.bindings.push((key.to_vec(), seen));
             return;
         }
+        // (S4.18 T2-1b) a BackupTicket gate remembers each 0xB0 row it point-read: a write's only base
+        if self.purpose == ScopePurpose::BackupTicket && R::FAMILY == FAMILY_BACKUP_RECORD {
+            self.ticket_rows.retain(|(k, _)| k.as_slice() != key);
+            self.ticket_rows
+                .push((key.to_vec(), got.map(|v| v.revision)));
+            return;
+        }
         if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             return;
         }
@@ -953,7 +1025,8 @@ impl ScopeGate {
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` outside the purpose's set; under `FeedDelivery`, a cursor write that is not this scope's own
-    /// consumer's, not a compare-and-set at the revision this transaction read, or not forward of the value it read.
+    /// consumer's, not a compare-and-set at the revision this transaction read, or not forward of the value it read;
+    /// under `BackupTicket`, a `0xB0` plain put or, for a row this transaction read, a write not at its revision.
     // SEAM-03 INV-MD-02: S6.25 (F) condition 2 (SEAM-14), the cursor moves forward only, by compare-and-set
     pub fn put<R: Record>(
         &mut self,
@@ -964,6 +1037,27 @@ impl ScopeGate {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
+        // SEAM-03 INV-MD-02: (S4.18 T2-1b) the ticket's rows are written only for what this transaction expects (insert
+        // if absent or compare-and-set, never a plain put); its idempotency record and outbox events are inserted
+        if self.purpose == ScopePurpose::BackupTicket {
+            self.ticket_key(R::FAMILY, key, true)?;
+            let ok = match R::FAMILY {
+                FAMILY_BACKUP_RECORD | FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
+                _ => expected == Some(None),
+            };
+            if !ok {
+                return Err(violation());
+            }
+            // SEAM-03 INV-MD-02: (owner ruling of 17 November 2026) a 0xB0 row this transaction read is written only
+            // at the revision it read: an insert-if-absent of a row read present, or a compare-and-set at a stale
+            // revision, is an overwrite without CAS and is refused here, before the store's own commit-time check
+            if R::FAMILY == FAMILY_BACKUP_RECORD
+                && let Some((_, seen)) = self.ticket_rows.iter().find(|(k, _)| k.as_slice() == key)
+                && expected != Some(*seen)
+            {
+                return Err(violation());
+            }
+        }
         // SEAM-03 INV-MD-02: (KMS 2e, nv-stx5 condition 5) a profile version, an idempotency record and an outbox event
         // are inserted, never overwritten; the partition head moves only by compare-and-set at the revision read
         // (INV-MD-31), never by a plain put
@@ -1129,6 +1223,8 @@ impl ScopeGate {
             | ScopePurpose::ClusterSessionIssue
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::BackupPolicyAdmin
+            // (S4.18 T2-1b) the ticket and acceptance commits are self-marked
+            | ScopePurpose::BackupTicket
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::NamespaceAuthzRead
             // (S1.18 (C)) both audit scopes are self-marked: an Administrative scope has no marker row

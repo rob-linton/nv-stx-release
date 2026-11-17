@@ -751,7 +751,8 @@ fn publisher_sites() -> Vec<(String, String, &'static str, String)> {
 ///
 /// Sites: `ExecHost::bench_replay`'s `MdBackground` (the start's crash replay), `SessionExec::put`'s two-sync
 /// `MdPublisher` and its bench `MdBackground` (the one-sync background publication), and `MdBackground::port`'s
-/// `MdPublisher` (route_put.rs). A new site fails the count until it is added here. PRESERVE: `ExecHost::build` (behind
+/// `MdPublisher` (route_put.rs), and (S4.18 T2-1c-1) `RepositoryWriter::put`'s `MdPublisher` (repository_write.rs, a
+/// backup writer's repository object, E10 under the writer's switch). A new site fails the count until it is added here. PRESERVE: `ExecHost::build` (behind
 /// `new` and `product`) stores `Disabled`, the only `Metering::` constant in the host, so a host built without
 /// `with_metering` meters nothing.
 #[test]
@@ -765,6 +766,7 @@ fn host_wiring_every_exec_host_publisher_carries_the_hosts_metering_switch() {
         at,
         [
             ("exec/derived.rs", "publish", "MdPublisher"),
+            ("exec/repository_write.rs", "put", "MdPublisher"),
             ("exec/route_put.rs", "port", "MdPublisher"),
             ("exec/serve.rs", "bench_replay", "MdBackground"),
             ("exec/serve.rs", "put", "MdPublisher"),
@@ -789,18 +791,18 @@ fn host_wiring_every_exec_host_publisher_carries_the_hosts_metering_switch() {
     };
     // (e) the one-sync Complete's background publication
     assert_eq!(
-        metering_field(&sites[5].3),
+        metering_field(&sites[6].3),
         "metering:self.host.metering",
         "SessionExec::complete_one_sync's MdBackground must carry the host's switch"
     );
     // (c) the start's crash replay
     assert_eq!(
-        metering_field(&sites[2].3),
+        metering_field(&sites[3].3),
         "metering:self.metering",
         "ExecHost::bench_replay's MdBackground (the start's replay) must carry the host's switch"
     );
     // (a) the two-sync PUT
-    let two_sync = top_level(&sites[3].3);
+    let two_sync = top_level(&sites[4].3);
     assert_eq!(two_sync.len(), 7, "{two_sync:?}");
     assert_eq!(
         two_sync[6], "self.host.metering",
@@ -808,16 +810,23 @@ fn host_wiring_every_exec_host_publisher_carries_the_hosts_metering_switch() {
     );
     // (b) the one-sync background publication
     assert_eq!(
-        metering_field(&sites[4].3),
+        metering_field(&sites[5].3),
         "metering:self.host.metering",
         "SessionExec::put's bench MdBackground (one-sync) must carry the host's switch"
     );
     // the background port hands its own switch on (the tests above drive it with each value)
-    let port = top_level(&sites[1].3);
+    let port = top_level(&sites[2].3);
     assert_eq!(port.len(), 7, "{port:?}");
     assert_eq!(
         port[6], "self.metering",
         "MdBackground::port must carry its switch"
+    );
+    // (f) S4.18 T2-1c-1: a repository object's publication carries the writer's own switch (E10), never a constant
+    let repository = top_level(&sites[1].3);
+    assert_eq!(repository.len(), 7, "{repository:?}");
+    assert_eq!(
+        repository[6], "self.metering",
+        "RepositoryWriter::put's MdPublisher must carry its switch"
     );
 
     // the host's field: Disabled when built, written only by with_metering, never a constant at a site

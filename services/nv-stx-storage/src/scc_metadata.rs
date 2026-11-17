@@ -102,6 +102,18 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             policy_get::CP_005,
             dispatch::OPERATION_BACKUP_POLICY_GET,
         ),
+        // (S4.18 T2-1d-3b) the owner's checkpoint open and its state read, relayed by CP-005 only, each inside its own
+        // route (`dispatch::BOUND_INNER_OPERATIONS`)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            backups::CP_005,
+            dispatch::OPERATION_BACKUP_OPEN,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            backups::CP_005,
+            dispatch::OPERATION_BACKUP_GET,
+        ),
         // (S4.18 B3a) the repository read, relayed by CP-005 only inside an open verify; a dev-gate build only
         #[cfg(feature = "dev-gate")]
         (
@@ -765,6 +777,9 @@ pub(crate) struct ProductHandler {
     /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
     /// statement, and every realm confirm is refused.
     statement_digest: Option<[u8; 32]>,
+    /// (S4.18 T2-1d-3b) Where `metadata.backup.open` hands an opened ticket: the recovery session's attempts and its
+    /// `BuildCheckpoint` (`None`: the ticket is opened and answered, and its lease ends it).
+    backups: Option<Arc<dyn crate::recovery_host::runs::CheckpointStarter>>,
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
@@ -1193,7 +1208,18 @@ impl ProductHandler {
             #[cfg(feature = "dev-gate")]
             authz: None,
             statement_digest: None,
+            backups: None,
         }
+    }
+
+    /// (S4.18 T2-1d-3b) This handler handing the tickets `metadata.backup.open` opens to `starter`.
+    #[must_use]
+    pub(crate) fn with_backups(
+        mut self,
+        starter: Arc<dyn crate::recovery_host::runs::CheckpointStarter>,
+    ) -> Self {
+        self.backups = Some(starter);
+        self
     }
 
     /// (S4.18 B3a) This handler serving `repository.get` through `reader`, deciding with `authz`.
@@ -1509,6 +1535,8 @@ impl MetadataHandler for ProductHandler {
             role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),
             backup_policy::OP_BACKUP_POLICY_CREATE => self.create_backup_policy(&id, request),
             dispatch::OPERATION_BACKUP_POLICY_GET => self.backup_policy_get(&id, request),
+            dispatch::OPERATION_BACKUP_OPEN => self.backup_open(&id, request),
+            dispatch::OPERATION_BACKUP_GET => self.backup_get(&id, request),
             #[cfg(feature = "dev-gate")]
             dispatch::OPERATION_REPOSITORY_GET => self.repository_get(&id, request),
             limits::OP_TENANT_LIMITS_GET | limits::OP_NAMESPACE_LIMITS_GET => {
@@ -1634,6 +1662,8 @@ fn spawn(handler: ProductHandler, discover: Arc<dyn crate::pools::Discover>) {
 }
 
 pub(crate) mod backup_policy;
+// S4.18 T2-1d-3b: `metadata.backup.open` and `metadata.backup.get`, behind `POST`/`GET N/backups`
+pub(crate) mod backups;
 pub(crate) mod policy_get;
 #[cfg(feature = "dev-gate")]
 pub(crate) mod repository_get;

@@ -624,3 +624,7 @@ impl Clock for &LbAdapterFixture {
 /// (S4.18 B3a) One development-loopback backup read's records and stand-ins.
 #[path = "test_doubles_backup_read.rs"]
 pub mod backup_read;
+
+/// (S4.18 T2-1b-3) One accept's proposal, the kernel's readback and a stand-in for the kernel's acceptance.
+#[path = "test_doubles_backup_accept.rs"]
+pub mod backup_accept;

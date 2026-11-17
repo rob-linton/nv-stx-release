@@ -203,6 +203,9 @@ pub(crate) struct MemTxn<'a> {
     mem: &'a Mem,
     scope: MetadataScope,
     writes: Vec<Write>,
+    /// The transaction's start ts: a test TSO drawn at begin, as TiKV's is from PD (S4.18 T2-1c-2: the A-commit
+    /// stores it as `accepted_commit_ts`, above the ticket's barrier).
+    start: u64,
 }
 
 impl MemTxn<'_> {
@@ -246,6 +249,21 @@ impl MemTxn<'_> {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         let key = k.encode(&self.scope)?;
+        // TikvTxn's rule for a ticket scope (S4.18 T2-1b): every put passes the real ScopeGate, which admits a `0xB0`
+        // row only by insert-if-absent or compare-and-set (s43 concurrent-accept: a plain put of 0x0C was refused there)
+        if self.scope.purpose() == ScopePurpose::BackupTicket
+            && let Some(v) = v
+        {
+            nv_stx_metadata::scope_gate::ScopeGate::new(&self.scope)?.put(
+                &key,
+                v,
+                match expect {
+                    Expect::Any => None,
+                    Expect::Absent => Some(None),
+                    Expect::Revision(r) => Some(Some(r)),
+                },
+            )?;
+        }
         // CP-019's header_of: a system-scope administrative value's owner is all-zero, (P9 9b-3) the bootstrap scope's
         // system rows too, whatever tenant the scope carries; a tenant one's names no namespace (WP-D3-19 task 2, a
         // limits scope's 0x09 document)
@@ -285,7 +303,7 @@ impl MemTxn<'_> {
 
 impl GuardedTxn for MemTxn<'_> {
     fn start_ts(&self) -> u64 {
-        1
+        self.start
     }
     async fn get<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
         self.read(k, false)
@@ -476,6 +494,7 @@ impl MetadataAuthority for Mem {
             mem: self,
             scope: scope.clone(),
             writes: Vec::new(),
+            start: crate::test_doubles::mem_tso(),
         })
     }
 
@@ -2212,6 +2231,12 @@ mod namespace_profile;
 #[cfg(test)]
 #[path = "backup_policy_tests.rs"]
 mod backup_policy;
+
+// S4.18 T2-1b: the checkpoint ticket's open and abandon, its snapshot page and recount (the double gains a snapshot
+// source and reader leases there); reuses the profile tests' actor and idempotency facts
+#[cfg(test)]
+#[path = "backup_ticket_tests.rs"]
+mod backup_ticket;
 
 // The folder-security unit half reuses it too (S4.7, WP-D3-07)
 #[cfg(test)]

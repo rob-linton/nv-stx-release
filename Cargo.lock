@@ -2102,6 +2102,7 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-format",
  "nv-stx-types",
+ "prost 0.14.4",
 ]
 
 [[package]]
@@ -2303,6 +2304,7 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-admission",
  "nv-stx-auth",
+ "nv-stx-backup",
  "nv-stx-errors",
  "nv-stx-format",
  "nv-stx-identity",
@@ -2557,6 +2559,7 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-alloc-count",
  "nv-stx-auth",
+ "nv-stx-backup",
  "nv-stx-errors",
  "nv-stx-journal",
  "nv-stx-kernel-buffers",
@@ -3017,6 +3020,7 @@ dependencies = [
  "nv-stx-backup",
  "nv-stx-billing",
  "nv-stx-config",
+ "nv-stx-cp-005-backup",
  "nv-stx-cp-011-crypto-at-rest",
  "nv-stx-cp-013-placement",
  "nv-stx-cp-014-xfs-store",
@@ -3036,6 +3040,7 @@ dependencies = [
  "nv-stx-kernel",
  "nv-stx-kernel-clock",
  "nv-stx-kms-client",
+ "nv-stx-kms-proto",
  "nv-stx-locks",
  "nv-stx-malloc-trim",
  "nv-stx-metadata",
@@ -3043,6 +3048,7 @@ dependencies = [
  "nv-stx-net",
  "nv-stx-object-io",
  "nv-stx-provider-abi",
+ "nv-stx-provider-sdk",
  "nv-stx-rpc",
  "nv-stx-runtime",
  "nv-stx-telemetry",

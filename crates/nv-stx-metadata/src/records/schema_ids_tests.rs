@@ -29,6 +29,8 @@ const BODIES: &[(&str, u16)] = bodies![
     backup::BackupCoverage,
     backup::BackupKeyDependency,
     backup_policy::BackupPolicy,
+    backup_state::BackupState,
+    backup_state::Checkpoint,
     bucket_limits::BucketLimitsDocument,
     cluster_bootstrap::ClusterBootstrap,
     cluster_session::ClusterSessionRecord,

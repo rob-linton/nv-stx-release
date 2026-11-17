@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 589827, 589828, 589829, 589830, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -660,6 +660,18 @@ pub mod audit_details {
         /// 0x00090002 `bak.destination.granted` (SEAM-24; S4.18 B4).
         #[prost(message, tag = "589826")]
         BakDestinationGranted(super::BakDestinationGranted),
+        /// 0x00090003 `bak.checkpoint.accepted` (SEAM-24; S4.18 T2-1b).
+        #[prost(message, tag = "589827")]
+        BakCheckpointAccepted(super::BakCheckpointAccepted),
+        /// 0x00090004 `bak.checkpoint.rejected` (SEAM-24; S4.18 T2-1b).
+        #[prost(message, tag = "589828")]
+        BakCheckpointRejected(super::BakCheckpointRejected),
+        /// 0x00090005 `bak.checkpoint.abandoned` (SEAM-24; S4.18 T2-1b).
+        #[prost(message, tag = "589829")]
+        BakCheckpointAbandoned(super::BakCheckpointAbandoned),
+        /// 0x00090006 `bak.checkpoint.opened` (SEAM-24; S4.18 T2-1d-3b).
+        #[prost(message, tag = "589830")]
+        BakCheckpointOpened(super::BakCheckpointOpened),
         /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
         #[prost(message, tag = "458773")]
         MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
@@ -991,6 +1003,108 @@ pub struct BakDestinationGranted {
     /// 16 B: the `BackupPolicyId` that names it, never all zero.
     #[prost(bytes = "vec", tag = "5")]
     pub policy_id: Vec<u8>,
+}
+
+/// `BakCheckpointAccepted` (SEAM-24 §3.8 A-commit step 1; S4.18 T2-1b; nv-stx3's R35 ruling): a checkpoint accepted by
+/// CP-019 in the acceptance transaction (T1). Identifiers and numbers only: never a path, name, key or address.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakCheckpointAccepted {
+    /// 16 B `CheckpointId`, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub checkpoint_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub policy_id: Vec<u8>,
+    /// ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub seq: u64,
+    /// The SEAM-24 checkpoint kind code: 1 Full, 2 Incremental; 0 invalid.
+    #[prost(uint32, tag = "4")]
+    pub kind: u32,
+    /// The barrier's PD TSO, ≥ 1.
+    #[prost(uint64, tag = "5")]
+    pub barrier_ts: u64,
+    /// 32 B: the barrier vector digest.
+    #[prost(bytes = "vec", tag = "6")]
+    pub vector_digest: Vec<u8>,
+    /// 32 B: the manifest commitment.
+    #[prost(bytes = "vec", tag = "7")]
+    pub manifest_digest: Vec<u8>,
+    /// The repository bytes written.
+    #[prost(uint64, tag = "8")]
+    pub bytes: u64,
+    /// The lag at acceptance, PD TSO physical milliseconds.
+    #[prost(uint64, tag = "9")]
+    pub lag_ms: u64,
+}
+
+/// `BakCheckpointRejected` (SEAM-24 §3.8; S4.18 T2-1b; nv-stx3's R35 ruling): a checkpoint proposal rejected by CP-019 in
+/// the transaction that records `Checkpoint{Rejected, code}` (T1). Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakCheckpointRejected {
+    /// 16 B `CheckpointId`, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub checkpoint_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub policy_id: Vec<u8>,
+    /// ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub seq: u64,
+    /// ≥ 1.
+    #[prost(uint32, tag = "4")]
+    pub attempt: u32,
+    /// A SEAM-20 code name, `[A-Z][A-Z0-9_]{0,63}`.
+    #[prost(string, tag = "5")]
+    pub code: ::prost::alloc::string::String,
+}
+
+/// `BakCheckpointAbandoned` (SEAM-24 §3.3; S4.18 T2-1b; nv-stx3's R35 ruling): an open ticket abandoned, in the
+/// transaction that records the old ticket `Abandoned` (T1). The same fields as [`BakCheckpointRejected`].
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakCheckpointAbandoned {
+    /// 16 B `CheckpointId`, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub checkpoint_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub policy_id: Vec<u8>,
+    /// ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub seq: u64,
+    /// ≥ 1.
+    #[prost(uint32, tag = "4")]
+    pub attempt: u32,
+    /// A SEAM-20 code name, `[A-Z][A-Z0-9_]{0,63}`.
+    #[prost(string, tag = "5")]
+    pub code: ::prost::alloc::string::String,
+}
+
+/// `BakCheckpointOpened` (SEAM-24 §3.7.2; S4.18 T2-1d-3b): the namespace owner's `POST N/backups` opened a checkpoint
+/// ticket, in the open's own transaction (T1). Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakCheckpointOpened {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `CheckpointId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub checkpoint_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub policy_id: Vec<u8>,
+    /// ≥ 1.
+    #[prost(uint64, tag = "4")]
+    pub seq: u64,
+    /// The SEAM-24 checkpoint kind code: 1 Full, 2 Incremental.
+    #[prost(uint32, tag = "5")]
+    pub kind: u32,
+    /// The barrier's PD TSO, ≥ 1.
+    #[prost(uint64, tag = "6")]
+    pub barrier_ts: u64,
+    /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "7")]
+    pub key_fingerprint: Vec<u8>,
 }
 
 /// `MgtNamespaceSecurityProfileUpdated` (KMS 2e (ii-a2)): a namespace's security profile moved to its next version,

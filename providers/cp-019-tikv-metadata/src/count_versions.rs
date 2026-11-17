@@ -142,6 +142,7 @@ impl TikvAuthority {
                 n.as_bytes(),
                 LeaseKind::SnapshotInventory,
                 COUNT_LEASE_TTL,
+                deadline,
             )
             .await?;
         let id = MvccLeaseId::from_bytes(lease.lease_id).map_err(|_| malformed())?;
@@ -171,7 +172,7 @@ fn malformed() -> MdError {
     NvStxError::builder(md::MD_VALUE_MALFORMED).build()
 }
 
-fn within(deadline: Deadline) -> Result<(), MdError> {
+pub(crate) fn within(deadline: Deadline) -> Result<(), MdError> {
     if deadline.expired(Instant::now()) {
         return Err(NvStxError::builder(md::MD_DEADLINE).build());
     }
@@ -191,7 +192,7 @@ fn metering(scope: &MetadataScope) -> Result<(TenantId, NamespaceId), MdError> {
 }
 
 /// The protected timestamp of `lease` for the namespace `(t, n)`, read in one fresh snapshot (module doc).
-async fn leased_ts<S: SnapshotSource>(
+pub(crate) async fn leased_ts<S: SnapshotSource>(
     src: &S,
     t: &TenantId,
     n: &NamespaceId,

@@ -638,14 +638,7 @@ pub fn encode_record_prefix_into(
     if usize::try_from(n).ok() != Some(block_crcs.len()) {
         return Err(torn("block table length differs from n_blocks"));
     }
-    let total_header = FIXED_HEADER_LEN
-        .checked_add(tlv_area_len(&h.tlvs)?)
-        .ok_or(FormatError::LengthOverflow("header"))?;
-    if total_header > MAX_TOTAL_HEADER_LEN {
-        return Err(FormatError::LengthOverflow("total_header_len above 8192"));
-    }
-    let total_u32 =
-        u32::try_from(total_header).map_err(|_| FormatError::LengthOverflow("header"))?;
+    let total_header = total_header_len(h)?;
     let v = out;
     v.clear();
     v.reserve(
@@ -653,6 +646,37 @@ pub fn encode_record_prefix_into(
             .saturating_add(block_crcs.len().saturating_mul(4))
             .saturating_add(8),
     );
+    push_header(h, total_header, v)?;
+    for c in block_crcs {
+        v.extend_from_slice(&c.to_le_bytes());
+    }
+    v.resize(pad8(v.len())?, 0);
+    let crc = crc32c(v);
+    v.get_mut(184..188)
+        .ok_or(torn("prefix"))?
+        .copy_from_slice(&crc.to_le_bytes());
+    Ok(crc)
+}
+
+/// `total_header_len` of `h`: the fixed header and its TLV area, at most [`MAX_TOTAL_HEADER_LEN`].
+fn total_header_len(h: &RecordHeaderV1) -> Result<usize, FormatError> {
+    let total_header = FIXED_HEADER_LEN
+        .checked_add(tlv_area_len(&h.tlvs)?)
+        .ok_or(FormatError::LengthOverflow("header"))?;
+    if total_header > MAX_TOTAL_HEADER_LEN {
+        return Err(FormatError::LengthOverflow("total_header_len above 8192"));
+    }
+    Ok(total_header)
+}
+
+/// Appends `h`'s fixed header (its `prefix_crc32c` zero) and TLV area, `total_header` bytes, to `v`.
+fn push_header(
+    h: &RecordHeaderV1,
+    total_header: usize,
+    v: &mut Vec<u8>,
+) -> Result<(), FormatError> {
+    let total_u32 =
+        u32::try_from(total_header).map_err(|_| FormatError::LengthOverflow("header"))?;
     v.extend_from_slice(&RECORD_MAGIC);
     v.extend_from_slice(&HEADER_FORMAT_V1.to_le_bytes());
     v.extend_from_slice(&192u16.to_le_bytes());
@@ -703,15 +727,217 @@ pub fn encode_record_prefix_into(
         v.extend_from_slice(&t.value);
         v.resize(pad8(v.len())?, 0);
     }
-    for c in block_crcs {
-        v.extend_from_slice(&c.to_le_bytes());
+    Ok(())
+}
+
+/// The fields relocation rewrites (§3.18): a record image carries them zero.
+fn zero_physical(h: &mut RecordHeaderV1) {
+    h.allocation_id = [0; 16];
+    h.allocation_generation = 0;
+    h.segment_generation = 0;
+    h.record_sequence = 0;
+    h.staging_lease_id = [0; 16];
+}
+
+/// The TLVs whose value relocation or segment recycling may change (§3.18), which [`record_image_v1`] leaves out:
+/// `SEGMENT_BINDING` names the recycled segment the copy was written into, and relocation may replace `WRAPPED_DEK`
+/// with the superseding envelope (INV-PF-19). Every other TLV is identical in every copy of a record.
+pub const RELOCATION_VARIANT_TLVS: [u16; 2] = [TLV_SEGMENT_BINDING, TLV_WRAPPED_DEK];
+
+/// S4.18 T2-1e (the SEAM-04 owner's ruling (b) of 17 November 2026): `record_image_v1`, the bytes a backup copies for
+/// one stored record (SEAM-24 kind 6 DataRecord): the record's fixed header with `allocation_id`,
+/// `allocation_generation`, `segment_generation`, `record_sequence` and `staging_lease_id` zero (and `prefix_crc32c`
+/// zero, as while it is computed), its TLV area as stored less the [`RELOCATION_VARIANT_TLVS`] (amended ruling of 17
+/// November 2026), then the stored payload, never decoded. `h` and `payload` are a record the store has read and
+/// verified (§3.17); the image is pure bytes, no I/O, and its SHA-256 is the record's backup digest. Two copies of one
+/// record (relocated, rewrapped, or written into a recycled segment, or not) give one image; another record ID,
+/// representation, length, kept TLV or payload byte gives another.
+///
+/// # Errors
+/// `LengthOverflow` for a payload that is not `h.stored_length` long or a header area over 8192 bytes.
+pub fn record_image_v1(h: &RecordHeaderV1, payload: &[u8]) -> Result<Vec<u8>, FormatError> {
+    // SEAM-04 INV-PF-19: relocation changes only physical fields, so the image leaves every one of them out
+    if u64::try_from(payload.len()).ok() != Some(h.stored_length) {
+        return Err(FormatError::LengthOverflow(
+            "payload length is not stored_length",
+        ));
     }
-    v.resize(pad8(v.len())?, 0);
-    let crc = crc32c(v);
-    v.get_mut(184..188)
-        .ok_or(torn("prefix"))?
-        .copy_from_slice(&crc.to_le_bytes());
-    Ok(crc)
+    let mut z = h.clone();
+    zero_physical(&mut z);
+    // SEAM-04 INV-PF-20: a TLV relocation or segment recycling may rewrite is no part of the record's backup identity
+    z.tlvs.retain(|t| !RELOCATION_VARIANT_TLVS.contains(&t.typ));
+    let total_header = total_header_len(&z)?;
+    let mut v = Vec::with_capacity(total_header.saturating_add(payload.len()));
+    push_header(&z, total_header, &mut v)?;
+    v.extend_from_slice(payload);
+    Ok(v)
+}
+
+/// S4.18 T2-1e-2 (the SEAM-04 owner's ruling of 17 November 2026, envelope option (D)): the record's envelope, the one
+/// TLV value a backup carries beside its [`record_image_v1`]: the `WRAPPED_DEK` value of an encrypted record, `None`
+/// for a record whose `encryption_code` is `none`. Pure; the value is copied by the caller verbatim, never decoded here.
+///
+/// # Errors
+/// `Unsupported` for an encrypted header without exactly one `WRAPPED_DEK`, or an unencrypted one with any.
+pub fn record_envelope_v1(h: &RecordHeaderV1) -> Result<Option<&[u8]>, FormatError> {
+    let encrypted = h.encryption_code != ENCRYPTION_NONE;
+    // SEAM-04 INV-PF-25: the envelope exists exactly when the record says encrypted, once, never guessed
+    match (encrypted, count(h, TLV_WRAPPED_DEK)) {
+        (true, 1) => Ok(first(h, TLV_WRAPPED_DEK).map(|t| t.value.as_slice())),
+        (false, 0) => Ok(None),
+        _ => Err(malformed(
+            "WRAPPED_DEK missing, duplicated or on an unencrypted record",
+        )),
+    }
+}
+
+/// S4.18 T2-1e-2 (the SEAM-04 owner's ruling of 17 November 2026): the inverse of [`record_image_v1`] and
+/// [`record_envelope_v1`]. From a record's image and its envelope it rebuilds the record's header, its physical
+/// fields zero (the restoring writer sets them, and its encoder validates the whole header), with `WRAPPED_DEK`
+/// (`CRITICAL`, never `IN_AAD`) re-inserted at the position the canonical TLV order gives it: before the first TLV of a
+/// higher type (ascending TLV type, §3.9). Returns the header and the payload, a slice of `image`. The rebuilt header
+/// has the original's AAD (§3.11) and IN_AAD TLVs, so the stored ciphertext opens unchanged.
+///
+/// # Errors
+/// `Unsupported` for an image that is not one [`record_image_v1`] writes (magic, versions, a non-zero physical field,
+/// `prefix_crc32c` or reserved field, non-zero padding, a relocation-variant TLV, an envelope given for an
+/// unencrypted record or missing for an encrypted one, a TLV rule of §3.9); `LengthOverflow` or `Torn` for an image
+/// whose lengths do not add up.
+pub fn record_from_image_v1<'a>(
+    image: &'a [u8],
+    env: Option<&[u8]>,
+) -> Result<(RecordHeaderV1, &'a [u8]), FormatError> {
+    let mut c = Cur { b: image, at: 0 };
+    if c.arr::<8>()? != RECORD_MAGIC {
+        return Err(malformed("image magic"));
+    }
+    if c.u16()? != HEADER_FORMAT_V1 || c.u16()? != 192 {
+        return Err(malformed("image header version"));
+    }
+    let total_header =
+        usize::try_from(c.u32()?).map_err(|_| FormatError::LengthOverflow("header"))?;
+    if !(FIXED_HEADER_LEN..=MAX_TOTAL_HEADER_LEN).contains(&total_header) || total_header % 8 != 0 {
+        return Err(malformed("image total_header_len"));
+    }
+    let required_features = c.u32()?;
+    let optional_features = c.u32()?;
+    let kind = RecordKind::from_code(c.u16()?)?;
+    let representation_version = c.u16()?;
+    let chunking_code = c.u16()?;
+    let checksum_code = c.u16()?;
+    let tenant = c.arr::<16>()?;
+    let namespace = c.arr::<16>()?;
+    let security_domain = c.arr::<16>()?;
+    let record_id = c.arr::<16>()?;
+    let allocation_id = c.arr::<16>()?;
+    let allocation_generation = c.u64()?;
+    let segment_generation = c.u64()?;
+    let logical_length = c.u64()?;
+    let stored_length = c.u64()?;
+    let compression_code = c.u16()?;
+    let compression_version = c.u16()?;
+    let encryption_code = c.u16()?;
+    let encryption_version = c.u16()?;
+    let check_block_size = c.u32()?;
+    let chunking_version = c.u16()?;
+    let reserved_158 = c.u16()?;
+    let record_sequence = c.u64()?;
+    let staging_lease_id = c.arr::<16>()?;
+    let prefix_crc = c.u32()?;
+    let reserved_188 = c.u32()?;
+    // SEAM-04 INV-PF-19: an image carries no physical field, CRC or reserved bit; one that does is not an image
+    if !zero(&allocation_id)
+        || allocation_generation != 0
+        || segment_generation != 0
+        || record_sequence != 0
+        || !zero(&staging_lease_id)
+        || prefix_crc != 0
+        || reserved_158 != 0
+        || reserved_188 != 0
+    {
+        return Err(malformed("image physical, CRC or reserved field set"));
+    }
+    let mut tlvs = Vec::new();
+    while c.at < total_header {
+        let typ = c.u16()?;
+        let flags = c.u16()?;
+        let len = usize::try_from(c.u32()?).map_err(|_| torn("TLV length"))?;
+        if len > total_header.saturating_sub(c.at) {
+            return Err(torn("TLV area overruns total_header_len"));
+        }
+        let value = c.take(len)?.to_vec();
+        let pad = c.take(pad8(len)?.checked_sub(len).ok_or(torn("pad"))?)?;
+        if pad.iter().any(|b| *b != 0) {
+            return Err(malformed("non-zero TLV padding"));
+        }
+        // SEAM-04 INV-PF-20: an image never holds a TLV relocation rewrites; the envelope travels beside it
+        if RELOCATION_VARIANT_TLVS.contains(&typ) {
+            return Err(malformed("relocation-variant TLV in an image"));
+        }
+        tlvs.push(Tlv { typ, flags, value });
+    }
+    if c.at != total_header {
+        return Err(torn("TLV area overruns total_header_len"));
+    }
+    let payload = image.get(total_header..).ok_or(torn("image truncated"))?;
+    if u64::try_from(payload.len()).ok() != Some(stored_length) {
+        return Err(FormatError::LengthOverflow(
+            "image payload is not stored_length",
+        ));
+    }
+    let encrypted = encryption_code != ENCRYPTION_NONE;
+    match (encrypted, env) {
+        (true, Some(v)) => {
+            // SEAM-04 INV-PF-19: the canonical position is ascending TLV type (§3.9, the owner's ruling of 17 November)
+            let at = tlvs
+                .iter()
+                .position(|t| t.typ > TLV_WRAPPED_DEK)
+                .unwrap_or(tlvs.len());
+            tlvs.insert(
+                at,
+                Tlv {
+                    typ: TLV_WRAPPED_DEK,
+                    flags: TLV_CRITICAL,
+                    value: v.to_vec(),
+                },
+            );
+        }
+        (false, None) => {}
+        // SEAM-04 INV-PF-05: an unencrypted record takes no envelope, and an encrypted one is never rebuilt without
+        _ => {
+            return Err(malformed(
+                "envelope given for an unencrypted record or missing for an encrypted one",
+            ));
+        }
+    }
+    let header = RecordHeaderV1 {
+        required_features,
+        optional_features,
+        kind,
+        representation_version,
+        chunking_code,
+        chunking_version,
+        checksum_code,
+        compression_code,
+        compression_version,
+        encryption_code,
+        encryption_version,
+        tenant,
+        namespace,
+        security_domain,
+        record_id,
+        allocation_id,
+        allocation_generation,
+        segment_generation,
+        logical_length,
+        stored_length,
+        check_block_size,
+        record_sequence,
+        staging_lease_id,
+        tlvs,
+    };
+    check_tlvs(&header, encrypted, DecodeOptions::default())?;
+    Ok((header, payload))
 }
 
 /// The label every record AAD starts with (SEAM-04 §3.11).
