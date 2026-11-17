@@ -648,12 +648,12 @@
       "InstallationRemoved": {
         "type": "object",
         "additionalProperties": false,
-        "description": "The 200 of DELETE /v1/system/plugin-installations/{installation_id} (S2.2 task 5d-a, code first): nv-stx-mgmt-api `installation::InstallationRemoved`. The installation removed in one host-journal batch with its audit record. prior_state is the effective state read in the removing transaction; teardown the mode asked for (default drain); state_reason release_kept_reclaim_pending: the release directory and active link are kept until a later slice reclaims them. operation (S2.2 task 5d-b-3, plan A4): present only when teardown is drain and a provider session was up from the installation's release; journalled running in the removal's batch, it ends succeeded once the provider closed its session after SHUTDOWN within the drain grace and was stopped, or failed with EXT_PROVIDER_STOP_FORCED when it was stopped without that (the removal is committed either way)",
+        "description": "The 200 of DELETE /v1/system/plugin-installations/{installation_id} (S2.2 task 5d-a, code first): nv-stx-mgmt-api `installation::InstallationRemoved`. The installation removed in one host-journal batch with its audit record. prior_state is the effective state read in the removing transaction; teardown the mode asked for (default drain); state_reason release_kept_reclaim_pending: the release directory and active link are kept until a later slice reclaims them. operation (S2.2 task 5d-b-3, plan A4): present only when teardown is drain and a provider session was up from the installation's release; journalled running in the removal's batch, it ends succeeded once the provider closed its session after SHUTDOWN within the drain grace and was stopped, or failed with EXT_PROVIDER_STOP_FORCED when it was stopped without that (the removal is committed either way). S2.7 3e removal: a plugin installation's removal has prior_state installed (its create settled) or failed and never an operation (a plugin has no provider session)",
         "required": ["installation_id", "state", "prior_state", "teardown", "state_reason", "revision", "warnings"],
         "properties": {
           "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
           "state": { "type": "string", "enum": ["removed"] },
-          "prior_state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked", "installed"], "description": "installed: staged release, never activated (plugin; S2.7 3e B1)" },
+          "prior_state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked", "installed"], "description": "installed: staged release, never activated (plugin; S2.7 3e B1), removed once its create settled (S2.7 3e removal)" },
           "teardown": { "type": "string", "enum": ["drain", "cancel"] },
           "state_reason": { "type": "string", "enum": ["release_kept_reclaim_pending"] },
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
@@ -774,6 +774,44 @@
           }
         }
       },
+      "IntegrationFacet": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One SEAM-26 §3.12 status facet (S4.28 slice 1): nv-stx-mgmt-api `node::IntegrationFacet`. state is the facet's value word; reasons the value's reasons; detail its other members as strings; source, the CLOCK_BOOTTIME observation time and the freshness are always present",
+        "required": ["state", "reasons", "detail", "source", "observed_boottime_ns", "freshness", "age_ms"],
+        "properties": {
+          "state": { "type": "string", "pattern": "^[a-z_]{1,32}$" },
+          "reasons": { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 256 } },
+          "detail": { "type": "object", "maxProperties": 16, "additionalProperties": { "type": "string", "maxLength": 256 } },
+          "source": { "type": "string", "enum": ["descriptor", "journal", "agent", "adapter"] },
+          "observed_boottime_ns": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "freshness": { "type": "string", "enum": ["fresh", "stale", "static", "unknown"] },
+          "age_ms": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" }
+        }
+      },
+      "IntegrationEntry": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One SEAM-26 §3.12 integrations[] entry of node /capabilities (S4.28 slice 1): nv-stx-mgmt-api `node::IntegrationEntry`. The seven facets, the desired and effective states (blocking names the effective rule's failing conjuncts), and the §3.12 lists; every u64 is a decimal string",
+        "required": ["integration", "installation", "available", "installed", "running", "admitted", "qualified", "healthy", "ownership", "desired", "effective", "blocking", "observed_config_generation", "supported_operations", "failure_reasons"],
+        "properties": {
+          "integration": { "type": "string", "pattern": "^[a-z0-9-]{3,48}$" },
+          "installation": { "type": ["string", "null"] },
+          "available": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "installed": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "running": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "admitted": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "qualified": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "healthy": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "ownership": { "$ref": "#/components/schemas/IntegrationFacet" },
+          "desired": { "type": "string", "enum": ["enabled", "disabled"] },
+          "effective": { "type": "string", "enum": ["effective", "not_effective"] },
+          "blocking": { "type": "array", "items": { "type": "string", "enum": ["desired", "available", "installed", "running", "admitted", "qualified", "healthy", "ownership"] } },
+          "observed_config_generation": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "supported_operations": { "type": "array", "items": { "type": "string" } },
+          "failure_reasons": { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 256 } }
+        }
+      },
       "NodeCapabilities": {
         "type": "object",
         "additionalProperties": false,
@@ -805,8 +843,8 @@
           },
           "integrations": {
             "type": "array",
-            "description": "SEAM-26 §3.12 integrations[]. Empty while no NVIDIA integration provider is hostable; entries arrive with the first nvi-* integration provider, in the SEAM-26 §3.12 facet shape",
-            "items": {}
+            "description": "SEAM-26 §3.12 integrations[] (S4.28 slice 1): one entry per installed NVIDIA integration (nvi-06-dts, the read-only DTS adapter), from the agent's own state only (reading never calls the adapter or DTS); [] when none is installed, never a fabricated entry",
+            "items": { "$ref": "#/components/schemas/IntegrationEntry" }
           }
         }
       },
@@ -863,8 +901,8 @@
       "NodeTopology": {
         "type": "object",
         "additionalProperties": false,
-        "description": "GET /v1/system/nodes/{node_id}/topology (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): nv-stx-mgmt-api `topology::NodeTopologyView`. instance_label is node.toml's instance_id, the card's label, never a SEAM-02 InstanceId; every tag is present, null when unset (power_domain is node.toml's power-domain); tag_status is missing with the unset site, rack and server in that order, else unvalidated (valid and conflicting are reserved); tag_source is node_config (operator_edit, operator_inventory, enrollment and fleet_advice are reserved); no ETag",
-        "required": ["node_id", "authority_scope", "instance_label", "deployment_profile", "tags", "tag_status", "tag_source"],
+        "description": "GET /v1/system/nodes/{node_id}/topology (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): nv-stx-mgmt-api `topology::NodeTopologyView`. instance_label is node.toml's instance_id, the card's label, never a SEAM-02 InstanceId; every tag is present, null when unset (power_domain is node.toml's power-domain); tag_status is missing with the unset site, rack and server in that order, else unvalidated (valid and conflicting are reserved); tag_source is node_config (operator_edit, operator_inventory, enrollment and fleet_advice are reserved); rack_pool (SEAM-11 §3.16, additive; an older agent's body lacks it) is the node's rack pool from its site and rack tags taken byte for byte: excluded with a null key when either is unset or empty, else development_only keyed by (site, rack), never a production pool (production is reserved); ha_claim is always null (no HA claim); no ETag",
+        "required": ["node_id", "authority_scope", "instance_label", "deployment_profile", "tags", "tag_status", "tag_source", "rack_pool"],
         "properties": {
           "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
           "authority_scope": { "type": "string", "enum": ["node"] },
@@ -894,7 +932,30 @@
               }
             }
           },
-          "tag_source": { "type": "string", "enum": ["node_config"] }
+          "tag_source": { "type": "string", "enum": ["node_config"] },
+          "rack_pool": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "state", "ha_claim"],
+            "properties": {
+              "key": {
+                "oneOf": [
+                  { "type": "null" },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["site", "rack"],
+                    "properties": {
+                      "site": { "type": "string", "minLength": 1 },
+                      "rack": { "type": "string", "minLength": 1 }
+                    }
+                  }
+                ]
+              },
+              "state": { "type": "string", "enum": ["excluded", "development_only"] },
+              "ha_claim": { "type": "null" }
+            }
+          }
         }
       },
       "NodeResourcePolicy": {
@@ -1154,6 +1215,36 @@
               "wall_clock_advisory": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" }
             }
           }
+        }
+      },
+      "NodeAccelerators": {
+        "type": "object",
+        "description": "GET /v1/system/nodes/{node_id}/accelerators (SEAM-17 §3.12 node routes, self only; §3.20 node /accelerators; S4.13 slice 1, owner rulings R32 and R32a; view v1): nv-stx-mgmt-api `accelerators::NodeAccelerators`. state observed: report is the SEAM-10 §3.12 capability report (schemas/ffi/capability-report.v1.schema.json) storage holds from CP-015's activation, checked by the agent, and engines one row per engine it names. state absent: engines and counters are the word absent and report is null; an engine or counter is never shown as 0 when not observed. counters are absent in this slice. Display only. A response view: clients ignore members they do not know",
+        "required": ["schema", "node_id", "state", "engines", "counters", "report"],
+        "properties": {
+          "schema": { "type": "string", "enum": ["nv-stx.mgmt.node-accelerators/1"] },
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["observed", "absent"] },
+          "engines": {
+            "oneOf": [
+              { "type": "string", "enum": ["absent"] },
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["device", "kind", "observed", "effective"],
+                  "properties": {
+                    "device": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "observed": { "type": "string" },
+                    "effective": { "type": "string" }
+                  }
+                }
+              }
+            ]
+          },
+          "counters": { "type": "string", "enum": ["absent"] },
+          "report": { "type": ["object", "null"] }
         }
       },
       "NodeInventory": {
@@ -1846,6 +1937,33 @@
           "package_id": { "type": "string", "description": "The manifest's `name`" },
           "release_id": { "type": "string" },
           "version": { "type": "string" }
+        }
+      },
+      "StagedPackageView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "GET /v1/system/plugin-packages/staged/{artifact_digest} (EX-D0-04, code first): nv-stx-mgmt-api `package::StagedPackageView`. Every value comes from the kept manifest (its bytes re-checked against the artifact digest) and the staged tree. config is never null",
+        "required": ["artifact_digest", "artifact_kind", "release", "config"],
+        "properties": {
+          "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "artifact_kind": {
+            "type": "string",
+            "enum": ["core", "data-service", "kms-service", "management-service", "provider", "plugin", "native-dependency", "third-party-runtime", "profile"],
+            "description": "SEAM-02 §3.7c `ArtifactKind`"
+          },
+          "release": { "$ref": "#/components/schemas/ReleaseIdentity" },
+          "config": { "$ref": "#/components/schemas/StagedConfig" }
+        }
+      },
+      "StagedConfig": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The manifest's config (SEAM-19 §3.14) and the descriptor file it names: nv-stx-mgmt-api `package::StagedConfig`. schema_sha256 is bare lowercase hex: for a plugin or provider the packed ReleaseDescriptor's schema_digest, the SHA-256 of JCS(scopes) (SEAM-16 V9); for any other kind the SHA-256 of the file's bytes (ruling D2). descriptor is the file parsed as JSON, served only after its bytes matched their files[] entry and schema_sha256; a configless plugin or provider's is its packed configless descriptor (configless true)",
+        "required": ["descriptor_path", "schema_sha256", "descriptor"],
+        "properties": {
+          "descriptor_path": { "type": "string", "description": "Relative to the package root" },
+          "schema_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "descriptor": { "description": "The descriptor file's JSON value" }
         }
       },
       "TrustPolicyDocument": {
@@ -2577,6 +2695,54 @@
               }
             }
           }
+        }
+      },
+      "BackupPolicyView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One backup policy's public fields (S4.18 B5, API-B21; SEAM-24 §3.5 BackupPolicy, §3.9 DestinationProfile): its ID, the Destination row it names (dest_id, 32 lowercase hex digits), its one repository and the destination's public profile. Never a credential, SecretRef, account, endpoint secret, egress grant or key",
+        "required": ["policy_id", "dest_id", "repository_id", "destination"],
+        "properties": {
+          "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" },
+          "dest_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+          "repository_id": { "type": "string", "pattern": "^br_[0-9a-hjkmnp-tv-z]{26}$" },
+          "destination": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "bucket", "prefix"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["development_loopback"] },
+              "bucket": { "type": "string", "minLength": 3, "maxLength": 63 },
+              "prefix": { "type": "string", "maxLength": 512, "pattern": "^([A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*)?$" }
+            }
+          }
+        }
+      },
+      "RacksSessionCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/observability/racks/sessions (S4.21; SEAM-18 §3.22): client_kind native only in this slice (browser is 501 until an origin allowlist exists); publisher_id, when given, must be the publisher's (32 lowercase hex, the snapshot's assignment); shards must be absent or empty until an assignment authority exists",
+        "required": ["client_kind"],
+        "properties": {
+          "client_kind": { "type": "string", "enum": ["native", "browser"] },
+          "publisher_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+          "shards": { "type": "array", "maxItems": 16, "items": { "type": "string" } }
+        }
+      },
+      "RacksSessionTicket": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A racks-session.v1 fast-session ticket (S4.21; SEAM-18 §3.22): ticket is rst1.<hex payload>.<hex Ed25519 signature> (S5: never logged, never in a URL); expires and not_before are decimal nanoseconds on the publisher's monotonic clock (lifetime 300 s); url is the WebTransport endpoint; endpoint_digest the SHA-256 of its current certificate, which a native client pins; publisher_id the publisher's; fast_source live or none (no live producer: no datagrams, the 1 Hz view continues)",
+        "required": ["ticket", "expires", "not_before", "lifetime_s", "url", "endpoint_digest", "publisher_id", "fast_source"],
+        "properties": {
+          "ticket": { "type": "string" },
+          "expires": { "type": "string", "pattern": "^[0-9]{1,20}$" },
+          "not_before": { "type": "string", "pattern": "^[0-9]{1,20}$" },
+          "lifetime_s": { "type": "integer" },
+          "url": { "type": "string" },
+          "endpoint_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "publisher_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+          "fast_source": { "type": "string", "enum": ["live", "none"] }
         }
       }
     },
