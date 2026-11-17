@@ -736,10 +736,12 @@ struct Window {
 /// then every member, data and parity, on a pool the kernel's READ `scopes` of the context `ctx` (lent for its
 /// namespace only) reach is read whole and checked against its descriptor, and an unreadable one is rebuilt or
 /// re-encoded from the stripe and offered to `queue`, as a GET's rebuild offers it (R1a, R1b). Returns the member
-/// indexes found unreadable; `None` when the stripe does not check out (warned).
+/// indexes found unreadable; `None` when the stripe does not check out (warned). S4.12b R1i: a stripe with fewer than
+/// `k` usable members returns its unreadable members too (counted; nothing offered), and a sealed stripe that lost all
+/// its parity has it offered from a frame derived from its verified data headers ([`sealed_parity_header_from_data`]).
 ///
 /// # Errors
-/// `IO_INTEGRITY_FAILURE` for a stripe of another namespace or with fewer than `k` usable members; metadata failures.
+/// `IO_INTEGRITY_FAILURE` for a stripe of another namespace; metadata failures.
 #[cfg(feature = "ec-provisional")]
 #[allow(clippy::too_many_arguments)]
 pub async fn scrub_stripe<A: MetadataAuthority, S: EncodedStore>(
@@ -780,6 +782,32 @@ pub async fn scrub_stripe<A: MetadataAuthority, S: EncodedStore>(
         .await
         .map(Some)
         .map_err(GetError::into_error)
+}
+
+/// S4.12b R1i: the non-physical header fields of a sealed stripe's parity record, as derived from its data members'
+/// headers ([`sealed_parity_header_from_data`]).
+#[cfg(feature = "ec-provisional")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedParityHeader {
+    pub kind: nv_stx_format::record::RecordKind,
+    pub representation: nv_stx_encoded_store::store::Representation,
+    pub staging_lease: nv_stx_types::id::StagingLeaseId,
+    /// PROFILE_CONTEXT, EC_FRAGMENT (this member's index), EC_ESCROW, in that order.
+    pub tlvs: Vec<nv_stx_format::record::Tlv>,
+}
+
+/// S4.12b R1i (XO MAJOR, 17 November 2026): the header fields parity member `index` of the sealed stripe the decoded
+/// descriptor `descriptor` describes is framed with when its scrub finds NO parity record verified, derived from the
+/// stripe's `k` data headers `data` (member order, as the store returned them; each must name the descriptor's member
+/// at its position, of its tenant, namespace and security domain): the derivation the scrub itself runs, for an oracle
+/// test against the headers a PUT wrote. `None` when anything does not check out (fail closed).
+#[cfg(feature = "ec-provisional")]
+pub fn sealed_parity_header_from_data(
+    data: &[RecordHeaderV1],
+    descriptor: &nv_stx_format::stripe::StripeDescriptorV1,
+    index: u8,
+) -> Option<DerivedParityHeader> {
+    ec::parity_header_from_data(data, descriptor, index)
 }
 
 /// S4.12b R1c: the host's repair queue and the object a GET's records belong to (shared by the GET's windows).
