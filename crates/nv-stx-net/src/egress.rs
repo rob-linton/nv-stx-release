@@ -14,9 +14,15 @@
 //!   only: no configuration of any service can reach it.
 //! - Budgets ([`EgressBudget`]) are the caller's to enforce (a connection semaphore and a read throttle); this module
 //!   opens one connection per call.
+//! - [`connect_until`] bounds resolution by its deadline too ([`Resolve::resolve_within`]): [`SystemResolver`] runs
+//!   the blocking lookup on its own thread and stops waiting at the deadline, with at most [`LOOKUP_CAP`] lookups
+//!   outstanding; past the deadline or the cap the dial fails as a connect timeout does.
 
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use nv_stx_types::CredentialRef;
 use nv_stx_types::generation::ConfigGeneration;
@@ -376,6 +382,24 @@ pub trait Resolve: Send + Sync {
     /// # Errors
     /// The resolver's failure.
     fn resolve(&self, name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>>;
+
+    /// [`Resolve::resolve`] answered by `deadline` ([`connect_until`]; S4.23: a webhook call must not outlive its
+    /// invocation). The default refuses a passed deadline and then calls `resolve`, so it bounds nothing that stalls:
+    /// a resolver that can stall overrides it, as [`SystemResolver`] does.
+    ///
+    /// # Errors
+    /// `TimedOut` when `deadline` came first; `WouldBlock` when no lookup may start now; else the resolver's failure.
+    fn resolve_within(
+        &self,
+        name: &str,
+        port: u16,
+        deadline: Instant,
+    ) -> std::io::Result<Vec<SocketAddr>> {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.resolve(name, port)
+    }
 }
 
 /// The production resolver: std `ToSocketAddrs` (the system resolver).
@@ -385,6 +409,81 @@ pub struct SystemResolver;
 impl Resolve for SystemResolver {
     fn resolve(&self, name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
         Ok((name, port).to_socket_addrs()?.collect())
+    }
+
+    /// The blocking lookup runs on a detached thread under one of [`LOOKUP_CAP`] process-wide slots; the caller
+    /// waits until `deadline` and no longer. A lookup still stalled then (glibc waits about 5 s per attempt per
+    /// nameserver) keeps its thread and slot until the system resolver gives up, and its answer is dropped.
+    fn resolve_within(
+        &self,
+        name: &str,
+        port: u16,
+        deadline: Instant,
+    ) -> std::io::Result<Vec<SocketAddr>> {
+        let name = name.to_owned();
+        lookup_within(&LOOKUP_SLOTS, LOOKUP_CAP, deadline, move || {
+            Ok((name.as_str(), port).to_socket_addrs()?.collect())
+        })
+    }
+}
+
+/// At most this many [`SystemResolver::resolve_within`] lookups are outstanding in a process, those abandoned at
+/// their deadline included; past it a lookup is refused at once (`WouldBlock`) rather than given another thread.
+pub const LOOKUP_CAP: usize = 16;
+
+/// The outstanding [`SystemResolver`] lookups (at most [`LOOKUP_CAP`]).
+static LOOKUP_SLOTS: AtomicUsize = AtomicUsize::new(0);
+
+/// One taken lookup slot, given back when its lookup thread ends (or when the thread never started).
+struct LookupSlot(&'static AtomicUsize);
+
+impl Drop for LookupSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Runs `lookup` on a detached thread under one of `cap` slots counted in `slots`, and waits for its answer until
+/// `deadline`. `TimedOut` when the deadline came first (the thread is abandoned and gives its slot back when
+/// `lookup` returns); `WouldBlock` when every slot is taken or no thread could start.
+fn lookup_within<F>(
+    slots: &'static AtomicUsize,
+    cap: usize,
+    deadline: Instant,
+    lookup: F,
+) -> io::Result<Vec<SocketAddr>>
+where
+    F: FnOnce() -> io::Result<Vec<SocketAddr>> + Send + 'static,
+{
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    // the cap holds the leak of abandoned lookups: past it nothing is spawned
+    if slots
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            if n < cap { n.checked_add(1) } else { None }
+        })
+        .is_err()
+    {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    let slot = LookupSlot(slots);
+    let (tx, rx) = mpsc::sync_channel(1);
+    // a failed spawn drops the closure, and the slot with it
+    std::thread::Builder::new()
+        .name("nvstx-resolve".to_owned())
+        .spawn(move || {
+            let _slot = slot;
+            // the caller may have stopped waiting (its deadline): the answer is then dropped
+            let _ = tx.send(lookup());
+        })
+        .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(answer) => answer,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(io::ErrorKind::TimedOut.into()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
+            "the lookup thread ended without an answer",
+        )),
     }
 }
 
@@ -495,11 +594,14 @@ fn ip_is_loopback(ip: IpAddr) -> bool {
 }
 
 /// The addresses `target` stands for under `grant`, and whether the grant names them literally; a target that is not
-/// the grant's destination is refused here, before any resolution.
+/// the grant's destination is refused here, before any resolution. With a `deadline` the name is resolved by it
+/// ([`Resolve::resolve_within`]), and a lookup the deadline or the lookup cap cut short is
+/// [`NetError::EgressUnreachable`], as a connect timeout is.
 fn candidates(
     grant: &EgressGrant,
     target: &Target,
     resolver: &dyn Resolve,
+    deadline: Option<Instant>,
 ) -> Result<(Vec<SocketAddr>, bool), NetError> {
     let deny = |reason| NetError::EgressDenied { reason };
     match (&grant.destination, target) {
@@ -511,9 +613,19 @@ fn candidates(
             if name.parse::<IpAddr>().is_ok() {
                 return Err(deny(EgressDenial::Mismatch));
             }
-            let addrs = resolver
-                .resolve(name, *port)
-                .map_err(|_| deny(EgressDenial::Unresolved))?;
+            let addrs = match deadline {
+                None => resolver
+                    .resolve(name, *port)
+                    .map_err(|_| deny(EgressDenial::Unresolved))?,
+                Some(d) => resolver
+                    .resolve_within(name, *port, d)
+                    .map_err(|e| match e.kind() {
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                            NetError::EgressUnreachable
+                        }
+                        _ => deny(EgressDenial::Unresolved),
+                    })?,
+            };
             // a resolver answer for another port is not the destination
             Ok((
                 addrs.into_iter().filter(|a| a.port() == *port).collect(),
@@ -544,12 +656,42 @@ pub fn connect(
     resolver: &dyn Resolve,
     now_unix_ms: u64,
 ) -> Result<(TcpStream, EgressPermit), NetError> {
+    dial(grant, target, policy, resolver, now_unix_ms, None)
+}
+
+/// [`connect`] that dials nothing at or past `deadline` (S4.23: a broker egress inside a worker's invocation): a name
+/// is resolved by `deadline` ([`Resolve::resolve_within`]), and each authorized address is tried for at most
+/// [`CONNECT_TIMEOUT`] and never past `deadline`.
+///
+/// # Errors
+/// As [`connect`]; [`NetError::EgressUnreachable`] also when `deadline` came before an answer or a connection, or
+/// when the resolver refused to start a lookup (its cap).
+pub fn connect_until(
+    grant: &EgressGrant,
+    target: &Target,
+    policy: &dyn EgressPolicy,
+    resolver: &dyn Resolve,
+    now_unix_ms: u64,
+    deadline: Instant,
+) -> Result<(TcpStream, EgressPermit), NetError> {
+    dial(grant, target, policy, resolver, now_unix_ms, Some(deadline))
+}
+
+fn dial(
+    grant: &EgressGrant,
+    target: &Target,
+    policy: &dyn EgressPolicy,
+    resolver: &dyn Resolve,
+    now_unix_ms: u64,
+    deadline: Option<Instant>,
+) -> Result<(TcpStream, EgressPermit), NetError> {
     if grant.expires_at.is_some_and(|t| now_unix_ms >= t) {
         return Err(NetError::EgressDenied {
             reason: EgressDenial::Expired,
         });
     }
-    let (addrs, literal) = candidates(grant, target, resolver)?;
+    // every address the lookup gave is judged below and that same address is dialled: none is resolved again
+    let (addrs, literal) = candidates(grant, target, resolver, deadline)?;
     let mut denial = EgressDenial::Unresolved;
     let mut tried = false;
     for addr in addrs {
@@ -571,7 +713,14 @@ pub fn connect(
             Err(e) => return Err(e),
         };
         tried = true;
-        if let Ok(s) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+        let wait = match deadline {
+            None => CONNECT_TIMEOUT,
+            Some(d) => match d.saturating_duration_since(Instant::now()) {
+                r if r.is_zero() => return Err(NetError::EgressUnreachable),
+                r => r.min(CONNECT_TIMEOUT),
+            },
+        };
+        if let Ok(s) = TcpStream::connect_timeout(&addr, wait) {
             return Ok((s, permit));
         }
     }
@@ -774,7 +923,13 @@ mod tests {
         // the literal grants' own matching: Addr exactly, Cidr by network and port range
         let r = stub(&[]);
         let addr: SocketAddr = "10.0.0.1:1".parse().unwrap();
-        let (c, _) = candidates(&grant(Destination::Addr(addr)), &Target::Addr(addr), &r).unwrap();
+        let (c, _) = candidates(
+            &grant(Destination::Addr(addr)),
+            &Target::Addr(addr),
+            &r,
+            None,
+        )
+        .unwrap();
         assert_eq!(c, vec![addr]);
         let cidr = Destination::Cidr {
             net: IpNet {
@@ -783,9 +938,9 @@ mod tests {
             },
             ports: (1, 10),
         };
-        assert!(candidates(&grant(cidr.clone()), &Target::Addr(addr), &r).is_ok());
+        assert!(candidates(&grant(cidr.clone()), &Target::Addr(addr), &r, None).is_ok());
         let out: SocketAddr = "11.0.0.1:1".parse().unwrap();
-        assert!(candidates(&grant(cidr), &Target::Addr(out), &r).is_err());
+        assert!(candidates(&grant(cidr), &Target::Addr(out), &r, None).is_err());
     }
 
     /// ALLOW (test grant only): a loopback listener is dialled when the grant came from `loopback_for_test`, and the
@@ -806,6 +961,168 @@ mod tests {
         );
         assert!(accepted(&l));
         assert_eq!(g.redirect(), Err(NetError::EgressRedirectDenied));
+    }
+
+    /// S4.23 (DENY): `connect_until` dials nothing once its deadline has passed, though the address is authorized;
+    /// (ALLOW) with time left it connects as `connect` does.
+    #[test]
+    fn connect_until_dials_nothing_past_its_deadline() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (d, t) = host(port);
+        let r = stub(&["127.0.0.1"]);
+        let g = grant(d).loopback_for_test();
+        let past = Instant::now();
+        assert_eq!(
+            connect_until(&g, &t, &ProductionPolicy, &r, 2, past).map(|_| ()),
+            Err(NetError::EgressUnreachable)
+        );
+        assert!(!accepted(&l));
+        let soon = Instant::now() + Duration::from_secs(5);
+        assert!(connect_until(&g, &t, &ProductionPolicy, &r, 2, soon).is_ok());
+        assert!(accepted(&l));
+    }
+
+    /// How long a stalled lookup in these tests holds its thread: far past every deadline they set.
+    const STALL: Duration = Duration::from_secs(10);
+    /// What a bounded call may take past its deadline here (thread start on a loaded host); far under [`STALL`].
+    const SLACK: Duration = Duration::from_secs(2);
+
+    /// A resolver whose every lookup stalls for [`STALL`], run on the real thread path ([`lookup_within`]) under its
+    /// own slots, so the process-wide [`LOOKUP_SLOTS`] stay the cap test's alone.
+    struct Stalling;
+
+    static STALLING_SLOTS: AtomicUsize = AtomicUsize::new(0);
+
+    impl Resolve for Stalling {
+        fn resolve(&self, _name: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+            std::thread::sleep(STALL);
+            Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+        }
+
+        fn resolve_within(
+            &self,
+            _name: &str,
+            port: u16,
+            deadline: Instant,
+        ) -> io::Result<Vec<SocketAddr>> {
+            lookup_within(&STALLING_SLOTS, LOOKUP_CAP, deadline, move || {
+                std::thread::sleep(STALL);
+                Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+            })
+        }
+    }
+
+    /// S4.23 XO MAJOR (DENY): a lookup that stalls far past its deadline ends as `TimedOut` by that deadline, not
+    /// when the lookup gives up; (ALLOW) a lookup that answers in time is returned as it answered.
+    #[test]
+    fn a_stalled_lookup_times_out_at_its_deadline() {
+        static SLOTS: AtomicUsize = AtomicUsize::new(0);
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(200);
+        let got = lookup_within(&SLOTS, LOOKUP_CAP, deadline, || {
+            std::thread::sleep(STALL);
+            Ok(Vec::new())
+        });
+        let took = start.elapsed();
+        assert!(
+            took < Duration::from_millis(200) + SLACK,
+            "the stalled lookup held the caller {took:?}"
+        );
+        assert!(took >= Duration::from_millis(200), "{took:?}");
+        assert_eq!(got.map_err(|e| e.kind()), Err(io::ErrorKind::TimedOut));
+        let a: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let soon = Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            lookup_within(&SLOTS, LOOKUP_CAP, soon, move || Ok(vec![a])).unwrap(),
+            vec![a]
+        );
+    }
+
+    /// S4.23 XO MAJOR (DENY): `connect_until` under a resolver that stalls returns the connect-timeout error
+    /// (`EgressUnreachable`) by its deadline, 200 ms out, though the stalled answer would be authorized.
+    #[test]
+    fn connect_until_under_a_stalled_resolver_ends_by_its_deadline() {
+        let (d, t) = host(443);
+        let g = grant(d).loopback_for_test();
+        let start = Instant::now();
+        let got = connect_until(
+            &g,
+            &t,
+            &ProductionPolicy,
+            &Stalling,
+            2,
+            start + Duration::from_millis(200),
+        );
+        let took = start.elapsed();
+        assert!(
+            took < Duration::from_millis(200) + SLACK,
+            "the stalled resolver held the dial {took:?}"
+        );
+        assert_eq!(got.map(|_| ()), Err(NetError::EgressUnreachable));
+    }
+
+    /// S4.23 XO MAJOR (DENY): with [`LOOKUP_CAP`] lookups abandoned at their deadlines and still stalled, the next
+    /// [`SystemResolver`] lookup, and a dial through it, are refused at once with no thread spawned; (ALLOW) once the
+    /// stalled lookups end, their slots are free and the system resolver answers again. The only test that uses the
+    /// process-wide slots.
+    #[test]
+    fn past_the_lookup_cap_a_system_lookup_is_refused_at_once() {
+        let mut release = Vec::new();
+        let holders: Vec<_> = (0..LOOKUP_CAP)
+            .map(|_| {
+                let (tx, rx) = mpsc::channel::<()>();
+                release.push(tx);
+                std::thread::spawn(move || {
+                    let deadline = Instant::now() + Duration::from_millis(50);
+                    lookup_within(&LOOKUP_SLOTS, LOOKUP_CAP, deadline, move || {
+                        let _ = rx.recv_timeout(STALL);
+                        Ok(Vec::new())
+                    })
+                    .map_err(|e| e.kind())
+                })
+            })
+            .collect();
+        for h in holders {
+            assert_eq!(h.join().unwrap(), Err(io::ErrorKind::TimedOut));
+        }
+        assert_eq!(LOOKUP_SLOTS.load(Ordering::SeqCst), LOOKUP_CAP);
+        let start = Instant::now();
+        let got = SystemResolver.resolve_within("localhost", 80, start + STALL);
+        assert_eq!(got.map_err(|e| e.kind()), Err(io::ErrorKind::WouldBlock));
+        let name = |n: &str| Destination::Host {
+            name: n.to_owned(),
+            port: 80,
+        };
+        let g = grant(name("localhost")).loopback_for_test();
+        let t = Target::Host {
+            name: "localhost".to_owned(),
+            port: 80,
+        };
+        let dialled = connect_until(&g, &t, &ProductionPolicy, &SystemResolver, 2, start + STALL);
+        assert_eq!(dialled.map(|_| ()), Err(NetError::EgressUnreachable));
+        assert!(
+            start.elapsed() < SLACK,
+            "refused at once: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(LOOKUP_SLOTS.load(Ordering::SeqCst), LOOKUP_CAP);
+        drop(release);
+        let freed = Instant::now() + Duration::from_secs(5);
+        while LOOKUP_SLOTS.load(Ordering::SeqCst) != 0 {
+            assert!(
+                Instant::now() < freed,
+                "the released lookups gave their slots back"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let answer = SystemResolver
+            .resolve_within("localhost", 80, Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            !answer.is_empty() && answer.iter().all(|a| a.port() == 80),
+            "{answer:?}"
+        );
     }
 
     /// CT-NET-19 unit (S4.22 S2b-2): the E-10 grant's identity is (generation, sink name), and its literal-IP server
