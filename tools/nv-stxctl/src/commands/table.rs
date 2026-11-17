@@ -263,7 +263,7 @@ pub(crate) const COMMANDS: &[Command] = &[
             KEY.cond(),
         ],
         "One call of any network route of the compiled registry, by operation; method, path, body, If-Match and key \
-         rules are the row's.",
+         rules are the row's, and so is the authority (a cluster row with --authority cluster).",
     )
     .ex(&[
         &["api", "call", "system.upgrades.list"],
@@ -868,6 +868,14 @@ pub(crate) const COMMANDS: &[Command] = &[
             "--password-prompt",
         ],
     ]),
+    // S4.21: the cluster session's logout (SEAM-17 L1113: node and cluster authority)
+    cluster(
+        "logout.cluster",
+        &["logout"],
+        &[R("auth.sessions.delete_current")],
+        &[CLUSTER],
+        "Ends the cluster session on agent.mgmt.cluster; the token file is removed whatever the answer.",
+    ),
     // S4.21: the namespace's reliable rack view, cluster authority only (SEAM-18 L1705)
     cluster(
         "racks.snapshot",

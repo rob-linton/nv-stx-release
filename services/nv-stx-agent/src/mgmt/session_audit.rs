@@ -15,6 +15,11 @@
 //!   ([`super::claim_audit::RefusalFold`]) and written after the answer: actor `anonymous` (nothing was verified),
 //!   target the node, `action` 8, outcome denied with the code, details `MgtLoginRefused` (the throttle's source key
 //!   and the previous window's folded count). Never the login name, the secret or whether the account exists.
+//! - (S4.21, SEAM-18 owner ruling R36) A cluster session (`agent.mgmt.cluster`) is recorded the same way, on the serving
+//!   agent's J1 node stream: `mgt.session.created` `action` 8 after storage's issue commits and before the 201,
+//!   `mgt.session.revoked` `action` 9 after storage's revoke commits and before the 204. The target is
+//!   `cluster_session` (its 16 ID bytes), which is how the record says the session's authority is the cluster until
+//!   SEAM-14's details members exist. Never the token, its hash or the login name. No T1 or System-scope outbox row.
 //! - The event ID is drawn from the OS CSPRNG (`[mint.kinds]` grants the agent 0x00A3); a failed draw writes nothing.
 
 use aws_lc_rs::rand::SystemRandom;
@@ -50,6 +55,20 @@ pub(crate) enum SessionEvent {
     ClaimCreated,
     /// Its holder logged out.
     Revoked,
+    /// (S4.21) A cluster login: storage issued the cluster session.
+    ClusterCreated,
+    /// (S4.21) A cluster logout: storage revoked the cluster session (Logout).
+    ClusterRevoked,
+}
+
+impl SessionEvent {
+    /// The target's `resource_kind`: `cluster_session` for a cluster session, `node_session` otherwise.
+    const fn resource_kind(self) -> &'static str {
+        match self {
+            Self::ClusterCreated | Self::ClusterRevoked => "cluster_session",
+            Self::Created | Self::ClaimCreated | Self::Revoked => "node_session",
+        }
+    }
 }
 
 /// The event `e` of session `session_id`, held by `principal`, on `node` at `occurred_unix_ns`, unencoded.
@@ -70,6 +89,8 @@ pub(crate) fn event(
         SessionEvent::Created => (MGT_SESSION_CREATED, ACTION_SESSION_CREATE),
         SessionEvent::ClaimCreated => (MGT_SESSION_CREATED, ACTION_LOCAL_NODE_CLAIM),
         SessionEvent::Revoked => (MGT_SESSION_REVOKED, ACTION_SESSION_DELETE_CURRENT),
+        SessionEvent::ClusterCreated => (MGT_SESSION_CREATED, ACTION_SESSION_CREATE),
+        SessionEvent::ClusterRevoked => (MGT_SESSION_REVOKED, ACTION_SESSION_DELETE_CURRENT),
     };
     AuditEvent {
         schema_version: SCHEMA_VERSION,
@@ -104,7 +125,7 @@ pub(crate) fn event(
         }),
         target: Some(proto::AuditTarget {
             scope: Some(scope),
-            resource_kind: "node_session".into(),
+            resource_kind: e.resource_kind().into(),
             resource_id: session_id.to_vec(),
         }),
         action,
@@ -489,5 +510,67 @@ mod tests {
             m.authority = Some("console".into());
         }
         assert!(encode(&bad).is_err(), "an unknown authority is refused");
+    }
+
+    /// S4.21 (R36): a cluster session's events are the node kinds and actions with the target `cluster_session`, the
+    /// actor the principal with the session, and they decode back whole. PRESERVE: the node events keep their
+    /// `node_session` target (their golden bytes above). DENY: no field carries anything but the IDs given (no token,
+    /// hash or login has a place in the event).
+    #[test]
+    fn s421_cluster_session_events_name_the_cluster_session() {
+        use nv_stx_telemetry::audit::decode;
+        for (e, kind, action) in [
+            (
+                SessionEvent::ClusterCreated,
+                MGT_SESSION_CREATED,
+                ACTION_SESSION_CREATE,
+            ),
+            (
+                SessionEvent::ClusterRevoked,
+                MGT_SESSION_REVOKED,
+                ACTION_SESSION_DELETE_CURRENT,
+            ),
+        ] {
+            let ev = event(
+                id(*b"ev", 9),
+                id(*b"nd", 1),
+                1_793_000_000_000_000_000,
+                id(*b"pr", 7),
+                id(*b"se", 8),
+                e,
+            );
+            assert_eq!((ev.kind_code, ev.action), (kind, action), "{e:?}");
+            let target = ev.target.as_ref().expect("a target");
+            assert_eq!(target.resource_kind, "cluster_session");
+            assert_eq!(target.resource_id, id(*b"se", 8).to_vec());
+            let Some(proto::Actor {
+                actor: Some(ActorForm::Principal(p)),
+            }) = &ev.actor
+            else {
+                panic!("not a principal actor");
+            };
+            assert_eq!(
+                (p.principal_id.clone(), p.session_id.clone()),
+                (id(*b"pr", 7).to_vec(), id(*b"se", 8).to_vec())
+            );
+            assert_eq!(
+                ev.stream.as_ref().map(|s| s.stream_kind),
+                Some(proto::StreamKind::J1 as i32)
+            );
+            assert!(ev.details.is_none());
+            let bytes = encode(&ev).expect("the codec admits it");
+            assert!(decode(&bytes).is_ok());
+        }
+        for e in [SessionEvent::Created, SessionEvent::Revoked] {
+            let ev = event(
+                id(*b"ev", 9),
+                id(*b"nd", 1),
+                1_793_000_000_000_000_000,
+                id(*b"pr", 7),
+                id(*b"se", 8),
+                e,
+            );
+            assert_eq!(ev.target.expect("a target").resource_kind, "node_session");
+        }
     }
 }

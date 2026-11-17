@@ -8,7 +8,8 @@
 //! - `api get <path>` (S6-R5): a `GET` of one `/v1/` path, for example `/v1/openapi.json`, checked by `api_path`;
 //! - `api call <operation> [<param>...] [--file <body.json>] [--if-match <generation>] [--idempotency-key <key>]` (S2.14,
 //!   WP-D1-14 generated verbs, [`call`]): one call of any network route of the compiled registry, named by the
-//!   OPERATION `api matrix` prints; method, path, body, `If-Match` and key rules are the registry row's;
+//!   OPERATION `api matrix` prints; method, path, body, `If-Match` and key rules are the registry row's, and so is the
+//!   authority: a cluster-authority row is called at `--authority cluster` (S4.21), a node row at node authority;
 //! - `api matrix` (S0.7 WP-M0-07 task 7): the node's action/role matrix, read from `GET /v1/openapi.json`: one row per
 //!   operation with OPERATION, METHOD, PATH, ACTION (`x-nv-stx-action`) and ROLES (`x-nv-stx-roles`, `-` for none);
 //! - `node footprint` (EX-D0-11): the node's core footprint report, `GET /v1/system/footprint`;
@@ -243,7 +244,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      readiness show\n          \
      api get <path>\n          \
      api matrix\n          \
-     api call <operation> [<param>...] [--file <body.json>] [--if-match <generation>] [--idempotency-key <key>]\n          \
+     api call <operation> [<param>...] [--file <body.json>] [--if-match <generation>] [--idempotency-key <key>]   (at the row's authority: a cluster row with --authority cluster)\n          \
      node footprint\n          \
      node show [<node_id>]\n          \
      node roles [<node_id>]\n          \
@@ -315,7 +316,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console grants show <eg_id>   (--authority console)\n          \
      login --username <name> --password-file <path> | --password-ssm <parameter> | --password-prompt   (one source: a 0600 file you own, the profile's ssm_helper on the operator host, or a terminal prompt with echo off only when asked for; no --password; node, console or cluster authority)\n          \
      login --subject <subject> --key-file <path>   (ref-keypair: a 0600 file you own holding a PEM PKCS#8 Ed25519 key; node authority)\n          \
-     logout   (node or console authority)\n          \
+     logout   (node, console or cluster authority)\n          \
      profile list\n          \
      profile show [<name>]\n          \
      schema   (every command, its arguments, transport and operations as one JSON document; no endpoint)";

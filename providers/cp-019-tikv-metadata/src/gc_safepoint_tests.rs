@@ -525,3 +525,163 @@ fn kms2e_an_undetermined_self_marked_commit_does_not_hold_a_later_drain() {
     let e = drain_after_undetermined(&held).unwrap_err();
     assert_eq!(e.code(), md::MD_DEADLINE);
 }
+
+// ---- md.txn_conflict (SEAM-20 §3.10, §3.12): a namespace lease registration retries its own conflict ----
+
+/// An in-memory lease store standing in for one registration's transactions ([`retry_registration`] hands each
+/// attempt its lease ID). The first `failing` attempts fail with `code` and write nothing, as a prewrite conflict
+/// commits nothing; a later attempt writes its Active lease row, as [`BrokerLease::register_namespace`]'s commit does.
+struct MemLeases {
+    failing: usize,
+    code: nv_stx_errors::ErrorCode,
+    tried: Mutex<Vec<[u8; 16]>>,
+    rows: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+}
+
+impl MemLeases {
+    fn new(failing: usize, code: nv_stx_errors::ErrorCode) -> Self {
+        Self {
+            failing,
+            code,
+            tried: Mutex::new(Vec::new()),
+            rows: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn attempt(&self, lease_id: [u8; 16]) -> Result<NamespaceLease, MdError> {
+        let mut tried = self.tried.lock().unwrap();
+        tried.push(lease_id);
+        if tried.len() <= self.failing {
+            let mut e = NvStxError::builder(self.code);
+            if self.code == md::MD_AMBIGUOUS_COMMIT {
+                // its effect is unknown: it carries the commit to reconcile (INV-ERR-13)
+                e = e.reconcile(nv_stx_errors::ReconcileRef::Commit { commit_id: 0x5C });
+            }
+            return Err(e.build());
+        }
+        let t = (5_000u64 << 18) | u64::try_from(tried.len()).unwrap();
+        let holder = InstanceRef {
+            instance_id: vec![7; 16],
+            generation: 1,
+        };
+        let row = namespace_lease(
+            lease_id,
+            &[1; 16],
+            &[2; 16],
+            LeaseKind::SnapshotInventory,
+            t,
+            0,
+            60_000,
+            holder,
+        )?;
+        let key = dg::lease_key(&lease_id)?;
+        let value = dg::encode_record(&key, &row, 1)?;
+        self.rows.lock().unwrap().insert(key, value);
+        Ok(NamespaceLease {
+            lease_id,
+            protected_ts: t,
+        })
+    }
+
+    fn tried(&self) -> Vec<[u8; 16]> {
+        self.tried.lock().unwrap().clone()
+    }
+
+    fn rows(&self) -> usize {
+        self.rows.lock().unwrap().len()
+    }
+}
+
+/// ALLOW: registrations whose first 1, 2 or 3 attempts conflict (MD_CONFLICT) all get a lease, each retry under a
+/// fresh lease ID, and exactly one lease row is written per success: the successful attempt's, Active, protecting
+/// the timestamp the caller is answered with. PRESERVE: no conflict is one attempt.
+#[test]
+fn md_txn_conflict_allow_registrations_conflicting_on_their_first_attempts_get_a_lease() {
+    let rt = rt();
+    for failing in 0..=3 {
+        let mem = MemLeases::new(failing, md::MD_CONFLICT);
+        let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+        let lease = rt
+            .block_on(retry_registration(deadline, |id| {
+                std::future::ready(mem.attempt(id))
+            }))
+            .unwrap_or_else(|e| panic!("{failing} conflicts: {:?}", e.code()));
+        let tried = mem.tried();
+        assert_eq!(tried.len(), failing + 1, "one retry per conflict");
+        assert_eq!(tried.last(), Some(&lease.lease_id));
+        let fresh: std::collections::BTreeSet<_> = tried.iter().collect();
+        assert_eq!(fresh.len(), tried.len(), "every retry has a fresh lease ID");
+        assert_eq!(mem.rows(), 1, "exactly one lease row for the success");
+        let key = dg::lease_key(&lease.lease_id).unwrap();
+        let (row, _) = dg::decode_lease(&key, &mem.rows.lock().unwrap()[&key]).unwrap();
+        assert_eq!(row.lease_state().unwrap(), LeaseState::Active);
+        assert_eq!(row.protected_ts, lease.protected_ts);
+    }
+}
+
+/// DENY (bound): a store that always conflicts answers MD_CONFLICT after at most four attempts, never past the
+/// caller's deadline, and leaves no lease row. With a far deadline the profile's four attempts end it; with a short
+/// one the deadline does; with slow attempts a third would start after the deadline, so at most two run; with an
+/// expired deadline the first conflict is the answer.
+#[test]
+fn md_txn_conflict_deny_an_always_conflicting_store_stops_by_four_attempts_and_the_deadline() {
+    const MARGIN: Duration = Duration::from_millis(100);
+    let rt = rt();
+    let run = |budget: Duration, slow: Duration| {
+        let mem = MemLeases::new(usize::MAX, md::MD_CONFLICT);
+        let start = Instant::now();
+        let r = rt.block_on(retry_registration(Deadline::after(start, budget), |id| {
+            let r = mem.attempt(id);
+            async move {
+                tokio::time::sleep(slow).await;
+                r
+            }
+        }));
+        let took = start.elapsed();
+        assert_eq!(r.unwrap_err().code(), md::MD_CONFLICT);
+        assert_eq!(mem.rows(), 0, "a conflicting attempt writes no lease row");
+        (mem.tried().len(), took)
+    };
+    let (n, _) = run(Duration::from_secs(5), Duration::ZERO);
+    assert_eq!(n, 4, "md.txn_conflict: four attempts, three retries");
+    let budget = Duration::from_millis(20);
+    let (n, took) = run(budget, Duration::ZERO);
+    assert!((1..=4).contains(&n), "{n} attempts");
+    assert!(
+        took < budget + MARGIN,
+        "{took:?} past a {budget:?} deadline"
+    );
+    let (budget, slow) = (Duration::from_millis(40), Duration::from_millis(30));
+    let (n, took) = run(budget, slow);
+    assert!(
+        (1..=2).contains(&n),
+        "{n} attempts of {slow:?} under {budget:?}"
+    );
+    assert!(took < budget + slow + MARGIN, "{took:?}");
+    let (n, _) = run(Duration::ZERO, Duration::ZERO);
+    assert_eq!(n, 1, "an expired deadline: no retry");
+}
+
+/// DENY: an error other than MD_CONFLICT is not retried (one attempt, no row): above all an ambiguous commit, whose
+/// transaction may have committed.
+#[test]
+fn md_txn_conflict_deny_a_non_conflict_error_is_not_retried() {
+    let rt = rt();
+    for code in [
+        md::MD_SNAPSHOT_TOO_OLD,
+        md::MD_AMBIGUOUS_COMMIT,
+        md::MD_DEADLINE,
+        err::ERR_INTERNAL,
+    ] {
+        let mem = MemLeases::new(usize::MAX, code);
+        let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+        let e = rt
+            .block_on(retry_registration(deadline, |id| {
+                std::future::ready(mem.attempt(id))
+            }))
+            .unwrap_err();
+        assert_eq!(e.code(), code);
+        assert_eq!(mem.tried().len(), 1, "{code:?} retried");
+        assert_eq!(mem.rows(), 0);
+    }
+}
