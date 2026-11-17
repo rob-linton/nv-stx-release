@@ -1113,8 +1113,8 @@ impl BenchAck {
         let _ = self.lease.set(lease);
     }
 
-    /// S6.23 M4: this process's writer lease, once set (the start gates its window's barrier on it).
-    #[cfg(any(test, feature = "bed-config-source"))]
+    /// S6.23 M4: this process's writer lease, once set (the start gates its window's barrier on it; the stamp gate
+    /// and the second pass read it in every build).
     pub(crate) fn lease(&self) -> Option<Arc<super::writer_lease::WriterLease>> {
         self.lease.get().cloned()
     }
