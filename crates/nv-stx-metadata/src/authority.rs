@@ -15,17 +15,38 @@
 use core::future::Future;
 
 use nv_stx_errors::{Deadline, NvStxError, md};
-use nv_stx_types::context::{
-    BackupPolicyGrant, ClusterAccountLookupGrant, ClusterBootstrapGrant, ClusterSessionIssueGrant,
-    ClusterSessionReadGrant, ClusterSessionRevokeGrant, IngressGroupReadGrant, LimitsAdminGrant,
-    NamespaceAdminOp, NamespaceAuthzReadGrant, NamespaceProfileGrant, OperationCode,
-    OutboxScanGrant, OutboxScanPass, RequestContext, RoleBindingReadGrant,
-};
+// One name per `use`, so that two changes importing a new name touch different lines.
+use nv_stx_types::context::BackupPolicyGrant;
+use nv_stx_types::context::ClusterAccountLookupGrant;
+use nv_stx_types::context::ClusterBootstrapGrant;
+use nv_stx_types::context::ClusterSessionIssueGrant;
+use nv_stx_types::context::ClusterSessionReadGrant;
+use nv_stx_types::context::ClusterSessionRevokeGrant;
+use nv_stx_types::context::IngressGroupReadGrant;
+use nv_stx_types::context::LimitsAdminGrant;
+use nv_stx_types::context::NamespaceAdminOp;
+use nv_stx_types::context::NamespaceAuthzReadGrant;
+use nv_stx_types::context::NamespaceProfileGrant;
+use nv_stx_types::context::OperationCode;
+use nv_stx_types::context::OutboxScanGrant;
+use nv_stx_types::context::OutboxScanPass;
+use nv_stx_types::context::RequestContext;
+use nv_stx_types::context::RoleBindingReadGrant;
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
-use nv_stx_types::id::{
-    BindingId, BucketId, CommitId, CredentialId, InternalGenerationId, ManifestId, NamespaceId,
-    OutboxEventId, PrincipalId, ProducerId, RecordId, ReservationId, TenantId, UploadId,
-};
+use nv_stx_types::id::BindingId;
+use nv_stx_types::id::BucketId;
+use nv_stx_types::id::CommitId;
+use nv_stx_types::id::CredentialId;
+use nv_stx_types::id::InternalGenerationId;
+use nv_stx_types::id::ManifestId;
+use nv_stx_types::id::NamespaceId;
+use nv_stx_types::id::OutboxEventId;
+use nv_stx_types::id::PrincipalId;
+use nv_stx_types::id::ProducerId;
+use nv_stx_types::id::RecordId;
+use nv_stx_types::id::ReservationId;
+use nv_stx_types::id::TenantId;
+use nv_stx_types::id::UploadId;
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::PrincipalContext;
 use nv_stx_types::{NamespaceScope, PolicyGuardSet, PublicVersionSelector, VersionKind};
@@ -243,63 +264,37 @@ pub fn ambiguous_commit(commit: &CommitId) -> MdError {
         .build()
 }
 
-/// §3.3 `ScopePurpose`: why a scope was built. Append-only. The §3.7a subset builds `ObjectIo`
+/// §3.3 `ScopePurpose`: why a scope was built. The §3.7a subset builds `ObjectIo`
 /// ([`MetadataScope::from_verified`]) and, since 0.32, `BucketAdmin` ([`MetadataScope::for_bucket_admin`]: CP-019's
 /// CreateBucket and DeleteBucket transactions only, per SEAM-03 §3.6.1).
+///
+/// The numbers are in-process tags: no wire message and no stored record carries a `ScopePurpose`. Each variant's number
+/// is explicit, so rustc refuses two variants with the same number (E0081), and a retired number is never reused.
+/// Variants are listed by name, one per entry, so that two changes adding a purpose touch different lines.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopePurpose {
-    ObjectIo = 1,
-    LbAdapter = 2,
-    Catalog = 3,
-    Management = 4,
-    BackupRead = 5,
-    Export = 6,
-    Restore = 7,
-    GcPlanning = 8,
-    MeteringReconcile = 9,
-    BucketAdmin = 10,
-    /// (S1.14 task 3) CP-019's principal-and-credential create ([`MetadataScope::for_principal_admin`]).
-    PrincipalAdmin = 11,
-    /// (S6.25 (F), SEAM-14 ruling of 9 November 2026, item 3) A storage instance's read-only scan of one idle
-    /// namespace's outbox under its sealed grant ([`MetadataScope::for_outbox_scan`]): reads of the outbox events and
-    /// the cursor rows only; every other family and every write is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
-    OutboxScan = 12,
-    /// (S6.25 (F), ruling D2 = R1) The delivery step of one page under that grant
-    /// ([`MetadataScope::for_feed_delivery`]): the scan's reads, the job rows and the feed's own cursor, written
-    /// forward only by compare-and-set ([`crate::scope_gate`]).
-    FeedDelivery = 13,
-    /// (P9 9b-1) The first-tenant bootstrap's system-scope administrative step: in 9b-1 it reads and writes only the
-    /// ClusterBootstrap `0x2B` latch ([`crate::scope_gate`]). It has no tenant or namespace, and its product
-    /// constructor arrives with 9b-2's kernel bootstrap context (nv-stx5's SEAM-03 ruling, Q1).
-    ClusterBootstrap = 14,
-    /// (S4.7, WP-D3-07 task 2) CP-019's namespace SID-realm administration: the IdentityMapping `0x07` reads and
-    /// writes and the `NsPolicy` guard bump ([`MetadataScope::for_identity_admin`]).
-    IdentityAdmin = 15,
-    /// (S4.7, WP-D3-07) CP-019's folder-security administration: the FolderSecurity `0x40` and SecurityDescriptor
-    /// `0x41` reads and writes, the (b2) guard bump of the nearest explicit ancestor's `0x40` record or of
-    /// `BucketPolicy(bucket)`, and the `NsPolicy` guard bump ([`MetadataScope::for_folder_security_admin`]).
-    FolderSecurityAdmin = 16,
-    /// (KMS slice 2e (ii-a1); nv-stx5's SEAM-03 ruling of 13 November 2026) One forwarded NamespaceSecurityProfile
-    /// update under a kernel-minted [`NamespaceProfileGrant`] ([`MetadataScope::for_namespace_profile`]): its own
-    /// namespace's `0xC0` rows only, read by point get or range, written only insert-if-absent; every other family,
-    /// overwrite and delete is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
-    NamespaceProfileAdmin = 17,
-    /// (S1.18 cluster session verifier, step 3; nv-stx5's SEAM-03 ruling of 13 November 2026, conditions 1-4) One
-    /// `internal.auz.session_resolve` dispatch's read-only lookup under a kernel-minted [`ClusterSessionReadGrant`]
-    /// ([`MetadataScope::for_cluster_session_read`]): exact-key point gets of the administrative CredentialHashIndex
-    /// `0x29` (system scope, credential kind 1), Session `0x28` (system scope) and Principal `0x04` (any administrative
-    /// scope) rows only; every range read, write, delete, other family, namespace or staging key is
-    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
-    ClusterSessionRead = 18,
-    /// (S4.18 B4; SEAM-03 owner nv-stx5, one purpose per mutator, numbers 19-22 held by nv-stx6 and nv-stx3) One
+    /// (S1.18 (C) slice 1; SEAM-03 owner nv-stx5's yes of 14 November 2026, code first under the pilot) The T2
+    /// administrative audit append in a mutator's transaction ([`MetadataScope::for_test_admin_audit`]; the product
+    /// constructor arrives with the first wired mutator): an Administrative scope, a tenant's or the system's, that
+    /// reaches only its own AuditEvent `0x20` (insert-if-absent), AuditHead `0x21` (get, get for update, put) and the
+    /// newest AuditBatch `0x22` (reverse range read only); every other family and domain is `MD_SCOPE_VIOLATION`
+    /// ([`crate::scope_gate`]).
+    AdminAudit = 29,
+    /// (S1.18 (C) slice 1; nv-stx5's yes) The T2 sealer's scope ([`MetadataScope::for_test_admin_audit_seal`]): range
+    /// reads of its own AuditEvent `0x20` rows and get and insert-if-absent of its own AuditBatch `0x22` rows; it never
+    /// writes the AuditHead `0x21` ([`crate::scope_gate`]).
+    AdminAuditSeal = 30,
+    /// (S4.18 B4; SEAM-03 owner nv-stx5, one purpose per mutator) One
     /// relayed `metadata.backup_policy.create` under a kernel-minted [`BackupPolicyGrant`]
     /// ([`MetadataScope::for_backup_policy`]): its own namespace's BackupPolicy `0xB0` kind `0x01` and Destination
     /// `0x0E` rows, point gets and insert-if-absent writes only, plus the mutation's own idempotency record, its outbox
     /// partition 0 emit and the owner check's two exact administrative point gets, as `NamespaceProfileAdmin`; every
     /// other family, kind, overwrite, delete and range read is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     BackupPolicyAdmin = 23,
-    // 19 is held for nv-stx7's purpose (nv-stx5's numbering, 13 November 2026); never take it here
+    BackupRead = 5,
+    BucketAdmin = 10,
+    Catalog = 3,
     /// (S1.18 cluster session issuer; nv-stx5's SEAM-03 ruling Q2 of 13 November 2026: a new purpose, never a widened
     /// `ClusterSessionRead`) One `internal.auz.account_lookup` dispatch's read-only lookup under a kernel-minted
     /// [`ClusterAccountLookupGrant`] ([`MetadataScope::for_cluster_account_lookup`]): exact-key point gets of the
@@ -307,6 +302,10 @@ pub enum ScopePurpose {
     /// and LocalCredential `0x25` rows (the principal's home) only; every range read, write, delete, marker, other family
     /// or namespace key is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Never cached.
     ClusterAccountLookup = 20,
+    /// (P9 9b-1) The first-tenant bootstrap's system-scope administrative step: in 9b-1 it reads and writes only the
+    /// ClusterBootstrap `0x2B` latch ([`crate::scope_gate`]). It has no tenant or namespace, and its product
+    /// constructor arrives with 9b-2's kernel bootstrap context (nv-stx5's SEAM-03 ruling, Q1).
+    ClusterBootstrap = 14,
     /// (S1.18 cluster session issuer; nv-stx5's SEAM-03 ruling Q3 of 13 November 2026) One `internal.auz.session_issue`
     /// dispatch's write under a kernel-minted [`ClusterSessionIssueGrant`]
     /// ([`MetadataScope::for_cluster_session_issue`]): point reads of the LocalCredential `0x25` and Principal `0x04`
@@ -314,24 +313,42 @@ pub enum ScopePurpose {
     /// `0x29` rows (system scope) only; every range read, overwrite, delete, marker, other family or namespace key is
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its commit is self-marked with the dispatch's CommitId.
     ClusterSessionIssue = 21,
-    /// (S1.18 (C) slice 1; SEAM-03 owner nv-stx5's yes of 14 November 2026, code first under the pilot) The T2
-    /// administrative audit append in a mutator's transaction ([`MetadataScope::for_test_admin_audit`]; the product
-    /// constructor arrives with the first wired mutator): an Administrative scope, a tenant's or the system's, that
-    /// reaches only its own AuditEvent `0x20` (insert-if-absent), AuditHead `0x21` (get, get for update, put) and the
-    /// newest AuditBatch `0x22` (reverse range read only); every other family and domain is `MD_SCOPE_VIOLATION`
-    /// ([`crate::scope_gate`]). 29 and 30: the issuer took 20 and 21 first, and 22-28 are held by open PRs.
-    AdminAudit = 29,
-    /// (S1.18 (C) slice 1; nv-stx5's yes) The T2 sealer's scope ([`MetadataScope::for_test_admin_audit_seal`]): range
-    /// reads of its own AuditEvent `0x20` rows and get and insert-if-absent of its own AuditBatch `0x22` rows; it never
-    /// writes the AuditHead `0x21` ([`crate::scope_gate`]).
-    AdminAuditSeal = 30,
-    /// (S4.7 slice 5; nv-stx5's SEAM-03 ruling of 14 November 2026, purpose 26) One forwarded NamespaceRoleBinding
-    /// create or revoke under a kernel-minted [`NamespaceProfileGrant`] ([`MetadataScope::for_role_binding_admin`]):
-    /// its own namespace's `0x43` rows (point get, range read, insert-if-absent, and a compare-and-set of exactly
-    /// `Active` → `Revoked` at `generation + 1`), the namespace `NsPolicy` stripes, its actor's Idempotency `0x0B` rows,
-    /// outbox partition 0, and exact point gets of its tenant's `0x01`, its actor's `0x04` and its subject's `0x04`;
-    /// every delete, overwrite and other family is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
-    RoleBindingAdmin = 26,
+    /// (S1.18 cluster session verifier, step 3; nv-stx5's SEAM-03 ruling of 13 November 2026, conditions 1-4) One
+    /// `internal.auz.session_resolve` dispatch's read-only lookup under a kernel-minted [`ClusterSessionReadGrant`]
+    /// ([`MetadataScope::for_cluster_session_read`]): exact-key point gets of the administrative CredentialHashIndex
+    /// `0x29` (system scope, credential kind 1), Session `0x28` (system scope) and Principal `0x04` (any administrative
+    /// scope) rows only; every range read, write, delete, other family, namespace or staging key is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    ClusterSessionRead = 18,
+    /// (S4.21 cluster logout; the SEAM-03 co-owner nv-stx5's conditions of 16 November 2026) One
+    /// `internal.auz.session_revoke` dispatch's write under a kernel-minted [`ClusterSessionRevokeGrant`]
+    /// ([`MetadataScope::for_cluster_session_revoke`]): a point get of the CredentialHashIndex `0x29` row, a point get
+    /// (CP-019 takes it for update) of the Session `0x28` row, and a compare-and-set of that `0x28` row at the revision
+    /// read (system scope) only; every insert, plain put, delete, range read, marker, `0x29` write, other family or
+    /// namespace key is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its commit is self-marked with the dispatch's
+    /// CommitId, which the row never records (field 24 is the issue's identity): an undetermined revoke is settled by
+    /// re-reading the row's state.
+    ClusterSessionRevoke = 34,
+    Export = 6,
+    /// (S6.25 (F), ruling D2 = R1) The delivery step of one page under an [`OutboxScan`](Self::OutboxScan) grant
+    /// ([`MetadataScope::for_feed_delivery`]): the scan's reads, the job rows and the feed's own cursor, written
+    /// forward only by compare-and-set ([`crate::scope_gate`]).
+    FeedDelivery = 13,
+    /// (S4.7, WP-D3-07) CP-019's folder-security administration: the FolderSecurity `0x40` and SecurityDescriptor
+    /// `0x41` reads and writes, the (b2) guard bump of the nearest explicit ancestor's `0x40` record or of
+    /// `BucketPolicy(bucket)`, and the `NsPolicy` guard bump ([`MetadataScope::for_folder_security_admin`]).
+    FolderSecurityAdmin = 16,
+    GcPlanning = 8,
+    /// (S4.7, WP-D3-07 task 2) CP-019's namespace SID-realm administration: the IdentityMapping `0x07` reads and
+    /// writes and the `NsPolicy` guard bump ([`MetadataScope::for_identity_admin`]).
+    IdentityAdmin = 15,
+    /// (S5.8 slice 1, `GET S/ingress-groups/{ig}` and `.../frontend-config`; nv-stx5's SEAM-03 ruling of 15 November
+    /// 2026, item 3) CP-023's read-only ingress-group read under a kernel-minted
+    /// [`IngressGroupReadGrant`] ([`MetadataScope::for_ingress_groups`]): exact point gets of infrastructure
+    /// IngressGroup `0x0B` rows only; every range read, write, delete, marker, other family or other domain is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    IngressGroups = 32,
+    LbAdapter = 2,
     /// (WP-D3-19 task 2, S4.19 slice (b)) One forwarded tenant or namespace limits read or write under a kernel-minted
     /// [`LimitsAdminGrant`] ([`MetadataScope::for_limits_admin`]): an administrative scope of the grant's tenant that
     /// reaches the LimitsConfig `0x09` documents of that tenant and of the grant's namespace, plus, for a namespace
@@ -339,14 +356,43 @@ pub enum ScopePurpose {
     /// reads by point get and writes only by compare-and-set; every other family, key, scan, delete and marker is
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its commit is self-marked (the document records the CommitId).
     LimitsAdmin = 19,
-    /// (S4.21 `internal.auz.evaluate`; nv-stx5's SEAM-03 ruling of 14 November 2026, items 1-6; 19-27 are allocated,
-    /// 25 `RoleBindingRead` stays the admin `0x06` read) One evaluate dispatch's read-only namespace authorization read
+    Management = 4,
+    MeteringReconcile = 9,
+    /// (S4.21 `internal.auz.evaluate`; nv-stx5's SEAM-03 ruling of 14 November 2026, items 1-6; `RoleBindingRead`
+    /// stays the admin `0x06` read) One evaluate dispatch's read-only namespace authorization read
     /// under a kernel-minted [`NamespaceAuthzReadGrant`] ([`MetadataScope::for_namespace_authz_read`]): its own
     /// namespace's NamespaceRoleBinding `0x43` rows (point get and one bounded range read), that namespace's NsPolicy
     /// stripe 0, and exact point gets of its subject's Principal `0x04` row under the scope's tenant or the system
     /// home; every write, delete, other family, other namespace, other principal or staging key is
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Only storage's Authorization role builds it.
     NamespaceAuthzRead = 28,
+    /// (KMS slice 2e (ii-a1); nv-stx5's SEAM-03 ruling of 13 November 2026) One forwarded NamespaceSecurityProfile
+    /// update under a kernel-minted [`NamespaceProfileGrant`] ([`MetadataScope::for_namespace_profile`]): its own
+    /// namespace's `0xC0` rows only, read by point get or range, written only insert-if-absent; every other family,
+    /// overwrite and delete is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    NamespaceProfileAdmin = 17,
+    ObjectIo = 1,
+    /// (S6.25 (F), SEAM-14 ruling of 9 November 2026, item 3) A storage instance's read-only scan of one idle
+    /// namespace's outbox under its sealed grant ([`MetadataScope::for_outbox_scan`]): reads of the outbox events and
+    /// the cursor rows only; every other family and every write is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    OutboxScan = 12,
+    /// (S4.12b M3; SEAM-14 owner nv-stx7's ruling M1 of 16 November 2026) The
+    /// maintenance scope of a kernel-minted scrub context (`OP_PARITY_SCRUB`, [`MetadataScope::for_maintenance`]): its
+    /// own namespace's rows read by point get or range, and only RecordDirectory `0x22` and PublicationMarker `0x16`
+    /// written (a repair's placement switch and its marker); every delete, other write and other domain is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]), and the reclaimer's retire, sweep, compaction and outbox trim refuse
+    /// it outright.
+    ParityScrub = 31,
+    /// (S1.14 task 3) CP-019's principal-and-credential create ([`MetadataScope::for_principal_admin`]).
+    PrincipalAdmin = 11,
+    Restore = 7,
+    /// (S4.7 slice 5; nv-stx5's SEAM-03 ruling of 14 November 2026, purpose 26) One forwarded NamespaceRoleBinding
+    /// create or revoke under a kernel-minted [`NamespaceProfileGrant`] ([`MetadataScope::for_role_binding_admin`]):
+    /// its own namespace's `0x43` rows (point get, range read, insert-if-absent, and a compare-and-set of exactly
+    /// `Active` → `Revoked` at `generation + 1`), the namespace `NsPolicy` stripes, its actor's Idempotency `0x0B` rows,
+    /// outbox partition 0, and exact point gets of its tenant's `0x01`, its actor's `0x04` and its subject's `0x04`;
+    /// every delete, overwrite and other family is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    RoleBindingAdmin = 26,
     /// (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 4: the number reserved since 14 November, its
     /// gate rule added here) One dispatch's read-only System role-binding read under a kernel-minted
     /// [`RoleBindingReadGrant`] ([`MetadataScope::for_role_binding_read`]): administrative, System scope only. It reaches
@@ -355,29 +401,6 @@ pub enum ScopePurpose {
     /// marker, other family, other scope or staging key is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Which bindings
     /// are `Active` is the reader's question, not the gate's.
     RoleBindingRead = 25,
-    /// (S5.8 slice 1, `GET S/ingress-groups/{ig}` and `.../frontend-config`; nv-stx5's SEAM-03 ruling of 15 November
-    /// 2026, item 3; 31 is held by another lane) CP-023's read-only ingress-group read under a kernel-minted
-    /// [`IngressGroupReadGrant`] ([`MetadataScope::for_ingress_groups`]): exact point gets of infrastructure
-    /// IngressGroup `0x0B` rows only; every range read, write, delete, marker, other family or other domain is
-    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
-    IngressGroups = 32,
-    /// (S4.12b M3; SEAM-14 owner nv-stx7's ruling M1 of 16 November 2026; 22-28 held by open PRs, so 31) The
-    /// maintenance scope of a kernel-minted scrub context (`OP_PARITY_SCRUB`, [`MetadataScope::for_maintenance`]): its
-    /// own namespace's rows read by point get or range, and only RecordDirectory `0x22` and PublicationMarker `0x16`
-    /// written (a repair's placement switch and its marker); every delete, other write and other domain is
-    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]), and the reclaimer's retire, sweep, compaction and outbox trim refuse
-    /// it outright.
-    ParityScrub = 31,
-    /// (S4.21 cluster logout; the SEAM-03 co-owner nv-stx5's conditions of 16 November 2026; 19-31 are allocated on
-    /// main, and open PRs claim 32 (`IngressGroups`, PR/s58-frontend-config) and 33 (`BackupTicket`, `RetireCensus`), so
-    /// 34) One `internal.auz.session_revoke` dispatch's write under a kernel-minted [`ClusterSessionRevokeGrant`]
-    /// ([`MetadataScope::for_cluster_session_revoke`]): a point get of the CredentialHashIndex `0x29` row, a point get
-    /// (CP-019 takes it for update) of the Session `0x28` row, and a compare-and-set of that `0x28` row at the revision
-    /// read (system scope) only; every insert, plain put, delete, range read, marker, `0x29` write, other family or
-    /// namespace key is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its commit is self-marked with the dispatch's
-    /// CommitId, which the row never records (field 24 is the issue's identity): an undetermined revoke is settled by
-    /// re-reading the row's state.
-    ClusterSessionRevoke = 34,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -453,6 +476,14 @@ pub const OP_DELETE_FOLDER_SECURITY: OperationCode = OperationCode(71);
 /// only the maintenance scope ([`MetadataScope::for_maintenance`]): [`MetadataScope::from_verified`] refuses it, so it
 /// never publishes, deletes or reads as a request.
 pub const OP_PARITY_SCRUB: OperationCode = OperationCode(0x7F01);
+/// (S4.12b part (b), SEAM-14/SEAM-15 owner nv-stx7's yes of 17 November 2026, condition 1, pilot allocation; 0x7F02 is
+/// held by #2873) `ScrubOpen` (0x7F03): internal, no `S3OperationId`; the operation of the kernel's storage-minted
+/// scrub-open context (`mint_scrub_open_context`), under which the parity scrub opens one sealed stripe member to verify
+/// it before repair. Equal to the kernel's `op::SCRUB_OPEN`; the SEAM-07 §3.9 row is owed in the daily docs PR. Like
+/// [`OP_PARITY_SCRUB`] it opens only [`ScopePurpose::ParityScrub`] ([`MetadataScope::for_maintenance`]), which stays
+/// read-only but for a repair's switch; [`MetadataScope::from_verified`] refuses it, and the gate pairs the purpose
+/// with these two operations both ways.
+pub const OP_SCRUB_OPEN: OperationCode = OperationCode(0x7F03);
 /// The three folder-security operations a `FolderSecurityAdmin` scope may carry.
 pub const FOLDER_SECURITY_OPS: [OperationCode; 3] = [
     OP_PUT_FOLDER_SECURITY,
@@ -557,11 +588,12 @@ impl MetadataScope {
     /// # Errors
     /// `MD_SCOPE_VIOLATION` for any purpose other than `ObjectIo` (`BucketAdmin` is built only by
     /// [`MetadataScope::for_bucket_admin`]; the other purposes are deferred, §3.7a), and for a scrub context
-    /// ([`OP_PARITY_SCRUB`]), which opens only the maintenance scope.
+    /// ([`OP_PARITY_SCRUB`]) or a scrub-open context ([`OP_SCRUB_OPEN`]), each of which opens only the maintenance scope.
     pub fn from_verified(ctx: &RequestContext, purpose: ScopePurpose) -> Result<Self, MdError> {
         // SEAM-03 INV-MD-02: (SEAM-14 owner nv-stx7's condition 2, 16 November 2026) the scrub context is read-only by enforcement: it never
         // opens a request scope, so no publication, delete or write guard runs under it
-        if ctx.operation() == OP_PARITY_SCRUB {
+        // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) a scrub-open context opens no request scope either
+        if ctx.operation() == OP_PARITY_SCRUB || ctx.operation() == OP_SCRUB_OPEN {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         // SEAM-03 INV-MD-02: scope comes from the kernel-minted context only, never from a request field
@@ -681,12 +713,39 @@ impl MetadataScope {
         // SEAM-03 INV-MD-02: (SEAM-14 owner nv-stx7's rulings M1 and L2, 16 November 2026) the scrub context is told
         // apart by its operation alone; that is sound because only the kernel's `mint_scrub_context` mints a context
         // of `OP_PARITY_SCRUB` (every other kernel mint refuses it, L2), so no request context reaches this purpose
-        let purpose = if ctx.operation() == OP_PARITY_SCRUB {
+        // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) a scrub-open context, minted only by
+        // `mint_scrub_open_context`, opens ParityScrub too and nothing else
+        let purpose = if ctx.operation() == OP_PARITY_SCRUB || ctx.operation() == OP_SCRUB_OPEN {
             ScopePurpose::ParityScrub
         } else {
             ScopePurpose::GcPlanning
         };
         Self::build(parts, purpose, Some(ctx.operation()))
+    }
+
+    /// (S4.12b part (b)) A test scope of `purpose` carrying `operation`, in `tenant`'s `namespace`: the gate's tests pair
+    /// `ParityScrub` with each operation and each scrub operation with another purpose, which no product constructor
+    /// builds. Never a product path and never evidence of authority.
+    #[cfg(test)]
+    pub(crate) fn for_test_operation(
+        purpose: ScopePurpose,
+        operation: Option<OperationCode>,
+        tenant: TenantId,
+        namespace: NamespaceId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            purpose,
+            operation,
+        )
     }
 
     /// S6.28 L1: whether `other` names the same authority as this scope (domain, tenant, namespace, principal, purpose,
@@ -1448,7 +1507,9 @@ impl MetadataScope {
     /// the authenticated peer's node, kind and index (never the request's own field, unchecked), `commit` its reconcile
     /// identity (self-marked: the idempotency record names it). The store admits under it only what
     /// [`ScopePurpose::LbAdapter`] names ([`crate::scope_gate`]): outbox partition 0 (event insert-if-absent, head get
-    /// and compare-and-set), `producer`'s own `0x0B` rows (get, insert-if-absent) and the NsPolicy stripe 0 get.
+    /// and compare-and-set), `producer`'s own `0x0B` rows (get, insert-if-absent; and (S4.21 task 5) the retention
+    /// bound's guarded point delete of one such meter row read in the same transaction, beside its own insert) and the
+    /// NsPolicy stripe 0 get.
     ///
     /// **Sealed door.** Compiled only with the `mint-lb-meter` feature, which `layers.toml` `[mint]` grants to CP-019
     /// alone (`check-layers`, SEAM-01 INV-WS-40); CP-019 calls it only inside its adapter's meter path, after the §3.16
@@ -5385,6 +5446,39 @@ pub fn consumer_read_classes(
     Ok(requested.to_vec())
 }
 
+/// SEAM-03 §3.12 the registration rule of [`GuardedTxn::register_outbox_consumer`], shared with CP-019's start-time
+/// pass: over `stored` (the consumer's OutboxConsumer `0x72` row in one partition, `None` when absent), the row to
+/// write, or `None` when a registration of the same classes is already stored (it is kept: its cursor and fence stay).
+/// A new row has `acked_order` 0, fence 1 and the class names sorted without duplicates.
+///
+/// # Errors
+/// `MD_CONFLICT` for a stored registration of other classes (a consumer's classes never change in place).
+pub fn consumer_registration(
+    consumer_id: &str,
+    stored: Option<&outbox::OutboxConsumer>,
+    mandatory: bool,
+    classes: &[EventClass],
+    updated_ns: i64,
+) -> Result<Option<outbox::OutboxConsumer>, MdError> {
+    let mut class_filter: Vec<String> = classes.iter().map(|c| c.as_str().to_string()).collect();
+    class_filter.sort_unstable();
+    class_filter.dedup();
+    match stored {
+        Some(row) if row.class_filter == class_filter => Ok(None),
+        Some(_) => Err(conflict()),
+        None => Ok(Some(outbox::OutboxConsumer {
+            consumer_id: consumer_id.to_string(),
+            mandatory,
+            class_filter,
+            max_evidence_version: 0,
+            acked_order: 0,
+            consumer_fence: 1,
+            updated_ns,
+            bytes_acked: None,
+        })),
+    }
+}
+
 /// The most rows one [`GuardedTxn::scan`] returns (the §3.23 batch size; a longer read pages with
 /// [`ScopedRange::after`]).
 pub const MAX_SCAN_READ: u32 = 256;
@@ -6492,36 +6586,22 @@ pub trait GuardedTxn: Send {
         classes: &[EventClass],
         updated_ns: i64,
     ) -> impl Future<Output = Result<bool, MdError>> + Send {
-        let mut class_filter: Vec<String> =
-            classes.iter().map(|c| c.as_str().to_string()).collect();
-        class_filter.sort_unstable();
-        class_filter.dedup();
         async move {
             // SEAM-03 INV-MD-16: the row is locked before it is written
-            if let Some(row) = self
+            let stored = self
                 .get_for_update::<outbox::OutboxConsumer>(consumer)
-                .await?
-            {
-                return if row.record.class_filter == class_filter {
-                    Ok(false)
-                } else {
-                    Err(conflict())
-                };
-            }
-            self.put_if_revision(
-                consumer,
-                &outbox::OutboxConsumer {
-                    consumer_id: consumer.consumer_id.clone(),
-                    mandatory,
-                    class_filter,
-                    max_evidence_version: 0,
-                    acked_order: 0,
-                    consumer_fence: 1,
-                    updated_ns,
-                    bytes_acked: None,
-                },
-                None,
-            )?;
+                .await?;
+            let Some(row) = consumer_registration(
+                &consumer.consumer_id,
+                stored.as_ref().map(|r| &r.record),
+                mandatory,
+                classes,
+                updated_ns,
+            )?
+            else {
+                return Ok(false);
+            };
+            self.put_if_revision(consumer, &row, None)?;
             Ok(true)
         }
     }

@@ -40,7 +40,7 @@ pub const VENDOR_RUST: &str = "vendor/rust";
 
 /// `cargo metadata` arguments (before `--manifest-path <file>`). `--all-features` makes the package set the whole
 /// feature-gated graph, so the class, build-script, proc-macro, native and vendored checks also see crates that only a
-/// non-default feature pulls in (SEAM-01 0.9, CT-WS-47; for example CP-020's `quic` stack). The first-party
+/// non-default feature pulls in (SEAM-01 0.9, CT-WS-47; for example CP-020's `baseline` prototype). The first-party
 /// dependency edges are unaffected: `dependencies` lists optional dependencies either way.
 pub const METADATA_ARGS: [&str; 6] = [
     "metadata",

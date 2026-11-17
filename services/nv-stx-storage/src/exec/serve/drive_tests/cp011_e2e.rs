@@ -861,31 +861,62 @@ async fn cp011_e2e_sealed_put_and_get_against_a_real_kms() {
     let mut other_ns = header.clone();
     other_ns.namespace[0] ^= 0x01;
     let other_bep_ctx = encrypted_ctx(&f, f.other_bep);
+    // S4.12b part (b) R3 (nv-stx7): a KMS refusal of the unwrap is `KeyUnavailable`, not `Authentication`. Byte 20 of
+    // WRAPPED_DEK lies in its key ID (bytes 8..24), so the real KMS answers KEY_UNAVAILABLE (no such key) and the opener
+    // says `KeyUnavailable { busy: false }`; every other case fails the AEAD under the granted key. A GET renders both
+    // as today's `Integrity::Sealed` (get_tests `s412b_r3_a_get_with_a_refused_unwrap_answers_todays_exact_error`).
     let cases: Vec<(
         &str,
         nv_stx_format::record::RecordHeaderV1,
         bool,
         &Arc<RequestContext>,
+        bool,
     )> = vec![
-        ("namespace AAD field", other_ns, false, &ctx),
-        ("KEY_CONTEXT", flip_tlv(TLV_KEY_CONTEXT, 39), false, &ctx),
-        ("WRAPPED_DEK", flip_tlv(TLV_WRAPPED_DEK, 20), false, &ctx),
-        ("AEAD tag", flip_tlv(TLV_AEAD_PARAMS, 12), false, &ctx),
-        ("ciphertext byte", header.clone(), true, &ctx),
+        ("namespace AAD field", other_ns, false, &ctx, false),
+        (
+            "KEY_CONTEXT",
+            flip_tlv(TLV_KEY_CONTEXT, 39),
+            false,
+            &ctx,
+            false,
+        ),
+        (
+            "WRAPPED_DEK",
+            flip_tlv(TLV_WRAPPED_DEK, 20),
+            false,
+            &ctx,
+            true,
+        ),
+        (
+            "AEAD tag",
+            flip_tlv(TLV_AEAD_PARAMS, 12),
+            false,
+            &ctx,
+            false,
+        ),
+        ("ciphertext byte", header.clone(), true, &ctx, false),
         (
             "another BEP's bucket",
             header.clone(),
             false,
             &other_bep_ctx,
+            false,
         ),
     ];
-    for (name, h, flip_payload, c) in cases {
+    for (name, h, flip_payload, c, kms_refuses) in cases {
         let mut buf = stored.clone();
         if flip_payload {
             buf[1000] ^= 0x01;
         }
         let r = opener.open(c, &h, None, &mut buf);
-        assert!(matches!(r, Err(OpenError::Authentication)), "{name}: {r:?}");
+        if kms_refuses {
+            assert!(
+                matches!(r, Err(OpenError::KeyUnavailable { busy: false })),
+                "{name}: {r:?}"
+            );
+        } else {
+            assert!(matches!(r, Err(OpenError::Authentication)), "{name}: {r:?}");
+        }
         assert!(
             buf.iter().all(|b| *b == 0),
             "{name}: bytes survived a failed open"

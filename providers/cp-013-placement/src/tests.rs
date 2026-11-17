@@ -4,8 +4,8 @@
 use nv_stx_topology::placement::{
     AllocationRequest, NamespaceGrantView, NodeLifecycle, NodeView, OpaqueNamespaceRef,
     OpaquePoolRef, PlacementError, PlacementPolicy, PoolCapacityView, PoolState, ProposalRationale,
-    ProtectionPolicyId, ProtectionPolicyRef, RelocationRequest, ScopedInventory, TopologySnapshot,
-    WriteClass,
+    ProtectionPolicyId, ProtectionPolicyRef, RelocationRequest, ScopedInventory, SlotTarget,
+    TopologySnapshot, WriteClass,
 };
 use nv_stx_types::generation::{
     ClusterEpoch, NodePlacementEpoch, PlacementGeneration, TopologyGeneration,
@@ -113,6 +113,57 @@ fn refuses_a_request_that_would_pass_high_water() {
         propose(&request(3, 10 * GIB + 1), &s, &grants()),
         Err(PlacementError::OverHighWater)
     );
+}
+
+/// S4.5 slice 3: repair and migration are proposed inside the repair reserve, up to usable, and never past it; every
+/// other class still stops at high-water. An unknown or inconsistent size is still no proposal.
+#[test]
+fn s45_a_reserve_class_is_proposed_up_to_usable_and_an_ordinary_one_stops_at_high_water() {
+    // 50 GiB used of 100: high-water leaves 30 GiB, usable 50 GiB
+    let s = one_node();
+    let class = |c: WriteClass, bytes: u64| AllocationRequest {
+        class: c,
+        ..request(1, bytes)
+    };
+    for c in [
+        WriteClass::Segment,
+        WriteClass::ActiveIngest,
+        WriteClass::Manifest,
+    ] {
+        assert!(propose(&class(c, 30 * GIB), &s, &grants()).is_ok(), "{c:?}");
+        assert_eq!(
+            propose(&class(c, 30 * GIB + 1), &s, &grants()),
+            Err(PlacementError::OverHighWater),
+            "{c:?}"
+        );
+    }
+    for c in [WriteClass::Repair, WriteClass::Migration] {
+        assert!(
+            propose(&class(c, 30 * GIB + 1), &s, &grants()).is_ok(),
+            "{c:?}"
+        );
+        assert!(propose(&class(c, 50 * GIB), &s, &grants()).is_ok(), "{c:?}");
+        assert_eq!(
+            propose(&class(c, 50 * GIB + 1), &s, &grants()),
+            Err(PlacementError::OverHighWater),
+            "{c:?} past usable"
+        );
+        let mut unknown = one_node();
+        unknown.pools[0].usable_bytes = 0;
+        unknown.pools[0].free_bytes = 0;
+        assert_eq!(
+            propose(&class(c, 1), &unknown, &grants()),
+            Err(PlacementError::OverHighWater),
+            "{c:?} unknown size"
+        );
+        let mut inconsistent = one_node();
+        inconsistent.pools[0].free_bytes = 101 * GIB;
+        assert_eq!(
+            propose(&class(c, 1), &inconsistent, &grants()),
+            Err(PlacementError::OverHighWater),
+            "{c:?} inconsistent size"
+        );
+    }
 }
 
 #[test]
@@ -226,13 +277,124 @@ fn refuses_empty_or_overflowing_requests_and_relocation() {
         namespace_grants: &g,
         cluster_epoch: s.cluster_epoch,
     };
+    // WP-D3-05 slice 5: a relocation must name the slots it moves, one per requested slot
     let reloc = RelocationRequest {
         base: request(1, GIB),
         current: Vec::new(),
     };
     assert_eq!(
         LocalDevPlacement.propose_relocation(&reloc, &inv),
-        Err(PlacementError::RelocationUnsupported)
+        Err(PlacementError::InvalidRequest)
+    );
+    // the one pool holds the moved slot: nowhere else to go
+    let reloc = relocation(1, GIB, WriteClass::Migration, POOL);
+    assert_eq!(
+        LocalDevPlacement.propose_relocation(&reloc, &inv),
+        Err(PlacementError::NoEligiblePool)
+    );
+}
+
+/// A relocation of `slots` slots of `slot_bytes` of `class`, all now on `from`.
+fn relocation(
+    slots: u8,
+    slot_bytes: u64,
+    class: WriteClass,
+    from: OpaquePoolRef,
+) -> RelocationRequest {
+    let mut base = request(slots, slot_bytes);
+    base.class = class;
+    let n = node(1);
+    RelocationRequest {
+        base,
+        current: (0..slots)
+            .map(|index| SlotTarget {
+                index,
+                node: n.node,
+                pool: from,
+                node_epoch: n.placement_epoch,
+            })
+            .collect(),
+    }
+}
+
+/// WP-D3-05 slice 5: the destination of a relocation off pool 1 (past high-water) is the granted pool with the most
+/// room left, never the pool the slots are on, never an ungranted, inactive or full one; every slot goes there.
+#[test]
+fn s45_5_a_relocation_goes_to_the_granted_pool_with_most_room() {
+    let mut s = one_node();
+    let draining = PoolCapacityView {
+        state: PoolState::Draining,
+        ..sized(5, 100, 99)
+    };
+    s.pools = vec![
+        sized(1, 100, 5),   // the source, 95 % used
+        sized(2, 100, 40),  // granted, 60 % used
+        sized(3, 200, 120), // granted, 40 % used: the most room
+        sized(4, 100, 99),  // not granted
+        draining,           // granted, not active
+    ];
+    let g = NamespaceGrantView {
+        namespace: NS,
+        pools: [1, 2, 3, 5].map(|b| OpaquePoolRef::new([b; 16])).to_vec(),
+    };
+    let inv = ScopedInventory {
+        snapshot: &s,
+        pools: &s.pools,
+        namespace_grants: &g,
+        cluster_epoch: s.cluster_epoch,
+    };
+    let from = OpaquePoolRef::new([1; 16]);
+    for class in [WriteClass::Migration, WriteClass::Segment] {
+        let p = LocalDevPlacement
+            .propose_relocation(&relocation(2, GIB, class, from), &inv)
+            .unwrap();
+        assert_eq!(p.slots.len(), 2);
+        assert!(
+            p.slots
+                .iter()
+                .enumerate()
+                .all(|(i, t)| t.pool == OpaquePoolRef::new([3; 16]) && usize::from(t.index) == i),
+            "{class:?}: {p:?}"
+        );
+        assert_eq!(p.topology_generation, s.generation);
+    }
+    // only the source and pool 2 granted: pool 2
+    let g2 = NamespaceGrantView {
+        namespace: NS,
+        pools: vec![from, OpaquePoolRef::new([2; 16])],
+    };
+    let inv2 = ScopedInventory {
+        namespace_grants: &g2,
+        ..inv
+    };
+    let p = LocalDevPlacement
+        .propose_relocation(&relocation(1, GIB, WriteClass::Migration, from), &inv2)
+        .unwrap();
+    assert_eq!(p.slots[0].pool, OpaquePoolRef::new([2; 16]));
+    // pool 2 too full for 30 GiB under high-water, but a migration may use its reserve: refused for a segment only
+    assert_eq!(
+        LocalDevPlacement
+            .propose_relocation(&relocation(1, 30 * GIB, WriteClass::Segment, from), &inv2),
+        Err(PlacementError::OverHighWater)
+    );
+    assert!(
+        LocalDevPlacement
+            .propose_relocation(&relocation(1, 30 * GIB, WriteClass::Migration, from), &inv2)
+            .is_ok()
+    );
+    // another namespace's grants: no proposal
+    let other = NamespaceGrantView {
+        namespace: OpaqueNamespaceRef::new([0x0c; 16]),
+        ..g2.clone()
+    };
+    let inv3 = ScopedInventory {
+        namespace_grants: &other,
+        ..inv
+    };
+    assert_eq!(
+        LocalDevPlacement
+            .propose_relocation(&relocation(1, GIB, WriteClass::Migration, from), &inv3),
+        Err(PlacementError::GrantMismatch)
     );
 }
 

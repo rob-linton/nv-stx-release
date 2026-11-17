@@ -475,6 +475,7 @@ fn allow_start_in_unit_serves_and_end_ends_the_unit() {
         digest,
         Duration::from_secs(15),
         &BindingConfigOffer::default(),
+        None,
     )
     .expect("the unit's worker starts");
     assert!(!socket.exists(), "the socket is removed once accepted");
@@ -540,6 +541,7 @@ fn deny_a_peer_outside_the_unit_or_slot_gets_no_executable() {
             digest,
             Duration::from_secs(3),
             &BindingConfigOffer::default(),
+            None,
         ) {
             Err(UnitStartError::Peer(p)) => assert_eq!(p, want, "{tag}"),
             Err(e) => panic!("{tag}: expected a peer refusal, got {e:?}"),
@@ -575,6 +577,7 @@ fn deny_a_digest_mismatch_starts_no_unit() {
             [0x5a; 32],
             Duration::from_secs(5),
             &BindingConfigOffer::default(),
+            None,
         ),
         Err(UnitStartError::DigestMismatch)
     ));
@@ -618,6 +621,7 @@ fn allow_a_wrong_uid_peer_first_does_not_block_the_launcher() {
         digest,
         Duration::from_secs(15),
         &BindingConfigOffer::default(),
+        None,
         &seen,
     )
     .expect("the launcher is served after the impostor");
