@@ -21,13 +21,21 @@
 //!   no longer Active) is the same `AUZ_LOGIN_FAILED`, and is counted as a failure in the throttle. No trusted time at
 //!   storage is 503 `AUZ_TIME_UNTRUSTED`; an unreachable or failing storage, a full SCC queue and an ambiguous commit
 //!   are 503 `AUZ_DEPENDENCY_UNAVAILABLE` and never return a token.
+//! - **Audit (S4.21, SEAM-18 owner ruling R36).** The success is `mgt.session.created` (0x00070004, `action` 8) on this
+//!   agent's J1 node stream, written by `session::login` after storage's issue commits and before the `201`
+//!   (`session_audit::SessionEvent::ClusterCreated`). A record that is not written answers 503 with no token, and the
+//!   issued session is revoked (Logout) once, best effort ([`ClusterSignIn::abandon`]); a revoke that fails logs the
+//!   session ID only. No T1 or System-scope outbox row is written (R36).
+//! - **Revoke (S4.21).** [`revoke`] sends `internal.auz.session_revoke` with the presented token's hash and its session
+//!   ID only (the cluster logout, `session::cluster_logout`, and the abandoned login above); storage revokes exactly
+//!   an Active row the hash's index names, Active to Revoked (Logout).
 //! - **Logs.** Never the password, the PHC verifier, the token, its hash, the session ID or the login name: a refusal
-//!   logs its cause, a success the principal ID only.
+//!   logs its cause, a success the principal ID only. The one exception is an abandoned login whose revoke failed,
+//!   which names the session ID (nv-stx7's condition 5), never the token or its hash.
 //!
 //! **Owed (in the PR body).** Rehash-on-login: [`SccAccountStore::record_verified`] writes nothing and answers
 //! `Current` (the real currency check is storage's issue transaction), so a verifier below the policy is re-computed
-//! and dropped at each login until a CP-019 rehash write exists. The success audit `mgt.session.created` belongs in the
-//! issue transaction (a CP-019 T1 row), which has no writer yet. A password change does not end live sessions until
+//! and dropped at each login until a CP-019 rehash write exists. A password change does not end live sessions until
 //! the principal's state generation moves (the credential slice's job).
 
 use std::cell::Cell;
@@ -36,14 +44,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use nv_stx_auth::AuthError;
-use nv_stx_auth::cluster_session::issue_wire::{self, FoundAccount, IssueInput, IssuedSession};
+use nv_stx_auth::cluster_session::issue_wire::{
+    self, FoundAccount, IssueInput, IssuedSession, Revoked,
+};
 use nv_stx_auth::local::{
     AccountKey, Attempt, AttemptLimiter, CredentialState, LocalAccountAuthenticator,
     LocalCredentialRecord, LocalCredentialStore, LocalVerified, LoginChannel, LoginName,
     MECHANISM_LOCAL, PasswordPolicy, PhcString, Recorded, SecretBytes, StoreError,
 };
 use nv_stx_auth::realm::Audience;
-use nv_stx_auth::token::{self, IssuedToken, TokenKind};
+use nv_stx_auth::token::{self, IssuedToken, TokenHash, TokenKind};
 use nv_stx_errors::{ErrorCode, adm, auz};
 use nv_stx_mgmt_api::auth::{LoginResponse, PrincipalRef, Secret, SessionView};
 use nv_stx_mgmt_api::dispatch::{DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse};
@@ -61,6 +71,8 @@ use super::session::LocalLogin;
 pub(crate) const OP_ACCOUNT_LOOKUP: &str = "internal.auz.account_lookup";
 /// The host-internal Authorization-role operation that issues a cluster session, or refuses a probe.
 pub(crate) const OP_SESSION_ISSUE: &str = "internal.auz.session_issue";
+/// (S4.21) The host-internal Authorization-role operation that revokes one Active cluster session (Logout).
+pub(crate) const OP_SESSION_REVOKE: &str = "internal.auz.session_revoke";
 /// How many cluster logins may be in flight at once: the two hash permits and six waiting for one. One more is refused
 /// `ADM_PREAUTH_BUDGET` (429) before any store read: the interim pre-authentication budget of this listener's login
 /// (SEAM-21's `PreAuthGate` on the agent listener is owed). Eight matches the storage SCC queue the lookups wait in.
@@ -108,6 +120,41 @@ pub(crate) fn send(
         ..DispatchRequest::default()
     };
     scc.dispatch(HandlerRole::Authorization, &rq)
+}
+
+/// (S4.21) Has storage revoke session `session_id`, the session whose access token hashes to `hash` (module docs,
+/// "Revoke"): the hash and the session ID only, never the token text.
+///
+/// # Errors
+/// `AUZ_TIME_UNTRUSTED` when storage has no qualified time; `AUZ_DEPENDENCY_UNAVAILABLE` for an SCC failure, any other
+/// non-`200` answer or a malformed one. A refusal is the `Ok(Revoked::Refused)` answer, never an error.
+pub(crate) fn revoke(
+    scc: &dyn StorageScc,
+    hash: &TokenHash,
+    session_id: &CredentialId,
+) -> Result<Revoked, ErrorCode> {
+    let body = issue_wire::encode_revoke_request(hash.as_bytes(), session_id.as_bytes());
+    let answer = send(scc, OP_SESSION_REVOKE, body).map_err(|e| {
+        tracing::warn!(error = %e, "cluster session revoke: storage is unavailable over the SCC");
+        auz::AUZ_DEPENDENCY_UNAVAILABLE
+    })?;
+    if storage_untrusted(&answer) {
+        tracing::warn!(
+            "cluster session revoke: storage has no qualified time; nothing was revoked"
+        );
+        return Err(auz::AUZ_TIME_UNTRUSTED);
+    }
+    if answer.status != 200 {
+        tracing::warn!(
+            status = answer.status,
+            "cluster session revoke: storage did not revoke"
+        );
+        return Err(auz::AUZ_DEPENDENCY_UNAVAILABLE);
+    }
+    issue_wire::decode_revoke_result(&answer.body).map_err(|e| {
+        tracing::warn!(error = %e, "cluster session revoke: storage's answer is malformed");
+        auz::AUZ_DEPENDENCY_UNAVAILABLE
+    })
 }
 
 /// The product realm's accounts as storage reads them from CP-019 (`0x03`, `0x05` at System, `0x04` and `0x25` at the
@@ -218,6 +265,8 @@ pub(crate) struct ClusterSignIn {
     session: IssuedSession,
     principal: PrincipalId,
     cluster: ClusterId,
+    /// Storage's SCC, for [`ClusterSignIn::abandon`].
+    scc: Arc<dyn StorageScc>,
 }
 
 impl std::fmt::Debug for ClusterSignIn {
@@ -228,6 +277,34 @@ impl std::fmt::Debug for ClusterSignIn {
 }
 
 impl ClusterSignIn {
+    /// The session's principal (its audit's actor).
+    pub(crate) const fn principal(&self) -> PrincipalId {
+        self.principal
+    }
+
+    /// The session's ID (its audit's target); `None` for an all-zero ID, which storage never issues.
+    pub(crate) fn session_id(&self) -> Option<CredentialId> {
+        CredentialId::from_bytes(self.session.session_id).ok()
+    }
+
+    /// (S4.21) Leaves the issued session unusable after its `mgt.session.created` record was not written (nv-stx7's
+    /// condition 5): one revoke (Logout), best effort, with no retry; the token is dropped here and never returned. A
+    /// revoke that does not land logs a `warn!` naming the session ID only.
+    pub(crate) fn abandon(self) {
+        let revoked = self
+            .session_id()
+            .ok_or(auz::AUZ_DEPENDENCY_UNAVAILABLE)
+            .and_then(|sid| revoke(self.scc.as_ref(), &self.token.hash(), &sid));
+        if !matches!(revoked, Ok(Revoked::Revoked | Revoked::AlreadyRevoked)) {
+            let sid = self.session_id().map(|s| s.to_text()).unwrap_or_default();
+            tracing::warn!(
+                f.session_id = %sid,
+                "cluster login: the session's audit record was not written and its revoke did not land; its token \
+                 was not returned"
+            );
+        }
+    }
+
     /// The `201` body for `login`: the token once, and the session as storage issued it. `None` when a field cannot
     /// be shown (the session stays unreachable: its token is never returned).
     pub(crate) fn response(&self, login: &LoginName) -> Option<Vec<u8>> {
@@ -468,6 +545,7 @@ impl ProductLogin {
                     session,
                     principal: v.principal_id,
                     cluster: self.cluster,
+                    scc: Arc::clone(&self.scc),
                 })
             }
             Ok(Some(_)) => {

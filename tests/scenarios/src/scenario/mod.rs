@@ -76,6 +76,39 @@
 //! `json` (JSON Pointer -> the expected value, a string compared with a string there, or with the JSON text of a number
 //! or boolean). A negative `mgmt` step's `guard` is the problem's `code`, and it names no `expect.code` and no `save`.
 //!
+//! Writer-lock and wait steps, optional and additive (S5.12; SEAM-06 §3.7, the S3 extension operations 58-62):
+//!
+//! ```toml
+//! [[step]]
+//! actor            = "a"
+//! id               = "a-acquire"
+//! op               = "lock"
+//! lock             = "acquire"             # acquire | heartbeat | release | reconcile | break
+//! key              = "k"                   # POST /{bucket}/{key}?x-nv-stx-lock-<lock>
+//! lock_token       = "{a_token}"           # optional; the signed `x-nv-stx-lock-token`
+//! expected_counter = "{a_counter}"         # optional; the signed `x-nv-stx-lock-expected-counter`
+//! reason           = "operator break"      # optional; the signed `x-nv-stx-lock-reason`
+//! save             = { a_token = "LockToken", a_counter = "FencingCounter" }   # <WriterLockResult> element names
+//!
+//! [[step]]
+//! op = "wait"
+//! ms = 61000                               # 1..=600000; sends nothing and asserts nothing
+//! ```
+//!
+//! A `lock` step names `lock` and `key`; its status defaults to 200. `lock_token`, `expected_counter` and `reason` are
+//! 1 or more printable ASCII bytes with placeholders (the `mgmt` rules), each sent as its signed `x-nv-stx-lock-*`
+//! header; whether the operation accepts the header is the server's to judge, so a scenario may send one to show its
+//! refusal. `lock_token` is also allowed on `put` (the whole PutObject's token); the other lock fields are refused on
+//! every op but `lock`. A `lock` step's `save` maps a placeholder to an element of the answer's `<WriterLockResult>`
+//! (1-64 of `[A-Za-z0-9]`, a letter first), read from a 2xx answer only; a negative `lock` step saves nothing. A `wait`
+//! step names `ms` and may name its `actor` (whose pause it is), and nothing else; it is neither an assertion nor a
+//! request, and needs no `actor` when `[[actor]]` is declared. A negative `put` wrote nothing, so `same-as-put` never
+//! names one.
+//!
+//! `expect.retry_after = true | false`, optional on every S3 step (`lock` and `put` included) and refused on `mgmt`:
+//! the answer must carry a `Retry-After` header (`true`) or none (`false`). It tells two refusals with the same status
+//! and `<Code>` apart where the renderer sends `Retry-After` for one kind only.
+//!
 //! [`run`] executes a scenario against a real S3 endpoint and builds its `nv-stx.evidence.run.v1` record.
 
 pub mod run;
@@ -139,7 +172,8 @@ pub enum Probe {
     S3EndpointReachable,
 }
 
-/// A step's operation: an S3 operation, or `mgmt`, one management-API request.
+/// A step's operation: an S3 operation, `lock` (an S3 writer-lock extension operation), `mgmt` (one management-API
+/// request), or `wait` (a pause).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Op {
@@ -149,16 +183,18 @@ pub enum Op {
     List,
     Delete,
     Mgmt,
+    Lock,
+    Wait,
 }
 
 impl Op {
     /// The status a step expects when its `expect` names none: the operation's S3 success status. `mgmt` has none
-    /// (0): a `mgmt` step must name its `expect.status`.
+    /// (0): a `mgmt` step must name its `expect.status`; `wait` sends nothing (0).
     pub fn default_status(self) -> u16 {
         match self {
             Op::Delete => 204,
-            Op::Put | Op::Get | Op::Head | Op::List => 200,
-            Op::Mgmt => 0,
+            Op::Put | Op::Get | Op::Head | Op::List | Op::Lock => 200,
+            Op::Mgmt | Op::Wait => 0,
         }
     }
 
@@ -171,9 +207,56 @@ impl Op {
             Op::List => "list",
             Op::Delete => "delete",
             Op::Mgmt => "mgmt",
+            Op::Lock => "lock",
+            Op::Wait => "wait",
         }
     }
 }
+
+/// A `lock` step's writer-lock operation (SEAM-06 §3.7; S3 operations 58-62).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LockAction {
+    Acquire,
+    Heartbeat,
+    Release,
+    Reconcile,
+    Break,
+}
+
+impl LockAction {
+    /// The lower-case name, as written in `scenario.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LockAction::Acquire => "acquire",
+            LockAction::Heartbeat => "heartbeat",
+            LockAction::Release => "release",
+            LockAction::Reconcile => "reconcile",
+            LockAction::Break => "break",
+        }
+    }
+
+    /// The request's query, a bare parameter: `POST /{bucket}/{key}?x-nv-stx-lock-<action>`.
+    pub fn query(self) -> &'static str {
+        match self {
+            LockAction::Acquire => "x-nv-stx-lock-acquire",
+            LockAction::Heartbeat => "x-nv-stx-lock-heartbeat",
+            LockAction::Release => "x-nv-stx-lock-release",
+            LockAction::Reconcile => "x-nv-stx-lock-reconcile",
+            LockAction::Break => "x-nv-stx-lock-break",
+        }
+    }
+}
+
+/// The longest `wait` a step may ask for (10 minutes).
+pub const MAX_WAIT_MS: u64 = 600_000;
+
+/// The signed header each lock field is sent as: (field, header).
+pub const LOCK_HEADERS: [(&str, &str); 3] = [
+    ("lock_token", "x-nv-stx-lock-token"),
+    ("expected_counter", "x-nv-stx-lock-expected-counter"),
+    ("reason", "x-nv-stx-lock-reason"),
+];
 
 /// A `mgmt` step's HTTP method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -237,9 +320,25 @@ pub struct Step {
     /// `mgmt` only: the `If-Match` header, with placeholders.
     #[serde(default)]
     pub if_match: Option<String>,
-    /// `mgmt` only: placeholder name -> the JSON Pointer of the answer's value it takes, for later steps.
+    /// `mgmt` and `lock` only: placeholder name -> the JSON Pointer (`mgmt`) or the `<WriterLockResult>` element name
+    /// (`lock`) of the answer's value it takes, for later steps.
     #[serde(default)]
     pub save: BTreeMap<String, String>,
+    /// `lock` only, and required there: the writer-lock operation.
+    #[serde(default)]
+    pub lock: Option<LockAction>,
+    /// `lock` and `put` only: the signed `x-nv-stx-lock-token` header, with placeholders.
+    #[serde(default)]
+    pub lock_token: Option<String>,
+    /// `lock` only: the signed `x-nv-stx-lock-expected-counter` header, with placeholders.
+    #[serde(default)]
+    pub expected_counter: Option<String>,
+    /// `lock` only: the signed `x-nv-stx-lock-reason` header, with placeholders.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// `wait` only, and required there: the pause in milliseconds, 1..=[`MAX_WAIT_MS`].
+    #[serde(default)]
+    pub ms: Option<u64>,
 }
 
 /// A negative step's assertion (`nv_stx_testkit::evidence` negative `AssertionRecord`, SEAM-01 INV-WS-25).
@@ -287,6 +386,9 @@ pub struct Expect {
     /// `mgmt` only: JSON Pointer -> the value the answer holds there (with placeholders).
     #[serde(default)]
     pub json: BTreeMap<String, String>,
+    /// S3 steps only: the answer carries a `Retry-After` header (`true`) or none (`false`); absent, not checked.
+    #[serde(default)]
+    pub retry_after: Option<bool>,
 }
 
 /// What a GET's body must be.
@@ -314,6 +416,14 @@ impl Step {
     /// The actor whose endpoint carries this step's request: `via`, else the step's own actor.
     pub fn endpoint_actor(&self) -> Option<&str> {
         self.via.as_deref().or(self.actor.as_deref())
+    }
+
+    /// The lock fields this step sets: (field, signed header, template), in [`LOCK_HEADERS`] order.
+    pub fn lock_fields(&self) -> impl Iterator<Item = (&'static str, &'static str, &str)> {
+        LOCK_HEADERS
+            .iter()
+            .zip([&self.lock_token, &self.expected_counter, &self.reason])
+            .filter_map(|(&(field, header), v)| v.as_deref().map(|t| (field, header, t)))
     }
 
     /// This step's assertion ID: its `id`, else `step-<n>-<op>` for the 1-based step `n`.
@@ -371,6 +481,19 @@ pub fn valid_var_name(s: &str) -> bool {
 /// A JSON Pointer a step may name: a leading `/` (the whole document is never named), at most 1024 bytes.
 fn valid_pointer(p: &str) -> bool {
     p.starts_with('/') && p.len() <= 1024
+}
+
+/// An XML element name a `lock` step may save: 1-64 of `[A-Za-z0-9]`, a letter first.
+pub fn valid_element(s: &str) -> bool {
+    s.len() <= 64
+        && s.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// A header value a lock field may hold, before or after its placeholders are filled: 1 or more printable ASCII
+/// bytes (0x20..=0x7E).
+pub fn valid_header_text(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
 /// An error code a step may expect: 1-64 of `[A-Za-z0-9_]`, not [`nv_stx_testkit::evidence::OBSERVED_ACCEPTED`].
@@ -558,9 +681,19 @@ impl Scenario {
                     _ => {}
                 }
             }
+            if s.op == Op::Wait {
+                wait_errors(n, s, &mut e);
+                continue;
+            }
             if !self.actors.is_empty() && s.actor.is_none() {
                 e.push(format!(
                     "step {n}: [[actor]] is declared, so the step names its `actor`"
+                ));
+            }
+            if s.ms.is_some() {
+                e.push(format!(
+                    "step {n}: `ms` is for wait only, not {}",
+                    s.op.as_str()
                 ));
             }
             if let Some(id) = &s.id {
@@ -606,6 +739,31 @@ impl Scenario {
                     Some(_) => {}
                 }
             }
+            if s.op == Op::Lock {
+                lock_errors(n, s, &mut e);
+            } else {
+                if s.lock.is_some() {
+                    e.push(format!(
+                        "step {n}: `lock` is for lock steps only, not {}",
+                        s.op.as_str()
+                    ));
+                }
+                for (field, _, t) in s.lock_fields() {
+                    if field == "lock_token" && s.op == Op::Put {
+                        header_template(n, field, t, &mut e);
+                    } else if field == "lock_token" {
+                        e.push(format!(
+                            "step {n}: `lock_token` is for lock and put steps only, not {}",
+                            s.op.as_str()
+                        ));
+                    } else {
+                        e.push(format!(
+                            "step {n}: `{field}` is for lock steps only, not {}",
+                            s.op.as_str()
+                        ));
+                    }
+                }
+            }
             if s.op == Op::Mgmt {
                 mgmt_errors(n, s, &mut e);
             } else {
@@ -616,7 +774,8 @@ impl Scenario {
                     ("body", s.body.is_some()),
                     ("idempotency_key", s.idempotency_key.is_some()),
                     ("if_match", s.if_match.is_some()),
-                    ("save", !s.save.is_empty()),
+                    // a lock step saves from its <WriterLockResult> (`lock_errors`)
+                    ("save", !s.save.is_empty() && s.op != Op::Lock),
                     ("expect.code", expect.is_some_and(|x| x.code.is_some())),
                     (
                         "expect.pointer",
@@ -673,16 +832,99 @@ impl Scenario {
     }
 
     /// The size of the latest put of `key` before step index `i` (0-based) by step `i`'s actor (with no `[[actor]]`
-    /// declared, every step's actor is the same implicit one).
+    /// declared, every step's actor is the same implicit one). A negative put is skipped: it must be refused, so it
+    /// wrote nothing (and a run whose negative put was accepted stops there).
     pub fn put_size_before(&self, i: usize, key: &str) -> Option<u64> {
         let actor = self.steps.get(i).and_then(|s| s.actor.as_deref());
         self.steps[..i.min(self.steps.len())]
             .iter()
             .rev()
             .find(|s| {
-                s.op == Op::Put && s.key.as_deref() == Some(key) && s.actor.as_deref() == actor
+                s.op == Op::Put
+                    && s.negative.is_none()
+                    && s.key.as_deref() == Some(key)
+                    && s.actor.as_deref() == actor
             })
             .and_then(|s| s.size)
+    }
+}
+
+/// A lock field's template (step `n`, 1-based): printable ASCII with a valid placeholder syntax; its value only exists
+/// at run time.
+fn header_template(n: usize, field: &str, t: &str, e: &mut Vec<String>) {
+    if !valid_header_text(t) {
+        e.push(format!(
+            "step {n}: {field} is not 1 or more printable ASCII"
+        ));
+    }
+    if let Err(why) = fill(t, |_| Some(String::new())) {
+        e.push(format!("step {n}: {field}: {why}"));
+    }
+}
+
+/// The rules of a `lock` step (step `n`, 1-based) serde cannot express; its key and the mgmt-only fields are checked
+/// with the S3 steps'.
+fn lock_errors(n: usize, s: &Step, e: &mut Vec<String>) {
+    if s.lock.is_none() {
+        e.push(format!("step {n}: a lock step needs `lock`"));
+    }
+    for (field, _, t) in s.lock_fields() {
+        header_template(n, field, t, e);
+    }
+    for (var, elem) in &s.save {
+        if !valid_var_name(var) {
+            e.push(format!(
+                "step {n}: save `{var}` is not a placeholder name (1-64 of [a-z0-9_])"
+            ));
+        }
+        if !valid_element(elem) {
+            e.push(format!(
+                "step {n}: save {var}: `{elem}` is not an XML element name (1-64 of [A-Za-z0-9], a letter first)"
+            ));
+        }
+    }
+    if s.negative.is_some() && !s.save.is_empty() {
+        e.push(format!("step {n}: a negative step saves nothing"));
+    } else if !s.save.is_empty() && !(200..300).contains(&s.expected_status()) {
+        e.push(format!(
+            "step {n}: a lock step saves from a 2xx <WriterLockResult> only, not a {} answer",
+            s.expected_status()
+        ));
+    }
+}
+
+/// The rules of a `wait` step (step `n`, 1-based): `ms`, an optional `actor`, nothing else.
+fn wait_errors(n: usize, s: &Step, e: &mut Vec<String>) {
+    match s.ms {
+        None => e.push(format!("step {n}: a wait needs `ms`")),
+        Some(ms) if !(1..=MAX_WAIT_MS).contains(&ms) => {
+            e.push(format!("step {n}: ms {ms} is not 1..={MAX_WAIT_MS}"))
+        }
+        Some(_) => {}
+    }
+    for (field, set) in [
+        ("key", s.key.is_some()),
+        ("size", s.size.is_some()),
+        ("expect", s.expect.is_some()),
+        ("via", s.via.is_some()),
+        ("id", s.id.is_some()),
+        ("negative", s.negative.is_some()),
+        ("method", s.method.is_some()),
+        ("path", s.path.is_some()),
+        ("body", s.body.is_some()),
+        ("idempotency_key", s.idempotency_key.is_some()),
+        ("if_match", s.if_match.is_some()),
+        ("save", !s.save.is_empty()),
+        ("lock", s.lock.is_some()),
+        ("lock_token", s.lock_token.is_some()),
+        ("expected_counter", s.expected_counter.is_some()),
+        ("reason", s.reason.is_some()),
+    ] {
+        if set {
+            e.push(format!(
+                "step {n}: `{field}` is not for a wait (a wait names `ms` and its `actor` only)"
+            ));
+        }
     }
 }
 
@@ -768,6 +1010,11 @@ fn mgmt_errors(n: usize, s: &Step, e: &mut Vec<String>) {
             ));
         }
     }
+    if x.retry_after.is_some() {
+        e.push(format!(
+            "step {n}: `expect.retry_after` is for S3 steps, not mgmt"
+        ));
+    }
     if let Some(p) = &x.pointer
         && !valid_pointer(p)
     {
@@ -782,5 +1029,308 @@ fn mgmt_errors(n: usize, s: &Step, e: &mut Vec<String>) {
             ));
         }
         template("expect.json", v, e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEAD: &str = r#"
+schema  = "nv-stx.scenario.v1"
+code    = "lk"
+name    = "t"
+seed    = 1
+purpose = "p"
+
+[health]
+probes = ["s3-endpoint-reachable"]
+"#;
+
+    fn parse(steps: &str) -> Result<Scenario, String> {
+        Scenario::parse(&format!("{HEAD}\n{steps}"))
+    }
+
+    fn refused(steps: &str, want: &str) {
+        let e = parse(steps).unwrap_err();
+        assert!(e.contains(want), "`{want}` not in: {e}");
+    }
+
+    const ACQUIRE: &str = r#"
+[[step]]
+id   = "acq"
+op   = "lock"
+lock = "acquire"
+key  = "k"
+save = { tok = "LockToken", ctr = "FencingCounter" }
+"#;
+
+    /// The lock fields, `wait` and a put's token parse; a lock step's status defaults to 200, a wait's to none.
+    #[test]
+    fn lock_wait_and_put_token_parse() {
+        let sc = parse(&format!(
+            r#"{ACQUIRE}
+[[step]]
+op               = "lock"
+lock             = "break"
+key              = "k"
+expected_counter = "{{ctr}}"
+reason           = "operator break"
+expect           = {{ status = 409 }}
+negative         = {{ paired_positive = "acq", pairing = "denied-vs-permitted-same-fixture", guard = "OperationAborted", falsified_by = "known-invalid" }}
+
+[[step]]
+op = "wait"
+ms = 61000
+
+[[step]]
+op         = "put"
+key        = "k"
+size       = 10
+lock_token = "{{tok}}"
+"#
+        ))
+        .unwrap();
+        let s = &sc.steps;
+        assert_eq!((s[0].op, s[0].lock), (Op::Lock, Some(LockAction::Acquire)));
+        assert_eq!(s[0].expected_status(), 200);
+        assert_eq!(s[0].save.get("tok").map(String::as_str), Some("LockToken"));
+        assert_eq!(
+            s[1].lock.map(LockAction::query),
+            Some("x-nv-stx-lock-break")
+        );
+        let fields: Vec<_> = s[1].lock_fields().collect();
+        assert_eq!(
+            fields,
+            [
+                (
+                    "expected_counter",
+                    "x-nv-stx-lock-expected-counter",
+                    "{ctr}"
+                ),
+                ("reason", "x-nv-stx-lock-reason", "operator break")
+            ]
+        );
+        assert_eq!(
+            (s[2].op, s[2].ms, s[2].expected_status()),
+            (Op::Wait, Some(61000), 0)
+        );
+        assert_eq!(
+            s[3].lock_fields().collect::<Vec<_>>(),
+            [("lock_token", "x-nv-stx-lock-token", "{tok}")]
+        );
+        for (a, q) in [
+            (LockAction::Acquire, "x-nv-stx-lock-acquire"),
+            (LockAction::Heartbeat, "x-nv-stx-lock-heartbeat"),
+            (LockAction::Release, "x-nv-stx-lock-release"),
+            (LockAction::Reconcile, "x-nv-stx-lock-reconcile"),
+        ] {
+            assert_eq!(a.query(), q);
+        }
+    }
+
+    /// DENY: lock fields on get, list and mgmt are refused, `lock_token` everywhere but lock and put; PRESERVE: the
+    /// same fields parse on a lock step (`lock_wait_and_put_token_parse`).
+    #[test]
+    fn lock_fields_refused_off_lock_steps() {
+        for op in ["get", "list", "head", "delete"] {
+            for (field, value) in [
+                ("lock", "\"acquire\""),
+                ("expected_counter", "\"1\""),
+                ("reason", "\"r\""),
+            ] {
+                refused(
+                    &format!("[[step]]\nop = \"{op}\"\nkey = \"k\"\n{field} = {value}\n"),
+                    &format!("step 1: `{field}` is for lock steps only, not {op}"),
+                );
+            }
+            refused(
+                &format!("[[step]]\nop = \"{op}\"\nkey = \"k\"\nlock_token = \"t\"\n"),
+                &format!("step 1: `lock_token` is for lock and put steps only, not {op}"),
+            );
+        }
+        let mgmt = "[[step]]\nop = \"mgmt\"\nmethod = \"GET\"\npath = \"/v1/x\"\nexpect = { status = 200 }\n";
+        refused(
+            &format!("{mgmt}lock = \"release\"\n"),
+            "step 1: `lock` is for lock steps only, not mgmt",
+        );
+        refused(
+            &format!("{mgmt}lock_token = \"t\"\n"),
+            "step 1: `lock_token` is for lock and put steps only, not mgmt",
+        );
+        refused(
+            &format!("{mgmt}reason = \"r\"\n"),
+            "step 1: `reason` is for lock steps only, not mgmt",
+        );
+        // a put's save stays mgmt/lock only
+        refused(
+            "[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\nsave = { a = \"LockToken\" }\n",
+            "step 1: `save` is for mgmt steps only, not put",
+        );
+        refused(
+            "[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\nms = 5\n",
+            "step 1: `ms` is for wait only, not put",
+        );
+    }
+
+    /// DENY: a lock step without `lock` or `key`, a bad save element, a save on a negative or non-2xx step, a
+    /// non-printable header or a broken placeholder, and a wait without `ms`, outside its range or with other fields.
+    #[test]
+    fn lock_and_wait_rules() {
+        refused(
+            "[[step]]\nop = \"lock\"\nkey = \"k\"\n",
+            "step 1: a lock step needs `lock`",
+        );
+        refused(
+            "[[step]]\nop = \"lock\"\nlock = \"acquire\"\n",
+            "step 1: a lock needs `key`",
+        );
+        refused(
+            "[[step]]\nop = \"lock\"\nlock = \"acquire\"\nkey = \"k\"\nsave = { t = \"<LockToken>\" }\n",
+            "is not an XML element name",
+        );
+        refused(
+            "[[step]]\nop = \"lock\"\nlock = \"acquire\"\nkey = \"k\"\nsave = { T = \"LockToken\" }\n",
+            "save `T` is not a placeholder name",
+        );
+        refused(
+            "[[step]]\nop = \"lock\"\nlock = \"acquire\"\nkey = \"k\"\nexpect = { status = 409 }\nsave = { t = \"LockToken\" }\n",
+            "saves from a 2xx <WriterLockResult> only",
+        );
+        refused(
+            &format!(
+                "{ACQUIRE}[[step]]\nop = \"lock\"\nlock = \"acquire\"\nkey = \"k\"\nsave = {{ t = \"LockToken\" }}\n\
+                 expect = {{ status = 409 }}\nnegative = {{ paired_positive = \"acq\", pairing = \
+                 \"denied-vs-permitted-same-fixture\", guard = \"OperationAborted\", falsified_by = \"known-invalid\" }}\n"
+            ),
+            "step 2: a negative step saves nothing",
+        );
+        refused(
+            "[[step]]\nop = \"lock\"\nlock = \"heartbeat\"\nkey = \"k\"\nlock_token = \"a\\tb\"\n",
+            "step 1: lock_token is not 1 or more printable ASCII",
+        );
+        refused(
+            "[[step]]\nop = \"lock\"\nlock = \"heartbeat\"\nkey = \"k\"\nlock_token = \"{Tok}\"\n",
+            "step 1: lock_token: placeholder `{Tok}` is not 1-64 of [a-z0-9_]",
+        );
+        refused(
+            "[[step]]\nop = \"lock\"\nlock = \"acquire\"\nkey = \"k\"\nsize = 1\n",
+            "step 1: `size` is for put only, not lock",
+        );
+        refused("[[step]]\nop = \"wait\"\n", "step 1: a wait needs `ms`");
+        refused(
+            "[[step]]\nop = \"wait\"\nms = 0\n",
+            "step 1: ms 0 is not 1..=600000",
+        );
+        refused(
+            "[[step]]\nop = \"wait\"\nms = 600001\n",
+            "step 1: ms 600001 is not 1..=600000",
+        );
+        for (field, value) in [
+            ("key", "\"k\""),
+            ("id", "\"w\""),
+            ("expect", "{ status = 200 }"),
+            ("lock_token", "\"t\""),
+        ] {
+            refused(
+                &format!("[[step]]\nop = \"wait\"\nms = 1\n{field} = {value}\n"),
+                &format!("step 1: `{field}` is not for a wait"),
+            );
+        }
+    }
+
+    /// A wait needs no actor when actors are declared (it may name one, which must be declared); every other step
+    /// still does.
+    #[test]
+    fn wait_actor_is_optional() {
+        let actors = "[[actor]]\nname = \"a\"\n";
+        parse(&format!(
+            "{actors}[[step]]\nactor = \"a\"\nop = \"put\"\nkey = \"k\"\nsize = 1\n[[step]]\nop = \"wait\"\nms = 1\n\
+             [[step]]\nactor = \"a\"\nop = \"wait\"\nms = 1\n"
+        ))
+        .unwrap();
+        refused(
+            &format!("{actors}[[step]]\nactor = \"z\"\nop = \"wait\"\nms = 1\n"),
+            "step 1: actor `z` is not a declared [[actor]]",
+        );
+        refused(
+            &format!("{actors}[[step]]\nop = \"lock\"\nlock = \"acquire\"\nkey = \"k\"\n"),
+            "step 1: [[actor]] is declared, so the step names its `actor`",
+        );
+    }
+
+    /// A negative put wrote nothing: `same-as-put` names the latest earlier positive put of the key.
+    #[test]
+    fn same_as_put_skips_a_negative_put() {
+        let sc = parse(
+            r#"
+[[step]]
+id   = "p"
+op   = "put"
+key  = "k"
+size = 10
+
+[[step]]
+op       = "put"
+key      = "k"
+size     = 20
+expect   = { status = 409 }
+negative = { paired_positive = "p", pairing = "denied-vs-permitted-same-fixture", guard = "OperationAborted", falsified_by = "known-invalid" }
+
+[[step]]
+op     = "get"
+key    = "k"
+expect = { status = 200, body = "same-as-put" }
+"#,
+        )
+        .unwrap();
+        assert_eq!(sc.put_size_before(2, "k"), Some(10));
+    }
+
+    #[test]
+    fn element_and_header_text() {
+        assert!(valid_element("LockToken") && valid_element("A1"));
+        assert!(!valid_element("") && !valid_element("1A") && !valid_element("a-b"));
+        assert!(!valid_element(&"a".repeat(65)));
+        assert!(valid_header_text("a b ~") && !valid_header_text("") && !valid_header_text("a\nb"));
+    }
+
+    /// `expect.retry_after` parses on S3 steps (lock, put and get) and is absent by default; DENY: refused on mgmt.
+    #[test]
+    fn retry_after_parses_on_s3_steps_and_is_refused_on_mgmt() {
+        let sc = parse(&format!(
+            r#"{ACQUIRE}
+[[step]]
+op       = "lock"
+lock     = "acquire"
+key      = "k"
+expect   = {{ status = 409, retry_after = true }}
+negative = {{ paired_positive = "acq", pairing = "denied-vs-permitted-same-fixture", guard = "OperationAborted", falsified_by = "known-invalid" }}
+
+[[step]]
+op     = "put"
+key    = "k"
+size   = 1
+expect = {{ status = 200, retry_after = false }}
+
+[[step]]
+op  = "get"
+key = "k"
+"#
+        ))
+        .unwrap();
+        let ra = |i: usize| sc.steps[i].expect.as_ref().and_then(|x| x.retry_after);
+        assert_eq!(
+            (ra(0), ra(1), ra(2), ra(3)),
+            (None, Some(true), Some(false), None)
+        );
+        refused(
+            "[[step]]\nop = \"mgmt\"\nmethod = \"GET\"\npath = \"/v1/x\"\nexpect = { status = 503, retry_after = true }\n",
+            "step 1: `expect.retry_after` is for S3 steps, not mgmt",
+        );
+        refused(
+            "[[step]]\nop = \"get\"\nkey = \"k\"\nexpect = { retry_after = \"yes\" }\n",
+            "not a valid",
+        );
     }
 }

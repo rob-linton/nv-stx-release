@@ -25,6 +25,12 @@ systemd-units = []
 # delivery for host method 0x0011, dialled through `nv_stx_net::egress::connect` over rustls `tls.external`. Off by
 # default: the lb's `gate` build never dials for a worker; nv-stx-plugin enables it for `dev`
 webhook-egress = ["dep:nv-stx-net", "dep:rustls", "dep:zeroize"]
+# S3.7 (WP-D2-07 task 3; SEAM-20 §3.28 names): the supervisor's `ext.hook.timeout` and `ext.worker.kill` failpoints
+# (`supervisor::CallFault`), armed by object-key prefix through `WorkerSupervisor::with_failpoints`. Only
+# nv-stx-storage's `dev-failpoints` forwards it (armed by its bed fault path, `NVSTX_BED_FAILPOINTS`); the name makes
+# every build that reaches it development_only, and `xtask dist` refuses it in every artifact graph
+# (`nv_stx_build::graph::failpoint_feature`).
+dev-failpoints = []
 
 [dependencies]
 nv-stx-extension-api = { workspace = true }

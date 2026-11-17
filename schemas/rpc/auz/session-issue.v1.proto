@@ -98,3 +98,32 @@ message RealmConfirmResult {
   bytes realm_id = 1;                      // 16 B, bootstrap_realm_id of storage's verified statement; its 0x03 is Active
   bytes cluster_id = 2;                    // 16 B, storage's verified catalog's cluster
 }
+
+// session_revoke (S4.21 cluster logout; the SEAM-03 co-owner nv-stx5's and the SEAM-14 owner nv-stx7's conditions of 16
+// November 2026): `DispatchRequest.body` = a `SessionRevokeRequest`, in its canonical encoding with both fields and no
+// other (an unknown field, a token, a missing or mis-sized field is `ERR_MALFORMED_MESSAGE`, before anything is read).
+// The agent sends it only after its own verify accepted the presented cluster access token: `token_hash` is that
+// token's SHA-256 (never the token), `session_id` that verify's session. Storage reads its qualified time first (none:
+// `AUZ_TIME_UNTRUSTED`, 503, nothing written), then under a kernel-minted `ClusterSessionRevokeGrant` reads the 0x29 row
+// of the hash and, for update, the 0x28 row it names; the index must name `session_id`, and the row must bind, be
+// Active and lie before its deadlines. It then moves that row Active -> Revoked (Logout) by one compare-and-set, every
+// other field unchanged (field 24 stays the issue's; the 0x29 row is kept). Result: status 200 with `body` = a
+// `SessionRevokeResult`: REVOKED (this request's write committed: the only outcome the agent audits), ALREADY_REVOKED
+// (the row already Revoked (Logout) under that index: nothing written; also an undetermined commit whose re-read found
+// it so, which storage logs), or REFUSED (one answer for every other cause, nothing written). A store failure is a
+// problem document (`AUZ_DEPENDENCY_UNAVAILABLE`, 503).
+message SessionRevokeRequest {
+  bytes token_hash = 1;                    // 32 B, SHA-256 of the presented access token
+  bytes session_id = 2;                    // 16 B non-zero CredentialId, the agent's verified session
+}
+
+enum SessionRevokeOutcome {
+  SESSION_REVOKE_OUTCOME_UNSPECIFIED = 0;  // refused at decode
+  SESSION_REVOKE_OUTCOME_REVOKED = 1;
+  SESSION_REVOKE_OUTCOME_ALREADY_REVOKED = 2;
+  SESSION_REVOKE_OUTCOME_REFUSED = 3;
+}
+
+message SessionRevokeResult {
+  SessionRevokeOutcome outcome = 1;        // the only field
+}
