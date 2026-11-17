@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use nv_stx_extension_api::errors::ExtError;
 
-use super::{PinnedExecutable, UnitControl, UnitTarget, start_in_unit};
+use super::{HostGrant, PinnedExecutable, UnitControl, UnitTarget, start_in_unit};
 use crate::supervisor::{BindingConfigOffer, LiveWorker, WorkerKey, WorkerLauncher};
 
 /// systemctl, by absolute path (never looked up on `PATH`).
@@ -231,6 +231,7 @@ pub struct SystemdLauncher {
     units: Arc<WorkerUnits>,
     target: UnitTarget,
     exe: Exe,
+    grants: Option<GrantResolver>,
 }
 
 /// What a [`SystemdLauncher`] serves.
@@ -241,6 +242,10 @@ enum Exe {
     /// that pin that release.
     Release(PinnedExecutable),
 }
+
+/// (S4.23 piece B) The host grant of the worker a key names, read at each launch: `None` grants nothing (every host
+/// call denied).
+pub type GrantResolver = Arc<dyn Fn(&WorkerKey) -> Option<HostGrant> + Send + Sync>;
 
 impl SystemdLauncher {
     /// The launcher of slot `uid` of `units`' pool, serving `exe`.
@@ -254,6 +259,7 @@ impl SystemdLauncher {
             units: Arc::new(units),
             target: UnitTarget { uid, unit, socket },
             exe: Exe::Bare(exe),
+            grants: None,
         })
     }
 
@@ -270,6 +276,13 @@ impl SystemdLauncher {
         let mut l = Self::new(units, uid, PathBuf::new())?;
         l.exe = Exe::Release(exe);
         Ok(l)
+    }
+
+    /// This launcher with each worker's host policy from `grants` (S4.23 piece B); without it, none.
+    #[must_use]
+    pub fn with_grants(mut self, grants: GrantResolver) -> Self {
+        self.grants = Some(grants);
+        self
     }
 
     /// The unit, uid and broker socket this launcher starts.
@@ -295,7 +308,8 @@ impl WorkerLauncher for SystemdLauncher {
             }
         };
         let control: Arc<dyn UnitControl> = self.units.clone();
-        match start_in_unit(control, &self.target, &exe, ACCEPT_DEADLINE, config) {
+        let grant = self.grants.as_ref().and_then(|g| g(key));
+        match start_in_unit(control, &self.target, &exe, ACCEPT_DEADLINE, config, grant) {
             Ok(w) => {
                 if w.refused_peers() > 0 {
                     // a peer that was not the unit's launcher was refused and dropped (SEAM-19 §3.4)
@@ -461,6 +475,7 @@ mod tests {
             binding: [0; 16],
             generation: 1,
             digest: [0x5a; 32],
+            namespace: None,
         };
         assert!(matches!(
             launcher.launch(&key, &BindingConfigOffer::default()),
@@ -512,6 +527,7 @@ mod tests {
             binding: [1; 16],
             generation: 1,
             digest,
+            namespace: None,
         };
         for bad in [&b"[]"[..], b"\xff{", b""] {
             let config = BindingConfigOffer {
