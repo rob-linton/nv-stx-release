@@ -41,10 +41,12 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # sampler as the bed (`time_sampler`), whose qualified time `internal.auz.session_resolve` carries to the agent; with
 # no TimePolicy row the sampler dials nothing and time stays unqualified (503 `AUZ_TIME_UNTRUSTED`).
 # S4.4 slice 1 (WP-D3-04): it also names CP-017 (already in `default`, `generic` and `bed-config-source`), whose
-# compaction planner the reclaimer (`exec::reclaim`, a `data-path` module) runs.
+# compaction planner the reclaimer (`exec::reclaim`, a `data-path` module) runs. S4.4 slice 2 (WP-D3-04 task 1): it also
+# names CP-016 (already in `default` and `generic`), whose scrub planner the scrub (`exec::serve::scrub`) runs; the scrub
+# itself is off unless `[scrub] bytes_per_s` is set.
 # B5-18 M1: it also enables the kernel's `audit-seal-mint`, the context the T1 audit sealer (`exec::audit_sealer`, a
 # `data-path` module) re-mints for each pass over a namespace this node serves (SEAM-14 owner nv-stx7's condition 4).
-data-path = ["provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-kernel/audit-seal-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-cp-014-xfs-store?/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts"]
+data-path = ["provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-kernel/audit-seal-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-cp-014-xfs-store?/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts"]
 # WP-M0-20 task 4c slice 2b (zero-plugin core): CP-011 crypto at rest. The PUT seals and the GET opens an encrypted
 # bucket's records with CP-011's software AES-256-GCM engine under DEKs from the configured data-KMS (SEAM-15 §3.8,
 # SEAM-04 §3.10-§3.11; `src/cp011.rs`). S4.12b C3 (XO, 15 November 2026): in `default` and `generic`, so every shipped

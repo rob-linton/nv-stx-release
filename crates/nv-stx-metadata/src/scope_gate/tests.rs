@@ -118,15 +118,15 @@ const OPS: [FamilyOp; 4] = [Get, Scan, Put, Delete];
 /// Every purpose that existed before S6.25 (F) except MeteringReconcile (restricted since S4.2 task 8a) and LbAdapter
 /// (restricted since S4.20 slice 1): none of them is restricted by the gate.
 const UNRESTRICTED: [ScopePurpose; 9] = [
-    ScopePurpose::ObjectIo,
-    ScopePurpose::Catalog,
-    ScopePurpose::Management,
     ScopePurpose::BackupRead,
-    ScopePurpose::Export,
-    ScopePurpose::Restore,
-    ScopePurpose::GcPlanning,
     ScopePurpose::BucketAdmin,
+    ScopePurpose::Catalog,
+    ScopePurpose::Export,
+    ScopePurpose::GcPlanning,
+    ScopePurpose::Management,
+    ScopePurpose::ObjectIo,
     ScopePurpose::PrincipalAdmin,
+    ScopePurpose::Restore,
 ];
 
 const OWN: &str = "dev-gate/object.committed";
@@ -209,16 +209,17 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
     for domain in DOMAINS {
         for family in 0..=u8::MAX {
             for op in OPS {
+                // listed by purpose name, one per entry
                 for (purpose, allows) in [
-                    (ScopePurpose::OutboxScan, OUTBOX_SCAN_ALLOWS),
                     (ScopePurpose::FeedDelivery, FEED_DELIVERY_ALLOWS),
+                    (ScopePurpose::LbAdapter, LB_METER_ALLOWS),
                     (ScopePurpose::MeteringReconcile, METERING_RECONCILE_ALLOWS),
                     (
                         ScopePurpose::NamespaceProfileAdmin,
                         NAMESPACE_PROFILE_ALLOWS,
                     ),
+                    (ScopePurpose::OutboxScan, OUTBOX_SCAN_ALLOWS),
                     (ScopePurpose::RoleBindingAdmin, ROLE_BINDING_ALLOWS),
-                    (ScopePurpose::LbAdapter, LB_METER_ALLOWS),
                 ] {
                     let admin_reads = matches!(
                         purpose,
@@ -246,13 +247,13 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
     // the two lists, exactly once each: nothing outside them was admitted
     assert_eq!(
         allowed,
-        OUTBOX_SCAN_ALLOWS.len()
+        2 * NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
             + FEED_DELIVERY_ALLOWS.len()
+            + LB_METER_ALLOWS.len()
             + METERING_RECONCILE_ALLOWS.len()
             + NAMESPACE_PROFILE_ALLOWS.len()
+            + OUTBOX_SCAN_ALLOWS.len()
             + ROLE_BINDING_ALLOWS.len()
-            + LB_METER_ALLOWS.len()
-            + 2 * NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
     );
     // the same answers by registry name: every registered namespace family outside the lists is refused
     for f in crate::families::all()
@@ -1256,72 +1257,54 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
     scope_violation(refuse_grant_scope(&s), "resolve / read snapshot");
 }
 
-/// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
-const EVERY_PURPOSE: [ScopePurpose; 30] = [
-    ScopePurpose::ObjectIo,
-    ScopePurpose::LbAdapter,
-    ScopePurpose::Catalog,
-    ScopePurpose::Management,
-    ScopePurpose::BackupRead,
-    ScopePurpose::Export,
-    ScopePurpose::Restore,
-    ScopePurpose::GcPlanning,
-    ScopePurpose::MeteringReconcile,
-    ScopePurpose::BucketAdmin,
-    ScopePurpose::PrincipalAdmin,
-    ScopePurpose::OutboxScan,
-    ScopePurpose::FeedDelivery,
-    ScopePurpose::ClusterBootstrap,
-    ScopePurpose::IdentityAdmin,
-    ScopePurpose::FolderSecurityAdmin,
-    ScopePurpose::NamespaceProfileAdmin,
-    ScopePurpose::ClusterSessionRead,
-    ScopePurpose::ClusterAccountLookup,
-    ScopePurpose::ClusterSessionIssue,
-    ScopePurpose::AdminAudit,
-    ScopePurpose::AdminAuditSeal,
-    ScopePurpose::RoleBindingAdmin,
-    ScopePurpose::BackupPolicyAdmin,
-    ScopePurpose::LimitsAdmin,
-    ScopePurpose::NamespaceAuthzRead,
-    ScopePurpose::RoleBindingRead,
-    ScopePurpose::IngressGroups,
-    ScopePurpose::ParityScrub,
-    ScopePurpose::NamespaceAuditSeal,
-];
-const fn listed(p: ScopePurpose) -> bool {
-    match p {
-        ScopePurpose::ObjectIo
-        | ScopePurpose::LbAdapter
-        | ScopePurpose::Catalog
-        | ScopePurpose::Management
-        | ScopePurpose::BackupRead
-        | ScopePurpose::Export
-        | ScopePurpose::Restore
-        | ScopePurpose::GcPlanning
-        | ScopePurpose::MeteringReconcile
-        | ScopePurpose::BucketAdmin
-        | ScopePurpose::PrincipalAdmin
-        | ScopePurpose::OutboxScan
-        | ScopePurpose::FeedDelivery
-        | ScopePurpose::ClusterBootstrap
-        | ScopePurpose::IdentityAdmin
-        | ScopePurpose::FolderSecurityAdmin
-        | ScopePurpose::NamespaceProfileAdmin
-        | ScopePurpose::ClusterSessionRead
-        | ScopePurpose::ClusterAccountLookup
-        | ScopePurpose::ClusterSessionIssue
-        | ScopePurpose::AdminAudit
-        | ScopePurpose::AdminAuditSeal
-        | ScopePurpose::RoleBindingAdmin
-        | ScopePurpose::BackupPolicyAdmin
-        | ScopePurpose::LimitsAdmin
-        | ScopePurpose::NamespaceAuthzRead
-        | ScopePurpose::RoleBindingRead
-        | ScopePurpose::IngressGroups
-        | ScopePurpose::ParityScrub
-        | ScopePurpose::NamespaceAuditSeal => true,
-    }
+/// Builds `EVERY_PURPOSE` and `listed` from one list. `listed`'s match has no wildcard, so a purpose missing from the
+/// list is a compile error, and a purpose listed twice is an unreachable pattern (clippy `-D warnings`). The array's
+/// length is the list's, never a hand-kept count.
+macro_rules! every_purpose {
+    ($($p:ident),+ $(,)?) => {
+        /// Every purpose there is.
+        const EVERY_PURPOSE: [ScopePurpose; [$(stringify!($p)),+].len()] = [$(ScopePurpose::$p),+];
+        const fn listed(p: ScopePurpose) -> bool {
+            match p {
+                $(ScopePurpose::$p)|+ => true,
+            }
+        }
+    };
+}
+
+// Listed by name, one per line.
+every_purpose! {
+    AdminAudit,
+    AdminAuditSeal,
+    BackupPolicyAdmin,
+    BackupRead,
+    BucketAdmin,
+    Catalog,
+    ClusterAccountLookup,
+    ClusterBootstrap,
+    ClusterSessionIssue,
+    ClusterSessionRead,
+    ClusterSessionRevoke,
+    Export,
+    FeedDelivery,
+    FolderSecurityAdmin,
+    GcPlanning,
+    IdentityAdmin,
+    IngressGroups,
+    LbAdapter,
+    LimitsAdmin,
+    Management,
+    MeteringReconcile,
+    NamespaceAuditSeal,
+    NamespaceAuthzRead,
+    NamespaceProfileAdmin,
+    ObjectIo,
+    OutboxScan,
+    ParityScrub,
+    PrincipalAdmin,
+    Restore,
+    RoleBindingAdmin,
+    RoleBindingRead,
 }
 
 /// KMS 2e (ii-a1), nv-stx5's ask (a): CP-019's `TikvTxn::current_namespace_profile` (the one 0xC0 read, CreateBucket's
@@ -1346,15 +1329,9 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
             same += 1;
         }
     }
-    // harness: both answers occur, so the comparison is not vacuous. 17 since S1.18 step 3: the new purpose
-    // ClusterSessionRead refuses both of this test's operations (the 0xC0 range read and the unchecked op), so the two
-    // answer alike for it too (nv-stx5's rider 5); 18 since S4.7 slice 5: RoleBindingAdmin refuses both as well; 19 with
-    // WP-D3-19 task 2's LimitsAdmin, which refuses both too; 21 since the S1.18 issuer: ClusterAccountLookup and
-    // ClusterSessionIssue refuse both operations too; 22 since S4.21: NamespaceAuthzRead refuses both too; 24 since
-    // S1.18 (C): AdminAudit and AdminAuditSeal refuse both too; 25 since S4.18 B4: BackupPolicyAdmin refuses both as
-    // well; 27 since S5.8 slice 1: RoleBindingRead and IngressGroups refuse both too; 28 since B5-18 M1:
-    // NamespaceAuditSeal refuses both too
-    assert_eq!(same, 28);
+    // harness: every purpose but the two above answers alike (derived from the list, never a hand-kept count), and the
+    // BucketAdmin and OutboxScan checks below show both answers occur, so the comparison is not vacuous
+    assert_eq!(same, EVERY_PURPOSE.len() - 2);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
     let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
@@ -1774,32 +1751,40 @@ fn kms2e_ii_a2_profile_scope_gets_only_its_tenants_0x01_and_its_actors_0x04() {
     g0.get::<TenantRecord>(&own_tenant).unwrap();
 }
 
-// (S4.7 slice 5) the RoleBindingAdmin scope (purpose 26)
-#[path = "tests_role_binding.rs"]
-mod role_binding;
-
-// (S1.18 verifier step 3) the ClusterSessionRead table and its exact-key rule
-#[path = "tests_cluster_session.rs"]
-mod cluster_session;
-
-// (S1.18 issuer) the ClusterAccountLookup and ClusterSessionIssue tables and their exact-key rule
-#[path = "tests_cluster_issue.rs"]
-mod cluster_issue;
+// The per-purpose test modules, listed by module name.
 
 // (S1.18 (C) slice 1) the AdminAudit and AdminAuditSeal tables, their exact-key and bounded-range rules
 #[path = "tests_admin_audit.rs"]
 mod admin_audit;
 
-// (S4.21 evaluate) the NamespaceAuthzRead scope (purpose 28)
-#[path = "tests_namespace_authz.rs"]
-mod namespace_authz;
+// (S1.18 issuer) the ClusterAccountLookup and ClusterSessionIssue tables and their exact-key rule
+#[path = "tests_cluster_issue.rs"]
+mod cluster_issue;
+
+// (S4.21 cluster logout) the ClusterSessionRevoke table, its exact keys and its one compare-and-set
+#[path = "tests_cluster_revoke.rs"]
+mod cluster_revoke;
+
+// (S1.18 verifier step 3) the ClusterSessionRead table and its exact-key rule
+#[path = "tests_cluster_session.rs"]
+mod cluster_session;
 
 // (S4.20 slice 1) the LbAdapter meter-append scope (purpose 2)
 #[path = "tests_lb_meter.rs"]
 mod lb_meter;
-// (S5.8 slice 1) the IngressGroups (32) and RoleBindingRead (25) scopes
-#[path = "tests_s58_reads.rs"]
-mod s58_reads;
+
 // (B5-18 M1) the NamespaceAuditSeal scope (purpose 33): its table, exact keys, bounded ranges and operation pairing
 #[path = "tests_namespace_audit_seal.rs"]
 mod namespace_audit_seal;
+
+// (S4.21 evaluate) the NamespaceAuthzRead scope (purpose 28)
+#[path = "tests_namespace_authz.rs"]
+mod namespace_authz;
+
+// (S4.7 slice 5) the RoleBindingAdmin scope (purpose 26)
+#[path = "tests_role_binding.rs"]
+mod role_binding;
+
+// (S5.8 slice 1) the IngressGroups (32) and RoleBindingRead (25) scopes
+#[path = "tests_s58_reads.rs"]
+mod s58_reads;

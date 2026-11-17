@@ -106,6 +106,8 @@ use nv_stx_types::guard::PolicyGuardSet;
 
 // WP-D0-15 task 5: CP-013's local-dev proposal and the kernel placement guard before an allocation is used
 mod placement;
+// S4.4 slice 2 (WP-D3-04 task 1): background scrub of every opened pool's sealed segments (`[scrub] bytes_per_s`)
+mod scrub;
 
 // (S4.18 B3a) the SCC repository.get handler's read through this server's GET engine
 #[cfg(feature = "dev-gate")]
@@ -679,6 +681,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// S6.27 (q116, `idle_trim_after_s`): the activity the idle-trim watcher reads, fed by every `Dispatch`; `None`
     /// (the default) keeps no counter and starts no watcher.
     idle: Option<Arc<super::idle_trim::Activity>>,
+    /// S4.4 slice 2 (`[scrub] bytes_per_s`): the scrub's byte rate; 0 (the default) starts no scrub thread.
+    scrub_bytes_per_s: u64,
     /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
     data: Arc<OnceLock<DataPath>>,
     /// Storage's key provider: `Absent` (data-KMS `not_used`, SEAM-15 §3.9; WP-D0-13 task 7) unless `[kms]` is
@@ -1024,6 +1028,7 @@ impl<S: ExecSource> ExecHost<S> {
             descriptor_auth: None,
             put_zero_copy: false,
             idle: None,
+            scrub_bytes_per_s: 0,
             data: Arc::new(OnceLock::new()),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
@@ -1872,6 +1877,13 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// S4.4 slice 2 (`[scrub] bytes_per_s`): above 0, the data path scrubs every opened pool's sealed segments at this
+    /// many bytes per second; 0 changes nothing.
+    pub(crate) fn with_scrub(mut self, bytes_per_s: u64) -> Self {
+        self.scrub_bytes_per_s = bytes_per_s;
+        self
+    }
+
     /// S4.12 slice 1 (`ec_layout`): one-stripe PUTs are erasure coded over the node's pools with the injected coder,
     /// and the GET engine rebuilds a lost record with it. `None` changes nothing.
     pub(crate) fn with_ec(mut self, ec: Option<crate::ec::EcSetup>) -> Self {
@@ -2127,6 +2139,21 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             per_pool.clone(),
             self.rt.clone(),
         );
+        // S4.4 slice 2: the scrub, only when `[scrub] bytes_per_s` is above 0 (off by default: no disk reader is added)
+        if self.scrub_bytes_per_s > 0 {
+            let mut cap = [0u8; 16];
+            if nv_stx_types::id::IdEntropy::fill(&mut OsEntropy::new(), &mut cap).is_ok() {
+                tracing::info!(bytes_per_s = self.scrub_bytes_per_s, "scrub: on");
+                scrub::spawn_scrubber(
+                    scrub::Scrubber::new(self.scrub_bytes_per_s, cap),
+                    self.reclaim.clone(),
+                    drives.clone(),
+                    per_pool.clone(),
+                );
+            } else {
+                tracing::error!("scrub: no capability (entropy); no segment is scrubbed");
+            }
+        }
         // option (A), E5: the replay floor follows the segments this process closes (only after the replay succeeded)
         spawn_replay_floor(drives.clone(), per_pool, self.bench.clone());
         // S4.12 slice 1: the GET engine rebuilds a lost erasure-coded record with the injected coder
