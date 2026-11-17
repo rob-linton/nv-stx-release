@@ -17,6 +17,8 @@
 //!   [`SccTransport`] the caller supplies: `Hello`, the checked `HelloAck`, one `KmsAdmin`, its `KmsAdminResult`.
 //! - **Host dispatch.** [`product_dispatch`] is the agent's own `ProductDispatch` of one `DispatchRequest` to a linked
 //!   handler over the same [`SccTransport`] (S1.18: the cluster session verifier's `internal.auz.session_resolve`).
+//! - **Storage discovery.** [`StorageDiscoveryQuery`]/[`StorageDiscoveryReport`] (tags 10 and 11, S1.6 task 5), checked
+//!   by [`check_report`]; [`SccSession::storage_discovery`] is the agent's exchange.
 //!
 //! No I/O here: the socket, peer check and session loop are `nv-stx-runtime::supervisor` (SEAM-19 §3.7).
 
@@ -25,6 +27,11 @@ use core::fmt;
 use nv_stx_config::instance_token::{INSTANCE_TOKEN_LEN, InstanceToken};
 use prost::Message as _;
 
+mod discovery;
+pub use discovery::{
+    MAX_DISCOVERIES, MAX_ERROR_BYTES, MAX_FIELD_BYTES, ReportRefusal, StorageDiscoveryEntry,
+    StorageDiscoveryQuery, StorageDiscoveryReport, check_report, field_ok,
+};
 mod host_dispatch;
 pub use host_dispatch::{MAX_RESULT_PARTS, ProductDispatchError, SccSession, product_dispatch};
 mod faults;
@@ -67,16 +74,16 @@ pub struct ScMessage {
     /// them (the SEAM-17/19 owner's ruling of 13 November 2026, condition 2).
     #[cfg_attr(
         feature = "dev-failpoints",
-        prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")
+        prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")
     )]
     #[cfg_attr(
         not(feature = "dev-failpoints"),
-        prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6, 9")
+        prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6, 9, 10, 11")
     )]
     pub body: Option<ScBody>,
 }
 
-/// `ScMessage.body`. Tags 10 and up are reserved for the other §3.21.1 messages.
+/// `ScMessage.body`. Tags 12 and up are reserved for the other §3.21.1 messages.
 #[derive(Clone, PartialEq, ::prost::Oneof)]
 pub enum ScBody {
     /// Agent → nv-stx-storage: arm one storage failpoint (`dev-failpoints` builds only).
@@ -108,6 +115,12 @@ pub enum ScBody {
     /// Role → agent: one fragment of an encoded `DispatchResponse` (§3.2.1).
     #[prost(message, tag = "6")]
     ProductDispatchResult(ProductDispatchResult),
+    /// Agent → nv-stx-storage: one read-only discovery pass (S1.6 task 5).
+    #[prost(message, tag = "10")]
+    StorageDiscoveryQuery(StorageDiscoveryQuery),
+    /// nv-stx-storage → agent: the pass's records or its error.
+    #[prost(message, tag = "11")]
+    StorageDiscoveryReport(StorageDiscoveryReport),
 }
 
 /// One fragment of an encoded [`crate::dispatch::DispatchRequest`], agent → role (§3.2.1 rule 1). `Debug` prints the

@@ -105,7 +105,8 @@ thread_local! {
     static LOCAL_OUTPUT: Cell<Output> = const { Cell::new(Output::Table) };
 }
 
-/// The output mode of the running local verb: `table` unless `main` set another.
+/// The output mode of the running command: `table` unless `main` set another. A local verb prints by it; a remote verb
+/// runs as `json` under `agent`, and only `system observability apply` asks (S2.19 slice 3: declarative under `agent`).
 pub(crate) fn local_output() -> Output {
     LOCAL_OUTPUT.with(Cell::get)
 }
@@ -384,8 +385,14 @@ fn error_parts(exit: u8, stdout: &[u8], message: Option<String>, seen: &Seen) ->
         .map(str::to_owned)
         .or_else(|| seen.error_code.clone());
     let entry = detail_code.as_deref().and_then(registry::lookup_name);
+    let state = member("state");
     let (kind, effect, class) = match (exit, entry) {
         (17, _) => ("accepted".to_owned(), Some("none"), None),
+        // S2.19 slice 3: a waited operation that ended cancelled is `cancelled` (retry `no`, kinds.v1.toml), not a
+        // transport failure, though both exit 13
+        (13, None) if state.as_deref() == Some("cancelled") => {
+            ("cancelled".to_owned(), Some("none"), Some("no"))
+        }
         (12, e) => (
             e.map_or_else(|| exit_kind(12), |e| e.kind().public_code().to_owned()),
             Some("unknown"),
@@ -412,7 +419,7 @@ fn error_parts(exit: u8, stdout: &[u8], message: Option<String>, seen: &Seen) ->
         operation_id: (exit == 17).then(|| member("id")).flatten(),
         request_id: None,
         http_status: seen.http_status,
-        state: member("state"),
+        state,
         problem: None,
     }
 }
@@ -701,6 +708,8 @@ pub(crate) fn identify(argv: &[&str], console: bool) -> Option<&'static Command>
             words.push(a);
         }
     }
+    let cluster = argv.windows(2).any(|w| w == ["--authority", "cluster"])
+        || argv.contains(&"--authority=cluster");
     commands::COMMANDS
         .iter()
         .filter(|c| words.starts_with(c.words))
@@ -715,7 +724,10 @@ pub(crate) fn identify(argv: &[&str], console: bool) -> Option<&'static Command>
                 .iter()
                 .filter(|a| a.flag.is_some_and(|f| flags.contains(&f)))
                 .count();
-            (c.words.len(), used)
+            // S4.21: a node and a cluster command can share words and options (`login`); the one whose authority
+            // the argv names wins a tie.
+            let authority = (c.authority == commands::Authority::Cluster) == cluster;
+            (c.words.len(), used, authority)
         })
 }
 
@@ -757,7 +769,8 @@ pub(crate) fn envelope_schema() -> Value {
             "ok": s(Value::from("boolean")),
             "exit": {"type": "integer", "minimum": 0, "maximum": 255},
             "command": {"type": "array", "items": {"type": "string"}},
-            "authority": {"type": ["string", "null"], "enum": ["node", "console", "s3", "none", null]},
+            // S4.21: `cluster` is the agent.mgmt.cluster authority (SEAM-17 §3.1) the racks verbs and login use
+            "authority": {"type": ["string", "null"], "enum": ["node", "cluster", "console", "s3", "none", null]},
             "endpoint": s(serde_json::json!(["string", "null"])),
             "node_id": s(serde_json::json!(["string", "null"])),
             "operation": s(serde_json::json!(["string", "null"])),
