@@ -77,15 +77,8 @@ mod scc;
 #[cfg(feature = "provider-cp-021")]
 mod supervise;
 
-// S6.23 M5a: the routing view of the ClusterMembership record (CP-021 builds; only a bed start reads the record)
+// S6.23 M5a: the routing view of the ClusterMembership record (CP-021 builds; S6.23 L1: every start reads the record)
 #[cfg(feature = "provider-cp-021")]
-#[cfg_attr(
-    not(feature = "bed-file-identity"),
-    allow(
-        dead_code,
-        reason = "only a bed start reads the record; a product start routes as before"
-    )
-)]
 mod membership;
 
 /// SEAM-19 L553 exit codes. A clean stop.
@@ -929,12 +922,12 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 stop_one(stop_rx.clone()),
                 own_stop(&mut stoppers),
             );
-            // S6.23 M5a: a bed lb routes by the ClusterMembership record (read below); a product start has no view and
-            // routes every configured target as before
+            // S6.23 M5a: the lb routes by the ClusterMembership record (read below); S6.23 L1: a product lb too, by the
+            // product rule (only Fenced and Removed barred, the XO's ruling Q1)
             #[cfg(feature = "bed-file-identity")]
             let membership = Some(std::sync::Arc::new(membership::MembershipView::default()));
             #[cfg(not(feature = "bed-file-identity"))]
-            let membership: Option<std::sync::Arc<membership::MembershipView>> = None;
+            let membership = Some(std::sync::Arc::new(membership::MembershipView::product()));
             let exec_client = |c, e| {
                 pipeline::exec::ExecClient::new(c, e).with_membership(membership.clone())
             };
@@ -991,9 +984,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             // the pipeline's pool and META client share their places with these clones, so a lost session is replaced
             // in place while lb.s3 keeps serving
             let (pool_places, meta_places) = (pool.clone(), meta_client.clone());
-            // S6.23 M5a: the bed's membership poller, beside the agent poll below (never inside the META client): every
-            // 2 s and on a session loss, through C2 `ReadClusterMembership` on the META sessions
-            #[cfg(feature = "bed-file-identity")]
+            // S6.23 M5a: the membership poller (S6.23 L1: bed and product), beside the agent poll below (never inside the
+            // META client): every 2 s and on a session loss, through C2 `ReadClusterMembership` on the META sessions
             if let (Some(view), Some(generation)) = (
                 membership.clone(),
                 core::num::NonZeroU64::new(cfg.generation),
