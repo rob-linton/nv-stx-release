@@ -8,10 +8,10 @@
 # One file carries both cases: the format's negative step must pair with an EARLIER POSITIVE step of the same run
 # (`negative.paired_positive`), so the deny PUT pairs with the allow PUT on the same bucket, actor and binding.
 #
-# NEEDS, before it can run (it parses and loads now): #2581 + nv-stx's effective_state PR (#NNNN), and the bed below.
+# NEEDS, before it can run (it parses and loads now): #2581 + nv-stx's effective_state PR (#2919), and the bed below.
 # - PR #2581 (PR/s27-3e-shipped-resolver) on main: both management routes below exist only there, not in main's
 #   generated routes (#2581 crates/nv-stx-mgmt-api/src/generated/routes.rs:1948-1966 bind, :1967-1985 install);
-# - nv-stx's effective_state PR (#NNNN, stacked on #2581) on main: it adds `"effective_state"` (a lower-case string:
+# - nv-stx's effective_state PR (#2919, stacked on #2581) on main: it adds `"effective_state"` (a lower-case string:
 #   pending, active, draining, cancelling, suspended or disabled) to the bind's 201. The bind step's precondition
 #   needs it: without it the run stops at the bind as HarnessFailure (the `absent` reason), never as a pass;
 # - the CP-007 release STAGED on the node: a binding is created Active only when its release is staged there, else
@@ -64,7 +64,7 @@ save            = { installation_id = "/installation_id" }
 #    providers/cp-023-admin/src/plugin_binding.rs:13). Body: scc_metadata/plugin_binding.rs:55-76 CreateBody and
 #    SubscriptionBody; deadline_ms in 1..=30000 for sync (crates/nv-stx-metadata/src/records/plugin_binding.rs:28-29).
 #    The 201 is `{"binding_id","generation":"1"}` (scc_metadata/plugin_binding.rs:22, :341), plus `effective_state`
-#    with nv-stx's effective_state PR (#NNNN). Precondition: the binding is `active` (any other state, or none, ends the
+#    with nv-stx's effective_state PR (#2919). Precondition: the binding is `active` (any other state, or none, ends the
 #    run as HarnessFailure here: no PUT is sent).
 [[step]]
 id              = "bind"
@@ -75,7 +75,7 @@ idempotency_key = "s33-bind-{bucket_id}"
 body            = { installation_id = "{installation_id}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true, deadline_ms = 2000 }] }
 expect          = { status = 201, json = { "/generation" = "1" } }
 save            = { binding_id = "/binding_id" }
-precondition    = { json = { "/effective_state" = "active" }, reason = "binding not active (pending: staged release != CP-007 digest)", absent = "effective_state absent: server lacks the effective_state PR (#NNNN)" }
+precondition    = { json = { "/effective_state" = "active" }, reason = "binding not active (pending: staged release != CP-007 digest)", absent = "effective_state absent: server lacks the effective_state PR (#2919)" }
 
 # 3. ALLOW: user metadata CP-007's default schema admits (#2581 plugins/cp-007-validator/src/main.rs:16-24
 #    validate_metadata, :94-104 the same metadata continues; schema.rs:48-62: dataset-id and classification required,

@@ -420,7 +420,7 @@ fn the_required_gate_scenario_parses() {
         pre.reason,
         "binding not active (pending: staged release != CP-007 digest)"
     );
-    assert!(pre.absent.as_deref().unwrap().contains("#NNNN"));
+    assert!(pre.absent.as_deref().unwrap().contains("#2919"));
     assert!(s.iter().filter(|x| x.precondition.is_some()).count() == 1);
 }
 

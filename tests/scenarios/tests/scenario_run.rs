@@ -3812,7 +3812,7 @@ fn an_absent_effective_state_stops_the_gate_scenario_with_the_absent_reason() {
     let why = gate_stops_at_the_bind(None, "gate-absent");
     assert!(
         why.contains(
-            "effective_state absent: server lacks the effective_state PR (#NNNN): precondition `/effective_state` \
+            "effective_state absent: server lacks the effective_state PR (#2919): precondition `/effective_state` \
              is absent"
         ),
         "{why}"
