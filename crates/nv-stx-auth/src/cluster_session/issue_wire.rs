@@ -13,6 +13,10 @@
 //!   storage minted and the deadlines it set from its qualified time; `replayed` when the token hash already named this
 //!   principal's session) or `REFUSED`, one encoding for every refusal.
 //!
+//! - **Revoke** (S4.21 cluster logout, `internal.auz.session_revoke`). The request is the presented access token's
+//!   SHA-256 and the agent's verified session ID, in the canonical encoding and nothing else (an unknown field, a token
+//!   included, is refused). The result is `REVOKED`, `ALREADY_REVOKED` or `REFUSED`, the outcome alone.
+//!
 //! Secrets: the lookup answer carries the PHC verifier from storage to the agent and nowhere else. Neither result's
 //! `Debug` prints it, the token hash, or the login name ([`AccountLookupResult`], [`AccountLookupRequest`],
 //! [`SessionIssueRequest`]); the decoded [`FoundAccount`] holds the verifier in a zeroized string. Nothing here logs.
@@ -545,6 +549,125 @@ pub fn decode_realm_confirmed(body: &[u8]) -> Result<([u8; 16], [u8; 16]), Malfo
         return Err(MalformedBody);
     }
     Ok((id16(&r.realm_id)?, id16(&r.cluster_id)?))
+}
+
+/// `SessionRevokeOutcome` (S4.21 cluster logout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum SessionRevokeOutcome {
+    Unspecified = 0,
+    Revoked = 1,
+    AlreadyRevoked = 2,
+    Refused = 3,
+}
+
+/// `SessionRevokeRequest` (S4.21 cluster logout): the presented access token's hash and the agent's verified session,
+/// nothing else. Its `Debug` prints neither.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct SessionRevokeRequest {
+    /// 32 B: SHA-256 of the presented access token, never the token.
+    #[prost(bytes = "vec", tag = "1")]
+    pub token_hash: Vec<u8>,
+    /// 16 B non-zero: the session the agent's verify resolved for that token.
+    #[prost(bytes = "vec", tag = "2")]
+    pub session_id: Vec<u8>,
+}
+
+impl fmt::Debug for SessionRevokeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SEAM-14 INV-AUZ-42: the token hash is a credential (the 0x29 index key)
+        f.debug_struct("SessionRevokeRequest")
+            .finish_non_exhaustive()
+    }
+}
+
+/// `SessionRevokeResult`: the outcome alone.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct SessionRevokeResult {
+    #[prost(enumeration = "SessionRevokeOutcome", tag = "1")]
+    pub outcome: i32,
+}
+
+/// A decoded revoke request (storage's side), every field checked. Its `Debug` prints neither field.
+pub struct RevokeAsk {
+    pub token_hash: [u8; TOKEN_HASH_LEN],
+    pub session_id: [u8; 16],
+}
+
+impl fmt::Debug for RevokeAsk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SEAM-14 INV-AUZ-42: never the token hash
+        f.debug_struct("RevokeAsk").finish_non_exhaustive()
+    }
+}
+
+/// What a revoke answered (the agent's side).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Revoked {
+    /// This request's revocation committed.
+    Revoked,
+    /// The session was already revoked by a logout: nothing written.
+    AlreadyRevoked,
+    /// Refused, nothing written.
+    Refused,
+}
+
+/// The revoke request of `token_hash` and `session_id` (the agent's side).
+#[must_use]
+pub fn encode_revoke_request(token_hash: &[u8; TOKEN_HASH_LEN], session_id: &[u8; 16]) -> Vec<u8> {
+    SessionRevokeRequest {
+        token_hash: token_hash.to_vec(),
+        session_id: session_id.to_vec(),
+    }
+    .encode_to_vec()
+}
+
+/// Decodes a revoke request (storage's side).
+///
+/// # Errors
+/// [`MalformedBody`]: not the message in its canonical encoding (an unknown field, such as a token, a repeated or
+/// out-of-order field included), a hash that is not 32 bytes, or a session ID that is not 16 non-zero bytes.
+pub fn decode_revoke_request(body: &[u8]) -> Result<RevokeAsk, MalformedBody> {
+    let r = SessionRevokeRequest::decode(body).map_err(|_| MalformedBody)?;
+    // SEAM-14 INV-AUZ-42: (nv-stx5's condition 5) the hash and the session only: an unknown field (a token, any other)
+    // is refused, never skipped, by requiring the canonical bytes
+    if r.encode_to_vec() != body {
+        return Err(MalformedBody);
+    }
+    Ok(RevokeAsk {
+        token_hash: <[u8; TOKEN_HASH_LEN]>::try_from(r.token_hash.as_slice())
+            .map_err(|_| MalformedBody)?,
+        session_id: id16(&r.session_id)?,
+    })
+}
+
+/// The revoke result body of `outcome` (storage's side).
+#[must_use]
+pub fn encode_revoke_result(outcome: Revoked) -> Vec<u8> {
+    let o = match outcome {
+        Revoked::Revoked => SessionRevokeOutcome::Revoked,
+        Revoked::AlreadyRevoked => SessionRevokeOutcome::AlreadyRevoked,
+        Revoked::Refused => SessionRevokeOutcome::Refused,
+    };
+    SessionRevokeResult { outcome: o as i32 }.encode_to_vec()
+}
+
+/// Decodes a revoke result (the agent's side).
+///
+/// # Errors
+/// [`MalformedBody`]: not the message in its canonical encoding, or an unset or unknown outcome.
+pub fn decode_revoke_result(body: &[u8]) -> Result<Revoked, MalformedBody> {
+    let r = SessionRevokeResult::decode(body).map_err(|_| MalformedBody)?;
+    if r.encode_to_vec() != body {
+        return Err(MalformedBody);
+    }
+    match SessionRevokeOutcome::try_from(r.outcome) {
+        Ok(SessionRevokeOutcome::Revoked) => Ok(Revoked::Revoked),
+        Ok(SessionRevokeOutcome::AlreadyRevoked) => Ok(Revoked::AlreadyRevoked),
+        Ok(SessionRevokeOutcome::Refused) => Ok(Revoked::Refused),
+        _ => Err(MalformedBody),
+    }
 }
 
 #[cfg(test)]
