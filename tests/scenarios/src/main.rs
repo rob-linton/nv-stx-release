@@ -651,7 +651,10 @@ const SCENARIO_USAGE: &str = "nv-stx-scenarios scenario run <scenario.toml> --en
      [--mgmt-actor <name>=<https://host[:port]>,<0600 token file>]... (with [[actor]]), under the same --ca, and \
      [--var <name>=<value>]...\n       \
      [--probes <probes.toml>] runs the standard health probes (the `probes run` config: thermal guard, clock offset, \
-     ...) before and after the scenario; any that is not healthy makes the run NoData";
+     ...) before and after the scenario; any that is not healthy makes the run NoData\n       \
+     fault steps (class = \"tier-b\") need --fault-controller <path>: the external lab fault controller, run as \
+     `<path> status|<action> <controller> <target>` (argv, no shell, bounded by --step-timeout-s); \
+     [--dry-run-faults] runs every precheck and fires nothing (the run is then HarnessFailure, never Pass)";
 
 /// `scenario run` (WP-D1-09 task 1): runs one `scenario.toml` against an S3 endpoint and writes its run record and
 /// `steps.json.raw` into `--out`. Exit 0 Pass, 1 ProductFailure, 2 usage, 3 NoData or HarnessFailure, 4 Unsupported;
@@ -661,7 +664,10 @@ const SCENARIO_USAGE: &str = "nv-stx-scenarios scenario run <scenario.toml> --en
 /// task 3) under the shared `--ca`; the bound set must be exactly the declared one. `mgmt` steps (S2.9 part A) go to
 /// the management endpoint of `--mgmt <url>,<token file>` or, per actor, `--mgmt-actor <name>=<url>,<token file>`,
 /// under the same `--ca`; the session token comes only from its 0600 file (`mgmt::read_secret_file`) and is never
-/// printed. `--var <name>=<value>` seeds a placeholder.
+/// printed. `--var <name>=<value>` seeds a placeholder. A tier-B scenario's `fault` steps (WP-D4-02 task 3) go to the
+/// external lab fault controller of `--fault-controller <path>`, required when the scenario has a fault step and
+/// refused when it has none; `--dry-run-faults` (only with it) runs the prechecks and fires nothing, and such a run
+/// exits 3, never 0 (`scenario::run` module docs).
 fn scenario_cmd(args: &[String]) -> ExitCode {
     use nv_stx_scenarios::mgmt;
     use nv_stx_scenarios::s3load::tls;
@@ -868,6 +874,43 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
                 Some(nv_stx_scenarios::probes::host_probes(text)?)
             }
         };
+        // WP-D4-02 task 3: the external lab fault controller, bound only where the scenario has fault steps
+        let has_faults = sc
+            .steps
+            .iter()
+            .any(|s| s.op == nv_stx_scenarios::scenario::Op::Fault);
+        let dry_run_faults = args.iter().any(|a| a == "--dry-run-faults");
+        let fault_controller = match arg(args, "--fault-controller") {
+            None if has_faults => {
+                return Err(
+                    "the scenario has fault steps: bind the lab fault controller with --fault-controller <path>"
+                        .to_owned(),
+                );
+            }
+            None if dry_run_faults => {
+                return Err("--dry-run-faults needs --fault-controller <path>".to_owned());
+            }
+            None => None,
+            Some(_) if !has_faults => {
+                return Err(
+                    "--fault-controller: the scenario has no fault step (class = \"tier-b\" only)"
+                        .to_owned(),
+                );
+            }
+            Some(p) => {
+                use std::os::unix::fs::PermissionsExt;
+                let p = PathBuf::from(p);
+                let meta = std::fs::metadata(&p)
+                    .map_err(|e| format!("--fault-controller {}: {e}", p.display()))?;
+                if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+                    return Err(format!(
+                        "--fault-controller {}: not an executable file",
+                        p.display()
+                    ));
+                }
+                Some(p)
+            }
+        };
         let opts = run::Options {
             level,
             source_revision,
@@ -876,6 +919,8 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
             vars,
             mgmt: mgmt_bound,
             host_probes,
+            fault_controller,
+            dry_run_faults,
         };
         let out = PathBuf::from(arg(args, "--out").ok_or("--out is required")?);
         Ok((sc, bound, opts, out))
