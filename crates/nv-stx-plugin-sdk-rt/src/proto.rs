@@ -180,7 +180,7 @@ pub struct CommittedInput {
     #[prost(bytes = "vec", tag = "7")]
     pub job_handle: Vec<u8>,
     /// S3.9: the 16-byte `DestinationGrantId` this job's `begin_output` must name, or empty when the delivery has no
-    /// Job handle or its lease names no output grant.
+    /// Job handle or its lease names no output grant. The broker fills it from the lease; a caller's value is dropped.
     #[prost(bytes = "vec", tag = "8")]
     pub output_grant: Vec<u8>,
 }
