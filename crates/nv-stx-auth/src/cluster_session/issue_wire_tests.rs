@@ -287,3 +287,84 @@ fn s118_realm_confirm_body_round_trips_and_refuses_a_malformed_one() {
         assert_eq!(decode_realm_confirmed(&b), Err(MalformedBody), "{what}");
     }
 }
+
+/// S4.21 cluster logout. ALLOW: a revoke request round-trips its hash and session ID, and each result outcome
+/// round-trips. DENY (nv-stx5's condition 5): a request carrying a token (as an extra field), any unknown field, the
+/// fields out of order or repeated, a hash that is not 32 bytes, a zero or short session ID, an empty body; a result
+/// with an unset or unknown outcome, or an extra field. Neither request type's Debug prints the hash.
+#[test]
+fn s421_revoke_bodies_are_the_hash_and_session_only() {
+    let (hash, sid) = ([0x5A; 32], [0x28; 16]);
+    let want = encode_revoke_request(&hash, &sid);
+    let ask = decode_revoke_request(&want).unwrap();
+    assert_eq!((ask.token_hash, ask.session_id), (hash, sid));
+    assert_eq!(format!("{ask:?}"), "RevokeAsk { .. }");
+    assert_eq!(
+        format!(
+            "{:?}",
+            SessionRevokeRequest::decode(want.as_slice()).unwrap()
+        ),
+        "SessionRevokeRequest { .. }"
+    );
+    // a token appended as field 3 (a string), the shape a careless client would send
+    let mut with_token = want.clone();
+    let token = b"nvx1a_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    with_token.push(0x1A);
+    with_token.push(u8::try_from(token.len()).unwrap());
+    with_token.extend_from_slice(token);
+    let mut unknown = want.clone();
+    unknown.extend_from_slice(&[0x20, 0x01]);
+    let mut reordered = want[34..].to_vec();
+    reordered.extend_from_slice(&want[..34]);
+    let mut repeated = want.clone();
+    repeated.extend_from_slice(&want[34..]);
+    for (what, b) in [
+        ("empty", Vec::new()),
+        ("a token field", with_token),
+        ("an unknown field", unknown),
+        ("fields out of order", reordered),
+        ("a repeated field", repeated),
+        (
+            "a short hash",
+            SessionRevokeRequest {
+                token_hash: vec![0x5A; 31],
+                session_id: sid.to_vec(),
+            }
+            .encode_to_vec(),
+        ),
+        ("a zero session", encode_revoke_request(&hash, &[0; 16])),
+        (
+            "a short session",
+            SessionRevokeRequest {
+                token_hash: hash.to_vec(),
+                session_id: vec![0x28; 15],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            "no session",
+            SessionRevokeRequest {
+                token_hash: hash.to_vec(),
+                session_id: Vec::new(),
+            }
+            .encode_to_vec(),
+        ),
+    ] {
+        assert!(decode_revoke_request(&b).is_err(), "{what}");
+    }
+    for o in [Revoked::Revoked, Revoked::AlreadyRevoked, Revoked::Refused] {
+        assert_eq!(decode_revoke_result(&encode_revoke_result(o)), Ok(o));
+    }
+    let mut extra = encode_revoke_result(Revoked::Revoked);
+    extra.extend_from_slice(&[0x10, 0x01]);
+    for (what, b) in [
+        ("unset", Vec::new()),
+        (
+            "unknown",
+            SessionRevokeResult { outcome: 9 }.encode_to_vec(),
+        ),
+        ("an extra field", extra),
+    ] {
+        assert_eq!(decode_revoke_result(&b), Err(MalformedBody), "{what}");
+    }
+}

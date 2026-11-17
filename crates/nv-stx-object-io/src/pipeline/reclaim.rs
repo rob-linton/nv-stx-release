@@ -2321,16 +2321,16 @@ pub struct CompactSegment {
 pub struct SweepPlan {
     pub dead: Vec<DeadSegment>,
     pub compact: Vec<CompactSegment>,
-    /// S4.12b R1e: the stripes this pass's scrub sample names (at most [`SCRUB_RECORDS_PER_PASS`] records looked up).
+    /// S4.12b R1e: the stripes this pass's scrub sample names (at most [`scrub_per_pass`] records looked up).
     pub scrub: Vec<ScrubTarget>,
     /// S4.12b R1e (XO M1): where the allocation's next pass starts its scrub sample ([`scrub_window`]).
     pub scrub_next: usize,
 }
 
 /// S4.12b R1e (XO MAJOR M1, 16 November 2026): one pass's scrub sample of an allocation's scanned `records` (file
-/// order): [`SCRUB_RECORDS_PER_PASS`] of them from the cursor `from`, wrapping, and the cursor the next pass starts
-/// from. Consecutive passes take consecutive windows, so every record is sampled within
-/// `records / SCRUB_RECORDS_PER_PASS` passes (rounded up) while the allocation's records stay as they are.
+/// order): [`scrub_per_pass`] of them from the cursor `from`, wrapping, and the cursor the next pass starts from.
+/// Consecutive passes take consecutive windows, so every record is sampled within `records / scrub_per_pass` passes
+/// (rounded up) while the allocation's records stay as they are.
 #[must_use]
 pub fn scrub_window(records: &[RecordId], from: usize) -> (Vec<RecordId>, usize) {
     let n = records.len();
@@ -2338,7 +2338,7 @@ pub fn scrub_window(records: &[RecordId], from: usize) -> (Vec<RecordId>, usize)
         return (Vec::new(), 0);
     }
     let start = from % n;
-    let take = SCRUB_RECORDS_PER_PASS.min(n);
+    let take = scrub_per_pass(n);
     let out = records
         .iter()
         .cycle()
@@ -2358,8 +2358,50 @@ pub struct ScrubTarget {
     pub stripe: nv_stx_types::id::EcGroupId,
 }
 
-/// S4.12b R1e: the scanned records one pass looks up for its scrub sample ([`scrub_window`]).
+/// S4.12b R1e: the fewest scanned records one pass looks up for its scrub sample ([`scrub_window`]); an allocation
+/// of fewer is sampled whole every pass.
 pub const SCRUB_RECORDS_PER_PASS: usize = 8;
+
+/// WP-D3-04 (XO ruling of 16 November 2026, "24 h / 32"): the most records one pass samples per allocation. It stands
+/// in for a scrub read budget (about 35 MB/s per allocation at 64 MiB records) until SEAM-04's scan carries record
+/// lengths for a byte budget. An allocation past `SCRUB_RECORDS_MAX_PER_PASS × SCRUB_SWEEP_TARGET_S /
+/// SCRUB_PASS_INTERVAL_S` records (46,080) sweeps more slowly than the target, and [`plan_pass`] warns once a sweep.
+pub const SCRUB_RECORDS_MAX_PER_PASS: usize = 32;
+
+/// WP-D3-04 (XO ruling of 16 November 2026): the period a whole sweep of an allocation's records aims to end within.
+pub const SCRUB_SWEEP_TARGET_S: u64 = 86_400;
+
+/// WP-D3-04: the interval between passes the rate is sized for: nv-stx-storage's `RECLAIM_TICK` (60 s; a storage
+/// test holds the two equal). A bed that shortens its tick sweeps faster, never slower.
+pub const SCRUB_PASS_INTERVAL_S: u64 = 60;
+
+/// WP-D3-04 (capacity-based scrub rate, plan note #2793): how many of an allocation's `n` scanned records one pass
+/// samples: enough for a whole sweep within [`SCRUB_SWEEP_TARGET_S`], `ceil(n × SCRUB_PASS_INTERVAL_S /
+/// SCRUB_SWEEP_TARGET_S)`, at least [`SCRUB_RECORDS_PER_PASS`] and at most [`SCRUB_RECORDS_MAX_PER_PASS`], and never
+/// more than `n`.
+#[must_use]
+pub fn scrub_per_pass(n: usize) -> usize {
+    let wanted = (n as u64)
+        .saturating_mul(SCRUB_PASS_INTERVAL_S)
+        .div_ceil(SCRUB_SWEEP_TARGET_S);
+    let wanted = usize::try_from(wanted).unwrap_or(usize::MAX);
+    wanted
+        .clamp(SCRUB_RECORDS_PER_PASS, SCRUB_RECORDS_MAX_PER_PASS)
+        .min(n)
+}
+
+/// WP-D3-04: the seconds one whole sweep of `n` scanned records takes at [`scrub_per_pass`] a pass, one pass every
+/// [`SCRUB_PASS_INTERVAL_S`] (the pass's own run time not counted, so a lower bound).
+#[must_use]
+pub fn scrub_sweep_s(n: usize) -> u64 {
+    let per = scrub_per_pass(n);
+    if per == 0 {
+        return 0;
+    }
+    (n as u64)
+        .div_ceil(per as u64)
+        .saturating_mul(SCRUB_PASS_INTERVAL_S)
+}
 
 /// S4.3 slice 2: the most live records one compaction moves (their rows are switched in one transaction).
 pub const COMPACT_MAX_LIVE: usize = ROWS_PER_TXN;
@@ -2535,7 +2577,7 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     let mut absent = HashSet::new();
     let mut seen_moved = HashSet::new();
     let scanned = segments.len();
-    // S4.12b R1e (XO M1): the scrub sample, the window of SCRUB_RECORDS_PER_PASS records at the allocation's cursor,
+    // S4.12b R1e (XO M1): the scrub sample, the window of scrub_per_pass records at the allocation's cursor,
     // looked up for the stripe their entries name
     let mut scrub: Vec<ScrubTarget> = Vec::new();
     let all: Vec<RecordId> = segments
@@ -2543,6 +2585,22 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
         .flat_map(|s| s.records.iter().map(|r| r.record_id))
         .collect();
     let (sample, scrub_next) = scrub_window(&all, scrub_from);
+    // WP-D3-04 (XO ruling "24 h / 32"): once a sweep (the pass whose window reaches the allocation's last record), a
+    // WARN when the capped rate cannot end the sweep within its target: the signal to revisit the cap
+    let sweep_s = scrub_sweep_s(all.len());
+    if !all.is_empty()
+        && scrub_from % all.len() + sample.len() >= all.len()
+        && sweep_s > SCRUB_SWEEP_TARGET_S
+    {
+        tracing::warn!(
+            records = all.len(),
+            per_pass = sample.len(),
+            sweep_s,
+            target_s = SCRUB_SWEEP_TARGET_S,
+            origin = ORIGIN,
+            "io.reclaim: the scrub sweep runs past its target"
+        );
+    }
     {
         for record in sample {
             let found = match owned_entry_keyed(&mut txn, record, false).await {

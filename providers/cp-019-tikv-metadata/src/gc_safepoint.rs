@@ -200,6 +200,43 @@ fn random_draw() -> Result<u64, MdError> {
     Ok(u64::from_le_bytes(b))
 }
 
+/// The broker's `md.txn_conflict` loop ([`MD_TXN_CONFLICT`]) around one registration attempt: `attempt` runs with a
+/// fresh lease ID each time, so a retry is a new transaction for a new row. Only `MD_CONFLICT` is retried, and a
+/// retry starts only if its backoff ends before `deadline`; the last conflict, or any other error, reaches the caller.
+pub(crate) async fn retry_registration<T, F, Fut>(
+    deadline: Deadline,
+    mut attempt: F,
+) -> Result<T, MdError>
+where
+    F: FnMut([u8; 16]) -> Fut,
+    Fut: core::future::Future<Output = Result<T, MdError>>,
+{
+    let mut attempts = 1;
+    loop {
+        match attempt(random_id()?).await {
+            // SEAM-20 INV-ERR-21: the broker is the one layer that retries an idempotent closure's conflict
+            Err(e) if e.code() == md::MD_CONFLICT => {
+                let wait = MD_TXN_CONFLICT.delay(attempts, random_draw()?);
+                if attempts >= MD_TXN_CONFLICT.max_attempts
+                    || deadline
+                        .remaining(Instant::now())
+                        .is_none_or(|left| left <= wait)
+                {
+                    tracing::warn!(
+                        code = %e.code(),
+                        attempt = attempts,
+                        "cp-019: a namespace lease registration conflicted on its last attempt"
+                    );
+                    return Err(e);
+                }
+                tokio::time::sleep(wait).await;
+                attempts += 1;
+            }
+            r => return r,
+        }
+    }
+}
+
 fn random_id() -> Result<[u8; 16], MdError> {
     use aws_lc_rs::rand::{SecureRandom, SystemRandom};
     let mut b = [0u8; 16];
@@ -638,10 +675,10 @@ impl BrokerLease {
     /// with every advancement as the broker lease's registration does, and writes the Active row ([`namespace_lease`]).
     /// Nothing renews it: a holder that dies leaves a row the coordinator fences after its expiry and sweeps.
     ///
-    /// Every registration in the deployment writes the one RegistrationEpoch row, so concurrent registrations (four
-    /// backup tickets opened at once, s43) conflict at prewrite. A conflict commits nothing, and the next attempt is
-    /// a fresh transaction with a fresh lease ID, so the broker retries it itself under `md.txn_conflict`
-    /// ([`MD_TXN_CONFLICT`]) within `deadline`; only the last conflict reaches the caller.
+    /// Every registration in the deployment writes the one RegistrationEpoch row, so concurrent registrations
+    /// conflict at prewrite. A conflict commits nothing, and the next attempt is a fresh transaction with a fresh
+    /// lease ID, so the broker retries it itself under `md.txn_conflict` ([`retry_registration`]) within `deadline`;
+    /// only the last conflict reaches the caller.
     ///
     /// # Errors
     /// `MD_SNAPSHOT_TOO_OLD`; `MD_CONFLICT` after the bounded retries; the client's class.
@@ -654,32 +691,13 @@ impl BrokerLease {
         ttl: Duration,
         deadline: Deadline,
     ) -> Result<NamespaceLease, MdError> {
-        let mut attempts = 1;
-        loop {
-            let r = self
-                .register_namespace_once(client, tenant, namespace, kind, ttl)
-                .await;
-            match r {
-                // SEAM-20 INV-ERR-21: the broker is the one layer that retries an idempotent closure's conflict
-                Err(e)
-                    if e.code() == md::MD_CONFLICT && attempts < MD_TXN_CONFLICT.max_attempts =>
-                {
-                    let wait = MD_TXN_CONFLICT.delay(attempts, random_draw()?);
-                    if deadline
-                        .remaining(Instant::now())
-                        .is_none_or(|left| left <= wait)
-                    {
-                        return Err(e);
-                    }
-                    tokio::time::sleep(wait).await;
-                    attempts += 1;
-                }
-                r => return r,
-            }
-        }
+        retry_registration(deadline, |lease_id| {
+            self.register_namespace_once(client, tenant, namespace, kind, ttl, lease_id)
+        })
+        .await
     }
 
-    /// One attempt of [`Self::register_namespace`].
+    /// One attempt of [`Self::register_namespace`], for the lease ID `lease_id`.
     async fn register_namespace_once(
         &self,
         client: &TransactionClient,
@@ -687,8 +705,8 @@ impl BrokerLease {
         namespace: &[u8; 16],
         kind: LeaseKind,
         ttl: Duration,
+        lease_id: [u8; 16],
     ) -> Result<NamespaceLease, MdError> {
-        let lease_id = random_id()?;
         let holder = self.instance();
         let mut txn = client
             .begin_with_options(optimistic())
