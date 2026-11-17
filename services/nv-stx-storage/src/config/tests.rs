@@ -2147,6 +2147,48 @@ fn s623_c1_the_membership_lease_keys_default_and_refuse_both_bounds() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
+/// S6.23 M6a (R2, B2): `membership.release_after_ms` defaults to 600 000; ALLOW 60 000 with the default TTL, and a value
+/// above TTL - 1 s + 10 s with a long TTL. DENY (refused naming the key, never clamped): below 60 000 (59 999, 0), and a
+/// value at or below the self-fence bound plus the margin (TTL 58 999: L = 57 999, so 67 999 is refused, 60 000 too).
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_m6a_release_after_has_a_floor_and_stays_above_the_lease_bound() {
+    let absent = parse_t(&file(values("release-absent"), ROLE)).expect("valid");
+    assert_eq!(absent.membership_release_after_ms, 600_000);
+    for (ttl, release) in [
+        (20_000u32, 60_000u64),
+        (58_999, 68_000),
+        (20_000, 3_600_000),
+    ] {
+        let mut v = values("release-ok");
+        v["membership"] =
+            json!({ "lease_ttl_ms": ttl, "lease_renew_ms": 1, "release_after_ms": release });
+        assert_eq!(
+            parse_t(&file(v, ROLE))
+                .expect("valid")
+                .membership_release_after_ms,
+            release
+        );
+    }
+    for (ttl, release) in [
+        (20_000u32, 59_999u64),
+        (20_000, 0),
+        (58_999, 67_999),
+        (58_999, 60_000),
+    ] {
+        let mut v = values("release-bad");
+        v["membership"] =
+            json!({ "lease_ttl_ms": ttl, "lease_renew_ms": 1, "release_after_ms": release });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field { key, .. } if key == MEMBERSHIP_RELEASE_AFTER_KEY
+            ),
+            "{ttl} {release}"
+        );
+    }
+}
+
 /// S6.23 C1: a build without the bed source (no cluster one-sync) refuses `[membership]` as an unknown key (exit 78).
 /// PRESERVE pair: the same values without it load.
 #[cfg(not(feature = "bed-config-source"))]

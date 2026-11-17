@@ -467,6 +467,85 @@ fn q46_a_wipe_on_release_pool_still_wipes_a_verified_release() {
     assert!(free_window(&p, i).iter().all(|x| *x == 0));
 }
 
+// ---- S4.13 slice 4 (WP-D3-13 task 2): a slot exposed to a device is never regranted until it comes back ----
+
+/// SEAM-09 INV-TR-03, INV-TR-05. DENY: while a slot is exposed (`Registered`), the pool never grants it, even when it
+/// is the only one. ALLOW: when the `ExposedSlot` drops (its holder drops it only after the device's last reference),
+/// the slot is free again with its whole window zeroed (a device may have written anywhere in it) and the next grant
+/// carries the next ownership generation.
+#[test]
+fn s413_deny_an_exposed_slot_is_not_regranted_allow_after_its_drop_zeroed() {
+    let p = pool(1, 4096);
+    let mut l = grant(&p, 1, 1).unwrap();
+    l.write(&[0xC3; 100]).unwrap();
+    let mut x = l.expose().unwrap();
+    assert_eq!(
+        p.inner.ledger().entries[0].machine.state(),
+        SlotState::Registered
+    );
+    let w = x.device_window();
+    assert_eq!((w.len(), x.len()), (4096, 4096));
+    assert_eq!(
+        w.cast::<u8>().as_ptr() as usize % 64,
+        0,
+        "the aligned window"
+    );
+    // DENY: the exposed slot is never granted
+    assert_eq!(grant(&p, 2, 2).err(), Some(TransportError::Backpressure));
+    assert_eq!((p.available(), p.stats().in_use), (0, 1));
+    // ALLOW: dropped, it comes back zeroed, under the next generation
+    drop(x);
+    assert_eq!((p.available(), p.stats().in_use), (1, 0));
+    assert!(free_window(&p, 0).iter().all(|b| *b == 0), "zeroed");
+    let next = grant(&p, 2, 2).unwrap();
+    assert_eq!(next.buf().slot().owner_gen().get(), 2);
+    assert_eq!(p.stats().quarantined, 0);
+}
+
+/// SEAM-09 INV-TR-35, heap pool. DENY: a lease whose release the ledger refuses (its slot is `Registered`: a device
+/// registration the lease does not know about) is neither returned nor granted again, and is counted quarantined.
+/// PRESERVE: the pool's other slot is still granted and released as usual.
+#[test]
+fn s413_deny_a_refused_release_quarantines_the_heap_slot() {
+    let p = pool(2, 4096);
+    let mut l = grant(&p, 1, 1).unwrap();
+    l.write(&[0x5A; 64]).unwrap();
+    let i = l.index();
+    p.inner.ledger().entries[i as usize]
+        .machine
+        .apply(Event::Expose)
+        .unwrap();
+    drop(l);
+    assert_eq!(p.stats().quarantined, 1);
+    assert_eq!(
+        p.inner.ledger().entries[i as usize].machine.state(),
+        SlotState::Registered
+    );
+    let other = grant(&p, 2, 2).unwrap();
+    assert_ne!(other.index(), i);
+    assert_eq!(grant(&p, 3, 3).err(), Some(TransportError::Backpressure));
+    other.release();
+    assert_eq!(p.available(), 1);
+}
+
+/// The paired refusal: a stale owner cannot expose (the ledger refuses), and the lease comes back usable.
+#[test]
+fn s413_expose_refused_returns_the_lease() {
+    let p = pool(1, 64);
+    let l = grant(&p, 1, 1).unwrap();
+    // the slot is no longer this owner's to expose (Owned -> Registered by someone else)
+    p.inner.ledger().entries[0]
+        .machine
+        .apply(Event::Expose)
+        .unwrap();
+    let (mut back, e) = l.expose().unwrap_err();
+    assert_eq!(e, TransportError::StaleGeneration);
+    back.write(b"still mine").unwrap();
+    assert_eq!(back.view(), b"still mine");
+    drop(back);
+    assert_eq!(p.stats().quarantined, 1);
+}
+
 // ---- R-E K1: read into the relay slot, and the hand-off (the SEAM-09 owner's ruling of 8 November 2026) ----
 
 #[cfg(feature = "relay-slots")]
@@ -499,6 +578,51 @@ mod relay_slots {
 
     fn state(p: &HostPool, i: u32) -> SlotState {
         p.inner.ledger().entries[i as usize].machine.state()
+    }
+
+    /// S4.13 slice 4 (SEAM-09 INV-TR-03, INV-TR-35), the `LeaseCore::drop` trap. DENY: when the ledger refuses a
+    /// release (the slot is `Registered`: a device registration the lease does not know about), the drop neither
+    /// zeroes the slot (the lb's own mapping still reads every byte the lease wrote) nor ends its lend (storage still
+    /// cannot write it), and the slot is never granted again. Main zeroed it and ended the lend here. PRESERVE: the
+    /// other slot is granted, written and released as usual.
+    #[test]
+    fn s413_deny_a_refused_release_neither_zeroes_nor_frees_the_slot() {
+        let (lb, storage, p) = session(2, Reuse::WipeOnRelease);
+        let mut l = grant_slot(&p, 1, 1, 1).unwrap();
+        l.write(&[0x5A; 4096]).unwrap();
+        p.inner.ledger().entries[1]
+            .machine
+            .apply(Event::Expose)
+            .unwrap();
+        drop(l);
+        assert!(
+            lb.read(1, 4096).unwrap().iter().all(|b| *b == 0x5A),
+            "a refused release zeroed the slot"
+        );
+        assert!(!storage.write(1, b"x"), "a refused release ended the lend");
+        assert_eq!(state(&p, 1), SlotState::Registered);
+        assert_eq!(p.stats().quarantined, 1);
+        assert_eq!(
+            grant_slot(&p, 1, 2, 2).err(),
+            Some(TransportError::StaleGeneration)
+        );
+        // PRESERVE
+        let mut ok = grant_slot(&p, 0, 2, 3).unwrap();
+        ok.write(b"fine").unwrap();
+        drop(ok);
+        assert_eq!(state(&p, 0), SlotState::Cleared);
+        assert!(lb.read(0, 4).unwrap().iter().all(|b| *b == 0));
+    }
+
+    /// Exposure is for heap pools only in this slice: a relay slot's lease is refused and comes back usable.
+    #[test]
+    fn s413_a_relay_slot_is_not_exposed() {
+        let (_lb, _storage, p) = session(1, Reuse::WipeOnRelease);
+        let l = grant_slot(&p, 0, 1, 1).unwrap();
+        let (mut back, e) = l.expose().unwrap_err();
+        assert_eq!(e, TransportError::DescriptorInvalid);
+        back.write(b"ok").unwrap();
+        assert_eq!(state(&p, 0), SlotState::Owned);
     }
 
     /// K1, hand-off never zeroes: the read lands in the slot itself (the lb's own mapping shows the lease's bytes

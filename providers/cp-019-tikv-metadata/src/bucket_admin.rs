@@ -1318,7 +1318,7 @@ where
     A: MetadataAuthority,
     for<'t> A::Txn<'t>: BucketAdminTxn,
 {
-    delete_bucket_fenced_then(authority, req, others, own, async {}).await
+    delete_bucket_fenced_then(authority, req, others, own, async {}, async {}).await
 }
 
 /// [`delete_bucket_fenced`] that runs `racer` once its transaction has begun (its start timestamp taken) and before its
@@ -1339,7 +1339,29 @@ where
     A: MetadataAuthority,
     for<'t> A::Txn<'t>: BucketAdminTxn,
 {
-    delete_bucket_fenced_then(authority, req, others, own, racer).await
+    delete_bucket_fenced_then(authority, req, others, own, racer, async {}).await
+}
+
+/// [`delete_bucket_fenced`] that runs `racer` once its transaction has locked the bucket record and its fresh window
+/// scan found no listing ([`scan_windows`]), and before it stages and commits (CP-019's real TiKV test of S6.23 J1a,
+/// closing #2522 review M1: a listing that reads the bucket `Active` after the scan must never commit, because its
+/// locking read meets this transaction's lock and then its write). Test tooling only.
+///
+/// # Errors
+/// As [`delete_bucket_fenced`].
+#[cfg(feature = "test-doubles")]
+pub async fn delete_bucket_fenced_racing_after_scan<A>(
+    authority: &A,
+    req: &DeleteBucketRequest<'_>,
+    others: &[nv_stx_types::id::NodeId],
+    own: Option<nv_stx_types::id::NodeId>,
+    racer: impl Future<Output = ()>,
+) -> Result<CommitOutcome, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
+    delete_bucket_fenced_then(authority, req, others, own, async {}, racer).await
 }
 
 async fn delete_bucket_fenced_then<A>(
@@ -1348,6 +1370,7 @@ async fn delete_bucket_fenced_then<A>(
     others: &[nv_stx_types::id::NodeId],
     own: Option<nv_stx_types::id::NodeId>,
     after_begin: impl Future<Output = ()>,
+    after_scan: impl Future<Output = ()>,
 ) -> Result<CommitOutcome, MdError>
 where
     A: MetadataAuthority,
@@ -1361,6 +1384,9 @@ where
     let mut staged = fence_windows(&mut txn, req.bucket, others).await;
     if let (Ok(()), Some(own)) = (&staged, own) {
         staged = scan_windows(&mut txn, req.bucket, own).await;
+    }
+    if staged.is_ok() {
+        after_scan.await;
     }
     let staged = match staged {
         Ok(()) => stage_delete(&mut txn, req).await,

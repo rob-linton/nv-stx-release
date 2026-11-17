@@ -13,7 +13,8 @@
 //!   `mint::mint`), `HostLease::write` and `HostLease::commit` (each reaches `set_written`) and
 //!   `HostLease::into_verified` (reaches `seal_record`), and a new one needs SEAM-09 owner review;
 //! - apart from the three entry points themselves, no public item of either holder takes, returns or stores a
-//!   [`BufferSeal`], and neither holder re-exports [`issue`], [`BufferSeal`] or this crate, or `#[macro_export]`s a
+//!   [`BufferSeal`] (one exception: the never-called `nv_stx_transport::device::DeviceWindow::sealed`, which takes a
+//!   `&BufferSeal` only so that no other crate can implement that trait, and keeps nothing), and neither holder re-exports [`issue`], [`BufferSeal`] or this crate, or `#[macro_export]`s a
 //!   macro that issues a seal;
 //! - `unsafe` code can conjure a reference to this zero-sized type without naming this crate: by type inference in a
 //!   crate that declares nv-stx-transport, or through a generic item an allowlisted crate exports (a `pub` function
