@@ -845,28 +845,38 @@ fn system_tenant_target(
     }])
 }
 
+/// (S3.6 task 1; SEAM-14 owner nv-stx7's condition 1) The tenant reads whose resource another tenant's caller or a
+/// system principal must see as absent (the concealed not-found an unknown installation gets), never as forbidden.
+const CONCEALED_TENANT_READS: [&str; 2] = [
+    "tenants.plugin_installations.get",
+    "tenants.plugin_installations.list",
+];
+
 /// A tenant or namespace row's target chain (module docs): `[home tenant, namespace]` or `[home tenant]`, and the
 /// path parameters outside the chain (S4.18 B3a: the verify row's `policy_id`, field 6).
 ///
 /// # Errors
-/// `AUZ_DENIED` for a system principal (it has no tenant to act in) and for a foreign tenant; the concealed not-found for
-/// a namespace or policy ID that does not parse; `ERR_FEATURE_PLANNED` for any other target.
+/// `AUZ_DENIED` for a system principal (it has no tenant to act in) and for a foreign tenant (the concealed not-found on
+/// a create row and on [`CONCEALED_TENANT_READS`]); the concealed not-found for a namespace, policy or installation ID
+/// that does not parse; `ERR_FEATURE_PLANNED` for any other target.
 fn tenant_target(
     session: &VerifiedClusterSession,
     input: &RouteInput<'_>,
 ) -> Result<(Vec<ScopeRef>, Vec<dispatch::PathParam>), Refused> {
     // the target chain: a system principal has no tenant to act in (never inferred from the target)
+    // (S2.7 task 3; SEAM-14 owner nv-stx7's ruling) a create route's resource is the tenant's: a system principal or
+    // another tenant's sees it as absent, never as a forbidden one; (S3.6 task 1, nv-stx7's condition 1) so do the
+    // tenant installation reads, the very answer an unknown installation gets
+    let conceals = input.row.revision == RevisionRule::Create
+        || CONCEALED_TENANT_READS.contains(&input.row.operation.0);
+    let refusal = if conceals {
+        err::ERR_CONCEALED_NOT_FOUND
+    } else {
+        auz::AUZ_DENIED
+    };
     let PrincipalHome::Tenant(tenant) = session.principal_home else {
         tracing::info!("cluster dispatch: a system principal on a tenant route; refused");
-        // (S2.7 task 3; SEAM-14 owner nv-stx7's ruling) a create route's resource is the tenant's: a system principal
-        // sees it as absent, never as a forbidden one
-        return Err(Refused::Code(
-            if input.row.revision == RevisionRule::Create {
-                err::ERR_CONCEALED_NOT_FOUND
-            } else {
-                auz::AUZ_DENIED
-            },
-        ));
+        return Err(Refused::Code(refusal));
     };
     // the chain is the namespace's; (S4.18 B3a, B5) the verify and get rows' `{policy_id}` rides as field 6: a text that is no
     // BackupPolicyId is the concealed not-found here, and a policy of another namespace is the handler's
@@ -891,13 +901,7 @@ fn tenant_target(
         [("tenant_id", t)] => {
             if TenantId::parse_text(t).ok() != Some(tenant) {
                 tracing::info!("cluster dispatch: a tenant route for another tenant; refused");
-                return Err(Refused::Code(
-                    if input.row.revision == RevisionRule::Create {
-                        err::ERR_CONCEALED_NOT_FOUND
-                    } else {
-                        auz::AUZ_DENIED
-                    },
-                ));
+                return Err(Refused::Code(refusal));
             }
             (
                 vec![ScopeRef {
@@ -905,6 +909,25 @@ fn tenant_target(
                     id: tenant.as_bytes().to_vec(),
                 }],
                 None,
+            )
+        }
+        // (S3.6 task 1) one tenant installation: [tenant] as above, its `{installation_id}` riding as field 6; another
+        // tenant and an ID that is not a canonical InstallationId are the concealed not-found, like an unknown one
+        [("tenant_id", t), ("installation_id", i)] => {
+            if TenantId::parse_text(t).ok() != Some(tenant) {
+                tracing::info!("cluster dispatch: a tenant route for another tenant; refused");
+                return Err(Refused::Code(refusal));
+            }
+            let install = nv_stx_types::id::InstallationId::parse_text(i)
+                .ok()
+                .filter(|x| x.to_text() == *i)
+                .ok_or(Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (
+                vec![ScopeRef {
+                    kind: ScopeKind::Tenant as i32,
+                    id: tenant.as_bytes().to_vec(),
+                }],
+                Some(("installation_id", install.to_text())),
             )
         }
         [("namespace_id", ns)] => (namespace_chain(ns)?, None),

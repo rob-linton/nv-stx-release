@@ -1579,6 +1579,227 @@ fn s27_a_malformed_installation_create_is_refused_before_any_grant() {
     }
 }
 
+/// S3.6 task 1: an installation read as CP-023 forwards it: `[tenant]`, field 4 and 14, no key, body or If-Match;
+/// the get's one path parameter when `id` is given.
+fn installation_read(op: &str, id: Option<&str>) -> DispatchRequest {
+    let mut r = profile_request();
+    r.operation = op.into();
+    r.target_chain.truncate(1);
+    r.if_match = None;
+    r.idempotency = None;
+    r.body = Vec::new();
+    r.path_params = id
+        .map(|v| nv_stx_mgmt_api::dispatch::PathParam {
+            name: "installation_id".into(),
+            value: v.into(),
+        })
+        .into_iter()
+        .collect();
+    r
+}
+
+/// S3.6 task 1, ALLOW: both reads are on CP-023's allowlist (never the host's); a get naming a canonical installation
+/// ID and a bare list are admitted for the chain's tenant and the dispatch's principal at its generation.
+#[test]
+fn s36_installation_reads_are_admitted_for_cp_023() {
+    for op in [
+        tenant_installation::OP_INSTALLATION_GET,
+        tenant_installation::OP_INSTALLATION_LIST,
+    ] {
+        assert!(allowed(
+            &Origin::Provider {
+                code: HOST_METHOD_METADATA_DISPATCH,
+                provider: "cp-023".into(),
+                release_digest: [0xc2; 32],
+            },
+            op
+        ));
+        assert!(!allowed(&Origin::Host, op));
+    }
+    let install = nv_stx_types::id::InstallationId::from_bytes([0x42; 16]).unwrap();
+    let i = tenant_installation::read_input(
+        &installation_read(
+            tenant_installation::OP_INSTALLATION_GET,
+            Some(&install.to_text()),
+        ),
+        true,
+    )
+    .unwrap();
+    assert_eq!(i.tenant.as_bytes(), &[0x61; 16]);
+    assert_eq!(i.install, Some(install));
+    assert_eq!(i.principal_state_generation, PSG);
+    let l = tenant_installation::read_input(
+        &installation_read(tenant_installation::OP_INSTALLATION_LIST, None),
+        false,
+    )
+    .unwrap();
+    assert_eq!(l.install, None);
+}
+
+/// S3.6 task 1, DENY (nv-stx6's tenancy condition): a malformed installation ID (not an ID, another kind's text, the
+/// right ID in upper case) is the concealed not-found, the code an unknown or another tenant's installation gets, and
+/// its rendered answer is byte for byte that one's; a list with a path parameter, a get without one, a body, a query,
+/// an If-Match, no field 4 and field 14 of 0 are malformed.
+#[test]
+fn s36_a_malformed_installation_id_is_the_concealed_not_found() {
+    let install = nv_stx_types::id::InstallationId::from_bytes([0x42; 16]).unwrap();
+    let get = |v: &str| {
+        tenant_installation::read_input(
+            &installation_read(tenant_installation::OP_INSTALLATION_GET, Some(v)),
+            true,
+        )
+    };
+    for bad in [
+        "in_zzzz".to_owned(),
+        "not-an-id".to_owned(),
+        nv_stx_types::id::TenantId::from_bytes([0x42; 16])
+            .unwrap()
+            .to_text(),
+        install.to_text().to_uppercase(),
+    ] {
+        assert_eq!(
+            get(&bad).unwrap_err(),
+            err::ERR_CONCEALED_NOT_FOUND,
+            "{bad}"
+        );
+    }
+    let concealed = |code| {
+        let r = plugin_binding::refuse(code, &RID);
+        (r.status, r.body)
+    };
+    assert_eq!(
+        concealed(get("in_zzzz").unwrap_err()),
+        concealed(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    let malformed = [
+        installation_read(
+            tenant_installation::OP_INSTALLATION_LIST,
+            Some(&install.to_text()),
+        ),
+        {
+            let mut r = installation_read(tenant_installation::OP_INSTALLATION_LIST, None);
+            r.body = b"{}".to_vec();
+            r
+        },
+        {
+            let mut r = installation_read(tenant_installation::OP_INSTALLATION_LIST, None);
+            r.query = vec![nv_stx_mgmt_api::dispatch::PathParam {
+                name: "page_size".into(),
+                value: "1".into(),
+            }];
+            r
+        },
+        {
+            let mut r = installation_read(tenant_installation::OP_INSTALLATION_LIST, None);
+            r.if_match = Some(1);
+            r
+        },
+        {
+            let mut r = installation_read(tenant_installation::OP_INSTALLATION_LIST, None);
+            r.principal = None;
+            r
+        },
+        {
+            let mut r = installation_read(tenant_installation::OP_INSTALLATION_LIST, None);
+            r.principal_state_generation = 0;
+            r
+        },
+    ];
+    for (i, r) in malformed.iter().enumerate() {
+        assert_eq!(
+            tenant_installation::read_input(r, false).unwrap_err(),
+            err::ERR_MALFORMED_MESSAGE,
+            "case {i}"
+        );
+    }
+    assert_eq!(
+        tenant_installation::read_input(
+            &installation_read(tenant_installation::OP_INSTALLATION_GET, None),
+            true
+        )
+        .unwrap_err(),
+        err::ERR_MALFORMED_MESSAGE
+    );
+}
+
+fn stored_installation() -> nv_stx_metadata::records::tenant_installation::TenantInstallation {
+    nv_stx_metadata::records::tenant_installation::TenantInstallation {
+        install_id: vec![0x42; 16],
+        generation: 3,
+        release_digest: vec![0xab; 32],
+        schema_digest: vec![0; 32],
+        // put.admit (1), object.committed (8): stored in code order
+        allowed_hooks: vec![1, 8],
+        desired_state: 1,
+        effective_state: 1,
+        revocation_floor: 12,
+    }
+}
+
+/// S3.6 task 1, ALLOW (nv-stx6's conditions (a)-(e)): the view carries the create's two fields, the digests in the
+/// create's `sha256:` form (a configless release's all-zero schema digest absent, a configured one present), the hook
+/// names in stored code order, the state names, the floor as a decimal string, `automatic_bucket_activation: false`,
+/// and nothing else.
+#[test]
+fn s36_the_installation_view_mirrors_the_create_and_never_activates_a_bucket() {
+    let install = nv_stx_types::id::InstallationId::from_bytes([0x42; 16]).unwrap();
+    let v = tenant_installation::view_of(&stored_installation()).unwrap();
+    let want = serde_json::json!({
+        "installation_id": install.to_text(),
+        "generation": "3",
+        "release_digest": format!("sha256:{}", "ab".repeat(32)),
+        "allowed_hooks": ["put.admit", "object.committed"],
+        "desired_state": "enabled",
+        "effective_state": "pending",
+        "revocation_floor": "12",
+        "automatic_bucket_activation": false,
+    });
+    assert_eq!(v, want);
+    assert_eq!(
+        v["automatic_bucket_activation"],
+        serde_json::Value::Bool(false)
+    );
+    let configured = nv_stx_metadata::records::tenant_installation::TenantInstallation {
+        schema_digest: vec![0x5d; 32],
+        effective_state: 6,
+        desired_state: 2,
+        ..stored_installation()
+    };
+    let v = tenant_installation::view_of(&configured).unwrap();
+    assert_eq!(v["schema_digest"], format!("sha256:{}", "5d".repeat(32)));
+    assert_eq!(
+        (v["desired_state"].as_str(), v["effective_state"].as_str()),
+        (Some("disabled"), Some("disabled"))
+    );
+}
+
+/// S3.6 task 1, DENY (nv-stx6's conditions (a) and (c)): a hook code the catalogue does not name, and an effective
+/// state outside the cluster summary's three (a binding's `draining`, an unknown code), have no view: the read is
+/// `ERR_INTERNAL`, never a skipped hook or a mapped state.
+#[test]
+fn s36_an_unknown_hook_or_state_has_no_view() {
+    for bad in [
+        nv_stx_metadata::records::tenant_installation::TenantInstallation {
+            allowed_hooks: vec![1, 250],
+            ..stored_installation()
+        },
+        nv_stx_metadata::records::tenant_installation::TenantInstallation {
+            effective_state: 3,
+            ..stored_installation()
+        },
+        nv_stx_metadata::records::tenant_installation::TenantInstallation {
+            effective_state: 99,
+            ..stored_installation()
+        },
+        nv_stx_metadata::records::tenant_installation::TenantInstallation {
+            desired_state: 0,
+            ..stored_installation()
+        },
+    ] {
+        assert!(tenant_installation::view_of(&bad).is_none(), "{bad:?}");
+    }
+}
+
 /// S2.7 task 3 slice 1: both create events, as the handlers build them, pass SEAM-18's own codec (encode, then
 /// decode with every field rule) under their registered kinds; the installation's hooks travel packed.
 #[test]

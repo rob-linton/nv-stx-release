@@ -259,3 +259,59 @@ fn the_namespace_metrics_row_is_the_racks_reads_twin_and_only_namespace_admin_ho
         .collect();
     assert_eq!(json_holders, ["namespace.admin"]);
 }
+
+/// S3.6 task 1 (SEAM-14 owner nv-stx7's condition 2). ALLOW: the two tenant installation reads, spelled here from their
+/// SEAM-17 operation names, are Tenant-scope, non-system-only rows of both catalogues and the tenant root holds each
+/// implicitly. DENY: the set is closed and matched exactly (the create's action, the system root's read, an unknown
+/// action, a prefix and a case variant are not held), and no built-in role, in Rust or JSON, holds either.
+#[test]
+fn s36_the_tenant_root_holds_exactly_the_installation_reads_and_no_role_does() {
+    let reads = [
+        format!("mgmt:{}", "tenants.plugin_installations.get"),
+        format!("mgmt:{}", "tenants.plugin_installations.list"),
+    ];
+    let actions = load("actions.v1.json");
+    let roles = load("roles-builtin.v1.json");
+    for id in &reads {
+        let row = actions["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id.as_str())
+            .expect("the read is in actions.v1.json");
+        assert_eq!(row["scope_kind"], "tenant", "{id}");
+        assert_eq!(row["system_only"], false, "{id}");
+        let rust = catalogue::action(id).expect("the read is in the Rust catalogue");
+        assert_eq!(rust.scope_kind, catalogue::ScopeKind::Tenant);
+        assert!(!rust.system_only && !rust.data_access && !rust.requires_reason);
+        assert!(catalogue::tenant_root_holds(id), "{id}");
+        assert!(
+            catalogue::BUILTIN_ROLES.iter().all(|r| !r.allows(id)),
+            "{id} is held by no role"
+        );
+        assert!(
+            roles["roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|a| a != id.as_str())),
+            "{id} is held by no JSON role"
+        );
+    }
+    assert_eq!(catalogue::TENANT_ROOT_IMPLICIT_ACTIONS.len(), 2);
+    for not in [
+        "mgmt:tenants.plugin_installations.create",
+        "mgmt:system.ingress_groups.read",
+        "mgmt:namespaces.security_profile.update",
+        "mgmt:tenants.plugin_installations",
+        "mgmt:tenants.plugin_installations.get.x",
+        "mgmt:Tenants.plugin_installations.get",
+        "",
+    ] {
+        assert!(!catalogue::tenant_root_holds(not), "{not}");
+    }
+}

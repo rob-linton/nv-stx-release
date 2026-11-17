@@ -1691,6 +1691,9 @@
         "allow: the revoke of an enabled and a disabled installation, the replay, a restart, the max-floor second revoke, a create at the floor, another package on another instance.",
         "POST /v1/tenants/{tenant_id}/plugin-installations (tenants.plugin_installations.create, S2.7 task 3 slice 1, cluster authority, audit 106) installs the release staged on the storage node for the caller's own tenant: the tenant's Active root only (another tenant's caller, a system principal and a non-root are the concealed 404, nothing written), Idempotency-Key required (a replay answers the first installation), body {release_digest, allowed_hooks, automatic_bucket_activation false} (else 422 MGT_FIELD_INVALID), another release 503 EXT_PROVIDER_MISSING;",
         "one CP-019 transaction writes the 0x07 row, its T2 ext.tenant_installation.created event and the AdminIdempotency record (a T2 reserve floor refuses it all, TEL_AUDIT_RESERVE_FULL).",
+        "GET /v1/tenants/{tenant_id}/plugin-installations/{installation_id} and GET /v1/tenants/{tenant_id}/plugin-installations (tenants.plugin_installations.get and .list, S3.6 task 1, cluster authority, no audit) read them back for the tenant's Active root at its session's generation only (the root's implicit, role-less mgmt: actions): another tenant's caller, a system principal, a non-root, a stale session, an unknown, another tenant's or a malformed ID are the one concealed 404 (the list too, never an empty 200);",
+        "the view is the create's two fields plus the stored ones (hook names, digests, desired and cluster effective state, revocation floor) and automatic_bucket_activation false;",
+        "the list is one range read of the tenant's own 0x07 prefix (the store's gate confines it), whole up to 128 and MD_BOUND_EXCEEDED past it, in one rolled-back transaction with the owner check.",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (namespaces.buckets.plugin_bindings.create, audit 105) binds such an installation to the caller's own bucket (owner only, else concealed 404), pinning its release and allowed hooks (else 422), Active when the release is staged on the node, with its T1 ext.binding.created row;",
         "no [dev_gate] release is 503 EXT_PROVIDER_MISSING.",
         "Unit tests over the in-memory store;",
@@ -1731,7 +1734,9 @@
         "system.plugin_packages.uploads.get",
         "system.trust.get",
         "system.trust.update",
-        "tenants.plugin_installations.create"
+        "tenants.plugin_installations.create",
+        "tenants.plugin_installations.get",
+        "tenants.plugin_installations.list"
       ],
       "owner": {
         "provider": null,

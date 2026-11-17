@@ -2703,6 +2703,11 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "tenants.plugin_installations.create",
         "TenantInstallationCreated",
     ),
+    ("tenants.plugin_installations.get", "TenantInstallationView"),
+    (
+        "tenants.plugin_installations.list",
+        "TenantInstallationList",
+    ),
     ("tenants.usage.get", "UsageView"),
     ("system.ingress_groups.get", "IngressGroupView"),
     (

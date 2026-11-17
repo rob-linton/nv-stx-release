@@ -399,7 +399,10 @@ pub fn family_admitted(
                         FAMILY_TENANT_INSTALLATION | FAMILY_ADMIN_IDEMPOTENCY,
                         Get | Put
                     ) | (FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL, Get)
-                ));
+                )
+                // SEAM-03 INV-MD-02: (S3.6 task 1 list, nv-stx5's yes pending) the list's range read of the scope
+                // tenant's own installations, confined to that prefix by `ScopeGate::scan_range` (condition C1)
+                || (family == FAMILY_TENANT_INSTALLATION && op == Scan));
     }
     if purpose == ScopePurpose::AdminAuditSeal {
         // SEAM-03 INV-MD-02: (S1.18 (C), nv-stx5's yes) the sealer reads events by range and inserts batches; it never
@@ -1394,6 +1397,13 @@ impl ScopeGate {
         if self.purpose == ScopePurpose::BindingAdmin {
             return Err(violation());
         }
+        // SEAM-03 INV-MD-02: (S3.6 task 1 list) an InstallationAdmin range read of its installations needs its bounds
+        // checked (`scan_range`); one asked without them is refused, never widened
+        if self.purpose == ScopePurpose::InstallationAdmin
+            && R::FAMILY == FAMILY_TENANT_INSTALLATION
+        {
+            return Err(violation());
+        }
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
         // SEAM-03 INV-MD-02: (S4.2-B) only a tenant target's role check range-reads the System 0x06 rows (the codec
         // builds its bounds under the System header alone); a namespace target's scope never does
@@ -1428,6 +1438,24 @@ impl ScopeGate {
             if R::FAMILY != FAMILY_PLUGIN_BINDING
                 || !range.start.starts_with(prefix.as_slice())
                 || range.end.as_slice() > end.as_slice()
+            {
+                return Err(violation());
+            }
+            return Ok(());
+        }
+        if self.purpose == ScopePurpose::InstallationAdmin
+            && R::FAMILY == FAMILY_TENANT_INSTALLATION
+        {
+            // SEAM-03 INV-MD-02: (S3.6 task 1 list, nv-stx5's yes pending; condition C1) both bounds inside the scope
+            // tenant's own installation prefix `header ‖ 0x07`, built by the gate from the verified scope, and a
+            // non-empty range; checked before the audit branch, whose partition rule is the audit families' only
+            let Some(prefix) = &self.installations else {
+                return Err(violation());
+            };
+            let end = crate::key::strinc(prefix)?;
+            if !range.start.starts_with(prefix.as_slice())
+                || range.end.as_slice() > end.as_slice()
+                || range.start >= range.end
             {
                 return Err(violation());
             }

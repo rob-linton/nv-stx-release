@@ -3435,6 +3435,43 @@ impl RecordKey for TenantInstallationKey {
     }
 }
 
+/// (S3.6 task 1 list) An `InstallationAdmin` scope's own tenant, the one tenant its installation range may cover.
+fn installation_list_tenant(scope: &MetadataScope) -> Option<TenantId> {
+    scope
+        .tenant
+        .filter(|_| scope.purpose == ScopePurpose::InstallationAdmin)
+}
+
+impl ScanKey for TenantInstallationKey {
+    const FAMILY: u8 = FAMILY_TENANT_INSTALLATION;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        Ok(Self {
+            install: nv_stx_types::id::InstallationId::from_bytes(r.id()?)
+                .map_err(|_| MdCodecError::KeyMalformed("install_id is not an InstallationId"))?,
+        })
+    }
+    // SEAM-03 INV-MD-07: (S3.6 task 1 list) a scanned key is parsed only after its header is proven to be the scope
+    // tenant's own 0x07 header (the default `decode_under` reads namespace headers only)
+    fn decode_under(scope: &MetadataScope, key: &[u8]) -> Result<Self, MdError> {
+        let (h, mut r) = crate::key::read_header(key)?;
+        let own = installation_list_tenant(scope)
+            .is_some_and(|t| h.admin_scope == Some(crate::key::AdminScope::Tenant(*t.as_bytes())));
+        if !own
+            || h.domain != DomainClass::Administrative
+            || h.family != FAMILY_TENANT_INSTALLATION
+            || h.record_family != FAMILY_TENANT_INSTALLATION
+        {
+            return Err(MdCodecError::KeyMalformed(
+                "scanned key outside the scope tenant's installation header",
+            )
+            .into());
+        }
+        let k = Self::decode_tail(&mut r)?;
+        r.finish()?;
+        Ok(k)
+    }
+}
+
 /// Whether `scope` is an administrative system-level scope (no tenant, no namespace) of one of `purposes`: the S1.18
 /// cluster scopes, built only from their kernel-minted grants.
 fn cluster_admin_of(scope: &MetadataScope, purposes: &[ScopePurpose]) -> bool {
@@ -6259,11 +6296,21 @@ impl<R: Record> ScopedRange<R> {
                 || crate::admin_audit::is_tenant_limits_admin(scope))
             && self.lead.is_none()
             && self.lead_byte.is_none();
-        if R::DOMAIN != DomainClass::Namespace && !system_bindings {
+        // SEAM-03 INV-MD-02: (S3.6 task 1 list, nv-stx5's yes pending) the one tenant administrative range: an
+        // InstallationAdmin scope's own tenant's TenantInstallation 0x07 rows, with no lead
+        let own_installations = (R::DOMAIN == DomainClass::Administrative
+            && R::FAMILY == FAMILY_TENANT_INSTALLATION
+            && self.lead.is_none()
+            && self.lead_byte.is_none())
+        .then(|| installation_list_tenant(scope))
+        .flatten();
+        if R::DOMAIN != DomainClass::Namespace && !system_bindings && own_installations.is_none() {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         let mut p = if system_bindings {
             KeyBuf::administrative(crate::key::AdminScope::System, R::FAMILY)?
+        } else if let Some(t) = own_installations {
+            KeyBuf::administrative(crate::key::AdminScope::Tenant(*t.as_bytes()), R::FAMILY)?
         } else {
             scope.key(R::FAMILY)?
         };

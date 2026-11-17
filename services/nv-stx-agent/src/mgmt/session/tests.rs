@@ -1141,6 +1141,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/system/ingress-groups/{ingress_group_id}/frontend-config",
         "GET /v1/system/membership",
         "GET /v1/tenants/{tenant_id}/limits",
+        // S3.6 task 1: the tenant installation list and get (ProductAdmin)
+        "GET /v1/tenants/{tenant_id}/plugin-installations",
+        "GET /v1/tenants/{tenant_id}/plugin-installations/{installation_id}",
         "GET /v1/tenants/{tenant_id}/usage",
         "PATCH /v1/namespaces/{namespace_id}/limits",
         "PATCH /v1/namespaces/{namespace_id}/security-profile",

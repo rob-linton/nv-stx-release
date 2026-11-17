@@ -569,6 +569,107 @@ fn s27_create_routes_conceal_other_tenants_and_system_principals() {
     );
 }
 
+/// S3.6 task 1: the GET at `path` (its row, params, no If-Match, no key, no body) as `s` sends it.
+fn read_outer(s: &VerifiedClusterSession, path: &str) -> Result<DispatchRequest, Refused> {
+    let (row, p) = nv_stx_mgmt_api::route::resolve("GET", path).unwrap();
+    outer_request(
+        s,
+        &RouteInput {
+            row,
+            path,
+            params: &p,
+            if_match: Ok(None),
+            idempotency_key: Ok(None),
+            body: b"",
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+}
+
+fn installations_path(tenant: &str, id: Option<&str>) -> String {
+    match id {
+        Some(i) => format!("/v1/tenants/{tenant}/plugin-installations/{i}"),
+        None => format!("/v1/tenants/{tenant}/plugin-installations"),
+    }
+}
+
+/// S3.6 task 1, ALLOW (tenancy): the home tenant's get and list target `[the caller's home tenant]`, the get's ID
+/// riding as field 6 in its canonical text, with no If-Match and no idempotency binding (read rows).
+#[test]
+fn s36_installation_reads_target_the_callers_own_tenant() {
+    let t = TenantId::from_bytes(TENANT).unwrap().to_text();
+    let i = nv_stx_types::id::InstallationId::from_bytes([0x42; 16])
+        .unwrap()
+        .to_text();
+    let g = read_outer(&session(), &installations_path(&t, Some(&i))).unwrap();
+    assert_eq!(g.operation, "tenants.plugin_installations.get");
+    assert_eq!(g.target_chain.len(), 1);
+    assert_eq!(g.target_chain[0].kind, ScopeKind::Tenant as i32);
+    assert_eq!(g.target_chain[0].id, TENANT.to_vec());
+    assert_eq!(g.path_params.len(), 1);
+    assert_eq!(
+        (
+            g.path_params[0].name.as_str(),
+            g.path_params[0].value.as_str()
+        ),
+        ("installation_id", i.as_str())
+    );
+    assert!(g.if_match.is_none() && g.idempotency.is_none());
+    let l = read_outer(&session(), &installations_path(&t, None)).unwrap();
+    assert_eq!(l.operation, "tenants.plugin_installations.list");
+    assert_eq!(l.target_chain[0].id, TENANT.to_vec());
+    assert!(l.path_params.is_empty() && l.idempotency.is_none());
+}
+
+/// S3.6 task 1, DENY (tenancy; SEAM-14 owner nv-stx7's conditions 1 and 4): B's list and get on A's path answer
+/// exactly what a tenant ID that names no tenant answers (and a malformed one): the concealed not-found, never a 200
+/// with an empty list; a system principal gets the same; a malformed installation ID on the caller's own path is that
+/// same answer too. Nothing is built, so nothing is sent.
+#[test]
+fn s36_installation_reads_conceal_other_tenants_like_a_missing_one() {
+    let i = nv_stx_types::id::InstallationId::from_bytes([0x42; 16])
+        .unwrap()
+        .to_text();
+    let missing_tenant = TenantId::from_bytes([0x7E; 16]).unwrap().to_text();
+    for id in [None, Some(i.as_str())] {
+        let missing = read_outer(&session(), &installations_path(&missing_tenant, id)).unwrap_err();
+        assert_eq!(missing, Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+        let a = TenantId::from_bytes([0x62; 16]).unwrap().to_text();
+        assert_eq!(
+            read_outer(&session(), &installations_path(&a, id)).unwrap_err(),
+            missing,
+            "B on A's path, {id:?}"
+        );
+        assert_eq!(
+            read_outer(
+                &session(),
+                &installations_path("tn_zzzzzzzzzzzzzzzzzzzzzzzzzz", id)
+            )
+            .unwrap_err(),
+            missing,
+            "a malformed tenant ID, {id:?}"
+        );
+        let own = TenantId::from_bytes(TENANT).unwrap().to_text();
+        assert_eq!(
+            read_outer(&system_session(), &installations_path(&own, id)).unwrap_err(),
+            missing,
+            "a system principal, {id:?}"
+        );
+    }
+    // an installation ID that matches the registry's pattern but is no valid ID (as MALFORMED_TENANT for the tenant)
+    let own = TenantId::from_bytes(TENANT).unwrap().to_text();
+    assert_eq!(
+        read_outer(
+            &session(),
+            &installations_path(&own, Some("in_zzzzzzzzzzzzzzzzzzzzzzzzzz"))
+        )
+        .unwrap_err(),
+        Refused::Code(err::ERR_CONCEALED_NOT_FOUND)
+    );
+}
+
 /// S4.18 B4: a row with no revision precondition (the backup-policy create) reads no If-Match. ALLOW: without the
 /// header it is dispatched with `if_match` absent; a stray header is neither forwarded nor bound, so the same request
 /// with and without it has one binding digest. DENY: it still needs its Idempotency-Key.

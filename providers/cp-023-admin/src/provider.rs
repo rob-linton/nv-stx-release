@@ -225,6 +225,10 @@ pub fn route(
         crate::tenant_installation::OPERATION => {
             crate::tenant_installation::create(&request, forward)
         }
+        // S3.6 task 1: the tenant root's installation get and list (decided by CP-019, tenant_installation docs)
+        crate::tenant_installation::GET_OPERATION | crate::tenant_installation::LIST_OPERATION => {
+            crate::tenant_installation::read(&request, forward)
+        }
         _ => return handle(family, method, body),
     };
     Ok(prost::Message::encode_to_vec(&answer))
