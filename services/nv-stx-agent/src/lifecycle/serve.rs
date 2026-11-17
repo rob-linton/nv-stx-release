@@ -721,10 +721,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         }
         _ => None,
     };
+    // S4.28 slice 1: the DTS adapter's last report, kept for node /capabilities (read there without any call)
+    let nvi06_ctx = std::sync::Arc::new(mgmt::providers::IntegrationContext::default());
     let provider_cfg: mgmt::providers::ConfigFor = {
         let inner = provider_cfg;
+        let nvi06_ctx = std::sync::Arc::clone(&nvi06_ctx);
         Box::new(move |spec: &'static mgmt::providers::ProviderSpec| {
-            inner(spec).with_export(export_ctx.clone())
+            inner(spec)
+                .with_export(export_ctx.clone())
+                .with_integration(Some(std::sync::Arc::clone(&nvi06_ctx)))
         })
     };
     // WP-D3-07 slice 4d: the helper UnitControl requests of this start for each row of the compiled provider-unit
@@ -763,7 +768,14 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     }
     // S4.22 S2a: CP-006 on its nvpv.sock, like CP-023; its state feeds /services and the observability view
     // S4.18 B4: CP-005's management session is supervised for the backup routes; /services does not list it yet
-    let [cp023_status, cp020_status, cp006_status, _cp005_status] = provider_set.statuses();
+    // S4.28 slice 1: the DTS adapter's state and last report feed node /capabilities integrations[]
+    let [
+        cp023_status,
+        cp020_status,
+        cp006_status,
+        _cp005_status,
+        nvi06_status,
+    ] = provider_set.statuses();
     // WP-D3-07 slice 4d (SEAM-19 §3.6): the helper's UnitControl requests of this start, one at a time on their own
     // thread: Start for each hosted provider whose admitted release resolves, Stop for each one not hosted that is
     // installed. Under the persisted development epoch; nothing without the mode state (fail closed). The merged rule
@@ -799,6 +811,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         .with_cp020_provider(cp020_status)
         .with_cp006_provider(cp006_status)
         .with_cp006_export(cp006_export)
+        .with_nvi06(nvi06_status, nvi06_ctx)
         .with_audit_export(audit_export)
         .with_authn(authn);
     let (local, local_path) = match mgmt::local::bind(&runtime_dir) {
@@ -950,6 +963,12 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // and any later storage SCC user (a storage-faults relay) takes this same Arc
     let storage_scc = std::sync::Arc::new(mgmt::cluster_session::SupervisorStorageScc::new(
         runtime_dir.join("supervisor/storage/supervisor.sock"),
+    ));
+    // S4.22 task 2 slice 1b (ruling R10): the lb's SCC handle behind the namespace metric store. Ruling R13: nothing on
+    // main launches the lb with an instance token yet, so it holds none, dials nothing and the store stays empty
+    // (slice 1b-2 adds the launcher)
+    let lb_scc = std::sync::Arc::new(mgmt::ns_metrics::SupervisorLbScc::new(
+        runtime_dir.join("supervisor/lb/supervisor.sock"),
     ));
     // KMS launch token slice (b) (SEAM-19 §3.6, §3.7): on a KMS card the agent reconciles the kms role's activation
     // records with roles/kms and launches the standing release itself, holding that launch's instance token for the
@@ -1178,6 +1197,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 mgmt::search::UnixBrokerClient::under(&runtime_dir),
             )))
             .with_kms_relay(kms_relay)
+            // S4.22 slice 1b: the lb's namespace metrics over its SCC, kept apart from the system-scope source above
+            .with_ns_metrics(Some(std::sync::Arc::new(
+                mgmt::ns_metrics::NamespaceMetricStore::new(lb_scc),
+            )))
             // S1.18: agent.mgmt.cluster's cluster session check, asking storage's Authorization role over the SCC,
             // whose answer carries storage's qualified time (XO ruling TT-A1). Fail closed: until the storage launch
             // above holds a launch the helper ran, every cluster request answers 503 (mgmt::cluster_session module docs)

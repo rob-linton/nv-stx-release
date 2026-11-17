@@ -74,6 +74,7 @@ pub(in crate::exec) fn publish_request_default<'a>(
         commit_id: CommitId::from_bytes([0x61; 16]).unwrap(),
         manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
         receipts: &[],
+        key_refs: &[],
         inline: None,
         etag: Vec::new(),
         committed_at_ns: 0,
@@ -543,7 +544,7 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
         let used: u64 = walk(&root.0);
         assert!(used >= 32 << 20, "{}: {used} bytes", root.0.display());
     }
-    let sha = *ready.sha256();
+    let sha = *ready.sha256().expect("whole digest");
     let verdict = ready
         .verdict(
             CommitId::from_bytes([0x61; 16]).unwrap(),
@@ -560,6 +561,7 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
                 None,
             ),
             receipts: ready.receipts(),
+            key_refs: &[],
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
@@ -672,6 +674,45 @@ impl ReadSnapshot for Snap {
                     })
                 })
                 .transpose()
+        });
+        std::future::ready(out)
+    }
+    /// (S4.3 PR-B) The §3.7b range read over the copied rows: the range builder's bounds, then each row's decode and
+    /// R9 check, as CP-019's `ScopedSnapshot::scan`.
+    fn scan<R: SnapshotRecord>(
+        &mut self,
+        r: &nv_stx_metadata::authority::ScopedRange<R>,
+        limit: u32,
+    ) -> impl Future<Output = Result<nv_stx_metadata::authority::ScanRows<R>, MdError>> + Send
+    where
+        R::Key: nv_stx_metadata::authority::ScanKey,
+    {
+        use nv_stx_metadata::authority::ScanKey as _;
+        let out = nv_stx_metadata::authority::snapshot_range::<R>(
+            &self.scope,
+            r,
+            limit,
+            std::time::Instant::now(),
+        )
+        .and_then(|range| {
+            self.rows
+                .range(range.start..range.end)
+                .take(limit as usize)
+                .map(|(k, (revision, body))| {
+                    let record = R::decode_body(body, R::SCHEMA_VERSION)?;
+                    assert!(
+                        record.owns_key(k).unwrap(),
+                        "harness: R9 holds for a stored row"
+                    );
+                    Ok((
+                        R::Key::decode_under(&self.scope, k)?,
+                        Versioned {
+                            record,
+                            revision: *revision,
+                        },
+                    ))
+                })
+                .collect()
         });
         std::future::ready(out)
     }
@@ -811,7 +852,7 @@ async fn q79_a_multi_record_one_sync_body_is_rebuilt_from_its_blocks_alone() {
         placement_generation: 1,
         committed_at_ns: 1,
         logical_length: ready.logical_length(),
-        sha256: *ready.sha256(),
+        sha256: ready.sha256().copied(),
         etag: b"\"e\"".to_vec(),
         key: req.key.as_bytes().to_vec(),
         content_type: Vec::new(),
@@ -861,7 +902,7 @@ async fn q79_a_multi_record_one_sync_body_is_rebuilt_from_its_blocks_alone() {
     assert!(!m.carrier_is_object && m.records.is_empty());
     assert_eq!(m.earlier.len(), 5);
     assert_eq!(
-        (m.logical_length, hex(&m.sha256)),
+        (m.logical_length, hex(&m.sha256.expect("whole digest"))),
         (LEN as u64, SHA_ALL.to_owned())
     );
     let domain = ctx.bucket().unwrap().encryption.security_domain;
@@ -1009,7 +1050,7 @@ async fn q79_s3_a_flipped_earlier_record_byte_on_disk_is_loss() {
         placement_generation: 1,
         committed_at_ns: 1,
         logical_length: ready.logical_length(),
-        sha256: *ready.sha256(),
+        sha256: ready.sha256().copied(),
         etag: b"\"e\"".to_vec(),
         key: req.key.as_bytes().to_vec(),
         content_type: Vec::new(),
@@ -1028,7 +1069,8 @@ async fn q79_s3_a_flipped_earlier_record_byte_on_disk_is_loss() {
         chain: None,
     };
     let value = meta.encode().unwrap();
-    assert_eq!(value.get(8..10), Some(&[7u8, 0][..]), "the writer's v7");
+    // q143 = B: the writer's v9 (v7's carrier-2 shape, whole SHA flag set)
+    assert_eq!(value.get(8..10), Some(&[9u8, 0][..]), "the writer's v9");
     let carrier_id = RecordId::from_bytes([0xF9; 16]).unwrap();
     let r = held.write(carrier_id, Some(value)).await.unwrap();
     ready.push_deferred_receipt(r).unwrap();
@@ -1219,7 +1261,7 @@ async fn b5_11_a_torn_tail_no_row_names_is_sealed_at_the_cut_and_a_named_one_is_
             s.write(&body, &mut rids).await.unwrap();
             let ready = s.finish().unwrap();
             if referenced {
-                let sha = *ready.sha256();
+                let sha = *ready.sha256().expect("whole digest");
                 let verdict = ready
                     .verdict(
                         CommitId::from_bytes([0x61; 16]).unwrap(),
@@ -1597,7 +1639,7 @@ async fn e2_case_with(
                 placement_generation: 1,
                 committed_at_ns: 1,
                 logical_length: ready.logical_length(),
-                sha256: *ready.sha256(),
+                sha256: ready.sha256().copied(),
                 etag: b"\"e\"".to_vec(),
                 key: req.key.as_bytes().to_vec(),
                 content_type: Vec::new(),

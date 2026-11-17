@@ -13,6 +13,8 @@ entry     = "bin/nv-stx-cp-007-validator"
 [hooks]
 "put.admit" = { bundle = "core", required = true }
 "head.admit" = { bundle = "core", required = true }
+"object.pre-publish" = { bundle = "core", required = true }
+"get.admit" = { bundle = "deny-read", required = false }
 
 # Capabilities gate host methods (SEAM-16 §3.14). The template's hooks read only the context they are
 # given, so they request none; add one only when the code calls the host method it gates.

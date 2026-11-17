@@ -275,7 +275,8 @@ impl HostFacts {
 /// The host dependency a registry row's handler needs (S4-R4): exactly the operations whose agent handler answers
 /// `ERR_DEPENDENCY_UNAVAILABLE` when the packages store did not open (the upload routes, the trust update and, since
 /// S1.7 PR-2, the installation create; since S2.2 task 5b, its update; since 5c, the staged-artifact removal; since
-/// 5d-a, the installation removal; since the revoke writer, the installation revoke).
+/// 5d-a, the installation removal; since the revoke writer, the installation revoke; since EX-D0-04, the staged-artifact
+/// inspection).
 #[must_use]
 pub fn row_dependency(operation: &str) -> Option<HostDependency> {
     match operation {
@@ -285,6 +286,7 @@ pub fn row_dependency(operation: &str) -> Option<HostDependency> {
         | "system.plugin_packages.uploads.chunks.update"
         | "system.plugin_packages.uploads.complete"
         | "system.plugin_packages.staged.delete"
+        | "system.plugin_packages.staged.get"
         | "system.trust.update"
         | "system.plugin_installations.create"
         | "system.plugin_installations.update"
@@ -974,8 +976,8 @@ mod tests {
             .collect();
         // 7: S1.7 PR-2 adds system.plugin_installations.create; 8 and 9: S2.2 task 5b its update and its view;
         // 10: 5c the staged-artifact removal; 11: 5d-a the installation removal; 12: the installation revoke; 13: the
-        // installation list
-        assert_eq!(named.len(), 13, "{named:?}");
+        // installation list; 14: EX-D0-04 the staged-artifact inspection
+        assert_eq!(named.len(), 14, "{named:?}");
         // the served document keeps an unavailable feature's operations (S4-R6)
         let doc = served_document().unwrap();
         assert_eq!(
