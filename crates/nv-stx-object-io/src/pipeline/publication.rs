@@ -880,8 +880,9 @@ fn precheck_with<'c>(
     }
     if let Some(body) = req.inline {
         // SEAM-05 INV-IO-19: B4, an inline body is the engine's own bytes (only `PutSession::finish` builds one), and
-        // the verdict matched exactly them: the same SHA-256 and the declared length; it has no record of its own
-        if body.sha256() != req.verdict.digest()
+        // the verdict matched exactly them: the same SHA-256 and the declared length; it has no record of its own.
+        // q143 = B rule 2: an inline body always has its digest, so a verdict without one never publishes it
+        if req.verdict.digest() != Some(body.sha256())
             || u64::try_from(body.bytes().len()).ok() != Some(req.put.len)
             || body.bytes().is_empty()
             || body.bytes().len() > nv_stx_metadata::value::INLINE_PAYLOAD_MAX
@@ -1009,8 +1010,9 @@ fn build_over(
         placement_generation: req.placement_generation,
         // SEAM-05 INV-IO-19: R19 field 21 is the engine's own SHA-256, from the only PermitVerdict constructor
         // (PutReady::verdict, which copies PutReady::sha256 after the permit matched); never the permit's or a
-        // client's checksum, which PublishRequest cannot carry
-        payload_sha256: req.verdict.digest().to_vec(),
+        // client's checksum, which PublishRequest cannot carry. q143 = B: a verdict with no digest leaves it empty (no
+        // whole-object digest, as a multipart Complete writes), never 32 zero bytes
+        payload_sha256: req.verdict.digest().map_or_else(Vec::new, |d| d.to_vec()),
         metadata: &req.put.metadata,
         version: disposition.version,
         prior_null: current

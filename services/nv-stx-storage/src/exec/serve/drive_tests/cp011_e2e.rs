@@ -570,7 +570,7 @@ async fn put_publish(
         s.write(w, &mut rids).await.unwrap();
     }
     let ready = s.finish().unwrap();
-    let sha = *ready.sha256();
+    let sha = *ready.sha256().expect("whole digest");
     let commit = CommitId::from_bytes([0x61 + n; 16]).unwrap();
     let verdict = ready
         .verdict(commit, [0x5A; 16], body.len() as u64, &sha)
