@@ -2277,10 +2277,12 @@ name = "nv-stx-cp-015-nvidia-transport"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "libc",
  "nv-stx-config",
  "nv-stx-mgmt-api",
  "nv-stx-nvidia",
  "nv-stx-package",
+ "nv-stx-transport",
  "nv-stx-types",
  "serde_json",
  "tracing",
