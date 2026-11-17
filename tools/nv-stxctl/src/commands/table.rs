@@ -263,7 +263,7 @@ pub(crate) const COMMANDS: &[Command] = &[
             KEY.cond(),
         ],
         "One call of any network route of the compiled registry, by operation; method, path, body, If-Match and key \
-         rules are the row's.",
+         rules are the row's, and so is the authority (a cluster row with --authority cluster).",
     )
     .ex(&[
         &["api", "call", "system.upgrades.list"],
@@ -349,6 +349,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[READINESS, R("system.nodes.inventory.get")],
         &[NODE_OPT],
         "A node's inventory report.",
+    ),
+    node(
+        "node.accelerators.show",
+        &["node", "accelerators", "show"],
+        &[READINESS, R("system.nodes.accelerators.get")],
+        &[NODE_OPT],
+        "A node's accelerator capability facts (absent, never 0, without a report).",
     ),
     node(
         "node.storage-discoveries.show",
@@ -570,11 +577,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[],
         "The caller's own principal, roles and session.",
     ),
-    node(
+    // S4.2 (XO ruling A, 17 November 2026): the CP-019 broker verbs, cluster authority only
+    cluster(
         "search",
         &["search"],
         &[R("search.query")],
         &[
+            CLUSTER,
             Arg::req("--tenant", "tenant_id"),
             Arg::req("--namespace", "namespace_id"),
             Arg::req("--bucket", "bucket_name"),
@@ -589,22 +598,24 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "A typed metadata search of one bucket (--content-type or a size range, not both).",
     ),
-    node(
+    cluster(
         "index.list",
         &["index", "list"],
         &[R("namespaces.buckets.metadata_indexes.list")],
         &[
+            CLUSTER,
             Arg::req("--tenant", "tenant_id"),
             Arg::req("--namespace", "namespace_id"),
             Arg::req("--bucket-id", "bucket_id"),
         ],
         "A bucket's metadata indexes.",
     ),
-    node(
+    cluster(
         "bucket.versions",
         &["bucket", "versions"],
         &[R("namespaces.buckets.version_counts.get")],
         &[
+            CLUSTER,
             Arg::req("--tenant", "tenant_id"),
             Arg::req("--namespace", "namespace_id"),
             Arg::req("--bucket-id", "bucket_id"),
@@ -684,6 +695,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         "Deletes an upload session.",
     ),
     node(
+        "plugins.staged.show",
+        &["plugins", "staged", "show"],
+        &[R("system.plugin_packages.staged.get")],
+        &[Arg::pos("digest")],
+        "A staged artifact's identity and configuration descriptor.",
+    ),
+    node(
         "plugins.install",
         &["plugins", "install"],
         &[R("system.plugin_installations.create")],
@@ -699,16 +717,50 @@ pub(crate) const COMMANDS: &[Command] = &[
         "service-upgrades.plan",
         &["service-upgrades", "plan"],
         &[R("system.service_upgrades.create")],
-        &[Arg::pos("digest"), KEY],
-        "Plans the upgrade to a staged native dependency.",
+        &[
+            Arg::pos("digest"),
+            Arg::opt("--kind", "service_upgrade_kind"),
+            KEY,
+        ],
+        "Plans the upgrade to a staged native dependency or (--kind data-service) data service; stage it first with \
+         plugins upload.",
     ),
     node(
         "service-upgrades.start",
         &["service-upgrades", "start"],
-        &[R("system.service_upgrades.start")],
-        &[Arg::pos("upgrade_id"), KEY],
-        "Starts a planned service upgrade.",
-    ),
+        &[
+            R("system.service_upgrades.start"),
+            R("system.service_upgrades.get"),
+        ],
+        &[
+            Arg::pos("upgrade_id"),
+            Arg::switch("--wait"),
+            Arg::opt("--wait-timeout-s", "wait_timeout_seconds").cond(),
+            KEY,
+        ],
+        "Starts a planned service upgrade; --wait reads it every 2 s until activated or installed (a limit reached \
+         first exits 17).",
+    )
+    .ex(&[
+        &["service-upgrades", "start", "op_00000000000000000000000001"],
+        &[
+            "service-upgrades",
+            "start",
+            "op_00000000000000000000000001",
+            "--wait",
+            "--wait-timeout-s",
+            "600",
+        ],
+    ])
+    .exits(&[
+        (0, "started; with --wait, activated (data-service) or installed (native-dependency)"),
+        (2, "--wait-timeout-s above 3600 s or below 1 s, or without --wait"),
+        (
+            17,
+            "--wait: still planned or installing at the limit; the upgrade continues on the node and result is the \
+             last view",
+        ),
+    ]),
     node(
         "upgrades.plan",
         &["upgrades", "plan"],
@@ -823,6 +875,14 @@ pub(crate) const COMMANDS: &[Command] = &[
             "--password-prompt",
         ],
     ]),
+    // S4.21: the cluster session's logout (SEAM-17 L1113: node and cluster authority)
+    cluster(
+        "logout.cluster",
+        &["logout"],
+        &[R("auth.sessions.delete_current")],
+        &[CLUSTER],
+        "Ends the cluster session on agent.mgmt.cluster; the token file is removed whatever the answer.",
+    ),
     // S4.21: the namespace's reliable rack view, cluster authority only (SEAM-18 L1705)
     cluster(
         "racks.snapshot",
@@ -1662,9 +1722,48 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::req("--operations", "dev_operations"),
             Arg::many("--endpoint-allow", "test_endpoint"),
             Arg::opt("--ttl", "seconds"),
+            Arg::opt("--ssh-recovery-card", "node_id").cond(),
+            Arg::opt("--ssh-recovery-host-key", "host_key").cond(),
+            Arg::opt("--ssh-recovery-account", "account").cond(),
+            Arg::opt("--ssh-recovery-actions", "os_actions").cond(),
         ],
-        "Creates a development session over the given cards.",
-    ),
+        "Creates a development session over the given cards (the --ssh-recovery-* options go together: host key, \
+         account and actions, and an optional card).",
+    )
+    .ex(&[
+        &[
+            "console",
+            "dev",
+            "sessions",
+            "create",
+            "--card",
+            "nd_00000000000000000000000001",
+            "--workspace",
+            "ws-lab-1",
+            "--operations",
+            "builds",
+        ],
+        &[
+            "console",
+            "dev",
+            "sessions",
+            "create",
+            "--card",
+            "nd_00000000000000000000000001",
+            "--workspace",
+            "ws-lab-1",
+            "--operations",
+            "builds",
+            "--ssh-recovery-card",
+            "nd_00000000000000000000000001",
+            "--ssh-recovery-host-key",
+            "SHA256:abcdefghijklmnopqrstuvwxyzABCDEFGHIJ+/01234",
+            "--ssh-recovery-account",
+            "ubuntu",
+            "--ssh-recovery-actions",
+            "inspect,restart",
+        ],
+    ]),
     console(
         "console.dev.sessions.list",
         &["console", "dev", "sessions", "list"],
@@ -2188,6 +2287,11 @@ pub(crate) const VALUES: &[Value] = &[
     ),
     v("os_action", "inspect or restart", "restart"),
     v(
+        "os_actions",
+        "a comma-separated list of inspect and restart",
+        "inspect,restart",
+    ),
+    v(
         "output",
         "agent (the default: one nv-stxctl.v1 envelope), table, json (the body as received) or raw",
         "json",
@@ -2249,6 +2353,11 @@ pub(crate) const VALUES: &[Value] = &[
     ),
     v("seq", "a record's sequence number, a decimal", "1"),
     v("service", "a service name", "nv-stx-storage"),
+    v(
+        "service_upgrade_kind",
+        "native-dependency (the default) or data-service",
+        "data-service",
+    ),
     v(
         "session_id",
         "a development session ID (ds_…)",
@@ -2325,6 +2434,11 @@ pub(crate) const VALUES: &[Value] = &[
         "the wait's limit in whole seconds, 1..=3600 (default 300); --wait alone takes the default",
         "30",
     ),
+    v(
+        "wait_timeout_seconds",
+        "the wait's limit in whole seconds, 1..=3600 (default 600)",
+        "600",
+    ),
     v("workspace", "a workspace name", "ws-lab-1"),
 ];
 
@@ -2354,6 +2468,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.nodes.resource_policy.get", "NodeResourcePolicy"),
     ("system.nodes.reservations.get", "NodeReservations"),
     ("system.nodes.inventory.get", "NodeInventory"),
+    ("system.nodes.accelerators.get", "NodeAccelerators"),
     (
         "system.nodes.storage_discoveries.get",
         "NodeStorageDiscoveries",
@@ -2405,6 +2520,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "UploadSession",
     ),
     ("system.plugin_packages.uploads.complete", "UploadSession"),
+    ("system.plugin_packages.staged.get", "StagedPackageView"),
     ("system.upgrades.create", "UpgradeView"),
     ("system.upgrades.get", "UpgradeView"),
     ("system.upgrades.start", "UpgradeView"),
@@ -2432,9 +2548,14 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "namespaces.backup_policies.verify",
         "BackupPolicyVerifyResult",
     ),
+    ("namespaces.backup_policies.get", "BackupPolicyView"),
     ("namespaces.limits.get", "LimitsView"),
     ("namespaces.limits.update", "LimitsWritten"),
     ("namespaces.observability.racks.read", "RacksSnapshot"),
+    (
+        "namespaces.observability.racks.sessions.create",
+        "RacksSessionTicket",
+    ),
     ("namespaces.usage.get", "UsageView"),
     ("tenants.limits.get", "LimitsView"),
     ("tenants.limits.update", "LimitsWritten"),
@@ -2443,6 +2564,13 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     (
         "system.ingress_groups.frontend_config",
         "FrontendConfigView",
+    ),
+    ("system.membership.get", "MembershipView"),
+    ("system.membership.members.declare", "MembershipDeclared"),
+    ("system.membership.members.drain", "MembershipMemberChanged"),
+    (
+        "system.membership.members.remove",
+        "MembershipMemberChanged",
     ),
 ];
 

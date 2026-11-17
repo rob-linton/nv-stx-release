@@ -3,12 +3,13 @@
 //! counts, answered by the CP-019 broker in nv-stx-storage over `storage.broker.local` (SEAM-12 0x0026), through the
 //! search's client.
 //!
-//! - **Principal.** The session's own principal is forwarded, never a path or query word. The broker admits the path's
+//! - **Authority.** Cluster only, as `B/metadata-indexes` (S4.2, XO ruling A, 17 November 2026;
+//!   [`super::broker_dispatch`]).
+//! - **Principal.** The cluster session's own principal is forwarded, never a path or query word. The broker admits the path's
 //!   namespace only through that principal's `Active` membership, reads the bucket by ID under it and decides
 //!   `s3:ListBucketVersions` on it; every scope, bucket or authorization miss is the one concealed 404.
 //! - **Tenant.** `tenant_id` is the one query word, required, as for `B/metadata-indexes` (SEAM-03 OD-MD-36).
-//! - **Order.** As `B/metadata-indexes`: the session (401, before this handler); the claim's restricted
-//!   host-maintenance session 403 before the target is parsed; the IDs and the query 400; no broker attached, or none
+//! - **Order.** As `B/metadata-indexes`: the cluster session (401, before this handler); the IDs and the query 400; no broker attached, or none
 //!   reachable, 503; then the broker's answer: the counts (200) or its refusal code as a problem. An answer of the
 //!   wrong kind, or counts of another bucket, is 503, never shown.
 //! - **Time.** A count scans the whole bucket, so the call waits [`COUNT_CALL_TIMEOUT`] (9 s) per read and write
@@ -19,10 +20,10 @@
 
 use std::time::Duration;
 
-use nv_stx_auth::session::{Restriction, VerifiedSession};
-use nv_stx_errors::{auz, err};
+use nv_stx_errors::err;
 use nv_stx_metadata::broker::{self, BrokerAnswer, BrokerOp, CountVersions, VersionCounts};
 use nv_stx_mgmt_api::version_counts::VersionCountsView;
+use nv_stx_types::id::PrincipalId;
 
 use super::indexes::request_of;
 use super::local::{ClaimHost, Refusal};
@@ -42,20 +43,16 @@ fn view_of(c: VersionCounts) -> VersionCountsView {
     }
 }
 
-/// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts` for the verified session `v`; `query` is
-/// the target's query string.
+/// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts` for `principal`, the verified cluster
+/// session's; `query` is the target's query string.
 pub(crate) async fn get(
     namespace_id: &str,
     bucket_id: &str,
     query: Option<&str>,
-    v: &VerifiedSession,
+    principal: PrincipalId,
     host: &ClaimHost,
 ) -> Answer {
-    // SEAM-14 INV-AUZ-13: the claim's restricted host-maintenance session reaches no tenant data
-    if v.restriction == Restriction::HostMaintenance {
-        return Answer::Refused(Refusal::problem(auz::AUZ_DENIED));
-    }
-    let request = match request_of(namespace_id, bucket_id, query, v, |bucket| {
+    let request = match request_of(namespace_id, bucket_id, query, principal, |bucket| {
         BrokerOp::CountVersions(CountVersions { bucket })
     }) {
         Ok(r) => r,
