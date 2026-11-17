@@ -21,8 +21,9 @@
 //! - **The FINAL** (S6.23 M6b-2, nv-stx3's rulings; [`last_release`], [`final_event`]): the released member's return
 //!   (`TikvAuthority::rejoin_member_with_final`) appends, with its rejoin's lease write, the FINAL record of its
 //!   last release: the PROVISIONAL's epoch, TSO, N and releaser repeated, written by the member itself, action 112
-//!   `membership.reconcile`, `late_published` 0 (option R-a) and `dropped`. Once per (member, epoch); a return with no
-//!   PROVISIONAL is refused whole (its lost release record must be seen).
+//!   `membership.reconcile`, and the four counts of its start replay ([`FinalCounts`], XO design B: `late_published`,
+//!   `superseded`, `dropped`, `held_unresolved`). Once per (member, epoch); a return with no PROVISIONAL is refused
+//!   whole (its lost release record must be seen).
 //! - **The DECLARED** (S6.23 M9-2, nv-stx3's R20; [`declare_event`]): a cluster administrator's declare
 //!   (`TikvAuthority::declare_cluster_member`) appends, in the declare's own transaction, one DECLARED record: the
 //!   system principal as the actor, action 113 `membership.declare`, no release field. A refused append refuses the
@@ -163,6 +164,7 @@ pub fn release_event_unencoded(f: &ReleaseFacts<'_>, ids: &ReleaseAuditIds) -> A
                 dropped: 0,
                 released_by: f.writer.to_vec(),
                 superseded: 0,
+                held_unresolved: 0,
             })),
         }),
         ..Default::default()
@@ -328,16 +330,40 @@ pub fn last_release(
     Ok((last, done))
 }
 
+/// S6.23 (XO design B, reconcile on return): what a returning released member's start replay found for the acks it
+/// still held, the FINAL record's four counts. Each covered ack is counted exactly once, as its fenced first pass
+/// classified it before the rejoin:
+/// - `late_published`: held (the fence refused its publication; record kept, its floor not advanced) and published by
+///   the second pass after the rejoin. It may OVER-count: a write superseded between the rejoin and its second-pass
+///   publication (a newer write or a stamped DELETE in that window) is withdrawn then and logged at WARN, never
+///   recounted; it never under-counts.
+/// - `superseded`: a newer version or a later DELETE's order stamp won; withdrawn (`Abandoned` marker,
+///   `io.object.withdrawn` with action 112).
+/// - `dropped`: true loss only, an answered PUT whose marker was already `Abandoned`.
+/// - `held_unresolved`: held because its key's head was emptied by a DELETE with no order stamp (an older binary's), so
+///   it could not be ordered: never published over it, its record kept, one WARN by record ID.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FinalCounts {
+    /// Held, published late by the second pass (at most this many; see the type).
+    pub late_published: u64,
+    /// Superseded and withdrawn.
+    pub superseded: u64,
+    /// Lost (found `Abandoned`).
+    pub dropped: u64,
+    /// Held, not orderable (an emptied head with no DELETE stamp).
+    pub held_unresolved: u64,
+}
+
 /// S6.23 M6b-2: the encoded FINAL `top.membership.changed` record of `member`'s return over its release `r`: written by
-/// the member itself (its source node), the release's fields repeated, `late_published` 0 (option R-a: never a late
-/// publish), `dropped` its reconciled acks (saturating `u32`), action 112 `membership.reconcile`.
+/// the member itself (its source node), the release's fields repeated, the four counts of `counts` ([`FinalCounts`],
+/// each a saturating `u32`), action 112 `membership.reconcile`.
 ///
 /// # Errors
 /// `ERR_INTERNAL` when the SEAM-18 codec refuses the event (a wiring fault): no rejoin without its record.
 pub fn final_event(
     member: &[u8; 16],
     r: &ReleaseOf,
-    dropped: u64,
+    counts: &FinalCounts,
     ids: &ReleaseAuditIds,
 ) -> Result<Vec<u8>, MdError> {
     let mut ev = release_event_unencoded(
@@ -361,8 +387,13 @@ pub fn final_event(
         details: Some(Details::TopMembershipChanged(m)),
     }) = ev.details.as_mut()
     {
+        // nv-stx3's rulings: saturating counts, never lists
+        let sat = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
         m.status = proto::TopMembershipStatus::Final as i32;
-        m.dropped = u32::try_from(dropped).unwrap_or(u32::MAX);
+        m.late_published = sat(counts.late_published);
+        m.superseded = sat(counts.superseded);
+        m.dropped = sat(counts.dropped);
+        m.held_unresolved = sat(counts.held_unresolved);
     }
     encode(&ev).map_err(|e| {
         tracing::error!(

@@ -1719,6 +1719,11 @@ pub struct TopMembershipChanged {
     /// in every other record.
     #[prost(uint32, tag = "9")]
     pub superseded: u32,
+    /// FINAL only: covered acks held unpublished because their key's head was emptied by a DELETE with no order stamp
+    /// (an older binary's), so they cannot be ordered against it; 0 in every other record. Each covered ack is counted
+    /// exactly once across `late_published`, `superseded`, `dropped` and this.
+    #[prost(uint32, tag = "10")]
+    pub held_unresolved: u32,
 }
 
 /// `IoReplayRecordQuarantined` (SEAM-05, option (A) start replay). No object key or payload.

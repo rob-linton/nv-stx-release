@@ -883,6 +883,7 @@ fn head_body(
         head_revision: 1,
         last_commit_id: fresh().to_vec(),
         payload_inline: false,
+        cleared_at_tso: 0,
     }
 }
 

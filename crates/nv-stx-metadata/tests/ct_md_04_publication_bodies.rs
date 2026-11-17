@@ -108,6 +108,7 @@ fn head_object() -> ObjectHead {
         head_revision: 9,
         last_commit_id: b(0x63, 16),
         payload_inline: false,
+        cleared_at_tso: 0,
     }
 }
 
@@ -1174,4 +1175,110 @@ fn the_32_ref_max_release_row_fits_the_value_bound() {
     assert_eq!(value.len(), 1_722);
     assert_eq!(max_value_len(&key), MAX_VALUE_LEN);
     assert!(value.len() <= MAX_VALUE_LEN);
+}
+
+/// The ObjectHead of a binary from before S6.23 (fields 1-9, no `cleared_at_tso`), under that binary's rules: today's
+/// rules over the same fields with no stamp.
+#[derive(Clone, PartialEq, prost::Message)]
+struct OldObjectHead {
+    #[prost(bytes = "vec", tag = "1")]
+    current: Vec<u8>,
+    #[prost(int32, tag = "2")]
+    current_kind: i32,
+    #[prost(uint64, tag = "3")]
+    last_version_seq: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    null_version: Vec<u8>,
+    #[prost(message, optional, tag = "5")]
+    manifest_root: Option<ManifestRootRef>,
+    #[prost(message, optional, tag = "6")]
+    summary: Option<HeadSummary>,
+    #[prost(uint64, tag = "7")]
+    head_revision: u64,
+    #[prost(bytes = "vec", tag = "8")]
+    last_commit_id: Vec<u8>,
+    #[prost(bool, tag = "9")]
+    payload_inline: bool,
+}
+
+impl Body for OldObjectHead {
+    const SCHEMA_ID: u16 = 0x0301;
+    fn check(&self) -> Result<(), MdCodecError> {
+        ObjectHead {
+            current: self.current.clone(),
+            current_kind: self.current_kind,
+            last_version_seq: self.last_version_seq,
+            null_version: self.null_version.clone(),
+            manifest_root: self.manifest_root.clone(),
+            summary: self.summary.clone(),
+            head_revision: self.head_revision,
+            last_commit_id: self.last_commit_id.clone(),
+            payload_inline: self.payload_inline,
+            cleared_at_tso: 0,
+        }
+        .check()
+    }
+}
+
+/// An emptied head (an unversioned DELETE's) carrying `stamp`.
+fn emptied(stamp: u64) -> ObjectHead {
+    ObjectHead {
+        current: vec![],
+        current_kind: 0,
+        null_version: vec![],
+        manifest_root: None,
+        summary: None,
+        payload_inline: false,
+        cleared_at_tso: stamp,
+        ..head_object()
+    }
+}
+
+/// S6.23 (XO ruling on Q4; the SEAM-03 owner's M2), ObjectHead field 10 `cleared_at_tso`:
+/// - ALLOW: an emptied head carries the stamp; it round-trips through the writer and the reader rules.
+/// - DENY (`check`): a head with a current version and a non-zero stamp is `MD_VALUE_MALFORMED`, at the writer
+///   (`encode_body`) and at the reader (`decode_body` of its raw wire bytes); stamp 0 on it stays valid.
+/// - Old readers: the stamped emptied head's bytes with field 10 stripped decode under the pre-S6.23 shape and pass its
+///   rules, and LIST (`list::visible`) skips the head, as it skips every emptied head. The unstripped bytes are refused
+///   `MD_VALUE_MALFORMED` by that older reader (R4: an unknown field is never stripped): a stamped head is unreadable
+///   to a binary from before this field, never misread.
+#[test]
+fn s623_cleared_at_tso_only_on_an_emptied_head_and_old_readers() {
+    let stamped = emptied((1_793_664_000_000 << 18) | 5);
+    let bytes = encode_body(&stamped).unwrap();
+    assert_eq!(decode_body::<ObjectHead>(&bytes).unwrap(), stamped);
+    assert!(encode_body(&emptied(0)).is_ok());
+    // DENY: a current version with a stamp, both ways
+    let bad = ObjectHead {
+        cleared_at_tso: 7,
+        ..head_object()
+    };
+    assert!(matches!(encode_body(&bad), Err(MdCodecError::ValueMalformed(_))));
+    assert!(matches!(
+        decode_body::<ObjectHead>(&bad.encode_to_vec()),
+        Err(MdCodecError::ValueMalformed(_))
+    ));
+    assert!(encode_body(&head_object()).is_ok(), "PRESERVE: no stamp");
+    // old readers: field 10 (tag 0x50, varint) stripped
+    let field_10 = {
+        let mut f = vec![0x50];
+        prost::encoding::encode_varint(stamped.cleared_at_tso, &mut f);
+        f
+    };
+    let at = bytes
+        .windows(field_10.len())
+        .position(|w| w == field_10.as_slice())
+        .unwrap();
+    let mut stripped = bytes.clone();
+    stripped.drain(at..at + field_10.len());
+    let old: OldObjectHead = decode_body(&stripped).unwrap();
+    assert!(old.current.is_empty() && old.summary.is_none());
+    let as_today: ObjectHead = decode_body(&stripped).unwrap();
+    assert_eq!(as_today.cleared_at_tso, 0);
+    assert_eq!(nv_stx_metadata::list::visible(&as_today).unwrap(), None);
+    assert_eq!(nv_stx_metadata::list::visible(&stamped).unwrap(), None);
+    assert!(matches!(
+        decode_body::<OldObjectHead>(&bytes),
+        Err(MdCodecError::ValueMalformed(_))
+    ));
 }

@@ -2873,7 +2873,8 @@ mod rejoin_fixture {
 /// S6.23 M6b-2 (nv-stx3's SEAM-18 rulings of 16 November 2026): `rejoin_final_apply`, the pure half of
 /// `rejoin_member_with_final`. ALLOW: Y, Fenced by X's release at epoch 4 whose PROVISIONAL is seq 1, rejoins at
 /// generation 5 and writes exactly one FINAL at seq 2 (the head to 3) in the same write set: the release's epoch, TSO,
-/// N and releaser repeated, `dropped` its reconciled count, `late_published` 0 (option R-a), action 112, written by Y
+/// N and releaser repeated, the four counts its replay found (S6.23 XO design B: `late_published`, `superseded`,
+/// `dropped`, `held_unresolved`, each as given), action 112, written by Y
 /// itself; over a later release (a FINAL for epoch 4 and a new PROVISIONAL at epoch 6) the FINAL is epoch 6's. DENY: a
 /// second FINAL for the same (member, epoch) is refused and writes nothing; no PROVISIONAL for Y (none at all, or
 /// another member's only) refuses the rejoin whole `ERR_FAILED_PREREQUISITE`; an entry that is not Fenced answers
@@ -2898,7 +2899,13 @@ fn s623_m6b2_a_rejoin_writes_one_final_over_its_provisional_or_nothing() {
         instance: &[0xA2; 16],
         ttl_ms: 20_000,
         renew_ms: 5_000,
-        dropped: 3,
+        // S6.23 (XO design B): the FINAL carries the replay's four counts, each as given
+        counts: crate::membership_audit::FinalCounts {
+            late_published: 7,
+            superseded: 2,
+            dropped: 3,
+            held_unresolved: 1,
+        },
         ids: &ids9,
     };
     let run = |fenced: bool, rows: &[(u64, Vec<u8>)]| {
@@ -2952,8 +2959,14 @@ fn s623_m6b2_a_rejoin_writes_one_final_over_its_provisional_or_nothing() {
         (Y.as_slice(), TopMembershipStatus::Final as i32, 4, 104, 2)
     );
     assert_eq!(
-        (m.dropped, m.late_published, m.released_by.as_slice()),
-        (3, 0, X.as_slice())
+        (
+            m.late_published,
+            m.superseded,
+            m.dropped,
+            m.held_unresolved,
+            m.released_by.as_slice()
+        ),
+        (7, 2, 3, 1, X.as_slice())
     );
     assert_eq!(
         ev.action,

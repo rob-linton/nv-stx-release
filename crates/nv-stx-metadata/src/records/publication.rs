@@ -191,6 +191,14 @@ pub struct ObjectHead {
     /// B4: the current version carries its bytes inline (ObjectVersion field 22), so it has no manifest root.
     #[prost(bool, tag = "9")]
     pub payload_inline: bool,
+    /// S6.23 (XO ruling on Q4, the SEAM-03 owner's shape): the PD TSO (the DELETE transaction's start timestamp) of the
+    /// last unversioned DELETE that left this head without a current version, so a late publication of an answered
+    /// one-sync PUT is ordered against it (G3 `HeadOlderThan`/`HeadOrderedBefore`). Non-zero only while `current` is
+    /// empty; the PUT publication that sets `current` writes 0. 0 (absent: every head an older binary wrote) is no
+    /// stamp. An older binary's [`decode_body`] refuses a stamped head `MD_VALUE_MALFORMED` (R4: an unknown field is
+    /// never stripped); the same head with the field stripped passes its rules.
+    #[prost(uint64, tag = "10")]
+    pub cleared_at_tso: u64,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -391,6 +399,10 @@ impl Body for ObjectHead {
                 ));
             }
             return Ok(());
+        }
+        // SEAM-03 INV-MD-38: S6.23, a DELETE's order stamp exists only on a head without a current version
+        if self.cleared_at_tso != 0 {
+            return Err(bad("head with current carries cleared_at_tso"));
         }
         let kind: EntryKind =
             required_enum(self.current_kind, "current_kind unspecified or unknown")?;

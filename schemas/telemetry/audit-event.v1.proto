@@ -899,14 +899,14 @@ enum TopMembershipStatus {
 // partition 0), written by CP-019 in the transaction that makes the change. Counts only: never a bucket, object key or
 // ack. Field rules by status:
 // - PROVISIONAL (another member released it): member, cluster_epoch >= 1, release_tso >= 1, released_by (never
-//   member) and pending_buckets; late_published, dropped and superseded are 0.
+//   member) and pending_buckets; late_published, dropped, superseded and held_unresolved are 0.
 // - FINAL (the member's return): member, the release's cluster_epoch, release_tso and released_by, plus
-//   late_published, dropped and superseded, each covered ack counted in exactly one of them; a FINAL without a
-//   PROVISIONAL may omit the release's fields (M6b-2).
+//   late_published, dropped, superseded and held_unresolved: each covered ack is counted exactly once, in one of
+//   the four; a FINAL without a PROVISIONAL may omit the release's fields (M6b-2).
 // - DECLARED (S6.23 M9-2, a cluster administrator's declare): member and the cluster_epoch it was written at (>= 1).
 //   It names no release, so the release-only fields mean nothing here and stay unset: released_by is empty, and
-//   release_tso, pending_buckets, late_published, dropped and superseded are 0. A decoder refuses a DECLARED record
-//   that carries any of them.
+//   release_tso, pending_buckets, late_published, dropped, superseded and held_unresolved are 0. A decoder refuses a
+//   DECLARED record that carries any of them.
 // - DRAINING and REMOVED (S6.23 M9-2b, nv-stx3's R28: a cluster administrator's drain or remove): as DECLARED, the
 //   member and the record's cluster_epoch after the change (>= 1), every release field unset and every count 0. The
 //   member's own Draining -> Drained change writes no record.
@@ -923,6 +923,9 @@ message TopMembershipChanged {
                                                 // fields, M6b-2)
   uint32 superseded = 9;                        // FINAL only: covered acks withdrawn because a newer committed version
                                                 // superseded them (CP-019 commit order); else 0
+  uint32 held_unresolved = 10;                  // FINAL only: covered acks held unpublished because their key's head
+                                                // was emptied by a DELETE with no order stamp (an older binary's), so
+                                                // they cannot be ordered against it; else 0
 }
 
 // --- SEAM-16 members ---

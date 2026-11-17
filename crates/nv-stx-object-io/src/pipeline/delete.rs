@@ -326,6 +326,9 @@ async fn attempt<T: GuardedTxn + Send>(
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
         last_commit_id: req.commit_id.as_bytes().to_vec(),
         payload_inline: false,
+        // SEAM-05 INV-IO-45: S6.23 (XO ruling on Q4), the DELETE's order stamp, its transaction's PD TSO, so an answered
+        // one-sync PUT published late is ordered against this DELETE (G3 `HeadOlderThan`): older loses, newer publishes
+        cleared_at_tso: txn.start_ts(),
     };
     txn.put_if_revision::<ObjectHead>(head_key, &emptied, Some(head.revision))?;
     txn.delete::<ObjectVersion>(version_key)?;
@@ -516,6 +519,7 @@ async fn delete_named<T: GuardedTxn + Send>(
                 head_revision,
                 last_commit_id: req.commit_id.as_bytes().to_vec(),
                 payload_inline: !s.inline_payload.is_empty(),
+                cleared_at_tso: 0,
             },
             // the key's last version: the head stays with no current version, holding `last_version_seq` (R8)
             None => ObjectHead {
@@ -528,6 +532,8 @@ async fn delete_named<T: GuardedTxn + Send>(
                 head_revision,
                 last_commit_id: req.commit_id.as_bytes().to_vec(),
                 payload_inline: false,
+                // a version DELETE (a versioned bucket, where no one-sync PUT is answered) orders nothing
+                cleared_at_tso: 0,
             },
         }
     } else {
@@ -798,6 +804,8 @@ async fn write_marker<T: GuardedTxn + Send>(
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
         last_commit_id: req.commit_id.as_bytes().to_vec(),
         payload_inline: false,
+        // SEAM-03 INV-MD-38: a marker is a current version, so the head carries no DELETE order stamp
+        cleared_at_tso: 0,
     };
     txn.put_if_revision::<ObjectHead>(head_key, &next, Some(head.revision))?;
     // a null marker takes the key's null version out of the head: its durable handoff commits with the DELETE, and
@@ -930,6 +938,148 @@ pub async fn delete_current<Md: MetadataAuthority>(
                 elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "DELETE still conflicting after its retries"
             );
+            return Err(refuse(io::IO_PUBLISH_CONFLICT));
+        }
+        retries += 1;
+    }
+}
+
+/// S6.23 (XO ruling on Q4; the SEAM-03 owner's ObjectHead field 10): a key DELETE that found no current version to
+/// remove (the lb resolved the key absent and sent the blind DELETE, or a concurrent DELETE won) while an answered
+/// one-sync PUT of the key may still publish late (a released cluster member's, which the caller decides from the
+/// membership record before calling).
+#[derive(Clone, Copy, Debug)]
+pub struct ClearRequest<'a> {
+    /// The kernel-minted context of the DELETE (its scope and bucket).
+    pub ctx: &'a RequestContext,
+    /// The bucket the DELETE names; must be the context's.
+    pub bucket: BucketId,
+    /// The key.
+    pub key: &'a ObjectKey,
+    /// The stamp's own commit identity, storage-minted and fresh (its `PublicationMarker`, SEAM-03 INV-MD-60).
+    pub commit_id: CommitId,
+    /// The generation the stamp's marker names (kernel-minted and fresh: it names no version).
+    pub marker_generation: InternalGenerationId,
+}
+
+/// S6.23 (XO ruling on Q4): the order stamp of a DELETE that found no current version ([`ClearRequest`]). In one
+/// transaction, on an unversioned bucket only (a versioned one answers no one-sync PUT, so nothing publishes late): an
+/// absent head is written emptied (no current version, `last_version_seq` 1, revision 1), and an emptied one is
+/// rewritten, each with `cleared_at_tso` this transaction's start TSO (never lowered) and `last_commit_id` the stamp's
+/// commit. A head with a current version is left alone (a PUT landed since the lb resolved the key: this DELETE removed
+/// nothing). Nothing else is read or written, so the S3 answer stays the 204 of a key with no current version.
+///
+/// Answers whether a stamp was written.
+///
+/// # Errors
+/// - `ERR_CONCEALED_NOT_FOUND`: the context names another bucket, or the bucket has no record.
+/// - `IO_PUBLISH_CONFLICT`: still conflicting after [`PUBLISH_CONFLICT_RETRIES`] retries.
+/// - Any other store error, unchanged (the caller answers an error, never the 204: the late PUT could still win).
+pub async fn stamp_cleared<Md: MetadataAuthority>(
+    md: &Md,
+    req: &ClearRequest<'_>,
+) -> Result<bool, NvStxError> {
+    use nv_stx_metadata::records::policy_state::Versioning;
+    // SEAM-05 INV-IO-14: the stamp never leaves the context's bucket, so never its namespace
+    match req.ctx.bucket() {
+        Some(b) if b.bucket == req.bucket => {}
+        _ => return Err(refuse(err::ERR_CONCEALED_NOT_FOUND)),
+    }
+    // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
+    let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
+    let head_key = ObjectHeadKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+    };
+    // D37 K1: grouped under its object, as a DELETE's
+    let marker = MarkerPut::object_of(
+        req.bucket,
+        req.key.clone(),
+        req.commit_id,
+        PublicationMarker {
+            commit_id: Vec::new(),
+            outcome: MarkerOutcome::Committed as i32,
+            bucket_id: Vec::new(),
+            key: Vec::new(),
+            generation: req.marker_generation.as_bytes().to_vec(),
+            expires_after_ns: 0,
+        },
+    );
+    let mut retries = 0u32;
+    loop {
+        let mut txn = begin(md, &scope, req.ctx).await?;
+        let staged = async {
+            let bucket = fenced_bucket(
+                &mut txn,
+                req.ctx.fencing().namespace_epoch,
+                req.bucket,
+                req.key,
+            )
+            .await?
+            .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
+            if bucket.record.versioning != Versioning::Unversioned as i32 {
+                return Ok(false);
+            }
+            let head = txn.get_for_update::<ObjectHead>(&head_key).await?;
+            let stamp = txn.start_ts();
+            let (next, revision) = match head {
+                Some(h) if !h.record.current.is_empty() => return Ok(false),
+                Some(h) => (
+                    ObjectHead {
+                        head_revision: h
+                            .revision
+                            .checked_add(1)
+                            .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+                        last_commit_id: req.commit_id.as_bytes().to_vec(),
+                        cleared_at_tso: h.record.cleared_at_tso.max(stamp),
+                        ..h.record
+                    },
+                    Some(h.revision),
+                ),
+                // R8: the validator's `last_version_seq >= 1`; no version or order row exists for it, as for a head an
+                // unversioned DELETE emptied, so the key's first PUT takes the next seq
+                None => (
+                    ObjectHead {
+                        current: Vec::new(),
+                        current_kind: 0,
+                        last_version_seq: 1,
+                        null_version: Vec::new(),
+                        manifest_root: None,
+                        summary: None,
+                        head_revision: 1,
+                        last_commit_id: req.commit_id.as_bytes().to_vec(),
+                        payload_inline: false,
+                        cleared_at_tso: stamp,
+                    },
+                    None,
+                ),
+            };
+            if next.cleared_at_tso == 0 {
+                // a store with no TSO has nothing to order by: writing the head would only add a row
+                return Ok(false);
+            }
+            txn.put_if_revision::<ObjectHead>(&head_key, &next, revision)?;
+            Ok::<_, NvStxError>(true)
+        }
+        .await;
+        match staged {
+            Ok(false) => {
+                let _ = txn.rollback().await;
+                return Ok(false);
+            }
+            Ok(true) => match txn.commit(Some(marker.clone())).await {
+                Ok(CommitOutcome::Committed { .. }) => return Ok(true),
+                Err(e) if e.code() == md::MD_CONFLICT => {}
+                Err(e) => return Err(e),
+            },
+            Err(e) => {
+                let _ = txn.rollback().await;
+                if e.code() != md::MD_CONFLICT {
+                    return Err(e);
+                }
+            }
+        }
+        if retries >= PUBLISH_CONFLICT_RETRIES {
             return Err(refuse(io::IO_PUBLISH_CONFLICT));
         }
         retries += 1;

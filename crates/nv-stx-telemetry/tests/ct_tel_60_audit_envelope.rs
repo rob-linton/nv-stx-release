@@ -796,6 +796,7 @@ impl Flat {
                     f.u(&format!("{p}dropped"), u64::from(x.dropped));
                     f.b(&format!("{p}released_by"), &x.released_by);
                     f.u(&format!("{p}superseded"), u64::from(x.superseded));
+                    f.u(&format!("{p}held_unresolved"), u64::from(x.held_unresolved));
                 }
                 Some(Details::IoReplayRecordQuarantined(x)) => {
                     let p = f.m("details.io_replay_record_quarantined");

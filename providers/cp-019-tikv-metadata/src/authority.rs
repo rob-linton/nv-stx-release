@@ -2009,8 +2009,8 @@ pub(crate) struct Rejoin<'a> {
     pub(crate) instance: &'a [u8; 16],
     pub(crate) ttl_ms: u32,
     pub(crate) renew_ms: u32,
-    /// The acks its start reconciled (withdrawn, counted dropped).
-    pub(crate) dropped: u64,
+    /// S6.23 (XO design B): what its start replay found for the acks it held, the FINAL's counts.
+    pub(crate) counts: crate::membership_audit::FinalCounts,
     pub(crate) ids: &'a crate::membership_audit::ReleaseAuditIds,
 }
 
@@ -2074,7 +2074,7 @@ pub(crate) fn rejoin_final_apply(
     if done {
         return refuse("a FINAL record for its release exists already");
     }
-    let event = crate::membership_audit::final_event(r.node, &release, r.dropped, r.ids)?;
+    let event = crate::membership_audit::final_event(r.node, &release, &r.counts, r.ids)?;
     let (appended, audit_writes) =
         crate::membership_audit::infra_append(audit.0, audit.1, audit.2, event)?;
     let mut writes = vec![(lease.0.to_vec(), value)];
@@ -2715,6 +2715,23 @@ impl TikvAuthority {
         }
     }
 
+    /// (S6.23, XO design B, reconcile on return): `node`'s last release as the infrastructure stream records it, read at
+    /// one fresh timestamp: its last PROVISIONAL `top.membership.changed` record ([`crate::membership_audit::last_release`];
+    /// `None`: never released, or released by a binary from before M6b-1) and whether that release's FINAL is written
+    /// (`false`: its return has not rejoined yet, so its start replay reconciles). A read only.
+    ///
+    /// # Errors
+    /// A stream row that does not decode (fail closed); the metadata store's.
+    pub async fn last_release_of(
+        &self,
+        node: nv_stx_types::id::NodeId,
+    ) -> Result<(Option<crate::membership_audit::ReleaseOf>, bool), MdError> {
+        use nv_stx_metadata::records::infra_audit::INFRA_AUDIT_PARTITION;
+        let (_, mut snap) = self.snapshot_at(None).await?;
+        let rows = crate::infra_audit_read::read_infra(&mut snap, INFRA_AUDIT_PARTITION).await?;
+        crate::membership_audit::last_release(node.as_bytes(), &rows)
+    }
+
     /// (S6.23 M4, the joiner's Active check): the MemberLease `0x21` rows of `nodes`, in order, read at one
     /// fresh timestamp through the codec's checks (`None` where a node has no row). A read only: the caller judges
     /// each row's liveness on its own monotonic clock (the row stores no clock reading).
@@ -3008,7 +3025,8 @@ impl TikvAuthority {
     /// transaction's latest `for_update_ts` (the head is locked and every appender locks it first, so they are exactly
     /// seq 1 below the locked head's `next_seq`, else `MD_CONFLICT`); then [`rejoin_final_apply`]. The lease row and
     /// the FINAL commit together or not at all. Answers the lease outcome and the FINAL's seq (`None` when nothing was
-    /// written: the entry not Fenced, or the lease answer `Conflict` or `Fenced`).
+    /// written: the entry not Fenced, or the lease answer `Conflict` or `Fenced`). S6.23 (XO design B): the FINAL
+    /// carries `counts` ([`crate::membership_audit::FinalCounts`]).
     ///
     /// # Errors
     /// As [`rejoin_final_apply`] (`ERR_FAILED_PREREQUISITE`: no PROVISIONAL, or a FINAL already written); `MD_CONFLICT`
@@ -3020,7 +3038,7 @@ impl TikvAuthority {
         instance: [u8; 16],
         ttl_ms: u32,
         renew_ms: u32,
-        dropped: u64,
+        counts: crate::membership_audit::FinalCounts,
         ids: &crate::membership_audit::ReleaseAuditIds,
     ) -> Result<(MemberLeaseCas, Option<u64>), MdError> {
         use nv_stx_metadata::records::infra_audit::{
@@ -3085,7 +3103,7 @@ impl TikvAuthority {
                     instance: &instance,
                     ttl_ms,
                     renew_ms,
-                    dropped,
+                    counts,
                     ids,
                 },
             )
@@ -3134,6 +3152,13 @@ impl TikvAuthority {
             renewed_ts: AtomicU64::new(0),
             logged: std::sync::atomic::AtomicBool::new(false),
         });
+    }
+
+    /// (S6.23, XO design B): whether [`Self::install_member_fence`] ran (this process is a member's, so its start replay
+    /// reads its last release).
+    #[must_use]
+    pub fn member_fence_installed(&self) -> bool {
+        self.member_fence.get().is_some()
     }
 
     /// The fence of a write commit ([`MemberFence`]): called with every lock of the transaction held, before its
