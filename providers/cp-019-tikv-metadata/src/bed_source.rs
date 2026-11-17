@@ -523,13 +523,55 @@ async fn namespace_fence_row<T: SeedTxn>(
 ///
 /// # Errors
 /// The codec's refusals.
+#[cfg(test)]
 pub(crate) fn namespace_profile_v1_row(scope: &NamespaceScope) -> Result<Row, MdError> {
+    namespace_profile_v1_row_of(scope, nv_stx_types::profile::MetadataValueProtection::None)
+}
+
+/// [`namespace_profile_v1_row`] with the namespace's metadata-value `protection` (S4.15 MV-c), fixed from then on.
+fn namespace_profile_v1_row_of(
+    scope: &NamespaceScope,
+    protection: nv_stx_types::profile::MetadataValueProtection,
+) -> Result<Row, MdError> {
     use nv_stx_metadata::authority::NamespaceSecurityProfileKey;
     use nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile;
     let k = NamespaceSecurityProfileKey { profile_version: 1 }.encode_in(scope)?;
-    let v =
-        crate::record_value::encode_owned(scope, &k, &NamespaceSecurityProfile::initial_none())?;
+    let v = crate::record_value::encode_owned(
+        scope,
+        &k,
+        &NamespaceSecurityProfile::initial(protection),
+    )?;
     Ok((k, v))
+}
+
+/// S4.15 MV-c: the metadata-value protection a seed of an existing namespace keeps, after checking `request` against
+/// it: the stored version 1's (`None` with no profile row, a namespace from before KMS slice 2e). A selection that
+/// differs is refused (`DM_IMMUTABLE`, SEAM-02 §3.9), never silently dropped.
+async fn existing_protection<T: SeedTxn>(
+    txn: &mut T,
+    scope: &NamespaceScope,
+    request: crate::namespace_profile::ProtectionRequest,
+) -> Result<(), MdError> {
+    use nv_stx_metadata::authority::NamespaceSecurityProfileKey;
+    use nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile;
+    let k = NamespaceSecurityProfileKey { profile_version: 1 }.encode_in(scope)?;
+    let stored = match txn.get(&k).await? {
+        // SEAM-03 INV-MD-05: a stored row is read through CP-019's reader, owner stamp included
+        Some(v) => {
+            Some(crate::authority::decode_record::<NamespaceSecurityProfile>(&k, &v)?.record)
+        }
+        None => None,
+    };
+    let kept = crate::namespace_profile::next_protection(
+        stored.as_ref(),
+        crate::namespace_profile::ProtectionRequest::Keep,
+    )?;
+    if crate::namespace_profile::next_protection(stored.as_ref(), request)? != kept {
+        return Err(nv_stx_errors::NvStxError::from(
+            nv_stx_types::error::DomainError::ProfileDowngradeForbidden,
+        ));
+    }
+    Ok(())
 }
 
 /// The OD-MD-24 (a) principal mirror row to insert for the credential's principal (S1.14 task 3): `LocalUser`, homed
@@ -575,6 +617,28 @@ pub async fn seed_credential_in<T: SeedTxn>(
     rec: &nv_stx_auth::s3cred::S3CredentialRecord,
     s: PolicyStripes,
 ) -> Result<NamespaceStripes, MdError> {
+    seed_credential_in_with(
+        txn,
+        rec,
+        s,
+        crate::namespace_profile::ProtectionRequest::Keep,
+    )
+    .await
+}
+
+/// [`seed_credential_in`] with the new namespace's metadata-value protection (S4.15 MV-c, SEAM-03 §3.22): `Keep`
+/// creates it with explicit none, as before; `Select` creates it with the selection, refused for the confidential
+/// class (`DM_PROFILE_UNSUPPORTED`). An existing namespace keeps its stored protection, and a selection that differs
+/// from it is refused (`DM_IMMUTABLE`); nothing is written on a refusal.
+///
+/// # Errors
+/// As [`seed_credential_in`], and the protection refusals above.
+pub async fn seed_credential_in_with<T: SeedTxn>(
+    txn: &mut T,
+    rec: &nv_stx_auth::s3cred::S3CredentialRecord,
+    s: PolicyStripes,
+    protection: crate::namespace_profile::ProtectionRequest,
+) -> Result<NamespaceStripes, MdError> {
     use crate::authority::{CoupledWrite, check_bucket_context_coupling};
     use nv_stx_metadata::authority::Record;
     use nv_stx_metadata::records::policy_state::S3CredentialById;
@@ -600,6 +664,7 @@ pub async fn seed_credential_in<T: SeedTxn>(
     // stripes exist by construction: written with the namespace, in this transaction, insert-if-absent. A namespace
     // with all S keeps every stripe as stored; one with none gets all S; any other set is refused before any insert
     let stripes = if namespace_seeded(txn, &rec.scope, s).await? {
+        existing_protection(txn, &rec.scope, protection).await?;
         None
     } else {
         // SEAM-24 INV-BAK-28: (XO ruling (ii) condition 3) a namespace is created with its BackupCoverage row (never
@@ -615,7 +680,9 @@ pub async fn seed_credential_in<T: SeedTxn>(
         // KMS slice 2e (SEAM-03 §3.6 L688, nv-stx condition 4): a namespace is created with its NamespaceSecurityProfile
         // 0xC0 version 1, explicit `none`, in the same transaction. An existing namespace gets none (no backfill: its
         // first default write is a labelled migration, and absent reads as `none`)
-        rows.push(namespace_profile_v1_row(&rec.scope)?);
+        // S4.15 MV-c: with the caller's metadata-value selection, checked against the trust class (SEAM-03 §3.22 row 6)
+        let selected = crate::namespace_profile::next_protection(None, protection)?;
+        rows.push(namespace_profile_v1_row_of(&rec.scope, selected)?);
         Some(rows)
     };
     let fence = namespace_fence_row(txn, &rec.scope).await?;
@@ -650,6 +717,23 @@ pub async fn seed_credential(
     client: &tikv_client::TransactionClient,
     rec: &nv_stx_auth::s3cred::S3CredentialRecord,
 ) -> Result<NamespaceStripes, MdError> {
+    seed_credential_with(
+        client,
+        rec,
+        crate::namespace_profile::ProtectionRequest::Keep,
+    )
+    .await
+}
+
+/// [`seed_credential`] with a new namespace's metadata-value protection ([`seed_credential_in_with`]; S4.15 MV-c).
+///
+/// # Errors
+/// As [`seed_credential_in_with`].
+pub async fn seed_credential_with(
+    client: &tikv_client::TransactionClient,
+    rec: &nv_stx_auth::s3cred::S3CredentialRecord,
+    protection: crate::namespace_profile::ProtectionRequest,
+) -> Result<NamespaceStripes, MdError> {
     use crate::authority::map_client_error;
     let mut txn = client
         .begin_optimistic()
@@ -659,7 +743,7 @@ pub async fn seed_credential(
         let _ = txn.rollback().await;
         return Err(r.into_md());
     }
-    match seed_credential_in(&mut txn, rec, PolicyStripes::BED_DEFAULT).await {
+    match seed_credential_in_with(&mut txn, rec, PolicyStripes::BED_DEFAULT, protection).await {
         Ok(stripes) => match txn.commit().await {
             Ok(_) => Ok(stripes),
             Err(e) => {

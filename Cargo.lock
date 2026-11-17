@@ -2307,6 +2307,9 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-format",
  "nv-stx-identity",
+ "nv-stx-kms-client",
+ "nv-stx-kms-proto",
+ "nv-stx-locks",
  "nv-stx-metadata",
  "nv-stx-net",
  "nv-stx-telemetry",
@@ -2380,12 +2383,14 @@ dependencies = [
 name = "nv-stx-cp-023-admin"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "num-bigint",
  "nv-stx-billing",
  "nv-stx-errors",
  "nv-stx-extension-api",
  "nv-stx-metadata",
  "nv-stx-mgmt-api",
+ "nv-stx-net",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
  "nv-stx-telemetry",

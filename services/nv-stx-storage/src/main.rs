@@ -28,8 +28,9 @@ mod product_start;
     )
 )]
 mod stamp;
-// S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host
-#[cfg(feature = "bed-config-source")]
+// S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host of
+// every build that links CP-019 (default and generic: the product META host; the bed's META host)
+#[cfg(feature = "provider-cp-019")]
 mod broker;
 // S1.23 P6 slice 2: the signed metadata catalog and its floor file; the product start loads it once (P7b, step 5 of
 // `product_start`) for the pools' rows and P5b's product META host
@@ -58,6 +59,9 @@ mod scc_session;
 // `internal.auz.realm_confirm` on that channel
 #[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
 mod scc_issue;
+// S1.6 task 5: the storage discovery query on that channel (node /storage-discoveries), one read-only discovery pass
+#[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
+mod scc_discovery;
 // P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
 #[cfg(feature = "first-tenant")]
 mod first_tenant;
@@ -107,7 +111,10 @@ mod kms;
 // WP-M0-20 task 4c slice 2b: CP-011 seal and open of an encrypted bucket's records (off by default)
 #[cfg(feature = "provider-cp-011")]
 mod cp011;
+// S4.12b C2b-2: the manifest-auth stripe-descriptor authenticator over the data-KMS working-key lease
 mod serve;
+#[cfg(feature = "provider-cp-011")]
+mod stripe_auth;
 // TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler and the STATUS `time=` cell; since XO ruling TT-A1 in every
 // build with a data path (the bed's metadata source and the product start alike)
 #[cfg(feature = "data-path")]

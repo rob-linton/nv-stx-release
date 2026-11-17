@@ -94,7 +94,7 @@ family = [
   { domain = "infrastructure", tag = 0x08, name = "Pool", tuple = ["pool_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "infrastructure", tag = 0x09, name = "PlacementGeneration", tuple = [], shape = "plain", optional = false, schemas = [] },
   { domain = "infrastructure", tag = 0x0A, name = "BudgetGrant", tuple = ["tenant_id:id128", "grant_kind:u8", "namespace_id:id128", "user_id:id128"], shape = "budget-grant", optional = false, schemas = [] },
-  { domain = "infrastructure", tag = 0x0B, name = "IngressGroup", tuple = ["group_id:id128"], shape = "plain", optional = false, schemas = [] },
+  { domain = "infrastructure", tag = 0x0B, name = "IngressGroup", tuple = ["group_id:id128"], shape = "plain", optional = false, schemas = [{ id = 0x0340, version = 1, file = "schemas/records/ingress-group.v1.proto", message = "IngressGroup" }] },
   { domain = "infrastructure", tag = 0x0C, name = "AggregateHealth", tuple = ["subject_kind:u8", "subject_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "infrastructure", tag = 0x0D, name = "CompatibilityState", tuple = ["component_kind:u8", "component_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "infrastructure", tag = 0x0E, name = "ServiceAssignment", tuple = ["tenant_id:id128", "namespace_id:id128", "role:u16", "member_id:id128"], shape = "plain", optional = false, schemas = [{ id = 0x0343, version = 1, file = "service-assignment.v1.proto", message = "ServiceAssignment" }] },

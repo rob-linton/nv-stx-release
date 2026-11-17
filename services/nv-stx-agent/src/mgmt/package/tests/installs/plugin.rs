@@ -14,6 +14,8 @@
 //! - nv-stx3's ruling M1: while the create's operation has not settled the view adds `state_reason`
 //!   `install_pending` to the `installed` state; once it succeeds the reason is gone, and a `failed` record supersedes
 //!   it.
+//! - SEAM-20 INV-ERR-13 (nv-stx's ruling (c)): a failed `fdatasync` of the plugin create's batch is the
+//!   outcome-unknown problem with the key's fingerprint as its reconcile reference; the same key replays the `201`.
 
 use nv_stx_config::installation_record::{DesiredState, Instance, PAYLOAD_VERSION_PLUGIN};
 use nv_stx_mgmt_api::installation::{STATE_INSTALLED, STATE_REASON_INSTALL_PENDING};
@@ -440,4 +442,65 @@ fn a_plugin_view_says_install_pending_until_its_operation_settles() {
     assert_eq!(view["state"], STATE_INSTALLED, "{r}");
     assert!(view.get("state_reason").is_none(), "{r}");
     assert_eq!(installed_counts(&h, &admin), (1.into(), 1.into()));
+}
+
+/// SEAM-20 INV-ERR-13, nv-stx's ruling (c), on the plugin form of the create: its batch (the version-5 `installed`
+/// record, the operation and the `ext.installation.installed` audit record) lands whole and its `fdatasync` fails.
+/// DENY: no 201 and no definite failure; the answer is the outcome-unknown problem with the key's fingerprint as its
+/// reconcile reference. The view never raises it: after a restart, with every `fdatasync` failing, the landed plugin
+/// installation's view is 200 `installed` with no reference and journals nothing (the read-only journal's view is
+/// `the_view_never_raises_outcome_unknown_when_the_journal_cannot_sync`, the same view path). ALLOW, the reconcile
+/// (SEAM-18 R31): the same key replays the 201 of the batch that did land, with its installation ID, and journals
+/// nothing: one record and one `ext.installation.installed`.
+#[test]
+fn a_plugin_create_whose_fdatasync_fails_is_outcome_unknown_and_its_key_reconciles_it() {
+    let d = tmp("install-plugin-sync");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let b = plugin_body(&plugin(), "0");
+    let (s, _, r) = with_sync_failing(|| create(&h, &admin, PLUGIN_KEY, &b));
+    assert_outcome_unknown(s, &r, PLUGIN_KEY);
+    drop(h);
+
+    // the restart: no helper and no reconciliation run, so nothing settles the operation meanwhile
+    let h = install_host(&d.0, Duration::from_millis(200));
+    let admin = login(&h);
+    let landed = installs(&h);
+    assert_eq!(
+        landed
+            .iter()
+            .map(|r| (r.instance, r.state))
+            .collect::<Vec<_>>(),
+        [(Instance::Plugin, InstallationState::Installed)],
+        "the unacknowledged batch is on disk"
+    );
+    let id = landed[0].installation_id.to_text();
+    let journalled = journal_frames(&h).len();
+    let (s, _, r) = with_sync_failing(|| super::updates::view(&h, &admin, &id));
+    assert_eq!(s, 200, "{r}");
+    let v = json(&r);
+    assert_eq!(v["state"], STATE_INSTALLED, "{r}");
+    assert!(v.get("reconcile").is_none(), "{r}");
+    assert_eq!(
+        journal_frames(&h).len(),
+        journalled,
+        "the view journals nothing"
+    );
+    let (s, head, r) = create(&h, &admin, PLUGIN_KEY, &b);
+    assert_eq!(s, 201, "{r}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("idempotent-replayed: true"),
+        "{head}"
+    );
+    assert_eq!(json(&r)["installation_id"], id.as_str(), "{r}");
+    assert_eq!(
+        journal_frames(&h).len(),
+        journalled,
+        "the replay journals nothing"
+    );
+    assert_eq!(installs(&h).len(), 1);
+    let audits: Vec<_> = change_audits(&h).into_iter().map(|a| a.kind).collect();
+    assert_eq!(audits, [kinds::EXT_INSTALLATION_INSTALLED]);
 }

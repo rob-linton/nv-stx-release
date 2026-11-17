@@ -994,6 +994,7 @@ fn profile(profile: u8) -> NamespaceSecurityProfile {
         key_profiles: KeyProfileSelection::None,
         required: Default::default(),
         extensions: Default::default(),
+        metadata_value_protection: nv_stx_types::profile::MetadataValueProtection::None,
     }
 }
 
