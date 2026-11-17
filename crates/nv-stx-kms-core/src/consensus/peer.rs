@@ -272,7 +272,7 @@ impl PeerFrameHeader {
             frame_type,
             body_len,
         };
-        // SEAM-22 INV-KMS-10 (SEAM-15 INV-KEY-12 rules): SECRET_BODY marks exactly the frame that carries ARR/SEK,
+        // SEAM-22 INV-KMS-10: SECRET_BODY (SEAM-15 INV-KEY-12 rules) marks exactly the frame that carries ARR/SEK,
         // so the receiver routes it into the locked arena; a secret without the flag, or the flag on anything else,
         // is refused.
         if flags != header.flags() {
@@ -450,7 +450,7 @@ impl PeerSession {
             PeerFrameType::SessionError | PeerFrameType::Goaway => return Ok(()),
             _ => {}
         }
-        // SEAM-22 §3.13: nothing else flows before both sides accept the hello
+        // SEAM-22 INV-KMS-09: nothing else flows before both sides accept the hello (§3.13)
         if !self.hello_done() {
             return Err(PeerGateError::BeforeHello(t));
         }
