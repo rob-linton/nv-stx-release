@@ -31,8 +31,8 @@
 //!   CSPRNG, the agent's copy written (`super::launch_copy`), and a `UnitControl` `restart` of `nv-stx-lb.service`
 //!   queued, bound to the standing `active` record (a restart also starts a stopped unit). The token is held
 //!   ([`SupervisorLbScc::hold`]) only after the helper's result says `executed`. The helper's role row places the token
-//!   in its root 0600 launch file, and the shipped unit asserts that file (`AssertPathExists=`), so a direct
-//!   `systemctl start` of an lb no helper launched under an `active` record fails (condition (c)).
+//!   in its root 0600 launch file, only for a start bound to the lb's current `active` record (condition (c), at the
+//!   agent and helper; the unit itself, as storage's, carries no such check, so lab kits may still drive it directly).
 //! - **Adopted at the agent's start, never restarted** (SEAM-19 §3.11 step 8; ruling R14): when the reconciliation
 //!   changed nothing, the copy is the agent's and names the standing release, systemd reports the unit active and the
 //!   running lb's `HelloAck` returns the copy's token ([`SupervisorLbScc::proves`]), the lb is adopted: its token is
@@ -256,6 +256,16 @@ pub(crate) struct LbLauncher {
     pub(crate) config: Option<super::desired_config::RoleConfig>,
     /// The retry state.
     pub(crate) relaunch: Relaunch,
+}
+
+impl std::fmt::Debug for LbLauncher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // SEAM-17 INV-MGT-13: the launch token (held on the SCC handle, copied in the launch copies) is never printed
+        f.debug_struct("LbLauncher")
+            .field("unit", &LB_UNIT)
+            .field("holds_launch", &self.scc.holds_launch())
+            .finish_non_exhaustive()
+    }
 }
 
 impl LbLauncher {

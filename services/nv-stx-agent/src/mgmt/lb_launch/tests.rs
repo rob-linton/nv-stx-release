@@ -210,15 +210,26 @@ fn card_with(
     observed: Observed,
 ) -> Card {
     let rt = tmp();
+    let scc = Arc::new(SupervisorLbScc::new(
+        rt.0.join("supervisor/lb/supervisor.sock"),
+    ));
+    card_on(rt, scc, admitted, trust, observed)
+}
+
+/// [`card_with`] over the lb SCC handle `scc` (a scripted lb's, `super::super::ns_metrics::tests::Lb`).
+fn card_on(
+    rt: TmpDir,
+    scc: Arc<SupervisorLbScc>,
+    admitted: Result<ArtifactDigest, String>,
+    trust: Result<(), String>,
+    observed: Observed,
+) -> Card {
     let mut j = MemJournal(Vec::new());
     j.append_batch(&[(FILLER, 1, vec![0xf0])]).unwrap();
     let journal = Arc::new(Mutex::new(j));
     let dyn_journal: Arc<Mutex<dyn Journal>> = journal.clone();
     let helper = Arc::new(StubHelper::default());
     let units = Arc::new(StubUnits(Mutex::new(Some(false))));
-    let scc = Arc::new(SupervisorLbScc::new(
-        rt.0.join("supervisor/lb/supervisor.sock"),
-    ));
     let launcher = LbLauncher {
         scc: Arc::clone(&scc),
         journal: dyn_journal,
@@ -672,4 +683,171 @@ fn lb_launch_retries_a_refusal_and_owes_a_launch_with_no_result() {
     assert!(c.scc.holds_launch());
     assert!(!c.launcher.launch_is_owed());
     assert_eq!(launches(&c.requests()).len(), 2);
+}
+
+// The token hand-off (S4.22; the XO: a token leak or a cross-instance acceptance is MAJOR). The lb behind the SCC
+// handle is `ns_metrics::tests::Lb`, the scripted in-process lb those tests use (no socket, no sleep): it answers
+// `Hello` with its script's token and each `NamespaceMetricsQuery` with packed reports, and counts its dials.
+
+use crate::mgmt::ns_metrics::tests::{Lb as ScriptedLb, Script, ns};
+use crate::mgmt::ns_metrics::{NamespaceMetricStore, NsExposition, NsMetricsSource};
+
+/// The token the launch request carried (the one the launcher drew), read back from the request's unit-environment
+/// form.
+fn launch_token(reqs: &[HelperRequest]) -> InstanceToken {
+    let hex = reqs
+        .iter()
+        .find_map(|r| match &r.action {
+            HelperAction::UnitControl {
+                instance_token: Some(t),
+                ..
+            } => Some(t.env_value().to_owned()),
+            _ => None,
+        })
+        .expect("a launch with a token");
+    InstanceToken::from_env_value(&hex).unwrap()
+}
+
+fn wire32(t: &InstanceToken) -> [u8; 32] {
+    *t.wire_bytes()
+}
+
+/// A store over `scc` that refreshes on every read (no cache: each read is a fetch).
+fn uncached(scc: &Arc<SupervisorLbScc>) -> NamespaceMetricStore {
+    NamespaceMetricStore::with_cache(Arc::clone(scc) as Arc<dyn NsMetricsSource>, Duration::ZERO)
+}
+
+/// ALLOW: the launcher launches the lb from its `active` record (the launch dials nothing); the lb behind the socket
+/// answers `HelloAck` with that launch's token and serves a namespace snapshot; a namespace metric store over the same
+/// SCC handle then renders namespace A's exposition.
+#[test]
+fn lb_token_handoff_a_launched_lb_fills_the_namespace_metric_store() {
+    let (lb, scc) = ScriptedLb::new(Script::good(9));
+    let c = card_on(tmp(), Arc::clone(&scc), Ok(A), Ok(()), Ok((Some(A), 1)));
+    journal_records(&c.journal, &[lrec(ActivationState::Active, A, 1)]);
+    assert_eq!(c.launcher.start(), AtStart::Launch(Launched::Held));
+    assert_eq!(lb.dials.load(Ordering::SeqCst), 0, "the launch dialled");
+    lb.script.lock().unwrap().token = wire32(&launch_token(&c.requests()));
+    let store = NamespaceMetricStore::new(Arc::clone(&scc) as Arc<dyn NsMetricsSource>);
+    match store.exposition(&ns(1)) {
+        Some(NsExposition::Rendered(text)) => {
+            assert!(text.contains("op=\"GetObject\""), "{text}");
+        }
+        other => panic!("no exposition for the launched lb: {other:?}"),
+    }
+    assert_eq!(store.epoch(), Some(9));
+    assert_eq!(lb.queries(), 1);
+}
+
+/// DENY, cross-instance and missing token:
+/// - wrong: the lb answers `HelloAck` with another instance's token. The store read gets nothing and nothing enters the
+///   store (no query is sent); and at an agent restart a running lb answering another token than the agent's copy is
+///   not adopted through `proves`: it is restarted with a fresh token.
+/// - missing: with no launch held (no launch yet, a launch the helper refused, or after `release`), a fetch is "not
+///   sent": no dial, and the store gets nothing.
+#[test]
+fn lb_token_handoff_a_wrong_or_missing_token_is_refused_and_the_store_stays_empty() {
+    // wrong: another instance's token answers the launched lb's handle
+    let (lb, scc) = ScriptedLb::new(Script::good(9));
+    let c = card_on(tmp(), Arc::clone(&scc), Ok(A), Ok(()), Ok((Some(A), 1)));
+    journal_records(&c.journal, &[lrec(ActivationState::Active, A, 1)]);
+    assert_eq!(c.launcher.start(), AtStart::Launch(Launched::Held));
+    let launched = wire32(&launch_token(&c.requests()));
+    let other = wire32(&InstanceToken::generate().unwrap());
+    assert_ne!(other, launched);
+    lb.script.lock().unwrap().token = other;
+    let store = uncached(&scc);
+    assert_eq!(store.exposition(&ns(1)), None);
+    assert_eq!(store.epoch(), None, "a snapshot entered the store");
+    assert_eq!(lb.queries(), 0, "a query was sent to another instance");
+    assert!(lb.dials.load(Ordering::SeqCst) >= 1);
+    // wrong, at an agent restart: the copy's token T, the running lb answering another token: no adoption
+    let t = InstanceToken::generate().unwrap();
+    let (lb, scc) = ScriptedLb::new(Script::good(9));
+    lb.script.lock().unwrap().token = other;
+    let c = card_on(tmp(), Arc::clone(&scc), Ok(A), Ok(()), Ok((Some(A), 1)));
+    journal_records(&c.journal, &[lrec(ActivationState::Active, A, 1)]);
+    *c.units.0.lock().unwrap() = Some(true);
+    write_copy(&c.rt.0, t.wire_bytes(), A);
+    assert_eq!(c.launcher.start(), AtStart::Launch(Launched::Held));
+    assert_eq!(launches(&c.requests()), [(UnitOp::Restart, 2, A)]);
+    assert_eq!(lb.dials.load(Ordering::SeqCst), 1, "one proof Hello");
+    assert_ne!(wire32(&launch_token(&c.requests())), wire32(&t));
+    // missing: no launch yet
+    let (lb, scc) = ScriptedLb::new(Script::good(9));
+    assert!(!scc.holds_launch());
+    assert_eq!(uncached(&scc).exposition(&ns(1)), None);
+    assert_eq!(
+        lb.dials.load(Ordering::SeqCst),
+        0,
+        "dialled with no launch held"
+    );
+    // missing: the helper refused the launch (twice: the retry too), so no token is held
+    let c = card_on(tmp(), Arc::clone(&scc), Ok(A), Ok(()), Ok((Some(A), 1)));
+    journal_records(&c.journal, &[lrec(ActivationState::Active, A, 1)]);
+    *c.helper.answers.lock().unwrap() = VecDeque::from([
+        Answered::Refused(None, "refused".into()),
+        Answered::Refused(None, "refused".into()),
+    ]);
+    assert!(matches!(
+        c.launcher.start(),
+        AtStart::Launch(Launched::NotHeld(_))
+    ));
+    assert!(!scc.holds_launch());
+    assert_eq!(uncached(&scc).exposition(&ns(1)), None);
+    assert_eq!(
+        lb.dials.load(Ordering::SeqCst),
+        0,
+        "dialled with no launch held"
+    );
+    // missing: after release (a matching launch first reads, then nothing after the release)
+    scc.hold(InstanceToken::from_wire(&lb.script.lock().unwrap().token).unwrap());
+    let store = uncached(&scc);
+    assert!(store.exposition(&ns(1)).is_some());
+    let dials = lb.dials.load(Ordering::SeqCst);
+    scc.release();
+    assert_eq!(store.exposition(&ns(1)), None);
+    assert_eq!(store.epoch(), None);
+    assert_eq!(
+        lb.dials.load(Ordering::SeqCst),
+        dials,
+        "dialled after the release"
+    );
+}
+
+/// LEAK: a held token never reaches `Debug` of the SCC handle or of the launcher, nor the `proves` error text of a
+/// refused `HelloAck`: no hex (either case), no base64 (`p6en` is [0xA7; 3] in base64), no decimal byte list, no raw
+/// bytes of the distinctive token [0xA7; 32]; nor of the other instance's token in that error.
+#[test]
+fn lb_token_handoff_the_token_never_appears_in_debug_or_errors() {
+    const T: [u8; 32] = [0xA7; 32];
+    const OTHER: [u8; 32] = [0x5C; 32];
+    let (lb, scc) = ScriptedLb::new(Script::good(9));
+    lb.script.lock().unwrap().token = OTHER;
+    let c = card_on(tmp(), Arc::clone(&scc), Ok(A), Ok(()), Ok((Some(A), 1)));
+    scc.hold(InstanceToken::from_wire(&T).unwrap());
+    let refused = scc
+        .proves(&InstanceToken::from_wire(&T).unwrap())
+        .expect_err("another instance's HelloAck proved the token");
+    let texts = [
+        format!("{scc:?}"),
+        format!("{:?}", c.launcher),
+        format!("{:#?}", c.launcher),
+        refused,
+    ];
+    for s in &texts {
+        let lower = s.to_lowercase();
+        for (bytes, b64, dec) in [(T, "p6enp6en", "167, 167"), (OTHER, "xfxcxfxc", "92, 92")] {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            assert!(!lower.contains(&hex[..8]), "hex in {s}");
+            assert!(!lower.contains(b64), "base64 in {s}");
+            assert!(!s.contains(dec), "decimal bytes in {s}");
+            assert!(
+                !s.as_bytes().windows(4).any(|w| w == &bytes[..4]),
+                "raw bytes in {s}"
+            );
+        }
+    }
+    // the launcher's Debug says whether a launch is held, never which
+    assert!(texts[1].contains("holds_launch: true"), "{}", texts[1]);
 }

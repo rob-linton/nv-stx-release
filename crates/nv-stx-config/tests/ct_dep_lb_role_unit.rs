@@ -353,29 +353,3 @@ fn ct_dep_lb_role_unit_sets_its_supervisor_dir_mode_as_root_before_each_start() 
         }
     }
 }
-
-/// S4.22 (the lb an activated role; the SEAM-19 co-owner's condition (c)): a direct `systemctl start` of an lb that no
-/// helper launch bound to an `active` `RoleActivation` record fails. The unit asserts, once and in `[Unit]`, the root
-/// 0600 launch file the helper's lb row writes only for such a launch (`/run/nv-stx/helper/launch/<env_file>`, tmpfs,
-/// removed by a role Stop; the helper's own test pins the same path against its row). DENY: a `Condition*=` would skip
-/// the start silently, and an optional `-` path or any other path would let a direct start through.
-#[test]
-fn ct_dep_lb_role_unit_asserts_the_helper_launch_file() {
-    let unit = unit_lines(&read("systemd/nv-stx-lb.service"));
-    let asserts: Vec<(&str, &str)> = unit
-        .iter()
-        .filter(|(_, k, _)| k == "AssertPathExists")
-        .map(|(s, _, v)| (s.as_str(), v.as_str()))
-        .collect();
-    assert_eq!(
-        asserts,
-        [("Unit", "/run/nv-stx/helper/launch/nv-stx-lb.service.env")],
-        "one [Unit] AssertPathExists= naming the helper's lb launch file"
-    );
-    assert!(
-        !unit
-            .iter()
-            .any(|(_, k, v)| k.starts_with("Condition") && v.contains("/run/nv-stx/helper")),
-        "a condition skips the start silently instead of failing it"
-    );
-}

@@ -318,5 +318,6 @@ impl NamespaceMetricStore {
     }
 }
 
+// the scripted lb is shared with `super::lb_launch`'s token hand-off tests (S4.22)
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

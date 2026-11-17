@@ -1555,8 +1555,8 @@ fn storage_activate_generation_passes_the_role_check_and_a_reserved_role_does_no
 
 // S4.22 (the XO's option (b); the SEAM-19 co-owner's condition (c)): the lb is an activated role. Its row is
 // `Required`: a start or restart passes only bound to the lb's current `active` `RoleActivation` record, and the token
-// file the unit asserts (`AssertPathExists=`) is written only by such a launch. Oracles spelled out here: the unit, file
-// and drop-in names and the account line (packaging/lb/sysusers.d/nv-stx-lb.conf's `u nvstx-lb`).
+// file and drop-in are written only by such a launch. Oracles spelled out here: the unit, file and drop-in names and the
+// account line (packaging/lb/sysusers.d/nv-stx-lb.conf's `u nvstx-lb`).
 
 const LB: &str = "nv-stx-lb.service";
 const L_ENV_FILE: &str = "run/nv-stx/helper/launch/nv-stx-lb.service.env";
@@ -1612,7 +1612,7 @@ fn l_activation(release: &str, generation: u64, state: ActivationState) -> Vec<u
 }
 
 /// The queued lb request was refused naming `cause` over `journal`: no systemctl call, a `refused` result, and no lb
-/// token file or drop-in (so the unit's `AssertPathExists=` fails a direct start too).
+/// token file or drop-in.
 fn l_denied_over(b: &Bed, id: &str, journal: Vec<(u64, Vec<u8>)>, cause: &str) {
     let mut r = l_rec(b);
     let e = drain_queue(&b.host, &mut r, &mut Journal(journal)).unwrap_err();
@@ -1689,27 +1689,6 @@ fn lb_required_allow_start_bound_to_the_active_record_launches_with_the_dropin()
         assert_eq!(result(&b, OP1)["outcome"], "executed");
         assert!(!logs.contains(&hex), "the token reached a log");
     }
-}
-
-/// Condition (c), the direct start: the shipped lb unit asserts exactly the launch file this row's start writes
-/// (`LAUNCH_DIR/<env_file>`), read here from packaging/lb against the compiled row, so a `systemctl start` no helper
-/// launch preceded fails. The config crate's `ct_dep_lb_role_unit` pins the same line from the unit's side.
-#[test]
-fn lb_unit_asserts_the_launch_file_its_row_writes() {
-    let unit = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/lb/systemd/nv-stx-lb.service"),
-    )
-    .unwrap();
-    let want = format!("AssertPathExists={LAUNCH_DIR}/{}", lb().env_file);
-    assert_eq!(
-        unit.lines().filter(|l| l.trim() == want).count(),
-        1,
-        "the lb unit does not assert {want}"
-    );
-    assert_eq!(
-        format!("/{L_ENV_FILE}"),
-        format!("{LAUNCH_DIR}/{}", lb().env_file)
-    );
 }
 
 /// ALLOW: an `ActivateGeneration` naming the lb reads as `Role(Lb)` and passes the role check to the journal (an
