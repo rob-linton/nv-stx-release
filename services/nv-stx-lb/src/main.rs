@@ -68,6 +68,11 @@ mod serve;
 #[cfg(feature = "provider-cp-021")]
 mod pipeline;
 
+// S4.22 task 2 slice 1b: the lb's supervisor channel (SEAM-17 §3.21.1 tags 12/13), the agent's pull of the
+// per-namespace S3 request metrics; CP-021 builds only (no recorder without the pipeline: no SCC served)
+#[cfg(feature = "provider-cp-021")]
+mod scc;
+
 // D503: the storage sessions' supervision after READY (node-wide marking, independent re-establish)
 #[cfg(feature = "provider-cp-021")]
 mod supervise;
@@ -959,6 +964,9 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             // in place while lb.s3 keeps serving
             let (pool_places, meta_places) = (pool.clone(), meta_client.clone());
             let front = std::sync::Arc::new(front.into_pipeline(meta_client, pool));
+            // S4.22 slice 1b: the supervisor channel serves the recorder's namespace snapshot on its own threads; without
+            // a launch token (none on main yet, ruling R13) it warns and serves nothing
+            scc::start(&cfg.runtime_dir, std::sync::Arc::clone(&front.s3_metrics));
             // WP-D3-20 task 1: held here so the orderly end below seals `final` (SEAM-25 §3.9 rule 3)
             let metering = front.metering.clone();
             // the connection tasks outlive the accept loop, so the orderly end can join them before the seal

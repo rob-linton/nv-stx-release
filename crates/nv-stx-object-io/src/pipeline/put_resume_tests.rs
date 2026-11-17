@@ -28,7 +28,12 @@ fn case() -> Case {
     block_on(s.write(&b, &mut Counter(0))).unwrap();
     let ready = s.finish().unwrap();
     let verdict = ready
-        .verdict(commit(), [0x5A; 16], b.len() as u64, ready.sha256())
+        .verdict(
+            commit(),
+            [0x5A; 16],
+            b.len() as u64,
+            ready.sha256().expect("whole digest"),
+        )
         .unwrap();
     let chunks = chunk_ids(chunk_count(ready.receipts().len()));
     Case {
@@ -336,7 +341,7 @@ mod answered {
                 CommitId::from_bytes([0x62; 16]).unwrap(),
                 [0x5B; 16],
                 5,
-                ready.sha256(),
+                ready.sha256().expect("whole digest"),
             )
             .unwrap();
         block_on(publish(
@@ -347,6 +352,7 @@ mod answered {
                 commit_id: CommitId::from_bytes([0x62; 16]).unwrap(),
                 manifest_id: ManifestId::from_bytes([0x72; 16]).unwrap(),
                 receipts: ready.receipts(),
+                key_refs: &[],
                 chunks: &[],
                 staged_event_id: None,
                 audit_event_id: AuditEventId::from_bytes([0xA4; 16]).unwrap(),

@@ -1734,7 +1734,7 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             placement_generation: 1,
             committed_at_ns: 1_794_000_000_000_000_000,
             logical_length: 65_536,
-            sha256: [0x15; 32],
+            sha256: Some([0x15; 32]),
             etag: b"\"etag\"".to_vec(),
             key: b"obj-1".to_vec(),
             content_type: b"text/plain".to_vec(),
@@ -1754,7 +1754,33 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             earlier: Vec::new(),
             chain: None,
         };
-        let mtlvs = [profile_context(), object_meta_tlv(meta.encode().unwrap())];
+        // the codec writes v9 only (q143 = B), so the v1 bytes a pre-E3 writer left on pools are built by hand from the
+        // layout table (as the CHUNK_LINK v1 precedent): v9's v1-shaped fixed part with `version` 1, then its variable
+        // parts, without v2's audit IDs, `tag_count` (0) and v9's `sections` byte (whole SHA only)
+        let v1 = {
+            use nv_stx_format::object_meta::{FIXED, FIXED_V1, MetaAudit};
+            let v9 = ObjectMetaV1 {
+                audit: Some(MetaAudit {
+                    request_id: [0x17; 16],
+                    audit_event_id: [0x18; 16],
+                }),
+                ..meta.clone()
+            }
+            .encode()
+            .unwrap();
+            assert_eq!(v9[8..10], 9u16.to_le_bytes());
+            assert_eq!(
+                v9[FIXED - 2..=FIXED],
+                [0, 0, 0b10],
+                "no tags, whole SHA only"
+            );
+            let mut v = v9[..FIXED_V1].to_vec();
+            v[8..10].copy_from_slice(&1u16.to_le_bytes());
+            v.extend_from_slice(&v9[FIXED + 1..]);
+            assert_eq!(ObjectMetaV1::decode(&v).unwrap(), meta, "a v1 value");
+            v
+        };
+        let mtlvs = [profile_context(), object_meta_tlv(v1)];
         let commit = block_on(st.write_records(
             &sc,
             batch(&[record(1, OWNER.security_domain_id, &[], &mtlvs)]),
@@ -1912,7 +1938,7 @@ mod recycling {
             placement_generation: 1,
             committed_at_ns: 1_794_000_000_000_000_000,
             logical_length: 1,
-            sha256: [0x15; 32],
+            sha256: Some([0x15; 32]),
             etag: b"\"etag\"".to_vec(),
             key: key.to_vec(),
             content_type: b"text/plain".to_vec(),
@@ -1921,7 +1947,11 @@ mod recycling {
             tags: Vec::new(),
             records: Vec::new(),
             carrier_is_object: true,
-            audit: None,
+            // the codec writes v9 only (q143 = B), which carries the audit fields
+            audit: Some(nv_stx_format::object_meta::MetaAudit {
+                request_id: [0x17; 16],
+                audit_event_id: [0x18; 16],
+            }),
             part: None,
             complete: None,
             earlier: Vec::new(),

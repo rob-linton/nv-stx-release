@@ -46,8 +46,8 @@ use core::num::NonZeroU64;
 use nv_stx_errors::{NvStxError, md};
 
 use nv_stx_metadata::authority::{
-    MdError, MetadataScope, ReadSnapshot, ReadTs, RecordKey, SnapshotRecord, Versioned,
-    snapshot_key, snapshot_scope,
+    MdError, MetadataScope, ReadSnapshot, ReadTs, RecordKey, ScanKey, ScanRows, ScopedRange,
+    SnapshotRecord, Versioned, snapshot_key, snapshot_range, snapshot_scope,
 };
 
 use crate::authority::decode_record;
@@ -176,6 +176,31 @@ impl<S: PolicySnapshot> ReadSnapshot for ScopedSnapshot<S> {
                 Some(bytes) => self
                     .verified(key, decode_record::<R>(key, &bytes)?)
                     .map(Some),
+            })
+            .collect()
+    }
+
+    async fn scan<R: SnapshotRecord>(
+        &mut self,
+        r: &ScopedRange<R>,
+        limit: u32,
+    ) -> Result<ScanRows<R>, MdError>
+    where
+        R::Key: ScanKey,
+    {
+        // SEAM-03 INV-MD-62: the deadline, the limit and both bounds under this snapshot's scope, before a read
+        let range = snapshot_range::<R>(&self.scope, r, limit, Instant::now())?;
+        let pairs = self.raw.scan(range.start, range.end, limit).await?;
+        // SEAM-03 INV-MD-19: never more rows than asked; a store that answers more is a fault, not a page
+        if pairs.len() > usize::try_from(limit).unwrap_or(usize::MAX) {
+            return Err(NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build());
+        }
+        pairs
+            .into_iter()
+            .map(|(k, v)| {
+                // SEAM-03 INV-MD-05: every row passes the §3.5 owner check and R9 against its key before release
+                let row = self.verified(&k, decode_record::<R>(&k, &v)?)?;
+                Ok((R::Key::decode_under(&self.scope, &k)?, row))
             })
             .collect()
     }
