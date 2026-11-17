@@ -1676,3 +1676,40 @@ fn s624_r0_an_enabled_bucket_keeps_one_sync_at_the_start_on_a_bed_build_only() {
         .unwrap();
     assert!(place(1).is_none(), "two-sync after a versioning change");
 }
+
+/// S6.24 slice 1, review MED-3 (XO, 17 November 2026: single node only): on a bed whose `holders[]` names two storage
+/// nodes (q90's window keeps one-sync on), an Enabled bucket keeps the two-sync fallback in every build, because the
+/// other node may commit Enabled -> Suspended while this one holds an answered version ID.
+/// - DENY, both builds: two holders, Enabled is two-sync and nothing is puts-only;
+/// - ALLOW (PRESERVE): the same bed keeps one-sync for an Unversioned bucket, with no process fallback.
+#[test]
+fn s624_med3_a_two_holder_bed_keeps_the_enabled_fallback() {
+    use nv_stx_metadata::records::policy_state::Versioning;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let mut f = OneSyncFallback::of_holders(true, 2, "the bed source", true);
+    assert!(f.process.is_none() && f.multi_holder);
+    rt.block_on(
+        f.read_versioning(true, &[ns(1)], Duration::from_secs(1), |_| async move {
+            Ok(vec![
+                (vec![1u8; 16], Versioning::Unversioned as i32),
+                (vec![2u8; 16], Versioning::Enabled as i32),
+            ])
+        }),
+    );
+    assert!(f.process.is_none(), "never a process fallback");
+    assert_eq!(f.buckets, vec![bucket(2)]);
+    assert!(f.puts_only.is_empty(), "no puts-only bucket on two holders");
+    let ack = object_meta_gate(None, true).expect("on");
+    f.apply(&ack);
+    let place = |b: u8| {
+        ack.admit(bucket(b), b"k").map(|t| {
+            ack.finish(&t);
+        })
+    };
+    assert!(place(2).is_none(), "Enabled on two holders: two-sync");
+    assert!(!ack.puts_only(bucket(2)));
+    assert!(place(1).is_some(), "Unversioned keeps one-sync");
+}

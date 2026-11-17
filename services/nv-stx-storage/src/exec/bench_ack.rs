@@ -932,8 +932,13 @@ pub(crate) struct OneSyncFallback {
     /// The PUTs of these (versioned) buckets take two-sync.
     pub(crate) buckets: Vec<BucketId>,
     /// S6.24 slice 1 (XO ruling R0, bed builds only): these Enabled buckets' PUTs keep one-sync; their Completes take
-    /// two-sync ([`BenchAck::puts_only`]). Always empty outside `bed-config-source` builds.
+    /// two-sync ([`BenchAck::puts_only`]). Always empty outside `bed-config-source` builds, and empty when `holders`
+    /// names more than one storage node ([`Self::multi_holder`]).
     pub(crate) puts_only: Vec<BucketId>,
+    /// More than one storage node in `holders[]` ([`Self::of_holders`]). S6.24 slice 1 is single-node only (XO,
+    /// 17 November 2026): another node may commit a versioning change while this one holds an answered version, so
+    /// every versioned bucket's PUTs take two-sync here.
+    pub(crate) multi_holder: bool,
 }
 
 impl OneSyncFallback {
@@ -961,6 +966,7 @@ impl OneSyncFallback {
             process,
             buckets: Vec::new(),
             puts_only: Vec::new(),
+            multi_holder: holders > 1,
         }
     }
 
@@ -1002,9 +1008,14 @@ impl OneSyncFallback {
             }
         }
         match versioning_split(&states) {
-            Some((two_sync, puts_only)) => {
+            Some((mut two_sync, puts_only)) => {
+                // S6.24 slice 1 (XO, 17 Nov 2026): single-node only; with more than one holder Enabled stays two-sync
+                if self.multi_holder {
+                    two_sync.extend(puts_only);
+                } else {
+                    self.puts_only = puts_only;
+                }
                 self.buckets = two_sync;
-                self.puts_only = puts_only;
             }
             None => self.process = Some("a bucket record's ID did not parse".to_owned()),
         }
@@ -1046,6 +1057,7 @@ where
             process: one_sync.then(|| "no signed metadata catalog".to_owned()),
             buckets: Vec::new(),
             puts_only: Vec::new(),
+            multi_holder: false,
         };
     };
     // q90: a product start keeps no NodeWindow rows, so more than one holder still takes two-sync
