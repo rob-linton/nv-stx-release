@@ -5956,7 +5956,7 @@ async fn s48_backup_ticket(raw: &TransactionClient) -> Result<(), String> {
     let auth = TikvAuthority::new(raw.clone()).with_gc_lease(lease.clone());
     s48_renew(&auth).await?;
     let mut open: Vec<(NamespaceId, BackupPolicyId, CheckpointId)> = Vec::new();
-    let result = s48_cases(&auth, raw, &lease, cfg, &mut open).await;
+    let result = Box::pin(s48_cases(&auth, raw, &lease, cfg, &mut open)).await;
     for (ns, p, ck) in open {
         let _ = s48_renew(&auth).await;
         if let Ok(s) = s48_scope(ns) {
