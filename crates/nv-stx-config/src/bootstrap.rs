@@ -398,6 +398,11 @@ pub struct InterimProviderUnit {
     /// (S4.28 R2b, XO q134: no operator step makes it). Always `PROVIDER_CREDENTIAL_PARENT/<instance>`, compiled, never
     /// from release content; `None`: the instance reads no credential file.
     pub credential_dir: Option<&'static str>,
+    /// The SEAM-12 §3.3 listener-registry row name of the instance's fast listener (today only cp-020's 0x0013
+    /// `lb.telemetry.wt`; S4.21, XO decision (b)): at the instance's Start the helper writes [`CP020_FAST_ADDR_ENV`]
+    /// into its service drop-in from node.toml ([`NodeBootstrap::cp020_fast_addr`] with that row's default port).
+    /// `None`: no such line.
+    pub fast_listener: Option<&'static str>,
 }
 
 /// CP-020's account line, which `nv-stx-helper` applies at cp-020's Start: `nvstx-cp020`, no pinned id, no home, the
@@ -465,6 +470,7 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 5] = [
         mgmt: None,
         helper_account: None,
         credential_dir: None,
+        fast_listener: None,
     },
     InterimProviderUnit {
         instance: INTERIM_AUTHN_REF_INSTANCE,
@@ -481,6 +487,7 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 5] = [
         mgmt: None,
         helper_account: None,
         credential_dir: None,
+        fast_listener: None,
     },
     // CP-020: nv-stx-lb hosts its nvpv/1 socket (group nvstx-lb, §3.9), nv-stx-agent its management socket
     InterimProviderUnit {
@@ -499,6 +506,7 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 5] = [
         }),
         helper_account: Some(INTERIM_CP020_ACCOUNT_LINE),
         credential_dir: None,
+        fast_listener: Some("lb.telemetry.wt"),
     },
     // S4.28 R2b: the read-only DTS adapter, hosted by nv-stx-agent on providers/nvi-06-dts/nvpv.sock (SEAM-26 §3.14).
     // Its account comes with its release (§3.4); its settings all default, so node.toml sets nothing for it. Started
@@ -515,6 +523,7 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 5] = [
         mgmt: None,
         helper_account: None,
         credential_dir: None,
+        fast_listener: None,
     },
     // S4.28 R2b: the read-only BMC inventory adapter, hosted the same way on providers/nvi-11-bmc/nvpv.sock. Its BMC
     // address and certificate pin come from node.toml `[bmc]`, checked before they are written; its credential is never
@@ -535,6 +544,7 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 5] = [
         helper_account: None,
         // its credential's directory, made by the helper after the release's account (XO q134: no operator step)
         credential_dir: Some(INTERIM_NVI11_CREDENTIAL_DIR),
+        fast_listener: None,
     },
 ];
 
@@ -546,7 +556,12 @@ impl InterimProviderUnit {
     /// ([`InterimMgmtSocket::data_host`]), which the provider checks differs from `agent_uid`; for any other row it is
     /// the agent's and `agent_uid` is not written. `node_env` is [`Self::node_environment`]'s checked text (S4.28 R2b;
     /// empty for a row with none), placed after the fixed environment, inside `[Service]`.
+    /// For a row with a fast listener ([`Self::fast_listener`]) and an
+    /// address, `fast_addr` (the helper's [`NodeBootstrap::cp020_fast_addr`] of node.toml), it also writes
+    /// [`CP020_FAST_ADDR_ENV`]`=<ip>:<port>` in `[Service]`; with `None` (no usable management bind) no such line, and
+    /// CP-020 serves no fast listener.
     #[must_use]
+    #[allow(clippy::too_many_arguments)] // the release, two uids, the account, then node.toml's two inputs
     pub fn rendered_service_dropin(
         &self,
         release_hex: &str,
@@ -555,9 +570,13 @@ impl InterimProviderUnit {
         user: &str,
         group: &str,
         node_env: &str,
+        fast_addr: Option<SocketAddr>,
     ) -> String {
         let mut text = self.service_dropin(release_hex, host_uid, user, group);
         text.push_str(node_env);
+        if let Some(addr) = fast_addr.filter(|_| self.fast_listener.is_some()) {
+            text.push_str(&format!("Environment={CP020_FAST_ADDR_ENV}={addr}\n"));
+        }
         if let Some(m) = &self.mgmt {
             text.push_str(&format!(
                 "Environment=NVSTX_PROVIDER_AGENT_UID={agent_uid}\nSockets={} {}\n[Unit]\nRequires={}\nAfter={}\n",
@@ -837,7 +856,35 @@ impl BootstrapError {
 
 impl std::error::Error for BootstrapError {}
 
+/// CP-020's fast-listener variable (SEAM-12 §3.3 0x0013 `lb.telemetry.wt`), which `nv-stx-cp-020-rack-telemetry`
+/// reads at start (S4.21, XO decision (b)). `nv-stx-helper` writes it into cp-020's `50-nv-stx.conf` service drop-in
+/// (§3.9; [`InterimProviderUnit::rendered_service_dropin`]).
+pub const CP020_FAST_ADDR_ENV: &str = "NVSTX_CP020_FAST_ADDR";
+
 impl NodeBootstrap {
+    /// CP-020's fast-listener address from this node's configuration (S4.21, XO decision (b)): the IP address of the
+    /// first `[management] bind`, the node's Management-plane address, which SEAM-12 §3.3 gives `lb.telemetry.wt`
+    /// (0x0013), with `port`, that row's default port. The caller reads the port from `nv_stx_net::registry`
+    /// (nv-stx-config sits below nv-stx-net). The bind addresses were checked at parse, so it is never a wildcard;
+    /// `None` for port 0 (SEAM-12 INV-NET-01).
+    #[must_use]
+    pub fn cp020_fast_addr(&self, port: u16) -> Option<SocketAddr> {
+        let ip = self.management.bind.first()?.ip();
+        (port != 0 && !ip.is_unspecified()).then_some(SocketAddr::new(ip, port))
+    }
+
+    /// CP-020's fast-address environment as a `[Service]` fragment: one
+    /// `Environment=NVSTX_CP020_FAST_ADDR=<ip>:<port>` line from [`NodeBootstrap::cp020_fast_addr`], the line the
+    /// helper writes into cp-020's service drop-in. Nothing in it comes from a request. `None` when there is no
+    /// address.
+    #[must_use]
+    pub fn cp020_fast_dropin(&self, port: u16) -> Option<String> {
+        let addr = self.cp020_fast_addr(port)?;
+        Some(format!(
+            "[Service]\nEnvironment={CP020_FAST_ADDR_ENV}={addr}\n"
+        ))
+    }
+
     /// Parses and validates the text of a `node.toml`.
     ///
     /// # Errors

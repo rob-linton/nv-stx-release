@@ -69,9 +69,8 @@ pub(super) enum Reason {
     ServiceOnly,
     /// A reserved or planned row: the server answers 501 until its stage.
     ReservedPlanned,
-    /// Cluster authority, which this nv-stxctl does not serve yet.
-    ClusterNotServed,
-    /// Reachable only through the generic `api call`.
+    /// Reachable only through the generic `api call` (a cluster-authority row with `--authority cluster`, S4.21, which
+    /// retired the plan's `cluster_not_served`: no row is refused for its authority alone any more).
     ApiCallOnly,
     /// The S3 data plane: any S3 client calls it (permanent).
     S3DataPlane,
@@ -140,13 +139,13 @@ const fn dev(op: &'static str, slice: &'static str) -> Allow {
     )
 }
 
-use Reason::{ApiCallOnly, ClusterNotServed, ReservedPlanned, ServiceOnly};
+use Reason::{ApiCallOnly, ReservedPlanned, ServiceOnly};
 use Source::Registry;
 
 /// The operations with no command, each with its reason. A later slice that adds a command removes its entry: the
 /// contract fails while both exist.
 pub(super) const ALLOWLIST: &[Allow] = &[
-    // the route registry: 25
+    // the route registry: 28
     allow(
         Registry,
         "system.plugin_packages.staged.delete",
@@ -221,23 +220,60 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     allow(
         Registry,
         "namespaces.security_profile.update",
-        ClusterNotServed,
+        ApiCallOnly,
         Some("slice 11"),
-        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
     ),
     allow(
         Registry,
         "namespaces.role_bindings.create",
-        ClusterNotServed,
+        ApiCallOnly,
         Some("slice 11"),
-        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
     ),
     allow(
         Registry,
         "namespaces.role_bindings.revoke",
-        ClusterNotServed,
+        ApiCallOnly,
         Some("slice 11"),
-        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
+    ),
+    // S6.23 M9-2/M9-2b: the S/membership rows are cluster authority only (421 on agent.mgmt, INV-MGT-03), reachable
+    // through `api call --authority cluster` (#2591/#2764) until S2.19 slice 11 adds their verbs
+    allow(
+        Registry,
+        "system.membership.get",
+        ApiCallOnly,
+        Some("slice 11"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
+    ),
+    allow(
+        Registry,
+        "system.membership.members.declare",
+        ApiCallOnly,
+        Some("slice 11"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
+    ),
+    allow(
+        Registry,
+        "system.membership.members.drain",
+        ApiCallOnly,
+        Some("slice 11"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
+    ),
+    allow(
+        Registry,
+        "system.membership.members.remove",
+        ApiCallOnly,
+        Some("slice 11"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
     ),
     allow(
         Registry,
@@ -297,16 +333,18 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     allow(
         Registry,
         "system.ingress_groups.get",
-        ClusterNotServed,
+        ApiCallOnly,
         Some("slice 11"),
-        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
     ),
     allow(
         Registry,
         "system.ingress_groups.frontend_config",
-        ClusterNotServed,
+        ApiCallOnly,
         Some("slice 11"),
-        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
     ),
     allow(
         Registry,
@@ -324,10 +362,15 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
          slice 1)",
     ),
-    // /dev/v1: 15
-    dev("dev.sessions.deployments.create", "slice 6"),
-    dev("dev.sessions.deployments.list", "slice 6"),
-    dev("dev.sessions.deployments.get", "slice 6"),
+    allow(
+        Registry,
+        "namespaces.backup_policies.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
+         slice 1)",
+    ),
+    // /dev/v1: 12
     dev("dev.sessions.checkpoints.create", "slice 7"),
     dev("dev.sessions.checkpoints.list", "slice 7"),
     dev("dev.sessions.checkpoints.get", "slice 7"),

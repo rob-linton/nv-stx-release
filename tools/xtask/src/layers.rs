@@ -5600,6 +5600,9 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     // `mint_cluster_account_lookup_grant` and `mint_cluster_session_issue_grant` (kernel feature `cluster-session-mint`)
     ("ClusterAccountLookupGrant", "mint"),
     ("ClusterSessionIssueGrant", "mint"),
+    // S4.21 cluster logout (the SEAM-03 co-owner's conditions of 16 November 2026): the session revoke's write grant,
+    // built only by the kernel's `mint_cluster_session_revoke_grant` (kernel feature `cluster-session-mint`)
+    ("ClusterSessionRevokeGrant", "mint"),
     // S4.21 evaluate (SEAM-03 owner's ruling of 14 November 2026, item 1): the read-only namespace authorization grant,
     // built only by the kernel's `mint_namespace_authz_read_grant` (kernel feature `cluster-session-mint`)
     ("NamespaceAuthzReadGrant", "mint"),

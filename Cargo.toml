@@ -137,7 +137,8 @@ nv-stx-cp-016-repair           = { path = "providers/cp-016-repair", version = "
 nv-stx-cp-017-gc               = { path = "providers/cp-017-gc", version = "=0.1.0" }
 nv-stx-cp-018-authz            = { path = "providers/cp-018-authz", version = "=0.1.0" }
 nv-stx-cp-019-tikv-metadata    = { path = "providers/cp-019-tikv-metadata", version = "=0.1.0" }
-nv-stx-cp-020-rack-telemetry   = { path = "providers/cp-020-rack-telemetry", version = "=0.1.0" }
+# S4.21: CP-020's default set holds `quic`; its one dependent (nv-stx-agent's dev edge) needs no QUIC stack
+nv-stx-cp-020-rack-telemetry   = { path = "providers/cp-020-rack-telemetry", version = "=0.1.0", default-features = false }
 nv-stx-cp-021-s3               = { path = "providers/cp-021-s3", version = "=0.1.0" }
 nv-stx-cp-022-kms-adapters     = { path = "providers/cp-022-kms-adapters", version = "=0.1.0" }
 nv-stx-cp-023-admin            = { path = "providers/cp-023-admin", version = "=0.1.0" }

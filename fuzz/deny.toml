@@ -16,6 +16,9 @@ ignore  = [
   # rustls-pemfile 2.2.0 is unmaintained (no vulnerability, no fixed release); reached only through tonic 0.12 in the
   # vendored CP-019 TiKV client (WP-M0-11 task 1). Expires 2026-12-31 or at the WP-M0-18 freeze, whichever is first.
   { id = "RUSTSEC-2025-0134", reason = "unmaintained, CP-019 tonic 0.12 only; evidence/advisories/RUSTSEC-2025-0134.md" },
+  # chrono 0.4.45 is unmaintained (no vulnerability, no fixed release); reached only through openraft 0.9.25 in
+  # nv-stx-kms-core. Expires 2026-12-31 or at the jiff/time migration, whichever is first.
+  { id = "RUSTSEC-2026-0543", reason = "unmaintained (no vulnerability, no fixed release); transitive only; evidence/advisories/RUSTSEC-2026-0543.md" },
 ]
 
 [licenses]

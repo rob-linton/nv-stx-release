@@ -135,6 +135,23 @@ impl NodeWindow {
     pub fn holds(&self, bucket: &[u8; 16], t_r: u64) -> bool {
         self.lists(bucket) && !self.settled_past(t_r)
     }
+
+    /// S6.23 M6a: the row as a release settles it on its node's behalf at TSO `s` (at least the stored `s`): no bucket
+    /// listed, mark = `s`, [`NODE_WINDOW_DEPARTED`] (the planned leave's departed shape: its holds are released and no
+    /// handshake waits on its `seen`), node, epoch, `seen` and the other feature bits kept.
+    #[must_use]
+    pub fn settled_by_release(&self, s: u64) -> Self {
+        let s = s.max(self.s);
+        Self {
+            node: self.node.clone(),
+            s,
+            mark: s,
+            buckets: Vec::new(),
+            epoch: self.epoch,
+            seen: self.seen,
+            features: self.features | NODE_WINDOW_DEPARTED,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -152,6 +169,23 @@ mod tests {
             seen: 80,
             features: 0,
         }
+    }
+
+    /// S6.23 M6a: a release's settle lists nothing, holds no reader past `s` (mark = s), is departed and passes the body
+    /// rules; an `s` below the stored one is raised to it.
+    #[test]
+    fn s623_m6a_a_released_row_is_settled_and_departed() {
+        let mut held = row(&[1, 2]);
+        held.features = NODE_WINDOW_UPLOAD_BARRIER;
+        let s = held.settled_by_release(150);
+        assert!(s.buckets.is_empty() && !s.holds(&[1; 16], 149) && s.settled_past(149));
+        assert_eq!((s.s, s.mark, s.epoch, s.seen), (150, 150, 1, 80));
+        assert_eq!(
+            s.features,
+            NODE_WINDOW_UPLOAD_BARRIER | NODE_WINDOW_DEPARTED
+        );
+        assert!(encode_body(&s).is_ok());
+        assert_eq!(held.settled_by_release(10).s, 100);
     }
 
     /// q79 C10: `features` round-trips; a row from a build before field 7 (absent, 0) has exactly the bytes it had

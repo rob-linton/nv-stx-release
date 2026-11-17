@@ -261,6 +261,31 @@
         ],
         "type": "object"
       },
+      "BackupPolicyView": {
+        "additionalProperties": false,
+        "description": "One backup policy's public fields (S4.18 B5, API-B21; SEAM-24 §3.5 BackupPolicy, §3.9 DestinationProfile): its ID, the Destination row it names (dest_id, 32 lowercase hex digits), its one repository and the destination's public profile. Never a credential, SecretRef, account, endpoint secret, egress grant or key",
+        "properties": {
+          "dest_id": { "pattern": "^[0-9a-f]{32}$", "type": "string" },
+          "destination": {
+            "additionalProperties": false,
+            "properties": {
+              "bucket": { "maxLength": 63, "minLength": 3, "type": "string" },
+              "kind": { "enum": ["development_loopback"], "type": "string" },
+              "prefix": {
+                "maxLength": 512,
+                "pattern": "^([A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*)?$",
+                "type": "string"
+              }
+            },
+            "required": ["kind", "bucket", "prefix"],
+            "type": "object"
+          },
+          "policy_id": { "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "repository_id": { "pattern": "^br_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["policy_id", "dest_id", "repository_id", "destination"],
+        "type": "object"
+      },
       "ByteRange": {
         "additionalProperties": false,
         "properties": {
@@ -1065,6 +1090,77 @@
         "required": ["principal_id", "login", "audience", "roles", "session"],
         "type": "object"
       },
+      "MembershipDeclareRequest": {
+        "additionalProperties": false,
+        "description": "The declare's body (S6.23 M9-2): the empty object; the node is the path's",
+        "properties": {},
+        "type": "object"
+      },
+      "MembershipDeclared": {
+        "additionalProperties": false,
+        "description": "A committed (or replayed) declare (S6.23 M9-2, API-B18): the node, its state and the record's ETag after the declare (unchanged for a node already declared_api). A replay under the same Idempotency-Key answers the same bytes; GET reads the record",
+        "properties": {
+          "etag": { "type": "string" },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "state": { "enum": ["declared_api"], "type": "string" }
+        },
+        "required": ["node_id", "state", "etag"],
+        "type": "object"
+      },
+      "MembershipDrainRequest": {
+        "additionalProperties": false,
+        "description": "The drain's body (S6.23 M9-2b): exactly the empty object; the node is the path's",
+        "properties": {},
+        "type": "object"
+      },
+      "MembershipMemberChanged": {
+        "additionalProperties": false,
+        "description": "A committed (or replayed) drain or remove (S6.23 M9-2b, API-B18): the node, the state the operation names (draining for a drain, removed for a remove) and the record's ETag after it (unchanged for a no-op). Only what a replay can answer byte for byte: no cluster epoch (GET reads the record)",
+        "properties": {
+          "etag": { "type": "string" },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "state": { "enum": ["draining", "removed"], "type": "string" }
+        },
+        "required": ["node_id", "state", "etag"],
+        "type": "object"
+      },
+      "MembershipView": {
+        "additionalProperties": false,
+        "description": "The cluster's storage membership (S6.23 M9-2, API-B18; SEAM-11 S/membership): the ClusterMembership record's cluster epoch, protocol floor and members, each with its state and instance generation (\"0\" while declared). With no record yet: cluster_epoch \"0\", protocol_floor 0, no members, etag \"r0\". Decimals are strings",
+        "properties": {
+          "cluster_epoch": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "etag": { "type": "string" },
+          "members": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "instance_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+                "state": {
+                  "enum": [
+                    "declared_seeded",
+                    "declared_api",
+                    "joining",
+                    "active",
+                    "draining",
+                    "drained",
+                    "fenced",
+                    "removed"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": ["node_id", "state", "instance_generation"],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "protocol_floor": { "maximum": 4294967295, "minimum": 0, "type": "integer" }
+        },
+        "required": ["cluster_epoch", "protocol_floor", "members", "etag"],
+        "type": "object"
+      },
       "NamespaceSecurityProfileUpdate": {
         "additionalProperties": false,
         "description": "PATCH /v1/namespaces/{namespace_id}/security-profile (KMS 2e (ii-a2), API-B14; SEAM-02 NamespaceSecurityProfile): the namespace's default encryption. kind none is explicit no encryption; selected is refused 501 at the handler until a later slice. The row is ProductDispatch(ProductAdmin) at cluster authority: on this host it answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships",
@@ -1093,6 +1189,36 @@
           "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
         },
         "required": ["namespace_id", "encryption_default", "revision"],
+        "type": "object"
+      },
+      "NodeAccelerators": {
+        "description": "GET /v1/system/nodes/{node_id}/accelerators (SEAM-17 §3.12 node routes, self only; §3.20 node /accelerators; S4.13 slice 1, owner rulings R32 and R32a; view v1): nv-stx-mgmt-api `accelerators::NodeAccelerators`. state observed: report is the SEAM-10 §3.12 capability report (schemas/ffi/capability-report.v1.schema.json) storage holds from CP-015's activation, checked by the agent, and engines one row per engine it names. state absent: engines and counters are the word absent and report is null; an engine or counter is never shown as 0 when not observed. counters are absent in this slice. Display only. A response view: clients ignore members they do not know",
+        "properties": {
+          "counters": { "enum": ["absent"], "type": "string" },
+          "engines": {
+            "oneOf": [
+              { "enum": ["absent"], "type": "string" },
+              {
+                "items": {
+                  "properties": {
+                    "device": { "type": "string" },
+                    "effective": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "observed": { "type": "string" }
+                  },
+                  "required": ["device", "kind", "observed", "effective"],
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            ]
+          },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "report": { "type": ["object", "null"] },
+          "schema": { "enum": ["nv-stx.mgmt.node-accelerators/1"], "type": "string" },
+          "state": { "enum": ["observed", "absent"], "type": "string" }
+        },
+        "required": ["schema", "node_id", "state", "engines", "counters", "report"],
         "type": "object"
       },
       "NodeCapabilities": {
@@ -1624,12 +1750,35 @@
       },
       "NodeTopology": {
         "additionalProperties": false,
-        "description": "GET /v1/system/nodes/{node_id}/topology (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): nv-stx-mgmt-api `topology::NodeTopologyView`. instance_label is node.toml's instance_id, the card's label, never a SEAM-02 InstanceId; every tag is present, null when unset (power_domain is node.toml's power-domain); tag_status is missing with the unset site, rack and server in that order, else unvalidated (valid and conflicting are reserved); tag_source is node_config (operator_edit, operator_inventory, enrollment and fleet_advice are reserved); no ETag",
+        "description": "GET /v1/system/nodes/{node_id}/topology (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): nv-stx-mgmt-api `topology::NodeTopologyView`. instance_label is node.toml's instance_id, the card's label, never a SEAM-02 InstanceId; every tag is present, null when unset (power_domain is node.toml's power-domain); tag_status is missing with the unset site, rack and server in that order, else unvalidated (valid and conflicting are reserved); tag_source is node_config (operator_edit, operator_inventory, enrollment and fleet_advice are reserved); rack_pool (SEAM-11 §3.16, additive; an older agent's body lacks it) is the node's rack pool from its site and rack tags taken byte for byte: excluded with a null key when either is unset or empty, else development_only keyed by (site, rack), never a production pool (production is reserved); ha_claim is always null (no HA claim); no ETag",
         "properties": {
           "authority_scope": { "enum": ["node"], "type": "string" },
           "deployment_profile": { "enum": ["bluefield", "generic-host"], "type": "string" },
           "instance_label": { "type": "string" },
           "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "rack_pool": {
+            "additionalProperties": false,
+            "properties": {
+              "ha_claim": { "type": "null" },
+              "key": {
+                "oneOf": [
+                  { "type": "null" },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "rack": { "minLength": 1, "type": "string" },
+                      "site": { "minLength": 1, "type": "string" }
+                    },
+                    "required": ["site", "rack"],
+                    "type": "object"
+                  }
+                ]
+              },
+              "state": { "enum": ["excluded", "development_only"], "type": "string" }
+            },
+            "required": ["key", "state", "ha_claim"],
+            "type": "object"
+          },
           "tag_source": { "enum": ["node_config"], "type": "string" },
           "tag_status": {
             "additionalProperties": false,
@@ -1663,7 +1812,8 @@
           "deployment_profile",
           "tags",
           "tag_status",
-          "tag_source"
+          "tag_source",
+          "rack_pool"
         ],
         "type": "object"
       },
@@ -3796,7 +3946,7 @@
         "security": [{ "session": [] }],
         "summary": "Logout: revoke the presented session (SEAM-14 §3.7)",
         "x-nv-stx-action": "mgmt:auth.sessions.delete_current",
-        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-authority": ["node", "cluster"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B03",
@@ -3965,6 +4115,58 @@
         "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "ProductDispatch"
       }
+    },
+    "/v1/namespaces/{namespace_id}/backup-policies/{policy_id}": {
+      "get": {
+        "operationId": "namespaces.backup_policies.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BackupPolicyView" } }
+            },
+            "description": "The policy's public fields",
+            "headers": {
+              "Cache-Control": {
+                "description": "no-store: the answer is never cached or stored",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Read one backup policy of a namespace (S4.18 B5; SEAM-24 §3.5, §3.9, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A read: no Idempotency-Key and no If-Match are read, nothing is journaled or written, Cache-Control: no-store. CP-005 forwards storage's metadata.backup_policy.get (0x0101), which is owner-checked: a policy of another namespace, or a caller that is not its owner, gets the same 404 as a missing one. The answer carries public fields only: the policy ID, the Destination ID, the repository ID and the destination's kind, bucket and prefix; never a credential, SecretRef, account, endpoint secret, egress grant or key",
+        "x-nv-stx-action": "mgmt:namespaces.backup_policies.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B21",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "policy_id",
+          "required": true,
+          "schema": { "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
     },
     "/v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify": {
       "parameters": [
@@ -5393,6 +5595,213 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/system/membership": {
+      "get": {
+        "operationId": "system.membership.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/MembershipView" } }
+            },
+            "description": "The cluster's membership"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The cluster's storage membership (S6.23 M9-2; SEAM-11 S/membership; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.cluster_membership.get; owner rulings R17-R21 of 16 November 2026). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The target chain is the session's cluster; only a system principal dispatches (a tenant principal is 403 AUZ_DENIED with nothing sent), and CP-019 serves only an Active system principal at its session's principal state generation (interim, R18: the SEAM-14 cluster-admin role ruling is owed). The ClusterMembership record's cluster_epoch, protocol_floor and members; with no record yet, no members and etag \"r0\" (no ETag header). The ETag is \"r<record revision>\"",
+        "x-nv-stx-action": "mgmt:system.membership.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B18",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/system/membership/members/{node_id}": {
+      "delete": {
+        "operationId": "system.membership.members.remove",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/MembershipMemberChanged" } }
+            },
+            "description": "The removed node, its state (removed) and the record's ETag"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Remove a storage member (S6.23 M9-2b; SEAM-11 S/membership; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.cluster_membership.remove; owner ruling R28 of 16 November 2026). Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt); only a system principal dispatches, and CP-019 checks it is Active at its session's principal state generation in the write's own transaction (interim, R18). No body (one sent is ignored). Idempotency-Key is required (the replay and reuse rules of the drain); If-Match is required (428), \"r0\" or a stale tag is 412 with nothing written. A drained, fenced or declared_api member becomes a removed tombstone (kept in the record, counted toward its 256 members; the cluster epoch is unchanged); one already removed answers its unchanged revision; a node the record does not name is 404 ERR_CONCEALED_NOT_FOUND; an active, joining, draining or seeded member is 409 DM_ILLEGAL_TRANSITION with nothing written. Removed is terminal: the node ID is never declared again. Each committed remove, a no-op included, appends one top.membership.changed record (status REMOVED, action 115 membership.remove) and writes its idempotency record in the same transaction (503 TEL_AUDIT_RESERVE_FULL at the reserve's floor, nothing written). Remove neither fences the node's lease row nor moves pool bytes; a removed node that is still running stops acking one-sync",
+        "x-nv-stx-action": "mgmt:system.membership.members.remove",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B18",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "put": {
+        "operationId": "system.membership.members.declare",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/MembershipDeclareRequest" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/MembershipDeclared" } }
+            },
+            "description": "The declared node, its state and the record's ETag"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Declare a storage node a member of the cluster (S6.23 M9-2; SEAM-11 S/membership; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.cluster_membership.declare; owner rulings R17-R21 of 16 November 2026, R19 as amended). Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt); only a system principal dispatches, and CP-019 checks it is Active at its session's principal state generation in the write's own transaction (interim, R18). The body is {}. Idempotency-Key is required: the same key and body answer the stored outcome, whatever If-Match says; another body is 409 ERR_IDEMPOTENCY_KEY_REUSED. If-Match is required (428): \"r0\" names no record, and the first declare creates it (cluster epoch 1, protocol floor 1); a stale tag is 412 with nothing written. The node is added as declared_api; one already declared_api answers its unchanged revision (no revision bump); a node in any other state is 409 DM_ILLEGAL_TRANSITION. Each committed declare, a no-op included, appends one top.membership.changed record (action 113 membership.declare) to the infrastructure audit stream and writes its idempotency record in the same transaction; at the audit reserve's floor the declare is 503 TEL_AUDIT_RESERVE_FULL and nothing is written. A Removed node is never declared again (409 DM_ILLEGAL_TRANSITION). Removed entries stay as tombstones and count toward the 256 members: at the bound the declare is 400 MD_BOUND_EXCEEDED naming the tombstone count, nothing written. Drain and remove: system.membership.members.drain and .remove",
+        "x-nv-stx-action": "mgmt:system.membership.members.declare",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B18",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 64,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/system/membership/members/{node_id}/drain": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "system.membership.members.drain",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/MembershipDrainRequest" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/MembershipMemberChanged" } }
+            },
+            "description": "The drained node, its state (draining) and the record's ETag"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Drain a storage member (S6.23 M9-2b; SEAM-11 S/membership; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.cluster_membership.drain; owner ruling R28 of 16 November 2026). Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt); only a system principal dispatches, and CP-019 checks it is Active at its session's principal state generation in the write's own transaction (interim, R18). The body is exactly {} (anything else is 422 MGT_FIELD_INVALID). Idempotency-Key is required: the same key and body answer the stored outcome, whatever If-Match says; another binding (another body, operation or node) is 409 ERR_IDEMPOTENCY_KEY_REUSED. If-Match is required (428); \"r0\" or a stale tag is 412 with nothing written (there is no entry to drain without a record). An Active or Joining member becomes draining and the record's cluster epoch goes up by one; one already draining answers its unchanged revision; a node the record does not name is 404 ERR_CONCEALED_NOT_FOUND; any other state, and the cluster's last Active member, is 409 DM_ILLEGAL_TRANSITION with nothing written. Each committed drain, a no-op included, appends one top.membership.changed record (status DRAINING, action 114 membership.drain) to the infrastructure audit stream and writes its idempotency record in the same transaction; at the audit reserve's floor the drain is 503 TEL_AUDIT_RESERVE_FULL and nothing is written. The node then stops taking new one-sync acks and, once its own pending acks have published, marks itself drained (GET shows it)",
+        "x-nv-stx-action": "mgmt:system.membership.members.drain",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B18",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 64,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
     "/v1/system/metrics": {
       "get": {
         "operationId": "system.metrics.get",
@@ -5444,6 +5853,43 @@
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-roles": ["node.admin", "node.operator", "node.read-only"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/nodes/{node_id}/accelerators": {
+      "get": {
+        "operationId": "system.nodes.accelerators.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeAccelerators" } }
+            },
+            "description": "The node's accelerator capability facts"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's accelerator capability facts (SEAM-17 §3.12 node routes, self only, and §3.20 node /accelerators; S4.13 slice 1, WP-D3-13 task 1; owner rulings R32 and R32a; view v1): the agent asks nv-stx-storage over the supervisor channel (CapabilityQuery) and storage answers from the SEAM-10 §3.12 capability report CP-015 made once at provider activation; nothing is probed at request time and a request never re-runs discovery. state observed: report is the validated report (schema nv-stx.ffi.capability-report/1, claim_class runtime_observed, node_id this node) and engines one row {device, kind, observed, effective} per engine it names. state absent (a definite answer: no CP-015 in the build, or no discovery source): engines and counters are the word absent and report is null, never 0. counters are absent in this slice. Display only: no decision reads it. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; storage not launched or unreachable, no capability-report.v1 offered, no answer in time, or a malformed report is 503 ERR_DEPENDENCY_UNAVAILABLE, never an absent or partial view. No ETag",
+        "x-nv-stx-action": "mgmt:system.nodes.accelerators.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       },
       "parameters": [

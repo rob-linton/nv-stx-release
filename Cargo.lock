@@ -2275,7 +2275,16 @@ dependencies = [
 name = "nv-stx-cp-015-nvidia-transport"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "libc",
+ "nv-stx-config",
+ "nv-stx-mgmt-api",
  "nv-stx-nvidia",
+ "nv-stx-package",
+ "nv-stx-transport",
+ "nv-stx-types",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]
@@ -2334,8 +2343,10 @@ dependencies = [
  "bytes",
  "http",
  "kio",
+ "nv-stx-config",
  "nv-stx-extension-api",
  "nv-stx-mgmt-api",
+ "nv-stx-net",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
  "nv-stx-telemetry",
@@ -2882,6 +2893,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-build",
+ "nv-stx-config",
  "nv-stx-mgmt-api",
  "nv-stx-types",
  "ruzstd",
@@ -3088,6 +3100,7 @@ dependencies = [
  "nv-stx-transport",
  "nv-stx-types",
  "nv-stx-version-lifecycle-reference",
+ "object",
  "prometheus",
  "prost 0.14.4",
  "rcgen",

@@ -263,7 +263,7 @@ pub(crate) const COMMANDS: &[Command] = &[
             KEY.cond(),
         ],
         "One call of any network route of the compiled registry, by operation; method, path, body, If-Match and key \
-         rules are the row's.",
+         rules are the row's, and so is the authority (a cluster row with --authority cluster).",
     )
     .ex(&[
         &["api", "call", "system.upgrades.list"],
@@ -349,6 +349,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[READINESS, R("system.nodes.inventory.get")],
         &[NODE_OPT],
         "A node's inventory report.",
+    ),
+    node(
+        "node.accelerators.show",
+        &["node", "accelerators", "show"],
+        &[READINESS, R("system.nodes.accelerators.get")],
+        &[NODE_OPT],
+        "A node's accelerator capability facts (absent, never 0, without a report).",
     ),
     node(
         "node.storage-discoveries.show",
@@ -671,7 +678,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         &["plugins", "import-dir"],
         UPLOAD_OPS,
         &[Arg::pos("path")],
-        "Stages a profile bundle directory: its pinned .nvx files, then the profile; installs nothing.",
+        "Stages a profile bundle directory: its pinned .nvx files (core, role or plugin releases), then the profile; installs nothing.",
     ),
     node(
         "plugins.uploads.show",
@@ -868,6 +875,14 @@ pub(crate) const COMMANDS: &[Command] = &[
             "--password-prompt",
         ],
     ]),
+    // S4.21: the cluster session's logout (SEAM-17 L1113: node and cluster authority)
+    cluster(
+        "logout.cluster",
+        &["logout"],
+        &[R("auth.sessions.delete_current")],
+        &[CLUSTER],
+        "Ends the cluster session on agent.mgmt.cluster; the token file is removed whatever the answer.",
+    ),
     // S4.21: the namespace's reliable rack view, cluster authority only (SEAM-18 L1705)
     cluster(
         "racks.snapshot",
@@ -1950,6 +1965,37 @@ pub(crate) const COMMANDS: &[Command] = &[
         "One core-bootstrap record.",
     ),
     console(
+        "console.dev.deployments.create",
+        &["console", "dev", "deployments", "create"],
+        &[D("dev.sessions.deployments.create")],
+        &[DS, Arg::pos("digest"), Arg::req("--target", "node_id"), KEY],
+        "Deploys a core artifact to one of the session's cards (a core_upgrade deployment job).",
+    )
+    .ex(&[&[
+        "console",
+        "dev",
+        "deployments",
+        "create",
+        "ds_00000000000000000000000001",
+        "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        "--target",
+        "nd_00000000000000000000000001",
+    ]]),
+    console(
+        "console.dev.deployments.list",
+        &["console", "dev", "deployments", "list"],
+        &[D("dev.sessions.deployments.list")],
+        &[DS],
+        "A session's deployments.",
+    ),
+    console(
+        "console.dev.deployments.show",
+        &["console", "dev", "deployments", "show"],
+        &[D("dev.sessions.deployments.get")],
+        &[DS, Arg::pos("job_id")],
+        "One deployment of a session.",
+    ),
+    console(
         "console.dev.builds.request",
         &["console", "dev", "builds", "request"],
         &[D("dev.sessions.builds.create")],
@@ -2453,6 +2499,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.nodes.resource_policy.get", "NodeResourcePolicy"),
     ("system.nodes.reservations.get", "NodeReservations"),
     ("system.nodes.inventory.get", "NodeInventory"),
+    ("system.nodes.accelerators.get", "NodeAccelerators"),
     (
         "system.nodes.storage_discoveries.get",
         "NodeStorageDiscoveries",
@@ -2532,6 +2579,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "namespaces.backup_policies.verify",
         "BackupPolicyVerifyResult",
     ),
+    ("namespaces.backup_policies.get", "BackupPolicyView"),
     ("namespaces.limits.get", "LimitsView"),
     ("namespaces.limits.update", "LimitsWritten"),
     ("namespaces.observability.racks.read", "RacksSnapshot"),
@@ -2547,6 +2595,13 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     (
         "system.ingress_groups.frontend_config",
         "FrontendConfigView",
+    ),
+    ("system.membership.get", "MembershipView"),
+    ("system.membership.members.declare", "MembershipDeclared"),
+    ("system.membership.members.drain", "MembershipMemberChanged"),
+    (
+        "system.membership.members.remove",
+        "MembershipMemberChanged",
     ),
 ];
 
