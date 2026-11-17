@@ -35,7 +35,7 @@ def write(path, meta, rows):
 # a 4+2 stripe over 10 bytes in fragments of 3: data spans 3, 3, 3, 1; parity 3, 3
 SPANS = [3, 3, 3, 1, 3, 3]
 
-def body(version):
+def body(version, group=0x5C):
     rows = [(b"NVSTXSTR", "magic"),
             (struct.pack("<HBBHH", version, 4, 2, 0x8001, 1), f"version {version}, k 4, m 2, coding_scheme 0x8001, coding_matrix_version 1"),
             (bytes([0xA1] * 16), "stripe_id"), (bytes([0x11] * 16), "tenant_id"), (bytes([0x22] * 16), "namespace_id"),
@@ -46,7 +46,7 @@ def body(version):
         rows.append((bytes([0xB0 + i] * 16) + struct.pack("<QII", 3 * i, s, 0), f"member {i}: record 0x{0xB0 + i:02X}.., group_offset {3 * i}, span {s}"))
     for i in range(6):
         rows.append((bytes([i, 0, 0, 0]) + struct.pack("<I", 0x1000 + i), f"fragment {i}: crc32c 0x{0x1000 + i:08X}"))
-    rows.append((bytes([0x5C] * 32), "group_sha256"))
+    rows.append((bytes([group] * 32), "group_sha256" + (" (zero: no group digest)" if group == 0 else "")))
     return rows
 
 def v2(key_id=0x7E, key_version=3, reserved=0, version=2, tamper=None, corrupt=False):
@@ -65,13 +65,17 @@ def v2(key_id=0x7E, key_version=3, reserved=0, version=2, tamper=None, corrupt=F
     rows.append((struct.pack("<I", crc), "crc32c over every preceding byte" + (" (off by one bit)" if corrupt else "")))
     return rows
 
-def v1(version=1):
-    rows = body(version)
+def v1(version=1, group=0x5C):
+    rows = body(version, group)
     raw = b"".join(b for b, _ in rows)
     return rows + [(struct.pack("<I", crc32c(raw)), "crc32c over every preceding byte")]
 
 K = f"key: {KEY.hex()}"
 write(f"{d1}/raw-4-2.hex", ["a raw domain's 4+2 descriptor (no tag)", "expect: ok"], v1())
+# R-F (operator q44; XO ruling of 17 November 2026, option (d)): a raw stripe of a body of several carries no group
+# digest (zero); the codec reads it like any other group value (publication decides what a group may be)
+write(f"{d1}/raw-4-2-no-group.hex", ["a raw domain's 4+2 descriptor with a zero group_sha256 (R-F: a raw stripe of several)",
+                                     "expect: ok"], v1(group=0))
 write(f"{d2}/sealed-4-2.hex", ["an encrypted domain's 4+2 descriptor with its tag (key 0x7E.., version 3)", K, "expect: ok"], v2())
 write(f"{d2}/tampered-member.hex", ["sealed-4-2.hex with member 0's record ID changed after tagging, CRC recomputed", K,
                                     "expect: tag-mismatch"], v2(tamper=8))
