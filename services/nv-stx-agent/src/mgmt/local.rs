@@ -224,6 +224,9 @@ pub(crate) struct ClaimHost {
     /// The cluster key routes (S4.14): CP-023's management session and storage's SCC; `None` until attached, and those
     /// routes answer 503 `EXT_PROVIDER_UNAVAILABLE`.
     pub(crate) keys_dispatch: Option<Arc<super::keys_dispatch::KeysDispatch>>,
+    /// S4.13 slice 1: storage's held accelerator capability answer behind `GET /v1/system/nodes/{node_id}/accelerators`
+    /// (the storage SCC); `None` until attached, and that route answers 503.
+    pub(crate) accelerators: Option<Arc<dyn super::accelerators::StorageCapability>>,
     /// The storage role's SCC behind node `GET /v1/system/nodes/{node_id}/storage-discoveries` (S1.6 task 5): the
     /// agent's one storage SCC handle; `None` until attached, and the route answers 503 `ERR_DEPENDENCY_UNAVAILABLE`.
     pub(crate) storage_scc: Option<Arc<dyn super::cluster_session::StorageScc>>,
@@ -396,6 +399,7 @@ impl ClaimHost {
                 cluster_dispatch: None,
                 racks_dispatch: None,
                 keys_dispatch: None,
+                accelerators: None,
                 storage_scc: None,
                 attester: None,
                 service_decisions: None,
@@ -709,6 +713,15 @@ impl ClaimHost {
         dispatch: Option<Arc<super::keys_dispatch::KeysDispatch>>,
     ) -> Self {
         self.keys_dispatch = dispatch;
+        self
+    }
+
+    /// Storage's accelerator capability answer over the SCC (S4.13 slice 1).
+    pub(crate) fn with_accelerators(
+        mut self,
+        source: Option<Arc<dyn super::accelerators::StorageCapability>>,
+    ) -> Self {
+        self.accelerators = source;
         self
     }
 
