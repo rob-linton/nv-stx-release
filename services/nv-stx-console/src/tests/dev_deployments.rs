@@ -1,6 +1,7 @@
-//! S2.6 (WP-D1-06 task 6 slice 1), end to end over loopback TLS: `D/deployments` for `artifact_kind` `core`. A
-//! deployment is the ordinary `S/deployment-jobs` `core_upgrade` job on one of the session's pinned cards, linked to
-//! the session. The independent sides are the console's own store (the job, its rollout and its C1 `con.job.created`
+//! S2.6 (WP-D1-06 task 6 slice 1 and task 3), end to end over loopback TLS: `D/deployments` for `artifact_kind`
+//! `core`, `plugin` and `provider`. A deployment is the ordinary `S/deployment-jobs` job (`core_upgrade` for a core,
+//! the request's `install`, `update` or `set_state` for a plugin or provider) on one of the session's pinned cards,
+//! linked to the session. The independent sides are the console's own store (the job, its rollout and its C1 `con.job.created`
 //! record, read back by field) and `schemas/openapi/nv-stx-dev.v1.openapi.json`'s `DeploymentView` member list.
 //!
 //! - ALLOW: the session's creator deploys a cached core to a pinned card: 201 with a `core_upgrade` job (one card, the
@@ -11,7 +12,9 @@
 //! - DENY, each with nothing recorded: another body under the key (`ERR_IDEMPOTENCY_KEY_REUSED`); no key
 //!   (`ERR_IDEMPOTENCY_KEY_REQUIRED`); an unknown or expired session (the concealed 404); a session without the
 //!   `deployments` operation (`CON_ACTION_NOT_DELEGATED`); a card the session did not pin (`CON_TARGET_MISMATCH`);
-//!   `artifact_kind` `plugin` (`ERR_UNSUPPORTED`); a cached plugin digest under `core` (`MGT_FIELD_INVALID`, SEAM-23
+//!   `artifact_kind` `profile`, or a plugin's `core_upgrade` (`ERR_UNSUPPORTED`); a plugin without an action, a core
+//!   with a plugin action or member, a plugin cached under another kind, an install naming another release or
+//!   carrying `set_state` members (`MGT_FIELD_INVALID`); a cached plugin digest under `core` (`MGT_FIELD_INVALID`, SEAM-23
 //!   INV-CON-31, SEAM-17 INV-MGT-16); a body carrying `mode` or `development_epoch` (`ERR_MALFORMED_MESSAGE`); a
 //!   `console.read-only` administrator, who lacks `console:jobs.run` (`AUZ_DENIED`; PRESERVE: it still lists, a read);
 //!   another session's `dj` and a plain job's `dj` (the concealed 404); a production console (the unknown path's 404).
@@ -24,7 +27,7 @@ use std::sync::Arc;
 use aws_lc_rs::digest::{SHA256, digest};
 use nv_stx_auth::local::PasswordPolicy;
 use nv_stx_telemetry::audit::proto::audit_details::Details;
-use nv_stx_types::id::{DeploymentJobId, NodeId, PrincipalId};
+use nv_stx_types::id::{DeploymentJobId, InstallationId, NodeId, PrincipalId};
 use serde_json::Value;
 
 use super::dev::device;
@@ -39,9 +42,17 @@ use crate::store::{
 };
 use crate::{TLS_CERT_FILE, init_with_role, prepare};
 
-/// The card every test session pins, and a registered card no session pins; both delegate `core_upgrade`.
+/// The card every test session pins, and a registered card no session pins; both delegate [`DELEGATED`].
 const PINNED: u8 = 0x71;
 const UNPINNED: u8 = 0x72;
+/// The channel groups both cards delegate: a core upgrade's and a plugin installation's (`packages`, `installations`).
+const DELEGATED: [&str; 5] = [
+    "dev",
+    "observe",
+    "core_upgrade",
+    "packages",
+    "installations",
+];
 /// The cached core and the cached plugin.
 const CORE: u8 = 1;
 const PLUGIN: u8 = 2;
@@ -169,8 +180,8 @@ impl Bed {
             let seeded: Result<(), TxnError<()>> = s.transact(|_| {
                 Ok((
                     vec![
-                        Rec::Device(device(&card(PINNED), &["dev", "observe", "core_upgrade"])),
-                        Rec::Device(device(&card(UNPINNED), &["dev", "observe", "core_upgrade"])),
+                        Rec::Device(device(&card(PINNED), &DELEGATED)),
+                        Rec::Device(device(&card(UNPINNED), &DELEGATED)),
                         Rec::Cache(entry(CORE, "core")),
                         Rec::Cache(entry(PLUGIN, "plugin")),
                     ],
@@ -305,6 +316,30 @@ fn rt() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
+/// The `DeploymentView` members only a plugin-installation deployment carries (each for its action).
+const PLUGIN_ONLY: [&str; 5] = [
+    "target_instance",
+    "expected_generation",
+    "installation_id",
+    "desired_state",
+    "expected_revision",
+];
+/// The `DeploymentView` members only a `core_upgrade` deployment carries.
+const CORE_ONLY: [&str; 2] = ["drain", "offline_safety"];
+/// The hosted instance the plugin tests install into.
+const INSTANCE: &str = "cp-023";
+
+/// A plugin `install` deployment of `digest` (as `kind`) to `target`, the card's v1 `InstallationCreate` for it.
+fn install(digest: &str, kind: &str, target: &str) -> Value {
+    serde_json::json!({
+        "artifact_digest": digest, "artifact_kind": kind, "target": target, "action": "install",
+        "create": {
+            "release": {"artifact_digest": digest}, "target_instance": INSTANCE,
+            "expected_generation": "0", "desired_state": "active",
+        },
+    })
+}
+
 /// The members `DeploymentView` documents.
 fn documented_members() -> BTreeSet<String> {
     let doc: Value = serde_json::from_str(DOC).unwrap();
@@ -338,7 +373,14 @@ fn a_core_deployment_is_an_ordinary_core_upgrade_job_linked_to_its_session() {
         let (st, out) = b.create(&ds, Some("ik-deploy-allow-0001"), &body).await;
         assert_eq!(st, 201, "{out}");
         let v = val(&out);
-        assert_eq!(members(&v), documented_members(), "the DeploymentView members");
+        assert_eq!(
+            members(&v),
+            documented_members()
+                .into_iter()
+                .filter(|m| !PLUGIN_ONLY.contains(&m.as_str()))
+                .collect(),
+            "the DeploymentView members of a core_upgrade deployment"
+        );
         let dj = v["deployment_job_id"].as_str().unwrap().to_owned();
         assert!(DeploymentJobId::parse_text(&dj).is_ok(), "{dj}");
         assert_eq!(
@@ -456,6 +498,106 @@ fn a_core_deployment_is_an_ordinary_core_upgrade_job_linked_to_its_session() {
     });
 }
 
+/// ALLOW (S2.6 task 3): a cached plugin installs through `D/deployments` as the ordinary `install` job of the one
+/// pinned card, linked to the session, with its `con.job.created` record (job kind 3); its view carries the
+/// installation members and no core-only member; the same key and body replay it. A `set_state` (disable) of an
+/// installation is the ordinary `set_state` job (job kind 5). PRESERVE: a core deployment in the same session is
+/// still a `core_upgrade` job.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_plugin_deployment_is_an_ordinary_install_job_linked_to_its_session() {
+    rt().block_on(async {
+        let b = Bed::new("dev-deploy-plugin", ROLE_PDK).await;
+        let (nd, plugin) = (card(PINNED), artifact(PLUGIN));
+        let ds = b.dev_session(std::slice::from_ref(&nd), &["deployments"]).await;
+        let body = install(&plugin, "plugin", &nd);
+
+        let (st, out) = b.create(&ds, Some("ik-deploy-plugin-001"), &body).await;
+        assert_eq!(st, 201, "{out}");
+        let v = val(&out);
+        let documented = documented_members();
+        assert!(
+            members(&v).is_subset(&documented),
+            "undocumented members: {:?}",
+            members(&v).difference(&documented).collect::<Vec<_>>()
+        );
+        for m in CORE_ONLY {
+            assert!(v.get(m).is_none(), "{m} on an install: {out}");
+        }
+        assert_eq!(
+            (
+                v["session_id"].as_str(),
+                v["action"].as_str(),
+                v["artifact"].as_str(),
+                v["artifact_kind"].as_str(),
+                v["target_instance"].as_str(),
+                v["expected_generation"].as_u64(),
+            ),
+            (
+                Some(ds.as_str()),
+                Some("install"),
+                Some(plugin.as_str()),
+                Some("plugin"),
+                Some(INSTANCE),
+                Some(0),
+            ),
+            "{out}"
+        );
+        assert_eq!(v["targets"], serde_json::json!([nd]));
+        let dj = v["deployment_job_id"].as_str().unwrap().to_owned();
+        let job = b
+            .console
+            .store()
+            .read(|e| e.jobs.iter().find(|j| j.id == dj).cloned())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (job.dev_session.as_deref(), job.action.as_str()),
+            (Some(ds.as_str()), "install")
+        );
+        assert_eq!(
+            b.job_records(),
+            vec![(dj.clone(), 3, Some(b.session.clone()))],
+            "one con.job.created, job kind 3 (install)"
+        );
+        // the list and the item show it
+        let (st, out) = b.get(&format!("/dev/v1/sessions/{ds}/deployments/{dj}")).await;
+        assert_eq!((st, val(&out)["action"].as_str()), (200, Some("install")), "{out}");
+        // the same key and body answer the same job, nothing recorded
+        let before = b.recorded();
+        let (st, out) = b.create(&ds, Some("ik-deploy-plugin-001"), &body).await;
+        assert_eq!((st, val(&out)["deployment_job_id"].as_str()), (201, Some(dj.as_str())), "{out}");
+        assert_eq!(b.recorded(), before, "a replay records nothing");
+
+        // ALLOW: a disable of an installation is the ordinary set_state job (the release need not be cached)
+        let disable = serde_json::json!({
+            "artifact_digest": plugin, "artifact_kind": "plugin", "target": nd, "action": "set_state",
+            "installation_id": InstallationId::from_bytes([0x11; 16]).unwrap().to_text(),
+            "desired_state": "disabled", "expected_revision": "7",
+        });
+        let (st, out) = b.create(&ds, Some("ik-deploy-plugin-002"), &disable).await;
+        assert_eq!(st, 201, "{out}");
+        let s = val(&out);
+        assert_eq!(
+            (s["action"].as_str(), s["desired_state"].as_str(), s["expected_revision"].as_str()),
+            (Some("set_state"), Some("disabled"), Some("7")),
+            "{out}"
+        );
+        assert!(members(&s).is_subset(&documented), "{out}");
+        let dj2 = s["deployment_job_id"].as_str().unwrap().to_owned();
+        assert_eq!(b.job_records().last().map(|r| (r.0.clone(), r.1)), Some((dj2, 5)));
+
+        // PRESERVE: a core in the same session is still a core_upgrade job
+        let (st, out) = b
+            .create(&ds, Some("ik-deploy-plugin-003"), &deploy(&artifact(CORE), "core", &nd))
+            .await;
+        assert_eq!((st, val(&out)["action"].as_str()), (201, Some("core_upgrade")), "{out}");
+        let (_, out) = b.get(&format!("/dev/v1/sessions/{ds}/deployments")).await;
+        assert_eq!(val(&out)["items"].as_array().unwrap().len(), 3, "{out}");
+        b.end();
+    });
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn every_d_deployments_refusal_records_nothing_and_the_allowed_create_records_one_job() {
@@ -495,10 +637,78 @@ fn every_d_deployments_refusal_records_nothing_and_the_allowed_create_records_on
                 (403, "CON_TARGET_MISMATCH"),
             ),
             (
-                "artifact_kind plugin",
+                "artifact_kind plugin without an action",
                 ds.clone(),
                 deploy(&plugin, "plugin", &nd),
+                (422, "MGT_FIELD_INVALID"),
+            ),
+            (
+                "artifact_kind profile (not served)",
+                ds.clone(),
+                deploy(&plugin, "profile", &nd),
                 (501, "ERR_UNSUPPORTED"),
+            ),
+            (
+                "a plugin with the core_upgrade action",
+                ds.clone(),
+                serde_json::json!({"artifact_digest": plugin, "artifact_kind": "plugin", "target": nd, "action": "core_upgrade"}),
+                (501, "ERR_UNSUPPORTED"),
+            ),
+            (
+                "a core with the install action",
+                ds.clone(),
+                serde_json::json!({"artifact_digest": core, "artifact_kind": "core", "target": nd, "action": "install"}),
+                (422, "MGT_FIELD_INVALID"),
+            ),
+            (
+                "a core with an installation member",
+                ds.clone(),
+                serde_json::json!({"artifact_digest": core, "artifact_kind": "core", "target": nd, "installation_id": "in_x"}),
+                (422, "MGT_FIELD_INVALID"),
+            ),
+            (
+                "a cached plugin installed as a provider",
+                ds.clone(),
+                install(&plugin, "provider", &nd),
+                (422, "MGT_FIELD_INVALID"),
+            ),
+            (
+                "a cached core installed as a plugin (SEAM-23 INV-CON-31)",
+                ds.clone(),
+                install(&core, "plugin", &nd),
+                (422, "MGT_FIELD_INVALID"),
+            ),
+            (
+                "an install whose InstallationCreate names another release",
+                ds.clone(),
+                {
+                    let mut v = install(&plugin, "plugin", &nd);
+                    v["create"]["release"]["artifact_digest"] = core.clone().into();
+                    v
+                },
+                (422, "MGT_FIELD_INVALID"),
+            ),
+            (
+                "an install with set_state members",
+                ds.clone(),
+                {
+                    let mut v = install(&plugin, "plugin", &nd);
+                    v["desired_state"] = "enabled".into();
+                    v
+                },
+                (422, "MGT_FIELD_INVALID"),
+            ),
+            (
+                "a plugin install to a card the session did not pin",
+                ds.clone(),
+                install(&plugin, "plugin", &card(UNPINNED)),
+                (403, "CON_TARGET_MISMATCH"),
+            ),
+            (
+                "a plugin install by a session without the deployments operation",
+                without.clone(),
+                install(&plugin, "plugin", &nd),
+                (403, "CON_ACTION_NOT_DELEGATED"),
             ),
             (
                 "a cached plugin digest under core",

@@ -9,6 +9,8 @@ convention header the shim header includes, SEAM-10 0.7) and the vendor packages
 tools/make-sysroot.sh reads (no secret, D12); make-sysroot re-verifies every package on the builder.
 
 Usage: builder_qualify.py OUT_LOG [--jobs N] [--timeout-s S] [--keep-running] [--trust-first-use]
+       builder_qualify.py OUT_LOG --build-release DEST_DIR [...]   (S4.13 slice 3: build the release DOCA+cuObject
+       library with tools/build_release.sh instead of qualifying, and fetch it to DEST_DIR; no QUALIFY verdict)
 """
 import argparse
 import hashlib
@@ -50,14 +52,23 @@ def upload_files():
     return files
 
 
+def _reproducible(info):
+    """R37 (2), nv-stx's condition: the upload tar is reproducible byte for byte: fixed mtime, uid and gid 0, no
+    owner names; only the file mode is the tree's. USTAR format (no pax timestamps); entries are added sorted."""
+    info.mtime = 0
+    info.uid = info.gid = 0
+    info.uname = info.gname = ""
+    return info
+
+
 def make_tar(files):
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tar:
-        for rel in files:
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for rel in sorted(files):
             p = REPO / rel
             if p.stat().st_size < 200 and p.read_bytes().startswith(b"version https://git-lfs"):
                 raise SystemExit(f"{rel} is a Git LFS pointer, not content: run git lfs pull first")
-            tar.add(str(p), arcname=rel, recursive=False)
+            tar.add(str(p), arcname=rel, recursive=False, filter=_reproducible)
     return buf.getvalue()
 
 
@@ -73,6 +84,9 @@ def main():
                     help="measurement pass only (NVSTX_QUALIFY_MEASURE=1): print UCX digests/pins, check nothing")
     ap.add_argument("--fuzz-seconds", type=int, default=600,
                     help="libFuzzer budget per target (part B3a; SEAM-10 §3.19 proposes 10 min per target per change)")
+    ap.add_argument("--build-release", metavar="DEST_DIR",
+                    help="run tools/build_release.sh (release DOCA+cuObject library, no qualification) and fetch the "
+                         "library, its build header and sha256s to DEST_DIR")
     a = ap.parse_args()
 
     files = upload_files()
@@ -94,17 +108,62 @@ def main():
         prefix, enforced = ob.budget_prefix(a.timeout_s, a.mem_gib, ob.DEFAULTS["tasks_max"], b.user_systemd(),
                                             allow_no_mem_budget=True)
         header.append(f"# budget: {' '.join(prefix)} (memory budget enforced: {enforced})")
-        env = f"env NVSTX_FUZZ_SECONDS={int(a.fuzz_seconds)} " + ("NVSTX_QUALIFY_MEASURE=1 " if a.measure else "")
-        cmd = " ".join(prefix) + f" {env}bash {d}/src/native/nvidia-shim/tools/qualify.sh {d}/src {d}/work {int(a.jobs)}"
+        if a.build_release:
+            cmd = " ".join(prefix) + f" bash {d}/src/native/nvidia-shim/tools/build_release.sh {d}/src {d}/work {int(a.jobs)}"
+        else:
+            env = f"env NVSTX_FUZZ_SECONDS={int(a.fuzz_seconds)} " + ("NVSTX_QUALIFY_MEASURE=1 " if a.measure else "")
+            cmd = " ".join(prefix) + f" {env}bash {d}/src/native/nvidia-shim/tools/qualify.sh {d}/src {d}/work {int(a.jobs)}"
         header.append(f"# remote command: {cmd}")
         r = b.ssh(cmd + " 2>&1", check=False, timeout=a.timeout_s + 120)
         header.append(f"# remote exit status: {r.returncode}")
+        if a.build_release:
+            return fetch_release(b, a, r, header, bid, head, digest, tree_sha256(files))
     out = "\n".join(header) + "\n\n" + r.stdout.decode(errors="replace")
     Path(a.out_log).write_text(out)
     print(f"builder_qualify: exit {r.returncode}; log {a.out_log}")
     rec = record(ob.store_dir(None), bid, head, clean_tree(), a.measure, int(a.fuzz_seconds), r.returncode, out)
     print(verdict_line(rec))
     return r.returncode
+
+
+RELEASE_LIB_RE = re.compile(r"^release-lib (/\S+)$", re.M)
+RELEASE_SHA_RE = re.compile(r"^release-lib-sha256 ([0-9a-f]{64})$", re.M)
+
+
+def tree_sha256(files):
+    """The uploaded tree's deterministic digest (R37 (2): the upload tar carries mtimes, so it is not the tree's
+    identity): SHA-256 over the sorted `<sha256>  <path>\\n` lines of every uploaded file, the listing the log header
+    prints."""
+    lines = "".join(f"{hashlib.sha256((REPO / rel).read_bytes()).hexdigest()}  {rel}\n" for rel in sorted(files))
+    return hashlib.sha256(lines.encode()).hexdigest()
+
+
+def fetch_release(b, a, r, header, bid, head, digest, tree):
+    """--build-release: write the build log, fetch the library build_release.sh named (the real file behind the
+    SONAME link) and check its bytes against the sha256 the builder printed. Exit non-zero, fetching nothing, when the
+    build failed or did not name the library; never a partial DEST."""
+    out = "\n".join(header) + "\n\n" + r.stdout.decode(errors="replace")
+    dest = Path(a.build_release)
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "build-release.log").write_text(out)
+    Path(a.out_log).write_text(out)
+    lib, sha = RELEASE_LIB_RE.search(out), RELEASE_SHA_RE.search(out)
+    if r.returncode != 0 or not lib or not sha:
+        print(f"builder_qualify: release build exit {r.returncode}; no library fetched; log {a.out_log}")
+        return r.returncode or 1
+    data = b.ssh(f"cat -- {lib.group(1)}").stdout
+    got = hashlib.sha256(data).hexdigest()
+    if got != sha.group(1):
+        print(f"builder_qualify: fetched library sha256 {got} differs from the builder's {sha.group(1)}")
+        return 1
+    (dest / "libnvstx_nvidia_shim.so.1").write_bytes(data)
+    meta = {"build_id": bid, "revision": head, "clean": clean_tree(), "upload_tar_sha256": digest,
+            "source_tree_sha256": tree,
+            "library_sha256": got, "library_bytes": len(data),
+            "vendor_pins_sha256": hashlib.sha256(VENDOR_PINS.read_bytes()).hexdigest()}
+    (dest / "release.json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(f"builder_qualify: release library {got} ({len(data)} bytes) -> {dest}")
+    return 0
 
 
 SUMMARY_RE = re.compile(r"^host=\S+ steps=([0-9]+) unexpected=([0-9]+)$", re.M)

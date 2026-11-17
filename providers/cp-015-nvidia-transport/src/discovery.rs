@@ -13,7 +13,19 @@
 //!   error kind only: no path, address or report byte is logged.
 //! - **Absent, never 0.** The report carries each engine's `observed` word (`absent`, `present`, ...) as SEAM-10 §3.12
 //!   writes it; this module adds no number to it.
+//! - **Admission** (S4.13 slice 2; rulings R-S413-2b of nv-stx6 and R34 of nv-stx3, 16 November 2026).
+//!   [`admitted_artifact`] is the only constructor of the source's `AdmittedArtifact` on this path. Its one input is
+//!   the agent's `nv-stx.admitted-native.v1` document (path, digest, signature and vendor-pins digest come from it and
+//!   from nothing else, never a default path); it refuses an `unsigned_development` shim unless the node runs in
+//!   development mode, a path outside `<native-deps>/nvidia-shim/<release_id>/lib/libnvstx_nvidia_shim.so.1` or reached
+//!   through a symlink, a group- or world-writable library and a library whose bytes do not hash to the document's
+//!   digest, all before any load. The loader re-hashes the descriptor it loads (`ShimLibrary::load`).
 
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use nv_stx_config::admitted_native::{AdmittedNative, SHIM_LIBRARY, Signature, plain_absolute};
 use nv_stx_nvidia::report::{ReportError, read_boot_id};
 use nv_stx_nvidia::{
     AdmissionError, AdmissionPolicy, AdmittedArtifact, CapabilityReport, ContextConfig,
@@ -25,6 +37,169 @@ use nv_stx_types::id::NodeId;
 /// The node mode activation runs in (SEAM-10 §3.2 step 4), re-exported so the service that activates CP-015 names it
 /// without depending on nv-stx-nvidia itself.
 pub use nv_stx_nvidia::NodeMode;
+/// The admitted artifact's signature state, re-exported for the same reason (a storage test reads it).
+pub use nv_stx_nvidia::SignatureState;
+
+/// The device allowlist of an admitted shim source: the BF3's four ports, as `examples/capability-probe.rs` defaults.
+// Interim (S4.13 slice 2): no configuration key names devices yet (SEAM-10 INV-FFI-14 needs an allowlist, and these
+// are the only device names the dev card has); a device-allowlist key replaces it
+pub const DEFAULT_DEVICES: [&str; 4] = ["mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3"];
+
+/// The largest shim library hashed, in bytes; a larger file is refused unread.
+pub const MAX_LIBRARY_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Why [`admitted_artifact`] built nothing. Carries no path, address or file byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// `unsigned_development` on a node not in development mode (R-S413-2b condition 2, 7; SEAM-10 INV-FFI-24).
+    UnsignedInProduction,
+    /// The document's path is not a plain absolute path.
+    Path,
+    /// The shim root or the library is missing.
+    NotInstalled,
+    /// The library is reached through a symlink, or is not `<shim root>/<release_id>/lib/libnvstx_nvidia_shim.so.1`.
+    Escape,
+    /// The library is not a regular file.
+    NotRegular,
+    /// The library is group- or world-writable: its bytes could change between hash and load.
+    WritableFile,
+    /// Larger than [`MAX_LIBRARY_BYTES`].
+    TooLarge,
+    /// The library could not be read.
+    Io,
+    /// The library's bytes do not hash to the document's `native_shim.sha256`.
+    DigestMismatch,
+}
+
+impl Refusal {
+    /// The refusal's stable name, for a log field.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsignedInProduction => "unsigned_in_production",
+            Self::Path => "path",
+            Self::NotInstalled => "not_installed",
+            Self::Escape => "escape",
+            Self::NotRegular => "not_regular",
+            Self::WritableFile => "writable_file",
+            Self::TooLarge => "too_large",
+            Self::Io => "io",
+            Self::DigestMismatch => "digest_mismatch",
+        }
+    }
+}
+
+/// The SEAM-10 `AdmittedArtifact` of the shim the agent's admitted-native document names, for a node in `mode`, with
+/// `shim_root` the `nvidia-shim` directory of the native-dependency store (`/var/lib/nv-stx/releases/native-deps/
+/// nvidia-shim` on a card). The only `AdmittedArtifact` constructor on the CP-015 activation path (module docs,
+/// "Admission").
+///
+/// # Errors
+/// [`Refusal`]: the first check that fails, in this order: signature for the mode, path, containment, the open
+/// file's type and mode, size, digest.
+pub fn admitted_artifact(
+    doc: &AdmittedNative,
+    mode: NodeMode,
+    shim_root: &Path,
+) -> Result<AdmittedArtifact, Refusal> {
+    // Rule (SEAM-16 PackageVerifier, interim): admitted_artifacts stand-in (CP-015 static; extension-host activation later)
+    let signature = match (doc.native_shim.signature, mode) {
+        (Signature::Signed, _) => SignatureState::Signed,
+        // R-S413-2b condition 2: an unsigned shim only on a node in development mode
+        (Signature::UnsignedDevelopment, NodeMode::Development) => {
+            SignatureState::UnsignedDevelopment
+        }
+        (Signature::UnsignedDevelopment, NodeMode::Production) => {
+            return Err(Refusal::UnsignedInProduction);
+        }
+    };
+    let path = library_path(&doc.native_shim.path, shim_root)?;
+    let mut file = std::fs::File::open(&path).map_err(|_| Refusal::NotInstalled)?;
+    let meta = file.metadata().map_err(|_| Refusal::Io)?; // fstat of the open descriptor
+    // the descriptor is the file the path names now, never a symlink swapped in after the canonical check
+    let named = std::fs::symlink_metadata(&path).map_err(|_| Refusal::NotInstalled)?;
+    if !named.file_type().is_file() || (named.dev(), named.ino()) != (meta.dev(), meta.ino()) {
+        return Err(Refusal::Escape);
+    }
+    if !meta.is_file() {
+        return Err(Refusal::NotRegular);
+    }
+    if meta.permissions().mode() & 0o022 != 0 {
+        return Err(Refusal::WritableFile);
+    }
+    if meta.len() > MAX_LIBRARY_BYTES {
+        return Err(Refusal::TooLarge);
+    }
+    // R34 (3): the bytes are re-hashed before anything is loaded
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    let mut buf = vec![0u8; 1 << 16];
+    let mut seen: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).map_err(|_| Refusal::Io)?;
+        if n == 0 {
+            break;
+        }
+        seen = seen.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if seen > MAX_LIBRARY_BYTES {
+            return Err(Refusal::TooLarge);
+        }
+        ctx.update(buf.get(..n).ok_or(Refusal::Io)?);
+    }
+    if ctx.finish().as_ref() != doc.native_shim.sha256.0 {
+        return Err(Refusal::DigestMismatch);
+    }
+    Ok(AdmittedArtifact {
+        path,
+        sha256: doc.native_shim.sha256.0,
+        signature,
+        vendor_pins_digest: doc.native_shim.vendor_pins_digest.0,
+    })
+}
+
+/// The document's library path, checked against `shim_root` on the file system (R-S413-2b condition 3): a plain
+/// absolute path that is its own canonical form (no symlink anywhere in it) and is exactly
+/// `<canonical shim_root>/<release_id>/lib/libnvstx_nvidia_shim.so.1`.
+fn library_path(text: &str, shim_root: &Path) -> Result<PathBuf, Refusal> {
+    if !plain_absolute(text) {
+        return Err(Refusal::Path);
+    }
+    let named = Path::new(text);
+    let root = shim_root
+        .canonicalize()
+        .map_err(|_| Refusal::NotInstalled)?;
+    let path = named.canonicalize().map_err(|_| Refusal::NotInstalled)?;
+    if path != named {
+        return Err(Refusal::Escape);
+    }
+    let rel = path.strip_prefix(&root).map_err(|_| Refusal::Escape)?;
+    let release = rel.components().next().ok_or(Refusal::Escape)?;
+    let release = Path::new(release.as_os_str());
+    let hidden = release
+        .to_str()
+        .is_none_or(|r| r.starts_with('.') || r.is_empty());
+    if hidden || rel != release.join(SHIM_LIBRARY) {
+        return Err(Refusal::Escape);
+    }
+    Ok(path)
+}
+
+/// The discovery source of an admitted shim: the [`DEFAULT_DEVICES`] allowlist, no qualification rows and every
+/// engine kind 1-8 admitted (as `examples/capability-probe.rs` runs).
+// Interim (S4.13 slice 2): the qualification manifest and the engine admission policy have no configured source yet,
+// so the report shows every engine's observed state with its effective state unqualified (SEAM-10 §3.12), never
+// usable on a claim this node did not qualify
+#[must_use]
+pub fn shim_source(artifact: AdmittedArtifact) -> ShimSource {
+    let mut policy = AdmissionPolicy::new();
+    for kind in 1..=8 {
+        policy.admit(kind);
+    }
+    ShimSource {
+        artifact,
+        devices: DEFAULT_DEVICES.iter().map(|d| (*d).to_owned()).collect(),
+        manifest: QualificationManifest::new(),
+        policy,
+    }
+}
 
 /// The provider name the report's `source.provider` carries.
 pub const PROVIDER: &str = "cp-015";

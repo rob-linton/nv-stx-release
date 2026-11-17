@@ -337,6 +337,113 @@ fn one_sync_falls_back_to_two_sync_on_a_multi_holder_catalog() {
     }
 }
 
+/// S6.23 M9-1, part (3) guard (the window stays SHUT in a product build; the SEAM-03 owner's D3-a condition 3). Over a
+/// root-signed catalog: one `holders[]` row and no membership record keeps today's one-sync (no process fallback, no
+/// lease, an early place); one row with a declared, joined lease keeps one-sync and the lease is held; two rows send the
+/// process to two-sync with or without a lease. In every case the process keeps no
+/// cross-node window (`BenchAck::window_kept` is `false`: the window is compiled out of product builds).
+#[cfg(all(feature = "data-path", not(feature = "bed-config-source")))]
+#[test]
+fn s623_m9_1_product_window_stays_shut_and_multi_holder_writes_stay_two_sync() {
+    use crate::exec::bench_ack::{catalog_fallback, object_meta_gate};
+    use crate::exec::writer_lease::{LeaseCas, LeasePort, WriterLease};
+    use nv_stx_types::id::{BucketId, InstanceId};
+    struct Rows;
+    impl LeasePort for Rows {
+        fn acquire(
+            &self,
+            _: NodeId,
+            _: [u8; 16],
+            _: u32,
+            _: u32,
+        ) -> Result<LeaseCas, nv_stx_errors::NvStxError> {
+            Ok(LeaseCas::Written {
+                generation: 1,
+                revision: 1,
+                took_over: false,
+            })
+        }
+        fn renew(
+            &self,
+            _: NodeId,
+            _: [u8; 16],
+            _: u64,
+            _: Option<u64>,
+        ) -> Result<LeaseCas, nv_stx_errors::NvStxError> {
+            Ok(LeaseCas::Conflict)
+        }
+    }
+    let c = cluster();
+    let holder = |n: u8| {
+        serde_json::json!({
+            "node": NodeId::from_bytes([n; 16]).unwrap().to_text(),
+            "instance": InstanceId::from_bytes([n.wrapping_add(0x20); 16]).unwrap().to_text(),
+            "instance_generation": 1,
+        })
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let bucket = BucketId::from_bytes([0x0B; 16]).unwrap();
+    for (tag, holders, with_lease, two_sync) in [
+        ("m9-one", vec![holder(0x4C)], false, false),
+        ("m9-one-lease", vec![holder(0x4C)], true, false),
+        ("m9-two", vec![holder(0x4C), holder(0x4D)], false, true),
+        ("m9-two-lease", vec![holder(0x4C), holder(0x4D)], true, true),
+    ] {
+        let mut d = doc();
+        d["holders"] = serde_json::Value::Array(holders);
+        let (dir, cfg) = scratch(tag, 5);
+        std::fs::write(&cfg.path, c.sign_doc(5, &d)).unwrap();
+        let s = stand_ins(Some(&cfg), &c.bundle);
+        assert!(matches!(s, ProductStandIns::Catalog(_)), "harness: {s:?}");
+        let f = rt.block_on(catalog_fallback(
+            true,
+            &s,
+            std::time::Duration::from_secs(1),
+            |_| async { Ok::<_, nv_stx_errors::NvStxError>(Vec::new()) },
+        ));
+        let ack = object_meta_gate(None, true).expect("on");
+        f.apply(&ack);
+        if with_lease {
+            // a declared node: its lease acquired and its own entry joined (`membership_product_tests`)
+            let lease = WriterLease::new(
+                true,
+                NodeId::from_bytes([0x4C; 16]).unwrap(),
+                [7; 16],
+                20_000,
+                5_000,
+            );
+            let _ = lease.renew_once(&Rows);
+            ack.set_lease(std::sync::Arc::new(lease));
+            assert!(
+                ack.lease_held(),
+                "{tag}: a declared, joined node holds its lease"
+            );
+        } else {
+            assert!(ack.lease().is_none(), "{tag}: no lease without a record");
+            assert!(ack.lease_held(), "{tag}: no lease set: every check passes");
+        }
+        assert!(!ack.window_kept(), "{tag}: a product build keeps no window");
+        if two_sync {
+            let why = f.process.as_deref().expect("two-sync for the process");
+            assert!(why.contains("2 storage nodes"), "{tag}: {why}");
+            assert!(
+                ack.admit(bucket, b"k").is_none(),
+                "{tag}: one-sync on a multi-holder catalog"
+            );
+        } else {
+            assert_eq!(f.process, None, "{tag}");
+            assert!(
+                ack.admit(bucket, b"k").is_some(),
+                "{tag}: a single holder keeps one-sync"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// DENY, no catalog: no `[metadata] catalog` is NoStandIns, and nothing is read or written.
 #[test]
 fn deny_no_catalog_configured_holds_nothing() {
