@@ -483,7 +483,8 @@ fn allocated(pools: &[PoolData], scope: &NamespaceScope) -> bool {
 
 /// S6.27: the kernel WRITE store scope of a request on every pool of `pools` whose allocation of the namespace has a
 /// valid placement (re-checked for capacity), in pool order; or, when no pool has one, why the first pool has none
-/// (with one pool: exactly its answer, as before S6.27).
+/// (with one pool: exactly its answer, as before S6.27). S4.5 slice 5: none while the open pools' summed free capacity
+/// would fall below the cluster repair reserve ([`placement::cluster_reserve_refusal`]).
 fn write_scopes(
     pools: &[PoolData],
     ctx: &RequestContext,
@@ -515,7 +516,11 @@ fn write_scopes(
     match (out.is_empty(), first) {
         (true, Some(r)) => Err(r),
         (true, None) => Err(placement::WriteRefusal::NoAllocation),
-        (false, _) => Ok(out),
+        (false, _) => match placement::cluster_reserve_refusal(pools, now) {
+            // S4.5 slice 5 (S11:1160): the shared repair reserve holds for every pool's writes
+            Some(r) => Err(placement::WriteRefusal::Refused(r)),
+            None => Ok(out),
+        },
     }
 }
 
