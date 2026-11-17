@@ -978,6 +978,8 @@ pub(crate) async fn product_prestart(
                 .with_put_zero_copy(cfg.put_zero_copy)
                 // S6.27 (q116, q118): one malloc_trim(0) per idle period, after 60 s by default; 0 is off
                 .with_idle_trim(cfg.idle_trim_after_s)
+                // S4.4 slice 2: the scrub at `[scrub] bytes_per_s` (absent or 0: off)
+                .with_scrub(cfg.scrub_bytes_per_s)
                 // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI
                 // only when the key is set; set with no provider, or one the loader refuses, the start is refused
                 .with_ec(
@@ -1420,6 +1422,8 @@ async fn start_and_serve(
             .with_put_zero_copy(cfg.put_zero_copy)
             // S6.27 (q116, q118): one malloc_trim(0) per idle period, after 60 s by default; 0 is off
             .with_idle_trim(cfg.idle_trim_after_s)
+            // S4.4 slice 2: the scrub at `[scrub] bytes_per_s` (absent or 0: off)
+            .with_scrub(cfg.scrub_bytes_per_s)
             // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI only
             // when the key is set; set with no provider, or one the loader refuses, the start is refused
             .with_ec(
@@ -1598,7 +1602,11 @@ async fn start_and_serve(
                         return Err(internal("dev_worker launcher thread", e));
                     }
                 },
-                None => host,
+                None => {
+                    // S3.7: ext.* bed failpoints with no supervisor to arm are logged as dropped
+                    crate::exec::failpoint::ExtArms::warn_unused();
+                    host
+                }
             };
             let host = Arc::new(host);
             // E4c: a node with no pool row of its own serves META reads once its own window rows list nothing

@@ -8,7 +8,8 @@
 //! - `api get <path>` (S6-R5): a `GET` of one `/v1/` path, for example `/v1/openapi.json`, checked by `api_path`;
 //! - `api call <operation> [<param>...] [--file <body.json>] [--if-match <generation>] [--idempotency-key <key>]` (S2.14,
 //!   WP-D1-14 generated verbs, [`call`]): one call of any network route of the compiled registry, named by the
-//!   OPERATION `api matrix` prints; method, path, body, `If-Match` and key rules are the registry row's;
+//!   OPERATION `api matrix` prints; method, path, body, `If-Match` and key rules are the registry row's, and so is the
+//!   authority: a cluster-authority row is called at `--authority cluster` (S4.21), a node row at node authority;
 //! - `api matrix` (S0.7 WP-M0-07 task 7): the node's action/role matrix, read from `GET /v1/openapi.json`: one row per
 //!   operation with OPERATION, METHOD, PATH, ACTION (`x-nv-stx-action`) and ROLES (`x-nv-stx-roles`, `-` for none);
 //! - `node footprint` (EX-D0-11): the node's core footprint report, `GET /v1/system/footprint`;
@@ -90,6 +91,7 @@
 //! - `plugins upload <file.nvx> [--resume <upload_id>]` (S1.7 PR-3, [`upload`]): reserve, send the missing chunks,
 //!   complete, then wait for the verification;
 //! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`;
+//! - `plugins staged show <sha256:…>` (EX-D0-04): the staged artifact's configuration descriptor, before configure;
 //! - `accounts list`, `accounts create --login <l> --roles <r>[,<r>] --password-file <f> [--idempotency-key <k>]` and
 //!   `accounts disable <principal_id> [--idempotency-key <k>]` (S0.7 WP-M0-07 task 7): the node's local accounts
 //!   (node administrators only); the password is read only from a 0600 file the caller owns, never argv. Without
@@ -139,11 +141,17 @@
 //!   `HOSTABLE_PROVIDERS` entry. As for `trust update` (SEAM-17 §3.24.1), the key is the one given, else one from the
 //!   OS CSPRNG ([`idem`]); every failure after the request was built ends with one stderr line naming the key and the
 //!   replay command. The 202 names the operation to follow with `operations show <op_id> --wait`.
-//! - `service-upgrades plan <sha256:…> [--idempotency-key <key>]` and `service-upgrades start <upgrade_id>
-//!   [--idempotency-key <key>]` (S2.2 task 7b): `POST /v1/system/service-upgrades` with the body
-//!   `{"artifact_kind":"native-dependency","staged_artifact_digest":…}` (the only kind the route serves), and `POST
-//!   /v1/system/service-upgrades/{upgrade_id}/start` with no body. The key is handled as for `plugins install`; the
-//!   upgrade's state is read with `api get /v1/system/service-upgrades/<upgrade_id>`.
+//! - `service-upgrades plan <sha256:…> [--kind native-dependency|data-service] [--idempotency-key <key>]` and
+//!   `service-upgrades start <upgrade_id> [--wait [--wait-timeout-s <s>]] [--idempotency-key <key>]` (S2.2 task 7b;
+//!   the data-service kind and `--wait`: the storage role's admission by nv-stxctl alone): `POST
+//!   /v1/system/service-upgrades` with the body `{"artifact_kind":<kind>,"staged_artifact_digest":…}` (`--kind`
+//!   defaults to `native-dependency`; any other value is a usage error), and `POST
+//!   /v1/system/service-upgrades/{upgrade_id}/start` with no body. The artifact is staged first with `plugins upload
+//!   <file.nvx>`, which stages any kind. The key is handled as for `plugins install`. Without `--wait` the upgrade's
+//!   state is read with `api get /v1/system/service-upgrades/<upgrade_id>`; with it ([`wait_service_upgrade`]) the
+//!   start is sent once and `GET /v1/system/service-upgrades/{upgrade_id}` follows every 2 s until the view (read with
+//!   `nv-stx-mgmt-api`'s `ServiceUpgradeView` and its `check`) is `activated` or `installed` (0), `failed` (its
+//!   failure's exit), or the limit is reached (17: the upgrade continues on the node).
 //! - `upgrades plan <sha256:…> --expected-core-generation <n> --expected-config-generation <n>
 //!   --expected-development-epoch <n> [--drain-deadline <s>] [--idempotency-key <key>]`, `upgrades start <upgrade_id>
 //!   [--idempotency-key <key>]` and `upgrades show <upgrade_id>` (S2.3, WP-D1-03 G9): the core upgrade, `POST
@@ -211,8 +219,12 @@ use nv_stx_mgmt_api::ownership::{NodeOwnershipView, resource_ownership_path};
 use nv_stx_mgmt_api::package::UploadClient;
 use nv_stx_mgmt_api::reservations::{NodeReservationsView, reservations_path};
 use nv_stx_mgmt_api::resource_policy::{NodeResourcePolicyView, resource_policy_path};
+use nv_stx_mgmt_api::service_upgrade::{
+    SERVICE_UPGRADES_PATH, ServiceUpgradeState, ServiceUpgradeView,
+};
 use nv_stx_mgmt_api::topology::{NodeTopologyView, topology_path};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
+use nv_stx_types::ArtifactKind;
 use nv_stx_types::id::{
     BucketId, ConsoleBindingId, NamespaceId, NodeId, OperationId, PackageUploadId, PrincipalId,
     TenantId,
@@ -234,7 +246,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      readiness show\n          \
      api get <path>\n          \
      api matrix\n          \
-     api call <operation> [<param>...] [--file <body.json>] [--if-match <generation>] [--idempotency-key <key>]\n          \
+     api call <operation> [<param>...] [--file <body.json>] [--if-match <generation>] [--idempotency-key <key>]   (at the row's authority: a cluster row with --authority cluster)\n          \
      node footprint\n          \
      node show [<node_id>]\n          \
      node roles [<node_id>]\n          \
@@ -282,9 +294,10 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      plugins import-dir <dir>   (stages a profile bundle: its pinned *.nvx, then the profile; installs nothing)\n          \
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
+     plugins staged show <sha256:…>   (a staged artifact's identity and configuration descriptor)\n          \
      plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]   (default generation 0; key generated when absent)\n          \
-     service-upgrades plan <sha256:…> [--idempotency-key <key>]   (a staged native-dependency; key generated when absent)\n          \
-     service-upgrades start <upgrade_id> [--idempotency-key <key>]   (key generated when absent)\n          \
+     service-upgrades plan <sha256:…> [--kind native-dependency|data-service] [--idempotency-key <key>]   (an artifact staged by plugins upload; default kind native-dependency; key generated when absent)\n          \
+     service-upgrades start <upgrade_id> [--wait] [--wait-timeout-s <s>] [--idempotency-key <key>]   (key generated when absent; --wait polls every 2 s until activated or installed, 1..=3600 s, default 600; a timeout exits 17)\n          \
      upgrades plan <sha256:…> --expected-core-generation <n> --expected-config-generation <n> --expected-development-epoch <n> [--drain-deadline <s>] [--idempotency-key <key>]   (a staged core; config 0 = none applied; drain not required unless a deadline is given)\n          \
      upgrades start <upgrade_id> [--idempotency-key <key>]   (key generated when absent)\n          \
      upgrades show <upgrade_id>\n          \
@@ -306,7 +319,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console grants show <eg_id>   (--authority console)\n          \
      login --username <name> --password-file <path> | --password-ssm <parameter> | --password-prompt   (one source: a 0600 file you own, the profile's ssm_helper on the operator host, or a terminal prompt with echo off only when asked for; no --password; node, console or cluster authority)\n          \
      login --subject <subject> --key-file <path>   (ref-keypair: a 0600 file you own holding a PEM PKCS#8 Ed25519 key; node authority)\n          \
-     logout   (node or console authority)\n          \
+     logout   (node, console or cluster authority)\n          \
      profile list\n          \
      profile show [<name>]\n          \
      schema   (every command, its arguments, transport and operations as one JSON document; no endpoint)";
@@ -440,6 +453,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ),
     ("plugins import-dir", "system.plugin_packages.uploads.get"),
     ("plugins uploads show", "system.plugin_packages.uploads.get"),
+    ("plugins staged show", "system.plugin_packages.staged.get"),
     (
         "plugins uploads delete",
         "system.plugin_packages.uploads.delete",
@@ -447,6 +461,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("plugins install", "system.plugin_installations.create"),
     ("service-upgrades plan", "system.service_upgrades.create"),
     ("service-upgrades start", "system.service_upgrades.start"),
+    ("service-upgrades start", "system.service_upgrades.get"),
     ("upgrades plan", "system.upgrades.create"),
     ("upgrades start", "system.upgrades.start"),
     ("upgrades show", "system.upgrades.get"),
@@ -490,6 +505,8 @@ pub(crate) enum Command {
     UploadShow(String),
     /// `plugins uploads delete <upload_id>`.
     UploadDelete(String),
+    /// `plugins staged show <sha256:…>` (EX-D0-04): a staged artifact's identity and configuration descriptor.
+    StagedShow(String),
     /// `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]` (S1.7
     /// PR-2): `POST /v1/system/plugin-installations`.
     Install {
@@ -502,16 +519,18 @@ pub(crate) enum Command {
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
     },
-    /// `service-upgrades plan <sha256:…> [--idempotency-key <key>]` (S2.2 task 7b): `POST /v1/system/service-upgrades`
-    /// for a staged native dependency.
+    /// `service-upgrades plan <sha256:…> [--kind native-dependency|data-service] [--idempotency-key <key>]` (S2.2 task
+    /// 7b): `POST /v1/system/service-upgrades` for a staged native dependency or data service.
     ServiceUpgradePlan {
         /// The staged artifact, canonical `sha256:<hex>` text.
         artifact: String,
+        /// `--kind`: `NativeDependency` (the default) or `DataService`, the kinds the route serves.
+        kind: ArtifactKind,
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
     },
-    /// `service-upgrades start <upgrade_id> [--idempotency-key <key>]` (S2.2 task 7b): `POST
-    /// /v1/system/service-upgrades/{upgrade_id}/start`, no body.
+    /// `service-upgrades start <upgrade_id> [--wait [--wait-timeout-s <s>]] [--idempotency-key <key>]` (S2.2 task 7b):
+    /// `POST /v1/system/service-upgrades/{upgrade_id}/start`, no body; `--wait`'s limit is [`Remote::wait`].
     ServiceUpgradeStart {
         /// The canonical `op_…` text.
         upgrade_id: String,
@@ -1689,6 +1708,10 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::MeShow => Some(ME_PATH.to_owned()),
         Command::OperationsList => Some(OPERATIONS_PATH.to_owned()),
         Command::OperationShow(id) => Some(format!("{OPERATIONS_PATH}/{id}")),
+        Command::StagedShow(digest) => Some(format!(
+            "{}/{digest}",
+            nv_stx_mgmt_api::package::STAGED_PATH
+        )),
         Command::IndexList {
             tenant,
             namespace,
@@ -1888,7 +1911,9 @@ pub(crate) struct Remote {
     pub(crate) command: Command,
     /// `--output` (S6-R9).
     pub(crate) output: Output,
-    /// `--wait[=<seconds>]` (WP-D1-14), `operations show` only (the console's `console deploy` takes it too): how long [`wait_operation`] polls for a terminal state.
+    /// `--wait[=<seconds>]` (WP-D1-14), `operations show` (the console's `console deploy` takes it too): how long
+    /// [`wait_operation`] polls for a terminal state; and `service-upgrades start --wait [--wait-timeout-s <s>]`'s
+    /// limit for [`wait_service_upgrade`].
     pub(crate) wait: Option<Duration>,
 }
 
@@ -1917,6 +1942,59 @@ pub(crate) fn wait_limit(a: &str) -> Result<Duration, String> {
         .filter(|s| n.bytes().all(|b| b.is_ascii_digit()) && (1..=WAIT_MAX_S).contains(s))
         .map(Duration::from_secs)
         .ok_or_else(|| format!("--wait={n}: the limit is whole seconds, 1..={WAIT_MAX_S}"))
+}
+
+/// `service-upgrades start --wait`'s limit when `--wait-timeout-s` is absent.
+pub(crate) const SERVICE_UPGRADE_WAIT_DEFAULT: Duration = Duration::from_secs(600);
+/// The pause between two `GET`s of `service-upgrades start --wait` (never longer than the pace's cap, so the tests'
+/// pacing stays fast).
+pub(crate) const SERVICE_UPGRADE_POLL: Duration = Duration::from_secs(2);
+
+/// `service-upgrades plan`'s `--kind`: `native-dependency` when absent, else one of the two kinds the route serves.
+///
+/// # Errors
+/// A usage message.
+fn service_upgrade_kind(k: Option<&str>) -> Result<ArtifactKind, String> {
+    match k {
+        None => Ok(ArtifactKind::NativeDependency),
+        Some(k) => ArtifactKind::from_str(k)
+            .ok()
+            .filter(|k| {
+                matches!(
+                    k,
+                    ArtifactKind::NativeDependency | ArtifactKind::DataService
+                )
+            })
+            .ok_or_else(|| {
+                format!(
+                    "--kind {k}: service-upgrades plan takes native-dependency or data-service (a core is \
+                     `upgrades plan`, a plugin or provider `plugins install`)"
+                )
+            }),
+    }
+}
+
+/// `service-upgrades start --wait`'s limit: the bare flag only (`--wait=<s>` is `operations show`'s form), with
+/// `--wait-timeout-s <s>` in whole decimal seconds `1..=`[`WAIT_MAX_S`], else [`SERVICE_UPGRADE_WAIT_DEFAULT`].
+///
+/// # Errors
+/// A usage message.
+fn service_upgrade_wait(flag: &str, timeout_s: Option<&str>) -> Result<Duration, String> {
+    if flag != "--wait" {
+        return Err(format!(
+            "{flag}: service-upgrades start takes --wait alone, its limit as --wait-timeout-s <s>"
+        ));
+    }
+    let Some(n) = timeout_s else {
+        return Ok(SERVICE_UPGRADE_WAIT_DEFAULT);
+    };
+    n.parse::<u64>()
+        .ok()
+        .filter(|s| n.bytes().all(|b| b.is_ascii_digit()) && (1..=WAIT_MAX_S).contains(s))
+        .map(Duration::from_secs)
+        .ok_or_else(|| {
+            format!("--wait-timeout-s {n}: the limit is whole seconds, 1..={WAIT_MAX_S}")
+        })
 }
 
 /// A list's `--page-size`: decimal digits only, at most 10. The server owns the `1..=500` range (it refuses, never
@@ -2076,6 +2154,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (None, None, None, None);
     // S4.21: `racks watch`'s own options; `--count <n>` there, where `search`'s `--count` is a bare flag
     let (mut count_value, mut duration) = (None, None);
+    // storage admission by nv-stxctl: `service-upgrades plan`'s `--kind`, `service-upgrades start --wait`'s limit
+    let (mut su_kind, mut wait_timeout_s) = (None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -2195,6 +2275,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--expected-config-generation" => &mut expected_config,
             "--expected-development-epoch" => &mut expected_epoch,
             "--drain-deadline" => &mut drain_deadline,
+            "--kind" => &mut su_kind,
+            "--wait-timeout-s" => &mut wait_timeout_s,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -2604,6 +2686,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         },
         (["plugins", "uploads", "show", id], None) => Command::UploadShow(upload_id(id)?),
         (["plugins", "uploads", "delete", id], None) => Command::UploadDelete(upload_id(id)?),
+        (["plugins", "staged", "show", artifact], None) => Command::StagedShow(
+            nv_stx_types::ArtifactDigest::from_str(artifact)
+                .map_err(|_| {
+                    format!("{artifact} is not a sha256:<64 lowercase hex> artifact digest")
+                })?
+                .to_string(),
+        ),
         (["plugins", "install", artifact], None) => {
             let artifact = nv_stx_types::ArtifactDigest::from_str(artifact)
                 .map_err(|_| {
@@ -2649,13 +2738,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 key,
             }
         }
-        // S2.2 task 7b: the native-dependency service upgrade
+        // S2.2 task 7b: the native-dependency service upgrade; `--kind data-service`: the storage role's admission
         (["service-upgrades", "plan", artifact], None) => Command::ServiceUpgradePlan {
             artifact: nv_stx_types::ArtifactDigest::from_str(artifact)
                 .map_err(|_| {
                     format!("{artifact} is not a sha256:<64 lowercase hex> artifact digest")
                 })?
                 .to_string(),
+            kind: service_upgrade_kind(su_kind.take())?,
             key: valid_key(key)?,
         },
         (["service-upgrades", "start", id], None) => Command::ServiceUpgradeStart {
@@ -2812,7 +2902,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `plugins upload <file.nvx> [--resume <upload_id>]`, `plugins import-dir <dir>`, \
                  `plugins uploads show|delete <upload_id>`, \
                  `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>]`, \
-                 `service-upgrades plan <sha256:…>`, `service-upgrades start <upgrade_id>`, \
+                 `service-upgrades plan <sha256:…> [--kind <kind>]`, `service-upgrades start <upgrade_id> [--wait]`, \
                  `upgrades plan <sha256:…> --expected-core-generation <n> --expected-config-generation <n> --expected-development-epoch <n>`, \
                  `upgrades start|show <upgrade_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
@@ -2925,10 +3015,29 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if output_file.is_some() && !matches!(command, Command::SupportBundleCreate { .. }) {
         return Err("--output-file belongs to `system support-bundle create` only".to_owned());
     }
-    if wait_flag.is_some() && !matches!(command, Command::OperationShow(_)) {
-        return Err("--wait belongs to `operations show <op_id>` only".to_owned());
+    if su_kind.is_some() {
+        return Err("--kind belongs to `service-upgrades plan` only".to_owned());
     }
-    let wait = wait_flag.map(wait_limit).transpose()?;
+    let su_start = matches!(command, Command::ServiceUpgradeStart { .. });
+    if wait_timeout_s.is_some() && !(su_start && wait_flag.is_some()) {
+        return Err(
+            "--wait-timeout-s belongs to `service-upgrades start <upgrade_id> --wait` only"
+                .to_owned(),
+        );
+    }
+    if wait_flag.is_some() && !matches!(command, Command::OperationShow(_)) && !su_start {
+        return Err(
+            "--wait belongs to `operations show <op_id>` and `service-upgrades start <upgrade_id>` only"
+                .to_owned(),
+        );
+    }
+    let wait = if su_start {
+        wait_flag
+            .map(|w| service_upgrade_wait(w, wait_timeout_s))
+            .transpose()?
+    } else {
+        wait_flag.map(wait_limit).transpose()?
+    };
     // S7-R2: an explicit flag overrides the profile's value, one by one
     let output = match output_flag.map(output).transpose()? {
         Some(o) => o,
@@ -3418,6 +3527,11 @@ pub(crate) fn problem_exit(body: &[u8]) -> u8 {
     let Ok(p) = serde_json::from_slice::<Problem>(body) else {
         return EXIT_INTERNAL;
     };
+    problem_exit_of(&p)
+}
+
+/// The exit of the problem `p`: its kind and effect, else 1.
+fn problem_exit_of(p: &Problem) -> u8 {
     (0u16..=255)
         .filter_map(ErrorKind::from_wire)
         .find(|k| k.public_code() == p.code)
@@ -3578,6 +3692,130 @@ fn wait_operation(
         // never past the deadline: the last poll lands on it
         std::thread::sleep(pause.min(deadline.saturating_duration_since(now)));
         pause = pause.saturating_mul(2).min(pace.cap);
+    }
+}
+
+/// `service-upgrades start <id> --wait` (storage admission by nv-stxctl): the start's own 2xx answer is the first view;
+/// then `GET /v1/system/service-upgrades/{id}` every [`SERVICE_UPGRADE_POLL`] (at most `pace.cap`), each on its own
+/// verified connection, until the state is terminal or `limit` (counted from the start's answer) is reached. Every
+/// view is read with `nv-stx-mgmt-api`'s `ServiceUpgradeView` and held to its `check`, so the states and their rules
+/// are the route's own. One stderr line per state change; stdout is the last view, printed once.
+///
+/// A `GET` that got no answer, or a 5xx or 429 answer, is retried within the limit (a node restart mid-admission is
+/// normal; one stderr line per distinct failure); any other refusal ends the wait by its problem. The start is never
+/// sent again.
+///
+/// Exits: `activated` (data-service) or `installed` (native-dependency) 0; `failed` by its `failure` problem's kind and
+/// effect, never 0; still `planned` or `installing` at the limit 17 (SEAM-20 INV-ERR-26: accepted, not complete; the
+/// upgrade continues on the node); an answer that is not this upgrade's valid view 1; a refusal by its problem.
+#[allow(clippy::too_many_arguments)]
+fn wait_service_upgrade(
+    r: &Remote,
+    pin: MgmtPin,
+    host: &str,
+    token: Option<&str>,
+    id: &str,
+    started: &[u8],
+    limit: Duration,
+    pace: Pace,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let target = service_upgrade_target(id);
+    let start = Instant::now();
+    let deadline = start.checked_add(limit).unwrap_or(start);
+    let interval = SERVICE_UPGRADE_POLL.min(pace.cap);
+    let mut shown: Option<ServiceUpgradeState> = None;
+    let mut last_view: Vec<u8> = Vec::new();
+    let mut retrying: Option<String> = None;
+    let mut fresh = Some(started.to_vec());
+    loop {
+        if let Some(body) = fresh.take() {
+            let view = serde_json::from_slice::<ServiceUpgradeView>(&body)
+                .ok()
+                .filter(|v| v.check().is_ok() && v.upgrade_id.to_string() == id);
+            let Some(view) = view else {
+                print_body(r, &body, out);
+                let _ = writeln!(
+                    err,
+                    "nv-stxctl: service upgrade {id}: the answer is not this upgrade's valid service-upgrade view"
+                );
+                return EXIT_INTERNAL;
+            };
+            retrying = None;
+            if shown != Some(view.state) {
+                let _ = writeln!(err, "service upgrade {id}: {}", view.state.as_str());
+                shown = Some(view.state);
+            }
+            match view.state {
+                ServiceUpgradeState::Activated | ServiceUpgradeState::Installed => {
+                    print_body(r, &body, out);
+                    return 0;
+                }
+                ServiceUpgradeState::Failed => {
+                    print_body(r, &body, out);
+                    // `check` holds `failure` present exactly in `failed`
+                    let Some(p) = view.failure else {
+                        return EXIT_INTERNAL;
+                    };
+                    let _ = writeln!(
+                        err,
+                        "service upgrade {id}: failed: {}: {}",
+                        p.detail_code.as_deref().unwrap_or(p.code.as_str()),
+                        p.detail
+                    );
+                    return problem_exit_of(&p).max(EXIT_INTERNAL);
+                }
+                ServiceUpgradeState::Planned | ServiceUpgradeState::Installing => {}
+            }
+            last_view = body;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if !last_view.is_empty() {
+                print_body(r, &last_view, out);
+            }
+            let state = shown.map_or("unknown", ServiceUpgradeState::as_str);
+            let _ = writeln!(
+                err,
+                "service upgrade {id}: still {state} after {} s; the upgrade continues on the node (`api get {target}` \
+                 reads it)",
+                limit.as_secs()
+            );
+            // SEAM-20 INV-ERR-26: an accepted upgrade is never reported as complete
+            return EXIT_ACCEPTED;
+        }
+        // never past the deadline: the last look lands on it
+        std::thread::sleep(interval.min(deadline.saturating_duration_since(now)));
+        let req = match get_request(&target, host, token, USER_AGENT) {
+            Ok(q) => q,
+            Err(e) => {
+                let _ = writeln!(err, "nv-stxctl: {}", request_error(e, host));
+                return EXIT_USAGE;
+            }
+        };
+        let failed = match exchange(r, pin, &[req.as_bytes()]) {
+            Ok((status, body)) if (200..300).contains(&status) => {
+                fresh = Some(body);
+                None
+            }
+            Ok((status, _)) if status >= 500 || status == 429 => Some(format!("HTTP {status}")),
+            Ok((status, body)) => {
+                print_body(r, &body, out);
+                let _ = writeln!(err, "HTTP {status}");
+                return problem_exit(&body);
+            }
+            Err(f) => Some(format!("{}:{}: {}", r.host, r.port, f.msg)),
+        };
+        if let Some(why) = failed
+            && retrying.as_deref() != Some(why.as_str())
+        {
+            let _ = writeln!(
+                err,
+                "service upgrade {id}: GET failed ({why}); retrying until the limit"
+            );
+            retrying = Some(why);
+        }
     }
 }
 
@@ -4065,9 +4303,13 @@ pub(crate) fn run_paced(
             ));
             (client.install_head(&key, payload.len()), true)
         }
-        // S2.2 task 7b: the plan's body names the one served kind; the start has none
-        Command::ServiceUpgradePlan { artifact, key } => {
-            payload = match service_upgrade_plan_body(artifact) {
+        // S2.2 task 7b: the plan's body names the kind (`--kind`, native-dependency by default); the start has none
+        Command::ServiceUpgradePlan {
+            artifact,
+            kind,
+            key,
+        } => {
+            payload = match service_upgrade_plan_body(artifact, *kind) {
                 Some(b) => b,
                 None => return EXIT_INTERNAL,
             };
@@ -4078,8 +4320,13 @@ pub(crate) fn run_paced(
                     return EXIT_INTERNAL;
                 }
             };
+            // the default kind's line is unchanged; another kind is named so the replay sends the same body
+            let kind_flag = match kind {
+                ArtifactKind::NativeDependency => String::new(),
+                k => format!(" --kind {}", k.as_str()),
+            };
             replay = Some(format!(
-                "idempotency key: {key} (replay: nv-stxctl ... service-upgrades plan {artifact} --idempotency-key {key})"
+                "idempotency key: {key} (replay: nv-stxctl ... service-upgrades plan {artifact}{kind_flag} --idempotency-key {key})"
             ));
             (client.service_upgrade_plan_head(&key, payload.len()), true)
         }
@@ -4221,6 +4468,24 @@ pub(crate) fn run_paced(
     match exchange(r, pin, &[req.as_bytes(), &payload]) {
         Ok((status, body)) => {
             print_identity(r, pin, err);
+            // an accepted `service-upgrades start --wait` follows the upgrade by GET; the start is never sent again
+            if let (Command::ServiceUpgradeStart { upgrade_id, .. }, Some(limit)) =
+                (&command, r.wait)
+                && (200..300).contains(&status)
+            {
+                return wait_service_upgrade(
+                    r,
+                    pin,
+                    &host,
+                    token.as_deref(),
+                    upgrade_id,
+                    &body,
+                    limit,
+                    pace,
+                    out,
+                    err,
+                );
+            }
             let table = (r.output == Output::Table && (200..300).contains(&status))
                 .then(|| match command {
                     Command::CapabilitiesShow => capabilities_table(&body),
@@ -4356,13 +4621,19 @@ pub(crate) fn install_body(
     .ok()
 }
 
-/// The `service-upgrades plan` body (S2.2 task 7b): a `ServiceUpgradePlanRequest` for a staged native dependency.
-pub(crate) fn service_upgrade_plan_body(artifact: &str) -> Option<Vec<u8>> {
+/// The `service-upgrades plan` body (S2.2 task 7b): a `ServiceUpgradePlanRequest` for a staged native dependency or
+/// (`--kind data-service`) data service.
+pub(crate) fn service_upgrade_plan_body(artifact: &str, kind: ArtifactKind) -> Option<Vec<u8>> {
     serde_json::to_vec(&serde_json::json!({
-        "artifact_kind": "native-dependency",
+        "artifact_kind": kind.as_str(),
         "staged_artifact_digest": artifact,
     }))
     .ok()
+}
+
+/// `GET /v1/system/service-upgrades/{upgrade_id}`'s target (the ID already checked as `op_…` text).
+pub(crate) fn service_upgrade_target(upgrade_id: &str) -> String {
+    format!("{SERVICE_UPGRADES_PATH}/{upgrade_id}")
 }
 
 /// The `upgrades plan` body (S2.3 G9): a SEAM-17 §3.15 `UpgradePlanRequest` for a staged core, its generations as

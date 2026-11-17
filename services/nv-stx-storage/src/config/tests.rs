@@ -1444,6 +1444,35 @@ fn s627_idle_trim_after_s_is_on_at_60_s_by_default_and_bounded() {
     }
 }
 
+/// S4.4 slice 2: `[scrub] bytes_per_s` is 0 (off) when the table or the key is absent. ALLOW: 0 and a rate load as
+/// given. DENY: a negative number, a string, a boolean and an unknown key in the table refuse the start (exit 78).
+#[cfg(feature = "data-path")]
+#[test]
+fn s44_scrub_is_off_by_default_and_refuses_a_bad_rate() {
+    let d = parse_t(&file(values("scrub-default"), ROLE)).expect("the default config starts");
+    assert_eq!(d.scrub_bytes_per_s, 0, "scrub is off by default");
+    for (table, want) in [
+        (json!({}), 0),
+        (json!({ "bytes_per_s": 0 }), 0),
+        (json!({ "bytes_per_s": 8_388_608 }), 8_388_608),
+    ] {
+        let mut v = values("scrub-set");
+        v["scrub"] = table;
+        let c = parse_t(&file(v, ROLE)).expect("[scrub] loads");
+        assert_eq!(c.scrub_bytes_per_s, want);
+    }
+    for bad in [
+        json!({ "bytes_per_s": -1 }),
+        json!({ "bytes_per_s": "1000" }),
+        json!({ "bytes_per_s": true }),
+        json!({ "rate": 1000 }),
+    ] {
+        let mut v = values("scrub-bad");
+        v["scrub"] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// S6.29 (XO-approved design): the three data I/O keys. Absent: `buffered` reads, write advice on, 1 MiB (CP-014's
 /// default since Rob's correction of 13 November 2026: "bypass page cache" meant PUTs, not GETs). ALLOW: every
 /// read-mode word, both booleans (an explicit `false` turns the default off) and both threshold bounds load as given.

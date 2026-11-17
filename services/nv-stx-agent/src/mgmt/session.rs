@@ -828,6 +828,10 @@ async fn route<S: AsyncRead + Unpin>(
         "system.plugin_installations.get" => {
             super::installations::get_route(&params, &session, host)
         }
+        // EX-D0-04: one staged artifact's identity and configuration descriptor, for node.admin only
+        "system.plugin_packages.staged.get" => {
+            package::staged_get::get_route(&params, &session, host)
+        }
         // served above, before the body is read; a target with a query string is not that route
         "system.trust.update" => concealed(),
         // S1.6 S6-R11: this node's roles and services, self only, for node.admin only
@@ -1048,6 +1052,22 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
             state: "ready".to_owned(),
             reasons: Vec::new(),
             // WP-D3-17 L2b: the advisories below are added after this verdict
+            advisories: Vec::new(),
+        };
+    } else if let Some(reasons) = host
+        .data_stack
+        .as_ref()
+        .map(|d| d.reasons())
+        .filter(|r| !r.is_empty())
+    {
+        // SEAM-19 INV-DEP-31: storage's own data readiness, folded into the sample (`pools_not_open` only): a
+        // configured role whose pools are not open is `not_ready` and says why, never the empty host's `unconfigured`
+        let names = reasons.iter().map(|r| r.name().to_owned()).collect();
+        let state = nv_stx_config::readiness::DataReady::NotReady { reasons };
+        body.data = discovery::DataReadiness {
+            ready: false,
+            state: state.name().to_owned(),
+            reasons: names,
             advisories: Vec::new(),
         };
     }
@@ -1392,9 +1412,20 @@ fn node_capabilities(
     };
     // SEAM-17 INV-MGT-04: the integration list comes from the installation state the packages store holds; without
     // one it is unavailable, never an empty list
-    if host.packages.is_none() {
+    let Some(packages) = host.packages.as_deref() else {
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
-    }
+    };
+    // S4.28 slice 1: the DTS adapter's deciding installation record; an unreadable journal is unavailable, never `[]`
+    let record = match packages.deciding_installation(super::providers::NVI06DTS.instance) {
+        Ok(r) => r,
+        Err(why) => {
+            tracing::warn!(
+                reason = why,
+                "capabilities: the installation records cannot be read"
+            );
+            return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+        }
+    };
     // ruling R24 (amended): the re-entry list is the local development view's (`reentry_states`, one source), never a
     // second rule; a node with no development state machine never entered development and owes nothing
     let production_reentry = match host.devmode.as_deref().map(crate::devmode::DevMode::view) {
@@ -1409,12 +1440,23 @@ fn node_capabilities(
             .collect(),
         Some(Err(code)) => return Answer::Refused(Refusal::problem(code)),
     };
-    // no hostable provider is an NVIDIA integration (bootstrap::HOSTABLE_PROVIDERS), so the list is empty
-    json_200(&node::NodeCapabilities::new(
-        own,
-        development_summary(host),
-        production_reentry,
-    ))
+    let development = development_summary(host);
+    // SEAM-26 INV-NVP-12: every facet from the agent's own state with its source and freshness; reading it never calls
+    // the adapter or DTS (§3.12)
+    let dts = super::integrations::dts_status(&super::integrations::DtsInputs {
+        node: host.node,
+        record,
+        state: host.nvi06.get(),
+        ctx: &host.nvi06_ctx,
+        development_mode: development.mode
+            == nv_stx_config::devmode::NodeMode::Development.as_str(),
+        boot_now_ns: super::idempotency::boottime_now_ns(),
+        now: std::time::Instant::now(),
+    });
+    json_200(
+        &node::NodeCapabilities::new(own, development, production_reentry)
+            .with_integrations(dts.iter().map(super::integrations::entry).collect()),
+    )
 }
 
 /// The one services list `/services` and the health components derive from: the empty host's, with each provider
@@ -2094,8 +2136,15 @@ async fn cluster_route<S: AsyncRead + Unpin>(
         }
         return Answer::Refused(Refusal::problem(auz::AUZ_DENIED));
     }
+    // S4.21: the cluster logout (SEAM-17 L1113: `DELETE /v1/auth/sessions/current` at node and cluster authority)
+    if row.operation.0 == "auth.sessions.delete_current" {
+        return cluster_logout(host, session, reverify).await;
+    }
     // S4.21: the racks routes: storage's internal.auz.evaluate first, CP-020 only on its explicit ALLOW
     if racks {
+        // S4.21 tasks 3-4: the sessions row reads its bounded body after the ALLOW; the snapshot and the stream read
+        // none
+        let body = rq.body.clone();
         return racks_route(
             host,
             row,
@@ -2104,6 +2153,7 @@ async fn cluster_route<S: AsyncRead + Unpin>(
             session,
             request,
             reverify,
+            body,
             last_event_id,
         )
         .await;
@@ -2192,10 +2242,68 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     }
 }
 
+/// S4.21: `DELETE /v1/auth/sessions/current` of a verified cluster session: storage revokes exactly the presented
+/// session (the hash of the bearer text the verify accepted and the verify's session ID, nv-stx7's condition 1; no
+/// request field names a session), Active to Revoked (Logout) in one CP-019 transaction; then its J1
+/// `mgt.session.revoked` record (`action` 9) is durable before the 204 (SEAM-18 owner ruling R36). Only that outcome
+/// is audited. A record that is not written answers 503 with the session still revoked, so a retried logout gets
+/// `AUZ_SESSION_REVOKED` (SEAM-14 §3.21: "a logout whose record fails stays revoked and answers 503").
+async fn cluster_logout(
+    host: &Arc<ClaimHost>,
+    session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
+    reverify: (Arc<super::cluster_session::ClusterVerifier>, Option<String>),
+) -> Answer {
+    use nv_stx_auth::cluster_session::issue_wire::Revoked;
+    let (verifier, presented) = reverify;
+    let s = *session;
+    let subscriber = tracing::dispatcher::get_default(Clone::clone);
+    let revoked = tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&subscriber, || verifier.revoke(presented.as_deref(), &s))
+    })
+    .await
+    .unwrap_or(Err(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    match revoked {
+        Ok(Revoked::Revoked) => {
+            let (h, principal, sid) = (Arc::clone(host), s.principal_id, s.session_id);
+            let subscriber = tracing::dispatcher::get_default(Clone::clone);
+            let audited = tokio::task::spawn_blocking(move || {
+                tracing::dispatcher::with_default(&subscriber, || {
+                    h.audit_session(&principal, &sid, SessionEvent::ClusterRevoked)
+                })
+            })
+            .await;
+            if !matches!(audited, Ok(Ok(()))) {
+                tracing::warn!(
+                    f.session_id = %s.session_id.to_text(),
+                    "cluster logout: the session is revoked, but its audit record was not written"
+                );
+                return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+            }
+            tracing::info!(
+                f.session_id = %s.session_id.to_text(),
+                "cluster logout on agent.mgmt.cluster"
+            );
+            Answer::NoContent
+        }
+        // §6 (SEAM-14; the AUZ_TOKEN_INVALID / AUZ_TOKEN_EXPIRED / AUZ_SESSION_REVOKED row, 401): a session revoked since
+        // the verify (a concurrent logout won the compare-and-set, or an ambiguous commit storage settled as revoked)
+        // answers what the verify gives a revoked token, with no write and no audit (nv-stx7's condition 2)
+        Ok(Revoked::AlreadyRevoked) => Answer::Unauthenticated(auz::AUZ_SESSION_REVOKED),
+        // the same row: any other refusal since the verify (storage's one answer for a session no longer Active and
+        // within its bounds, nv-stx5's condition 4) is the unknown token's, with no write and no audit
+        Ok(Revoked::Refused) => Answer::Unauthenticated(auz::AUZ_TOKEN_INVALID),
+        Err(code) if super::cluster_session::is_unavailable(code) => {
+            Answer::Refused(Refusal::problem(code))
+        }
+        Err(code) => Answer::Unauthenticated(code),
+    }
+}
+
 /// S4.21: one racks route of a verified cluster session ([`super::racks_dispatch`]): the path's namespace and the
-/// session only (the query and any body are never read), storage's evaluate first, CP-020 on its ALLOW. The stream row
-/// is authorized the same way and answered as a stream ([`super::racks_stream`]).
-#[allow(clippy::too_many_arguments)] // the snapshot's inputs plus the stream's Last-Event-ID
+/// session only (the query is never read; the body only by the sessions row, after the ALLOW), storage's evaluate
+/// first, CP-020 on its ALLOW. The stream row is authorized the same way and answered as a stream
+/// ([`super::racks_stream`]).
+#[allow(clippy::too_many_arguments)] // the snapshot's inputs plus the sessions row's body and the stream's Last-Event-ID
 async fn racks_route(
     host: &Arc<ClaimHost>,
     row: &'static nv_stx_mgmt_api::route::RouteSpec,
@@ -2204,6 +2312,8 @@ async fn racks_route(
     session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
     request: &nv_stx_types::id::RequestId,
     reverify: (Arc<super::cluster_session::ClusterVerifier>, Option<String>),
+    // the request body (the sessions row only)
+    body: Vec<u8>,
     // the request's `Last-Event-ID` (the stream row only)
     last_event_id: Option<String>,
 ) -> Answer {
@@ -2237,7 +2347,7 @@ async fn racks_route(
                 params: &params,
                 if_match: Ok(None),
                 idempotency_key: Ok(None),
-                body: &[],
+                body: &body,
                 query: None,
             };
             let (verifier, presented) = reverify;
@@ -2371,17 +2481,7 @@ async fn login(
     .await
     .unwrap_or(Signed::Node(Err(AuthError::DependencyUnavailable)));
     let verified = match outcome {
-        Signed::Cluster(Ok(signed), name) => {
-            return signed.response(&name).map_or_else(
-                || {
-                    tracing::warn!(
-                        "cluster login: the issued session could not be shown; its token is not returned"
-                    );
-                    Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE))
-                },
-                |b| Answer::Json(201, b),
-            );
-        }
+        Signed::Cluster(Ok(signed), name) => return cluster_issued(host, signed, &name).await,
         Signed::Cluster(Err(ClusterRefusal::Throttled(s)), _) => return Answer::Throttled(s),
         Signed::Cluster(Err(ClusterRefusal::Code(code)), _) => {
             return Answer::Refused(Refusal::problem(code));
@@ -2401,6 +2501,40 @@ async fn login(
         Err(AuthError::LoginFailed) => Answer::Refused(Refusal::problem(auz::AUZ_LOGIN_FAILED)),
         Err(_) => Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
     }
+}
+
+/// (S4.21, SEAM-18 owner ruling R36) The `201` of a cluster login whose session storage issued: its J1
+/// `mgt.session.created` record (`action` 8) is durable first. A record that is not written answers 503 with no token,
+/// and the session is revoked (Logout) once, best effort ([`ClusterSignIn::abandon`]; nv-stx7's condition 5): the
+/// token never leaves the process and never reaches a log or the problem document.
+async fn cluster_issued(host: &Arc<ClaimHost>, signed: ClusterSignIn, name: &LoginName) -> Answer {
+    let unavailable = || Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    let (Some(body), Some(sid)) = (signed.response(name), signed.session_id()) else {
+        tracing::warn!(
+            "cluster login: the issued session could not be shown; its token is not returned"
+        );
+        return unavailable();
+    };
+    let (h, principal) = (Arc::clone(host), signed.principal());
+    let subscriber = tracing::dispatcher::get_default(Clone::clone);
+    let audited = tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&subscriber, || {
+            let audited = h.audit_session(&principal, &sid, SessionEvent::ClusterCreated);
+            if audited.is_err() {
+                tracing::warn!(
+                    "cluster login: the session's audit record was not written; its token is not returned and the \
+                     session is revoked"
+                );
+                signed.abandon();
+            }
+            audited
+        })
+    })
+    .await;
+    if !matches!(audited, Ok(Ok(()))) {
+        return unavailable();
+    }
+    Answer::Json(201, body)
 }
 
 /// Issues an unrestricted `NodeMgmt` session to `principal` (`login`, at credential `generation`) verified by
