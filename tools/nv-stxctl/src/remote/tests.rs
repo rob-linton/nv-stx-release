@@ -447,6 +447,25 @@ fn the_plugins_upload_grammar() {
         parse(&["plugins", "uploads", "delete", PU]),
         Ok(Command::UploadDelete(PU.to_owned()))
     );
+    // EX-D0-04: plugins staged show takes one canonical artifact digest and GETs exactly its staged item
+    let digest = format!("sha256:{}", "0a".repeat(32));
+    assert_eq!(
+        parse(&["plugins", "staged", "show", &digest]),
+        Ok(Command::StagedShow(digest.clone()))
+    );
+    assert_eq!(
+        get_target(&Command::StagedShow(digest.clone())).as_deref(),
+        Some(format!("/v1/system/plugin-packages/staged/{digest}").as_str())
+    );
+    for bad in [
+        &["plugins", "staged", "show"][..],
+        &["plugins", "staged", "show", "sha256:0a"],
+        &["plugins", "staged", "show", "../x"],
+        &["plugins", "staged", "show", &digest, &digest],
+        &["plugins", "staged", "show", &digest, "--resume", PU],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
     for bad in [
         &["plugins", "upload"][..],
         &["plugins", "upload", "a.nvx", "b.nvx"],
@@ -791,6 +810,10 @@ fn cli_calls_resolve_to_their_operations() {
         ("plugins import-dir", client.session(PU).unwrap()),
         ("plugins uploads show", client.session(PU).unwrap()),
         ("plugins uploads delete", client.delete(PU).unwrap()),
+        (
+            "plugins staged show",
+            get(Command::StagedShow(format!("sha256:{}", "0a".repeat(32)))),
+        ),
         ("plugins install", client.install_head(key, 2).unwrap()),
         (
             "service-upgrades plan",

@@ -1019,6 +1019,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/system/observability/alerts",
         "GET /v1/system/observability/config",
         "GET /v1/system/plugin-installations/{installation_id}",
+        "GET /v1/system/plugin-packages/staged/{artifact_digest}",
         "GET /v1/system/plugin-packages/uploads/{upload_id}",
         "GET /v1/system/service-upgrades/{upgrade_id}",
         "GET /v1/system/trust",
@@ -1339,6 +1340,19 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                 );
                 answer
             }
+        } else if method == "GET" && path.contains("{artifact_digest}") {
+            // EX-D0-04: a served staged record, so the inspection reaches its own re-check (an unknown digest is the
+            // concealed 404); with no tree or kept manifest behind it, that re-check answers 500, never the record
+            let digest = nv_stx_types::ArtifactDigest([0x0b; 32]);
+            h.packages
+                .as_ref()
+                .unwrap()
+                .serve_record_without_tree_for_test(
+                    digest,
+                    PrincipalId::from_bytes([0x37; 16]).unwrap(),
+                );
+            let target = path.replace("{artifact_digest}", &digest.to_string());
+            ask(&h, &with_auth(method, &target, Some(&bearer)))
         } else if path.contains("{installation_id}") {
             // S2.2 task 5b: an installation in the journal, so the view answers 200 (an unknown ID is the concealed 404)
             // and the update reaches its own checks (here: no Idempotency-Key, 400)
@@ -3713,7 +3727,8 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
     // 10: S2.2 task 5c's staged-artifact removal
     // 11: S2.2 task 5d-a's installation removal
     // 12: the revoke writer's installation revoke
-    assert_eq!(table.len(), 12);
+    // 13: EX-D0-04's staged-artifact inspection
+    assert_eq!(table.len(), 13);
     for r in table {
         let (status, _, body) = ask(&h, &request(r.method.as_str(), &concrete(r.path_template)));
         assert_eq!(status, 503, "{}: {body}", r.operation.0);

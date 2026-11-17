@@ -4522,6 +4522,8 @@ pub(crate) fn idempotency_key_of(headers: &Headers) -> Result<String, Refusal> {
 
 /// S2.2 task 7b: `/v1/system/service-upgrades` for native-dependency (InstallRelease only).
 pub(crate) mod service_upgrades;
+/// EX-D0-04: `GET /v1/system/plugin-packages/staged/{artifact_digest}`, the staged artifact's configuration descriptor.
+pub(crate) mod staged_get;
 pub(crate) mod staged_manifest;
 pub(crate) mod staged_remove;
 

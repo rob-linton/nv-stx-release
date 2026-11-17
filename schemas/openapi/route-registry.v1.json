@@ -1672,6 +1672,31 @@
       }
     },
     {
+      "operation": "system.plugin_packages.staged.get",
+      "method": "GET",
+      "path_template": "/v1/system/plugin-packages/staged/{artifact_digest}",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.plugin_packages.staged.get" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "StagedPackageView",
+      "openapi": {
+        "summary": "Inspect a staged, verified artifact before configure or install (EX-D0-04 step 6; code first): its digest, kind and release identity, and its configuration descriptor: the manifest's config.descriptor_path and config.schema_sha256 with the descriptor file parsed. config is never null (SEAM-19 §3.14 makes it required; a configless plugin or provider carries its packed configless descriptor). Before it is served the descriptor's bytes are re-checked against their files[] entry and against schema_sha256 (a plugin or provider: SEAM-17's admission lint and SHA-256(JCS(scopes)), SEAM-16 V9; any other kind: the SHA-256 of the bytes); a mismatch is 500 and nothing is served. Needs an unrestricted node.admin session; an unknown, removed or malformed digest is the concealed 404 the staged removal gives (INV-MGT-09); no packages store is 503. Not channel-delegable. No ETag",
+        "success": { "status": 200, "description": "The staged artifact and its configuration descriptor" },
+        "problems": [401, 403, 404, 500, 503]
+      }
+    },
+    {
       "operation": "system.upgrades.list",
       "method": "GET",
       "path_template": "/v1/system/upgrades",

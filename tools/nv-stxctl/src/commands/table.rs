@@ -688,6 +688,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         "Deletes an upload session.",
     ),
     node(
+        "plugins.staged.show",
+        &["plugins", "staged", "show"],
+        &[R("system.plugin_packages.staged.get")],
+        &[Arg::pos("digest")],
+        "A staged artifact's identity and configuration descriptor.",
+    ),
+    node(
         "plugins.install",
         &["plugins", "install"],
         &[R("system.plugin_installations.create")],
@@ -2453,6 +2460,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "UploadSession",
     ),
     ("system.plugin_packages.uploads.complete", "UploadSession"),
+    ("system.plugin_packages.staged.get", "StagedPackageView"),
     ("system.upgrades.create", "UpgradeView"),
     ("system.upgrades.get", "UpgradeView"),
     ("system.upgrades.start", "UpgradeView"),
