@@ -1,5 +1,5 @@
-//! CP-007's user-metadata schema and its pure validator (WP-D2-08 §2.1, slice 1). No SDK type appears here: the
-//! hooks in `main.rs` are thin adapters over [`check`].
+//! CP-007's user-metadata schema and its pure validator (WP-D2-08 §2.1, slice 1; slice 2 adds the version the
+//! pre-publish gate proposes). No SDK type appears here: the hooks in `main.rs` are thin adapters over [`check`].
 //!
 //! The schema is CP-007's built-in default. A binding cannot yet configure it, because the worker SDK does not
 //! expose binding configuration (WP-D2-02 `#[config]`); when it does, the same [`Schema`] is built from the binding's
@@ -29,6 +29,18 @@ pub struct Field {
 
 /// A user-metadata schema: the constrained keys, checked in order. Keys it does not name are allowed.
 pub type Schema = &'static [Field];
+
+/// The metadata name under which `object.pre-publish` proposes [`SCHEMA_VERSION`] (WP-D2-08 slice 2). It is the
+/// author's suffix: the kernel stores it as `x-nvstx-plugin-<binding>-schema-version` (SEAM-16 §3.10 merge rule).
+pub const SCHEMA_VERSION_NAME: &str = "schema-version";
+
+/// The version of [`DEFAULT`], the schema a published candidate was checked against.
+pub const SCHEMA_VERSION: &str = "1";
+
+/// The stored name of the [`SCHEMA_VERSION_NAME`] proposal, which `get.admit` reads (WP-D2-08 slice 4, `deny-read`).
+/// `dev` is the binding label of storage's development bed, the only binding CP-007 runs under today: the SDK does not
+/// tell a worker its own binding label, so the prefix cannot be built at run time.
+pub const STORED_SCHEMA_VERSION_NAME: &str = "x-nvstx-plugin-dev-schema-version";
 
 /// The allowed `classification` values.
 pub const CLASSIFICATIONS: &[&str] = &["public", "internal", "restricted"];

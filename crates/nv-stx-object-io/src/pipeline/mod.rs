@@ -57,6 +57,8 @@ pub mod removed_event;
 #[cfg(feature = "ec-provisional")]
 pub mod repair;
 pub mod retention;
+// S4.3 PR-B: a same-profile rewrap's SupersedingEnvelope rows (the key half stays with the caller)
+pub mod rewrap;
 // S4.12b C2: the stripe descriptor's authentication tag (SEAM-15 manifest-auth), checked both ways
 #[cfg(feature = "ec-provisional")]
 pub mod stripe_auth;
