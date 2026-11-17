@@ -678,7 +678,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         &["plugins", "import-dir"],
         UPLOAD_OPS,
         &[Arg::pos("path")],
-        "Stages a profile bundle directory: its pinned .nvx files, then the profile; installs nothing.",
+        "Stages a profile bundle directory: its pinned .nvx files (core, role or plugin releases), then the profile; installs nothing.",
     ),
     node(
         "plugins.uploads.show",
