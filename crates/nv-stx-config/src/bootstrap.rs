@@ -119,6 +119,14 @@ pub const INTERIM_PROVIDER_ENTRYPOINTS: [(&str, &str); 7] = [
     ("authn-reference", "nv-stx-authn-reference"),
 ];
 
+/// The SEAM-19 §3.2 account of the `nvi-11-redfish` BMC inventory adapter (S4.28 R2): `nvstx-` and the instance without
+/// its dashes. Kept here, beside its instance name, so the agent's supervisor table names it without a literal of its
+/// own (SEAM-01 INV-WS-62 `[attestation-boundary]`: a BMC adapter's names are allowed in this package only).
+pub const INTERIM_NVI11_ACCOUNT: &str = "nvstx-nvi11redfish";
+
+/// That adapter's `nvpv/1` socket below `/run/nv-stx/` (SEAM-12 0x0062, SEAM-19 §3.9), which nv-stx-agent dials.
+pub const INTERIM_NVI11_SOCKET: &str = "providers/nvi-11-redfish/nvpv.sock";
+
 /// The entrypoint [`INTERIM_PROVIDER_ENTRYPOINTS`] lists for exactly `instance`, or `None`.
 #[must_use]
 pub fn interim_provider_entrypoint(instance: &str) -> Option<&'static str> {

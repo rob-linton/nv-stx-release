@@ -37,7 +37,7 @@
 //!   family `nv-stx.telemetry.v1` only (`exclusive`). With an [`IntegrationContext`] its session is served
 //!   ([`serve_integration`]): the one host method `integration_status`, whose report the context keeps for node
 //!   `/capabilities`. The agent links no adapter code; it knows only `nv_stx_platform::status`'s generic report.
-//! - [`NVI11REDFISH`] (S4.28 R2, operator q147 option A): the read-only BMC Redfish inventory adapter, the DTS
+//! - [`NVI11BMC`] (S4.28 R2, operator q147 option A): the read-only BMC Redfish inventory adapter, the DTS
 //!   adapter's shape on `providers/nvi-11-redfish/nvpv.sock`, with its own [`IntegrationContext`]; its reports may carry
 //!   an inventory summary. Each of the two adapters reports only its own entry ([`integration_answer`]).
 //!
@@ -207,20 +207,20 @@ pub(crate) const NVI06DTS: ProviderSpec = ProviderSpec {
 /// release follows the same rule: `installations/nvi-11-redfish/active -> ../../releases/<d>`, with
 /// `bin/nv-stx-nvi-11-redfish` in it. The agent never talks to the BMC: only the adapter dials it, under its E-16 grant.
 // SEAM-26 INV-NVP-40: an optional adapter; supervised only from its installation record, never by installation alone
-pub(crate) const NVI11REDFISH: ProviderSpec = ProviderSpec {
-    instance: "nvi-11-redfish",
-    account: "nvstx-nvi11redfish",
+pub(crate) const NVI11BMC: ProviderSpec = ProviderSpec {
+    instance: nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS[5].0,
+    account: nv_stx_config::bootstrap::INTERIM_NVI11_ACCOUNT,
     family: TELEMETRY_FAMILY,
     release: nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS[5],
-    socket: "providers/nvi-11-redfish/nvpv.sock",
-    unit_socket: "providers/nvi-11-redfish/nvpv.sock",
+    socket: nv_stx_config::bootstrap::INTERIM_NVI11_SOCKET,
+    unit_socket: nv_stx_config::bootstrap::INTERIM_NVI11_SOCKET,
     exclusive: true,
     thread: "nvstx-nvi11-supervisor",
 };
 
 /// The NVIDIA integration adapters whose sessions carry the host method `integration_status` (S4.28): each reports
 /// only its own entry ([`integration_answer`]).
-pub(crate) const INTEGRATION_ADAPTERS: [&ProviderSpec; 2] = [&NVI06DTS, &NVI11REDFISH];
+pub(crate) const INTEGRATION_ADAPTERS: [&ProviderSpec; 2] = [&NVI06DTS, &NVI11BMC];
 
 /// Whether `spec` is one of the [`INTEGRATION_ADAPTERS`].
 pub(crate) fn is_integration_adapter(spec: &ProviderSpec) -> bool {
@@ -233,7 +233,7 @@ pub(crate) const HOSTED_N: usize = 6;
 /// Every instance the agent supervises, in `[providers]`'s closed-list order (SEAM-19 `HOSTABLE_PROVIDERS`, which
 /// also names [`AUTHN_REF`], dialled by the login broker instead).
 pub(crate) const HOSTED: [&ProviderSpec; HOSTED_N] =
-    [&CP023, &CP020, &CP006, &CP005, &NVI06DTS, &NVI11REDFISH];
+    [&CP023, &CP020, &CP006, &CP005, &NVI06DTS, &NVI11BMC];
 
 /// CP-023's family (the slice 1 name, kept for its tests).
 #[cfg(test)]
@@ -2379,8 +2379,7 @@ pub(crate) fn integration_answer(
         _ => "ERR_MALFORMED_MESSAGE",
     })?;
     // each adapter reports only its own entry, and only the inventory adapter an inventory
-    if report.integration != spec.instance || (report.inventory.is_some() && *spec != NVI11REDFISH)
-    {
+    if report.integration != spec.instance || (report.inventory.is_some() && *spec != NVI11BMC) {
         return Err("ERR_MALFORMED_MESSAGE");
     }
     ctx.keep(report);

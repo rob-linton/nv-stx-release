@@ -732,7 +732,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             std::sync::Arc::clone(&nvi11_ctx),
         );
         Box::new(move |spec: &'static mgmt::providers::ProviderSpec| {
-            let ctx = if *spec == mgmt::providers::NVI11REDFISH {
+            let ctx = if *spec == mgmt::providers::NVI11BMC {
                 &nvi11_ctx
             } else {
                 &nvi06_ctx

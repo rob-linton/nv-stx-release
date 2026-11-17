@@ -2939,9 +2939,9 @@ fn the_node_capabilities_show_the_installed_dts_integration() {
 /// MAC. DENY: the next report, a poll stopped by a 401, shows `unhealthy` with the status code only (never a body),
 /// and the last complete inventory stays.
 #[test]
-fn the_node_capabilities_show_the_installed_redfish_integration_and_its_inventory() {
+fn the_node_capabilities_show_the_installed_bmc_integration_and_its_inventory() {
     use super::super::providers::{
-        IntegrationContext, NVI11REDFISH, ProviderState, ProviderStatus, integration_answer,
+        IntegrationContext, NVI11BMC, ProviderState, ProviderStatus, integration_answer,
     };
     use nv_stx_config::installation_record::{
         self as irec, DesiredState, InstallationRecord, InstallationState, Instance,
@@ -2998,7 +2998,7 @@ fn the_node_capabilities_show_the_installed_redfish_integration_and_its_inventor
         0,
     );
     assert_eq!(
-        integration_answer(&NVI11REDFISH, &ctx, &first.encode().unwrap()),
+        integration_answer(&NVI11BMC, &ctx, &first.encode().unwrap()),
         Ok(Vec::new())
     );
     // DENY: not installed is no entry, whatever report is kept
@@ -3102,7 +3102,7 @@ fn the_node_capabilities_show_the_installed_redfish_integration_and_its_inventor
         1,
     );
     assert_eq!(
-        integration_answer(&NVI11REDFISH, &ctx, &stopped.encode().unwrap()),
+        integration_answer(&NVI11BMC, &ctx, &stopped.encode().unwrap()),
         Ok(Vec::new())
     );
     let body = get();

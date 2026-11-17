@@ -1080,8 +1080,8 @@ fn the_cp006_entry_is_agent_hosted_on_its_nvpv_socket() {
     assert_eq!(HOSTED[4], &NVI06DTS);
     assert_eq!(NVI06DTS, NVI06DTS_SHAPE);
     // S4.28 R2: the Redfish adapter, the DTS adapter's shape on its own socket and account
-    assert_eq!(HOSTED[5], &NVI11REDFISH);
-    assert_eq!(NVI11REDFISH, NVI11REDFISH_SHAPE);
+    assert_eq!(HOSTED[5], &NVI11BMC);
+    assert_eq!(NVI11BMC, NVI11BMC_SHAPE);
     assert_eq!(
         HOSTED.map(|s| s.instance),
         [
@@ -1102,7 +1102,7 @@ fn the_cp006_entry_is_agent_hosted_on_its_nvpv_socket() {
 
 /// S4.28 R2: the Redfish adapter's entry, spelled out independently of the table (the account by SEAM-19 §3.2's rule:
 /// `nvstx-` and the instance without its dashes).
-const NVI11REDFISH_SHAPE: ProviderSpec = ProviderSpec {
+const NVI11BMC_SHAPE: ProviderSpec = ProviderSpec {
     instance: "nvi-11-redfish",
     account: "nvstx-nvi11redfish",
     family: ("nv-stx.telemetry.v1", 1),
@@ -1147,8 +1147,8 @@ fn the_integration_status_handler_keeps_each_adapters_own_report_only() {
         }],
         manager_firmware: Vec::new(),
     };
-    let redfish = mk("nvi-11-redfish", Some(summary.clone()));
-    let body = redfish.encode().unwrap();
+    let bmc = mk("nvi-11-redfish", Some(summary.clone()));
+    let body = bmc.encode().unwrap();
     let ctx = IntegrationContext::default();
     for other in [&CP023, &CP020, &CP006, &CP005, &AUTHN_REF] {
         assert_eq!(
@@ -1171,24 +1171,21 @@ fn the_integration_status_handler_keeps_each_adapters_own_report_only() {
     // the Redfish adapter's session cannot feed the DTS entry
     let dts = mk("nvi-06-dts", None).encode().unwrap();
     assert_eq!(
-        integration_answer(&NVI11REDFISH, &ctx, &dts),
+        integration_answer(&NVI11BMC, &ctx, &dts),
         Err("ERR_MALFORMED_MESSAGE")
     );
     // a MAC-shaped text in the inventory (built past the encoder) refuses the whole report
     let mut v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     v["inventory"]["system_model"] = serde_json::json!("a0:88:c2:01:02:03");
     assert_eq!(
-        integration_answer(&NVI11REDFISH, &ctx, &serde_json::to_vec(&v).unwrap()),
+        integration_answer(&NVI11BMC, &ctx, &serde_json::to_vec(&v).unwrap()),
         Err("ERR_MALFORMED_MESSAGE")
     );
     assert!(ctx.last().is_none());
     // ALLOW
-    assert_eq!(
-        integration_answer(&NVI11REDFISH, &ctx, &body),
-        Ok(Vec::new())
-    );
-    assert_eq!(ctx.last().map(|r| r.report), Some(redfish));
-    let cfg = SupervisorConfig::production(Path::new("/run/nv-stx"), &NVI11REDFISH)
+    assert_eq!(integration_answer(&NVI11BMC, &ctx, &body), Ok(Vec::new()));
+    assert_eq!(ctx.last().map(|r| r.report), Some(bmc));
+    let cfg = SupervisorConfig::production(Path::new("/run/nv-stx"), &NVI11BMC)
         .with_integration(Some(Arc::new(IntegrationContext::default())));
     assert!(cfg.integration.is_some());
     assert_eq!(

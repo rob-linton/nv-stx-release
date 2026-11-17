@@ -1460,7 +1460,7 @@ fn node_capabilities(
         .into_iter()
         .filter_map(|(spec, record)| {
             // each adapter's own supervisor state and report context; never another's
-            let (state, ctx) = if *spec == super::providers::NVI11REDFISH {
+            let (state, ctx) = if *spec == super::providers::NVI11BMC {
                 (host.nvi11.get(), &host.nvi11_ctx)
             } else {
                 (host.nvi06.get(), &host.nvi06_ctx)
