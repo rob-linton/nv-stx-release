@@ -483,7 +483,7 @@ async fn cover<T: GuardedTxn>(
             .and_then(|v| v.record.first_accepted_seq)
             .unwrap_or(seq);
         // SEAM-03 INV-MD-02: a ticket scope writes a 0xB0 row only by compare-and-set at the revision this transaction
-        // read, or insert-if-absent; never a plain put (the scope gate refuses one, s43 concurrent-accept)
+        // read, or insert-if-absent; never a plain put (the scope gate refuses one, s48 concurrent-accept)
         return txn.put_if_revision(
             &ck,
             &BackupCoverage {

@@ -1012,9 +1012,10 @@ mod tests {
             // S42 (S6.23 J1) needs both the bed source and the test-doubles door
             if cfg!(feature = "bed-config-source") {
                 want.push("s42_listing_vs_delete_bucket");
+                want.push("s43_listing_after_delete_bucket_lock");
             }
-            // S43 (S4.18 T2-1b) needs the GC test timings (test-doubles)
-            want.push("s43_backup_ticket");
+            // S48 (S4.18 T2-1b) needs the GC test timings (test-doubles)
+            want.push("s48_backup_ticket");
             assert_eq!(nb, want.as_slice());
         }
         assert_eq!(head["not_built"], serde_json::json!(nb));

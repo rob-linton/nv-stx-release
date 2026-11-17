@@ -108,12 +108,27 @@ mod node_window_tests;
 // q90 Q4: the read cache, its lease and the writer's handshake, on two nodes over one metadata map
 #[cfg(all(test, feature = "bed-config-source"))]
 mod node_window_q4_tests;
-// S6.23 C1: the writer lease (MemberLease 0x21), checked at a one-sync admission and immediately before its ack; a
-// bed's only, as the window (CP-019's `bed_*_member_lease` calls)
-#[cfg(feature = "bed-config-source")]
+// S6.23 M9-1: the writer lease's clock (and the window lease length it is bounded by), shared with the bed's window
+#[cfg(feature = "data-path")]
+pub(crate) mod member_clock;
+// S6.23 C1: the writer lease (MemberLease 0x21), checked at a one-sync admission and immediately before its ack; M9-1:
+// in a product build too, run only when the ClusterMembership record names this node
+#[cfg(feature = "data-path")]
 pub(crate) mod writer_lease;
 #[cfg(all(test, feature = "bed-config-source"))]
 mod writer_lease_tests;
+// S6.23 M2: this process's own ClusterMembership 0x22 entry, Joining before its first one-sync ack; M9-1: in a product
+// build too, where a node joins only an entry the record already holds (no record created)
+#[cfg(feature = "data-path")]
+pub(crate) mod membership;
+#[cfg(all(test, feature = "bed-config-source"))]
+mod membership_tests;
+// S6.23 M9-1: the product join, the declared node's lease thread and the hosted start's product arms
+#[cfg(all(test, feature = "data-path"))]
+mod membership_product_tests;
+// S6.23 P1: a deterministic simulation driving the window, the writer lease and the join, checked from its own log
+#[cfg(all(test, feature = "bed-config-source"))]
+mod membership_sim;
 // WP-D1-07 task 5 slice 2: the object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "data-path")]
 pub(crate) mod committed_feed;

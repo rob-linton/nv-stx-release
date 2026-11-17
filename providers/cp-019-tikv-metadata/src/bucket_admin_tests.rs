@@ -250,7 +250,7 @@ impl MemTxn<'_> {
         }
         let key = k.encode(&self.scope)?;
         // TikvTxn's rule for a ticket scope (S4.18 T2-1b): every put passes the real ScopeGate, which admits a `0xB0`
-        // row only by insert-if-absent or compare-and-set (s43 concurrent-accept: a plain put of 0x0C was refused there)
+        // row only by insert-if-absent or compare-and-set (s48 concurrent-accept: a plain put of 0x0C was refused there)
         if self.scope.purpose() == ScopePurpose::BackupTicket
             && let Some(v) = v
         {
