@@ -148,15 +148,24 @@ async fn owner_check<T: GuardedTxn + Send>(
     scope: &MetadataScope,
     idem: &InstallationIdempotency,
 ) -> Result<(), MdError> {
-    owner_check_as(txn, scope, idem.actor, idem.principal_state_generation).await
+    owner_check_as(
+        txn,
+        scope,
+        idem.actor,
+        idem.principal_state_generation,
+        true,
+    )
+    .await
 }
 
-/// [`owner_check`] for `actor` at `principal_state_generation` (the reads have no idempotency binding).
+/// [`owner_check`] for `actor` at `principal_state_generation` (the reads have no idempotency binding). `locked`: the
+/// create's locking reads; a get or list reads plainly, in the transaction's one snapshot (nv-stx5's condition C3).
 async fn owner_check_as<T: GuardedTxn + Send>(
     txn: &mut T,
     scope: &MetadataScope,
     actor_id: PrincipalId,
     principal_state_generation: u64,
+    locked: bool,
 ) -> Result<(), MdError> {
     let tenant = scope
         .tenant_id()
@@ -169,18 +178,28 @@ async fn owner_check_as<T: GuardedTxn + Send>(
             e
         }
     };
-    // SEAM-14 INV-AUZ-62: (nv-stx7) locked reads, so a concurrent root transfer or suspension conflicts with this commit
-    let t = txn
-        .get_for_update::<TenantRecord>(&TenantRecordKey { tenant })
-        .await
-        .map_err(fault)?;
-    let p = txn
-        .get_for_update::<PrincipalRecord>(&PrincipalKey {
-            home: Some(tenant),
-            principal: actor_id,
-        })
-        .await
-        .map_err(fault)?;
+    // SEAM-14 INV-AUZ-62: (nv-stx7) a write's locked reads, so a concurrent root transfer or suspension conflicts with
+    // its commit; a read commits nothing, so it reads in its snapshot and locks nothing
+    let tk = TenantRecordKey { tenant };
+    let pk = PrincipalKey {
+        home: Some(tenant),
+        principal: actor_id,
+    };
+    let (t, p) = if locked {
+        (
+            txn.get_for_update::<TenantRecord>(&tk)
+                .await
+                .map_err(fault)?,
+            txn.get_for_update::<PrincipalRecord>(&pk)
+                .await
+                .map_err(fault)?,
+        )
+    } else {
+        (
+            txn.get::<TenantRecord>(&tk).await.map_err(fault)?,
+            txn.get::<PrincipalRecord>(&pk).await.map_err(fault)?,
+        )
+    };
     let actor = actor_id.as_bytes().as_slice();
     // SEAM-14 INV-AUZ-62: the Active tenant's root, Active at its session's generation, homed in that tenant
     let root = matches!((&t, &p), (Some(t), Some(p))
@@ -292,11 +311,14 @@ where
         scope,
         reader.actor,
         reader.principal_state_generation,
+        false,
     )
     .await;
     let got = rows_of(&mut txn, ask).await;
     // a read commits nothing
-    let _ = txn.rollback().await;
+    if let Err(e) = txn.rollback().await {
+        tracing::warn!(code = %e.code(), "tenant installation read: rollback failed");
+    }
     match owner {
         Ok(()) if holds => got,
         Ok(()) => {
