@@ -606,6 +606,7 @@ fn s37_the_failpoints_take_the_real_timeout_and_crash_paths_on_the_real_worker()
         binding: [0xB1; 16],
         generation: 1,
         digest,
+        namespace: None,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let s2 = scratch.clone();

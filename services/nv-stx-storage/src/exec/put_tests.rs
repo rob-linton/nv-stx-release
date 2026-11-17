@@ -15342,6 +15342,7 @@ mod cp007_pre_publish {
                         binding: crate::exec::put_admit::DEV_WORKER_BINDING,
                         generation: 1,
                         digest,
+                        namespace: None,
                     },
                 )),
             )

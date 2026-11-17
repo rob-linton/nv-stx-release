@@ -5385,6 +5385,7 @@ mod put_admit_gate {
                     binding: crate::exec::put_admit::DEV_WORKER_BINDING,
                     generation: 1,
                     digest,
+                    namespace: None,
                 },
             ));
             // the probe's default rule admits a PUT carrying `probe-id`
