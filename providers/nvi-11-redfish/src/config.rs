@@ -37,9 +37,10 @@ pub const INTERVAL_MAX_S: u64 = 3600;
 pub const HTTPS_PORT: u16 = 443;
 
 /// The credential file the adapter reads when [`ENV_CREDENTIAL_FILE`] is absent (S4.28 R2, operator q147 option A): the
-/// `/etc/nv-stx/providers/<instance>/` convention of the reference provider's key file, in a directory the release's
-/// `tmpfiles.d` fragment makes 0700 for `nvstx-nvi11bmc`; the lab launcher installs the file 0600 owned by that
-/// account. Read by reference; its bytes never reach a log, a report or an argument.
+/// `/etc/nv-stx/providers/<instance>/` convention of the reference provider's key file, in a directory `nv-stx-helper`
+/// creates 0700 for `nvstx-nvi11bmc` when it installs this adapter's release, right after the release's account is
+/// applied (S4.28 R2b, XO q134: no operator step makes it); the lab launcher installs the file 0600 owned by that
+/// account into it. Read by reference; its bytes never reach a log, a report or an argument.
 pub const CREDENTIAL_FILE_DEFAULT: &str = "/etc/nv-stx/providers/nvi-11-bmc/bmc-credential";
 
 /// sysexits(3) `EX_CONFIG`: every configuration refusal (SEAM-19 §3.5: 78 is never restarted).

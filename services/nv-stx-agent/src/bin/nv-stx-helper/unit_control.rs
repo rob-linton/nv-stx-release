@@ -93,8 +93,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nv_stx_config::bootstrap::{
-    INTERIM_RELEASES_DIR, InterimMgmtSocket, InterimProviderUnit, MAX_BOOTSTRAP_BYTES,
-    MGMT_DATA_HOSTS, NodeBootstrap, interim_provider_service_account, interim_provider_unit,
+    INTERIM_PROVIDER_UNITS, INTERIM_RELEASES_DIR, InterimMgmtSocket, InterimProviderUnit,
+    MAX_BOOTSTRAP_BYTES, MGMT_DATA_HOSTS, NodeBootstrap, interim_provider_service_account,
+    interim_provider_unit,
 };
 use nv_stx_config::core_layout::{AGENT_HOME, RELEASE_SYSUSERS, SYSTEMD_SYSUSERS};
 use nv_stx_config::devmode::NEVER_ENTERED;
@@ -1821,13 +1822,40 @@ fn act(
         HelperAction::InstallRelease { artifact } => {
             epoch_current(req, journal)?;
             let done = install::install_release(&h.root, &owners, artifact, ports)?;
-            if !done.sysusers {
+            let Some(instance) = done.sysusers else {
                 return Ok(done.detail);
-            }
+            };
             // §3.4: the release's own account, from its installed and checked fragment, by a fixed program and path
             let call = Call::Sysusers(*artifact);
             ran(sys.run(call), call)?;
-            Ok(format!("{}; its service account applied", done.detail))
+            // S4.28 R2b (XO q134): the instance's credential directory, owned by the account just applied (the first
+            // point it certainly exists), from the compiled row only
+            let Some(row) = INTERIM_PROVIDER_UNITS
+                .iter()
+                .find(|r| r.instance == instance && r.credential_dir.is_some())
+            else {
+                return Ok(format!("{}; its service account applied", done.detail));
+            };
+            // SEAM-19 INV-DEP-34: the account comes from the compiled table, never from the release or the request
+            let (user, group) = interim_provider_service_account(instance).ok_or_else(|| {
+                Refusal::refused(format!(
+                    "{instance} has no service account in the compiled table"
+                ))
+            })?;
+            let (passwd, groups) = account_files(&h.root, h.root_uid)?;
+            let (uid, gid) =
+                accounts::service_account(&passwd, &groups, user, group).map_err(|e| {
+                    Refusal::refused(format!(
+                        "service account {user}:{group} is not usable: {}",
+                        e.rule
+                    ))
+                })?;
+            let dir = install::credential_dir(&h.root, &owners, row, uid, gid)?;
+            Ok(format!(
+                "{}; its service account applied; {} is its account's 0700 directory",
+                done.detail,
+                dir.unwrap_or_default()
+            ))
         }
         HelperAction::ActivateGeneration {
             target: ActivationTarget::Installation(instance),

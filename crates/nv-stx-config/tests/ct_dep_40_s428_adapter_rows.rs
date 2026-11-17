@@ -72,6 +72,30 @@ fn ct_dep_40_s428_the_adapter_rows_name_their_own_unit_and_account() {
     assert_eq!(with_settings, ["nvi-11-bmc"]);
 }
 
+/// S4.28 R2b (XO q134): only the BMC adapter's row has a credential directory for the helper to create, and it is
+/// `/etc/nv-stx/providers/<instance>` written out here, the parent of the adapter's default credential reference
+/// (`/etc/nv-stx/providers/nvi-11-bmc/bmc-credential`, spelled out, not read from the adapter crate). DENY: the DTS
+/// adapter (no credential) and every other row get none.
+#[test]
+fn ct_dep_40_s428_only_the_bmc_row_names_a_credential_directory() {
+    let with_dir: Vec<(&str, &str)> = INTERIM_PROVIDER_UNITS
+        .iter()
+        .filter_map(|r| r.credential_dir.map(|d| (r.instance, d)))
+        .collect();
+    assert_eq!(
+        with_dir,
+        [("nvi-11-bmc", "/etc/nv-stx/providers/nvi-11-bmc")]
+    );
+    assert_eq!(
+        std::path::Path::new("/etc/nv-stx/providers/nvi-11-bmc/bmc-credential")
+            .parent()
+            .and_then(std::path::Path::to_str),
+        with_dir.first().map(|&(_, d)| d)
+    );
+    let dts = interim_provider_unit("nv-stx-provider@nvi-06-dts.socket").map(|r| r.credential_dir);
+    assert_eq!(dts, Some(None));
+}
+
 /// ALLOW: the BMC adapter's writer renders exactly its two lines (IPv4 and bracketed IPv6, with or without `:443` or a
 /// trailing `/`; both pin kinds), and every other row's writes nothing, whatever `[bmc]` holds.
 #[test]

@@ -81,7 +81,7 @@ fn own_uid() -> u32 {
     uid
 }
 
-/// A `sysusers.d`/`tmpfiles.d` line's fields: split on whitespace, a double-quoted field kept whole without its quotes.
+/// A `sysusers.d` line's fields: split on whitespace, a double-quoted field kept whole without its quotes.
 fn fields(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = line.trim_start();
@@ -229,11 +229,13 @@ fn the_environment_gives_the_hosted_configuration() {
     assert_eq!(refused(&p).variable, ENV_HOST_UID);
 }
 
-/// DENY (SEAM-19 §3.2/§3.9, SEAM-26 INV-NVP-34): the release's fragments give the credential's directory to the
-/// adapter's own account only. The oracle is independent of the fragments: the §3.2 account rule (`nvstx-` + the
-/// instance without its dashes) and the credential reference's parent directory.
+/// DENY (SEAM-19 §3.2/§3.4, SEAM-26 INV-NVP-34): the release brings only the adapter's own account, joining no group,
+/// and no `tmpfiles.d` fragment: no product path applies one, so the credential's directory
+/// (`/etc/nv-stx/providers/<instance>/`, the parent of the default reference) is made by `nv-stx-helper` at
+/// InstallRelease for that account (S4.28 R2b, XO q134; the helper's `ct_dep_40_s428_*credential_directory*` tests).
+/// The oracle is independent of the fragment: the §3.2 account rule (`nvstx-` + the instance without its dashes).
 #[test]
-fn deny_the_credential_directory_belongs_to_the_adapter_account_only() {
+fn deny_the_release_brings_only_the_adapter_account_and_no_tmpfiles_fragment() {
     let account = format!("nvstx-{}", INTEGRATION.replace('-', ""));
     assert_eq!(account, "nvstx-nvi11bmc");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/providers/nvi-11-bmc");
@@ -246,23 +248,14 @@ fn deny_the_credential_directory_belongs_to_the_adapter_account_only() {
             .map(fields)
             .collect()
     };
-    let tmpfiles = lines("tmpfiles.d/nv-stx-provider.conf");
-    let dir = Path::new(CREDENTIAL_FILE_DEFAULT).parent().unwrap();
-    assert_eq!(
-        tmpfiles,
-        [vec![
-            "d".to_owned(),
-            dir.to_str().unwrap().to_owned(),
-            "0700".to_owned(),
-            account.clone(),
-            account.clone(),
-            "-".to_owned(),
-        ]],
-        "exactly one line: the credential's directory, 0700, the adapter's account and group"
+    assert!(
+        !root.join("tmpfiles.d").exists(),
+        "the release ships no tmpfiles.d fragment: the helper makes the credential's directory"
     );
-    // no group or other bit, and no other owner, on that directory
-    let mode = u32::from_str_radix(&tmpfiles[0][2], 8).unwrap();
-    assert_eq!(mode & 0o077, 0);
+    assert_eq!(
+        Path::new(CREDENTIAL_FILE_DEFAULT).parent(),
+        Some(Path::new(&format!("/etc/nv-stx/providers/{INTEGRATION}")))
+    );
     let sysusers = lines("sysusers.d/nv-stx-provider.conf");
     assert_eq!(
         sysusers.len(),

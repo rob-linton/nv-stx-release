@@ -132,6 +132,15 @@ pub const INTERIM_NVI11_ACCOUNT: &str = "nvstx-nvi11bmc";
 /// That adapter's `nvpv/1` socket below `/run/nv-stx/` (SEAM-12 0x0062, SEAM-19 §3.9), which nv-stx-agent dials.
 pub const INTERIM_NVI11_SOCKET: &str = "providers/nvi-11-bmc/nvpv.sock";
 
+/// The directory of that adapter's credential file (S4.28 R2b, XO q134): `nv-stx-helper` creates it 0700, owned by
+/// [`INTERIM_NVI11_ACCOUNT`], at InstallRelease right after the release's account is applied
+/// ([`InterimProviderUnit::credential_dir`]). The file inside it is installed by the operator's credential step and
+/// never touched by the helper.
+pub const INTERIM_NVI11_CREDENTIAL_DIR: &str = "/etc/nv-stx/providers/nvi-11-bmc";
+
+/// The parent of every [`InterimProviderUnit::credential_dir`]: a row's directory is exactly this and its instance.
+pub const PROVIDER_CREDENTIAL_PARENT: &str = "/etc/nv-stx/providers";
+
 /// The SEAM-19 §3.2 account of the `nvi-06-dts` DTS adapter (S4.28 R2b), by the same rule.
 pub const INTERIM_NVI06_ACCOUNT: &str = "nvstx-nvi06dts";
 
@@ -384,6 +393,11 @@ pub struct InterimProviderUnit {
     /// q134). `None`: the account comes with the release (§3.4). Held to [`INTERIM_PROVIDER_ACCOUNT_GROUPS`] by
     /// `core_layout::parse_release_sysusers` in a test.
     pub helper_account: Option<&'static str>,
+    /// The directory the instance's credential file lives in, which `nv-stx-helper` creates (0700, owned by the
+    /// instance's §3.2 account and its group) at InstallRelease right after the release's account fragment is applied
+    /// (S4.28 R2b, XO q134: no operator step makes it). Always `PROVIDER_CREDENTIAL_PARENT/<instance>`, compiled, never
+    /// from release content; `None`: the instance reads no credential file.
+    pub credential_dir: Option<&'static str>,
 }
 
 /// CP-020's account line, which `nv-stx-helper` applies at cp-020's Start: `nvstx-cp020`, no pinned id, no home, the
@@ -450,6 +464,7 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 5] = [
         node_environment: &[],
         mgmt: None,
         helper_account: None,
+        credential_dir: None,
     },
     InterimProviderUnit {
         instance: INTERIM_AUTHN_REF_INSTANCE,
@@ -465,6 +480,7 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 5] = [
         node_environment: &[],
         mgmt: None,
         helper_account: None,
+        credential_dir: None,
     },
     // CP-020: nv-stx-lb hosts its nvpv/1 socket (group nvstx-lb, §3.9), nv-stx-agent its management socket
     InterimProviderUnit {
@@ -482,6 +498,7 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 5] = [
             data_host: "nvstx-lb",
         }),
         helper_account: Some(INTERIM_CP020_ACCOUNT_LINE),
+        credential_dir: None,
     },
     // S4.28 R2b: the read-only DTS adapter, hosted by nv-stx-agent on providers/nvi-06-dts/nvpv.sock (SEAM-26 §3.14).
     // Its account comes with its release (§3.4); its settings all default, so node.toml sets nothing for it. Started
@@ -497,6 +514,7 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 5] = [
         node_environment: &[],
         mgmt: None,
         helper_account: None,
+        credential_dir: None,
     },
     // S4.28 R2b: the read-only BMC inventory adapter, hosted the same way on providers/nvi-11-bmc/nvpv.sock. Its BMC
     // address and certificate pin come from node.toml `[bmc]`, checked before they are written; its credential is never
@@ -515,6 +533,8 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 5] = [
         ],
         mgmt: None,
         helper_account: None,
+        // its credential's directory, made by the helper after the release's account (XO q134: no operator step)
+        credential_dir: Some(INTERIM_NVI11_CREDENTIAL_DIR),
     },
 ];
 
