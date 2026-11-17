@@ -112,7 +112,8 @@ pub struct CopyIntent {
 }
 
 /// S4.4 task 5a: the most evicted intents a [`RepairQueue`] keeps for the host to take back
-/// ([`RepairQueue::take_evicted`]); one over the bound is dropped (logged), as the bound on the host's suspects.
+/// ([`RepairQueue::take_evicted`]); at the bound a full queue refuses a newcomer instead of evicting (review M2:
+/// nothing evicted is ever dropped).
 pub const REPAIR_EVICTED_CAP: usize = 64;
 
 /// S4.4 task 5a (WP-D3-04 task 5; SEAM-05 §3.26 MT1, least protected first): what [`RepairQueue::admit`] and
@@ -217,14 +218,6 @@ impl Queued {
         let Some((allocation, record)) = taken else {
             return;
         };
-        if self.evicted.len() >= REPAIR_EVICTED_CAP {
-            tracing::error!(
-                record = ?record,
-                origin = ORIGIN,
-                "io.repair: an intent evicted for a more urgent one is dropped (the evicted list is full); its next GET or a restart's scrub finds it"
-            );
-            return;
-        }
         tracing::warn!(
             record = ?record,
             origin = ORIGIN,
@@ -294,7 +287,10 @@ impl RepairQueue {
         if q.is_full() {
             let new = urgency(q.lost_members(i.stripe).saturating_add(1), i.group_width);
             match q.least_urgent(Some(i.stripe), None) {
-                Some((slot, least)) if new > least => q.evict(slot),
+                // review M2: never evict past the hand-back list's bound; the newcomer is refused instead
+                Some((slot, least)) if new > least && q.evicted.len() < REPAIR_EVICTED_CAP => {
+                    q.evict(slot);
+                }
                 _ => {
                     Queued::refused("member", i.record_id);
                     return Admit::Refused;
@@ -319,7 +315,10 @@ impl RepairQueue {
         if q.is_full() {
             let new = urgency(q.lost_copies(c.record_id).saturating_add(1), c.group_width);
             match q.least_urgent(None, Some(c.record_id)) {
-                Some((slot, least)) if new > least => q.evict(slot),
+                // review M2: never evict past the hand-back list's bound; the newcomer is refused instead
+                Some((slot, least)) if new > least && q.evicted.len() < REPAIR_EVICTED_CAP => {
+                    q.evict(slot);
+                }
                 _ => {
                     Queued::refused("copy", c.record_id);
                     return Admit::Refused;

@@ -42,8 +42,8 @@ use nv_stx_object_io::pipeline::reclaim::{
     trim_outbox,
 };
 use nv_stx_object_io::pipeline::repair::{
-    Admit, CopyIntent, Marked, RepairQueue, Repaired, Suspect, mark_under_protected, repair_copy,
-    repair_member,
+    Admit, CopyIntent, Marked, REPAIR_QUEUE_CAP, RepairQueue, Repaired, Suspect,
+    mark_under_protected, repair_copy, repair_member,
 };
 use nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth;
 use nv_stx_types::context::RequestContext;
@@ -433,6 +433,20 @@ impl Reclaimer {
         true
     }
 
+    /// S4.4 task 5a (XO condition; review M2): an intent the repair queue evicted, kept for routing whatever the
+    /// allocation's [`SUSPECTS_PER_ALLOCATION`] bound (the queue's own bound, object-io `REPAIR_EVICTED_CAP`, limits
+    /// how many come back per pass), so an evicted repair is never dropped.
+    fn suspect_evicted(&self, allocation: [u8; 16], record: RecordId) {
+        let mut s = self
+            .suspects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = s.entry(allocation).or_default();
+        if !list.contains(&record) {
+            list.push(record);
+        }
+    }
+
     /// S4.4 slice 3: takes the records waiting in `allocation` ([`Reclaimer::suspect`]).
     fn take_suspects(&self, allocation: &[u8; 16]) -> Vec<RecordId> {
         self.suspects
@@ -499,15 +513,16 @@ impl Reclaimer {
                         if first {
                             run.scrub_bad += bad.len();
                         }
-                        // routed only when every unreadable member is now queued (a full queue of more urgent intents
-                        // refuses one: retried next pass)
+                        // routed when every unreadable member is now queued; one left out while the queue is full was
+                        // refused by more urgent intents (retried next pass); one left out with room was never
+                        // offerable (a sealed member, no verified sibling: review M1), so it is not retried
                         let queued = bad.iter().all(|&m| {
                             u32::try_from(m).is_ok_and(|m| to.queue.holds_member(t.stripe, m))
                         });
                         if queued {
                             run.scrub_routed += 1;
                         }
-                        !queued
+                        !queued && to.queue.len() >= REPAIR_QUEUE_CAP
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -916,7 +931,7 @@ impl Reclaimer {
             // to the suspect map, so this pass's routing (or a later one's) queues it again; never left to a scrub that
             // skips held segments
             for (allocation, record) in queue.take_evicted() {
-                self.suspect(allocation, record);
+                self.suspect_evicted(allocation, record);
             }
             for i in queue.take_all() {
                 let allocation = i.replaces.allocation_id;
