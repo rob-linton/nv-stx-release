@@ -3854,8 +3854,9 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
     // 10: S2.2 task 5c's staged-artifact removal
     // 11: S2.2 task 5d-a's installation removal
     // 12: the revoke writer's installation revoke
-    // 13: EX-D0-04's staged-artifact inspection
-    assert_eq!(table.len(), 13);
+    // 13: the installation list
+    // 14: EX-D0-04's staged-artifact inspection
+    assert_eq!(table.len(), 14);
     for r in table {
         let (status, _, body) = ask(&h, &request(r.method.as_str(), &concrete(r.path_template)));
         assert_eq!(status, 503, "{}: {body}", r.operation.0);
