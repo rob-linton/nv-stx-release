@@ -124,7 +124,7 @@ fn ct_dep_40_s428_the_bmc_env_writer_refuses_bad_values_and_never_writes_a_crede
         "https://[2001:db8::1]443",
         "https://bmc.example",
         "https://user:pw@192.0.2.10",
-        "https://192.0.2.10/redfish/v1/",
+        "https://192.0.2.10/bmc/v1/",
         "https://192.0.2.10?x=1",
         "https://192.0.2.10\nEnvironment=LD_PRELOAD=/tmp/x",
         "https://192.0.2.10 ",
