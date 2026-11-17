@@ -2580,6 +2580,7 @@ mod s32_output_port {
             generation: [0x31; 16],
             bucket_id: bucket(),
             binding: None,
+            namespace: [0x41; 16],
             // (S4.7) no version row in the double: no invoking principal
             invoker: None,
         }
