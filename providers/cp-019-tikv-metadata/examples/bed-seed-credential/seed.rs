@@ -45,17 +45,19 @@ use nv_stx_auth::s3cred::{
 };
 use nv_stx_cp_019_tikv_metadata::bed_source::{
     BED_NAMESPACE_EPOCH, BedConfigSource, DevTrustDomain, read_key_file, read_private_file,
-    seed_credential,
+    seed_credential_with,
 };
 use nv_stx_cp_019_tikv_metadata::client::{
     MetaCaBundle, MetaLink, MetaTls, install_crypto_provider, link_config,
 };
+use nv_stx_cp_019_tikv_metadata::namespace_profile::ProtectionRequest;
 use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::generation::{CredentialGeneration, EndpointGeneration};
 use nv_stx_types::id::{
     CredentialId, EndpointId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId, TenantId,
 };
+use nv_stx_types::profile::{MetadataValueProtection, TrustClass};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use zeroize::Zeroizing;
@@ -80,13 +82,15 @@ pub(crate) const FLAGS: &[&str] = &[
     "--principal",
     "--tenant",
     "--namespace",
+    "--metadata-value",
 ];
 
 pub(crate) const USAGE: &str = "usage: bed-seed-credential --pd <host:port> --ca <pem> --cert <pem> --key <pem> \
 --endpoint-id <ep_…> --endpoint-generation <n> --lb-node <nd_…> --secret-file <0600 file> \
 --seal-key-file <0600 file> --seal-key-id <u32> --token-root-key-file <0600 file> \
 --read-audit <not-required|required> --emit-bed-source <new path> [--trust-domain <dev-…>] \
-[--meta-link mtls|loopback-plaintext] [--principal <pr_…>] [--tenant <tn_…> --namespace <ns_…>]";
+[--meta-link mtls|loopback-plaintext] [--principal <pr_…>] [--tenant <tn_…> --namespace <ns_…>] \
+[--metadata-value none|sealed]";
 
 pub(crate) const EXIT_WRITTEN: i32 = 0;
 pub(crate) const EXIT_REFUSED: i32 = 1;
@@ -125,6 +129,9 @@ pub(crate) struct Args {
     /// that pair (the generic profile's first tenant, as storage latched it and `read-latch` reads it back) instead
     /// of a freshly minted one; the tool never checks the latch itself (the launcher passes `read-latch`'s pair).
     pub(crate) scope: Option<NamespaceScope>,
+    /// S4.15 MV-c: `--metadata-value none|sealed` (`none` when absent), the new namespace's metadata-value protection
+    /// (SEAM-03 §3.22), fixed at its creation; for an existing namespace it must equal the stored one.
+    pub(crate) metadata_value: MetadataValueProtection,
 }
 
 /// Parses the command line (without the program name).
@@ -171,8 +178,14 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
         }),
         _ => return Err("--tenant and --namespace are given together or not at all".into()),
     };
+    let metadata_value = match given("--metadata-value").as_deref() {
+        None | Some("none") => MetadataValueProtection::None,
+        Some("sealed") => MetadataValueProtection::Sealed,
+        Some(_) => return Err("--metadata-value must be none or sealed".into()),
+    };
     Ok(Args {
         scope,
+        metadata_value,
         pd: get("--pd")?,
         ca: path("--ca")?,
         cert: path("--cert")?,
@@ -321,7 +334,12 @@ impl CredentialWriter for TikvWriter {
                 .map_err(|_| "the metadata store cannot be reached".to_string())?;
                 // the namespace's stripes are written (a new namespace) or kept (an existing one) in the same
                 // transaction; either way the credential is stored
-                seed_credential(&client, rec).await.map(|_| ()).map_err(|e| {
+                // S4.15 MV-c: a bed namespace is of the trusted-infrastructure class (the bed has no confidential one)
+                let protection = ProtectionRequest::Select {
+                    protection: a.metadata_value,
+                    trust_class: TrustClass::TrustedInfrastructure,
+                };
+                seed_credential_with(&client, rec, protection).await.map(|_| ()).map_err(|e| {
                     format!(
                         "the metadata store refused the record: {}",
                         e.code().name().unwrap_or("an unregistered code")

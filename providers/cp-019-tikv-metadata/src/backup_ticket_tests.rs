@@ -490,6 +490,7 @@ fn t21e2b_an_encrypted_profile_and_a_bucket_profile_row_open_and_the_ticket_reco
     let profile = |version, encryption| NamespaceSecurityProfile {
         profile_version: version,
         defaults: Some(NamespaceDefaults { encryption }),
+        metadata_value_protection: None,
     };
     for (v, enc) in [(1, None), (2, Some(selected()))] {
         let pk = NamespaceSecurityProfileKey { profile_version: v }

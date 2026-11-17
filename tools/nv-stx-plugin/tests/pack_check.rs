@@ -82,7 +82,8 @@ fn preserve_a_fresh_project_checks_and_the_extension_reads_back() {
 }
 
 /// WP-D2-01 task 2: the checked-in first-party CP-007 validator, a member of the nested `plugins/` workspace, checks
-/// with its workspace's lockfile and toolchain pin, and its extension reads back with both template hooks.
+/// with its workspace's lockfile and toolchain pin, and its extension reads back with both template hooks, the
+/// `object.pre-publish` gate WP-D2-08 slice 2 adds and the optional `deny-read` bundle's `get.admit` (slice 4).
 #[test]
 fn preserve_the_first_party_cp007_validator_checks_in_the_nested_workspace() {
     let p = Path::new(concat!(
@@ -106,7 +107,20 @@ fn preserve_the_first_party_cp007_validator_checks_in_the_nested_workspace() {
     );
     let text = v["extension"].to_string();
     assert!(
-        text.contains("\"put.admit\"") && text.contains("\"head.admit\""),
+        text.contains("\"put.admit\"")
+            && text.contains("\"head.admit\"")
+            && text.contains("\"object.pre-publish\"")
+            && text.contains("\"get.admit\""),
+        "{text}"
+    );
+    // the deny-read bundle is optional: its one hook is declared not required, so pack derives the bundle not required
+    let bundles = v["extension"]["bundles"].as_array().unwrap();
+    let deny_read: Vec<_> = bundles.iter().filter(|b| b["id"] == "deny-read").collect();
+    assert_eq!(deny_read.len(), 1, "{text}");
+    assert_eq!(deny_read[0]["required"], false, "{text}");
+    assert_eq!(
+        deny_read[0]["hooks"],
+        serde_json::json!(["get.admit"]),
         "{text}"
     );
     assert_eq!(

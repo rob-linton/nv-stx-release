@@ -662,7 +662,8 @@ impl GuardedTxn for MemTxn<'_> {
                 data: ev.data,
                 bytes_through: None,
             };
-            if let Err(e) = self.put(&key, &event) {
+            // insert-if-absent, as CP-019's emit_all writes each event (S4.20: the LbAdapter gate refuses a blind put)
+            if let Err(e) = self.put_if_revision(&key, &event, None) {
                 failed = Some(e);
                 break;
             }
