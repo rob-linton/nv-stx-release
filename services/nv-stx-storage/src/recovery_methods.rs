@@ -70,7 +70,7 @@ use nv_stx_backup::recovery_family::{
     READ_SNAPSHOT, SIGN_MANIFEST,
 };
 use nv_stx_backup::wire::{
-    AbandonCheckpointRequest, Acceptance, FetchRecordsAnswer, FetchRecordsRequest,
+    AbandonCheckpointRequest, Acceptance, FetchRecordsAnswer, FetchRecordsRequest, KeyDep,
     OpenCheckpointRequest, Proposal, ReadSnapshotRequest, Receipt, SignManifestRequest,
     SnapshotPage, SnapshotRecord, Ticket,
 };
@@ -595,27 +595,25 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
         let row = row
             .filter(|e| e.record_id.as_slice() == rid.as_slice())
             .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
-        // SEAM-24 INV-BAK-08: (C3, S5) planned before any byte is read
+        // SEAM-24 INV-BAK-08: (C3) planned before any byte is read
         fetch::servable(&row)?;
-        let kept = {
-            let s = b.served.lock().map_err(|_| err::ERR_INTERNAL)?;
-            s.cached(&rid).zip(s.entry(&rid))
-        };
-        // the record is read with no lock held
-        let (image, entry) = match kept {
+        let kept = b.served.lock().map_err(|_| err::ERR_INTERNAL)?.kept(&rid);
+        // the record is read with no lock held; SEAM-15 INV-KEY-01: (P4) a sealed record is copied as stored, with no
+        // key, lease, KMS or KeyProvider call: its key version and envelope come from its own header
+        let kept = match kept {
             Some(kept) => kept,
             None => {
                 let (h, payload) = self.writer.read_record(&b, &row)?;
-                let (image, entry) = fetch::image_of(&b.ticket.scope, &row, &h, &payload)?;
-                (Arc::new(image), entry)
+                let (image, entry, keyed) = fetch::image_of(&b.ticket.scope, &row, &h, &payload)?;
+                (Arc::new(image), entry, keyed)
             }
         };
-        let (bytes, image_len, digest) = b.served.lock().map_err(|_| err::ERR_INTERNAL)?.serve(
-            entry,
-            image,
-            req.offset,
-            req.max_len,
-        )?;
+        let (entry, keyed) = (kept.1, kept.2.clone());
+        let (bytes, image_len, digest) =
+            b.served
+                .lock()
+                .map_err(|_| err::ERR_INTERNAL)?
+                .serve(kept, req.offset, req.max_len)?;
         // SEAM-21 INV-ADM-12: (nv-stx's V4) the backup-class rate, paced on this session thread, outside the lock
         let pause = b.served.lock().ok().and_then(|s| s.owed_pause());
         if let Some(d) = pause {
@@ -630,6 +628,9 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             // (T2-1e-1b) the entry fields A13 holds the inventory to, from the record the kernel read
             representation: u32::from(entry.representation),
             security_domain: entry.security_domain.to_vec(),
+            // (T2-1e-2) the envelope and key version CP-005 commits to (A13), from the same header
+            envelope: keyed.as_ref().map_or_else(Vec::new, |k| k.envelope.clone()),
+            key: keyed.as_ref().map(|k| KeyDep::from(&k.key)),
         }
         .encode_to_vec())
     }
@@ -648,6 +649,13 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             KeyScope::Rec { record_id, part } => {
                 let b = held.ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
                 return self.put_rec(&b, &input, record_id, part);
+            }
+            // SEAM-24 INV-BAK-07: (T2-1e-2) an env/ part is in its attempt's prefix: another attempt's is concealed
+            KeyScope::Env { seq, checkpoint } => {
+                let b = held
+                    .filter(|b| b.seq == seq && b.checkpoint == checkpoint)
+                    .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+                return self.put_env(&b, &input);
             }
         };
         Ok(self.writer.put(&binding, &input)?.encode_to_vec())
@@ -723,6 +731,46 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
                 Err(code)
             }
         }
+    }
+
+    /// (S4.18 T2-1e-2) An `env/` part of the held attempt `b` ([`fetch`] module docs): the gate (its body exactly
+    /// envelopes served to this attempt, each in one part), then the ordinary attempt put.
+    fn put_env(&self, b: &AttemptBinding, input: &PutInput) -> Result<Vec<u8>, ErrorCode> {
+        let repository = b
+            .view
+            .as_ref()
+            .map(|v| *v.repository.as_bytes())
+            .ok_or(err::ERR_INTERNAL)?;
+        // SEAM-24 INV-BAK-10: (the owner's ruling) only the wrapped DEKs the kernel served, verbatim: never a key, a
+        // forged envelope or another attempt's
+        let gate = {
+            let served = b.served.lock().map_err(|_| err::ERR_INTERNAL)?;
+            fetch::check_env_part(
+                &served,
+                &b.ticket.scope,
+                &repository,
+                b.seq,
+                &input.key,
+                &input.bytes,
+            )
+        };
+        let ids = match gate {
+            Ok(ids) => ids,
+            Err((code, condition)) => {
+                // SEAM-15 INV-KEY-27: (P5) the condition and the key only, never an envelope byte
+                tracing::warn!(attempt = ?b.attempt, key = %input.key, condition, "recovery: an env/ part is not the served envelopes; refused");
+                return Err(code);
+            }
+        };
+        let receipt = self.writer.put(b, input)?;
+        let size = u64::try_from(input.bytes.len()).unwrap_or(u64::MAX);
+        b.served.lock().map_err(|_| err::ERR_INTERNAL)?.note_env(
+            &input.key,
+            input.sha256,
+            size,
+            ids,
+        );
+        Ok(receipt.encode_to_vec())
     }
 
     /// 0x021A (module docs; nv-stx6's SEAM-16 conditions 1-6 of 17 November 2026).
@@ -821,7 +869,7 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             _ => None,
         };
         // SEAM-24 INV-BAK-01: (T2-1e, A13) the kernel's own served set, read once for this acceptance
-        let (records, rec) = b.served.lock().map_err(|_| err::ERR_INTERNAL)?.snapshot();
+        let (records, rec, env) = b.served.lock().map_err(|_| err::ERR_INTERNAL)?.snapshot();
         let k = KernelAcceptance {
             proposal: &p,
             release: self.release,
@@ -832,6 +880,7 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             served: ServedSet {
                 records: &records,
                 rec: &rec,
+                env: &env,
             },
         };
         let (manifest_digest, accepted_commit_ts) = match self.writer.accept(&b, &p, &k)? {

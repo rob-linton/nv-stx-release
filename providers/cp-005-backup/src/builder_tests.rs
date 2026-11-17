@@ -257,6 +257,9 @@ impl RecoveryCalls for Host {
                     image_sha256: if last { digest } else { Vec::new() },
                     representation: 0x0201,
                     security_domain: vec![0x53; 16],
+                    // a plaintext record: no envelope, no key (S4.18 T2-1e-2)
+                    envelope: Vec::new(),
+                    key: None,
                 }
                 .encode_to_vec())
             }

@@ -12,7 +12,7 @@
 use nv_stx_backup::inventory::ServedSet;
 use nv_stx_backup::manifest;
 use nv_stx_backup::proposal::{
-    AcceptanceInputs, BakRefusal, CheckpointProposal, ManifestRead, MdReads, validate,
+    AcceptanceInputs, BakRefusal, CheckpointProposal, ManifestRead, MdReads, key_union, validate,
 };
 use nv_stx_backup::receipt::ReceiptMac;
 use nv_stx_types::DomainError;
@@ -72,6 +72,16 @@ pub fn accept_checkpoint(
     session: &SessionFacts<'_>,
     md: &MdReads,
 ) -> Result<[u8; 32], BakRefusal> {
+    // SEAM-24 INV-BAK-28: (S4.18 T2-1e-2) the key versions the checkpoint needs are the snapshot's and every served
+    // record's own (from its sealed header, never a KMS call); A13 holds the proposal's list to exactly these
+    let needed = key_union(
+        md.needed_keys.iter().copied().chain(
+            session
+                .served
+                .iter()
+                .flat_map(|s| s.records.iter().filter_map(|r| r.key)),
+        ),
+    );
     let i = AcceptanceInputs {
         admitted_session: session.admitted_session,
         admitted_release: session.admitted_release,
@@ -85,7 +95,7 @@ pub fn accept_checkpoint(
         protection_generation_at_barrier: None,
         manifest: session.manifest,
         recount: md.recount,
-        needed_keys: &md.needed_keys,
+        needed_keys: &needed,
         // SEAM-24 INV-BAK-01: (T2-1e) the inventory and data are the kernel's own served set, never CP-005's word
         served: session.served,
         mac: session.mac,
