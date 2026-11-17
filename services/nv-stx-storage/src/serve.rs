@@ -559,6 +559,7 @@ pub(crate) struct ProductExec {
     instance: nv_stx_types::topology::InstanceRef,
     /// (S4.18 T2-1d-3b) The one set of open attempts CP-005's session serves and `POST N/backups` records into, and the
     /// session that handler starts builds on (attached once the session starts).
+    #[cfg_attr(feature = "bed-file-identity", allow(dead_code))]
     backups: Arc<crate::recovery_host::runs::BackupRuns>,
 }
 
