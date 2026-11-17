@@ -5627,6 +5627,162 @@ async fn s412b_r1a_b_after_a_restart_a_get_only_namespace_member_is_still_repair
     reads_exact(&get, &req, &body, &bed.pools, &[0, 2]).await;
 }
 
+/// S4.5 slice 3 (XO ruling 17 November 2026: a durability fix). Pool 1 is already past high-water when the data path
+/// places its allocation (as `place_pool` does at the start), on a capacity whose used bytes are other data plus the
+/// pool root's bytes on disk. Data member 1 is corrupt; a degraded GET queues its repair. DENY: with less than one
+/// record free the repair reserve is spent: the reclaimer's scope carries no relocation ops and its pass drops the
+/// repair, nothing written. ALLOW: placed with exactly one record free (99.99 % used, inside the reserve), the PUT path
+/// is still refused with `PF_NO_CAPACITY`, yet the reclaimer's pass KEEPS the queued repair and COMPLETES it: the row
+/// names a new copy on pool 1, the object reads back exact with two other pools lost, and the pool's used bytes rise,
+/// past 80 % and never past usable. Falsifier: main's gate (never placed, so plain RECLAIM) drops the repair with "no
+/// relocation scope", as the DENY half does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s45_a_pool_past_high_water_at_start_keeps_its_queued_repair_and_completes_it_in_the_reserve()
+ {
+    use super::super::placement::tests::node;
+    use super::super::placement::{Capacity, PoolPlacement, WriteRefusal, write_allocation};
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::reclaim::REPAIR_OPS;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    /// `usable` bytes, of which `filler` (other data) and the pool root's bytes on disk are used.
+    struct Filled {
+        root: std::path::PathBuf,
+        usable: u64,
+        filler: Arc<AtomicU64>,
+    }
+    impl Capacity for Filled {
+        fn sizes(&self) -> Option<(u64, u64)> {
+            let used = self.filler.load(Ordering::SeqCst) + walk(&self.root);
+            Some((self.usable, self.usable.saturating_sub(used)))
+        }
+    }
+    let mut bed = bed("s45-reserve");
+    let body = body();
+    let (md, req) = put(&bed, b"s45-reserve", &body, true).await;
+    let member = |md: &Mem, i: u32| {
+        md.rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == i))
+            .expect("the stripe's member")
+    };
+    let copy = |md: &Mem| {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let before = member(&md, 1);
+    let old = decode_locator(&before.placements[0].locator).unwrap();
+    corrupt(&bed.roots[1]);
+    let queue = Arc::new(RepairQueue::new());
+    let get = engine(&bed, copy(&md));
+    assert!(get.set_repair_queue(Arc::clone(&queue)));
+    reads_exact(&get, &req, &body, &bed.pools, &[]).await;
+    assert_eq!(queue.len(), 1, "the degraded GET queued member 1");
+    let intent = queue.take_all().pop().unwrap();
+
+    let slot = EngineLimits::DEFAULT.record_size;
+    let root = bed.roots[1].0.clone();
+    let usable = 64 * slot;
+    let filler = Arc::new(AtomicU64::new(0));
+    bed.pools[1].placement = Some(PoolPlacement::new(
+        node(),
+        nv_stx_topology::placement::OpaquePoolRef::new(bed.pools[1].id),
+        Box::new(Filled {
+            root: root.clone(),
+            usable,
+            filler: Arc::clone(&filler),
+        }),
+    ));
+    // pool 1's allocation placed as the start places it, with `free` bytes free
+    let place_at = |bed: &mut Bed, free: u64| {
+        filler.store(usable - free - walk(&root), Ordering::SeqCst);
+        let allocations = std::mem::take(&mut bed.pools[1].allocations);
+        let p = bed.pools[1].placement.as_ref().unwrap();
+        let placed = placement::place_pool(p, allocations, std::time::Instant::now());
+        bed.pools[1].allocations = placed;
+    };
+    let c = ctx();
+    let (tenant, namespace) = (
+        *c.scope().tenant.as_bytes(),
+        *c.scope().namespace.as_bytes(),
+    );
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    let pass = |bed: &Bed| {
+        bed.pools
+            .iter()
+            .filter_map(|p| {
+                Some((
+                    super::super::store_scope(&p.allocations, &c, CAP, StoreOps::READ)?,
+                    super::super::reclaim_scope(&p.allocations, &c, CAP)?,
+                ))
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // DENY: less than one record free, the reserve is spent: the repair is dropped and nothing is written
+    place_at(&mut bed, slot - 1);
+    let rc = super::super::reclaim_scope(&bed.pools[1].allocations, &c, CAP).unwrap();
+    assert!(!rc.ops.contains(REPAIR_OPS), "DENY: {:?}", rc.ops);
+    let bytes = walk(&root);
+    assert!(queue.offer(intent.clone()));
+    let run = reclaim.run_once(&md, &*bed.set, |_, _| pass(&bed)).await;
+    assert_eq!(run.repaired_members, 0, "DENY: {run:?}");
+    assert!(queue.is_empty(), "DENY: the repair is dropped, never held");
+    assert_eq!(member(&md, 1), before, "DENY: the row is unchanged");
+    assert_eq!(walk(&root), bytes, "DENY: nothing written");
+
+    // ALLOW: exactly one record free, past high-water, inside the reserve
+    place_at(&mut bed, slot);
+    let used_before = filler.load(Ordering::SeqCst) + walk(&root);
+    assert_eq!(used_before, usable - slot, "harness: one record free");
+    assert!(
+        u128::from(used_before) * 100 > u128::from(usable) * 80,
+        "harness: past high-water"
+    );
+    let put = write_allocation(
+        &bed.pools[1].allocations,
+        bed.pools[1].placement.as_ref(),
+        tenant,
+        namespace,
+        std::time::Instant::now(),
+    )
+    .map(|_| ());
+    assert!(
+        matches!(put, Err(WriteRefusal::Refused(r)) if r.code() == nv_stx_errors::pf::PF_NO_CAPACITY),
+        "the PUT path stays refused: {put:?}"
+    );
+    let rc = super::super::reclaim_scope(&bed.pools[1].allocations, &c, CAP).unwrap();
+    assert!(rc.ops.contains(REPAIR_OPS), "{:?}", rc.ops);
+    assert_eq!(
+        rc.allocation.as_bytes(),
+        &bed.pools[1].allocations[0].id,
+        "the reserve scope is the allocation's own, on its own pool"
+    );
+    assert!(queue.offer(intent));
+    let run = reclaim.run_once(&md, &*bed.set, |_, _| pass(&bed)).await;
+    assert_eq!(run.repaired_members, 1, "{run:?}");
+    assert!(queue.is_empty());
+    let after = member(&md, 1);
+    let new = decode_locator(&after.placements[0].locator).unwrap();
+    assert_eq!(after.record_id, before.record_id, "the same record");
+    assert_eq!(new.pool_id, old.pool_id, "placed on its own pool");
+    assert_ne!(new.segment_id, old.segment_id, "in another segment");
+    let used_after = filler.load(Ordering::SeqCst) + walk(&root);
+    assert!(used_after > used_before, "{used_before} -> {used_after}");
+    assert!(
+        u128::from(used_after) * 100 > u128::from(usable) * 80,
+        "past 80 %: {used_after} of {usable}"
+    );
+    assert!(
+        used_after <= usable,
+        "never past usable: {used_after} of {usable}"
+    );
+    let get = engine(&bed, copy(&md));
+    reads_exact(&get, &req, &body, &bed.pools, &[0, 2]).await;
+}
+
 /// S4.12b R1b (plan S4.12b R1). Data member 1 and PARITY member 4 are corrupt on disk. A GET reads the object back
 /// exact: it rebuilds member 1 from members 0, 2, 3 and 5, finding parity member 4 unreadable on the way, and queues
 /// both: member 1 with its rebuilt bytes, member 4 with its parity re-encoded by the stripe's coder. Before the repair,
@@ -6064,7 +6220,7 @@ async fn s412b_r1e_b_the_scrub_of_another_namespace_reaches_no_stripe() {
 
 /// S4.12b M3 (nv-stx7's M1, M2): the kernel's own scrub context for [`ctx`]'s namespace, minted by
 /// `mint_scrub_context` from a live view of this test's storage instance (admitted now, the namespace Active).
-fn scrub_ctx() -> Arc<nv_stx_types::context::RequestContext> {
+pub(in crate::exec) fn scrub_ctx() -> Arc<nv_stx_types::context::RequestContext> {
     use nv_stx_kernel::authority::{LiveNamespace, LocalService, mint_scrub_context};
     let base = ctx();
     let local = LocalService {

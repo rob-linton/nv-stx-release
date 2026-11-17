@@ -11,12 +11,12 @@ pub mod report;
 pub mod roles;
 
 pub use placement::{
-    AllocationProposal, AllocationRequest, CheckOutcome, HaClaim, NamespaceGrantView,
-    NamespacePlacement, NodeLifecycle, NodeView, OpaqueNamespaceRef, OpaquePoolRef,
-    POOL_HIGH_WATER_PCT, PlacementError, PlacementGuard, PlacementPolicy, PlacementReject,
-    PolicyLabel, PoolCapacityView, PoolState, ProposalRationale, ProtectionPolicyId,
-    ProtectionPolicyRef, RelocationRequest, ScopedInventory, SlotTarget, TopologySnapshot,
-    ValidatedPlacement, WriteClass, ha_claim,
+    AllocationProposal, AllocationRequest, CLUSTER_REPAIR_RESERVE_PCT, CheckOutcome, HaClaim,
+    NamespaceGrantView, NamespacePlacement, NodeLifecycle, NodeView, OpaqueNamespaceRef,
+    OpaquePoolRef, POOL_HIGH_WATER_PCT, PlacementError, PlacementGuard, PlacementPolicy,
+    PlacementReject, PolicyLabel, PoolCapacityView, PoolState, ProposalRationale,
+    ProtectionPolicyId, ProtectionPolicyRef, RelocationRequest, ScopedInventory, SlotTarget,
+    TopologySnapshot, ValidatedPlacement, WriteClass, ha_claim,
 };
 pub use roles::DeploymentRole;
 

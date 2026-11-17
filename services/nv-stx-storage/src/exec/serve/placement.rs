@@ -24,6 +24,13 @@
 //! high-water, the next write, at most once per [`RECHECK_INTERVAL`] per allocation, runs the same capacity read,
 //! proposal and validation, and a refusal it gives is then the capacity refusal above. A stale or missing reading
 //! keeps the placement. Full per-write placement is owed with the TOP records.
+//!
+//! S4.5 slice 3 (repair reserve, SEAM-11 §3.20 check 5): the room above high-water is the cluster repair reserve. A
+//! write (`Segment`) stops at high-water as before, but when it is refused for high-water the same placement is also
+//! made for `Migration`, which may fill the reserve up to the pool's usable bytes, and its validation is kept on the
+//! allocation ([`WriteGate::compacts`]). So an allocation already past high-water at its first placement still takes
+//! the reclaimer's compaction and repair writes, and loses them only once not even one record fits in usable. A PUT
+//! never sees the reserve: its WRITE scope still follows the `Segment` verdict.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -129,12 +136,23 @@ pub(crate) struct Refused {
 }
 
 impl Refused {
+    /// Whether it is the high-water refusal of a write (by CP-013 or the kernel).
+    fn is_over_high_water(&self) -> bool {
+        matches!(
+            self.by,
+            Refuser::Cp013(PlacementError::OverHighWater)
+                | Refuser::Kernel(PlacementReject::OverHighWater)
+        )
+    }
+
     /// Whether freeing space can clear it.
     pub(super) fn is_capacity(&self) -> bool {
         matches!(
             self.by,
             Refuser::Cp013(PlacementError::OverHighWater)
-                | Refuser::Kernel(PlacementReject::OverHighWater)
+                | Refuser::Kernel(
+                    PlacementReject::OverHighWater | PlacementReject::ReserveExhausted
+                )
                 | Refuser::CapacityUnreadable
         )
     }
@@ -278,33 +296,53 @@ impl PoolPlacement {
     }
 
     /// A fresh placement of one slot for `namespace`: the capacity read now, CP-013's proposal and the kernel's
-    /// verdict.
-    fn place(&self, namespace: [u8; 16]) -> Result<(), Refused> {
+    /// verdict for a write (`Segment`), and, when that is refused for high-water, for a relocation (`Migration`) into
+    /// the repair reserve.
+    fn place(&self, namespace: [u8; 16]) -> Placed {
         let Some((usable, free)) = self.read() else {
-            return Err(Refused {
-                by: Refuser::CapacityUnreadable,
-                usable_bytes: 0,
-                free_bytes: 0,
-                needed_bytes: SLOT_BYTES,
-            });
+            return Placed {
+                verdict: Err(Refused {
+                    by: Refuser::CapacityUnreadable,
+                    usable_bytes: 0,
+                    free_bytes: 0,
+                    needed_bytes: SLOT_BYTES,
+                }),
+                reserve: false,
+            };
         };
         let s = local_snapshot(self.node, self.pool, usable, free);
-        place_one(&s, &s, self.pool, namespace).map_err(|by| Refused {
-            by,
-            usable_bytes: usable,
-            free_bytes: free,
-            needed_bytes: SLOT_BYTES,
-        })
+        let verdict =
+            place_one(&s, &s, self.pool, namespace, WriteClass::Segment).map_err(|by| Refused {
+                by,
+                usable_bytes: usable,
+                free_bytes: free,
+                needed_bytes: SLOT_BYTES,
+            });
+        // SEAM-11 INV-TOP-12: the reserve is used only through a placement the kernel validated for a reserve class
+        let reserve = verdict.is_err_and(|r| r.is_over_high_water())
+            && place_one(&s, &s, self.pool, namespace, WriteClass::Migration).is_ok();
+        Placed { verdict, reserve }
     }
 }
 
-/// CP-013's proposal for one slot of `namespace` on `pool`, made from `seen`, and the kernel's verdict on it against
-/// `now`. The namespace's one grant is the pool its allocation lies on.
+/// A fresh placement's outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Placed {
+    /// The verdict for a write (`Segment`): what a PUT's WRITE scope follows.
+    pub(super) verdict: Result<(), Refused>,
+    /// Whether the write was refused for high-water and the kernel validated a `Migration` placement in the repair
+    /// reserve instead: the reclaimer may still compact and repair into the allocation.
+    pub(super) reserve: bool,
+}
+
+/// CP-013's proposal for one slot of `class` for `namespace` on `pool`, made from `seen`, and the kernel's verdict on it
+/// against `now`. The namespace's one grant is the pool its allocation lies on.
 fn place_one(
     seen: &TopologySnapshot,
     now: &TopologySnapshot,
     pool: OpaquePoolRef,
     namespace: [u8; 16],
+    class: WriteClass,
 ) -> Result<(), Refuser> {
     let namespace = OpaqueNamespaceRef::new(namespace);
     let grants = NamespaceGrantView {
@@ -317,7 +355,7 @@ fn place_one(
         policy: LOCAL_DEV,
         slot_bytes: SLOT_BYTES,
         slots: 1,
-        class: WriteClass::Segment,
+        class,
     };
     let inv = ScopedInventory {
         snapshot: seen,
@@ -345,8 +383,9 @@ fn place_one(
 struct GateState {
     verdict: Result<(), Refused>,
     checked_at: Instant,
-    /// Whether the kernel has validated a placement of this allocation (its verdict was `Ok` once).
-    placed: bool,
+    /// S4.5 slice 3: whether the last placement refused the write for high-water and the kernel validated a placement
+    /// of this allocation in the repair reserve ([`Placed::reserve`]).
+    reserve: bool,
 }
 
 /// One allocation's write verdict. A capacity refusal, and a placement whose pool's fresh reading is past high-water,
@@ -359,11 +398,22 @@ pub(super) struct WriteGate {
 
 impl WriteGate {
     pub(super) fn new(verdict: Result<(), Refused>, at: Instant) -> Self {
+        Self::placed(
+            Placed {
+                verdict,
+                reserve: false,
+            },
+            at,
+        )
+    }
+
+    /// The gate of a placement made at `at`.
+    pub(super) fn placed(p: Placed, at: Instant) -> Self {
         Self {
             state: Mutex::new(GateState {
-                verdict,
+                verdict: p.verdict,
                 checked_at: at,
-                placed: verdict.is_ok(),
+                reserve: p.reserve,
             }),
         }
     }
@@ -390,24 +440,17 @@ impl WriteGate {
         self.lock().verdict
     }
 
-    /// Whether the reclaimer may compact into the allocation (copy its live records into the same allocation): while
-    /// it takes writes, and while a placement the kernel validated is refused only for being past high-water. Compaction
-    /// nets space, and the high-water mark leaves it headroom, so a pool kept past the mark by partly-live segments
-    /// after deletes can still drop below it and clear the capacity 503 without an operator. Any other refusal, an
-    /// unreadable capacity or an allocation never placed takes no compaction write.
+    /// Whether the reclaimer may compact and repair into the allocation (copy its live records, or rebuild a lost one,
+    /// into the same allocation): while it takes writes, and while a write is refused for high-water but the kernel
+    /// validated a placement in the repair reserve (S4.5 slice 3). Compaction nets space, and the reserve above the
+    /// mark leaves it and repair room, so a pool kept past the mark by partly-live segments after deletes can still
+    /// drop below it and clear the capacity 503 without an operator, and a lost member is rebuilt, also for an
+    /// allocation already past the mark at its first placement. Any other refusal, an unreadable capacity, a pool
+    /// without room for one more record in usable or an allocation never placed takes no compaction or repair write.
     pub(super) fn compacts(&self) -> bool {
         let s = self.lock();
-        match s.verdict {
-            Ok(()) => true,
-            Err(r) => {
-                s.placed
-                    && matches!(
-                        r.by,
-                        Refuser::Cp013(PlacementError::OverHighWater)
-                            | Refuser::Kernel(PlacementReject::OverHighWater)
-                    )
-            }
-        }
+        // SEAM-11 INV-TOP-12: only a placement the kernel validated, for a write or in the reserve
+        s.verdict.is_ok() || s.reserve
     }
 
     /// The verdict a write for `namespace` sees at `now`, re-evaluating a capacity refusal once it is
@@ -439,7 +482,10 @@ impl WriteGate {
                 Err(_) => s.checked_at = now,
             }
         }
-        let fresh = placement.place(namespace);
+        let Placed {
+            verdict: fresh,
+            reserve,
+        } = placement.place(namespace);
         let mut s = self.lock();
         match (s.verdict, fresh) {
             (Err(_), Ok(())) => tracing::info!(
@@ -456,6 +502,7 @@ impl WriteGate {
                     reject,
                     check = ?check,
                     capacity = r.is_capacity(),
+                    reserve,
                     usable_bytes = r.usable_bytes,
                     free_bytes = r.free_bytes,
                     needed_bytes = r.needed_bytes,
@@ -466,7 +513,7 @@ impl WriteGate {
             _ => {}
         }
         s.verdict = fresh;
-        s.placed |= fresh.is_ok();
+        s.reserve = reserve;
         fresh
     }
 }
@@ -541,8 +588,8 @@ pub(super) fn place_pool(
 ) -> Vec<Allocation> {
     let mut refused = 0usize;
     for a in &mut allocations {
-        let verdict = placement.place(a.namespace);
-        if let Err(r) = verdict {
+        let placed = placement.place(a.namespace);
+        if let Err(r) = placed.verdict {
             refused = refused.saturating_add(1);
             let (by, reject, check) = r.fields();
             tracing::warn!(
@@ -550,13 +597,15 @@ pub(super) fn place_pool(
                 by,
                 reject,
                 check = ?check,
+                reserve = placed.reserve,
                 usable_bytes = r.usable_bytes,
                 free_bytes = r.free_bytes,
                 needed_bytes = r.needed_bytes,
-                "exec: an allocation's placement is refused (SEAM-11 §3.20); it takes no write, its data stays readable"
+                "exec: an allocation's placement is refused (SEAM-11 §3.20); it takes no write, its data stays readable \
+                 (reserve=true: compaction and repair still write into the repair reserve)"
             );
         }
-        a.gate = std::sync::Arc::new(WriteGate::new(verdict, now));
+        a.gate = std::sync::Arc::new(WriteGate::placed(placed, now));
     }
     // SEAM-11 INV-TOP-33: the one-node development profile reports no HA
     tracing::info!(
