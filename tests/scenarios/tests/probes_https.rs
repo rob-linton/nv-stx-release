@@ -217,6 +217,27 @@ fn cli_config(dir: &Path, port: u16, ca: &CertificateDer<'static>, mode: u32) ->
     cfg
 }
 
+/// A multi-node `probes run` config (WP-D4-02 task 2) whose one `[[member]]` names the loopback agent through its own
+/// `[member.mgmt]`, with the token file at `mode`. Nothing else is configured.
+fn member_cli_config(dir: &Path, port: u16, ca: &CertificateDer<'static>, mode: u32) -> PathBuf {
+    let ca_path = dir.join("ca.pem");
+    std::fs::write(&ca_path, pem("CERTIFICATE", ca.as_ref())).unwrap();
+    let tok = dir.join("member-token");
+    write_mode(&tok, format!("{TOKEN}\n").as_bytes(), mode);
+    let cfg = dir.join("probes.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[[member]]\nname = \"card-a\"\ntimeout_ms = 10000\n[member.mgmt]\nurl = \"https://127.0.0.1:{port}\"\n\
+             ca = {:?}\ntoken_file = {:?}\n",
+            ca_path.to_str().unwrap(),
+            tok.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    cfg
+}
+
 fn run_cli(cfg: &Path) -> (u8, String, String) {
     let args: Vec<String> = ["run", "--config", cfg.to_str().unwrap()]
         .iter()
@@ -325,4 +346,73 @@ fn the_probes_cli_reads_a_0600_token_and_never_shows_it() {
         seen[0].authorization.as_deref(),
         Some(format!("Bearer {TOKEN}").as_str())
     );
+}
+
+// Deny (WP-D4-02 task 2): a member's token file with group or other access is refused before any connection, by the
+// CLI and by the `scenario run --probes` hook, and the refusal shows no token.
+#[test]
+fn a_members_0644_token_file_is_refused_before_connecting() {
+    let srv = server_rt();
+    let (port, ca, log) = srv.block_on(serve(agent));
+    let dir = scratch("m644");
+    let cfg = member_cli_config(&dir, port, &ca, 0o644);
+    let (code, out, err) = run_cli(&cfg);
+    assert_eq!(code, 2, "stdout {out:?} stderr {err:?}");
+    assert!(err.contains("card-a") && err.contains("0600"), "{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(!out.contains(TOKEN) && !err.contains(TOKEN));
+    let hook = nv_stx_scenarios::probes::host_probes(std::fs::read_to_string(&cfg).unwrap());
+    let Err(e) = hook else {
+        panic!("the hook accepted a 0644 member token");
+    };
+    assert!(e.contains("0600") && !e.contains(TOKEN), "{e}");
+    assert_eq!(log.accepted.load(Ordering::SeqCst), 0, "it connected");
+}
+
+// Allow: the member's token at 0600 is sent as the bearer on its readiness route, the record is
+// `agent-readiness@card-a`, the hook records it too, and the token is in no output.
+#[test]
+fn a_members_0600_token_reaches_its_agent_and_is_never_shown() {
+    let srv = server_rt();
+    let (port, ca, log) = srv.block_on(serve(agent));
+    let dir = scratch("m600");
+    let cfg = member_cli_config(&dir, port, &ca, 0o600);
+    let (code, out, err) = run_cli(&cfg);
+    // the member's thermal and clock probes and every cluster probe are not configured: NoData (exit 1), never a pass
+    assert_eq!(code, 1, "stdout {out:?} stderr {err:?}");
+    assert!(out.contains("agent-readiness@card-a healthy"), "{out}");
+    assert!(
+        out.contains("thermal-guard@card-a unreachable: not configured"),
+        "{out}"
+    );
+    assert!(
+        out.contains("probes: 11 not healthy; the run would be NoData"),
+        "{out}"
+    );
+    assert!(
+        out.contains("topology: single member (card-a): development only"),
+        "{out}"
+    );
+    assert!(!out.contains(TOKEN) && !err.contains(TOKEN), "{out}{err}");
+    let seen = log.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(
+        (seen[0].method.as_str(), seen[0].target.as_str()),
+        ("GET", "/v1/readiness")
+    );
+    assert_eq!(
+        seen[0].authorization.as_deref(),
+        Some(format!("Bearer {TOKEN}").as_str())
+    );
+    // `scenario run --probes`: the member's records join the run's
+    let hook = nv_stx_scenarios::probes::host_probes(std::fs::read_to_string(&cfg).unwrap())
+        .expect("a 0600 member token");
+    let recs = rt().block_on((hook.0)());
+    let ready = recs
+        .iter()
+        .find(|r| r.name == "agent-readiness@card-a")
+        .expect("the member's readiness record");
+    assert_eq!(ready.result, ProbeResult::Healthy {});
+    assert_eq!(gate(&recs), Some(Outcome::NoData));
+    assert_eq!(log.seen.lock().unwrap().len(), 2);
 }
