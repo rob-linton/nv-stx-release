@@ -140,9 +140,15 @@ pub(crate) fn policy_read_open(role: ProviderRole, operation: &str) -> bool {
 /// (`dispatch::BOUND_INNER_OPERATIONS`): nv-stx's CP-005 verify-ids ruling, condition 3 (inside an open verify or, S4.18
 /// B5, a policy get only `metadata.backup_policy.get`, and that operation nowhere else), and the same binding for S4.18
 /// T2-1d-3b's `metadata.backup.open` (only inside `namespaces.backups.create`) and `metadata.backup.get` (only inside
-/// `namespaces.backups.get`); every other operation is the allowlists' to judge, as before.
-pub(crate) fn nested_metadata_op_ok(outer: &str, operation: &str) -> bool {
+/// `namespaces.backups.get`); every other operation is the allowlists' to judge, as before. A bound inner operation is
+/// relayed only on CP-005's session (role `backup`), whatever the outer row says (the policy-read scope's role check,
+/// kept explicit rather than implied by the registry).
+pub(crate) fn nested_metadata_op_ok(role: ProviderRole, outer: &str, operation: &str) -> bool {
+    let bound_inner = dispatch::BOUND_INNER_OPERATIONS
+        .iter()
+        .any(|(_, inner)| *inner == operation);
     dispatch::inner_operation_allowed(outer, operation)
+        && (!bound_inner || role == ProviderRole::Backup)
 }
 
 /// Whether `key` has the shape of a SEAM-24 §3.10.1 repository-relative key, checked before anything is sent: 1 to
@@ -462,7 +468,7 @@ impl ClusterDispatch {
             // operation the same way. Anything else broke the method's contract: nothing is relayed
             if !repository_get {
                 let op_ok = dispatch::decode_request(n.body)
-                    .is_ok_and(|r| nested_metadata_op_ok(&outer_operation, &r.operation));
+                    .is_ok_and(|r| nested_metadata_op_ok(role, &outer_operation, &r.operation));
                 if !op_ok {
                     tracing::warn!(
                         policy_scope,

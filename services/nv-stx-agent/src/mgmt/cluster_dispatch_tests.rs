@@ -1256,6 +1256,76 @@ fn s418_b5_the_policy_get_is_relayed_inside_verify_or_get_only() {
     }
 }
 
+/// XO MAJOR on #2803's merge (17 November 2026): the relay's role check for a bound inner operation is explicit, not
+/// implied by the registry. REGISTRY: every row of a bound outer operation dispatches to CP-005 (role `backup`). DENY:
+/// each bound pair on every other role is refused, and the B5 policy get row served on `product_admin` relays no
+/// nested `metadata.backup_policy.get` (violation, nothing forwarded). ALLOW: each bound pair on `backup`, and the real
+/// policy get row relays it.
+#[test]
+fn s418_t21d_a_bound_inner_operation_is_relayed_only_on_the_backup_role() {
+    use nv_stx_mgmt_api::dispatch::METHOD_METADATA_DISPATCH;
+    for (outer, inner) in dispatch::BOUND_INNER_OPERATIONS {
+        let rows: Vec<&RouteSpec> = nv_stx_mgmt_api::ROUTES
+            .iter()
+            .filter(|r| r.operation.0 == *outer)
+            .collect();
+        assert!(!rows.is_empty(), "{outer}: no registry row");
+        for r in rows {
+            assert!(
+                matches!(
+                    r.class,
+                    RouteClass::ProductDispatch {
+                        role: ProviderRole::Backup
+                    }
+                ),
+                "{outer}: {:?}",
+                r.class
+            );
+        }
+        for role in ProviderRole::ALL {
+            assert_eq!(
+                nested_metadata_op_ok(role, outer, inner),
+                role == ProviderRole::Backup,
+                "{role:?} {outer} {inner}"
+            );
+        }
+    }
+    let get = get_row();
+    // DENY: the policy get row, unchanged but for its role
+    let other: &'static RouteSpec = Box::leak(Box::new(RouteSpec {
+        class: RouteClass::ProductDispatch {
+            role: ProviderRole::ProductAdmin,
+        },
+        ..*get
+    }));
+    let read = metadata_of(&outer_for(other), dispatch::OPERATION_BACKUP_POLICY_GET);
+    let (_, h, s) = run_nested(
+        other,
+        METHOD_METADATA_DISPATCH,
+        read.encode_to_vec(),
+        stored(),
+    );
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Violation(_)]
+    ));
+    assert!(s.forwards.lock().unwrap().is_empty());
+    // ALLOW: the real row, CP-005's
+    let read = metadata_of(&outer_for(get), dispatch::OPERATION_BACKUP_POLICY_GET);
+    let (r, h, s) = run_nested(
+        get,
+        METHOD_METADATA_DISPATCH,
+        read.encode_to_vec(),
+        stored(),
+    );
+    assert!(r.is_ok(), "{r:?}");
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Respond(Ok(_))]
+    ));
+    assert_eq!(s.forwards.lock().unwrap().len(), 1);
+}
+
 /// S4.18 T2-1d-3b (the verify binding, condition 3, extended to the backup routes). ALLOW: inside the backup create
 /// the one `metadata.backup.open`, inside the backup get the one `metadata.backup.get`, each relayed under origin
 /// `(0x0101, "cp-005", digest)`. DENY (violation, nothing relayed): the other route's inner operation, the policy get
