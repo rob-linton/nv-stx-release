@@ -7488,6 +7488,68 @@ async fn s412b_r1h_deny_a_parity_re_encode_that_misses_its_descriptor_crc_offers
     refused("no repair: [0, 1] + corrupt parity 4", &got, e);
 }
 
+/// S4.12b R1h DENY (fail closed, pilot review MED on #2889): BOTH parity members 4 and 5 of a sealed 4+2 stripe are
+/// corrupt on disk (payload only) and every data member reads, so no parity record of the stripe checks out: there is no
+/// verified parity header (and no escrow) to frame a lost parity member's repair from, and nothing is offered for
+/// either, though every data member verifies (a data member's header is never a parity frame). The scrub finds the
+/// stripe short of a verified parity record and offers nothing: the queue stays empty, the next pass repairs nothing,
+/// and both parity rows still name their old copies. PRESERVE: a GET that reads every data member still reads the
+/// object back exact (sealed data members open on their own headers). (The `offer_repair` early return itself, with a
+/// kept data sibling present, is pinned by get_ec's unit tests `s412b_r1h_deny_*`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1h_deny_no_verified_parity_record_offers_nothing_for_the_lost_parity_members() {
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    let bed = ec_plain_sealed_bed("r1h-noparity");
+    let (enc, md, req, body) = r1h_sealed_put(&bed, b"r1h-noparity", 0xCC).await;
+    let member = |md: &Mem, i: u32| {
+        md.rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == i))
+            .expect("the stripe's member")
+    };
+    let copy = |md: &Mem| {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let (before4, before5) = (member(&md, 4), member(&md, 5));
+    corrupt(&bed.roots[4]);
+    corrupt(&bed.roots[5]);
+
+    let queue = Arc::new(RepairQueue::new());
+    let get = engine(&bed, copy(&md));
+    assert!(get.set_record_opener(Arc::new(AadXorOpener)));
+    assert!(get.set_repair_queue(Arc::clone(&queue)));
+    reads_exact(&get, &req, &body, &bed.pools, &[]).await;
+    assert!(
+        queue.is_empty(),
+        "a GET that reads every data member never reads parity"
+    );
+
+    let reclaim = r1h_scrubber(&queue, crate::ec::tests::test_coder(), &enc);
+    let first = r1h_pass(&reclaim, &bed, &md).await;
+    assert!(
+        queue.is_empty(),
+        "no verified parity record: nothing is offered for parity member 4 or 5 ({first:?})"
+    );
+    let second = r1h_pass(&reclaim, &bed, &md).await;
+    assert_eq!(second.repaired_members, 0, "{second:?}");
+    assert!(queue.is_empty());
+    assert_eq!(
+        member(&md, 4),
+        before4,
+        "no row switch: member 4 still names its old copy"
+    );
+    assert_eq!(
+        member(&md, 5),
+        before5,
+        "no row switch: member 5 still names its old copy"
+    );
+    let get = engine(&bed, copy(&md));
+    assert!(get.set_record_opener(Arc::new(AadXorOpener)));
+    reads_exact(&get, &req, &body, &bed.pools, &[]).await;
+}
+
 // ---- S4.12 D1: a narrower stripe k' = n - m when fewer than k + m pools take the namespace's writes ----------------
 
 /// S4.12 D1: pool `i` of `bed` on the placement tests' `Disk` capacity fake at the 80 % high-water (100 GiB, 20 GiB

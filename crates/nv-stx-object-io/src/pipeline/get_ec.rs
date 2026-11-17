@@ -1459,4 +1459,265 @@ mod tests {
             &p
         ));
     }
+
+    // ---- S4.12b R1h: a lost sealed parity member is framed only from one verified parity template (fail closed) ----
+
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use nv_stx_encoded_store::store::{ReadRequest, Representation, StoreOps, StoreScope};
+    use nv_stx_errors::NvStxError;
+    use nv_stx_format::ec_fragment::{EcFragment, TLV_EC_ESCROW};
+    use nv_stx_format::locator::RecordLocatorV1;
+    use nv_stx_format::record::{TLV_EC_FRAGMENT, Tlv};
+    use nv_stx_format::stripe::{
+        CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
+    };
+    use nv_stx_types::id::{
+        AllocationId, BucketId, EcGroupId, NamespaceId, RecordId, ScopedCapabilityId,
+        SecurityDomainId, StagingLeaseId, TenantId,
+    };
+    use nv_stx_types::name::ObjectKey;
+
+    use super::super::super::ec::{CoderBufs, ParityCoder};
+    use super::super::super::repair::RepairQueue;
+    use super::{EcStripe, Member, ParityTemplate, Sibling};
+
+    /// A 4+3 stripe: a lost parity member (6) can sit beside two parity records that checked out (4 and 5).
+    const K: u8 = 4;
+    const M: u8 = 3;
+    const STRIPE: [u8; 16] = [0x5E; 16];
+    /// The lost parity member's re-encoded bytes (as `offer_unreadable` hands them over, already CRC-checked).
+    const PAYLOAD: [u8; 8] = [0xA5; 8];
+
+    /// A coder the offer path never calls (`offer_repair` takes parity already re-encoded and checked).
+    struct Unused;
+
+    impl ParityCoder for Unused {
+        fn scheme(&self) -> (u16, u16) {
+            (
+                CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
+                CODING_MATRIX_VERSION_1,
+            )
+        }
+
+        fn encode(&self, _: u8, _: u8, bufs: CoderBufs) -> Result<CoderBufs, NvStxError> {
+            Ok(bufs)
+        }
+
+        fn reconstruct(
+            &self,
+            _: u8,
+            _: u8,
+            _: u64,
+            bufs: CoderBufs,
+        ) -> Result<CoderBufs, NvStxError> {
+            Ok(bufs)
+        }
+    }
+
+    fn member(i: u8) -> Member {
+        Member {
+            req: ReadRequest {
+                record_id: RecordId::from_bytes([0x10 + i; 16]).unwrap(),
+                security_domain: SecurityDomainId::from_bytes([3; 16]).unwrap(),
+                locator: RecordLocatorV1 {
+                    span_len: 8,
+                    offset: 4096,
+                    segment_generation: 1,
+                    pool_id: [0x20 + i; 16],
+                    allocation_id: [0x30 + i; 16],
+                    segment_id: [0x40 + i; 16],
+                    prefix_crc: 0,
+                },
+                range: None,
+            },
+            span: PAYLOAD.len(),
+            crc: crc32c(&PAYLOAD),
+            allocation: [0x30 + i; 16],
+            pool: [0x20 + i; 16],
+        }
+    }
+
+    /// A sealed 4+3 stripe bound as the scrub binds it (every member's READ scope, the scrub's context as origin) with
+    /// `queue` as its repair queue, and a verified DATA member's header kept as its sibling: the header a lost parity
+    /// member must never be framed from (kind 1, the sealed suite, no escrow), present so a fall-through would offer.
+    fn sealed_stripe(queue: &Arc<RepairQueue>) -> EcStripe {
+        let members: Vec<Member> = (0..K + M).map(member).collect();
+        let scopes = members
+            .iter()
+            .map(|m| {
+                Some(Arc::new(StoreScope {
+                    capability: ScopedCapabilityId::from_bytes([0x50; 16]).unwrap(),
+                    tenant: TenantId::from_bytes([1; 16]).unwrap(),
+                    namespace: NamespaceId::from_bytes([2; 16]).unwrap(),
+                    allocation: AllocationId::from_bytes(m.allocation).unwrap(),
+                    allocation_generation: 1,
+                    ops: StoreOps::READ,
+                    writer_epoch: None,
+                }))
+            })
+            .collect();
+        let s = EcStripe {
+            stripe_id: EcGroupId::from_bytes(STRIPE).unwrap(),
+            tenant: [1; 16],
+            namespace: [2; 16],
+            k: K,
+            m: M,
+            fragment_length: PAYLOAD.len(),
+            members,
+            coder: Arc::new(Unused),
+            sealed: true,
+            scopes: OnceLock::new(),
+            rebuilt: Mutex::new(None),
+            bucket: BucketId::from_bytes([0x0B; 16]).unwrap(),
+            key: ObjectKey::from_wire_bytes(b"r1h-unit").unwrap(),
+            repair: Some(Arc::clone(queue)),
+            sibling: Mutex::new(None),
+            parity_template: Mutex::new(ParityTemplate::Unseen),
+            origin: OnceLock::new(),
+        };
+        assert!(s.scopes.set(scopes).is_ok());
+        assert!(
+            s.origin
+                .set(super::super::super::publication::tests::context())
+                .is_ok()
+        );
+        let data = header(RecordKind::DataChunk);
+        *s.sibling.lock().unwrap() = Some(Sibling {
+            kind: data.kind,
+            representation: Representation::of(&data),
+            staging_lease: StagingLeaseId::from_bytes(data.staging_lease_id).unwrap(),
+            tlvs: vec![Tlv {
+                typ: 0x7F00,
+                flags: 0,
+                value: vec![0xDA; 4],
+            }],
+        });
+        s
+    }
+
+    fn ec_fragment(index: u8) -> Tlv {
+        Tlv {
+            typ: TLV_EC_FRAGMENT,
+            flags: 0,
+            value: EcFragment {
+                stripe_id: STRIPE,
+                coding_scheme: CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
+                coding_matrix_version: CODING_MATRIX_VERSION_1,
+                k: K,
+                m: M,
+                fragment_index: index,
+                stripe_data_length: 32,
+                fragment_length: 8,
+                stripe_generation: 1,
+                topology_generation: 1,
+            }
+            .encode()
+            .unwrap(),
+        }
+    }
+
+    /// Sealed parity record `index`'s header as a verified read hands it to `keep_parity`: kind 3, staging lease
+    /// `lease`, and EC_FRAGMENT (this index) and EC_ESCROW (`escrow`) TLVs.
+    fn parity_header(index: u8, lease: u8, escrow: u8) -> RecordHeaderV1 {
+        let mut h = header(RecordKind::EcFragment);
+        h.staging_lease_id = [lease; 16];
+        h.tlvs = vec![
+            ec_fragment(index),
+            Tlv {
+                typ: TLV_EC_ESCROW,
+                flags: 0,
+                value: vec![escrow; 24],
+            },
+        ];
+        h
+    }
+
+    /// S4.12b R1h DENY (fail closed, pilot review MED on #2889): a sealed stripe's lost parity member 6, its re-encoded
+    /// bytes in hand, with NO parity record of the stripe verified (the template `Unseen`) is not offered, though a
+    /// verified data member's header is kept as the sibling (falling through to it would queue a kind-1, no-escrow
+    /// header under a parity record ID). ALLOW control on the same stripe (the harness reaches the queue): once parity
+    /// record 4 has checked out, member 6 is offered with record 4's kind 3, raw representation, staging lease and
+    /// EC_ESCROW byte for byte, and EC_FRAGMENT with index 6.
+    #[test]
+    fn s412b_r1h_deny_a_lost_sealed_parity_member_without_a_verified_parity_template_is_not_offered()
+     {
+        let queue = Arc::new(RepairQueue::new());
+        let s = sealed_stripe(&queue);
+        assert!(
+            s.sibling.lock().unwrap().is_some(),
+            "harness: a data sibling is kept"
+        );
+        s.offer_repair(6, &PAYLOAD, None);
+        assert!(
+            queue.is_empty(),
+            "no verified parity record: nothing is offered for the lost parity member"
+        );
+        // a data member's verified header is never a parity template
+        s.keep_parity(1, &header(RecordKind::DataChunk));
+        s.offer_repair(6, &PAYLOAD, None);
+        assert!(queue.is_empty(), "a data header never frames parity");
+
+        s.keep_parity(4, &parity_header(4, 0x42, 0xE5));
+        s.offer_repair(6, &PAYLOAD, None);
+        let got = queue.take_all();
+        assert_eq!(got.len(), 1, "ALLOW: a verified parity template frames it");
+        let i = &got[0];
+        assert_eq!(i.member_index, 6);
+        assert_eq!(i.record_id, RecordId::from_bytes([0x16; 16]).unwrap());
+        assert_eq!(i.kind, RecordKind::EcFragment);
+        assert_eq!(
+            i.representation,
+            Representation::of(&parity_header(4, 0x42, 0xE5)),
+            "record 4's representation"
+        );
+        assert_eq!(
+            i.staging_lease,
+            StagingLeaseId::from_bytes([0x42; 16]).unwrap()
+        );
+        assert_eq!(i.payload, PAYLOAD);
+        assert_eq!(
+            i.tlvs,
+            parity_header(6, 0x42, 0xE5).tlvs,
+            "EC_FRAGMENT index 6, EC_ESCROW byte for byte"
+        );
+    }
+
+    /// S4.12b R1h DENY (fail closed, pilot review MED on #2889): two parity records of a sealed stripe both check out but
+    /// differ beyond their index (another staging lease; another EC_ESCROW): the template is `Conflict` and the lost
+    /// parity member 6 is not offered, though a data sibling is kept; a later record agreeing with the first does not
+    /// lift it. PRESERVE: two verified parity records that differ only in their index agree, and member 6 is offered.
+    #[test]
+    fn s412b_r1h_deny_two_verified_parity_records_that_disagree_offer_nothing_for_a_lost_parity_member()
+     {
+        for (what, second) in [
+            ("another staging lease", parity_header(5, 0x43, 0xE5)),
+            ("another escrow", parity_header(5, 0x42, 0xE6)),
+        ] {
+            let queue = Arc::new(RepairQueue::new());
+            let s = sealed_stripe(&queue);
+            s.keep_parity(4, &parity_header(4, 0x42, 0xE5));
+            s.keep_parity(5, &second);
+            assert!(
+                matches!(*s.parity_template.lock().unwrap(), ParityTemplate::Conflict),
+                "{what}: two verified parity records that disagree are a conflict"
+            );
+            s.offer_repair(6, &PAYLOAD, None);
+            assert!(queue.is_empty(), "{what}: nothing is offered");
+            s.keep_parity(4, &parity_header(4, 0x42, 0xE5));
+            s.offer_repair(6, &PAYLOAD, None);
+            assert!(queue.is_empty(), "{what}: the conflict stays");
+        }
+
+        let queue = Arc::new(RepairQueue::new());
+        let s = sealed_stripe(&queue);
+        s.keep_parity(4, &parity_header(4, 0x42, 0xE5));
+        s.keep_parity(5, &parity_header(5, 0x42, 0xE5));
+        assert!(matches!(
+            *s.parity_template.lock().unwrap(),
+            ParityTemplate::Kept(_)
+        ));
+        s.offer_repair(6, &PAYLOAD, None);
+        assert_eq!(queue.len(), 1, "PRESERVE: only the index differs");
+    }
 }
