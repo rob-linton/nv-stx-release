@@ -179,6 +179,10 @@ pub struct CommittedInput {
     /// delivery is not a job.
     #[prost(bytes = "vec", tag = "7")]
     pub job_handle: Vec<u8>,
+    /// S3.9: the 16-byte `DestinationGrantId` this job's `begin_output` must name, or empty when the delivery has no
+    /// Job handle or its lease names no output grant. The broker fills it from the lease; a caller's value is dropped.
+    #[prost(bytes = "vec", tag = "8")]
+    pub output_grant: Vec<u8>,
 }
 
 /// What an `object.pre-publish` gate sees of the exact candidate; no body handle.

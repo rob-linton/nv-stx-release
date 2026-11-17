@@ -930,13 +930,18 @@ impl<T: Transport> BrokerSession<T> {
         // is never forwarded
         if let proto::hook_input::Input::Committed(c) = &mut input {
             c.job_handle = Vec::new();
-            if let (Some(inv), Some(_)) = (inflight.as_mut(), lease) {
+            // S3.9: the grant the job's output must name comes from the lease only (the worker never picks it)
+            c.output_grant = Vec::new();
+            if let (Some(inv), Some(lease)) = (inflight.as_mut(), lease) {
                 let now = Instant::now();
                 let h = self
                     .handles
                     .issue(HandleKind::Job, invocation, now + deadline, now)?;
                 c.job_handle = handles::handle_ref(h, self.session_tag).to_vec();
                 inv.job = Some(h);
+                if let Some(g) = lease.output_grant() {
+                    c.output_grant = g.to_vec();
+                }
             }
         }
         self.host_logs = 0;

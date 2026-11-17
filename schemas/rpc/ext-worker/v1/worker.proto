@@ -101,6 +101,8 @@ message CommittedInput {
   map<string, string> user_metadata = 5;
   bytes source_handle = 6;  // S3.2 describe: this object's Source handle (HandleRef), or empty (see DescribeArgs)
   bytes job_handle = 7;     // S3.4: this delivery's Job handle (HandleRef kind 3), or empty: not a job (see HeartbeatArgs)
+  bytes output_grant = 8;   // S3.9: the 16-byte DestinationGrantId this job's begin_output must name (the host names
+                            // it, the worker never picks it), or empty: no Job handle, or a lease with no output grant
 }
 
 // What an `object.pre-publish` gate sees of the exact candidate (WP-D2-02 slice 1, SEAM-16 §3.9 0x0006, W5 before

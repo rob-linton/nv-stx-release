@@ -2638,11 +2638,11 @@ fn dev_worker_output_grant_is_one_grant_id_or_nothing() {
     }
 }
 
-/// S4.23 piece B: `[dev_worker]`'s grant and webhook destinations. ALLOW: capabilities the worker unit implements with
-/// a slot, and destinations with absolute paths, an `ns_` namespace and trust anchors; absent, no grant and no
-/// destination. DENY (exit 78): a capability the unit does not implement, a grant without a slot, a destination without
-/// trust anchors, a relative key file, a namespace that is not an `ns_` ID, two destinations of one name, an unknown
-/// destination key.
+/// S4.23 piece B: `[dev_worker]`'s grant and webhook destinations. ALLOW: capabilities a supervised worker implements,
+/// with a slot or (S3.9) without one, and destinations with absolute paths, an `ns_` namespace and trust anchors;
+/// absent, no grant and no destination. DENY (exit 78): a capability the worker does not implement, a destination
+/// without trust anchors, a relative key file, a namespace that is not an `ns_` ID, two destinations of one name, an
+/// unknown destination key.
 #[cfg(feature = "dev-worker")]
 #[test]
 fn s423_the_dev_worker_grant_and_webhook_destinations_are_checked() {
@@ -2709,11 +2709,14 @@ fn s423_the_dev_worker_grant_and_webhook_destinations_are_checked() {
             "{bad} was accepted"
         );
     }
-    // a grant without a slot: only the worker unit route applies one
+    // S3.9: a grant without a slot is the local launch's, which applies it too (derived.create among them)
     let mut v = values("dw-grant-noslot");
-    v["dev_worker"] =
-        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "capabilities": ["log.emit"]});
-    assert!(matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY));
+    v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d, "capabilities": ["log.emit", "derived.create"]});
+    let c = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    assert_eq!(c.capabilities, ["log.emit", "derived.create"]);
     // an unknown destination key refuses the file
     let mut v = values("dw-grant-unknown");
     let mut extra = dest("a", "/k", ns);

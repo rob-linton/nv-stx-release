@@ -498,6 +498,7 @@ pub struct CommittedEvent {
     correlation: Option<[u8; CORRELATION_LEN]>,
     source: Option<SourceHandle>,
     job: Option<JobHandle>,
+    output_grant: Option<[u8; 16]>,
 }
 
 impl CommittedEvent {
@@ -519,6 +520,7 @@ impl CommittedEvent {
             correlation: None,
             source: None,
             job: None,
+            output_grant: None,
         }
     }
 
@@ -528,6 +530,8 @@ impl CommittedEvent {
             correlation: rt_host::correlation(),
             source: SourceHandle::from_wire(&input.source_handle),
             job: JobHandle::from_wire(&input.job_handle),
+            // a value that is not 16 bytes names no grant
+            output_grant: input.output_grant.as_slice().try_into().ok(),
             ..CommittedEvent::new(
                 &input.bucket,
                 &input.key,
@@ -579,6 +583,13 @@ impl CommittedEvent {
     /// [`crate::host::HEARTBEAT_INTERVAL`] and stops when a heartbeat answers `EXT_LEASE_FENCED`.
     pub fn job(&self) -> Option<&JobHandle> {
         self.job.as_ref()
+    }
+
+    /// (S3.9) The destination grant this job's [`JobHandle::begin_output`] must name: the host names it from the job's
+    /// lease, and the worker never picks one. `None` when the delivery is not a job, its lease publishes no derived
+    /// output, and on a context built with `::new`.
+    pub fn output_grant(&self) -> Option<&[u8; 16]> {
+        self.output_grant.as_ref()
     }
 
     host_methods!();

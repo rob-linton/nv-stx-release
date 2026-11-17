@@ -754,7 +754,14 @@ fn object_key(ctx: &RequestContext) -> Option<&[u8]> {
 #[cfg(feature = "local-launch")]
 pub struct LocalDevLauncher {
     launches: Mutex<std::sync::mpsc::Sender<LaunchJob>>,
+    grants: Option<LocalGrantResolver>,
 }
+
+/// (S3.9) Each launch's host grant, by the launch's key; `None`: no grant (every host call denied).
+#[cfg(feature = "local-launch")]
+pub type LocalGrantResolver = std::sync::Arc<
+    dyn Fn(&WorkerKey) -> Option<crate::sandbox::unit_launch::HostGrant> + Send + Sync,
+>;
 
 #[cfg(feature = "local-launch")]
 type LaunchJob = (
@@ -789,7 +796,16 @@ impl LocalDevLauncher {
             })?;
         Ok(LocalDevLauncher {
             launches: Mutex::new(tx),
+            grants: None,
         })
+    }
+
+    /// (S3.9) This launcher with each worker's host grant from `grants`, applied before the worker's first invocation,
+    /// as `SystemdLauncher::with_grants` does for the unit route; without it, none.
+    #[must_use]
+    pub fn with_grants(mut self, grants: LocalGrantResolver) -> Self {
+        self.grants = Some(grants);
+        self
     }
 }
 
@@ -806,11 +822,15 @@ impl WorkerLauncher for LocalDevLauncher {
             .map_err(|_| ExtError::ProviderUnavailable)?
             .send((key.digest, config.clone(), reply))
             .map_err(|_| ExtError::ProviderUnavailable)?;
-        answer
+        let mut w = answer
             .recv()
             .map_err(|_| ExtError::ProviderUnavailable)?
-            .map(|w| Box::new(w) as Box<dyn LiveWorker>)
-            .map_err(|_| ExtError::ProviderUnavailable)
+            .map_err(|_| ExtError::ProviderUnavailable)?;
+        // S3.9: the binding's grant before any invocation; without one every host call stays denied
+        if let Some(g) = self.grants.as_ref().and_then(|g| g(key)) {
+            w.set_host_grant(g);
+        }
+        Ok(Box::new(w))
     }
 }
 

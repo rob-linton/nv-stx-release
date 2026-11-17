@@ -47,9 +47,15 @@ use nv_stx_extension_api::capability::{CapabilityName, CapabilitySet};
 
 /// The capabilities a unit worker's session implements and so can be granted (S4.23 piece B): `log.emit` (0x000B),
 /// `metric.emit` (0x000A; `EXT_UNSUPPORTED` until a binding's declared metrics reach the host, a recorded follow-up)
-/// and `egress:https-webhook-v1` (0x0011, through the grant's [`Egress`], else `EXT_UNSUPPORTED`).
-pub const UNIT_PLATFORM_CAPABILITIES: [&str; 3] =
-    ["log.emit", "metric.emit", "egress:https-webhook-v1"];
+/// `egress:https-webhook-v1` (0x0011, through the grant's [`Egress`], else `EXT_UNSUPPORTED`) and `derived.create`
+/// (0x0003-0x0005, S3.9: only in a job invocation whose lease names an output grant, else `EXT_UNSUPPORTED`; the hook
+/// mask keeps it to `object.committed`). The local-development launch of a supervised worker applies the same grant.
+pub const UNIT_PLATFORM_CAPABILITIES: [&str; 4] = [
+    "log.emit",
+    "metric.emit",
+    "egress:https-webhook-v1",
+    "derived.create",
+];
 
 /// What a unit worker's session serves beyond its settings (S4.23 piece B): the binding's granted capabilities (each
 /// invocation's allowlist is computed from them for its own hook) and its broker egress. Without a grant every host

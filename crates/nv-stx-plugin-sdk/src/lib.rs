@@ -27,6 +27,7 @@ pub const SEAM_VERSION: &str = "1.0";
 
 pub mod context;
 pub mod decision;
+pub mod digest;
 pub mod host;
 pub mod options;
 pub mod prepublish;
