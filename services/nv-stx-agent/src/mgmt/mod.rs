@@ -54,6 +54,8 @@ pub(crate) mod kms_relay;
 pub(crate) mod launch_copy;
 pub(crate) mod listener;
 pub(crate) mod local;
+// The activated roles' shared RoleActivation bookkeeping (kms and storage): fold, reconcile, journal-first activation
+pub(crate) mod role_launch;
 // Storage launch token: the storage card launches nv-stx-storage and holds each launch's instance token (SEAM-19 §3.7)
 pub(crate) mod storage_launch;
 // GET /v1/system/nodes/{node_id}/inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5)
