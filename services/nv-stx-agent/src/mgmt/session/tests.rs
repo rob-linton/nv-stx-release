@@ -977,39 +977,86 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 48 = S1.6 task 5's six (42 + 6): POST /v1/system/config/export, group 2's inventory and support bundle, group 1's
-    // reservations, logs and events
-    // 41 and 3 LocalOnly = WP-D1-18 slice 1a's POST and GET /local/v1/recovery/policy (39 + 2) beside local.node.claim
-    // 36 = S1.7 PR-2's POST /v1/system/plugin-installations (35 + 1; without a key it answers its documented 400)
-    // beside WP-D3-22 task 3's POST /v1/system/observability/config/validate (34 + 1) beside S4.22 step 2's GET
-    // /v1/system/metrics (33 + 1) beside WP-D1-03 T6a's core-upgrade plan, view and start (30 + 3) beside S4.2 c's POST /v1/search (30), S5c's GET
-    // /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's topology (26), S6j's
-    // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    // 39 = S0.7 WP-M0-07 task 7's three account routes (36 + 3) beside them
-    // 42 (before S4.2 g's +1) = WP-D1-18 slice 1a's LocalOnly POST and GET /local/v1/recovery/policy and WP-D1-01 S2.1's LocalOnly
-    // DELETE /v1/system/console-bindings/{binding_id} (39 + 3)
-    // 44 = S2.2 task 5b's PATCH and GET /v1/system/plugin-installations/{installation_id} (42 + 2)
-    // 45 = S2.2 task 5c's DELETE /v1/system/plugin-packages/staged/{artifact_digest} (44 + 1)
-    // 46 = S2.2 task 5d-a's DELETE /v1/system/plugin-installations/{installation_id} (45 + 1)
-    // 47 = the revoke writer's POST /v1/system/plugin-installations/{installation_id}/revoke (46 + 1)
-    // 53 = S1.6 task 5's six routes (47 + 6)
-    // 55 = WP-D3-07 slice 4b's POST /v1/auth/challenges and its complete (53 + 2)
-    // 57 = S4.22 S1's GET and PUT /v1/system/observability/config (55 + 2)
-    // 58 = S4.22 S6's GET /v1/system/observability/alerts (57 + 1)
-    // 59 = S4.2 g's GET B/metadata-indexes index status route (58 + 1)
-    // 62 = S2.2 task 7b's native-dependency service-upgrade plan, view and start (59 + 3)
-    // 63 = S4.2 C2's GET B/version-counts (62 + 1)
-    // 64 = S5.5 slice 2's LocalOnly POST /v1/system/console-bindings/{binding_id}/credentials/renew (63 + 1)
-    // 65 = S1.6 part 3's POST /v1/system/config/apply (64 + 1)
-    // 66 = S1.6 task 5's GET /v1/system/nodes/{node_id}/capabilities (65 + 1, ruling R24)
-    // 67 = S1.6 task 5's POST /v1/system/config/validate (66 + 1)
-    // 68 = S1.6 task 5's GET /v1/system/nodes/{node_id}/storage-discoveries (67 + 1)
-    // 69 = S1.6 task 5's GET /v1/system/nodes/{node_id}/platform-baseline (68 + 1)
-    // 70 = S1.6 task 5's GET /v1/system/diagnostics (69 + 1)
-    // 67 = S4.2 (XO ruling A, 17 November 2026): POST /v1/search, GET B/metadata-indexes and GET B/version-counts are
-    // cluster ProductDispatch(Metadata) now, counted with the ProductDispatch rows below (70 - 3)
-    // 68 = EX-D0-04's GET /v1/system/plugin-packages/staged/{artifact_digest} (67 + 1)
-    assert_eq!(ops.len(), 68, "the routes this host serves: {ops:?}");
+    // The routes this host serves (LocalOnly included), by name: one "METHOD path" per line in byte order, so a route PR
+    // adds its own line and two PRs merge line by line, and a swapped, renamed or reclassified route fails by name. A
+    // route that moves to ProductDispatch (S4.2, XO ruling A, 17 November 2026: POST /v1/search and GET B/metadata-indexes
+    // and B/version-counts) moves to DISPATCHED below.
+    const SERVED: &[&str] = &[
+        "DELETE /v1/auth/sessions/current",
+        "DELETE /v1/system/console-bindings/{binding_id}",
+        "DELETE /v1/system/plugin-installations/{installation_id}",
+        "DELETE /v1/system/plugin-packages/staged/{artifact_digest}",
+        "DELETE /v1/system/plugin-packages/uploads/{upload_id}",
+        "GET /local/v1/recovery/policy",
+        "GET /v1/capabilities",
+        "GET /v1/events",
+        "GET /v1/health",
+        "GET /v1/me",
+        "GET /v1/openapi.json",
+        "GET /v1/operations",
+        "GET /v1/operations/{operation_id}",
+        "GET /v1/readiness",
+        "GET /v1/system/accounts",
+        "GET /v1/system/audit",
+        "GET /v1/system/config",
+        "GET /v1/system/console-bindings/{binding_id}",
+        "GET /v1/system/diagnostics",
+        "GET /v1/system/footprint",
+        "GET /v1/system/health",
+        "GET /v1/system/logs",
+        "GET /v1/system/metrics",
+        "GET /v1/system/nodes/{node_id}",
+        "GET /v1/system/nodes/{node_id}/capabilities",
+        "GET /v1/system/nodes/{node_id}/inventory",
+        "GET /v1/system/nodes/{node_id}/platform-baseline",
+        "GET /v1/system/nodes/{node_id}/reservations",
+        "GET /v1/system/nodes/{node_id}/resource-ownership",
+        "GET /v1/system/nodes/{node_id}/resource-policy",
+        "GET /v1/system/nodes/{node_id}/roles",
+        "GET /v1/system/nodes/{node_id}/services",
+        "GET /v1/system/nodes/{node_id}/storage-discoveries",
+        "GET /v1/system/nodes/{node_id}/topology",
+        "GET /v1/system/observability/alerts",
+        "GET /v1/system/observability/config",
+        "GET /v1/system/plugin-installations/{installation_id}",
+        "GET /v1/system/plugin-packages/staged/{artifact_digest}",
+        "GET /v1/system/plugin-packages/uploads/{upload_id}",
+        "GET /v1/system/service-upgrades/{upgrade_id}",
+        "GET /v1/system/trust",
+        "GET /v1/system/upgrades/{upgrade_id}",
+        "PATCH /v1/system/plugin-installations/{installation_id}",
+        "POST /local/v1/node/claim",
+        "POST /local/v1/recovery/policy",
+        "POST /v1/auth/challenges",
+        "POST /v1/auth/challenges/{challenge_id}/complete",
+        "POST /v1/auth/sessions",
+        "POST /v1/system/accounts",
+        "POST /v1/system/accounts/{principal_id}/disable",
+        "POST /v1/system/config/apply",
+        "POST /v1/system/config/export",
+        "POST /v1/system/config/validate",
+        "POST /v1/system/console-bindings",
+        "POST /v1/system/console-bindings/{binding_id}/credentials/renew",
+        "POST /v1/system/observability/config/validate",
+        "POST /v1/system/plugin-installations",
+        "POST /v1/system/plugin-installations/{installation_id}/revoke",
+        "POST /v1/system/plugin-packages/uploads",
+        "POST /v1/system/plugin-packages/uploads/{upload_id}/complete",
+        "POST /v1/system/service-upgrades",
+        "POST /v1/system/service-upgrades/{upgrade_id}/start",
+        "POST /v1/system/support-bundles",
+        "POST /v1/system/upgrades",
+        "POST /v1/system/upgrades/{upgrade_id}/start",
+        "PUT /v1/system/observability/config",
+        "PUT /v1/system/plugin-packages/uploads/{upload_id}/chunks/{offset}",
+        "PUT /v1/system/trust",
+    ];
+    let mut served: Vec<String> = ops.iter().map(|(m, p)| format!("{m} {p}")).collect();
+    served.sort();
+    assert_eq!(
+        served, SERVED,
+        "the routes this host serves (sorted METHOD path)"
+    );
     // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
     // five; task 7b serves three)
     assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");
@@ -1053,18 +1100,41 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // document, and routed at both authorities with a status the document lists: on agent.mgmt (node authority, which
     // it lacks) 421 MGT_AUTHORITY_MISMATCH (INV-MGT-03), on agent.mgmt.cluster the realm's 503
     // AUZ_DEPENDENCY_UNAVAILABLE before any routing, until a cluster verifier exists (OD-MGT-27: no route answers
-    // before authentication). 9 with S4.7 slice 5's role-binding create and revoke rows, the same shape; 10 since
-    // S4.21: GET N/observability/racks/snapshot, ProductDispatch(RackTelemetry), the same cluster-only shape
-    // 11 since S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies (ProductDispatch(Backup), CP-005), the same
-    // expectations
-    // 12 with S4.18 B3a's POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify (the interim verify route,
-    // ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), the same (11 + 1)
-    // 13 with S4.21's SSE twin GET N/observability/racks/stream (RackTelemetry), the same cluster-only shape
-    // 15 since S5.8 slice 1: GET S/ingress-groups/{ingress_group_id} and its /frontend-config, ProductDispatch(ProductAdmin),
-    // the same cluster-only shape
-    // 18 since S4.2 (XO ruling A, 17 November 2026): the three CP-019 broker rows, ProductDispatch(Metadata), the same
-    // cluster-only shape (their served answers: cluster::broker)
-    assert_eq!(dispatch.len(), 18, "the ProductDispatch rows: {dispatch:?}");
+    // before authentication). The same cluster-only shape holds for S4.7 slice 5's role-binding create and revoke,
+    // S4.21's racks snapshot and its SSE twin (RackTelemetry), S4.18's backup-policies create (B4) and interim verify
+    // (B3a, ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), S5.8 slice 1's
+    // ingress-group view and frontend-config (ProductAdmin) and S4.2's three CP-019 broker rows (Metadata, XO ruling A,
+    // 17 November 2026; their served answers: cluster::broker). By name, one "METHOD path" per line in byte order, as
+    // SERVED above.
+    const DISPATCHED: &[&str] = &[
+        "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes",
+        "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts",
+        "GET /v1/namespaces/{namespace_id}/limits",
+        "GET /v1/namespaces/{namespace_id}/observability/racks/snapshot",
+        "GET /v1/namespaces/{namespace_id}/observability/racks/stream",
+        "GET /v1/namespaces/{namespace_id}/usage",
+        "GET /v1/system/ingress-groups/{ingress_group_id}",
+        "GET /v1/system/ingress-groups/{ingress_group_id}/frontend-config",
+        "GET /v1/tenants/{tenant_id}/limits",
+        "GET /v1/tenants/{tenant_id}/usage",
+        "PATCH /v1/namespaces/{namespace_id}/limits",
+        "PATCH /v1/namespaces/{namespace_id}/security-profile",
+        "PATCH /v1/tenants/{tenant_id}/limits",
+        "POST /v1/namespaces/{namespace_id}/backup-policies",
+        "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
+        "POST /v1/namespaces/{namespace_id}/role-binding-revocations",
+        "POST /v1/namespaces/{namespace_id}/role-bindings",
+        "POST /v1/search",
+    ];
+    let mut dispatched: Vec<String> = dispatch
+        .iter()
+        .map(|(m, p, _)| format!("{m} {p}"))
+        .collect();
+    dispatched.sort();
+    assert_eq!(
+        dispatched, DISPATCHED,
+        "the ProductDispatch rows (sorted METHOD path)"
+    );
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,
