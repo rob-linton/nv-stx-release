@@ -1440,6 +1440,10 @@ fn mgmt_route(d: &MgmtStub, q: &MgmtReq, bearer_ok: bool) -> (u16, Option<serde_
     if (q.method.as_str(), q.target.as_str()) == ("GET", "/v1/health") {
         return (200, Some(json!({ "status": "pass" })));
     }
+    // SEAM-17 §3.11 readiness, for the management-only example `dep/agent-cycle-dry-run`
+    if (q.method.as_str(), q.target.as_str()) == ("GET", "/v1/readiness") {
+        return (200, Some(json!({ "management_ready": true })));
+    }
     let parts: Vec<&str> = q.target.split('/').collect();
     let [
         "",
@@ -2908,4 +2912,420 @@ fn no_nvstxctl_or_a_refused_filled_argument_runs_nothing() {
     );
     // only the first step's readiness show ran, once per run that reached it
     assert!(nv.log().iter().all(|l| l.starts_with("readiness show")));
+}
+
+// A scenario with no S3 step (WP-D4-02 task 3, the fsp01 tier-B dry run over a card that serves no S3): it runs with
+// no S3 binding and probes its management endpoint (`mgmt-endpoint-reachable`). PRESERVE: the reachable stub gives
+// `Pass` with the probe recorded and a `mgmt-endpoint` topology; a scenario with S3 steps keeps requiring its S3
+// flags. DENY: a closed management port is `NoData` with no step run; a listed probe with nothing bound for it, and an
+// S3 flag that would bind nothing, are refused before anything is sent.
+
+const MGMT_ONLY: &str = r#"schema  = "nv-stx.scenario.v1"
+code    = "mgt"
+name    = "readiness-only"
+seed    = 20261117
+purpose = "the management endpoint answers readiness, with no S3 endpoint at all"
+
+[health]
+probes = ["mgmt-endpoint-reachable"]
+
+[[step]]
+id     = "readiness"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/readiness"
+expect = { status = 200 }
+"#;
+
+const MGMT_ONLY_EXAMPLE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/dep/agent-cycle-dry-run/scenario.toml"
+);
+
+#[test]
+fn a_mgmt_only_scenario_runs_without_s3_and_records_its_mgmt_probe() {
+    let b = bed(Faults::default());
+    let (stub, ca, binding, _) = mgmt_stub(&b, MgmtFaults::default());
+    let sc = Scenario::parse(MGMT_ONLY).unwrap();
+    assert!(!sc.has_s3_step());
+    let o =
+        b.rt.block_on(run::run_mgmt_only(&sc, &mgmt_opts(&binding, &[])))
+            .unwrap();
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    for list in [&o.record.health_pre, &o.record.health_post] {
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "mgmt-endpoint-reachable");
+        assert!(matches!(list[0].result, ProbeResult::Healthy {}));
+    }
+    // the topology names the management endpoint, never an S3 endpoint the run never had
+    assert_eq!(o.record.topology.len(), 1);
+    assert_eq!(
+        (
+            o.record.topology[0].card.as_str(),
+            o.record.topology[0].role.as_str()
+        ),
+        ("mgmt-endpoint", "mgmt-endpoint")
+    );
+    assert!(o.cleanup.is_empty(), "no S3 key, nothing to clean up");
+    assert_eq!(raw_steps(&o)["endpoint"], serde_json::Value::Null);
+    assert_eq!(stub.log.lock().unwrap().len(), 1, "only the GET was sent");
+    assert!(
+        b.double.log.lock().unwrap().is_empty(),
+        "nothing reached S3"
+    );
+    let (v, _) = validated(&o, "mgmt-only");
+    assert_eq!(v["topology"][0]["card"], "mgmt-endpoint");
+    no_mgmt_secret_or_value(&o);
+
+    // per actor: recorded `mgmt-endpoint-reachable:<actor>`
+    let with_actor = MGMT_ONLY.replace(
+        "[[step]]\nid",
+        "[[actor]]\nname = \"a\"\n\n[[step]]\nactor  = \"a\"\nid",
+    );
+    let sc_a = Scenario::parse(&with_actor).unwrap();
+    let opts_a = Options {
+        mgmt: vec![run::MgmtBinding {
+            actor: Some("a".into()),
+            client: binding.client.clone(),
+        }],
+        ..opts()
+    };
+    let o = b.rt.block_on(run::run_mgmt_only(&sc_a, &opts_a)).unwrap();
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    assert_eq!(o.record.health_pre[0].name, "mgmt-endpoint-reachable:a");
+
+    // DENY: the management endpoint down is NoData, and no step runs
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let down = run::MgmtBinding {
+        actor: None,
+        client: Arc::new(nv_stx_scenarios::mgmt::HttpsClient::new(
+            nv_stx_scenarios::mgmt::Endpoint::parse(&format!("https://localhost:{port}")).unwrap(),
+            tls::client(vec![ca]).unwrap(),
+            nv_stx_scenarios::mgmt::Secret::new(MGMT_TOKEN.into()).unwrap(),
+        )),
+    };
+    let sent = stub.log.lock().unwrap().len();
+    let o =
+        b.rt.block_on(run::run_mgmt_only(&sc, &mgmt_opts(&down, &[])))
+            .unwrap();
+    assert_eq!(o.record.outcome, Outcome::NoData);
+    assert!(matches!(
+        o.record.health_pre[0].result,
+        ProbeResult::Unreachable { .. }
+    ));
+    assert_eq!(results(&o), [StepResult::NotRun]);
+    assert!(o.record.assertions.is_empty());
+    assert_eq!(stub.log.lock().unwrap().len(), sent, "nothing was sent");
+    let (_, verdict) = validated(&o, "mgmt-only-down");
+    assert!(
+        verdict
+            .no_data_reasons
+            .iter()
+            .any(|r| r.contains("pre-run probe mgmt-endpoint-reachable")),
+        "{:?}",
+        verdict.no_data_reasons
+    );
+
+    // DENY: refused before anything is sent: an S3 step, `s3-endpoint-reachable` and an unbound mgmt probe
+    let e =
+        b.rt.block_on(run::run_mgmt_only(&shipped(), &opts()))
+            .err()
+            .unwrap();
+    assert!(e.contains("is an S3 step"), "{e}");
+    let s3_probe = Scenario::parse(
+        &MGMT_ONLY.replace("\"mgmt-endpoint-reachable\"", "\"s3-endpoint-reachable\""),
+    )
+    .unwrap();
+    let e =
+        b.rt.block_on(run::run_mgmt_only(&s3_probe, &mgmt_opts(&binding, &[])))
+            .err()
+            .unwrap();
+    assert!(e.contains("lists s3-endpoint-reachable"), "{e}");
+    let e = run::check_probes(&sc, false, &[]).unwrap_err();
+    assert!(e.contains("lists mgmt-endpoint-reachable"), "{e}");
+    assert_eq!(
+        stub.log.lock().unwrap().len(),
+        sent,
+        "the refusals sent nothing"
+    );
+}
+
+#[test]
+fn the_cli_runs_a_mgmt_only_scenario_without_s3_flags() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let b = bed(Faults::default());
+    let (stub, mgmt_ca, _, url) = mgmt_stub(&b, MgmtFaults::default());
+    let dir = scratch("cli-mgmt-only");
+    let write_sc = |code: &str, name: &str, text: &str| {
+        let d = dir.join(code).join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("scenario.toml");
+        std::fs::write(&f, text).unwrap();
+        f
+    };
+    let sc_file = write_sc("mgt", "readiness-only", MGMT_ONLY);
+    let s3_probe = write_sc(
+        "mgt",
+        "s3-probe",
+        &MGMT_ONLY
+            .replace("readiness-only", "s3-probe")
+            .replace("\"mgmt-endpoint-reachable\"", "\"s3-endpoint-reachable\""),
+    );
+    // a mgmt probe and no mgmt step: only the probe needs --mgmt
+    let probe_only = write_sc(
+        "mgt",
+        "probe-only",
+        &format!(
+            "{}[[step]]\nop = \"wait\"\nms = 1\n",
+            MGMT_ONLY
+                .replace("readiness-only", "probe-only")
+                .split("[[step]]")
+                .next()
+                .unwrap()
+        ),
+    );
+    let ca = dir.join("ca.pem");
+    std::fs::write(
+        &ca,
+        pem("CERTIFICATE", &b.ca) + &pem("CERTIFICATE", &mgmt_ca),
+    )
+    .unwrap();
+    let private = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&p)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        p
+    };
+    let creds = private(
+        "creds",
+        &format!("access_key_id={ACCESS_KEY}\nsecret_access_key={SECRET}\n"),
+    );
+    let token = private("token", &format!("{MGMT_TOKEN}\n"));
+    let bind = ["--mgmt".to_owned(), format!("{url},{}", token.display())];
+    let cli = |file: &Path, out: &str, extra: &[String]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_nv-stx-scenarios"))
+            .args(["scenario", "run"])
+            .arg(file)
+            .arg("--ca")
+            .arg(&ca)
+            .args(["--level", "unit", "--source-revision", REVISION])
+            .arg("--out")
+            .arg(dir.join(out))
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let o = cli(&sc_file, "out", &bind);
+    let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("scenario mgt/readiness-only: Pass; record"),
+        "{stdout}"
+    );
+    let rec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("out").join(run::RECORD_FILE)).unwrap())
+            .unwrap();
+    assert_eq!(rec["health_pre"][0]["name"], "mgmt-endpoint-reachable");
+    assert_eq!(rec["health_post"][0]["name"], "mgmt-endpoint-reachable");
+    assert_eq!(rec["topology"][0]["role"], "mgmt-endpoint");
+    let sent = stub.log.lock().unwrap().len();
+    assert_eq!(sent, 1);
+    let refused = |file: &Path, out: &str, extra: &[String], why: &str| {
+        let o = cli(file, out, extra);
+        let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_eq!(o.status.code(), Some(2), "{why}: {stderr}");
+        assert!(stderr.contains(why), "expected `{why}`: {stderr}");
+        assert!(!stderr.contains(MGMT_TOKEN));
+        assert!(!dir.join(out).exists(), "{why}: no record was written");
+    };
+    // DENY: mgmt-endpoint-reachable with no --mgmt is a usage error
+    refused(
+        &probe_only,
+        "no-mgmt",
+        &[],
+        "lists mgmt-endpoint-reachable but no management endpoint is bound",
+    );
+    // DENY: s3-endpoint-reachable with no S3 binding is refused
+    refused(
+        &s3_probe,
+        "s3-probe",
+        &bind,
+        "lists s3-endpoint-reachable but no S3 endpoint is bound",
+    );
+    // DENY: an S3 flag that would bind nothing, with no --endpoint, is refused as unused
+    for (flag, value) in [
+        ("--bucket", "scen".to_owned()),
+        ("--creds", creds.display().to_string()),
+        ("--host", "localhost".to_owned()),
+        ("--region", "us-east-1".to_owned()),
+    ] {
+        let mut extra = bind.to_vec();
+        extra.extend([flag.to_owned(), value]);
+        refused(
+            &sc_file,
+            &format!("unused{flag}"),
+            &extra,
+            &format!("{flag} is unused"),
+        );
+    }
+    // PRESERVE: a scenario with S3 steps still requires --endpoint, --creds and --bucket
+    let s3 = |omit: &str| -> Vec<String> {
+        [
+            ("--endpoint", b.ep.addr.to_string()),
+            ("--host", "localhost".to_owned()),
+            ("--creds", creds.display().to_string()),
+            ("--bucket", "scen".to_owned()),
+        ]
+        .into_iter()
+        .filter(|(f, _)| *f != omit)
+        .flat_map(|(f, v)| [f.to_owned(), v])
+        .collect()
+    };
+    for flag in ["--endpoint", "--creds", "--bucket"] {
+        refused(
+            Path::new(SHIPPED),
+            &format!("s3-without{flag}"),
+            &s3(flag),
+            &format!("{flag} is required"),
+        );
+    }
+    assert!(
+        b.double.log.lock().unwrap().is_empty(),
+        "the refused runs sent nothing to S3"
+    );
+    assert_eq!(
+        stub.log.lock().unwrap().len(),
+        sent,
+        "the refused runs sent nothing"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_mgmt_only_example_loads_and_dry_runs_through_the_cli() {
+    use nv_stx_scenarios::scenario::{Class, Op, Probe};
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let sc = Scenario::load(Path::new(MGMT_ONLY_EXAMPLE)).unwrap();
+    assert_eq!(sc.class, Some(Class::TierB));
+    assert_eq!(sc.health.probes, [Probe::MgmtEndpointReachable]);
+    assert!(!sc.has_s3_step());
+    assert_eq!(
+        sc.steps.iter().map(|s| s.op).collect::<Vec<_>>(),
+        [
+            Op::Mgmt,
+            Op::Ctl,
+            Op::Fault,
+            Op::Wait,
+            Op::Fault,
+            Op::Wait,
+            Op::Mgmt
+        ]
+    );
+    let b = bed(Faults::default());
+    let (stub, mgmt_ca, _, url) = mgmt_stub(&b, MgmtFaults::default());
+    let ctl = Ctl::new("cli-mgmt-only-ctl", "running");
+    let nv = Nvstxctl::new("cli-mgmt-only-nv");
+    let dir = scratch("cli-mgmt-only-example");
+    let sc_dir = dir.join("dep").join("agent-cycle-dry-run");
+    std::fs::create_dir_all(&sc_dir).unwrap();
+    let sc_file = sc_dir.join("scenario.toml");
+    let text = std::fs::read_to_string(MGMT_ONLY_EXAMPLE)
+        .unwrap()
+        .replace("ms = 5000", "ms = 1")
+        .replace("ms = 15000", "ms = 1");
+    std::fs::write(&sc_file, text).unwrap();
+    // the management CA only: there is no S3 endpoint
+    let ca = dir.join("ca.pem");
+    std::fs::write(&ca, pem("CERTIFICATE", &mgmt_ca)).unwrap();
+    let token = dir.join("token");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&token)
+        .unwrap()
+        .write_all(format!("{MGMT_TOKEN}\n").as_bytes())
+        .unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_nv-stx-scenarios"))
+        .args(["scenario", "run"])
+        .arg(&sc_file)
+        .arg("--ca")
+        .arg(&ca)
+        .arg("--mgmt")
+        .arg(format!("{url},{}", token.display()))
+        .arg("--fault-controller")
+        .arg(&ctl.path)
+        .arg("--dry-run-faults")
+        .arg("--nvstxctl")
+        .arg(&nv.path)
+        .args(["--nvstxctl-arg", "--profile", "--nvstxctl-arg", NV_PROFILE])
+        .args(["--level", "unit", "--source-revision", REVISION])
+        .arg("--out")
+        .arg(dir.join("dry"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(3), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("scenario dep/agent-cycle-dry-run: HarnessFailure (step 3 fault"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("DryRun"), "{stdout}");
+    assert!(!stdout.contains(MGMT_TOKEN) && !stderr.contains(MGMT_TOKEN));
+    // every precheck ran, nothing fired
+    let status = "status os-service nv-stx-agent.service".to_owned();
+    assert_eq!(ctl.log(), [status.clone(), status]);
+    assert_eq!(ctl.state(), "running");
+    assert_eq!(nv.log(), [format!("readiness show --profile {NV_PROFILE}")]);
+    assert_eq!(stub.log.lock().unwrap().len(), 2, "both readiness GETs ran");
+    assert!(
+        b.double.log.lock().unwrap().is_empty(),
+        "nothing reached S3"
+    );
+    let rec_v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("dry").join(run::RECORD_FILE)).unwrap())
+            .unwrap();
+    let rec = evidence::parse(&rec_v).unwrap();
+    assert!(evidence::validate(&rec).is_valid());
+    schema_check(&rec_v);
+    assert_eq!(rec.outcome, Outcome::HarnessFailure);
+    assert_eq!(rec.labels, [run::FAULT_DRY_RUN_LABEL]);
+    assert!(rec.fault_injection.is_none(), "no fault happened");
+    assert!(
+        rec.harness_failure
+            .as_deref()
+            .unwrap()
+            .starts_with("dry run (--dry-run-faults): 2 fault step(s) prechecked and never fired"),
+        "{:?}",
+        rec.harness_failure
+    );
+    assert_eq!(rec.health_pre[0].name, "mgmt-endpoint-reachable");
+    assert_eq!(rec.topology[0].card, "mgmt-endpoint");
+    assert_eq!(rec.assertions.len(), 3, "two GETs and the ctl step");
+    assert!(rec.assertions.iter().all(|a| a.passed));
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("dry").join(run::STEPS_RAW)).unwrap())
+            .unwrap();
+    assert_eq!(raw["fault_dry_run"], true);
+    assert_eq!(raw["cleanup"], serde_json::json!([]));
+    for f in [run::RECORD_FILE, run::STEPS_RAW] {
+        let text = std::fs::read_to_string(dir.join("dry").join(f)).unwrap();
+        assert!(
+            !text.contains(MGMT_TOKEN) && !text.contains(NV_PROFILE),
+            "{f}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
