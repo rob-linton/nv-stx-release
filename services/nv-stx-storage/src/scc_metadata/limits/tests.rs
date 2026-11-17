@@ -475,15 +475,18 @@ fn facts(
 }
 
 /// The tenant write's SEAM-14 decision, exactly as `tenant_limits_update` builds it: `internal.auz.evaluate`'s
-/// `decide_on` over CP-019's locked facts, then [`super_admin_answer`].
-fn decide(
+/// decision (`decide_timed`) over CP-019's locked facts for a session verified at `psg`, with `now` the qualified
+/// reading (`None`: no trusted time), then [`super_admin_answer`].
+fn decide_at(
     f: &nv_stx_cp_019_tikv_metadata::system_authz::SystemAuthzFacts,
     root: bool,
+    psg: u64,
+    now: Option<nv_stx_auth::cluster_session::wire::ServedTime>,
 ) -> Result<(), ErrorCode> {
     let rq = nv_stx_auth::authz_evaluate::SystemEvaluateRequest {
         request_id: RID,
         principal: nv_stx_types::id::PrincipalId::from_bytes(PRINCIPAL).unwrap(),
-        principal_state_generation: nv_stx_types::generation::PrincipalStateGeneration::new(3)
+        principal_state_generation: nv_stx_types::generation::PrincipalStateGeneration::new(psg)
             .unwrap(),
         action: nv_stx_auth::catalogue::ACTION_TENANT_LIMITS_UPDATE
             .parse()
@@ -491,22 +494,31 @@ fn decide(
         cluster: nv_stx_types::id::ClusterId::from_bytes([0x0c; 16]).unwrap(),
     };
     let root = root.then(|| nv_stx_types::id::PrincipalId::from_bytes(PRINCIPAL).unwrap());
-    super_admin_answer(crate::scc_session::evaluate_system::decide_on(
-        &rq, f, None, root,
+    super_admin_answer(crate::scc_session::evaluate_system::decide_timed(
+        &rq,
+        f,
+        now.as_ref(),
+        root,
     ))
+}
+
+/// [`decide_at`] for a session verified at generation 3, with no trusted time.
+fn decide(
+    f: &nv_stx_cp_019_tikv_metadata::system_authz::SystemAuthzFacts,
+    root: bool,
+) -> Result<(), ErrorCode> {
+    decide_at(f, root, 3, None)
 }
 
 /// ALLOW: an Active system-home principal at its session's generation with an Active System `system.super-admin`
 /// binding. DENY on the same fixture: a tenant-home principal (the tenant root: no system-home `0x04`), the same binding
 /// Revoked, a `system.infrastructure-admin` binding only, another principal's super-admin binding, the system root with
 /// no binding (its implicit role does not hold the action) are `AUZ_DENIED`; a principal moved since its session is
-/// `AUZ_TOKEN_INVALID`.
+/// `AUZ_POLICY_CHANGED` (nv-stx7's ruling F; it was `AUZ_TOKEN_INVALID` before the ruling).
 #[test]
 fn s42b_only_a_super_admin_is_allowed_by_the_system_decision() {
     use nv_stx_auth::catalogue::{ROLE_SYSTEM_INFRASTRUCTURE_ADMIN, ROLE_SYSTEM_SUPER_ADMIN};
     use nv_stx_errors::auz;
-    const ACTIVE: i32 = 1;
-    const REVOKED: i32 = 2;
     let me = PRINCIPAL;
     let b = [0xb1; 16];
     let sys = Some((Vec::new(), 3));
@@ -572,7 +584,175 @@ fn s42b_only_a_super_admin_is_allowed_by_the_system_decision() {
             ),
             false
         ),
+        Err(auz::AUZ_POLICY_CHANGED)
+    );
+}
+
+const ACTIVE: i32 = 1;
+const REVOKED: i32 = 2;
+
+/// nv-stx7's ruling G (SEAM-14 INV-AUZ-17): DENY the system root with no explicit binding (its implicit
+/// `system.infrastructure-admin` does not hold `mgmt:tenants.limits.update`), with only an infrastructure-admin binding,
+/// and with a super-admin binding that is not its own; DENY a tenant-home principal (the tenant's root) that HOLDS an
+/// Active System super-admin binding, whether its home row is absent from the system home or names its tenant
+/// (`SystemOnly`). ALLOW the same system root once it holds an Active System-scope `system.super-admin` binding (seeded
+/// here: no route creates the first binding yet).
+#[test]
+fn s42b_g_the_system_root_needs_its_own_binding_and_a_tenant_home_holder_never_passes() {
+    use nv_stx_auth::catalogue::{ROLE_SYSTEM_INFRASTRUCTURE_ADMIN, ROLE_SYSTEM_SUPER_ADMIN};
+    use nv_stx_errors::auz;
+    let me = PRINCIPAL;
+    let b = [0xb2; 16];
+    let sys = || Some((Vec::new(), 3));
+    // the system root
+    assert_eq!(decide(&facts(sys(), &[]), true), Err(auz::AUZ_DENIED));
+    assert_eq!(
+        decide(
+            &facts(sys(), &[(b, me, ROLE_SYSTEM_INFRASTRUCTURE_ADMIN, ACTIVE)]),
+            true
+        ),
+        Err(auz::AUZ_DENIED)
+    );
+    assert_eq!(
+        decide(
+            &facts(sys(), &[(b, [0x6c; 16], ROLE_SYSTEM_SUPER_ADMIN, ACTIVE)]),
+            true
+        ),
+        Err(auz::AUZ_DENIED)
+    );
+    assert_eq!(
+        decide(
+            &facts(sys(), &[(b, me, ROLE_SYSTEM_SUPER_ADMIN, ACTIVE)]),
+            true
+        ),
+        Ok(()),
+        "the system root with its own System super-admin binding"
+    );
+    // a tenant-home holder of the binding, the tenant's root included
+    for home in [None, Some((TENANT.to_vec(), 3))] {
+        for root in [false, true] {
+            assert_eq!(
+                decide(
+                    &facts(home.clone(), &[(b, me, ROLE_SYSTEM_SUPER_ADMIN, ACTIVE)]),
+                    root
+                ),
+                Err(auz::AUZ_DENIED),
+                "{home:?} root={root}"
+            );
+        }
+    }
+}
+
+/// A qualified reading `[lower_ms, upper_ms]`.
+fn qualified(
+    lower_ms: u64,
+    upper_ms: u64,
+) -> Option<nv_stx_auth::cluster_session::wire::ServedTime> {
+    Some(nv_stx_auth::cluster_session::wire::ServedTime {
+        lower_ms,
+        upper_ms,
+        quality: nv_stx_auth::cluster_session::wire::QUALITY_QUALIFIED,
+    })
+}
+
+/// nv-stx7's ruling E (SEAM-14 OD-AUZ-05): a time-bounded super-admin binding (`not_after_ns`, or a NotBefore/NotAfter
+/// condition) is decided only on trusted time: without a qualified reading it is `AUZ_TIME_UNTRUSTED` (503, retryable),
+/// never a deny and never the local clock. With one, it grants only when both ends of the reading are inside its
+/// window (ALLOW), and an expired or not-yet-valid one is `AUZ_DENIED`. A timeless binding beside it needs no clock.
+#[test]
+fn s42b_e_a_time_bounded_binding_is_decided_on_trusted_time_only() {
+    use nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN;
+    use nv_stx_errors::auz;
+    use nv_stx_metadata::records::role_binding::{BindingCondition, binding_condition::Condition};
+    let me = PRINCIPAL;
+    let sys = || Some((Vec::new(), 3));
+    const T: u64 = 1_800_000_000_000; // ms
+    // expires at T + 60 s
+    let mut until = facts(sys(), &[([0xb3; 16], me, ROLE_SYSTEM_SUPER_ADMIN, ACTIVE)]);
+    until.bindings[0].record.not_after_ns = Some((T + 60_000) * 1_000_000);
+    assert_eq!(
+        decide_at(&until, false, 3, None),
+        Err(auz::AUZ_TIME_UNTRUSTED)
+    );
+    assert_eq!(decide_at(&until, false, 3, qualified(T, T + 5)), Ok(()));
+    assert_eq!(
+        decide_at(&until, false, 3, qualified(T + 61_000, T + 61_005)),
+        Err(auz::AUZ_DENIED),
+        "expired on trusted time"
+    );
+    assert_eq!(
+        decide_at(&until, false, 3, qualified(T + 59_999, T + 60_001)),
+        Err(auz::AUZ_DENIED),
+        "the reading straddles the expiry: not both ends inside"
+    );
+    // valid from T + 60 s (a NotBefore condition)
+    let mut from = facts(sys(), &[([0xb4; 16], me, ROLE_SYSTEM_SUPER_ADMIN, ACTIVE)]);
+    from.bindings[0].record.conditions = vec![BindingCondition {
+        condition: Some(Condition::NotBeforeMs(T + 60_000)),
+    }];
+    assert_eq!(
+        decide_at(&from, false, 3, None),
+        Err(auz::AUZ_TIME_UNTRUSTED)
+    );
+    assert_eq!(
+        decide_at(&from, false, 3, qualified(T, T + 5)),
+        Err(auz::AUZ_DENIED)
+    );
+    assert_eq!(
+        decide_at(&from, false, 3, qualified(T + 61_000, T + 61_005)),
+        Ok(())
+    );
+    // a timeless binding beside a timed one needs no clock
+    let mut both = facts(
+        sys(),
+        &[
+            ([0xb5; 16], me, ROLE_SYSTEM_SUPER_ADMIN, ACTIVE),
+            ([0xb6; 16], me, ROLE_SYSTEM_SUPER_ADMIN, ACTIVE),
+        ],
+    );
+    both.bindings[1].record.not_after_ns = Some(T * 1_000_000);
+    assert_eq!(decide_at(&both, false, 3, None), Ok(()));
+}
+
+/// nv-stx7's ruling F: the principal's generation moved (or it left Active) between its session's validation and the
+/// write's transaction is `AUZ_POLICY_CHANGED` (409, retryable), never `AUZ_TOKEN_INVALID`. The retry, on a session
+/// verified at the new generation, is decided fresh: ALLOW while the super-admin binding stands, `AUZ_DENIED` when the
+/// move came with its revocation.
+#[test]
+fn s42b_f_a_moved_principal_is_policy_changed_and_its_retry_is_decided_fresh() {
+    use nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN;
+    use nv_stx_errors::auz;
+    let me = PRINCIPAL;
+    let b = [0xb7; 16];
+    let moved = facts(
+        Some((Vec::new(), 4)),
+        &[(b, me, ROLE_SYSTEM_SUPER_ADMIN, ACTIVE)],
+    );
+    assert_eq!(
+        decide_at(&moved, false, 3, None),
+        Err(auz::AUZ_POLICY_CHANGED)
+    );
+    assert_ne!(
+        decide_at(&moved, false, 3, None),
         Err(auz::AUZ_TOKEN_INVALID)
+    );
+    // the retry at the new generation
+    assert_eq!(decide_at(&moved, false, 4, None), Ok(()));
+    let revoked = facts(
+        Some((Vec::new(), 4)),
+        &[(b, me, ROLE_SYSTEM_SUPER_ADMIN, REVOKED)],
+    );
+    assert_eq!(decide_at(&revoked, false, 4, None), Err(auz::AUZ_DENIED));
+    // a principal no longer Active is the same STALE
+    let mut disabled = facts(
+        Some((Vec::new(), 3)),
+        &[(b, me, ROLE_SYSTEM_SUPER_ADMIN, ACTIVE)],
+    );
+    disabled.principal.as_mut().unwrap().record.state =
+        nv_stx_metadata::records::cluster_session::PRINCIPAL_SUSPENDED;
+    assert_eq!(
+        decide_at(&disabled, false, 3, None),
+        Err(auz::AUZ_POLICY_CHANGED)
     );
 }
 
@@ -612,9 +792,16 @@ fn s42b_the_t2_event_is_this_tenants_limits_event() {
     let scope = stream.scope.as_ref().unwrap();
     assert_eq!(scope.tenant_id, TENANT);
     assert!(scope.namespace_id.is_empty());
+    // field 16: the tenant limits generation before and after the compare-and-set (nv-stx3's ruling H)
     let r = e.revisions.as_ref().unwrap();
     assert_eq!((r.old_revision, r.new_revision), (0, 1));
+    // field 15: the dispatch's 32-byte actor_key_digest (SHA-256 over actor and key, the agent's), verbatim, never key
+    // material
+    assert_eq!(e.idempotency_digest, [0xa7; 32]);
     assert!(e.details.is_none());
+    let mut none = tenant_event();
+    none.idempotency_digest = None;
+    assert!(none.event(0, 1).idempotency_digest.is_empty());
     let (draft, id) = tenant_event().draft(0, 1).unwrap();
     assert_eq!((draft.len(), id), (bytes.len(), [0xae; 16]));
 }

@@ -167,8 +167,10 @@ pub const ROLE_NAMESPACE_ADMIN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 
 pub const ROLE_SYSTEM_INFRASTRUCTURE_ADMIN: [u8; 16] =
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x03];
 
-/// (S4.2-B) The reserved RoleId of the built-in `system.super-admin`: fourteen zero bytes, then `01 01`, the 1st role of
-/// the SEAM-14 §3.9 table (the ordinal convention of `0x0103`, `0x010B` and `0x010D`).
+/// (S4.2-B) The reserved RoleId of the built-in `system.super-admin`, row 1 of the SEAM-14 §3.9 built-in role table (an
+/// existing role, not a new one): fourteen zero bytes, then `01 01`, its ID taken from its table position as
+/// `0x0103` (row 3, `system.infrastructure-admin`), `0x010B` (row 11) and `0x010D` (row 13) are (nv-stx7's SEAM-14
+/// ruling C). It holds catalogue actions only, never a wildcard: today `mgmt:tenants.limits.update`.
 pub const ROLE_SYSTEM_SUPER_ADMIN: [u8; 16] =
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01];
 

@@ -16,7 +16,8 @@
 //!   write's own transaction and hands them to SEAM-14's system decision ([`crate::scc_session::evaluate_system`]'s
 //!   `decide_on`, the one `internal.auz.evaluate` runs) for `mgmt:tenants.limits.update`; only its `ALLOW` sets the
 //!   ceilings. `CONCEALED` (a tenant-home principal, the tenant's root included; no `system.super-admin` binding) is
-//!   `AUZ_DENIED`, `STALE` `AUZ_TOKEN_INVALID`. The change, the actor's AdminIdempotency record and its T2
+//!   `AUZ_DENIED`; `STALE` (the principal moved since its session) `AUZ_POLICY_CHANGED`; a time-limited binding with no
+//!   qualified time `AUZ_TIME_UNTRUSTED` (nv-stx7's rulings E and F). The change, the actor's AdminIdempotency record and its T2
 //!   `mgt.tenant.limits_updated` event commit together, and the 2xx carries that event's T2 `AuditRef` (head seq).
 //!
 //! Every write and read runs under a `LimitsAdmin` scope of a kernel-minted `LimitsAdminGrant`: this instance admitted
@@ -561,13 +562,14 @@ impl ProductHandler {
             action,
             cluster,
         };
-        // only a reading of quality Qualified decides a time-limited binding (XO ruling TT-A1)
+        // SEAM-14 OD-AUZ-05: (XO ruling TT-A1; nv-stx7's ruling E) only storage's qualified trusted time, the reading the
+        // cluster sessions' expiry uses, decides a time-limited binding; none is AUZ_TIME_UNTRUSTED, never the local clock
         let now = self
             .time()
             .filter(|t| t.quality == nv_stx_auth::cluster_session::wire::QUALITY_QUALIFIED);
         let root = self.system_root();
         let decide = move |facts: &nv_stx_cp_019_tikv_metadata::system_authz::SystemAuthzFacts| {
-            super_admin_answer(crate::scc_session::evaluate_system::decide_on(
+            super_admin_answer(crate::scc_session::evaluate_system::decide_timed(
                 &rq,
                 facts,
                 now.as_ref(),
@@ -592,18 +594,26 @@ impl ProductHandler {
 }
 
 /// (S4.2-B) SEAM-14's system answer as the tenant write's refusal: only `ALLOW` is a super administrator.
-/// `CONCEALED` is `AUZ_DENIED` (the established deny, never a hint of which bindings exist), `STALE` (the principal moved
-/// since its session) `AUZ_TOKEN_INVALID` as the agent's second `STALE` is, quorum loss `MD_QUORUM_UNAVAILABLE` and any
-/// other unavailability (an untrusted time for a time-limited binding included) `AUZ_DEPENDENCY_UNAVAILABLE`.
+/// `CONCEALED` is `AUZ_DENIED` (the established deny, never a hint of which bindings exist); `STALE` (the principal moved,
+/// or is no longer Active, between its session's validation and this commit) `AUZ_POLICY_CHANGED` (409, retried on a
+/// fresh read; nv-stx7's ruling F); a time-limited binding that only qualified time could decide, with none,
+/// `AUZ_TIME_UNTRUSTED` (503, never a deny and never the local clock; ruling E); quorum loss `MD_QUORUM_UNAVAILABLE`
+/// and any other unavailability `AUZ_DEPENDENCY_UNAVAILABLE`.
 pub(crate) fn super_admin_answer(
-    answer: nv_stx_auth::authz_evaluate::SystemAnswer,
+    answer: Result<
+        nv_stx_auth::authz_evaluate::SystemAnswer,
+        crate::scc_session::evaluate_system::TimeUntrusted,
+    >,
 ) -> Result<(), ErrorCode> {
     use nv_stx_auth::authz_evaluate::{SystemAnswer, Unavailable};
+    let Ok(answer) = answer else {
+        return Err(nv_stx_errors::auz::AUZ_TIME_UNTRUSTED);
+    };
     match answer {
         // SEAM-14 INV-AUZ-22: only an explicit allow grants
         SystemAnswer::Allow { .. } => Ok(()),
         SystemAnswer::Concealed => Err(nv_stx_errors::auz::AUZ_DENIED),
-        SystemAnswer::Stale => Err(nv_stx_errors::auz::AUZ_TOKEN_INVALID),
+        SystemAnswer::Stale => Err(nv_stx_errors::auz::AUZ_POLICY_CHANGED),
         SystemAnswer::Unavailable(Unavailable::Quorum) => {
             Err(nv_stx_errors::md::MD_QUORUM_UNAVAILABLE)
         }

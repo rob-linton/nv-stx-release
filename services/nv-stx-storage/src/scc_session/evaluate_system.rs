@@ -144,23 +144,44 @@ pub(crate) fn decide<D: SessionResolveDeps>(
     decide_on(rq, &facts, now.as_ref(), deps.system_root())
 }
 
-/// The decision on what was read (module docs, "Decision"); pure. (S4.2-B) Also the tenant limits write's: CP-019
-/// hands it the System facts it read and locked inside the write's own transaction (`scc_metadata::limits`).
+/// The decision on what was read (module docs, "Decision"); pure. A time-limited binding that only qualified time could
+/// decide answers `UNAVAILABLE` here, as `internal.auz.evaluate` always has ([`decide_timed`] keeps the cause).
 pub(crate) fn decide_on(
     rq: &SystemEvaluateRequest,
     facts: &SystemAuthzFacts,
     now: Option<&wire::ServedTime>,
     system_root: Option<PrincipalId>,
 ) -> SystemAnswer {
+    decide_timed(rq, facts, now, system_root)
+        .unwrap_or(SystemAnswer::Unavailable(Unavailable::Dependency))
+}
+
+/// No qualified time, and only a time-limited binding could grant: the decision cannot be taken (never a deny, and
+/// never on the local clock).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TimeUntrusted;
+
+/// [`decide_on`], keeping an untrusted time as its own cause. (S4.2-B) The tenant limits write's decision: CP-019 hands
+/// it the System facts it read and locked inside the write's own transaction (`scc_metadata::limits`), and the write
+/// answers [`TimeUntrusted`] `AUZ_TIME_UNTRUSTED` (nv-stx7's ruling E).
+///
+/// # Errors
+/// [`TimeUntrusted`].
+pub(crate) fn decide_timed(
+    rq: &SystemEvaluateRequest,
+    facts: &SystemAuthzFacts,
+    now: Option<&wire::ServedTime>,
+    system_root: Option<PrincipalId>,
+) -> Result<SystemAnswer, TimeUntrusted> {
     // SEAM-14 INV-AUZ-17: only a system-home principal has a 0x04 at the system home; a tenant-home one (its tenant's
     // root included) is outside the System target
     let Some(p) = &facts.principal else {
-        return concealed(Reason::PrincipalOutsideSystem);
+        return Ok(concealed(Reason::PrincipalOutsideSystem));
     };
     if p.record.principal_id.as_slice() != rq.principal.as_bytes().as_slice()
         || !p.record.home_tenant_id.is_empty()
     {
-        return concealed(Reason::PrincipalOutsideSystem);
+        return Ok(concealed(Reason::PrincipalOutsideSystem));
     }
     // storage re-reads the subject's 0x04 itself (as the namespace path): a moved generation or a principal no longer
     // Active is STALE, never a decision on the session's old standing
@@ -168,11 +189,11 @@ pub(crate) fn decide_on(
         || p.record.state_generation != rq.principal_state_generation.get()
     {
         tracing::debug!(outcome = "stale", "SCC evaluate (system)");
-        return SystemAnswer::Stale;
+        return Ok(SystemAnswer::Stale);
     }
     // a snapshot TSO of 0 cannot stand for the decision's generation token: never an allow on it
     if facts.snapshot_ts == 0 {
-        return SystemAnswer::Unavailable(Unavailable::Dependency);
+        return Ok(SystemAnswer::Unavailable(Unavailable::Dependency));
     }
     let held: Vec<HeldBinding> = facts
         .bindings
@@ -212,16 +233,17 @@ pub(crate) fn decide_on(
             reason = "time_untrusted",
             "SCC evaluate (system)"
         );
-        return SystemAnswer::Unavailable(Unavailable::Dependency);
+        // SEAM-14 OD-AUZ-05: never decided on the local clock, and never a deny
+        return Err(TimeUntrusted);
     };
     if granted {
         tracing::debug!(outcome = "allow", "SCC evaluate (system)");
-        SystemAnswer::Allow {
+        Ok(SystemAnswer::Allow {
             snapshot_ts: facts.snapshot_ts,
             facts_digest: facts.digest,
-        }
+        })
     } else {
-        concealed(Reason::NoGrant)
+        Ok(concealed(Reason::NoGrant))
     }
 }
 

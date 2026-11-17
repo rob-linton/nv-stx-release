@@ -23,8 +23,9 @@
 //! - **(S4.2-B) The tenant limits change.** `tenants.limits.update` ([`is_system_tenant_row`]) is a tenant row a
 //!   system principal acts on: the outer `DISPATCH` is the tenant row's ([`super::outer_request_acting`]: `If-Match`,
 //!   key, body bound, the chain `[the path's tenant]`, field 9 bound to the system actor), then storage's evaluate for
-//!   `mgmt:tenants.limits.update` on the System target, refused and re-resolved as here; field 14 is the generation the
-//!   `ALLOW` answered for. The decision is a pre-check: CP-019 decides again on the System rows it locks in the write's
+//!   `mgmt:tenants.limits.update` on the System target, refused and re-resolved as here, except that a second `STALE`
+//!   is 409 `AUZ_POLICY_CHANGED` (nv-stx7's ruling F), never the 401; field 14 is the generation the `ALLOW` answered
+//!   for. The decision is a pre-check: CP-019 decides again on the System rows it locks in the write's
 //!   own transaction.
 //! - **Dispatch.** Then one `DISPATCH` to CP-023, a read: field 3 the cluster authority, field 4 the principal, field 14
 //!   the state generation the `ALLOW` answered for, no idempotency binding, no `If-Match`, no body. CP-023's nested
@@ -187,6 +188,8 @@ impl ClusterDispatch {
             ACTION_SYSTEM_INGRESS_GROUPS_READ,
             call.cluster,
             request,
+            // a second STALE on a read: the session's 401, as the racks route answers
+            Refused::Unauthenticated(auz::AUZ_TOKEN_INVALID),
         )?;
         tracing::debug!(
             snapshot_ts = permit.snapshot_ts(),
@@ -235,10 +238,11 @@ impl ClusterDispatch {
 }
 
 impl ClusterDispatch {
-    /// Storage's System decision for `action` over `[System(cluster)]` (module docs, "Authorization").
+    /// Storage's System decision for `action` over `[System(cluster)]` (module docs, "Authorization"); a second
+    /// `STALE` is answered `stale`.
     ///
     /// # Errors
-    /// [`Refused`]: `AUZ_DENIED` for `CONCEALED`, a session refusal's 401, a 503.
+    /// [`Refused`]: `AUZ_DENIED` for `CONCEALED`, `stale`, a session refusal's 401, a 503.
     fn system_permit(
         &self,
         session: &VerifiedClusterSession,
@@ -246,6 +250,7 @@ impl ClusterDispatch {
         action: &str,
         cluster: nv_stx_types::id::ClusterId,
         request: &RequestId,
+        stale: Refused,
     ) -> Result<SystemPermit, Refused> {
         let action: ActionId = action
             .parse()
@@ -271,6 +276,13 @@ impl ClusterDispatch {
                     "cluster dispatch: storage refused the system row; answered as the deny"
                 );
                 Err(Refused::Code(auz::AUZ_DENIED))
+            }
+            Err(SystemRefused::Stale) => {
+                tracing::info!(
+                    action = %action.as_str(),
+                    "cluster dispatch: the principal moved twice during the system decision"
+                );
+                Err(stale)
             }
             Err(SystemRefused::Code(code)) if is_session_refusal(code) => {
                 Err(Refused::Unauthenticated(code))
@@ -308,6 +320,8 @@ impl ClusterDispatch {
             ACTION_TENANT_LIMITS_UPDATE,
             cluster,
             request,
+            // (S4.2-B, nv-stx7's ruling F) the principal moved under the change: 409 AUZ_POLICY_CHANGED, retried fresh
+            Refused::Code(auz::AUZ_POLICY_CHANGED),
         )?;
         tracing::debug!(
             snapshot_ts = permit.snapshot_ts(),

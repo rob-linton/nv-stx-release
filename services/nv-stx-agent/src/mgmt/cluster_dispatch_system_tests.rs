@@ -829,6 +829,19 @@ fn s42b_allow_a_super_administrator_changes_the_paths_tenants_limits() {
             nv_stx_errors::idempotency::ActorScope::Tenant(TENANT)
         )
     );
+    // field 9.3, the T2 event's field 15 (nv-stx3's ruling H): SHA-256 over (actor, key), never the key itself
+    let mut actor_key = PRINCIPAL.to_vec();
+    actor_key.extend_from_slice(KEY.as_bytes());
+    assert_eq!(
+        b.actor_key_digest,
+        nv_stx_package::sha256(&actor_key).to_vec()
+    );
+    assert_eq!(b.actor_key_digest.len(), 32);
+    assert!(
+        !b.actor_key_digest
+            .windows(KEY.len())
+            .any(|w| w == KEY.as_bytes())
+    );
     assert!(dispatch::check_request(o).is_ok());
     assert_eq!(
         s.forwards.lock().unwrap().len(),
@@ -927,7 +940,7 @@ fn s42b_deny_a_tenant_principal_an_unbound_system_principal_and_a_malformed_chan
         assert_eq!(r.unwrap_err(), Refused::Code(code));
         assert!(h.seen.lock().unwrap().is_empty());
     }
-    // STALE twice: 401
+    // STALE twice: the principal moved under the change, 409 AUZ_POLICY_CHANGED (nv-stx7's ruling F), never the 401
     let (r, h, _) = tenant_run(
         &system_session(),
         "PATCH",
@@ -937,10 +950,7 @@ fn s42b_deny_a_tenant_principal_an_unbound_system_principal_and_a_malformed_chan
         vec![SystemAnswer::Stale, SystemAnswer::Stale],
         || Ok(system_session()),
     );
-    assert_eq!(
-        r.unwrap_err(),
-        Refused::Unauthenticated(auz::AUZ_TOKEN_INVALID)
-    );
+    assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_POLICY_CHANGED));
     assert!(h.seen.lock().unwrap().is_empty());
     // the change's own refusals come before storage is asked
     type Case<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Refused);
