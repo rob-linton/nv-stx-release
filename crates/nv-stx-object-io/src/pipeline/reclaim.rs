@@ -314,9 +314,13 @@ impl OrphanClock {
             .copied()
     }
 
-    fn keep_moved(&self, seen: &HashSet<MovedAt>) {
+    /// Keeps, of the sightings in the `scanned` segments, only those `seen` again; a sighting in a segment this pass did
+    /// not scan (another allocation's: one clock serves every pool of a namespace) is kept as it is (S4.4 task 5b review
+    /// HIGH: pruning to one allocation's sightings restarted every other pool's grace on each pass, so a copy moved
+    /// between pools never came due).
+    fn keep_moved(&self, seen: &HashSet<MovedAt>, scanned: &HashSet<[u8; 16]>) {
         if let Ok(mut m) = self.first_moved.lock() {
-            m.retain(|k, _| seen.contains(k));
+            m.retain(|k, _| seen.contains(k) || !scanned.contains(&k.1));
         }
     }
 
@@ -2442,6 +2446,8 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     let scan_started = std::time::Instant::now();
     let segments: Vec<ScannedSegment> = store.scan_segments(read).await?;
     let scan_ms = scan_started.elapsed().as_millis();
+    // S4.4 task 5b (review HIGH): the segments this pass scanned, the only ones whose moved sightings it may prune
+    let scanned_ids: HashSet<[u8; 16]> = segments.iter().map(|s| s.segment.segment_id).collect();
     let records_scanned: usize = segments.iter().map(|s| s.records.len()).sum();
     let allocation = *read.allocation.as_bytes();
     let mut txn = md
@@ -2637,7 +2643,7 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     if let Some(o) = orphans {
         // a record seen present (it committed) or gone (unlinked) leaves the clock; the rest keep their first sighting
         o.clock.keep_only(&absent);
-        o.clock.keep_moved(&seen_moved);
+        o.clock.keep_moved(&seen_moved, &scanned_ids);
     }
     // S6.28 P3: INFO, so a bench reads every pass's scan size and time (one line per allocation per pass)
     tracing::info!(

@@ -3319,6 +3319,54 @@ fn s43_a_compacted_source_with_three_moved_copies_frees_after_one_grace() {
     }
 }
 
+/// S4.4 task 5b (review HIGH): one namespace's clock serves every pool's sweep. A copy moved to another pool (segment 9
+/// here, every row naming its copy in [`ROW_SEGMENT`]) is sighted by its own allocation's pass, and another allocation's
+/// pass in between (which scans none of its segments) keeps that sighting, so the source frees one grace after it.
+/// Falsifier: pruning the moved sightings to each pass's own restarts the grace on every pass of the other pool, and the
+/// source is never proposed.
+#[test]
+fn s44_5b_another_pools_pass_keeps_a_moved_copys_sighting() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let copies: Vec<RecordId> = [0x47, 0x48]
+        .into_iter()
+        .map(|g| {
+            put(&md, &ctx, g);
+            record_of(g)
+        })
+        .collect();
+    let source = FakeStore {
+        segments: vec![segment(9, &copies, true)],
+        ..FakeStore::default()
+    };
+    let other = FakeStore::default();
+    let (live, clock) = (LiveLeases::default(), OrphanClock::default());
+    let o = Orphans {
+        live: &live,
+        clock: &clock,
+        grace_ms: GRACE,
+    };
+    let (scope, read) = (maintenance(&ctx), store_scope(StoreOps::READ));
+    let first = 20_000;
+    let plan = |store: &FakeStore, t| {
+        block_on(plan_sweep(&md, store, &scope, &read, t, DELAY, Some(o))).unwrap()
+    };
+    assert!(plan(&source, first).is_empty(), "first sighting: kept");
+    assert!(plan(&other, first + 1).is_empty(), "the other pool's pass");
+    assert!(
+        plan(&other, first + GRACE - 1).is_empty(),
+        "the other pool's pass"
+    );
+    let due = plan(&source, first + GRACE);
+    assert_eq!(
+        due.len(),
+        1,
+        "one grace after the first sighting: the source is proposed"
+    );
+    assert_eq!(due[0].records, copies);
+}
+
 /// S4.4 slice 1 (SEAM-24 INV-BAK-05, SEAM-05 INV-IO-41): while a reclaim floor exists (a backup's unfinished checkpoint
 /// may still read an old locator), nothing is compacted and no moved copy is taken. A moved copy carries no retirement
 /// time to compare with the floor, so the floor's mere presence keeps it.
