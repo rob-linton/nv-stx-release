@@ -1288,10 +1288,12 @@ fn storage_service() -> LocalService {
     }
 }
 
-/// B5-18 M1: a live view that admits [`storage_service`] and answers `c`'s namespace values for `served` only.
+/// B5-18 M1: a live view that admits [`storage_service`] and answers `c`'s namespace values for `served` only. While
+/// `inactive` is above 0, each namespace read answers none (the namespace is not `Active` yet) and counts it down.
 struct SealLive {
     c: Arc<RequestContext>,
     served: Vec<NamespaceScope>,
+    inactive: AtomicUsize,
 }
 
 impl nv_stx_kernel::authority::LiveAuthority for SealLive {
@@ -1299,6 +1301,13 @@ impl nv_stx_kernel::authority::LiveAuthority for SealLive {
         (*s == storage_service().issuer).then(|| storage_service().admission)
     }
     fn namespace(&self, s: &NamespaceScope) -> Option<nv_stx_kernel::authority::LiveNamespace> {
+        if self
+            .inactive
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return None;
+        }
         (*s == *self.c.scope()).then(|| nv_stx_kernel::authority::LiveNamespace {
             profile: *self.c.profile(),
             policy_generation: self.c.policy_generation(),
@@ -1321,8 +1330,10 @@ impl nv_stx_kernel::authority::LiveAuthority for SealLive {
     }
 }
 
-/// B5-18 M1: the sealer's mint port over [`SealLive`], minting through the real kernel `mint_audit_seal_context` with a
-/// fresh request ID per mint; `mints` counts every mint asked.
+/// B5-18 M1: the sealer's mint port over [`SealLive`], as the host's: a namespace not in its served list is answered
+/// [`Minted::NotServed`] before the kernel is asked; otherwise it mints through the real kernel
+/// `mint_audit_seal_context` with a fresh request ID per mint, and any kernel refusal is [`Minted::Refused`]. `mints`
+/// counts every mint asked.
 struct TestSealMint {
     live: SealLive,
     mints: Arc<AtomicUsize>,
@@ -1331,6 +1342,9 @@ struct TestSealMint {
 impl SealMint for TestSealMint {
     fn mint(&self, scope: NamespaceScope) -> SealMinted<'_> {
         let n = self.mints.fetch_add(1, Ordering::SeqCst);
+        if !self.live.served.contains(&scope) {
+            return Box::pin(async { Minted::NotServed });
+        }
         let r = nv_stx_kernel::authority::mint_audit_seal_context(
             &self.live,
             &storage_service(),
@@ -1355,12 +1369,22 @@ fn seal_mint(
     c: &Arc<RequestContext>,
     served: Vec<NamespaceScope>,
 ) -> (Box<TestSealMint>, Arc<AtomicUsize>) {
+    seal_mint_inactive(c, served, 0)
+}
+
+/// [`seal_mint`] over a live view whose first `inactive` namespace reads answer the namespace not `Active`.
+fn seal_mint_inactive(
+    c: &Arc<RequestContext>,
+    served: Vec<NamespaceScope>,
+    inactive: usize,
+) -> (Box<TestSealMint>, Arc<AtomicUsize>) {
     let mints = Arc::new(AtomicUsize::new(0));
     (
         Box::new(TestSealMint {
             live: SealLive {
                 c: Arc::clone(c),
                 served,
+                inactive: AtomicUsize::new(inactive),
             },
             mints: Arc::clone(&mints),
         }),
@@ -1452,11 +1476,12 @@ fn b518_a_restarted_versioned_only_namespace_is_sealed_after_start_plus_one_tick
     assert_eq!(mem.markers.lock().unwrap().len(), markers + 1);
 }
 
-/// B5-18 M1 DENY: a namespace this node does not serve is refused by the kernel's mint (warned with the namespace and
-/// the reason), so nothing is sealed, no transaction begins and the namespace leaves the queue; a sealer with no mint
-/// port queues nothing for a hand-over. PRESERVE on the same fixture: the served namespace is sealed.
+/// B5-18 M1 DENY: a namespace this node does not serve is answered `NotServed` by the port from its own served list
+/// (warned with the namespace), so nothing is sealed, no transaction begins and the namespace leaves the queue (a later
+/// tick mints nothing for it); a sealer with no mint port queues nothing for a hand-over. PRESERVE on the same fixture:
+/// the served namespace is sealed.
 #[test]
-fn b518_a_refused_mint_seals_nothing_and_takes_the_namespace_off_the_queue() {
+fn b518_a_not_served_namespace_seals_nothing_and_leaves_the_queue() {
     let (mem, c) = (Mem::default(), ctx());
     let ns = super::super::audit_reserve::ns_key(&c);
     mem.publish(P, 1);
@@ -1470,13 +1495,22 @@ fn b518_a_refused_mint_seals_nothing_and_takes_the_namespace_off_the_queue() {
     assert_eq!(
         mem.counts(),
         (0, 0, 0),
-        "a refused namespace began a transaction"
+        "a not-served namespace began a transaction"
     );
     assert!(
         sealer.queued(ns).is_empty(),
-        "a refused namespace stayed queued"
+        "a not-served namespace stayed queued"
     );
     assert_eq!(mints.load(Ordering::SeqCst), 1);
+    assert_eq!(chain(&mem, &c, P), (0, vec![]));
+    // final: the next tick asks no mint for it and seals nothing
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (0, 0, 0));
+    assert_eq!(
+        mints.load(Ordering::SeqCst),
+        1,
+        "a dropped namespace was minted for again"
+    );
     assert_eq!(chain(&mem, &c, P), (0, vec![]));
     // no mint port: the hand-over queues nothing
     let bare = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
@@ -1490,6 +1524,102 @@ fn b518_a_refused_mint_seals_nothing_and_takes_the_namespace_off_the_queue() {
     let run = block_on(sealer.run_once(&mem));
     assert_eq!((run.batches, run.events, run.failed), (1, 1, 0));
     assert_eq!(assert_whole(&mem, &c, P), 1);
+}
+
+/// B5-18 M1 (pilot review M1 of #2873) ALLOW: a served namespace whose first seal mint the kernel refuses (the live
+/// view answers it not `Active` yet: the kernel's concealed `ScopeMismatch`) is not sealed on that tick and begins no
+/// transaction, but stays queued with a pending retry whose wait doubled; with NO PUT, the tick after the wait mints a
+/// context and seals every committed event (chains whole, nothing queued), and the backoff is back at its base.
+#[test]
+fn b518_a_refused_mint_keeps_the_namespace_queued_and_a_later_tick_seals_it_with_no_put() {
+    const Q: u16 = 9;
+    const BASE: Duration = Duration::from_millis(50);
+    let (mem, c) = (Mem::default(), ctx());
+    let ns = super::super::audit_reserve::ns_key(&c);
+    mem.publish(P, 1);
+    mem.publish(P, 2);
+    mem.publish(Q, 1);
+    let sealer =
+        AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY).with_retry_base(BASE);
+    let (port, mints) = seal_mint_inactive(&c, vec![ns_scope()], 1);
+    assert!(sealer.set_mint(port));
+    sealer.resume_namespace(ns_scope());
+    let _ = mem.counts();
+    // the refused tick: nothing sealed, nothing begun, every partition still queued, a retry pending
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (0, 0, 0));
+    assert_eq!(
+        mem.counts(),
+        (0, 0, 0),
+        "a refused namespace began a transaction"
+    );
+    assert_eq!(mints.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        sealer.queued(ns),
+        (0..PARTITIONS).collect::<Vec<_>>(),
+        "a refused namespace left the queue"
+    );
+    assert_eq!(sealer.retry_state(ns), Some((BASE * 2, true)));
+    assert_eq!(chain(&mem, &c, P), (0, vec![]));
+    // the wait passes (no PUT, no kick, no resume): the next tick mints and seals everything
+    std::thread::sleep(BASE + Duration::from_millis(20));
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (2, 3, 0));
+    assert_eq!(mints.load(Ordering::SeqCst), 2);
+    assert_eq!(assert_whole(&mem, &c, P), 2);
+    assert_eq!(assert_whole(&mem, &c, Q), 1);
+    assert!(
+        sealer.queued(ns).is_empty(),
+        "a sealed partition stayed queued"
+    );
+    assert_eq!(
+        sealer.retry_state(ns),
+        Some((BASE, false)),
+        "a minted context did not reset the backoff"
+    );
+}
+
+/// B5-18 M1 (pilot review M1 of #2873) DENY: a refused namespace is not minted for again before its `retry_at` (a tick
+/// inside the wait asks no mint and begins nothing, the namespace still queued); the wait starts at [`SEAL_TICK`] in a
+/// product sealer, doubles on each refusal and is capped at [`RETRY_CAP`].
+#[test]
+fn b518_a_refused_namespace_waits_out_its_backoff_doubling_to_the_cap() {
+    let (mem, c) = (Mem::default(), ctx());
+    let ns = super::super::audit_reserve::ns_key(&c);
+    mem.publish(P, 1);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY)
+        .with_retry_base(Duration::from_secs(40));
+    let (port, mints) = seal_mint_inactive(&c, vec![ns_scope()], 1);
+    assert!(sealer.set_mint(port));
+    sealer.resume_namespace(ns_scope());
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (0, 0, 0));
+    assert_eq!(mints.load(Ordering::SeqCst), 1);
+    // 40 s doubled is capped at 60 s
+    assert_eq!(sealer.retry_state(ns), Some((RETRY_CAP, true)));
+    // inside the wait: no mint, no transaction, still queued
+    let _ = mem.counts();
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (0, 0, 0));
+    assert_eq!(
+        mints.load(Ordering::SeqCst),
+        1,
+        "minted inside the retry wait"
+    );
+    assert_eq!(mem.counts(), (0, 0, 0));
+    assert_eq!(sealer.queued(ns), (0..PARTITIONS).collect::<Vec<_>>());
+    // the product schedule: 1 s, 2, 4, 8, 16, 32, then 60 s for every later refusal
+    let product = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    let (port, _) = seal_mint_inactive(&c, vec![ns_scope()], 1);
+    assert!(product.set_mint(port));
+    product.resume_namespace(ns_scope());
+    assert_eq!(product.retry_state(ns), Some((SEAL_TICK, false)));
+    let mut waits = vec![SEAL_TICK];
+    for _ in 0..7 {
+        waits.push(next_backoff(*waits.last().unwrap()));
+    }
+    let secs: Vec<u64> = waits.iter().map(Duration::as_secs).collect();
+    assert_eq!(secs, vec![1, 2, 4, 8, 16, 32, 60, 60]);
 }
 
 /// The test namespace's scope.

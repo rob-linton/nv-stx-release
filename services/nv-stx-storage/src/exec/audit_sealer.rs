@@ -51,7 +51,10 @@
 //! sealer's [`SealMint`] port (the kernel's `mint_audit_seal_context`, from the live view read then; never held past
 //! the pass, so an admission or epoch change is a fresh mint, never a refresh in place) and seals under the restricted
 //! `NamespaceAuditSeal` scope, self-marked with a fresh CommitId per transaction, so no PublicationMarker and no bucket
-//! is named. A refused mint is a `warn` naming the namespace and the reason, and the namespace leaves the queue. A
+//! is named. A refused mint is a `warn` naming the namespace and the reason. A namespace this node does not serve
+//! ([`Minted::NotServed`], the port's own served list) leaves the queue; any other refusal ([`Minted::Refused`]: not
+//! `Active` yet, a stale admission generation) keeps it queued and is retried with a per-namespace bounded backoff
+//! ([`RETRY_CAP`]), with no later PUT (pilot review M1 of #2873). A
 //! namespace a PUT, a replayed carrier or a kick handed a context to keeps the PUT-context path: its commit's
 //! PublicationMarker (the reconcile identity CP-019 requires of every writing commit, SEAM-20 INV-ERR-13) names that
 //! context's bucket, the key `audit-seal` and a fresh generation; no reader resolves it. A PUT's later `committed`
@@ -93,6 +96,9 @@ use super::entropy::OsEntropy;
 /// How often the sealer thread looks for queued partitions (SEAM-18 §3.8's 200 ms timer is the product's; the bed
 /// seals once a second).
 pub(crate) const SEAL_TICK: Duration = Duration::from_secs(1);
+/// (B5-18 M1, pilot review M1 of #2873) The longest wait before a namespace whose seal context was refused
+/// ([`Minted::Refused`]) is minted for again; the wait starts at [`SEAL_TICK`] and doubles on each refusal up to this.
+pub(crate) const RETRY_CAP: Duration = Duration::from_secs(60);
 /// The consumer ID of the sealer's cursor rows (SEAM-03 §3.12 mandatory consumer `audit-sealer`).
 pub(crate) const CONSUMER: &str = "audit-sealer";
 /// `stream_kind` T1 as the AuditBatch key's `u8`.
@@ -437,11 +443,22 @@ enum Auth {
 pub(crate) enum Minted {
     /// The kernel's audit-seal context for this pass only (never held past it).
     Context(Arc<RequestContext>),
-    /// The kernel refused the mint (logged by the port with the namespace and the reason): the namespace leaves the
-    /// queue, and only a later resume, PUT or kick queues it again.
+    /// Final: this node does not serve the namespace (decided by the port from its own served list, not from the
+    /// kernel's concealed `ScopeMismatch`; logged with the namespace): the namespace leaves the queue, and only a later
+    /// resume, PUT or kick queues it again.
+    NotServed,
+    /// Retryable: the kernel refused the mint for any other reason (logged by the port with the namespace and the
+    /// reason): the namespace is not `Active` in the live view yet, this instance's admission generation is stale, and
+    /// so on. The namespace stays queued and is minted for again after its bounded backoff ([`RETRY_CAP`]).
     Refused,
     /// The live view was not read (logged by the port): the namespace stays queued for the next pass.
     Unavailable,
+}
+
+/// (B5-18 M1) The wait after `wait` for a namespace whose seal context was refused again: doubled, at most
+/// [`RETRY_CAP`].
+pub(crate) fn next_backoff(wait: Duration) -> Duration {
+    wait.saturating_mul(2).min(RETRY_CAP)
 }
 
 /// What [`SealMint::mint`] answers.
@@ -520,6 +537,11 @@ struct Space {
     dirty: BTreeSet<u16>,
     /// Each paused partition's skip hint `(acked, to)` ([`scan_from`]); in memory, so a restart reads from the cursor.
     skip: HashMap<u16, (u64, u64)>,
+    /// (B5-18 M1) A [`Source::Minted`] namespace whose last mint was [`Minted::Refused`]: no mint before this instant.
+    retry_at: Option<Instant>,
+    /// (B5-18 M1) The wait the next refusal sets: the sealer's retry base ([`SEAL_TICK`]), doubled on each refusal up
+    /// to [`RETRY_CAP`], back to the base on a minted context.
+    backoff: Duration,
 }
 
 /// What one [`AuditSealer::run_once`] did.
@@ -546,6 +568,8 @@ pub(crate) struct AuditSealer {
     stamp: crate::stamp::TickStamp,
     /// (B5-18 M1) The mint port of the namespaces queued with no context ([`Self::resume_namespace`]); set once at start.
     mint: std::sync::OnceLock<Box<dyn SealMint>>,
+    /// (B5-18 M1) The first wait after a refused mint ([`SEAL_TICK`]; tests set another, [`Self::with_retry_base`]).
+    retry_base: Duration,
 }
 
 impl core::fmt::Debug for AuditSealer {
@@ -577,7 +601,23 @@ impl AuditSealer {
             reserve: AuditReserve::default(),
             stamp: crate::stamp::TickStamp::new(stamp, "audit sealer"),
             mint: std::sync::OnceLock::new(),
+            retry_base: SEAL_TICK,
         }
+    }
+
+    /// The same sealer waiting `base` (at most [`RETRY_CAP`]) before its first retry of a refused mint (tests use 0, a
+    /// retry on the next pass, and a long base, no retry within the test).
+    #[cfg(test)]
+    pub(crate) fn with_retry_base(mut self, base: Duration) -> Self {
+        self.retry_base = base.min(RETRY_CAP);
+        self
+    }
+
+    /// TEST ONLY: the wait the next refused mint of `ns` sets, and whether a retry of `ns` is pending.
+    #[cfg(test)]
+    pub(crate) fn retry_state(&self, ns: NsKey) -> Option<(Duration, bool)> {
+        let spaces = self.spaces.lock().ok()?;
+        spaces.get(&ns).map(|s| (s.backoff, s.retry_at.is_some()))
     }
 
     /// (B5-18 M1) The mint port the namespaces queued by [`Self::resume_namespace`] are sealed through. Set once;
@@ -676,6 +716,8 @@ impl AuditSealer {
                     },
                     dirty: (0..PARTITIONS).collect(),
                     skip: HashMap::new(),
+                    retry_at: None,
+                    backoff: self.retry_base,
                 },
             );
         } else {
@@ -721,6 +763,8 @@ impl AuditSealer {
                     source: Source::Minted,
                     dirty: (0..PARTITIONS).collect(),
                     skip: HashMap::new(),
+                    retry_at: None,
+                    backoff: self.retry_base,
                 },
             );
         } else {
@@ -731,17 +775,25 @@ impl AuditSealer {
         }
     }
 
-    /// B5-18 M1: one mint per namespace this pass seals with no context ([`Source::Minted`], partitions queued). A
-    /// refused mint takes the namespace's partitions off the queue; an unread live view leaves them queued.
+    /// B5-18 M1: one mint per namespace this pass seals with no context ([`Source::Minted`], partitions queued, and no
+    /// retry wait pending). A context resets the namespace's backoff. [`Minted::NotServed`] takes its partitions off
+    /// the queue. [`Minted::Refused`] (pilot review M1 of #2873) keeps them queued and skips the namespace's mints until
+    /// its `retry_at`: the wait starts at the retry base ([`SEAL_TICK`]), doubles on each refusal and is capped at
+    /// [`RETRY_CAP`]. An unread live view leaves them queued for the next pass.
     async fn mint_pass(&self) -> HashMap<NsKey, Arc<RequestContext>> {
         let mut out = HashMap::new();
         let Some(port) = self.mint.get() else {
             return out;
         };
+        let now = Instant::now();
         let wanted: Vec<NsKey> = match self.spaces.lock() {
             Ok(spaces) => spaces
                 .iter()
-                .filter(|(_, s)| matches!(s.source, Source::Minted) && !s.dirty.is_empty())
+                .filter(|(_, s)| {
+                    matches!(s.source, Source::Minted)
+                        && !s.dirty.is_empty()
+                        && s.retry_at.is_none_or(|t| t <= now)
+                })
                 .map(|(ns, _)| *ns)
                 .collect(),
             Err(_) => return out,
@@ -755,14 +807,39 @@ impl AuditSealer {
             // SEAM-14 INV-AUZ-13: (nv-stx7's condition 5) a fresh context for this pass only, from the live view now
             match port.mint(NamespaceScope { tenant, namespace }).await {
                 Minted::Context(ctx) => {
+                    if let Ok(mut spaces) = self.spaces.lock()
+                        && let Some(s) = spaces.get_mut(&ns)
+                    {
+                        s.retry_at = None;
+                        s.backoff = self.retry_base;
+                    }
                     out.insert(ns, ctx);
+                }
+                Minted::NotServed => {
+                    if let Ok(mut spaces) = self.spaces.lock()
+                        && let Some(s) = spaces.get_mut(&ns)
+                        && matches!(s.source, Source::Minted)
+                    {
+                        s.dirty.clear();
+                        s.retry_at = None;
+                        s.backoff = self.retry_base;
+                    }
                 }
                 Minted::Refused => {
                     if let Ok(mut spaces) = self.spaces.lock()
                         && let Some(s) = spaces.get_mut(&ns)
                         && matches!(s.source, Source::Minted)
                     {
-                        s.dirty.clear();
+                        // SEAM-18 INV-TEL-03: a refused seal context keeps the namespace queued, retried with backoff
+                        // (its committed audit events are never dropped for a refusal that may clear)
+                        let wait = s.backoff;
+                        s.retry_at = Instant::now().checked_add(wait);
+                        s.backoff = next_backoff(wait);
+                        tracing::debug!(
+                            namespace = %namespace,
+                            retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                            "audit sealer: seal context refused; the namespace stays queued and is retried"
+                        );
                     }
                 }
                 Minted::Unavailable => {}

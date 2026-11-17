@@ -2486,8 +2486,11 @@ impl nv_stx_kernel::authority::LiveAuthority for ServedLive<'_> {
 /// B5-18 M1 (design S1; SEAM-14 owner nv-stx7's conditions 1 and 5): the T1 sealer's mint port over this node's served
 /// namespaces. Each mint reads the namespace's live view now (`ExecReads::recovery_live`, no bucket, as the scrub's
 /// does) and asks the kernel for this pass's audit-seal context (`mint_audit_seal_context`) under this instance's own
-/// admission and admitted cluster, with a fresh request ID and a [`SEAL_MINT_DEADLINE`]. A view not read is logged and
-/// retried next pass; a refused mint is logged with the namespace and the reason.
+/// admission and admitted cluster, with a fresh request ID and a [`SEAL_MINT_DEADLINE`]. A namespace not in `served` is
+/// answered `NotServed` from this list before any read (final: the sealer drops it; never inferred from the kernel's
+/// concealed `ScopeMismatch`). A view not read is logged and retried next pass; any kernel refusal is logged with the
+/// namespace and the reason and answered `Refused` (retryable: not `Active` yet, a stale admission generation; pilot
+/// review M1 of #2873).
 struct HostSealMint<T> {
     live: HostGrantLive<T>,
     cluster: nv_stx_types::id::ClusterId,
@@ -2501,6 +2504,14 @@ impl<T: GuardStandIns + Clone + Send + Sync + 'static> super::audit_sealer::Seal
         use super::audit_sealer::Minted;
         use nv_stx_types::id::IdEntropy;
         Box::pin(async move {
+            // SEAM-14 INV-AUZ-55: a namespace this node does not serve is never sealed from here (final, from our list)
+            if !self.served.contains(&scope) {
+                tracing::warn!(
+                    namespace = %scope.namespace,
+                    "audit sealer: this node does not serve the namespace; it is not sealed from here"
+                );
+                return Minted::NotServed;
+            }
             let local = self.live.local;
             let live = match self
                 .live
@@ -2550,11 +2561,11 @@ impl<T: GuardStandIns + Clone + Send + Sync + 'static> super::audit_sealer::Seal
             ) {
                 Ok(ctx) => Minted::Context(ctx),
                 Err(e) => {
-                    // SEAM-18 INV-TEL-03: a namespace whose events this node cannot seal is named, never dropped quietly
+                    // SEAM-18 INV-TEL-03: a namespace whose events this node cannot seal now is named, never dropped quietly
                     tracing::warn!(
                         namespace = %scope.namespace,
                         reason = ?e,
-                        "audit sealer: the kernel refused this pass's seal context; the namespace is not sealed from here"
+                        "audit sealer: the kernel refused this pass's seal context; the namespace stays queued and is retried"
                     );
                     Minted::Refused
                 }
