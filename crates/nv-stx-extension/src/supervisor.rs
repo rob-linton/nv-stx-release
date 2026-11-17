@@ -905,6 +905,7 @@ fn committed_input(
         // the broker session issues the handles (S3.2, S3.4)
         source_handle: Vec::new(),
         job_handle: Vec::new(),
+        output_grant: Vec::new(),
     })
 }
 

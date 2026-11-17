@@ -751,6 +751,7 @@ fn serve_committed(
         // S3.2: the broker session issues the Source handle when the invocation may call describe
         source_handle: Vec::new(),
         job_handle: Vec::new(),
+        output_grant: Vec::new(),
     };
     match worker.notify(hook, input, SERVE_INVOKE_DEADLINE) {
         Ok(()) => Ok(dev_gate::encode_committed_reply(Ok(()))),
