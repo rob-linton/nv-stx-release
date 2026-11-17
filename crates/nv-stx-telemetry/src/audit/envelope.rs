@@ -39,6 +39,12 @@ pub const MAX_DIFF_BYTES: usize = 4 * 1024;
 pub const MAX_PERMISSIONS_BYTES: usize = 1024;
 /// Largest `reason` (field 22).
 pub const MAX_REASON_BYTES: usize = 512;
+/// Largest SSH/OS evidence body a `dev.os_action.reconciled` event names (`evidence_len`), the bound of the `0x0043`
+/// `ExternalEvidence` record that holds it (S2.12, per SEAM-17 §3.18.7: "stored bounded"): a quarter of the host
+/// journal's 64 KiB frame, so one item's batch stays far inside it and a 16-item import adds at most 256 KiB.
+pub const MAX_EVIDENCE_BYTES: usize = 16 * 1024;
+/// Largest `command` of a `dev.os_action.reconciled` event, as the development-mode text fields (SEAM-17 §3.18.2).
+pub const MAX_EVIDENCE_COMMAND_BYTES: usize = 256;
 /// Largest encoded `AuditRef` (0.15), the bound of SEAM-08 `AuditEvidence.persisted`.
 pub const MAX_AUDIT_REF_BYTES: usize = 128;
 
@@ -313,8 +319,10 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_PACKAGE_STAGED_REMOVED, &LEAF),
         (kinds::EXT_INSTALLATION_REMOVED, &LEAF),
         (kinds::EXT_INSTALLATION_REVOKED, &LEAF),
+        (kinds::EXT_INSTALLATION_INSTALLED, &LEAF),
         (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
+        (kinds::DEV_OS_ACTION_RECONCILED, &MGT_MEMBER),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
@@ -330,6 +338,7 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_POLICY_CREATED, &MGT_MEMBER),
         (kinds::BAK_DESTINATION_GRANTED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
+        (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -420,8 +429,10 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtPackageStagedRemoved(_) => kinds::EXT_PACKAGE_STAGED_REMOVED,
         Details::ExtInstallationRemoved(_) => kinds::EXT_INSTALLATION_REMOVED,
         Details::ExtInstallationRevoked(_) => kinds::EXT_INSTALLATION_REVOKED,
+        Details::ExtInstallationInstalled(_) => kinds::EXT_INSTALLATION_INSTALLED,
         Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
+        Details::DevOsActionReconciled(_) => kinds::DEV_OS_ACTION_RECONCILED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
@@ -439,6 +450,7 @@ fn member_number(d: &Details) -> u32 {
         Details::BakPolicyCreated(_) => kinds::BAK_POLICY_CREATED,
         Details::BakDestinationGranted(_) => kinds::BAK_DESTINATION_GRANTED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
+        Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -687,6 +699,21 @@ fn validate(ev: &AuditEvent) -> Result<(), AuditCodecError> {
         }
         None => return Err(AuditCodecError::Invalid("source")),
     }
+    // S2.12, per SEAM-17 §3.18.7: an imported SSH/OS action is reconciled from os or ssh at its original time, never live
+    if ev.kind_code == kinds::DEV_OS_ACTION_RECONCILED {
+        ensure(
+            matches!(
+                source.source.as_ref(),
+                Some(Source::Reconciled(r))
+                    if r.original_unix_ns > 0
+                        && matches!(
+                            proto::OriginalSource::try_from(r.original_source),
+                            Ok(proto::OriginalSource::Os | proto::OriginalSource::Ssh)
+                        )
+            ),
+            "source.reconciled",
+        )?;
+    }
     let actor = ev.actor.as_ref().ok_or(Missing("actor"))?;
     match actor.actor.as_ref() {
         Some(ActorForm::Principal(p)) => {
@@ -893,8 +920,8 @@ fn staged_removed_ok(r: &proto::ExtPackageStagedRemoved) -> Result<(), AuditCode
 }
 
 /// `ExtInstallationRemoved` (S2.2 task 5d-a, nv-stx6's details): a 16-byte installation ID that is not all-zero, a
-/// 32-byte digest, a prior state of the `0x8032` state table (not unspecified) and a teardown mode (drain or cancel).
-/// Nothing else is in the member.
+/// 32-byte digest, a prior state of the `0x8032` state table (not unspecified; 6 `installed` since S2.7 3e B1, an
+/// unknown code still refused) and a teardown mode (drain or cancel). Nothing else is in the member.
 fn installation_removed_ok(r: &proto::ExtInstallationRemoved) -> Result<(), AuditCodecError> {
     ensure(id16(&r.installation_id), "details.installation_id")?;
     ensure(r.artifact_digest.len() == 32, "details.artifact_digest")?;
@@ -905,7 +932,8 @@ fn installation_removed_ok(r: &proto::ExtInstallationRemoved) -> Result<(), Audi
                 | proto::InstallStateCode::Active
                 | proto::InstallStateCode::Failed
                 | proto::InstallStateCode::Removed
-                | proto::InstallStateCode::Revoked)
+                | proto::InstallStateCode::Revoked
+                | proto::InstallStateCode::Installed)
         ),
         "details.prior_state",
     )?;
@@ -956,6 +984,49 @@ fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
     )
 }
 
+/// `mgt.dev.fault`'s fields after the common block: an arm or disarm names one storage fault (an arm also its lifetime
+/// and hit bound, a disarm neither), a disarm-all only the count storage removed.
+fn mgt_dev_fault_ok(m: &proto::MgtDevFault) -> Result<(), AuditCodecError> {
+    match m.action {
+        1 | 2 => {
+            ensure(id16(&m.session_id), "details.session_id")?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(failpoint_name(&m.failpoint), "details.failpoint")?;
+            ensure(id16(&m.namespace_id), "details.namespace_id")?;
+            ensure(id16(&m.bucket_id), "details.bucket_id")?;
+            ensure(
+                (1..=1024).contains(&m.key_prefix_len),
+                "details.key_prefix_len",
+            )?;
+            ensure(id16(&m.request_id), "details.request_id")?;
+            ensure(m.removed == 0, "details.removed")?;
+            if m.action == 1 {
+                ensure(
+                    (1..=3_600_000).contains(&m.expires_ms),
+                    "details.expires_ms",
+                )?;
+                ensure((1..=1_000_000).contains(&m.max_hits), "details.max_hits")
+            } else {
+                ensure(m.expires_ms == 0, "details.expires_ms")?;
+                ensure(m.max_hits == 0, "details.max_hits")
+            }
+        }
+        3 => {
+            ensure(m.session_id.is_empty(), "details.session_id")?;
+            ensure(m.seq == 0, "details.seq")?;
+            ensure(m.failpoint.is_empty(), "details.failpoint")?;
+            ensure(m.namespace_id.is_empty(), "details.namespace_id")?;
+            ensure(m.bucket_id.is_empty(), "details.bucket_id")?;
+            ensure(m.key_prefix_len == 0, "details.key_prefix_len")?;
+            ensure(m.expires_ms == 0, "details.expires_ms")?;
+            ensure(m.max_hits == 0, "details.max_hits")?;
+            ensure(m.request_id.is_empty(), "details.request_id")?;
+            ensure(m.removed >= 1, "details.removed")
+        }
+        _ => Err(AuditCodecError::Invalid("details.action")),
+    }
+}
+
 /// The fields `dep.upgrade.planned` and `dep.upgrade.started` share: the common block, the 16-byte `OperationId` and
 /// the two 32-byte digests (`from_digest` all zero is the bootstrap's unknown loaded core).
 fn upgrade_ok(
@@ -984,6 +1055,27 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             &m.from_digest,
             &m.to_digest,
         ),
+        // S2.12, per SEAM-17 §3.18.7: the session, the action, the command and the body's digest, never the body
+        Details::DevOsActionReconciled(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.dev_session), "details.dev_session")?;
+            ensure((1..=2).contains(&m.action), "details.action")?;
+            ensure(
+                (1..=MAX_EVIDENCE_COMMAND_BYTES).contains(&m.command.len())
+                    && m.command.bytes().all(|c| (0x20..=0x7E).contains(&c)),
+                "details.command",
+            )?;
+            ensure(
+                m.exit_code.is_none_or(|x| i32::try_from(x).is_ok()),
+                "details.exit_code",
+            )?;
+            ensure(m.evidence_sha256.len() == 32, "details.evidence_sha256")?;
+            ensure(
+                usize::try_from(m.evidence_len)
+                    .is_ok_and(|n| (1..=MAX_EVIDENCE_BYTES).contains(&n)),
+                "details.evidence_len",
+            )
+        }
         Details::MgtClaimRenewed(m) => {
             common_ok(m.common.as_ref())?;
             ensure(id16(&m.claim_id), "details.claim_id")?;
@@ -1120,6 +1212,10 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             )?;
             // the key's 8-byte fingerprint (SEAM-20 §3.16), never the key
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::MgtDevFault(m) => {
+            common_ok(m.common.as_ref())?;
+            mgt_dev_fault_ok(m)
         }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;
@@ -1433,7 +1529,9 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(id16(&s.commit_id), "details.commit_id")?;
             ensure(error_code_ok(&s.refusal_code), "details.refusal_code")
         }
-        Details::ExtInstallationActivating(c) | Details::ExtInstallationActivated(c) => {
+        Details::ExtInstallationActivating(c)
+        | Details::ExtInstallationActivated(c)
+        | Details::ExtInstallationInstalled(c) => {
             installation_change_ok(c)?;
             ensure(c.code.is_empty(), "details.code")
         }
@@ -1828,6 +1926,45 @@ mod tests {
         assert_eq!(d.bytes(), bytes.as_slice());
         assert_eq!(d.event(), &base());
         assert_eq!(d.kind().to_string(), "mgt.claim.renewed");
+    }
+
+    /// CT-TEL-60 PRESERVE/DENY (S2.7 3e B1): `InstallStateCode` 6 `installed` round-trips as a removal's prior state,
+    /// keeping its bytes; the next code, 7, is still unknown and refused by the decoder (the enum stays closed).
+    #[test]
+    fn ct_tel_60_install_state_installed_decodes_and_7_is_refused() {
+        let removed = |prior_state: i32| {
+            let mut ev = base();
+            ev.kind_code = kinds::EXT_INSTALLATION_REMOVED;
+            ev.details = Some(AuditDetails {
+                details: Some(Details::ExtInstallationRemoved(
+                    proto::ExtInstallationRemoved {
+                        installation_id: vec![0x17; 16],
+                        artifact_digest: vec![0x40; 32],
+                        prior_state,
+                        teardown: proto::ExtTeardownMode::Drain as i32,
+                    },
+                )),
+            });
+            ev
+        };
+        assert_eq!(proto::InstallStateCode::Installed as i32, 6);
+        let ev = removed(proto::InstallStateCode::Installed as i32);
+        let bytes = encode(&ev).unwrap();
+        let d = decode(&bytes).unwrap();
+        assert_eq!(d.bytes(), bytes.as_slice());
+        assert_eq!(d.event(), &ev);
+        assert_eq!(d.kind().to_string(), "ext.installation.removed");
+        // 7 is no InstallStateCode: the encoder and, on bytes written past it, the decoder refuse it
+        assert!(proto::InstallStateCode::try_from(7).is_err());
+        let ev = removed(7);
+        assert_eq!(
+            encode(&ev),
+            Err(AuditCodecError::Invalid("details.prior_state"))
+        );
+        assert_eq!(
+            decode(&ev.encode_to_vec()).map(|_| ()),
+            Err(AuditCodecError::Invalid("details.prior_state"))
+        );
     }
 
     /// CT-TEL-60 DENY/PRESERVE: the encoder refuses an event over 12 KiB, and details over 6 KiB, before any other

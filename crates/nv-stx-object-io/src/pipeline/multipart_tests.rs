@@ -652,6 +652,8 @@ fn complete_event(
     block_on(complete_upload(
         md,
         &CompleteRequest {
+            expected_head: None,
+            if_none_match_any: false,
             ctx,
             bucket: bucket_ctx().bucket,
             key: &k,
@@ -1044,6 +1046,16 @@ fn complete_bound(
     ctx: &RequestContext,
     p: Option<&dyn VersionPolicy>,
 ) -> Result<CompleteOutcome, NvStxError> {
+    complete_bound_with(md, ctx, p, false)
+}
+
+/// [`complete_bound`] carrying S3 `If-None-Match: *` as `if_none_match_any`.
+fn complete_bound_with(
+    md: &Mem,
+    ctx: &RequestContext,
+    p: Option<&dyn VersionPolicy>,
+    if_none_match_any: bool,
+) -> Result<CompleteOutcome, NvStxError> {
     let k = key(KEY);
     let listed: Vec<ListedPart<'_>> = [(1, E1), (2, E2)]
         .iter()
@@ -1057,6 +1069,8 @@ fn complete_bound(
     block_on(complete_upload(
         md,
         &CompleteRequest {
+            expected_head: None,
+            if_none_match_any,
             ctx,
             bucket: bucket_ctx().bucket,
             key: &k,
@@ -1255,6 +1269,50 @@ fn an_enabled_complete_publishes_a_versioned_version_and_keeps_the_null_one() {
     assert!(v.provider_attachment.is_empty());
     assert!(version_exists(&md, &ctx, NULL_PUT));
     assert_eq!(handoffs(&md, &ctx).len(), before);
+}
+
+/// S3 `If-None-Match: *` on CompleteMultipartUpload (`CompleteRequest.if_none_match_any`, SEAM-05 G3 after R3).
+/// ALLOW: a key with no head completes. DENY: over a current object version it is `IO_PRECONDITION_FAILED`: nothing is
+/// written and the upload stays `Initiated`. ALLOW: once a DELETE made a marker current, the same conditional Complete
+/// publishes over it (a current delete marker counts as absent, as on a PUT).
+#[test]
+fn if_none_match_any_complete_writes_only_over_an_absent_key_or_a_current_delete_marker() {
+    use crate::pipeline::delete::tests::delete_with;
+    use crate::pipeline::versioning::tests::Aws;
+    const MARKER: u8 = 0x5E;
+    let p = Aws { attachment: false };
+    let ctx = context();
+    // ALLOW: no head
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    complete_bound_with(&md, &ctx, None, true).unwrap();
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+    assert_eq!(
+        head_and_assembly(&md, &ctx).0.current,
+        vec![COMPLETE_GEN; 16]
+    );
+    // DENY: a current version
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put_bound(&md, &ctx, NULL_PUT, 0x61, None);
+    two_parts(&md, &ctx);
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    let before = rows(&md);
+    let e = complete_bound_with(&md, &ctx, Some(&p), true).unwrap_err();
+    assert_eq!(e.code(), io::IO_PRECONDITION_FAILED);
+    assert_eq!(rows(&md), before, "nothing written");
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    assert!(!version_exists(&md, &ctx, COMPLETE_GEN));
+    // ALLOW: a current delete marker is absent
+    delete_with(&md, &ctx, NULL_PUT, Some(&p), Some(MARKER)).unwrap();
+    complete_bound_with(&md, &ctx, Some(&p), true).unwrap();
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+    let (head, _) = head_and_assembly(&md, &ctx);
+    assert_eq!(head.current, vec![COMPLETE_GEN; 16]);
+    assert!(
+        version_exists(&md, &ctx, NULL_PUT),
+        "the old version stays noncurrent"
+    );
 }
 
 /// ALLOW (S4.6 slice 2b): on a Suspended bucket, Complete publishes the `null` version: it replaces the key's old null
@@ -2011,6 +2069,8 @@ fn gated_req<'a>(
     gated: Option<&'a CompleteCandidate>,
 ) -> CompleteRequest<'a> {
     CompleteRequest {
+        expected_head: None,
+        if_none_match_any: false,
         versioning: None,
         retention_time: None,
         ctx,
@@ -2366,6 +2426,8 @@ fn complete_req<'a>(
     commit: u8,
 ) -> CompleteRequest<'a> {
     CompleteRequest {
+        expected_head: None,
+        if_none_match_any: false,
         versioning: None,
         ctx,
         bucket: bucket_ctx().bucket,
@@ -3222,4 +3284,124 @@ fn c8c_a_withdrawn_given_up_complete_is_never_held_again() {
     ))
     .unwrap();
     assert_eq!(upload_row(&md2, &ctx).holds.len(), 1);
+}
+
+/// S4.7 folder ACL slice B (pilot review H1): `complete_upload_gated`, the orchestration storage runs with a bound
+/// object.pre-publish gate, keeps the request's pin. DENY: a gated Complete pinned to a version the head does not select
+/// is `IO_SELECTION_MOVED`, nothing committed, the upload still `Initiated`. ALLOW: a gated Complete pinned to "no
+/// version" with still no head publishes in one commit.
+#[test]
+fn s47_folder_put_a_gated_complete_keeps_its_pin() {
+    use crate::pipeline::engine::ExpectedHead;
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let k = key(KEY);
+    let listed = [
+        ListedPart {
+            part_number: 1,
+            etag: E1,
+            checksum_alg: 0,
+            checksum: &[],
+        },
+        ListedPart {
+            part_number: 2,
+            etag: E2,
+            checksum_alg: 0,
+            checksum: &[],
+        },
+    ];
+    let before = rows(&md);
+    let commits = md.0.lock().unwrap().commits;
+    let mut req = gated_req(&ctx, &k, &listed, 0xC5, None, None);
+    req.expected_head = Some(ExpectedHead::Version(
+        InternalGenerationId::from_bytes([0x77; 16]).unwrap(),
+    ));
+    let e = block_on(complete_upload_gated(&md, &req, |_| {
+        Ok((PutMetadata::default(), None))
+    }))
+    .unwrap_err();
+    assert_eq!(e.code(), io::IO_SELECTION_MOVED);
+    assert_eq!(rows(&md), before, "nothing committed");
+    assert_eq!(md.0.lock().unwrap().commits, commits, "no commit tried");
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    // ALLOW
+    req.expected_head = Some(ExpectedHead::NoVersion);
+    let out = block_on(complete_upload_gated(&md, &req, |_| {
+        Ok((PutMetadata::default(), None))
+    }))
+    .unwrap();
+    assert_eq!(out.generation, complete_gen());
+    assert_eq!(md.0.lock().unwrap().commits, commits + 1, "one commit");
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+}
+
+/// S4.7 folder ACL slice B (SEAM-08 `CompleteTarget.expected_head`; SEAM-05 G3 `HeadIs` in Complete's C7, on the head
+/// read for update):
+/// - DENY: a Complete pinned to a version the head does not select (there is no head) is `IO_SELECTION_MOVED` in the
+///   transaction: nothing is committed and the upload stays `Initiated` (open for the client's retried Complete);
+/// - DENY: a Complete pinned to "no version" while a head now exists (another writer created the key) is refused the
+///   same way;
+/// - ALLOW: a Complete pinned to "no version" with still no head publishes in one commit and completes the upload;
+/// - never 412, and not a conflict retried by the loop (one attempt: no commit was tried).
+#[test]
+fn s47_folder_put_complete_is_held_to_its_pin() {
+    use crate::pipeline::engine::ExpectedHead;
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let k = key(KEY);
+    let listed = [
+        ListedPart {
+            part_number: 1,
+            etag: E1,
+            checksum_alg: 0,
+            checksum: &[],
+        },
+        ListedPart {
+            part_number: 2,
+            etag: E2,
+            checksum_alg: 0,
+            checksum: &[],
+        },
+    ];
+    let before = rows(&md);
+    let commits = md.0.lock().unwrap().commits;
+    let mut req = gated_req(&ctx, &k, &listed, 0xC5, None, None);
+    req.expected_head = Some(ExpectedHead::Version(
+        InternalGenerationId::from_bytes([0x77; 16]).unwrap(),
+    ));
+    let e = block_on(complete_upload(&md, &req)).unwrap_err();
+    assert_eq!(e.code(), io::IO_SELECTION_MOVED);
+    assert_ne!(e.code(), io::IO_PRECONDITION_FAILED, "never 412");
+    assert_eq!(rows(&md), before, "nothing committed");
+    assert_eq!(md.0.lock().unwrap().commits, commits, "no commit tried");
+    assert_eq!(
+        state(&md, &ctx),
+        UploadState::Initiated,
+        "the upload stays open"
+    );
+    // another writer's PUT created the key: a "no version" pin no longer holds
+    block_on(crate::pipeline::publication::publish(
+        &md,
+        // records of its own (0x4F mod 16), apart from the staged parts' (1 and 2)
+        &Case::new(0x4F, 0x5F, &[5]).req(&ctx),
+    ))
+    .unwrap();
+    let before = rows(&md);
+    req.expected_head = Some(ExpectedHead::NoVersion);
+    let e = block_on(complete_upload(&md, &req)).unwrap_err();
+    assert_eq!(e.code(), io::IO_SELECTION_MOVED);
+    assert_eq!(rows(&md), before, "nothing committed");
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    // ALLOW on a store where the key still has no head
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let commits = md.0.lock().unwrap().commits;
+    let mut req = gated_req(&ctx, &k, &listed, 0xC6, None, None);
+    req.expected_head = Some(ExpectedHead::NoVersion);
+    let out = block_on(complete_upload(&md, &req)).unwrap();
+    assert_eq!(out.generation, complete_gen());
+    assert_eq!(md.0.lock().unwrap().commits, commits + 1, "one commit");
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
 }

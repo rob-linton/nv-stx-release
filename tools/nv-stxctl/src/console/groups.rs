@@ -42,7 +42,7 @@ pub(crate) enum GroupsCommand {
     Delete { gp: String, revision: u64 },
 }
 
-const USAGE: &str = "console groups serves `list`, `show <gp>`, `create <name>`, \
+pub(super) const USAGE: &str = "console groups serves `list`, `show <gp>`, `create <name>`, \
                      `rename <gp> <name> --if-match <rev>` and `delete <gp> --if-match <rev>`";
 
 fn gp(s: &str) -> Result<String, String> {

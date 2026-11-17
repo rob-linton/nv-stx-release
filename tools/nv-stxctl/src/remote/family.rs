@@ -381,10 +381,10 @@ pub(super) fn run(
         }
     };
     match (r.output, span) {
-        (Output::Json, Some(span)) => {
+        (Output::Json | Output::Agent | Output::Raw, Some(span)) => {
             let _ = out.write_all(span);
         }
-        (Output::Json, None) => {
+        (Output::Json | Output::Agent | Output::Raw, None) => {
             let synth = Synthesized {
                 feature_id: f.feature_id,
                 state,

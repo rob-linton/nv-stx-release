@@ -405,6 +405,28 @@ fn ct_pf_12_torn_and_corrupt_records_are_never_complete() {
     }
 }
 
+/// S1.19 B5-11 (SEAM-04 §3.19 "Torn tail as absent"): `torn_record_id` reads the decoded header's `record_id` at
+/// `RECORD_ID_OFFSET` of the reference prefix, from every cut that still holds its 16 bytes, and nothing from a cut
+/// before them, a buffer without the magic, or a zero ID.
+#[test]
+fn ct_pf_12_torn_record_id_is_the_headers_record_id_while_its_bytes_are_whole() {
+    let p = valid_prefix();
+    let d = decode_record_prefix(&p.bytes, &V1Codes, DecodeOptions::default()).unwrap();
+    let id = d.header.record_id;
+    assert_ne!(id, [0; 16]);
+    assert_eq!(torn_record_id(&p.bytes), Some(id), "the whole prefix");
+    for cut in 0..p.bytes.len() {
+        let want = (cut >= RECORD_ID_OFFSET + 16).then_some(id);
+        assert_eq!(torn_record_id(&p.bytes[..cut]), want, "cut at {cut}");
+    }
+    let mut no_magic = p.bytes.clone();
+    no_magic[0] ^= 0xFF;
+    assert_eq!(torn_record_id(&no_magic), None);
+    let mut zero = p.bytes.clone();
+    zero[RECORD_ID_OFFSET..RECORD_ID_OFFSET + 16].fill(0);
+    assert_eq!(torn_record_id(&zero), None);
+}
+
 /// D36 WP-D0-15 S4a: the caller-buffer variants are the same codec. Over every record-prefix fixture (positive and
 /// negative), the `_into` decoder with a warm scratch returns exactly what `decode_record_prefix` returns, and
 /// re-encoding through a reused buffer reproduces the reference bytes.
@@ -918,18 +940,20 @@ mod ec_fragment {
 
         /// One sealed data member's escrow: its ID, an AES-GCM code and the four sealing TLVs in CP-011's order.
         fn member(tag: u8) -> EscrowEntry {
+            // §3.9 shapes: PROFILE_CONTEXT trust_class 1 (bytes 24..26) and reserved 26..32 zero; AEAD_PARAMS
+            // reserved 28..32 zero
+            let mut pc = vec![tag; 40];
+            pc[24..32].copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+            let mut aead = vec![tag; 32];
+            aead[28..].fill(0);
             EscrowEntry {
                 record_id: [tag; 16],
                 encryption_code: 0x0202,
                 encryption_version: 1,
                 tlvs: vec![
-                    tlv(
-                        TLV_PROFILE_CONTEXT,
-                        TLV_CRITICAL | TLV_IN_AAD,
-                        vec![tag; 40],
-                    ),
+                    tlv(TLV_PROFILE_CONTEXT, TLV_CRITICAL | TLV_IN_AAD, pc),
                     tlv(TLV_KEY_CONTEXT, TLV_CRITICAL | TLV_IN_AAD, vec![tag; 40]),
-                    tlv(TLV_AEAD_PARAMS, TLV_CRITICAL, vec![tag; 32]),
+                    tlv(TLV_AEAD_PARAMS, TLV_CRITICAL, aead),
                     tlv(TLV_WRAPPED_DEK, TLV_CRITICAL, vec![tag; 76]),
                 ],
             }
@@ -937,6 +961,27 @@ mod ec_fragment {
 
         fn members(k: u8) -> Vec<EscrowEntry> {
             (1..=k).map(member).collect()
+        }
+
+        /// The EC_ESCROW v1 bytes of `entries`, written field by field with no rule checked (a hostile writer's).
+        fn raw_escrow(entries: &[EscrowEntry]) -> Vec<u8> {
+            let mut v = vec![1, u8::try_from(entries.len()).unwrap(), 0, 0, 0, 0, 0, 0];
+            for e in entries {
+                let mut area = Vec::new();
+                for t in &e.tlvs {
+                    area.extend_from_slice(&t.typ.to_le_bytes());
+                    area.extend_from_slice(&t.flags.to_le_bytes());
+                    area.extend_from_slice(&u32::try_from(t.value.len()).unwrap().to_le_bytes());
+                    area.extend_from_slice(&t.value);
+                    area.resize(area.len().next_multiple_of(8), 0);
+                }
+                v.extend_from_slice(&e.record_id);
+                v.extend_from_slice(&e.encryption_code.to_le_bytes());
+                v.extend_from_slice(&e.encryption_version.to_le_bytes());
+                v.extend_from_slice(&u32::try_from(area.len()).unwrap().to_le_bytes());
+                v.extend_from_slice(&area);
+            }
+            v
         }
 
         /// A raw parity record (fragment 4 of a 4+2 stripe), optionally with an escrow value, and its block table.
@@ -1144,6 +1189,31 @@ mod ec_fragment {
                 .push(tlv(TLV_EC_ESCROW, TLV_CRITICAL | TLV_IN_AAD, vec![1; 8]));
             let mut wrong_flags = members(2);
             wrong_flags[0].tlvs[3].flags = TLV_CRITICAL | TLV_IN_AAD;
+            // the escrowed sealing TLVs pass the header's own §3.9 field rules (SEAM-04 owner's condition on #2508);
+            // the unchecked writer is the encoder's byte for byte on a good value, so each DENY differs in one field
+            assert_eq!(raw_escrow(&members(2)), good);
+            let mut pc_reserved = members(2);
+            pc_reserved[0].tlvs[0].value[27] = 1;
+            let mut pc_trust = members(2);
+            pc_trust[1].tlvs[0].value[24] = 7;
+            let mut pc_zero_id = members(2);
+            pc_zero_id[0].tlvs[0].value[..16].fill(0);
+            let mut aead_reserved = members(2);
+            aead_reserved[1].tlvs[2].value[31] = 1;
+            for (why, m) in [
+                ("PROFILE_CONTEXT reserved byte set", pc_reserved),
+                ("PROFILE_CONTEXT trust_class invalid", pc_trust),
+                ("PROFILE_CONTEXT profile_id zero", pc_zero_id),
+                ("AEAD_PARAMS reserved byte set", aead_reserved),
+            ] {
+                // decode refuses it (the recovery scan's path), whatever an encoder would write
+                assert!(unsupported(&raw_escrow(&m)), "{why}");
+                assert_eq!(
+                    encode_escrow(&m).map(|_| ()).map_err(|e| e.code()),
+                    Err("PF_FORMAT_UNSUPPORTED"),
+                    "{why}"
+                );
+            }
             for (why, m) in [
                 ("zero record ID", zero),
                 ("repeated record ID", repeated),

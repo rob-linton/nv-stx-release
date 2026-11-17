@@ -85,6 +85,81 @@ impl PoolIdOf for nv_stx_cp_014_xfs_store::lifecycle::OpenPool {
     }
 }
 
+/// S1.19 B5-11 (SEAM-04 §3.19 step 3): the torn tail a start scan found, on the pool that holds `scope`'s allocation.
+/// CP-014's own calls, outside [`EncodedStore`] (no seam change): the reclaimer's pass reaches them through this.
+pub(crate) trait TornTails {
+    /// The torn record's unverified ID at `offset` of `segment`, `None` when its bytes hold none (cp-014
+    /// `XfsStore::torn_record_id`, READ).
+    fn torn_record_id(
+        &self,
+        scope: &StoreScope,
+        segment: &[u8; 16],
+        offset: u64,
+    ) -> Result<Option<RecordId>, PfError>;
+    /// Truncates `segment` at `cut` and seals it there; `true` when this call sealed it, `false` when it was already
+    /// sealed (cp-014 `XfsStore::seal_torn_tail`, RECLAIM).
+    fn seal_torn_tail(
+        &self,
+        scope: &StoreScope,
+        segment: &[u8; 16],
+        cut: u64,
+    ) -> Result<bool, PfError>;
+}
+
+/// The CP-014 store behind a drive's pool (an open pool's, or a bare store's in tests).
+#[cfg(feature = "provider-cp-014")]
+pub(crate) trait AsXfs {
+    fn xfs(&self) -> &nv_stx_cp_014_xfs_store::store::XfsStore;
+}
+
+#[cfg(feature = "provider-cp-014")]
+impl AsXfs for nv_stx_cp_014_xfs_store::lifecycle::OpenPool {
+    fn xfs(&self) -> &nv_stx_cp_014_xfs_store::store::XfsStore {
+        self.store()
+    }
+}
+
+#[cfg(feature = "provider-cp-014")]
+impl AsXfs for nv_stx_cp_014_xfs_store::store::XfsStore {
+    fn xfs(&self) -> &nv_stx_cp_014_xfs_store::store::XfsStore {
+        self
+    }
+}
+
+#[cfg(feature = "provider-cp-014")]
+impl<P: EncodedStore + PoolIdOf + AsXfs> TornTails for DriveSet<P> {
+    fn torn_record_id(
+        &self,
+        scope: &StoreScope,
+        segment: &[u8; 16],
+        offset: u64,
+    ) -> Result<Option<RecordId>, PfError> {
+        self.by_allocation(scope)?
+            .store
+            .xfs()
+            .torn_record_id(scope, segment, offset)
+    }
+
+    fn seal_torn_tail(
+        &self,
+        scope: &StoreScope,
+        segment: &[u8; 16],
+        cut: u64,
+    ) -> Result<bool, PfError> {
+        use nv_stx_cp_014_xfs_store::lane::TornSeal;
+        // a relocation writes, and so does a seal: refused alike once writes are stopped
+        if self.writes_stopped() {
+            return Err(refusal(pf::PF_POOL_READ_ONLY));
+        }
+        let sealed = self
+            .by_allocation(scope)?
+            .store
+            .xfs()
+            .seal_torn_tail(scope, segment, cut)?;
+        Ok(matches!(sealed, TornSeal::Sealed(_)))
+    }
+}
+
 /// One queued write, with the admission it holds until answered.
 struct Job {
     job: WriteJob,
@@ -638,6 +713,23 @@ impl<P: EncodedStore + PoolIdOf> EncodedStore for DriveSet<P> {
             return Err(refusal(pf::PF_POOL_READ_ONLY));
         }
         let out = d.store.relocate(scope, plan).await;
+        if let Err(e) = &out {
+            self.note(d, e);
+        }
+        out
+    }
+
+    // S4.12b R1-S: forwarded like a relocation (a repair writes)
+    async fn rewrite_record(
+        &self,
+        scope: &StoreScope,
+        rec: nv_stx_encoded_store::store::RewriteRecord<'_>,
+    ) -> Result<nv_stx_encoded_store::store::RelocatedRecord, PfError> {
+        let d = self.by_allocation(scope)?;
+        if self.writes_stopped() {
+            return Err(refusal(pf::PF_POOL_READ_ONLY));
+        }
+        let out = d.store.rewrite_record(scope, rec).await;
         if let Err(e) = &out {
             self.note(d, e);
         }

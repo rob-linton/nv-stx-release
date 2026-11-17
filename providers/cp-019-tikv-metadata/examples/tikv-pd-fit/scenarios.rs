@@ -70,6 +70,9 @@
 //!   with the same builders: `MD_INDEX_NOT_READY` until `Ready`; inclusive bounds in (size, key) order; paging inside
 //!   one size; DENY + ALLOW of hits, count and facet; an overwritten version's old size and a deleted object's stored
 //!   entry are never hits; the consumer's removal deletes the entry.
+//! - S42 (S6.23 J1; bed + test-doubles builds): a window listing committed inside a DeleteBucket transaction (after its
+//!   start, before its reads) makes it refuse or conflict, never commit `Deleting`; drained, it commits; a listing of
+//!   the `Deleting` bucket is refused.
 //! - S24 (SEAM-03 §3.14, the MVCC GC coordination; test-doubles builds; last, because its GC call cleans up locks
 //!   keyspace-wide): an in-flight leased transaction holds the safe point back and its lock survives the GC call
 //!   (DENY); an idle deployment advances to `ts(now - min_mvcc_history)` (ALLOW); a read pinned below the safe point
@@ -192,6 +195,15 @@ fn ids<T>(r: Result<T, impl std::fmt::Debug>, what: &str) -> Result<T, String> {
 }
 
 fn scope(tenant: u8, namespace: u8) -> Result<MetadataScope, String> {
+    scope_for(tenant, namespace, None)
+}
+
+/// [`scope`] as a `BucketAdmin` scope of operation `op` when it is given (`MetadataScope::for_test`).
+fn scope_for(
+    tenant: u8,
+    namespace: u8,
+    bucket_admin: Option<nv_stx_types::context::OperationCode>,
+) -> Result<MetadataScope, String> {
     let t = ids(TenantId::from_bytes([tenant; 16]), "tenant")?;
     Ok(MetadataScope::for_test(TestScopeParts {
         tenant: t,
@@ -209,7 +221,7 @@ fn scope(tenant: u8, namespace: u8) -> Result<MetadataScope, String> {
         policy_generation: PolicyGeneration::new(4).ok_or("policy generation")?,
         namespace_epoch: NamespaceEpoch::new(2).ok_or("namespace epoch")?,
         deadline: Deadline::after(Instant::now(), Duration::from_secs(60)),
-        bucket_admin: None,
+        bucket_admin,
     }))
 }
 
@@ -2626,7 +2638,15 @@ pub(crate) fn connect_and_run(
                 // boxed: every scenario's scope is held across its awaits, so the whole run is a large future
                 // (and the scenarios' future holds every transaction it opens; clippy large_futures)
                 (Ok(client), Ok(raw)) => {
-                    Box::pin(run(&TikvAuthority::new(client), &raw, probe)).await
+                    let mut out = Box::pin(run(&TikvAuthority::new(client), &raw, probe)).await;
+                    // S-MV (S4.15 MV-c): three authorities of their own (no sealer, a sealer, a failing sealer)
+                    if std::env::var("NV_STX_FIT_ONLY").is_err() {
+                        out.push((
+                            "s_mv_metadata_value_sealing",
+                            Box::pin(s_mv_metadata_value_sealing(pd, tls, &raw)).await,
+                        ));
+                    }
+                    out
                 }
                 (Err(e), _) | (_, Err(e)) => {
                     vec![("connect", Err(format!("TransactionClient: {e}")))]
@@ -2643,6 +2663,272 @@ pub(crate) fn connect_and_run(
                 )]
             })
     })
+}
+
+/// CLOCK_BOOTTIME stand-in of the S-MV authorities' lease deadlines (monotonic, from this process's first reading).
+struct MvClock(Instant);
+
+impl nv_stx_locks::MonotonicClock for MvClock {
+    fn boottime_ns(&self) -> u64 {
+        u64::try_from(self.0.elapsed().as_nanos())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1_000_000_000)
+    }
+}
+
+/// The raw `(key, value)` pairs of namespace `(tenant, namespace)` at one fresh timestamp (at most 10,000).
+async fn namespace_pairs(
+    raw: &TransactionClient,
+    tenant: [u8; 16],
+    namespace: [u8; 16],
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+    let mut lo = vec![0x01, 0x30];
+    lo.extend_from_slice(&tenant);
+    lo.extend_from_slice(&namespace);
+    let hi = nv_stx_metadata::key::strinc(&lo).map_err(|e| e.to_string())?;
+    let ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+    let mut snap = raw.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+    Ok(snap
+        .scan(lo..hi, 10_000)
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
+        .collect())
+}
+
+/// S-MV (S4.15 MV-c; SEAM-03 §3.22, SEAM-15 INV-KEY-01), real TiKV, three authorities over their own clients: `plain`
+/// (no key source wired), `sealed` (an in-process `TestWorkingKeys` source) and `failing` (a source that serves no
+/// namespace). Namespace C selects `Sealed` on its NamespaceSecurityProfile 0xC0 after one value was published in it;
+/// namespace U has no selection.
+/// - ALLOW (c): U's put/get/list through `plain` (nothing wired) and through `sealed` with zero key calls; C's value
+///   from before the selection reads through `sealed` with zero key calls (0x01, decided by its own header byte).
+/// - ALLOW: C's put/get/list through `sealed`; read raw, every value C stored after the selection is 0x02 and carries
+///   no plaintext generation bytes (DENY half: a sealed namespace never writes 0x01).
+/// - DENY: C read and written through `plain` (no sealer) and written through `failing` (no lease) are refused
+///   (`MD_AUTHORITY_UNAVAILABLE`), and nothing is stored; a sealed head copied raw under another key fails to open
+///   (`MD_VALUE_MALFORMED`).
+async fn s_mv_metadata_value_sealing(
+    pd: &str,
+    tls: &nv_stx_cp_019_tikv_metadata::client::MetaTls,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_kms_client::working::WorkingKeySource;
+    use nv_stx_kms_client::working::test_provider::TestWorkingKeys;
+    use nv_stx_metadata::authority::{NamespaceKey as _, NamespaceSecurityProfileKey, ScopedRange};
+    use nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile;
+    use nv_stx_types::NamespaceScope;
+    use nv_stx_types::profile::MetadataValueProtection;
+    use std::sync::Arc;
+
+    let connect = || async {
+        let cfg = nv_stx_cp_019_tikv_metadata::client::client_config(tls, Duration::from_secs(10));
+        TransactionClient::new_with_config(vec![pd.to_owned()], cfg)
+            .await
+            .map_err(|e| format!("connect: {e}"))
+    };
+    let (t, cn, un) = (1u8, 0x5Cu8, 0x5Du8);
+    let (c, u) = (scope(t, cn)?, scope(t, un)?);
+    let ns_of = |n: u8| -> Result<NamespaceScope, String> {
+        Ok(NamespaceScope {
+            tenant: ids(TenantId::from_bytes([t; 16]), "tenant")?,
+            namespace: ids(NamespaceId::from_bytes([n; 16]), "namespace")?,
+        })
+    };
+    let (c_ns, u_ns) = (ns_of(cn)?, ns_of(un)?);
+    let bucket = ids(BucketId::from_bytes(run_bytes(0xB5)?), "bucket")?;
+    let keys = Arc::new(TestWorkingKeys::new(&[c_ns, u_ns]).map_err(|e| format!("{e:?}"))?);
+    let none = Arc::new(TestWorkingKeys::new(&[]).map_err(|e| format!("{e:?}"))?);
+    let clock = Arc::new(MvClock(Instant::now()));
+    let src: Arc<dyn WorkingKeySource> = keys.clone();
+    let plain = TikvAuthority::new(connect().await?);
+    let sealed = TikvAuthority::new(connect().await?)
+        .with_value_keys(src, clock.clone())
+        .map_err(|e| format!("with_value_keys: {:?}", e.code()))?;
+    let failing = TikvAuthority::new(connect().await?)
+        .with_value_keys(none, clock)
+        .map_err(|e| format!("with_value_keys: {:?}", e.code()))?;
+    // LIST: the heads of `bucket` under `s`, their keys in key order
+    async fn heads(
+        auth: &TikvAuthority,
+        s: &MetadataScope,
+        bucket: BucketId,
+    ) -> Result<Vec<String>, String> {
+        let mut tx = auth
+            .begin(s, TxnOptions::publication(s.deadline()))
+            .await
+            .map_err(|e| format!("begin: {:?}", e.code()))?;
+        let got = tx.scan(&ScopedRange::<ObjectHead>::lead(&bucket), 64).await;
+        let _ = tx.rollback().await;
+        got.map_err(|e| format!("scan: {:?}", e.code()))
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|(k, _)| String::from_utf8_lossy(k.key.as_bytes()).into_owned())
+                    .collect()
+            })
+    }
+    let (g0, g1, g2, g3) = (
+        generation(0x70)?,
+        generation(0x71)?,
+        generation(0x72)?,
+        generation(0x73)?,
+    );
+    let (c0, c1, c2, c3) = (
+        run_bytes(0xD0)?,
+        run_bytes(0xD1)?,
+        run_bytes(0xD2)?,
+        run_bytes(0xD3)?,
+    );
+
+    // C's value from before its selection (plaintext, as every namespace was until it selected)
+    step_ok(
+        publish(&plain, &c, bucket, "mv-pre", &g0, &c0, None).await,
+        "C pre publish",
+    )?;
+    // C selects sealing: its 0xC0 version 1, as the bed seed's --metadata-value sealed writes it
+    let pk = NamespaceSecurityProfileKey { profile_version: 1 }
+        .encode_in(&c_ns)
+        .map_err(|e| format!("0xC0 key: {:?}", e.code()))?;
+    let pv = nv_stx_cp_019_tikv_metadata::record_value::encode_owned(
+        &c_ns,
+        &pk,
+        &NamespaceSecurityProfile::initial(MetadataValueProtection::Sealed),
+    )
+    .map_err(|e| format!("0xC0 value: {:?}", e.code()))?;
+    raw_write(raw, pk, Some(pv)).await?;
+
+    // ALLOW (c): U, no selection: put/get/list with no key source wired, and with one wired but never called
+    step_ok(
+        publish(&plain, &u, bucket, "mv-u1", &g1, &c1, None).await,
+        "U plain publish",
+    )?;
+    same(
+        resolve(&plain, &u, bucket, "mv-u1").await?,
+        &g1,
+        "U plain resolve",
+    )?;
+    step_ok(
+        publish(&sealed, &u, bucket, "mv-u2", &g2, &c2, None).await,
+        "U sealed publish",
+    )?;
+    same(
+        resolve(&sealed, &u, bucket, "mv-u2").await?,
+        &g2,
+        "U sealed resolve",
+    )?;
+    let listed = heads(&sealed, &u, bucket).await?;
+    if listed != ["mv-u1", "mv-u2"] {
+        return Err(format!("U list: {listed:?}"));
+    }
+    if heads(&plain, &u, bucket).await? != listed {
+        return Err("U list differs between the authorities".into());
+    }
+    // ALLOW: C's value from before the selection reads by its own header byte, with no key call
+    same(
+        resolve(&sealed, &c, bucket, "mv-pre").await?,
+        &g0,
+        "C pre resolve",
+    )?;
+    if keys.calls() != 0 {
+        return Err(format!(
+            "{} key calls on unselected or plaintext paths",
+            keys.calls()
+        ));
+    }
+    let before: std::collections::BTreeSet<Vec<u8>> = namespace_pairs(raw, [t; 16], [cn; 16])
+        .await?
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+
+    // ALLOW: C's sealed put/get/list
+    step_ok(
+        publish(&sealed, &c, bucket, "mv-c1", &g3, &c3, None).await,
+        "C sealed publish",
+    )?;
+    same(
+        resolve(&sealed, &c, bucket, "mv-c1").await?,
+        &g3,
+        "C sealed resolve",
+    )?;
+    match head_revision(&sealed, &c, bucket, "mv-c1").await? {
+        Some(1) => {}
+        r => return Err(format!("C head revision {r:?}")),
+    }
+    let listed = heads(&sealed, &c, bucket).await?;
+    if listed != ["mv-c1", "mv-pre"] {
+        return Err(format!("C list: {listed:?}"));
+    }
+    if keys.calls() == 0 {
+        return Err("C's sealed path made no key call".into());
+    }
+    // DENY half: every value C stored after its selection is 0x02, with no plaintext generation bytes in it
+    let after = namespace_pairs(raw, [t; 16], [cn; 16]).await?;
+    let fresh: Vec<&(Vec<u8>, Vec<u8>)> =
+        after.iter().filter(|(k, _)| !before.contains(k)).collect();
+    if fresh.is_empty() {
+        return Err("C stored nothing new".into());
+    }
+    for (k, v) in &fresh {
+        let family = validate_key(k).map_err(|e| e.to_string())?.0.record_family;
+        if v.get(5) != Some(&0x02) {
+            return Err(format!(
+                "C stored a value of family {family:#04x} as {:?}",
+                v.get(5)
+            ));
+        }
+        if v.windows(16).any(|w| w == g3.as_bytes()) {
+            return Err(format!(
+                "C's family {family:#04x} value carries the plaintext generation"
+            ));
+        }
+    }
+
+    // DENY: no sealer wired: C's sealed value is refused on read, and a write to C is refused (nothing stored)
+    match resolve(&plain, &c, bucket, "mv-c1").await? {
+        Err(e) if e.code() == md::MD_AUTHORITY_UNAVAILABLE => {}
+        r => return Err(format!("C read with no sealer: {r:?}")),
+    }
+    let (g4, c4) = (generation(0x74)?, run_bytes(0xD4)?);
+    expect_code(
+        publish(&plain, &c, bucket, "mv-c2", &g4, &c4, None).await,
+        md::MD_AUTHORITY_UNAVAILABLE,
+    )?;
+    // DENY: the working-key lease fails: the write is refused, never stored as 0x01
+    expect_code(
+        publish(&failing, &c, bucket, "mv-c2", &g4, &c4, None).await,
+        md::MD_AUTHORITY_UNAVAILABLE,
+    )?;
+    if heads(&sealed, &c, bucket).await? != ["mv-c1", "mv-pre"] {
+        return Err("a refused write to C left a head".into());
+    }
+    // DENY: C's sealed head copied raw under another key fails to open
+    let hk = |k: &str| -> Result<Vec<u8>, String> {
+        ObjectHeadKey {
+            bucket,
+            key: key(k)?,
+        }
+        .encode(&c)
+        .map_err(|e| format!("head key: {:?}", e.code()))
+    };
+    let (src_k, dst_k) = (hk("mv-c1")?, hk("mv-copy")?);
+    let src_v = after
+        .iter()
+        .find(|(k, _)| *k == src_k)
+        .map(|(_, v)| v.clone())
+        .ok_or("C's head is not stored under its key")?;
+    raw_write(raw, dst_k, Some(src_v)).await?;
+    let mut tx = sealed
+        .begin(&c, TxnOptions::publication(c.deadline()))
+        .await
+        .map_err(|e| format!("begin: {:?}", e.code()))?;
+    let got: Result<Option<Versioned<ObjectHead>>, MdError> = tx
+        .get(&ObjectHeadKey {
+            bucket,
+            key: key("mv-copy")?,
+        })
+        .await;
+    let _ = tx.rollback().await;
+    expect_code(got, md::MD_VALUE_MALFORMED)
 }
 
 /// Every key of the namespace `(tenant, namespace)`, read raw at one fresh timestamp (at most 10,000).
@@ -3113,7 +3399,7 @@ pub(crate) async fn run(
     out.push(("s14_outbox_emit", s14));
     out.push((
         "s15_audit_sealer_reads",
-        s15_audit_sealer_reads(auth, raw, &a, &b, bucket, &g1).await,
+        Box::pin(s15_audit_sealer_reads(auth, raw, &a, &b, bucket, &g1)).await,
     ));
     out.push(("s31_scoped_scan", s31_scoped_scan(auth, &a, &b).await));
     out.push((
@@ -3228,6 +3514,12 @@ pub(crate) async fn run(
     out.push((
         "s32_bed_replay_reads",
         s32_bed_replay_reads(auth, raw, bucket, &g1).await,
+    ));
+    // S42 (S6.23 J1): a joiner's window listing against DeleteBucket, the listing committed inside its transaction
+    #[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+    out.push((
+        "s42_listing_vs_delete_bucket",
+        Box::pin(s42_listing_vs_delete_bucket(auth, raw)).await,
     ));
     // S30 last: it removes and rewrites the DeploymentDescriptor, restoring the served layout before it returns
     out.push((
@@ -3996,6 +4288,162 @@ async fn s31_crashed_publication_locks(
     Ok(())
 }
 
+/// S42 (S6.23 J1, nv-stx3's SEAM-11 condition 4 by conflict): a window listing by a node the bed's holders do not name
+/// (a joiner, J) against a DeleteBucket by node M, in the run's own namespace `0x42` with a bucket, a name and node IDs
+/// drawn for the run.
+/// - DENY (the exact interleaving): M's DeleteBucket transaction begins (start timestamp taken); J's listing then adds
+///   the bucket (CP-019 `bed_put_node_window`: the bucket record read for update, a Lock write, J1a) and commits; then
+///   the DeleteBucket runs and must refuse (`MD_BUCKET_NOT_EMPTY`, J1b's scan after its bucket lock) or conflict
+///   (`MD_CONFLICT`), and never commits `Deleting`.
+/// - ALLOW: J's row drained (lists nothing), the same DeleteBucket commits, which also proves the DENY left the bucket
+///   `Active` (a `Deleting` bucket is `ERR_CONCEALED_NOT_FOUND`).
+/// - DENY: a listing of the `Deleting` bucket afterwards is refused (`ERR_CONCEALED_NOT_FOUND`) and writes nothing.
+///
+/// J's row is removed at the end.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+async fn s42_listing_vs_delete_bucket(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::bucket_admin::{
+        CreateBucketRequest, DeleteBucketRequest, create_bucket, delete_bucket_fenced,
+        delete_bucket_fenced_racing,
+    };
+    use nv_stx_metadata::authority::{
+        NamespaceKey, NodeWindowKey, OP_CREATE_BUCKET, OP_DELETE_BUCKET,
+    };
+    use nv_stx_metadata::records::node_window::NodeWindow;
+    use nv_stx_types::id::{BucketEncryptionProfileId, NodeId, SecurityDomainId};
+    let code = |e: &MdError| format!("{:?}", e.code());
+    let c = scope_for(1, 0x42, Some(OP_CREATE_BUCKET))?;
+    let d = scope_for(1, 0x42, Some(OP_DELETE_BUCKET))?;
+    let ns = nv_stx_types::NamespaceScope {
+        tenant: d.tenant_id().ok_or("tenant")?,
+        namespace: d.namespace_id().ok_or("namespace")?,
+    };
+    let me = ids(NodeId::from_bytes(run_bytes(0x4D)?), "node M")?;
+    let j = ids(NodeId::from_bytes(run_bytes(0x4A)?), "node J")?;
+    let b = ids(BucketId::from_bytes(run_bytes(0x42)?), "bucket")?;
+    let name: String = b
+        .as_bytes()
+        .iter()
+        .skip(2)
+        .take(6)
+        .map(|x| format!("{x:02x}"))
+        .collect();
+    let name = format!("s42-{name}");
+    step_ok(
+        Box::pin(create_bucket(
+            auth,
+            &CreateBucketRequest {
+                scope: &c,
+                bucket: b,
+                name: name.as_bytes(),
+                encryption_profile: ids(
+                    BucketEncryptionProfileId::from_bytes([0x40; 16]),
+                    "profile",
+                )?,
+                security_domain: ids(SecurityDomainId::from_bytes([0x41; 16]), "domain")?,
+                created_at_ns: 1_700_000_000_000_000_000,
+                commit_id: ids(CommitId::from_bytes(run_bytes(0xC1)?), "commit")?,
+                object_lock: None,
+            },
+        ))
+        .await,
+        "create",
+    )?;
+    let row = |buckets: Vec<Vec<u8>>, s: u64| NodeWindow {
+        node: j.as_bytes().to_vec(),
+        s,
+        mark: 1,
+        buckets,
+        epoch: 1,
+        seen: 0,
+        features: 0,
+    };
+    let del = |cid: [u8; 16]| -> Result<DeleteBucketRequest<'_>, String> {
+        Ok(DeleteBucketRequest {
+            scope: &d,
+            bucket: b,
+            commit_id: ids(CommitId::from_bytes(cid), "commit")?,
+        })
+    };
+    let jkey = NodeWindowKey { node: j }
+        .encode_in(&ns)
+        .map_err(|e| format!("key: {}", code(&e)))?;
+    let result: Result<(), String> = async {
+        // DENY: the listing commits after the DeleteBucket began and before it reads or commits anything
+        let listed = std::sync::Mutex::new(None);
+        let racer = async {
+            let r = auth
+                .bed_put_node_window(&ns, &row(vec![b.as_bytes().to_vec()], 10), None)
+                .await;
+            *listed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
+        };
+        let first = del(run_bytes(0xD1)?)?;
+        let got = Box::pin(delete_bucket_fenced_racing(
+            auth,
+            &first,
+            &[],
+            Some(me),
+            racer,
+        ))
+        .await;
+        let rev = match listed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            Some(Ok(rev)) => rev,
+            Some(Err(e)) => return Err(format!("the racing listing did not commit: {}", code(&e))),
+            None => return Err("the racing listing never ran".into()),
+        };
+        match got {
+            Err(e) if e.code() == md::MD_BUCKET_NOT_EMPTY || e.code() == md::MD_CONFLICT => {}
+            Err(e) => {
+                return Err(format!(
+                    "DeleteBucket after the racing listing: {}",
+                    code(&e)
+                ));
+            }
+            Ok(_) => {
+                return Err(
+                    "DeleteBucket committed Deleting under a listing committed inside it".into(),
+                );
+            }
+        }
+        // ALLOW: J's row drained, the DeleteBucket commits (so the DENY left the bucket Active)
+        let rev = auth
+            .bed_put_node_window(&ns, &row(Vec::new(), 11), Some(rev))
+            .await
+            .map_err(|e| format!("drain: {}", code(&e)))?;
+        let second = del(run_bytes(0xD2)?)?;
+        step_ok(
+            Box::pin(delete_bucket_fenced(auth, &second, &[], Some(me))).await,
+            "DeleteBucket after the drain",
+        )?;
+        // DENY: a listing of the Deleting bucket is refused and writes nothing
+        expect_code(
+            auth.bed_put_node_window(&ns, &row(vec![b.as_bytes().to_vec()], 12), Some(rev))
+                .await,
+            err::ERR_CONCEALED_NOT_FOUND,
+        )?;
+        let after = auth
+            .bed_node_window(&ns, j)
+            .await
+            .map_err(|e| format!("read J: {}", code(&e)))?;
+        match after {
+            Some((w, r)) if r == rev && w.buckets.is_empty() => Ok(()),
+            other => Err(format!("a refused listing wrote: {other:?}")),
+        }
+    }
+    .await;
+    raw_write(raw, jkey, None).await?;
+    result
+}
+
 /// S32 (the bench (A) crash replay, XO 9 November 2026), storage's crash-replay reads on real TiKV:
 /// - (A) `head_generations`: one batched read at one timestamp answers a published head's own generation and
 ///   `None` for an absent head (ALLOW); another namespace asking for the same bucket and key gets `None` (DENY);
@@ -4587,6 +5035,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s23_fenced_read_with_locks",
             "s27_async_commit",
             "s24_mvcc_safe_point",
+            "s42_listing_vs_delete_bucket",
         ]
     }
     #[cfg(all(not(feature = "test-doubles"), not(feature = "bed-config-source")))]
@@ -4851,6 +5300,7 @@ async fn s11_resolve_read(
             range: None,
             window_pages: 1,
             lineage_aware: true,
+            expected_selection: None,
         })
     };
     // PRESERVE: A's endpoint
@@ -5217,6 +5667,7 @@ async fn s10_bed_seed_lookup_credential(
         guard_keys: vec![PolicyGuardKey::Credential { credential: cred }],
         bucket: None,
         folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
+        version_id: None,
     };
     let req = encode_read_policy_state(&rps).map_err(|e| format!("request: {e:?}"))?;
     let got = adapter
@@ -5520,6 +5971,7 @@ async fn s12_bed_seed_bucket_policy_state(
             guard_keys: keys,
             bucket: bucket_name,
             folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
+            version_id: None,
         })
     };
     // PRESERVE: E's endpoint
@@ -6125,6 +6577,7 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
             guard_keys: keys,
             bucket: bucket_name,
             folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
+            version_id: None,
         })
     };
     let (adapter, peer) = (&adapter, &peer);

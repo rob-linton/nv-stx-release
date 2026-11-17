@@ -18,6 +18,25 @@ pub const MAX_TOTAL_HEADER_LEN: usize = 8192;
 /// Hard ceiling of `max_record_payload` (default 4 MiB, ≤ 16 MiB per pool; §3.8, §3.22). Bounds a record, never an
 /// object (INV-PF-17).
 pub const MAX_RECORD_PAYLOAD: u64 = 16 << 20;
+/// Where the fixed header carries `record_id` (§3.8: magic 8, header format and fixed length 2 + 2, total length 4,
+/// features 4 + 4, kind/representation/chunking/checksum 2 x 4, then tenant, namespace and security domain 16 each).
+pub const RECORD_ID_OFFSET: usize = 80;
+
+/// The `record_id` a TORN record prefix still carries (SEAM-04 §3.19 "Torn tail as absent": recovery checks a torn
+/// offset against the RecordDirectory before it truncates it): the 16 bytes at [`RECORD_ID_OFFSET`] when `prefix`
+/// starts with [`RECORD_MAGIC`], holds them whole and they are not zero. UNVERIFIED (no CRC covers a torn prefix): a
+/// lookup key only, never an identity a reader trusts.
+#[must_use]
+pub fn torn_record_id(prefix: &[u8]) -> Option<[u8; 16]> {
+    if prefix.get(..RECORD_MAGIC.len())? != RECORD_MAGIC {
+        return None;
+    }
+    let id: [u8; 16] = prefix
+        .get(RECORD_ID_OFFSET..RECORD_ID_OFFSET.checked_add(16)?)?
+        .try_into()
+        .ok()?;
+    (id != [0; 16]).then_some(id)
+}
 /// At most 32 TLVs per header (§3.8 `RecordHeaderV1`).
 pub const MAX_TLVS: usize = 32;
 /// PF-local `checksum_code` 1 = `crc32c-blocked` (§3.10).
@@ -301,6 +320,14 @@ pub(crate) fn check_profile_context(v: &[u8]) -> Result<(), FormatError> {
     Ok(())
 }
 
+/// AEAD_PARAMS value rules (§3.9): 32 bytes, reserved bytes 28..32 zero. Shared by record headers and the EC escrow.
+pub(crate) fn check_aead_params(v: &[u8]) -> Result<(), FormatError> {
+    if v.len() != 32 || !all_zero(v, 28, 32)? {
+        return Err(malformed("AEAD_PARAMS reserved bytes set"));
+    }
+    Ok(())
+}
+
 /// §3.9 table: every known TLV's flags, size and value rules, and the presence rules of §3.10.
 fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Result<(), FormatError> {
     if h.tlvs.len() > MAX_TLVS {
@@ -427,10 +454,8 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
             ));
         }
     }
-    if let Some(a) = first(h, TLV_AEAD_PARAMS)
-        && !all_zero(&a.value, 28, 32)?
-    {
-        return Err(malformed("AEAD_PARAMS reserved bytes set"));
+    if let Some(a) = first(h, TLV_AEAD_PARAMS) {
+        check_aead_params(&a.value)?;
     }
     let mb = first(h, TLV_MANIFEST_BINDING);
     if mb.is_none() == (h.kind == RecordKind::ManifestPage) {

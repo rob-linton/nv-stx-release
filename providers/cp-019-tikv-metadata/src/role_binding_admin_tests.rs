@@ -118,6 +118,7 @@ fn member_updates(mem: &Mem) -> Result<ProfileUpdated, MdError> {
         &scope,
         u64::try_from(current).unwrap(),
         selected(),
+        crate::namespace_profile::ProtectionRequest::Keep,
         &id,
         audit_of,
     ))

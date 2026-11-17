@@ -66,6 +66,9 @@ pub(crate) struct Store {
     pub(crate) markers: Vec<PublicationMarker>,
     /// Transactions begun.
     pub(crate) begins: usize,
+    /// (S3.4 F7) the TSO's physical milliseconds a transaction begun now reads: `start_ts` is this shifted left 18
+    /// bits plus the begin count (0, every earlier test: `start_ts` is the begin count, as before).
+    pub(crate) tso_ms: u64,
     /// `commit` calls (each publication attempt that reached its commit).
     pub(crate) commits: usize,
     /// S6.28 L1: the member count of each group commit (`commit_many` with more than one marker), in commit order.
@@ -218,7 +221,7 @@ impl MetadataAuthority for Mem {
             s.unavailable_begins -= 1;
             return Err(refuse(md::MD_QUORUM_UNAVAILABLE));
         }
-        let start_ts = s.begins as u64;
+        let start_ts = (s.tso_ms << 18) + s.begins as u64;
         drop(s);
         Ok(MemTxn {
             store: self.0.clone(),
@@ -341,6 +344,34 @@ impl GuardedTxn for MemTxn {
     ) -> Result<Option<Versioned<R>>, NvStxError> {
         self.store.lock().unwrap().single_reads += 1;
         self.locked_read(k)
+    }
+    /// (S3.4 F7) §3.7 `scan` over the committed rows, with the trait's bounds and limit rule, as storage's doubles
+    /// read them (the real-TiKV half is CP-019's).
+    async fn scan<R: Record>(
+        &mut self,
+        r: &nv_stx_metadata::authority::ScopedRange<R>,
+        limit: u32,
+    ) -> Result<nv_stx_metadata::authority::ScanRows<R>, NvStxError>
+    where
+        R::Key: nv_stx_metadata::authority::ScanKey,
+    {
+        use nv_stx_metadata::authority::ScanKey;
+        nv_stx_metadata::authority::check_scan_limit(limit)?;
+        let b = r.bounds(&self.scope)?;
+        let s = self.store.lock().unwrap();
+        s.rows
+            .range(b.start..b.end)
+            .take(usize::try_from(limit).unwrap())
+            .map(|(k, (body, revision))| {
+                Ok((
+                    R::Key::decode_under(&self.scope, k)?,
+                    Versioned {
+                        record: R::decode_body(body, R::SCHEMA_VERSION)?,
+                        revision: *revision,
+                    },
+                ))
+            })
+            .collect()
     }
     async fn get_many<R: Record>(
         &mut self,
@@ -872,6 +903,7 @@ impl Case {
                 conditional: PutCondition::None,
                 generation: InternalGenerationId::from_bytes([generation; 16]).unwrap(),
                 metadata: PutMetadata::default(),
+                expected_head: None,
             },
             verdict: PermitVerdict::for_test(commit, len),
             receipts,
@@ -901,40 +933,24 @@ impl Case {
         self.put.conditional = cond;
         self
     }
+    /// (S4.7 folder ACL slice B) This case pinned to `pin` (G3 `HeadIs`).
+    pub(crate) fn pinned(mut self, pin: super::super::engine::ExpectedHead) -> Self {
+        self.put.expected_head = Some(pin);
+        self
+    }
     pub(crate) fn with_metadata(mut self, metadata: PutMetadata) -> Self {
         self.put.metadata = metadata;
         self
     }
     pub(crate) fn req<'a>(&'a self, ctx: &'a RequestContext) -> PublishRequest<'a> {
         PublishRequest {
-            tso_ordered: false,
-            ctx,
-            put: &self.put,
-            verdict: &self.verdict,
             commit_id: self.commit,
             manifest_id: self.manifest,
             receipts: &self.receipts,
-            inline: None,
             etag: b"\"0123456789abcdef0123456789abcdef\"".to_vec(),
             committed_at_ns: 1_762_000_000_000_000_000,
             placement_generation: self.placement_generation,
-            quota: None,
-            chunks: &[],
-            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
-            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
-            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
-            staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
-            versioning: None,
-            retention: Default::default(),
-            writer: None,
-            ec: None,
-            copies: None,
-            release: None,
+            ..PublishRequest::test_default(ctx, &self.put, &self.verdict)
         }
     }
 }
@@ -2248,6 +2264,118 @@ fn ct_io_55_head_moved_gives_precondition_after_retry() {
     assert_eq!((begins, commits, markers, rows), (2, 1, 0, 1));
 }
 
+// --- S4.7 folder ACL slice B: G3 HeadIs(Selection), the folder decision's pin (SEAM-05 §6 row 31, INV-IO-07) -------
+
+fn generation(g: u8) -> InternalGenerationId {
+    InternalGenerationId::from_bytes([g; 16]).unwrap()
+}
+
+/// ALLOW: an unchanged head publishes in one attempt (one begin, one commit: no extra round trip for the pin). A key
+/// with no head pinned to "no version" publishes; the next PUT, pinned to the version that one published, replaces it.
+#[test]
+fn s47_folder_put_an_unchanged_head_publishes_in_one_attempt() {
+    use super::super::engine::ExpectedHead::{NoVersion, Version};
+    let ctx = context();
+    let md = Mem::default();
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10]).pinned(NoVersion)).unwrap();
+    let (begins, commits, _, _) = counts(&md);
+    assert_eq!((begins, commits), (1, 1), "one attempt");
+    let out = run(
+        &md,
+        &ctx,
+        &Case::new(0x12, 0x62, &[10]).pinned(Version(generation(0x11))),
+    )
+    .unwrap();
+    assert_eq!(out.version_seq, 2);
+    let (begins, commits, _, _) = counts(&md);
+    assert_eq!((begins, commits), (2, 2), "one attempt each");
+}
+
+/// DENY: a version published between the decision and the commit. Over the current version 0x11, a PUT pinned to "no
+/// version" (the decision saw a new key) and one pinned to another version each refuse `IO_SELECTION_MOVED` (guard
+/// `io.g3`) in one attempt, never 412 and never `IO_PUBLISH_CONFLICT`, and write nothing: no commit, no row, the head
+/// still 0x11 and the PUT's version absent.
+#[test]
+fn s47_folder_put_a_moved_head_refuses_selection_moved_and_publishes_nothing() {
+    use super::super::engine::ExpectedHead::{NoVersion, Version};
+    let ctx = context();
+    let md = Mem::default();
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    let before = counts(&md);
+    for (i, pin) in [NoVersion, Version(generation(0x13))]
+        .into_iter()
+        .enumerate()
+    {
+        let e = run(&md, &ctx, &Case::new(0x12, 0x62, &[10]).pinned(pin)).unwrap_err();
+        assert_eq!(e.code(), io::IO_SELECTION_MOVED, "{pin:?}");
+        assert_ne!(e.code(), io::IO_PRECONDITION_FAILED);
+        assert_eq!(e.guard(), GuardId::new("io.g3"));
+        assert_eq!(
+            counts(&md),
+            (before.0 + 1 + i, before.1, before.2, before.3),
+            "{pin:?}: one begin, nothing committed or written"
+        );
+    }
+    // the 0x11 version is still current: a PUT pinned to it publishes
+    run(
+        &md,
+        &ctx,
+        &Case::new(0x14, 0x64, &[10]).pinned(Version(generation(0x11))),
+    )
+    .unwrap();
+}
+
+/// DENY (INV-IO-07, the conflict-detecting read): another writer publishes after this attempt read the head and before
+/// it commits. The commit conflicts on the head (a guard key, retried as INV-IO-52 says), the retry re-evaluates G3 on
+/// the moved head and refuses `IO_SELECTION_MOVED`: two begins, one commit attempt, no marker and only the other
+/// writer's row, never `IO_PUBLISH_CONFLICT` and never a third attempt (the miss itself is not retried).
+#[test]
+fn s47_folder_put_a_head_moved_before_commit_conflicts_then_refuses() {
+    use super::super::engine::ExpectedHead::NoVersion;
+    let ctx = context();
+    let md = Mem::default();
+    let other = Case::new(0x13, 0x63, &[10]);
+    let theirs = build(&other.req(&ctx), None).unwrap();
+    let (k, b) = row(&ctx, &theirs.head_key, &theirs.head);
+    md.0.lock().unwrap().before_commit = Some(Box::new(move |n, rows| {
+        if n == 1 {
+            rows.insert(k.clone(), (b.clone(), 1));
+        }
+    }));
+    let c = Case::new(0x11, 0x61, &[10]).pinned(NoVersion);
+    let e = run(&md, &ctx, &c).unwrap_err();
+    assert_eq!(e.code(), io::IO_SELECTION_MOVED);
+    assert_ne!(e.code(), io::IO_PUBLISH_CONFLICT);
+    assert_eq!(counts(&md), (2, 1, 0, 1));
+}
+
+/// The client's condition is evaluated first (owner ruling 4). Over the current version 0x11:
+/// - DENY 412: `If-None-Match: *` with a pin that also misses gives `IO_PRECONDITION_FAILED`, never the pin's code;
+/// - DENY: an `If-Match` that holds with a pin that misses gives `IO_SELECTION_MOVED` (the miss alone), never 412;
+/// - ALLOW: the same `If-Match` with the pin on 0x11 publishes.
+#[test]
+fn s47_folder_put_client_conditions_are_evaluated_before_the_pin() {
+    use super::super::engine::ExpectedHead::{NoVersion, Version};
+    let ctx = context();
+    let md = Mem::default();
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    let both = Case::new(0x12, 0x62, &[10])
+        .with(PutCondition::IfNoneMatchAny)
+        .pinned(NoVersion);
+    let e = run(&md, &ctx, &both).unwrap_err();
+    assert_eq!(e.code(), io::IO_PRECONDITION_FAILED, "both fail: 412");
+    let etag = b"\"0123456789abcdef0123456789abcdef\"".to_vec();
+    let pin_only = Case::new(0x12, 0x62, &[10])
+        .with(PutCondition::IfMatch(etag.clone()))
+        .pinned(Version(generation(0x13)));
+    let e = run(&md, &ctx, &pin_only).unwrap_err();
+    assert_eq!(e.code(), io::IO_SELECTION_MOVED, "the pin alone: never 412");
+    let fine = Case::new(0x12, 0x62, &[10])
+        .with(PutCondition::IfMatch(etag))
+        .pinned(Version(generation(0x11)));
+    assert_eq!(run(&md, &ctx, &fine).unwrap().version_seq, 2);
+}
+
 /// D5 DENY (unit half of CT-IO-55; INV-IO-52): a conflict on every attempt ends `IO_PUBLISH_CONFLICT` after the
 /// bounded retries, never 412; four publication commits, one read-only check of the version key, jittered waits
 /// under the profile's ceilings (1, 2, 4 ms), and nothing written.
@@ -3339,6 +3467,201 @@ fn deny_a_job_refused_on_the_retry_publishes_nothing() {
     assert_eq!(e.code(), nv_stx_errors::ext::EXT_CAPABILITY_DENIED);
     assert_eq!(counts(&md).2, 0, "no marker");
     assert_eq!(read_job(&md, &ctx), job_row());
+}
+
+/// (S4.7, SEAM-14 §3.16) A derived publication may carry a gate: storage's folder decision rechecks, on each attempt's
+/// own NsPolicy stripe 0, the policy generation it decided at. ALLOW: the gate runs on that read and the output commits
+/// with its job row. DENY: the gate's refusal in the first attempt publishes nothing (no commit, no marker, no row
+/// beyond the seeded job and stripe) and leaves the job row as it was.
+#[test]
+fn s47_folder_derived_a_job_publication_runs_its_gate_before_any_write() {
+    let ctx = context();
+    let c = derived_case();
+    let job = || ScriptJob {
+        fence: 3,
+        refuse_on: 0,
+        runs: Mutex::new(0),
+    };
+    // ALLOW
+    let md = Mem::default();
+    seed_job(&md, &ctx);
+    seed_stripe0(&md, &ctx, 4);
+    let (j, gate) = (
+        job(),
+        ScriptGate::new(0, nv_stx_errors::io::IO_PUBLISH_CONFLICT),
+    );
+    let mut req = c.req(&ctx);
+    req.job = Some(&j);
+    req.gate = Some(&gate);
+    let out = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap();
+    assert_eq!(out.version_seq, 1);
+    assert_eq!(gate.runs(), vec![Some(4)]);
+    assert_eq!(
+        read_job(&md, &ctx).output_generation,
+        c.put.generation.as_bytes().to_vec()
+    );
+    // DENY
+    let md = Mem::default();
+    seed_job(&md, &ctx);
+    seed_stripe0(&md, &ctx, 4);
+    let (j, gate) = (
+        job(),
+        ScriptGate::new(1, nv_stx_errors::io::IO_PUBLISH_CONFLICT),
+    );
+    let mut req = c.req(&ctx);
+    req.job = Some(&j);
+    req.gate = Some(&gate);
+    let e = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::io::IO_PUBLISH_CONFLICT);
+    assert_eq!(
+        counts(&md),
+        (1, 0, 0, 2),
+        "only the seeded job row and stripe"
+    );
+    assert_eq!(read_job(&md, &ctx), job_row());
+}
+
+/// (S4.7, SEAM-14 §3.16) A gate as storage's derived output in a bucket without folders carries: it records the
+/// `folders_ever` and the NsPolicy stripe 0 generation its attempt read (the product decision's pin) and refuses a set
+/// `folders_ever`.
+#[derive(Debug, Default)]
+struct BucketGate {
+    seen: Mutex<Vec<(Option<bool>, Option<u64>)>>,
+}
+
+impl PublishGate for BucketGate {
+    fn admit(&self, facts: &GateFacts<'_>) -> Result<(), NvStxError> {
+        let ever = facts.bucket.map(|b| b.folders_ever);
+        let stripe = facts.policy_stripe0.map(|s| s.policy_generation);
+        self.seen.lock().unwrap().push((ever, stripe));
+        if ever == Some(true) {
+            return Err(NvStxError::builder(nv_stx_errors::io::IO_PUBLISH_CONFLICT).build());
+        }
+        Ok(())
+    }
+}
+
+/// `ctx`'s Active, Unversioned bucket, with `folders_ever` as given.
+fn seed_bucket_folders(md: &Mem, ctx: &RequestContext, folders_ever: bool) {
+    use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
+    use nv_stx_types::Cbe as _;
+    let b = bucket_ctx();
+    let rec = BucketRecord {
+        bucket_id: b.bucket.as_bytes().to_vec(),
+        name: b"photos".to_vec(),
+        owner_principal: vec![6; 16],
+        created_at_ns: 1,
+        versioning: Versioning::Unversioned as i32,
+        encryption_profile: b.encryption.id.as_bytes().to_vec(),
+        pipeline_generation: b.pipeline_generation.get(),
+        bucket_policy_generation: 1,
+        state: BucketState::Active as i32,
+        context: b.to_cbe_vec(),
+        provider_attachment: Vec::new(),
+        folders_ever,
+    };
+    let key = BucketRecordKey { bucket: b.bucket }
+        .encode(&scope(ctx))
+        .unwrap();
+    let mut body = Vec::new();
+    rec.encode_body(&mut body).unwrap();
+    md.0.lock().unwrap().rows.insert(key, (body, 1));
+}
+
+/// (S4.7, SEAM-14 §3.16) A derived output in a bucket whose fresh read saw no folder carries a gate on the attempt's
+/// own BucketRecord and, for its product decision's pin, NsPolicy stripe 0. PRESERVE: on an unchanged bucket it adds
+/// exactly one read, the stripe 0 key, in the fenced BucketRecord's own batch: every other per-key read, the single
+/// reads and the batches are those of the same publication with no gate, and it commits. DENY: a first folder created
+/// between the fresh read and the publication (`folders_ever` now set) refuses the attempt retryably,
+/// `IO_PUBLISH_CONFLICT`, before any write: no commit, no marker, the job row as it was. On a conflict retry the gate runs
+/// again, on the retry's own read.
+#[test]
+fn s47_folder_derived_a_bucket_gate_adds_only_the_stripe_key_and_refuses_a_first_folder() {
+    let ctx = context();
+    let c = derived_case();
+    let job = || ScriptJob {
+        fence: 3,
+        refuse_on: 0,
+        runs: Mutex::new(0),
+    };
+    let fresh = |folders_ever: bool| {
+        let md = Mem::default();
+        seed_job(&md, &ctx);
+        seed_stripe0(&md, &ctx, 4);
+        seed_bucket_folders(&md, &ctx, folders_ever);
+        md
+    };
+    let reads = |md: &Mem| {
+        let s = md.0.lock().unwrap();
+        (s.reads_of.clone(), s.single_reads, s.batch_reads)
+    };
+    let stripe_key = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    }
+    .encode(&scope(&ctx))
+    .unwrap();
+    // the baseline: the same derived publication with no gate
+    let base = fresh(false);
+    let j = job();
+    let mut req = c.req(&ctx);
+    req.job = Some(&j);
+    block_on(publish_paced(&base, &req, &TestPacer::new())).unwrap();
+    // PRESERVE
+    let md = fresh(false);
+    let (j, gate) = (job(), BucketGate::default());
+    let mut req = c.req(&ctx);
+    req.job = Some(&j);
+    req.gate = Some(&gate);
+    let out = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap();
+    assert_eq!(out.version_seq, 1);
+    assert_eq!(*gate.seen.lock().unwrap(), vec![(Some(false), Some(4))]);
+    let (mut gated, singles, batches) = reads(&md);
+    let (base_keys, base_singles, base_batches) = reads(&base);
+    assert!(
+        !base_keys.contains_key(&stripe_key),
+        "an ungated publication never reads stripe 0"
+    );
+    assert_eq!(
+        gated.remove(&stripe_key),
+        Some(1),
+        "the gate reads stripe 0 once"
+    );
+    // this double runs `get_fenced_lock_ahead_also`'s default (the fenced read, then `also` as one plain read); CP-019's
+    // implementor joins `also` to the fenced read's own request (authority.rs, "the D36 permit-view fold"), no round trip
+    assert_eq!(
+        (gated, singles, batches),
+        (base_keys, base_singles + 1, base_batches),
+        "nothing else: the same keys and batches, and only the stripe's own read"
+    );
+    // DENY
+    let md = fresh(true);
+    let (j, gate) = (job(), BucketGate::default());
+    let mut req = c.req(&ctx);
+    req.job = Some(&j);
+    req.gate = Some(&gate);
+    let e = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::io::IO_PUBLISH_CONFLICT);
+    assert_eq!(*gate.seen.lock().unwrap(), vec![(Some(true), Some(4))]);
+    let (_, commits, markers, rows) = counts(&md);
+    assert_eq!(
+        (commits, markers, rows),
+        (0, 0, 3),
+        "only the seeded job, stripe and bucket"
+    );
+    assert_eq!(read_job(&md, &ctx), job_row());
+    // a conflict retry runs the gate again on its own read
+    let md = fresh(false);
+    md.0.lock().unwrap().conflict_on.insert(1);
+    let (j, gate) = (job(), BucketGate::default());
+    let mut req = c.req(&ctx);
+    req.job = Some(&j);
+    req.gate = Some(&gate);
+    block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap();
+    assert_eq!(
+        *gate.seen.lock().unwrap(),
+        vec![(Some(false), Some(4)), (Some(false), Some(4))]
+    );
 }
 
 /// DENY: a kernel verdict never publishes without a job (a client PUT cannot skip its permit), and a job never

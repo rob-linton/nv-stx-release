@@ -253,11 +253,14 @@ pub(crate) fn public_version_text(generation: InternalGenerationId, versioned: b
 /// versioning module; none otherwise, so only an Unversioned bucket is written (fail closed).
 pub(super) fn version_policy()
 -> Option<&'static dyn nv_stx_object_io::pipeline::versioning::VersionPolicy> {
-    #[cfg(any(test, feature = "bed-config-source"))]
+    // S4.6 (XO, 15 November 2026): the same gate as the versioning module itself (`exec.rs`), so a release build's
+    // PUT publishes under the installed provider; a bed-only gate here left an Enabled bucket's PUT 501 in every dist
+    // build even with the provider installed
+    #[cfg(any(test, feature = "data-path"))]
     {
         super::versioning::object_policy()
     }
-    #[cfg(not(any(test, feature = "bed-config-source")))]
+    #[cfg(not(any(test, feature = "data-path")))]
     {
         None
     }
@@ -800,27 +803,39 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         at: Instant,
         sealer: Option<Box<dyn RecordSealer + 's>>,
     ) -> Result<Self, PutRefused> {
-        let (generation, declared_len, part, metadata) = match &admitted.target {
-            AdmittedTarget::Put {
-                generation,
-                declared_len,
-                metadata,
-            } => (*generation, *declared_len, None, metadata.clone()),
-            // a part stores no metadata (the version's comes at Complete)
-            AdmittedTarget::Part {
-                generation,
-                declared_len,
-                upload_id,
-                part_number,
-                checksum_alg,
-            } => (
-                *generation,
-                *declared_len,
-                Some((*upload_id, *part_number, *checksum_alg)),
-                PutMetadata::default(),
-            ),
-            _ => return Err(internal(PutCheck::Engine)),
-        };
+        let (generation, declared_len, part, metadata, expected_head, if_none_match_any) =
+            match &admitted.target {
+                AdmittedTarget::Put {
+                    generation,
+                    declared_len,
+                    metadata,
+                    expected_head,
+                    if_none_match_any,
+                } => (
+                    *generation,
+                    *declared_len,
+                    None,
+                    metadata.clone(),
+                    *expected_head,
+                    *if_none_match_any,
+                ),
+                // a part stores no metadata (the version's comes at Complete)
+                AdmittedTarget::Part {
+                    generation,
+                    declared_len,
+                    upload_id,
+                    part_number,
+                    checksum_alg,
+                } => (
+                    *generation,
+                    *declared_len,
+                    Some((*upload_id, *part_number, *checksum_alg)),
+                    PutMetadata::default(),
+                    None,
+                    false,
+                ),
+                _ => return Err(internal(PutCheck::Engine)),
+            };
         // WP-D2-02 slice 2 (SEAM-16 §3.10 merge rule): a client never writes a binding's namespace, on every PUT, with
         // or without a bound gate: otherwise a client could forge what reads as a gate's annotation. Refused before any
         // byte is staged, as an invalid name (S3 InvalidArgument)
@@ -864,9 +879,18 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             bucket,
             key,
             len: declared_len,
-            conditional: PutCondition::None,
+            // SEAM-05 INV-IO-07: (S3 If-None-Match) PutTarget field 11, held by the publication's G3 in W6 (a part
+            // publishes no version and carries none); every early answer waits for it (`conditional` is not None)
+            conditional: if if_none_match_any {
+                PutCondition::IfNoneMatchAny
+            } else {
+                PutCondition::None
+            },
             generation,
             metadata,
+            // SEAM-05 INV-IO-07: (S4.7 folder ACL slice B) the lb's PutTarget pin, held by the publication's G3 HeadIs
+            // on the head it reads for update in W6 (a part publishes no version and carries none)
+            expected_head,
         };
         let engine = |e: NvStxError| refusal(PutCheck::Engine, engine_status(&e), e, false);
         // q79 C7 (XO ruling of 13 November 2026): a part of more than one page's records is admitted; its commit stages
@@ -1020,8 +1044,20 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         }
     }
 
-    /// S4.12 slice 1: writes this PUT as one erasure-coded stripe (`PutSession::set_ec`, which applies it only to a
-    /// whole body of exactly `k` records written on the shared lane, never to a held or striped one); called right after
+    /// S4.12b C2b-2: the manifest-auth authenticator this PUT's coded stripes' descriptors are tagged with
+    /// (`PutSession::set_descriptor_auth`); only after [`Self::set_ec`] applied. Whether it was taken.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn set_descriptor_auth(
+        &mut self,
+        auth: std::sync::Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>,
+    ) -> bool {
+        self.ingest
+            .as_mut()
+            .is_some_and(|ingest| ingest.set_descriptor_auth(auth))
+    }
+
+    /// S4.12 slice 1: writes this PUT as erasure-coded stripes (`PutSession::set_ec`, which applies it only to a whole
+    /// body of `n × k` records, S4.12b A2 over one page too, never to a held, chained or striped one); called right after
     /// `accept` and the bench hold, before any window and before [`Self::set_stripe`]. Whether it applies.
     ///
     /// # Errors
@@ -1041,6 +1077,12 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         if on && self.deferring_last {
             self.deferring = false;
             self.deferring_last = false;
+        }
+        // S4.12b A2: a coded body over one page writes nothing on its stream (its stripes go to each pool's shared lane),
+        // so it has no stream segment to name or reclaim when it ends (`stream_release`); its abandoned records are
+        // orphans for CP-017's sweep, as a one-page coded PUT's are
+        if on {
+            self.stream = self.ingest.as_ref().and_then(PutSession::stream);
         }
         Ok(on)
     }
@@ -2648,6 +2690,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             // S4.6 slice 3: the holder's PUT is never answered before its guarded publication (two-sync)
             && self.writer.is_none()
             && matches!(self.req.conditional, PutCondition::None)
+            // SEAM-05 INV-IO-01: (S4.7 folder ACL slice B) a pinned PUT is never answered before the W6 transaction that
+            // holds its G3 HeadIs: a moved head must refuse it (IO_SELECTION_MOVED), never be found after an answer
+            && self.req.expected_head.is_none()
             && (ready.inline().is_none() || self.holds_deferred())
             && (chunk_count(ready.receipts().len()) == 0 || chained)
             && raw
@@ -2775,7 +2820,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 )
         });
         // q87 MP1: an UploadPart is held as a PUT is (its OBJECT_META is v3, with the part section)
+        // (S4.7 folder ACL slice B) a pinned PUT is never answered early (`early_eligible`), so it holds nothing either
         if matches!(self.req.conditional, PutCondition::None)
+            && self.req.expected_head.is_none()
             && raw
             && self.object_meta_fits(0, false)
             && let Some(ingest) = self.ingest.as_mut()

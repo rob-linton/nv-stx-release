@@ -35,7 +35,7 @@
 //! write).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,7 @@ use nv_stx_errors::{ErrorCode, auz};
 use nv_stx_mgmt_api::dispatch::{DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse};
 use nv_stx_mgmt_api::scc::{
     HandlerRole, ProductDispatchError, ProviderOrigin, Role, SccSession, SccTransport,
+    StorageDiscoveryReport,
 };
 use nv_stx_types::id::RequestId;
 
@@ -262,6 +263,16 @@ pub(crate) trait StorageScc: Send + Sync {
         encoded: &[u8],
         origin: ProviderOrigin,
     ) -> Result<DispatchResponse, SccFailure>;
+
+    /// (S1.6 task 5) One read-only storage discovery pass: the `StorageDiscoveryReport` that answered the query,
+    /// checked (`nv_stx_mgmt_api::scc::check_report`); a report naming an error is returned as it is. A source that
+    /// cannot ask answers [`SccFailure::NotSent`].
+    ///
+    /// # Errors
+    /// [`SccFailure`].
+    fn storage_discovery(&self) -> Result<StorageDiscoveryReport, SccFailure> {
+        Err(SccFailure::NotSent)
+    }
 }
 
 /// Opens one SCC session to the storage role.
@@ -296,6 +307,8 @@ pub(crate) struct SupervisorStorageScc {
     queued: AtomicUsize,
     /// The bound on the wait for `shared` ([`SCC_TIMEOUT`]; a test's shorter one).
     lock_wait: Duration,
+    /// (S1.6 task 5) The next storage discovery query's `request_id`, from 1.
+    discovery_ids: AtomicU64,
 }
 
 /// One place in the queue, given back on drop.
@@ -326,6 +339,7 @@ impl SupervisorStorageScc {
             shared: Mutex::new(None),
             queued: AtomicUsize::new(0),
             lock_wait: SCC_TIMEOUT,
+            discovery_ids: AtomicU64::new(1),
         }
     }
 
@@ -351,8 +365,21 @@ impl SupervisorStorageScc {
         *self.launch.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// Whether a launch is held (the tests' view of the launch state).
-    #[cfg(test)]
+    /// Whether the storage role behind the socket is the launch carrying `token`: one fresh SCC session's `Hello`, its
+    /// `HelloAck` checked against `token` as the storage role (`check_hello_ack`, constant-time token match), then
+    /// closed. The agent's start adopts a running storage only on `Ok` (`super::storage_launch`); nothing else is sent.
+    ///
+    /// # Errors
+    /// The dial failed, storage did not answer, or its `HelloAck` was refused (the text names why, never a token).
+    pub(crate) fn proves(&self, token: &InstanceToken) -> Result<(), String> {
+        let t = (self.dial)().map_err(|e| format!("the supervisor socket was not reached: {e}"))?;
+        SccSession::open(t, token, Role::Storage)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Whether a launch is held: the storage relaunch ticker's stop condition (`super::storage_launch`, storage
+    /// admission PR2: it never restarts a storage whose token is held), and the tests' view of the launch state.
     pub(crate) fn holds_launch(&self) -> bool {
         self.launch
             .lock()
@@ -362,12 +389,12 @@ impl SupervisorStorageScc {
 
     /// Runs `exchange` on the shared session (opening one if there is none, or it broke, or it was checked against
     /// another launch), after a place in the bounded queue.
-    fn on_session(
+    fn on_session<R>(
         &self,
         exchange: impl FnOnce(
             &mut SccSession<Box<dyn SccTransport + Send>>,
-        ) -> Result<DispatchResponse, ProductDispatchError>,
-    ) -> Result<DispatchResponse, SccFailure> {
+        ) -> Result<R, ProductDispatchError>,
+    ) -> Result<R, SccFailure> {
         // #2250 review M1: a bounded queue, never an unbounded pile-up behind one slow exchange
         if self.queued.fetch_add(1, Ordering::SeqCst) >= MAX_SCC_QUEUE {
             self.queued.fetch_sub(1, Ordering::SeqCst);
@@ -443,6 +470,12 @@ impl StorageScc for SupervisorStorageScc {
         origin: ProviderOrigin,
     ) -> Result<DispatchResponse, SccFailure> {
         self.on_session(|s| s.forward(handler, id, encoded, origin))
+    }
+
+    fn storage_discovery(&self) -> Result<StorageDiscoveryReport, SccFailure> {
+        // never 0: the counter starts at 1, and a wrapped one skips 0
+        let id = self.discovery_ids.fetch_add(1, Ordering::Relaxed).max(1);
+        self.on_session(|s| s.storage_discovery(id))
     }
 }
 

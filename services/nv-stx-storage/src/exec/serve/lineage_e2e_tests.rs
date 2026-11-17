@@ -80,7 +80,7 @@ use nv_stx_cp_019_tikv_metadata::test_doubles::{
     put_raw_rows, put_raw_rows_locked, scan_raw_rows, scan_raw_rows_at_version,
 };
 use nv_stx_encoded_store::pool::{Attachment, PoolLifecycle as _, PoolRegistration};
-use nv_stx_errors::{auz, ext};
+use nv_stx_errors::{auz, ext, io};
 use nv_stx_extension_api::publication::{
     DerivedOutput, DerivedOutputProposal, JobFence, PublicationSink as _, PublishFailure,
     PublishedVersion,
@@ -321,6 +321,9 @@ fn proposal_job(source: &[u8], (job, idempotency): ([u8; 16], [u8; 32])) -> Deri
         },
         idempotency,
         job: JobFence { job, fence: FENCE },
+        // (S4.7, SEAM-14 §3.16, merged from main) the invoking principal's product decision runs before the lineage
+        // owner read: the bucket's owner, whose PutObject the CP-018 fixture allows
+        invoker: Some(fx::p(fx::OWNER)),
     }
 }
 
@@ -791,10 +794,18 @@ async fn revoke_between(
     check(hook_ran == 1, || {
         format!("{case}: the hook ran {hook_ran} times")
     })?;
-    check(
-        got == Err(PublishFailure::Retry(auz::AUZ_POLICY_CHANGED)),
-        || format!("{case}: publish answered {got:?}, not Retry(AUZ_POLICY_CHANGED)"),
-    )?;
+    // (XO ruling (a), 16 Nov 2026, #2384's merge of main) a bucket policy change is also rechecked by S4.7's product
+    // decision gate in the same transaction, which may refuse first as Retry(IO_PUBLISH_CONFLICT): either retry refusal
+    // before any write is right, and the raw scan below stays the oracle. A membership revoke is the lineage
+    // PolicyGuards' alone, so it stays pinned to AUZ_POLICY_CHANGED
+    let refused = got == Err(PublishFailure::Retry(auz::AUZ_POLICY_CHANGED))
+        || (case.starts_with("BucketPolicy")
+            && got == Err(PublishFailure::Retry(io::IO_PUBLISH_CONFLICT)));
+    check(refused, || {
+        format!(
+            "{case}: publish answered {got:?}, not a retry refusal (AUZ_POLICY_CHANGED, or IO_PUBLISH_CONFLICT for a bucket policy change)"
+        )
+    })?;
     check(after == expect, || {
         format!("{case}: the refused publish wrote more than the revoke")
     })?;
@@ -841,6 +852,8 @@ impl Bed {
             ext: ext(),
             bench: None,
             lineage,
+            // (S4.7, merged from main) no bucket here has a folder, so the folder clock is never read
+            time: Arc::new(|| None),
             authz: Some(crate::meta_serve::cp018_providers(fx::release())),
             between,
         }
@@ -1583,11 +1596,13 @@ async fn race_revoke(
             Ok(format!("{line}; {published}"))
         }
         Err(_) => {
+            // (XO ruling (a), 16 Nov 2026) the revoke is a bucket policy change: S4.7's gate may refuse it first
             check(
-                got == Err(PublishFailure::Retry(auz::AUZ_POLICY_CHANGED)),
+                got == Err(PublishFailure::Retry(auz::AUZ_POLICY_CHANGED))
+                    || got == Err(PublishFailure::Retry(io::IO_PUBLISH_CONFLICT)),
                 || {
                     format!(
-                        "{half}: the revoke committed first, and publish answered {got:?}, not AUZ_POLICY_CHANGED"
+                        "{half}: the revoke committed first, and publish answered {got:?}, not a retry refusal"
                     )
                 },
             )?;

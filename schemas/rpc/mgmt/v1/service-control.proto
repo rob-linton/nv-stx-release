@@ -9,13 +9,17 @@
 //
 // This file defines the session start (`Hello`/`HelloAck`), the KMS administration relay (`KmsAdmin`/`KmsAdminResult`)
 // and product dispatch to handlers linked into a role service (`ProductDispatch`/`ProductDispatchResult`, tags 5 and 6,
-// §3.2.1; KMS slice 2e (ii-a1), the owners' assignment of 13 November 2026). The other §3.21.1 messages (`Readiness`,
+// §3.2.1; KMS slice 2e (ii-a1), the owners' assignment of 13 November 2026), and the storage discovery query and its
+// `StorageDiscoveryReport` (`StorageDiscoveryQuery`/`StorageDiscoveryReport`, tags 10 and 11, behind node
+// `GET /v1/system/nodes/{node_id}/storage-discoveries`; S1.6 task 5, the SEAM-17 co-owner's ruling of 16 November 2026).
+// Tags 7-9 are assigned to the storage fault messages. The other §3.21.1 messages (`Readiness`,
 // `ApplyConfig`/`ConfigApplied`, `Drain`/`Resume`/`DrainProgress`, `PrepareStop`/`StopReady`, `FenceEpoch`,
-// `StatusQuery`/`FootprintReport`, `CapabilityReport`, `StorageDiscoveryReport`, `DiagnosticsQuery`/`DiagnosticsResult`,
+// `StatusQuery`/`FootprintReport`, `CapabilityReport`, `DiagnosticsQuery`/`DiagnosticsResult`,
 // `DevControl`/`DevControlResult` and the SEAM-26 platform additions `OwnershipView`, `OwnershipRelease`,
 // `AdviceSetUpdate`, `ClockQualityBatch`, `ProposalRevalidate`, `ProposalExecute`, `ProposalOutcome`) take later
-// `ScMessage.body` tags (7 and up) through SEAM-17's change protocol; they are not defined here yet. Field numbers are
-// append-only and never reused.
+// `ScMessage.body` tags (12 and up) through SEAM-17's change protocol; they are not defined here yet. Tags 7-9 are the
+// storage failpoint messages (`FaultArm`/`FaultDisarm`/`FaultResult`, S2.13 PR-3, the SEAM-17/19 owner's ruling of 13
+// November 2026). Field numbers are append-only and never reused.
 //
 // Protocol version 1.0 (`SCC_PROTOCOL_MAJOR`/`SCC_PROTOCOL_MINOR` in the mirror). The agent refuses to manage a role
 // whose `HelloAck.protocol_major` differs from its own.
@@ -31,8 +35,10 @@
 // - `HelloAck.loaded_artifact_digest` is exactly 32 bytes (SEAM-02 §3.7b ArtifactDigest, raw) and not all zero.
 // - `HelloAck.release_version` is 1..=64 bytes of printable ASCII.
 // - `HelloAck.capabilities` holds at most 32 entries, each 1..=64 bytes of printable ASCII without spaces. An entry
-//   the agent does not know is ignored; `mgmt-handler.v1:<role>` (SEAM-17 §3.2.1) and `kms-admin.v1` (a KMS role that
-//   accepts `KmsAdmin`) are defined. The agent relays `KmsAdmin` only to a KMS role that offered `kms-admin.v1`.
+//   the agent does not know is ignored; `mgmt-handler.v1:<role>` (SEAM-17 §3.2.1), `kms-admin.v1` (a KMS role that
+//   accepts `KmsAdmin`) and `dev.faults.v1` (a storage role built with dev-failpoints that accepts `FaultArm` and
+//   `FaultDisarm`) are defined. The agent relays `KmsAdmin` only to a KMS role that offered `kms-admin.v1`, and the
+//   fault messages only to a storage role that offered `dev.faults.v1` in that session's HelloAck.
 // - `KmsAdmin.request` and `KmsAdminResult.result` carry the protobuf encodings of SEAM-22 §3.19 `KmsAdminRequest`
 //   and `KmsAdminResult` (schemas/rpc/kms/v1/admin.proto) unchanged and opaque: the relaying agent never decodes them
 //   and adds no authority (nv-stx-kms verifies the SEAM-14 assertion itself).
@@ -45,6 +51,25 @@
 //   repeated or out-of-order part, a part of an unknown or closed request, a reassembled total above the bound (1 MiB +
 //   64 KiB request, 4 MiB + 64 KiB response), more than 32 dispatches open on one session, or a role this service does
 //   not answer.
+// - `StorageDiscoveryQuery` goes only to the storage role; `request_id` is not 0. nv-stx-storage answers it with one
+//   `StorageDiscoveryReport` carrying the same `request_id`, after one read-only discovery pass (SEAM-04 §3.2,
+//   CT-PF-30): it never writes, formats or claims anything to answer. A role that does not serve the query closes the
+//   session (a message the role does not accept).
+// - `StorageDiscoveryReport`: either `error` is empty and the report holds the pass's records, or `error` names the
+//   SEAM-20 code of a failed pass (1..=64 bytes, `[A-Z0-9_]`) and `discoveries` is empty, `truncated` false and
+//   `observed_unix_ms` 0; the agent answers that as unavailable, never as an empty list. `discoveries` holds at most
+//   64 entries, sorted by `mount_ref`: storage sends the first 64 (or fewer, when 64 would not fit one packet) and
+//   then sets `truncated`. `observed_unix_ms` is storage's synchronised clock at the pass (0 when it has none).
+// - `StorageDiscoveryEntry` mirrors one SEAM-04 §3.2 `StorageDiscovery`, one field per member, as text: every string
+//   is at most 256 bytes with no control character, and the enumerated fields carry the SEAM-04 names:
+//   `fs_uuid` the canonical lowercase 8-4-4-4-12 UUID, empty when discovery found none (never guessed), with
+//   `fs_uuid_source` `udev` (empty with it); `device_id_kind` `none`, `nguid`, `eui64` or `wwn`, `device_id` the
+//   identity bytes in lowercase hex (empty for `none`) and `device_serial` the serial; `attachment` `dpu-pcie`,
+//   `dpu-hba`, `host-exported` or `unknown`, with `transport` `rdma`, `tcp`, `fc` or `loop` for `host-exported` only
+//   (else empty); `media_class` `nvme`, `hdd`, `ssd` or `emmc`; `descriptor` the state found at `nv-stx/POOL.desc`
+//   only, `none`, `ours` or `foreign`, never its bytes or IDs; `qualification` `production`, `development-only` or
+//   `unqualified`; `excluded` empty, or the reason `root-or-os-state`, `tray-cache-or-boot`,
+//   `not-enrolled-for-co-hosting` or `other-owner`. A report breaking a rule is refused whole by the agent.
 //
 // The Rust mirror is `nv_stx_mgmt_api::scc`, hand-written from this file and held to it by the golden fixtures in
 // `schemas/rpc/fixtures/mgmt-scc/v1/` (laid by `tools/fixture-ref/mgmt_scc.py`).
@@ -61,8 +86,81 @@ message ScMessage {
     KmsAdminResult kms_admin_result = 4;     // nv-stx-kms -> agent
     ProductDispatch product_dispatch = 5;    // agent -> role (§3.2.1)
     ProductDispatchResult product_dispatch_result = 6;  // role -> agent (§3.2.1)
-    // 7 and up: reserved for the other §3.21.1 messages (see the header).
+    FaultArm fault_arm = 7;                  // agent -> nv-stx-storage, dev-failpoints builds only (§3.18.6)
+    FaultDisarm fault_disarm = 8;            // agent -> nv-stx-storage, dev-failpoints builds only (§3.18.6)
+    FaultResult fault_result = 9;            // nv-stx-storage -> agent (§3.18.6)
+    StorageDiscoveryQuery storage_discovery_query = 10;    // agent -> nv-stx-storage
+    StorageDiscoveryReport storage_discovery_report = 11;  // nv-stx-storage -> agent
+    // 12 and up: reserved for the other §3.21.1 messages (see the header).
   }
+}
+
+// Storage failpoints armed through the card's dev.faults (S2.13 PR-3; SEAM-17 §3.18.6; the SEAM-17/19 owner's ruling of
+// 13 November 2026: new tags, never through ProductDispatch). The agent alone decides (Development at the pinned epoch,
+// the session's grant, the registry bound, the audit record written before the send); storage only holds what the
+// agent armed and fires it.
+// - Only a storage build with dev-failpoints offers `dev.faults.v1` in HelloAck.capabilities, decodes FaultArm and
+//   FaultDisarm and acts on them; the agent sends neither to a session whose HelloAck lacks it (re-read each session).
+// - A role that gets a body it does not know (an unknown tag: a build without dev-failpoints sees 7 and 8 so) answers a
+//   FaultResult with an empty id, state REFUSED and error_code ERR_UNSUPPORTED, changes nothing, and the session
+//   continues: never a silent no-op.
+// - Storage re-checks `failpoint` against its own compiled SEAM-05 §3.29 set (io.w6.before_commit,
+//   io.w6.after_commit_before_reply, io.w7.after_ack); another name is REFUSED ERR_UNSUPPORTED. Its registry is process
+//   memory: at most 64 live entries (one more is REFUSED ERR_LIMIT_EXCEEDED), each ending at `max_hits` hits or
+//   `expires_ms` after its receipt on storage's monotonic clock; a restart starts with none.
+// - An entry fires only for a write whose request context names `selector.namespace_id`, whose bucket is
+//   `selector.bucket_id` and whose object key starts with `selector.key_prefix`; never another bucket's.
+
+// Arms one storage failpoint, agent -> nv-stx-storage. A repeat with the same id and the same fields answers the
+// same entry (ARMED, its hits) and changes nothing; the same id with other fields is REFUSED
+// ERR_IDEMPOTENCY_KEY_REUSED. Field rules (else REFUSED ERR_MALFORMED_MESSAGE): `id` is 20 bytes (the development
+// session's 16 and the console seq's 4, big-endian), not all zero; `selector` is set; `max_hits` is 1..=1,000,000;
+// `expires_ms` is 1..=3,600,000; `request_id` is 16 bytes (the nvcc/1 request that asked; logged, never acted on).
+message FaultArm {
+  bytes id = 1;
+  string failpoint = 2;
+  FaultSelector selector = 3;
+  uint64 max_hits = 4;
+  uint64 expires_ms = 5;
+  bytes request_id = 6;
+}
+
+// Whose writes an armed storage failpoint may catch: `namespace_id` and `bucket_id` are 16 bytes each, not all zero;
+// `key_prefix` is 1..=1024 bytes.
+message FaultSelector {
+  bytes namespace_id = 1;
+  bytes bucket_id = 2;
+  bytes key_prefix = 3;
+}
+
+// Disarms one entry (`id`, as FaultArm's) or, with `all`, every entry (the agent at each development-mode transition
+// and at its start; `id` then empty), agent -> nv-stx-storage. `request_id` is 16 bytes or empty. An id storage does
+// not hold (never armed, or armed before a restart) answers NOT_ARMED with nothing changed.
+message FaultDisarm {
+  bytes id = 1;
+  bool all = 2;
+  bytes request_id = 3;
+}
+
+// The state a FaultResult reports.
+enum FaultState {
+  FAULT_STATE_UNSPECIFIED = 0;
+  FAULT_STATE_ARMED = 1;       // FaultArm: the entry is live
+  FAULT_STATE_DISARMED = 2;    // FaultDisarm: the live entry is gone (with `all`: every entry)
+  FAULT_STATE_ENDED = 3;       // FaultDisarm: the entry had already ended at max_hits or its expiry; its record is gone
+  FAULT_STATE_NOT_ARMED = 4;   // FaultDisarm: storage holds no entry under the id
+  FAULT_STATE_REFUSED = 5;     // refused; `error_code` names why; nothing changed
+}
+
+// Storage's answer to one FaultArm or FaultDisarm (or to a body it does not know), nv-stx-storage -> agent. `id` is the
+// request's (empty for a FaultDisarm with `all` and for an unknown body); `hits` the entry's hits; `error_code`,
+// set only with REFUSED, the code's SEAM-20 name; `cleared` the entries a FaultDisarm with `all` dropped.
+message FaultResult {
+  bytes id = 1;
+  FaultState state = 2;
+  uint64 hits = 3;
+  string error_code = 4;
+  uint32 cleared = 5;
 }
 
 // Session start, agent -> role.
@@ -141,4 +239,37 @@ message ProductDispatchResult {
   uint32 part = 2;
   bool last = 3;
   bytes fragment = 4;
+}
+
+// One read-only storage discovery pass, agent -> nv-stx-storage (node /storage-discoveries).
+message StorageDiscoveryQuery {
+  uint64 request_id = 1;
+}
+
+// The pass's SEAM-04 StorageDiscovery records, or the error that failed it, nv-stx-storage -> agent.
+message StorageDiscoveryReport {
+  repeated StorageDiscoveryEntry discoveries = 1;
+  bool truncated = 2;
+  uint64 observed_unix_ms = 3;
+  uint64 request_id = 4;
+  string error = 5;
+}
+
+// One SEAM-04 §3.2 StorageDiscovery, as text (see the header).
+message StorageDiscoveryEntry {
+  string mount_ref = 1;
+  string fs_uuid = 2;
+  string fs_uuid_source = 3;
+  string device_id_kind = 4;
+  string device_id = 5;
+  string device_serial = 6;
+  string attachment = 7;
+  string transport = 8;
+  uint64 size_bytes = 9;
+  uint64 free_bytes = 10;
+  string media_class = 11;
+  string descriptor = 12;
+  bool occupied = 13;
+  string qualification = 14;
+  string excluded = 15;
 }

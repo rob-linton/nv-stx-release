@@ -643,9 +643,16 @@ fn for_each_result<'a>(
     mut f: impl FnMut(usize, u32, u8, &mut Cur<'a>, u32) -> R<()>,
 ) -> R<()> {
     let mut ordinal = 0usize;
+    let mut ext = Extensions::default();
     let mut c = Cur::new(body);
     while !c.done() {
         let (tag, wt) = c.key()?;
+        // S0.2 weekly fuzz (15 November 2026, O5): an `extensions` entry is framed as prost and `read_invoke_result`
+        // frame it, its length read whatever the wire type; a skip by wire type would misframe the rest of the body
+        if tag == EXTENSIONS {
+            ext.entry(&mut c, RECURSION_LIMIT)?;
+            continue;
+        }
         if tag != 1 {
             c.skip(wt, tag, RECURSION_LIMIT)?;
             continue;

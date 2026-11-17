@@ -660,8 +660,9 @@ fn cuobject(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"x-amz-rdma-token") || name.eq_ignore_ascii_case(b"x-amz-rdma-reply")
 }
 
-/// Conditional headers: `GetArgs`/`PutArgs` carry no condition yet (§3.9.1 tag 9 is reserved), so honouring them is
-/// impossible and ignoring them would change the result.
+/// Conditional headers. An operation serves only the forms its `Conditions` carry (GET and HEAD `If-Match`; a whole
+/// PutObject's and a CompleteMultipartUpload's `If-None-Match: *`, [`if_none_match_star`]); every other one is refused,
+/// since ignoring it would change the result.
 pub(crate) fn conditional(name: &[u8]) -> bool {
     let names: [&[u8]; 4] = [
         b"if-match",
@@ -670,6 +671,18 @@ pub(crate) fn conditional(name: &[u8]) -> bool {
         b"if-unmodified-since",
     ];
     names.iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+
+/// SEAM-07 §3.11: `If-None-Match: *` (create only if absent), the one conditional form a whole PutObject and a
+/// CompleteMultipartUpload serve. Exactly `*`, optional whitespace around it; an entity-tag list (`"a"`, `*, "a"`)
+/// stays refused (`S3_HEADER_UNSUPPORTED`), as do `If-Match` and the date conditions on those operations.
+pub(crate) fn if_none_match_star(name: &[u8], value: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"if-none-match") && value.trim_ascii() == b"*"
+}
+
+/// Whether a request that passed its operation's header checks carries `If-None-Match: *`.
+fn has_if_none_match_star(req: &ParsedRequest<'_>) -> bool {
+    req.headers().iter().any(|&(n, v)| if_none_match_star(n, v))
 }
 
 /// HeadBucket's checks (§3.8 row 4), the lb op gate's oracle for it (HeadBucket is never normalized: nothing is
@@ -1294,9 +1307,11 @@ fn put_args_with(
     // S4.6: a PutObject's x-amz-tagging is served (stored as the version's tag set), so it is a PUT-refused header
     // this check passes; the lb takes the set from tagging::put_tagging. Slice 3: a whole PutObject's lock token is
     // the other (the lb takes it from put_lock_token); an UploadPart's stays refused
+    // S3 If-None-Match: a whole PutObject serves `If-None-Match: *` (Conditions.if_none_match_any); an UploadPart
+    // refuses it, and every other conditional form stays refused on both
     if headers.iter().any(|&(n, v)| {
         (od_md_33_refused(n, v) && !names_the_trailer(n, v, trailer))
-            || conditional(n)
+            || (conditional(n) && !(whole_put && if_none_match_star(n, v)))
             || (put_header_unsupported(n, v)
                 && !n.eq_ignore_ascii_case(b"x-amz-tagging")
                 && !(whole_put && lock_token_header(n)))
@@ -1867,10 +1882,14 @@ impl S3ProtocolAdapter for Cp021Adapter {
             // the part list is the request body, which the lb reads and bounds itself (complete::parse_complete)
             S3OperationId::CompleteMultipartUpload => {
                 upload_id(req)?;
-                // S4.6 slice 3: a lock token on a Complete is owed, so refused, never ignored (SEAM-07 INV-S3-22)
-                let refused =
-                    |n: &[u8]| conditional(n) || refused_on_any_op(n) || lock_token_header(n);
-                if req.headers().iter().any(|&(n, _)| refused(n)) {
+                // S4.6 slice 3: a lock token on a Complete is owed, so refused, never ignored (SEAM-07 INV-S3-22);
+                // `If-None-Match: *` is served (Conditions.if_none_match_any), every other conditional form refused
+                let refused = |n: &[u8], v: &[u8]| {
+                    (conditional(n) && !if_none_match_star(n, v))
+                        || refused_on_any_op(n)
+                        || lock_token_header(n)
+                };
+                if req.headers().iter().any(|&(n, v)| refused(n, v)) {
                     return Err(fail(codes::S3_HEADER_UNSUPPORTED));
                 }
                 (OperationArgs::CompleteMultipartUpload, BodyPlan::None)
@@ -1894,10 +1913,16 @@ impl S3ProtocolAdapter for Cp021Adapter {
             // are normalized in this version (§3.9.1)
             _ => return Err(fail(codes::S3_OPERATION_UNSUPPORTED)),
         };
-        // Per SEAM-07 §3.11, a GET's or HEAD's If-Match (put_args refuses every precondition on a PUT)
+        // Per SEAM-07 §3.11, a GET's or HEAD's If-Match; a whole PutObject's or a Complete's `If-None-Match: *` (their
+        // checks above refused every other precondition)
         let conditions = match &args {
             OperationArgs::GetObject(_) | OperationArgs::HeadObject(_) => Conditions {
                 if_match: if_match(req)?,
+                ..Conditions::default()
+            },
+            OperationArgs::PutObject(_) | OperationArgs::CompleteMultipartUpload => Conditions {
+                if_none_match_any: has_if_none_match_star(req),
+                ..Conditions::default()
             },
             _ => Conditions::default(),
         };

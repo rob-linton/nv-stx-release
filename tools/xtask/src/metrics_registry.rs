@@ -18,7 +18,7 @@
 //! `codegen` runs it after the generators.
 
 use crate::codegen::header_for;
-use crate::util::{read, rel, sha256_hex, walk};
+use crate::util::{read, rel, walk};
 use anyhow::{Result, bail};
 use regex::Regex;
 use serde::Deserialize;
@@ -707,9 +707,9 @@ fn render_label(d: &LabelDecl, wide: bool, scopes: &[&str]) -> String {
 ///
 /// # Errors
 /// A formatting failure.
-pub fn render(r: &Registry, b: &BucketFile, source_sha: &str) -> Result<String> {
+pub fn render(r: &Registry, b: &BucketFile) -> Result<String> {
     let mut o = String::new();
-    // No seam version in the body: the stamp rewrites only line 1 of a generated file.
+    // No seam version in the body: the stamp rewrites only the lines seam-derived.toml lists.
     writeln!(
         o,
         "// The metric registry of SEAM-18 §3.11-§3.12, generated from {SOURCE} and {BUCKETS}."
@@ -836,7 +836,7 @@ pub fn render(r: &Registry, b: &BucketFile, source_sha: &str) -> Result<String> 
         writeln!(o, "    &{},", const_name(&m.name))?;
     }
     writeln!(o, "];")?;
-    let h = header_for(NAME, VERSION, SOURCE, source_sha, &o);
+    let h = header_for(NAME, VERSION, SOURCE);
     Ok(format!("{h}\n{o}"))
 }
 
@@ -860,10 +860,7 @@ pub fn parse(text: &str, buckets: &str) -> Result<(Registry, BucketFile)> {
 /// As [`parse`].
 pub fn generate_from(text: &str, buckets: &str) -> Result<Vec<(String, String)>> {
     let (r, b) = parse(text, buckets)?;
-    Ok(vec![(
-        format!("{OUT_DIR}/metrics.rs"),
-        render(&r, &b, &sha256_hex(text.as_bytes()))?,
-    )])
+    Ok(vec![(format!("{OUT_DIR}/metrics.rs"), render(&r, &b)?)])
 }
 
 /// Reads the registry from the workspace and renders the output.

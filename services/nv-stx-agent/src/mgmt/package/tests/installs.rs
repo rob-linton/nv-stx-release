@@ -217,6 +217,16 @@ fn body(digest: &ArtifactDigest, instance: &str, expected: &str) -> Vec<u8> {
     .unwrap()
 }
 
+/// The plugin form of the create body (S2.7 3e B1): no `target_instance`.
+fn plugin_body(digest: &ArtifactDigest, expected: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "release": {"artifact_digest": digest.to_string()},
+        "expected_generation": expected,
+        "desired_state": "active",
+    }))
+    .unwrap()
+}
+
 fn create(h: &Arc<ClaimHost>, token: &str, key: &str, body: &[u8]) -> (u16, String, String) {
     ask(
         h,
@@ -263,6 +273,100 @@ fn install_audits(h: &Arc<ClaimHost>) -> Vec<(u32, String)> {
             }
         })
         .collect()
+}
+
+/// The reconcile `id` an unknown outcome of a request under `key` must carry, derived here from SEAM-20 §3.22's
+/// formula (the first 8 bytes of SHA-256 over `"nv-stx/idem-key/v1"`, 0x00 and the key; lowercase hex), not through
+/// the agent's helper, so a wrong domain, separator, truncation or key in the route reads as a mismatch.
+fn key_fp_hex(key: &str) -> String {
+    let mut input = b"nv-stx/idem-key/v1\0".to_vec();
+    input.extend_from_slice(key.as_bytes());
+    sha256(&input)[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Runs `f` with every journal append's `fdatasync` failing (the batch lands whole, unacknowledged), then clears the
+/// fault, even when `f` panics.
+fn with_sync_failing<T>(f: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            failpoint::inject(None);
+        }
+    }
+    let _clear = Clear;
+    failpoint::inject(Some(failpoint::Fault::AppendSyncFails));
+    f()
+}
+
+/// SEAM-20 INV-ERR-13, nv-stx's ruling (c): the answer `(status, body)` of a mutation whose batch's `fdatasync` failed
+/// is a rendered problem `ERR_OUTCOME_UNKNOWN` (kind `outcome_unknown`, effect `unknown`, retry `reconcile`) whose
+/// `reconcile` is `{kind: idempotency, id: <key's fingerprint>}`; the key itself is not in it; and the document passes
+/// `Problem::check`, the rule that refused the reference-less one (no bytes, a closed connection).
+fn assert_outcome_unknown(status: u16, body: &str, key: &str) {
+    let v = json(body);
+    assert_eq!(v["detail_code"], "ERR_OUTCOME_UNKNOWN", "{status} {body}");
+    assert_eq!(v["code"], "outcome_unknown", "{body}");
+    assert_eq!(v["effect"], "unknown", "{body}");
+    assert_eq!(v["retry"]["class"], "reconcile", "{body}");
+    assert_eq!(v["reconcile"]["kind"], "idempotency", "{body}");
+    assert_eq!(v["reconcile"]["id"], key_fp_hex(key).as_str(), "{body}");
+    assert!(
+        !body.contains(key),
+        "the key itself is never rendered: {body}"
+    );
+    assert_eq!(v["status"], status, "{body}");
+    assert_eq!(status, 500, "{body}");
+    let p: nv_stx_errors::map::problem::Problem = serde_json::from_str(body).unwrap();
+    assert_eq!(p.check(), Ok(()), "{body}");
+}
+
+/// SEAM-20 INV-ERR-13, nv-stx's ruling (c), on the create: the activating batch (record, operation, audit) lands whole
+/// and its `fdatasync` fails. DENY: no 202 and no definite failure; the answer is the outcome-unknown problem with the
+/// key's fingerprint as its reconcile reference (it used to render nothing). ALLOW, the reconcile (SEAM-18 R31): after a
+/// restart the same key replays the 202 of the batch that did land, with its installation ID, and journals nothing: one
+/// `activating` record and one `ext.installation.activating` event.
+#[test]
+fn a_create_whose_fdatasync_fails_is_outcome_unknown_and_its_key_reconciles_it() {
+    let d = tmp("install-sync-unknown");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let b = body(&provider(), "cp-023", "0");
+    let (s, _, r) = with_sync_failing(|| create(&h, &admin, KEY, &b));
+    assert_outcome_unknown(s, &r, KEY);
+    drop(h);
+
+    // the restart: no helper answers, so the restart reconciliation decides nothing
+    let h = install_host(&d.0, Duration::from_millis(200));
+    let admin = login(&h);
+    let landed = installs(&h);
+    assert_eq!(landed.len(), 1, "the unacknowledged batch is on disk");
+    assert_eq!(landed[0].state, InstallationState::Activating);
+    let journalled = journal_frames(&h).len();
+    let (s, head, r) = create(&h, &admin, KEY, &b);
+    assert_eq!(s, 202, "{r}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("idempotent-replayed: true"),
+        "{head}"
+    );
+    assert_eq!(
+        json(&r)["installation_id"],
+        landed[0].installation_id.to_text().as_str()
+    );
+    assert_eq!(
+        journal_frames(&h).len(),
+        journalled,
+        "the replay journals nothing"
+    );
+    assert_eq!(installs(&h).len(), 1);
+    assert_eq!(
+        install_audits(&h),
+        [(kinds::EXT_INSTALLATION_ACTIVATING, String::new())]
+    );
 }
 
 /// The install records' `action` is the compiled registry row's `audit_code` (SEAM-17 §3.2), never a second copy:
@@ -432,11 +536,11 @@ fn the_idempotency_key_is_required_and_a_replay_never_mints_again() {
             .contains("idempotent-replayed: true")
     );
     assert_eq!(journal_frames(&h).len(), journalled);
-    // DENY: the same key with another body (another generation, another instance, another artifact)
+    // DENY: the same key with another body (another generation, another instance, another artifact in the plugin form)
     for other in [
         body(&provider(), "cp-023", "1"),
         body(&provider(), "cp-020", "0"),
-        body(&plugin(), "cp-023", "0"),
+        plugin_body(&plugin(), "0"),
     ] {
         let (s, _, r) = create(&h, &admin, KEY, &other);
         assert_eq!(detail(&r), "ERR_IDEMPOTENCY_KEY_REUSED", "{s} {r}");
@@ -1094,7 +1198,7 @@ fn a_helper_refusal_journals_failed_and_a_new_create_mints_a_fresh_id() {
 }
 
 /// Refused before any queue write, each with nothing journalled: a `plugin` release for cp-023 is
-/// `DEP_HELPER_REFUSED` (the helper's own code for a non-provider kind); an instance outside `HOSTABLE_PROVIDERS` and
+/// `MGT_FIELD_INVALID` (a plugin names no instance; S2.7 3e B1); an instance outside `HOSTABLE_PROVIDERS` and
 /// a malformed body are `MGT_FIELD_INVALID`; a member v1 does not serve and a desired state other than active are
 /// `ERR_UNSUPPORTED`; an artifact that is not staged is the concealed not-found. PRESERVE: the provider release is
 /// then accepted.
@@ -1115,7 +1219,7 @@ fn refusals_queue_and_journal_nothing() {
     let unstaged = ArtifactDigest(sha256(b"not staged"));
     let journalled = journal_frames(&h).len();
     for (b, code) in [
-        (body(&plugin(), "cp-023", "0"), "DEP_HELPER_REFUSED"),
+        (body(&plugin(), "cp-023", "0"), "MGT_FIELD_INVALID"),
         (body(&provider(), "cp-099", "0"), "MGT_FIELD_INVALID"),
         (b"{\"release\":".to_vec(), "MGT_FIELD_INVALID"),
         (unsupported_body, "ERR_UNSUPPORTED"),
@@ -1140,7 +1244,8 @@ fn refusals_queue_and_journal_nothing() {
 /// route fails with kind `validation_failed`. DENY: a staged, verified `native-dependency`, `core`, `data-service` and
 /// `profile` release (the other service kinds take the same arm of `kind_refusal`) are each 422 `validation_failed`
 /// `MGT_FIELD_INVALID` naming `release.artifact_digest`, with no frame journalled and no helper request queued; a
-/// `plugin` keeps `DEP_HELPER_REFUSED`. PRESERVE: the provider release is then accepted and reaches `active` through
+/// `plugin` named with a `target_instance` is the same 422 naming `target_instance` (S2.7 3e B1). PRESERVE: the
+/// provider release is then accepted and reaches `active` through
 /// `install_release` and `activate_generation`.
 #[test]
 fn native_dependency_is_refused_on_plugin_installations_with_validation_failed() {
@@ -1195,14 +1300,23 @@ fn native_dependency_is_refused_on_plugin_installations_with_validation_failed()
             "{kind}: nothing journalled"
         );
     }
-    // a plugin is not this slice's: the helper's own code, unchanged
-    let (_, _, r) = create(
+    // S2.7 3e B1: a plugin takes no target_instance; the provider form of one is validation_failed naming it
+    let (s, _, r) = create(
         &h,
         &admin,
         "ik_install_kind_plugin",
         &body(&plugin(), "cp-023", "0"),
     );
-    assert_eq!(json(&r)["detail_code"], "DEP_HELPER_REFUSED", "{r}");
+    let p = json(&r);
+    assert_eq!(
+        (s, &p["detail_code"], &p["field_errors"][0]["field_id"]),
+        (
+            422,
+            &serde_json::json!("MGT_FIELD_INVALID"),
+            &serde_json::json!("target_instance")
+        ),
+        "{r}"
+    );
     assert_eq!(
         journal_frames(&h).len(),
         journalled,
@@ -1257,9 +1371,11 @@ fn no_helper_result_leaves_the_installation_awaiting_reconciliation() {
 
 // S2.2 task 5b: the update route, and both routes and the operation read over the console channel
 mod channel;
+mod plugin;
 mod provider_edge;
 mod removal;
 mod restart_reconcile;
 mod revoke;
 mod service_upgrades;
+mod storage_admission;
 mod updates;
