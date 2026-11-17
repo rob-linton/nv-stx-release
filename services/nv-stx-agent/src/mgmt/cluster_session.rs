@@ -560,7 +560,7 @@ pub(crate) fn storage_untrusted(answer: &DispatchResponse) -> bool {
 /// Whether `answer` is storage's own 503 for metadata quorum loss: its problem's typed `detail_code` is SEAM-03's
 /// `MD_QUORUM_UNAVAILABLE` (CP-019's classification, which storage's resolve passes through). Classified by that cause
 /// alone, never by a count or a timing: another status, another code or a body that does not parse is not quorum loss.
-// SEAM-14 §6 "Metadata quorum loss" SEAM-20 OD-ERR-18 CT-ERR-09: no quorum stays distinguishable from a dependency
+// SEAM-20 OD-ERR-18: SEAM-14 §6 "Metadata quorum loss", CT-ERR-09: no quorum stays distinguishable from a dependency
 // outage
 pub(crate) fn storage_quorum_lost(answer: &DispatchResponse) -> bool {
     #[derive(serde::Deserialize)]
@@ -688,7 +688,7 @@ impl ClusterVerifier {
         // SEAM-14 INV-AUZ-41: only storage's NOT_FOUND is a miss; every other answer it gives is a store failure,
         // 503 and never a 401 that would send the client to log in again
         if answer.status != 200 {
-            // SEAM-14 §6 SEAM-20 OD-ERR-18: storage's typed quorum-loss answer stays MD_QUORUM_UNAVAILABLE; every other
+            // SEAM-20 OD-ERR-18: SEAM-14 §6, storage's typed quorum-loss answer stays MD_QUORUM_UNAVAILABLE; every other
             // refusal is AUZ_DEPENDENCY_UNAVAILABLE. The cause class and the status only, nothing token-derived
             let (failure, cause) = if storage_quorum_lost(&answer) {
                 (ResolveFailure::QuorumUnavailable, "quorum_unavailable")
@@ -729,7 +729,7 @@ fn refusal(e: ClusterRefusal) -> ErrorCode {
     match e {
         ClusterRefusal::TimeUntrusted => auz::AUZ_TIME_UNTRUSTED,
         ClusterRefusal::DependencyUnavailable => auz::AUZ_DEPENDENCY_UNAVAILABLE,
-        // SEAM-14 §6 "Metadata quorum loss": never an AUZ code; the management render is SEAM-20 OD-ERR-18 (b)'s
+        // SEAM-20 OD-ERR-18: SEAM-14 §6 "Metadata quorum loss", never an AUZ code; the management render is (b)'s
         ClusterRefusal::QuorumUnavailable => md::MD_QUORUM_UNAVAILABLE,
         ClusterRefusal::TokenExpired => auz::AUZ_TOKEN_EXPIRED,
         ClusterRefusal::SessionRevoked => auz::AUZ_SESSION_REVOKED,

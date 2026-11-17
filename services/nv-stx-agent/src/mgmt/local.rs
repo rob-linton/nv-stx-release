@@ -1976,7 +1976,7 @@ fn problem(
 /// The kind a management problem renders as its `code` (and `type`, `title`): the detail code's own kind (SEAM-20
 /// §3.21), with one documented exception. Every problem this module renders answers a management route (SEAM-17:
 /// `agent.mgmt`, `agent.mgmt.cluster`, the local sockets), never S3 or an internal wire.
-// SEAM-20 OD-ERR-18 interim (b) (SEAM-17 §3.8): on management routes metadata quorum loss is `code =
+// SEAM-20 OD-ERR-18: interim (b) (SEAM-17 §3.8): on management routes metadata quorum loss is `code =
 // dependency_unavailable` with `detail_code = MD_QUORUM_UNAVAILABLE`, which still tells it from a dependency outage
 // (CT-ERR-09); S3 and internal wires keep kind `quorum_unavailable` (they render elsewhere). Only the code and title
 // change: status 503, retry class and effect stay MD_QUORUM_UNAVAILABLE's

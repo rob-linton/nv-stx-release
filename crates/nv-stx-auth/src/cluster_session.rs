@@ -210,7 +210,7 @@ impl ClusterRefusal {
         match self {
             Self::TokenInvalid => "AUZ_TOKEN_INVALID",
             Self::DependencyUnavailable => "AUZ_DEPENDENCY_UNAVAILABLE",
-            // SEAM-14 §6: quorum loss propagates MD_QUORUM_UNAVAILABLE, never an AUZ code
+            // SEAM-20 OD-ERR-18: SEAM-14 §6 quorum loss propagates MD_QUORUM_UNAVAILABLE, never an AUZ code
             Self::QuorumUnavailable => "MD_QUORUM_UNAVAILABLE",
             Self::TimeUntrusted => "AUZ_TIME_UNTRUSTED",
             Self::TokenExpired => "AUZ_TOKEN_EXPIRED",
@@ -255,7 +255,7 @@ pub fn verify_cluster_access(
 ) -> Result<VerifiedClusterSession, ClusterRefusal> {
     // every parse failure is the unknown token's answer (token::parse has no other)
     let h = token::parse(TokenKind::Access, presented).map_err(|_| ClusterRefusal::TokenInvalid)?;
-    // SEAM-14 §6 SEAM-20 OD-ERR-18: classified by the failure's cause alone, before anything the answer found: quorum
+    // SEAM-20 OD-ERR-18: SEAM-14 §6, classified by the failure's cause alone, before anything the answer found: quorum
     // loss stays MD_QUORUM_UNAVAILABLE, never an AUZ code; every other failure is AUZ_DEPENDENCY_UNAVAILABLE. Both fail
     // closed (no session) and are 503, retryable
     let answer = resolve(&h).map_err(|f| match f {

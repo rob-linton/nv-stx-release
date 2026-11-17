@@ -266,7 +266,7 @@ fn result_body<D: SessionResolveDeps>(
 
 /// The code a failed store read answers with, classified by the store's own typed code alone (never a count or a
 /// timing): CP-019's `MD_QUORUM_UNAVAILABLE` as it is, every other failure `AUZ_DEPENDENCY_UNAVAILABLE`.
-// SEAM-14 §6 "Metadata quorum loss" (never an AUZ code) SEAM-20 OD-ERR-18: this SCC answer is an internal wire, so it
+// SEAM-20 OD-ERR-18: SEAM-14 §6 "Metadata quorum loss" (never an AUZ code), this SCC answer is an internal wire, so it
 // keeps kind quorum_unavailable; the agent renders the management form (dependency_unavailable, detail_code
 // MD_QUORUM_UNAVAILABLE)
 pub(crate) fn store_refusal(code: ErrorCode) -> ErrorCode {
