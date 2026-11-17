@@ -1685,6 +1685,25 @@ impl ServiceAssignments for BedConfigSource {
 
 impl crate::lb_adapter::seal::Sealed for BedConfigSource {}
 
+// SEAM-25 INV-BIL-30: (S4.20 slice 1; SEAM-03 OD-MD-29) the catalog's assignment and producer rows, the one parser's
+impl crate::lb_adapter::MeterAcceptance for BedConfigSource {
+    fn assigned_scope(
+        &self,
+        peer: &ServiceInstanceRef,
+        namespace: &nv_stx_types::id::NamespaceId,
+    ) -> Option<NamespaceScope> {
+        crate::lb_adapter::MeterAcceptance::assigned_scope(&self.catalog, peer, namespace)
+    }
+    fn producer_of(
+        &self,
+        node: &NodeId,
+        kind: u8,
+        index: u16,
+    ) -> Option<nv_stx_types::id::ProducerId> {
+        crate::lb_adapter::MeterAcceptance::producer_of(&self.catalog, node, kind, index)
+    }
+}
+
 // SEAM-03 INV-MD-61 OD-MD-29: every guard stand-in is the catalog's, the one parser's rows
 impl GuardStandIns for BedConfigSource {
     fn principal_mirror(
@@ -1810,6 +1829,24 @@ impl ServiceAssignments for SharedBedSource {
 
 // SEAM-03 INV-MD-61 OD-MD-29: the seal is implemented for this one concrete type, beside its GuardStandIns impl
 impl crate::lb_adapter::seal::Sealed for SharedBedSource {}
+
+impl crate::lb_adapter::MeterAcceptance for SharedBedSource {
+    fn assigned_scope(
+        &self,
+        peer: &ServiceInstanceRef,
+        namespace: &nv_stx_types::id::NamespaceId,
+    ) -> Option<NamespaceScope> {
+        crate::lb_adapter::MeterAcceptance::assigned_scope(&*self.0, peer, namespace)
+    }
+    fn producer_of(
+        &self,
+        node: &NodeId,
+        kind: u8,
+        index: u16,
+    ) -> Option<nv_stx_types::id::ProducerId> {
+        crate::lb_adapter::MeterAcceptance::producer_of(&*self.0, node, kind, index)
+    }
+}
 
 impl GuardStandIns for SharedBedSource {
     fn principal_mirror(
