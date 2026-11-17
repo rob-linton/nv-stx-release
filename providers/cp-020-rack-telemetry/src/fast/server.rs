@@ -7,11 +7,18 @@
 //!   (INV-NET-01); no address, no listener, and the sessions route answers `ERR_FEATURE_DISABLED`.
 //! - **TLS.** TLS 1.3 only, ALPN `h3`, no 0-RTT (INV-NET-06), the hub's current certificate per handshake, so a
 //!   rotation needs no restart ([`super::FastHub::rotate_if_due`], checked every [`ROTATION_CHECK`]).
-//! - **Session.** At establishment the ceiling ([`super::MAX_SESSIONS`], else `0x0108`), then an `Origin` header
-//!   (`0x0105`: browsers are refused until an origin allowlist exists, XO ruling 3), then the hello on the first
-//!   bidirectional stream within 5 s and at most [`super::MAX_HELLO`] bytes ([`super::parse_hello`],
-//!   [`super::FastHub::verify`]), then datagram support (`0x010A`). Every refusal closes with its code before any
-//!   datagram. Then `hello-ack` and, with a live source, one NVTF datagram per 33.333 ms tick on absolute deadlines
+//! - **Pre-authentication** (#2566 review MED; SEAM-12 INV-NET-18). An accepted `Incoming` first takes a
+//!   pre-authentication slot ([`super::MAX_PREAUTH`]; at the cap it is refused before its handshake). Everything up
+//!   to a verified ticket, the QUIC handshake, the WebTransport `CONNECT`, the session's establishment, the first
+//!   bidirectional stream and the hello, must finish within [`super::PREAUTH_DEADLINE`] of the accept: a connection
+//!   not established by then is dropped, an established session is closed `0x0101`. Nothing in this phase holds a
+//!   session slot.
+//! - **Session.** After establishment an `Origin` header is `0x0105` (browsers are refused until an origin allowlist
+//!   exists, XO ruling 3), then the hello on the first bidirectional stream, at most [`super::MAX_HELLO`] bytes
+//!   ([`super::parse_hello`], [`super::FastHub::verify`]). Only a verified ticket takes a session slot (the ceiling
+//!   [`super::MAX_SESSIONS`], else `0x0108`) and gives its pre-authentication slot back; then datagram support
+//!   (`0x010A`). Every refusal closes with its code before any datagram. Then `hello-ack` and, with a live source,
+//!   one NVTF datagram per 33.333 ms tick on absolute deadlines
 //!   (a late tick is skipped, never back-filled: INV-TEL-24), the blocks of the ticket's scope only. The session is
 //!   closed `0x0102` when its ticket expires (refresh is a later slice).
 //! - **Logs.** The close code and the scope's namespace only; never the ticket, key or signature (INV-TEL-07).
@@ -130,7 +137,28 @@ pub async fn serve(endpoint: quinn::Endpoint, hub: Arc<FastHub>) {
         })
     };
     while let Some(incoming) = endpoint.accept().await {
-        tokio::spawn(session(incoming, Arc::clone(&hub)));
+        // SEAM-12 INV-NET-18: an Initial whose source address is not validated costs no pre-authentication slot. It is
+        // answered with a stateless QUIC Retry, so a spoofed or half-open Initial holds nothing; only a peer that
+        // echoes the Retry token (and so receives at its address) reaches the cap below (XO ruling, 15 November 2026:
+        // pre-auth exhaustion is MAJOR once reachable)
+        if !incoming.remote_address_validated() {
+            if let Err(e) = incoming.retry() {
+                // unreachable by quinn's contract (an unvalidated address may always be retried); refuse, hold nothing
+                e.into_incoming().refuse();
+            }
+            continue;
+        }
+        // SEAM-12 INV-NET-18: at most MAX_PREAUTH connections without a verified ticket; one more is refused before
+        // its handshake, and holds nothing
+        let Some(preauth) = hub.try_preauth() else {
+            tracing::debug!(
+                provider = "cp-020",
+                "fast endpoint: pre-authentication cap reached; a connection was refused"
+            );
+            incoming.refuse();
+            continue;
+        };
+        tokio::spawn(session(incoming, Arc::clone(&hub), preauth));
     }
     rotation.abort();
 }
@@ -163,26 +191,45 @@ async fn refuse(session: &web_transport_quinn::Session, code: u32, why: &'static
     let _ = tokio::time::timeout(Duration::from_secs(1), session.closed()).await;
 }
 
-async fn session(incoming: quinn::Incoming, hub: Arc<FastHub>) {
-    let Ok(conn) = incoming.await else { return };
-    let Ok(request) = web_transport_quinn::Request::accept(conn).await else {
+async fn session(incoming: quinn::Incoming, hub: Arc<FastHub>, preauth: super::PreAuthSlot) {
+    let deadline = tokio::time::Instant::now() + super::PREAUTH_DEADLINE;
+    // SEAM-12 INV-NET-18: the handshake, the CONNECT and the establishment are bounded by the pre-authentication
+    // deadline; past it the handshake is abandoned or the connection closed, and no session slot was ever taken
+    let Ok(Ok(conn)) = tokio::time::timeout_at(deadline, async { incoming.await }).await else {
+        tracing::debug!(
+            provider = "cp-020",
+            "fast endpoint: a handshake did not finish within the pre-authentication deadline"
+        );
         return;
     };
-    let browser = request.connect().headers.contains_key(http::header::ORIGIN);
-    // accept, then close with a code, so the client can observe why (SEAM-18 §3.22 close codes)
-    let Ok(session) = request.ok().await else {
+    let established = tokio::time::timeout_at(deadline, async {
+        let request = web_transport_quinn::Request::accept(conn.clone())
+            .await
+            .ok()?;
+        let browser = request.connect().headers.contains_key(http::header::ORIGIN);
+        // accept, then close with a code, so the client can observe why (SEAM-18 §3.22 close codes)
+        let session = request.ok().await.ok()?;
+        Some((session, browser))
+    })
+    .await;
+    let Ok(Some((session, browser))) = established else {
+        tracing::debug!(
+            provider = "cp-020",
+            "fast endpoint: a connection was closed before its session was established"
+        );
+        conn.close(
+            quinn::VarInt::from_u32(0),
+            b"no session within the pre-authentication deadline",
+        );
         return;
-    };
-    // the slot is taken at establishment, before the hello
-    let Some(_slot) = hub.try_session() else {
-        return refuse(&session, close::CEILING, "session ceiling reached").await;
     };
     // XO ruling 3: until an origin allowlist exists, a browser session is refused
     if browser {
         return refuse(&session, close::ORIGIN_REJECTED, "origin rejected").await;
     }
-    // SEAM-18 INV-TEL-29: the ticket is the first message on the first bidirectional stream, within 5 s
-    let hello = tokio::time::timeout(super::HELLO_DEADLINE, async {
+    // SEAM-18 INV-TEL-29: the ticket is the first message on the first bidirectional stream, within the
+    // pre-authentication deadline (inside §3.22's 5 s bound)
+    let hello = tokio::time::timeout_at(deadline, async {
         let (send, mut recv) = session.accept_bi().await.ok()?;
         let raw = recv.read_to_end(MAX_HELLO).await.ok()?;
         Some((send, raw))
@@ -195,6 +242,11 @@ async fn session(incoming: quinn::Incoming, hub: Arc<FastHub>) {
         Ok(a) => a,
         Err(code) => return refuse(&session, code, "ticket refused").await,
     };
+    // the session slot is taken only after a verified ticket (#2566 review MED); the pre-authentication slot goes back
+    let Some(_slot) = hub.try_session() else {
+        return refuse(&session, close::CEILING, "session ceiling reached").await;
+    };
+    drop(preauth);
     // SEAM-12 INV-NET-22: a session that cannot carry unreliable datagrams is never the fast channel (SEAM-18 §3.22)
     let max = session.max_datagram_size().min(MAX_DATAGRAM);
     if max <= NVTF_HEADER {

@@ -100,6 +100,8 @@
 //!   `/dev/v1/sessions/{ds}/bundles` reproduction-bundle records.
 //! - `console dev core-bootstraps record|list|show <ds> …` (WP-D1-04, [`dev_core_bootstraps`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/core-bootstraps` records of `nv-stx-plugin core bootstrap`.
+//! - `console dev deployments create|list|show <ds> …` (S2.6, [`dev_deployments`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/deployments`, a core artifact deployed to one of the session's cards.
 //! - `console dev builds request|list|show|cancel <ds> …` (WP-D1-04, [`dev_builds`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/builds` records, which the off-card runner moves on.
 //! - `console dev runs submit|list|show|cancel <ds> …` (WP-D1-04, [`dev_runs`]): the PDK console's
@@ -220,6 +222,8 @@ pub(crate) enum ConsoleCommand {
     DevBundles(dev_bundles::DevBundlesCommand),
     /// `console dev core-bootstraps …` (WP-D1-04; [`dev_core_bootstraps`]).
     DevCoreBootstraps(dev_core_bootstraps::DevCoreBootstrapsCommand),
+    /// `console dev deployments …` (S2.6; [`dev_deployments`]).
+    DevDeployments(dev_deployments::DevDeploymentsCommand),
     /// `console dev builds …` (WP-D1-04; [`dev_builds`]).
     DevBuilds(dev_builds::DevBuildsCommand),
     /// `console dev runs …` (WP-D1-04; [`dev_runs`]).
@@ -540,6 +544,7 @@ pub(crate) fn parse_argv_with(
                 || dev_artifacts::FLAGS.contains(&a)
                 || dev_bundles::FLAGS.contains(&a)
                 || dev_core_bootstraps::FLAGS.contains(&a)
+                || dev_deployments::FLAGS.contains(&a)
                 || dev_builds::FLAGS.contains(&a)
                 || dev_runs::FLAGS.contains(&a)
                 || dev_faults::FLAGS.contains(&a) =>
@@ -636,6 +641,10 @@ pub(crate) fn parse_argv_with(
         ["console", "dev", "core-bootstraps", rest @ ..] => {
             ConsoleCommand::DevCoreBootstraps(dev_core_bootstraps::parse(rest, &dev_flags)?)
         }
+        // `--idempotency-key` is also `deploy`'s flag and the scan above filed it there; `create` takes it here
+        ["console", "dev", "deployments", rest @ ..] => ConsoleCommand::DevDeployments(
+            dev_deployments::parse(rest, &dev_flags, idempotency_key.take())?,
+        ),
         ["console", "dev", "builds", rest @ ..] => {
             ConsoleCommand::DevBuilds(dev_builds::parse(rest, &dev_flags)?)
         }
@@ -784,7 +793,8 @@ pub(crate) fn parse_argv_with(
                  <envelope.dsse.json>]`, `console dev sessions \
                  create|list|show|readiness|capabilities|state|start|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
                  record|list|show`, `console dev bundles create|list|show`, `console dev core-bootstraps \
-                 record|list|show`, `console dev builds request|list|show|cancel`, `console dev runs \
+                 record|list|show`, `console dev deployments create|list|show`, `console dev builds \
+                 request|list|show|cancel`, `console dev runs \
                  submit|list|show|cancel`, `console dev faults create|list|show|remove`, `login --username \
                  <name> [--password-file <path>]` and `logout`; node verbs need node authority"
                     .to_owned(),
@@ -797,8 +807,8 @@ pub(crate) fn parse_argv_with(
     }
     if targets.is_some() || action.is_some() || idempotency_key.is_some() {
         return Err(
-            "--targets and --action belong to `console deploy` only, --idempotency-key to it and `console profile \
-             deploy`"
+            "--targets and --action belong to `console deploy` only, --idempotency-key to it, `console profile \
+             deploy` and `console dev deployments create`"
                 .to_owned(),
         );
     }
@@ -826,6 +836,7 @@ pub(crate) fn parse_argv_with(
                 | ConsoleCommand::DevArtifacts(_)
                 | ConsoleCommand::DevBundles(_)
                 | ConsoleCommand::DevCoreBootstraps(_)
+                | ConsoleCommand::DevDeployments(_)
                 | ConsoleCommand::DevBuilds(_)
                 | ConsoleCommand::DevRuns(_)
                 | ConsoleCommand::DevFaults(_)
@@ -834,7 +845,8 @@ pub(crate) fn parse_argv_with(
         return Err(format!(
             "{f} belongs to `console dev sessions create`, `console dev os-actions report`, `console dev \
              artifacts record`, `console dev bundles create`, `console dev core-bootstraps record`, `console dev \
-             builds request`, `console dev runs submit` or `console dev faults create` only"
+             deployments create`, `console dev builds request`, `console dev runs submit` or `console dev faults \
+             create` only"
         ));
     }
     if username.is_some() && !matches!(command, ConsoleCommand::Login { .. }) {
@@ -1277,6 +1289,9 @@ pub(crate) fn run(
         ConsoleCommand::DevCoreBootstraps(d) => {
             return dev_core_bootstraps::run(c, d, &host, token.as_deref(), out, err);
         }
+        ConsoleCommand::DevDeployments(d) => {
+            return dev_deployments::run(c, d, &host, token.as_deref(), out, err);
+        }
         ConsoleCommand::DevBuilds(d) => {
             return dev_builds::run(c, d, &host, token.as_deref(), out, err);
         }
@@ -1409,6 +1424,7 @@ mod dev_artifacts;
 mod dev_builds;
 mod dev_bundles;
 mod dev_core_bootstraps;
+mod dev_deployments;
 mod dev_faults;
 mod dev_os_actions;
 mod dev_runs;
@@ -1431,12 +1447,13 @@ pub(crate) use devices_set::SWITCHES as VALUELESS_SWITCHES;
 /// The console sub-commands' usage texts (`<prefix> serves `<verb> …`, …`), which `crate::commands`'s tests hold to
 /// the command table (S2.19 slice 1a).
 #[cfg(test)]
-pub(crate) const SUB_USAGES: [&str; 15] = [
+pub(crate) const SUB_USAGES: [&str; 16] = [
     admins::USAGE,
     dev_artifacts::USAGE,
     dev_builds::USAGE,
     dev_bundles::USAGE,
     dev_core_bootstraps::USAGE,
+    dev_deployments::USAGE,
     dev_faults::USAGE,
     dev_os_actions::USAGE,
     dev_runs::USAGE,
