@@ -7,6 +7,9 @@
 //!   `EXT_INSTALLATION_ACTIVE` until S2.2 task 5d-b-3, plan A4, made an active installation removable.)
 //! - ALLOW: the binding removes its own installation once disabled (200 `InstallationRemoved`, teardown `drain`), the
 //!   record and the event are its delegate's, the same key replays, and its view says `removed`.
+//! - S2.7 3e removal, a plugin installation the binding created over the channel: DENY another binding's removal of
+//!   it (byte for byte an unknown or a malformed ID's concealed 404, nothing journalled); ALLOW its own binding's (prior
+//!   `installed`, no operation, the delegate's record and event, the replay, the view `removed`).
 
 use nv_stx_mgmt_api::installation::{InstallationRemoved, STATE_REASON_RELEASE_KEPT};
 use nv_stx_telemetry::audit::proto::actor::Actor;
@@ -213,6 +216,141 @@ fn a_binding_removes_only_its_own_disabled_installation() {
         (
             InstallationState::Removed,
             Some((delegate, RM_KEY.to_owned()))
+        )
+    );
+    assert_eq!(removed_actors(&h), vec![(76, delegate.as_bytes().to_vec())]);
+}
+
+/// The console's plugin-form `InstallationCreate` (no `target_instance`; S2.7 3e B1) of the staged plugin release.
+fn plugin_create_body() -> Vec<u8> {
+    serde_json::to_vec(&InstallationCreate {
+        release: InstallationRelease {
+            artifact_digest: plugin(),
+            package_id: None,
+            release_id: None,
+        },
+        target_instance: None,
+        expected_generation: DesiredGeneration::new(0),
+        desired_state: DESIRED_ACTIVE.to_owned(),
+        initial_config: None,
+        resources: None,
+    })
+    .unwrap()
+}
+
+/// S2.7 3e removal over the channel (SEAM-17 INV-MGT-09; module doc). DENY: another binding's delegate removing a
+/// plugin installation it did not create gets byte for byte the concealed 404 of an unknown and a malformed ID, with
+/// nothing journalled. ALLOW: the creating binding's delegate removes it once its create settled (prior `installed`,
+/// teardown `drain`, no operation), the record and the event are that delegate's, the same key replays, and the view
+/// says `removed` with the release kept.
+#[test]
+fn a_binding_removes_only_its_own_settled_plugin_installation() {
+    let d = tmp("chan-plugin-remove");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let helper = FakeHelper::start(&d.0, executes);
+    let groups = [ActionGroup::Observe, ActionGroup::Installations];
+    let id = session(&h, &d.0, BINDING, &groups, |mut c| async move {
+        let r = c.request(
+            HttpMethod::Post,
+            INSTALLATIONS_PATH.to_owned(),
+            ActionGroup::Installations,
+            Some("ik_chan_plugin_create_1"),
+            None,
+            plugin_create_body(),
+        );
+        let r = c.ask(r).await;
+        assert_eq!((r.http_status, code(&r)), (201, None), "{r:?}");
+        let a: InstallationAccepted = serde_json::from_slice(r.body.bytes()).unwrap();
+        let op = c.settled(&a.operation.id.to_text()).await;
+        assert_eq!(op.state, OperationState::Succeeded);
+        (c, a.installation_id.to_text())
+    });
+    drop(helper);
+    let before = journal_frames(&h).len();
+    // DENY: another binding's delegate, an unknown and a malformed ID are one concealed 404
+    let (i, unknown) = (
+        id.clone(),
+        InstallationId::from_bytes([0x5e; 16]).unwrap().to_text(),
+    );
+    let out = session(
+        &h,
+        &d.0,
+        OTHER,
+        &[ActionGroup::Installations],
+        |mut c| async move {
+            let mut out = Vec::new();
+            for t in [i, unknown, "in_not-an-id".to_owned()] {
+                out.push(
+                    c.remove_installation(&t, Some(RM_KEY), ActionGroup::Installations, None)
+                        .await,
+                );
+            }
+            (c, out)
+        },
+    );
+    same_bytes(&out[0], &out[1]);
+    same_bytes(&out[0], &out[2]);
+    assert_eq!(journal_frames(&h).len(), before);
+    assert!(removed_actors(&h).is_empty(), "no removal audit");
+    // ALLOW: the creating binding removes it, replays, and reads it removed
+    let i = id.clone();
+    let out = session(&h, &d.0, BINDING, &groups, |mut c| async move {
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            out.push(
+                c.remove_installation(&i, Some(RM_KEY), ActionGroup::Installations, None)
+                    .await,
+            );
+        }
+        out.push(c.view(&i, ActionGroup::Observe).await);
+        (c, out)
+    });
+    for r in &out[..2] {
+        assert_eq!((r.http_status, code(r)), (200, None), "{r:?}");
+    }
+    let a: InstallationRemoved = serde_json::from_slice(out[0].body.bytes()).unwrap();
+    assert_eq!(
+        (
+            a.installation_id.to_text(),
+            a.prior_state.as_str(),
+            a.teardown.as_str(),
+            a.state_reason.as_str(),
+            a.operation.is_none()
+        ),
+        (
+            id.clone(),
+            "installed",
+            "drain",
+            STATE_REASON_RELEASE_KEPT,
+            true
+        )
+    );
+    assert_eq!(out[0].body.bytes(), out[1].body.bytes());
+    assert!(
+        out[1]
+            .headers
+            .iter()
+            .any(|(h, v)| *h == ResponseHeader::IdempotentReplayed && v == "true")
+    );
+    let v: InstallationView = serde_json::from_slice(out[2].body.bytes()).unwrap();
+    assert_eq!(
+        (
+            v.state.as_str(),
+            v.desired_state.as_str(),
+            v.state_reason.as_deref()
+        ),
+        ("removed", "removed", Some(STATE_REASON_RELEASE_KEPT))
+    );
+    // one batch: the record and its event, the delegate's
+    assert_eq!(journal_frames(&h).len(), before + 2);
+    let delegate = delegate_principal(ConsoleBindingId::from_bytes(BINDING).unwrap()).unwrap();
+    let last = installs(&h).last().cloned().unwrap();
+    assert_eq!(
+        (last.state, last.removal.map(|m| (m.by, m.key, m.prior))),
+        (
+            InstallationState::Removed,
+            Some((delegate, RM_KEY.to_owned(), InstallationState::Installed))
         )
     );
     assert_eq!(removed_actors(&h), vec![(76, delegate.as_bytes().to_vec())]);

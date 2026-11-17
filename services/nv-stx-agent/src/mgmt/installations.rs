@@ -96,6 +96,13 @@
 //!   With no session up, the stop set alone decides (a live socket gets the Stop at once; nothing else). The release
 //!   directory and active link stay (a later slice reclaims them; `state_reason` `release_kept_reclaim_pending` in the
 //!   answer and the view), the artifact stays staged (the staged removal then succeeds), and earlier records are kept.
+//!   A plugin installation (S2.7 3e removal; nv-stx6's SEAM-16 ruling, mirroring the provider removal) is removable
+//!   from `installed` once its create's operation has settled, or from `failed`; while [`install_pending`] it is `409`
+//!   `EXT_INSTALLATION_ACTIVE`, nothing journalled. Its batch is the version-3 record (key 2 `"plugin"`, key 24 `6` or
+//!   `3`) and `ext.installation.removed` with the same prior state, and nothing else: a plugin has no provider session,
+//!   so no drain operation and no handoff; the teardown word is recorded as given. Its `releases/<hex>/` stays (storage
+//!   workers already running from it are not broken), its record no longer counts as installed, and the same release
+//!   may be created again.
 //! - **The revoke** (SEAM-16 §3.3 `RevocationFloor`, agreed by the SEAM-16 and SEAM-19 owners and the XO):
 //!   `POST …/{installation_id}/revoke` ([`revoke`]) revokes an `active` installation (desired enabled or disabled), in
 //!   group `installations` over the channel. Order: the head's `Idempotency-Key`, the JSON body
@@ -801,9 +808,10 @@ fn in_flight(records: &[InstallationRecord], frames: &[Frame]) -> bool {
 
 /// Whether `latest`, an installation's latest `0x8032` record, is a plugin's `installed` record whose create operation
 /// has not settled (`running`, or `awaiting_reconciliation` until the restart reconciliation answers it): its
-/// `InstallRelease` is still pending (S2.7 3e B1). A plugin installation takes no other operation (its PATCH, removal
-/// and revoke are refused before anything is journalled), so the newest operation on its path is its create's. One
-/// rule for [`in_flight`] and the view's [`STATE_REASON_INSTALL_PENDING`] (nv-stx3's SEAM-17 ruling M1).
+/// `InstallRelease` is still pending (S2.7 3e B1). A plugin installation takes no other operation (its PATCH and revoke
+/// are refused before anything is journalled, and its removal journals no operation: a plugin has no provider to
+/// drain), so the newest operation on its path is its create's. One rule for [`in_flight`], the view's
+/// [`STATE_REASON_INSTALL_PENDING`] (nv-stx3's SEAM-17 ruling M1) and the removal's pending refusal.
 fn install_pending(frames: &[Frame], latest: &InstallationRecord) -> bool {
     latest.instance.is_plugin()
         && latest.state == InstallationState::Installed
@@ -1689,9 +1697,9 @@ pub(crate) fn view(
 }
 
 /// The audit details' code of an installation state (the `0x8032` key 5 table, one for one; state 6 `installed` is
-/// SEAM-18's `InstallStateCode` 6 since nv-stx3's allocation of 16 November 2026). A plugin installation's removal and
-/// revoke stay refused before they reach an audit record (a later slice wires them). `None` is kept for a state with
-/// no code, so [`audit_entry`] fails closed.
+/// SEAM-18's `InstallStateCode` 6 since nv-stx3's allocation of 16 November 2026). A plugin installation's removal
+/// audits prior state 6 (or failed); its revoke stays refused before it reaches an audit record (a later slice wires
+/// it). `None` is kept for a state with no code, so [`audit_entry`] fails closed.
 const fn state_code(s: InstallationState) -> Option<proto::InstallStateCode> {
     match s {
         InstallationState::Activating => Some(proto::InstallStateCode::Activating),
@@ -2010,8 +2018,10 @@ fn removal_op<'o>(
 ///    concealed 404;
 /// 3. removable: `failed` or `revoked` with no provider session up from its release on its instance (nv-stx6's
 ///    5d-a-2 and the SEAM-16 owner's revoked ruling), or `active`, desired enabled or disabled (S2.2 task 5d-b-3, plan
-///    A4: a provider session up from its release is drained or cancelled after the commit), with nothing pending; else
-///    `EXT_INSTALLATION_ACTIVE`;
+///    A4: a provider session up from its release is drained or cancelled after the commit), or (S2.7 3e removal) a
+///    plugin installation's `installed`, with nothing pending (for a plugin, its create's operation settled: never
+///    [`install_pending`]); else `EXT_INSTALLATION_ACTIVE`. A plugin has no provider session: no drain operation and
+///    no handoff, its teardown recorded as given;
 /// 4. one batch: the `0x8032` version-3 record (no key 8: removed implies the desired state; key 24 the prior state,
 ///    equal to the audit details'; a revoked installation's key 7 floor kept), for a drain of a running provider its
 ///    `plugin_installation` operation (`running`, no key: the removal's key is in its record), and
@@ -2068,16 +2078,16 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
     if latest.state == InstallationState::Removed {
         return Err(err::ERR_CONCEALED_NOT_FOUND);
     }
-    // S2.7 3e B1: a plugin installation's removal (the version-3 record from prior state 6) is a later slice
-    // (SEAM-18's ext.installation.removed prior_state holds 6 now; nothing writes it yet): unsupported_feature, nothing
-    // journalled
-    if latest.instance.is_plugin() {
-        return Err(err::ERR_UNSUPPORTED);
-    }
-    // 3. nothing pending; a provider session up from its release on its instance (the supervisor's state)
+    // 3. nothing pending: an `activating` record, or a non-terminal latest operation on its path, which for a plugin's
+    // `installed` record is its create's unsettled InstallRelease ([`install_pending`]; S2.7 3e removal, the ruling of
+    // nv-stx6 as SEAM-16 owner: the provider path's "pending" code). A provider session up from its release on its
+    // instance (the supervisor's state); a plugin installation has no provider session (INV-EXT-01), so none is up
     let pending = latest.state == InstallationState::Activating
         || latest_op(frames, &target).is_some_and(|o| !o.state.is_terminal());
-    let up = p.running_release(latest.instance.as_str());
+    let up = latest
+        .instance
+        .hosted()
+        .and_then(|h| p.running_release(h.as_str()));
     let running = up == Some(latest.artifact);
     let removable = match latest.state {
         // nv-stx6's 5d-a-2 and the SEAM-16 owner's revoked ruling: never with a provider session up from its release
@@ -2085,10 +2095,10 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
         // S2.2 task 5d-b-3 (plan A4): desired enabled or disabled; a running provider is drained (or cancelled), then
         // stopped, after the commit
         InstallationState::Active => true,
-        // installed is a plugin's only, refused above
-        InstallationState::Activating
-        | InstallationState::Removed
-        | InstallationState::Installed => false,
+        // S2.7 3e removal (nv-stx6's SEAM-16 ruling): a plugin's installed record, once its create settled (an
+        // unsettled create is `pending`, refused below); the codec admits state 6 on a plugin record only
+        InstallationState::Installed => latest.instance.is_plugin(),
+        InstallationState::Activating | InstallationState::Removed => false,
     };
     // S2.2 task 5d-b-3: the provider to drain is the session up on the instance of an active installation that is its
     // instance's current one (the supervisor admits only the release the instance's active link names, the current
