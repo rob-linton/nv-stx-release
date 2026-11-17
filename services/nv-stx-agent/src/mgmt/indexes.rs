@@ -3,19 +3,19 @@
 //! §3.11, INV-MD-28, OD-MD-09; S4.2 slice g): the status of one bucket's typed indexes, answered by the CP-019 broker
 //! in nv-stx-storage over `storage.broker.local` (SEAM-12 0x0026), through the search's client.
 //!
-//! - **Principal.** The session's own principal is forwarded, never a path or query word. The namespace in the path is
+//! - **Authority.** Cluster only (S4.2, XO ruling A, 17 November 2026): the row is `ProductDispatch(Metadata)` and the
+//!   agent serves it from the verified cluster session ([`super::broker_dispatch`]); on `agent.mgmt` it is 421.
+//! - **Principal.** The cluster session's own principal is forwarded, never a path or query word. The namespace in the path is
 //!   a selection: the broker admits it only through that principal's `Active` membership, then reads the bucket by ID
 //!   under that namespace and decides `s3:ListBucket` on it, exactly as for `POST /v1/search`. Every scope, bucket or
 //!   authorization miss is the one concealed 404.
 //! - **Tenant.** `tenant_id` is the one query word, required: a namespace's tenant is part of every namespace-domain
 //!   key, and neither the session nor any record maps a namespace to its tenant yet (SEAM-03 OD-MD-36).
-//! - **Order.** The session (401, before this handler); the claim's restricted host-maintenance session is 403 before
-//!   the target is parsed; the IDs and the query (400 on any shape error: an ID that is not its kind's text, a missing,
+//! - **Order.** The cluster session (401, before this handler); the IDs and the query (400 on any shape error: an ID that is not its kind's text, a missing,
 //!   repeated or unknown word); no broker attached, or none reachable, is 503; then the broker's answer: the list
 //!   (200), or its refusal code rendered as a problem. An answer of the wrong kind (a search page) is 503, never shown.
 
-use nv_stx_auth::session::{Restriction, VerifiedSession};
-use nv_stx_errors::{auz, err};
+use nv_stx_errors::err;
 use nv_stx_metadata::broker::{
     self, BrokerAnswer, BrokerOp, BrokerRequest, IndexList, ListIndexes,
 };
@@ -24,7 +24,7 @@ use nv_stx_mgmt_api::indexes::{
     IndexListView, IndexStateView, IndexStatusView, IndexWatermarkView, PARAM_TENANT_ID,
 };
 use nv_stx_types::NamespaceScope;
-use nv_stx_types::id::{BucketId, NamespaceId, TenantId};
+use nv_stx_types::id::{BucketId, NamespaceId, PrincipalId, TenantId};
 
 use super::local::{ClaimHost, Refusal};
 use super::session::Answer;
@@ -34,13 +34,13 @@ fn malformed() -> Answer {
 }
 
 /// The broker request `op(bucket)` for the path's `namespace_id` and `bucket_id` and the query string `query`
-/// (without `?`) on behalf of `v`'s principal, or the 400 a malformed one gets. `tenant_id` exactly once; any other
+/// (without `?`) on behalf of `principal`, or the 400 a malformed one gets. `tenant_id` exactly once; any other
 /// word is refused, never ignored. Shared by every `B/` route of the broker (the index list, the version counts).
 pub(super) fn request_of(
     namespace_id: &str,
     bucket_id: &str,
     query: Option<&str>,
-    v: &VerifiedSession,
+    principal: PrincipalId,
     op: impl FnOnce(BucketId) -> BrokerOp,
 ) -> Result<BrokerRequest, Answer> {
     let namespace = NamespaceId::parse_text(namespace_id).map_err(|_| malformed())?;
@@ -58,8 +58,8 @@ pub(super) fn request_of(
     }
     let tenant = TenantId::parse_text(tenant.ok_or_else(malformed)?).map_err(|_| malformed())?;
     Ok(BrokerRequest {
-        // SEAM-03 INV-MD-02: the verified session's principal, never a path or query word
-        principal: v.principal_id,
+        // SEAM-03 INV-MD-02: the verified cluster session's principal, never a path or query word
+        principal,
         scope: NamespaceScope { tenant, namespace },
         trace: None,
         op: op(bucket),
@@ -91,20 +91,16 @@ fn view_of(l: IndexList) -> IndexListView {
     }
 }
 
-/// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes` for the verified session `v`; `query` is
-/// the target's query string.
+/// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes` for `principal`, the verified cluster
+/// session's; `query` is the target's query string.
 pub(crate) async fn list(
     namespace_id: &str,
     bucket_id: &str,
     query: Option<&str>,
-    v: &VerifiedSession,
+    principal: PrincipalId,
     host: &ClaimHost,
 ) -> Answer {
-    // SEAM-14 INV-AUZ-13: the claim's restricted host-maintenance session reaches no tenant data
-    if v.restriction == Restriction::HostMaintenance {
-        return Answer::Refused(Refusal::problem(auz::AUZ_DENIED));
-    }
-    let request = match request_of(namespace_id, bucket_id, query, v, |bucket| {
+    let request = match request_of(namespace_id, bucket_id, query, principal, |bucket| {
         BrokerOp::ListIndexes(ListIndexes { bucket })
     }) {
         Ok(r) => r,

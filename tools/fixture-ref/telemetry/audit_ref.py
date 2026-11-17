@@ -1437,8 +1437,8 @@ def goldens():
               target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation", "resource_id": INSTALLATION},
               details={"ext_installation_installed": {"instance": "plugin", "artifact": ARTIFACT, "generation": 1}})
     g["kind-ext-installation-installed"] = ev
-    # InstallStateCode 6 installed is a removal's prior state the codec accepts (the plugin removal itself is a later
-    # slice)
+    # InstallStateCode 6 installed is a removal's prior state the codec accepts: S2.7 3e removal writes it for a plugin
+    # installation removed once its create settled
     ev = base(71, K_INST_REMOVED)
     ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
               action=PLUGIN_INSTALLATIONS_DELETE, request_id=b"", claim_class=3,

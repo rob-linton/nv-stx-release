@@ -570,11 +570,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[],
         "The caller's own principal, roles and session.",
     ),
-    node(
+    // S4.2 (XO ruling A, 17 November 2026): the CP-019 broker verbs, cluster authority only
+    cluster(
         "search",
         &["search"],
         &[R("search.query")],
         &[
+            CLUSTER,
             Arg::req("--tenant", "tenant_id"),
             Arg::req("--namespace", "namespace_id"),
             Arg::req("--bucket", "bucket_name"),
@@ -589,22 +591,24 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "A typed metadata search of one bucket (--content-type or a size range, not both).",
     ),
-    node(
+    cluster(
         "index.list",
         &["index", "list"],
         &[R("namespaces.buckets.metadata_indexes.list")],
         &[
+            CLUSTER,
             Arg::req("--tenant", "tenant_id"),
             Arg::req("--namespace", "namespace_id"),
             Arg::req("--bucket-id", "bucket_id"),
         ],
         "A bucket's metadata indexes.",
     ),
-    node(
+    cluster(
         "bucket.versions",
         &["bucket", "versions"],
         &[R("namespaces.buckets.version_counts.get")],
         &[
+            CLUSTER,
             Arg::req("--tenant", "tenant_id"),
             Arg::req("--namespace", "namespace_id"),
             Arg::req("--bucket-id", "bucket_id"),
@@ -1662,9 +1666,48 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::req("--operations", "dev_operations"),
             Arg::many("--endpoint-allow", "test_endpoint"),
             Arg::opt("--ttl", "seconds"),
+            Arg::opt("--ssh-recovery-card", "node_id").cond(),
+            Arg::opt("--ssh-recovery-host-key", "host_key").cond(),
+            Arg::opt("--ssh-recovery-account", "account").cond(),
+            Arg::opt("--ssh-recovery-actions", "os_actions").cond(),
         ],
-        "Creates a development session over the given cards.",
-    ),
+        "Creates a development session over the given cards (the --ssh-recovery-* options go together: host key, \
+         account and actions, and an optional card).",
+    )
+    .ex(&[
+        &[
+            "console",
+            "dev",
+            "sessions",
+            "create",
+            "--card",
+            "nd_00000000000000000000000001",
+            "--workspace",
+            "ws-lab-1",
+            "--operations",
+            "builds",
+        ],
+        &[
+            "console",
+            "dev",
+            "sessions",
+            "create",
+            "--card",
+            "nd_00000000000000000000000001",
+            "--workspace",
+            "ws-lab-1",
+            "--operations",
+            "builds",
+            "--ssh-recovery-card",
+            "nd_00000000000000000000000001",
+            "--ssh-recovery-host-key",
+            "SHA256:abcdefghijklmnopqrstuvwxyzABCDEFGHIJ+/01234",
+            "--ssh-recovery-account",
+            "ubuntu",
+            "--ssh-recovery-actions",
+            "inspect,restart",
+        ],
+    ]),
     console(
         "console.dev.sessions.list",
         &["console", "dev", "sessions", "list"],
@@ -2187,6 +2230,11 @@ pub(crate) const VALUES: &[Value] = &[
         "system.upgrades.list",
     ),
     v("os_action", "inspect or restart", "restart"),
+    v(
+        "os_actions",
+        "a comma-separated list of inspect and restart",
+        "inspect,restart",
+    ),
     v(
         "output",
         "agent (the default: one nv-stxctl.v1 envelope), table, json (the body as received) or raw",

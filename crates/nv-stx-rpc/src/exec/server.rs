@@ -148,10 +148,21 @@ pub struct VerifiedPermit {
     pub permit_id: Vec<u8>,
     /// The matched length.
     pub actual_len: u64,
-    /// The matched SHA-256.
-    pub digest: [u8; SHA256_LEN],
+    /// The digest the permit matched, in the permit's own algorithm (§3.14 rule 14 (a)): an alg-1 permit's SHA-256,
+    /// an alg-2 permit's CRC-32C. A CRC-32C verdict is never relabelled or widened into a SHA-256 (q143).
+    pub matched: MatchedDigest,
     /// The permit as received (persisted with the staged manifest, §3.14 rule 6).
     pub permit: px::FinalValidationPermit,
+}
+
+/// The digest a verified permit matched against the worker's own (§3.14 rule 14 (a)), kept in the permit's algorithm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchedDigest {
+    /// Alg 1: the worker's own SHA-256 of the received bytes, equal to the permit's.
+    Sha256([u8; SHA256_LEN]),
+    /// Alg 2 (bit 18): the worker's own CRC-32C of the received bytes (the combine of its window CRCs), equal to the
+    /// permit's.
+    Crc32c(u32),
 }
 
 /// A refused local step (a service bug, not a peer fault): the step is not allowed in this state.
@@ -302,16 +313,19 @@ impl WorkerPut {
         keys: &impl PermitKeys,
         now_ms: u64,
     ) -> PutStep {
-        self.on_permit_with_crc32c(p, own_digest, None, keys, now_ms)
+        self.on_permit_with_crc32c(p, Some(own_digest), None, keys, now_ms)
     }
 
     /// [`WorkerPut::on_permit`] with the worker's own CRC-32C of the bytes it received (the combine of the window
-    /// CRC-32Cs it verified), which an alg-2 permit is matched with (bit 18). The SHA-256 stays the worker's own and
-    /// is the verdict's digest in both forms. `None` refuses an alg-2 permit as a digest mismatch.
+    /// CRC-32Cs it verified), which an alg-2 permit is matched with (bit 18). The verdict records the digest in the
+    /// permit's algorithm ([`MatchedDigest`]). `None` refuses an alg-2 permit as a digest mismatch.
+    ///
+    /// `own_digest` is `None` when the worker computed no SHA-256 (q143 = B): an alg-1 permit is then refused as a
+    /// digest mismatch, never matched by skipping the comparison; an alg-2 permit is matched on its CRC-32C alone.
     pub fn on_permit_with_crc32c(
         &mut self,
         p: &px::FinalValidationPermit,
-        own_digest: &[u8; SHA256_LEN],
+        own_digest: Option<&[u8; SHA256_LEN]>,
         own_crc32c: Option<u32>,
         keys: &impl PermitKeys,
         now_ms: u64,
@@ -343,21 +357,24 @@ impl WorkerPut {
             return self.abandon(AbandonReason::PermitMismatch(PermitFailure::Refused(e)));
         }
         // verify_permit already held the alg to the dispatch's
-        let digest_ok = p.digest.as_ref().is_some_and(|d| match d.alg {
-            exec::DIGEST_SHA256 => d.value.as_slice() == own_digest,
-            exec::DIGEST_CRC32C => {
-                own_crc32c.is_some_and(|c| d.value.as_slice() == c.to_be_bytes().as_slice())
-            }
-            _ => false,
+        let matched = p.digest.as_ref().and_then(|d| match d.alg {
+            // q143 = B: a SHA-256 permit against a worker that computed no SHA-256 is refused, never skipped
+            exec::DIGEST_SHA256 => own_digest
+                .filter(|o| d.value.as_slice() == o.as_slice())
+                .map(|o| MatchedDigest::Sha256(*o)),
+            exec::DIGEST_CRC32C => own_crc32c
+                .filter(|c| d.value.as_slice() == c.to_be_bytes().as_slice())
+                .map(MatchedDigest::Crc32c),
+            _ => None,
         });
-        if !digest_ok {
+        let Some(matched) = matched else {
             return self.abandon(AbandonReason::PermitMismatch(PermitFailure::Digest));
-        }
+        };
         let verdict = VerifiedPermit {
             commit_id: self.commit_id.clone(),
             permit_id: p.permit_id.clone(),
             actual_len: self.received,
-            digest: *own_digest,
+            matched,
             permit: p.clone(),
         };
         self.verdict = Some(verdict.clone());
