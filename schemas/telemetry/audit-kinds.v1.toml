@@ -748,8 +748,9 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP
 # audit code for an arm or disarm (91, 92), 6 `local.development.disable` for the disable's disarm-all, 94
 # `dev.faults.disarm_all_at_start` (non-route, origin LOCAL) for the agent start's. 0x00070011 is nv-stx8's;
 # 0x00070012/13 are the role-binding kinds (#2293), 0x00070014 is nv-stx3's (#2471, `mgt.config.applied`) and
-# 0x00070015 nv-stx5's (#2348), so this is 0x00070016 (owner ruling, XO-verified ledger, 15 November 2026); 0x00070017
-# is the next free code.
+# 0x00070015 nv-stx5's (#2348), so this is 0x00070016 (owner ruling, XO-verified ledger, 15 November 2026). Reserved
+# after it (XO ledger, 17 November 2026): 0x00070017 = #2821 (nv-stx6, `mgt.bucket.integrity_updated`), 0x00070018 =
+# `mgt.tenant.limits_updated` (S4.2-B, below); 0x00070019 is the next free code.
 [[kind]]
 code           = 0x00070016
 name           = "mgt.dev.fault"
@@ -764,9 +765,9 @@ arch_source    = "PDE §4 L88 (named faults on owned resources); PDE §6 L131; A
 # stream (partition 0) by `append_admin_audit`, in the generation's own transaction; never sampled. Actor the dispatch's
 # principal, target the tenant (`resource_kind` "tenant"). The old and new generations are the envelope's field 16
 # `revisions` (INV-TEL-43), the request key's binding the field 15 `idempotency_digest`; no limit values and no details
-# message (owed if the SEAM-18 owner wants one). Code 0x00070017: the next free code after 0x00070016 (the ledger above).
+# message (owed if the SEAM-18 owner wants one). Code 0x00070018: 0x00070017 is held by #2821 (the ledger above).
 [[kind]]
-code           = 0x00070017
+code           = 0x00070018
 name           = "mgt.tenant.limits_updated"
 stream         = "administrative"
 requirement    = "A1"

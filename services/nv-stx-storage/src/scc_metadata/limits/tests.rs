@@ -769,7 +769,7 @@ fn tenant_event() -> TenantLimitsEvent {
     }
 }
 
-/// The T2 event CP-019 appends: `mgt.tenant.limits_updated` (0x00070017), accepted by the SEAM-18 codec, action 100,
+/// The T2 event CP-019 appends: `mgt.tenant.limits_updated` (0x00070018), accepted by the SEAM-18 codec, action 100,
 /// in this tenant's T2 stream (partition 0), the target the tenant, the generations in field 16, no details.
 #[test]
 fn s42b_the_t2_event_is_this_tenants_limits_event() {

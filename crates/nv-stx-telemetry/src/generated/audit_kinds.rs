@@ -122,7 +122,7 @@ pub const MGT_NAMESPACE_LIMITS_UPDATED: u32 = 0x0007_0015;
 pub const MGT_DEV_FAULT: u32 = 0x0007_0016;
 
 /// `mgt.tenant.limits_updated` (owner SEAM-17).
-pub const MGT_TENANT_LIMITS_UPDATED: u32 = 0x0007_0017;
+pub const MGT_TENANT_LIMITS_UPDATED: u32 = 0x0007_0018;
 
 /// `ext.package.verified` (owner SEAM-16).
 pub const EXT_PACKAGE_VERIFIED: u32 = 0x0008_0001;

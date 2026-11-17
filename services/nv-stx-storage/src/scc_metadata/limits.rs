@@ -674,7 +674,7 @@ fn tenant_scope(
 }
 
 /// (S4.2-B) Everything of the change's `mgt.tenant.limits_updated` event but its generations, which only the transaction
-/// reads (kind 0x00070017, T2).
+/// reads (kind 0x00070018, T2).
 struct TenantLimitsEvent {
     event_id: [u8; 16],
     node: [u8; 16],
