@@ -77,11 +77,13 @@ use nv_stx_kernel::resources::buffers::{
 };
 use nv_stx_metadata::authority::{
     ManifestPageKey, MetadataAuthority, MetadataScope, ObjectSelector, ObjectTagsKey, ReadSnapshot,
-    RecordDirectoryKey, ScopePurpose, VersionReleaseRowKey,
+    RecordDirectoryKey, ScopePurpose, ScopedRange, VersionReleaseRowKey,
 };
 use nv_stx_metadata::records::object_tags::ObjectTags;
 use nv_stx_metadata::records::publication::{PublicVersionKind, VersionReleaseRow};
-use nv_stx_metadata::records::record_directory::{ManifestPageBody, RecordDirectoryEntry};
+use nv_stx_metadata::records::record_directory::{
+    ManifestPageBody, RecordDirectoryEntry, SupersedingEnvelope,
+};
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::generation::ExecutionGeneration;
 use nv_stx_types::id::{InternalGenerationId, ManifestId, RecordId, SecurityDomainId};
@@ -91,7 +93,7 @@ use nv_stx_types::{ByteRange, PublicVersionSelector, VersionKind};
 
 use super::engine::{GetRequest, ReadRange, VersionSelector, admit_get, bind_store_scope};
 use super::read::{ReadConfig, ReadMeters, ReadPath, ReadRefused, ReadStream, start_read_path};
-use super::seal::{OpenError, RecordOpener};
+use super::seal::{OpenError, RecordOpener, Superseding};
 
 /// Where the GET's metadata snapshot comes from: every [`MetadataAuthority`] (CP-019 in nv-stx-storage), through its
 /// §3.7b `read_snapshot` at a fresh timestamp. A small seam of object-io's own, so its tests can serve snapshots
@@ -559,6 +561,27 @@ fn expected_from_directory(
     })
 }
 
+/// (S4.3 PR-B; SEAM-15 §3.7, SEAM-04 OD-PF-18 (b)) The newest SupersedingEnvelope `0x26` row of `record` in `snap`:
+/// the first row of the record's range, which sorts by key ID and then newest version first. A record has one key
+/// lineage, so the first row is its newest rewrap. `None` when the record was never rewrapped.
+///
+/// # Errors
+/// The snapshot's (a scan bound, a store failure, a row that fails its §3.5 or R9 check).
+async fn newest_superseding<Sn: ReadSnapshot>(
+    snap: &mut Sn,
+    record: &RecordId,
+) -> Result<Option<Arc<Superseding>>, nv_stx_errors::NvStxError> {
+    let rows = snap
+        .scan::<SupersedingEnvelope>(&ScopedRange::of_record(record), 1)
+        .await?;
+    Ok(rows.into_iter().next().map(|(_, row)| {
+        Arc::new(Superseding {
+            key_context: row.record.key_context,
+            wrapped_dek_value: row.record.wrapped_dek_value,
+        })
+    }))
+}
+
 /// The record facts the store's returned header states, for the verifier's header-versus-directory check.
 fn header_facts(h: &RecordHeaderV1) -> RecordFacts {
     RecordFacts {
@@ -696,6 +719,9 @@ struct Window {
     /// against the directory, opened by this opener (tag verified first) and only then copied into the lease and
     /// narrowed to the part sent ([`fetch_sealed`]).
     opener: Option<Arc<dyn RecordOpener>>,
+    /// (S4.3 PR-B) A sealed record's newest SupersedingEnvelope `0x26` row, read in this GET's snapshot; the opener
+    /// uses it in place of the record's own WRAPPED_DEK (SEAM-15 §3.7). `None` for every other window.
+    superseding: Option<Arc<Superseding>>,
     /// Rob q125: the record's other copies this GET may read (a placement whose allocation the request has a scope
     /// for), tried in order when the read of `req.locator` fails or does not verify ([`fetch_checked`]).
     alternates: Vec<(RecordLocatorV1, Arc<StoreScope>)>,
@@ -704,13 +730,13 @@ struct Window {
     copy_repair: Option<Arc<CopyRepair>>,
 }
 
-/// S4.12b R1e (XO MAJOR, 16 November 2026): the host's parity scrub of stripe `stripe` of the object `(bucket, key)`.
-/// The stripe's descriptor and member entries are read in one read-only transaction of `md` under the maintenance
-/// `scope` (SEAM-03 §3.7b serves snapshots to `ObjectIo` scopes only), rolled back before any record read; then every
-/// parity member on a pool the kernel's READ `scopes` of the context `ctx` (lent for its namespace only) reach is read
-/// whole and checked against its descriptor, and an unreadable one is re-encoded from the stripe's data and offered to
-/// `queue`, as a GET's rebuild offers it (R1b). Returns the parity member indexes found unreadable; `None` when the
-/// stripe does not check out (warned).
+/// S4.12b R1e (XO MAJOR, 16 November 2026; R1e-2, data members too): the host's scrub of stripe `stripe` of the object
+/// `(bucket, key)`. The stripe's descriptor and member entries are read in one read-only transaction of `md` under the
+/// maintenance `scope` (SEAM-03 §3.7b serves snapshots to `ObjectIo` scopes only), rolled back before any record read;
+/// then every member, data and parity, on a pool the kernel's READ `scopes` of the context `ctx` (lent for its
+/// namespace only) reach is read whole and checked against its descriptor, and an unreadable one is rebuilt or
+/// re-encoded from the stripe and offered to `queue`, as a GET's rebuild offers it (R1a, R1b). Returns the member
+/// indexes found unreadable; `None` when the stripe does not check out (warned).
 ///
 /// # Errors
 /// `IO_INTEGRITY_FAILURE` for a stripe of another namespace or with fewer than `k` usable members; metadata failures.
@@ -966,7 +992,7 @@ fn open_sealed(
     }
     // SEAM-15 INV-KEY-28: plaintext exists only once the tag verified; a refusal leaves zeros, never bytes
     opener
-        .open(&win.ctx, header, payload)
+        .open(&win.ctx, header, win.superseding.as_deref(), payload)
         .map_err(|e| match e {
             OpenError::Authentication => report(Integrity::Sealed),
             OpenError::Key(e) => GetError::Key(e),
@@ -1557,6 +1583,22 @@ fn read_window_bytes(slot_bytes: u64) -> u64 {
         .unwrap_or(0)
 }
 
+/// (S4.3 PR-B) One sealed record of a version, as [`GetEngine::sealed_records`] read it for a rewrap. Not secret: the
+/// envelope values are the record's SEAM-04 TLVs (or its newest SupersedingEnvelope row's).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedRecord {
+    /// The record.
+    pub record: RecordId,
+    /// Its RecordDirectory entry's `live_generation` in the read's snapshot; a rewrap writes only while it holds.
+    pub live_generation: u64,
+    /// Its KEY_CONTEXT TLV value.
+    pub key_context: Vec<u8>,
+    /// Its current effective WRAPPED_DEK value: the newest `0x26` row's, else its own.
+    pub wrapped_dek_value: Vec<u8>,
+    /// Whether `wrapped_dek_value` came from a `0x26` row.
+    pub superseded: bool,
+}
+
 /// A planned record read, before it is bound to the request's context and store scope.
 struct PlannedRead {
     req: ReadRequest,
@@ -1569,6 +1611,10 @@ struct PlannedRead {
     ec: EcRef,
     /// WP-M0-20 4c slice 2b: an encrypted record, read whole and opened by the engine's opener (see [`Window::opener`]).
     sealed: bool,
+    /// (S4.3 PR-B) The sealed record's newest superseding envelope (see [`Window::superseding`]).
+    superseding: Option<Arc<Superseding>>,
+    /// (S4.3 PR-B) The record's directory entry `live_generation` in the plan's snapshot ([`GetEngine::sealed_records`]).
+    live_generation: u64,
     /// Rob q125: the record's other placements (copies on other pools), in the entry's order after `req.locator`.
     alternates: Vec<RecordLocatorV1>,
 }
@@ -1833,6 +1879,101 @@ impl<M: SnapshotSource> GetEngine<M> {
         self.open_session(ctx, req, scopes, exec, plan)
     }
 
+    /// (S4.3 PR-B; SEAM-15 §3.7, SEAM-04 OD-PF-18 (b)) The sealed records of `req`'s version as this engine's GET
+    /// would read them, for a same-profile rewrap: the plan of [`GetEngine::get`] (the same resolve, release check,
+    /// pages and directory entries, from one snapshot), then each sealed record read whole from `store` under the
+    /// request's own READ scope and checked against its directory entry (header facts and CRC-32C, as a GET checks it
+    /// before opening). Each answer carries the record's KEY_CONTEXT and its current effective WRAPPED_DEK: the newest
+    /// SupersedingEnvelope `0x26` row's when one exists, else the record's own. Nothing is opened or decrypted, and no
+    /// key call is made. A raw record of the version is left out. `req.range` is ignored: the whole version.
+    ///
+    /// # Errors
+    /// As [`GetEngine::get`] before any read; [`GetError::NotLocal`] for a record whose placements this node has no
+    /// scope for; [`GetError::Store`] or [`GetError::Integrity`] for a record that does not read back as its directory
+    /// names it, or whose newest `0x26` row names another KEY_CONTEXT (never a silent fallback to the record's own).
+    pub async fn sealed_records<S: EncodedStore>(
+        &self,
+        ctx: &RequestContext,
+        req: &GetRequest,
+        scopes: impl Into<ReadScopes>,
+        store: &S,
+    ) -> Result<Vec<SealedRecord>, GetError> {
+        let scopes: ReadScopes = scopes.into();
+        admit_and_bind(ctx, req, &scopes)?;
+        let whole = GetRequest {
+            range: ReadRange::Whole,
+            ..req.clone()
+        };
+        let plan = self.plan(ctx, &whole, WholeDigest::Verify).await?;
+        let mut out = Vec::new();
+        for r in plan.reads.into_iter().filter(|r| r.sealed) {
+            let generation = &plan.meta.generation;
+            let report = |k: Integrity| {
+                reported(
+                    GetError::Integrity(k),
+                    generation,
+                    Some(&r.expected.facts.record_id),
+                )
+            };
+            // the first placement this node has a scope for, as a GET reads it
+            let (locator, scope) = core::iter::once(r.req.locator)
+                .chain(r.alternates.iter().copied())
+                .find_map(|l| {
+                    scopes
+                        .scopes
+                        .iter()
+                        .find(|s| *s.allocation.as_bytes() == l.allocation_id)
+                        .map(|s| (l, s))
+                })
+                .ok_or(GetError::NotLocal)?;
+            let stored = r.expected.facts.stored_length;
+            let mut buf = vec![0u8; usize::try_from(stored).map_err(|_| GetError::Internal)?];
+            let rec = store
+                .read_record(scope, ReadRequest { locator, ..r.req }, &mut buf)
+                .await
+                .map_err(GetError::Store)?;
+            // SEAM-05 INV-IO-12: the record the directory names, whole, before any of its envelope is used
+            if header_facts(&rec.header) != r.expected.facts
+                || rec.verified
+                    != (StoredRange {
+                        start: 0,
+                        len: stored,
+                    })
+                || nv_stx_format::crc32c::crc32c(rec.payload) != r.expected.payload_crc32c
+            {
+                return Err(report(Integrity::WindowMismatch));
+            }
+            let tlv = |typ| {
+                rec.header
+                    .tlvs
+                    .iter()
+                    .find(|t| t.typ == typ)
+                    .map(|t| t.value.clone())
+            };
+            let (Some(key_context), Some(own)) = (
+                tlv(nv_stx_format::record::TLV_KEY_CONTEXT),
+                tlv(nv_stx_format::record::TLV_WRAPPED_DEK),
+            ) else {
+                return Err(report(Integrity::Sealed));
+            };
+            // SEAM-04 OD-PF-18: the newest row stands only for the record's own KEY_CONTEXT, byte for byte (SEAM-15 §3.7)
+            let wrapped_dek_value = match r.superseding.as_deref() {
+                Some(row) if row.key_context == key_context => row.wrapped_dek_value.clone(),
+                Some(_) => return Err(report(Integrity::Sealed)),
+                None => own,
+            };
+            out.push(SealedRecord {
+                record: RecordId::from_bytes(r.expected.facts.record_id)
+                    .map_err(|_| GetError::Internal)?,
+                live_generation: r.live_generation,
+                superseded: r.superseding.is_some(),
+                key_context,
+                wrapped_dek_value,
+            });
+        }
+        Ok(out)
+    }
+
     fn open_session(
         &self,
         ctx: Arc<RequestContext>,
@@ -2010,6 +2151,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                     ec: p.ec,
                     degraded,
                     opener,
+                    superseding: p.superseding,
                     alternates,
                     #[cfg(feature = "ec-provisional")]
                     copy_repair: copy_repair.clone(),
@@ -2514,7 +2656,16 @@ impl<M: SnapshotSource> GetEngine<M> {
                 .record;
             #[cfg(feature = "ec-provisional")]
             let first = reads.len();
-            self.plan_record(leaf, record, &entry, a, b, reads)
+            // S4.3 PR-B (SEAM-15 §3.7; SEAM-05 INV-IO-28): a sealed record's newest superseding envelope, read in
+            // this same snapshot
+            let sealed = self.opener.get().is_some()
+                && expected_from_directory(&entry, true).is_ok_and(|e| sealed_repr(&e.facts.repr));
+            let superseding = if sealed {
+                newest_superseding(snap, &record).await.map_err(md)?
+            } else {
+                None
+            };
+            self.plan_record(leaf, record, &entry, superseding, a, b, reads)
                 .map_err(at_leaf)?;
             // S4.12 slice 1: with a parity coder, the record's reads carry its stripe (read in this same snapshot)
             // S4.12b C1: a sealed record's stripe is a sealed stripe (sealed data members, kind-3 parity with escrow)
@@ -2538,11 +2689,16 @@ impl<M: SnapshotSource> GetEngine<M> {
     /// One leaf's record reads, appended to `reads`: the checks of its directory entry (read in the GET's snapshot)
     /// against the leaf, and the part of the record `[a, b)` (object offsets) covers. The whole record is one whole
     /// read; part of it is one range read per read-window piece (SEAM-04 0.12 §3.17).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one leaf's planning inputs, the snapshot's superseding envelope among them"
+    )]
     fn plan_record(
         &self,
         leaf: &LeafEntry,
         record: RecordId,
         entry: &RecordDirectoryEntry,
+        superseding: Option<Arc<Superseding>>,
         a: u64,
         b: u64,
         reads: &mut Vec<PlannedRead>,
@@ -2594,6 +2750,8 @@ impl<M: SnapshotSource> GetEngine<M> {
                 whole: None,
                 ec: None,
                 sealed: true,
+                superseding,
+                live_generation: entry.live_generation,
                 alternates: alternates.clone(),
             });
             return Ok(());
@@ -2612,6 +2770,8 @@ impl<M: SnapshotSource> GetEngine<M> {
                     whole: None,
                     ec: None,
                     sealed: false,
+                    superseding: None,
+                    live_generation: entry.live_generation,
                     alternates: alternates.clone(),
                 });
                 return Ok(());
@@ -2636,6 +2796,8 @@ impl<M: SnapshotSource> GetEngine<M> {
                     whole: Some((Arc::clone(&pieces), i)),
                     ec: None,
                     sealed: false,
+                    superseding: None,
+                    live_generation: entry.live_generation,
                     alternates: alternates.clone(),
                 });
                 s = s.checked_add(n).ok_or(GetError::Internal)?;
@@ -2666,6 +2828,8 @@ impl<M: SnapshotSource> GetEngine<M> {
                 whole: None,
                 ec: None,
                 sealed: false,
+                superseding: None,
+                live_generation: entry.live_generation,
                 alternates: alternates.clone(),
             });
             s = next;
