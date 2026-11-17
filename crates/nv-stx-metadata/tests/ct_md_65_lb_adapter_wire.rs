@@ -17,12 +17,19 @@
 
 use core::num::NonZeroU64;
 use nv_stx_metadata::lb_adapter::wire::{
+    decode_append_meter_checkpoint, decode_append_meter_checkpoint_answer,
+    encode_append_meter_checkpoint, encode_append_meter_checkpoint_answer, pb,
+};
+use nv_stx_metadata::lb_adapter::wire::{
     decode_credential_answer, decode_lb_read_plan, decode_limits_answer, decode_list_buckets,
     decode_list_buckets_answer, decode_lookup_credential, decode_lookup_limits,
     decode_policy_state_answer, decode_read_policy_state, decode_resolve_read,
     encode_credential_answer, encode_lb_read_plan, encode_limits_answer, encode_list_buckets,
     encode_list_buckets_answer, encode_lookup_credential, encode_lookup_limits,
     encode_policy_state_answer, encode_read_policy_state, encode_resolve_read,
+};
+use nv_stx_metadata::lb_adapter::{
+    AppendMeterCheckpoint, AppendMeterCheckpointResult, METER_PART_MAX, METER_PARTS_MAX,
 };
 use nv_stx_metadata::lb_adapter::{
     BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LIST_BUCKETS_MAX, LayoutTag,
@@ -44,8 +51,8 @@ use nv_stx_types::generation::{
 };
 use nv_stx_types::id::{
     BucketEncryptionProfileId, BucketId, CredentialId, EndpointId, InstanceId,
-    InternalGenerationId, NamespaceId, NamespaceProfileId, PackageId, PrincipalId, ReleaseId,
-    SecurityDomainId, TenantId,
+    InternalGenerationId, NamespaceId, NamespaceProfileId, PackageId, PrincipalId, ProducerId,
+    ReleaseId, SecurityDomainId, TenantId,
 };
 use nv_stx_types::id::{DerivedArtifactId, DescriptorId};
 use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
@@ -937,9 +944,129 @@ fn run(c: &Case) -> Result<(), String> {
                 c.name
             );
         }
+        // S4.20 slice 1: AppendMeterCheckpoint (C2 method 7)
+        "append-meter-checkpoint" => {
+            let v = decode_append_meter_checkpoint(&c.bytes).map_err(e)?;
+            let (index, parts) = match c.name.as_str() {
+                "append-meter-checkpoint" => (0, 2),
+                "append-meter-checkpoint-index-7" => (7, 1),
+                other => panic!("no expected value for {other}"),
+            };
+            assert_eq!(v.namespace, ns(), "{}", c.name);
+            assert_eq!(v.producer_id, ProducerId::from_bytes([0x4D; 16]).unwrap());
+            assert_eq!(v.producer_kind, 1);
+            assert_eq!(v.producer_index, index);
+            assert_eq!(v.boot_epoch, (5u64 << 32) | 0x1234_ABCD);
+            assert_eq!(v.seq, 9);
+            // the parts are opaque here (SEAM-25's to decode); each is a v1 MeteringEvidence (field 1 = 1)
+            assert_eq!(v.parts.len(), parts, "{}", c.name);
+            assert!(v.parts.iter().all(|p| p.starts_with(&[0x08, 0x01])));
+            assert_eq!(
+                encode_append_meter_checkpoint(&v).unwrap(),
+                c.bytes,
+                "{}",
+                c.name
+            );
+        }
+        "meter-answer" => {
+            let v = decode_append_meter_checkpoint_answer(&c.bytes).map_err(e)?;
+            let want = match c.name.as_str() {
+                "meter-answer-committed" => {
+                    AppendMeterCheckpointResult::Committed { commit_order: 7 }
+                }
+                "meter-answer-duplicate" => AppendMeterCheckpointResult::Duplicate {
+                    commit_order: (1 << 32) + 1,
+                },
+                other => panic!("no expected value for {other}"),
+            };
+            assert_eq!(v, want, "{}", c.name);
+            assert_eq!(
+                encode_append_meter_checkpoint_answer(&v).unwrap(),
+                c.bytes,
+                "{}",
+                c.name
+            );
+        }
         other => panic!("unknown op {other}"),
     }
     Ok(())
+}
+
+/// S4.20 slice 1, the wire half of CT-MD-56 for `AppendMeterCheckpoint` against the independent reference.
+/// - DENY: `producer_kind` 0, 2, 256 and 257 are SEAM-25 evidence rejections (`BIL_EVIDENCE_REJECTED`), 257 included
+///   though its low byte is `LbRelay` (no narrowing); 53 parts and a part of 16 KiB + 1 are shape refusals; the
+///   writer refuses what the reader refuses.
+/// - ALLOW: 52 parts of exactly 16 KiB round-trip (the §3.16 bound itself).
+#[test]
+fn s420_append_meter_checkpoint_kind_rules_and_bounds() {
+    let all = cases();
+    for name in ["am-kind-0", "am-kind-2", "am-kind-256", "am-kind-257"] {
+        let c = all.iter().find(|c| c.name == name).unwrap();
+        let r = decode_append_meter_checkpoint(&c.bytes).unwrap_err();
+        assert!(r.is_evidence_rejection(), "{name}: {r:?}");
+    }
+    for name in [
+        "am-53-parts",
+        "am-namespace-15",
+        "am-namespace-zero",
+        "am-producer-zero",
+        "am-index-65536",
+        "am-not-protobuf",
+    ] {
+        let c = all.iter().find(|c| c.name == name).unwrap();
+        let r = decode_append_meter_checkpoint(&c.bytes).unwrap_err();
+        assert!(!r.is_evidence_rejection(), "{name}: {r:?}");
+    }
+    let ok = all
+        .iter()
+        .find(|c| c.name == "append-meter-checkpoint")
+        .unwrap();
+    let base = decode_append_meter_checkpoint(&ok.bytes).unwrap();
+    // ALLOW at the bound: 52 parts of 16 KiB each
+    let full = AppendMeterCheckpoint {
+        parts: vec![vec![0xAB; METER_PART_MAX]; METER_PARTS_MAX],
+        ..base.clone()
+    };
+    let bytes = encode_append_meter_checkpoint(&full).unwrap();
+    assert_eq!(decode_append_meter_checkpoint(&bytes).unwrap(), full);
+    // DENY one over each bound, at the writer and (through the prost mirror, unchecked) at the reader
+    for (what, over) in [
+        (
+            "a part of 16 KiB + 1",
+            AppendMeterCheckpoint {
+                parts: vec![vec![0xAB; METER_PART_MAX + 1]],
+                ..base.clone()
+            },
+        ),
+        (
+            "53 parts",
+            AppendMeterCheckpoint {
+                parts: vec![vec![0xAB; 8]; METER_PARTS_MAX + 1],
+                ..base.clone()
+            },
+        ),
+    ] {
+        let e = encode_append_meter_checkpoint(&over).unwrap_err();
+        assert!(!e.is_evidence_rejection(), "{what}");
+        let raw = prost::Message::encode_to_vec(&pb::AppendMeterCheckpointRequest {
+            namespace: over.namespace.as_bytes().to_vec(),
+            producer_id: over.producer_id.as_bytes().to_vec(),
+            producer_kind: 1,
+            producer_index: 0,
+            boot_epoch: over.boot_epoch,
+            seq: over.seq,
+            parts: over.parts.clone(),
+        });
+        let e = decode_append_meter_checkpoint(&raw).unwrap_err();
+        assert!(!e.is_evidence_rejection(), "{what}");
+    }
+    // the writer refuses a kind other than 1 as the same evidence rejection the reader gives
+    let e = encode_append_meter_checkpoint(&AppendMeterCheckpoint {
+        producer_kind: 2,
+        ..base
+    })
+    .unwrap_err();
+    assert!(e.is_evidence_rejection());
 }
 
 #[test]
@@ -976,7 +1103,9 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // rejects (rp-container-*, pa-container-*)
     // S4.7 folder ACL, the SEAM-14 owner's ruling (answer field 15 evaluated_delete_marker) adds one ok case (a pinned
     // delete marker) and two rejects (pa-delmarker-*)
-    assert_eq!((ok.len(), bad.len()), (52, 227), "case set changed");
+    // S4.20 slice 1 (AppendMeterCheckpoint, C2 method 7) adds four ok cases (two requests, a committed and a duplicate
+    // answer) and 13 rejects (am-*, ma-*)
+    assert_eq!((ok.len(), bad.len()), (56, 240), "case set changed");
     let versioning_rejects = bad.iter().filter(|c| c.name.contains("versioning")).count();
     assert_eq!(versioning_rejects, 4, "the field 7 rejects");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each
@@ -1159,6 +1288,8 @@ fn ct_md_65_lb_adapter_wire_golden() {
         "lb-read-plan",
         "list-buckets",
         "list-buckets-answer",
+        "append-meter-checkpoint",
+        "meter-answer",
     ] {
         assert!(ok.iter().any(|c| c.op == op), "{op}: no ok case");
         assert!(bad.iter().any(|c| c.op == op), "{op}: no reject case");

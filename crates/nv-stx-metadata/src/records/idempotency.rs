@@ -73,6 +73,22 @@ pub fn idem_key_of(fingerprint: &[u8; 8]) -> String {
     s
 }
 
+/// (S4.20 slice 1; SEAM-03 owner nv-stx5's ruling Q1) The `operation` of the LB adapter's `AppendMeterCheckpoint`
+/// record: its `actor_id` is the checkpoint's `ProducerId` and its `key_fingerprint` the 32-byte SHA-256 of
+/// `"nvstx.meter-ckpt.v1" ‖ boot_epoch ‖ seq`, so the key carries 256 bits (never an 8-byte fingerprint).
+pub const METER_CHECKPOINT_OPERATION: &str = "md.lb.append_meter_checkpoint";
+
+/// The key's `idem_key` for a meter append's 32-byte checkpoint digest: its 64 lowercase hex characters.
+#[must_use]
+pub fn meter_idem_key_of(digest: &[u8; 32]) -> String {
+    use core::fmt::Write as _;
+    let mut s = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
 impl IdempotencyRecord {
     /// The body's own key fields: the actor and the fingerprint's `idem_key`.
     ///
@@ -81,6 +97,12 @@ impl IdempotencyRecord {
     pub fn key_fields(&self) -> Result<([u8; 16], String), MdCodecError> {
         let actor = <[u8; 16]>::try_from(self.actor_id.as_slice())
             .map_err(|_| bad("idempotency actor_id is not 16 bytes"))?;
+        // (S4.20) a meter append's 32-byte checkpoint digest is its key's 64 hex characters
+        if self.operation == METER_CHECKPOINT_OPERATION {
+            let d = <[u8; 32]>::try_from(self.key_fingerprint.as_slice())
+                .map_err(|_| bad("idempotency meter key is not 32 bytes"))?;
+            return Ok((actor, meter_idem_key_of(&d)));
+        }
         let fp = <[u8; 8]>::try_from(self.key_fingerprint.as_slice())
             .map_err(|_| bad("idempotency key_fingerprint is not 8 bytes"))?;
         Ok((actor, idem_key_of(&fp)))
@@ -94,7 +116,14 @@ impl Body for IdempotencyRecord {
             &self.actor_id,
             "idempotency actor_id is not a 16-byte non-zero id",
         )?;
-        if self.key_fingerprint.len() != 8 {
+        // SEAM-20 INV-ERR-24: an 8-byte SEAM-20 fingerprint, or (S4.20, nv-stx5's ruling Q1) the 32-byte checkpoint
+        // digest of the LB adapter's meter append alone, so its key carries at least 128 bits
+        let want = if self.operation == METER_CHECKPOINT_OPERATION {
+            32
+        } else {
+            8
+        };
+        if self.key_fingerprint.len() != want {
             return Err(bad("idempotency key_fingerprint is not 8 bytes"));
         }
         if self.binding_digest.len() != 32 || self.binding_digest.iter().all(|b| *b == 0) {
@@ -215,5 +244,32 @@ mod tests {
         let mut extra = encode_body(&rec()).unwrap();
         extra.extend_from_slice(&[0x68, 0x01]);
         assert!(decode_body::<IdempotencyRecord>(&extra).is_err());
+    }
+
+    /// S4.20 slice 1 (nv-stx5's ruling Q1): ALLOW a meter append's 32-byte checkpoint digest, whose key is its 64 hex
+    /// characters; DENY a 32-byte fingerprint under any other operation, and an 8-byte one under the meter operation.
+    #[test]
+    fn s420_a_meter_record_keys_by_its_full_digest_and_only_it() {
+        let meter = IdempotencyRecord {
+            key_fingerprint: (0..32).collect(),
+            operation: METER_CHECKPOINT_OPERATION.into(),
+            ..rec()
+        };
+        let bytes = encode_body(&meter).unwrap();
+        assert_eq!(decode_body::<IdempotencyRecord>(&bytes).unwrap(), meter);
+        let (_, k) = meter.key_fields().unwrap();
+        assert_eq!(k.len(), 64);
+        assert!(k.starts_with("000102030405"));
+        let other = IdempotencyRecord {
+            key_fingerprint: (0..32).collect(),
+            ..rec()
+        };
+        assert!(encode_body(&other).is_err());
+        let short = IdempotencyRecord {
+            operation: METER_CHECKPOINT_OPERATION.into(),
+            ..rec()
+        };
+        assert!(short.key_fields().is_err());
+        assert!(encode_body(&short).is_err());
     }
 }

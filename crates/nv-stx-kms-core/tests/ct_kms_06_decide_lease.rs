@@ -2095,3 +2095,72 @@ fn ct_kms_06_rewrap_source_and_target_versions() {
         rw_refused(&v, 2, rw_for_key(kid(b), 1), status, step);
     }
 }
+
+// ---- S4.15 MV-a: the metadata-value working key -----------------------------------------------------------------
+
+/// S4.15 MV-a (SEAM-22 §3.10 rows 4, 6, 8). A `metadata-value` domain holds a KEK and a working-key lineage below it,
+/// so its current version is the working key's (the store's S4.12b C2b-1 rule). ALLOW: a storage `leased-working-key`
+/// proposal for the current version is granted on the working key, never the KEK. DENY: an admitted lb declaring `lb`
+/// (configured with an ingress purpose, and listed by the policy) is refused at row 4 (SEAM-15 INV-KEY-09:
+/// `metadata-value` is never an lb purpose); a `prewrapped-pool` proposal on the domain is refused at row 8 (its policy
+/// admits only `leased-working-key`).
+#[test]
+fn ct_kms_06_metadata_value_working_key_by_class_and_role() {
+    let a = scope_a();
+    let mv = domain(a, KeyPurpose::MetadataValue);
+    let kek = kref(
+        a,
+        KeyPurpose::MetadataValue,
+        KeyId::from_bytes(id16(0x6c)).unwrap(),
+        1,
+    );
+    let wk = kref(
+        a,
+        KeyPurpose::MetadataValue,
+        KeyId::from_bytes(id16(0x6d)).unwrap(),
+        1,
+    );
+    let seal_open = KeyOps::SEAL.union(KeyOps::OPEN);
+    let mut v = baseline();
+    v.policies.push((
+        mv,
+        PolicyView {
+            allowed_roles: vec![
+                (KmsClientRole::Storage, seal_open),
+                (KmsClientRole::Lb, seal_open),
+            ],
+            ..policy_view()
+        },
+    ));
+    v.current
+        .push((mv, version_view(wk, KeyVersionState::Active)));
+    v.versions
+        .push((a, version_view(kek, KeyVersionState::Active)));
+    v.versions
+        .push((a, version_view(wk, KeyVersionState::Active)));
+    let p = |mode| LeaseProposal {
+        domain: mv,
+        selector: KeySelector::CurrentForWrite,
+        ops: KeyOps::SEAL,
+        mode,
+        ..proposal()
+    };
+    // ALLOW
+    let (rec, _) = granted(&v, &p(ReleaseMode::LeasedWorkingKey));
+    assert_eq!(rec.key, wk, "the working key, not the KEK");
+    assert_eq!(rec.mode, ReleaseMode::LeasedWorkingKey);
+    // DENY: the lb
+    let mut lb = p(ReleaseMode::LeasedWorkingKey);
+    lb.session.recipient.admitted_role = ServiceRole::Lb;
+    lb.session.recipient.role = KmsClientRole::Lb;
+    let mut vl = v.clone();
+    vl.lb_configured = vec![KeyPurpose::AuditSeal];
+    denied(&vl, &lb, KeyStatus::DeniedRole, DenyRow::Role);
+    // DENY: pool mode on the working-key domain
+    denied(
+        &v,
+        &p(ReleaseMode::PrewrappedPool),
+        KeyStatus::ModeNotPermitted,
+        DenyRow::Mode,
+    );
+}

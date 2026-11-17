@@ -1140,8 +1140,8 @@ impl<S: ExecSource> ExecHost<S> {
         package: [u8; 32],
     ) -> Self {
         tracing::warn!(
-            "exec: object.pre-publish runs through the development gate (nv-stx-plugin dev --serve; local \
-             development, never isolation evidence)"
+            "exec: object.pre-publish runs through a development gate ([dev_gate]: nv-stx-plugin dev --serve; \
+             [dev_worker]: a supervised local worker; local development, never isolation evidence)"
         );
         self.pre_publish = Some(super::pre_publish::PrePublishGate {
             gate,
@@ -1163,8 +1163,8 @@ impl<S: ExecSource> ExecHost<S> {
         package: [u8; 32],
     ) -> Self {
         tracing::warn!(
-            "exec: get.admit runs through the development gate (nv-stx-plugin dev --serve; local development, never \
-             isolation evidence)"
+            "exec: get.admit runs through a development gate ([dev_gate]: nv-stx-plugin dev --serve; [dev_worker]: a \
+             supervised local worker; local development, never isolation evidence)"
         );
         self.get_admit = Some(super::pre_publish::PrePublishGate {
             gate,
@@ -1605,6 +1605,7 @@ impl<S: ExecSource> ExecHost<S> {
             // the bytes of every answered PUT this replay does not publish are kept (review H2 on 78bda90b7), and C0b: a
             // quarantined region holds every row-less record of the namespace
             hold_scan_regions(&self.reclaim, &scope, &scan);
+            note_torn_tails(&self.reclaim, &scope, a.id, &scan);
             let scan_ms = scan_started.elapsed().as_millis();
             // E3: every commit time this process issues is past every one the pool's OBJECT_META carries, whatever the
             // wall clock says after the restart (seeded before anything is served); E5: the floor's bound stands in
@@ -2786,6 +2787,44 @@ pub(super) fn hold_scan_regions(
     }
 }
 
+/// S1.19 B5-11 (SEAM-04 §3.19 step 3, XO ruling option (a) of 16 November 2026): each torn tail the start's scan of
+/// allocation `allocation` of `scope` found goes to the reclaimer, which truncates and seals it once no RecordDirectory
+/// entry references it ([`Reclaimer::seal_torn`]). A tail an answered PUT's OBJECT_META locator (scanned now) names at
+/// or past the cut is corruption already: alarmed at ERROR, the segment held, never cut.
+pub(super) fn note_torn_tails(
+    reclaim: &Reclaimer,
+    scope: &NamespaceScope,
+    allocation: [u8; 16],
+    scan: &nv_stx_cp_014_xfs_store::store::ObjectMetaScan,
+) {
+    for t in &scan.torn {
+        let names = |l: &nv_stx_format::locator::RecordLocatorV1| {
+            l.allocation_id == allocation && l.segment_id == t.segment_id && l.offset >= t.offset
+        };
+        let referenced = scan.metas.iter().any(|(m, _)| {
+            m.records.iter().any(|r| names(&r.locator))
+                || m.earlier.iter().any(|r| names(&r.locator))
+        });
+        if referenced {
+            reclaim.hold([t.segment_id]);
+            tracing::error!(
+                namespace = %scope.namespace,
+                segment = %segment_hex(&t.segment_id),
+                offset = t.offset,
+                "BENCH REPLAY: CORRUPTION: an answered PUT's OBJECT_META names the torn tail's offset (an answered \
+                 record is not whole on disk); not truncated, the bytes are kept and the segment is never reclaimed"
+            );
+            continue;
+        }
+        reclaim.note_torn(super::reclaim::TornTail {
+            ns: (*scope.tenant.as_bytes(), *scope.namespace.as_bytes()),
+            allocation,
+            segment: t.segment_id,
+            offset: t.offset,
+        });
+    }
+}
+
 /// Option (A), S6.20 E5: the start's crash-replay scan of one allocation, bounded by its replay floor, with the
 /// floor's state, each torn tail and any stop on the log.
 ///
@@ -3033,7 +3072,7 @@ fn spawn_reclaimer(
         .spawn(move || {
             loop {
                 std::thread::sleep(tick);
-                rt.block_on(reclaim.run_once(meta.authority(), &*drives, |ctx, cap| {
+                let scopes_of = |ctx: &RequestContext, cap: [u8; 16]| {
                     per_pool
                         .iter()
                         .filter_map(|allocations| {
@@ -3042,8 +3081,11 @@ fn spawn_reclaimer(
                                 reclaim_scope(allocations, ctx, cap)?,
                             ))
                         })
-                        .collect()
-                }));
+                        .collect::<Vec<_>>()
+                };
+                rt.block_on(reclaim.run_once(meta.authority(), &*drives, &scopes_of));
+                // S1.19 B5-11: the start's torn tails, sealed or alarmed
+                rt.block_on(reclaim.seal_torn(meta.authority(), &*drives, &scopes_of));
             }
         });
     if spawned.is_err() {
@@ -3565,27 +3607,11 @@ impl<S: ExecSource> SessionExec<S> {
         // WP-D2-03 task 8 (SEAM-16 §3.9 0x0009, INV-EXT-23, INV-EXT-22): get.admit sees the resolved version's
         // Content-Type and x-amz-meta-* (no body, INV-EXT-32), after admission (authentication, ACL), resolution and
         // If-Match; a veto or a failed gate refuses before Accepted, so no transfer authority and no byte is issued
-        if let Some(g) = self.host.get_admit.as_ref() {
-            let md: Vec<(&[u8], &[u8])> = head
-                .user_metadata
-                .iter()
-                .map(|(n, v)| (n.as_slice(), v.as_slice()))
-                .collect();
-            let view = nv_stx_extension_api::dispatch::MetadataView {
-                content_type: &head.content_type,
-                user_metadata: &md,
-            };
-            if let Err((status, c)) = super::put_admit::run_view(
-                &*g.gate,
-                Some(g.package),
-                g.optional,
-                &a.ctx,
-                "get.admit",
-                view,
-            ) {
-                tracing::info!(code = %c, "exec: GET refused by get.admit");
-                return code(status, c);
-            }
+        if let Some(g) = self.host.get_admit.as_ref()
+            && let Err((status, c)) = super::put_admit::run_get_admit(g, &a.ctx, head)
+        {
+            tracing::info!(code = %c, "exec: GET refused by get.admit");
+            return code(status, c);
         }
         // the stored Content-Type passed R3's checks at write; bytes that are not UTF-8 are a damaged record here
         let Ok(content_type) = String::from_utf8(head.content_type.clone()) else {

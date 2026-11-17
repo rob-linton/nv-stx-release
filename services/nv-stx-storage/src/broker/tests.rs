@@ -141,6 +141,42 @@ fn the_agent_is_served_frame_by_frame_and_the_socket_goes_at_stop() {
     let _ = std::fs::remove_dir_all(&rt);
 }
 
+/// DENY through the real socket: a peer whose uid is neither this process's nor the nvstx-agent account's is closed
+/// before a byte is read, and nothing is served. The listener's ids are pinned so the test's own uid is that foreign
+/// peer (the kernel's SO_PEERCRED still decides); ALLOW through the socket is
+/// `the_agent_is_served_frame_by_frame_and_the_socket_goes_at_stop`.
+#[test]
+fn a_peer_that_is_neither_storage_nor_the_agent_account_is_closed_unserved() {
+    let me = proc_ids::current().unwrap();
+    let other = |n: u32| me.euid.wrapping_add(n).max(1);
+    let rt = scratch("foreign");
+    let rec = Arc::new(Recorder::default());
+    let pinned = ProcessIds {
+        euid: other(1),
+        overflow: me.overflow,
+    };
+    let l = BrokerListener::start_with(
+        &rt,
+        Arc::clone(&rec) as Arc<dyn BrokerServe>,
+        pinned,
+        Some(other(2)),
+    )
+    .unwrap();
+    let mut s = UnixStream::connect(rt.join(STORAGE_BROKER_SOCKET)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // the request may or may not be written before the close; either way no answer comes back
+    let _ = s.write_all(&frame_header(3, REQUEST_MAX).unwrap());
+    let _ = s.write_all(b"one");
+    let mut buf = [0u8; 1];
+    assert!(
+        matches!(s.read(&mut buf), Ok(0) | Err(_)),
+        "closed, no answer"
+    );
+    assert!(rec.0.lock().unwrap().is_empty(), "nothing served");
+    l.stop();
+    let _ = std::fs::remove_dir_all(&rt);
+}
+
 #[test]
 fn a_frame_over_its_bound_closes_the_connection_unread() {
     let rt = scratch("bound");
