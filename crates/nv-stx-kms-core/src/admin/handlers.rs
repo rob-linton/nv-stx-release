@@ -1199,7 +1199,7 @@ pub fn handle_retire(store: &Store, verified: VerifiedAdminRequest) -> Result<()
     if !ctx.roles.contains(&AdminRole::NamespaceKeyAdmin) {
         return Err(refuse(AdminRefusal::Denied));
     }
-    // SEAM-22 §3.7: no complete campaign, no retire (the approval path is not carried): checked before the version is
+    // No complete campaign, no retire (SEAM-22 §3.7; the approval path is not carried): checked before the version is
     // read, so it tells nothing about the key
     let Some(census) = op.census else {
         return Err(refuse(AdminRefusal::ApprovalRequired));

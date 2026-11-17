@@ -213,7 +213,7 @@ pub(super) async fn census_within<S: SnapshotSource, P: CensusPins>(
             }
         }
     }
-    // SEAM-03 §3.14-§3.15: no census while an older reader of the namespace may still see rows below the snapshot
+    // No census while an older reader of the namespace may still see rows below the snapshot (SEAM-03 §3.14-§3.15)
     if let Some(pin) = pins.oldest_pin_ts(&namespace).await?
         && pin < snapshot_commit_ts
     {
