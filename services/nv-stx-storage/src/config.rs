@@ -1820,15 +1820,15 @@ pub(crate) struct StorageConfig {
     /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events ([`ONE_SYNC_AUDIT_RESERVE_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) one_sync_audit_reserve_events: u64,
+    /// S6.23 M6a: T in ms ([`MEMBERSHIP_RELEASE_AFTER_KEY`]).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) membership_release_after_ms: u64,
     /// S6.23 C1: the writer lease's TTL in ms ([`MEMBERSHIP_LEASE_TTL_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) membership_lease_ttl_ms: u32,
     /// S6.23 C1: the writer lease's renewal interval in ms ([`MEMBERSHIP_LEASE_RENEW_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) membership_lease_renew_ms: u32,
-    /// S6.23 M6a: T in ms ([`MEMBERSHIP_RELEASE_AFTER_KEY`]).
-    #[cfg(feature = "bed-config-source")]
-    pub(crate) membership_release_after_ms: u64,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -2475,11 +2475,11 @@ fn parse_inner(
         #[cfg(feature = "bed-config-source")]
         one_sync_audit_reserve_events: v.one_sync_audit_reserve_events,
         #[cfg(feature = "bed-config-source")]
+        membership_release_after_ms: v.membership.release_after_ms,
+        #[cfg(feature = "bed-config-source")]
         membership_lease_ttl_ms: v.membership.lease_ttl_ms,
         #[cfg(feature = "bed-config-source")]
         membership_lease_renew_ms: v.membership.lease_renew_ms,
-        #[cfg(feature = "bed-config-source")]
-        membership_release_after_ms: v.membership.release_after_ms,
         generation: eff.generation,
     })
 }
