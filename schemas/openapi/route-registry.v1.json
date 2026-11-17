@@ -2019,7 +2019,7 @@
       "audit_code": 76,
       "response_schema": "InstallationRemoved",
       "openapi": {
-        "summary": "Remove an installation, draining a running provider first (SEAM-17 §3.14.3; SEAM-16 §3.7.2 Failed/Staged -> Removed; S2.2 task 5d-a, code first). Query: teardown=drain|cancel, at most once, default drain, recorded as given (no other query word; a bad one is 422 MGT_FIELD_INVALID on teardown); over the console channel no query is delegable, so the channel's removal is always drain. No body and no If-Match; Idempotency-Key required, replayed from the journal (the same key on the same installation and mode answers the first removal; another is ERR_IDEMPOTENCY_KEY_REUSED). node.admin locally, or the console delegate of the binding that created the installation (another binding's, an unknown, a malformed or an already removed ID is the same concealed 404). A key this principal used on another operation of the installation (its revoke included) is ERR_IDEMPOTENCY_KEY_REUSED with nothing journalled. Removable: an active installation (desired enabled or disabled), or a failed or revoked one with no provider session from its release; anything else (activating or pending, a failed or revoked installation's live provider) is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. One host-journal batch, the 0x8032 version-3 removed record, for teardown=drain with a provider session up from the release its plugin_installation operation (running), and ext.installation.removed (action 76), before the answer. S2.2 task 5d-b-3 (plan A4): a running provider is then drained (SHUTDOWN, up to the drain grace) and stopped; the operation ends succeeded, or failed EXT_PROVIDER_STOP_FORCED when the provider was stopped without closing its session in time; teardown=cancel stops it at once with no operation. The release directory and active link are kept (state_reason release_kept_reclaim_pending, reclaim in a later slice); the artifact stays staged and DELETE /v1/system/plugin-packages/staged/{artifact_digest} can then remove it",
+        "summary": "Remove an installation, draining a running provider first (SEAM-17 §3.14.3; SEAM-16 §3.7.2 Failed/Staged -> Removed; S2.2 task 5d-a, code first). Query: teardown=drain|cancel, at most once, default drain, recorded as given (no other query word; a bad one is 422 MGT_FIELD_INVALID on teardown); over the console channel no query is delegable, so the channel's removal is always drain. No body and no If-Match; Idempotency-Key required, replayed from the journal (the same key on the same installation and mode answers the first removal; another is ERR_IDEMPOTENCY_KEY_REUSED). node.admin locally, or the console delegate of the binding that created the installation (another binding's, an unknown, a malformed or an already removed ID is the same concealed 404). A key this principal used on another operation of the installation (its revoke included) is ERR_IDEMPOTENCY_KEY_REUSED with nothing journalled. Removable: an active installation (desired enabled or disabled), or a failed or revoked one with no provider session from its release; anything else (activating or pending, a failed or revoked installation's live provider) is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. One host-journal batch, the 0x8032 version-3 removed record, for teardown=drain with a provider session up from the release its plugin_installation operation (running), and ext.installation.removed (action 76), before the answer. S2.2 task 5d-b-3 (plan A4): a running provider is then drained (SHUTDOWN, up to the drain grace) and stopped; the operation ends succeeded, or failed EXT_PROVIDER_STOP_FORCED when the provider was stopped without closing its session in time; teardown=cancel stops it at once with no operation. The release directory and active link are kept (state_reason release_kept_reclaim_pending, reclaim in a later slice); the artifact stays staged and DELETE /v1/system/plugin-packages/staged/{artifact_digest} can then remove it. S2.7 3e removal: a plugin installation (no target_instance) is removable from installed once its create's operation has settled, or from failed; while its create is unsettled (the view's state_reason install_pending) it is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. Its batch is the version-3 record (prior state installed or failed) and ext.installation.removed with the same prior state, with no operation and no drain (a plugin has no provider session; the teardown word is recorded as given). Its release files are kept (storage workers already running from them are not broken), it no longer counts as installed, and the same release may be created again",
         "success": { "status": 200, "description": "Removed (or the replay of the same key): the installation, its prior state, the teardown mode, the kept release files and the plugin-change warning" },
         "query": [{"name": "teardown", "required": false, "schema": {"type": "string", "enum": ["drain", "cancel"], "default": "drain"}}],
         "problems": [400, 401, 403, 404, 409, 422, 500, 503]
@@ -2188,8 +2188,8 @@
       "operation": "search.query",
       "method": "POST",
       "path_template": "/v1/search",
-      "authorities": ["node"],
-      "class": { "kind": "builtin" },
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "metadata" },
       "action": { "fixed": "mgmt:search.query" },
       "roles": [],
       "body": { "kind": "json", "max_bytes": 16384 },
@@ -2202,20 +2202,27 @@
       "page_bounds": null,
       "dev_only": false,
       "audit_code": null,
+      "non_mutating": true,
       "request_schema": "SearchRequest",
       "response_schema": "SearchPage",
       "openapi": {
-        "summary": "Typed metadata search, v1: one bucket, a key-prefix filter, one page in key order (SEAM-03 §3.11 through the CP-019 broker, OD-MD-09). The session's principal must be an Active member of the named namespace and allowed s3:ListBucket on the bucket; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; no broker reachable is 503",
-        "success": { "status": 200, "description": "One page of hits and the next cursor" },
-        "problems": [400, 401, 403, 404, 500, 503]
+        "summary": "Typed metadata search, v1: one bucket, a key-prefix filter, one page in key order (SEAM-03 §3.11 through the CP-019 broker, OD-MD-09). Cluster authority only (S4.2, XO ruling A, 17 November 2026): on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03); on agent.mgmt.cluster the agent serves it from the verified cluster session and forwards that session's principal to the broker. Non-mutating: no Idempotency-Key and no If-Match are read, nothing is written, Cache-Control: no-store. The session's principal must be an Active member of the named namespace and allowed s3:ListBucket on the bucket; any scope, bucket or authorization miss is the concealed 404. A malformed body is 400; no broker reachable is 503",
+        "success": {
+          "status": 200,
+          "description": "One page of hits and the next cursor",
+          "headers": [
+            { "name": "Cache-Control", "description": "no-store: the page is never cached or stored" }
+          ]
+        },
+        "problems": [400, 401, 404, 421, 500, 503]
       }
     },
     {
       "operation": "namespaces.buckets.metadata_indexes.list",
       "method": "GET",
       "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes",
-      "authorities": ["node"],
-      "class": { "kind": "builtin" },
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "metadata" },
       "action": { "fixed": "mgmt:namespaces.buckets.metadata_indexes.list" },
       "roles": [],
       "body": { "kind": "none" },
@@ -2230,9 +2237,9 @@
       "audit_code": null,
       "response_schema": "IndexList",
       "openapi": {
-        "summary": "ADMIN B/metadata-indexes (ADMIN §9.2 L279): the status of one bucket's typed indexes (S4.2 slice g; SEAM-03 §3.11 index state and watermark, INV-MD-28, through the CP-019 broker, OD-MD-09): each index's field, state (building, ready, failed, dropping), definition generation, required flag and watermark. v1 lists the built-in content_type index, or nothing when the namespace has it switched off. Admitted as POST /v1/search is: the session's principal must be an Active member of the namespace (of tenant tenant_id, required until a namespace record names its tenant, SEAM-03 OD-MD-36) and allowed s3:ListBucket on the bucket, read by ID under that namespace; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; a malformed ID or query 400; no broker reachable is 503",
+        "summary": "ADMIN B/metadata-indexes (ADMIN §9.2 L279): the status of one bucket's typed indexes (S4.2 slice g; SEAM-03 §3.11 index state and watermark, INV-MD-28, through the CP-019 broker, OD-MD-09): each index's field, state (building, ready, failed, dropping), definition generation, required flag and watermark. v1 lists the built-in content_type index, or nothing when the namespace has it switched off. Cluster authority only, served as POST /v1/search is (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03; on agent.mgmt.cluster the verified cluster session's principal goes to the broker). Admitted as POST /v1/search is: the session's principal must be an Active member of the namespace (of tenant tenant_id, required until a namespace record names its tenant, SEAM-03 OD-MD-36) and allowed s3:ListBucket on the bucket, read by ID under that namespace; any scope, bucket or authorization miss is the concealed 404. A malformed ID or query 400; no broker reachable is 503",
         "success": { "status": 200, "description": "The bucket's indexes" },
-        "problems": [400, 401, 403, 404, 500, 503],
+        "problems": [400, 401, 404, 421, 500, 503],
         "query": [
           { "name": "tenant_id", "required": true, "schema": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" } }
         ]
@@ -2242,8 +2249,8 @@
       "operation": "namespaces.buckets.version_counts.get",
       "method": "GET",
       "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts",
-      "authorities": ["node"],
-      "class": { "kind": "builtin" },
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "metadata" },
       "action": { "fixed": "mgmt:namespaces.buckets.version_counts.get" },
       "roles": [],
       "body": { "kind": "none" },
@@ -2258,9 +2265,9 @@
       "audit_code": null,
       "response_schema": "VersionCounts",
       "openapi": {
-        "summary": "One bucket's whole version counts (S4.2 C2; SEAM-03 §3.7 count_bucket_versions, OD-MD-26 (a), through the CP-019 broker, OD-MD-09): the number of object versions and of delete markers, read at one fresh metadata timestamp under a namespace snapshot lease the broker registers and releases. Counts only: no key, version ID or resume position. Admitted as B/metadata-indexes is, but for s3:ListBucketVersions: the session's principal must be an Active member of the namespace (of tenant tenant_id, required until a namespace record names its tenant, SEAM-03 OD-MD-36) and allowed s3:ListBucketVersions on the bucket, read by ID under that namespace; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; a malformed ID or query 400; no broker reachable, or a store that cannot protect the read, is 503; a count that outruns its bound is 504",
+        "summary": "One bucket's whole version counts (S4.2 C2; SEAM-03 §3.7 count_bucket_versions, OD-MD-26 (a), through the CP-019 broker, OD-MD-09): the number of object versions and of delete markers, read at one fresh metadata timestamp under a namespace snapshot lease the broker registers and releases. Counts only: no key, version ID or resume position. Cluster authority only, served as POST /v1/search is (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03; on agent.mgmt.cluster the verified cluster session's principal goes to the broker). Admitted as B/metadata-indexes is, but for s3:ListBucketVersions: the session's principal must be an Active member of the namespace (of tenant tenant_id, required until a namespace record names its tenant, SEAM-03 OD-MD-36) and allowed s3:ListBucketVersions on the bucket, read by ID under that namespace; any scope, bucket or authorization miss is the concealed 404. A malformed ID or query 400; no broker reachable, or a store that cannot protect the read, is 503; a count that outruns its bound is 504",
         "success": { "status": 200, "description": "The bucket's version counts" },
-        "problems": [400, 401, 403, 404, 500, 503, 504],
+        "problems": [400, 401, 404, 421, 500, 503, 504],
         "query": [
           { "name": "tenant_id", "required": true, "schema": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" } }
         ]

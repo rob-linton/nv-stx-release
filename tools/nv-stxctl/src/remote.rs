@@ -269,9 +269,9 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      keys unseal-share submit --share-fd <n>   (one officer share, its raw bytes on an inherited descriptor, never an argument; a KMS card, node.admin)\n          \
      keys unseal-share status   (the KMS's seal state, threshold and held share count; a KMS card, any node role)\n          \
      me show\n          \
-     search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...\n          \
-     index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>\n          \
-     bucket versions --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>\n          \
+     search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...   (--authority cluster: the agent.mgmt.cluster endpoint)\n          \
+     index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster)\n          \
+     bucket versions --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster)\n          \
      racks snapshot --namespace <namespace_id>   (--authority cluster: the agent.mgmt.cluster endpoint, pinned by the node's MK file)\n          \
      racks watch --namespace <namespace_id> [--count <n>] [--duration <s>]   (--authority cluster; stops after n baseline events, 1..=1000, default 10, or s seconds, 1..=300, default 300)\n          \
      trust show\n          \
@@ -732,6 +732,7 @@ pub(crate) enum Command {
     /// bucket's Ready content-type index; `--size-min`/`--size-max` S4.2 (h), inclusive byte bounds through the Ready
     /// size index, hits in (size, key) order, never with `--content-type`): `POST /v1/search` with this JSON body. The table is KEY SIZE ETAG
     /// LAST-MODIFIED-MS, then the count and each facet's VALUE COUNT rows when asked; the next cursor goes to stderr.
+    /// Cluster authority only (S4.2, XO ruling A, 17 November 2026), as `index list` and `bucket versions`.
     Search(nv_stx_mgmt_api::search::SearchRequest),
     /// `index list --tenant <id> --namespace <id> --bucket-id <id>` (S4.2 g; ADMIN `GET B/metadata-indexes`):
     /// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes?tenant_id=<id>`, each a checked SEAM-02
