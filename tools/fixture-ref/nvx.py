@@ -399,6 +399,9 @@ def v8_byte_rules(m, decoded):
 NOW = 1793491200  # 2026-11-01T00:00:00Z
 FIXTURE_REPO = "https://nv-stx.invalid/fixture/source.git"
 FIXTURE_BUILDER = "fixture-builder"
+# step 11 build types (SEAM-19 owner ruling R37, 16 November 2026): native-cmake/v1 only for a native-dependency
+BUILD_TYPE_XTASK_DIST = "https://nv-stx.invalid/build/xtask-dist/v1"
+BUILD_TYPE_NATIVE_CMAKE = "https://nv-stx.invalid/build/native-cmake/v1"
 
 
 # ---------------------------------------------------------------- SEAM-16 V10 and V12 (step 8, plugin/provider)
@@ -1610,6 +1613,9 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
             validate(st, DSSE_SCHEMA["$defs"]["provenance_statement"], DSSE_SCHEMA)
         except (ValueError, UnicodeDecodeError, SchemaError) as e:
             return f"provenance statement invalid: {e}"
+        if (st["predicate"]["buildDefinition"]["buildType"] == BUILD_TYPE_NATIVE_CMAKE
+                and m["artifact_kind"] != "native-dependency"):
+            return f"build type {BUILD_TYPE_NATIVE_CMAKE} is admitted only for a native-dependency, not {m['artifact_kind']}"
         bid = st["predicate"]["runDetails"]["builder"]["id"]
         repo = st["predicate"]["buildDefinition"]["externalParameters"]["source_repository"]
         rules = [b for b in (policy or {}).get("builders", []) if b["builder_id"] == bid]
@@ -1832,6 +1838,7 @@ class Art:
         self.sign = kw.get("sign", False)
         self.provenance = kw.get("provenance", False)
         self.release_mutator = kw.get("release_mutator", None)
+        self.build_type = kw.get("build_type", BUILD_TYPE_XTASK_DIST)  # R37: the provenance buildType
         # the bytes at config.descriptor_path; a plugin carries a packed release descriptor instead (v11, V9)
         self.config = kw.get("config", jcs({"type": "object", "additionalProperties": False}))
 
@@ -1899,7 +1906,7 @@ class Art:
             st = {"_type": "https://in-toto.io/Statement/v1",
                   "subject": [{"name": m["name"], "digest": {"sha256": digest[len("sha256:"):]}}],
                   "predicateType": "https://slsa.dev/provenance/v1",
-                  "predicate": {"buildDefinition": {"buildType": "https://nv-stx.invalid/build/xtask-dist/v1",
+                  "predicate": {"buildDefinition": {"buildType": self.build_type,
                                                     "externalParameters": {"source_repository": FIXTURE_REPO, "source_revision": REV}},
                                 "runDetails": {"builder": {"id": FIXTURE_BUILDER}}}}
             envs.append(envelope(INTOTO_TYPE, jcs(st), [(BLD_KID, BLD_SK)]))
@@ -3084,6 +3091,25 @@ def selftest():
             ("ELF32", b"\x7fELF\x01" + elf_stub()[5:], ("not an ELF64 little-endian file", None))]:
         got = elf_pinned_link(b)
         if got != want: errs.append(f"elf_pinned_link {label}: {got}, want {want}")
+    # R37 (SEAM-19, 16 November 2026), step 11: the native CMake build type only for a native-dependency. ALLOW on a
+    # native-dependency (and the xtask-dist type there); DENY on core and data-service; DENY an unknown build type
+    pol = policy("fixture")
+    pol["publishers"][0]["allowed_kinds"] = ["core", "data-service", "native-dependency"]
+    pol["publishers"][0]["allowed_classes"] = ["core", "data-service"]
+    for kind, cls, bt, want in [
+            ("native-dependency", "data-service", BUILD_TYPE_NATIVE_CMAKE, "ok"),
+            ("native-dependency", "data-service", BUILD_TYPE_XTASK_DIST, "ok"),
+            ("core", "core", BUILD_TYPE_NATIVE_CMAKE, "DEP_PROVENANCE_INVALID"),
+            ("data-service", "data-service", BUILD_TYPE_NATIVE_CMAKE, "DEP_PROVENANCE_INVALID"),
+            ("core", "core", BUILD_TYPE_XTASK_DIST, "ok"),
+            ("native-dependency", "data-service", "https://nv-stx.invalid/build/other/v1", "DEP_PROVENANCE_INVALID")]:
+        entries, _ = Art(sign=True, provenance=True, build_type=bt,
+                         manifest_patch={"artifact_kind": kind, "execution_class": cls}).build()
+        try:
+            got = verify(assemble(entries), "production", pol, PLATFORM)["expect"]
+        except Reject as e:
+            got = e.code if e.step == 11 else f"{e.code} at step {e.step}"
+        if got != want: errs.append(f"R37 build type {kind} {bt.rsplit('/', 2)[-2]}: {got}, want {want}")
     print("selftest:", "ok" if not errs else "FAILED " + ", ".join(errs))
     return 1 if errs else 0
 
