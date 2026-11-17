@@ -31,7 +31,11 @@
 //!   is logged with the origin (code, provider, digest) and the operation, never the body.
 //! - **HelloAck**: role `Storage`, this pid, the launch's `NVSTX_INSTANCE_TOKEN` (read once at start, never logged), the
 //!   interim loaded-artifact digest (SHA-256 of this executable, as nv-stx-kms does until the SEAM-19 manifest digest
-//!   reaches the process), this release's version, `mgmt-handler.v1:metadata` and `mgmt-handler.v1:authorization`.
+//!   reaches the process), this release's version, `mgmt-handler.v1:metadata`, `mgmt-handler.v1:authorization` and
+//!   `capability-report.v1`.
+//! - **CapabilityQuery** (S4.13 slice 1; R32/R32a): answered with exactly one `CapabilityReport` from the answer decided
+//!   once at start (`crate::capability`): the held report, or the explicit absent answer; with no definite answer held
+//!   the session is closed unanswered. Discovery never runs per query.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -165,6 +169,9 @@ pub(crate) trait MetadataHandler: Send + Sync {
 pub(crate) struct SccLaunch {
     token: InstanceToken,
     digest: [u8; ARTIFACT_DIGEST_LEN],
+    /// S4.13 slice 1: the accelerator capability answer decided once at start (`crate::capability`); a launch built
+    /// without one holds no definite answer, so a `CapabilityQuery` closes the session (never an absent answer).
+    capability: Arc<crate::capability::Held>,
 }
 
 impl std::fmt::Debug for SccLaunch {
@@ -180,7 +187,17 @@ impl nv_stx_telemetry::scope::NeverEmit for SccLaunch {}
 impl SccLaunch {
     /// The launch from its token and loaded-artifact digest.
     pub(crate) fn new(token: InstanceToken, digest: [u8; ARTIFACT_DIGEST_LEN]) -> Self {
-        Self { token, digest }
+        Self {
+            token,
+            digest,
+            capability: Arc::new(crate::capability::Held::Unavailable),
+        }
+    }
+
+    /// The launch answering `CapabilityQuery` from `held`, the answer decided at start (S4.13 slice 1).
+    pub(crate) fn with_capability(mut self, held: Arc<crate::capability::Held>) -> Self {
+        self.capability = held;
+        self
     }
 
     /// This process's launch: the token from `NVSTX_INSTANCE_TOKEN` and the interim digest of this executable.
@@ -228,15 +245,17 @@ impl SccLaunch {
     }
 }
 
-/// What this build offers in `HelloAck.capabilities`: `mgmt-handler.v1:metadata`, and `dev.faults.v1` only in a
-/// `dev-failpoints` build (the SEAM-17/19 owner's ruling of 13 November 2026, condition 2: a build without it never
-/// offers the capability).
+/// What this build offers in `HelloAck.capabilities`: `mgmt-handler.v1:metadata` and `:authorization`,
+/// `capability-report.v1` in every build (S4.13 slice 1: a generic build answers the explicit absent report), and
+/// `dev.faults.v1` only in a `dev-failpoints` build (the SEAM-17/19 owner's ruling of 13 November 2026, condition 2: a
+/// build without it never offers the capability).
 fn capabilities() -> Vec<String> {
     #[cfg(feature = "dev-failpoints")]
     {
         vec![
             HandlerRole::Metadata.capability(),
             HandlerRole::Authorization.capability(),
+            scc::CAP_CAPABILITY_REPORT_V1.to_owned(),
             scc::CAP_DEV_FAULTS_V1.to_owned(),
         ]
     }
@@ -245,6 +264,7 @@ fn capabilities() -> Vec<String> {
         vec![
             HandlerRole::Metadata.capability(),
             HandlerRole::Authorization.capability(),
+            scc::CAP_CAPABILITY_REPORT_V1.to_owned(),
         ]
     }
 }
@@ -408,6 +428,17 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             (true, ScBody::FaultDisarm(d)) => Next::Answer(vec![ScBody::FaultResult(
                 self.faults.disarm(&d, std::time::Instant::now()),
             )]),
+            // S4.13 slice 1 (R32a rule 1): answered from what is held, never a fresh discovery; no definite answer held
+            // (a configured source failed) sends nothing and closes, so the agent answers 503, never absent (rule 2)
+            (true, ScBody::CapabilityQuery(_)) => match self.launch.capability.answer() {
+                Some(r) => Next::Answer(vec![ScBody::CapabilityReport(r)]),
+                None => {
+                    tracing::warn!(
+                        "SCC CapabilityQuery: no capability report held (discovery unavailable); session closed unanswered"
+                    );
+                    Next::Close("no capability report held")
+                }
+            },
             (true, ScBody::StorageDiscoveryQuery(q)) => self.discovery(q.request_id),
             (true, _) => Next::Close("a message the role does not accept"),
         }
@@ -1358,6 +1389,8 @@ impl ProductHandler {
                 &md_scope,
                 if_match,
                 body,
+                // S4.15 MV-b: the forwarded update carries no protection selection; the stored one is kept
+                nv_stx_cp_019_tikv_metadata::namespace_profile::ProtectionRequest::Keep,
                 &idem,
                 move |from, to| event.draft(from, to),
             ),
@@ -1472,6 +1505,16 @@ impl crate::scc_issue::IssueDeps for ProductHandler {
     }
 }
 
+// (S4.21) the one ID a session revoke mints: its commit's self-mark, from the OS entropy source
+impl crate::scc_issue::RevokeDeps for ProductHandler {
+    fn mint_revoke_commit(&self) -> Option<nv_stx_types::id::CommitId> {
+        use crate::exec::entropy::OsEntropy;
+        use nv_stx_kernel::ids::{self, Storage};
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        ids::mint::<Storage, nv_stx_types::id::CommitKind>(&mut OsEntropy::new()).ok()
+    }
+}
+
 // (S1.18 wiring) the realm confirm's one input beyond the verifier's: the product start's verified statement
 impl crate::scc_issue::RealmConfirmDeps for ProductHandler {
     fn statement_digest(&self) -> Option<[u8; 32]> {
@@ -1532,6 +1575,10 @@ impl MetadataHandler for ProductHandler {
             crate::scc_session::OP_SESSION_ISSUE => {
                 crate::scc_issue::answer_issue(self, origin, &id, request)
             }
+            // (S4.21) the cluster logout's revoke, admitted the same way
+            crate::scc_session::OP_SESSION_REVOKE => {
+                crate::scc_issue::answer_revoke(self, origin, &id, request)
+            }
             // (S1.18 wiring) the agent's start-time realm confirm, admitted the same way
             crate::scc_session::OP_REALM_CONFIRM => {
                 crate::scc_issue::answer_realm_confirm(self, origin, &id, request)
@@ -1558,7 +1605,7 @@ impl MetadataHandler for ProductHandler {
 /// socket the `Binder` refuses serves no SCC; the start continues and the agent's dispatch finds no role session.
 #[allow(
     clippy::too_many_arguments,
-    reason = "a backup destination switch (S4.18 B4) and the bootstrap statement digest (S1.18) are both start-time inputs of the one handler"
+    reason = "a backup destination switch (S4.18 B4), the bootstrap statement digest (S1.18) and the capability answer (S4.13) are all start-time inputs of the one channel"
 )]
 pub(crate) fn start(
     authority: &crate::meta_serve::SharedAuthority,
@@ -1569,6 +1616,7 @@ pub(crate) fn start(
     time: crate::time_sampler::TimeHandle,
     backup_development: bool,
     statement_digest: Option<[u8; 32]>,
+    capability: Arc<crate::capability::Held>,
     configure: impl FnOnce(ProductHandler) -> ProductHandler,
 ) {
     if boot_epoch.is_none() {
@@ -1593,14 +1641,20 @@ pub(crate) fn start(
             .with_backup_development(backup_development)
             .with_statement_digest(statement_digest),
         ),
+        capability,
         Arc::new(crate::pools::HostDiscovery::host(cluster)),
     );
 }
 
-/// [`start`]'s body over an already built handler and the discovery behind the storage discovery query.
-fn spawn(handler: ProductHandler, discover: Arc<dyn crate::pools::Discover>) {
+/// [`start`]'s body over an already built handler, the capability answer decided at start and the discovery behind
+/// the storage discovery query.
+fn spawn(
+    handler: ProductHandler,
+    capability: Arc<crate::capability::Held>,
+    discover: Arc<dyn crate::pools::Discover>,
+) {
     let launch = match SccLaunch::from_process() {
-        Ok(l) => l,
+        Ok(l) => l.with_capability(capability),
         Err(e) => {
             tracing::warn!(reason = %e, "storage supervisor channel not served: no launch identity");
             return;
@@ -1646,3 +1700,6 @@ mod ingress_groups;
 
 #[cfg(test)]
 mod tests;
+// S4.13 slice 1: the CapabilityQuery answers
+#[cfg(test)]
+mod capability_tests;
