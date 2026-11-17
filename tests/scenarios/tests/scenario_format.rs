@@ -327,6 +327,88 @@ fn every_shipped_scenario_sits_under_a_registered_seam_code() {
         found.contains(&"io/storage-restart-read-back".to_owned()),
         "the tier-B example was not discovered: {found:?}"
     );
+    assert!(
+        found.contains(&"ext/receipts-required-gates".to_owned()),
+        "the S3.3 required-gate scenario was not discovered: {found:?}"
+    );
+}
+
+/// The shipped S3.3 required-gate scenario (SEAM-16 code `ext`): an install, a bind with a required sync `put.admit`
+/// subscription, the allowed PUT with CP-007's metadata, its read-back, the denied PUT without `dataset-id` paired with
+/// the allowed one and guarded by `AccessDenied` (403), a HEAD that finds nothing, and the delete.
+#[test]
+fn the_required_gate_scenario_parses() {
+    let sc = Scenario::load(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/ext/receipts-required-gates/scenario.toml"
+    )))
+    .unwrap();
+    assert_eq!((sc.code.as_str(), sc.class), ("ext", None));
+    let ops: Vec<(&str, Op)> = sc
+        .steps
+        .iter()
+        .map(|s| (s.id.as_deref().unwrap(), s.op))
+        .collect();
+    assert_eq!(
+        ops,
+        [
+            ("install", Op::Mgmt),
+            ("bind", Op::Mgmt),
+            ("put-allowed", Op::Put),
+            ("get-allowed", Op::Get),
+            ("put-denied", Op::Put),
+            ("head-denied", Op::Head),
+            ("delete-allowed", Op::Delete),
+        ]
+    );
+    let s = &sc.steps;
+    assert_eq!(
+        s[0].path.as_deref(),
+        Some("/v1/tenants/{tenant_id}/plugin-installations")
+    );
+    assert_eq!(
+        s[0].save.get("installation_id").map(String::as_str),
+        Some("/installation_id")
+    );
+    assert_eq!(
+        s[1].path.as_deref(),
+        Some("/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings")
+    );
+    assert!(s[0].idempotency_key.is_some() && s[1].idempotency_key.is_some());
+    assert!(s[0].if_match.is_none() && s[1].if_match.is_none());
+    let sub = &s[1].body.as_ref().unwrap()["subscriptions"][0];
+    assert_eq!(
+        sub,
+        &serde_json::json!({ "hook": "put.admit", "mode": "sync", "required": true, "deadline_ms": 2000 })
+    );
+    assert_eq!(
+        s[1].body.as_ref().unwrap()["installation_id"],
+        "{installation_id}"
+    );
+    assert_eq!(
+        s[2].meta.get("dataset-id").map(String::as_str),
+        Some("ds-7")
+    );
+    assert_eq!(s[2].expected_status(), 200);
+    assert!(!s[4].meta.contains_key("dataset-id") && !s[4].meta.is_empty());
+    let neg = s[4].negative.as_ref().unwrap();
+    assert_eq!(
+        (
+            neg.paired_positive.as_str(),
+            neg.guard.as_str(),
+            s[4].expected_status()
+        ),
+        ("put-allowed", "AccessDenied", 403)
+    );
+    assert_eq!(
+        neg.falsified_by,
+        nv_stx_scenarios::scenario::NegativeFalsification::DeliberateOmission
+    );
+    assert_eq!(
+        (s[5].key.as_deref(), s[5].expected_status()),
+        (s[4].key.as_deref(), 404)
+    );
+    assert_eq!(s[6].key, s[2].key);
 }
 
 /// The tier-B class's failpoint rule names a failpoint by its owning seam's code (SEAM-17 §3.18.6): its code list is

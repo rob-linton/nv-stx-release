@@ -105,6 +105,24 @@
 //! request, and needs no `actor` when `[[actor]]` is declared. A negative `put` wrote nothing, so `same-as-put` never
 //! names one.
 //!
+//! User metadata on a `put`, optional and additive (S3.3; a file without it parses and runs as before):
+//!
+//! ```toml
+//! [[step]]
+//! op   = "put"
+//! key  = "k"
+//! size = 1024
+//! meta = { dataset-id = "ds-7", classification = "internal", record-count = "42" }
+//! ```
+//!
+//! `meta` is for `put` steps only (a negative `put` included) and is refused on every other op. A key is 1-64 of
+//! `[a-z0-9-]` ([`valid_meta_key`]; lower case, as S3 stores user-metadata names); a value is a TOML string of 1 to
+//! [`MAX_META_VALUE_BYTES`] printable ASCII bytes, with placeholders (the `mgmt` rules); the keys and values together
+//! are at most [`MAX_META_TOTAL_BYTES`] bytes (S3's 2 KiB user-metadata limit). The limits are checked as written and
+//! again once the placeholders are filled. Each entry is sent as the header `x-amz-meta-<key>` ([`meta_header`]), in
+//! SigV4's `SignedHeaders`; the PUT's bytes are unchanged (still a function of seed, actor and key). `steps.json.raw`
+//! records the key names only (its `meta`), never a value: another scenario's values may be sensitive.
+//!
 //! `expect.retry_after = true | false`, optional on every S3 step (`lock` and `put` included) and refused on `mgmt`:
 //! the answer must carry a `Retry-After` header (`true`) or none (`false`). It tells two refusals with the same status
 //! and `<Code>` apart where the renderer sends `Retry-After` for one kind only.
@@ -485,6 +503,48 @@ pub const LOCK_HEADERS: [(&str, &str); 3] = [
     ("reason", "x-nv-stx-lock-reason"),
 ];
 
+/// The longest `meta` key (the part after `x-amz-meta-`).
+pub const MAX_META_KEY_BYTES: usize = 64;
+/// The longest `meta` value, as written and once filled.
+pub const MAX_META_VALUE_BYTES: usize = 256;
+/// The most bytes a put's `meta` keys and values may hold together (S3's 2 KiB user-metadata limit).
+pub const MAX_META_TOTAL_BYTES: usize = 2048;
+
+/// A `meta` key: 1-[`MAX_META_KEY_BYTES`] of `[a-z0-9-]`.
+pub fn valid_meta_key(k: &str) -> bool {
+    !k.is_empty()
+        && k.len() <= MAX_META_KEY_BYTES
+        && k.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The header a `meta` key is sent as: `x-amz-meta-<key>`.
+pub fn meta_header(key: &str) -> String {
+    format!("x-amz-meta-{key}")
+}
+
+/// Why a put's `meta` (written, or filled at run time) breaks the value or total limits, or `None`. The message names
+/// the key, never a value.
+pub fn meta_limit_refusal<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<String> {
+    let mut total = 0usize;
+    for (k, v) in entries {
+        if !valid_header_text(v) {
+            return Some(format!("meta.{k} is not 1 or more printable ASCII"));
+        }
+        if v.len() > MAX_META_VALUE_BYTES {
+            return Some(format!(
+                "meta.{k} is longer than {MAX_META_VALUE_BYTES} bytes"
+            ));
+        }
+        total += k.len() + v.len();
+    }
+    (total > MAX_META_TOTAL_BYTES).then(|| {
+        format!("meta's keys and values hold {total} bytes, more than {MAX_META_TOTAL_BYTES}")
+    })
+}
+
 /// A `mgmt` step's HTTP method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -582,6 +642,9 @@ pub struct Step {
     /// ([`ctl::errors`]).
     #[serde(default)]
     pub ctl: Option<Vec<String>>,
+    /// `put` only: user metadata, key -> value (with placeholders), each sent as the signed `x-amz-meta-<key>`.
+    #[serde(default)]
+    pub meta: BTreeMap<String, String>,
 }
 
 /// A negative step's assertion (`nv_stx_testkit::evidence` negative `AssertionRecord`, SEAM-01 INV-WS-25).
@@ -955,6 +1018,14 @@ impl Scenario {
                     e.push(format!("step {n}: id `{id}` is used twice"));
                 }
             }
+            if s.op == Op::Put {
+                meta_errors(n, s, &mut e);
+            } else if !s.meta.is_empty() {
+                e.push(format!(
+                    "step {n}: `meta` is for put steps only, not {}",
+                    s.op.as_str()
+                ));
+            }
             if s.op == Op::Ctl {
                 ctl_errors(n, s, self.class, &mut e);
                 continue;
@@ -1177,6 +1248,25 @@ fn header_template(n: usize, field: &str, t: &str, e: &mut Vec<String>) {
     }
     if let Err(why) = fill(t, |_| Some(String::new())) {
         e.push(format!("step {n}: {field}: {why}"));
+    }
+}
+
+/// The rules of a put's `meta` (step `n`, 1-based) as written: each key ([`valid_meta_key`]), each value's placeholder
+/// syntax, and the limits ([`meta_limit_refusal`]); the filled values are checked again at run time. No message holds a
+/// value.
+fn meta_errors(n: usize, s: &Step, e: &mut Vec<String>) {
+    for (k, v) in &s.meta {
+        if !valid_meta_key(k) {
+            e.push(format!(
+                "step {n}: meta key `{k}` is not 1-{MAX_META_KEY_BYTES} of [a-z0-9-]"
+            ));
+        }
+        if let Err(why) = fill(v, |_| Some(String::new())) {
+            e.push(format!("step {n}: meta.{k}: {why}"));
+        }
+    }
+    if let Some(why) = meta_limit_refusal(s.meta.iter().map(|(k, v)| (k.as_str(), v.as_str()))) {
+        e.push(format!("step {n}: {why}"));
     }
 }
 
@@ -1814,6 +1904,155 @@ expect = { status = 200, body = "same-as-put" }
         assert!(!valid_element("") && !valid_element("1A") && !valid_element("a-b"));
         assert!(!valid_element(&"a".repeat(65)));
         assert!(valid_header_text("a b ~") && !valid_header_text("") && !valid_header_text("a\nb"));
+    }
+
+    /// ALLOW: `meta` parses on a put and a negative put, with placeholders, and at its limits exactly; absent, it is
+    /// empty. Each key's header is `x-amz-meta-<key>`.
+    #[test]
+    fn put_meta_parses_up_to_its_limits() {
+        let sc = parse(
+            r#"
+[[step]]
+id   = "p"
+op   = "put"
+key  = "k"
+size = 1
+meta = { dataset-id = "ds-7", classification = "internal", record-count = "{count}" }
+
+[[step]]
+op       = "put"
+key      = "k2"
+size     = 1
+meta     = { classification = "public" }
+expect   = { status = 403 }
+negative = { paired_positive = "p", pairing = "denied-vs-permitted-same-fixture", guard = "AccessDenied", falsified_by = "deliberate-omission" }
+
+[[step]]
+op   = "put"
+key  = "k3"
+size = 1
+"#,
+        )
+        .unwrap();
+        let keys: Vec<&str> = sc.steps[0].meta.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["classification", "dataset-id", "record-count"]);
+        assert_eq!(
+            sc.steps[0].meta.get("record-count").map(String::as_str),
+            Some("{count}")
+        );
+        assert_eq!(sc.steps[1].meta.len(), 1);
+        assert!(sc.steps[2].meta.is_empty());
+        assert_eq!(meta_header("dataset-id"), "x-amz-meta-dataset-id");
+        // at the limits: a 64-byte key, a 256-byte value, and 2048 bytes in total (40-byte keys: 6 x (40 + 256) +
+        // (40 + 232) = 2048; `meta_limits_are_enforced` refuses 7 x (40 + 256) = 2072)
+        let k64 = "a".repeat(MAX_META_KEY_BYTES);
+        parse(&format!(
+            "[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\nmeta = {{ {k64} = \"{}\" }}\n",
+            "v".repeat(MAX_META_VALUE_BYTES)
+        ))
+        .unwrap();
+        let mut entries: Vec<String> = (0..6)
+            .map(|i| format!("k{i:039} = \"{}\"", "v".repeat(256)))
+            .collect();
+        entries.push(format!("k{:039} = \"{}\"", 6, "v".repeat(232)));
+        let at = format!(
+            "[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\nmeta = {{ {} }}\n",
+            entries.join(", ")
+        );
+        assert_eq!(
+            parse(&at).unwrap().steps[0]
+                .meta
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>(),
+            MAX_META_TOTAL_BYTES
+        );
+    }
+
+    /// DENY: `meta` on every op but put (S3, lock, mgmt and wait; fault and ctl in tier-b); PRESERVE: the same table
+    /// on a put parses (`put_meta_parses_up_to_its_limits`).
+    #[test]
+    fn meta_is_refused_off_put_steps() {
+        let meta = "meta = { dataset-id = \"ds-7\" }\n";
+        for op in ["get", "head", "list", "delete"] {
+            refused(
+                &format!("[[step]]\nop = \"{op}\"\nkey = \"k\"\n{meta}"),
+                &format!("step 1: `meta` is for put steps only, not {op}"),
+            );
+        }
+        refused(
+            &format!("[[step]]\nop = \"lock\"\nlock = \"acquire\"\nkey = \"k\"\n{meta}"),
+            "step 1: `meta` is for put steps only, not lock",
+        );
+        refused(
+            &format!(
+                "[[step]]\nop = \"mgmt\"\nmethod = \"GET\"\npath = \"/v1/x\"\nexpect = {{ status = 200 }}\n{meta}"
+            ),
+            "step 1: `meta` is for put steps only, not mgmt",
+        );
+        refused(
+            &format!("[[step]]\nop = \"wait\"\nms = 1\n{meta}"),
+            "step 1: `meta` is for put steps only, not wait",
+        );
+        tier_b_refused(
+            &format!("{PRE}{STOP}{meta}"),
+            "step 3: `meta` is for put steps only, not fault",
+        );
+        tier_b_refused(
+            &format!("{}{meta}", ctl_step("[\"health\", \"show\"]", "")),
+            "step 1: `meta` is for put steps only, not ctl",
+        );
+    }
+
+    /// DENY: a key outside `[a-z0-9-]` or 1-64, a value that is empty, not printable ASCII, over 256 bytes or with a
+    /// broken placeholder, a total over 2 KiB, and a non-string value; no message holds the value.
+    #[test]
+    fn meta_limits_are_enforced() {
+        let put =
+            |meta: &str| format!("[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\nmeta = {meta}\n");
+        for key in ["Dataset-Id", "data_set", "\"a b\"", "\"\"", &"a".repeat(65)] {
+            refused(
+                &put(&format!("{{ {key} = \"v\" }}")),
+                "is not 1-64 of [a-z0-9-]",
+            );
+        }
+        let secret = "hunter2";
+        for (value, why) in [
+            (String::new(), "meta.d is not 1 or more printable ASCII"),
+            (
+                format!("{secret}\\t"),
+                "meta.d is not 1 or more printable ASCII",
+            ),
+            (
+                format!("{secret}é"),
+                "meta.d is not 1 or more printable ASCII",
+            ),
+            (
+                format!("{secret}{}", "v".repeat(250)),
+                "meta.d is longer than 256 bytes",
+            ),
+            (
+                format!("{secret}{{Count}}"),
+                "meta.d: placeholder `{Count}` is not 1-64 of [a-z0-9_]",
+            ),
+            (
+                format!("{secret}{{count"),
+                "meta.d: a `{` opens no closed placeholder",
+            ),
+        ] {
+            let e = parse(&put(&format!("{{ d = \"{value}\" }}"))).unwrap_err();
+            assert!(e.contains(&format!("step 1: {why}")), "`{why}` not in: {e}");
+            assert!(!e.contains(secret), "a value reached the message: {e}");
+        }
+        let over: Vec<String> = (0..7)
+            .map(|i| format!("k{i:039} = \"{}\"", "v".repeat(256)))
+            .collect();
+        refused(
+            &put(&format!("{{ {} }}", over.join(", "))),
+            "step 1: meta's keys and values hold 2072 bytes, more than 2048",
+        );
+        refused(&put("{ record-count = 42 }"), "not a valid");
+        refused(&put("\"dataset-id\""), "not a valid");
     }
 
     /// `expect.retry_after` parses on S3 steps (lock, put and get) and is absent by default; DENY: refused on mgmt.
