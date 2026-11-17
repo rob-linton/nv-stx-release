@@ -22,7 +22,9 @@
 //!   (`nv_stx_auth::cluster_session::wire`, `schemas/rpc/auz/session-resolve.v1.proto`): 200 `FOUND` with the session
 //!   view, the principal's standing and the catalog's cluster, or 200 `NOT_FOUND`, one encoding for every miss at one
 //!   instant, both with the reading. A store failure, no verified cluster identity, no admission feed or a refused
-//!   grant is `AUZ_DEPENDENCY_UNAVAILABLE` (503), never `NOT_FOUND`; a passed deadline `ERR_DEADLINE_EXCEEDED`.
+//!   grant is `AUZ_DEPENDENCY_UNAVAILABLE` (503), never `NOT_FOUND`, except a store read CP-019 answered with metadata
+//!   quorum loss, which stays `MD_QUORUM_UNAVAILABLE` (503, SEAM-14 §6; kind `quorum_unavailable` on this internal
+//!   wire, SEAM-20 OD-ERR-18); a passed deadline `ERR_DEADLINE_EXCEEDED`.
 //! - **Logs.** Never the hash or any session field: a refusal logs its code only (CP-019 logs a row fault's family and
 //!   reason).
 
@@ -31,7 +33,7 @@ use std::time::Duration;
 
 use nv_stx_auth::cluster_session::wire;
 use nv_stx_cp_019_tikv_metadata::cluster_session::{resolve, to_cluster_view};
-use nv_stx_errors::{ErrorCode, auz, err};
+use nv_stx_errors::{ErrorCode, auz, err, md};
 use nv_stx_kernel::authority::{LiveAuthority, LocalService};
 use nv_stx_metadata::authority::{MetadataAuthority, MetadataScope};
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse};
@@ -257,8 +259,21 @@ fn result_body<D: SessionResolveDeps>(
         Ok(None) => Ok(wire::encode_not_found(&now)),
         Err(e) => {
             tracing::warn!(code = %e.code(), "SCC session resolve: the store was not read");
-            Err(auz::AUZ_DEPENDENCY_UNAVAILABLE)
+            Err(store_refusal(e.code()))
         }
+    }
+}
+
+/// The code a failed store read answers with, classified by the store's own typed code alone (never a count or a
+/// timing): CP-019's `MD_QUORUM_UNAVAILABLE` as it is, every other failure `AUZ_DEPENDENCY_UNAVAILABLE`.
+// SEAM-14 §6 "Metadata quorum loss" (never an AUZ code) SEAM-20 OD-ERR-18: this SCC answer is an internal wire, so it
+// keeps kind quorum_unavailable; the agent renders the management form (dependency_unavailable, detail_code
+// MD_QUORUM_UNAVAILABLE)
+pub(crate) fn store_refusal(code: ErrorCode) -> ErrorCode {
+    if code == md::MD_QUORUM_UNAVAILABLE {
+        md::MD_QUORUM_UNAVAILABLE
+    } else {
+        auz::AUZ_DEPENDENCY_UNAVAILABLE
     }
 }
 
