@@ -315,9 +315,8 @@ pub(crate) struct BenchAck {
     #[cfg(feature = "bed-config-source")]
     window: std::sync::OnceLock<Arc<super::node_window::NodeWindows>>,
     /// S6.23 C1: this process's writer lease (`super::writer_lease`), set at the start of a bed naming more than one
-    /// storage node, before any PUT is served. Unset (one storage node, or a product start, whose multi-holder
-    /// catalog takes two-sync for every PUT): every lease check passes.
-    #[cfg(feature = "bed-config-source")]
+    /// storage node, before any PUT is served; S6.23 M9-1: also at a product start whose ClusterMembership record
+    /// names this node. Unset (one storage node, or an undeclared product start): every lease check passes.
     lease: std::sync::OnceLock<Arc<super::writer_lease::WriterLease>>,
     /// S6.23 C1: eligible PUTs and Completes that found the writer lease not held at admission and took two-sync.
     no_lease_two_sync: AtomicU64,
@@ -838,31 +837,35 @@ pub(crate) fn cluster_window(one_sync: bool, holders: usize) -> bool {
     one_sync && holders > 1
 }
 
-/// q90 (nv-stx8's finding on #1869, 10 November 2026): whether this process starts its window at the start. The answer
-/// is yes on every node of a bed that names more than one storage node, whatever this node's own write mode. A node
+/// q90 (nv-stx8's finding on #1869, 10 November 2026): whether this process starts its window at the start. S6.23 M1
+/// (universal participation, design rev 2 §3 M1): the answer is yes on every node of a bed, whatever `holders` counts
+/// (one node included: "1 -> n" is then exactly "n -> n+1", every acked, unpublished write of the cluster is listed in
+/// some row, so a newcomer's reads are safe through the barrier from its first request) and whatever this node's own
+/// write mode. A lone node lingers its listings so this costs it no per-PUT round trip (`node_window::ALONE_LINGER`).
+/// A node
 /// whose PUTs all take two-sync still serves reads, DELETEs, Completes and DeleteBucket that must wait on another
 /// node's answered, unpublished PUTs. That node may have hit the start's automatic fallback (unreadable versioning,
 /// writer-lock acquire) or have one-sync off. Without a window, [`cross_node_barrier`] and [`fence_nodes`] would pass
 /// those requests: a stale read, or a DeleteBucket over a pending PUT. Such a node's row lists nothing ([`BenchAck::admit`]
 /// gives it no place), so it never holds another node.
 #[cfg(feature = "bed-config-source")]
-pub(crate) fn starts_window(_ack: &BenchAck, holders: usize) -> bool {
-    holders > 1
+pub(crate) fn starts_window(_ack: &BenchAck, _holders: usize) -> bool {
+    true
 }
 
 /// q90 (pilot review HIGH on the windowless fix): a node with one-sync off has no `BenchAck` ([`object_meta_gate`]
-/// answers `None`), so on a multi-node bed it would still wait on no other node. It gets a reader-only one instead:
-/// every PUT of the process takes two-sync (no place, so its row never lists a bucket, and no early answer), and the
-/// exec start sets its window ([`starts_window`]). One storage node, or a `BenchAck` already present, is left as is.
+/// answers `None`), so it would wait on no other node. It gets a reader-only one instead: every PUT of the process takes
+/// two-sync (no place, so its row never lists a bucket, and no early answer), and the exec start sets its window
+/// ([`starts_window`]). S6.23 M1: on every bed (`bed`), a lone node too, since another node may join at any time; a
+/// product start (no bed), or a `BenchAck` already present, is left as is.
 #[cfg(feature = "bed-config-source")]
-pub(crate) fn reader_only(ack: Option<Arc<BenchAck>>, holders: usize) -> Option<Arc<BenchAck>> {
-    if ack.is_some() || holders <= 1 {
+pub(crate) fn reader_only(ack: Option<Arc<BenchAck>>, bed: bool) -> Option<Arc<BenchAck>> {
+    if ack.is_some() || !bed {
         return ack;
     }
     let ack = Arc::new(BenchAck::default());
     ack.two_sync_process(
-        "one-sync is off on a multi-node bed: this node's PUTs take two-sync and its reads wait on the other nodes' \
-         windows",
+        "one-sync is off on a bed: this node's PUTs take two-sync and its reads wait on the other nodes' windows",
     );
     Some(ack)
 }
@@ -945,14 +948,15 @@ impl OneSyncFallback {
     /// The multi-node rule ([`cluster_window`]; q90 Q3): with one-sync on and more than one storage node in
     /// `source`'s `holders[]`, a start that keeps this node's NodeWindow rows (`window`: a bed's, whose exec host
     /// installs them) goes on one-sync under the cross-node barrier, and one that keeps none (a product start: the
-    /// window is bed-only) sends every PUT of the process to two-sync (S6.19's fallback, never a refused start).
+    /// window is bed-only) sends every PUT of the process to two-sync (S6.19's fallback, never a refused start). S6.23
+    /// M1: a bed keeps its window on any number of nodes ([`starts_window`]), so a bed never takes this fallback.
     pub(crate) fn of_holders(one_sync: bool, holders: usize, source: &str, window: bool) -> Self {
         let multi = cluster_window(one_sync, holders);
-        if multi && window {
+        if one_sync && window {
             tracing::info!(
                 key = crate::config::OBJECT_META_ONE_SYNC_KEY,
                 holders,
-                "one-sync on a multi-node cluster: every read waits on the other nodes' window rows"
+                "one-sync on a bed: this node keeps its window rows and every read waits on the other nodes' rows"
             );
         }
         let process = (multi && !window).then(|| {
@@ -1147,26 +1151,44 @@ impl BenchAck {
     /// S6.23 C1 (check 1 of 2): on a cluster, a node that does not hold its writer lease takes no place (checked
     /// before the lock): the PUT takes two-sync, counted ([`Self::no_lease_two_sync`]).
     pub(crate) fn admit(&self, bucket: BucketId, key: &[u8]) -> Option<Ticket> {
-        // SEAM-05 INV-IO-01: nothing is acked one-sync on a cluster without a held writer lease
-        if !self.lease_held() {
+        // SEAM-05 INV-IO-01: nothing is acked one-sync on a cluster without a held writer lease; S6.23 M9-2b: nor once
+        // this node's own membership entry is Draining (two-sync, counted with the no-lease PUTs)
+        if !self.lease_held() || self.draining() {
             self.no_lease_two_sync();
             return None;
         }
         let mut s = self.lock();
+        // S6.23 M9-2b (the SEAM-03 owner's condition 3a): read again under the state lock `pending_all` takes, so a
+        // drain pass that set the flag before its count either sees this place or this PUT sees the flag
+        if self.draining() {
+            drop(s);
+            self.no_lease_two_sync();
+            return None;
+        }
         self.place(&mut s, bucket, key)
     }
 
+    /// S6.23 M9-2b: this node's own membership entry is Draining or Drained
+    /// ([`super::writer_lease::WriterLease::draining`]); never when no lease is set.
+    fn draining(&self) -> bool {
+        self.lease.get().is_some_and(|l| l.draining())
+    }
+
     /// S6.23 C1: sets this process's writer lease (once; a second call is ignored). Set at the start, before any PUT
-    /// is served, on a bed naming more than one storage node.
-    #[cfg(feature = "bed-config-source")]
+    /// is served, on a bed naming more than one storage node or (S6.23 M9-1) a declared product node.
     pub(crate) fn set_lease(&self, lease: Arc<super::writer_lease::WriterLease>) {
         let _ = self.lease.set(lease);
     }
 
+    /// S6.23 M4: this process's writer lease, once set (the start gates its window's barrier on it).
+    #[cfg(any(test, feature = "bed-config-source"))]
+    pub(crate) fn lease(&self) -> Option<Arc<super::writer_lease::WriterLease>> {
+        self.lease.get().cloned()
+    }
+
     /// S6.23 C1: whether this process may ack a one-sync write now ([`super::writer_lease::WriterLease::held_for_ack`]);
-    /// always on one storage node (no lease set) and in a build without the bed source (no cluster one-sync).
+    /// always when no lease is set (one storage node, or an undeclared product node).
     pub(crate) fn lease_held(&self) -> bool {
-        #[cfg(feature = "bed-config-source")]
         if let Some(l) = self.lease.get() {
             return l.held_for_ack();
         }
@@ -1176,7 +1198,6 @@ impl BenchAck {
     /// S6.23 C1 (check 2 of 2): an answer about to ack one-sync found the lease lapsed since its admission (counted with
     /// the lease's lapses, one WARN).
     pub(crate) fn note_ack_lapse(&self) {
-        #[cfg(feature = "bed-config-source")]
         if let Some(l) = self.lease.get() {
             l.note_ack_lapse();
         }
@@ -1347,6 +1368,19 @@ impl BenchAck {
     #[cfg(feature = "bed-config-source")]
     pub(crate) fn set_window(&self, w: Arc<super::node_window::NodeWindows>) {
         let _ = self.window.set(w);
+    }
+
+    /// S6.23 M9-1 (part 3 guard): whether this process keeps a cross-node window (NodeWindow rows). Always `false` in a
+    /// product build: the window is compiled out there, so multi-node product writes stay two-sync.
+    pub(crate) fn window_kept(&self) -> bool {
+        #[cfg(feature = "bed-config-source")]
+        {
+            self.window.get().is_some()
+        }
+        #[cfg(not(feature = "bed-config-source"))]
+        {
+            false
+        }
     }
 
     /// Whether every PUT of this process takes two-sync (S6.19's process fallback, [`Self::two_sync_process`]).
@@ -1660,6 +1694,16 @@ impl BenchAck {
     /// node its bucket stays listed in this node's window rows for the life of the process
     /// (`NodeWindows::hold_refused`), as a start's replay keeps what it left unpublished. Called before the job's ticket
     /// is released, so a floor pass that saw the ticket settle sees this too (both under the state lock).
+    /// S6.23 M6a (review HIGH-2): `job`'s publication was refused by CP-019's membership fence (this node was released):
+    /// its namespace's segments stay off the replay floor (its record kept for M6b), but its bucket is not held in the
+    /// window rows (the fence keeps it unpublished; the release let the other nodes go on) and no DELETE withdraws it.
+    fn keep_fenced(&self, job: &Job) {
+        let scope = job.ctx.scope();
+        self.lock()
+            .floor_held
+            .insert((*scope.tenant.as_bytes(), *scope.namespace.as_bytes()));
+    }
+
     fn hold_lock_refused(&self, job: &Job) {
         let scope = job.ctx.scope();
         self.lock()
@@ -2285,42 +2329,56 @@ pub(crate) fn cross_node_barrier_within(
     }
 }
 
-/// q79 C10 (XO must-fix (1)): whether every one of the bed's `holders` storage nodes advertises CP-017's cross-node
-/// barrier in a fresh NodeWindow row of `scope` ([`super::node_window::NodeWindows::holders_advertise`]). `false`
-/// without a window of this node's own, or on a product start, which keeps none (fail closed: two-sync).
+/// q79 C10 (XO must-fix (1)): whether every member that can hold a one-sync ack advertises CP-017's cross-node barrier
+/// in a fresh NodeWindow row of `scope` ([`super::node_window::NodeWindows::holders_advertise`]). S6.23 M3 (design rev 2
+/// §3 M3, M8 condition 3): the threshold is the ack-capable member count of the ClusterMembership record, from the
+/// snapshot the `writer-lease` thread caches (advisory use only; [`super::writer_lease::WriterLease::ack_members`]),
+/// never `holders[]`. `false` without a window of this node's own, without a lease or a readable record (fail closed:
+/// two-sync), or on a product start, which keeps none.
 pub(crate) fn holders_advertise_barrier(
     ack: &BenchAck,
     scope: &nv_stx_types::NamespaceScope,
-    holders: usize,
 ) -> bool {
     #[cfg(feature = "bed-config-source")]
     {
+        let Some(members) = ack.lease.get().and_then(|l| l.ack_members()) else {
+            return false;
+        };
         ack.window
             .get()
-            .is_some_and(|w| w.holders_advertise(scope, holders))
+            .is_some_and(|w| w.holders_advertise(scope, members))
     }
     #[cfg(not(feature = "bed-config-source"))]
     {
-        let _ = (ack, scope, holders);
+        let _ = (ack, scope);
         false
     }
 }
 
-/// S6.25 slice 2b: the nodes a writer-lock change drains across, `(this node, the bed's other holders)`; `None` with no
-/// other holder (one storage node), where the change is the local fence and the transaction alone (no barrier, no
-/// window row read). `own` is this node's service identity, never its window: a node with no window of its own
-/// (two-sync at its start, or one-sync off) still drains the others, whose answered one-sync PUTs it cannot see
-/// (pilot review HIGH-1).
+/// S6.25 slice 2b, S6.23 M3: the nodes a writer-lock change drains across, `(this node, every other node with a row in
+/// `rows`)`, from the namespace's NodeWindow rows read now, never the bed's static `holders[]`. `own` is this node's
+/// service identity, never its window: a node with no window of its own (two-sync at its start, or one-sync off) still
+/// drains the others, whose answered one-sync PUTs it cannot see (pilot review HIGH-1). A row whose node bytes are not
+/// a node ID is skipped here; the transaction's fresh scan still refuses on its listing.
 pub(crate) fn lock_window(
     own: nv_stx_types::id::NodeId,
-    holders: &[nv_stx_types::id::NodeId],
-) -> Option<(nv_stx_types::id::NodeId, Vec<nv_stx_types::id::NodeId>)> {
-    let others: Vec<_> = holders.iter().copied().filter(|n| *n != own).collect();
-    (!others.is_empty()).then_some((own, others))
+    rows: &[nv_stx_metadata::records::node_window::NodeWindow],
+) -> (nv_stx_types::id::NodeId, Vec<nv_stx_types::id::NodeId>) {
+    let others = rows
+        .iter()
+        .filter_map(|r| <[u8; 16]>::try_from(r.node.as_slice()).ok())
+        .filter_map(|b| nv_stx_types::id::NodeId::from_bytes(b).ok())
+        .filter(|n| *n != own)
+        .collect();
+    (own, others)
 }
 
 /// q90 Q3 (XO ruling on review M2): the nodes whose window rows a DeleteBucket fences in its own transaction, the bed's
 /// `holders` but this one; `None` without a window (one node, or two-sync), where nothing is fenced.
+///
+/// S6.23 M3: this static list is NOT the guard against a node outside `holders[]`. CP-019's `delete_bucket_fenced` also
+/// locks the bucket record and scans every NodeWindow row of the namespace fresh (J1b, `bucket_admin::scan_windows`),
+/// which refuses on a joiner's listing; this list only adds locked reads of the rows it names.
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn fence_nodes(
     ack: &BenchAck,
@@ -2853,6 +2911,14 @@ pub(crate) fn writer_lock_refusal(e: &NvStxError) -> bool {
         || c == lk::LK_UNSUPPORTED_RECORD
 }
 
+/// S6.23 M6a (review HIGH-2): whether `e` is CP-019's membership fence (`MD_INSTANCE_FENCED`): this process's node was
+/// released, so no write of it commits (nothing was written). Never retried here: its record is kept off the replay
+/// floor and a later start replays it (refused again until M6b reconciles it); its bucket is not held (the fence keeps
+/// it unpublished, and the release let the other nodes go on).
+pub(crate) fn member_fenced(e: &NvStxError) -> bool {
+    e.code() == nv_stx_errors::md::MD_INSTANCE_FENCED
+}
+
 /// [`publish_settled_with`], answering whether the job committed or was superseded.
 fn settle_with(
     publisher: &dyn BgPublish,
@@ -2985,6 +3051,8 @@ fn settle_with(
                 Err(e) => last = e,
             }
         }
+        // S6.23 M6a (review HIGH-2): this node was released (any arm: publication, part, Complete); nothing was written
+        let fenced = member_fenced(&last);
         // SEAM-05 INV-IO-21: settled by the marker under this CommitId, read only
         match publisher.marker_until_on(rt, &job.ctx, &job.put, job.commit_id, deadline) {
             Ok(MarkerState::Committed) => {
@@ -2996,6 +3064,20 @@ fn settle_with(
             }
             Ok(MarkerState::Absent) => {}
             Err(e) => last = e,
+        }
+        if fenced {
+            use nv_stx_errors::md;
+            // never retried, never withdrawn: the record stays on this node's pool, off the replay floor (a later start's
+            // replay is refused the same way until M6b reconciles it)
+            tracing::error!(
+                commit_id = ?job.commit_id,
+                bucket = ?job.put.bucket,
+                generation = ?job.put.generation,
+                code = %md::MD_INSTANCE_FENCED,
+                "S6.23 M6a: this node was released; an answered PUT's publication is refused (nothing written, marker \
+                 absent, its record kept for M6b)"
+            );
+            return Ok(Settled::LockRefused(md::MD_INSTANCE_FENCED));
         }
         if started.elapsed() >= budget {
             if !transient(&last) {
@@ -3056,6 +3138,13 @@ pub(crate) fn publish_answered(
             // retry, no re-queue), and `Ok` for the same reason as a superseded one (the client has its answer; an
             // `Err` would stop the process). S6.23: the marker stays absent and its namespace's segments stay off the
             // replay floor, so the next start's replay retries it; its bucket stays held in the window rows
+            // S6.23 M6a (review HIGH-2): the membership fence's refusal keeps the record, never the bucket
+            Settled::LockRefused(code) if code == nv_stx_errors::md::MD_INSTANCE_FENCED => {
+                ack.keep_fenced(job);
+                ack.answered_publications_lock_refused
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
             Settled::LockRefused(_) => {
                 ack.hold_lock_refused(job);
                 ack.answered_publications_lock_refused

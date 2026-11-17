@@ -28,7 +28,7 @@ use nv_stx_errors::{Deadline, NvStxError, RemainingBudget, md};
 use nv_stx_kernel::authority::{self, LiveAuthority};
 use nv_stx_metadata::authority::MetadataAuthority;
 use nv_stx_object_io::pipeline::writer_lock::{
-    LockOp, LockOutcome, LockRequest, WindowGuard, writer_lock,
+    FreshWindows, LockOp, LockOutcome, LockRequest, WindowGuard, writer_lock,
 };
 use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
@@ -496,77 +496,91 @@ pub(crate) fn open_presented(
 /// handler (`SessionExec::writer_lock`, over CP-019) and the tests (over an in-memory one) run the same steps:
 /// 1. the local fence ([`super::serve::fenced_lock_txn`], slice 1: no new early place for the key on this node, then
 ///    every answered PUT of the key here settles, at most `min(READ_BARRIER, deadline)`), held until step 4 ends;
-/// 2. with more than one storage node ([`super::bench_ack::lock_window`]), for every state change (acquire, release,
-///    and slice 3's reconcile and break): the cross-node
-///    barrier ([`super::bench_ack::cross_node_barrier_within`], q90 #1830: every other node's answered PUTs of the
-///    bucket published past this arrival);
+/// 2. on a bed (`windows` set: S6.23 M1, every bed node keeps a window, a lone one too), for every state change
+///    (acquire, release, and slice 3's reconcile and break): the cross-node barrier
+///    ([`super::bench_ack::cross_node_barrier_within`], q90 #1830: every other node's answered PUTs of the bucket
+///    published past this arrival; it reads every row already);
 /// 3. the lock transaction (`nv_stx_object_io::pipeline::writer_lock`) with its [`WindowGuard`]: it reads the other
-///    holders' NodeWindow rows locked and refuses while one lists the bucket, which closes the race between the
-///    barrier's read and the commit;
+///    nodes' NodeWindow rows locked, then (S6.23 M3) locks the bucket record and scans every row of the namespace at a
+///    fresh snapshot, and refuses while a row of any other node lists the bucket, which closes the race between the
+///    barrier's read and the commit, a joiner's first listing included;
 /// 4. on that refusal, steps 2 and 3 again, all of them within one bound, `min(READ_BARRIER, deadline)`.
 ///
 /// A heartbeat takes step 1 and the plain transaction only: it never changes the lock's state, and while a lock is
 /// active no one-sync PUT of its key is answered anywhere (each reads the lock in its permit view), so there is nothing
 /// to drain; a heartbeat held up by a busy bucket elsewhere would only orphan a live lock.
 ///
-/// `holders` are the bed's record holders (`BedConfigSource::holder_nodes`); `own` is this node's service identity (the
-/// issuer's node), never its window: a node with no window of its own (two-sync at its start, or one-sync off, so no
-/// `BenchAck` or no window) still runs steps 3 and 4 against the others, skipping only its own barrier half (pilot
-/// review HIGH-1: the other nodes' answered one-sync PUTs are not this node's to see). `deadline` is the request's.
+/// S6.23 M3: the other nodes are every node with a NodeWindow row in the namespace, read from `windows` (CP-019's
+/// fresh scan on a bed), never the bed's static `holders[]`; `None` (a product start, which keeps no window): the
+/// transaction alone. `own` is this node's service identity (the issuer's node), never its window: a node with no
+/// window of its own (two-sync at its start, or one-sync off, so no `BenchAck` or no window) still runs steps 3 and 4
+/// against the others, skipping only its own barrier half (pilot review HIGH-1: the other nodes' answered one-sync PUTs
+/// are not this node's to see). `deadline` is the request's.
 ///
 /// # Errors
 /// - `MD_AUTHORITY_UNAVAILABLE` (retryable 503, nothing written): an answered PUT of the key on this node did not settle,
 ///   or another node's window did not clear the bucket (a node down, its replay pending, or still writing the bucket)
-///   within the bound, or there is more than one holder and this node's identity is unknown. A lock is never changed
-///   over pendings it could not see settle.
-/// - The transaction's own errors, unchanged.
+///   within the bound, or this bed node's identity is unknown. A lock is never changed over pendings it could not see
+///   settle.
+/// - The rows' read failure, and the transaction's own errors, unchanged.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lock_change<Md: MetadataAuthority>(
     authority: &Md,
     rt: &tokio::runtime::Handle,
     bench: Option<&Arc<super::bench_ack::BenchAck>>,
-    holders: &[nv_stx_types::id::NodeId],
+    windows: Option<&dyn FreshWindows>,
     own: Option<nv_stx_types::id::NodeId>,
     deadline: Deadline,
     req: LockRequest<'_>,
     op: &LockOp<'_>,
 ) -> Result<LockOutcome, NvStxError> {
-    let cross = match op {
-        LockOp::Heartbeat { .. } => None,
+    let cross = match (op, windows) {
+        // a heartbeat, or a product start (no window anywhere): the transaction alone, no window row read (PRESERVE)
+        (LockOp::Heartbeat { .. }, _) | (_, None) => None,
         // every state change drains, slice 3's reconcile and break included. For those two it is redundant today (both
         // start from an active or orphaned lock, whose permit view refuses every one-sync PUT of the key, and a
         // holder's PUT is never one-sync), so it only keeps the rule uniform: fail-safe, at the cost of latency
-        LockOp::Acquire { .. }
-        | LockOp::Release { .. }
-        | LockOp::Reconcile { .. }
-        | LockOp::Break { .. } => match own {
-            Some(own) => super::bench_ack::lock_window(own, holders),
-            // SEAM-06 INV-LK-04: fail closed; with more than one holder a node that cannot name itself cannot tell the
-            // others apart, so it never changes a lock over their unseen pendings
-            None if holders.len() > 1 => {
+        (
+            LockOp::Acquire { .. }
+            | LockOp::Release { .. }
+            | LockOp::Reconcile { .. }
+            | LockOp::Break { .. },
+            Some(fresh),
+        ) => {
+            // SEAM-06 INV-LK-04: fail closed; a bed node that cannot name itself cannot tell its own row from the
+            // others', so it never changes a lock over their unseen pendings (S6.23 M3: whatever holders[] counts)
+            let Some(own) = own else {
                 tracing::error!(
-                    holders = holders.len(),
-                    "exec: a writer-lock change on a multi-node bed with no node identity; refused as unavailable"
+                    "exec: a writer-lock change on a bed with no node identity; refused as unavailable"
                 );
                 return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
-            }
-            None => None,
-        },
+            };
+            // S6.23 M3: the others are read now, never holders[]; the transaction's fresh scan covers a later joiner
+            let rows = rt.block_on(fresh.rows()).inspect_err(|e| {
+                tracing::warn!(
+                    code = %e.code(),
+                    "exec: a writer-lock change could not read the namespace's window rows; refused, nothing written"
+                );
+            })?;
+            Some((super::bench_ack::lock_window(own, &rows), fresh))
+        }
     };
     let (bucket, key) = (req.bucket, req.key);
     let fenced = super::serve::fenced_lock_txn(bench, bucket, key, deadline, || match &cross {
-        // SEAM-06 INV-LK-04: every other holder is drained, whether or not this node keeps a window (review HIGH-1)
-        Some((own, others)) => drain_and_change(
+        // SEAM-06 INV-LK-04: every other node is drained, whether or not this node keeps a window (review HIGH-1)
+        Some(((own, others), fresh)) => drain_and_change(
             authority,
             rt,
             bench.map(|a| &**a),
-            *own,
-            others,
+            WindowGuard {
+                own: *own,
+                others,
+                fresh: Some(*fresh),
+            },
             deadline,
             &req,
             op,
         ),
-        // one storage node, or a heartbeat: the transaction alone, no window row read (PRESERVE)
         None => rt.block_on(writer_lock(authority, &req, op)),
     });
     match fenced {
@@ -581,15 +595,47 @@ pub(crate) fn lock_change<Md: MetadataAuthority>(
     }
 }
 
+/// S6.23 M3: a bed's [`FreshWindows`]: CP-019's `bed_node_windows` (every NodeWindow row of `ns`, at one fresh
+/// snapshot taken by the call, paged and bounded).
+#[cfg(feature = "bed-config-source")]
+pub(crate) struct BedWindows<'a> {
+    pub(crate) meta: &'a nv_stx_cp_019_tikv_metadata::authority::TikvAuthority,
+    pub(crate) ns: NamespaceScope,
+}
+
+#[cfg(feature = "bed-config-source")]
+impl core::fmt::Debug for BedWindows<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BedWindows").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "bed-config-source")]
+impl FreshWindows for BedWindows<'_> {
+    fn rows(
+        &self,
+    ) -> core::pin::Pin<
+        Box<
+            dyn core::future::Future<
+                    Output = Result<
+                        Vec<nv_stx_metadata::records::node_window::NodeWindow>,
+                        NvStxError,
+                    >,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move { self.meta.bed_node_windows(&self.ns).await.map(|(_, r)| r) })
+    }
+}
+
 /// [`lock_change`] steps 2 to 4 (the local fence is held by the caller). With no `ack` (one-sync off on this node) the
 /// barrier half has no window to read and passes; the guarded transaction and its retries still drain the others.
-#[allow(clippy::too_many_arguments)]
 fn drain_and_change<Md: MetadataAuthority>(
     authority: &Md,
     rt: &tokio::runtime::Handle,
     ack: Option<&super::bench_ack::BenchAck>,
-    own: nv_stx_types::id::NodeId,
-    others: &[nv_stx_types::id::NodeId],
+    guard: WindowGuard<'_>,
     deadline: Deadline,
     req: &LockRequest<'_>,
     op: &LockOp<'_>,
@@ -602,7 +648,7 @@ fn drain_and_change<Md: MetadataAuthority>(
         .map_or(Duration::ZERO, |left| left.min(READ_BARRIER));
     let scope = *req.ctx.scope();
     let req = &LockRequest {
-        window: Some(WindowGuard { own, others }),
+        window: Some(guard),
         ..*req
     };
     let mut rounds = 0u32;
@@ -616,7 +662,7 @@ fn drain_and_change<Md: MetadataAuthority>(
             tracing::warn!(
                 rounds,
                 bound_ms = bound.as_millis(),
-                holders = others.len(),
+                others = guard.others.len(),
                 "exec: a writer-lock change waited out another node's window for the bucket; refused as unavailable \
                  (retryable), nothing written"
             );
@@ -638,7 +684,7 @@ fn drain_and_change<Md: MetadataAuthority>(
                 // a fresh barrier round after one row period (the other node's next rewrite), never a tight loop
                 #[cfg(feature = "bed-config-source")]
                 let period = super::node_window::ROW_PERIOD;
-                // no window outside a bed (a product source names no other holder, so no drain reaches here): the bound
+                // no window outside a bed (a product start passes no rows source, so no drain reaches here): the bound
                 #[cfg(not(feature = "bed-config-source"))]
                 let period = left;
                 std::thread::sleep(period.min(left));

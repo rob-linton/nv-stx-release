@@ -351,6 +351,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         "A node's inventory report.",
     ),
     node(
+        "node.accelerators.show",
+        &["node", "accelerators", "show"],
+        &[READINESS, R("system.nodes.accelerators.get")],
+        &[NODE_OPT],
+        "A node's accelerator capability facts (absent, never 0, without a report).",
+    ),
+    node(
         "node.storage-discoveries.show",
         &["node", "storage-discoveries", "show"],
         &[READINESS, R("system.nodes.storage_discoveries.get")],
@@ -2461,6 +2468,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.nodes.resource_policy.get", "NodeResourcePolicy"),
     ("system.nodes.reservations.get", "NodeReservations"),
     ("system.nodes.inventory.get", "NodeInventory"),
+    ("system.nodes.accelerators.get", "NodeAccelerators"),
     (
         "system.nodes.storage_discoveries.get",
         "NodeStorageDiscoveries",
@@ -2540,6 +2548,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "namespaces.backup_policies.verify",
         "BackupPolicyVerifyResult",
     ),
+    ("namespaces.backup_policies.get", "BackupPolicyView"),
     ("namespaces.limits.get", "LimitsView"),
     ("namespaces.limits.update", "LimitsWritten"),
     ("namespaces.observability.racks.read", "RacksSnapshot"),
@@ -2555,6 +2564,13 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     (
         "system.ingress_groups.frontend_config",
         "FrontendConfigView",
+    ),
+    ("system.membership.get", "MembershipView"),
+    ("system.membership.members.declare", "MembershipDeclared"),
+    ("system.membership.members.drain", "MembershipMemberChanged"),
+    (
+        "system.membership.members.remove",
+        "MembershipMemberChanged",
     ),
 ];
 
