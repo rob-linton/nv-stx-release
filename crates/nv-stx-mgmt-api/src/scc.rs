@@ -6,7 +6,8 @@
 //! - **Messages.** `Hello`/`HelloAck` (session start and launch proof) and `KmsAdmin`/`KmsAdminResult` (the SEAM-22
 //!   §3.19 administration relay, carried opaquely), `ProductDispatch`/`ProductDispatchResult`, and the storage
 //!   failpoint messages `FaultArm`/`FaultDisarm`/`FaultResult` (`faults`; the first two only with the `dev-failpoints`
-//!   feature). The other §3.21.1 messages take later `ScMessage.body` tags.
+//!   feature), and the accelerator capability pair `CapabilityQuery`/`CapabilityReport` (`capability`, tags 15 and 14;
+//!   S4.13 slice 1, R32/R32a). The other §3.21.1 messages take later `ScMessage.body` tags.
 //! - **Packets.** Exactly one [`ScMessage`] per `SOCK_SEQPACKET` packet, at most [`MAX_PACKET_BYTES`], no `nvrpc/1`
 //!   framing. [`decode_packet`] refuses a longer packet before it decodes any byte and refuses an envelope with no
 //!   known body; [`encode_packet`] refuses to produce a longer one.
@@ -19,6 +20,10 @@
 //!   handler over the same [`SccTransport`] (S1.18: the cluster session verifier's `internal.auz.session_resolve`).
 //! - **Storage discovery.** [`StorageDiscoveryQuery`]/[`StorageDiscoveryReport`] (tags 10 and 11, S1.6 task 5), checked
 //!   by [`check_report`]; [`SccSession::storage_discovery`] is the agent's exchange.
+//! - **Namespace metrics** (S4.22 task 2 slice 1b, rulings R9/R10): tags 12/13, `NamespaceMetricsQuery` /
+//!   `NamespaceMetricsReport`, the agent's on-demand pull of the lb's per-namespace S3 request metrics, only from an lb
+//!   that offered [`CAP_NS_METRICS_V1`] ([`may_query_ns_metrics`]); [`pack_reports`] (lb) and [`NsMetricsAssembler`]
+//!   (agent), module `ns_metrics`.
 //!
 //! No I/O here: the socket, peer check and session loop are `nv-stx-runtime::supervisor` (SEAM-19 §3.7).
 
@@ -34,6 +39,13 @@ pub use discovery::{
 };
 mod host_dispatch;
 pub use host_dispatch::{MAX_RESULT_PARTS, ProductDispatchError, SccSession, product_dispatch};
+mod capability;
+pub use capability::{
+    CAP_CAPABILITY_REPORT_V1, CapabilityAnswer, CapabilityQuery, CapabilityRefusal,
+    CapabilityReport, MAX_REPORT_JSON_BYTES, QueryError, REPORT_CLAIM_CLASS, REPORT_MEMBERS,
+    REPORT_SCHEMA_V1, ReportJsonRefusal, check_capability_report, check_report_json,
+    may_query_capability, query_capability_report,
+};
 mod faults;
 pub use faults::{CAP_DEV_FAULTS_V1, FaultResult, FaultState, may_relay_dev_faults};
 #[cfg(feature = "dev-failpoints")]
@@ -41,6 +53,12 @@ pub use faults::{
     FAULT_EXPIRES_MS_MAX, FAULT_ID_LEN, FAULT_MAX_HITS_MAX, FaultArm, FaultDisarm, FaultRelayError,
     FaultRequest, FaultSelector, MAX_FAULT_KEY_PREFIX_BYTES, MAX_STORAGE_FAULTS, check_fault_arm,
     fault_id, relay_fault,
+};
+mod ns_metrics;
+pub use ns_metrics::{
+    MAX_REPORT_FAMILIES, MAX_REPORT_PARTS, MAX_REPORT_SAMPLES, NamespaceFamily,
+    NamespaceMetricsQuery, NamespaceMetricsReport, NsMetricsAssembler, NsMetricsError,
+    NsMetricsRefusal, NsMetricsSnapshot, PACK_TARGET_BYTES, Packed, pack_reports,
 };
 mod product;
 pub use product::{
@@ -65,6 +83,9 @@ pub const MAX_CAPABILITY_BYTES: usize = 64;
 pub const ARTIFACT_DIGEST_LEN: usize = 32;
 /// The capability a KMS role offers in `HelloAck.capabilities` when it accepts `KmsAdmin` over its SCC.
 pub const CAP_KMS_ADMIN_V1: &str = "kms-admin.v1";
+/// The capability an lb role offers in `HelloAck.capabilities` when it answers `NamespaceMetricsQuery` (S4.22 slice
+/// 1b, ruling R9); the agent queries only an lb that offered it ([`may_query_ns_metrics`]).
+pub const CAP_NS_METRICS_V1: &str = "ns-metrics.v1";
 
 /// One SCC packet (`nvstx.mgmt.scc.v1.ScMessage`).
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -74,18 +95,27 @@ pub struct ScMessage {
     /// them (the SEAM-17/19 owner's ruling of 13 November 2026, condition 2).
     #[cfg_attr(
         feature = "dev-failpoints",
-        prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")
+        prost(
+            oneof = "ScBody",
+            tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
+        )
     )]
     #[cfg_attr(
         not(feature = "dev-failpoints"),
-        prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6, 9, 10, 11")
+        prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14, 15")
     )]
     pub body: Option<ScBody>,
 }
 
-/// `ScMessage.body`. Tags 12 and up are reserved for the other §3.21.1 messages.
+/// `ScMessage.body`. Tags 16 and up are reserved for the other §3.21.1 messages.
 #[derive(Clone, PartialEq, ::prost::Oneof)]
 pub enum ScBody {
+    /// nv-stx-storage → agent: the held accelerator capability report, or the explicit absent answer (S4.13 slice 1).
+    #[prost(message, tag = "14")]
+    CapabilityReport(CapabilityReport),
+    /// Agent → nv-stx-storage: ask for the held capability report (S4.13 slice 1).
+    #[prost(message, tag = "15")]
+    CapabilityQuery(CapabilityQuery),
     /// Agent → nv-stx-storage: arm one storage failpoint (`dev-failpoints` builds only).
     #[cfg(feature = "dev-failpoints")]
     #[prost(message, tag = "7")]
@@ -121,6 +151,12 @@ pub enum ScBody {
     /// nv-stx-storage → agent: the pass's records or its error.
     #[prost(message, tag = "11")]
     StorageDiscoveryReport(StorageDiscoveryReport),
+    /// Agent → nv-stx-lb: one part of a namespace metrics pull (S4.22 slice 1b, ruling R9).
+    #[prost(message, tag = "12")]
+    NamespaceMetricsQuery(NamespaceMetricsQuery),
+    /// nv-stx-lb → agent: one part of the lb's namespace metrics snapshot (S4.22 slice 1b, ruling R9).
+    #[prost(message, tag = "13")]
+    NamespaceMetricsReport(NamespaceMetricsReport),
 }
 
 /// One fragment of an encoded [`crate::dispatch::DispatchRequest`], agent → role (§3.2.1 rule 1). `Debug` prints the
@@ -516,6 +552,8 @@ pub struct CheckedHelloAck {
     role: Role,
     kms_admin_v1: bool,
     dev_faults_v1: bool,
+    capability_report_v1: bool,
+    ns_metrics_v1: bool,
     handlers: HandlerSet,
 }
 
@@ -587,8 +625,20 @@ pub fn check_hello_ack(
         role,
         kms_admin_v1: ack.capabilities.iter().any(|c| c == CAP_KMS_ADMIN_V1),
         dev_faults_v1: ack.capabilities.iter().any(|c| c == CAP_DEV_FAULTS_V1),
+        capability_report_v1: ack
+            .capabilities
+            .iter()
+            .any(|c| c == CAP_CAPABILITY_REPORT_V1),
+        ns_metrics_v1: ack.capabilities.iter().any(|c| c == CAP_NS_METRICS_V1),
         handlers: HandlerSet::offered(&ack.capabilities),
     })
+}
+
+/// Whether the agent may send `NamespaceMetricsQuery` to the role behind `ack` (S4.22 slice 1b, ruling R9): only an lb
+/// role that offered exactly [`CAP_NS_METRICS_V1`]. Like [`may_relay_kms_admin`] it takes only a [`CheckedHelloAck`].
+#[must_use]
+pub fn may_query_ns_metrics(ack: &CheckedHelloAck) -> bool {
+    ack.role == Role::Lb && ack.ns_metrics_v1
 }
 
 /// Whether the agent may send `ProductDispatch` for `handler` to the role behind `ack` (SEAM-17 §3.2.1): only to the

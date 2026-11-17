@@ -8,13 +8,37 @@ publish.workspace = true
 
 [dependencies]
 nv-stx-nvidia = { workspace = true }
+# S4.13 slice 4 (SEAM-09 INV-TR-03): `device::DeviceWindow`, the memory `native_mem::NativeSlot` registers (the
+# kernel's `ExposedSlot` implements it; a provider never depends on the kernel, INV-WS-07)
+nv-stx-transport = { workspace = true }
+# `madvise(MADV_DONTFORK/MADV_DOFORK)` and `sysconf(_SC_PAGESIZE)` in `native_mem`, the allowlisted unsafe module
+libc = { workspace = true }
+# S4.13 slice 1 (WP-D3-13 T1): the capability report's NodeId (SEAM-02, L0), its compact JSON held for the SCC answer,
+# and the one WARN when activation discovery fails (SEAM-18 owns the fields); all [library], already linked into
+# nv-stx-storage
+nv-stx-types  = { workspace = true }
+serde_json    = { workspace = true }
+tracing       = { workspace = true }
+# S4.13 slice 2 (R34, R-S413-2b): the admitted-native document storage hands to `discovery::admitted_artifact`
+# (nv-stx-config, L1, SEAM-19) and the SHA-256 of the shim library's open descriptor before any load (aws-lc-rs,
+# [library]); both already linked into nv-stx-storage
+nv-stx-config = { workspace = true }
+aws-lc-rs     = { workspace = true }
+
+# S4.13 slice 1: the held report is checked against the agent's own strict report-JSON check (test only; a
+# dev-dependency never enters a release graph)
+[dev-dependencies]
+nv-stx-mgmt-api = { workspace = true }
+# S4.13 slice 2: tests/admitted_artifact.rs builds a real signed nvidia-shim .nvx, verifies, records and resolves it
+# (the producer half) before CP-015 admits it (test only)
+nv-stx-package = { workspace = true }
 
 [lints]
 workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-02", "SEAM-09", "SEAM-10", "SEAM-20", "SEAM-26"]
+seams-consumed = ["SEAM-02", "SEAM-09", "SEAM-10", "SEAM-16", "SEAM-19", "SEAM-20", "SEAM-26"]
 layer          = "provider"
 role           = "provider"
 unsafe-policy  = "restricted"

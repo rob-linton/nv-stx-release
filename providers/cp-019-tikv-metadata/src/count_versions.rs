@@ -142,6 +142,7 @@ impl TikvAuthority {
                 n.as_bytes(),
                 LeaseKind::SnapshotInventory,
                 COUNT_LEASE_TTL,
+                deadline,
             )
             .await?;
         let id = MvccLeaseId::from_bytes(lease.lease_id).map_err(|_| malformed())?;

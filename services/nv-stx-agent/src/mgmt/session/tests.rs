@@ -28,6 +28,8 @@ use crate::mgmt::local;
 // S1.6 part 3: POST /v1/system/config/apply and what GET /v1/system/config and its export show after it
 mod config_apply;
 
+/// S4.13 slice 1: the node accelerators route over a stand-in storage SCC role (owner rulings R32, R32a).
+mod accelerators;
 /// S1.18 step 6: the cluster session check of `agent.mgmt.cluster` against a stand-in storage SCC role.
 mod cluster;
 /// S1.6 task 5: the node diagnostics, the facts the other routes report in one bounded list (SEAM-17 §3.12).
@@ -977,36 +979,87 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 48 = S1.6 task 5's six (42 + 6): POST /v1/system/config/export, group 2's inventory and support bundle, group 1's
-    // reservations, logs and events
-    // 41 and 3 LocalOnly = WP-D1-18 slice 1a's POST and GET /local/v1/recovery/policy (39 + 2) beside local.node.claim
-    // 36 = S1.7 PR-2's POST /v1/system/plugin-installations (35 + 1; without a key it answers its documented 400)
-    // beside WP-D3-22 task 3's POST /v1/system/observability/config/validate (34 + 1) beside S4.22 step 2's GET
-    // /v1/system/metrics (33 + 1) beside WP-D1-03 T6a's core-upgrade plan, view and start (30 + 3) beside S4.2 c's POST /v1/search (30), S5c's GET
-    // /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's topology (26), S6j's
-    // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    // 39 = S0.7 WP-M0-07 task 7's three account routes (36 + 3) beside them
-    // 42 (before S4.2 g's +1) = WP-D1-18 slice 1a's LocalOnly POST and GET /local/v1/recovery/policy and WP-D1-01 S2.1's LocalOnly
-    // DELETE /v1/system/console-bindings/{binding_id} (39 + 3)
-    // 44 = S2.2 task 5b's PATCH and GET /v1/system/plugin-installations/{installation_id} (42 + 2)
-    // 45 = S2.2 task 5c's DELETE /v1/system/plugin-packages/staged/{artifact_digest} (44 + 1)
-    // 46 = S2.2 task 5d-a's DELETE /v1/system/plugin-installations/{installation_id} (45 + 1)
-    // 47 = the revoke writer's POST /v1/system/plugin-installations/{installation_id}/revoke (46 + 1)
-    // 53 = S1.6 task 5's six routes (47 + 6)
-    // 55 = WP-D3-07 slice 4b's POST /v1/auth/challenges and its complete (53 + 2)
-    // 57 = S4.22 S1's GET and PUT /v1/system/observability/config (55 + 2)
-    // 58 = S4.22 S6's GET /v1/system/observability/alerts (57 + 1)
-    // 59 = S4.2 g's GET B/metadata-indexes index status route (58 + 1)
-    // 62 = S2.2 task 7b's native-dependency service-upgrade plan, view and start (59 + 3)
-    // 63 = S4.2 C2's GET B/version-counts (62 + 1)
-    // 64 = S5.5 slice 2's LocalOnly POST /v1/system/console-bindings/{binding_id}/credentials/renew (63 + 1)
-    // 65 = S1.6 part 3's POST /v1/system/config/apply (64 + 1)
-    // 66 = S1.6 task 5's GET /v1/system/nodes/{node_id}/capabilities (65 + 1, ruling R24)
-    // 67 = S1.6 task 5's POST /v1/system/config/validate (66 + 1)
-    // 68 = S1.6 task 5's GET /v1/system/nodes/{node_id}/storage-discoveries (67 + 1)
-    // 69 = S1.6 task 5's GET /v1/system/nodes/{node_id}/platform-baseline (68 + 1)
-    // 70 = S1.6 task 5's GET /v1/system/diagnostics (69 + 1)
-    assert_eq!(ops.len(), 70, "the routes this host serves: {ops:?}");
+    // The routes this host serves (LocalOnly included), by name: one "METHOD path" per line in byte order, so a route PR
+    // adds its own line and two PRs merge line by line, and a swapped, renamed or reclassified route fails by name. A
+    // route that moves to ProductDispatch (S4.2, XO ruling A, 17 November 2026: POST /v1/search and GET B/metadata-indexes
+    // and B/version-counts) moves to DISPATCHED below.
+    const SERVED: &[&str] = &[
+        "DELETE /v1/auth/sessions/current",
+        "DELETE /v1/system/console-bindings/{binding_id}",
+        "DELETE /v1/system/plugin-installations/{installation_id}",
+        "DELETE /v1/system/plugin-packages/staged/{artifact_digest}",
+        "DELETE /v1/system/plugin-packages/uploads/{upload_id}",
+        "GET /local/v1/recovery/policy",
+        "GET /v1/capabilities",
+        "GET /v1/events",
+        "GET /v1/health",
+        "GET /v1/me",
+        "GET /v1/openapi.json",
+        "GET /v1/operations",
+        "GET /v1/operations/{operation_id}",
+        "GET /v1/readiness",
+        "GET /v1/system/accounts",
+        "GET /v1/system/audit",
+        "GET /v1/system/config",
+        "GET /v1/system/console-bindings/{binding_id}",
+        "GET /v1/system/diagnostics",
+        "GET /v1/system/footprint",
+        "GET /v1/system/health",
+        "GET /v1/system/logs",
+        "GET /v1/system/metrics",
+        "GET /v1/system/nodes/{node_id}",
+        "GET /v1/system/nodes/{node_id}/accelerators",
+        "GET /v1/system/nodes/{node_id}/capabilities",
+        "GET /v1/system/nodes/{node_id}/inventory",
+        "GET /v1/system/nodes/{node_id}/platform-baseline",
+        "GET /v1/system/nodes/{node_id}/reservations",
+        "GET /v1/system/nodes/{node_id}/resource-ownership",
+        "GET /v1/system/nodes/{node_id}/resource-policy",
+        "GET /v1/system/nodes/{node_id}/roles",
+        "GET /v1/system/nodes/{node_id}/services",
+        "GET /v1/system/nodes/{node_id}/storage-discoveries",
+        "GET /v1/system/nodes/{node_id}/topology",
+        "GET /v1/system/observability/alerts",
+        "GET /v1/system/observability/config",
+        "GET /v1/system/plugin-installations/{installation_id}",
+        "GET /v1/system/plugin-packages/staged/{artifact_digest}",
+        "GET /v1/system/plugin-packages/uploads/{upload_id}",
+        "GET /v1/system/service-upgrades/{upgrade_id}",
+        "GET /v1/system/trust",
+        "GET /v1/system/upgrades/{upgrade_id}",
+        "PATCH /v1/system/plugin-installations/{installation_id}",
+        "POST /local/v1/node/claim",
+        "POST /local/v1/recovery/policy",
+        "POST /v1/auth/challenges",
+        "POST /v1/auth/challenges/{challenge_id}/complete",
+        "POST /v1/auth/sessions",
+        "POST /v1/system/accounts",
+        "POST /v1/system/accounts/{principal_id}/disable",
+        "POST /v1/system/config/apply",
+        "POST /v1/system/config/export",
+        "POST /v1/system/config/validate",
+        "POST /v1/system/console-bindings",
+        "POST /v1/system/console-bindings/{binding_id}/credentials/renew",
+        "POST /v1/system/observability/config/validate",
+        "POST /v1/system/plugin-installations",
+        "POST /v1/system/plugin-installations/{installation_id}/revoke",
+        "POST /v1/system/plugin-packages/uploads",
+        "POST /v1/system/plugin-packages/uploads/{upload_id}/complete",
+        "POST /v1/system/service-upgrades",
+        "POST /v1/system/service-upgrades/{upgrade_id}/start",
+        "POST /v1/system/support-bundles",
+        "POST /v1/system/upgrades",
+        "POST /v1/system/upgrades/{upgrade_id}/start",
+        "PUT /v1/system/observability/config",
+        "PUT /v1/system/plugin-packages/uploads/{upload_id}/chunks/{offset}",
+        "PUT /v1/system/trust",
+    ];
+    let mut served: Vec<String> = ops.iter().map(|(m, p)| format!("{m} {p}")).collect();
+    served.sort();
+    assert_eq!(
+        served, SERVED,
+        "the routes this host serves (sorted METHOD path)"
+    );
     // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
     // five; task 7b serves three)
     assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");
@@ -1050,16 +1103,48 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // document, and routed at both authorities with a status the document lists: on agent.mgmt (node authority, which
     // it lacks) 421 MGT_AUTHORITY_MISMATCH (INV-MGT-03), on agent.mgmt.cluster the realm's 503
     // AUZ_DEPENDENCY_UNAVAILABLE before any routing, until a cluster verifier exists (OD-MGT-27: no route answers
-    // before authentication). 9 with S4.7 slice 5's role-binding create and revoke rows, the same shape; 10 since
-    // S4.21: GET N/observability/racks/snapshot, ProductDispatch(RackTelemetry), the same cluster-only shape
-    // 11 since S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies (ProductDispatch(Backup), CP-005), the same
-    // expectations
-    // 12 with S4.18 B3a's POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify (the interim verify route,
-    // ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), the same (11 + 1)
-    // 13 with S4.21's SSE twin GET N/observability/racks/stream (RackTelemetry), the same cluster-only shape
-    // 15 since S5.8 slice 1: GET S/ingress-groups/{ingress_group_id} and its /frontend-config, ProductDispatch(ProductAdmin),
-    // the same cluster-only shape
-    assert_eq!(dispatch.len(), 15, "the ProductDispatch rows: {dispatch:?}");
+    // before authentication). The same cluster-only shape holds for S4.7 slice 5's role-binding create and revoke,
+    // S4.21's racks snapshot and its SSE twin (RackTelemetry), S4.18's backup-policies create (B4) and interim verify
+    // (B3a, ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), S5.8 slice 1's
+    // ingress-group view and frontend-config (ProductAdmin) and S4.2's three CP-019 broker rows (Metadata, XO ruling A,
+    // 17 November 2026; their served answers: cluster::broker), S4.18 B5's backup-policy get (Backup, CP-005) and S6.23
+    // M9-2/M9-2b's membership read, declare, drain and remove (ProductAdmin). By name, one "METHOD path" per line in
+    // byte order, as SERVED above.
+    const DISPATCHED: &[&str] = &[
+        "DELETE /v1/system/membership/members/{node_id}",
+        "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id}",
+        "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes",
+        "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts",
+        "GET /v1/namespaces/{namespace_id}/limits",
+        "GET /v1/namespaces/{namespace_id}/observability/racks/snapshot",
+        "GET /v1/namespaces/{namespace_id}/observability/racks/stream",
+        "GET /v1/namespaces/{namespace_id}/usage",
+        "GET /v1/system/ingress-groups/{ingress_group_id}",
+        "GET /v1/system/ingress-groups/{ingress_group_id}/frontend-config",
+        "GET /v1/system/membership",
+        "GET /v1/tenants/{tenant_id}/limits",
+        "GET /v1/tenants/{tenant_id}/usage",
+        "PATCH /v1/namespaces/{namespace_id}/limits",
+        "PATCH /v1/namespaces/{namespace_id}/security-profile",
+        "PATCH /v1/tenants/{tenant_id}/limits",
+        "POST /v1/namespaces/{namespace_id}/backup-policies",
+        "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
+        "POST /v1/namespaces/{namespace_id}/observability/racks/sessions",
+        "POST /v1/namespaces/{namespace_id}/role-binding-revocations",
+        "POST /v1/namespaces/{namespace_id}/role-bindings",
+        "POST /v1/search",
+        "POST /v1/system/membership/members/{node_id}/drain",
+        "PUT /v1/system/membership/members/{node_id}",
+    ];
+    let mut dispatched: Vec<String> = dispatch
+        .iter()
+        .map(|(m, p, _)| format!("{m} {p}"))
+        .collect();
+    dispatched.sort();
+    assert_eq!(
+        dispatched, DISPATCHED,
+        "the ProductDispatch rows (sorted METHOD path)"
+    );
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,
@@ -1264,6 +1349,19 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                 );
                 answer
             }
+        } else if method == "GET" && path.contains("{artifact_digest}") {
+            // EX-D0-04: a served staged record, so the inspection reaches its own re-check (an unknown digest is the
+            // concealed 404); with no tree or kept manifest behind it, that re-check answers 500, never the record
+            let digest = nv_stx_types::ArtifactDigest([0x0b; 32]);
+            h.packages
+                .as_ref()
+                .unwrap()
+                .serve_record_without_tree_for_test(
+                    digest,
+                    PrincipalId::from_bytes([0x37; 16]).unwrap(),
+                );
+            let target = path.replace("{artifact_digest}", &digest.to_string());
+            ask(&h, &with_auth(method, &target, Some(&bearer)))
         } else if path.contains("{installation_id}") {
             // S2.2 task 5b: an installation in the journal, so the view answers 200 (an unknown ID is the concealed 404)
             // and the update reaches its own checks (here: no Idempotency-Key, 400)
@@ -1400,18 +1498,14 @@ fn seed_account(j: &Arc<Mutex<dyn Journal>>, login: &str, roles: &[&str], tag: u
 /// a `node.operator` account created through `system.accounts.create`, and an account holding every node-local role
 /// but `node.admin`).
 /// ALLOW: on every `[]` row neither is refused for its role nor unauthenticated, and the administrator's full session
-/// is never `AUZ_DENIED` anywhere (a Reserved row still answers it 501 `ERR_FEATURE_PLANNED`). A `[]` row whose own data
-/// rule refuses the restricted session (SEAM-14 INV-AUZ-13: it reaches no tenant data) is named in
-/// `RESTRICTED_REFUSED_BY_RULE` and must refuse that session only: it needs no node role, so `node.admin` would be wrong.
+/// is never `AUZ_DENIED` anywhere (a Reserved row still answers it 501 `ERR_FEATURE_PLANNED`). (S4.2, XO ruling A, 17
+/// November 2026) The CP-019 broker rows, the only `[]` rows that refused the restricted session by their own data rule,
+/// are cluster-only now: here, as every cluster-only row, they are 421 for every node session
+/// (`cluster::broker::members_only`).
 #[test]
 fn every_served_row_enforces_the_roles_it_declares() {
     use nv_stx_auth::node::journal::{NODE_ADMIN_ROLE, NODE_LOCAL_ROLES};
     use nv_stx_mgmt_api::route::{RouteClass, RouteSpec};
-    const RESTRICTED_REFUSED_BY_RULE: &[&str] = &[
-        "search.query",
-        "namespaces.buckets.metadata_indexes.list",
-        "namespaces.buckets.version_counts.get",
-    ];
     let doc: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../../schemas/openapi/nv-stx-management.v1.openapi.json"
     ))
@@ -1485,10 +1579,8 @@ fn every_served_row_enforces_the_roles_it_declares() {
                 .and_then(|v| v["detail_code"].as_str().map(str::to_owned));
             let denied = (status, code.as_deref()) == (403, Some("AUZ_DENIED"));
             let op = r.operation.0;
-            let by_rule =
-                who == "the restricted session" && RESTRICTED_REFUSED_BY_RULE.contains(&op);
             let holds = r.roles.iter().any(|role| held.contains(role));
-            if (!holds && !r.roles.is_empty()) || by_rule {
+            if !holds && !r.roles.is_empty() {
                 // DENY: a role the row does not list is refused (a read-only account on a write route, an operator
                 // on node configuration)
                 assert!(denied, "{op}: {who} got {status} {body}");
@@ -2077,8 +2169,9 @@ fn topology_source(site: bool, rack: bool, server: bool, power: bool) -> local::
 /// topology show` sends it. DENY: no session is 401; the claim's restricted session is 403 `AUZ_DENIED` with no body;
 /// another node's ID, `nd_` and `x` are the concealed 404, body-equal to an unknown route's; a host with no node
 /// configuration is 503, never invented tags. ALLOW: node.admin on this node's own ID gets exactly node.toml's label and
-/// tags, with no entity tag: all four tags unvalidated; rack and power_domain unset missing `["rack"]`; only
-/// power_domain unset still unvalidated.
+/// tags, with no entity tag: all four tags unvalidated, rack pool development_only under (site, rack); rack and
+/// power_domain unset missing `["rack"]`, rack pool excluded with a null key; only power_domain unset still
+/// unvalidated and development_only; site unset missing `["site"]` and excluded. `ha_claim` is null throughout.
 #[test]
 fn the_node_topology_is_self_only_and_needs_node_admin() {
     use nv_stx_mgmt_api::health::get_request;
@@ -2098,15 +2191,27 @@ fn the_node_topology_is_self_only_and_needs_node_admin() {
     let ctl = |target: &str, t: Option<&str>| {
         get_request(target, "node:7443", t, "nv-stxctl/test").unwrap()
     };
-    let expect = |own: &str, rack: Option<&str>, power: Option<&str>, status: serde_json::Value| {
+    let dev_pool = serde_json::json!({
+        "key": {"site": "melbourne-dc1", "rack": "rack-07"},
+        "state": "development_only",
+        "ha_claim": null
+    });
+    let excluded = serde_json::json!({"key": null, "state": "excluded", "ha_claim": null});
+    let expect = |own: &str,
+                  site: Option<&str>,
+                  rack: Option<&str>,
+                  power: Option<&str>,
+                  status: serde_json::Value,
+                  pool: &serde_json::Value| {
         serde_json::json!({
             "node_id": own,
             "authority_scope": "node",
             "instance_label": "bf-instance-017",
             "deployment_profile": "bluefield",
-            "tags": {"site": "melbourne-dc1", "rack": rack, "server": "storage-server-012", "power_domain": power},
+            "tags": {"site": site, "rack": rack, "server": "storage-server-012", "power_domain": power},
             "tag_status": status,
-            "tag_source": "node_config"
+            "tag_source": "node_config",
+            "rack_pool": pool
         })
     };
     let h = open(&d.0, 46, Some(topology_source(true, true, true, true)));
@@ -2155,26 +2260,41 @@ fn the_node_topology_is_self_only_and_needs_node_admin() {
         json(&body),
         expect(
             &own,
+            Some("melbourne-dc1"),
             Some("rack-07"),
             Some("feed-a-b"),
-            serde_json::json!({"state": "unvalidated"})
+            serde_json::json!({"state": "unvalidated"}),
+            &dev_pool
         )
     );
 
-    // ALLOW (b): rack and power_domain unset: missing ["rack"], power_domain null
-    // ALLOW (c): only power_domain unset: still unvalidated (§3.6 step 1 is site, rack and server)
-    for (n, src, rack, status_json) in [
+    // ALLOW (b): rack and power_domain unset: missing ["rack"], power_domain null, rack pool excluded
+    // ALLOW (c): only power_domain unset: still unvalidated (§3.6 step 1 is site, rack and server), development_only
+    // ALLOW (d): site and power_domain unset: missing ["site"], rack pool excluded
+    for (n, src, site, rack, status_json, pool) in [
         (
             48,
             topology_source(true, false, true, false),
+            Some("melbourne-dc1"),
             None,
             serde_json::json!({"state": "missing", "fields": ["rack"]}),
+            &excluded,
         ),
         (
             49,
             topology_source(true, true, true, false),
+            Some("melbourne-dc1"),
             Some("rack-07"),
             serde_json::json!({"state": "unvalidated"}),
+            &dev_pool,
+        ),
+        (
+            50,
+            topology_source(false, true, true, false),
+            None,
+            Some("rack-07"),
+            serde_json::json!({"state": "missing", "fields": ["site"]}),
+            &excluded,
         ),
     ] {
         let dir = tmp(&format!("topology-{n}"));
@@ -2184,7 +2304,10 @@ fn the_node_topology_is_self_only_and_needs_node_admin() {
         let own_n = node(n).to_text();
         let (status, _, body) = ask(&hn, ctl(&topology_path(&own_n), Some(&tn)).as_bytes());
         assert_eq!(status, 200, "{body}");
-        assert_eq!(json(&body), expect(&own_n, rack, None, status_json));
+        assert_eq!(
+            json(&body),
+            expect(&own_n, site, rack, None, status_json, pool)
+        );
     }
 
     // DENY: a host with no node configuration answers 503, never invented tags
@@ -2243,8 +2366,27 @@ fn the_topology_words_and_field_order_are_pinned() {
         v["tag_status"],
         serde_json::json!({"state": "missing", "fields": ["server"]})
     );
+    // an empty site or rack tag is excluded, never development_only; the key keeps the tags' exact case
+    let mut empty = topology_source(true, true, true, true);
+    empty.tags.rack = Some(String::new());
+    assert_eq!(
+        view(empty)["rack_pool"],
+        serde_json::json!({"key": null, "state": "excluded", "ha_claim": null})
+    );
+    let mut mixed = topology_source(true, true, true, true);
+    mixed.tags.site = Some("Site-A".to_owned());
+    mixed.tags.rack = Some("Rack-01".to_owned());
+    assert_eq!(
+        view(mixed)["rack_pool"],
+        serde_json::json!({"key": {"site": "Site-A", "rack": "Rack-01"}, "state": "development_only", "ha_claim": null})
+    );
+    assert_eq!(none["rack_pool"]["state"], "excluded");
     // the reserved words are never emitted
-    for word in RESERVED_STATE_WORDS.iter().chain(&RESERVED_SOURCE_WORDS) {
+    for word in RESERVED_STATE_WORDS
+        .iter()
+        .chain(&RESERVED_SOURCE_WORDS)
+        .chain(&[nv_stx_mgmt_api::topology::RACK_POOL_PRODUCTION])
+    {
         assert!(!v.to_string().contains(&format!("\"{word}\"")), "{word}");
         assert!(!none.to_string().contains(&format!("\"{word}\"")), "{word}");
     }
@@ -2254,7 +2396,9 @@ fn the_topology_words_and_field_order_are_pinned() {
 /// top, `tags` (every tag present, null when unset) and `tag_status` (`fields` only when tags are missing).
 #[test]
 fn the_topology_view_emits_exactly_its_members() {
-    use nv_stx_mgmt_api::topology::{MEMBERS, TAG_STATUS_MEMBERS, TAGS_MEMBERS};
+    use nv_stx_mgmt_api::topology::{
+        MEMBERS, RACK_KEY_MEMBERS, RACK_POOL_MEMBERS, TAG_STATUS_MEMBERS, TAGS_MEMBERS,
+    };
     let view = |s| serde_json::to_value(super::topology_view("nd_x".to_owned(), &s)).unwrap();
     for (src, status_members) in [
         (
@@ -2277,6 +2421,12 @@ fn the_topology_view_emits_exactly_its_members() {
         assert_eq!(got, want, "exactly the tags members: {v}");
         let (got, want) = member_sets(&v["tag_status"], status_members);
         assert_eq!(got, want, "exactly the tag_status members: {v}");
+        let (got, want) = member_sets(&v["rack_pool"], &RACK_POOL_MEMBERS);
+        assert_eq!(got, want, "exactly the rack_pool members: {v}");
+        if !v["rack_pool"]["key"].is_null() {
+            let (got, want) = member_sets(&v["rack_pool"]["key"], &RACK_KEY_MEMBERS);
+            assert_eq!(got, want, "exactly the rack_pool.key members: {v}");
+        }
     }
 }
 
@@ -2812,6 +2962,121 @@ fn the_node_capabilities_reentry_is_the_local_views() {
         "{v}"
     );
     assert_eq!(v["integrations"], serde_json::json!([]));
+}
+
+/// S4.28 slice 1 (SEAM-26 §3.12, §3.26): node `/capabilities` `integrations[]`. DENY: with no installation record of
+/// the DTS adapter the list is `[]` even while its supervisor reports a session and a report is kept (nothing is
+/// fabricated). ALLOW: with its active `0x8032` record, a session up and a fresh report, the one entry shows every facet
+/// with its source, observation time and freshness, decoded by the strict SEAM-17 type; it is not effective (not
+/// admitted, not qualified). Two reads give the same body: reading calls nothing.
+#[test]
+fn the_node_capabilities_show_the_installed_dts_integration() {
+    use super::super::providers::{IntegrationContext, ProviderState, ProviderStatus};
+    use nv_stx_config::installation_record::{
+        self as irec, DesiredState, InstallationRecord, InstallationState, Instance,
+    };
+    use nv_stx_mgmt_api::node::{IntegrationEntry, capabilities_path};
+    use nv_stx_platform::status::{FamilyObservation, Observation, ObservationReport};
+    let d = tmp("nodecaps-nvi06");
+    let (h, j) = packages_host(&d.0, 49, None);
+    let ctx = Arc::new(IntegrationContext::default());
+    let h = Arc::new(h.with_nvi06(
+        ProviderStatus::fixed(ProviderState::Running),
+        Arc::clone(&ctx),
+    ));
+    claim(&h, "admin");
+    let bearer = format!("Bearer {}", login(&h, "admin"));
+    let path = capabilities_path(&node(49).to_text());
+    let get = || {
+        let (status, _, body) = ask(&h, &with_auth("GET", &path, Some(&bearer)));
+        assert_eq!(status, 200, "{body}");
+        json(&body)
+    };
+    ctx.set_up(Some(std::time::Instant::now()));
+    ctx.keep(ObservationReport {
+        integration: "nvi-06-dts".to_owned(),
+        declared_cadence_ms: 10_000,
+        measured_cadence_ms: Some(10_003),
+        last_success_age_ms: Some(20),
+        reads_ok: 5,
+        reads_failed: 1,
+        counter_resets: 1,
+        latest: Observation::Observed {
+            families: vec![FamilyObservation {
+                name: "fixture_rx_total".to_owned(),
+                series: 2,
+                resets: 1,
+                update_interval_ms: Some(10_000),
+            }],
+            missing: Vec::new(),
+        },
+    });
+    // DENY: not installed is no entry
+    assert_eq!(get()["integrations"], serde_json::json!([]));
+
+    let rec = InstallationRecord {
+        installation_id: nv_stx_types::id::InstallationId::from_bytes([0x16; 16]).unwrap(),
+        instance: Instance::Hosted("nvi-06-dts".parse().unwrap()),
+        artifact: [0x5a; 32],
+        generation: 1,
+        state: InstallationState::Active,
+        dep_code: None,
+        floor: None,
+        desired: DesiredState::Enabled,
+        removal: None,
+        reason: None,
+    };
+    j.lock()
+        .unwrap()
+        .append_batch(&[(
+            irec::RECORD_TYPE,
+            rec.payload_version(),
+            irec::encode(&rec).unwrap(),
+        )])
+        .unwrap();
+    // ALLOW: the installed adapter's entry
+    let v = get();
+    let list = v["integrations"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{v}");
+    let e: IntegrationEntry = serde_json::from_value(list[0].clone()).unwrap();
+    assert_eq!(e.integration, "nvi-06-dts");
+    assert_eq!(
+        e.installation.as_deref(),
+        Some(rec.installation_id.to_text().as_str())
+    );
+    for (name, f, source) in [
+        ("available", &e.available, "journal"),
+        ("installed", &e.installed, "journal"),
+        ("running", &e.running, "agent"),
+        ("admitted", &e.admitted, "journal"),
+        ("qualified", &e.qualified, "agent"),
+        ("healthy", &e.healthy, "adapter"),
+        ("ownership", &e.ownership, "agent"),
+    ] {
+        assert_eq!(f.source, source, "{name}");
+        assert!(
+            ["fresh", "stale", "static", "unknown"].contains(&f.freshness.as_str()),
+            "{name}"
+        );
+    }
+    assert_eq!(e.installed.detail["generation"], "1");
+    assert_eq!(e.running.state, "running");
+    assert_eq!(
+        (e.healthy.state.as_str(), e.healthy.freshness.as_str()),
+        ("healthy", "fresh")
+    );
+    assert!(e.healthy.observed_boottime_ns.is_some());
+    assert_eq!(e.admitted.state, "not_admitted");
+    assert_eq!(e.qualified.state, "unqualified");
+    assert_eq!(e.effective, "not_effective");
+    assert_eq!(e.blocking, ["admitted", "qualified"]);
+    assert!(e.supported_operations.is_empty());
+    // reading calls nothing: a second read is the same entry but for the clock-derived members
+    let again: IntegrationEntry = serde_json::from_value(get()["integrations"][0].clone()).unwrap();
+    assert_eq!(
+        (again.healthy.state, again.effective, again.blocking),
+        (e.healthy.state, e.effective, e.blocking)
+    );
 }
 
 /// Ruling R24: without a packages store the integration list is unavailable, never empty (SEAM-17 INV-MGT-04), and
@@ -3396,6 +3661,16 @@ fn host_with_packages_and_devmode(
     last: u8,
     dev: Option<Arc<crate::devmode::DevMode>>,
 ) -> Arc<ClaimHost> {
+    Arc::new(packages_host(d, last, dev).0)
+}
+
+/// [`host_with_packages_and_devmode`]'s host before it is shared, with its host journal (S4.28: a test appends
+/// installation records to it).
+fn packages_host(
+    d: &Path,
+    last: u8,
+    dev: Option<Arc<crate::devmode::DevMode>>,
+) -> (ClaimHost, Arc<Mutex<dyn Journal>>) {
     let packages = d.join("packages");
     std::fs::create_dir_all(&packages).unwrap();
     let facts = nv_stx_package::PlatformFacts {
@@ -3424,12 +3699,13 @@ fn host_with_packages_and_devmode(
         Arc::clone(&j),
     )
     .unwrap();
-    Arc::new(
-        ClaimHost::open(j, node(last), 1_762_400_000_000)
+    (
+        ClaimHost::open(Arc::clone(&j), node(last), 1_762_400_000_000)
             .unwrap()
             .0
             .with_packages(Some(Arc::new(store)))
             .with_devmode(dev),
+        j,
     )
 }
 
@@ -3644,7 +3920,8 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
     // 10: S2.2 task 5c's staged-artifact removal
     // 11: S2.2 task 5d-a's installation removal
     // 12: the revoke writer's installation revoke
-    assert_eq!(table.len(), 12);
+    // 13: EX-D0-04's staged-artifact inspection
+    assert_eq!(table.len(), 13);
     for r in table {
         let (status, _, body) = ask(&h, &request(r.method.as_str(), &concrete(r.path_template)));
         assert_eq!(status, 503, "{}: {body}", r.operation.0);
@@ -4044,7 +4321,13 @@ fn s4_17_role_feed_advisories_show_in_readiness_and_never_decide_it() {
             Store::open_settled(&d.0.join(format!("h{i}")), *node(30).as_bytes()).unwrap(),
         ));
         let named2 = named.clone();
-        let ds = DataStack::with_advisories(Arc::new(move || up), Arc::new(move || named2.clone()));
+        let ds = DataStack::with_status(
+            Arc::new(move || up),
+            Arc::new(move || crate::mgmt::data_stack::RoleStatus {
+                advisories: named2.clone(),
+                reasons: Vec::new(),
+            }),
+        );
         ds.sample();
         let h = Arc::new(
             ClaimHost::open(j, node(30), 1_762_400_000_000)
@@ -4070,6 +4353,88 @@ fn s4_17_role_feed_advisories_show_in_readiness_and_never_decide_it() {
             "{body}"
         );
         assert_eq!(r.data.advisories, named, "{body}");
+    }
+}
+
+/// The `pools_not_open` fold at the route: storage's `STATUS=` `data=` token, read through the data-stack sample's real
+/// parser (`role_status` over a fake `systemctl show`), decides `GET /v1/readiness` `data`.
+/// - DENY: units up, storage `data=not_ready (pools_not_open)` (alone, or with `engine_stage_no_worker`): `data` is
+///   exactly `{"ready":false,"state":"not_ready","reasons":["pools_not_open"]}`.
+/// - ALLOW: storage `data=ready`: `data` ready with no reason.
+/// - NO LEAK: a line with no `data=` token or garbage: ready as the units say, and the body never names
+///   `pools_not_open`.
+#[test]
+fn storage_pools_not_open_makes_readiness_data_not_ready_with_that_reason() {
+    use crate::mgmt::data_stack::{DataStack, role_status};
+    use std::io;
+
+    /// storage and lb active, storage's `StatusText` as given
+    struct Show(&'static str);
+    impl crate::footprint::FootprintSources for Show {
+        fn read_file(&self, _: &Path) -> io::Result<String> {
+            Err(io::Error::other("not a source here"))
+        }
+        fn systemctl_show(&self, unit: &str, props: &[&str]) -> io::Result<String> {
+            assert_eq!(props, ["ActiveState", "StatusText"]);
+            let text = if unit == "nv-stx-storage.service" {
+                self.0
+            } else {
+                "serving"
+            };
+            Ok(format!("ActiveState=active\nStatusText={text}\n"))
+        }
+        fn dir_apparent_size(&self, _: &Path) -> Result<u64, &'static str> {
+            Err("missing")
+        }
+        fn monotonic_ms(&self) -> Option<u64> {
+            None
+        }
+        fn wall_unix_millis(&self) -> Option<u64> {
+            None
+        }
+        fn path_exists(&self, _: &Path) -> bool {
+            false
+        }
+    }
+
+    let deny =
+        serde_json::json!({"ready": false, "state": "not_ready", "reasons": ["pools_not_open"]});
+    let allow = serde_json::json!({"ready": true, "state": "ready", "reasons": []});
+    let d = tmp("ready-pools");
+    for (i, (status, want)) in [
+        ("serving; mode=production epoch=1; data=not_ready (pools_not_open)", &deny),
+        (
+            "serving; mode=production epoch=1; data=not_ready (pools_not_open,engine_stage_no_worker)",
+            &deny,
+        ),
+        ("serving; mode=production epoch=1; data=ready", &allow),
+        ("serving; mode=production epoch=1", &allow),
+        ("\u{1}garbage(pools_not_open", &allow),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            Store::open_settled(&d.0.join(format!("h{i}")), *node(31).as_bytes()).unwrap(),
+        ));
+        // the units themselves are up: only the storage line can make the stack not ready
+        let ds = DataStack::with_status(Arc::new(|| true), Arc::new(move || role_status(&Show(status))));
+        ds.sample();
+        let h = Arc::new(
+            ClaimHost::open(j, node(31), 1_762_400_000_000)
+                .unwrap()
+                .0
+                .with_data_stack(Some(ds)),
+        );
+        claim(&h, "admin");
+        let bearer = format!("Bearer {}", login(&h, "admin"));
+        let (code, _, body) = ask(&h, &with_auth("GET", READINESS_PATH, Some(&bearer)));
+        assert_eq!(code, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(&v["data"], want, "{status}: {body}");
+        if want == &allow {
+            assert!(!body.contains("pools_not_open"), "{status}: {body}");
+        }
     }
 }
 
@@ -4986,719 +5351,6 @@ fn ct_err_13_the_audit_read_is_503_after_an_unknown_outcome_until_a_restart() {
         created, 4,
         "the claim's session, the first login, the landed login and this one: {body}"
     );
-}
-
-/// `POST /v1/search` as `bearer` with `body`.
-fn search_request(bearer: Option<&str>, body: &str) -> Vec<u8> {
-    let auth = bearer.map_or_else(String::new, |t| format!("authorization: Bearer {t}\r\n"));
-    format!(
-        "POST {} HTTP/1.1\r\nhost: node\r\n{auth}content-length: {}\r\n\r\n{body}",
-        nv_stx_mgmt_api::search::SEARCH_PATH,
-        body.len()
-    )
-    .into_bytes()
-}
-
-fn search_body() -> String {
-    let t = nv_stx_types::id::TenantId::from_bytes([0x11; 16])
-        .unwrap()
-        .to_text();
-    let n = nv_stx_types::id::NamespaceId::from_bytes([0x22; 16])
-        .unwrap()
-        .to_text();
-    format!(
-        r#"{{"tenant_id":"{t}","namespace_id":"{n}","bucket":"photos","key_prefix":"a/","page_size":2}}"#
-    )
-}
-
-/// A host whose broker double records each request and answers `answer`.
-fn search_host(
-    dir: &std::path::Path,
-    answer: nv_stx_metadata::broker::BrokerAnswer,
-) -> (
-    Arc<ClaimHost>,
-    Arc<Mutex<Vec<nv_stx_metadata::broker::BrokerRequest>>>,
-) {
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let log = Arc::clone(&seen);
-    let broker = crate::mgmt::search::fn_broker(move |b| {
-        log.lock()
-            .unwrap()
-            .push(nv_stx_metadata::broker::decode_request(b).unwrap());
-        Ok(nv_stx_metadata::broker::encode_answer(&answer).unwrap())
-    });
-    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
-        Store::open_settled(dir, *node(61).as_bytes()).unwrap(),
-    ));
-    let h = Arc::new(
-        ClaimHost::open(j, node(61), 1_762_400_000_000)
-            .unwrap()
-            .0
-            .with_broker(Some(broker)),
-    );
-    (h, seen)
-}
-
-#[test]
-fn search_forwards_the_session_principal_and_renders_the_page() {
-    use nv_stx_metadata::broker::{BrokerAnswer, BrokerOp, SearchHit, SearchPage};
-    let d = tmp("search-allow");
-    let (h, seen) = search_host(
-        &d.0,
-        BrokerAnswer::Page(SearchPage {
-            hits: vec![SearchHit {
-                key: b"a/1".to_vec(),
-                logical_length: 4000,
-                etag: b"\"e1\"".to_vec(),
-                last_modified_ms: 1_762_000_000_123,
-            }],
-            next: Some(vec![0xab, 0x01]),
-            ..SearchPage::default()
-        }),
-    );
-    claim(&h, "admin");
-    let token = login(&h, "admin");
-    let (_, _, me) = ask(
-        &h,
-        &with_auth("GET", ME_PATH, Some(&format!("Bearer {token}"))),
-    );
-    // ALLOW: an unrestricted session; its principal, never a body field, goes to the broker
-    let (status, _, body) = ask(&h, &search_request(Some(&token), &search_body()));
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        body,
-        r#"{"hits":[{"key":"a/1","size_bytes":"4000","etag":"\"e1\"","last_modified_ms":1762000000123}],"next_cursor":"ab01"}"#
-    );
-    let seen = seen.lock().unwrap();
-    let [r] = seen.as_slice() else {
-        panic!("one broker call: {seen:?}")
-    };
-    assert_eq!(
-        r.principal.to_text(),
-        json(&me)["principal_id"].as_str().unwrap()
-    );
-    assert_eq!(r.scope.namespace.as_bytes(), &[0x22; 16]);
-    let BrokerOp::Search(s) = &r.op else {
-        panic!("not a search: {r:?}")
-    };
-    assert_eq!(
-        (s.key_prefix.as_slice(), s.page_size.get()),
-        (b"a/".as_slice(), 2)
-    );
-    assert_eq!(s.bucket.as_str(), "photos");
-}
-
-#[test]
-fn search_forwards_the_content_type_and_renders_the_index_watermark() {
-    use nv_stx_metadata::broker::{BrokerAnswer, BrokerOp, SearchPage, Watermark};
-    let d = tmp("search-ct");
-    let (h, seen) = search_host(
-        &d.0,
-        BrokerAnswer::Page(SearchPage {
-            hits: vec![],
-            next: None,
-            watermark: Some(Watermark {
-                snapshot_ts: 42,
-                frontier: vec![3, 0],
-            }),
-            ..SearchPage::default()
-        }),
-    );
-    claim(&h, "admin");
-    let token = login(&h, "admin");
-    let body = search_body().replace(
-        r#""page_size":2"#,
-        r#""page_size":2,"content_type":"text/plain""#,
-    );
-    let (status, _, out) = ask(&h, &search_request(Some(&token), &body));
-    assert_eq!(status, 200, "{out}");
-    assert_eq!(
-        out,
-        r#"{"hits":[],"next_cursor":null,"watermark":{"snapshot_ts":"42","frontier":["3","0"]}}"#
-    );
-    {
-        let seen = seen.lock().unwrap();
-        let [r] = seen.as_slice() else {
-            panic!("one broker call: {seen:?}")
-        };
-        let BrokerOp::Search(s) = &r.op else {
-            panic!("not a search: {r:?}")
-        };
-        assert_eq!(s.content_type.as_deref(), Some("text/plain"));
-    }
-    // an empty content type is a malformed body, refused before the broker
-    let empty = search_body().replace(r#""page_size":2"#, r#""page_size":2,"content_type":"""#);
-    let (status, _, _) = ask(&h, &search_request(Some(&token), &empty));
-    assert_eq!(status, 400);
-    assert_eq!(seen.lock().unwrap().len(), 1);
-}
-
-/// S4.2 (h): `size {min, max}` reaches the broker as its `size_range` and the page's index watermark is rendered; a
-/// bound that is not canonical decimal, neither bound, min above max and an unknown member are 400 before the broker.
-/// A page without the watermark a size search needs is a broker fault (503).
-#[test]
-fn search_forwards_the_size_range_and_renders_the_index_watermark() {
-    use nv_stx_metadata::broker::{BrokerAnswer, BrokerOp, SearchPage, SizeRange, Watermark};
-    let d = tmp("search-size");
-    let (h, seen) = search_host(
-        &d.0,
-        BrokerAnswer::Page(SearchPage {
-            watermark: Some(Watermark {
-                snapshot_ts: 7,
-                frontier: vec![1],
-            }),
-            ..SearchPage::default()
-        }),
-    );
-    claim(&h, "admin");
-    let token = login(&h, "admin");
-    let sized = |size: &str| {
-        search_body().replace(
-            r#""page_size":2"#,
-            &format!(r#""page_size":2,"size":{size}"#),
-        )
-    };
-    let (status, _, out) = ask(
-        &h,
-        &search_request(
-            Some(&token),
-            &sized(r#"{"min":"1048576","max":"18446744073709551615"}"#),
-        ),
-    );
-    assert_eq!(status, 200, "{out}");
-    assert_eq!(
-        out,
-        r#"{"hits":[],"next_cursor":null,"watermark":{"snapshot_ts":"7","frontier":["1"]}}"#
-    );
-    let (status, _, out) = ask(&h, &search_request(Some(&token), &sized(r#"{"max":"0"}"#)));
-    assert_eq!(status, 200, "{out}");
-    {
-        let seen = seen.lock().unwrap();
-        let BrokerOp::Search(s) = &seen[0].op else {
-            panic!("not a search")
-        };
-        assert_eq!(
-            s.size_range,
-            Some(SizeRange {
-                min: Some(1_048_576),
-                max: Some(u64::MAX)
-            })
-        );
-        assert!(s.content_type.is_none());
-        let BrokerOp::Search(s) = &seen[1].op else {
-            panic!("not a search")
-        };
-        assert_eq!(
-            s.size_range,
-            Some(SizeRange {
-                min: None,
-                max: Some(0)
-            })
-        );
-    }
-    // DENY: malformed bounds, neither bound, min above max: 400, never a broker call
-    for bad in [
-        r#"{}"#,
-        r#"{"min":"01"}"#,
-        r#"{"min":"-1"}"#,
-        r#"{"max":"18446744073709551616"}"#,
-        r#"{"min":5}"#,
-        r#"{"min":"9","max":"8"}"#,
-        r#"{"min":"1","lo":"1"}"#,
-    ] {
-        let (status, _, body) = ask(&h, &search_request(Some(&token), &sized(bad)));
-        assert_eq!(status, 400, "{bad}: {body}");
-    }
-    assert_eq!(seen.lock().unwrap().len(), 2);
-    // a page without a watermark answers a size search wrongly: 503, never forwarded
-    let d2 = tmp("search-size-nowm");
-    let (h2, _) = search_host(&d2.0, BrokerAnswer::Page(SearchPage::default()));
-    claim(&h2, "admin");
-    let token2 = login(&h2, "admin");
-    let (status, _, body) = ask(
-        &h2,
-        &search_request(Some(&token2), &sized(r#"{"min":"1"}"#)),
-    );
-    assert_eq!(status, 503, "{body}");
-}
-
-#[test]
-fn search_forwards_want_count_and_facets_and_renders_them() {
-    use nv_stx_metadata::broker::{
-        BrokerAnswer, BrokerOp, CountResult, FacetResult, FacetValue, SearchPage,
-    };
-    let counted = BrokerAnswer::Page(SearchPage {
-        count: Some(CountResult {
-            value: 3,
-            exact: true,
-        }),
-        facets: vec![FacetResult {
-            field: "content_type".into(),
-            values: vec![FacetValue {
-                value: b"image/jpeg".to_vec(),
-                count: 3,
-            }],
-            exact: true,
-        }],
-        ..SearchPage::default()
-    });
-    let d = tmp("search-count");
-    let (h, seen) = search_host(&d.0, counted.clone());
-    claim(&h, "admin");
-    let token = login(&h, "admin");
-    let asking = search_body().replace(
-        r#""page_size":2"#,
-        r#""page_size":2,"want_count":true,"facets":["content_type"]"#,
-    );
-    let (status, _, body) = ask(&h, &search_request(Some(&token), &asking));
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        body,
-        r#"{"hits":[],"next_cursor":null,"count":{"value":3,"exact":true},"facets":[{"field":"content_type","values":[{"value":"image/jpeg","count":3}],"exact":true}]}"#
-    );
-    {
-        let seen = seen.lock().unwrap();
-        let BrokerOp::Search(s) = &seen[0].op else {
-            panic!("not a search")
-        };
-        assert!(s.want_count);
-        assert_eq!(s.facets, ["content_type"]);
-    }
-    // DENY: the same answer to a request that asked for neither is a broker fault (503), never forwarded
-    let (status, _, body) = ask(&h, &search_request(Some(&token), &search_body()));
-    assert_eq!(status, 503, "{body}");
-    // DENY: five facets, a facet named twice: 400 before the broker
-    for bad in [
-        r#""facets":["a","b","c","d","e"]"#,
-        r#""facets":["content_type","content_type"]"#,
-    ] {
-        let b = search_body().replace(r#""page_size":2"#, &format!(r#""page_size":2,{bad}"#));
-        let (status, _, body) = ask(&h, &search_request(Some(&token), &b));
-        assert_eq!(status, 400, "{bad}: {body}");
-    }
-    assert_eq!(seen.lock().unwrap().len(), 2);
-}
-
-#[test]
-fn search_refuses_before_the_broker_and_passes_its_concealed_404_through() {
-    use nv_stx_metadata::broker::BrokerAnswer;
-    let d = tmp("search-deny");
-    let (h, seen) = search_host(
-        &d.0,
-        BrokerAnswer::Refused(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND),
-    );
-    let restricted = claim(&h, "admin");
-    let token = login(&h, "admin");
-    // DENY: no session 401; the restricted claim session 403; a malformed body 400; none reaches the broker
-    let (status, _, _) = ask(&h, &search_request(None, &search_body()));
-    assert_eq!(status, 401);
-    let (status, _, body) = ask(&h, &search_request(Some(&restricted), &search_body()));
-    assert_eq!(
-        (status, detail(&body)),
-        (403, "AUZ_DENIED".to_owned()),
-        "{body}"
-    );
-    for bad in [
-        search_body().replace(r#""page_size":2"#, r#""page_size":0"#),
-        search_body().replace(r#""page_size":2"#, r#""page_size":1001"#),
-        search_body().replace(r#""page_size":2"#, r#""cursor":"ABC""#),
-        search_body().replace(r#""bucket":"photos""#, r#""bucket":"Not_A_Bucket""#),
-        search_body().replace('{', r#"{"principal":"x","#),
-        r#"{"bucket":"photos"}"#.to_owned(),
-    ] {
-        let (status, _, body) = ask(&h, &search_request(Some(&token), &bad));
-        assert_eq!(status, 400, "{bad}: {body}");
-    }
-    assert!(
-        seen.lock().unwrap().is_empty(),
-        "no broker call before the checks"
-    );
-    // the broker's concealed refusal is the same 404 an unknown route gets
-    let (status, _, body) = ask(&h, &search_request(Some(&token), &search_body()));
-    let (unknown, _, unknown_body) = ask(
-        &h,
-        &with_auth("GET", "/v1/no-such-route", Some(&format!("Bearer {token}"))),
-    );
-    assert_eq!((status, unknown), (404, 404), "{body}");
-    let strip = |b: &str| {
-        let mut v = json(b);
-        v.as_object_mut().unwrap().remove("request_id");
-        v.as_object_mut().unwrap().remove("instance");
-        v
-    };
-    assert_eq!(strip(&body), strip(&unknown_body));
-    assert_eq!(seen.lock().unwrap().len(), 1);
-}
-
-#[test]
-fn search_without_a_reachable_broker_is_503() {
-    let d = tmp("search-none");
-    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
-        Store::open_settled(&d.0, *node(62).as_bytes()).unwrap(),
-    ));
-    let bare = ClaimHost::open(j, node(62), 1_762_400_000_000).unwrap().0;
-    // no broker attached
-    let h = Arc::new(bare);
-    claim(&h, "admin");
-    let token = login(&h, "admin");
-    let (status, _, body) = ask(&h, &search_request(Some(&token), &search_body()));
-    assert_eq!(status, 503, "{body}");
-    // a broker socket nobody serves
-    let d2 = tmp("search-gone");
-    let (h2, _) = search_host(
-        &d2.0,
-        nv_stx_metadata::broker::BrokerAnswer::Refused(nv_stx_errors::err::ERR_INTERNAL),
-    );
-    let h2 = Arc::new(Arc::try_unwrap(h2).ok().unwrap().with_broker(Some(Arc::new(
-        crate::mgmt::search::UnixBrokerClient::under(&d2.0),
-    ))));
-    claim(&h2, "admin");
-    let token = login(&h2, "admin");
-    let (status, _, body) = ask(&h2, &search_request(Some(&token), &search_body()));
-    assert_eq!(status, 503, "{body}");
-}
-
-/// The bucket ID text the index-list tests name.
-fn bucket_text() -> String {
-    nv_stx_types::id::BucketId::from_bytes([0x42; 16])
-        .unwrap()
-        .to_text()
-}
-
-/// `GET /v1/namespaces/{ns}/buckets/{bk}/metadata-indexes?tenant_id=…` for the tenant and namespace of
-/// [`search_body`] and [`bucket_text`].
-fn indexes_target() -> String {
-    let t = nv_stx_types::id::TenantId::from_bytes([0x11; 16])
-        .unwrap()
-        .to_text();
-    let n = nv_stx_types::id::NamespaceId::from_bytes([0x22; 16])
-        .unwrap()
-        .to_text();
-    nv_stx_mgmt_api::indexes::indexes_target(&n, &bucket_text(), &t)
-}
-
-fn ready_list() -> nv_stx_metadata::broker::BrokerAnswer {
-    use nv_stx_metadata::broker::{BrokerAnswer, IndexList, IndexStatus, Watermark};
-    BrokerAnswer::Indexes(IndexList {
-        indexes: vec![IndexStatus {
-            field: "content_type".to_owned(),
-            state: nv_stx_metadata::records::index::IndexState::Ready,
-            definition_generation: core::num::NonZeroU64::new(2).unwrap(),
-            required: false,
-            watermark: Some(Watermark {
-                snapshot_ts: 77,
-                frontier: vec![5, 0],
-            }),
-        }],
-    })
-}
-
-#[test]
-fn index_list_forwards_the_session_principal_and_renders_the_list() {
-    use nv_stx_metadata::broker::BrokerOp;
-    let d = tmp("indexes-allow");
-    let (h, seen) = search_host(&d.0, ready_list());
-    claim(&h, "admin");
-    let token = login(&h, "admin");
-    let bearer = format!("Bearer {token}");
-    let (_, _, me) = ask(&h, &with_auth("GET", ME_PATH, Some(&bearer)));
-    // ALLOW: an unrestricted session; its principal, never a path or query word, goes to the broker
-    let (status, _, body) = ask(&h, &with_auth("GET", &indexes_target(), Some(&bearer)));
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        body,
-        r#"{"indexes":[{"field":"content_type","state":"ready","definition_generation":"2","required":false,"watermark":{"snapshot_ts":"77","frontier":["5","0"]}}]}"#
-    );
-    let seen = seen.lock().unwrap();
-    let [r] = seen.as_slice() else {
-        panic!("one broker call: {seen:?}")
-    };
-    assert_eq!(
-        r.principal.to_text(),
-        json(&me)["principal_id"].as_str().unwrap()
-    );
-    assert_eq!(
-        (r.scope.tenant.as_bytes(), r.scope.namespace.as_bytes()),
-        (&[0x11; 16], &[0x22; 16])
-    );
-    let BrokerOp::ListIndexes(l) = &r.op else {
-        panic!("not a list of indexes: {r:?}")
-    };
-    assert_eq!(l.bucket.as_bytes(), &[0x42; 16]);
-}
-
-#[test]
-fn index_list_refuses_before_the_broker_and_passes_its_concealed_404_through() {
-    use nv_stx_metadata::broker::BrokerAnswer;
-    let d = tmp("indexes-deny");
-    let (h, seen) = search_host(
-        &d.0,
-        BrokerAnswer::Refused(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND),
-    );
-    let restricted = claim(&h, "admin");
-    let token = login(&h, "admin");
-    let bearer = format!("Bearer {token}");
-    let target = indexes_target();
-    // DENY: no session 401; the restricted claim session 403; a malformed ID or query 400; none reaches the broker
-    let (status, _, _) = ask(&h, &with_auth("GET", &target, None));
-    assert_eq!(status, 401);
-    let (status, _, body) = ask(
-        &h,
-        &with_auth("GET", &target, Some(&format!("Bearer {restricted}"))),
-    );
-    assert_eq!(
-        (status, detail(&body)),
-        (403, "AUZ_DENIED".to_owned()),
-        "{body}"
-    );
-    let (path, query) = target.split_once('?').unwrap();
-    let bk = bucket_text();
-    let ns = path.split('/').nth(3).unwrap().to_owned();
-    for bad in [
-        path.to_owned(),
-        format!("{path}?{query}&{query}"),
-        format!("{path}?{query}&namespace_id={ns}"),
-        format!("{path}?tenant_id=tn_nope"),
-        format!("{path}?{query}&"),
-        format!(
-            "{path}?TENANT_ID={}",
-            query.trim_start_matches("tenant_id=")
-        ),
-        target.replace(&bk, "photos"),
-        target.replace(&bk, &ns),
-        target.replace(&ns, &bk),
-    ] {
-        let (status, _, body) = ask(&h, &with_auth("GET", &bad, Some(&bearer)));
-        assert_eq!(status, 400, "{bad}: {body}");
-    }
-    assert!(
-        seen.lock().unwrap().is_empty(),
-        "no broker call before the checks"
-    );
-    let (status, _, body) = ask(&h, &with_auth("GET", &target, Some(&bearer)));
-    // the broker's concealed refusal is the same 404 an unknown route gets
-    let (unknown, _, unknown_body) = ask(&h, &with_auth("GET", "/v1/no-such-route", Some(&bearer)));
-    assert_eq!((status, unknown), (404, 404), "{body}");
-    let strip = |b: &str| {
-        let mut v = json(b);
-        v.as_object_mut().unwrap().remove("request_id");
-        v.as_object_mut().unwrap().remove("instance");
-        v
-    };
-    assert_eq!(strip(&body), strip(&unknown_body));
-    assert_eq!(seen.lock().unwrap().len(), 1);
-}
-
-#[test]
-fn index_list_answers_503_without_a_broker_or_for_an_answer_of_the_wrong_kind() {
-    use nv_stx_metadata::broker::{BrokerAnswer, SearchPage};
-    // a broker that answers a search page to a list of indexes: never shown, never an empty list
-    let d = tmp("indexes-kind");
-    let (h, seen) = search_host(&d.0, BrokerAnswer::Page(SearchPage::default()));
-    claim(&h, "admin");
-    let token = login(&h, "admin");
-    let (status, _, body) = ask(
-        &h,
-        &with_auth("GET", &indexes_target(), Some(&format!("Bearer {token}"))),
-    );
-    assert_eq!(status, 503, "{body}");
-    assert_eq!(seen.lock().unwrap().len(), 1);
-    // no broker attached
-    let d2 = tmp("indexes-none");
-    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
-        Store::open_settled(&d2.0, *node(63).as_bytes()).unwrap(),
-    ));
-    let h2 = Arc::new(ClaimHost::open(j, node(63), 1_762_400_000_000).unwrap().0);
-    claim(&h2, "admin");
-    let token = login(&h2, "admin");
-    let (status, _, body) = ask(
-        &h2,
-        &with_auth("GET", &indexes_target(), Some(&format!("Bearer {token}"))),
-    );
-    assert_eq!(status, 503, "{body}");
-}
-
-/// S4.2 C2: `GET /v1/namespaces/{ns}/buckets/{bk}/version-counts?tenant_id=…` for the index-list tests' IDs.
-fn counts_target() -> String {
-    indexes_target().replace("/metadata-indexes?", "/version-counts?")
-}
-
-fn counts_of(bucket: u8) -> nv_stx_metadata::broker::BrokerAnswer {
-    nv_stx_metadata::broker::BrokerAnswer::Counts(nv_stx_metadata::broker::VersionCounts {
-        bucket: nv_stx_types::id::BucketId::from_bytes([bucket; 16]).unwrap(),
-        snapshot_ts: 77,
-        versions: 12,
-        delete_markers: 3,
-    })
-}
-
-#[test]
-fn version_counts_forward_the_session_principal_and_render_the_counts() {
-    use nv_stx_metadata::broker::BrokerOp;
-    let d = tmp("counts-allow");
-    let (h, seen) = search_host(&d.0, counts_of(0x42));
-    claim(&h, "admin");
-    let token = login(&h, "admin");
-    let bearer = format!("Bearer {token}");
-    let (_, _, me) = ask(&h, &with_auth("GET", ME_PATH, Some(&bearer)));
-    assert_eq!(
-        counts_target(),
-        nv_stx_mgmt_api::version_counts::version_counts_target(
-            indexes_target().split('/').nth(3).unwrap(),
-            &bucket_text(),
-            indexes_target().rsplit_once("tenant_id=").unwrap().1,
-        )
-    );
-    // ALLOW: an unrestricted session; its principal, never a path or query word, goes to the broker
-    let (status, _, body) = ask(&h, &with_auth("GET", &counts_target(), Some(&bearer)));
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        body,
-        format!(
-            r#"{{"bucket_id":"{}","snapshot_ts":"77","versions":"12","delete_markers":"3"}}"#,
-            bucket_text()
-        )
-    );
-    let seen = seen.lock().unwrap();
-    let [r] = seen.as_slice() else {
-        panic!("one broker call: {seen:?}")
-    };
-    assert_eq!(
-        r.principal.to_text(),
-        json(&me)["principal_id"].as_str().unwrap()
-    );
-    assert_eq!(
-        (r.scope.tenant.as_bytes(), r.scope.namespace.as_bytes()),
-        (&[0x11; 16], &[0x22; 16])
-    );
-    let BrokerOp::CountVersions(c) = &r.op else {
-        panic!("not a version count: {r:?}")
-    };
-    assert_eq!(c.bucket.as_bytes(), &[0x42; 16]);
-}
-
-#[test]
-fn version_counts_refuse_before_the_broker_and_pass_its_concealed_404_through() {
-    use nv_stx_metadata::broker::BrokerAnswer;
-    let d = tmp("counts-deny");
-    let (h, seen) = search_host(
-        &d.0,
-        BrokerAnswer::Refused(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND),
-    );
-    let restricted = claim(&h, "admin");
-    let token = login(&h, "admin");
-    let bearer = format!("Bearer {token}");
-    let target = counts_target();
-    // DENY: no session 401; the restricted claim session 403; a malformed ID or query 400; none reaches the broker
-    let (status, _, _) = ask(&h, &with_auth("GET", &target, None));
-    assert_eq!(status, 401);
-    let (status, _, body) = ask(
-        &h,
-        &with_auth("GET", &target, Some(&format!("Bearer {restricted}"))),
-    );
-    assert_eq!(
-        (status, detail(&body)),
-        (403, "AUZ_DENIED".to_owned()),
-        "{body}"
-    );
-    let (path, query) = target.split_once('?').unwrap();
-    let bk = bucket_text();
-    for bad in [
-        path.to_owned(),
-        format!("{path}?{query}&{query}"),
-        format!("{path}?tenant_id=tn_nope"),
-        target.replace(&bk, "photos"),
-    ] {
-        let (status, _, body) = ask(&h, &with_auth("GET", &bad, Some(&bearer)));
-        assert_eq!(status, 400, "{bad}: {body}");
-    }
-    assert!(
-        seen.lock().unwrap().is_empty(),
-        "no broker call before the checks"
-    );
-    // the broker's concealed refusal is the same 404 an unknown route gets
-    let (status, _, body) = ask(&h, &with_auth("GET", &target, Some(&bearer)));
-    let (unknown, _, unknown_body) = ask(&h, &with_auth("GET", "/v1/no-such-route", Some(&bearer)));
-    assert_eq!((status, unknown), (404, 404), "{body}");
-    let strip = |b: &str| {
-        let mut v = json(b);
-        v.as_object_mut().unwrap().remove("request_id");
-        v.as_object_mut().unwrap().remove("instance");
-        v
-    };
-    assert_eq!(strip(&body), strip(&unknown_body));
-    assert_eq!(seen.lock().unwrap().len(), 1);
-}
-
-#[test]
-fn version_counts_answer_503_without_a_broker_or_for_an_answer_of_the_wrong_kind() {
-    use nv_stx_metadata::broker::{BrokerAnswer, SearchPage};
-    let ask_counts = |h: &Arc<ClaimHost>| {
-        claim(h, "admin");
-        let token = login(h, "admin");
-        ask(
-            h,
-            &with_auth("GET", &counts_target(), Some(&format!("Bearer {token}"))),
-        )
-    };
-    // a search page, an index list, or counts of another bucket: never shown, never a zero count
-    for (name, wrong) in [
-        ("counts-page", BrokerAnswer::Page(SearchPage::default())),
-        ("counts-list", ready_list()),
-        ("counts-other", counts_of(0x43)),
-    ] {
-        let d = tmp(name);
-        let (h, seen) = search_host(&d.0, wrong);
-        let (status, _, body) = ask_counts(&h);
-        assert_eq!(status, 503, "{name}: {body}");
-        assert_eq!(seen.lock().unwrap().len(), 1);
-    }
-    // a store that cannot protect the read: the broker's own 503 passes through
-    let d = tmp("counts-nogc");
-    let (h, _) = search_host(
-        &d.0,
-        BrokerAnswer::Refused(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE),
-    );
-    let (status, _, body) = ask_counts(&h);
-    assert_eq!(status, 503, "{body}");
-    // no broker attached
-    let d2 = tmp("counts-none");
-    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
-        Store::open_settled(&d2.0, *node(63).as_bytes()).unwrap(),
-    ));
-    let h2 = Arc::new(ClaimHost::open(j, node(63), 1_762_400_000_000).unwrap().0);
-    let (status, _, body) = ask_counts(&h2);
-    assert_eq!(status, 503, "{body}");
-}
-
-/// S4.2 (XO MAJOR, 17 November 2026): storage down. The agent's real broker client, attached as the product start
-/// attaches it (`UnixBrokerClient::under(runtime_dir)`), finds no `mdbroker/broker.sock` under the runtime directory:
-/// the version count is 503 `ERR_DEPENDENCY_UNAVAILABLE`, never a zero count (fail closed). Storage's side of the
-/// socket, served by the product META host, is `storage`'s `the_product_meta_host_serves_a_version_count_over_the_broker_socket`.
-#[test]
-fn version_counts_answer_503_when_storage_is_down() {
-    let d = tmp("counts-storage-down");
-    let run = tmp("counts-storage-down-run");
-    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
-        Store::open_settled(&d.0, *node(64).as_bytes()).unwrap(),
-    ));
-    let h = Arc::new(
-        ClaimHost::open(j, node(64), 1_762_400_000_000)
-            .unwrap()
-            .0
-            .with_broker(Some(Arc::new(
-                crate::mgmt::search::UnixBrokerClient::under(&run.0),
-            ))),
-    );
-    assert!(!run.0.join("mdbroker/broker.sock").exists());
-    claim(&h, "admin");
-    let token = login(&h, "admin");
-    let (status, _, body) = ask(
-        &h,
-        &with_auth("GET", &counts_target(), Some(&format!("Bearer {token}"))),
-    );
-    assert_eq!(status, 503, "{body}");
-    assert!(body.contains("ERR_DEPENDENCY_UNAVAILABLE"), "{body}");
 }
 
 /// S4.22 step 2: an `smaps_rollup` with both readings.

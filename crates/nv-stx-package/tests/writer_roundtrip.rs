@@ -10,9 +10,10 @@ use nv_stx_package::dsse::{
 use nv_stx_package::manifest::FileMode;
 use nv_stx_package::trust::{SigAlg, TrustKeyRef};
 use nv_stx_package::{
-    AdmissionMode, ArtifactDigest, ArtifactManifest, ArtifactWriter, DepCode, DiscardSink,
-    InstallAuthority, PlatformFacts, ProvenanceStatus, SignatureStatus, TrustPolicy,
-    VerificationPolicy, WriterFile, sha256, verify_slice, verify_stream,
+    AdmissionMode, ArtifactDigest, ArtifactManifest, ArtifactWriter, BUILD_TYPE_NATIVE_CMAKE,
+    BUILD_TYPE_XTASK_DIST, DepCode, DiscardSink, InstallAuthority, PlatformFacts, ProvenanceStatus,
+    SignatureStatus, TrustPolicy, VerificationPolicy, WriterFile, sha256, verify_slice,
+    verify_stream,
 };
 use serde_json::{Value, json};
 use std::io::Read;
@@ -117,6 +118,15 @@ fn build(
     dev_only: bool,
     envelopes: impl FnOnce(&ArtifactWriter<'_>) -> Vec<Vec<u8>>,
 ) -> Built {
+    build_from(template(dev_only), bin, rec, envelopes)
+}
+
+fn build_from(
+    template: ArtifactManifest,
+    bin: &[u8],
+    rec: &[u8],
+    envelopes: impl FnOnce(&ArtifactWriter<'_>) -> Vec<Vec<u8>>,
+) -> Built {
     let (bin, rec, sbom, cfg) = (
         bin.to_vec(),
         rec.to_vec(),
@@ -145,7 +155,7 @@ fn build(
             source: &cfg,
         },
     ];
-    let w = ArtifactWriter::new(template(dev_only), files).unwrap();
+    let w = ArtifactWriter::new(template, files).unwrap();
     let envs = envelopes(&w);
     let mut out = Vec::new();
     w.write_to(&mut out, &envs).unwrap();
@@ -203,10 +213,14 @@ fn key_json(id: &str, pk: &[u8], alg: &str) -> Value {
 }
 
 fn policy(k: &Keys, class: &str) -> TrustPolicy {
+    policy_for(k, class, &["core"], &["core"])
+}
+
+fn policy_for(k: &Keys, class: &str, kinds: &[&str], classes: &[&str]) -> TrustPolicy {
     let p = json!({
         "schema": "nv-stx.trust-policy.v1", "policy_class": class, "generation": 7, "roots": [],
         "publishers": [{"publisher_id": "test-publisher", "keys": [key_json("fixture-test-publisher", k.publisher.public_key().as_ref(), "ed25519")],
-                        "allowed_kinds": ["core"], "allowed_classes": ["core"]}],
+                        "allowed_kinds": kinds, "allowed_classes": classes}],
         "builders": [{"builder_id": "test-builder", "keys": [key_json("fixture-test-builder", k.builder.public_key().as_ref(), "ed25519")],
                       "allowed_source_repos": [REPO]}],
         "freshness": {"sequence": 4, "issued_at_s": NOW - 60, "expires_at_s": NOW + 86_400, "revoked_digests": [], "revoked_keys": [],
@@ -223,13 +237,21 @@ fn envelope(t: &str, body: &[u8], id: &str, kp: &Ed25519KeyPair) -> Vec<u8> {
 }
 
 fn signed(k: &Keys) -> impl FnOnce(&ArtifactWriter<'_>) -> Vec<Vec<u8>> + '_ {
+    signed_as(k, BUILD_TYPE_XTASK_DIST)
+}
+
+/// [`signed`] with the provenance statement's `buildType` set to `build_type`.
+fn signed_as<'k>(
+    k: &'k Keys,
+    build_type: &'static str,
+) -> impl FnOnce(&ArtifactWriter<'_>) -> Vec<Vec<u8>> + 'k {
     move |w| {
         let rel = w.release_statement_payload().unwrap();
         let prov = serde_json::to_vec(&json!({
             "_type": "https://in-toto.io/Statement/v1",
             "subject": [{"name": "writer-test", "digest": {"sha256": nv_stx_package::digest::hex(w.artifact_digest().as_bytes())}}],
             "predicateType": "https://slsa.dev/provenance/v1",
-            "predicate": {"buildDefinition": {"buildType": "https://nv-stx.invalid/build/xtask-dist/v1",
+            "predicate": {"buildDefinition": {"buildType": build_type,
                                               "externalParameters": {"source_repository": REPO, "source_revision": REV}},
                           "runDetails": {"builder": {"id": "test-builder"}}}
         }))
@@ -662,4 +684,57 @@ fn hostile_bytes_never_panic() {
         }
     }
     assert_eq!(tried, 2000);
+}
+
+/// SEAM-19 owner ruling R37 (nv-stx3 with nv-stx, 16 November 2026), step 11: the native CMake build type is admitted
+/// only for a `native-dependency`. ALLOW: a signed native-dependency (class data-service) whose provenance names it is
+/// admitted in production; PRESERVE: the same artifact with the xtask-dist type. DENY: a core and a data-service
+/// artifact carrying the native type, and a native-dependency carrying an unknown build type, are refused
+/// `DEP_PROVENANCE_INVALID` (an extension artifact carrying it: xtask's `package-native-dep` tests, on a real
+/// provider release).
+#[test]
+fn native_cmake_build_type_is_admitted_only_for_a_native_dependency() {
+    let k = keys();
+    let bin = elf(183);
+    let rec = record(&bin, false);
+    let pf = platform();
+    let kinds = ["core", "data-service", "native-dependency"];
+    let t = policy_for(&k, "fixture", &kinds, &["core", "data-service"]);
+    let as_kind = |kind: &str, class: &str| {
+        let mut v = serde_json::to_value(template(false)).unwrap();
+        v["artifact_kind"] = json!(kind);
+        v["execution_class"] = json!(class);
+        serde_json::from_value::<ArtifactManifest>(v).unwrap()
+    };
+    let run = |kind: &str, class: &str, bt: &'static str| {
+        let a = build_from(as_kind(kind, class), &bin, &rec, signed_as(&k, bt));
+        verify_slice(&a.bytes, &prod(&pf, &t, a.digest))
+    };
+    for bt in [BUILD_TYPE_NATIVE_CMAKE, BUILD_TYPE_XTASK_DIST] {
+        let v = run("native-dependency", "data-service", bt)
+            .unwrap_or_else(|e| panic!("ALLOW {bt}: {e:?}"));
+        assert_eq!(v.provenance_status, ProvenanceStatus::Verified, "{bt}");
+        assert_eq!(v.builder.as_deref(), Some("test-builder"));
+    }
+    for (kind, class) in [("core", "core"), ("data-service", "data-service")] {
+        let r = run(kind, class, BUILD_TYPE_NATIVE_CMAKE);
+        let e = r.expect_err("DENY: the native type on another kind");
+        let j = e.rejection().unwrap();
+        assert_eq!(j.code, DepCode::ProvenanceInvalid, "{kind}");
+        assert!(
+            j.detail.contains("admitted only for a native-dependency"),
+            "{kind}: {}",
+            j.detail
+        );
+        // PRESERVE: the same kind with the xtask-dist type
+        assert!(run(kind, class, BUILD_TYPE_XTASK_DIST).is_ok(), "{kind}");
+    }
+    assert_eq!(
+        code(run(
+            "native-dependency",
+            "data-service",
+            "https://nv-stx.invalid/build/other/v1"
+        )),
+        DepCode::ProvenanceInvalid
+    );
 }

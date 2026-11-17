@@ -1064,3 +1064,81 @@ mod bench {
         assert_eq!(h.serve_broker(ServiceRole::Agent, &body), served);
     }
 }
+
+/// S6.23 M5a, nv-stx's SEAM-08 conditions on C2 method 14 (`ReadClusterMembership`, bed only).
+mod cluster_membership {
+    use super::*;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use zeroize::Zeroizing;
+
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::ServeMetaError;
+    use nv_stx_metadata::records::cluster_membership::cluster_membership_key;
+
+    use crate::acceptor::MetaFailure;
+    use crate::meta_serve::read_membership_keyed;
+
+    /// The code of a refused read (`None`: it answered).
+    fn refused(r: Result<Zeroizing<Vec<u8>>, ServeMetaError>) -> Option<nv_stx_errors::ErrorCode> {
+        match r {
+            Ok(_) => None,
+            Err(ServeMetaError::Failed(e)) => Some(e.code()),
+            Err(ServeMetaError::MethodUnsupported) => panic!("not a key refusal"),
+        }
+    }
+
+    /// DENY: a body other than the ClusterMembership key (one byte changed, a byte more, empty) is `MD_KEY_MALFORMED`
+    /// and the record is never read. ALLOW: the exact key reads it once and answers what the read gave.
+    #[test]
+    fn s623_m5a_a_body_other_than_the_membership_key_is_malformed_and_reads_nothing() {
+        let rt = runtime();
+        let key = cluster_membership_key().unwrap();
+        let reads = AtomicUsize::new(0);
+        let read = async |k: Vec<u8>| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(k, cluster_membership_key().unwrap());
+            Ok(Zeroizing::new(b"members".to_vec()))
+        };
+        let mut changed = key.clone();
+        *changed.last_mut().unwrap() ^= 0x01;
+        let mut longer = key.clone();
+        longer.push(0);
+        for body in [changed, longer, Vec::new()] {
+            assert_eq!(
+                refused(rt.block_on(read_membership_keyed(&body, &read))),
+                Some(md::MD_KEY_MALFORMED)
+            );
+        }
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "no read for a malformed key"
+        );
+        let got = rt
+            .block_on(read_membership_keyed(&key, &read))
+            .ok()
+            .unwrap();
+        assert_eq!(got.as_slice(), b"members");
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    /// PRESERVE: a META host the bed did not give the membership authority (`set_membership` never called, as every
+    /// product start) answers method 14 `METHOD_UNSUPPORTED`, even for the exact key.
+    #[test]
+    fn s623_m5a_a_host_without_the_membership_authority_answers_method_unsupported() {
+        let rt = runtime();
+        let fx = fixture(ASSIGNED);
+        let h = host(fx, store(fx), &rt);
+        let lb = ServiceInstanceRef {
+            node: NodeId::from_bytes(ASSIGNED).unwrap(),
+            role: ServiceRole::Lb,
+        };
+        let method = u16::try_from(meta::method::READ_CLUSTER_MEMBERSHIP).unwrap();
+        let key = cluster_membership_key().unwrap();
+        assert!(matches!(
+            h.serve_meta(&lb, method, &key, Duration::from_secs(5)),
+            Err(MetaFailure::MethodUnsupported)
+        ));
+    }
+}
