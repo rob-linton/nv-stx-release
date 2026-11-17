@@ -238,6 +238,14 @@ fn store_scope(ops: StoreOps) -> StoreScope {
     }
 }
 
+/// [`store_scope`] on allocation `[a; 16]`: another pool's allocation of the same namespace.
+fn store_scope_on(ops: StoreOps, a: u8) -> StoreScope {
+    StoreScope {
+        allocation: AllocationId::from_bytes([a; 16]).unwrap(),
+        ..store_scope(ops)
+    }
+}
+
 /// Three versions of one key; the first two are overwritten and retired at [`RETIRED_AT`], the third is current.
 fn three_versions(md: &Mem, ctx: &RequestContext) {
     seed_bucket(md, ctx, Versioning::Unversioned);
@@ -855,6 +863,102 @@ fn an_orphan_on_no_live_lease_is_reclaimed_after_its_grace() {
         .unwrap()
     );
     assert_eq!(store.reclaimed.lock().unwrap().len(), 1);
+}
+
+/// One namespace's clock serves every pool's sweep (storage's reclaimer passes each pool's plan the namespace's clock).
+/// A crashed PUT's row-less record on pool B (segment 5) and another on pool A (segment 6) are each sighted by their own
+/// pool's pass, and the other pool's pass in between keeps that sighting, so both are reclaimed one grace after it. Once
+/// both segments are unlinked, each pool's next pass prunes its own sightings: the clock is empty (bounded).
+/// Falsifier: pruning the clock to each pass's own absent records restarts the other pool's grace on every pass, and
+/// neither orphan is ever proposed.
+#[test]
+fn a_crashed_puts_orphan_on_a_second_pool_is_reclaimed_after_its_grace() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let pool_b = FakeStore {
+        segments: vec![with_leases(5, &[(orphan(0x07), lease(0x51))])],
+        ..FakeStore::default()
+    };
+    let pool_a = FakeStore {
+        segments: vec![with_leases(6, &[(orphan(0x08), lease(0x52))])],
+        ..FakeStore::default()
+    };
+    let (live, clock) = (LiveLeases::default(), OrphanClock::default());
+    let o = Orphans {
+        live: &live,
+        clock: &clock,
+        grace_ms: GRACE,
+    };
+    let scope = maintenance(&ctx);
+    let (read_a, rc_a) = (
+        store_scope_on(StoreOps::READ, 0xA1),
+        store_scope_on(StoreOps::RECLAIM, 0xA1),
+    );
+    let (read_b, rc_b) = (
+        store_scope_on(StoreOps::READ, 0xB1),
+        store_scope_on(StoreOps::RECLAIM, 0xB1),
+    );
+    let plan = |store: &FakeStore, read: &StoreScope, t| {
+        block_on(plan_sweep(&md, store, &scope, read, t, DELAY, Some(o))).unwrap()
+    };
+    let first = 50_000;
+    // one reclaimer pass after another, each visiting both pools
+    for t in [first, first + GRACE / 2, first + GRACE - 1] {
+        assert!(
+            plan(&pool_a, &read_a, t).is_empty(),
+            "pool A at {t}: inside the grace"
+        );
+        assert!(
+            plan(&pool_b, &read_b, t).is_empty(),
+            "pool B at {t}: inside the grace"
+        );
+    }
+    for (store, read, rc, n, r, l) in [
+        (&pool_a, &read_a, &rc_a, 6, orphan(0x08), lease(0x52)),
+        (&pool_b, &read_b, &rc_b, 5, orphan(0x07), lease(0x51)),
+    ] {
+        let p = plan(store, read, first + GRACE);
+        assert_eq!(
+            p,
+            vec![DeadSegment {
+                segment: SegmentRef {
+                    segment_id: [n; 16],
+                    segment_generation: 1
+                },
+                records: vec![r],
+                leases: vec![l],
+            }],
+            "one grace after its first sighting, segment {n}'s orphan is proposed"
+        );
+        assert!(
+            block_on(apply_sweep(
+                &md,
+                store,
+                &scope,
+                rc,
+                &p[0],
+                first + GRACE,
+                DELAY,
+                Some(o)
+            ))
+            .unwrap(),
+            "segment {n} is unlinked"
+        );
+    }
+    // both segments gone: each pool's next pass prunes its own sightings
+    let gone = FakeStore::default();
+    assert!(plan(&gone, &read_a, first + GRACE + 1).is_empty());
+    assert_eq!(
+        clock.first_absent.lock().unwrap().len(),
+        1,
+        "pool B's sighting waits for pool B's pass"
+    );
+    assert!(plan(&gone, &read_b, first + GRACE + 1).is_empty());
+    assert!(
+        clock.first_absent.lock().unwrap().is_empty(),
+        "the clock holds nothing reclaimed"
+    );
 }
 
 /// DENY (the XO's safety condition 1): a row-less record on a live upload's lease, far older than the grace, is never
@@ -3319,13 +3423,12 @@ fn s43_a_compacted_source_with_three_moved_copies_frees_after_one_grace() {
     }
 }
 
-/// S4.4 task 5b (review HIGH): one namespace's clock serves every pool's sweep. A copy moved to another pool (segment 9
-/// here, every row naming its copy in [`ROW_SEGMENT`]) is sighted by its own allocation's pass, and another allocation's
-/// pass in between (which scans none of its segments) keeps that sighting, so the source frees one grace after it.
-/// Falsifier: pruning the moved sightings to each pass's own restarts the grace on every pass of the other pool, and the
-/// source is never proposed.
+/// One namespace's clock serves every pool's sweep. A copy moved to another pool (segment 9 here, every row naming its
+/// copy in [`ROW_SEGMENT`]) is sighted by its own allocation's pass, and another allocation's pass in between keeps that
+/// sighting, so the source frees one grace after it. Falsifier: pruning the moved sightings to each pass's own restarts
+/// the grace on every pass of the other pool, and the source is never proposed.
 #[test]
-fn s44_5b_another_pools_pass_keeps_a_moved_copys_sighting() {
+fn another_pools_pass_keeps_a_moved_copys_sighting() {
     let ctx = context();
     let md = Mem::default();
     seed_bucket(&md, &ctx, Versioning::Unversioned);
@@ -3340,25 +3443,38 @@ fn s44_5b_another_pools_pass_keeps_a_moved_copys_sighting() {
         segments: vec![segment(9, &copies, true)],
         ..FakeStore::default()
     };
-    let other = FakeStore::default();
+    let other = FakeStore {
+        segments: vec![with_leases(6, &[(orphan(0x09), lease(0x53))])],
+        ..FakeStore::default()
+    };
     let (live, clock) = (LiveLeases::default(), OrphanClock::default());
     let o = Orphans {
         live: &live,
         clock: &clock,
         grace_ms: GRACE,
     };
-    let (scope, read) = (maintenance(&ctx), store_scope(StoreOps::READ));
+    let scope = maintenance(&ctx);
+    let (read, read_other) = (
+        store_scope(StoreOps::READ),
+        store_scope_on(StoreOps::READ, 0xB1),
+    );
     let first = 20_000;
-    let plan = |store: &FakeStore, t| {
-        block_on(plan_sweep(&md, store, &scope, &read, t, DELAY, Some(o))).unwrap()
+    let plan = |store: &FakeStore, read: &StoreScope, t| {
+        block_on(plan_sweep(&md, store, &scope, read, t, DELAY, Some(o))).unwrap()
     };
-    assert!(plan(&source, first).is_empty(), "first sighting: kept");
-    assert!(plan(&other, first + 1).is_empty(), "the other pool's pass");
     assert!(
-        plan(&other, first + GRACE - 1).is_empty(),
+        plan(&source, &read, first).is_empty(),
+        "first sighting: kept"
+    );
+    assert!(
+        plan(&other, &read_other, first + 1).is_empty(),
         "the other pool's pass"
     );
-    let due = plan(&source, first + GRACE);
+    assert!(
+        plan(&other, &read_other, first + GRACE - 1).is_empty(),
+        "the other pool's pass"
+    );
+    let due = plan(&source, &read, first + GRACE);
     assert_eq!(
         due.len(),
         1,
