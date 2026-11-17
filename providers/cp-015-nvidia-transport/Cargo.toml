@@ -8,6 +8,17 @@ publish.workspace = true
 
 [dependencies]
 nv-stx-nvidia = { workspace = true }
+# S4.13 slice 1 (WP-D3-13 T1): the capability report's NodeId (SEAM-02, L0), its compact JSON held for the SCC answer,
+# and the one WARN when activation discovery fails (SEAM-18 owns the fields); all [library], already linked into
+# nv-stx-storage
+nv-stx-types  = { workspace = true }
+serde_json    = { workspace = true }
+tracing       = { workspace = true }
+
+# S4.13 slice 1: the held report is checked against the agent's own strict report-JSON check (test only; a
+# dev-dependency never enters a release graph)
+[dev-dependencies]
+nv-stx-mgmt-api = { workspace = true }
 
 [lints]
 workspace = true
