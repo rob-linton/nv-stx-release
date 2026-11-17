@@ -316,6 +316,8 @@ fn proposal(invoker: Option<[u8; 16]>) -> DerivedOutputProposal {
     DerivedOutputProposal {
         bucket: tid(BUCKET),
         source_key: b"photos/a.jpg".to_vec(),
+        // (S3.5 slice 3b-ii, merged) the source version's generation; these sinks write no lineage, so it is not read
+        source_generation: [0x5A; 16],
         output: DerivedOutput {
             key: OUT.to_vec(),
             content_type: b"text/plain".to_vec(),
