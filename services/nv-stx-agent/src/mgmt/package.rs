@@ -1735,6 +1735,42 @@ impl PackageHost {
         ))
     }
 
+    /// S4.13 slice 2 (R34 (2)): the journal's facts of the installed native-dependency release `digest`, for the
+    /// admitted-native document: its served `0x8030` record (eligible under the node's mode now), of kind
+    /// `native-dependency`, installed by a succeeded service upgrade, and its kept manifest bytes (re-hashed against
+    /// the digest by [`staged_manifest::read`]).
+    ///
+    /// # Errors
+    /// What is missing, for the launch's warn.
+    pub(crate) fn installed_native(
+        &self,
+        digest: &ArtifactDigest,
+    ) -> Result<(StagedArtifactRecord, Vec<u8>), &'static str> {
+        let rec = self.staged_record(digest).map_err(|r| match r {
+            StagedRefusal::NotServed => "no staged 0x8030 record of the selected release",
+            StagedRefusal::Ineligible(_) => {
+                "the selected release is not eligible under the node's mode and epoch"
+            }
+        })?;
+        if rec.kind != ArtifactKind::NativeDependency {
+            return Err("the selected release is not a native-dependency");
+        }
+        let installed = {
+            let j = self
+                .journal
+                .lock()
+                .map_err(|_| "the host journal is unavailable")?;
+            service_upgrades::installed(j.frames(), &digest.0)
+        };
+        if !installed {
+            return Err("no succeeded service upgrade installed the selected release");
+        }
+        let manifest = staged_manifest::read(&self.staged, digest).map_err(
+            |_| "the selected release's kept manifest is missing or does not hash to it",
+        )?;
+        Ok((rec, manifest))
+    }
+
     /// The `dependencies[]` of the staged `digest`'s kept manifest ([`staged_manifest::read`]: its bytes re-checked
     /// against the digest, so they are the bytes the verifier admitted); `None` when the manifest is missing, does not
     /// hash to the digest, or its `dependencies` (absent: none) do not parse. A `profile`'s pins (SEAM-19 #1613).
@@ -2552,6 +2588,33 @@ impl PackageHost {
     pub(crate) fn set_management_ready(&self) {
         self.upgrade_mem().ready = true;
         self.reconcile_upgrades(false);
+    }
+
+    /// The deciding `0x8032` installation record of the provider `instance` with its journal seq (S4.28 slice 1, node
+    /// `/capabilities`): `Ok(None)` when the journal holds none. Takes the journal's lock alone.
+    ///
+    /// # Errors
+    /// Why, when the journal's lock is poisoned or a `0x8032` frame does not decode: which installation decides is
+    /// then unknown, never guessed.
+    pub(crate) fn deciding_installation(
+        &self,
+        instance: &str,
+    ) -> Result<Option<(u64, nv_stx_config::installation_record::InstallationRecord)>, &'static str>
+    {
+        let j = self
+            .journal
+            .lock()
+            .map_err(|_| "the host journal's lock is poisoned")?;
+        let fold = nv_stx_config::provider_run::fold(j.frames().iter().map(|f| {
+            (
+                f.seq,
+                f.record_type,
+                f.payload_version,
+                f.payload.as_slice(),
+            )
+        }))
+        .map_err(|_| "a 0x8032 record does not decode")?;
+        Ok(fold.deciding(instance).map(|(seq, r)| (seq, r.clone())))
     }
 
     /// The package facts a requalification reads (S5.5, SEAM-19 §3.21 `Requalification` keys 5.1-5.3): how many
@@ -4178,6 +4241,16 @@ fn fold_staged<'a>(
 /// The `0x8030` record of a verification of `u`'s artifact, journalled at `seq`; `None` when a verifier value has no
 /// code in the record's tables.
 fn record_of(v: &Verified, u: &Upload, seq: u64) -> Option<StagedArtifactRecord> {
+    record_of_ids(v, u.upload_id, u.owner, seq)
+}
+
+/// [`record_of`] for the session `upload_id` of `owner`.
+fn record_of_ids(
+    v: &Verified,
+    upload_id: PackageUploadId,
+    owner: PrincipalId,
+    seq: u64,
+) -> Option<StagedArtifactRecord> {
     let m = &v.manifest;
     let (mode, development_epoch) = match v.mode {
         AdmissionMode::Production => (Mode::Production, None),
@@ -4214,8 +4287,8 @@ fn record_of(v: &Verified, u: &Upload, seq: u64) -> Option<StagedArtifactRecord>
         verified_at_journal_seq: seq,
         verifier_version: VERIFIER_VERSION.to_owned(),
         staged_state: StagedState::Staged,
-        upload_id: u.upload_id,
-        owner: u.owner,
+        upload_id,
+        owner,
         release_id: m.release_id.clone(),
         removal: None,
     })
@@ -4522,6 +4595,8 @@ pub(crate) fn idempotency_key_of(headers: &Headers) -> Result<String, Refusal> {
 
 /// S2.2 task 7b: `/v1/system/service-upgrades` for native-dependency (InstallRelease only).
 pub(crate) mod service_upgrades;
+/// EX-D0-04: `GET /v1/system/plugin-packages/staged/{artifact_digest}`, the staged artifact's configuration descriptor.
+pub(crate) mod staged_get;
 pub(crate) mod staged_manifest;
 pub(crate) mod staged_remove;
 
