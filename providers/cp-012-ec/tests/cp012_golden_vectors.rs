@@ -8,8 +8,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
 use nv_stx_cp_012_ec::{
-    EcError, Engine, EngineChoice, Field, MAX_FRAGMENT_LEN, MAX_FRAGMENTS, ParityMatrix,
-    SoftwareEngine, gf_exp, select_engine,
+    EcError, Engine, EngineChoice, Field, Kernel, MAX_FRAGMENT_LEN, MAX_FRAGMENTS, ParityMatrix,
+    Reconstruction, SoftwareEngine, gf_exp, select_engine,
 };
 
 const VECTORS: &str =
@@ -359,4 +359,66 @@ fn engine_selection_fails_closed() {
         software().encode(&matrix(v), &refs(&v.data)).unwrap(),
         SoftwareEngine.encode(&matrix(v), &refs(&v.data)).unwrap()
     );
+}
+
+/// The XO's GO of 17 November 2026 (cp-012 SIMD kernels): every golden vector encodes to the reference parity, and
+/// every erasure pattern the MDS walk above covers rebuilds the data, on EVERY kernel this CPU runs; the oracle is the
+/// independent reference (`tools/fixture-ref/cp012_ref.py`), not the scalar code. A kernel the CPU lacks is refused
+/// by name (`KernelUnavailable`, never another kernel) and reported NOT RUN.
+#[test]
+#[allow(clippy::print_stderr)]
+fn every_vector_encodes_and_rebuilds_on_every_kernel() {
+    let mut ran = Vec::new();
+    for kernel in Kernel::ALL {
+        let v0 = &vectors()[0];
+        let mut p = vec![vec![0u8; v0.data[0].len()]; usize::from(v0.m)];
+        let mut out: Vec<&mut [u8]> = p.iter_mut().map(Vec::as_mut_slice).collect();
+        if !kernel.available() {
+            assert_eq!(
+                SoftwareEngine
+                    .encode_into_with(kernel, &matrix(v0), &refs(&v0.data), &mut out)
+                    .unwrap_err(),
+                EcError::KernelUnavailable(kernel)
+            );
+            eprintln!("NOT RUN: kernel {} (this CPU lacks it)", kernel.name());
+            continue;
+        }
+        for v in vectors() {
+            let mut parity = vec![vec![0u8; v.data[0].len()]; usize::from(v.m)];
+            let mut out: Vec<&mut [u8]> = parity.iter_mut().map(Vec::as_mut_slice).collect();
+            SoftwareEngine
+                .encode_into_with(kernel, &matrix(&v), &refs(&v.data), &mut out)
+                .unwrap();
+            assert_eq!(parity, v.parity, "{} on {}", v.case, kernel.name());
+            if v.singular.is_some() {
+                continue;
+            }
+            let n = usize::from(v.k) + usize::from(v.m);
+            let all = if v.case == "qr-1m-annex-i" {
+                patterns(n, 2)
+            } else {
+                patterns(n, usize::from(v.m))
+            };
+            for lost in all {
+                let mut data = vec![vec![0u8; v.data[0].len()]; usize::from(v.k)];
+                let mut out: Vec<&mut [u8]> = data.iter_mut().map(Vec::as_mut_slice).collect();
+                let r = SoftwareEngine
+                    .reconstruct_into_with(kernel, &matrix(&v), &erased(&v, &lost), &mut out)
+                    .unwrap();
+                if lost.iter().any(|i| *i < usize::from(v.k)) {
+                    assert_eq!(r, Reconstruction::Rebuilt);
+                    assert_eq!(
+                        data,
+                        v.data,
+                        "{} lost {lost:?} on {}",
+                        v.case,
+                        kernel.name()
+                    );
+                }
+            }
+        }
+        ran.push(kernel.name());
+    }
+    eprintln!("RAN: kernels {ran:?}");
+    assert!(ran.contains(&"scalar"));
 }

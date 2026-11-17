@@ -23,7 +23,8 @@ use std::time::Duration;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
 
-use crate::pki::{Leaf, RunPki, sha256_hex};
+// siblings by `super`, not `crate`: nv-stx-storage's derived-output e2e test includes these modules below its crate root
+use super::pki::{Leaf, RunPki, sha256_hex};
 
 /// Per-step socket timeout of one probe (connect, handshake read, response read).
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -606,7 +607,7 @@ fn tls_http_why(
             }
         }
     }
-    crate::health::http_body(&buf).ok_or_else(|| {
+    super::health::http_body(&buf).ok_or_else(|| {
         let status = String::from_utf8_lossy(buf.get(..buf.len().min(64)).unwrap_or_default())
             .lines()
             .next()

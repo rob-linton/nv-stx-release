@@ -41,20 +41,29 @@ fn report(line: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr(), "nv-stx-cp-020-rack-telemetry: {line}");
 }
 
-/// S4.21: the fast listener of [`fast::ENV_FAST_ADDR`] on its own thread. Unset: none. A value that does not parse
-/// is exit 78 (never restarted); an address that cannot be bound leaves the listener absent and the sessions route
-/// `ERR_FEATURE_DISABLED` (SEAM-12 §3.4: never a restart loop).
+/// S4.21: the fast listener of [`fast::ENV_FAST_ADDR`] on its own thread. Unset: none. The value is `ip:port`, or a
+/// bare IP address that takes the SEAM-12 §3.3 row's port ([`fast::listen_addr`]). A value that does not parse is
+/// exit 78 (never restarted); a wildcard or port 0 is refused, and an address that cannot be bound, leave the
+/// listener absent and the sessions route `ERR_FEATURE_DISABLED` (SEAM-12 §3.4: never a restart loop).
 #[cfg(feature = "quic")]
 fn fast_listener() -> Result<Option<Arc<fast::FastHub>>, u8> {
     let Ok(raw) = std::env::var(fast::ENV_FAST_ADDR) else {
         return Ok(None);
     };
-    let Ok(addr) = raw.parse::<std::net::SocketAddr>() else {
-        report(format_args!(
-            "{}: must be one ip:port address",
-            fast::ENV_FAST_ADDR
-        ));
-        return Err(provider::EX_CONFIG);
+    let addr = match fast::listen_addr(&raw) {
+        Ok(a) => a,
+        Err(e @ fast::AddrError::Unparsable) => {
+            report(format_args!("{}: {e}", fast::ENV_FAST_ADDR));
+            return Err(provider::EX_CONFIG);
+        }
+        Err(e) => {
+            // SEAM-12 INV-NET-01: refused, never bound; the variable and the rule, never the value
+            report(format_args!(
+                "fast listener not bound: {}: {e}",
+                fast::ENV_FAST_ADDR
+            ));
+            return Ok(None);
+        }
     };
     let socket = match fast::server::bind(addr) {
         Ok(s) => s,

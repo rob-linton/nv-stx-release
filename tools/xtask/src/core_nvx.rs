@@ -75,7 +75,7 @@ fn text<'v>(v: &'v Value, path: &[&str]) -> Result<&'v str> {
 }
 
 /// `GLIBC_2.35` → `(2, 35)`; the comparison key for the package's `glibc_max`.
-fn glibc_key(s: &str) -> Result<(u32, u32)> {
+pub(crate) fn glibc_key(s: &str) -> Result<(u32, u32)> {
     let v = s.strip_prefix("GLIBC_").unwrap_or(s);
     let (a, b) = v
         .split_once('.')
