@@ -166,8 +166,8 @@ pub fn check_dist(d: &DistOutput, r: &Role, want_profile: Option<&str>) -> Findi
             r.package
         ));
     }
-    // SEAM-19 §3.28.1 INV-DEP-58 (OD-DEP-16, D29 (4)): a role pinned to one host (the console's x86_64 generic-host
-    // mgmt-host) is never released for another, as `package-console` refuses (pilot review H1)
+    // SEAM-19 INV-DEP-58 OD-DEP-16: a role pinned to one host (the console's x86_64 generic-host mgmt-host, §3.28.1,
+    // D29 (4)) is never released for another, as `package-console` refuses (pilot review H1)
     if let Some((profile, target)) = r.host {
         let got = d.record.deployment_profile.as_deref();
         if got != Some(profile) || d.record.target != target {
