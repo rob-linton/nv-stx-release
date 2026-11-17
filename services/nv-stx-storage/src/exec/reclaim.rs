@@ -42,8 +42,8 @@ use nv_stx_object_io::pipeline::reclaim::{
     trim_outbox,
 };
 use nv_stx_object_io::pipeline::repair::{
-    CopyIntent, Marked, REPAIR_QUEUE_CAP, RepairQueue, Repaired, Suspect, mark_under_protected,
-    repair_copy, repair_member,
+    Admit, CopyIntent, Marked, RepairQueue, Repaired, Suspect, mark_under_protected, repair_copy,
+    repair_member,
 };
 use nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth;
 use nv_stx_types::context::RequestContext;
@@ -449,9 +449,11 @@ impl Reclaimer {
     ///   reads that copy whole, checks it against the row and rewrites the corrupt one (R1c).
     /// - A single copy: nothing to repair from; the segment stays held and the record reported.
     ///
-    /// Review MED-1 (XO, 17 November 2026: durability): routes only while the repair queue has room
-    /// ([`REPAIR_QUEUE_CAP`]), and answers `true` when the record was NOT routed and must wait for a later pass (a full
-    /// queue, a stripe scrub that failed, a copy with no readable source now); the caller puts it back
+    /// Review MED-1 (XO, 17 November 2026: durability), with S4.4 task 5a: the repair queue admits an intent by urgency
+    /// (object-io `RepairQueue::admit_copy`; a full queue evicts a less urgent one, which comes back through
+    /// `take_evicted`), and this answers `true` when the record was NOT routed and must wait for a later pass (refused
+    /// by a full queue, a stripe scrub that failed or left a member unqueued, a copy with no readable source now); the
+    /// caller puts it back
     /// ([`Reclaimer::suspect`]). The scrub never re-reads a held segment, so a record dropped here would wait for a
     /// restart.
     #[allow(clippy::too_many_arguments)] // the pass's state the routing reads and counts into
@@ -465,18 +467,14 @@ impl Reclaimer {
         record: RecordId,
         s: Suspect,
     ) -> bool {
-        let full = to.queue.len() >= REPAIR_QUEUE_CAP;
         match s {
             Suspect::Stripe(t) => {
-                if scrubbed.contains(&t.stripe) {
-                    // this pass already scrubbed the stripe, which read the member and queued it if unreadable
-                    run.scrub_routed += 1;
-                    return false;
+                // S4.4 task 5a: scrubbed again even when this pass's sample already did (its offers may have been
+                // refused by a full queue); the queue drops duplicates, and only a first scrub counts its findings
+                let first = !scrubbed.contains(&t.stripe);
+                if first {
+                    scrubbed.push(t.stripe);
                 }
-                if full {
-                    return true;
-                }
-                scrubbed.push(t.stripe);
                 let scope = MetadataScope::for_maintenance(
                     to.origin,
                     Deadline::after(Instant::now(), STEP_DEADLINE),
@@ -496,10 +494,20 @@ impl Reclaimer {
                 )
                 .await
                 {
-                    Ok(bad) => {
-                        run.scrub_routed += 1;
-                        run.scrub_bad += bad.map_or(0, |b| b.len());
-                        false
+                    Ok(None) => false,
+                    Ok(Some(bad)) => {
+                        if first {
+                            run.scrub_bad += bad.len();
+                        }
+                        // routed only when every unreadable member is now queued (a full queue of more urgent intents
+                        // refuses one: retried next pass)
+                        let queued = bad.iter().all(|&m| {
+                            u32::try_from(m).is_ok_and(|m| to.queue.holds_member(t.stripe, m))
+                        });
+                        if queued {
+                            run.scrub_routed += 1;
+                        }
+                        !queued
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -520,9 +528,8 @@ impl Reclaimer {
                 crc,
                 stored_length,
             } => {
-                if full {
-                    return true;
-                }
+                let group_width =
+                    u32::try_from(sources.len().saturating_add(1)).unwrap_or(u32::MAX);
                 let Some(source) = sources.into_iter().find(|l| {
                     to.reads
                         .iter()
@@ -534,7 +541,8 @@ impl Reclaimer {
                     );
                     return true;
                 };
-                let offered = to.queue.offer_copy(CopyIntent {
+                // S4.4 task 5a: a full queue admits it only over a less urgent intent (evicted and handed back)
+                let admitted = to.queue.admit_copy(CopyIntent {
                     ctx: Arc::clone(to.origin),
                     capability: to.cap,
                     bucket,
@@ -545,16 +553,21 @@ impl Reclaimer {
                     source,
                     crc,
                     stored_length,
+                    group_width,
                 });
-                // with room, a refused offer is the same copy already queued: routed either way
-                run.scrub_routed += 1;
-                if offered {
-                    tracing::warn!(
-                        record = ?record,
-                        "exec: a corrupt copy the scrub found is queued for repair from another copy"
-                    );
+                match admitted {
+                    Admit::Refused => true,
+                    Admit::Queued | Admit::Duplicate => {
+                        run.scrub_routed += 1;
+                        if admitted == Admit::Queued {
+                            tracing::warn!(
+                                record = ?record,
+                                "exec: a corrupt copy the scrub found is queued for repair from another copy"
+                            );
+                        }
+                        false
+                    }
                 }
-                false
             }
             Suspect::Single => {
                 tracing::info!(
@@ -899,6 +912,12 @@ impl Reclaimer {
         // with no such scope now (no current placement gate, no open pool) is dropped with a warn, never held, and the
         // member's next degraded GET offers it again
         if let Some(queue) = self.repair.get() {
+            // S4.4 task 5a (XO condition, 17 November 2026): an intent the queue evicted for a more urgent one goes back
+            // to the suspect map, so this pass's routing (or a later one's) queues it again; never left to a scrub that
+            // skips held segments
+            for (allocation, record) in queue.take_evicted() {
+                self.suspect(allocation, record);
+            }
             for i in queue.take_all() {
                 let allocation = i.replaces.allocation_id;
                 let pairs = scopes_of(&i.ctx, i.capability);

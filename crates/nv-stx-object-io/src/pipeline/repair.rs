@@ -82,6 +82,8 @@ pub struct RepairIntent {
     pub representation: Representation,
     pub staging_lease: StagingLeaseId,
     pub tlvs: Vec<Tlv>,
+    /// S4.4 task 5a: the stripe's width, `k + m` (the repair priority's remaining good members).
+    pub group_width: u32,
 }
 
 /// S4.12b R1c: one lost or corrupt COPY of a record stored as copies on several pools (Rob q125), as a GET found it:
@@ -105,27 +107,151 @@ pub struct CopyIntent {
     pub crc: u32,
     /// The directory's stored length.
     pub stored_length: u64,
+    /// S4.4 task 5a: how many copies the record has (the repair priority's remaining good members).
+    pub group_width: u32,
+}
+
+/// S4.4 task 5a: the most evicted intents a [`RepairQueue`] keeps for the host to take back
+/// ([`RepairQueue::take_evicted`]); one over the bound is dropped (logged), as the bound on the host's suspects.
+pub const REPAIR_EVICTED_CAP: usize = 64;
+
+/// S4.4 task 5a (WP-D3-04 task 5; SEAM-05 §3.26 MT1, least protected first): what [`RepairQueue::admit`] and
+/// [`RepairQueue::admit_copy`] did with an intent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admit {
+    /// Queued (possibly evicting a less urgent intent of another group, which [`RepairQueue::take_evicted`] returns).
+    Queued,
+    /// The same member or copy is already queued.
+    Duplicate,
+    /// The queue is full of intents at least as urgent.
+    Refused,
+}
+
+/// S4.4 task 5a: an intent's urgency: more of its protection group lost first, then the fewest good members left
+/// (`width - lost`). A higher key is more urgent.
+fn urgency(lost: usize, width: u32) -> (usize, core::cmp::Reverse<u32>) {
+    let lost32 = u32::try_from(lost).unwrap_or(u32::MAX);
+    (lost, core::cmp::Reverse(width.saturating_sub(lost32)))
+}
+
+/// A queued intent's position, for an eviction.
+#[derive(Clone, Copy, Debug)]
+enum QueuedAt {
+    Member(usize),
+    Copy(usize),
 }
 
 #[derive(Debug, Default)]
 struct Queued {
     members: VecDeque<RepairIntent>,
     copies: VecDeque<CopyIntent>,
+    /// S4.4 task 5a: the (lost copy's allocation, record) of each intent evicted for a more urgent one.
+    evicted: Vec<([u8; 16], RecordId)>,
 }
 
 impl Queued {
-    fn full(&self, what: &'static str, record: RecordId) -> bool {
-        let full = self.members.len().saturating_add(self.copies.len()) >= REPAIR_QUEUE_CAP;
-        if full {
-            tracing::warn!(
-                record = ?record,
-                what,
-                origin = ORIGIN,
-                "io.repair: the repair queue is full; the record is offered again by its next GET that finds it lost"
-            );
-        }
-        full
+    fn is_full(&self) -> bool {
+        self.members.len().saturating_add(self.copies.len()) >= REPAIR_QUEUE_CAP
     }
+
+    /// Queued members of `stripe`.
+    fn lost_members(&self, stripe: EcGroupId) -> usize {
+        self.members.iter().filter(|x| x.stripe == stripe).count()
+    }
+
+    /// Queued copies of `record`.
+    fn lost_copies(&self, record: RecordId) -> usize {
+        self.copies.iter().filter(|x| x.record_id == record).count()
+    }
+
+    /// The least urgent queued intent outside the newcomer's own group (`stripe` or `record`), the newest of equals;
+    /// never a sibling of the newcomer, which would only lower its group's count.
+    fn least_urgent(
+        &self,
+        stripe: Option<EcGroupId>,
+        record: Option<RecordId>,
+    ) -> Option<(QueuedAt, (usize, core::cmp::Reverse<u32>))> {
+        let members = self
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| Some(x.stripe) != stripe)
+            .map(|(i, x)| {
+                (
+                    QueuedAt::Member(i),
+                    urgency(self.lost_members(x.stripe), x.group_width),
+                )
+            });
+        let copies = self
+            .copies
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| Some(x.record_id) != record)
+            .map(|(i, x)| {
+                (
+                    QueuedAt::Copy(i),
+                    urgency(self.lost_copies(x.record_id), x.group_width),
+                )
+            });
+        // `<=` keeps the later of equals: the newest is evicted first
+        members
+            .chain(copies)
+            .fold(None, |best, (slot, k)| match best {
+                Some((_, b)) if k > b => best,
+                _ => Some((slot, k)),
+            })
+    }
+
+    /// Evicts `slot`, keeping its record for the host to route again.
+    fn evict(&mut self, slot: QueuedAt) {
+        let taken = match slot {
+            QueuedAt::Member(i) => self
+                .members
+                .remove(i)
+                .map(|x| (x.replaces.allocation_id, x.record_id)),
+            QueuedAt::Copy(i) => self
+                .copies
+                .remove(i)
+                .map(|x| (x.replaces.allocation_id, x.record_id)),
+        };
+        let Some((allocation, record)) = taken else {
+            return;
+        };
+        if self.evicted.len() >= REPAIR_EVICTED_CAP {
+            tracing::error!(
+                record = ?record,
+                origin = ORIGIN,
+                "io.repair: an intent evicted for a more urgent one is dropped (the evicted list is full); its next GET or a restart's scrub finds it"
+            );
+            return;
+        }
+        tracing::warn!(
+            record = ?record,
+            origin = ORIGIN,
+            "io.repair: the repair queue is full; a less urgent intent is evicted for a more urgent one and handed back to the host"
+        );
+        self.evicted.push((allocation, record));
+    }
+
+    fn refused(what: &'static str, record: RecordId) {
+        tracing::warn!(
+            record = ?record,
+            what,
+            origin = ORIGIN,
+            "io.repair: the repair queue is full of intents at least as urgent; the record is offered again later"
+        );
+    }
+}
+
+/// Sorts `v` most urgent first (stable: equals keep their arrival order), each intent's urgency counted over `v`.
+fn by_urgency<T>(v: &mut [T], group: impl Fn(&T) -> [u8; 16], width: impl Fn(&T) -> u32) {
+    let mut lost: std::collections::HashMap<[u8; 16], usize> = std::collections::HashMap::new();
+    for x in v.iter() {
+        *lost.entry(group(x)).or_default() += 1;
+    }
+    v.sort_by_key(|x| {
+        core::cmp::Reverse(urgency(lost.get(&group(x)).copied().unwrap_or(1), width(x)))
+    });
 }
 
 /// The host's bounded, de-duplicated queue of [`RepairIntent`]s and [`CopyIntent`]s, [`REPAIR_QUEUE_CAP`] together
@@ -141,53 +267,113 @@ impl RepairQueue {
         Self::default()
     }
 
-    /// Queues `i` unless the same stripe member is already queued or the queue is full; whether it was queued.
+    /// Queues `i` unless the same stripe member is already queued; whether it was queued ([`Self::admit`]).
     pub fn offer(&self, i: RepairIntent) -> bool {
+        self.admit(i) == Admit::Queued
+    }
+
+    /// S4.12b R1c: queues `c` unless the same copy is already queued; whether it was queued ([`Self::admit_copy`]).
+    pub fn offer_copy(&self, c: CopyIntent) -> bool {
+        self.admit_copy(c) == Admit::Queued
+    }
+
+    /// S4.4 task 5a (WP-D3-04 task 5; SEAM-05 §3.26 MT1: least protected first): queues `i` unless the same stripe
+    /// member is already queued. A full queue admits it only if it is more urgent than the least urgent queued intent of
+    /// another group (its stripe's queued members plus itself, then the fewest good members left), which is then
+    /// evicted and handed back to the host ([`Self::take_evicted`]); otherwise it is refused.
+    pub fn admit(&self, i: RepairIntent) -> Admit {
         let Ok(mut q) = self.q.lock() else {
-            return false;
+            return Admit::Refused;
         };
         if q.members
             .iter()
             .any(|x| x.stripe == i.stripe && x.member_index == i.member_index)
-            || q.full("member", i.record_id)
         {
-            return false;
+            return Admit::Duplicate;
+        }
+        if q.is_full() {
+            let new = urgency(q.lost_members(i.stripe).saturating_add(1), i.group_width);
+            match q.least_urgent(Some(i.stripe), None) {
+                Some((slot, least)) if new > least => q.evict(slot),
+                _ => {
+                    Queued::refused("member", i.record_id);
+                    return Admit::Refused;
+                }
+            }
         }
         q.members.push_back(i);
-        true
+        Admit::Queued
     }
 
-    /// S4.12b R1c: queues `c` unless the same copy is already queued or the queue is full; whether it was queued.
-    pub fn offer_copy(&self, c: CopyIntent) -> bool {
+    /// S4.4 task 5a: [`Self::admit`] for a copy intent (its group: the queued copies of the same record).
+    pub fn admit_copy(&self, c: CopyIntent) -> Admit {
         let Ok(mut q) = self.q.lock() else {
-            return false;
+            return Admit::Refused;
         };
         if q.copies
             .iter()
             .any(|x| x.record_id == c.record_id && x.replaces == c.replaces)
-            || q.full("copy", c.record_id)
         {
-            return false;
+            return Admit::Duplicate;
+        }
+        if q.is_full() {
+            let new = urgency(q.lost_copies(c.record_id).saturating_add(1), c.group_width);
+            match q.least_urgent(None, Some(c.record_id)) {
+                Some((slot, least)) if new > least => q.evict(slot),
+                _ => {
+                    Queued::refused("copy", c.record_id);
+                    return Admit::Refused;
+                }
+            }
         }
         q.copies.push_back(c);
-        true
+        Admit::Queued
+    }
+
+    /// S4.4 task 5a: whether member `member_index` of `stripe` is queued.
+    pub fn holds_member(&self, stripe: EcGroupId, member_index: u32) -> bool {
+        self.q
+            .lock()
+            .map(|q| {
+                q.members
+                    .iter()
+                    .any(|x| x.stripe == stripe && x.member_index == member_index)
+            })
+            .unwrap_or(false)
+    }
+
+    /// S4.4 task 5a (XO condition, 17 November 2026): takes the (lost copy's allocation, record) of every intent
+    /// evicted for a more urgent one, for the host to route again (storage's suspect map); never left to a scrub that
+    /// skips held segments.
+    pub fn take_evicted(&self) -> Vec<([u8; 16], RecordId)> {
+        self.q
+            .lock()
+            .map(|mut q| core::mem::take(&mut q.evicted))
+            .unwrap_or_default()
     }
 
     /// Takes every queued member intent, whatever its namespace (XO MAJOR, 16 November 2026: a namespace that only
-    /// serves GETs is never noted by the host's pass, so an intent held for it would wedge the queue for good).
+    /// serves GETs is never noted by the host's pass, so an intent held for it would wedge the queue for good). S4.4
+    /// task 5a: most urgent first.
     pub fn take_all(&self) -> Vec<RepairIntent> {
-        self.q
+        let mut v: Vec<RepairIntent> = self
+            .q
             .lock()
             .map(|mut q| q.members.drain(..).collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        by_urgency(&mut v, |x| *x.stripe.as_bytes(), |x| x.group_width);
+        v
     }
 
-    /// S4.12b R1c: takes every queued copy intent, whatever its namespace (as [`Self::take_all`]).
+    /// S4.12b R1c: takes every queued copy intent, whatever its namespace (as [`Self::take_all`]), most urgent first.
     pub fn take_copies(&self) -> Vec<CopyIntent> {
-        self.q
+        let mut v: Vec<CopyIntent> = self
+            .q
             .lock()
             .map(|mut q| q.copies.drain(..).collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        by_urgency(&mut v, |x| *x.record_id.as_bytes(), |x| x.group_width);
+        v
     }
 
     /// The intents queued, members and copies.

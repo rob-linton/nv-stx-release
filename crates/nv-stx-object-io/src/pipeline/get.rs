@@ -794,7 +794,7 @@ struct CopyRepair {
 /// verified after them (only a copy whose own read failed or did not verify: a copy this GET has no scope for is never
 /// tried, so never offered).
 #[cfg(feature = "ec-provisional")]
-fn offer_copies(win: &Window, failed: &[RecordLocatorV1], source: RecordLocatorV1) {
+fn offer_copies(win: &Window, failed: &[RecordLocatorV1], source: RecordLocatorV1, width: u32) {
     let Some(r) = &win.copy_repair else {
         return;
     };
@@ -810,6 +810,7 @@ fn offer_copies(win: &Window, failed: &[RecordLocatorV1], source: RecordLocatorV
             source,
             crc: win.expected.payload_crc32c,
             stored_length: win.expected.facts.stored_length,
+            group_width: width,
         });
         if offered {
             tracing::warn!(
@@ -846,6 +847,9 @@ async fn fetch_checked<S: EncodedStore>(
     if alternates.is_empty() {
         return fetch_copy(store, pool, win).await;
     }
+    // S4.4 task 5a: the record's copies this GET can read, the repair priority's group width
+    #[cfg(feature = "ec-provisional")]
+    let width = u32::try_from(alternates.len().saturating_add(1)).unwrap_or(u32::MAX);
     let mut out = fetch_copy(store, pool, win.clone()).await;
     // S4.12b R1c: the copies whose read failed or did not verify, and the copy last read
     let mut failed: Vec<RecordLocatorV1> = Vec::new();
@@ -877,7 +881,7 @@ async fn fetch_checked<S: EncodedStore>(
     }
     #[cfg(feature = "ec-provisional")]
     if out.is_ok() && !failed.is_empty() {
-        offer_copies(&win, &failed, current);
+        offer_copies(&win, &failed, current, width);
     }
     out
 }

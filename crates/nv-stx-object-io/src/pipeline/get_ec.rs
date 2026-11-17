@@ -800,6 +800,7 @@ impl EcStripe {
             representation,
             staging_lease: s.staging_lease,
             tlvs,
+            group_width: u32::from(self.k) + u32::from(self.m),
         });
         if offered {
             tracing::warn!(
