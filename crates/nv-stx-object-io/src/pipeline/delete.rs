@@ -999,26 +999,53 @@ pub enum OrderStamp {
 
 /// The order stamp `txn` writes under `stamp`: its start TSO when the gate is open and the transaction reads the
 /// ClusterMembership record at the gate's revision (one plain get, `GuardedTxn::cluster_membership_revision`), else 0
-/// (the unstamped clear).
+/// (the unstamped clear). A key DELETE that removes a version uses this: its emptied head with no stamp holds a late
+/// publication (`held_unresolved`), so the moved gate needs no retry there.
 ///
 /// # Errors
 /// The membership read's.
 async fn stamp_ts<T: GuardedTxn + Send>(txn: &mut T, stamp: OrderStamp) -> Result<u64, NvStxError> {
+    Ok(gated_stamp_ts(txn, stamp).await?.unwrap_or(0))
+}
+
+/// [`stamp_ts`] that tells a moved gate apart: `None` when the gate was open (`Gated`) but the transaction reads another
+/// membership revision (C1), `Some(0)` when the gate is closed, `Some(start TSO)` otherwise.
+///
+/// # Errors
+/// The membership read's.
+async fn gated_stamp_ts<T: GuardedTxn + Send>(
+    txn: &mut T,
+    stamp: OrderStamp,
+) -> Result<Option<u64>, NvStxError> {
     let OrderStamp::Gated {
         membership_revision,
     } = stamp
     else {
-        return Ok(0);
+        return Ok(Some(0));
     };
     // SEAM-03 INV-MD-39: S6.23 C1, the gate is stale once the membership moved: no stamp an older binary could meet
     if txn.cluster_membership_revision().await? != Some(membership_revision) {
         tracing::info!(
-            "S6.23: the cluster membership changed since the md.cleared_at gate was read; this DELETE writes no order \
-             stamp"
+            "S6.23: the cluster membership changed since the md.cleared_at gate was read; this transaction writes no \
+             order stamp"
         );
-        return Ok(0);
+        return Ok(None);
     }
-    Ok(txn.start_ts())
+    Ok(Some(txn.start_ts()))
+}
+
+/// What [`stamp_cleared`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClearOutcome {
+    /// The order stamp was written (`cleared_at_tso`, never lowered).
+    Stamped,
+    /// Nothing to stamp: the gate is closed ([`OrderStamp::None`]), the bucket is versioned, the head has a current
+    /// version, or the store gives no TSO. The 204 may be answered.
+    Unstamped,
+    /// S6.23 HIGH-1 (nv-stx5's C1 ruling: a join between the gate and the stamp aborts): the gate was open but the
+    /// membership moved since it was read, so nothing was written. The caller re-reads the gate and retries, and never
+    /// answers the 204 on this outcome alone: a late publication past the absent-head bound would resurrect the key.
+    GateMoved,
 }
 
 /// S6.23 (XO ruling on Q4): the order stamp of a DELETE that found no current version ([`ClearRequest`]). In one
@@ -1030,7 +1057,8 @@ async fn stamp_ts<T: GuardedTxn + Send>(txn: &mut T, stamp: OrderStamp) -> Resul
 /// S6.23 (the md.cleared_at gate): only under [`OrderStamp::Gated`] and while the transaction still reads the gate's
 /// membership revision; otherwise nothing is written (the unstamped clear of a head with no current version).
 ///
-/// Answers whether a stamp was written.
+/// Answers what was done ([`ClearOutcome`]); [`ClearOutcome::GateMoved`] (an open gate whose membership revision moved,
+/// C1) is never a success on its own: the caller re-reads the gate and retries, or refuses retryable (HIGH-1).
 ///
 /// # Errors
 /// - `ERR_CONCEALED_NOT_FOUND`: the context names another bucket, or the bucket has no record.
@@ -1039,7 +1067,7 @@ async fn stamp_ts<T: GuardedTxn + Send>(txn: &mut T, stamp: OrderStamp) -> Resul
 pub async fn stamp_cleared<Md: MetadataAuthority>(
     md: &Md,
     req: &ClearRequest<'_>,
-) -> Result<bool, NvStxError> {
+) -> Result<ClearOutcome, NvStxError> {
     use nv_stx_metadata::records::policy_state::Versioning;
     // SEAM-05 INV-IO-14: the stamp never leaves the context's bucket, so never its namespace
     match req.ctx.bucket() {
@@ -1047,7 +1075,7 @@ pub async fn stamp_cleared<Md: MetadataAuthority>(
         _ => return Err(refuse(err::ERR_CONCEALED_NOT_FOUND)),
     }
     if req.stamp == OrderStamp::None {
-        return Ok(false);
+        return Ok(ClearOutcome::Unstamped);
     }
     // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
     let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
@@ -1082,17 +1110,23 @@ pub async fn stamp_cleared<Md: MetadataAuthority>(
             .await?
             .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
             if bucket.record.versioning != Versioning::Unversioned as i32 {
-                return Ok(false);
+                return Ok(ClearOutcome::Unstamped);
             }
             let head = txn.get_for_update::<ObjectHead>(&head_key).await?;
-            // S6.23 (the md.cleared_at gate, C1): no stamp (the gate closed, or the membership moved since it was
-            // read) writes nothing, as before field 10
-            let stamp = stamp_ts(&mut txn, req.stamp).await?;
+            // a head with a current version: a PUT landed since the lb resolved the key, nothing to order
+            if head.as_ref().is_some_and(|h| !h.record.current.is_empty()) {
+                return Ok(ClearOutcome::Unstamped);
+            }
+            // S6.23 (the md.cleared_at gate, C1; HIGH-1): the membership moved since the open gate was read: nothing
+            // is written, and the caller never answers the 204 on that alone
+            let Some(stamp) = gated_stamp_ts(&mut txn, req.stamp).await? else {
+                return Ok(ClearOutcome::GateMoved);
+            };
             if stamp == 0 {
-                return Ok(false);
+                return Ok(ClearOutcome::Unstamped);
             }
             let (next, revision) = match head {
-                Some(h) if !h.record.current.is_empty() => return Ok(false),
+                Some(h) if !h.record.current.is_empty() => return Ok(ClearOutcome::Unstamped),
                 Some(h) => (
                     ObjectHead {
                         head_revision: h
@@ -1125,19 +1159,19 @@ pub async fn stamp_cleared<Md: MetadataAuthority>(
             };
             if next.cleared_at_tso == 0 {
                 // a store with no TSO has nothing to order by: writing the head would only add a row
-                return Ok(false);
+                return Ok(ClearOutcome::Unstamped);
             }
             txn.put_if_revision::<ObjectHead>(&head_key, &next, revision)?;
-            Ok::<_, NvStxError>(true)
+            Ok::<_, NvStxError>(ClearOutcome::Stamped)
         }
         .await;
         match staged {
-            Ok(false) => {
+            Ok(done @ (ClearOutcome::Unstamped | ClearOutcome::GateMoved)) => {
                 let _ = txn.rollback().await;
-                return Ok(false);
+                return Ok(done);
             }
-            Ok(true) => match txn.commit(Some(marker.clone())).await {
-                Ok(CommitOutcome::Committed { .. }) => return Ok(true),
+            Ok(ClearOutcome::Stamped) => match txn.commit(Some(marker.clone())).await {
+                Ok(CommitOutcome::Committed { .. }) => return Ok(ClearOutcome::Stamped),
                 Err(e) if e.code() == md::MD_CONFLICT => {}
                 Err(e) => return Err(e),
             },

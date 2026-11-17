@@ -1132,7 +1132,9 @@ fn unstamped_delete(mem: &Mem, ctx: &RequestContext, key: &[u8], seq: u64) {
 /// The blind DELETE of `key` on another node (the lb resolved it absent), through object-io's order stamp at PD TSO
 /// `ts` (the store's start timestamp), as `serve`'s `withdraw_only` writes it.
 fn stamped_delete(mem: &Mem, ctx: &RequestContext, key: &[u8], ts: u64) {
-    use nv_stx_object_io::pipeline::delete::{ClearRequest, OrderStamp, stamp_cleared};
+    use nv_stx_object_io::pipeline::delete::{
+        ClearOutcome, ClearRequest, OrderStamp, stamp_cleared,
+    };
     mem.start_ts.store(ts, std::sync::atomic::Ordering::SeqCst);
     // the md.cleared_at gate open at membership revision 1, which the stamping transaction re-reads (C1)
     mem.membership_revision
@@ -1152,7 +1154,11 @@ fn stamped_delete(mem: &Mem, ctx: &RequestContext, key: &[u8], ts: u64) {
         },
     ))
     .unwrap();
-    assert!(wrote, "an unversioned bucket's DELETE is stamped");
+    assert_eq!(
+        wrote,
+        ClearOutcome::Stamped,
+        "an unversioned bucket's DELETE is stamped"
+    );
     mem.start_ts.store(0, std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -1883,27 +1889,31 @@ fn stamp_over(
     gate: nv_stx_metadata::records::node_md_capabilities::CapabilityGate,
 ) -> nv_stx_object_io::pipeline::delete::OrderStamp {
     use crate::exec::cleared_at_gate::{GateKey, StampGate};
-    StampGate::default().order_stamp(
-        GateKey {
-            lease_generation: 1,
-            membership_revision: gate.membership_revision,
-        },
-        Instant::now(),
-        Duration::from_secs(5),
-        || Ok(gate),
-    )
+    StampGate::default()
+        .order_stamp(
+            GateKey {
+                lease_generation: 1,
+                membership_revision: gate.membership_revision,
+            },
+            Instant::now(),
+            Duration::from_secs(5),
+            || Ok(gate),
+        )
+        .unwrap()
 }
 
 /// X's DELETEs under `stamp`, the store's transactions at PD TSO `ts`: the key DELETE of k1's current version (Y's
 /// older g9, published first) through the product arm (`serve::delete_commit_ordered`), and the blind DELETE of k2, a key
-/// that never existed (`serve`'s `withdraw_only`: nothing given up, so only object-io's `stamp_cleared`). Answers
-/// whether the blind DELETE wrote a stamp.
+/// that never existed (`serve`'s `withdraw_only`: nothing given up, so only object-io's `stamp_cleared`, through
+/// `serve`'s one retry-or-refuse function [`crate::exec::cleared_at_gate::clear_ordered`], `fresh` its re-read).
+/// Answers whether the blind DELETE wrote a stamp, or its refusal.
 fn x_deletes_k1_and_k2(
     mem: &Mem,
     ctx: &RequestContext,
     stamp: nv_stx_object_io::pipeline::delete::OrderStamp,
+    fresh: impl FnOnce() -> Result<nv_stx_object_io::pipeline::delete::OrderStamp, NvStxError>,
     ts: u64,
-) -> bool {
+) -> Result<bool, NvStxError> {
     use crate::exec::audit_sealer::AuditSealer;
     use crate::exec::reclaim::Reclaimer;
     use crate::exec::serve::delete_commit_ordered;
@@ -1944,18 +1954,26 @@ fn x_deletes_k1_and_k2(
         stamp,
     )
     .expect("the key DELETE commits");
-    let wrote = block_on(stamp_cleared(
-        mem,
-        &ClearRequest {
-            ctx,
-            bucket,
-            key: &ObjectKey::from_wire_bytes(b"k2").unwrap(),
-            commit_id: tid(0x78),
-            marker_generation: tid(0x79),
-            stamp,
+    let k2 = ObjectKey::from_wire_bytes(b"k2").unwrap();
+    let mut attempt = 0u8;
+    let wrote = crate::exec::cleared_at_gate::clear_ordered(
+        || Ok(stamp),
+        fresh,
+        |stamp| {
+            attempt += 1;
+            block_on(stamp_cleared(
+                mem,
+                &ClearRequest {
+                    ctx,
+                    bucket,
+                    key: &k2,
+                    commit_id: tid(0x78 + attempt),
+                    marker_generation: tid(0x7a + attempt),
+                    stamp,
+                },
+            ))
         },
-    ))
-    .unwrap();
+    );
     mem.start_ts.store(0, std::sync::atomic::Ordering::SeqCst);
     wrote
 }
@@ -2041,7 +2059,14 @@ fn s623_m1_m2_a_mixed_cluster_writes_no_stamp_and_an_all_capable_one_stamps() {
                 OrderStamp::None
             }
         );
-        let wrote = x_deletes_k1_and_k2(&mem, &reader.ctx, stamp, ts);
+        let wrote = x_deletes_k1_and_k2(
+            &mem,
+            &reader.ctx,
+            stamp,
+            || panic!("no re-read at an unchanged membership revision"),
+            ts,
+        )
+        .unwrap();
         assert_eq!(read_back(&mem, &reader, b"k1"), None, "k1 deleted");
         let k1 = head_of(&mem, &reader.ctx, b"k1").unwrap();
         assert!(k1.current.is_empty());
@@ -2072,17 +2097,27 @@ fn s623_m1_m2_a_mixed_cluster_writes_no_stamp_and_an_all_capable_one_stamps() {
     }
 }
 
-/// S6.23 (the SEAM-03 owner's C1): the stamping transaction re-reads the ClusterMembership revision. X read the gate
-/// open at revision 4; a join commits (revision 5) before X's DELETEs: their transactions write NO stamp (k1 emptied
-/// with `cleared_at_tso` 0 and no required capability, k2 nothing), so a newcomer on an older binary never meets a
-/// stamped head. POSITIVE CONTROL: at the unchanged revision the same stamp is written (m2 above).
+/// The S3 rendering of a DELETE refusal, as the lb renders the code storage carried (SEAM-20 `to_s3`).
+fn s3_of(e: &NvStxError) -> (&'static str, u16) {
+    let m = nv_stx_errors::map::s3::to_s3(e, nv_stx_errors::map::s3::S3Resource::Object);
+    (m.code, m.http)
+}
+
+/// S6.23 (the SEAM-03 owner's C1; review HIGH-1, nv-stx5's ruling "a join between gate and stamp aborts"): the stamping
+/// transaction re-reads the ClusterMembership revision. X read the gate open at revision 4; a join commits (revision 5)
+/// before X's DELETEs. k1's key DELETE (it removes a version) still commits with its emptied head UNSTAMPED
+/// (`cleared_at_tso` 0, no required capability), which a late publication holds on (`held_unresolved`). k2's blind DELETE
+/// of an absent key never answers success unstamped while the gate was open: (a) the fresh re-read finds the gate open
+/// at 5 and the retry writes the stamp; (b) the fresh re-read finds it CLOSED (the joiner advertises nothing), the only
+/// case that may skip the stamp; (c) DENY: the membership moves again under the retry: refused `MD_AUTHORITY_UNAVAILABLE`
+/// (S3 503 ServiceUnavailable), nothing written; (d) DENY: the re-read fails: the same retryable refusal, never the 204.
 #[test]
-fn s623_c1_a_join_between_the_gate_read_and_the_stamp_writes_no_stamp() {
+fn s623_c1_a_join_between_the_gate_read_and_the_stamp_rereads_the_gate_or_refuses() {
     use nv_stx_metadata::authority::Record;
     use nv_stx_object_io::pipeline::delete::OrderStamp;
-    let mem = Mem::default();
+    use std::sync::atomic::Ordering::SeqCst;
+    let ts = (1_763_000_000_000u64 << 18) | 5;
     let reader = job_of(meta(BUCKET, b"k1", 1, 100));
-    unversioned_bucket(&mem, &reader.ctx);
     let stamp = stamp_over(gate_over(4, 1 << 18, (1, y_row(1 << 18)), None));
     assert_eq!(
         stamp,
@@ -2090,20 +2125,196 @@ fn s623_c1_a_join_between_the_gate_read_and_the_stamp_writes_no_stamp() {
             membership_revision: 4
         }
     );
-    // the join commits after the gate read
-    mem.membership_revision
-        .store(5, std::sync::atomic::Ordering::SeqCst);
-    let wrote = x_deletes_k1_and_k2(&mem, &reader.ctx, stamp, (1_763_000_000_000u64 << 18) | 5);
-    assert!(!wrote, "DENY: no stamp after the membership moved");
-    let k1 = head_of(&mem, &reader.ctx, b"k1").unwrap();
-    assert_eq!((k1.current.is_empty(), k1.cleared_at_tso), (true, 0));
-    assert!(Record::required_caps(&k1).is_empty());
-    assert_eq!(head_of(&mem, &reader.ctx, b"k2"), None);
+    // X's two DELETEs after the join committed (revision 5), with `fresh` the re-read
+    let after_join = |fresh: &dyn Fn(&Mem) -> Result<OrderStamp, NvStxError>| {
+        let mem = Mem::default();
+        unversioned_bucket(&mem, &reader.ctx);
+        mem.membership_revision.store(5, SeqCst);
+        let wrote = x_deletes_k1_and_k2(&mem, &reader.ctx, stamp, || fresh(&mem), ts);
+        // k1: the key DELETE removed its version, its emptied head unstamped (held_unresolved), as before
+        let k1 = head_of(&mem, &reader.ctx, b"k1").unwrap();
+        assert_eq!((k1.current.is_empty(), k1.cleared_at_tso), (true, 0));
+        assert!(Record::required_caps(&k1).is_empty());
+        assert_eq!(
+            read_back(&mem, &reader, b"k1"),
+            None,
+            "the key DELETE itself committed"
+        );
+        let k2 = head_of(&mem, &reader.ctx, b"k2");
+        (wrote, k2)
+    };
+    // (a) the fresh gate is open at the new revision: the retry stamps k2
+    let (wrote, k2) =
+        after_join(&|_| Ok(stamp_over(gate_over(5, 1 << 18, (1, y_row(1 << 18)), None))));
+    assert!(wrote.unwrap(), "the retry under the fresh gate stamps");
+    let k2 = k2.unwrap();
+    assert_eq!((k2.current.is_empty(), k2.cleared_at_tso), (true, ts));
+    // (b) the fresh gate reads closed: the unstamped clear is allowed, nothing written
+    let (wrote, k2) = after_join(&|_| Ok(stamp_over(gate_over(5, 1 << 18, (1, None), None))));
+    assert!(!wrote.unwrap(), "a gate read closed skips the stamp");
+    assert_eq!(k2, None);
+    // (c) DENY: the membership moves again between the re-read and the retry's transaction
+    let (wrote, k2) = after_join(&|mem| {
+        let fresh = stamp_over(gate_over(5, 1 << 18, (1, y_row(1 << 18)), None));
+        mem.membership_revision.store(6, SeqCst);
+        Ok(fresh)
+    });
+    let refused = wrote.unwrap_err();
+    assert_eq!(refused.code(), nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE);
     assert_eq!(
-        read_back(&mem, &reader, b"k1"),
-        None,
-        "the DELETE itself committed"
+        crate::exec::put::engine_status(&refused),
+        nv_stx_rpc::status::RpcStatus::AuthorityUnavailable
     );
+    assert_eq!(
+        s3_of(&refused),
+        ("ServiceUnavailable", 503),
+        "DENY: never the 204"
+    );
+    assert_eq!(k2, None, "nothing written");
+    // (d) DENY: the re-read fails
+    let (wrote, k2) = after_join(&|_| {
+        crate::exec::cleared_at_gate::StampGate::default().fresh_stamp(
+            crate::exec::cleared_at_gate::GateKey::default(),
+            Instant::now(),
+            || Err(NvStxError::builder(nv_stx_errors::md::MD_QUORUM_UNAVAILABLE).build()),
+        )
+    });
+    let refused = wrote.unwrap_err();
+    assert_eq!(refused.code(), nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE);
+    assert_eq!(s3_of(&refused), ("ServiceUnavailable", 503));
+    assert_eq!(k2, None);
+}
+
+/// S6.23 review HIGH-1 (nv-stx5's required case): the gate revision moves between the gate read and the stamp on
+/// EVERY attempt. Exactly one retry (two stamping transactions), then the retryable refusal `MD_AUTHORITY_UNAVAILABLE`
+/// (RetryClass backoff, S3 503 ServiceUnavailable), and nothing is written or deleted: the key's emptied head keeps its
+/// older stamp and revision.
+#[test]
+fn s623_high1_a_revision_moving_under_the_stamp_retries_once_then_refuses_503() {
+    use crate::exec::cleared_at_gate::clear_ordered;
+    use nv_stx_object_io::pipeline::delete::{ClearRequest, OrderStamp, stamp_cleared};
+    use std::sync::atomic::Ordering::SeqCst;
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    let mem = Mem::default();
+    unversioned_bucket(&mem, &reader.ctx);
+    // an earlier stamped DELETE left k's head emptied at physical 2 ms
+    stamped_delete(&mem, &reader.ctx, b"k", 2 << 18);
+    let before = head_of(&mem, &reader.ctx, b"k").unwrap();
+    assert_eq!(before.cleared_at_tso, 2 << 18);
+    mem.start_ts.store(10 << 18, SeqCst);
+    let k = ObjectKey::from_wire_bytes(b"k").unwrap();
+    let revision = std::cell::Cell::new(4u64);
+    let gated = |r: u64| OrderStamp::Gated {
+        membership_revision: r,
+    };
+    let mut attempts = 0u8;
+    let refused = clear_ordered(
+        || Ok(gated(revision.get())),
+        || Ok(gated(revision.get())),
+        |stamp| {
+            attempts += 1;
+            // a membership change commits after each gate read
+            revision.set(revision.get() + 1);
+            mem.membership_revision.store(revision.get(), SeqCst);
+            block_on(stamp_cleared(
+                &mem,
+                &ClearRequest {
+                    ctx: &reader.ctx,
+                    bucket: tid(BUCKET),
+                    key: &k,
+                    commit_id: tid(0xc0 + attempts),
+                    marker_generation: tid(0xd0 + attempts),
+                    stamp,
+                },
+            ))
+        },
+    )
+    .unwrap_err();
+    mem.start_ts.store(0, SeqCst);
+    assert_eq!(attempts, 2, "one retry");
+    assert_eq!(refused.code(), nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE);
+    assert_eq!(refused.retry(), nv_stx_errors::RetryClass::Backoff);
+    assert_eq!(
+        crate::exec::put::engine_status(&refused),
+        nv_stx_rpc::status::RpcStatus::AuthorityUnavailable
+    );
+    assert_eq!(
+        s3_of(&refused),
+        ("ServiceUnavailable", 503),
+        "DENY: never the 204"
+    );
+    assert_eq!(
+        head_of(&mem, &reader.ctx, b"k"),
+        Some(before),
+        "nothing written or deleted"
+    );
+}
+
+/// S6.23 review HIGH-1 (a), a gate that could not be read on the DELETE of an absent key: refused retryable (S3 503
+/// ServiceUnavailable), never the 204, and nothing written; the next DELETE reads the gate again (nothing cached).
+/// ALLOW: once the read succeeds open, the same DELETE stamps.
+#[test]
+fn s623_high1_a_gate_read_failure_refuses_an_absent_key_delete_retryable() {
+    use crate::exec::cleared_at_gate::{GateKey, StampGate, clear_ordered};
+    use nv_stx_object_io::pipeline::delete::{ClearRequest, stamp_cleared};
+    use std::sync::atomic::Ordering::SeqCst;
+    let ts = (1_763_000_000_000u64 << 18) | 9;
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    let mem = Mem::default();
+    unversioned_bucket(&mem, &reader.ctx);
+    mem.membership_revision.store(4, SeqCst);
+    mem.start_ts.store(ts, SeqCst);
+    let gate = StampGate::default();
+    let key = GateKey {
+        lease_generation: 1,
+        membership_revision: 4,
+    };
+    let k = ObjectKey::from_wire_bytes(b"absent").unwrap();
+    let delete = |read: &dyn Fn() -> Result<
+        nv_stx_metadata::records::node_md_capabilities::CapabilityGate,
+        NvStxError,
+    >| {
+        clear_ordered(
+            || gate.order_stamp(key, Instant::now(), Duration::from_secs(5), read),
+            || gate.fresh_stamp(key, Instant::now(), read),
+            |stamp| {
+                block_on(stamp_cleared(
+                    &mem,
+                    &ClearRequest {
+                        ctx: &reader.ctx,
+                        bucket: tid(BUCKET),
+                        key: &k,
+                        commit_id: tid(0x91),
+                        marker_generation: tid(0x92),
+                        stamp,
+                    },
+                ))
+            },
+        )
+    };
+    let refused =
+        delete(&|| Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build()))
+            .unwrap_err();
+    assert_eq!(refused.code(), nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE);
+    assert_eq!(
+        crate::exec::put::engine_status(&refused),
+        nv_stx_rpc::status::RpcStatus::AuthorityUnavailable
+    );
+    assert_eq!(
+        s3_of(&refused),
+        ("ServiceUnavailable", 503),
+        "DENY: never the 204"
+    );
+    assert_eq!(
+        head_of(&mem, &reader.ctx, b"absent"),
+        None,
+        "nothing written"
+    );
+    // ALLOW: the next DELETE reads the gate again and stamps
+    let open = gate_over(4, 1 << 18, (1, y_row(1 << 18)), None);
+    assert!(delete(&|| Ok(open)).unwrap());
+    let h = head_of(&mem, &reader.ctx, b"absent").unwrap();
+    assert_eq!((h.current.is_empty(), h.cleared_at_tso), (true, ts));
 }
 
 /// The released node X's first pass and second pass over `carriers` under the gate bound `absent_after_ns` (release at
@@ -2191,6 +2402,88 @@ fn s623_m3_an_absent_head_publishes_only_above_all_capable_since_plus_the_bound(
     assert_eq!((r1.held, r1.held_unresolved), (0, 2));
     assert_eq!((r2.published, r2.held_unresolved), (0, 2));
     assert_eq!(object_of(&mem, &reader, b"k2"), None);
+}
+
+/// S6.23 review HIGH-1 (b), the review's end-to-end scenario: X acks a PUT of a brand-new key k (order 7 ms, above the
+/// absent-head bound of 6 ms, so a late publication over an ABSENT head would publish) and is released; the release
+/// bumps the ClusterMembership revision (4 -> 5), and Y's cached gate still names 4. Y's blind DELETE of k meets the
+/// moved revision in its stamping transaction, re-reads the gate and stamps (PD TSO physical 10 ms). X returns: its
+/// late publication of k is superseded by the stamp, and k stays 404 through the second pass. POSITIVE CONTROL: with no
+/// DELETE, the same carrier publishes (the bound alone would let it through: the unstamped 204 was the resurrection).
+#[test]
+fn s623_high1_a_delete_on_a_stale_cached_gate_after_the_release_keeps_the_key_deleted() {
+    use crate::exec::bench_replay::absent_after_ns;
+    use nv_stx_object_io::pipeline::delete::{ClearRequest, OrderStamp, stamp_cleared};
+    use std::sync::atomic::Ordering::SeqCst;
+    let carriers = || vec![meta(BUCKET, b"k", 1, 7_000_000)];
+    let open = gate_over(4, 1 << 18, (1, y_row(1 << 18)), Some(&X));
+    let bound = absent_after_ns(&open, 5);
+    assert_eq!(bound, 6_000_000);
+    let reader = job_of(meta(BUCKET, b"k", 1, 100));
+    // POSITIVE CONTROL: no DELETE, k publishes above the bound
+    let mem = Mem::default();
+    unversioned_bucket(&mem, &reader.ctx);
+    let (_, _, r2) = x_returns_under(&mem, bound, &carriers);
+    assert_eq!(r2.published, 1);
+    assert_eq!(object_of(&mem, &reader, b"k"), acked(1));
+    // the scenario
+    let mem = Mem::default();
+    unversioned_bucket(&mem, &reader.ctx);
+    let cached = stamp_over(gate_over(4, 1 << 18, (1, y_row(1 << 18)), None));
+    assert_eq!(
+        cached,
+        OrderStamp::Gated {
+            membership_revision: 4
+        }
+    );
+    // X's release commits: revision 5; Y's DELETE of k at PD TSO physical 10 ms
+    mem.membership_revision.store(5, SeqCst);
+    mem.start_ts.store(10 << 18, SeqCst);
+    let k = ObjectKey::from_wire_bytes(b"k").unwrap();
+    let mut attempts = Vec::new();
+    let wrote = crate::exec::cleared_at_gate::clear_ordered(
+        || Ok(cached),
+        || Ok(stamp_over(gate_over(5, 1 << 18, (1, y_row(1 << 18)), None))),
+        |stamp| {
+            attempts.push(stamp);
+            block_on(stamp_cleared(
+                &mem,
+                &ClearRequest {
+                    ctx: &reader.ctx,
+                    bucket: tid(BUCKET),
+                    key: &k,
+                    commit_id: tid(0xa0 + u8::try_from(attempts.len()).unwrap()),
+                    marker_generation: tid(0xb0 + u8::try_from(attempts.len()).unwrap()),
+                    stamp,
+                },
+            ))
+        },
+    )
+    .unwrap();
+    assert!(wrote, "the DELETE answers its 204 only stamped");
+    assert_eq!(
+        attempts,
+        vec![
+            cached,
+            OrderStamp::Gated {
+                membership_revision: 5
+            }
+        ],
+        "the stale revision aborted once, the fresh one stamped"
+    );
+    mem.start_ts.store(0, SeqCst);
+    // X returns
+    let (r1, counts, r2) = x_returns_under(&mem, bound, &carriers);
+    assert_eq!((r1.reconciled_superseded, r1.held_unresolved), (1, 0));
+    assert_eq!(
+        counts,
+        FinalCounts {
+            superseded: 1,
+            ..FinalCounts::default()
+        }
+    );
+    assert_eq!((r2.published, r2.held_unresolved), (0, 0));
+    assert_eq!(object_of(&mem, &reader, b"k"), None, "DENY: k stays 404");
 }
 
 /// S6.23 (the SEAM-03 owner's decision: NodeMdCapabilities field 6 `capable_since`) (a): X answered a brand-new key

@@ -1688,10 +1688,32 @@ impl<S: ExecSource> ExecHost<S> {
     /// the ClusterMembership revision its lease thread read last, re-read at most every renewal interval (CP-019
     /// `md_capability_gate`, `md.cleared_at`). To stamp unconditionally, this would answer `OrderStamp::Gated` of the
     /// current revision; never without the gate (old readers).
-    fn order_stamp(&self) -> OrderStamp {
-        use super::cleared_at_gate::GateKey;
+    ///
+    /// # Errors
+    /// `MD_AUTHORITY_UNAVAILABLE` (retryable) when the gate could not be read (never a closed gate, HIGH-1).
+    fn order_stamp(&self) -> Result<OrderStamp, NvStxError> {
+        let (key, renew) = self.stamp_gate_key();
+        self.stamp_gate
+            .order_stamp(key, std::time::Instant::now(), renew, || {
+                self.read_stamp_gate()
+            })
+    }
+
+    /// S6.23 HIGH-1: [`Self::order_stamp`] over a gate read now (the cached one dropped), for a DELETE whose stamping
+    /// transaction met another membership revision.
+    ///
+    /// # Errors
+    /// As [`Self::order_stamp`]'s.
+    fn fresh_order_stamp(&self) -> Result<OrderStamp, NvStxError> {
+        let (key, _) = self.stamp_gate_key();
+        self.stamp_gate
+            .fresh_stamp(key, std::time::Instant::now(), || self.read_stamp_gate())
+    }
+
+    /// The stamp gate's cache key and renewal interval.
+    fn stamp_gate_key(&self) -> (super::cleared_at_gate::GateKey, std::time::Duration) {
         let lease = self.bench.as_ref().and_then(|b| b.lease());
-        let key = GateKey {
+        let key = super::cleared_at_gate::GateKey {
             lease_generation: lease.as_ref().map_or(0, |l| l.generation()),
             membership_revision: lease.as_ref().map_or(0, |l| l.membership_revision()),
         };
@@ -1699,13 +1721,17 @@ impl<S: ExecSource> ExecHost<S> {
             || std::time::Duration::from_millis(u64::from(self.member_lease.2)),
             |l| l.renew_interval(),
         );
-        self.stamp_gate
-            .order_stamp(key, std::time::Instant::now(), renew, || {
-                self.rt.block_on(self.meta.authority().md_capability_gate(
-                    nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP,
-                    None,
-                ))
-            })
+        (key, renew)
+    }
+
+    /// One read of the md.cleared_at gate (CP-019 `md_capability_gate`).
+    fn read_stamp_gate(
+        &self,
+    ) -> Result<nv_stx_metadata::records::node_md_capabilities::CapabilityGate, NvStxError> {
+        self.rt.block_on(self.meta.authority().md_capability_gate(
+            nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP,
+            None,
+        ))
     }
 
     /// The start replay of every pool (`bench_replay`), each against its own allocations' floors (S6.27, the SEAM-04
@@ -5759,8 +5785,11 @@ impl<S: ExecSource> SessionExec<S> {
                 .contains(nv_stx_auth::capability::CapOps::RETENTION_BYPASS),
         };
         let cap = *a.capability.header().capability_id.as_bytes();
-        // S6.23 (the md.cleared_at gate): the one stamp-or-not decision, under the key writer fence taken above
-        let stamp = self.host.order_stamp();
+        // S6.23 (the md.cleared_at gate): the one stamp-or-not decision, under the key writer fence taken above. A gate
+        // that could not be read writes no stamp here: a removed version leaves an emptied head with no stamp, which a
+        // late publication holds on (`held_unresolved`); a key with no current version goes on to `stamp_cleared`,
+        // which refuses the DELETE retryable instead (HIGH-1)
+        let stamp = self.host.order_stamp().unwrap_or(OrderStamp::None);
         let done = delete_commit_ordered(
             self.host.meta.authority(),
             &self.host.rt,
@@ -5847,14 +5876,40 @@ impl<S: ExecSource> SessionExec<S> {
     /// against this DELETE instead of resurrecting the key. Under the key writer fence the caller holds. Answers whether
     /// a stamp was written.
     ///
+    /// S6.23 HIGH-1 (nv-stx5's C1 ruling: a join between the gate and the stamp aborts): only a gate actually read
+    /// closed skips the stamp. A gate that moved under the stamping transaction is dropped, re-read once and the stamp
+    /// retried once; a gate that cannot be read, or moves again, refuses the DELETE retryable. Never `Ok` with an open
+    /// gate and no stamp: the absent-head bound would let a late publication resurrect the key.
+    ///
     /// # Errors
-    /// `ERR_INTERNAL` on an entropy failure; the stamp transaction's.
+    /// `ERR_INTERNAL` on an entropy failure; `MD_AUTHORITY_UNAVAILABLE` (retryable, S3 503) when the gate cannot be
+    /// read or moved twice; the stamp transaction's.
     fn stamp_cleared(
         &self,
         a: &Admitted,
         bucket: BucketId,
         key: &ObjectKey,
     ) -> Result<bool, NvStxError> {
+        // S6.23 (the md.cleared_at gate): the one stamp-or-not decision; each attempt mints a fresh CommitId and
+        // marker generation (SEAM-05 INV-IO-03; a moved attempt wrote nothing)
+        super::cleared_at_gate::clear_ordered(
+            || self.host.order_stamp(),
+            || self.host.fresh_order_stamp(),
+            |stamp| self.stamp_cleared_once(a, bucket, key, stamp),
+        )
+    }
+
+    /// One stamping transaction of [`Self::stamp_cleared`] under `stamp`, with a freshly minted commit identity.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` on an entropy failure; the stamp transaction's.
+    fn stamp_cleared_once(
+        &self,
+        a: &Admitted,
+        bucket: BucketId,
+        key: &ObjectKey,
+        stamp: OrderStamp,
+    ) -> Result<nv_stx_object_io::pipeline::delete::ClearOutcome, NvStxError> {
         use nv_stx_object_io::pipeline::delete::{ClearRequest, stamp_cleared};
         let internal = || NvStxError::builder(err::ERR_INTERNAL).build();
         // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
@@ -5870,8 +5925,7 @@ impl<S: ExecSource> SessionExec<S> {
                 key,
                 commit_id,
                 marker_generation,
-                // S6.23 (the md.cleared_at gate): the one stamp-or-not decision
-                stamp: self.host.order_stamp(),
+                stamp,
             },
         ))
     }
