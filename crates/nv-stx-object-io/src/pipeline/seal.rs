@@ -61,9 +61,40 @@ pub enum OpenError {
     /// The record's envelope or tag did not authenticate: a tampered payload, AAD field, KEY_CONTEXT or WRAPPED_DEK, or
     /// a KMS refusal of the record's envelope. An integrity failure: no byte of the record is released.
     Authentication,
+    /// (S4.12b part (b), nv-stx7's R3 and condition 5) The KMS refused to release the record's DEK for a reason that
+    /// is not the envelope's integrity: `KEY_UNAVAILABLE` (also a destroyed version), `NAMESPACE_INACTIVE`,
+    /// `KEY_REVOKED`, `RATE_LIMITED` or `UNAVAILABLE`. `busy` is set for `RATE_LIMITED` and `UNAVAILABLE` (the
+    /// answers a caller must back off from). A GET renders it exactly as [`OpenError::Authentication`] (today's error,
+    /// no byte); the scrub records it as "unverifiable this pass", never as an integrity finding.
+    KeyUnavailable {
+        /// `RATE_LIMITED` or `UNAVAILABLE`.
+        busy: bool,
+    },
     /// No key could be had (no provider, the KMS unreachable or refusing the session): the read fails closed with this
     /// error, never as plaintext.
     Key(NvStxError),
+}
+
+/// (S4.12b part (b), nv-stx7's R1') The key state one scrub open's unwrap ran under: the KMS session's highest
+/// revocation sequence, read with the unwrap. The scrub offers the verified ciphertext only while
+/// [`RecordOpener::key_use_current`] still answers `true` for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyUse {
+    revocation_seq: u64,
+}
+
+impl KeyUse {
+    /// The key state at revocation sequence `revocation_seq`.
+    #[must_use]
+    pub const fn at(revocation_seq: u64) -> Self {
+        Self { revocation_seq }
+    }
+
+    /// The revocation sequence.
+    #[must_use]
+    pub const fn revocation_seq(self) -> u64 {
+        self.revocation_seq
+    }
 }
 
 /// Opens records of encrypted buckets for every GET (SEAM-15 §3.8 GET sequence: unwrap the record's DEK, open, verify the
@@ -84,6 +115,33 @@ pub trait RecordOpener: Send + Sync {
         superseding: Option<&Superseding>,
         buf: &mut [u8],
     ) -> Result<(), OpenError>;
+
+    /// (S4.12b part (b)) The scrub's verify-only open of one sealed stripe member under the kernel's scrub-open context
+    /// `ctx` (operation `SCRUB_OPEN`, its bucket the stripe's): as [`RecordOpener::open`], with the DEK unwrapped for and
+    /// used by this one open only, and the [`KeyUse`] its unwrap ran under. The caller never releases `buf`'s plaintext:
+    /// it wipes it and offers only the ciphertext it verified. The default refuses (an opener that cannot say its key
+    /// state never feeds a repair) and zeroes `buf`.
+    ///
+    /// # Errors
+    /// [`OpenError`]; the default [`OpenError::KeyUnavailable`].
+    fn open_for_scrub(
+        &self,
+        ctx: &RequestContext,
+        header: &RecordHeaderV1,
+        superseding: Option<&Superseding>,
+        buf: &mut [u8],
+    ) -> Result<KeyUse, OpenError> {
+        let _ = (ctx, header, superseding);
+        buf.fill(0);
+        Err(OpenError::KeyUnavailable { busy: false })
+    }
+
+    /// (S4.12b part (b), nv-stx7's R1') Whether the key state `used` (an [`RecordOpener::open_for_scrub`]'s) is still
+    /// current for `ctx`'s namespace: no revocation seen since its unwrap. Read only. The default answers `false`.
+    fn key_use_current(&self, ctx: &RequestContext, used: KeyUse) -> bool {
+        let _ = (ctx, used);
+        false
+    }
 }
 
 /// The sealer's word, checked before anything is written: the header names an applied encryption suite of the SEAM-02

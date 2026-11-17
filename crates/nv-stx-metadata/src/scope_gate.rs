@@ -202,6 +202,8 @@ use crate::authority::MarkerPut;
 use crate::authority::MdError;
 use crate::authority::MetadataScope;
 use crate::authority::OP_AUDIT_SEAL;
+use crate::authority::OP_PARITY_SCRUB;
+use crate::authority::OP_SCRUB_OPEN;
 use crate::authority::OUTBOX_PARTITIONS;
 use crate::authority::OutboxConsumerKey;
 use crate::authority::PolicyStripeKey;
@@ -644,13 +646,21 @@ impl ScopeGate {
     /// The gate of a transaction under `scope`.
     ///
     /// # Errors
-    /// `MD_SCOPE_VIOLATION` for a `FeedDelivery` scope without a consumer (no product constructor builds one); the
-    /// key codec's errors.
+    /// `MD_SCOPE_VIOLATION` for a `FeedDelivery` scope without a consumer (no product constructor builds one), and (S4.12b
+    /// part (b)) for a `ParityScrub` scope whose operation is not a scrub's or a scrub operation under another purpose;
+    /// the key codec's errors.
     pub fn new(scope: &MetadataScope) -> Result<Self, MdError> {
         // SEAM-14 INV-AUZ-13: (B5-18 M1, nv-stx7's condition 3) the purpose and the operation are paired both ways:
         // NamespaceAuditSeal opens only for an audit-seal scope, and an audit-seal scope opens no other purpose
         let sealing = scope.purpose() == ScopePurpose::NamespaceAuditSeal;
         if sealing != (scope.operation() == Some(OP_AUDIT_SEAL)) {
+            return Err(violation());
+        }
+        // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) the purpose and the scrub operations are paired
+        // both ways: ParityScrub opens only for OP_PARITY_SCRUB or OP_SCRUB_OPEN, and neither opens any other purpose
+        let scrubbing = scope.purpose() == ScopePurpose::ParityScrub;
+        let scrub_op = matches!(scope.operation(), Some(OP_PARITY_SCRUB | OP_SCRUB_OPEN));
+        if scrubbing != scrub_op {
             return Err(violation());
         }
         let own_cursor = match scope.purpose() {

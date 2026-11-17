@@ -13,6 +13,7 @@
 //! (pools not open on this node), before any byte of the GET. (A record read in S6.9 pieces may have released earlier
 //! pieces, each verified against its own table CRCs, before a later piece's read fails, as for a plain record.)
 
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nv_stx_encoded_store::store::{EncodedStore, ReadRequest, Representation, StoreScope};
@@ -32,16 +33,19 @@ use super::super::repair::{RepairIntent, RepairQueue};
 use nv_stx_format::stripe::{StripeDescriptorV1, decode_stripe_descriptor_authenticated};
 use nv_stx_kernel::resources::buffers::HostPool;
 use nv_stx_metadata::authority::{
-    GuardedTxn, MdError, ReadSnapshot, RecordDirectoryKey, StripeDescriptorKey, Versioned,
+    GuardedTxn, MdError, MetadataAuthority, MetadataScope, OP_SCRUB_OPEN, ReadSnapshot,
+    RecordDirectoryKey, ScopedRange, StripeDescriptorKey, TxnOptions, Versioned,
 };
 use nv_stx_metadata::records::record_directory::{
-    RecordDirectoryEntry, StripeDescriptorBody, StripeRef,
+    RecordDirectoryEntry, StripeDescriptorBody, StripeRef, SupersedingEnvelope,
 };
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{EcGroupId, InternalGenerationId, RecordId, SecurityDomainId};
 
 use super::super::ec::{CoderBufs, ParityCoder};
 use super::super::engine::GetRequest;
+use super::super::scrub_open::ScrubOpen;
+use super::super::seal::OpenError;
 use super::super::stripe_auth::{DescriptorAuth, DescriptorRefusal, check_descriptor};
 use super::{
     CheckRange, GetError, Integrity, MAX_READ_WINDOW, PlannedRead, RecordCheck, Served,
@@ -58,6 +62,9 @@ struct Member {
     crc: u32,
     allocation: [u8; 16],
     pool: [u8; 16],
+    /// (S4.12b part (b)) What the member's record must be, from its directory entry (the scrub's open of a rebuilt
+    /// sealed member checks its escrow-framed header and bytes against it, as a GET's window does).
+    expected: super::ExpectedRecord,
 }
 
 /// A stripe a GET reads, as its snapshot names it: its descriptor's shape and members, the coder, the members' READ
@@ -267,6 +274,47 @@ impl<T: GuardedTxn> StripeRows for TxnRows<'_, T> {
     }
 }
 
+/// What [`SupersedingSource::newest`] answers.
+pub(super) type SupersedingRead<'s> =
+    Pin<Box<dyn Future<Output = Result<Option<Arc<super::Superseding>>, MdError>> + Send + 's>>;
+
+/// S4.12b part (b) (LOW-1 of the review of df9c9d8a9): where the scrub reads one sealed data member's newest
+/// SupersedingEnvelope `0x26` row (SEAM-15 §3.7: its open uses the envelope a GET of it would), only for a member it is
+/// about to open; never for a healthy member, a parity member or a scrub with no opener.
+pub(super) trait SupersedingSource: Send + Sync {
+    /// The newest SupersedingEnvelope row of `record`, `None` when it was never rewrapped.
+    fn newest<'s>(&'s self, record: &'s RecordId) -> SupersedingRead<'s>;
+}
+
+/// S4.12b part (b): the scrub's [`SupersedingSource`]: one read-only transaction under the scrub's own maintenance
+/// `scope` per lookup (nothing locked or written; rolled back).
+pub(super) struct ScrubSuperseding<'a, A> {
+    pub(super) md: &'a A,
+    pub(super) scope: &'a MetadataScope,
+}
+
+impl<A: MetadataAuthority> SupersedingSource for ScrubSuperseding<'_, A> {
+    fn newest<'s>(&'s self, record: &'s RecordId) -> SupersedingRead<'s> {
+        Box::pin(async move {
+            let mut txn = self
+                .md
+                .begin(self.scope, TxnOptions::publication(self.scope.deadline()))
+                .await?;
+            let range = ScopedRange::<SupersedingEnvelope>::of_record(record);
+            // the record's range sorts by key ID, then newest version first: its first row is its newest rewrap
+            let rows = txn.scan::<SupersedingEnvelope>(&range, 1).await;
+            // read-only: nothing was locked or written
+            let _ = GuardedTxn::rollback(txn).await;
+            Ok(rows?.into_iter().next().map(|(_, row)| {
+                Arc::new(super::Superseding {
+                    key_context: row.record.key_context,
+                    wrapped_dek_value: row.record.wrapped_dek_value,
+                })
+            }))
+        })
+    }
+}
+
 /// S4.12b C2 (SEAM-04 §3.12 [ARCH], the SEAM-04 owner's C2 ruling): a sealed stripe's descriptor is v2 with a tag that
 /// verifies under the domain's manifest-auth key, a raw one's v1; a strip, injection or bad tag is an integrity failure
 /// before any byte, never a read of the record without its stripe. `Ok(None)` is an unusable (undecodable) descriptor.
@@ -441,6 +489,7 @@ async fn read_stripe<Sn: StripeRows>(
             crc: f.fragment_crc32c,
             allocation,
             pool,
+            expected,
         });
     }
     Ok(Some(Arc::new(EcStripe {
@@ -629,6 +678,11 @@ pub(super) async fn scrub_stripe_of<R: StripeRows>(
 /// its parity frame derived from the data members' verified headers ([`parity_from_data`]), so its parity members are
 /// offered too; a stripe with fewer than `k` usable members returns its unreadable members (counted, nothing offered).
 ///
+/// S4.12b part (b) (XO MAJOR): with `open`, a sealed stripe's unreadable DATA member is verified by one open under the
+/// kernel's scrub-open context and its ciphertext offered ([`scrub_open_sealed`]); a member that open leaves
+/// unverifiable this pass (budget, hold, a KMS refusal) is not returned. Without `open` such a member is returned and
+/// not offered, as before. `open`'s [`SupersedingSource`] is read only for a member about to be opened.
+///
 /// # Errors
 /// `IO_INTEGRITY_FAILURE` ([`Integrity::Stripe`]) for a stripe of another tenant or namespace than `ctx`'s.
 pub(super) async fn scrub_read<S: EncodedStore>(
@@ -636,6 +690,7 @@ pub(super) async fn scrub_read<S: EncodedStore>(
     store: &S,
     ctx: &Arc<RequestContext>,
     scopes: &[Arc<StoreScope>],
+    open: Option<(&ScrubOpen<'_>, &dyn SupersedingSource)>,
 ) -> Result<Vec<usize>, GetError> {
     // SEAM-04 INV-PF-06: a stripe is one namespace's; another's is an isolation alarm, never read
     let own = ctx.scope();
@@ -685,7 +740,216 @@ pub(super) async fn scrub_read<S: EncodedStore>(
         Err(e) => return Err(e),
     };
     stripe.offer_unreadable(&data.frags, &bad);
+    // S4.12b part (b): a sealed stripe's unreadable data members, each through its own verified open (offer_unreadable
+    // never offers one); SEAM-05 INV-IO-10 (nv-stx's (a)): a plain stripe never reaches the opener
+    if let Some((open, rows)) = open
+        && stripe.sealed
+    {
+        let k = usize::from(stripe.k);
+        let mut kept = Vec::with_capacity(bad.len());
+        for i in bad {
+            if i >= k {
+                kept.push(i);
+                continue;
+            }
+            match scrub_open_sealed(stripe, &data, i, open, rows).await {
+                SealedScrub::Offered | SealedScrub::Integrity => kept.push(i),
+                // nv-stx's (e), nv-stx7's condition 5: unverifiable this pass is never scrub_bad
+                SealedScrub::Unverifiable => {}
+            }
+        }
+        return Ok(kept);
+    }
     Ok(bad)
+}
+
+/// What one sealed member's scrub open came to.
+enum SealedScrub {
+    /// Verified and its ciphertext offered for repair.
+    Offered,
+    /// An integrity finding: the open failed under a granted key, the facts or CRC did not check, or the context guard
+    /// refused (nv-stx's (f)); nothing offered.
+    Integrity,
+    /// Unverifiable this pass: the budget, the hold, the mint, a KMS refusal or a moved revocation sequence; nothing
+    /// offered, the next pass retries (nv-stx7's condition 5, nv-stx's (e)).
+    Unverifiable,
+}
+
+/// S4.12b part (b) (XO MAJOR, durability; nv-stx's conditions a-f, nv-stx7's conditions 1-8 with R1'-R4): the scrub's
+/// repair of sealed data member `index` of `stripe`, whose own read failed and whose ciphertext `data` rebuilt (checked
+/// against the descriptor CRC32C). The same R1g open a GET's window runs: the member's escrowed header (from a parity
+/// record that checked out), the directory's facts and `payload_crc32c`, then one open under the kernel's scrub-open
+/// context minted for this stripe, into a private buffer zeroized on every exit, off the async executor. Only after the
+/// AEAD verify, with the KMS session's revocation sequence unchanged since the unwrap and no private buffer alive, is
+/// the CIPHERTEXT offered through `offer_repair` (R1g), whose repair rechecks at apply. Nothing of the key or the
+/// plaintext reaches EC or repair. The member's newest SupersedingEnvelope row is read from `rows` only here, for the
+/// member about to be opened; a failed read leaves this member unverifiable this pass, never its stripe.
+async fn scrub_open_sealed(
+    stripe: &EcStripe,
+    data: &Rebuilt,
+    index: usize,
+    open: &ScrubOpen<'_>,
+    rows: &dyn SupersedingSource,
+) -> SealedScrub {
+    let budget = open.budget;
+    // nv-stx's (f): one warn per failure, with the stripe, the member and the code; never key material or plaintext
+    let finding = |code: nv_stx_errors::ErrorCode, why: &'static str| {
+        tracing::warn!(
+            stripe = ?stripe.stripe_id,
+            member = index,
+            code = %code,
+            why,
+            "io.scrub: a sealed stripe member failed its verify; it is not offered for repair"
+        );
+        budget.note_integrity();
+        SealedScrub::Integrity
+    };
+    let unverifiable = |why: &'static str| {
+        tracing::warn!(
+            stripe = ?stripe.stripe_id,
+            member = index,
+            why,
+            "io.scrub: a sealed stripe member is unverifiable this pass; it stays under-protected and is retried next pass"
+        );
+        budget.note_unverifiable();
+        SealedScrub::Unverifiable
+    };
+    let integrity = nv_stx_errors::io::IO_INTEGRITY_FAILURE;
+    let (Some(member), Some(bytes)) = (stripe.members.get(index), data.frags.get(index)) else {
+        return finding(integrity, "no rebuilt bytes for the member");
+    };
+    // SEAM-15 INV-KEY-28: the member's own escrowed header, from a parity record that checked out, never a sibling's
+    let Some(escrow) = data
+        .escrow
+        .as_ref()
+        .and_then(|e| e.get(index))
+        .filter(|e| e.record_id == *member.req.record_id.as_bytes())
+    else {
+        return finding(integrity, "no escrow entry names the member");
+    };
+    // SEAM-05 INV-IO-10: (nv-stx's (a)) the opener runs only for a member whose escrowed header says it is encrypted
+    if escrow.encryption_code == nv_stx_format::record::ENCRYPTION_NONE {
+        return finding(
+            integrity,
+            "the escrowed header of a sealed member says encryption none",
+        );
+    }
+    // nv-stx7's condition 6, nv-stx's (e): bounded per pass, one in flight; a refusal here is never scrub_bad
+    let Some(_slot) = budget.take() else {
+        return unverifiable("the namespace's scrub opens are spent, held or stopped this pass");
+    };
+    // SEAM-14 INV-AUZ-13: (nv-stx's (b), nv-stx7's condition 2) the kernel mints the open's context for this stripe now;
+    // never the noted request context
+    let Some(ctx) = open.mint.mint(stripe.bucket).await else {
+        return unverifiable("no scrub-open context this pass");
+    };
+    // SEAM-14 INV-AUZ-13: (nv-stx7's condition 2) before any key call: a scrub-open context, of the stripe's bucket and
+    // namespace; anything else (a noted request context, another bucket or namespace) is refused and opens nothing
+    let own = ctx.scope();
+    if ctx.operation() != OP_SCRUB_OPEN
+        || ctx.bucket().map(|b| b.bucket) != Some(stripe.bucket)
+        || *own.tenant.as_bytes() != stripe.tenant
+        || *own.namespace.as_bytes() != stripe.namespace
+    {
+        return finding(
+            nv_stx_errors::err::ERR_CONCEALED_DENIED,
+            "the open's context is not the kernel's scrub-open context of the stripe's bucket",
+        );
+    }
+    // the header the member's seal bound (the R1g frame), then the directory's facts and CRC (SEAM-05 INV-IO-12)
+    let Ok(len) = u64::try_from(bytes.len()) else {
+        return finding(integrity, "the member's length");
+    };
+    let mut header = super::super::put::data_header(
+        stripe.tenant,
+        stripe.namespace,
+        member.expected.facts().security_domain,
+        escrow.record_id,
+        len,
+        escrow.tlvs.clone(),
+    );
+    header.encryption_code = escrow.encryption_code;
+    header.encryption_version = escrow.encryption_version;
+    if super::sealed_facts(&header, &member.expected, bytes).is_err() {
+        return finding(
+            integrity,
+            "the escrow-framed member disagrees with its directory entry",
+        );
+    }
+    // S4.12b part (b) (SEAM-15 §3.7): the member's newest rewrap, so that its open uses the envelope a GET of it would;
+    // read only now, for a member about to be opened, and a failed read is this member's alone (unverifiable, no hold)
+    let Ok(superseding) = rows.newest(&member.req.record_id).await else {
+        return unverifiable("its SupersedingEnvelope row could not be read this pass");
+    };
+    // SEAM-15 INV-KEY-12: (nv-stx7's condition 4, R1') the DEK is unwrapped for and used by this one open, inside the
+    // blocking task, and dropped there with the plaintext buffer (zeroized by its drop on every exit, an unwind
+    // included) before anything else happens; nothing of either is returned, logged or kept
+    let mut plain = budget.private_copy(bytes);
+    let (opener, octx) = (Arc::clone(&open.opener), Arc::clone(&ctx));
+    budget.note_open();
+    let opened = tokio::task::spawn_blocking(move || {
+        let r = opener.open_for_scrub(&octx, &header, superseding.as_deref(), plain.as_mut());
+        drop(plain);
+        r
+    })
+    .await;
+    let used = match opened {
+        Ok(Ok(used)) => used,
+        // nv-stx's (f): an AEAD failure under a granted key is an integrity finding
+        Ok(Err(OpenError::Authentication)) => {
+            return finding(
+                integrity,
+                "the open's AEAD verify failed under a granted key",
+            );
+        }
+        // nv-stx7's condition 5 and R2: a KMS refusal is unverifiable, never a finding; a busy one stops the
+        // namespace's opens for the pass, with no retry loop
+        Ok(Err(OpenError::KeyUnavailable { busy })) => {
+            if busy {
+                budget.stop_busy();
+            }
+            return unverifiable("the KMS refused the member's key this pass");
+        }
+        // MED-1 of the review of df9c9d8a9: only an unreachable or busy key authority holds the namespace (R2)
+        Ok(Err(OpenError::Key(e))) => {
+            let code = e.code();
+            // nv-stx's (f): the opener's own context guard refusing the scrub-open context is a guard trip, an
+            // integrity finding (scrub_bad), never a hold
+            if code == nv_stx_errors::err::ERR_CONCEALED_DENIED {
+                return finding(
+                    code,
+                    "the opener's context guard refused the scrub-open context",
+                );
+            }
+            // nv-stx7's R2: the key authority unreachable or refusing the session is an UNAVAILABLE answer
+            if code == nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE {
+                budget.stop_busy();
+                return unverifiable("the key authority is unavailable this pass");
+            }
+            // any other key-path refusal (no such feature, an unsupported suite, an internal refusal) is this member's
+            // alone: unverifiable this pass, no hold; the namespace's other members are still opened
+            return unverifiable("the member's key path refused it this pass");
+        }
+        Err(_) => return unverifiable("the open's blocking task did not finish"),
+    };
+    // SEAM-15 INV-KEY-12: (R1' test (b)) no DEK or plaintext buffer of this namespace's scrub is alive at the offer
+    if budget.live_plaintexts() != 0 {
+        tracing::error!(
+            stripe = ?stripe.stripe_id,
+            member = index,
+            "io.scrub: a private plaintext buffer is alive at the offer; nothing is offered"
+        );
+        return unverifiable("a private plaintext buffer is alive");
+    }
+    // SEAM-15 INV-KEY-28: GET-equal guard (AEAD verify) + revocation-seq check; deadline/KeyUseEpoch when kms-client consumes revocation notices
+    if !open.opener.key_use_current(&ctx, used) {
+        return unverifiable("the KMS session's revocation sequence moved since the unwrap");
+    }
+    // nv-stx's (d): the existing R1g sealed-repair path, the verified ciphertext with its escrowed header
+    if stripe.offer_repair(index, bytes, Some(escrow)) {
+        budget.note_offered();
+    }
+    SealedScrub::Offered
 }
 
 /// S4.12b C1: the read of a sealed stripe's data record. Healthy, it is read and opened as any sealed record. When that
@@ -774,14 +1038,16 @@ impl EcStripe {
     /// representation, staging lease and TLVs, EC_ESCROW byte for byte, EC_FRAGMENT with this member's index; never a
     /// data member's header, and nothing without such a record or when two disagree (logged). S4.12b R1i: with NO parity
     /// record verified, the frame derived from all `k` verified data headers ([`EcStripe::derive_parity`]), never one
-    /// of those headers itself; nothing when that derivation refused.
-    fn offer_repair(&self, index: usize, bytes: &[u8], escrow: Option<&EscrowEntry>) {
+    /// of those headers itself; nothing when that derivation refused. S4.12b part (b): a sealed data member is also
+    /// offered by the scrub, after its own verified open ([`scrub_open_sealed`]). Returns whether the member was queued
+    /// by this call.
+    fn offer_repair(&self, index: usize, bytes: &[u8], escrow: Option<&EscrowEntry>) -> bool {
         let Some(queue) = &self.repair else {
-            return;
+            return false;
         };
         let (Some(member), Ok(member_index)) = (self.members.get(index), u32::try_from(index))
         else {
-            return;
+            return false;
         };
         // SEAM-04 INV-PF-20: S4.12b R1h, a sealed stripe's parity is rewritten under its own record ID with the
         // non-physical header fields the PUT wrote it with, taken from a parity record of the same stripe that checked
@@ -789,7 +1055,7 @@ impl EcStripe {
         let parity = self.sealed && index >= usize::from(self.k);
         let parity_frame = if parity {
             let Some(frame) = self.parity_frame(index) else {
-                return;
+                return false;
             };
             Some(frame)
         } else {
@@ -803,7 +1069,7 @@ impl EcStripe {
                     member = index,
                     "io.get: a sealed stripe's lost data member has no escrow entry naming it; it is not offered for repair"
                 );
-                return;
+                return false;
             };
             Some(e)
         } else {
@@ -818,7 +1084,7 @@ impl EcStripe {
                 .and_then(|s| s.as_ref())
                 .map(|s| *s.capability.as_bytes()),
         ) else {
-            return;
+            return false;
         };
         let Some(s) = parity_frame.or_else(|| self.sibling.lock().ok().and_then(|s| s.clone()))
         else {
@@ -827,7 +1093,7 @@ impl EcStripe {
                 member = index,
                 "io.get: a rebuilt stripe member has no verified sibling header; it is not offered for repair"
             );
-            return;
+            return false;
         };
         let (representation, tlvs) = match sealed {
             Some(e) => {
@@ -864,6 +1130,7 @@ impl EcStripe {
                 "io.get: a lost erasure-coded stripe member is queued for repair"
             );
         }
+        offered
     }
 
     /// S4.12b R1a: keeps the first verified data member's header fields (index `i` < k).
@@ -1782,6 +2049,16 @@ mod tests {
             crc: crc32c(&PAYLOAD),
             allocation: [0x30 + i; 16],
             pool: [0x20 + i; 16],
+            // (S4.12b part (b)) the offer path never reads these: what the scrub's open checks a sealed member against
+            expected: super::super::ExpectedRecord {
+                facts: super::super::RecordFacts {
+                    record_id: [0x10 + i; 16],
+                    security_domain: [3; 16],
+                    stored_length: u64::try_from(PAYLOAD.len()).unwrap(),
+                    repr: super::super::RecordRepr::NONE,
+                },
+                payload_crc32c: crc32c(&PAYLOAD),
+            },
         }
     }
 
