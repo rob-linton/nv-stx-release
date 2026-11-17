@@ -285,6 +285,89 @@ fn a_good_session_returns_the_namespace_families() {
     }
 }
 
+/// ALLOW (XO MAJOR, #2669 review M1; ruling R22): a recorder holding 1025 namespaces, past the telemetry channel's
+/// 1,024 families, each with one request recorded directly into the recorder (not served through the pipeline), crosses
+/// the lb's SCC session to the agent's session code whole: 1025 namespaces, and the highest one renders its `_count` 1.
+#[test]
+fn s422_slice2_namespace_1025_is_served_not_cut() {
+    let m = S3RequestMetrics::new();
+    for i in 1..=1025 {
+        m.record(
+            Some(ns(i)),
+            Some(S3OperationId::GetObject),
+            Outcome::Ok,
+            Duration::from_millis(1),
+        );
+    }
+    assert_eq!(m.snapshot().namespaces.len(), 1025, "harness");
+    let l = launch();
+    let mut bridge = Bridge::new(&l, &m);
+    let mut s = SccSession::open(&mut bridge, &token(), Role::Lb).unwrap();
+    let snap = s.namespace_metrics(rid()).unwrap();
+    assert_eq!(snap.namespaces.len(), 1025);
+    let top = ns(1025);
+    let text = render(
+        &ExportScope::Namespace(top.to_text()),
+        &snap.namespaces[&top],
+    )
+    .unwrap();
+    assert!(
+        text.contains(
+            "nvstx_s3_request_duration_seconds_count{op=\"GetObject\",outcome=\"ok\"} 1\n"
+        ),
+        "{text}"
+    );
+}
+
+/// XO ruling on #2692 review L4: past the recorder's total series cap, a namespace it could not admit is absent from
+/// the snapshot, and the report the agent assembles carries the recorder's `series_dropped`, which the agent's store
+/// shows as "not recorded (recorder cap)".
+#[test]
+fn s422_slice2_past_the_recorder_cap_the_report_says_so() {
+    let m = S3RequestMetrics::with_series_cap(1);
+    let ms = Duration::from_millis(1);
+    m.record(Some(ns(1)), Some(S3OperationId::GetObject), Outcome::Ok, ms);
+    m.record(Some(ns(2)), Some(S3OperationId::GetObject), Outcome::Ok, ms);
+    assert_eq!(
+        m.series_dropped(),
+        1,
+        "harness: namespace 2 is past the cap"
+    );
+    let l = launch();
+    let mut bridge = Bridge::new(&l, &m);
+    let mut s = SccSession::open(&mut bridge, &token(), Role::Lb).unwrap();
+    let snap = s.namespace_metrics(rid()).unwrap();
+    assert_eq!(snap.series_dropped, 1);
+    assert!(snap.namespaces.contains_key(&ns(1)));
+    assert!(!snap.namespaces.contains_key(&ns(2)));
+}
+
+/// XO ruling on #2692 review M2: past the recorder's namespace limit, the namespace it could not hold is absent from the
+/// snapshot, and the report the agent assembles carries the recorder's `unrecorded`, which the agent's store shows as
+/// "not recorded" rather than "no data".
+#[test]
+fn s422_slice2_past_the_namespace_limit_the_report_says_so() {
+    use crate::pipeline::s3_metrics::MAX_NAMESPACES;
+    let m = S3RequestMetrics::new();
+    let ms = Duration::from_millis(1);
+    let over = MAX_NAMESPACES as u128 + 1;
+    for i in 1..=over {
+        m.record(Some(ns(i)), Some(S3OperationId::GetObject), Outcome::Ok, ms);
+    }
+    assert_eq!(
+        m.unrecorded(),
+        1,
+        "harness: the last namespace is past the limit"
+    );
+    let l = launch();
+    let mut bridge = Bridge::new(&l, &m);
+    let mut s = SccSession::open(&mut bridge, &token(), Role::Lb).unwrap();
+    let snap = s.namespace_metrics(rid()).unwrap();
+    assert_eq!(snap.unrecorded, 1);
+    assert_eq!(snap.namespaces.len(), MAX_NAMESPACES);
+    assert!(!snap.namespaces.contains_key(&ns(over)));
+}
+
 /// DENY: an agent holding another launch's token does not manage this lb: the session never opens and no query is
 /// answered.
 #[test]

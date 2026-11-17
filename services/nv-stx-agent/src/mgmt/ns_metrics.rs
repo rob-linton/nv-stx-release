@@ -11,9 +11,14 @@
 //! - **Store.** [`NamespaceMetricStore`] holds the last fetched snapshot (per namespace its families, the fetch time
 //!   and the lb recorder's epoch) and refreshes it through the client when it is older than [`CACHE_FOR`]. A refresh
 //!   replaces the whole snapshot, never adds to it; a failed refresh (no launch, the lb unreachable, no capability, a
-//!   refused report) drops it. [`NamespaceMetricStore::render`] renders one namespace with
+//!   refused report) drops it. [`NamespaceMetricStore::exposition`] renders one namespace with
 //!   `nv_stx_telemetry::export::prometheus::render` under `ExportScope::Namespace` only: no snapshot, or no series of
-//!   that namespace, is `None` (absent, never 0; SEAM-18 INV-TEL-15).
+//!   that namespace in a snapshot whose recorder held both its limits (nothing dropped at its total series cap and
+//!   nothing unrecorded at its namespace limit), is `None` (absent, never 0; SEAM-18 INV-TEL-15). No series of that
+//!   namespace in a snapshot whose recorder dropped points at its total series cap (`series_dropped`) or could not
+//!   record requests at its namespace limit (`unrecorded`) is [`NsExposition::NotRecorded`], shown as
+//!   [`NOT_RECORDED`]: the namespace may be one the recorder could not admit, so it is never shown as having no data
+//!   (XO rulings on #2692 review L4 and M2, 16 November 2026).
 //! - **Isolation.** Namespace samples never enter `SystemMetricSource` or `system_exposition` (SEAM-18 INV-TEL-09,
 //!   INV-TEL-10); this module is their only holder. No route reads it in this slice (slices 2-3).
 //!
@@ -147,6 +152,39 @@ impl NsMetricsSource for SupervisorLbScc {
     }
 }
 
+/// What the store shows for one namespace ([`NamespaceMetricStore::exposition`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.22 slices 2-3 serve the namespace exposition routes"
+    )
+)]
+pub(crate) enum NsExposition {
+    /// The namespace's exposition, rendered under `ExportScope::Namespace` only.
+    Rendered(String),
+    /// The snapshot holds no series of the namespace and the lb recorder dropped points at its total series cap or
+    /// could not record requests at its namespace limit: the namespace may not have been recorded (module docs
+    /// "Store").
+    NotRecorded {
+        /// The recorder's dropped points at its total series cap since its start.
+        series_dropped: u64,
+        /// The recorder's requests not recorded at its namespace limit since its start.
+        unrecorded: u64,
+    },
+}
+
+/// The text a caller shows for [`NsExposition::NotRecorded`], never "no data".
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.22 slices 2-3 serve the namespace exposition routes"
+    )
+)]
+pub(crate) const NOT_RECORDED: &str = "not recorded (recorder cap)";
+
 /// The last fetched snapshot and when it was fetched.
 struct Held {
     at: Instant,
@@ -190,9 +228,9 @@ impl NamespaceMetricStore {
         }
     }
 
-    /// `ns`'s families from a snapshot at most `cache_for` old (refreshed first when older); `None` when there is no
-    /// snapshot or it holds no series of `ns`.
-    pub(crate) fn fetch(&self, ns: &NamespaceId) -> Option<Vec<Family>> {
+    /// `ns`'s families (if the snapshot holds any) and the snapshot's `series_dropped` and `unrecorded`, from a
+    /// snapshot at most `cache_for` old (refreshed first when older); `None` when there is no snapshot.
+    fn lookup(&self, ns: &NamespaceId) -> Option<(Option<Vec<Family>>, u64, u64)> {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let fresh = held
             .as_ref()
@@ -204,17 +242,48 @@ impl NamespaceMetricStore {
                 snapshot,
             });
         }
-        held.as_ref()?.snapshot.namespaces.get(ns).cloned()
+        let snapshot = &held.as_ref()?.snapshot;
+        Some((
+            snapshot.namespaces.get(ns).cloned(),
+            snapshot.series_dropped,
+            snapshot.unrecorded,
+        ))
     }
 
-    /// `ns`'s exposition, rendered under `ExportScope::Namespace(ns)` only; `None` when [`NamespaceMetricStore::fetch`]
-    /// has nothing or the render refuses.
-    pub(crate) fn render(&self, ns: &NamespaceId) -> Option<String> {
-        let families = self.fetch(ns)?;
+    /// `ns`'s families from a snapshot at most `cache_for` old (refreshed first when older); `None` when there is no
+    /// snapshot or it holds no series of `ns`.
+    pub(crate) fn fetch(&self, ns: &NamespaceId) -> Option<Vec<Family>> {
+        self.lookup(ns)?.0
+    }
+
+    /// What `ns` shows (module docs "Store"): its exposition, rendered under `ExportScope::Namespace(ns)` only;
+    /// [`NsExposition::NotRecorded`] when the snapshot holds no series of `ns` and the recorder dropped points at its
+    /// series cap or left requests unrecorded at its namespace limit; `None` when there is no snapshot, the snapshot
+    /// holds no series of `ns` and the recorder held both limits (absent, never 0), or the render refuses.
+    pub(crate) fn exposition(&self, ns: &NamespaceId) -> Option<NsExposition> {
+        let (families, series_dropped, unrecorded) = self.lookup(ns)?;
+        let Some(families) = families else {
+            // XO rulings on #2692 L4 and M2: past either recorder limit an absent namespace is "not recorded", never
+            // "no data"
+            return (series_dropped > 0 || unrecorded > 0).then_some(NsExposition::NotRecorded {
+                series_dropped,
+                unrecorded,
+            });
+        };
         // SEAM-18 INV-TEL-09: one namespace's scope; a foreign sample refuses the whole render
         render(&ExportScope::Namespace(ns.to_text()), &families)
+            .map(NsExposition::Rendered)
             .map_err(|e| tracing::warn!(error = ?e, "namespace metrics: the render was refused"))
             .ok()
+    }
+
+    /// `ns`'s rendered text only: [`NamespaceMetricStore::exposition`]'s `Rendered`, else `None`. A caller that
+    /// shows a namespace uses `exposition`, so that a namespace the recorder could not admit reads [`NOT_RECORDED`].
+    pub(crate) fn render(&self, ns: &NamespaceId) -> Option<String> {
+        match self.exposition(ns)? {
+            NsExposition::Rendered(text) => Some(text),
+            NsExposition::NotRecorded { .. } => None,
+        }
     }
 
     /// The held snapshot's lb recorder epoch, if any.

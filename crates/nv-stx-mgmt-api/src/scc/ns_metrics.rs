@@ -3,19 +3,24 @@
 //!
 //! - **Messages.** `NamespaceMetricsQuery` (agent → nv-stx-lb: `request_id`, `part`, `snapshot_id`) and
 //!   `NamespaceMetricsReport` (lb → agent: `request_id`, `snapshot_id`, `part`, `last`, `total_families`, `epoch`,
-//!   `series_dropped`, `families`). A family travels as SEAM-18's telemetry-channel shape
+//!   `series_dropped`, `families`, `families_left_out`, `samples_left_out`, `unrecorded`). A family travels as SEAM-18's telemetry-channel shape
 //!   (`nv_stx_telemetry::export::channel::FamilyValue`) beside its namespace's canonical ID text ([`NamespaceFamily`]).
 //! - **Pull on demand.** Part 0 carries `snapshot_id` 0: the lb takes one snapshot, packs it ([`pack_reports`]), answers
 //!   part 0 with a non-zero `snapshot_id` and keeps the packed parts as session state; the agent then asks parts 1, 2,
 //!   … with that `snapshot_id` until the part marked `last`. The agent ([`NsMetricsAssembler`]) abandons the fetch when
-//!   a report's `request_id`, part number, `snapshot_id`, `epoch`, `series_dropped` or `total_families` is not the
-//!   expected one.
+//!   a report's `request_id`, part number, `snapshot_id`, `epoch`, `series_dropped`, `total_families`,
+//!   `families_left_out`, `samples_left_out` or `unrecorded` is not the expected one.
 //! - **Paging.** Each report is packed to at most [`PACK_TARGET_BYTES`] (under the 64 KiB packet bound). A family too
 //!   large for one report continues in the next: an entry with the same namespace and name as the one before it is a
 //!   continuation and the agent appends its samples. `total_families` counts the distinct families of the snapshot.
-//! - **Bounds.** Per snapshot at most `MAX_FAMILIES` families, `MAX_SAMPLES` samples per family (the telemetry
-//!   channel's), [`MAX_REPORT_SAMPLES`] samples in all and [`MAX_REPORT_PARTS`] parts; the lb leaves the excess out and
-//!   says how much ([`Packed`]), the agent refuses a report set over any of them.
+//! - **Bounds.** Per snapshot at most [`MAX_REPORT_FAMILIES`] families (every packed family carries at least one
+//!   sample, so the sample bound already bounds memory; one family per namespace passes the telemetry channel's
+//!   1,024), `MAX_SAMPLES` samples per family (the telemetry channel's), [`MAX_REPORT_SAMPLES`] samples in all and
+//!   [`MAX_REPORT_PARTS`] parts; the lb leaves the excess out and says how much ([`Packed`]), the agent refuses a report
+//!   set over any of them.
+//! - **Fail closed on a cut** (XO MAJOR, #2669 review M1; owner ruling R22). Every part carries the snapshot's
+//!   `families_left_out` and `samples_left_out` ([`Packed`]); when either is non-zero the agent abandons the fetch
+//!   ([`NsMetricsRefusal::Incomplete`]), so a namespace cut from the snapshot is never read as one without traffic.
 //! - **Registry.** The agent rebuilds every family from the registry (`decode_family`): an unregistered name, a metric
 //!   not exported at namespace scope, an undeclared label key or a wrong value kind refuses the report; so does a
 //!   namespace that is not a canonical ID, and a family that would not render in its own namespace's scope (SEAM-18
@@ -27,7 +32,7 @@ use core::fmt;
 use std::collections::BTreeMap;
 
 use nv_stx_telemetry::export::channel::{
-    BodyError, FamilyValue, MAX_FAMILIES, MAX_SAMPLES, SampleValue, decode_family, encode_family,
+    BodyError, FamilyValue, MAX_SAMPLES, SampleValue, decode_family, encode_family,
 };
 use nv_stx_telemetry::export::prometheus::{ExportScope, Family, RenderError, render};
 use nv_stx_types::id::NamespaceId;
@@ -42,6 +47,9 @@ pub const PACK_TARGET_BYTES: usize = 56 * 1024;
 pub const MAX_REPORT_PARTS: u32 = 512;
 /// The most samples one snapshot carries in all (the lb recorder's total series cap).
 pub const MAX_REPORT_SAMPLES: usize = 65_536;
+/// The most families one snapshot carries: every packed family carries at least one sample, so the sample bound already
+/// bounds memory (owner ruling R22; module docs "Bounds").
+pub const MAX_REPORT_FAMILIES: usize = MAX_REPORT_SAMPLES;
 /// `request_id` length (SEAM-02 `RequestId`, raw).
 const REQUEST_ID_LEN: usize = 16;
 /// An upper bound on a report's bytes besides its families, with the `ScMessage` envelope: a 16-byte `request_id`, the
@@ -100,6 +108,18 @@ pub struct NamespaceMetricsReport {
     /// This part's families.
     #[prost(message, repeated, tag = "8")]
     pub families: Vec<NamespaceFamily>,
+    /// Families the lb left out of the snapshot past its bounds ([`Packed`]), the same in every part; non-zero
+    /// abandons the fetch ([`NsMetricsRefusal::Incomplete`]).
+    #[prost(uint64, tag = "9")]
+    pub families_left_out: u64,
+    /// Samples the lb left out of the snapshot past its bounds ([`Packed`]), the same in every part; non-zero abandons
+    /// the fetch ([`NsMetricsRefusal::Incomplete`]).
+    #[prost(uint64, tag = "10")]
+    pub samples_left_out: u64,
+    /// Requests the lb recorder could not record since its start because it held its namespace limit; the same in
+    /// every part.
+    #[prost(uint64, tag = "11")]
+    pub unrecorded: u64,
 }
 
 /// A whole fetched snapshot, every family rebuilt from the registry under its namespace's scope.
@@ -111,6 +131,8 @@ pub struct NsMetricsSnapshot {
     pub epoch: u64,
     /// The lb recorder's dropped points.
     pub series_dropped: u64,
+    /// The lb recorder's requests not recorded at its namespace limit.
+    pub unrecorded: u64,
     /// Per namespace, its families; every sample in `ExportScope::Namespace(<that namespace's ID text>)`.
     pub namespaces: BTreeMap<NamespaceId, Vec<Family>>,
 }
@@ -129,11 +151,20 @@ pub enum NsMetricsRefusal {
     },
     /// Part 0 carries `snapshot_id` 0.
     SnapshotIdZero,
-    /// A later part's `snapshot_id`, `epoch`, `series_dropped` or `total_families` is not part 0's.
+    /// A later part's `snapshot_id`, `epoch`, `series_dropped`, `total_families`, `families_left_out`,
+    /// `samples_left_out` or `unrecorded` is not part 0's.
     SnapshotChanged,
+    /// Part 0 says the lb left families or samples out of the snapshot: the fetch fails closed rather than read a cut
+    /// namespace as one without traffic.
+    Incomplete {
+        /// Part 0's `families_left_out`.
+        families: u64,
+        /// Part 0's `samples_left_out`.
+        samples: u64,
+    },
     /// More than [`MAX_REPORT_PARTS`] parts.
     TooManyParts,
-    /// More than `MAX_FAMILIES` families, or more than `total_families`.
+    /// More than [`MAX_REPORT_FAMILIES`] families, or more than `total_families`.
     TooManyFamilies,
     /// More than `MAX_SAMPLES` samples in one family, or [`MAX_REPORT_SAMPLES`] in all.
     TooManySamples,
@@ -156,6 +187,10 @@ impl fmt::Display for NsMetricsRefusal {
             Self::PartOrder { want, got } => write!(f, "part {got} answered, part {want} asked"),
             Self::SnapshotIdZero => f.write_str("part 0 carries snapshot_id 0"),
             Self::SnapshotChanged => f.write_str("the snapshot changed between parts"),
+            Self::Incomplete { families, samples } => write!(
+                f,
+                "the lb left {families} families and {samples} samples out of the snapshot"
+            ),
             Self::TooManyParts => write!(f, "more than {MAX_REPORT_PARTS} parts"),
             Self::TooManyFamilies => f.write_str("too many families"),
             Self::TooManySamples => f.write_str("too many samples"),
@@ -204,9 +239,11 @@ impl std::error::Error for NsMetricsError {}
 pub struct Packed {
     /// The reports, part 0 first, `request_id` empty (the lb sets each query's), the last marked `last`.
     pub parts: Vec<NamespaceMetricsReport>,
-    /// Families left out past `MAX_FAMILIES`, [`MAX_REPORT_SAMPLES`] or [`MAX_REPORT_PARTS`].
+    /// Families left out past [`MAX_REPORT_FAMILIES`], [`MAX_REPORT_SAMPLES`] or [`MAX_REPORT_PARTS`]; every part
+    /// carries it as `families_left_out`.
     pub families_left_out: usize,
-    /// Samples left out past `MAX_SAMPLES`, [`MAX_REPORT_SAMPLES`] or [`MAX_REPORT_PARTS`].
+    /// Samples left out past `MAX_SAMPLES`, [`MAX_REPORT_SAMPLES`] or [`MAX_REPORT_PARTS`]; every part carries it as
+    /// `samples_left_out`.
     pub samples_left_out: usize,
 }
 
@@ -349,7 +386,7 @@ pub fn pack_reports(
             };
             let total = v.samples.len();
             let room = MAX_SAMPLES.min(MAX_REPORT_SAMPLES.saturating_sub(samples));
-            if families >= MAX_FAMILIES || room == 0 || p.full {
+            if families >= MAX_REPORT_FAMILIES || room == 0 || p.full {
                 families_left_out = families_left_out.saturating_add(1);
                 samples_left_out = samples_left_out.saturating_add(total);
                 continue;
@@ -373,6 +410,11 @@ pub fn pack_reports(
     let parts = p.finish();
     let n = parts.len();
     let total_families = u32::try_from(families).unwrap_or(u32::MAX);
+    // ruling R22: every part says what was cut, so the agent fails closed on any cut
+    let (left_fam, left_samples) = (
+        u64::try_from(families_left_out).unwrap_or(u64::MAX),
+        u64::try_from(samples_left_out).unwrap_or(u64::MAX),
+    );
     Packed {
         parts: parts
             .into_iter()
@@ -386,6 +428,10 @@ pub fn pack_reports(
                 epoch,
                 series_dropped,
                 families,
+                families_left_out: left_fam,
+                samples_left_out: left_samples,
+                // the caller sets the recorder's count on every part (the lb's `take_snapshot`)
+                unrecorded: 0,
             })
             .collect(),
         families_left_out,
@@ -400,6 +446,9 @@ struct Head {
     epoch: u64,
     series_dropped: u64,
     total_families: u32,
+    families_left_out: u64,
+    samples_left_out: u64,
+    unrecorded: u64,
 }
 
 /// The agent's side of one fetch: the next query to send ([`NsMetricsAssembler::query`]) and each report taken in order
@@ -465,10 +514,20 @@ impl NsMetricsAssembler {
             epoch: r.epoch,
             series_dropped: r.series_dropped,
             total_families: r.total_families,
+            families_left_out: r.families_left_out,
+            samples_left_out: r.samples_left_out,
+            unrecorded: r.unrecorded,
         };
         match self.head {
             None if head.snapshot_id == 0 => return Err(NsMetricsRefusal::SnapshotIdZero),
-            None if head.total_families as usize > MAX_FAMILIES => {
+            // ruling R22: a cut snapshot is refused whole, never read as namespaces without traffic
+            None if head.families_left_out > 0 || head.samples_left_out > 0 => {
+                return Err(NsMetricsRefusal::Incomplete {
+                    families: head.families_left_out,
+                    samples: head.samples_left_out,
+                });
+            }
+            None if head.total_families as usize > MAX_REPORT_FAMILIES => {
                 return Err(NsMetricsRefusal::TooManyFamilies);
             }
             None => self.head = Some(head),
@@ -494,6 +553,7 @@ impl NsMetricsAssembler {
             snapshot_id: head.snapshot_id,
             epoch: head.epoch,
             series_dropped: head.series_dropped,
+            unrecorded: head.unrecorded,
             namespaces: std::mem::take(&mut self.namespaces),
         }))
     }
@@ -522,7 +582,7 @@ impl NsMetricsAssembler {
                     return Err(NsMetricsRefusal::Repeated);
                 }
                 self.families = self.families.saturating_add(1);
-                if self.families > total as usize || self.families > MAX_FAMILIES {
+                if self.families > total as usize || self.families > MAX_REPORT_FAMILIES {
                     return Err(NsMetricsRefusal::TooManyFamilies);
                 }
                 list.push(f);

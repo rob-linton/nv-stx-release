@@ -78,12 +78,16 @@
 //   per-namespace S3 request metrics, keeps its packed parts as session state and answers part 0 with a non-zero
 //   `snapshot_id`; every later query names part `n + 1` and that `snapshot_id`, and the lb closes the session on any
 //   other query. `last` marks the final part. `snapshot_id`, `epoch` (the lb recorder's process-start nonce),
-//   `series_dropped` and `total_families` (the distinct families of the snapshot) are the same in every part; the agent
-//   abandons the fetch when a report's part, request or any of them is not the expected one. Each report is packed to at
-//   most 56 KiB. A `NamespaceFamily` names its namespace by its canonical ID text and carries the family in SEAM-18's
-//   telemetry-channel shape; an entry with the same namespace and name as the entry before it continues that family.
-//   Per snapshot: at most 1,024 families (`MAX_FAMILIES`), 4,096 samples per family (`MAX_SAMPLES`), 65,536 samples
-//   and 512 parts. The agent rebuilds every family from the SEAM-18 metric registry and refuses the report set for an
+//   `series_dropped`, `total_families` (the distinct families of the snapshot), `families_left_out`,
+//   `samples_left_out` and `unrecorded` (requests the lb recorder could not record since its start because it held its
+//   namespace limit) are the same in every part; the agent abandons the fetch when a report's part, request or any of
+//   them is not the expected one. Each report is packed to at most 56 KiB. A `NamespaceFamily` names its namespace by
+//   its canonical ID text and carries the family in SEAM-18's telemetry-channel shape; an entry with the same namespace
+//   and name as the entry before it continues that family. Per snapshot: at most 65,536 families
+//   (`MAX_REPORT_FAMILIES`, equal to the sample bound: every family carries a sample), 4,096 samples per family
+//   (`MAX_SAMPLES`), 65,536 samples and 512 parts. The lb leaves the excess out and counts it in `families_left_out`
+//   and `samples_left_out` (ruling R22); the agent abandons the fetch when either is non-zero, so a cut namespace is
+//   never read as one without traffic. The agent rebuilds every family from the SEAM-18 metric registry and refuses the report set for an
 //   unregistered name, a metric not exported at namespace scope, an undeclared label key, a value of the wrong kind or a
 //   namespace that is not a canonical ID.
 //
@@ -268,7 +272,7 @@ message NamespaceMetricsQuery {
   uint64 snapshot_id = 3;
 }
 
-// One part of the lb's namespace metrics snapshot, nv-stx-lb -> agent (ruling R9; the header's rules).
+// One part of the lb's namespace metrics snapshot, nv-stx-lb -> agent (ruling R9, ruling R22; the header's rules).
 message NamespaceMetricsReport {
   bytes request_id = 1;
   uint64 snapshot_id = 2;
@@ -278,6 +282,15 @@ message NamespaceMetricsReport {
   uint64 epoch = 6;
   uint64 series_dropped = 7;
   repeated NamespaceFamily families = 8;
+  // Families the lb left out of the snapshot past the bounds, the same in every part (ruling R22). Non-zero on part 0
+  // abandons the fetch: a cut namespace is never read as one without traffic.
+  uint64 families_left_out = 9;
+  // Samples the lb left out of the snapshot past the bounds, the same in every part (ruling R22). Non-zero on part 0
+  // abandons the fetch.
+  uint64 samples_left_out = 10;
+  // Requests the lb recorder could not record since its start because it held its namespace limit, the same in every
+  // part.
+  uint64 unrecorded = 11;
 }
 
 // One family of one namespace (or the next samples of the entry before it, when namespace and name repeat).

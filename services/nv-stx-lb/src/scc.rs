@@ -251,12 +251,16 @@ impl<'a, S: SnapshotSource + ?Sized> Session<'a, S> {
             .into_iter()
             .map(|n| (n.namespace, n.families))
             .collect();
-        let packed = pack_reports(
+        let mut packed = pack_reports(
             self.last_snapshot_id,
             s.epoch,
             s.series_dropped,
             &namespaces,
         );
+        // the recorder's count past its namespace limit, the same in every part (XO ruling, #2692 M2)
+        for p in &mut packed.parts {
+            p.unrecorded = s.unrecorded;
+        }
         if packed.families_left_out > 0 || packed.samples_left_out > 0 {
             tracing::warn!(
                 families_left_out = packed.families_left_out,

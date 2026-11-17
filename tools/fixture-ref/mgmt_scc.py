@@ -20,7 +20,7 @@ Each block names its check (`op`):
   the expected role KMS. `ok` cases pass; `reject` cases break one rule each (`why` names it) and are refused.
 - `ns_report`: a packet that decodes to a `NamespaceMetricsReport`, taken as part 0 of a fetch under request ID RID by
   `nv_stx_mgmt_api::scc::NsMetricsAssembler`. `ok` cases give the snapshot the Rust test builds; `reject` cases are
-  refused (an unknown metric name, label key or value, or a namespace that is not canonical).
+  refused (an unknown metric name, label key or value, a namespace that is not canonical, or a left-out count).
 
 The 64 KiB per-packet bound is exercised in the Rust tests (an oversize case would make this file 64 KiB larger).
 All token and digest bytes are obviously fake fixed patterns, never secrets.
@@ -159,10 +159,14 @@ def ns_query(part=0, snapshot=0, rid=RID):
     return f_msg(12, f_bytes(1, rid) + f_varint(2, part) + f_varint(3, snapshot))
 
 
-def ns_report(snapshot=7, part=0, last=False, total=1, epoch=EPOCH, dropped=0, families=None, rid=RID):
+def ns_report(snapshot=7, part=0, last=False, total=1, epoch=EPOCH, dropped=0, families=None, rid=RID,
+              left_fam=0, left_samples=0, unrecorded=0):
+    # families_left_out (9) and samples_left_out (10) are omitted at 0 (ruling R22), and unrecorded (11) too (XO ruling,
+    # #2692 M2), so the earlier cases' bytes hold
     fams = [ns_family()] if families is None else families
     return f_msg(13, f_bytes(1, rid) + f_varint(2, snapshot) + f_varint(3, part) + f_varint(4, 1 if last else 0)
-                 + f_varint(5, total) + f_varint(6, epoch) + f_varint(7, dropped) + b"".join(f_msg(8, f) for f in fams))
+                 + f_varint(5, total) + f_varint(6, epoch) + f_varint(7, dropped) + b"".join(f_msg(8, f) for f in fams)
+                 + f_varint(9, left_fam) + f_varint(10, left_samples) + f_varint(11, unrecorded))
 
 
 FID =bytes([0x5A] * 16) + (7).to_bytes(4, "big")  # fault id: development session 0x5A.. and console seq 7
@@ -306,6 +310,11 @@ CASES = [
          hist_sample(value=key(9, 0) + varint(1))]))])),
     ("ns-report-not-canonical-ns", "ns_report", "reject", "the namespace in upper case, not its canonical text",
      ns_report(last=True, families=[ns_family(ns=NS_A.upper())])),
+    ("ns-report-left-out", "ns_report", "reject", "a last part 0 with families_left_out 1: the snapshot was cut",
+     ns_report(last=True, left_fam=1)),
+    ("ns-report-unrecorded", "ns_report", "ok",
+     "a last part 0 with unrecorded 2: the lb recorder held its namespace limit",
+     ns_report(last=True, unrecorded=2)),
 ]
 
 
