@@ -110,8 +110,10 @@ pub(crate) trait SessionResolveDeps {
     /// nv-stx7's SEAM-14 ruling of 18 November 2026, superseding OD-AUZ-30 part I) Its implicit set is closed: the
     /// single-use first grant only (`rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`, `rbac::Grounds::ImplicitSystemRoot`), decided
     /// inside the grant's write; everything else needs an explicit binding. `None`: no record names one. The record is
-    /// S4.2-D's SystemRoot `0x2D` (CP-019 `first_tenant::read_system_root`); until the product reads it, the product
-    /// answers `None` and nobody holds the implicit grant: fail closed, never inferred from a name or a login.
+    /// S4.2-D's SystemRoot `0x2D` (CP-019 `first_tenant::read_system_root`), which the product reads under the
+    /// bootstrap scope of this node's verified statement (`crate::first_tenant::SystemRootCache`): no statement, no
+    /// record, another statement's record or a failed read answers `None` and nobody holds the implicit grant (fail
+    /// closed, never inferred from a name or a login); only a positive answer is cached. This default answers `None`.
     fn system_root(&self) -> Option<nv_stx_types::id::PrincipalId> {
         None
     }
