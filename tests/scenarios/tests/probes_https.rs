@@ -7,12 +7,15 @@
 //!   readiness route with the bearer and shows the token in neither stdout nor stderr (allow).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code; SEAM-01 §3.11
 
+use nv_stx_net::tls::{NodeCertSource, ServerIdentity, TlsPolicyId, server_config};
 use nv_stx_scenarios::mgmt::{Endpoint, HttpsClient, Secret};
 use nv_stx_scenarios::probes::{AgentReadiness, cli, gate};
 use nv_stx_scenarios::s3load::{http1, tls};
 use nv_stx_testkit::evidence::{HealthProbe, Outcome, ProbeRecord, ProbeResult};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::sign::CertifiedKey;
+use rustls::{AlertDescription, ServerConfig};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -92,10 +95,32 @@ struct Log {
     seen: Arc<Mutex<Vec<Seen>>>,
 }
 
-/// A one-request-per-connection HTTPS server answering `answer(method, target)`.
+/// The one node identity of the stand-in agent.
+#[derive(Debug)]
+struct Node(Arc<CertifiedKey>);
+
+impl NodeCertSource for Node {
+    fn current(&self) -> Option<Arc<CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
+/// The agent's own `agent.mgmt` server config (`nv_stx_net::tls::server_config(tls.mgmt)`, node identity), so the
+/// loopback server applies the agent's rules: TLS 1.3, and no certificate for a ClientHello without a management ALPN
+/// token (SEAM-12 INV-NET-38; alert `access_denied`).
+fn agent_mgmt_tls(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Arc<ServerConfig> {
+    let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).unwrap();
+    let node = Node(Arc::new(CertifiedKey::new(chain, signer)));
+    Arc::new(server_config(TlsPolicyId::Mgmt, ServerIdentity::Node(Arc::new(node))).unwrap())
+}
+
+/// A one-request-per-connection HTTPS server answering `answer(method, target)`, under the agent's `tls.mgmt` rules.
 async fn serve(answer: fn(&str, &str) -> (u16, String)) -> (u16, CertificateDer<'static>, Log) {
     let (ca, chain, key) = pki();
-    let acceptor = TlsAcceptor::from(tls::server(chain, key).unwrap());
+    let acceptor = TlsAcceptor::from(agent_mgmt_tls(chain, key));
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
     let log = Log::default();
@@ -282,6 +307,55 @@ fn a_server_the_ca_did_not_sign_is_unreachable() {
             result: r,
         };
         assert_eq!(gate(&[rec]), Some(Outcome::NoData));
+    });
+}
+
+/// The alert a client received when its handshake failed.
+fn received_alert(e: &std::io::Error) -> Option<AlertDescription> {
+    match e.get_ref()?.downcast_ref::<rustls::Error>()? {
+        rustls::Error::AlertReceived(a) => Some(*a),
+        _ => None,
+    }
+}
+
+// ALLOW (17 Nov row 39): the management client, built from the S3 driver's no-ALPN config exactly as `scenario run
+// --mgmt` builds it, offers `http/1.1`, gets the agent's certificate under the agent's own tls.mgmt rules and an
+// answer. DENY: that same config used as is (the client before the fix) is refused with alert `access_denied` before
+// any request reaches the server. PRESERVE: the S3 config itself still offers no ALPN.
+#[test]
+fn the_mgmt_client_offers_http11_and_a_no_alpn_hello_is_refused() {
+    rt().block_on(async {
+        let (port, ca, log) = serve(agent).await;
+        let s3 = tls::client(vec![ca.clone()]).unwrap();
+
+        let r = client(port, ca.clone()).get("/v1/readiness").await.unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(log.seen.lock().unwrap().len(), 1);
+        // the constructor `HttpsClient::from_ca_file` uses (the probes; also proven by the CLI tests below)
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let conn = tokio_rustls::TlsConnector::from(tls::mgmt_client(vec![ca.clone()]).unwrap())
+            .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp)
+            .await
+            .unwrap();
+        assert_eq!(conn.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let e = tokio_rustls::TlsConnector::from(s3.clone())
+            .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            received_alert(&e),
+            Some(AlertDescription::AccessDenied),
+            "{e}"
+        );
+        assert_eq!(log.seen.lock().unwrap().len(), 1);
+
+        assert!(s3.alpn_protocols.is_empty());
     });
 }
 
