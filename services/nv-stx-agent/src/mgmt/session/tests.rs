@@ -4258,7 +4258,13 @@ fn s4_17_role_feed_advisories_show_in_readiness_and_never_decide_it() {
             Store::open_settled(&d.0.join(format!("h{i}")), *node(30).as_bytes()).unwrap(),
         ));
         let named2 = named.clone();
-        let ds = DataStack::with_advisories(Arc::new(move || up), Arc::new(move || named2.clone()));
+        let ds = DataStack::with_status(
+            Arc::new(move || up),
+            Arc::new(move || crate::mgmt::data_stack::RoleStatus {
+                advisories: named2.clone(),
+                reasons: Vec::new(),
+            }),
+        );
         ds.sample();
         let h = Arc::new(
             ClaimHost::open(j, node(30), 1_762_400_000_000)
@@ -4284,6 +4290,88 @@ fn s4_17_role_feed_advisories_show_in_readiness_and_never_decide_it() {
             "{body}"
         );
         assert_eq!(r.data.advisories, named, "{body}");
+    }
+}
+
+/// The `pools_not_open` fold at the route: storage's `STATUS=` `data=` token, read through the data-stack sample's real
+/// parser (`role_status` over a fake `systemctl show`), decides `GET /v1/readiness` `data`.
+/// - DENY: units up, storage `data=not_ready (pools_not_open)` (alone, or with `engine_stage_no_worker`): `data` is
+///   exactly `{"ready":false,"state":"not_ready","reasons":["pools_not_open"]}`.
+/// - ALLOW: storage `data=ready`: `data` ready with no reason.
+/// - NO LEAK: a line with no `data=` token or garbage: ready as the units say, and the body never names
+///   `pools_not_open`.
+#[test]
+fn storage_pools_not_open_makes_readiness_data_not_ready_with_that_reason() {
+    use crate::mgmt::data_stack::{DataStack, role_status};
+    use std::io;
+
+    /// storage and lb active, storage's `StatusText` as given
+    struct Show(&'static str);
+    impl crate::footprint::FootprintSources for Show {
+        fn read_file(&self, _: &Path) -> io::Result<String> {
+            Err(io::Error::other("not a source here"))
+        }
+        fn systemctl_show(&self, unit: &str, props: &[&str]) -> io::Result<String> {
+            assert_eq!(props, ["ActiveState", "StatusText"]);
+            let text = if unit == "nv-stx-storage.service" {
+                self.0
+            } else {
+                "serving"
+            };
+            Ok(format!("ActiveState=active\nStatusText={text}\n"))
+        }
+        fn dir_apparent_size(&self, _: &Path) -> Result<u64, &'static str> {
+            Err("missing")
+        }
+        fn monotonic_ms(&self) -> Option<u64> {
+            None
+        }
+        fn wall_unix_millis(&self) -> Option<u64> {
+            None
+        }
+        fn path_exists(&self, _: &Path) -> bool {
+            false
+        }
+    }
+
+    let deny =
+        serde_json::json!({"ready": false, "state": "not_ready", "reasons": ["pools_not_open"]});
+    let allow = serde_json::json!({"ready": true, "state": "ready", "reasons": []});
+    let d = tmp("ready-pools");
+    for (i, (status, want)) in [
+        ("serving; mode=production epoch=1; data=not_ready (pools_not_open)", &deny),
+        (
+            "serving; mode=production epoch=1; data=not_ready (pools_not_open,engine_stage_no_worker)",
+            &deny,
+        ),
+        ("serving; mode=production epoch=1; data=ready", &allow),
+        ("serving; mode=production epoch=1", &allow),
+        ("\u{1}garbage(pools_not_open", &allow),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            Store::open_settled(&d.0.join(format!("h{i}")), *node(31).as_bytes()).unwrap(),
+        ));
+        // the units themselves are up: only the storage line can make the stack not ready
+        let ds = DataStack::with_status(Arc::new(|| true), Arc::new(move || role_status(&Show(status))));
+        ds.sample();
+        let h = Arc::new(
+            ClaimHost::open(j, node(31), 1_762_400_000_000)
+                .unwrap()
+                .0
+                .with_data_stack(Some(ds)),
+        );
+        claim(&h, "admin");
+        let bearer = format!("Bearer {}", login(&h, "admin"));
+        let (code, _, body) = ask(&h, &with_auth("GET", READINESS_PATH, Some(&bearer)));
+        assert_eq!(code, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(&v["data"], want, "{status}: {body}");
+        if want == &allow {
+            assert!(!body.contains("pools_not_open"), "{status}: {body}");
+        }
     }
 }
 

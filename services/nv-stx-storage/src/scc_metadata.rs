@@ -1497,6 +1497,16 @@ impl crate::scc_issue::IssueDeps for ProductHandler {
     }
 }
 
+// (S4.21) the one ID a session revoke mints: its commit's self-mark, from the OS entropy source
+impl crate::scc_issue::RevokeDeps for ProductHandler {
+    fn mint_revoke_commit(&self) -> Option<nv_stx_types::id::CommitId> {
+        use crate::exec::entropy::OsEntropy;
+        use nv_stx_kernel::ids::{self, Storage};
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        ids::mint::<Storage, nv_stx_types::id::CommitKind>(&mut OsEntropy::new()).ok()
+    }
+}
+
 // (S1.18 wiring) the realm confirm's one input beyond the verifier's: the product start's verified statement
 impl crate::scc_issue::RealmConfirmDeps for ProductHandler {
     fn statement_digest(&self) -> Option<[u8; 32]> {
@@ -1567,6 +1577,10 @@ impl MetadataHandler for ProductHandler {
             }
             crate::scc_session::OP_SESSION_ISSUE => {
                 crate::scc_issue::answer_issue(self, origin, &id, request)
+            }
+            // (S4.21) the cluster logout's revoke, admitted the same way
+            crate::scc_session::OP_SESSION_REVOKE => {
+                crate::scc_issue::answer_revoke(self, origin, &id, request)
             }
             // (S1.18 wiring) the agent's start-time realm confirm, admitted the same way
             crate::scc_session::OP_REALM_CONFIRM => {

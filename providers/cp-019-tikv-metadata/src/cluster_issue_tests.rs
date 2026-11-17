@@ -67,7 +67,13 @@ struct Store {
     unreachable: AtomicBool,
     /// The commit lands but its answer is lost: `MD_AMBIGUOUS_COMMIT` after the rows are applied.
     ambiguous: AtomicBool,
+    /// (S4.21) Run once at the start of the next commit, before its expectations are checked: a concurrent writer
+    /// committing between this transaction's reads and its commit.
+    before_commit: Mutex<Option<Interleaved>>,
 }
+
+/// A concurrent writer's commit, run by the store between a transaction's reads and its commit.
+type Interleaved = Box<dyn FnOnce(&Store) + Send>;
 
 struct Queued {
     key: Vec<u8>,
@@ -97,9 +103,12 @@ impl StoreTxn<'_> {
             return Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build());
         }
         let bytes = self.store.rows.lock().unwrap().get(&key).cloned();
-        bytes
+        let got = bytes
             .map(|b| crate::authority::decode_record::<R>(&key, &b))
-            .transpose()
+            .transpose()?;
+        // TikvTxn's order (S4.21): the gate sees every point read's answer, the base of a revoke's compare-and-set
+        self.gate.read::<R>(&key, got.as_ref());
+        Ok(got)
     }
     fn queue<R: Record>(
         &mut self,
@@ -194,6 +203,10 @@ impl GuardedTxn for StoreTxn<'_> {
     }
     async fn commit(self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
         self.store.commits.fetch_add(1, Ordering::SeqCst);
+        let hook = self.store.before_commit.lock().unwrap().take();
+        if let Some(h) = hook {
+            h(self.store);
+        }
         if let Some(m) = &marker {
             self.gate.marker(m)?;
         }
@@ -867,6 +880,10 @@ fn s118_an_ambiguous_commit_is_an_error_reconciled_through_the_index() {
         "the 0x28 row names the reconcile's CommitId"
     );
 }
+
+// (S4.21 cluster logout) `session_revoke` over the same in-memory store
+#[path = "cluster_revoke_tests.rs"]
+mod revoke;
 
 /// DENY: a store failure is the store's error and writes nothing; a scope that is not the self-marked issue scope (the
 /// lookup scope, the session-read scope) reads nothing.

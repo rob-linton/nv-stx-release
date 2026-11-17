@@ -3822,7 +3822,7 @@
         "security": [{ "session": [] }],
         "summary": "Logout: revoke the presented session (SEAM-14 §3.7)",
         "x-nv-stx-action": "mgmt:auth.sessions.delete_current",
-        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-authority": ["node", "cluster"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B03",

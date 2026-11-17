@@ -211,8 +211,9 @@ pub(crate) trait ReplayPort {
     /// S6.25 (XO, 9 Nov 2026): the replay minted `ctx` for a carrier of `bucket`/`key` in this namespace. Its
     /// `object.committed` event (or another of the namespace's) may never have been delivered before the crash, and
     /// the feeds learn a namespace only from a commit handed to them. The port hands it to its feeds
-    /// ([`queue_settled`]), which read from their own cursors, so nothing already delivered is delivered again. A port
-    /// without a feed does nothing.
+    /// ([`queue_settled`]), which read from their own cursors, so nothing already delivered is delivered again, and
+    /// (B5-18) to its T1 audit sealer (`AuditSealer::resume`), which seals from its own cursor. A port without a feed
+    /// or a sealer does nothing.
     fn seen(&self, _ctx: &RequestContext, _bucket: BucketId, _key: &ObjectKey) {}
     /// q87 MP2b: the payload of a Complete's carrier record (its pinned ASSEMBLY root page), as the store returned it.
     /// A port without one answers an error, which is the record's own (a Complete it cannot read is never published).
@@ -2121,6 +2122,9 @@ impl ReplayPort for MdReplay<'_> {
             bucket,
             key,
         );
+        // SEAM-18 INV-TEL-03: B5-18, the T1 sealer learns the namespace from the same kernel-minted context, so the
+        // events the crash left unsealed are sealed on its next tick, not at the namespace's next PUT
+        self.publisher.sealer.resume(ctx, bucket);
     }
 
     fn current_generations(
