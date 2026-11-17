@@ -11,6 +11,8 @@ pub mod buffer;
 pub mod class;
 /// SEAM-09 TL-05 (WP RDMA R1): the cuObject client descriptor and the provider-implemented direct writer.
 pub mod cuobject;
+/// S4.13 slice 4 (SEAM-09 INV-TR-03): memory a device may be given ([`device::DeviceWindow`]).
+pub mod device;
 pub mod error;
 pub mod local_ipc;
 /// SEAM-09 §3.4 (0.7): the broker's sealed constructor. Sealed by `&nv_stx_buffer_seal::BufferSeal` (SEAM-09 0.14,

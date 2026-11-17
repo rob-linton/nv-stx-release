@@ -9,8 +9,10 @@
 //! never holds the `Idempotency-Key`. Decoding and encoding use [`super::publication::decode_body`] /
 //! [`super::publication::encode_body`]: wire decode, the canonical re-encode check (R4), then [`Body::check`].
 
-use super::publication::{Body, bad, id};
+use super::publication::{Body, bad, decode_body, encode_body, id};
 use crate::error::MdCodecError;
+use crate::key::{AdminScope, DomainClass, KeyBuf, KeyHeader, read_header};
+use crate::value::{ValueHeader, ValueProtection, decode_value, encode_value};
 
 /// `schema_id` of the Idempotency body (pilot allocation; 0x032D is NamespaceSecurityProfile's).
 pub const IDEMPOTENCY_SCHEMA_ID: u16 = 0x032E;
@@ -163,6 +165,97 @@ impl Body for IdempotencyRecord {
     }
 }
 
+/// S6.23 M9-2 (R19 as amended to (A), XO-approved; the SEAM-03 owner's confirmation, 16 November 2026): the
+/// Administrative AdminIdempotency family tag at system scope (families table row 0x0B), the same body as the
+/// namespace one. Its only writer is CP-019's cluster-membership declare, in the declare's own transaction.
+pub const FAMILY_ADMIN_IDEMPOTENCY: u8 = 0x0B;
+
+/// The system-scope AdminIdempotency key `<administrative> 00 0B <actor_id> esc(<idem_key>)` of `actor`'s
+/// `key_fingerprint` ([`idem_key_of`]).
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` for a zero actor.
+pub fn system_idempotency_key(
+    actor: &[u8; 16],
+    key_fingerprint: &[u8; 8],
+) -> Result<Vec<u8>, MdCodecError> {
+    let mut k = KeyBuf::administrative(AdminScope::System, FAMILY_ADMIN_IDEMPOTENCY)?;
+    k.id(actor)?.esc(idem_key_of(key_fingerprint).as_bytes());
+    k.finish()
+}
+
+/// The key's header and its `(actor_id, idem_key)`, for a system-scope AdminIdempotency key only.
+fn system_key(key: &[u8]) -> Result<(KeyHeader, [u8; 16], String), MdCodecError> {
+    let (kh, mut r) = read_header(key)?;
+    if kh.domain != DomainClass::Administrative
+        || kh.admin_scope != Some(AdminScope::System)
+        || kh.family != FAMILY_ADMIN_IDEMPOTENCY
+    {
+        return Err(bad("a key outside the system AdminIdempotency family"));
+    }
+    let actor = r.id()?;
+    let idem = String::from_utf8(r.esc()?).map_err(|_| bad("idem_key is not text"))?;
+    r.finish()?;
+    Ok((kh, actor, idem))
+}
+
+/// The stored value of `body` at the system-scope key `key`, a new record (`record_revision` 1): the §3.5 header
+/// (administrative domain, no owner stamp, no protection, no flags) over the checked body, whose actor and fingerprint
+/// must be the key's.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a key outside the family, a body that breaks a rule or names another key.
+pub fn encode_system_idempotency(
+    key: &[u8],
+    body: &IdempotencyRecord,
+) -> Result<Vec<u8>, MdCodecError> {
+    let (kh, actor, idem) = system_key(key)?;
+    if body.key_fields()? != (actor, idem) {
+        return Err(bad("an idempotency body under another record's key"));
+    }
+    let h = ValueHeader {
+        domain: DomainClass::Administrative,
+        family: FAMILY_ADMIN_IDEMPOTENCY,
+        protection: ValueProtection::None,
+        schema_id: IDEMPOTENCY_SCHEMA_ID,
+        schema_version: IDEMPOTENCY_SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: [0; 16],
+        owner_namespace: [0; 16],
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    encode_value(&kh, &h, &encode_body(body)?)
+}
+
+/// The body of the stored `bytes` at the system-scope key `key` (header, schema, version, protection and flags checked,
+/// then the body rules, then the body's own key fields against the key).
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED`.
+pub fn decode_system_idempotency(
+    key: &[u8],
+    bytes: &[u8],
+) -> Result<IdempotencyRecord, MdCodecError> {
+    let (kh, actor, idem) = system_key(key)?;
+    let v = decode_value(&kh, bytes, &[])?;
+    if v.header.schema_id != IDEMPOTENCY_SCHEMA_ID
+        || v.header.schema_version != IDEMPOTENCY_SCHEMA_VERSION
+        || v.header.protection != ValueProtection::None
+        || v.header.flags != 0
+    {
+        return Err(bad(
+            "a system idempotency record with another schema, protection or flags",
+        ));
+    }
+    let body: IdempotencyRecord = decode_body(&v.body)?;
+    if body.key_fields()? != (actor, idem) {
+        return Err(bad("an idempotency body under another record's key"));
+    }
+    Ok(body)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -244,6 +337,48 @@ mod tests {
         let mut extra = encode_body(&rec()).unwrap();
         extra.extend_from_slice(&[0x68, 0x01]);
         assert!(decode_body::<IdempotencyRecord>(&extra).is_err());
+    }
+
+    /// S6.23 M9-2: the system-scope AdminIdempotency codec. ALLOW: a body round-trips under its own key
+    /// `<administrative> 00 0B <actor> esc(<idem_key>)` at record revision 1. DENY: a body under another actor's or
+    /// fingerprint's key, a tenant-scope or namespace key, a zero actor, a flipped value byte and a body that breaks a
+    /// rule are each refused.
+    #[test]
+    fn s623_m9_2_the_system_idempotency_record_round_trips_under_its_own_key_only() {
+        let fp = [0xA1, 0xB2, 0xC3, 0xD4, 0x01, 0x02, 0x03, 0x04];
+        let key = system_idempotency_key(&[0x5A; 16], &fp).unwrap();
+        assert_eq!(
+            key.get(..4),
+            Some(&[0x01, 0x20, 0x00, FAMILY_ADMIN_IDEMPOTENCY][..])
+        );
+        let v = encode_system_idempotency(&key, &rec()).unwrap();
+        assert_eq!(decode_system_idempotency(&key, &v).unwrap(), rec());
+        // DENY: another actor's or fingerprint's key
+        let other_actor = system_idempotency_key(&[0x5B; 16], &fp).unwrap();
+        let other_fp = system_idempotency_key(&[0x5A; 16], &[9; 8]).unwrap();
+        for k in [&other_actor, &other_fp] {
+            assert!(encode_system_idempotency(k, &rec()).is_err());
+            assert!(decode_system_idempotency(k, &v).is_err());
+        }
+        // DENY: a tenant-scope administrative key and a namespace key of the same family
+        let mut tenant = KeyBuf::administrative(AdminScope::Tenant([0x11; 16]), 0x0B).unwrap();
+        tenant
+            .id(&[0x5A; 16])
+            .unwrap()
+            .esc(idem_key_of(&fp).as_bytes());
+        let mut ns = KeyBuf::namespace(&[0x11; 16], &[0x22; 16], 0x0B).unwrap();
+        ns.id(&[0x5A; 16]).unwrap().esc(idem_key_of(&fp).as_bytes());
+        for k in [tenant.finish().unwrap(), ns.finish().unwrap()] {
+            assert!(encode_system_idempotency(&k, &rec()).is_err());
+            assert!(decode_system_idempotency(&k, &v).is_err());
+        }
+        assert!(system_idempotency_key(&[0; 16], &fp).is_err());
+        let mut flipped = v.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        assert!(decode_system_idempotency(&key, &flipped).is_err());
+        let mut broken = rec();
+        broken.status = 409;
+        assert!(encode_system_idempotency(&key, &broken).is_err());
     }
 
     /// S4.20 slice 1 (nv-stx5's ruling Q1): ALLOW a meter append's 32-byte checkpoint digest, whose key is its 64 hex

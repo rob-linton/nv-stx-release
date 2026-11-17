@@ -8,6 +8,11 @@ publish.workspace = true
 
 [dependencies]
 nv-stx-nvidia = { workspace = true }
+# S4.13 slice 4 (SEAM-09 INV-TR-03): `device::DeviceWindow`, the memory `native_mem::NativeSlot` registers (the
+# kernel's `ExposedSlot` implements it; a provider never depends on the kernel, INV-WS-07)
+nv-stx-transport = { workspace = true }
+# `madvise(MADV_DONTFORK/MADV_DOFORK)` and `sysconf(_SC_PAGESIZE)` in `native_mem`, the allowlisted unsafe module
+libc = { workspace = true }
 # S4.13 slice 1 (WP-D3-13 T1): the capability report's NodeId (SEAM-02, L0), its compact JSON held for the SCC answer,
 # and the one WARN when activation discovery fails (SEAM-18 owns the fields); all [library], already linked into
 # nv-stx-storage

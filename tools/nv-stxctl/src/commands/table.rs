@@ -2567,6 +2567,13 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "system.ingress_groups.frontend_config",
         "FrontendConfigView",
     ),
+    ("system.membership.get", "MembershipView"),
+    ("system.membership.members.declare", "MembershipDeclared"),
+    ("system.membership.members.drain", "MembershipMemberChanged"),
+    (
+        "system.membership.members.remove",
+        "MembershipMemberChanged",
+    ),
 ];
 
 /// A value form.
