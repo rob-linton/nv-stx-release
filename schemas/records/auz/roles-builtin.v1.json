@@ -39,6 +39,16 @@
         "mgmt:system.ingress_groups.read"
       ],
       "never_combined_with": []
+    },
+    {
+      "id": "00000000000000000000000000000101",
+      "name": "system.super-admin",
+      "scope_kind": "system",
+      "system_only": true,
+      "actions": [
+        "mgmt:tenants.limits.update"
+      ],
+      "never_combined_with": []
     }
   ]
 }

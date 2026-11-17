@@ -36,6 +36,13 @@ pub const ACTION_NAMESPACE_RACKS_READ: &str = "mgmt:namespaces.observability.rac
 /// ([`crate::rbac::Grounds::ImplicitSystemRoot`]).
 pub const ACTION_SYSTEM_INGRESS_GROUPS_READ: &str = "mgmt:system.ingress_groups.read";
 
+/// (S4.2-B, WP-D3-02 task 5; SEAM-21 §3.5 INV-ADM-19, SEAM-14 INV-AUZ-59: super administrators set tenant ceilings)
+/// A tenant's limits change, `PATCH /v1/tenants/{tenant_id}/limits`: `mgmt:` + SEAM-17 `tenants.limits.update`. Scope
+/// System, system-only (a tenant-home principal, its tenant's root included, never holds it, INV-AUZ-17). Held by the
+/// built-in `system.super-admin` alone, through an Active System-scope binding; the system-home root's implicit
+/// `system.infrastructure-admin` does not hold it.
+pub const ACTION_TENANT_LIMITS_UPDATE: &str = "mgmt:tenants.limits.update";
+
 /// SEAM-14 §3.9 `ScopeKind`: the kind of target an action applies to, and the kind of scope a role binds at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopeKind {
@@ -132,6 +139,16 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    // (S4.2-B) the request names its target tenant (ADMIN §2 L85: no reason required where none is ruled)
+    ActionRow {
+        id: ACTION_TENANT_LIMITS_UPDATE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
 ];
 
 /// The reserved RoleId of the built-in `namespace.key-admin`: fourteen zero bytes, then `01 0D`. Built-in roles take
@@ -149,6 +166,11 @@ pub const ROLE_NAMESPACE_ADMIN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 
 /// `namespace.admin`, and `0x010D` = 13th, `namespace.key-admin`).
 pub const ROLE_SYSTEM_INFRASTRUCTURE_ADMIN: [u8; 16] =
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x03];
+
+/// (S4.2-B) The reserved RoleId of the built-in `system.super-admin`: fourteen zero bytes, then `01 01`, the 1st role of
+/// the SEAM-14 §3.9 table (the ordinal convention of `0x0103`, `0x010B` and `0x010D`).
+pub const ROLE_SYSTEM_SUPER_ADMIN: [u8; 16] =
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01];
 
 /// One `roles-builtin.v1.json` row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,6 +229,16 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         scope_kind: ScopeKind::System,
         system_only: true,
         actions: &[ACTION_SYSTEM_INGRESS_GROUPS_READ],
+        never_combined_with: &[],
+    },
+    // (S4.2-B) the tenant limits change only, for now; the role's other §3.9 areas join route by route. Management only:
+    // no data action (§3.9: management roles imply no data rights)
+    BuiltinRole {
+        id: ROLE_SYSTEM_SUPER_ADMIN,
+        name: "system.super-admin",
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        actions: &[ACTION_TENANT_LIMITS_UPDATE],
         never_combined_with: &[],
     },
 ];
