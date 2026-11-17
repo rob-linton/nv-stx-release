@@ -513,6 +513,74 @@ fn s422_ns_metrics_absent_is_404_no_snapshot_is_503_and_a_query_is_422() {
     assert_eq!(status, 404, "{body}");
 }
 
+/// The request ID the pinned evaluate goldens carry (the agent draws a fresh one per dispatch).
+const PINNED_RID: [u8; 16] = [0x01; 16];
+/// The pinned `internal.auz.evaluate` body for [`MEMBER`] asking [`NS_A`]'s route (hex, request ID [`PINNED_RID`]).
+/// nv-stx-storage's `s422_the_agents_pinned_evaluate_request_is_decided_by_the_real_evaluator` reads the same files.
+const GOLDEN_A: &str = include_str!("fixtures/s422-ns-metrics-evaluate-a.hex");
+/// The same for [`MEMBER`] asking [`NS_B`]'s route.
+const GOLDEN_B: &str = include_str!("fixtures/s422-ns-metrics-evaluate-b.hex");
+
+/// The raw `internal.auz.evaluate` bodies the stand-in storage received, in order.
+fn evaluate_bodies(seen: &Seen) -> Vec<Vec<u8>> {
+    seen.dispatches
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, _, r)| r.operation == authz_evaluate::OP_EVALUATE)
+        .map(|(_, _, r)| r.body.clone())
+        .collect()
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// S4.22 (XO tenancy MAJOR on #2921 M1): the contract between this route and storage's evaluator. The agent tests
+/// answer the evaluate with a stand-in and storage tests its evaluator from its own requests, so neither would see a
+/// miswire between them (a wrong action, or the namespace taken from anywhere but the path's `namespace_id`). This pins
+/// the bytes the agent actually dispatches through the real cluster listener, for the member asking A (allowed) and B
+/// (concealed), request ID normalised, against two checked-in goldens (written from a hand protobuf encoding, not from
+/// a run); nv-stx-storage feeds exactly these bytes to its real evaluator (ALLOW with namespace.admin on A, CONCEALED
+/// with it on the other namespace only).
+// SEAM-14 INV-AUZ-15: the evaluated target is the path's namespace, never a route default or a query field
+#[test]
+fn s422_ns_metrics_the_evaluate_the_agent_sends_is_the_pinned_wire_request() {
+    let d = tmp("ns-metrics-pinned");
+    let c = Callers::new();
+    let source = Source::new(Some(a_and_b()));
+    let (h, seen) = host(&d.0, &c, &source);
+    let member = Callers::bearer(&c.member);
+    let (status, _, body) = ask_on(&h, Authority::Cluster, &get(&ns_metrics(NS_A), &member));
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = ask_on(&h, Authority::Cluster, &get(&ns_metrics(NS_B), &member));
+    assert_eq!(status, 404, "{body}");
+    let sent = evaluate_bodies(&seen);
+    assert_eq!(sent.len(), 2, "one evaluate per request");
+    for (raw, ns, golden) in [(&sent[0], NS_A, GOLDEN_A), (&sent[1], NS_B, GOLDEN_B)] {
+        let mut rq = authz_evaluate::decode_request(raw).unwrap();
+        // the agent's bytes are exactly the encoding of what they decode to (nothing the decoder drops or reorders)
+        assert_eq!(&authz_evaluate::encode_request(&rq), raw, "{ns}");
+        assert_ne!(rq.request_id, [0; 16]);
+        // the contract, readable: the route's own action, the path's namespace, the session's principal and generation
+        assert_eq!(
+            rq.action.as_str(),
+            "mgmt:namespaces.observability.metrics.get"
+        );
+        assert_eq!(rq.namespace, NamespaceId::parse_text(ns).unwrap());
+        assert_eq!(rq.tenant, TenantId::from_bytes(HOME_TENANT).unwrap());
+        assert_eq!(rq.principal, PrincipalId::from_bytes(MEMBER).unwrap());
+        assert_eq!(rq.principal_state_generation.get(), 3);
+        rq.request_id = PINNED_RID;
+        assert_eq!(
+            hex(&authz_evaluate::encode_request(&rq)),
+            golden.trim(),
+            "{ns}: the evaluate the agent sends moved from the pinned golden; storage's \
+             s422_the_agents_pinned_evaluate_request_is_decided_by_the_real_evaluator decides the golden"
+        );
+    }
+}
+
 /// SEAM-18 INV-TEL-09, INV-TEL-10: on a host holding A's and B's series, `GET /v1/system/metrics` (node.admin on
 /// `agent.mgmt`) is exactly the agent's memory exposition (the golden), with no namespace family, op, ID or sample;
 /// and the namespace route never carries a system series.
