@@ -5252,6 +5252,63 @@ mod put_admit_gate {
             assert!(launches.lock().unwrap().is_empty());
         }
 
+        /// S3.3 task 6 (XO MAJOR on #2912 review M1): a dev-gate bucket whose binding was disabled and enabled once
+        /// (its head row now at generation 2, above `[dev_gate] binding_generation` 1) is still served when the
+        /// dispatch pins the head row's generation (ALLOW), and a pin below the head is refused `StaleGeneration`
+        /// before any launch (DENY); admission row c2 admits the higher pin and refuses one below the configured
+        /// generation (`a_stale_binding_pin_is_refused_while_gates_are_bound`).
+        #[test]
+        fn s33_a_dev_gate_bucket_after_a_binding_cycle_is_served_at_its_head_generation() {
+            use crate::exec::put_admit::admit_pinned;
+            let mem = bound(&[1], b"{}");
+            let scope = MetadataScope::from_verified(&put_ctx(), ScopePurpose::ObjectIo).unwrap();
+            let mut head = Vec::new();
+            BindingSetHead {
+                binding_set_generation: 2,
+            }
+            .encode_body(&mut head)
+            .unwrap();
+            mem.rows.lock().unwrap().insert(
+                PluginBindingKey::head(tid(BUCKET)).encode(&scope).unwrap(),
+                (1, head),
+            );
+            let (g, launches) = gate();
+            assert_eq!(
+                block_on(admit_pinned(
+                    &g,
+                    Some(D),
+                    false,
+                    None,
+                    &mem,
+                    &put_ctx(),
+                    Some(2),
+                    &target(true)
+                )),
+                Ok(()),
+                "ALLOW: the pin is the head row's generation"
+            );
+            assert_eq!(launches.lock().unwrap().len(), 1);
+            let (g, launches) = gate();
+            assert_eq!(
+                block_on(admit_pinned(
+                    &g,
+                    Some(D),
+                    false,
+                    None,
+                    &mem,
+                    &put_ctx(),
+                    Some(1),
+                    &target(true)
+                )),
+                Err((
+                    RpcStatus::StaleGeneration,
+                    nv_stx_errors::dm::DM_STALE_GENERATION
+                )),
+                "DENY: a pin below the head row"
+            );
+            assert!(launches.lock().unwrap().is_empty(), "nothing launched");
+        }
+
         /// S2.7 (EX-D1-12, `put.admit` part; WP-D1-08 task 2 slice C2): the real `plugins/pdk-probe` worker, started
         /// by storage's supervised gate for the bucket's own stored binding, decides each PutObject by THAT binding's
         /// settings, which reach it through the product path (`admit` -> `put_admit_plan` -> `metadata_gate_bound` ->
@@ -5484,6 +5541,7 @@ mod put_admit_gate {
                     Some((Some(&list()), mem)),
                     |f| block_on(f),
                     &ctx,
+                    1,
                     &target(true),
                     || read.set(read.get() + 1),
                 );
@@ -5601,6 +5659,7 @@ mod put_admit_gate {
                 Some((Some(&l), &other)),
                 |f| block_on(f),
                 &ctx,
+                1,
                 &target(true),
                 || read.set(read.get() + 1),
             );
@@ -5946,6 +6005,7 @@ mod put_admit_gate {
                 no_records,
                 |f| block_on(f),
                 &ctx,
+                1,
                 &target(false),
                 || read.set(read.get() + 1),
             );
@@ -5961,6 +6021,7 @@ mod put_admit_gate {
             no_records,
             |f| block_on(f),
             &ctx,
+            1,
             &target(true),
             || read.set(read.get() + 1),
         );

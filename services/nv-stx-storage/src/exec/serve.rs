@@ -7187,6 +7187,7 @@ impl<S: ExecSource> SessionExec<S> {
                         package.map(|_| (list.as_deref(), meta.authority())),
                         |f| rt.block_on(f),
                         &ctx,
+                        pinned,
                         t,
                         || self.put(admitted, scope, early, io, None),
                     ),

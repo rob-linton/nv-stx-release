@@ -1200,11 +1200,14 @@ pub(crate) fn admit(
     {
         return Err(stale(AdmitCheck::Epoch));
     }
-    // c2, WP-D2-03 task 6 (SEAM-16 INV-EXT-22, SEAM-08 INV-RPC-03): with gates bound, the lb's pinned binding generation
-    // must be the one storage's gates run under; a stale pin is refused here, before any gate runs or any byte is
-    // staged, so nothing is committed. A current pin authorizes nothing on its own: storage runs every bound gate itself
+    // c2, WP-D2-03 task 6 (SEAM-16 INV-EXT-22, SEAM-08 INV-RPC-03): with gates bound, a pin below the generation
+    // storage's gates run under is stale and refused here, before any gate runs or any byte is staged, so nothing is
+    // committed. (S3.3 task 6, XO MAJOR on #2912 review M1) The lb now pins the bucket's own head-row generation, which
+    // a binding disable/enable moves above the configured one: a higher pin admits, and the gate step compares it with
+    // the bucket's head row (`put_admit::admit_pinned`). A current pin authorizes nothing on its own: storage runs every
+    // bound gate itself
     if let Some(g) = s.bindings
-        && pins.binding != g
+        && pins.binding < g
     {
         return Err(stale(AdmitCheck::Binding));
     }

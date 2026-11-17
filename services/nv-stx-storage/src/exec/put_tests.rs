@@ -15651,6 +15651,14 @@ fn a_stale_binding_pin_is_refused_while_gates_are_bound() {
     fx.s.set_bindings(None);
     let env = put_env(&mut fx);
     admitted(fx.admit(&env, fx.at(1)));
+    // S3.3 task 6 (XO MAJOR on #2912 review M1): a pin above the configured generation (the bucket's head row after a
+    // binding disable/enable) admits here; the gate step compares it with the head row
+    // (`s33_a_dev_gate_bucket_after_a_binding_cycle_is_served_at_its_head_generation`)
+    let mut fx = Fx::std();
+    fx.s.set_bindings(Some(1));
+    let mut env = put_env(&mut fx);
+    dmut(&mut env).pins.as_mut().unwrap().binding = 2;
+    admitted(fx.admit(&env, fx.at(1)));
 }
 
 /// S4.6 slice 2: the version a Committed names is SEAM-02's text (§3.4, OD-DM-02 (a)): `null` for a null version, and

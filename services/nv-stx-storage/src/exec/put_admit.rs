@@ -230,7 +230,9 @@ pub(crate) fn get_admit_resolved<M: MetadataAuthority>(
 /// refused with the plan's code. A bucket with no records keeps the interim rule: with the bed's `list`, `put.admit`
 /// runs when the bucket is listed, its name read from its stored `BucketRecord` ([`GateBuckets::bound`]); with no
 /// list, it always runs. A records read that fails refuses the PUT with its code; a context with no bucket, or a scope
-/// that cannot be built, gates the PUT (fail closed, INV-EXT-18).
+/// that cannot be built, gates the PUT (fail closed, INV-EXT-18). The tests' form of [`admit_pinned`], with no
+/// dispatch pin to compare.
+#[cfg(test)]
 pub(crate) async fn admit<M: MetadataAuthority>(
     gate: &dyn HookDispatcher,
     package: Option<[u8; 32]>,
@@ -238,6 +240,27 @@ pub(crate) async fn admit<M: MetadataAuthority>(
     list: Option<&GateBuckets>,
     md: &M,
     ctx: &RequestContext,
+    t: &px::PutTarget,
+) -> Result<(), (RpcStatus, ErrorCode)> {
+    admit_pinned(gate, package, optional, list, md, ctx, None, t).await
+}
+
+/// [`admit`] with the dispatch's pinned binding generation (`pinned`, S3.3 task 6, XO MAJOR on #2912 review M1): when
+/// the bucket's own records bind the gate, it runs only when the pin equals the bucket's head-row generation, so a
+/// dev-gate bed whose binding was disabled and enabled (head generation above `[dev_gate] binding_generation`) is still
+/// served, and a pin below the head is refused `StaleGeneration` (SEAM-16 INV-EXT-22).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the gate step's inputs, one each"
+)]
+pub(crate) async fn admit_pinned<M: MetadataAuthority>(
+    gate: &dyn HookDispatcher,
+    package: Option<[u8; 32]>,
+    optional: bool,
+    list: Option<&GateBuckets>,
+    md: &M,
+    ctx: &RequestContext,
+    pinned: Option<u64>,
     t: &px::PutTarget,
 ) -> Result<(), (RpcStatus, ErrorCode)> {
     let (Some(b), Ok(scope)) = (
@@ -253,6 +276,18 @@ pub(crate) async fn admit<M: MetadataAuthority>(
                 None => (true, None),
             },
             Ok((Plan::Empty, _)) => (false, None),
+            // SEAM-16 INV-EXT-22: (S3.3 task 6) a bound gate runs only at the head row's generation the lb pinned
+            Ok((Plan::Run, Some(b))) if pinned.is_some_and(|p| p != b.set_generation) => {
+                tracing::info!(
+                    pinned,
+                    current = b.set_generation,
+                    "exec: stale binding-set pin refused before the dev gate"
+                );
+                return Err((
+                    RpcStatus::StaleGeneration,
+                    nv_stx_errors::dm::DM_STALE_GENERATION,
+                ));
+            }
             // S4.23 slice 1c: the bucket's own binding, its worker launched with the binding's settings
             Ok((Plan::Run, binding)) => (true, binding),
             Ok((Plan::Refuse(c), _)) => return Err((RpcStatus::Failed, c)),
@@ -495,13 +530,21 @@ pub(crate) fn then_put<M: MetadataAuthority, R>(
     bound: Option<(Option<&GateBuckets>, &M)>,
     block_on: impl FnOnce(Pin<&mut dyn Future<Output = GateAnswer>>) -> GateAnswer,
     ctx: &RequestContext,
+    pinned: u64,
     t: &px::PutTarget,
     put: impl FnOnce() -> R,
 ) -> Result<R, (RpcStatus, ErrorCode)> {
     match bound {
         None => run(gate, package, optional, ctx, t)?,
-        Some((list, md)) => block_on(std::pin::pin!(admit(
-            gate, package, optional, list, md, ctx, t
+        Some((list, md)) => block_on(std::pin::pin!(admit_pinned(
+            gate,
+            package,
+            optional,
+            list,
+            md,
+            ctx,
+            Some(pinned),
+            t
         )))?,
     }
     Ok(put())
