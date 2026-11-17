@@ -102,6 +102,9 @@ pub mod scope_limits;
 pub mod scope_usage;
 /// S5.8 slice 1 (SEAM-14 part I): a `[System]` evaluate's subject `0x04` and System `0x06` rows, one snapshot, read-only.
 pub mod system_authz;
+/// S4.2-C: one System-scope `system.super-admin` binding, by a super administrator or the system root's single-use first
+/// grant, with its T2 audit event.
+pub mod system_role_binding;
 /// The LB adapter's skeleton fixture: `cfg(test)` or the sealed `test-doubles` feature only (SEAM-01 INV-WS-40).
 #[cfg(any(test, feature = "test-doubles"))]
 pub mod test_doubles;

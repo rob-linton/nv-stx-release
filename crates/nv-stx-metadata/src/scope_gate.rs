@@ -861,7 +861,10 @@ impl ScopeGate {
                 };
                 authz_exact.push((FAMILY_PRINCIPAL, k.encode(scope)?));
             }
-            authz_exact.push((FAMILY_SYSTEM_FIRST_GRANT, SystemFirstGrantKey.encode(scope)?));
+            authz_exact.push((
+                FAMILY_SYSTEM_FIRST_GRANT,
+                SystemFirstGrantKey.encode(scope)?,
+            ));
         }
         Ok(Self {
             purpose: scope.purpose(),
@@ -1003,9 +1006,9 @@ impl ScopeGate {
                         .profile_idem
                         .as_ref()
                         .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice())),
-                    FAMILY_ADMIN_AUDIT_EVENT | FAMILY_ADMIN_AUDIT_HEAD | FAMILY_ADMIN_AUDIT_BATCH => {
-                        exact_admin_audit_key(&self.header, family, key)
-                    }
+                    FAMILY_ADMIN_AUDIT_EVENT
+                    | FAMILY_ADMIN_AUDIT_HEAD
+                    | FAMILY_ADMIN_AUDIT_BATCH => exact_admin_audit_key(&self.header, family, key),
                     _ => false,
                 };
             return if exact { Ok(()) } else { Err(violation()) };

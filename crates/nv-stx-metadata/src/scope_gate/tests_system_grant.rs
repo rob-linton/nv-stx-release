@@ -149,9 +149,13 @@ fn s42c_the_system_grant_refuses_every_other_key_and_write() {
         b.id(&OTHER).unwrap();
     });
     scope_violation(g.get::<PrincipalRecord>(&other), "another principal's 0x04");
-    let tenant_home = admin_key(AdminScope::Tenant(*tenant().as_bytes()), FAMILY_PRINCIPAL, |b| {
-        b.id(&SUBJECT).unwrap();
-    });
+    let tenant_home = admin_key(
+        AdminScope::Tenant(*tenant().as_bytes()),
+        FAMILY_PRINCIPAL,
+        |b| {
+            b.id(&SUBJECT).unwrap();
+        },
+    );
     scope_violation(
         g.get::<PrincipalRecord>(&tenant_home),
         "the subject's 0x04 under a tenant home",
