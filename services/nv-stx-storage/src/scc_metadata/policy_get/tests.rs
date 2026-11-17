@@ -146,6 +146,67 @@ fn allow_the_root_gets_exactly_the_ids_and_the_public_profile() {
     }
 }
 
+/// S4.18 B5 (the XO's addition; SEAM-24 INV-BAK-10). DENY a leak: a policy whose stored Destination names a credential
+/// (a namespace SecretRef) under `credential_mode` Injected answers exactly the public members, and neither the
+/// SecretRef's `ref_id` (as hex in either case, or as its raw bytes) nor its version nor any credential member name
+/// appears in the body. ALLOW: the answer is still the 200 with the stored public profile.
+#[test]
+fn deny_a_destination_credential_never_reaches_the_answer() {
+    use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+    use nv_stx_cp_019_tikv_metadata::test_doubles::backup_read::{destination, destination_key};
+    use nv_stx_metadata::records::destination::{
+        CREDENTIAL_INJECTED, SECRET_SCOPE_NAMESPACE, SecretRef,
+    };
+    const REF_ID: [u8; 16] = [
+        0x5e, 0xc7, 0xe7, 0x01, 0x9a, 0x3b, 0x4c, 0x5d, 0x6e, 0x7f, 0x80, 0x91, 0xa2, 0xb3, 0xc4,
+        0xd5,
+    ];
+    const VERSION: u64 = 424_242;
+    let mut m = world();
+    let mut dest = destination(DEST, profile());
+    dest.credential = Some(SecretRef {
+        scope: SECRET_SCOPE_NAMESPACE,
+        ref_id: REF_ID.to_vec(),
+        version: VERSION,
+    });
+    dest.credential_mode = CREDENTIAL_INJECTED;
+    let key = destination_key(&ns_a(), DEST);
+    let value = encode_owned(&ns_a(), &key, &dest).unwrap();
+    m.insert(key, value);
+    let r = serve_on(&m, true, &request_for(OWNER, POLICY));
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    let mut top: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    top.sort_unstable();
+    assert_eq!(top, ["dest_id", "destination", "repository_id"]);
+    let mut inner: Vec<&str> = v["destination"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    inner.sort_unstable();
+    assert_eq!(inner, ["bucket", "kind", "prefix"]);
+    assert_eq!(v["destination"]["prefix"], PREFIX);
+    let text = String::from_utf8(r.body.clone()).unwrap();
+    let lower: String = REF_ID.iter().map(|b| format!("{b:02x}")).collect();
+    for never in [
+        lower.clone(),
+        lower.to_uppercase(),
+        VERSION.to_string(),
+        "credential".to_owned(),
+        "secret".to_owned(),
+        "ref_id".to_owned(),
+        "mode".to_owned(),
+    ] {
+        assert!(!text.contains(&never), "{never} in {text}");
+    }
+    assert!(
+        !r.body.windows(REF_ID.len()).any(|w| w == REF_ID),
+        "the SecretRef's raw bytes"
+    );
+}
+
 /// Condition 2. DENY: another namespace's policy ID gets exactly the answer of a policy ID nobody holds, the same
 /// status, code and body bytes; so do a non-root member, a stale session generation and a node-authority principal.
 #[test]

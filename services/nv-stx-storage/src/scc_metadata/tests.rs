@@ -1318,7 +1318,8 @@ fn hello_ack_offers_dev_faults_only_in_a_dev_failpoints_build() {
 fn an_unknown_body_gets_a_typed_refusal_and_the_session_continues() {
     let (l, h) = (launch(), Recorder::default());
     let mut s = opened(&l, &h);
-    let mut unknown = vec![vec![0x7a, 0x02, 0x08, 0x01]];
+    // tag 16, length-delimited: past every tag this version knows (15 is CapabilityQuery)
+    let mut unknown = vec![vec![0x82, 0x01, 0x02, 0x08, 0x01]];
     if cfg!(not(feature = "dev-failpoints")) {
         unknown.push(raw_fault_arm());
         // a FaultDisarm with `all` set

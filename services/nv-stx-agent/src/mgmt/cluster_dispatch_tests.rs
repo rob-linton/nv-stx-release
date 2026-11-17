@@ -949,6 +949,18 @@ fn verify_row() -> &'static RouteSpec {
         .0
 }
 
+/// The policy get's path for the policy `[0xB1; 16]` in the test's namespace (S4.18 B5).
+fn get_path() -> &'static str {
+    verify_path().strip_suffix("/verify").unwrap()
+}
+
+/// The registry's policy get row (S4.18 B5).
+fn get_row() -> &'static RouteSpec {
+    nv_stx_mgmt_api::route::resolve("GET", get_path())
+        .unwrap()
+        .0
+}
+
 /// A verify body: `seq` 1 and a stand-in anchor.
 const VERIFY_BODY: &[u8] = br#"{"seq":"1","trust_anchor":"AA=="}"#;
 
@@ -965,6 +977,19 @@ fn with_input<T>(row: &'static RouteSpec, f: impl FnOnce(&RouteInput<'_>) -> T) 
             if_match: Ok(None),
             idempotency_key: Ok(None),
             body: VERIFY_BODY,
+            query: None,
+        })
+    } else if row.operation.0 == dispatch::OPERATION_BACKUP_POLICY_GET_ROUTE {
+        // S4.18 B5: the policy get, a GET with its two path parameters and no body
+        let path = get_path();
+        let p = nv_stx_mgmt_api::route::resolve("GET", path).unwrap().1;
+        f(&RouteInput {
+            row,
+            path,
+            params: &p,
+            if_match: Ok(None),
+            idempotency_key: Ok(None),
+            body: b"",
             query: None,
         })
     } else {
@@ -1358,6 +1383,133 @@ fn s418_b3a_inside_verify_the_only_metadata_operation_is_the_policy_get() {
         [NestedAnswer::Violation(_)]
     ));
     assert!(s.forwards.lock().unwrap().is_empty());
+}
+
+/// S4.18 B5 (XO-approved 16 November 2026). The policy get row goes to CP-005 (role `backup`) as a read: no field 9,
+/// field 6 the path's `policy_id`, only `0x0101` listed. ALLOW: under that dispatch a nested `metadata.backup_policy.get`
+/// with the open dispatch's caller is relayed byte for byte under origin `(0x0101, "cp-005", digest)`, and the verify
+/// keeps it too. DENY (violation, nothing relayed): every other `0x0101` operation under the get dispatch, a
+/// `repository.get` under it (`0x0102` stays verify-only), and the policy read under the create dispatch or a
+/// non-backup dispatch (the profile update).
+#[test]
+fn s418_b5_the_policy_get_is_relayed_inside_verify_or_get_only() {
+    use nv_stx_mgmt_api::dispatch::{METHOD_METADATA_DISPATCH, METHOD_REPOSITORY_GET};
+    let get = get_row();
+    assert_eq!(get.operation.0, dispatch::OPERATION_BACKUP_POLICY_GET_ROUTE);
+    assert_eq!(
+        host_methods_for(ProviderRole::Backup, get.operation.0),
+        &[METHOD_METADATA_DISPATCH]
+    );
+    // the scope is exactly CP-005's verify and get
+    assert!(policy_read_open(ProviderRole::Backup, get.operation.0));
+    assert!(policy_read_open(
+        ProviderRole::Backup,
+        dispatch::OPERATION_BACKUP_POLICY_VERIFY
+    ));
+    for (role, op) in [
+        (
+            ProviderRole::ProductAdmin,
+            dispatch::OPERATION_BACKUP_POLICY_GET_ROUTE,
+        ),
+        (
+            ProviderRole::ProductAdmin,
+            dispatch::OPERATION_BACKUP_POLICY_VERIFY,
+        ),
+        (ProviderRole::Backup, "namespaces.backup_policies.create"),
+        (ProviderRole::Backup, "namespaces.backup_policies.list"),
+    ] {
+        assert!(!policy_read_open(role, op), "{role:?} {op}");
+    }
+    // the outer dispatch: a read carrying the policy, no key
+    let outer = outer_for(get);
+    assert_eq!(outer.operation, dispatch::OPERATION_BACKUP_POLICY_GET_ROUTE);
+    assert_eq!(outer.idempotency, None);
+    assert_eq!(outer.if_match, None);
+    assert!(outer.body.is_empty());
+    assert_eq!(
+        outer.path_param("policy_id"),
+        Some(
+            nv_stx_types::id::BackupPolicyId::from_bytes([0xB1; 16])
+                .unwrap()
+                .to_text()
+                .as_str()
+        )
+    );
+    // ALLOW: the one policy read under the get dispatch
+    let read = metadata_of(&outer, dispatch::OPERATION_BACKUP_POLICY_GET);
+    let (r, h, s) = run_nested(
+        get,
+        METHOD_METADATA_DISPATCH,
+        read.encode_to_vec(),
+        stored(),
+    );
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(h.roles.lock().unwrap().as_slice(), &[ProviderRole::Backup]);
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Respond(Ok(_))]
+    ));
+    let f = s.forwards.lock().unwrap();
+    let [(role, _, bytes, origin)] = f.as_slice() else {
+        panic!("{}", f.len())
+    };
+    assert_eq!(*role, HandlerRole::Metadata);
+    assert_eq!(bytes, &read.encode_to_vec());
+    assert_eq!(origin.provider_code, 0x0101);
+    assert_eq!(origin.provider, "cp-005");
+    drop(f);
+    // DENY: another 0x0101 operation under the get dispatch
+    for op in [
+        "metadata.backup_policy.create",
+        "metadata.namespace_security_profile.update",
+        "metadata.backup_policy.list",
+    ] {
+        let (_, h, s) = run_nested(
+            get,
+            METHOD_METADATA_DISPATCH,
+            metadata_of(&outer, op).encode_to_vec(),
+            stored(),
+        );
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Violation(_)]
+            ),
+            "{op}"
+        );
+        assert!(s.forwards.lock().unwrap().is_empty(), "{op}");
+    }
+    // DENY: repository.get under the get dispatch
+    let (_, h, s) = run_nested(
+        get,
+        METHOD_REPOSITORY_GET,
+        repository_get_of(&outer, &get_body("repository")).encode_to_vec(),
+        stored(),
+    );
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Violation(_)]
+    ));
+    assert!(s.forwards.lock().unwrap().is_empty());
+    // DENY: the policy read under the create dispatch and under a non-backup dispatch
+    let create = row_as(ProviderRole::Backup, "namespaces.backup_policies.create");
+    for (why, open) in [("create", create), ("profile update", row())] {
+        let read = metadata_of(&outer_for(open), dispatch::OPERATION_BACKUP_POLICY_GET);
+        let (_, h, s) = run_nested(
+            open,
+            METHOD_METADATA_DISPATCH,
+            read.encode_to_vec(),
+            stored(),
+        );
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Violation(_)]
+            ),
+            "{why}"
+        );
+        assert!(s.forwards.lock().unwrap().is_empty(), "{why}");
+    }
 }
 
 /// S4.7 slice 5: the `If-Match` rule is the row's. ALLOW: the role-binding create row (`revision: none`) dispatches
