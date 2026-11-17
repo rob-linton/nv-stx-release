@@ -184,13 +184,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
-        "system.service_upgrades.get",
-        ApiCallOnly,
-        Some("slice 10"),
-        "read with `api get` or `api call` today; `service-upgrades show` comes with slice 10",
-    ),
-    allow(
-        Registry,
         "system.upgrades.list",
         ReservedPlanned,
         Some("slice 10"),

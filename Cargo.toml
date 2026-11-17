@@ -46,6 +46,7 @@ members = [            # explicit list (SEAM-01 §3.7); plugins/ and fuzz/ are n
   "providers/attest-tpm", "providers/attest-bf3",        # no CP number (SEAM-01 §3.2; SEAM-16 §3.19.6, OD-EXT-37)
   "providers/dev-gate",                                  # no CP number: the bed-only development gate (WP-D1-07 slice 2)
   "providers/version-lifecycle-reference",               # no CP number: the reference versioning provider (S4.6)
+  "providers/nvi-06-dts",                                # no CP number: NVI-06 DTS read-only adapter (SEAM-26 §3.14, S4.28)
   # L8 tools, T build/test tools
   "tools/nv-stxctl", "tools/nv-stx-plugin", "tools/pdk-mcp", "tools/xtask", "tools/nv-stx-build",
   "tests/scenarios",
@@ -147,6 +148,7 @@ nv-stx-attest-tpm              = { path = "providers/attest-tpm", version = "=0.
 nv-stx-attest-bf3              = { path = "providers/attest-bf3", version = "=0.1.0" }
 nv-stx-dev-gate                = { path = "providers/dev-gate", version = "=0.1.0" }
 nv-stx-version-lifecycle-reference = { path = "providers/version-lifecycle-reference", version = "=0.1.0" }
+nv-stx-nvi-06-dts              = { path = "providers/nvi-06-dts", version = "=0.1.0" }
 
 # third-party. Every adopted version is classified in schemas/workspace/dependency-policy.toml (INV-WS-38,
 # `cargo xtask check-deps`) and passes cargo-deny; there is no minimum publication age (SEAM-01 0.4). Security-critical

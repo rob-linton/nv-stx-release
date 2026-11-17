@@ -176,9 +176,9 @@ pub struct NodeCapabilities {
     /// `reentry_requirements`: the four SEAM-17 §3.18.3 requirements once the node has entered development, empty
     /// for a node that never did.
     pub production_reentry: Vec<ReentryState>,
-    /// SEAM-26 §3.12's `integrations[]`. Empty on main: no NVIDIA integration provider is hostable. Entries arrive with
-    /// the first `nvi-*` integration provider, in the SEAM-26 §3.12 facet shape.
-    pub integrations: Vec<serde_json::Value>,
+    /// SEAM-26 §3.12's `integrations[]`: one entry per installed NVIDIA integration (S4.28 slice 1: `nvi-06-dts`), in
+    /// the §3.12 facet shape; empty when none is installed, never a fabricated entry.
+    pub integrations: Vec<IntegrationEntry>,
 }
 
 impl NodeCapabilities {
@@ -196,6 +196,71 @@ impl NodeCapabilities {
             integrations: Vec::new(),
         }
     }
+
+    /// This body with `integrations`.
+    #[must_use]
+    pub fn with_integrations(mut self, integrations: Vec<IntegrationEntry>) -> Self {
+        self.integrations = integrations;
+        self
+    }
+}
+
+/// One SEAM-26 §3.12 integration on node `/capabilities` (S4.28 slice 1): the seven facets, each with its source,
+/// observation time and freshness, the desired and effective states, and the lists §3.12 names. Every `u64` is a
+/// decimal string.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationEntry {
+    /// The integration (`nvi-06-dts`).
+    pub integration: String,
+    /// Its installation ID text, or `null`.
+    pub installation: Option<String>,
+    /// `available`: `available` or `not_available`.
+    pub available: IntegrationFacet,
+    /// `installed`: `installed` (detail `generation`, `release`) or `not_installed`.
+    pub installed: IntegrationFacet,
+    /// `running`: `running` (detail `since_boottime_ns`), `stopped`, `failed` or `unknown`.
+    pub running: IntegrationFacet,
+    /// `admitted`: `admitted`, `not_admitted`, `expired` or `revoked`.
+    pub admitted: IntegrationFacet,
+    /// `qualified`: `qualified`, `unqualified`, `development_only`, `unsupported` or `planned` (an announced one).
+    pub qualified: IntegrationFacet,
+    /// `healthy`: `healthy`, `degraded`, `unhealthy`, `stale` or `unknown`.
+    pub healthy: IntegrationFacet,
+    /// `ownership`: `confirmed`, `missing` or `disputed`.
+    pub ownership: IntegrationFacet,
+    /// `enabled` or `disabled`.
+    pub desired: String,
+    /// `effective` or `not_effective`.
+    pub effective: String,
+    /// The conjuncts of the effective rule that fail, by facet name; empty when effective.
+    pub blocking: Vec<String>,
+    /// The configuration generation the adapter last applied, or `null`.
+    pub observed_config_generation: Option<String>,
+    /// The descriptor's operation IDs the adapter supports (an observe-only adapter has none).
+    pub supported_operations: Vec<String>,
+    /// Why it is not healthy or not effective, as reason codes.
+    pub failure_reasons: Vec<String>,
+}
+
+/// One facet of an [`IntegrationEntry`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationFacet {
+    /// The facet's value word.
+    pub state: String,
+    /// The value's reasons (a degraded facet's reasons, an unhealthy or refused one's reason); empty otherwise.
+    pub reasons: Vec<String>,
+    /// The value's other members as strings (for example `generation`, `release`, `since_boottime_ns`).
+    pub detail: std::collections::BTreeMap<String, String>,
+    /// Where it comes from: `descriptor`, `journal`, `agent` or `adapter`.
+    pub source: String,
+    /// When it was observed, `CLOCK_BOOTTIME` nanoseconds as a decimal string, or `null`.
+    pub observed_boottime_ns: Option<String>,
+    /// `fresh`, `stale`, `static` or `unknown`.
+    pub freshness: String,
+    /// The age behind `stale`, milliseconds as a decimal string; `null` otherwise.
+    pub age_ms: Option<String>,
 }
 
 /// The reason [`NodeView::platform`] is `null` when the agent holds no platform facts.

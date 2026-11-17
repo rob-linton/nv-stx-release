@@ -502,7 +502,7 @@
       "audit_code": null,
       "response_schema": "NodeCapabilities",
       "openapi": {
-        "summary": "This node's capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): the development mode and epoch, the production re-entry requirements (fresh_admission when the mode is production_ineligible, else none) and the NVIDIA integrations (none: no integration provider is hostable). Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no packages store is 503, never an empty list. No ETag",
+        "summary": "This node's capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): the development mode and epoch, the production re-entry requirements (fresh_admission when the mode is production_ineligible, else none) and the NVIDIA integrations (SEAM-26 §3.12 facets of each installed one, read from the agent's own state without calling the adapter; none when none is installed). Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no packages store is 503, never an empty list. No ETag",
         "success": { "status": 200, "description": "The node's capabilities" },
         "problems": [401, 403, 404, 503]
       }
@@ -1669,6 +1669,31 @@
         "summary": "Remove a staged artifact no installation references and reclaim its staged tree (SEAM-16 §3.7.1 Staged -> [*]; DIST §4 L119; S2.2 task 5c, code first). No body and no If-Match; Idempotency-Key required (the same key replays the 204, the key used for another digest is ERR_IDEMPOTENCY_KEY_REUSED). An installation in any state but removed that pins the digest (revoked and failed included), or an upload of the same digest still open, is 409 EXT_PACKAGE_REFERENCED, journalling nothing and keeping the tree; the check and the removal are one host-journal lock. Otherwise one host-journal batch (the 0x8030 record, payload version 2, state removed, with the remover and the key; ext.package.staged_removed, action 75) before the tree is removed and the 204. A re-upload of the same artifact stages it again. Needs an unrestricted node.admin session, or the console channel's installations group as the console delegate of the binding that uploaded it: ownership is checked before the artifact is looked up, and another binding's or a node administrator's artifact, an unknown or a malformed digest is the same concealed 404 (INV-MGT-09)",
         "success": { "status": 204, "description": "Removed (or the replay of the same key)" },
         "problems": [400, 401, 403, 404, 409, 500, 503]
+      }
+    },
+    {
+      "operation": "system.plugin_packages.staged.get",
+      "method": "GET",
+      "path_template": "/v1/system/plugin-packages/staged/{artifact_digest}",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.plugin_packages.staged.get" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "StagedPackageView",
+      "openapi": {
+        "summary": "Inspect a staged, verified artifact before configure or install (EX-D0-04 step 6; code first): its digest, kind and release identity, and its configuration descriptor: the manifest's config.descriptor_path and config.schema_sha256 with the descriptor file parsed. config is never null (SEAM-19 §3.14 makes it required; a configless plugin or provider carries its packed configless descriptor). Before it is served the descriptor's bytes are re-checked against their files[] entry and against schema_sha256 (a plugin or provider: SEAM-17's admission lint and SHA-256(JCS(scopes)), SEAM-16 V9; any other kind: the SHA-256 of the bytes); a mismatch is 500 and nothing is served. Needs an unrestricted node.admin session; an unknown, removed or malformed digest is the concealed 404 the staged removal gives (INV-MGT-09); no packages store is 503. Not channel-delegable. No ETag",
+        "success": { "status": 200, "description": "The staged artifact and its configuration descriptor" },
+        "problems": [401, 403, 404, 500, 503]
       }
     },
     {
