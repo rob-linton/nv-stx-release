@@ -718,7 +718,7 @@ impl PeerSession {
         if t.needs_admission() && !self.admitted {
             return Err(PeerGateError::NotAdmitted(t));
         }
-        // SEAM-22 §3.13, INV-KMS-10: UNSEAL_TRANSFER goes only to an admitted voter or learner in committed
+        // SEAM-22 INV-KMS-10: UNSEAL_TRANSFER (§3.13) goes only to an admitted voter or learner in committed
         // membership; an approved pending join (not yet committed) gets no unseal frame either way
         if self.pending_join
             && matches!(
