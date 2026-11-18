@@ -766,6 +766,17 @@ impl Flat {
                     f.b(&format!("{p}request_id"), &x.request_id);
                     f.u(&format!("{p}removed"), u64::from(x.removed));
                 }
+                Some(Details::KmsUnsealShareSubmitted(x)) => {
+                    let p = f.m("details.kms_unseal_share_submitted");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}outcome"), u64::from(x.outcome));
+                    f.u(&format!("{p}held"), u64::from(x.held));
+                    f.u(&format!("{p}threshold"), u64::from(x.threshold));
+                    f.u(&format!("{p}seal_state"), u64::from(x.seal_state));
+                    f.b(&format!("{p}member_id"), &x.member_id);
+                }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");
                     f.e(&format!("{p}from_tier"), x.from_tier);
@@ -795,6 +806,8 @@ impl Flat {
                     f.u(&format!("{p}late_published"), u64::from(x.late_published));
                     f.u(&format!("{p}dropped"), u64::from(x.dropped));
                     f.b(&format!("{p}released_by"), &x.released_by);
+                    f.u(&format!("{p}superseded"), u64::from(x.superseded));
+                    f.u(&format!("{p}held_unresolved"), u64::from(x.held_unresolved));
                 }
                 Some(Details::IoReplayRecordQuarantined(x)) => {
                     let p = f.m("details.io_replay_record_quarantined");

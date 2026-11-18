@@ -570,6 +570,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[Arg::pos("principal_id"), KEY],
         "Disables a local account.",
     ),
+    // WP-D3-14 task 5 (SEAM-22 §3.14 U2): the share only from a descriptor, never an argument (SEAM-17 INV-MGT-37)
+    node(
+        "keys.unseal-share.submit",
+        &["keys", "unseal-share", "submit"],
+        &[R("system.kms.unseal_shares.create")],
+        &[Arg::req("--share-fd", "secret_fd")],
+        "Submits one officer unseal share to the card's sealed KMS; its raw bytes only from an inherited descriptor.",
+    ),
     node(
         "me.show",
         &["me", "show"],
@@ -2538,6 +2546,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.accounts.list", "AccountList"),
     ("system.accounts.create", "AccountView"),
     ("system.accounts.disable", "AccountView"),
+    ("system.kms.unseal_shares.create", "UnsealProgressView"),
     ("system.console_bindings.create", "RegisterConsoleAccepted"),
     ("system.console_bindings.get", "ConsoleBindingView"),
     (
