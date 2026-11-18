@@ -29,6 +29,12 @@ pub const ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE: &str =
 /// records exist.
 pub const ACTION_NAMESPACE_RACKS_READ: &str = "mgmt:namespaces.observability.racks.read";
 
+/// (S4.22 task 2 slices 2-3) The namespace metrics read, `GET /v1/namespaces/{namespace_id}/observability/metrics`:
+/// `mgmt:` + SEAM-17 `namespaces.observability.metrics.get`. The racks read's twin: the same row fields, held by the
+/// built-in `namespace.admin` only (never `namespace.key-admin`, never a system role), granted only by a
+/// `namespace.admin` binding on the namespace, decided by the same `internal.auz.evaluate`.
+pub const ACTION_NAMESPACE_METRICS_GET: &str = "mgmt:namespaces.observability.metrics.get";
+
 /// (S5.8 slice 1, SEAM-14 part I; nv-stx7's owner ruling of 15 November 2026; SEAM-14 §3.22 row
 /// `S/ingress-groups/...`, `mgmt:system.ingress_groups.*`) The cluster's ingress-group reads (`GET
 /// S/ingress-groups/{ingress_group_id}` and its `/frontend-config`): scope System, system-only. Held by the built-in
@@ -149,6 +155,15 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    ActionRow {
+        id: ACTION_NAMESPACE_METRICS_GET,
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
 ];
 
 /// The reserved RoleId of the built-in `namespace.key-admin`: fourteen zero bytes, then `01 0D`. Built-in roles take
@@ -215,11 +230,13 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         name: "namespace.admin",
         scope_kind: ScopeKind::Namespace,
         system_only: false,
-        // (S4.21) plus the namespace rack-telemetry snapshot read (nv-stx7's ruling of 15 November 2026)
+        // (S4.21) plus the namespace rack-telemetry snapshot read (nv-stx7's ruling of 15 November 2026); (S4.22 task 2
+        // slices 2-3) plus the namespace metrics read, the racks read's twin
         actions: &[
             ACTION_GET_BUCKET_LIMITS,
             ACTION_PUT_BUCKET_LIMITS,
             ACTION_NAMESPACE_RACKS_READ,
+            ACTION_NAMESPACE_METRICS_GET,
         ],
         never_combined_with: &["namespace.key-admin"],
     },
