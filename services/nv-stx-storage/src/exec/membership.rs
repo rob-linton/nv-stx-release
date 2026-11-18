@@ -124,6 +124,27 @@ pub(crate) trait MembershipPort: Send + Sync {
     ) -> Result<ReleaseOutcome, NvStxError> {
         Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
     }
+    /// S6.23 (b2): the S6.23 floor's TSO, inserted when every member advertises md.cleared_at and md.delete-mark at its
+    /// current lease (CP-019 `ensure_delete_mark_floor`); `None` while it may not be written. A port with none (a test
+    /// double) answers `None`.
+    ///
+    /// # Errors
+    /// The store's (the next pass tries again).
+    fn delete_mark_floor(&self) -> Result<Option<u64>, NvStxError> {
+        Ok(None)
+    }
+}
+
+/// S6.23 (b2), the SEAM-03 owner's floor: one membership pass's attempt to write the S6.23 floor (each joined, renewed
+/// process asks until it exists; the port caches it once read). A failure is logged and retried at the next pass.
+pub(crate) fn floor_pass(j: &Join) {
+    match j.port.delete_mark_floor() {
+        Ok(_) => {}
+        Err(e) => tracing::info!(
+            code = %e.code(),
+            "S6.23 (b2): the S6.23 floor was not decided this pass; retried at the next"
+        ),
+    }
 }
 
 /// What the `writer-lease` thread joins with: the port and the bed's seed.
@@ -949,11 +970,26 @@ pub(crate) struct MdMembership {
     pub(crate) rt: tokio::runtime::Handle,
     /// S6.23 M6a: the bed source's namespaces, whose window rows a release reads and settles.
     pub(crate) namespaces: Vec<nv_stx_types::NamespaceScope>,
+    /// S6.23 (b2): the S6.23 floor once read or written (insert-only, never deleted: never re-asked).
+    pub(crate) floor: std::sync::OnceLock<u64>,
 }
 
 impl MembershipPort for MdMembership {
     fn read(&self) -> Result<Option<(ClusterMembership, u64)>, NvStxError> {
         self.rt.block_on(self.meta.authority().cluster_membership())
+    }
+
+    fn delete_mark_floor(&self) -> Result<Option<u64>, NvStxError> {
+        if let Some(f) = self.floor.get() {
+            return Ok(Some(*f));
+        }
+        let got = self
+            .rt
+            .block_on(self.meta.authority().ensure_delete_mark_floor())?;
+        if let Some(f) = got {
+            let _ = self.floor.set(f);
+        }
+        Ok(got)
     }
 
     fn put(

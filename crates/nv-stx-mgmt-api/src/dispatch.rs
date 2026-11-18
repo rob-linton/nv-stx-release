@@ -1033,9 +1033,10 @@ pub enum AuditRefusal {
     Missing,
     /// The bytes are not a SEAM-18 `AuditRef`, or one without its stream, a 16-byte event ID or a position.
     Malformed,
-    /// Not a T1 (in-transaction outbox) reference at an outbox position.
+    /// Not the route's tier: a T1 (in-transaction outbox) reference at an outbox position for a namespace route; (S4.2-B)
+    /// a T2 reference at a head position, partition 0, for a tenant administrative route.
     Tier,
-    /// The reference's stream is not the route's namespace.
+    /// The reference's stream is not the route's namespace (or, for a tenant route, its tenant).
     Scope,
 }
 
@@ -1078,6 +1079,50 @@ pub fn check_route_audit(
     if scope.kind != TelScope::Namespace as i32
         || scope.tenant_id.as_slice() != tenant
         || scope.namespace_id.as_slice() != namespace
+    {
+        return Err(AuditRefusal::Scope);
+    }
+    Ok(())
+}
+
+/// (S4.2-B, WP-D3-02 task 5) The INV-MGT-12 check of a TENANT administrative route's committed 2xx (`PATCH
+/// /v1/tenants/{tenant_id}/limits`): the answer carries a SEAM-18 `AuditRef` of tier T2 at a head position (seq ≥ 1),
+/// partition 0, whose stream scope is `Tenant` with exactly `tenant` (no namespace). CP-019 appends that event in the
+/// mutation's own transaction, so a 2xx without one, or with another tier's, position's or scope's, is the caller's
+/// `ERR_OUTCOME_UNKNOWN`, never the 2xx. A non-2xx answer is not checked.
+///
+/// # Errors
+/// The first rule broken.
+pub fn check_tenant_route_audit(
+    r: &DispatchResponse,
+    tenant: &[u8; 16],
+) -> Result<(), AuditRefusal> {
+    use nv_stx_telemetry::audit::proto::{
+        AuditRef, ScopeKind as TelScope, StreamKind, audit_ref::Position,
+    };
+    if !(200..300).contains(&r.status) {
+        return Ok(());
+    }
+    if r.audit_ref.is_empty() {
+        return Err(AuditRefusal::Missing);
+    }
+    if r.audit_ref.len() > MAX_AUDIT_REF_BYTES {
+        return Err(AuditRefusal::Malformed);
+    }
+    let a = AuditRef::decode(r.audit_ref.as_slice()).map_err(|_| AuditRefusal::Malformed)?;
+    let (Some(stream), true, Some(position)) = (&a.stream, id_ok(&a.event_id), &a.position) else {
+        return Err(AuditRefusal::Malformed);
+    };
+    let head = matches!(position, Position::Head(h) if h.seq >= 1);
+    if stream.stream_kind != StreamKind::T2 as i32 || !head || stream.partition != [0, 0] {
+        return Err(AuditRefusal::Tier);
+    }
+    let Some(scope) = &stream.scope else {
+        return Err(AuditRefusal::Malformed);
+    };
+    if scope.kind != TelScope::Tenant as i32
+        || scope.tenant_id.as_slice() != tenant
+        || !scope.namespace_id.is_empty()
     {
         return Err(AuditRefusal::Scope);
     }

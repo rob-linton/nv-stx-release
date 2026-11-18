@@ -9,9 +9,12 @@
 //!   decision for a write is CP-019's owner check, in the write's own transaction (only the tenant's Active root, at
 //!   the session's principal state generation; SEAM-14 INV-AUZ-62, OD-AUZ-30). CP-023 sends no role: CP-019 never
 //!   takes one from a request.
-//! - **`PATCH /v1/tenants/{tenant_id}/limits`** answers `ERR_FEATURE_PLANNED` (501) without forwarding (XO ruling
-//!   R(2), 14 November 2026). No transactional tenant audit stream exists yet, and SEAM-17 INV-MGT-12 never lets a
-//!   mutation answer 2xx without its T1 audit row. Task 3 adds the write and its audit.
+//! - **`PATCH /v1/tenants/{tenant_id}/limits`** (S4.2-B, WP-D3-02 task 5): a super administrator's only (SEAM-21
+//!   INV-ADM-19). The pre-check is the other way round from the rest: the dispatch's principal must be SYSTEM-homed at
+//!   cluster authority (a tenant-home principal, its tenant's root included, is `AUZ_DENIED` before anything is sent);
+//!   CP-019 then decides the role on the System bindings it locks in the write's own transaction. Inputs, revisions and
+//!   outcome-unknown handling are the namespace change's; the 200 must carry this tenant's T2 head `AuditRef`
+//!   (`check_tenant_route_audit`), otherwise `ERR_OUTCOME_UNKNOWN`.
 //! - **`PATCH /v1/namespaces/{namespace_id}/limits`**:
 //!   - Inputs: `If-Match` is required (`ERR_PRECONDITION_REQUIRED`, 428), and so are fields 9 and 14. The body is
 //!     the PATCH JSON, forwarded unchanged; CP-019 parses it with SEAM-21's codec.
@@ -37,7 +40,7 @@ use crate::security_profile::{Forwarded, MetadataForward};
 
 /// `GET /v1/tenants/{tenant_id}/limits`.
 pub const OP_TENANT_GET: &str = "tenants.limits.get";
-/// `PATCH /v1/tenants/{tenant_id}/limits` (planned in slice (b)).
+/// `PATCH /v1/tenants/{tenant_id}/limits` (S4.2-B: a super administrator's, with its T2 audit event).
 pub const OP_TENANT_UPDATE: &str = "tenants.limits.update";
 /// `GET /v1/namespaces/{namespace_id}/limits`.
 pub const OP_NAMESPACE_GET: &str = "namespaces.limits.get";
@@ -52,6 +55,8 @@ pub const OP_TENANT_USAGE_GET: &str = "tenants.usage.get";
 const INNER_TENANT_GET: &str = "metadata.tenant_limits.get";
 const INNER_NAMESPACE_GET: &str = "metadata.namespace_limits.get";
 const INNER_NAMESPACE_UPDATE: &str = "metadata.namespace_limits.update";
+/// (S4.2-B) storage's `scc_metadata::limits::OP_TENANT_LIMITS_UPDATE`.
+const INNER_TENANT_UPDATE: &str = "metadata.tenant_limits.update";
 const INNER_NAMESPACE_USAGE_GET: &str = "metadata.namespace_usage.get";
 const INNER_TENANT_USAGE_GET: &str = "metadata.tenant_usage.get";
 
@@ -285,6 +290,95 @@ fn update(
     }
 }
 
+/// (S4.2-B) The dispatch's principal, at cluster authority, homed in the SYSTEM: the tenant route's pre-check (only a
+/// super administrator sets a tenant's ceilings, SEAM-21 INV-ADM-19; a tenant-home principal, its tenant's root
+/// included, never does, SEAM-14 INV-AUZ-17). A pre-check only: the decision is CP-019's, on the System bindings it
+/// locks in the write's own transaction.
+///
+/// # Errors
+/// `ERR_MALFORMED_MESSAGE` when fields 3 and 4 are absent or disagree; `AUZ_DENIED` for a tenant-home principal.
+fn system_caller(request: &DispatchRequest) -> Result<PrincipalContext, ErrorCode> {
+    let authority = request
+        .authority
+        .as_ref()
+        .and_then(dispatch::AuthorityScope::to_domain)
+        .ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    let principal = request
+        .principal
+        .as_ref()
+        .and_then(dispatch::PrincipalContext::to_domain)
+        .ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    if !matches!(authority, AuthorityScope::Cluster(_)) || principal.authority != authority {
+        return Err(err::ERR_MALFORMED_MESSAGE);
+    }
+    // SEAM-14 INV-AUZ-17: a system role is never a tenant-home principal's
+    match principal.home {
+        PrincipalHome::System => Ok(principal),
+        _ => Err(auz::AUZ_DENIED),
+    }
+}
+
+/// (S4.2-B) `PATCH /v1/tenants/{tenant_id}/limits`: as the namespace change ([`update`]), but for a system-home caller
+/// and with the T2 audit check: CP-019's 200 must carry this tenant's T2 head `AuditRef`
+/// ([`dispatch::check_tenant_route_audit`]), otherwise the answer is `ERR_OUTCOME_UNKNOWN`.
+fn tenant_update(
+    request: &DispatchRequest,
+    id: &[u8; 16],
+    forward: &dyn MetadataForward,
+) -> DispatchResponse {
+    let Some((tenant, None)) = target_of(&request.target_chain, false) else {
+        return refuse(err::ERR_MALFORMED_MESSAGE, id);
+    };
+    // SEAM-14 INV-AUZ-34: who comes first, before the request's other fields are judged
+    if let Err(code) = system_caller(request) {
+        tracing::info!(code = %code, "cp-023: tenant limits update refused by the pre-check");
+        return refuse(code, id);
+    }
+    let Some(fp) = request
+        .idempotency
+        .as_ref()
+        .and_then(dispatch::IdempotencyBinding::fingerprint)
+    else {
+        return refuse(err::ERR_MALFORMED_MESSAGE, id);
+    };
+    if request.principal_state_generation == 0 {
+        return refuse(err::ERR_MALFORMED_MESSAGE, id);
+    }
+    let Some(revision) = request.if_match else {
+        return refuse(err::ERR_PRECONDITION_REQUIRED, id);
+    };
+    // the route's revision is the generation + 1; "r0" names no state, so it can never match
+    let Some(generation) = revision.checked_sub(1) else {
+        return refuse(err::ERR_REVISION_CONFLICT, id);
+    };
+    match forward.forward(&inner(request, INNER_TENANT_UPDATE, Some(generation))) {
+        Forwarded::Answered(r) if r.status == 200 => {
+            // SEAM-17 INV-MGT-12: the change's T2 audit event, in this tenant's stream, committed with it
+            if let Err(why) = dispatch::check_tenant_route_audit(&r, &tenant) {
+                tracing::error!(
+                    ?why,
+                    "cp-023: CP-019's tenant limits 200 has no T2 audit reference"
+                );
+                return unknown(id, &fp);
+            }
+            revised(r).unwrap_or_else(|| {
+                tracing::error!(
+                    "cp-023: CP-019's tenant limits 200 has no generation or no JSON body"
+                );
+                unknown(id, &fp)
+            })
+        }
+        // SEAM-20 INV-ERR-13: an unknown effect names the caller's own idempotency record, never CP-019's commit
+        Forwarded::Answered(r) if outcome_unknown(&r) => unknown(id, &fp),
+        Forwarded::Answered(r) => r,
+        Forwarded::NotSent => refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id),
+        Forwarded::Unknown => {
+            tracing::warn!("cp-023: tenant limits update forwarded with no answer");
+            unknown(id, &fp)
+        }
+    }
+}
+
 /// Handles one `/limits` route (module docs); `request.operation` is one [`serves`] names.
 pub fn route(request: &DispatchRequest, forward: &dyn MetadataForward) -> DispatchResponse {
     let Ok(id) = <[u8; 16]>::try_from(request.request_id.as_slice()) else {
@@ -302,8 +396,8 @@ pub fn route(request: &DispatchRequest, forward: &dyn MetadataForward) -> Dispat
         OP_NAMESPACE_UPDATE => update(request, &id, forward),
         OP_NAMESPACE_USAGE_GET => usage(request, &id, true, forward),
         OP_TENANT_USAGE_GET => usage(request, &id, false, forward),
-        // SEAM-17 INV-MGT-12: (ruling R(2)) no 2xx without its T1 audit row, and no tenant stream writes one yet
-        OP_TENANT_UPDATE => refuse(err::ERR_FEATURE_PLANNED, &id),
+        // (S4.2-B) a super administrator's change, with its T2 audit event in the same commit (SEAM-17 INV-MGT-12)
+        OP_TENANT_UPDATE => tenant_update(request, &id, forward),
         _ => refuse(err::ERR_UNSUPPORTED, &id),
     }
 }
