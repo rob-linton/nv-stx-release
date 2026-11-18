@@ -326,6 +326,17 @@
           "refusal": { "type": "string", "enum": ["none", "malformed_share", "not_an_officer", "already_submitted", "commitment_mismatch", "already_unsealed", "unseal_failed"], "description": "why this share was refused; none when it was held" }
         }
       },
+      "KmsStatusView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "This card's nv-stx-kms unseal progress (SEAM-22 §3.14 UnsealProgress of GetMemberStatus, the progress subset; nv_stx_mgmt_api::kms::KmsStatusView): counts and the seal state only, never a share byte, a holder or officer identity, or which shares arrived.",
+        "required": ["state", "held", "threshold"],
+        "properties": {
+          "state": { "type": "string", "enum": ["sealed", "unsealed"] },
+          "held": { "type": "integer", "minimum": 0, "maximum": 16, "description": "distinct valid shares the KMS holds now (0 when unsealed or when no ceremony is under way)" },
+          "threshold": { "type": "integer", "minimum": 1, "maximum": 16, "description": "the manifest's threshold k" }
+        }
+      },
       "HealthView": {
         "type": "object",
         "additionalProperties": false,
@@ -2579,7 +2590,7 @@
       "UsageView": {
         "type": "object",
         "additionalProperties": false,
-        "description": "A namespace's usage (WP-D3-19, S4.19 slice (c); SEAM-21 §3.20 and its owner's ruling (B) of 14 November 2026): the one dimension this release counts, logical_total_bytes (a dimension nothing counts is left out, never shown as 0). Per dimension, coverage is \"complete\" when every bucket of the scope is provably counted since its creation, and \"partial\" otherwise; with \"partial\", committed and reserved are a LOWER BOUND (the counters that exist) and uncounted_buckets says how many buckets they leave out. Until a provable counting baseline exists, every namespace with a bucket reports \"partial\". A tenant's view (scope \"tenant\") sums its namespaces', each read in its own transaction (the tenant view is not one snapshot across namespaces), and also carries unreadable_namespaces: a namespace whose records do not decode or are foreign-owned is counted there and makes it \"partial\" (never skipped as if empty), and a namespace that is not active (e.g. being deleted) is counted in unreadable_namespaces; any other failed namespace read (deadline, dependency or store) refuses the whole read with that error, never a partial answer. Decimals are strings",
+        "description": "A namespace's usage (WP-D3-19, S4.19 slice (c); SEAM-21 §3.20 and its owner's ruling (B) of 14 November 2026): the one dimension this release counts, logical_total_bytes (a dimension nothing counts is left out, never shown as 0). Per dimension, coverage is \"complete\" when every bucket of the scope is provably counted since its creation, and \"partial\" otherwise; with \"partial\", committed and reserved are a LOWER BOUND (the counters that exist) and uncounted_buckets says how many buckets they leave out. A bucket is counted since its creation only when it was created while storage's metering switch was on (S4.19 PR-A); its level is the sum of every usage shard it has. A namespace's view (scope \"namespace\") also lists owners[]: per bucket owner homed in the caller's own tenant (an owner of another tenant or the system is never listed; its buckets stay in the sums), the sum of its buckets' levels, with counted false when any of them is uncounted (the sums then a lower bound). A tenant's view (scope \"tenant\") sums its namespaces', each read in its own transaction (the tenant view is not one snapshot across namespaces), and also carries unreadable_namespaces: a namespace whose records do not decode or are foreign-owned is counted there and makes it \"partial\" (never skipped as if empty), and a namespace that is not active (e.g. being deleted) is counted in unreadable_namespaces; any other failed namespace read (deadline, dependency or store) refuses the whole read with that error, never a partial answer. Decimals are strings",
         "required": ["scope", "dimensions"],
         "properties": {
           "scope": { "type": "string", "enum": ["namespace", "tenant"] },
@@ -2603,6 +2614,22 @@
                     "coverage": { "type": "string", "enum": ["complete", "partial"] },
                     "uncounted_buckets": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
                     "unreadable_namespaces": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+                  }
+                },
+                "owners": {
+                  "type": "array",
+                  "maxItems": 256,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["principal_id", "buckets", "committed", "reserved", "counted"],
+                    "properties": {
+                      "principal_id": { "type": "string" },
+                      "buckets": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                      "committed": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                      "reserved": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                      "counted": { "type": "boolean" }
+                    }
                   }
                 }
               }

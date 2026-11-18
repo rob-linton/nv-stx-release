@@ -995,8 +995,9 @@ fn p9_9b3_bootstrap_tenant_rows_headers_and_inserts() {
 /// namespace target, another namespace's or tenant's document (the key codec refuses to build it, and a forged key
 /// under another tenant's header is refused), another actor's `0x0B` record, an overwrite of the own one, a delete,
 /// scan, marker or unchecked op; a tenant target reaches no `0x0B` row. (S4.19 slice (c)) ALLOW: BucketRecord `0x03`
-/// by get and range read and UsageCounterShard `0x61` by get, for `/usage`; DENY: a put or delete of either, a range
-/// read of `0x61`.
+/// by get and range read and UsageCounterShard `0x61` by get and (S4.19 PR-A) range read, for `/usage`; DENY: a put
+/// or delete of either. (S4.19 PR-A owners[]) ALLOW: a Principal `0x04` row homed in the scope's own tenant; DENY: one
+/// at the system home or under another tenant, a widened key.
 #[test]
 fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
     use crate::authority::{IdempotencyRecordKey, LimitsConfigKey};
@@ -1025,14 +1026,14 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
                             | (0x06, Get | Scan)
                     ),
                     // (S4.19 slice (c)) the usage read: BucketRecord 0x03 by get and range read, UsageCounterShard
-                    // 0x61 by get; DENY: any put or delete of either, a range read of 0x61
+                    // 0x61 by get and (S4.19 PR-A) range read; DENY: any put or delete of either
                     DomainClass::Namespace => matches!(
                         (family, op),
                         (0x0B, Get | Put)
                             | (0x70, Put)
                             | (0x71, Get | Put)
                             | (0x03, Get | Scan)
-                            | (0x61, Get)
+                            | (0x61, Get | Scan)
                     ),
                     _ => false,
                 };
@@ -1045,7 +1046,7 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
             }
         }
     }
-    assert_eq!(admitted, 20);
+    assert_eq!(admitted, 21);
     let actor = PrincipalId::from_bytes([0x5A; 16]).unwrap();
 
     let commit = CommitId::from_bytes([0xC2; 16]).unwrap();
@@ -1151,7 +1152,52 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
             ),
             "a counter put",
         );
-        scope_violation(g.scan(0x61), "a counter range read");
+        // (S4.19 PR-A) every shard of a bucket by range read
+        g.scan(0x61).unwrap();
+        g.scan_of::<UsageCounterShard>().unwrap();
+        // (S4.19 PR-A owners[]) ALLOW a bucket owner homed in the scope's own tenant; DENY the system home, another
+        // tenant's row (the codec refuses to build both under this scope, and a forged key is refused), a widened key
+        use crate::authority::PrincipalKey;
+        use crate::records::cluster_session::PrincipalRecord;
+        let owner = PrincipalId::from_bytes([0x61; 16]).unwrap();
+        let own_owner = PrincipalKey {
+            home: Some(tenant()),
+            principal: owner,
+        }
+        .encode(&s)
+        .unwrap();
+        g.get::<PrincipalRecord>(&own_owner).unwrap();
+        scope_violation(
+            PrincipalKey {
+                home: None,
+                principal: owner,
+            }
+            .encode(&s)
+            .map(drop),
+            "a system-homed owner",
+        );
+        scope_violation(
+            PrincipalKey {
+                home: Some(TenantId::from_bytes([0x77; 16]).unwrap()),
+                principal: owner,
+            }
+            .encode(&s)
+            .map(drop),
+            "another tenant's owner",
+        );
+        let mut forged = KeyBuf::administrative(AdminScope::Tenant([0x77; 16]), 0x04).unwrap();
+        forged.id(owner.as_bytes()).unwrap();
+        scope_violation(
+            g.get::<PrincipalRecord>(&forged.finish().unwrap()),
+            "a forged key under another tenant's header",
+        );
+        let mut widened = own_owner.clone();
+        widened.push(0);
+        scope_violation(g.get::<PrincipalRecord>(&widened), "a widened owner key");
+        scope_violation(
+            g.put(&own_owner, &PrincipalRecord::default(), Some(None)),
+            "an owner row put",
+        );
     }
     scope_violation(g.marker(&standalone()), "a marker row");
     scope_violation(g.unchecked(), "an unchecked op");
