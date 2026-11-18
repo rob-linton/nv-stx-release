@@ -1066,6 +1066,8 @@ pub struct KmsUnsealShareSubmitted {
     /// The KMS member (16 bytes) when known; else empty.
     #[prost(bytes = "vec", tag = "6")]
     pub member_id: Vec<u8>,
+}
+
 /// `MgtSystemRoleBindingCreated` (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026): a System-scope
 /// RoleBinding `0x06` created for a system-home principal, committed by CP-019 in the binding's own transaction (T2).
 /// The binding is the envelope's target; the actor is the granter.
