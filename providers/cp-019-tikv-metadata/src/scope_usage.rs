@@ -142,11 +142,12 @@ where
     out
 }
 
-/// One bucket's level: the sums of every shard present, and whether they are proven whole.
-struct Level {
-    committed: u64,
-    reserved: u64,
-    counted: bool,
+/// One bucket's level: the sums of every shard present, and whether they are proven whole. (S4.19 PR-B) Also the
+/// new owner's level an ownership transfer checks a finite allowance against (`owner_transfer`).
+pub(crate) struct Level {
+    pub(crate) committed: u64,
+    pub(crate) reserved: u64,
+    pub(crate) counted: bool,
 }
 
 /// Whether `e` is a record that does not decode or is foreign-owned (an uncounted level), not a store failure.
@@ -162,7 +163,7 @@ fn record_fault(e: &MdError) -> bool {
 
 /// `bucket`'s level: one bounded range read of its shards (module docs). `None` for counters that do not decode, hold
 /// more than [`MAX_SHARDS`] rows or sum below zero: refused, logged and left uncounted, never 0.
-async fn level_of<T: BucketAdminTxn>(
+pub(crate) async fn level_of<T: BucketAdminTxn>(
     txn: &mut T,
     bucket: &BucketId,
 ) -> Result<Option<Level>, MdError> {

@@ -24,11 +24,18 @@
 //!    policy stripes at the new generation (SEAM-14 §3.12 `BucketPolicy(b)`: every decision bound to the old owner is
 //!    refused at acceptance), the T1 audit row and the idempotency record; then a self-marked commit.
 //!
-//! What it never does (nv-stx5's C5, nv-stx7's condition 4): move usage (counted per bucket, it stays with the bucket),
-//! create or remove a role binding, or touch the bucket policy document. Ownership confers no data rights (SEAM-14
-//! §3.9 L1393).
-// SEAM-21 INV-ADM-15: owner-only slice; drain, capacity and attribution owed (the target's capacity reservation and the
-// §3.10 drain with the owner-scope slice, nv-stx5; AttributionTransfer: storage refuses while metering is on)
+//! (S4.19 PR-B) Between steps 6 and 7, [`crate::owner_transfer::check_move`]: with metering on, or a finite allowance
+//! of the target, the bucket's counter shards are read locked; with metering on, a bucket with no counted history is
+//! `ERR_FEATURE_PLANNED`; a target whose finite allowance has no room is `ADM_TRANSFER_TARGET_CAPACITY`. With metering
+//! on, step 7 also emits the `metering.evidence` `AttributionTransfer` beside the audit row (one `emit_all`). The
+//! owner change itself moves the owner levels: an owner's level is the sum of its buckets' levels, summed at read time
+//! (no owner counter, XO Q1), so no counter row is written.
+//!
+//! What it never does (nv-stx5's C5, nv-stx7's condition 4): write a usage counter (usage is counted per bucket and
+//! stays with the bucket), create or remove a role binding, or touch the bucket policy document. Ownership confers no
+//! data rights (SEAM-14 §3.9 L1393).
+// SEAM-21 INV-ADM-15: capacity, level move and attribution in the owner change's one transaction (owner_transfer.rs);
+// the §3.10 drain of open reservations is owed
 
 use nv_stx_errors::{ErrorCode, NvStxError, auz, err, md};
 use nv_stx_metadata::authority::{
@@ -46,6 +53,7 @@ use nv_stx_types::id::{BucketId, PrincipalId, TenantId};
 
 use crate::bucket_admin::BucketAdminTxn;
 use crate::namespace_profile::{ProfileIdempotency, role_grants};
+pub use crate::owner_transfer::MeteredTransfer;
 
 /// One transfer's request: the bucket (the route's `{bucket_id}`), its new owner, and the `If-Match` revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +64,13 @@ pub struct TransferRequest {
     pub target: PrincipalId,
     /// The `If-Match` revision: the record's current `bucket_policy_generation`.
     pub expected_generation: u64,
+    /// (S4.19 PR-B) `Some` while the host's metering switch is on: the transfer then needs a counted bucket and emits
+    /// its `AttributionTransfer` evidence; `None`: metering is off, no evidence.
+    pub metering: Option<MeteredTransfer>,
+    /// (S4.19 PR-B) The new owner's FINITE owner allowance (`logical_total_bytes`, bytes), when it has one: its level
+    /// plus the bucket's must fit (`ADM_TRANSFER_TARGET_CAPACITY`). `None`: no allowance, no check. Nothing on main
+    /// writes a finite owner allowance yet (WP-D3-19 task 3's grants; XO Q2 (a)), so storage passes `None`.
+    pub target_allowance: Option<u64>,
 }
 
 /// A committed transfer (or the answer to a replay).
@@ -87,7 +102,9 @@ impl<F: FnOnce(PrincipalId, u64, u64) -> Result<(OutboxEventDraft, [u8; 16]), Md
 /// - `MD_SCOPE_VIOLATION`: not a self-marked `BucketOwnershipAdmin` scope of `idem.actor` for this bucket and target;
 ///   `ERR_MALFORMED_MESSAGE`: `principal_state_generation` 0, or a revision of 0; both before anything is read.
 /// - `AUZ_DENIED` (the caller), `ERR_CONCEALED_NOT_FOUND` (the bucket), `ERR_REVISION_CONFLICT` (`If-Match`),
-///   `AUZ_NOT_FOUND` (the target), `ERR_IDEMPOTENCY_KEY_REUSED`; the audit closure's refusal; `MD_VALUE_MALFORMED` for a
+///   `AUZ_NOT_FOUND` (the target), `ERR_IDEMPOTENCY_KEY_REUSED`; (S4.19 PR-B) `ERR_FEATURE_PLANNED` (metering on and the
+///   bucket uncounted, or a finite allowance met by a partial level), `ADM_TRANSFER_TARGET_CAPACITY` (the target's
+///   allowance has no room), `ERR_INTERNAL` (evidence refused by its checks); the audit closure's refusal; `MD_VALUE_MALFORMED` for a
 ///   name entry that disagrees with its record; `MD_CONFLICT`, `MD_AMBIGUOUS_COMMIT` or the store's failure class.
 ///   Nothing is written on any error.
 pub async fn transfer_bucket_ownership<A, F>(
@@ -359,6 +376,15 @@ async fn stage<T: BucketAdminTxn, F: TransferAudit>(
         return Err(code(err::ERR_REVISION_CONFLICT));
     }
     target_check(txn, tenant, req.target).await?;
+    // SEAM-21 INV-ADM-15: (S4.19 PR-B) the level the change moves and the target's room, read before any write
+    let level = crate::owner_transfer::check_move(
+        txn,
+        req.bucket,
+        req.target.as_bytes(),
+        req.metering.is_some(),
+        req.target_allowance,
+    )
+    .await?;
     let to = current
         .record
         .bucket_policy_generation
@@ -401,8 +427,32 @@ async fn stage<T: BucketAdminTxn, F: TransferAudit>(
     }
     // SEAM-18 INV-TEL-02: the change's T1 audit row commits with it or not at all
     let (draft, audit_event_id) = audit(from, req.expected_generation, to)?;
-    let at = txn.emit(draft).await?;
     let commit = scope.self_marked_commit().ok_or_else(violation)?;
+    let mut drafts = Vec::with_capacity(2);
+    // SEAM-25 INV-BIL-22: (S4.19 PR-B, nv-stx3 conditions 1-2) with metering on, the attribution boundary is evidence
+    // in this transaction's partition 0, beside the audit row (one `emit_all`: one head read, consecutive orders);
+    // `effective_ms` is this transaction's start TSO (physical ms): the commit TSO is not known before the commit
+    let evidence = match (&req.metering, level) {
+        (Some(m), Some(level)) => Some(crate::owner_transfer::evidence_draft(
+            m,
+            &current.record,
+            &record,
+            level,
+            i64::try_from(txn.start_ts() >> 18).map_err(|_| malformed("start TSO"))?,
+            *commit,
+            draft.policy_generation,
+        )?),
+        (Some(_), None) => return Err(malformed("a metered transfer read no level")),
+        (None, _) => None,
+    };
+    drafts.push(draft);
+    drafts.extend(evidence);
+    let at = txn
+        .emit_all(drafts)
+        .await?
+        .first()
+        .copied()
+        .ok_or_else(|| malformed("outbox emit gave no position"))?;
     // SEAM-20 INV-ERR-24: the outcome's idempotency record, insert-if-absent, in the same transaction
     txn.put_if_revision(
         &idem_key(idem),

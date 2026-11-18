@@ -88,6 +88,8 @@ pub mod meter_append;
 pub mod namespace_authz;
 /// KMS slice 2e (ii-a1): a namespace's next NamespaceSecurityProfile `0xC0` version, under the kernel-minted grant scope.
 pub mod namespace_profile;
+/// S4.19 PR-B: a bucket ownership transfer's usage checks and its `AttributionTransfer` evidence, in its transaction.
+pub mod owner_transfer;
 /// CreatePrincipal metadata: a principal mirror row and its first S3 credential in one transaction (S1.14 task 3).
 pub mod principal_admin;
 /// S6 B1 (q40 B): storage's version-head cache with lease invalidation; every writer revokes in its commit.
