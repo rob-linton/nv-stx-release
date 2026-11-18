@@ -78,6 +78,9 @@ message ObjectHead {
   bytes last_commit_id = 8;       // SEAM-02 CommitId (kind 0x0006)
   bool payload_inline = 9;        // B4: the current version carries its bytes inline (ObjectVersion field 22);
                                   // current_kind OBJECT only
+  uint64 cleared_at_tso = 10;     // S6.23: the PD TSO (start timestamp) of the unversioned DELETE that left the head
+                                  // without `current`; non-zero only when `current` is empty, 0 = no stamp (older
+                                  // writers); the publication that sets `current` writes 0
 }
 
 message Checksum {
