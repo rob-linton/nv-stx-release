@@ -1848,6 +1848,24 @@ pub(crate) const COMMANDS: &[Command] = &[
         "A session card's development state snapshot, relayed from the card.",
     ),
     console(
+        "console.dev.sessions.dumps.capture",
+        &["console", "dev", "sessions", "dumps", "capture"],
+        &[D("dev.sessions.cards.dumps.create")],
+        &[
+            DS,
+            Arg::pos("node_id"),
+            Arg::req("--installation", "installation_id"),
+        ],
+        "Captures a controlled core dump of an installation's provider process on a session card.",
+    ),
+    console(
+        "console.dev.sessions.dumps.list",
+        &["console", "dev", "sessions", "dumps", "list"],
+        &[D("dev.sessions.cards.dumps.list")],
+        &[DS, Arg::pos("node_id")],
+        "A session card's controlled dumps, relayed from the card.",
+    ),
+    console(
         "console.dev.sessions.processes",
         &["console", "dev", "sessions", "processes"],
         &[D("dev.sessions.cards.processes.get")],
