@@ -29,17 +29,20 @@ use std::sync::Arc;
 
 use nv_stx_auth::cluster_session::VerifiedClusterSession;
 use nv_stx_auth::realm::Audience;
-use nv_stx_errors::{ErrorCode, auz, dm, err, ext};
+use nv_stx_errors::idempotency::{ActorScope, AuthorityScope as BindingAuthority, BindingTuple};
+use nv_stx_errors::{ErrorCode, auz, dm, err, ext, mgt};
 use nv_stx_extension_api::provider_channel::host::{NestedAnswer, NestedRequest};
 use nv_stx_kms_proto::admin::{
-    self as kms, GetKeyAnswer, GetKeyBody, KmsAdminResult, ListKeysAnswer, STATUS_OK,
-    STATUS_REFUSED,
+    self as kms, GetKeyAnswer, GetKeyBody, KmsAdminResult, ListKeysAnswer, RevokeKeyBody,
+    RotateKeyBody, STATUS_OK, STATUS_REFUSED,
 };
 use nv_stx_kms_proto::messages::Body as _;
 use nv_stx_mgmt_api::dispatch::{
-    self, DEADLINE_NO_WALL_CLOCK, DispatchRequest, KmsAdminHop, ScopeKind, ScopeRef,
+    self, DEADLINE_NO_WALL_CLOCK, DispatchRequest, IdempotencyBinding, KmsAdminHop, ScopeKind,
+    ScopeRef,
 };
-use nv_stx_mgmt_api::route::ActionSelector;
+use nv_stx_mgmt_api::route::{ActionSelector, BodyKind, IdempotencyRule};
+use nv_stx_types::id::ClusterId;
 use nv_stx_types::action::ActionId;
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{KeyId, NamespaceId, RequestId};
@@ -47,6 +50,7 @@ use nv_stx_types::principal::{AuthorityScope, CredentialRef, PrincipalContext, P
 
 use super::cluster_dispatch::{
     CLUSTER_SESSION_CREDENTIAL_GENERATION, Refused, RouteFailure, RouteHandler, RouteInput, Routed,
+    actor_key_digest,
 };
 use super::cluster_session::StorageScc;
 use super::cluster_session::evaluate::{self, KeyRouteOp, PathTarget};
@@ -56,9 +60,111 @@ pub(crate) const OPERATION: &str = "namespaces.keys.list";
 /// The item route's operation (the registry row's, and CP-023's `kms_admin::KEYS_GET_OPERATION`).
 pub(crate) const GET_OPERATION: &str = "namespaces.keys.get";
 
+/// The rotation route's operation (S4.14 PR B; the registry row's, and CP-023's `kms_admin::KEYS_ROTATE_OPERATION`).
+pub(crate) const ROTATE_OPERATION: &str = "namespaces.keys.rotate";
+/// The revocation route's operation (S4.14 PR B; the registry row's, and CP-023's `kms_admin::KEYS_REVOKE_OPERATION`).
+pub(crate) const REVOKE_OPERATION: &str = "namespaces.keys.revoke";
+
+/// Which key route a row is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyRoute {
+    List,
+    Get,
+    Rotate,
+    Revoke,
+}
+
+impl KeyRoute {
+    fn of(operation: &str) -> Option<Self> {
+        Some(match operation {
+            OPERATION => Self::List,
+            GET_OPERATION => Self::Get,
+            ROTATE_OPERATION => Self::Rotate,
+            REVOKE_OPERATION => Self::Revoke,
+            _ => return None,
+        })
+    }
+
+    /// The SEAM-22 §3.19 op the route carries.
+    fn op(self) -> u32 {
+        match self {
+            Self::List | Self::Get => kms::OP_GET_KEY,
+            Self::Rotate => kms::OP_ROTATE_KEY,
+            Self::Revoke => kms::OP_REVOKE_KEY,
+        }
+    }
+
+    /// Whether the route changes key state (its registry row requires an `Idempotency-Key`).
+    fn keyed(self) -> bool {
+        matches!(self, Self::Rotate | Self::Revoke)
+    }
+}
+
 /// Whether `operation` is a key route this module serves (the session's routing, which never sends one elsewhere).
 pub(crate) fn is_key_operation(operation: &str) -> bool {
-    operation == OPERATION || operation == GET_OPERATION
+    KeyRoute::of(operation).is_some()
+}
+
+/// The rotation op's `op_body` for `key` (S4.14 PR B): built by the agent alone, from the path.
+///
+/// # Errors
+/// `ERR_INTERNAL` if the body does not encode.
+pub(crate) fn rotate_op_body(key: KeyId) -> Result<Vec<u8>, ErrorCode> {
+    RotateKeyBody {
+        key_id: key.as_bytes().to_vec(),
+        sub_op: kms::ROTATE_SUB_OP_ROTATE,
+    }
+    .encode_body()
+    .map(|b| b.to_vec())
+    .map_err(|_| err::ERR_INTERNAL)
+}
+
+/// The SEAM-22 §3.11 revocation reason codes the route takes by name (1..=7). Billing and licensing are no reason to
+/// revoke (SEAM-22 INV-KMS-21) and have no name here.
+const REVOCATION_REASONS: [(&str, u32); 7] = [
+    ("security_incident", 1),
+    ("key_compromised", 2),
+    ("admission_revoked", 3),
+    ("namespace_suspended", 4),
+    ("member_removed", 5),
+    ("policy_change", 6),
+    ("operator_request", 7),
+];
+
+/// The revocation op's `op_body` for `key` from the request body `KeyRevoke` (S4.14 PR B): exactly `{"version":
+/// "<u64 ≥ 1>", "reason": "<name>"}`, nothing else.
+///
+/// # Errors
+/// `MGT_FIELD_INVALID` (422) for any other body; `ERR_INTERNAL` if the op body does not encode.
+pub(crate) fn revoke_op_body(key: KeyId, body: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+    let invalid = mgt::MGT_FIELD_INVALID;
+    // strict: a duplicate member, trailing bytes or a null is no body this route takes
+    let v = nv_stx_package::json::parse_strict(body, false).map_err(|_| invalid)?;
+    let o = v.as_object().ok_or(invalid)?;
+    if o.len() != 2 {
+        return Err(invalid);
+    }
+    let version = o
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|s| !s.starts_with('0'))
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or(invalid)?;
+    let reason = o
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|r| REVOCATION_REASONS.iter().find(|(n, _)| *n == r))
+        .map(|(_, c)| *c)
+        .ok_or(invalid)?;
+    RevokeKeyBody {
+        key_id: key.as_bytes().to_vec(),
+        version,
+        reason,
+    }
+    .encode_body()
+    .map(|b| b.to_vec())
+    .map_err(|_| err::ERR_INTERNAL)
 }
 
 /// The list op's `op_body` (module docs): built by the agent alone.
