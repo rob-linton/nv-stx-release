@@ -200,13 +200,81 @@ fn dev_deployments_create_sends_exactly_the_core_deployment_with_its_key() {
             )),
             "{err}"
         );
-        // exactly the three members the console takes; the kind is core, so ERR_UNSUPPORTED cannot arise
+        // exactly the three members a core deployment takes: no `--kind` is core
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
             v,
             serde_json::json!({"artifact_digest": DIGEST, "artifact_kind": "core", "target": ND1}),
             "{verb:?}"
         );
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// S2.6 task 3. ALLOW: `--kind plugin` posts the install action with the card's v1 `InstallationCreate` in the plugin
+/// form (no `target_instance` at all), `--kind provider --instance <name>` the same with its instance, and `--kind core`
+/// is the default's three members; each with the given key, and a replay line repeating the options as given. The
+/// console side (`nv-stx-console` `tests/dev_deployments.rs`
+/// `a_plugin_deployment_is_an_ordinary_install_job_linked_to_its_session`) takes exactly these bodies.
+#[test]
+fn dev_deployments_create_sends_a_plugin_or_provider_install() {
+    let f = Fixture::new("ddep-plugin");
+    let install = |instance: Option<&str>| {
+        let mut c = serde_json::json!({
+            "release": {"artifact_digest": DIGEST},
+            "expected_generation": "0",
+            "desired_state": "active",
+        });
+        if let Some(i) = instance {
+            c["target_instance"] = i.into();
+        }
+        c
+    };
+    for (extra, kind, replay, want) in [
+        (
+            vec!["--kind", "plugin"],
+            "plugin",
+            format!("--target {ND1} --kind plugin"),
+            Some(install(None)),
+        ),
+        (
+            vec!["--instance", "cp-023", "--kind", "provider"],
+            "provider",
+            format!("--target {ND1} --kind provider --instance cp-023"),
+            Some(install(Some("cp-023"))),
+        ),
+        (
+            vec!["--kind", "core"],
+            "core",
+            format!("--target {ND1}"),
+            None,
+        ),
+    ] {
+        let got = serve_script(&f.l, &f.cfg, vec![(201, VIEW)]);
+        let verb = with(&extra);
+        let (code, out, err) = f.call(&f.pin, &verb);
+        assert_eq!(code, 0, "{verb:?}: {err}");
+        assert_eq!(out, format!("{VIEW}\n"), "{verb:?}");
+        assert!(
+            err.contains(&format!(
+                "console dev deployments create {DS} {DIGEST} {replay} --idempotency-key {KEY})"
+            )),
+            "{err}"
+        );
+        let (head, body) = sent(&got.recv().unwrap());
+        assert!(
+            head.starts_with(&format!("POST {PATH} HTTP/1.1\r\n")),
+            "{head}"
+        );
+        assert_eq!(header(&head, "Idempotency-Key"), Some(KEY));
+        let mut expect =
+            serde_json::json!({"artifact_digest": DIGEST, "artifact_kind": kind, "target": ND1});
+        if let Some(c) = want {
+            expect["action"] = "install".into();
+            expect["create"] = c;
+        }
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v, expect, "{verb:?}");
     }
     let _ = std::fs::remove_dir_all(&f.d);
 }
@@ -377,10 +445,12 @@ fn a_lost_answer_to_a_deployment_create_is_outcome_unknown() {
 }
 
 /// DENY: a session or deployment ID that is not one (or could reshape the path), an artifact digest not in its one
-/// canonical form, a missing, repeated or malformed `--target`, a malformed `--idempotency-key`, an option naming a kind
-/// or a mode (so `ERR_UNSUPPORTED` and a mode change cannot be asked for), `--target` and `--idempotency-key` on list
-/// or show, `--target` on the other dev verbs, the other `console dev` verbs' options on create, and a missing, extra
-/// or unknown word are usage errors (2) before any connection.
+/// canonical form, a missing, repeated or malformed `--target`, a malformed `--idempotency-key`, a `--kind` other than
+/// `core`, `plugin` or `provider` or given twice, an option naming a mode (so a mode change cannot be asked for), a
+/// provider without a well-formed `--instance` and an `--instance` for a core or a plugin, `--target`, `--kind`,
+/// `--instance` and `--idempotency-key` on list or show, `--target` and `--kind` on the other verbs, the other
+/// `console dev` verbs' options on create, and a missing, extra or unknown word are usage errors (2) before any
+/// connection.
 #[test]
 fn dev_deployment_arguments_are_checked_before_any_connection() {
     let f = Fixture::new("ddep-opts");
@@ -469,11 +539,47 @@ fn dev_deployment_arguments_are_checked_before_any_connection() {
         replace(9, "dev-deploy-key-0001\r\nX-Evil: 1"),
         with(&["--idempotency-key", KEY]),
         CREATE.to_vec(),
-        // a kind or a mode: the kind is always core and a deployment never changes a mode or an epoch
+        // a kind outside the three, given twice or under the body's name; a mode: a deployment never changes a mode or
+        // an epoch
         with(&["--artifact-kind", "plugin"]),
-        with(&["--kind", "core"]),
+        with(&["--kind", "service"]),
+        with(&["--kind", "Plugin"]),
+        with(&["--kind", ""]),
+        with(&["--kind", "plugin", "--kind", "plugin"]),
         with(&["--mode", "production"]),
         with(&["--development-epoch", "2"]),
+        // an instance: a provider needs one of the card's shape, a core or a plugin names none
+        with(&["--kind", "provider"]),
+        with(&["--kind", "provider", "--instance", "Cp-023"]),
+        with(&["--kind", "provider", "--instance", "cp-023/x"]),
+        with(&[
+            "--kind",
+            "provider",
+            "--instance",
+            "cp-1",
+            "--instance",
+            "cp-2",
+        ]),
+        with(&["--kind", "plugin", "--instance", "cp-023"]),
+        with(&["--instance", "cp-023"]),
+        vec![
+            "console",
+            "dev",
+            "deployments",
+            "list",
+            DS,
+            "--instance",
+            "cp-023",
+        ],
+        vec![
+            "console",
+            "dev",
+            "deployments",
+            "list",
+            DS,
+            "--kind",
+            "plugin",
+        ],
         // `console deploy`'s options on create
         with(&["--targets", ND1]),
         with(&["--action", "core_upgrade"]),
@@ -530,6 +636,7 @@ fn dev_deployment_arguments_are_checked_before_any_connection() {
             ND1,
         ],
         vec!["console", "devices", "list", "--target", ND1],
+        vec!["console", "devices", "list", "--kind", "plugin"],
         vec![
             "console",
             "dev",
