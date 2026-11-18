@@ -32,6 +32,7 @@ use nv_stx_types::context::OperationCode;
 use nv_stx_types::context::OutboxScanGrant;
 use nv_stx_types::context::OutboxScanPass;
 use nv_stx_types::context::RequestContext;
+use nv_stx_types::context::RetireCensusGrant;
 use nv_stx_types::context::RoleBindingReadGrant;
 use nv_stx_types::context::TenantInstallationGrant;
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
@@ -47,6 +48,7 @@ use nv_stx_types::id::PrincipalId;
 use nv_stx_types::id::ProducerId;
 use nv_stx_types::id::RecordId;
 use nv_stx_types::id::ReservationId;
+use nv_stx_types::id::StagingLeaseId;
 use nv_stx_types::id::TenantId;
 use nv_stx_types::id::UploadId;
 use nv_stx_types::name::ObjectKey;
@@ -406,6 +408,15 @@ pub enum ScopePurpose {
     /// (S1.14 task 3) CP-019's principal-and-credential create ([`MetadataScope::for_principal_admin`]).
     PrincipalAdmin = 11,
     Restore = 7,
+    /// (S4.3 PR-C slice C1; SEAM-03 owner nv-stx5's ruling R-S43C1 of 16 November 2026) A key-retirement census of one
+    /// namespace under a kernel-minted [`RetireCensusGrant`] ([`MetadataScope::for_retire_census`]): read only, through
+    /// a read snapshot ([`ReadSnapshot::scan_directory_census`], [`ReadSnapshot::scan_staging_leases`]), of its own
+    /// namespace's RecordDirectory `0x22` rows (plain and in the ObjectGroup `0xE7` form), StagingLease `0x24` rows
+    /// and SupersedingEnvelope `0x26` rows only (point get and range read); every write, delete, marker, other family
+    /// or domain is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). 37 (XO, 17 November 2026): 30-36 are held on main or
+    /// by open branches (30 AdminAuditSeal, 31 ParityScrub, 32 IngressGroups, 33 NamespaceAuditSeal, 34
+    /// ClusterSessionRevoke, 35 BackupTicket, 36 BucketIntegrityAdmin); an in-process tag, not a wire value.
+    RetireCensus = 37,
     /// (S4.7 slice 5; nv-stx5's SEAM-03 ruling of 14 November 2026, purpose 26) One forwarded NamespaceRoleBinding
     /// create or revoke under a kernel-minted [`NamespaceProfileGrant`] ([`MetadataScope::for_role_binding_admin`]):
     /// its own namespace's `0x43` rows (point get, range read, insert-if-absent, and a compare-and-set of exactly
@@ -1532,6 +1543,45 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
         }
+    }
+
+    /// (S4.3 PR-C C1; nv-stx5's ruling R-S43C1) The read-only `RetireCensus` scope of a kernel-minted
+    /// [`RetireCensusGrant`] (consumed): the grant's tenant, namespace, epoch and policy generation, no principal, the
+    /// grant's deadline. It opens read snapshots only ([`snapshot_scope`]), whose reads [`crate::scope_gate`] narrows to
+    /// the purpose's three families.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_retire_census(grant: RetireCensusGrant) -> Self {
+        let s = grant.scope();
+        Self::build(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: grant.policy_generation(),
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline(),
+            },
+            ScopePurpose::RetireCensus,
+            None,
+        )
+    }
+
+    /// (S4.3 PR-C C1) A test `RetireCensus` scope that no kernel minted, as [`MetadataScope::for_retire_census`]
+    /// builds one, at the first epoch and policy generation. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_retire_census(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::for_grant_test(
+            tenant,
+            namespace,
+            ScopePurpose::RetireCensus,
+            None,
+            deadline,
+        )
     }
 
     /// (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 3) The read-only `IngressGroups` scope of a
@@ -7197,9 +7247,312 @@ pub fn snapshot_range<R: SnapshotRecord>(
     if scope.deadline.expired(now) {
         return Err(NvStxError::builder(md::MD_DEADLINE).build());
     }
+    snapshot_family(
+        scope,
+        R::DOMAIN,
+        R::FAMILY,
+        crate::scope_gate::FamilyOp::Scan,
+    )?;
     check_scan_limit(limit)?;
     // SEAM-03 INV-MD-07: both bounds lie inside the scope's family header (and the lead when named)
     r.bounds(scope)
+}
+
+/// (S4.3 PR-C C1) Whether a read snapshot under `scope` may read (`op`) `family` of `domain`: every family under
+/// `ObjectIo` (which restricts nothing), only the purpose's own families under a restricted purpose (`RetireCensus`:
+/// `0x22`, `0x24`, `0x26`, [`crate::scope_gate::family_admitted`]).
+fn snapshot_family(
+    scope: &MetadataScope,
+    domain: DomainClass,
+    family: u8,
+    op: crate::scope_gate::FamilyOp,
+) -> Result<(), MdError> {
+    // SEAM-03 INV-MD-02: (R-S43C1) a restricted purpose's snapshot reads only its ruled families, refused before a read
+    if crate::scope_gate::family_admitted(scope.purpose, domain, family, op) {
+        Ok(())
+    } else {
+        Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build())
+    }
+}
+
+/// StagingLease family tag (§3.4.4 `0x24`; key `staging_id`).
+pub const FAMILY_STAGING_LEASE: u8 = 0x24;
+
+/// (S4.3 PR-C C1; nv-stx5's ruling R-S43C1) Which of a namespace's two RecordDirectory `0x22` key ranges a
+/// [`ReadSnapshot::scan_directory_census`] page reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CensusPart {
+    /// `ns ‖ 0x22 ‖ record_id`: the plain form (`key-layout.v1.toml` `0x22`).
+    Plain,
+    /// `ns ‖ 0xE7 ‖ bucket_id ‖ esc(key) ‖ 0x22 ‖ record_id`: the ObjectGroup form (D37 K2). The range holds every
+    /// grouped family of every object; only the logical family `0x22` rows are returned, the others are counted.
+    Grouped,
+}
+
+/// The range a [`CensusCursor`] was issued for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CensusRange {
+    Directory(CensusPart),
+    StagingLease,
+}
+
+impl CensusRange {
+    /// The key family byte after the namespace header, and the logical family the purpose's gate checks.
+    fn families(self) -> (u8, u8) {
+        match self {
+            Self::Directory(CensusPart::Plain) => {
+                (FAMILY_RECORD_DIRECTORY, FAMILY_RECORD_DIRECTORY)
+            }
+            Self::Directory(CensusPart::Grouped) => {
+                (crate::key::FAMILY_OBJECT_GROUP, FAMILY_RECORD_DIRECTORY)
+            }
+            Self::StagingLease => (FAMILY_STAGING_LEASE, FAMILY_STAGING_LEASE),
+        }
+    }
+}
+
+/// (S4.3 PR-C C1) Where the next census page resumes: the last raw key the previous page read, and the range it was
+/// read from. Opaque: no public constructor or field; only [`directory_census_page`] and [`staging_lease_page`] mint
+/// one. On resume it is re-checked against the snapshot's own scope and the requested range ([`census_range`]), so a
+/// cursor of another namespace, another range or another part is refused, never clamped (INV-MD-07).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CensusCursor {
+    range: CensusRange,
+    last: Vec<u8>,
+}
+
+/// (S4.3 PR-C C1) One [`ReadSnapshot::scan_directory_census`] page.
+#[derive(Clone, Debug)]
+pub struct CensusPage {
+    /// The decoded RecordDirectory `0x22` rows of the page, in key order, each with its record ID (from the key).
+    pub rows: Vec<(RecordId, Versioned<RecordDirectoryEntry>)>,
+    /// The raw rows the page read, `rows` included: in the grouped range also every other grouped family's rows, which
+    /// count toward the page's `limit` but are not returned.
+    pub scanned: u32,
+    /// `Some`: the page read `limit` raw rows and the range may hold more; `None`: the range is exhausted.
+    pub next: Option<CensusCursor>,
+}
+
+/// (S4.3 PR-C C1) One StagingLease `0x24` row as a census reads it. The family has no registered value schema yet
+/// (`key-layout.v1.toml` `0x24`: `schemas = []`), so only the §3.5 header is checked and exposed; the body is not
+/// decoded, and no creation or commit time is available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StagingLeaseRow {
+    /// The key's `staging_id`.
+    pub staging: StagingLeaseId,
+    /// The value header's `record_revision`.
+    pub revision: u64,
+    /// The value header's `schema_id` and `schema_version`.
+    pub schema_id: u16,
+    pub schema_version: u16,
+}
+
+/// (S4.3 PR-C C1) One [`ReadSnapshot::scan_staging_leases`] page.
+#[derive(Clone, Debug)]
+pub struct StagingLeasePage {
+    /// The rows of the page, in key order.
+    pub rows: Vec<StagingLeaseRow>,
+    /// As [`CensusPage::next`].
+    pub next: Option<CensusCursor>,
+}
+
+/// The key bounds of one census page under `scope`: the deadline at `now`, the purpose (`RetireCensus` only), the
+/// limit, the purpose's family gate, then `[prefix, strinc(prefix))` with `prefix = ns header ‖ family`, started just
+/// past the cursor's last key when one is named.
+fn census_range(
+    scope: &MetadataScope,
+    range: CensusRange,
+    after: Option<&CensusCursor>,
+    limit: u32,
+    now: std::time::Instant,
+) -> Result<crate::key::KeyRange, MdError> {
+    // SEAM-03 INV-MD-62: a snapshot is read only within its hold bound; past it, no store read
+    if scope.deadline.expired(now) {
+        return Err(NvStxError::builder(md::MD_DEADLINE).build());
+    }
+    // SEAM-03 INV-MD-02: (R-S43C1) the census reads exist under the RetireCensus purpose only
+    if scope.purpose != ScopePurpose::RetireCensus {
+        return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+    }
+    check_scan_limit(limit)?;
+    let (family, logical) = range.families();
+    snapshot_family(
+        scope,
+        DomainClass::Namespace,
+        logical,
+        crate::scope_gate::FamilyOp::Scan,
+    )?;
+    // SEAM-03 INV-MD-07: both bounds lie inside the scope's own family header
+    let prefix = scope.key(family)?.as_bytes().to_vec();
+    let end = crate::key::strinc(&prefix)?;
+    let start = match after {
+        None => prefix,
+        Some(c) => {
+            if c.range != range
+                || !c.last.starts_with(&prefix)
+                || c.last.as_slice() >= end.as_slice()
+            {
+                return Err(
+                    MdCodecError::KeyMalformed("census resume key outside its range").into(),
+                );
+            }
+            // the least key above the previous page's last raw row
+            let mut s = c.last.clone();
+            s.push(0x00);
+            s
+        }
+    };
+    Ok(crate::key::KeyRange { start, end })
+}
+
+/// (S4.3 PR-C C1) The key range of one [`ReadSnapshot::scan_directory_census`] page of `part` under `scope`.
+///
+/// # Errors
+/// `MD_DEADLINE` (before any read) past the scope's deadline; `MD_SCOPE_VIOLATION` for a purpose other than
+/// `RetireCensus`; `MD_KEY_MALFORMED` for a `limit` outside 1..=[`MAX_SCAN_READ`] or a cursor issued for another range,
+/// part or namespace.
+pub fn directory_census_range(
+    scope: &MetadataScope,
+    part: CensusPart,
+    after: Option<&CensusCursor>,
+    limit: u32,
+    now: std::time::Instant,
+) -> Result<crate::key::KeyRange, MdError> {
+    census_range(scope, CensusRange::Directory(part), after, limit, now)
+}
+
+/// (S4.3 PR-C C1) The key range of one [`ReadSnapshot::scan_staging_leases`] page under `scope`.
+///
+/// # Errors
+/// As [`directory_census_range`].
+pub fn staging_lease_range(
+    scope: &MetadataScope,
+    after: Option<&CensusCursor>,
+    limit: u32,
+    now: std::time::Instant,
+) -> Result<crate::key::KeyRange, MdError> {
+    census_range(scope, CensusRange::StagingLease, after, limit, now)
+}
+
+/// The cursor after a page of `limit` asked rows whose last raw key is `last` (`None`: a short page, the range is
+/// exhausted).
+fn census_next(
+    range: CensusRange,
+    read: usize,
+    limit: u32,
+    last: Option<&Vec<u8>>,
+) -> Option<CensusCursor> {
+    (read == usize::try_from(limit).unwrap_or(usize::MAX))
+        .then(|| {
+            last.map(|k| CensusCursor {
+                range,
+                last: k.clone(),
+            })
+        })
+        .flatten()
+}
+
+/// The raw-row count of a page, refusing a store that answered more than asked (SEAM-03 INV-MD-19).
+fn census_read(read: usize, limit: u32) -> Result<u32, MdError> {
+    match u32::try_from(read) {
+        Ok(n) if n <= limit => Ok(n),
+        _ => Err(NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build()),
+    }
+}
+
+/// (S4.3 PR-C C1) A [`CensusPage`] from the raw `(key, value)` pairs one store scan of [`directory_census_range`]
+/// answered, at most `limit`. Every key is proven to lie under the scope's own family header before it is parsed;
+/// in the grouped range a row of another logical family is counted and skipped (its value is never read); every
+/// `0x22` row goes through `decode` (the implementor's strict §3.5 decode with the owner check and R9) and must name the
+/// record its key names. Any failure fails the whole page: a row stamped for another namespace is the decode's
+/// `MD_OWNERSHIP_MISMATCH`, never a skipped row.
+///
+/// # Errors
+/// `ERR_INTERNAL` for more pairs than `limit`; `MD_KEY_MALFORMED` for a key outside the range's header or of another
+/// shape; `MD_VALUE_MALFORMED` for an entry naming another record; `decode`'s refusal.
+pub fn directory_census_page(
+    scope: &MetadataScope,
+    part: CensusPart,
+    pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    limit: u32,
+    mut decode: impl FnMut(&[u8], &[u8]) -> Result<Versioned<RecordDirectoryEntry>, MdError>,
+) -> Result<CensusPage, MdError> {
+    let range = CensusRange::Directory(part);
+    let scanned = census_read(pairs.len(), limit)?;
+    let (family, _) = range.families();
+    let mut rows = Vec::new();
+    for (k, v) in &pairs {
+        // SEAM-03 INV-MD-02: a scanned key is parsed only after its header is proven to be the scope's
+        let mut r = tail_under(scope, family, k)?;
+        if part == CensusPart::Grouped {
+            r.id()?;
+            r.esc()?;
+            if r.byte()? != FAMILY_RECORD_DIRECTORY {
+                // another grouped family of the object: counted in `scanned`, never decoded or returned
+                continue;
+            }
+        }
+        let record = RecordId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("record_id is not a RecordId"))?;
+        r.finish()?;
+        // SEAM-03 INV-MD-05: the strict decode (owner stamp, R9) before any field is used; a failure ends the page
+        let row = decode(k, v)?;
+        // SEAM-03 INV-MD-38: R9, the entry names the record its key names
+        if record_id_of(&row.record.record_id)? != record {
+            return Err(value_malformed());
+        }
+        rows.push((record, row));
+    }
+    Ok(CensusPage {
+        rows,
+        scanned,
+        next: census_next(range, pairs.len(), limit, pairs.last().map(|(k, _)| k)),
+    })
+}
+
+/// (S4.3 PR-C C1) A [`StagingLeasePage`] from the raw pairs one store scan of [`staging_lease_range`] answered, at
+/// most `limit`. Every key is proven to be a StagingLease key of the scope's own namespace before it is parsed, and
+/// every value's §3.5 header passes `header` (the implementor's header decode, which checks the owner stamp against
+/// the key) and must name family `0x24`. Any failure fails the whole page.
+///
+/// # Errors
+/// `ERR_INTERNAL` for more pairs than `limit`; `MD_KEY_MALFORMED` for a key outside the range's header or of another
+/// shape; `MD_VALUE_MALFORMED` for a header of another family; `header`'s refusal (`MD_OWNERSHIP_MISMATCH`, …).
+pub fn staging_lease_page(
+    scope: &MetadataScope,
+    pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    limit: u32,
+    mut header: impl FnMut(&[u8], &[u8]) -> Result<crate::value::ValueHeader, MdError>,
+) -> Result<StagingLeasePage, MdError> {
+    census_read(pairs.len(), limit)?;
+    let mut rows = Vec::with_capacity(pairs.len());
+    for (k, v) in &pairs {
+        // SEAM-03 INV-MD-02: a scanned key is parsed only after its header is proven to be the scope's
+        let mut r = tail_under(scope, FAMILY_STAGING_LEASE, k)?;
+        let staging = StagingLeaseId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("staging_id is not a StagingLeaseId"))?;
+        r.finish()?;
+        // SEAM-03 INV-MD-05: the §3.5 header (owner stamp against the key) before any field is used
+        let h = header(k, v)?;
+        if h.family != FAMILY_STAGING_LEASE {
+            return Err(value_malformed());
+        }
+        rows.push(StagingLeaseRow {
+            staging,
+            revision: h.record_revision,
+            schema_id: h.schema_id,
+            schema_version: h.schema_version,
+        });
+    }
+    Ok(StagingLeasePage {
+        rows,
+        next: census_next(
+            CensusRange::StagingLease,
+            pairs.len(),
+            limit,
+            pairs.last().map(|(k, _)| k),
+        ),
+    })
 }
 
 // S4.12 slice 1 (cargo feature `ec-provisional`; OD-PF-14 provisional): a GET of an erasure-coded record reads its
@@ -7227,6 +7580,12 @@ pub fn snapshot_key<R: SnapshotRecord>(
     if scope.deadline.expired(now) {
         return Err(NvStxError::builder(md::MD_DEADLINE).build());
     }
+    snapshot_family(
+        scope,
+        R::DOMAIN,
+        R::FAMILY,
+        crate::scope_gate::FamilyOp::Get,
+    )?;
     let key = k.encode(scope)?;
     let (h, _) = crate::key::read_header(&key)?;
     // SEAM-03 INV-MD-62: a snapshot reads only keys of its own scope and of the record's family, refused before a read
@@ -7344,15 +7703,20 @@ impl ReadTs {
 /// every read, and [`ReadSnapshot::read_ts`] passes it on to a pinned snapshot.
 ///
 /// # Errors
-/// `MD_SCOPE_VIOLATION` for a scope whose purpose is not `ObjectIo`, `MD_DEADLINE` past the scope's deadline,
-/// `MD_SNAPSHOT_TOO_OLD` for an `at` past its hold bound.
+/// `MD_SCOPE_VIOLATION` for a scope whose purpose is neither `ObjectIo` nor (S4.3 PR-C C1) `RetireCensus`,
+/// `MD_DEADLINE` past the scope's deadline, `MD_SNAPSHOT_TOO_OLD` for an `at` past its hold bound.
 pub fn snapshot_scope(
     scope: &MetadataScope,
     at: Option<ReadTs>,
     now: std::time::Instant,
 ) -> Result<MetadataScope, MdError> {
-    // SEAM-03 INV-MD-62: a read snapshot serves object reads only; the deferred purposes get their own read paths
-    if scope.purpose != ScopePurpose::ObjectIo {
+    // SEAM-03 INV-MD-62: a read snapshot serves object reads and (R-S43C1) the read-only retirement census only, whose
+    // reads `snapshot_key`, `snapshot_range` and `census_range` narrow to its families; the deferred purposes get their
+    // own read paths
+    if !matches!(
+        scope.purpose,
+        ScopePurpose::ObjectIo | ScopePurpose::RetireCensus
+    ) {
         return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
     }
     if scope.deadline.expired(now) {
@@ -7580,6 +7944,44 @@ pub trait ReadSnapshot: Send {
         R::Key: ScanKey,
     {
         let _ = (r, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+
+    /// (S4.3 PR-C C1; nv-stx5's ruling R-S43C1) One page of the namespace's RecordDirectory `0x22` rows in one of its
+    /// two ranges (`part`), as of [`ReadSnapshot::read_ts`], under a `RetireCensus` scope only: at most `limit`
+    /// (1..=[`MAX_SCAN_READ`]) raw rows in key order from [`directory_census_range`], resumed after `after`, assembled
+    /// by [`directory_census_page`] (every returned row passes the strict §3.5 decode and R9; a row stamped for another
+    /// namespace fails the page). A census pages each part until `next` is `None`. Read only: no format change, no lock.
+    /// An implementor without a range read refuses with `ERR_FEATURE_DISABLED` (the default), never an empty page in
+    /// place of a read (INV-MD-19).
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); the errors of [`directory_census_range`] and [`directory_census_page`];
+    /// the store's failure class.
+    fn scan_directory_census(
+        &mut self,
+        part: CensusPart,
+        after: Option<CensusCursor>,
+        limit: u32,
+    ) -> impl Future<Output = Result<CensusPage, MdError>> + Send {
+        let _ = (part, after, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+
+    /// (S4.3 PR-C C1) One page of the namespace's StagingLease `0x24` rows (`ns ‖ 0x24 ‖ staging_id`), as of
+    /// [`ReadSnapshot::read_ts`], under a `RetireCensus` scope only: at most `limit` raw rows from
+    /// [`staging_lease_range`], resumed after `after`, assembled by [`staging_lease_page`] (keys and §3.5 headers only:
+    /// the family has no registered value schema). The default refuses with `ERR_FEATURE_DISABLED`.
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); the errors of [`staging_lease_range`] and [`staging_lease_page`]; the
+    /// store's failure class.
+    fn scan_staging_leases(
+        &mut self,
+        after: Option<CensusCursor>,
+        limit: u32,
+    ) -> impl Future<Output = Result<StagingLeasePage, MdError>> + Send {
+        let _ = (after, limit);
         async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
 

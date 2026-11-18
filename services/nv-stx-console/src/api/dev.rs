@@ -87,7 +87,9 @@
 //!   at create), so a delegation narrowed after create never starts.
 //! - `GET /dev/v1/sessions/{ds}/cards/{node_id}/capabilities` ([`capabilities`], WP-D1-01 T6c): the card's
 //!   `dev.capabilities.get` over its live `nvcc/1` session, for the session's owner, only for a card the active
-//!   session pinned; a read, not audited. `…/cards/{node_id}/state` (T6d) is the same for `dev.state.snapshot`.
+//!   session pinned; a read, not audited. `…/cards/{node_id}/state` (T6d) is the same for `dev.state.snapshot`, and
+//!   `…/cards/{node_id}/processes` (S2.11 WP-D1-11) for `dev.processes.list` (the card's hosted provider processes;
+//!   providers only in this build, plugin workers are not listed).
 //! - Epoch fencing ([`fence`], SEAM-23 §3.20.1): on every accepted HELLO, every `active` session pinning that card at
 //!   another epoch, or whose card's HELLO is out of `Development`, becomes `invalidated`, with one
 //!   `con.dev_session.invalidated` record each (action 24), in one durable batch before the console acts on that HELLO
@@ -132,9 +134,9 @@ use serde::{Deserialize, Serialize};
 
 use nv_stx_console_proto::envelope::{
     self as wire, DEV_CAPABILITIES_GET_OP, DEV_FAULTS_ARM_OP, DEV_FAULTS_DISARM_OP,
-    DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP, DevCapabilities,
-    DevFaultArmed, DevFaultDisarm, DevFaultDisarmed, DevStateSnapshot, DevWorkspaceReset,
-    DevWorkspaceResult, FaultDisarmState,
+    DEV_PROCESSES_LIST_OP, DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP,
+    DevCapabilities, DevFaultArmed, DevFaultDisarm, DevFaultDisarmed, DevProcesses,
+    DevStateSnapshot, DevWorkspaceReset, DevWorkspaceResult, FaultDisarmState,
 };
 use nv_stx_console_proto::hello::ModeCode;
 use nv_stx_telemetry::audit::kinds::{
@@ -1312,13 +1314,15 @@ pub(crate) fn readiness(ds: &str, session: &VerifiedSession, console: &Console) 
     )
 }
 
-/// A card read of a development session (WP-D1-01 T6c, T6d).
+/// A card read of a development session (WP-D1-01 T6c, T6d; S2.11 WP-D1-11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CardRead {
     /// `D/cards/{node_id}/capabilities`: `dev.capabilities.get`.
     Capabilities,
     /// `D/cards/{node_id}/state`: `dev.state.snapshot`.
     State,
+    /// `D/cards/{node_id}/processes`: `dev.processes.list` (providers only in this build).
+    Processes,
 }
 
 impl CardRead {
@@ -1326,15 +1330,18 @@ impl CardRead {
         match self {
             CardRead::Capabilities => DEV_CAPABILITIES_GET_OP,
             CardRead::State => DEV_STATE_SNAPSHOT_OP,
+            CardRead::Processes => DEV_PROCESSES_LIST_OP,
         }
     }
 }
 
-/// `…/{ds}/cards/{node_id}/capabilities` or `…/state`: `(ds, node_id, read)`.
+/// `…/{ds}/cards/{node_id}/capabilities`, `…/state` or `…/processes`: `(ds, node_id, read)`.
 pub(crate) fn card_read_path(target: &str) -> Option<(&str, &str, CardRead)> {
     let rest = target.strip_prefix(DEV_SESSIONS_PATH)?.strip_prefix('/')?;
     let (rest, what) = if let Some(r) = rest.strip_suffix(CAPABILITIES_SUFFIX) {
         (r, CardRead::Capabilities)
+    } else if let Some(r) = rest.strip_suffix(PROCESSES_SUFFIX) {
+        (r, CardRead::Processes)
     } else {
         (rest.strip_suffix(STATE_SUFFIX)?, CardRead::State)
     };
@@ -1349,6 +1356,8 @@ const CARDS_SEGMENT: &str = "/cards/";
 const CAPABILITIES_SUFFIX: &str = "/capabilities";
 /// The suffix of `GET D/cards/{node_id}/state`.
 const STATE_SUFFIX: &str = "/state";
+/// The suffix of `GET D/cards/{node_id}/processes`.
+const PROCESSES_SUFFIX: &str = "/processes";
 /// The TTL of a console `dev.*` read (keys 12 and 14.7), well inside the HTTP deadline.
 const DEV_READ_TTL_MS: u64 = 5_000;
 
@@ -1372,6 +1381,23 @@ struct StateView {
     development_epoch: String,
     journal_high_seq: String,
     loaded_core: Option<String>,
+}
+
+/// The JSON of a card's `dev.processes.list` answer: its hosted provider processes in instance order (providers only in
+/// this build).
+#[derive(Debug, Serialize)]
+struct ProcessesView {
+    processes: Vec<ProcessView>,
+}
+
+/// One process of a [`ProcessesView`]: `running_release` `sha256:<hex>` or `null`, `up_for_s` a decimal string (u64)
+/// or `null`, both `null` while the instance has no session up.
+#[derive(Debug, Serialize)]
+struct ProcessView {
+    instance: String,
+    state: String,
+    running_release: Option<String>,
+    up_for_s: Option<String>,
 }
 
 /// The SEAM-19 §3.21 `NodeMode` name of a HELLO mode code (the same codes; `nv_stx_config::devmode::NodeMode`'s
@@ -1416,10 +1442,29 @@ fn card_view(what: CardRead, b: &[u8]) -> Option<Answer> {
                 },
             )
         }
+        CardRead::Processes => {
+            let x = DevProcesses::decode(b).ok()?;
+            json(
+                200,
+                &ProcessesView {
+                    processes: x
+                        .processes
+                        .into_iter()
+                        .map(|p| ProcessView {
+                            instance: p.instance,
+                            state: p.state,
+                            running_release: p.running_release.map(|d| d.to_string()),
+                            up_for_s: p.up_for_s.map(|s| s.to_string()),
+                        })
+                        .collect(),
+                },
+            )
+        }
     })
 }
 
-/// `GET /dev/v1/sessions/{ds}/cards/{node_id}/capabilities` and `…/state` (WP-D1-01 T6c, T6d; nv-stx3's rulings): in
+/// `GET /dev/v1/sessions/{ds}/cards/{node_id}/capabilities`, `…/state` and `…/processes` (WP-D1-01 T6c, T6d; S2.11
+/// WP-D1-11; nv-stx3's rulings): in
 /// order, the caller owns the live session (else the concealed 404, as for a dead one), it is `active` and pins the
 /// card (else the concealed 404), and the card has a live channel (`CON_CHANNEL_DISCONNECTED`). The console then
 /// sends the read's op with key 14 = {the card, its binding generation, the caller, the session, its pinned epoch, no
