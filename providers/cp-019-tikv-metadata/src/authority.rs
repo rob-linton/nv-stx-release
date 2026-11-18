@@ -2318,6 +2318,62 @@ pub(crate) fn product_membership_apply(
     Ok((revision, change, writes))
 }
 
+/// S6.23 (b2): the nodes an own write of the ClusterMembership record adds (`new`'s entries `stored` does not name;
+/// every entry when there is no record), as `put_cluster_membership` and `put_cluster_membership_product` check them
+/// against the S6.23 floor.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` (and the codec's other errors) for a stored record that does not decode.
+pub(crate) fn membership_added(
+    key: &[u8],
+    stored: Option<&[u8]>,
+    new: &ClusterMembership,
+) -> Result<Vec<Vec<u8>>, MdError> {
+    let old = stored
+        .map(|v| decode_cluster_membership(key, v))
+        .transpose()?;
+    Ok(delete_mark_floor::added_nodes(
+        old.as_ref().map(|(r, _)| r),
+        new,
+    ))
+}
+
+/// What the S6.23 floor check of one add read in its transaction: the floor row, each added node's MemberLease and
+/// NodeMdCapabilities rows (`delete_mark_floor::join_floor_reads`), and the transaction's TSO.
+pub(crate) struct FloorRead<'a> {
+    pub(crate) floor: Option<&'a [u8]>,
+    pub(crate) joiners: &'a [delete_mark_floor::Joiner<'a>],
+    pub(crate) tso: u64,
+}
+
+/// SKEW-STALE-READ + S6.23 (b2): every write of a product node's own ClusterMembership write, planned from what its
+/// transaction read: [`product_membership_apply`] (the record, and a SEEDED or SELF_ADDED row for a seed or self-add),
+/// then the S6.23 floor's add rule over the added nodes (`delete_mark_floor::join_floor_apply`), exactly as
+/// `put_cluster_membership` applies it: under the floor a joiner without md.cleared_at + md.delete-mark at its current
+/// lease (or advertised at generation 0 with no lease) refuses the whole write, nothing written; an admitted joiner's
+/// capabilities row is rewritten with `added_tso`. No floor: nothing is checked or added.
+///
+/// # Errors
+/// As [`product_membership_apply`]; `MD_UNKNOWN_REQUIRED_CAPABILITY` for a joiner the floor refuses.
+pub(crate) fn product_membership_floor_apply(
+    key: &[u8],
+    stored: Option<&[u8]>,
+    writer: &[u8; 16],
+    expected: Option<u64>,
+    new: &ClusterMembership,
+    (head, ids): (HeadRead<'_>, &crate::membership_audit::ReleaseAuditIds),
+    floor: FloorRead<'_>,
+) -> Result<(u64, crate::membership_audit::Writes), MdError> {
+    let (revision, _, mut writes) =
+        product_membership_apply(key, stored, writer, expected, new, head, ids)?;
+    writes.extend(delete_mark_floor::join_floor_apply(
+        floor.floor,
+        floor.joiners,
+        floor.tso,
+    )?);
+    Ok((revision, writes))
+}
+
 /// One lock of a lock census ([`TikvAuthority::sweep_locks`]): key classes and numbers, never key bytes (SEAM-18,
 /// INV-MD-41).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3196,18 +3252,41 @@ impl TikvAuthority {
                 return Err(e.into());
             }
         };
-        let (revision, _, writes) = match product_membership_apply(
+        // S6.23 (b2), as `put_cluster_membership`: a seed or self-add is an add under the S6.23 floor (the joiner's
+        // capabilities row checked and its added_tso written in this transaction, or nothing is written)
+        let added = match membership_added(&key, stored.as_deref(), &new) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        let (floor, joiner_rows) = match Self::join_floor_reads(&mut txn, &added).await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        let (revision, writes) = match product_membership_floor_apply(
             &key,
             stored.as_deref(),
             writer.as_bytes(),
             expected,
             &new,
-            HeadRead {
-                key: &hkey,
-                value: head.as_deref(),
-                row_at_next,
+            (
+                HeadRead {
+                    key: &hkey,
+                    value: head.as_deref(),
+                    row_at_next,
+                },
+                ids,
+            ),
+            FloorRead {
+                floor: floor.as_deref(),
+                joiners: &delete_mark_floor::joiners_of(&joiner_rows),
+                tso: txn.start_timestamp().version(),
             },
-            ids,
         ) {
             Ok(a) => a,
             Err(e) => {
@@ -3215,28 +3294,7 @@ impl TikvAuthority {
                 return Err(e);
             }
         };
-        // S6.23 (b2), as `put_cluster_membership`: a seed or self-add is an add under the S6.23 floor (the joiner's
-        // capabilities row checked and its added_tso written in this transaction, or nothing is written)
-        let added = match stored
-            .as_deref()
-            .map(|v| decode_cluster_membership(&key, v))
-            .transpose()
-        {
-            Ok(old) => delete_mark_floor::added_nodes(old.as_ref().map(|(r, _)| r), &new),
-            Err(e) => {
-                let _ = txn.rollback().await;
-                return Err(e.into());
-            }
-        };
-        let tso = txn.start_timestamp().version();
-        let joins = match Self::join_floor_writes(&mut txn, &added, tso).await {
-            Ok(w) => w,
-            Err(e) => {
-                let _ = txn.rollback().await;
-                return Err(e);
-            }
-        };
-        for (k, v) in writes.into_iter().chain(joins) {
+        for (k, v) in writes {
             if let Err(e) = txn.put(k, v).await {
                 let _ = txn.rollback().await;
                 return Err(map_client_error(&e, None));
