@@ -15,6 +15,7 @@ use crate::records::budget_grant::{BudgetGrant, GrantAmount, GrantInstance};
 use crate::records::cluster_session::PrincipalRecord;
 use crate::records::infra_audit::infra_audit_event_key;
 use crate::records::limits_config::LimitsConfigDocument;
+use crate::records::publication::PolicyStripe;
 use crate::records::quota::UsageCounterShard;
 use crate::records::tenant_record::TenantRecord;
 use nv_stx_types::id::{CommitId, GrantId, PrincipalId};
@@ -445,10 +446,12 @@ fn s419_t3_limits_admin_range_reads_its_own_grant_instances_only() {
             .scan_of::<GrantInstance>(),
         "a BudgetGrantAdmin instance range read",
     );
+    // The 0x61 shard range read is ruled since S4.19 PR-A (#2986, `ScopedRange::bucket_shards`, its ALLOW in
+    // scope_gate/tests.rs), so this DENY names a namespace family the scope was never ruled: its NsPolicy stripes
     scope_violation(
         ScopeGate::new(&ns_target)
             .unwrap()
-            .scan_of::<UsageCounterShard>(),
-        "a namespace target's shard range read",
+            .scan_of::<PolicyStripe>(),
+        "a namespace target's policy stripe range read",
     );
 }

@@ -1603,6 +1603,7 @@ async fn s412_m3_deleting_an_erasure_coded_object_frees_its_parity_records() {
                 withdraw: &[],
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
+                metered: false,
             },
         )
     })
@@ -2043,6 +2044,7 @@ async fn s43_compaction_after_deletes_returns_a_segments_space_and_survivors_rea
                     withdraw: &[],
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
+                    metered: false,
                 },
             )
         })
@@ -2168,6 +2170,7 @@ async fn mostly_dead(tag: &str, reclaim: &crate::exec::reclaim::Reclaimer) -> Mo
                     withdraw: &[],
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
+                    metered: false,
                 },
             )
         })
@@ -2287,6 +2290,7 @@ async fn s45_a_pool_past_high_water_compacts_below_the_mark_and_its_503_clears()
                     withdraw: &[],
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
+                    metered: false,
                 },
             )
         })
@@ -2526,8 +2530,20 @@ async fn s44_scrub_holds_a_corrupt_segment_out_of_compaction_and_off_reads_nothi
 
 /// S4.4 slice 3: the S4.3 bed's mostly dead segment, sealed; CONTROL (taken before `damage`): the reclaimer proposes
 /// it. Then `damage` and one ON scrub pass. Returns the run's corrupt records, the counter, whether the segment is held,
-/// and the reclaimer's candidates over one pass under the default policy after.
-async fn scrub_after(tag: &str, damage: impl FnOnce(&MostlyDead)) -> (usize, u64, bool, usize) {
+/// and the reclaimer's candidates over one pass under the default policy after. Boxed (clippy `large_futures`: the
+/// bed's future is over 16 KiB).
+fn scrub_after<'a>(tag: &'a str, damage: impl FnOnce(&MostlyDead) + 'a) -> ScrubAfter<'a> {
+    Box::pin(scrub_after_unboxed(tag, damage))
+}
+
+/// [`scrub_after`]'s boxed future: (corrupt records, counter, held, candidates).
+type ScrubAfter<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = (usize, u64, bool, usize)> + 'a>>;
+
+async fn scrub_after_unboxed(
+    tag: &str,
+    damage: impl FnOnce(&MostlyDead),
+) -> (usize, u64, bool, usize) {
     use super::super::scrub::Scrubber;
     use crate::exec::reclaim::Reclaimer;
     use nv_stx_cp_017_gc::compaction::CompactionPolicy;
@@ -4416,6 +4432,7 @@ async fn q125_deleting_a_copied_object_frees_every_copy_and_keeps_a_live_ones() 
                 withdraw: &[],
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
+                metered: false,
             },
         )
     })
@@ -5800,6 +5817,7 @@ async fn b1_complete(md: &Mem, key: &[u8], n: u8, parts: &[(u16, u8)]) -> u64 {
             release: None,
             versioning: None,
             retention_time: None,
+            metered: false,
         },
     )
     .await
@@ -6080,6 +6098,7 @@ async fn s412_b1_deleting_a_mixed_copies_and_coded_multipart_object_frees_every_
                 withdraw: &[],
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
+                metered: false,
             },
         )
     })

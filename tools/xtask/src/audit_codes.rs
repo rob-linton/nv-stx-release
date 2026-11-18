@@ -131,6 +131,10 @@ pub const CODES: &[(u32, &str)] = &[
     // WP-D3-14 task 5 (S4.14): POST /v1/system/kms/unseal-shares; 106-115 are taken on main or open PR branches
     // (16 November 2026)
     (116, "system.kms.unseal_shares.create"),
+    // S4.19 T3 (nv-stx3 and the XO, 18 November 2026): the issue of a namespace's BudgetGrant, the action of its
+    // adm.budget_grant.issued record (CP-019 `ACTION_BUDGET_GRANT_ISSUE`, a non-route sub-step of
+    // metadata.namespace_limits.update); no route. 117-121, 123-132 and 135 are on open PR branches (18 November 2026)
+    (122, "budget_grant.issue"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

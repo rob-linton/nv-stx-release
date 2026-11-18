@@ -1096,6 +1096,7 @@ const NVI06DTS_SHAPE: ProviderSpec = ProviderSpec {
     unit_socket: "providers/nvi-06-dts/nvpv.sock",
     exclusive: true,
     thread: "nvstx-nvi06-supervisor",
+    dump: DumpPolicy::NoKeyMaterial,
 };
 
 /// S4.28 slice 1, DENY: the integration status host method refuses every provider but the hosted DTS adapter (CP-006,
@@ -1165,7 +1166,35 @@ const CP005_SHAPE: ProviderSpec = ProviderSpec {
     unit_socket: "providers/cp-005/nvpv.sock",
     exclusive: true,
     thread: "nvstx-cp005-supervisor",
+    dump: DumpPolicy::Refused,
 };
+
+/// S2.11 slice 2 (the XO's ruling of 18 November 2026): the dump marker is positive and closed. Exactly CP-023 and the
+/// DTS adapter are `NoKeyMaterial`, spelled out here independently of the specs; CP-020, CP-006, CP-005 and the
+/// login broker's provider are `Refused`; and the helper's own list (`NO_KEY_MATERIAL_PROVIDERS`, which it checks
+/// without these specs) names the same instances.
+#[test]
+fn s211_only_cp023_and_the_dts_adapter_may_be_dumped() {
+    let marked = |p: DumpPolicy| -> Vec<&str> {
+        let mut v: Vec<&str> = HOSTED
+            .iter()
+            .copied()
+            .chain([&AUTHN_REF])
+            .filter(|s| s.dump == p)
+            .map(|s| s.instance)
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(marked(DumpPolicy::NoKeyMaterial), ["cp-023", "nvi-06-dts"]);
+    assert_eq!(
+        marked(DumpPolicy::Refused),
+        ["authn-reference", "cp-005", "cp-006", "cp-020"]
+    );
+    let mut helper = nv_stx_config::dev_dump::NO_KEY_MATERIAL_PROVIDERS.to_vec();
+    helper.sort_unstable();
+    assert_eq!(helper, marked(DumpPolicy::NoKeyMaterial));
+}
 
 /// DENY: not named by `[providers]`, CP-006 is `not_installed`, no supervisor runs and its `nvpv.sock` is never dialled
 /// (zero accepts on a counting listener), alone and through the provider set with the other two hosted; the paired

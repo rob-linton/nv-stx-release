@@ -38,6 +38,8 @@ const BODIES: &[(&str, u16)] = bodies![
     cluster_session::CredentialHashIndexRecord,
     cluster_session::PrincipalRecord,
     credential::S3CredentialBody,
+    delete_mark::DeleteMarkFloor,
+    delete_mark::UnstampedDeleteMark,
     deployment_gc::DeploymentDescriptor,
     deployment_gc::GcCoordinatorLease,
     deployment_gc::ProtectedTimestampLease,
@@ -195,4 +197,8 @@ fn every_schema_id_is_unique() {
     // S6.23 (the SEAM-03 owner's md.cleared_at gate; 0x0341-0x0345 claimed by open branches): 0x0346 is the
     // infrastructure NodeMdCapabilities 0x23 body
     assert_eq!(by_id.get(&0x0346), Some(&vec!["NodeMdCapabilities"]));
+    // S6.23 (b2) (0x0347 claimed by an open branch): 0x0348 the namespace UnstampedDeleteMark 0x1C body, 0x0349 the
+    // infrastructure DeleteMarkFloor 0x24 body
+    assert_eq!(by_id.get(&0x0348), Some(&vec!["UnstampedDeleteMark"]));
+    assert_eq!(by_id.get(&0x0349), Some(&vec!["DeleteMarkFloor"]));
 }

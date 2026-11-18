@@ -212,6 +212,36 @@ fn t2b_policy_state_keys_follow_the_registry() {
     tail.extend_from_slice(&[0x00, 0x04, 0x00, 0x01]);
     assert_eq!(ns_shard, with(0x61, &tail));
     assert_eq!(validate_key(&ns_shard).unwrap().1.name, "UsageCounterShard");
+    // (S4.19 PR-A) a bucket's shards are one range, `0x04 ‖ bucket_id`, and each key reads back as its tuple
+    {
+        use crate::records::quota::UsageCounterShard;
+        let range = ScopedRange::<UsageCounterShard>::bucket_shards(&bucket)
+            .bounds(&s)
+            .unwrap();
+        let mut prefix = vec![0x04];
+        prefix.extend_from_slice(&[0x30; 16]);
+        assert_eq!(range.start, with(0x61, &prefix));
+        assert!(range.start <= sh && sh < range.end);
+        let s7 = UsageCounterShardKey::bucket(bucket, 0x0004, 7);
+        let k7 = s7.encode(&s).unwrap();
+        assert!(k7 < range.end);
+        assert_eq!(UsageCounterShardKey::decode_under(&s, &k7).unwrap(), s7);
+        let other = UsageCounterShardKey::bucket(id::<BucketId>(0x31), 0x0004, 0)
+            .encode(&s)
+            .unwrap();
+        assert!(other >= range.end, "another bucket's shard lies outside");
+        // (merge of S4.19 T3 with PR-A) a namespace grant's shard lies outside every bucket's range and reads back as
+        // its own namespace-scope tuple
+        assert!(ns_shard < range.start || ns_shard >= range.end);
+        assert_eq!(
+            UsageCounterShardKey::decode_under(&s, &ns_shard).unwrap(),
+            crate::authority::UsageCounterShardKey::namespace(
+                nv_stx_types::id::NamespaceId::from_bytes([0x6E; 16]).unwrap(),
+                0x0004,
+                1,
+            )
+        );
+    }
     // R14's name bound holds for the key: an empty or 64-byte name never forms a key
     for bad in [Vec::new(), vec![b'n'; 64]] {
         assert!(BucketNameKey { name: bad }.encode(&s).is_err());

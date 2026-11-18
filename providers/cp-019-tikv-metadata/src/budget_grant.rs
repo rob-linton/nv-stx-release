@@ -46,7 +46,7 @@ use nv_stx_metadata::records::budget_grant::{
 use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
 use nv_stx_metadata::records::infra_audit::INFRA_AUDIT_PARTITION;
 use nv_stx_metadata::records::limits_config::LimitsConfigDocument;
-use nv_stx_metadata::records::quota::UsageCounterShard;
+use nv_stx_metadata::records::quota::{COVERAGE_UNKNOWN, UsageCounterShard};
 use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
 use nv_stx_telemetry::audit::proto::ReserveTier;
 use nv_stx_telemetry::audit::reserve::tier_of;
@@ -693,6 +693,11 @@ pub(crate) async fn stage_install<T: GuardedTxn>(
         let (committed, reserved) = shard
             .as_ref()
             .map_or((0, 0), |v| (v.record.committed, v.record.reserved));
+        // (S4.19 PR-A v2 fields) coverage and the seal are bucket-shard notions: a namespace shard carries what it
+        // holds (unknown and unsealed when new), so this install never sets or clears either
+        let (coverage, sealed) = shard.as_ref().map_or((COVERAGE_UNKNOWN, false), |v| {
+            (v.record.coverage, v.record.sealed)
+        });
         // SEAM-21 INV-ADM-03: Σ allowance = the granted amount (one shard), at the grant's fence and generation;
         // committed and reserved usage is carried, never reset
         let body = UsageCounterShard {
@@ -706,6 +711,8 @@ pub(crate) async fn stage_install<T: GuardedTxn>(
             fence: issued.fence,
             constraint_generation: issued.generation,
             updated_tso_ms: now_ms,
+            coverage,
+            sealed,
         };
         txn.put_if_revision(&skey, &body, shard.map(|v| v.revision))?;
     }

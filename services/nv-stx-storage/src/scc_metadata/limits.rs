@@ -31,7 +31,7 @@
 
 use nv_stx_admission::DimensionRegistry;
 use nv_stx_admission::bucket::LimitsPatch;
-use nv_stx_admission::scope::{LimitsScope, scope_view, usage_view};
+use nv_stx_admission::scope::{LimitsScope, OwnerLevel, scope_view, usage_view};
 use nv_stx_cp_019_tikv_metadata::budget_grant::{EnforceFirst, IssueAuditContext};
 use nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency;
 use nv_stx_cp_019_tikv_metadata::scope_limits::{
@@ -348,6 +348,18 @@ impl ProductHandler {
             Ok(u) => u,
             Err(code) => return problem(code, id),
         };
+        // S4.19 PR-A owners[]: CP-019 listed only owners homed in the caller's own tenant (SEAM-17 co-owner nv-stx3)
+        let owners: Vec<OwnerLevel> = usage
+            .owners
+            .iter()
+            .map(|o| OwnerLevel {
+                principal_id: o.owner.to_text(),
+                buckets: o.buckets,
+                committed: o.committed,
+                reserved: o.reserved,
+                counted: o.counted,
+            })
+            .collect();
         usage_answer(
             usage_view(
                 LimitsScope::Namespace,
@@ -355,6 +367,7 @@ impl ProductHandler {
                 usage.reserved,
                 usage.uncounted_buckets,
                 None,
+                Some(&owners),
             ),
             id,
         )
@@ -422,6 +435,7 @@ impl ProductHandler {
                     t.reserved,
                     t.uncounted_buckets,
                     Some(t.unreadable_namespaces),
+                    None,
                 ),
                 id,
             ),
