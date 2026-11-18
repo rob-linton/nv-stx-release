@@ -41,7 +41,9 @@ use nv_stx_types::id::BucketId;
 /// The `put.admit` hook code (SEAM-16 hook catalogue).
 const PUT_ADMIT: u32 = 1;
 /// The `object.committed` hook code (SEAM-16 hook catalogue).
-const OBJECT_COMMITTED: u32 = 8;
+pub(crate) const OBJECT_COMMITTED: u32 = 8;
+/// (S3.9 slice 5a) The `job.requested` hook code (SEAM-16 hook catalogue, 0x0016).
+pub(crate) const JOB_REQUESTED: u32 = 22;
 
 /// What a bucket's records say about one PUT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,9 +98,10 @@ impl core::fmt::Debug for Bound {
     }
 }
 
-/// Part 2: what `bucket`'s records say about delivering one `object.committed` event (module doc), read in the
-/// caller's transaction `t`: `Run` delivers it through this process's provider (`package`), `Empty` consumes it
-/// undelivered, `Refuse` holds it. With the binding it runs under ([`bound_from`]).
+/// Part 2: what `bucket`'s records say about delivering one `object.committed` (`hook` [`OBJECT_COMMITTED`]) or, (S3.9
+/// slice 5a) `job.requested` ([`JOB_REQUESTED`]) event (module doc), read in the caller's transaction `t`: `Run`
+/// delivers it through this process's provider (`package`), `Empty` consumes it undelivered, `Refuse` holds it. With
+/// the binding it runs under ([`bound_from`]): a binding runs a hook only when it subscribes to that very hook.
 ///
 /// # Errors
 /// The read's own failure; the caller holds the event.
@@ -106,8 +109,9 @@ pub(crate) async fn committed_plan_in<T: GuardedTxn>(
     t: &mut T,
     bucket: BucketId,
     package: Option<[u8; 32]>,
+    hook: u32,
 ) -> Result<(Plan, Option<Bound>), MdError> {
-    plan_in(t, bucket, package, OBJECT_COMMITTED).await
+    plan_in(t, bucket, package, hook).await
 }
 
 /// The `hook` plan of one page of a bucket's bindings, with the binding it runs under.

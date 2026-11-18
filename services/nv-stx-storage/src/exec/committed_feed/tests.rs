@@ -1845,6 +1845,159 @@ mod jobs {
             "a failed pass is never caught up"
         );
     }
+
+    /// The cursor `consumer` holds at partition [`P`].
+    fn acked_by(mem: &Mem, c: &RequestContext, consumer: &str) -> u64 {
+        mem.get::<OutboxConsumer>(
+            &scope(c),
+            &OutboxConsumerKey {
+                consumer_id: consumer.into(),
+                partition: P,
+            },
+        )
+        .map_or(0, |r| r.acked_order)
+    }
+
+    /// An event of `class` at `order` carrying the `object.committed` data of `key`'s version `generation`, committed
+    /// (or, for `job.requested`, requested) by the commit `commit`.
+    fn shaped(mem: &Mem, order: u64, class: EventClass, key: &[u8], generation: u8, commit: u8) {
+        let c = Committed {
+            generation: InternalGenerationId::from_bytes([generation; 16]).unwrap(),
+            commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
+            ..committed(key, commit, 5)
+        };
+        emitted(mem, P, order, class, c.encode().unwrap());
+    }
+
+    /// (S3.9 slice 5a, the SEAM-03 owner's condition 2) DENY both ways: over one outbox holding both classes in the
+    /// same data shape, the `object.committed` feed never delivers a `job.requested` event and the `job.requested` feed
+    /// never delivers an `object.committed` one. Each passes the other's events unseen under its own cursor (both reach
+    /// the end), and each job carries its own feed's hook. The class is checked before the shared shape is decoded
+    /// (`of_class`), so this holds even for a read that did not filter.
+    #[test]
+    fn s39_5a_each_feed_delivers_only_its_own_class_under_its_own_cursor_and_hook() {
+        static NOW: AtomicU64 = AtomicU64::new(95_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        shaped(&mem, 1, EventClass::ObjectCommitted, b"k1", 0x31, 0x21);
+        shaped(&mem, 2, EventClass::JobRequested, b"k2", 0x32, 0x22);
+        shaped(&mem, 3, EventClass::ObjectCommitted, b"k3", 0x33, 0x23);
+        shaped(&mem, 4, EventClass::AuditRequired, b"k4", 0x34, 0x24);
+        let (fc, sc) = feed();
+        let fc = fc.with_jobs(Jobs::with_holder(A, now));
+        let (fr, sr) = feed();
+        let fr = fr
+            .with_kind(FeedKind::REQUESTED)
+            .with_jobs(Jobs::with_holder(B, now));
+        fc.committed(&c, bucket(), P);
+        fr.committed(&c, bucket(), P);
+        let run = block_on(fc.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.failed), (2, 0, 0));
+        let run = block_on(fr.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.failed), (1, 0, 0));
+        assert_eq!(keys(&sc), vec![b"k1".to_vec(), b"k3".to_vec()]);
+        assert_eq!(keys(&sr), vec![b"k2".to_vec()]);
+        assert_eq!(acked_by(&mem, &c, "dev-gate/object.committed"), 4);
+        assert_eq!(acked_by(&mem, &c, "dev-gate/job.requested"), 4);
+        for j in enqueued(&fc) {
+            assert_eq!(job(&mem, &c, j).hook, "object.committed");
+        }
+        let jr = enqueued(&fr);
+        assert_eq!(jr.len(), 1);
+        let j = job(&mem, &c, jr[0]);
+        assert_eq!(
+            (j.hook.as_str(), j.input_order, j.job_state()),
+            ("job.requested", 2, Some(JobState::Succeeded))
+        );
+        only_feed_records(&mem);
+        // the class check before decode, without the filtered read
+        let ev = |class| OutboxEvent {
+            r#type: event_type(class),
+            ..OutboxEvent::default()
+        };
+        assert!(of_class(
+            &ev(EventClass::JobRequested),
+            EventClass::JobRequested
+        ));
+        assert!(!of_class(
+            &ev(EventClass::ObjectCommitted),
+            EventClass::JobRequested
+        ));
+        assert!(!of_class(
+            &ev(EventClass::JobRequested),
+            EventClass::ObjectCommitted
+        ));
+        let unknown = OutboxEvent {
+            r#type: "nvstx.some-later-class.v1".into(),
+            ..OutboxEvent::default()
+        };
+        assert!(!of_class(&unknown, EventClass::ObjectCommitted));
+    }
+
+    /// (S3.9 slice 5a) A request is its own job: a `job.requested` event of a version whose `object.committed` job
+    /// already ran is a second job (its key the request's, never the version's), so its rerun is delivered, never
+    /// deduped to the original; a second request of the same version is a third; the same request event met again
+    /// resolves to its own job and is not delivered twice. Keys by the §3.18.3 encoding (`jobs::idempotency_key` with
+    /// literal inputs): the action is the hook and the processing revision the low 64 bits of the request's commit ID.
+    #[test]
+    fn s39_5a_a_request_is_its_own_job_never_the_versions_committed_job() {
+        static NOW: AtomicU64 = AtomicU64::new(96_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        // one version (generation 0x31), committed by 0x21, then requested by 0x41, by 0x42, and 0x41's event again
+        shaped(&mem, 1, EventClass::ObjectCommitted, b"k1", 0x31, 0x21);
+        shaped(&mem, 2, EventClass::JobRequested, b"k1", 0x31, 0x41);
+        shaped(&mem, 3, EventClass::JobRequested, b"k1", 0x31, 0x42);
+        shaped(&mem, 4, EventClass::JobRequested, b"k1", 0x31, 0x41);
+        let (fc, sc) = feed();
+        let fc = fc.with_jobs(Jobs::with_holder(A, now));
+        let (fr, sr) = feed();
+        let fr = fr
+            .with_kind(FeedKind::REQUESTED)
+            .with_jobs(Jobs::with_holder(B, now));
+        fc.committed(&c, bucket(), P);
+        fr.committed(&c, bucket(), P);
+        assert_eq!(block_on(fc.run_once(&mem)).delivered, 1);
+        let run = block_on(fr.run_once(&mem));
+        assert_eq!((run.retried, run.failed), (0, 0));
+        assert_eq!(sc.seen.lock().unwrap().len(), 1);
+        assert_eq!(
+            sr.seen.lock().unwrap().len(),
+            2,
+            "two requests, two deliveries; the repeated event is not delivered again"
+        );
+        let committed_job = job(&mem, &c, enqueued(&fc)[0]);
+        let mut requested = Vec::new();
+        for j in enqueued(&fr) {
+            if !requested.contains(&j) {
+                requested.push(j);
+            }
+        }
+        assert_eq!(requested.len(), 2);
+        let keys: Vec<Vec<u8>> = requested
+            .iter()
+            .map(|j| job(&mem, &c, *j).idempotency_key)
+            .collect();
+        let ns = ns_of(&c).1;
+        let key = |rev: u64, action: &str| {
+            crate::exec::jobs::idempotency_key(&ns, None, Some(&[0x31; 16]), rev, action)
+                .unwrap()
+                .to_vec()
+        };
+        assert_eq!(committed_job.idempotency_key, key(0, "object.committed"));
+        for want in [
+            key(0x4141_4141_4141_4141, "job.requested"),
+            key(0x4242_4242_4242_4242, "job.requested"),
+        ] {
+            assert!(keys.contains(&want), "{want:02x?} in {keys:02x?}");
+        }
+        assert!(!keys.contains(&committed_job.idempotency_key));
+        assert_eq!(acked_by(&mem, &c, "dev-gate/job.requested"), 4);
+    }
 }
 
 /// WP-D2-05 slice 1: the feed's half of a derived output (SEAM-16 §3.15), over a stub sink; the publication itself is
@@ -2087,6 +2240,74 @@ mod derived_output {
         assert_eq!(run.delivered, 1);
         assert_eq!(keys(&s), vec![b".nvstx-derived/y.txt".to_vec()]);
         assert_eq!(acked(&mem, &c), 2);
+    }
+
+    /// (S3.9 slice 5a, with the XO's lineage-on check) ALLOW: a `job.requested` job's output is proposed for exactly
+    /// the pinned version the request names (its bucket, key and generation), under that job's own lease and the
+    /// request's own idempotency key (never the version's `object.committed` key, so the sink publishes a new output
+    /// version). With `[dev_gate] lineage` on, the DerivedSink's [`crate::exec::derived::lineage_of`] builds the
+    /// output's DerivedArtifact from that proposal: its one source is the pinned generation. (The real-TiKV half,
+    /// field 24 and the `0x17` row written in the publication, is `lineage_e2e_tests`.)
+    #[cfg(feature = "dev-gate")]
+    #[test]
+    fn s39_5a_a_requested_output_names_the_pinned_generation_and_its_lineage_records_it() {
+        let (mem, c) = (Mem::default(), ctx());
+        let request = Committed {
+            generation: InternalGenerationId::from_bytes([0x37; 16]).unwrap(),
+            commit_id: CommitId::from_bytes([0x47; 16]).unwrap(),
+            ..committed(b"k7", 0x27, 5)
+        };
+        emitted(
+            &mem,
+            P,
+            1,
+            EventClass::JobRequested,
+            request.encode().unwrap(),
+        );
+        let sink = Arc::new(Sink::default());
+        let (f, s) = feed();
+        let f = f
+            .with_kind(FeedKind::REQUESTED)
+            .with_jobs(Jobs::with_holder([0xA7; 16], now))
+            .with_sink(sink.clone());
+        s.outputs.lock().unwrap().push_back(output());
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.recorded), (1, 0, 0));
+        let seen = sink.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        let (_, p) = &seen[0];
+        assert_eq!(
+            (p.bucket, p.source_key.as_slice(), p.source_generation),
+            (bucket(), &b"k7"[..], [0x37; 16])
+        );
+        let j = job_of(&mem, &c, p);
+        assert_eq!(j.hook, "job.requested");
+        assert_eq!(j.idempotency_key, p.idempotency.to_vec());
+        let ns = *c.scope().namespace.as_bytes();
+        let committed_key =
+            crate::exec::jobs::idempotency_key(&ns, None, Some(&[0x37; 16]), 0, "object.committed")
+                .unwrap();
+        assert_ne!(p.idempotency, committed_key);
+        let lineage = crate::exec::derived::tests::lineage_on_for(
+            p.bucket,
+            &p.source_key,
+            p.source_generation,
+        );
+        assert_eq!(lineage.sources.len(), 1);
+        let src = &lineage.sources[0];
+        assert_eq!(
+            (
+                src.bucket_id.as_slice(),
+                src.key.as_slice(),
+                src.generation.as_slice()
+            ),
+            (
+                bucket().as_bytes().as_slice(),
+                &b"k7"[..],
+                &[0x37u8; 16][..]
+            )
+        );
     }
 }
 
@@ -3226,5 +3447,84 @@ mod s32_output_port {
         assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
         assert!(out.is_none(), "no version: no output");
         assert_eq!((reads, sourced), (0, 0));
+    }
+
+    /// (S3.9 slice 5a) The real CP-008 worker answers a `job.requested` job (hook 0x0016) with the same summary of the
+    /// pinned version, under the job's grant, its hash read through the job's lease.
+    /// - ALLOW: version 2's v4 summary is staged at its per-version key.
+    /// - DENY (SEAM-16 INV-EXT-14): without `derived.create` the request's job is refused at `begin_output`, answers an
+    ///   author error and stages nothing.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[cfg(feature = "data-path")]
+    #[test]
+    fn s39_5a_cp008_answers_a_job_requested_job_under_the_jobs_grant() {
+        const SIZE: u64 = 8192;
+        let (exe, digest) = crate::exec::tests::put_admit_gate::build_plugin(
+            "cp-008-derived-output",
+            "s39-5a-cp008",
+        );
+        let ev = event(SIZE);
+        let body: Vec<u8> = (0..SIZE)
+            .map(|i| u8::try_from((i * 13 + i / 7) % 256).unwrap())
+            .collect();
+        let oracle: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let bucket_text = String::from_utf8(hex(bucket().as_bytes())).unwrap();
+        let mut grant = live(1);
+        grant.release_digest = digest.to_vec();
+        let run = |tag: &str, capabilities: Vec<String>| {
+            let scratch = std::env::temp_dir()
+                .join(format!("nvstx-storage-s39-5a-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir(&scratch).unwrap();
+            let s = crate::exec::put_admit::supervised(&crate::config::DevWorkerConfig {
+                exe: exe.clone(),
+                scratch: scratch.clone(),
+                release_digest: digest,
+                slot: None,
+                committed: true,
+                output_grant: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
+                capabilities,
+                webhooks: None,
+                pre_publish: false,
+                get_admit: false,
+            })
+            .unwrap();
+            let feed = Feed {
+                body: Some(body.clone()),
+                ..Feed::with([Some(grant.clone())])
+            };
+            let got = WorkerDeliver::new(s.observe, digest)
+                .unwrap()
+                .for_kind(FeedKind::REQUESTED)
+                .expect("job.requested is catalogued")
+                .with_output(Some(terms(128 * 1024)))
+                .deliver_job(&ev, &feed);
+            let _ = std::fs::remove_dir_all(&scratch);
+            (got, feed.source_reads())
+        };
+        // ALLOW
+        let ((d, o, out), sourced) = run(
+            "allow",
+            vec!["derived.create".to_owned(), "source.read".to_owned()],
+        );
+        assert_eq!((d, o), (Delivery::Delivered, ACK));
+        let v2 = out.expect("the request's summary is staged");
+        assert_eq!(v2.key, b".nvstx-derived/cp-008/k1/v2.summary.json");
+        assert_eq!(
+            String::from_utf8(v2.body).unwrap(),
+            format!(
+                "{{\"bucket\":\"{bucket_text}\",\"content_type\":\"\",\"format\":\"cp-008.summary.v4\",\"key\":\"k1\",\"sha256\":\"{oracle}\",\"size\":{SIZE},\"version_kind\":\"versioned\",\"version_seq\":2}}"
+            )
+        );
+        assert_eq!(sourced, 1, "the source read through the job's lease");
+        // DENY: no derived.create
+        let ((d, o, out), _) = run("nocap", vec!["source.read".to_owned()]);
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "no capability: no output");
     }
 }

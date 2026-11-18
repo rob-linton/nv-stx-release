@@ -136,7 +136,12 @@ fn cp008_runs_new_dev_test_and_pack_check() {
     assert_eq!(v["extension"]["hosting"]["entry"], NAME, "{v}");
     assert_eq!(
         v["extension"]["hooks"],
-        serde_json::json!([{"hook": "object.committed", "bundle": "observe", "required": false, "mode": "async"}]),
+        // (S3.9 slice 5a) and job.requested, the reprocessing entry, observed the same way (the manifest lists hooks by
+        // name)
+        serde_json::json!([
+            {"hook": "job.requested", "bundle": "observe", "required": false, "mode": "async"},
+            {"hook": "object.committed", "bundle": "observe", "required": false, "mode": "async"}
+        ]),
         "{v}"
     );
     // nothing written into the checkout
