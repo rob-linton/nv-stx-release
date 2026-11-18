@@ -86,7 +86,7 @@ use tokio::runtime::Handle;
 
 use super::audit_sealer::{AuditSealer, SEAL_TICK, SealFailpoint, SealSigner};
 use super::bed_authority::{ExecReads, ExecView, PilotView, carried_guard_digest};
-use super::committed_feed::{CommittedFeed, FEED_TICK};
+use super::committed_feed::{CommittedFeed, FEED_TICK, REQUESTED_RESCAN};
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
 use super::index_feed::{INDEX_TICK, IndexFeed, IndexFields};
@@ -2560,9 +2560,21 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             if let Some(feed) = self.committed.as_ref() {
                 feed.scan_idle(&scopes);
             }
-            // (S3.9 slice 5a) and to the job.requested feed, whose requests no PUT ever notes
+            // (S3.9 slice 5a) and to the job.requested feed, whose requests no PUT ever notes; (slice 5b) which then
+            // re-reads the same list, its opened pools' active allocations, every `REQUESTED_RESCAN`: a namespace
+            // created since, or one that drained, is adopted again with no restart
             if let Some(feed) = self.requested.as_ref() {
                 feed.scan_idle(&scopes);
+                let roots: Vec<PathBuf> = pools
+                    .iter()
+                    .filter_map(|p| {
+                        self.pools
+                            .iter()
+                            .find(|(_, id)| *id == p.id)
+                            .map(|(root, _)| root.clone())
+                    })
+                    .collect();
+                feed.set_namespace_list(Box::new(move || allocated_namespaces(&roots)));
             }
             // the sweep of the crashed process's leftover locks runs beside the data path, never before it: once
             // now (final or expired transactions), once after every lock TTL has run out (dead ones), then reports
@@ -3032,14 +3044,21 @@ impl<T: GuardStandIns + Clone + Send + Sync + 'static> super::reclaim::ScrubMint
 }
 
 /// WP-D1-07 task 5 slice 2: the `object.committed` feed's thread, one pass every [`FEED_TICK`] for the life of the
-/// process. A delivery blocks this thread only, never a request.
+/// process. A delivery blocks this thread only, never a request. (S3.9 slice 5b) Every [`REQUESTED_RESCAN`] it first
+/// re-reads the namespace list, which only the `job.requested` feed has once the start replay handed it over
+/// (`CommittedFeed::rescan`; nothing for any other feed).
 #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
 fn spawn_feed(feed: Arc<CommittedFeed>, meta: SharedAuthority, rt: Handle) {
     let spawned = std::thread::Builder::new()
         .name("ext-committed".into())
         .spawn(move || {
+            let mut rescanned = Instant::now();
             loop {
                 std::thread::sleep(FEED_TICK);
+                if rescanned.elapsed() >= REQUESTED_RESCAN {
+                    rescanned = Instant::now();
+                    feed.rescan();
+                }
                 rt.block_on(feed.run_once(meta.authority()));
             }
         });
@@ -3682,13 +3701,41 @@ fn spawn_reclaimer(
 /// Every readable, active `ALLOC.desc` under `<root>/a/*/*/` (PILOT: read once; CP-014 checks the descriptor again on
 /// every write). A file that does not decode is skipped and logged.
 fn scan_allocations(root: &Path) -> Vec<Allocation> {
+    read_allocations(root, true).unwrap_or_else(|_| {
+        tracing::warn!("exec: the pool has no allocation directory; no namespace can be served");
+        Vec::new()
+    })
+}
+
+/// (S3.9 slice 5b) The namespaces of the active allocations of the pools at `roots`, read as the start reads them
+/// ([`scan_allocations`]): the `job.requested` feed's re-scan list. An unreadable allocation directory fails the whole
+/// read (the feed then keeps what it holds); an undecodable `ALLOC.desc` is skipped quietly (the start logged it).
+fn allocated_namespaces(roots: &[PathBuf]) -> std::io::Result<Vec<NamespaceScope>> {
+    use nv_stx_types::id::{NamespaceId, TenantId};
+    let mut out: Vec<NamespaceScope> = Vec::new();
+    for root in roots {
+        for a in read_allocations(root, false)? {
+            let (Ok(tenant), Ok(namespace)) = (
+                TenantId::from_bytes(a.tenant),
+                NamespaceId::from_bytes(a.namespace),
+            ) else {
+                continue;
+            };
+            let scope = NamespaceScope { tenant, namespace };
+            if !out.contains(&scope) {
+                out.push(scope);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The active allocations of the pool at `root` (`warn`: log each `ALLOC.desc` that does not decode).
+fn read_allocations(root: &Path, warn: bool) -> std::io::Result<Vec<Allocation>> {
     use nv_stx_format::desc::{AllocationState, decode_allocation_descriptor};
     use nv_stx_format::record::DecodeOptions;
     let mut out = Vec::new();
-    let Ok(fan) = std::fs::read_dir(root.join("a")) else {
-        tracing::warn!("exec: the pool has no allocation directory; no namespace can be served");
-        return out;
-    };
+    let fan = std::fs::read_dir(root.join("a"))?;
     for d in fan.flatten() {
         let Ok(allocs) = std::fs::read_dir(d.path()) else {
             continue;
@@ -3708,12 +3755,14 @@ fn scan_allocations(root: &Path) -> Vec<Allocation> {
                 }),
                 Ok(_) => {}
                 Err(e) => {
-                    tracing::warn!(error = ?e, "exec: an ALLOC.desc does not decode; skipped")
+                    if warn {
+                        tracing::warn!(error = ?e, "exec: an ALLOC.desc does not decode; skipped")
+                    }
                 }
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// A served GET's terminal `Completed`. `audit` is required on the wire (exec.proto `Completed.audit`, the lb's

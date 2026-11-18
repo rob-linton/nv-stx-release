@@ -108,6 +108,15 @@ use nv_stx_metadata::records::job::JobState;
 
 /// How often the feed thread looks for queued partitions.
 pub(crate) const FEED_TICK: Duration = Duration::from_millis(200);
+/// (S3.9 slice 5b; the SEAM-14 owner's bounded-interval condition, nv-stx7 19 Nov) How often the `job.requested`
+/// feed's thread re-reads this node's namespace list ([`CommittedFeed::rescan`]): a POST N/jobs commits its request in
+/// another process and never wakes this one, so a namespace created after the start, or one whose partitions drained,
+/// is re-adopted under a fresh grant and probed. Worst case from a request's commit to its delivery:
+/// `REQUESTED_RESCAN` (5 s) + one [`FEED_TICK`] (200 ms) + one pass (the adopting pass, which enqueues and delivers
+/// it), stretched only by a pass still running when the interval ends (the thread runs one pass at a time) and, past
+/// [`ADOPT_PER_PASS`] namespaces due at once, by one pass per further `ADOPT_PER_PASS`.
+#[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+pub(crate) const REQUESTED_RESCAN: Duration = Duration::from_secs(5);
 /// The consumer ID of the feed's cursor rows (SEAM-03 §3.12; 1..=64 printable ASCII).
 pub(crate) const CONSUMER: &str = "dev-gate/object.committed";
 /// One step's metadata deadline.
@@ -651,7 +660,14 @@ pub(crate) struct CommittedFeed {
     /// (S3.9 slice 5b B2) How a `job.requested` job's source context is minted before it is delivered:
     /// [`RequestedMint::Off`] (the default) delivers none.
     requested_mint: RequestedMint,
+    /// (S3.9 slice 5b) The node's namespace list [`Self::rescan`] reads every [`REQUESTED_RESCAN`]: set once, at the
+    /// start replay's hand-over, on the `job.requested` feed only; unset, no re-scan runs.
+    namespace_list: std::sync::OnceLock<NamespaceList>,
 }
+
+/// (S3.9 slice 5b) A read of the node's namespace list: the namespaces of its pools' active allocations, as the start
+/// replay hands them over.
+pub(crate) type NamespaceList = Box<dyn Fn() -> std::io::Result<Vec<NamespaceScope>> + Send + Sync>;
 
 /// (S3.9 slice 5b B2) How the `job.requested` feed mints each owed job's source context (`requested_mint`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -708,6 +724,7 @@ impl CommittedFeed {
             kind: FeedKind::COMMITTED,
             unreplayable: Mutex::new(std::collections::HashSet::new()),
             requested_mint: RequestedMint::Off,
+            namespace_list: std::sync::OnceLock::new(),
         }
     }
 
@@ -812,6 +829,77 @@ impl CommittedFeed {
         }
     }
 
+    /// (S3.9 slice 5b) Installs the node's namespace list [`Self::rescan`] reads, once (a second call is ignored). Only
+    /// the `job.requested` feed takes one: its requests are committed by another process and wake no pass here.
+    pub(crate) fn set_namespace_list(&self, list: NamespaceList) {
+        if self.acks_at_enqueue() {
+            let _ = self.namespace_list.set(list);
+        }
+    }
+
+    /// (S3.9 slice 5b) The periodic re-scan, every [`REQUESTED_RESCAN`] from the feed's thread: reads the namespace
+    /// list once and hands it to [`Self::rescan_listed`]. Nothing when no list was installed (any feed but
+    /// `job.requested`, or before the start replay's hand-over).
+    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+    pub(crate) fn rescan(&self) {
+        if let Some(list) = self.namespace_list.get() {
+            self.rescan_listed(list());
+        }
+    }
+
+    /// (S3.9 slice 5b) One re-scan of `listed`, the namespace list just read: each listed namespace this feed does not
+    /// hold or list as idle, and each it holds drained (no queued partition), goes on the idle list, due at the next
+    /// pass, which mints its grant from a fresh live view and probes its partitions read-only (`adopt_idle`): only the
+    /// owed ones are queued, never every partition. A namespace still queued, or already waiting on the idle list (its
+    /// backoff kept), is left as it is. A failed read changes nothing (one WARN line). Returns how many it queued.
+    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+    pub(crate) fn rescan_listed(&self, listed: std::io::Result<Vec<NamespaceScope>>) -> usize {
+        let scopes = match listed {
+            Ok(scopes) => scopes,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "job.requested feed: the namespace list was not read; the namespaces it holds are kept, read again at the next re-scan"
+                );
+                return 0;
+            }
+        };
+        if self.grant_live.is_none() || !self.acks_at_enqueue() {
+            return 0;
+        }
+        // the lock order of `adopt_idle`: the idle list, then the table
+        let queued = match (self.idle.lock(), self.spaces.lock()) {
+            (Ok(mut idle), Ok(mut spaces)) => {
+                let mut queued = 0usize;
+                for &scope in &scopes {
+                    let ns = ns_key(&scope);
+                    if idle.entries.contains_key(&ns) {
+                        continue;
+                    }
+                    match spaces.get(&ns) {
+                        Some(s) if !s.dirty.is_empty() => continue,
+                        // drained: re-adopted under a fresh grant (the dead-letter look and the job-queue resume come
+                        // with it, as at the start)
+                        Some(_) => {
+                            spaces.remove(&ns);
+                        }
+                        None => {}
+                    }
+                    idle.push(scope, None, 0);
+                    queued = queued.saturating_add(1);
+                }
+                queued
+            }
+            _ => return 0,
+        };
+        tracing::debug!(
+            namespaces = scopes.len(),
+            queued,
+            "job.requested feed: namespace re-scan"
+        );
+        queued
+    }
+
     /// (S3.4) `scope` had no grant this time (not minted, probe failed, refused at a page): back on the idle list, due
     /// after one more backoff step from `prev`.
     fn idle_again(&self, scope: NamespaceScope, prev: u64) {
@@ -910,13 +998,23 @@ impl CommittedFeed {
             );
             return false;
         }
-        tracing::info!(
-            namespace = %grant.namespace(),
-            namespace_epoch = grant.namespace_epoch().get(),
-            actor = ?grant.minted_by(),
-            partitions = owed.len(),
-            "object.committed feed: an idle namespace's undelivered events are delivered under its outbox grant"
-        );
+        if owed.is_empty() {
+            // (S3.9 slice 5b) a job.requested namespace adopted with no new event (at the start, or at every re-scan
+            // while it stays drained): no INFO line each time
+            tracing::debug!(
+                namespace = %grant.namespace(),
+                namespace_epoch = grant.namespace_epoch().get(),
+                "object.committed feed: an idle namespace is adopted under its outbox grant with nothing owed"
+            );
+        } else {
+            tracing::info!(
+                namespace = %grant.namespace(),
+                namespace_epoch = grant.namespace_epoch().get(),
+                actor = ?grant.minted_by(),
+                partitions = owed.len(),
+                "object.committed feed: an idle namespace's undelivered events are delivered under its outbox grant"
+            );
+        }
         spaces.insert(
             ns,
             Space {
@@ -1014,6 +1112,15 @@ impl CommittedFeed {
     pub(crate) fn with_jobs(mut self, jobs: Jobs) -> Self {
         self.jobs = Some(jobs);
         self
+    }
+
+    /// (S3.9 slice 5b) How many namespaces the feed holds (its table) and lists idle.
+    #[cfg(test)]
+    pub(crate) fn tracked(&self) -> (usize, usize) {
+        (
+            self.spaces.lock().map_or(0, |s| s.len()),
+            self.idle.lock().map_or(0, |i| i.entries.len()),
+        )
     }
 
     /// The job of the event at (`ns`'s tenant and namespace, `partition`, `order`), while it has not succeeded.
