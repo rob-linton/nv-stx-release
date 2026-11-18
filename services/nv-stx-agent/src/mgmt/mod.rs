@@ -62,7 +62,9 @@ pub(crate) mod kms_unseal;
 pub(crate) mod launch_copy;
 pub(crate) mod listener;
 pub(crate) mod local;
-// The activated roles' shared RoleActivation bookkeeping (kms and storage): fold, reconcile, journal-first activation
+// S4.22 (the XO's option (b)): the lb card launches nv-stx-lb, an activated role, bound to its RoleActivation records
+pub(crate) mod lb_launch;
+// The activated roles' shared RoleActivation bookkeeping (kms, storage and lb): fold, reconcile, journal-first activation
 pub(crate) mod role_launch;
 // Storage launch token: the storage card launches nv-stx-storage and holds each launch's instance token (SEAM-19 §3.7)
 pub(crate) mod storage_launch;
