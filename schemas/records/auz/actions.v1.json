@@ -55,6 +55,16 @@
       "data_access": false
     },
     {
+      "id": "mgmt:namespaces.observability.metrics.get",
+      "plane": "mgmt",
+      "scope_kind": "namespace",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
       "id": "mgmt:namespaces.buckets.ownership.transfer",
       "plane": "mgmt",
       "scope_kind": "bucket",

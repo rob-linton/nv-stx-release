@@ -1514,8 +1514,90 @@ fn the_bed_metering_table_is_a_canonical_producer_id_and_a_u16_index() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
-/// SEAM-25 owner ruling B2 (INV-BIL-30): a production build has no producer assignment input, so the `metering` table
-/// is an unknown key and nothing is ever counted there.
+/// S4.20 (XO ruling, 16 November 2026): `metering.append` is a product key in every build, default false. ALLOW: absent
+/// table, an empty table and `append = false` are off; `append = true` is carried, with or without (inert, a warning)
+/// a producer assignment. DENY: a non-boolean `append`, and an unknown key beside it.
+#[test]
+fn metering_append_is_a_boolean_key_in_every_build_default_off() {
+    let c = parse_mapped(&file(values("append-absent"), ROLE)).expect("valid");
+    assert!(!c.metering_append, "absent table: off");
+    for (tag, table, want) in [
+        ("append-empty", json!({}), false),
+        ("append-false", json!({ "append": false }), false),
+        ("append-true", json!({ "append": true }), true),
+    ] {
+        let mut v = values(tag);
+        v["metering"] = table;
+        let c = parse_mapped(&file(v, ROLE)).expect("valid");
+        assert_eq!(c.metering_append, want, "{tag}");
+        // no producer assignment: append alone builds no producer (SEAM-25 owner ruling B2)
+        #[cfg(feature = "bed-file-identity")]
+        assert_eq!(c.metering, None, "{tag}");
+    }
+    let mut v = values("append-text");
+    v["metering"] = json!({ "append": "yes" });
+    assert!(parse_mapped(&file(v, ROLE)).is_err(), "a non-boolean");
+    let mut v = values("append-unknown");
+    v["metering"] = json!({ "append": true, "flush": true });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S4.20, bed build: `append` beside the producer assignment is carried with it. DENY: half an assignment (only one of
+/// `producer_id` and `producer_index`) is refused, with or without `append`.
+#[cfg(feature = "bed-file-identity")]
+#[test]
+fn the_bed_metering_table_carries_append_beside_its_producer() {
+    let mut v = values("bed-append");
+    v["metering"] = json!({ "producer_id": producer_text(), "producer_index": 2, "append": true });
+    let c = parse_mapped(&file(v, ROLE)).expect("valid");
+    assert!(c.metering_append);
+    assert_eq!(
+        c.metering,
+        Some(MeteringConfig {
+            producer_id: nv_stx_types::id::ProducerId::from_bytes([0x3C; 16]).expect("producer id"),
+            producer_index: 2,
+        })
+    );
+    let mut v = values("bed-append-half");
+    v["metering"] = json!({ "producer_index": 2, "append": true });
+    assert!(matches!(
+        refused(v),
+        LbConfigError::Field {
+            key: "metering.producer_id",
+            ..
+        }
+    ));
+}
+
+/// S4.20 deny + allow (XO ruling, 16 November 2026): a product build refuses the bed-only producer fields under
+/// `deny_unknown_fields` (DENY: `producer_id`, `producer_index`, each alone or beside `append`), and accepts `append`
+/// (ALLOW).
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn a_production_build_refuses_producer_fields_and_accepts_append() {
+    for (tag, table) in [
+        (
+            "prod-id",
+            json!({ "producer_id": "tp_0000000000000000000000000z" }),
+        ),
+        ("prod-index", json!({ "producer_index": 0 })),
+        (
+            "prod-id-append",
+            json!({ "producer_id": "tp_0000000000000000000000000z", "append": true }),
+        ),
+    ] {
+        let mut v = values(tag);
+        v["metering"] = table;
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY", "{tag}");
+    }
+    let mut v = values("prod-append");
+    v["metering"] = json!({ "append": true });
+    let c = parse_mapped(&file(v, ROLE)).expect("append is a product key");
+    assert!(c.metering_append);
+}
+
+/// SEAM-25 owner ruling B2 (INV-BIL-30): a production build has no producer assignment input, so the `metering` table's
+/// producer fields are unknown keys and nothing is ever counted there.
 #[cfg(not(feature = "bed-file-identity"))]
 #[test]
 fn a_production_build_refuses_the_metering_table() {

@@ -1548,6 +1548,26 @@ impl Bed {
         handle_admin(self.store.as_mut().unwrap(), verified, &no_successor)
     }
 
+    /// Handles a `RetireKey` of v`n` of `kid` for `ctx`, with storage's census proving the campaign complete or not.
+    fn retire(
+        &mut self,
+        ctx: &AdminContext,
+        kid: KeyId,
+        n: u64,
+        census: Option<CompleteCensus>,
+    ) -> Result<AdminOutcome, AdminRefusal> {
+        let nonce = self.admitted(ctx, u64::MAX);
+        let op = RetireOp {
+            key: KeyVersionTarget {
+                key_id: kid,
+                version: v(n),
+            },
+            census,
+        };
+        let verified = VerifiedAdminRequest::seal(ctx.clone(), op, u64::MAX, nonce);
+        handle_admin(self.store.as_mut().unwrap(), verified, &no_successor)
+    }
+
     /// Handles a `RotateKey` of `kid` for `ctx` with the custody rule `rotation`.
     fn rotate(
         &mut self,
@@ -1662,6 +1682,190 @@ fn inproc_revoke_deny_role_foreign_unknown_and_wrong_state_then_preserve() {
         }
     );
     assert_eq!(bed.rec(3).state, KeyVersionState::Revoked);
+}
+
+// ---- op 0x0223 RetireKey (S4.3 PR-C) --------------------------------------------------------------------------
+
+/// ALLOW (SEAM-22 §3.7 "Retire"; S4.3): after a rotation leaves v3 `DecryptOnly`, a key admin retires it with
+/// storage's census proving the rewrap campaign complete. v3 is `Retired`, v4 stays `Active`, namespace B untouched.
+#[test]
+fn inproc_retire_a_complete_campaign_retires_the_decrypt_only_version() {
+    let mut bed = Bed::new("retire-allow");
+    let ctx = bed.ctx(requester(), 3, T0);
+    bed.rotate(&ctx, kid_a(), &fresh_software).unwrap();
+    let before = bed.rec(3);
+    assert_eq!(before.state, KeyVersionState::DecryptOnly);
+    assert_eq!(
+        before.decrypt_only_since_ms,
+        Some(STOP),
+        "the rotation's stop time"
+    );
+    let ctx = bed.ctx(requester(), 3, QUIET);
+    assert_eq!(
+        bed.retire(&ctx, kid_a(), 3, quiet_census()).unwrap(),
+        AdminOutcome::Retired
+    );
+    let after = bed.rec(3);
+    assert_eq!(after.state, KeyVersionState::Retired);
+    assert_eq!(after.state_generation, before.state_generation + 1);
+    assert_eq!(bed.rec(4).state, KeyVersionState::Active);
+    assert_eq!(
+        bed.rec_in(scope_b(), kid_b(), 2).state,
+        KeyVersionState::Active
+    );
+}
+
+/// DENY (SEAM-22 §3.7, INV-KMS-22; SEAM-14 INV-AUZ-15), each followed on the same bed by the PRESERVE retire:
+/// - no census proving the campaign complete (absent, or a record still outstanding) is `KMS_APPROVAL_REQUIRED`: a
+///   record still under v3 would be unreadable once v3 is retired;
+/// - a caller without `namespace.key-admin` is `AUZ_DENIED`;
+/// - namespace B's version named from A is `AUZ_NOT_FOUND`, like an unknown key;
+/// - the `Active` v4, the `Retired` v1 and the `Revoked` v2 are `KMS_STATE_CONFLICT`, even with a complete census.
+///
+/// No refusal changes a version.
+#[test]
+fn inproc_retire_deny_incomplete_campaign_role_foreign_and_state_then_preserve() {
+    let mut bed = Bed::new("retire-deny");
+    let ctx = bed.ctx(requester(), 3, T0);
+    bed.rotate(&ctx, kid_a(), &fresh_software).unwrap();
+    let before = bed.rec(3);
+
+    let ctx = bed.ctx(requester(), 3, QUIET);
+    let err = bed.retire(&ctx, kid_a(), 3, None).unwrap_err();
+    assert_eq!(err, AdminRefusal::ApprovalRequired);
+    assert_eq!(err.code(), Some("KMS_APPROVAL_REQUIRED"));
+    assert_eq!(bed.rec(3), before, "an incomplete campaign changes nothing");
+
+    let mut read_only = bed.ctx(requester(), 3, QUIET);
+    read_only.roles = [AdminRole::ReadOnly].into_iter().collect();
+    assert_eq!(
+        bed.retire(&read_only, kid_a(), 3, quiet_census()),
+        Err(AdminRefusal::Denied)
+    );
+
+    let ctx = bed.ctx(requester(), 2, QUIET);
+    let foreign = bed.retire(&ctx, kid_b(), 2, quiet_census()).unwrap_err();
+    let ctx = bed.ctx(requester(), 2, QUIET);
+    let unknown = bed
+        .retire(
+            &ctx,
+            KeyId::from_bytes(id16(0x5e)).unwrap(),
+            2,
+            quiet_census(),
+        )
+        .unwrap_err();
+    assert_eq!(foreign, AdminRefusal::NotFound);
+    assert_eq!(foreign, unknown);
+    assert_eq!(
+        bed.rec_in(scope_b(), kid_b(), 2).state,
+        KeyVersionState::Active
+    );
+
+    for n in [4, 1, 2] {
+        let ctx = bed.ctx(requester(), n, QUIET);
+        let err = bed.retire(&ctx, kid_a(), n, quiet_census()).unwrap_err();
+        assert_eq!(err.code(), Some("KMS_STATE_CONFLICT"), "v{n}: {err:?}");
+    }
+    assert_eq!(bed.rec(4).state, KeyVersionState::Active);
+    assert_eq!(bed.rec(3), before);
+
+    // PRESERVE: the legitimate retire on the same bed
+    let ctx = bed.ctx(requester(), 3, QUIET);
+    assert_eq!(
+        bed.retire(&ctx, kid_a(), 3, quiet_census()).unwrap(),
+        AdminOutcome::Retired
+    );
+    assert_eq!(bed.rec(3).state, KeyVersionState::Retired);
+}
+
+/// A rotation at `T0` stops the old version at the entry's upper bound.
+const STOP: u64 = (T0 + WIDTH) as u64;
+/// `STOP` + the lease ceiling + the drift margin: the first time a census may prove the version quiet.
+const QUIET: i64 = T0 + WIDTH + 900_000 + 1_000;
+
+/// A complete census read at `at` (Unix ms), with the oldest open staging lease created at `staging`.
+fn census_at(at: i64, staging: Option<i64>) -> Option<CompleteCensus> {
+    Some(CompleteCensus {
+        census_at_ms: u64::try_from(at).unwrap(),
+        oldest_open_staging_ms: staging.map(|t| u64::try_from(t).unwrap()),
+    })
+}
+
+/// A complete census read at `QUIET`, no staging lease open.
+fn quiet_census() -> Option<CompleteCensus> {
+    census_at(QUIET, None)
+}
+
+/// DENY (S4.3 C1, SEAM-22 owner ruling of 16 Nov 2026): a complete census that could predate the version's last
+/// seal is refused `KMS_APPROVAL_REQUIRED`, the version unchanged:
+/// - read at stop + 899 s, inside the lease ceiling (with the KMS's own time past it);
+/// - read at stop + 901 s, but with a staging lease created at stop + 10 s still open;
+/// - read at stop + 901 s, the KMS's own time still at stop + 899 s;
+/// - stamped after the KMS's own time (a census from the future).
+///
+/// Then ALLOW at stop + 901 s with every staging lease closed, or open ones created after stop + 900 s.
+#[test]
+fn inproc_retire_deny_a_census_before_the_version_went_quiet_then_allow() {
+    let mut bed = Bed::new("retire-quiet");
+    let ctx = bed.ctx(requester(), 3, T0);
+    bed.rotate(&ctx, kid_a(), &fresh_software).unwrap();
+    let before = bed.rec(3);
+    let stop = i64::try_from(STOP).unwrap();
+    for (now, census, why) in [
+        (
+            QUIET,
+            census_at(stop + 899_000, None),
+            "census at stop + 899 s",
+        ),
+        (
+            QUIET,
+            census_at(QUIET, Some(stop + 10_000)),
+            "staging lease from stop + 10 s still open",
+        ),
+        (
+            stop + 899_000,
+            census_at(QUIET, None),
+            "KMS time at stop + 899 s",
+        ),
+        (
+            QUIET,
+            census_at(QUIET + 60_000, None),
+            "census in the KMS's future",
+        ),
+    ] {
+        let ctx = bed.ctx(requester(), 3, now);
+        let err = bed.retire(&ctx, kid_a(), 3, census).unwrap_err();
+        assert_eq!(err, AdminRefusal::ApprovalRequired, "{why}");
+        assert_eq!(err.code(), Some("KMS_APPROVAL_REQUIRED"), "{why}");
+        assert_eq!(bed.rec(3), before, "{why}: nothing changes");
+    }
+    // ALLOW: an open staging lease created at stop + 900 s cannot hold a DEK under the version
+    let ctx = bed.ctx(requester(), 3, QUIET);
+    assert_eq!(
+        bed.retire(&ctx, kid_a(), 3, census_at(QUIET, Some(stop + 900_000)))
+            .unwrap(),
+        AdminOutcome::Retired
+    );
+    assert_eq!(bed.rec(3).state, KeyVersionState::Retired);
+}
+
+/// DENY (S4.3 C1): a version with no recorded stop (never `Active` → `DecryptOnly`, or read from schema 1) is never
+/// quiet, whatever the census; ALLOW the same census with a stop.
+#[test]
+fn retire_issuance_stopped_needs_a_recorded_stop() {
+    let census = quiet_census().unwrap();
+    let at = now(QUIET);
+    assert!(!issuance_stopped(None, &census, &at));
+    assert!(issuance_stopped(Some(STOP), &census, &at));
+    assert!(
+        !issuance_stopped(Some(STOP + 1), &census, &at),
+        "one ms short"
+    );
+    assert!(
+        !issuance_stopped(Some(u64::MAX), &census, &at),
+        "no overflow"
+    );
+    assert_eq!(RETIRE_DRIFT_MARGIN_MS, 1_000);
 }
 
 // ---- op 0x0220 RotateKey -------------------------------------------------------------------------------------
@@ -1797,16 +2001,18 @@ fn inproc_get_key_a_key_admin_reads_the_lineage_and_writes_only_its_nonce() {
     let AdminOutcome::Key(view) = bed.get_key(&ctx, kid_a(), 0).unwrap() else {
         panic!("not a key view");
     };
+    let stopped = u64::try_from(T0 - DAY + WIDTH).unwrap();
     assert_eq!(
         view,
         KeyView {
             key_id: kid_a(),
             current_active: Some(v(3)),
             next_version: v(4),
+            // v1 and v2 stopped issuing when the next version was added, at T0 - DAY (the interval's upper bound)
             versions: vec![
-                (v(1), KeyVersionState::Retired),
-                (v(2), KeyVersionState::Revoked),
-                (v(3), KeyVersionState::Active),
+                (v(1), KeyVersionState::Retired, Some(stopped)),
+                (v(2), KeyVersionState::Revoked, Some(stopped)),
+                (v(3), KeyVersionState::Active, None),
             ],
             more: false,
         }
@@ -1819,6 +2025,12 @@ fn inproc_get_key_a_key_admin_reads_the_lineage_and_writes_only_its_nonce() {
     let answer = view.answer();
     let states: Vec<u32> = answer.versions.iter().map(|i| i.state).collect();
     assert_eq!(states, vec![3, 4, 1]);
+    let since: Vec<u64> = answer
+        .versions
+        .iter()
+        .map(|i| i.decrypt_only_since_ms)
+        .collect();
+    assert_eq!(since, vec![stopped, stopped, 0]);
     use nv_stx_kms_proto::admin::{Body as _, GetKeyAnswer};
     let bytes = answer.encode_body().unwrap();
     assert_eq!(GetKeyAnswer::decode_body(&bytes).unwrap(), answer);
@@ -1827,7 +2039,7 @@ fn inproc_get_key_a_key_admin_reads_the_lineage_and_writes_only_its_nonce() {
     let AdminOutcome::Key(page) = bed.get_key(&ctx, kid_a(), 2).unwrap() else {
         panic!("not a key view");
     };
-    assert_eq!(page.versions, vec![(v(3), KeyVersionState::Active)]);
+    assert_eq!(page.versions, vec![(v(3), KeyVersionState::Active, None)]);
     assert!(!page.more);
     assert_eq!(bed.all_versions(), before, "a read changes no version");
 }

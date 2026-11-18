@@ -25,6 +25,7 @@
         "nvstx:GetBucketLimits",
         "nvstx:PutBucketLimits",
         "mgmt:namespaces.observability.racks.read",
+        "mgmt:namespaces.observability.metrics.get",
         "mgmt:namespaces.buckets.ownership.transfer"
       ],
       "never_combined_with": [

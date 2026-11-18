@@ -29,8 +29,10 @@ use crate::mgmt::storage_launch::{
 };
 use crate::mgmt::unit_requests::Answered;
 
-/// A data-service staged record's manifest bytes (the record is journalled by hand; its digest is their SHA-256).
-const DS: &[u8] = br#"{"artifact_kind":"data-service","name":"nv-stx-storage"}"#;
+/// A data-service staged record's manifest bytes (the record is journalled by hand; its digest is their SHA-256). It
+/// lists the storage role's unit, as every storage release does (`xtask package-service`): since S4.22 storage and the
+/// lb share the kind, and the route reads the role from that list (`service_upgrades::data_role`).
+const DS: &[u8] = br#"{"artifact_kind":"data-service","name":"nv-stx-storage","units":[{"unit":"nv-stx-storage.service"}]}"#;
 const KMS: &[u8] = br#"{"artifact_kind":"kms-service","name":"nv-stx-kms"}"#;
 /// The release a PR1-adopted card's link names (never staged here).
 const A: ArtifactDigest = ArtifactDigest([0xa1; 32]);
@@ -680,5 +682,259 @@ fn an_admission_before_the_start_returns_is_refused_and_nothing_launches() {
     // ALLOW: attached once the start returned
     assert!(p.storage_launcher().is_some());
     let (s, _, b) = plan(&h, Some(&admin), "ik_storage_boot_race_plan_2", &body);
+    assert_eq!(s, 201, "{b}");
+}
+
+// S4.22 (the XO's option (b); the SEAM-19 co-owner's condition (d), 17 November 2026): the lb shares the kind
+// `data-service`, so the route reads the role from the release's kept manifest and dispatches to that role's launcher
+// only. The lb launcher here is the production `LbLauncher` over the same host journal, with its own recording helper
+// port, stub systemd and `roles/lb` readers, and the production lb SCC handle.
+
+/// An lb release's manifest bytes: the lb role's unit only.
+const LBR: &[u8] = br#"{"artifact_kind":"data-service","name":"nv-stx-lb","units":[{"unit":"nv-stx-lb.service"}]}"#;
+/// A data-service release naming both role units (ambiguous) and one naming neither.
+const BOTH: &[u8] = br#"{"artifact_kind":"data-service","name":"nv-stx-both","units":[{"unit":"nv-stx-storage.service"},{"unit":"nv-stx-lb.service"}]}"#;
+const NEITHER: &[u8] = br#"{"artifact_kind":"data-service","name":"nv-stx-none","units":[]}"#;
+
+fn lbr() -> ArtifactDigest {
+    ArtifactDigest(sha256(LBR))
+}
+
+struct NoLbRelease;
+impl crate::mgmt::lb_launch::LbRelease for NoLbRelease {
+    fn admitted(&self) -> Result<ArtifactDigest, String> {
+        Err("roles/lb/active: No such file or directory".to_owned())
+    }
+}
+
+/// An lb card's launcher over `h`'s host journal, attached to its packages store: no `roles/lb` link, systemd
+/// reporting the unit not active.
+struct Lb {
+    port: Arc<RolePort>,
+    units: Arc<Units>,
+    scc: Arc<crate::mgmt::ns_metrics::SupervisorLbScc>,
+}
+
+fn lb(h: &Arc<ClaimHost>, d: &Path) -> Lb {
+    let p = h.packages.as_ref().unwrap();
+    let state = d.join("agent-state-lb");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let port = Arc::new(RolePort::default());
+    let units = Arc::new(Units(Mutex::new(Some(false))));
+    let scc = Arc::new(crate::mgmt::ns_metrics::SupervisorLbScc::new(
+        d.join("supervisor/lb/supervisor.sock"),
+    ));
+    let launcher = Arc::new(crate::mgmt::lb_launch::LbLauncher {
+        scc: Arc::clone(&scc),
+        journal: Arc::clone(&p.journal),
+        helper: port.clone(),
+        release: Arc::new(NoLbRelease),
+        trust: Arc::new(crate::mgmt::lb_launch::NoPackages),
+        disk: Arc::new(Disk(Mutex::new((None, 0)))),
+        units: units.clone(),
+        copies: Arc::new(LaunchCopies::below(
+            &state,
+            Some(nv_stx_net::proc_ids::current().unwrap()),
+        )),
+        node: node(),
+        epoch: Arc::new(|| DevelopmentEpoch::new(1)),
+        config: None,
+        relaunch: Relaunch::with_pause(Duration::from_millis(1)),
+    });
+    p.set_lb_launcher(launcher);
+    Lb { port, units, scc }
+}
+
+/// The `RoleActivation` records of `h`'s journal of `role`, decoded with the one codec.
+fn role_records_of(h: &Arc<ClaimHost>, role: ServiceRole) -> Vec<RoleActivation> {
+    journal_frames(h)
+        .iter()
+        .filter(|f| f.record_type == role_activation::RECORD_TYPE)
+        .map(|f| role_activation::decode(&f.payload, f.payload_version).unwrap())
+        .filter(|r| r.role == role)
+        .collect()
+}
+
+/// What an lb launcher request asks: ("stop" | "launch" | "activate", release or artifact); panics on anything else,
+/// so a storage request reaching the lb's port fails the test.
+fn lb_shape(r: &HelperRequest) -> (&'static str, ArtifactDigest) {
+    match &r.action {
+        HelperAction::UnitControl {
+            unit,
+            op: UnitOp::Stop,
+            expected_release,
+            instance_token: None,
+        } if unit.as_str() == "nv-stx-lb.service" => ("stop", *expected_release),
+        HelperAction::UnitControl {
+            unit,
+            op: UnitOp::Restart,
+            expected_release,
+            instance_token: Some(_),
+        } if unit.as_str() == "nv-stx-lb.service" => ("launch", *expected_release),
+        HelperAction::ActivateGeneration {
+            target: ActivationTarget::Role(ServiceRole::Lb),
+            artifact,
+            ..
+        } => ("activate", *artifact),
+        other => panic!("not an lb request: {other:?}"),
+    }
+}
+
+/// Plans and starts the data-service upgrade of `digest`; returns its ID and the start's status.
+fn plan_and_start_of(
+    h: &Arc<ClaimHost>,
+    admin: &str,
+    n: u32,
+    digest: ArtifactDigest,
+) -> (String, u16) {
+    let (s, _, b) = plan(
+        h,
+        Some(admin),
+        &format!("ik_lb_admit_plan_{n:010}"),
+        &plan_body("data-service", &digest.to_string()),
+    );
+    assert_eq!(s, 201, "{b}");
+    let id = upgrade_id(&b);
+    let (s, _, _) = start(h, Some(admin), &format!("ik_lb_admit_start_{n:09}"), &id);
+    (id, s)
+}
+
+/// Condition (d). ALLOW, on a card with both launchers attached: the lb release's upgrade activates the lb only
+/// (`activating`/`active` lb records, the lb port's stop, `ActivateGeneration { role: lb }` and launch, its SCC holding
+/// the token; no storage record, nothing on the storage port), and the storage release's activates storage only (no
+/// further lb record or lb request). Each settles `activated`.
+#[test]
+fn a_storage_release_activates_storage_only_and_an_lb_release_the_lb_only() {
+    use ActivationState::{Activating, Active};
+    let d = tmp("lb-admit-dispatch");
+    stage_releases(
+        &d.0,
+        &[
+            (ArtifactKind::DataService, DS, "1.0.0"),
+            (ArtifactKind::DataService, LBR, "1.0.0"),
+        ],
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let _helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let st = storage(&h, &d.0, (None, 0), None);
+    let l = lb(&h, &d.0);
+    // the lb release: the lb only
+    let (id, s) = plan_and_start_of(&h, &admin, 1, lbr());
+    assert_eq!(s, 202);
+    assert_eq!(settled_upgrade(&h, &admin, &id)["state"], "activated");
+    let lb_rec = |state, g| RoleActivation {
+        role: ServiceRole::Lb,
+        artifact: lbr(),
+        generation: std::num::NonZeroU64::new(g).unwrap(),
+        state,
+    };
+    assert_eq!(
+        role_records_of(&h, ServiceRole::Lb),
+        vec![lb_rec(Activating, 1), lb_rec(Active, 1)]
+    );
+    assert!(role_records_of(&h, ServiceRole::Storage).is_empty());
+    let reqs: Vec<_> = l.port.seen.lock().unwrap().iter().map(lb_shape).collect();
+    assert_eq!(
+        reqs,
+        [("stop", lbr()), ("activate", lbr()), ("launch", lbr())]
+    );
+    assert!(l.scc.holds_launch());
+    assert!(
+        st.requests().is_empty(),
+        "storage was asked: {:?}",
+        st.requests()
+    );
+    // the storage release: storage only
+    let (id, s) = plan_and_start_of(&h, &admin, 2, ds());
+    assert_eq!(s, 202);
+    assert_eq!(settled_upgrade(&h, &admin, &id)["state"], "activated");
+    assert_eq!(
+        role_records(&h)
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect::<Vec<_>>(),
+        vec![srec(Activating, ds(), 1), srec(Active, ds(), 1)]
+    );
+    assert_eq!(role_records_of(&h, ServiceRole::Lb).len(), 2);
+    assert_eq!(
+        l.port.seen.lock().unwrap().len(),
+        3,
+        "the lb was asked again"
+    );
+    let reqs: Vec<_> = st.requests().iter().map(shape).collect();
+    assert_eq!(reqs.len(), 3, "{reqs:?}");
+}
+
+/// Condition (d), DENY: a data-service release naming both role units (ambiguous) or neither is refused at the plan, 422
+/// on `staged_artifact_digest`, with nothing journalled and nothing queued on either port. First admission only: with
+/// nv-stx-lb.service reported active, the lb release's plan is `ERR_FAILED_PREREQUISITE` and nothing is journalled or
+/// queued (a running lb is never stopped); and on a node with no lb launcher attached (not an lb card) the lb release
+/// is `ERR_FAILED_PREREQUISITE` too, while the storage release still plans.
+#[test]
+fn an_ambiguous_or_roleless_release_is_refused_and_a_running_lb_is_not_touched() {
+    let d = tmp("lb-admit-deny");
+    stage_releases(
+        &d.0,
+        &[
+            (ArtifactKind::DataService, DS, "1.0.0"),
+            (ArtifactKind::DataService, LBR, "1.0.0"),
+            (ArtifactKind::DataService, BOTH, "1.0.0"),
+            (ArtifactKind::DataService, NEITHER, "1.0.0"),
+        ],
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    // no lb launcher yet: the lb release is refused, the storage release plans
+    let st = storage(&h, &d.0, (None, 0), None);
+    let (_, _, b) = plan(
+        &h,
+        Some(&admin),
+        "ik_lb_admit_deny_nolauncher",
+        &plan_body("data-service", &lbr().to_string()),
+    );
+    assert_eq!(detail(&b), "ERR_FAILED_PREREQUISITE", "{b}");
+    let l = lb(&h, &d.0);
+    let before = journal_frames(&h).len();
+    for (n, m) in [BOTH, NEITHER].into_iter().enumerate() {
+        let digest = ArtifactDigest(sha256(m));
+        let (s, _, b) = plan(
+            &h,
+            Some(&admin),
+            &format!("ik_lb_admit_deny_role_{n:05}"),
+            &plan_body("data-service", &digest.to_string()),
+        );
+        let p = json(&b);
+        assert_eq!(
+            (s, p["detail_code"].as_str()),
+            (422, Some("MGT_FIELD_INVALID")),
+            "{b}"
+        );
+        assert_eq!(
+            p["field_errors"][0]["field_id"], "staged_artifact_digest",
+            "{b}"
+        );
+    }
+    // a running lb: refused before any write
+    *l.units.0.lock().unwrap() = Some(true);
+    let (_, _, b) = plan(
+        &h,
+        Some(&admin),
+        "ik_lb_admit_deny_running_1",
+        &plan_body("data-service", &lbr().to_string()),
+    );
+    assert_eq!(detail(&b), "ERR_FAILED_PREREQUISITE", "{b}");
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+    assert_eq!(queued(&d.0), 0, "nothing queued");
+    assert!(l.port.seen.lock().unwrap().is_empty());
+    assert!(st.requests().is_empty());
+    // PRESERVE: the storage release still plans
+    let (s, _, b) = plan(
+        &h,
+        Some(&admin),
+        "ik_lb_admit_deny_storage_ok",
+        &plan_body("data-service", &ds().to_string()),
+    );
     assert_eq!(s, 201, "{b}");
 }

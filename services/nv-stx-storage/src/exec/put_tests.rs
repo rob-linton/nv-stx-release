@@ -6499,13 +6499,17 @@ mod bed_rerun {
                     }))
                 }
 
-                fn publish(&self, job: &crate::exec::bench_ack::Job) -> Result<(), NvStxError> {
+                fn publish(
+                    &self,
+                    job: &crate::exec::bench_ack::Job,
+                ) -> Result<crate::exec::bench_ack::Published, NvStxError> {
                     // with a timer: the real publication's conflict backoff sleeps on it (SEAM-05 INV-IO-52)
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_time()
                         .build()
                         .unwrap();
                     crate::exec::bench_ack::publish_settled(self, rt.handle(), job)
+                        .map(|()| crate::exec::bench_ack::Published::Committed)
                 }
 
                 fn marker(
@@ -15529,6 +15533,7 @@ mod cp007_pre_publish {
             webhooks: None,
             pre_publish: true,
             get_admit: false,
+            output_grant: None,
         })
         .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
         let gate = PrePublishGate {
@@ -15603,6 +15608,7 @@ mod cp007_pre_publish {
             webhooks: None,
             pre_publish: true,
             get_admit: true,
+            output_grant: None,
         })
         .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
         // as `with_pre_publish` and `with_get_admit` install the one supervised gate: required, no receipts on GET
