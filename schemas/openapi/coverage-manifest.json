@@ -1964,6 +1964,7 @@
         "dev.sessions.bundles.list",
         "dev.sessions.bundles.restore",
         "dev.sessions.cards.capabilities.get",
+        "dev.sessions.cards.processes.get",
         "dev.sessions.cards.state.get",
         "dev.sessions.checkpoints.create",
         "dev.sessions.checkpoints.export",
