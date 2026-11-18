@@ -637,15 +637,16 @@ fn only_an_exhausted_availability_dead_letter_is_replayed_and_only_when_due() {
     let listed = block_on(jobs.replayable(&mem, &s, 16)).unwrap();
     assert_eq!(listed.iter().map(|(j, _)| *j).collect::<Vec<_>>(), vec![e]);
     // DENY
-    fenced_code(block_on(jobs.replay(&mem, &s, bucket(), e)));
+    let n = test_audit_node();
+    fenced_code(block_on(jobs.replay(&mem, &s, bucket(), e, n)));
     assert_eq!(job(&mem, &s, e), je, "not due: nothing written");
     NOW.store(revive_due_ms(&je), Ordering::SeqCst);
     let jr = job(&mem, &s, refused);
-    fenced_code(block_on(jobs.replay(&mem, &s, bucket(), refused)));
+    fenced_code(block_on(jobs.replay(&mem, &s, bucket(), refused, n)));
     assert_eq!(job(&mem, &s, refused), jr);
-    fenced_code(block_on(jobs.replay(&mem, &s, bucket(), running)));
+    fenced_code(block_on(jobs.replay(&mem, &s, bucket(), running, n)));
     // ALLOW
-    block_on(jobs.replay(&mem, &s, bucket(), e)).unwrap();
+    block_on(jobs.replay(&mem, &s, bucket(), e, n)).unwrap();
     let j = job(&mem, &s, e);
     assert_eq!(
         (j.job_state(), j.attempts, j.replays, j.exhausted),
@@ -654,4 +655,259 @@ fn only_an_exhausted_availability_dead_letter_is_replayed_and_only_when_due() {
     assert!(entry(&mem, &s, JobState::DeadLetter, je.next_due_ms, e).is_none());
     let l = block_on(jobs.claim(&mem, &s, bucket(), e)).unwrap();
     assert_eq!(l.attempt, 1);
+}
+
+/// Every job audit event in the double's outbox, in `(partition, order)` order: its partition and decoded event.
+fn job_events(mem: &Mem) -> Vec<(u16, nv_stx_telemetry::audit::proto::AuditEvent)> {
+    use nv_stx_metadata::outbox::EventClass;
+    use nv_stx_metadata::records::outbox::event_type;
+    mem.outbox
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, (_, e))| e.r#type == event_type(EventClass::AuditRequired))
+        .map(|(&(p, _), (_, e))| {
+            let d = nv_stx_telemetry::audit::decode(&e.data).expect("a SEAM-18 event");
+            (p, d.event().clone())
+        })
+        .collect()
+}
+
+/// The `ext.job.replayed` details of `ev`, or a panic naming the kind it is.
+fn replayed_of(
+    ev: &nv_stx_telemetry::audit::proto::AuditEvent,
+) -> nv_stx_telemetry::audit::proto::ExtJobReplayed {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    match ev.details.as_ref().and_then(|d| d.details.clone()) {
+        Some(Details::ExtJobReplayed(x)) => x,
+        other => panic!("not ext.job.replayed: {other:?}"),
+    }
+}
+
+/// The `ext.job.finished` details of `ev`, or a panic naming the kind it is.
+fn finished_of(
+    ev: &nv_stx_telemetry::audit::proto::AuditEvent,
+) -> nv_stx_telemetry::audit::proto::ExtJobFinished {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    match ev.details.as_ref().and_then(|d| d.details.clone()) {
+        Some(Details::ExtJobFinished(x)) => x,
+        other => panic!("not ext.job.finished: {other:?}"),
+    }
+}
+
+/// Enqueues a job and spends its five attempts on an availability failure, so it ends an exhausted dead-letter
+/// (replayable); `now`'s store follows each retry's due time.
+fn exhaust(mem: &Mem, s: &MetadataScope, jobs: &Jobs, clock: &AtomicU64) -> JobId {
+    let e = block_on(jobs.enqueue(mem, s, bucket(), input())).unwrap();
+    exhaust_again(mem, s, jobs, clock, e);
+    e
+}
+
+/// Claims queued job `e` and fails it five times on an availability failure, ending it an exhausted dead-letter.
+fn exhaust_again(mem: &Mem, s: &MetadataScope, jobs: &Jobs, clock: &AtomicU64, e: JobId) {
+    for _ in 0..5 {
+        let l = block_on(jobs.claim(mem, s, bucket(), e)).unwrap();
+        block_on(jobs.heartbeat(mem, s, bucket(), &l)).unwrap();
+        block_on(jobs.finish(
+            mem,
+            s,
+            bucket(),
+            &l,
+            Finish::Retry("EXT_PROVIDER_UNAVAILABLE"),
+            test_audit_node(),
+        ))
+        .unwrap();
+        let due = job(mem, s, e).next_due_ms;
+        clock.fetch_max(due, Ordering::SeqCst);
+    }
+    assert_eq!(job(mem, s, e).job_state(), Some(JobState::DeadLetter));
+}
+
+/// S3.7 (nv-stx3's SEAM-18 ruling R45), ALLOW: a committed dead-letter replay writes exactly one `ext.job.replayed`
+/// event in its transaction: outbox partition 0, kind 0x00080016, action 135, the system actor `storage` sourced at the
+/// replaying node, the bucket as target, and details naming the job with `replays` = n + 1 (1, then 2), the fence the
+/// replay kept and the last outcome as its code name; no binding for an unbound job.
+#[test]
+fn a_committed_replay_writes_one_ext_job_replayed_event_with_replays_n_plus_one() {
+    use nv_stx_telemetry::audit::kinds::EXT_JOB_REPLAYED;
+    use nv_stx_telemetry::audit::proto::{actor::Actor, audit_source::Source};
+    static NOW: AtomicU64 = AtomicU64::new(20_000_000);
+    fn now() -> u64 {
+        NOW.load(Ordering::SeqCst)
+    }
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let jobs = Jobs::with_holder(A, now);
+    let e = exhaust(&mem, &s, &jobs, &NOW);
+    for n in 0..2u32 {
+        let dead = job(&mem, &s, e);
+        assert_eq!(dead.replays, n);
+        NOW.store(revive_due_ms(&dead), Ordering::SeqCst);
+        let before = job_events(&mem).len();
+        block_on(jobs.replay(&mem, &s, bucket(), e, test_audit_node())).unwrap();
+        let evs = job_events(&mem);
+        assert_eq!(evs.len(), before + 1, "replay {n}: exactly one new event");
+        let (p, ev) = evs.last().unwrap();
+        assert_eq!(*p, 0, "outbox partition 0");
+        assert_eq!((ev.kind_code, ev.action), (EXT_JOB_REPLAYED, 135));
+        assert!(matches!(
+            ev.actor.as_ref().and_then(|a| a.actor.as_ref()),
+            Some(Actor::System(x)) if x.service == "storage"
+        ));
+        assert!(matches!(
+            ev.source.as_ref().and_then(|x| x.source.as_ref()),
+            Some(Source::Live(l)) if l.node_id == test_audit_node().0.as_bytes().to_vec()
+        ));
+        let t = ev.target.as_ref().unwrap();
+        assert_eq!(
+            (t.resource_kind.as_str(), t.resource_id.as_slice()),
+            ("bucket", bucket().as_bytes().as_slice())
+        );
+        let x = replayed_of(ev);
+        let after = job(&mem, &s, e);
+        assert_eq!(after.fence, dead.fence, "the replay keeps the fence");
+        assert_eq!(
+            (
+                x.job_id.as_slice(),
+                x.hook.as_str(),
+                x.replays,
+                x.lease_fence,
+                x.last_outcome_code.as_str(),
+                x.binding_id.len(),
+                x.binding_generation,
+            ),
+            (
+                dead.job_id.as_slice(),
+                "object.committed",
+                n + 1,
+                dead.fence,
+                "EXT_PROVIDER_UNAVAILABLE",
+                0,
+                0,
+            )
+        );
+        assert_eq!(after.replays, n + 1);
+        if n == 0 {
+            exhaust_again(&mem, &s, &jobs, &NOW, e);
+        }
+    }
+}
+
+/// S3.7 (ruling R45), DENY: a refused replay writes no event: one not yet due, one of a job dead-lettered by a
+/// refusal, one of a running job and one of a succeeded job each leave the outbox as it was. A raced replay (two
+/// replays read the same dead-letter; the second's compare-and-set loses at commit) writes none either: exactly one
+/// of the two commits, with exactly one `ext.job.replayed` event and `replays` = 1.
+#[test]
+fn a_refused_or_raced_replay_writes_no_event() {
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+
+    use crate::exec::audit_sealer::run_tests::Pace;
+    static NOW: AtomicU64 = AtomicU64::new(30_000_000);
+    fn now() -> u64 {
+        NOW.load(Ordering::SeqCst)
+    }
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let jobs = Jobs::with_holder(A, now);
+    let n = test_audit_node();
+    let e = exhaust(&mem, &s, &jobs, &NOW);
+    let refused = block_on(jobs.enqueue(&mem, &s, bucket(), input())).unwrap();
+    let l = block_on(jobs.claim(&mem, &s, bucket(), refused)).unwrap();
+    block_on(jobs.heartbeat(&mem, &s, bucket(), &l)).unwrap();
+    block_on(jobs.finish(
+        &mem,
+        &s,
+        bucket(),
+        &l,
+        Finish::Refused("EXT_HOOK_DENIED"),
+        n,
+    ))
+    .unwrap();
+    let running = block_on(jobs.enqueue(&mem, &s, bucket(), input())).unwrap();
+    let lr = block_on(jobs.claim(&mem, &s, bucket(), running)).unwrap();
+    block_on(jobs.heartbeat(&mem, &s, bucket(), &lr)).unwrap();
+    let done = block_on(jobs.enqueue(&mem, &s, bucket(), input())).unwrap();
+    let ld = block_on(jobs.claim(&mem, &s, bucket(), done)).unwrap();
+    block_on(jobs.finish(&mem, &s, bucket(), &ld, Finish::Done, n)).unwrap();
+    let before = job_events(&mem);
+    // DENY: not yet due
+    fenced_code(block_on(jobs.replay(&mem, &s, bucket(), e, n)));
+    NOW.store(revive_due_ms(&job(&mem, &s, e)), Ordering::SeqCst);
+    // DENY: not a replayable dead-letter
+    for j in [refused, running, done] {
+        fenced_code(block_on(jobs.replay(&mem, &s, bucket(), j, n)));
+    }
+    assert_eq!(job_events(&mem), before, "a refused replay writes no event");
+
+    // DENY: the raced replay. Both read the dead-letter before either commits; the second's commit loses
+    mem.set_pace(Pace {
+        yields: true,
+        commit_delay: None,
+    });
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut a = pin!(jobs.replay(&mem, &s, bucket(), e, n));
+    let mut b = pin!(jobs.replay(&mem, &s, bucket(), e, n));
+    assert!(a.as_mut().poll(&mut cx).is_pending(), "A read the job");
+    assert!(b.as_mut().poll(&mut cx).is_pending(), "B read the job");
+    let (mut ra, mut rb) = (None, None);
+    while ra.is_none() || rb.is_none() {
+        if ra.is_none()
+            && let Poll::Ready(r) = a.as_mut().poll(&mut cx)
+        {
+            ra = Some(r);
+        }
+        if rb.is_none()
+            && let Poll::Ready(r) = b.as_mut().poll(&mut cx)
+        {
+            rb = Some(r);
+        }
+    }
+    mem.set_pace(Pace::default());
+    let (ra, rb) = (ra.unwrap(), rb.unwrap());
+    assert_eq!(
+        [ra.is_ok(), rb.is_ok()].iter().filter(|ok| **ok).count(),
+        1,
+        "exactly one replay commits: {ra:?} {rb:?}"
+    );
+    let evs = job_events(&mem);
+    assert_eq!(evs.len(), before.len() + 1, "the CAS loser wrote no event");
+    assert_eq!(replayed_of(&evs.last().unwrap().1).replays, 1);
+    assert_eq!(job(&mem, &s, e).replays, 1);
+}
+
+/// S3.7 (ruling R45): a job's trail reads back in order. It ends dead-letter (`ext.job.finished`, replays 0), is
+/// replayed (`ext.job.replayed`, replays 1) and then ends succeeded (`ext.job.finished`, replays 1): finished(r),
+/// replayed(r + 1), finished(r + 1), in partition 0's order, all naming the one job.
+#[test]
+fn finish_replay_finish_reads_back_in_order() {
+    use nv_stx_telemetry::audit::proto::ExtJobOutcome;
+    static NOW: AtomicU64 = AtomicU64::new(40_000_000);
+    fn now() -> u64 {
+        NOW.load(Ordering::SeqCst)
+    }
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let jobs = Jobs::with_holder(A, now);
+    let e = exhaust(&mem, &s, &jobs, &NOW);
+    NOW.store(revive_due_ms(&job(&mem, &s, e)), Ordering::SeqCst);
+    block_on(jobs.replay(&mem, &s, bucket(), e, test_audit_node())).unwrap();
+    let l = block_on(jobs.claim(&mem, &s, bucket(), e)).unwrap();
+    block_on(jobs.finish(&mem, &s, bucket(), &l, Finish::Done, test_audit_node())).unwrap();
+    let id = job(&mem, &s, e).job_id;
+    let evs = job_events(&mem);
+    assert_eq!(evs.len(), 3, "{evs:?}");
+    assert!(evs.iter().all(|(p, _)| *p == 0), "all in partition 0");
+    let f0 = finished_of(&evs[0].1);
+    let r1 = replayed_of(&evs[1].1);
+    let f1 = finished_of(&evs[2].1);
+    assert_eq!(
+        (f0.job_id.as_slice(), f0.outcome, f0.replays),
+        (id.as_slice(), ExtJobOutcome::DeadLetter as i32, 0)
+    );
+    assert_eq!((r1.job_id.as_slice(), r1.replays), (id.as_slice(), 1));
+    assert_eq!(
+        (f1.job_id.as_slice(), f1.outcome, f1.replays),
+        (id.as_slice(), ExtJobOutcome::Succeeded as i32, 1)
+    );
 }

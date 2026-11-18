@@ -652,15 +652,17 @@ impl Jobs {
     /// (Slice 5) Replays a dead-letter job (SEAM-16 §3.18.1 `dead_letter --> queued`): only one [`Self::replayable`]
     /// would return, once [`revive_due_ms`] has passed. It is `queued` and due now, its attempts restart and `replays`
     /// counts it; its fence and last outcome stay. Anything else (a refusal, a job that is not dead-letter, or one not
-    /// yet due) is refused explicitly, with nothing written.
+    /// yet due) is refused explicitly, with nothing written. (S3.7, ruling R45) A committed replay writes the job's
+    /// `ext.job.replayed` audit event, sourced at `audit`, in the same transaction; a refused one writes none.
     pub(crate) async fn replay<M: MetadataAuthority>(
         &self,
         md: &M,
         scope: &MetadataScope,
         bucket: BucketId,
         job: JobId,
+        audit: AuditNode,
     ) -> Result<(), NvStxError> {
-        self.step(md, scope, bucket, job, None, |b, now| {
+        self.step(md, scope, bucket, job, Some(audit), |b, now| {
             if !replayable(b) || now < revive_due_ms(b) {
                 return Err(fenced(
                     job,
@@ -697,7 +699,8 @@ impl Jobs {
     /// follows the new state (removed for a job off the queue). Nothing is written when `f` refuses. (S3.7 task 4a) A
     /// step that moves the job from a non-terminal state to a terminal one writes the job's `ext.job.finished` audit
     /// event (outbox partition 0) in the same transaction, sourced at `audit`; only `finish` and `cancel` can end a
-    /// job, and an ending step without an `audit` is refused, writing nothing.
+    /// job, and an ending step without an `audit` is refused, writing nothing. (S3.7, ruling R45) Likewise a step that
+    /// moves the job from dead-letter back to queued (only `replay` does) writes its `ext.job.replayed` event.
     async fn step<M, F>(
         &self,
         md: &M,
@@ -741,6 +744,15 @@ impl Jobs {
                 let node =
                     audit.ok_or_else(|| internal("a job-ending step without its audit source"))?;
                 t.emit(audit::draft(scope, bucket, node, &b, now)?).await?;
+            }
+            // (SEAM-18 ruling R45, A2; S3.7) a dead-letter replay and its audit event commit together, exactly once:
+            // the job row's compare-and-set above makes a raced replay's commit fail, writing neither
+            let replayed = cur.record.job_state() == Some(JobState::DeadLetter)
+                && b.job_state() == Some(JobState::Queued);
+            if replayed {
+                let node = audit.ok_or_else(|| internal("a replay without its audit source"))?;
+                t.emit(audit::replayed_draft(scope, bucket, node, &b, now)?)
+                    .await?;
             }
             Ok::<_, NvStxError>(b)
         }

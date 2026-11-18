@@ -12,7 +12,9 @@
 use super::*;
 use crate::outbox::EventClass;
 use crate::records::outbox::event_type;
-use nv_stx_telemetry::audit::kinds::{EXT_JOB_FINISHED, IO_REPLAY_RECORD_QUARANTINED};
+use nv_stx_telemetry::audit::kinds::{
+    EXT_JOB_FINISHED, EXT_JOB_REPLAYED, IO_REPLAY_RECORD_QUARANTINED,
+};
 use nv_stx_telemetry::audit::proto::{
     self as tp, actor::Actor as ActorForm, audit_details::Details, audit_outcome::Outcome,
     audit_source::Source, mode_stamp::Mode,
@@ -65,6 +67,8 @@ enum Shape {
     Principal,
     /// Another audit kind of the namespace stream (`io.replay.record_quarantined`).
     OtherKind,
+    /// (S3.7, SEAM-18 ruling R45) `ext.job.replayed` by the system actor `storage`: a dead-letter replay's event.
+    Replayed,
 }
 
 /// A SEAM-18 event its codec accepts, of `shape`, naming `job`.
@@ -80,9 +84,11 @@ fn audit(shape: Shape, job: [u8; 16]) -> Vec<u8> {
             principal_id: vec![0xA1; 16],
             ..Default::default()
         }),
-        Shape::Finished | Shape::OtherKind => ActorForm::System(tp::SystemActor {
-            service: "storage".into(),
-        }),
+        Shape::Finished | Shape::OtherKind | Shape::Replayed => {
+            ActorForm::System(tp::SystemActor {
+                service: "storage".into(),
+            })
+        }
     };
     let (kind_code, details) = match shape {
         Shape::OtherKind => (
@@ -91,6 +97,17 @@ fn audit(shape: Shape, job: [u8; 16]) -> Vec<u8> {
                 segment_id: vec![1; 16],
                 offset: 4096,
                 reason_code: 1,
+                ..Default::default()
+            }),
+        ),
+        Shape::Replayed => (
+            EXT_JOB_REPLAYED,
+            Details::ExtJobReplayed(tp::ExtJobReplayed {
+                job_id: job.to_vec(),
+                hook: "object.committed".into(),
+                replays: 1,
+                lease_fence: 2,
+                last_outcome_code: "EXT_PROVIDER_UNAVAILABLE".into(),
                 ..Default::default()
             }),
         ),
@@ -217,7 +234,12 @@ fn emit(g: &mut ScopeGate, s: &MetadataScope, id: [u8; 16]) -> Result<(), MdErro
 /// The fixture's events are ones the SEAM-18 codec accepts, so each DENY below is the gate's rule, not a codec refusal.
 #[test]
 fn s37_4a_fixture_events_decode() {
-    for shape in [Shape::Finished, Shape::Principal, Shape::OtherKind] {
+    for shape in [
+        Shape::Finished,
+        Shape::Principal,
+        Shape::OtherKind,
+        Shape::Replayed,
+    ] {
         if let Err(e) = nv_stx_telemetry::audit::decode(&audit(shape, JOB_A)) {
             panic!("fixture refused: {}", e.reason());
         }
@@ -362,6 +384,43 @@ fn s37_4a_deny_another_audit_kind() {
         ),
         "an undecodable event",
     );
+}
+
+/// (S3.7, SEAM-18 ruling R45) DENY: a dead-letter replay (dead-letter -> queued) and its `ext.job.replayed` event are
+/// never a `FeedDelivery` write: the replay is the feed's timed revive under the maintenance scope, so the grant's one
+/// admitted event stays `ext.job.finished` and the gate is unchanged. ALLOW: the maintenance scope (`GcPlanning`, which
+/// the revive opens) admits the replay's job write and its event in partition 0, as before.
+#[test]
+fn s37_r45_deny_a_replayed_event_under_a_grant_and_allow_it_under_maintenance() {
+    // DENY
+    let (mut g, s) = feed();
+    step(&mut g, &s, JOB_A, JobState::DeadLetter, JobState::Queued);
+    scope_violation(
+        g.put(
+            &event_key(0, 5, &s),
+            &outbox(EventClass::AuditRequired, 0, audit(Shape::Replayed, JOB_A)),
+            Some(None),
+        ),
+        "ext.job.replayed under FeedDelivery",
+    );
+    // ALLOW
+    let s = scope(ScopePurpose::GcPlanning, 2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let k = job_key(JOB_A, &s);
+    g.get::<Job>(&k).unwrap();
+    g.put(&k, &job(JOB_A, JobState::Queued), Some(Some(4)))
+        .unwrap();
+    let hk = head_key(0, &s);
+    g.get::<OutboxPartitionHead>(&hk).unwrap();
+    g.put(&hk, &OutboxPartitionHead::default(), Some(Some(7)))
+        .unwrap();
+    g.put(
+        &event_key(0, 5, &s),
+        &outbox(EventClass::AuditRequired, 0, audit(Shape::Replayed, JOB_A)),
+        Some(None),
+    )
+    .unwrap();
+    g.marker(&standalone()).unwrap();
 }
 
 /// DENY (nv-stx7 2): the event of a grant transaction never names a principal.

@@ -974,7 +974,8 @@ mod jobs {
             "the scenario wrote its job: {names:?}"
         );
         // (S3.7 task 4a) the one outbox write a job step makes: an ext.job.finished audit event in partition 0, decoded
-        // by the SEAM-18 codec; any other event the feed wrote is refused below
+        // by the SEAM-18 codec; (ruling R45) or the ext.job.replayed event of the revive's replay; any other event the
+        // feed wrote is refused below
         let audited: Vec<Vec<u8>> = mem
             .outbox
             .lock()
@@ -984,12 +985,13 @@ mod jobs {
                 e.r#type == event_type(nv_stx_metadata::outbox::EventClass::AuditRequired)
             })
             .map(|(_, e)| {
+                use nv_stx_telemetry::audit::kinds::{EXT_JOB_FINISHED, EXT_JOB_REPLAYED};
                 assert_eq!(e.partition, 0, "an audit event outside partition 0");
                 let d = nv_stx_telemetry::audit::decode(&e.data).expect("a SEAM-18 event");
-                assert_eq!(
-                    d.event().kind_code,
-                    nv_stx_telemetry::audit::kinds::EXT_JOB_FINISHED,
-                    "the feed's only audit kind"
+                assert!(
+                    [EXT_JOB_FINISHED, EXT_JOB_REPLAYED].contains(&d.event().kind_code),
+                    "the feed's only audit kinds: {}",
+                    d.kind()
                 );
                 e.id.clone()
             })
@@ -1839,6 +1841,52 @@ mod jobs {
             (Some(JobState::Succeeded), 1, 1)
         );
         assert_eq!(acked(&mem, &c), 2);
+        // (SEAM-18 ruling R45) k1's audit trail in partition 0's order: finished(0) as a dead-letter, replayed(1) by
+        // the revive (the system actor, the fence kept, the last outcome's code name), finished(1) as succeeded
+        let trail: Vec<(u32, u32, i32, String)> = mem
+            .outbox
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(_, e)| e.r#type == event_type(EventClass::AuditRequired))
+            .filter_map(|(_, e)| {
+                let d = nv_stx_telemetry::audit::decode(&e.data).expect("a SEAM-18 event");
+                match d.event().details.as_ref().and_then(|x| x.details.clone()) {
+                    Some(Details::ExtJobFinished(x)) if x.job_id == j.job_id => {
+                        Some((d.event().kind_code, x.replays, x.outcome, x.outcome_code))
+                    }
+                    Some(Details::ExtJobReplayed(x)) if x.job_id == j.job_id => {
+                        assert_eq!(x.lease_fence, 5, "the dead-letter's fence, kept");
+                        Some((d.event().kind_code, x.replays, 0, x.last_outcome_code))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        {
+            use nv_stx_telemetry::audit::kinds::{EXT_JOB_FINISHED, EXT_JOB_REPLAYED};
+            use nv_stx_telemetry::audit::proto::ExtJobOutcome;
+            let unavailable = trail[0].3.clone();
+            assert!(!unavailable.is_empty(), "the dead-letter's code name");
+            assert_eq!(
+                trail,
+                [
+                    (
+                        EXT_JOB_FINISHED,
+                        0,
+                        ExtJobOutcome::DeadLetter as i32,
+                        unavailable.clone()
+                    ),
+                    (EXT_JOB_REPLAYED, 1, 0, unavailable),
+                    (
+                        EXT_JOB_FINISHED,
+                        1,
+                        ExtJobOutcome::Succeeded as i32,
+                        String::new()
+                    ),
+                ]
+            );
+        }
         only_feed_records(&mem);
     }
     /// Slice 5 (XO, slice 5 review M1): a provider that answers EXT_BINDING_REVOKED refuses the delivery for good.

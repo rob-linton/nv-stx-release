@@ -1423,10 +1423,13 @@ impl CommittedFeed {
                 return;
             }
         }
+        // (SEAM-18 ruling R45) a replay's ext.job.replayed event names this storage instance, the context's issuer, as
+        // its source; the actor is the system service (the timed revive), never a principal
+        let node = AuditNode(ctx.issuer().node);
         let mut revived = 0usize;
         for (job, j) in &due {
             if u16::try_from(j.input_partition).is_ok_and(|p| back.contains_key(&p))
-                && jobs.replay(md, &scope, bucket, *job).await.is_ok()
+                && jobs.replay(md, &scope, bucket, *job, node).await.is_ok()
             {
                 revived = revived.saturating_add(1);
             }
