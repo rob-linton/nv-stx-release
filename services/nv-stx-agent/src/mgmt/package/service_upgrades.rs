@@ -378,6 +378,23 @@ pub(crate) fn pins(frames: &[Frame], digest: &[u8; 32]) -> bool {
         .any(|s| !matches!(s, OperationState::Failed | OperationState::Cancelled))
 }
 
+/// Whether a service upgrade of `digest` has succeeded (its latest rev is `succeeded`): the helper installed the
+/// release (S4.13 slice 2, R34 (2): the agent's admitted-native document names only a release a succeeded service
+/// upgrade installed).
+pub(crate) fn installed(frames: &[Frame], digest: &[u8; 32]) -> bool {
+    let target = staged_target(&ArtifactDigest(*digest));
+    let mut latest: BTreeMap<OperationId, OperationState> = BTreeMap::new();
+    for f in frames.iter().filter(|f| f.record_type == mop::RECORD_TYPE) {
+        if let Ok(r) = mop::decode_operation_record(&f.payload, f.payload_version)
+            && r.kind == OperationKind::ServiceUpgrade
+            && r.target == target
+        {
+            latest.insert(r.operation_id, r.state);
+        }
+    }
+    latest.values().any(|s| *s == OperationState::Succeeded)
+}
+
 /// The view's state of an operation state of an upgrade of `kind`: `succeeded` is a native-dependency's `installed`
 /// and a data-service's `activated` (the worker writes it only after the storage role's `active` record; SEAM-19
 /// INV-DEP-21).

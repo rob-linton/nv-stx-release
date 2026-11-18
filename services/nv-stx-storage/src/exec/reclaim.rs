@@ -42,11 +42,16 @@ use nv_stx_object_io::pipeline::reclaim::{
     plan_migration, plan_pass_from, trim_outbox,
 };
 use nv_stx_object_io::pipeline::repair::{
-    Marked, RepairQueue, Repaired, mark_under_protected, repair_copy, repair_member,
+    CopyIntent, Marked, REPAIR_QUEUE_CAP, RepairQueue, Repaired, Suspect, mark_under_protected,
+    repair_copy, repair_member,
 };
+use nv_stx_object_io::pipeline::scrub_open::{
+    MintedOpen, SCRUB_OPENS_PER_PASS, ScrubOpen, ScrubOpenBudget, ScrubOpenMint,
+};
+use nv_stx_object_io::pipeline::seal::RecordOpener;
 use nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth;
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::{CommitId, CommitKind};
+use nv_stx_types::id::{CommitId, CommitKind, RecordId};
 
 use super::entropy::OsEntropy;
 
@@ -257,6 +262,9 @@ pub(crate) struct ReclaimRun {
     /// S4.12b R1e: stripe members, data and parity (R1e-2), the scrub found unreadable (each offered for repair,
     /// repaired by a later pass).
     pub(crate) scrub_bad: usize,
+    /// S4.4 slice 3 (WP-D3-04 task 1): records CP-016's segment scrub found corrupt that this pass routed to repair (an
+    /// EC member's stripe scrubbed, or a copy queued from another copy); a single copy is not counted.
+    pub(crate) scrub_routed: usize,
     /// S4.12b R1d: queued lost members whose pool is not open (a lost pool, no spare): reported under-protected
     /// (`nvstx_storage_underprotected_stripes`), never repaired onto another member's pool.
     pub(crate) under_protected: usize,
@@ -265,6 +273,9 @@ pub(crate) struct ReclaimRun {
     pub(crate) unrecoverable: usize,
     /// S3.4 (SEAM-21 F7): expired quota reservations released (an abandoned PUT's bytes no longer counted).
     pub(crate) quota_released: usize,
+    /// S4.12b part (b): lost data members of sealed stripes the scrub could not verify this pass (its budget or hold, the
+    /// mint, a KMS refusal, a moved revocation sequence): not offered, not in `scrub_bad`, retried next pass.
+    pub(crate) scrub_unverifiable: usize,
 }
 
 /// The namespaces CP-017's consumer and sweep visit, and the staging leases of the requests in flight.
@@ -313,6 +324,21 @@ pub(crate) struct Reclaimer {
     /// S1.19 B5-11: the torn tails the start scans found ([`Reclaimer::note_torn`]), each waiting for a pass that holds
     /// its namespace's RECLAIM scope ([`Reclaimer::seal_torn`]).
     torn: Mutex<Vec<TornTail>>,
+    /// S4.4 slice 3 (WP-D3-04 task 1): the records CP-016's segment scrub found corrupt, by allocation
+    /// ([`Reclaimer::suspect`]), each waiting for a pass that holds a scope of that allocation to route it to repair
+    /// (an EC member to its stripe's scrub, a copy to the repair queue). In memory and bounded
+    /// ([`SUSPECTS_PER_ALLOCATION`]); a restart's scrub finds the record again.
+    suspects: Mutex<HashMap<[u8; 16], Vec<RecordId>>>,
+    /// S4.12b part (b): the GET engine's record opener (CP-011's; [`Reclaimer::set_record_opener`]); with the scrub mint,
+    /// the scrub verifies and offers a sealed stripe's lost data member. Without it such a member is found, not offered.
+    opener: std::sync::OnceLock<Arc<dyn RecordOpener>>,
+    /// S4.12b part (b): passes run since start (nv-stx7's R2 counts "the next full pass" by it).
+    passes: core::sync::atomic::AtomicU64,
+    /// S4.12b part (b) (nv-stx7's R2): each namespace whose scrub opens a busy KMS answer stopped, with the pass and the
+    /// monotonic time of the stop: not opened again until a later full pass at least [`Reclaimer::open_hold`] on.
+    open_holds: Mutex<HashMap<NamespaceKey, (u64, Instant)>>,
+    /// S4.12b part (b): [`SCRUB_OPEN_HOLD`] (tests shorten it).
+    open_hold: Mutex<Duration>,
     /// S4.4 task 5b: where a rebalance may move data, and the bytes one pass may move ([`Reclaimer::set_rebalance`]);
     /// none, no rebalance.
     rebalance: std::sync::OnceLock<(Arc<dyn Rebalance>, u64)>,
@@ -336,6 +362,28 @@ pub(crate) struct PassBudget {
     pub(crate) left: u64,
     pub(crate) moved: u64,
 }
+
+/// S4.12b part (b) (nv-stx7's R2): after a `RATE_LIMITED` or `UNAVAILABLE` answer to a scrub's unwrap, the namespace's
+/// scrub opens wait for the next full pass and at least this long.
+pub(crate) const SCRUB_OPEN_HOLD: Duration = Duration::from_secs(60);
+
+/// S4.12b part (b): one namespace's per-stripe scrub-open mint, over the host's [`ScrubMint`] (the kernel's
+/// `mint_scrub_open_context`); never a noted request context (nv-stx's (b)).
+struct NamespaceOpenMint<'a> {
+    mint: &'a dyn ScrubMint,
+    scope: nv_stx_types::scope::NamespaceScope,
+}
+
+impl ScrubOpenMint for NamespaceOpenMint<'_> {
+    fn mint(&self, bucket: nv_stx_types::id::BucketId) -> MintedOpen<'_, Arc<RequestContext>> {
+        self.mint.mint_open(self.scope, bucket)
+    }
+}
+
+/// S4.4 slice 3: the most corrupt records one allocation keeps waiting for a pass ([`Reclaimer::suspect`]); a record
+/// over the bound stays reported and held only: the scrub skips a held segment, so it is routed again only after a
+/// restart (or by a GET that finds it lost).
+pub(crate) const SUSPECTS_PER_ALLOCATION: usize = 64;
 
 /// S1.19 B5-11 (SEAM-04 §3.19 step 3): a torn tail the start's scan found in `segment` of `allocation` at `offset`, of
 /// namespace `ns`.
@@ -366,6 +414,20 @@ pub(crate) struct ScrubSpace {
     pub(crate) capability: [u8; 16],
 }
 
+/// S4.4 slice 3: where one pass routes the corrupt records CP-016's scrub found ([`Reclaimer::route_suspect`]): the
+/// repair queue and parity coder, the namespace's context and the capability its scopes name, and its READ scopes.
+struct Route<'a> {
+    queue: &'a Arc<RepairQueue>,
+    coder: &'a Arc<dyn ParityCoder>,
+    origin: &'a Arc<RequestContext>,
+    reads: &'a [Arc<StoreScope>],
+    cap: [u8; 16],
+    /// S4.12b part (b): the namespace's scrub-open state for this pass (the same opener, per-stripe mint and budget,
+    /// with its hold, as the sampled scrub's), so a suspect's stripe scrub verifies a sealed lost data member under
+    /// the same rules; `None` when the pass has no opener or mint.
+    open: Option<&'a ScrubOpen<'a>>,
+}
+
 /// What [`ScrubMint::mint`] answers.
 pub(crate) type ScrubMinted<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Option<ScrubSpace>> + Send + 'a>>;
@@ -380,6 +442,18 @@ pub(crate) trait ScrubMint: Send + Sync {
     /// The kernel's scrub context for `scope` and a fresh capability; `None` when the view is not read or the kernel
     /// refuses the mint (logged by the port).
     fn mint(&self, scope: nv_stx_types::scope::NamespaceScope) -> ScrubMinted<'_>;
+    /// S4.12b part (b) (SEAM-14/SEAM-15 owner nv-stx7's conditions 1-3): the kernel's scrub-open context for `bucket` of
+    /// `scope` (`nv_stx_kernel::authority::mint_scrub_open_context`), minted now from a live view read now, with a fresh
+    /// request ID and a bounded deadline, for one stripe's open. `None` (the default) when there is none: no sealed
+    /// member is opened, and it stays unverifiable.
+    fn mint_open(
+        &self,
+        scope: nv_stx_types::scope::NamespaceScope,
+        bucket: nv_stx_types::id::BucketId,
+    ) -> MintedOpen<'_, Arc<RequestContext>> {
+        let _ = (scope, bucket);
+        Box::pin(async { None })
+    }
 }
 
 fn mint() -> Result<CommitId, NvStxError> {
@@ -413,6 +487,214 @@ impl Reclaimer {
             torn: Mutex::new(Vec::new()),
             rebalance: std::sync::OnceLock::new(),
             moves: Mutex::new(Vec::new()),
+            suspects: Mutex::new(HashMap::new()),
+            opener: std::sync::OnceLock::new(),
+            passes: core::sync::atomic::AtomicU64::new(0),
+            open_holds: Mutex::new(HashMap::new()),
+            open_hold: Mutex::new(SCRUB_OPEN_HOLD),
+        }
+    }
+
+    /// S4.12b part (b): the record opener the scrub verifies a sealed stripe's lost data member with (the GET engine's,
+    /// CP-011's). Set once; whether this call set it.
+    pub(crate) fn set_record_opener(&self, opener: Arc<dyn RecordOpener>) -> bool {
+        self.opener.set(opener).is_ok()
+    }
+
+    /// The hold after a busy KMS answer ([`SCRUB_OPEN_HOLD`]; tests shorten it).
+    #[cfg(test)]
+    pub(crate) fn set_open_hold(&self, hold: Duration) {
+        *self
+            .open_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hold;
+    }
+
+    fn open_hold(&self) -> Duration {
+        *self
+            .open_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// S4.12b part (b) (nv-stx7's R2): namespace `ns`'s scrub-open budget for pass `pass`: held (no open) until a later
+    /// full pass at least [`Self::open_hold`] after a busy KMS answer, else [`SCRUB_OPENS_PER_PASS`] opens.
+    fn open_budget(&self, ns: &NamespaceKey, pass: u64) -> ScrubOpenBudget {
+        let mut holds = self
+            .open_holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&(held_pass, at)) = holds.get(ns) {
+            if pass <= held_pass || at.elapsed() < self.open_hold() {
+                return ScrubOpenBudget::held();
+            }
+            holds.remove(ns);
+        }
+        ScrubOpenBudget::new(SCRUB_OPENS_PER_PASS)
+    }
+
+    /// S4.12b part (b) (nv-stx7's R2): records the end of namespace `ns`'s pass `pass` over `budget`: a busy answer
+    /// holds the namespace from now.
+    fn close_budget(&self, ns: NamespaceKey, pass: u64, budget: &ScrubOpenBudget) {
+        if budget.busy_answered() {
+            tracing::warn!(
+                held_s = self.open_hold().as_secs(),
+                "exec: a busy KMS answer stopped a namespace's scrub opens; they wait for a later pass"
+            );
+            self.open_holds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(ns, (pass, Instant::now()));
+        }
+    }
+
+    /// S4.4 slice 3 (WP-D3-04 task 1): CP-016's scrub found `record` corrupt in `allocation`. The next pass that holds a
+    /// scope of that allocation routes it to repair (object-io `repair::suspects`). Whether it was kept (a record
+    /// already waiting, or one over [`SUSPECTS_PER_ALLOCATION`], is not).
+    pub(crate) fn suspect(&self, allocation: [u8; 16], record: RecordId) -> bool {
+        let mut s = self
+            .suspects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = s.entry(allocation).or_default();
+        if list.contains(&record) || list.len() >= SUSPECTS_PER_ALLOCATION {
+            return false;
+        }
+        list.push(record);
+        true
+    }
+
+    /// S4.4 slice 3: takes the records waiting in `allocation` ([`Reclaimer::suspect`]).
+    fn take_suspects(&self, allocation: &[u8; 16]) -> Vec<RecordId> {
+        self.suspects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(allocation)
+            .unwrap_or_default()
+    }
+
+    /// S4.4 slice 3 (WP-D3-04 task 1): routes one corrupt `record` CP-016's scrub found, as `s` classified it.
+    /// - An EC member: its stripe is scrubbed now (once a pass, `scrubbed`), which queues every unreadable member as
+    ///   R1e-2 does; the next pass's drain repairs it.
+    /// - A copy: a [`CopyIntent`] from the first other copy one of the pass's READ scopes reaches; the next pass's drain
+    ///   reads that copy whole, checks it against the row and rewrites the corrupt one (R1c).
+    /// - A single copy: nothing to repair from; the segment stays held and the record reported.
+    ///
+    /// Review MED-1 (XO, 17 November 2026: durability): routes only while the repair queue has room
+    /// ([`REPAIR_QUEUE_CAP`]), and answers `true` when the record was NOT routed and must wait for a later pass (a full
+    /// queue, a stripe scrub that failed, a copy with no readable source now); the caller puts it back
+    /// ([`Reclaimer::suspect`]). The scrub never re-reads a held segment, so a record dropped here would wait for a
+    /// restart.
+    #[allow(clippy::too_many_arguments)] // the pass's state the routing reads and counts into
+    async fn route_suspect<M: MetadataAuthority, S: EncodedStore>(
+        &self,
+        md: &M,
+        store: &S,
+        to: &Route<'_>,
+        scrubbed: &mut Vec<nv_stx_types::id::EcGroupId>,
+        run: &mut ReclaimRun,
+        record: RecordId,
+        s: Suspect,
+    ) -> bool {
+        let full = to.queue.len() >= REPAIR_QUEUE_CAP;
+        match s {
+            Suspect::Stripe(t) => {
+                if scrubbed.contains(&t.stripe) {
+                    // this pass already scrubbed the stripe, which read the member and queued it if unreadable
+                    run.scrub_routed += 1;
+                    return false;
+                }
+                if full {
+                    return true;
+                }
+                scrubbed.push(t.stripe);
+                let scope = MetadataScope::for_maintenance(
+                    to.origin,
+                    Deadline::after(Instant::now(), STEP_DEADLINE),
+                );
+                match scrub_stripe(
+                    md,
+                    store,
+                    &scope,
+                    to.coder,
+                    to.queue,
+                    to.origin,
+                    to.reads,
+                    t.bucket,
+                    &t.key,
+                    t.stripe,
+                    self.descriptor_auth.get().map(|a| &**a),
+                    to.open,
+                )
+                .await
+                {
+                    Ok(bad) => {
+                        run.scrub_routed += 1;
+                        run.scrub_bad += bad.map_or(0, |b| b.len());
+                        false
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            code = %e.code(),
+                            stripe = ?t.stripe,
+                            "exec: the stripe of a corrupt record the scrub found was not scrubbed; retried next pass"
+                        );
+                        true
+                    }
+                }
+            }
+            Suspect::Copy {
+                bucket,
+                key,
+                security_domain,
+                replaces,
+                sources,
+                crc,
+                stored_length,
+            } => {
+                if full {
+                    return true;
+                }
+                let Some(source) = sources.into_iter().find(|l| {
+                    to.reads
+                        .iter()
+                        .any(|r| *r.allocation.as_bytes() == l.allocation_id)
+                }) else {
+                    tracing::warn!(
+                        record = ?record,
+                        "exec: a corrupt copy the scrub found has no other copy on an open pool here; held, retried next pass"
+                    );
+                    return true;
+                };
+                let offered = to.queue.offer_copy(CopyIntent {
+                    ctx: Arc::clone(to.origin),
+                    capability: to.cap,
+                    bucket,
+                    key,
+                    record_id: record,
+                    security_domain,
+                    replaces,
+                    source,
+                    crc,
+                    stored_length,
+                });
+                // with room, a refused offer is the same copy already queued: routed either way
+                run.scrub_routed += 1;
+                if offered {
+                    tracing::warn!(
+                        record = ?record,
+                        "exec: a corrupt copy the scrub found is queued for repair from another copy"
+                    );
+                }
+                false
+            }
+            Suspect::Single => {
+                tracing::info!(
+                    record = ?record,
+                    "exec: a corrupt record the scrub found is the only copy; held, not repaired"
+                );
+                false
+            }
         }
     }
 
@@ -852,6 +1134,11 @@ impl Reclaimer {
         let Some(now) = self.clock.unix_ms() else {
             return ReclaimRun::default();
         };
+        // S4.12b part (b) (nv-stx7's R2): this pass's number
+        let pass = self
+            .passes
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel)
+            .saturating_add(1);
         let spaces = match self.inner.lock() {
             Ok(inner) => inner.namespaces.values().cloned().collect::<Vec<_>>(),
             Err(_) => return ReclaimRun::default(),
@@ -861,7 +1148,7 @@ impl Reclaimer {
         // `now` above, so a backward wall-clock step never stalls compaction
         let pass_at = Instant::now();
         // S4.4 task 5b (XO MAJOR): the pass's rebalance budget, shared by every namespace
-        let mut budget = self.pass_budget();
+        let mut rb_budget = self.pass_budget();
         let deadline = || Deadline::after(Instant::now(), STEP_DEADLINE);
         for space in &spaces {
             // the cursor advance's marker names a bucket of the namespace: the latest request's
@@ -1073,7 +1360,24 @@ impl Reclaimer {
                 pairs.iter().map(|(r, _)| Arc::new(r.clone())).collect();
             let origin = Arc::new(ctx.clone());
             // S4.4 task 5b: the namespace's pools, kept for the rebalance after the sweep
-            let rebalance_pairs = (!scrub_only && budget.is_some()).then(|| pairs.clone());
+            let rebalance_pairs = (!scrub_only && rb_budget.is_some()).then(|| pairs.clone());
+            // S4.12b part (b) (XO MAJOR): with the engine's opener and the kernel's scrub mint, a sealed stripe's lost data
+            // member is verified by one open under the kernel's scrub-open context, minted per stripe (never this noted
+            // context, nv-stx7's condition 2), within this namespace's budget for the pass (condition 6, R2)
+            let budget = (self.opener.get().is_some() && self.scrub_mint.get().is_some())
+                .then(|| self.open_budget(&ns, pass));
+            let open_mint = self.scrub_mint.get().map(|m| NamespaceOpenMint {
+                mint: &**m,
+                scope: *ctx.scope(),
+            });
+            let open = match (self.opener.get(), &open_mint, &budget) {
+                (Some(opener), Some(mint), Some(budget)) => Some(ScrubOpen {
+                    opener: Arc::clone(opener),
+                    mint,
+                    budget,
+                }),
+                _ => None,
+            };
             for (read, rc) in pairs {
                 let scope = MetadataScope::for_maintenance(&ctx, deadline());
                 // S4.3 slice 2: compaction only under a scope the kernel minted with the relocation ops
@@ -1128,6 +1432,7 @@ impl Reclaimer {
                             &t.key,
                             t.stripe,
                             self.descriptor_auth.get().map(|a| &**a),
+                            open.as_ref(),
                         )
                         .await
                         {
@@ -1138,6 +1443,59 @@ impl Reclaimer {
                                 stripe = ?t.stripe,
                                 "exec: a stripe's parity scrub failed"
                             ),
+                        }
+                    }
+                    // S4.4 slice 3 (WP-D3-04 task 1, XO order of 17 November 2026): the records CP-016's segment scrub
+                    // found corrupt in this allocation, routed to the S4.12b repair: an EC member's stripe is scrubbed
+                    // now (its unreadable members queued as R1e-2 queues them), a copy is queued from another copy
+                    // (R1c), and a single copy stays reported and held
+                    let waiting = self.take_suspects(&allocation);
+                    if !waiting.is_empty() {
+                        let scope = MetadataScope::for_maintenance(&ctx, deadline());
+                        match nv_stx_object_io::pipeline::repair::suspects(
+                            md, &scope, allocation, &waiting,
+                        )
+                        .await
+                        {
+                            Ok(found) => {
+                                for (record, s) in found {
+                                    let to = Route {
+                                        queue,
+                                        coder,
+                                        origin: &origin,
+                                        reads: &reads,
+                                        cap,
+                                        // S4.12b part (b): the same opener, mint, budget and hold as the
+                                        // sampled scrub above, never a second budget
+                                        open: open.as_ref(),
+                                    };
+                                    let retry = self
+                                        .route_suspect(
+                                            md,
+                                            store,
+                                            &to,
+                                            &mut scrubbed,
+                                            &mut run,
+                                            record,
+                                            s,
+                                        )
+                                        .await;
+                                    // review MED-1: a record not routed waits for a later pass
+                                    if retry {
+                                        self.suspect(allocation, record);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    code = %e.code(),
+                                    records = waiting.len(),
+                                    "exec: the scrub's corrupt records were not looked up; retried next pass"
+                                );
+                                for record in waiting {
+                                    self.suspect(allocation, record);
+                                }
+                            }
                         }
                     }
                 }
@@ -1199,7 +1557,13 @@ impl Reclaimer {
                     }
                 }
             }
-            if let (Some(pairs), Some(b)) = (rebalance_pairs, budget.as_mut()) {
+            // S4.12b part (b): the namespace's unverifiable members, and (R2) its hold after a busy KMS answer
+            drop(open);
+            if let Some(budget) = &budget {
+                run.scrub_unverifiable += budget.unverifiable();
+                self.close_budget(ns, pass, budget);
+            }
+            if let (Some(pairs), Some(b)) = (rebalance_pairs, rb_budget.as_mut()) {
                 run.migrated_records += self
                     .rebalance_namespace(md, store, &ctx, ns, &pairs, b)
                     .await;
@@ -1216,6 +1580,8 @@ impl Reclaimer {
                 compact_deferred = run.compact_deferred,
                 under_protected = run.under_protected,
                 unrecoverable = run.unrecoverable,
+                scrub_bad = run.scrub_bad,
+                scrub_unverifiable = run.scrub_unverifiable,
                 "exec: reclaim pass"
             );
         }
@@ -1264,7 +1630,18 @@ impl Reclaimer {
                     ctx,
                     Deadline::after(Instant::now(), STEP_DEADLINE),
                 );
-                match trim_outbox(md, &scope, p, &MANDATORY_CONSUMERS, bucket, now_ns, mint).await {
+                match trim_outbox(
+                    md,
+                    &scope,
+                    p,
+                    &MANDATORY_CONSUMERS,
+                    &super::metering_consumer::HELD,
+                    bucket,
+                    now_ns,
+                    mint,
+                )
+                .await
+                {
                     Ok(t) => {
                         trimmed += t.trimmed;
                         if let Some(c) = t.held_by {

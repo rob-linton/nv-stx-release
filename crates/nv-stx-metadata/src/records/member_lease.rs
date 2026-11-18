@@ -18,7 +18,7 @@
 //! - **Not a failure declaration**: a lapsed lease only stops its node's one-sync acks. It changes no membership,
 //!   health, fencing or replica state (SEAM-11 INV-TOP-16, INV-TOP-49).
 //!
-//! Access: CP-019's bed-only `bed_acquire_member_lease` / `bed_renew_member_lease`, each one optimistic transaction
+//! Access: CP-019's `acquire_member_lease` / `renew_member_lease`, each one optimistic transaction
 //! that reads the row and writes it at the next record revision (a revision CAS, as the NodeWindow `0x1B` row's). The
 //! body has no `Record` impl, so no tenant or namespace scope reaches the family. Encoding and decoding go through
 //! [`encode_member_lease`] / [`decode_member_lease`]: the §3.5 header (infrastructure domain, no owner stamp), the key's
@@ -269,6 +269,33 @@ pub fn acquire_step(
     })
 }
 
+/// S6.23 M6a, the return of a released node: the acquire over a row its release fenced, as [`acquire_step`] with the
+/// fence cleared (generation = stored + 1, so the fenced generation never holds again). CP-019 decides it only when the
+/// node's ClusterMembership entry is Fenced, and storage asks only from a process whose start replay left no pending ack.
+///
+/// # Errors
+/// As [`acquire_step`].
+pub fn rejoin_step(
+    stored: Option<(&MemberLease, u64)>,
+    node: &[u8; 16],
+    instance: &[u8; 16],
+    ttl_ms: u32,
+    renew_ms: u32,
+) -> Result<LeaseStep, MdCodecError> {
+    let cleared = stored.map(|(r, rev)| {
+        let mut r = r.clone();
+        r.fenced_at_generation = 0;
+        (r, rev)
+    });
+    acquire_step(
+        cleared.as_ref().map(|(r, rev)| (r, *rev)),
+        node,
+        instance,
+        ttl_ms,
+        renew_ms,
+    )
+}
+
 /// The renewal decision over the `stored` row and revision for the holder `(instance, generation)`, which last wrote
 /// revision `expected` (`None` after a write whose outcome it did not learn: the generation alone then identifies its
 /// row). Another generation or instance, no row, or another revision is [`LeaseStep::Conflict`]; a fenced row is
@@ -429,6 +456,23 @@ mod tests {
         );
         // DENY: timing outside the rule is refused before anything is written
         assert!(acquire_step(None, &NODE, &A, 59_000, 5_000).is_err());
+        // S6.23 M6a ALLOW: the rejoin over the fenced row takes the next generation, unfenced, as a takeover
+        match rejoin_step(Some((&fenced, 9)), &NODE, &B, 20_000, 5_000).unwrap() {
+            LeaseStep::Write {
+                row,
+                revision,
+                took_over,
+            } => assert_eq!(
+                (
+                    row.generation,
+                    row.fenced_at_generation,
+                    revision,
+                    took_over
+                ),
+                (5, 0, 10, true)
+            ),
+            s => panic!("{s:?}"),
+        }
     }
 
     #[test]

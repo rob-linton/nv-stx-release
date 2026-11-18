@@ -23,6 +23,11 @@
 //! - `data_random_below_bytes` (S6.18 L2 size gate, 1 MiB by default, 0 off): a reader opened for a record whose span on
 //!   disk is below it is advised `RANDOM` whatever `data_read_advice` says, so a small object's GET reads only its own
 //!   pages and a large object's records keep their readahead ([`DEFAULT_RANDOM_BELOW_BYTES`] has the measurements).
+//! - `data_read_prefetch_bytes` (S6.27 read depth, XO order of 17 November 2026; 4 MiB on x86_64 by default, off
+//!   elsewhere, 0 off): every segment reader is opened anew for each window, so the kernel's readahead restarts at
+//!   every window and, at the default `read_ahead_kb` of 128, never ramps. A window read of a record longer than one
+//!   window therefore advises `WILLNEED` that many bytes past itself first ([`prefetch_range`]): the GET keeps its
+//!   drive reads in flight without depending on the helper's `read_ahead_kb` ([`DEFAULT_READ_PREFETCH_BYTES`]).
 //!
 //! - `data_write_direct` (S6.27 c); on by default since Rob's correction of 13 November 2026, "bypass page cache"
 //!   meaning PUTs): a record whose payload is at least `data_direct_min_bytes`, and whose span starts
@@ -54,7 +59,7 @@ use std::num::NonZeroU64;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use nv_stx_encoded_store::store::WriteIo;
+use nv_stx_encoded_store::store::{MAX_READ_WINDOW, WriteIo};
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::FormatError;
 use rustix::fs::{Advice, AtFlags, Mode, OFlags, StatxFlags, fadvise, fstat, openat2, statx};
@@ -156,6 +161,43 @@ pub const RANDOM_BELOW_BYTES_CEILING: u64 = 64 << 20;
 /// (x86_64) and +6.3 % (aarch64) GET throughput; large-object GETs were slower under RANDOM in every rwx3 cell (64 MiB and
 /// 1 GiB, 13 November 2026), so only small records take it. Records from 64 KiB to 64 MiB in between are unmeasured.
 pub const DEFAULT_RANDOM_BELOW_BYTES: u64 = 1 << 20;
+/// The largest `data_read_prefetch_bytes`: 64 MiB (0 is off).
+pub const READ_PREFETCH_BYTES_CEILING: u64 = 64 << 20;
+/// `data_read_prefetch_bytes` when absent, on x86_64: 4 MiB, the read depth the S6.27 GET-evict bed reached at
+/// `read_ahead_kb` 4096 (block C0, 0.97 of MinIO, `evidence/runs/s627z-get-evict-readahead-x86-20261117/`); the kernel's
+/// 128 KiB default kept about 21 drive reads in flight against MinIO's 114 (0.75-0.77).
+pub const DEFAULT_READ_PREFETCH_BYTES: u64 = 4 << 20;
+/// One `WILLNEED` call's reach: the kernel reads at most `max(io_pages, ra_pages)` per call (128 KiB under the default
+/// `read_ahead_kb`), so a prefetch is issued in steps of this size.
+const PREFETCH_STEP: u64 = 128 << 10;
+
+/// `data_read_prefetch_bytes` when absent: [`DEFAULT_READ_PREFETCH_BYTES`] on x86_64, off elsewhere (aarch64 keeps its
+/// `sequential` advice until its own A/B, q133).
+#[must_use]
+pub const fn platform_read_prefetch_bytes() -> u64 {
+    if cfg!(target_arch = "x86_64") {
+        DEFAULT_READ_PREFETCH_BYTES
+    } else {
+        0
+    }
+}
+
+/// The file range a window read of `[start, start + len)` in a record at segment offset `rec_off` prefetches, `ahead`
+/// bytes past the window's end: all of it for the record's first window, else only the part the previous window (which
+/// ended where this one starts) did not reach. `None` when there is nothing to prefetch, or on overflow. The offsets
+/// ignore the record prefix's few bytes: a page left short is one the read itself then reads.
+#[must_use]
+pub(crate) fn prefetch_range(rec_off: u64, start: u64, len: u64, ahead: u64) -> Option<(u64, u64)> {
+    let pos = rec_off.checked_add(start)?;
+    let end = pos.checked_add(len)?;
+    let to = end.checked_add(ahead)?;
+    let from = if start == 0 {
+        pos
+    } else {
+        end.max(pos.checked_add(ahead)?)
+    };
+    (from < to).then_some((from, to))
+}
 
 /// A pool's data-file I/O ([`crate::store::XfsStore::with_data_io`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +219,10 @@ pub struct DataIo {
     /// `data_random_below_bytes` (S6.18 L2 size gate, [`DEFAULT_RANDOM_BELOW_BYTES`] when absent; 0 is off): a reader
     /// opened for a record whose span on disk is below this many bytes is advised `RANDOM`, whatever `read_advice` says.
     pub random_below_bytes: u64,
+    /// `data_read_prefetch_bytes` (S6.27 read depth, [`platform_read_prefetch_bytes`] when absent; 0 is off): a window
+    /// read of a record longer than one window, in a page-cache read mode, first advises `WILLNEED` this many bytes past
+    /// its window, so a GET's drive reads stay in flight whatever the drive's `read_ahead_kb` is.
+    pub read_prefetch_bytes: u64,
 }
 
 impl Default for DataIo {
@@ -192,6 +238,7 @@ impl Default for DataIo {
             zero_ahead: true,
             read_advice: ReadAdvice::platform_default(),
             random_below_bytes: DEFAULT_RANDOM_BELOW_BYTES,
+            read_prefetch_bytes: platform_read_prefetch_bytes(),
         }
     }
 }
@@ -213,6 +260,8 @@ pub struct DataIoStats {
     pub sequential_readers: u64,
     /// Segment readers advised `RANDOM` at open (`data_read_advice`).
     pub random_readers: u64,
+    /// Window reads that advised `WILLNEED` ahead of themselves (`data_read_prefetch_bytes`).
+    pub prefetches: u64,
     /// The pool is latched to buffered reads.
     pub direct_refused: bool,
     /// The direct I/O alignment in use (0 until the first direct open).
@@ -265,6 +314,7 @@ pub(crate) struct PoolIo {
     fadvise_errors: AtomicU64,
     sequential_readers: AtomicU64,
     random_readers: AtomicU64,
+    prefetches: AtomicU64,
     /// S6.27 c): the write side's own latch, set for the pool's life on the first refused direct open or write.
     write_refused: AtomicBool,
     /// Test hook ([`crate::store::XfsStore::refuse_direct_writes_for_tests`]): the next direct write is refused.
@@ -309,6 +359,7 @@ impl PoolIo {
             fadvise_errors: AtomicU64::new(0),
             sequential_readers: AtomicU64::new(0),
             random_readers: AtomicU64::new(0),
+            prefetches: AtomicU64::new(0),
             write_refused: AtomicBool::new(false),
             inject_write_refusal: AtomicBool::new(false),
             direct_write_opens: AtomicU64::new(0),
@@ -416,6 +467,38 @@ impl PoolIo {
         };
     }
 
+    /// Whether a reader of a record of `span` bytes on disk prefetches (`data_read_prefetch_bytes`): the key is on, the
+    /// pool reads through the page cache, the record takes more than one window, and its reader is not advised `RANDOM`
+    /// ([`PoolIo::advise_reader`]).
+    pub(crate) fn prefetches(&self, span: u64) -> bool {
+        self.cfg.read_prefetch_bytes > 0
+            && self.cfg.read_mode != ReadMode::Direct
+            && span > MAX_READ_WINDOW
+            && span >= self.cfg.random_below_bytes
+            && self.cfg.read_advice != ReadAdvice::Random
+    }
+
+    /// S6.27 read depth (`data_read_prefetch_bytes`): before a window read of `[start, start + len)` of the record at
+    /// segment offset `rec_off`, advises `WILLNEED` up to `read_prefetch_bytes` past the window ([`prefetch_range`]), in
+    /// [`PREFETCH_STEP`] calls. The kernel starts those drive reads and returns; the reads that follow find their pages.
+    /// Advisory: an error stops this prefetch and is counted, never failing the read.
+    pub(crate) fn prefetch_window(&self, fd: BorrowedFd<'_>, rec_off: u64, start: u64, len: u64) {
+        let Some((from, to)) = prefetch_range(rec_off, start, len, self.cfg.read_prefetch_bytes)
+        else {
+            return;
+        };
+        let mut off = from;
+        while off < to {
+            let n = PREFETCH_STEP.min(to.saturating_sub(off));
+            if fadvise(fd, off, NonZeroU64::new(n), Advice::WillNeed).is_err() {
+                self.fadvise_errors.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            off = off.saturating_add(n);
+        }
+        self.prefetches.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// `DONTNEED` over `[start, end)` of a batch whose covering `fdatasync` returned OK; an error is ignored and
     /// counted.
     pub(crate) fn advise_written(&self, r: Result<(), Errno>) {
@@ -434,6 +517,7 @@ impl PoolIo {
             fadvise_errors: self.fadvise_errors.load(Ordering::Relaxed),
             sequential_readers: self.sequential_readers.load(Ordering::Relaxed),
             random_readers: self.random_readers.load(Ordering::Relaxed),
+            prefetches: self.prefetches.load(Ordering::Relaxed),
             direct_refused: self.refused.load(Ordering::Acquire),
             dio_align: self.align.load(Ordering::Acquire),
             dio_align_reported: self.align_reported.load(Ordering::Acquire),
@@ -921,6 +1005,7 @@ mod tests {
                 zero_ahead: true,
                 read_advice: ReadAdvice::None,
                 random_below_bytes: 0,
+                read_prefetch_bytes: 0,
             },
             [0xD1; 16],
         );
@@ -977,5 +1062,39 @@ mod tests {
         assert_eq!(DataIo::default().random_below_bytes, 1 << 20);
         drop(file);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// S6.27 read depth: a record's first window prefetches from its own start to `ahead` past its end; each later
+    /// window in order prefetches only the next window's worth past where the previous one reached, so a sequential
+    /// GET covers its record and `ahead` beyond it with no hole and no repeat. The oracle is the arithmetic by hand.
+    #[test]
+    fn prefetch_ranges_cover_a_sequential_read_without_holes_or_repeats() {
+        let (mib, ahead) = (1u64 << 20, 4u64 << 20);
+        let rec = 8192u64;
+        assert_eq!(
+            prefetch_range(rec, 0, mib, ahead),
+            Some((rec, rec + mib + ahead))
+        );
+        let mut reached = rec + mib + ahead;
+        for w in 1..4u64 {
+            let (from, to) = prefetch_range(rec, w * mib, mib, ahead).unwrap();
+            assert_eq!(
+                (from, to),
+                (reached, rec + (w + 1) * mib + ahead),
+                "window {w}"
+            );
+            reached = to;
+        }
+        // a window longer than `ahead` prefetches from its own end
+        assert_eq!(
+            prefetch_range(0, mib, mib, 4096),
+            Some((2 * mib, 2 * mib + 4096))
+        );
+        assert_eq!(prefetch_range(rec, mib, mib, 0), None);
+        assert_eq!(prefetch_range(u64::MAX - 1, 0, mib, ahead), None);
+        assert_eq!(
+            platform_read_prefetch_bytes(),
+            DataIo::default().read_prefetch_bytes
+        );
     }
 }

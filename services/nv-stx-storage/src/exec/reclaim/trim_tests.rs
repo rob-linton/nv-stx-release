@@ -18,6 +18,7 @@ use nv_stx_types::id::OutboxEventId;
 use super::*;
 use crate::exec::audit_sealer::CONSUMER as SEALER;
 use crate::exec::audit_sealer::run_tests::{Mem, block_on, ctx, scope};
+use crate::exec::metering_consumer::{CONSUMER as METERING, HELD};
 
 const P: u16 = 9;
 const HOUR: i64 = 3_600 * 1_000_000_000;
@@ -28,6 +29,10 @@ const OLD: i64 = NOW - 25 * HOUR;
 const FRESH: i64 = NOW - HOUR;
 
 fn event(mem: &Mem, order: u64, time_ns: i64) {
+    event_of(mem, order, time_ns, EventClass::AuditRequired);
+}
+
+fn event_of(mem: &Mem, order: u64, time_ns: i64, class: EventClass) {
     let mut id = [0x50; 16];
     id[8..].copy_from_slice(&order.to_be_bytes());
     let id = OutboxEventId::from_bytes(id).unwrap();
@@ -39,7 +44,7 @@ fn event(mem: &Mem, order: u64, time_ns: i64) {
     let e = OutboxEvent {
         bytes_through: None,
         id: id.as_bytes().to_vec(),
-        r#type: event_type(EventClass::AuditRequired),
+        r#type: event_type(class),
         time_ns,
         partition: u32::from(P),
         commit_order: order,
@@ -164,6 +169,7 @@ fn a_mandatory_consumer_that_lags_holds_the_trim_and_is_counted() {
         &scope(&c),
         P,
         &MANDATORY_CONSUMERS,
+        &HELD,
         crate::exec::audit_sealer::run_tests::bucket(),
         NOW,
         mint,
@@ -261,6 +267,7 @@ fn one_trim_transaction_stays_within_the_mutation_bound_and_the_pass_takes_the_r
         &scope(&c),
         P,
         &MANDATORY_CONSUMERS,
+        &HELD,
         crate::exec::audit_sealer::run_tests::bucket(),
         NOW,
         mint,
@@ -272,4 +279,71 @@ fn one_trim_transaction_stays_within_the_mutation_bound_and_the_pass_takes_the_r
     assert_eq!(trim(&mem, &r, NOW), 600 - TRIM_BATCH as usize);
     assert!(retained(&mem).is_empty());
     assert_eq!(mem.counts().1, 2, "two more transactions (255 + 90)");
+}
+
+/// WP-D3-02 task 2, SEAM-25 INV-BIL-03: `cp023.metering` holds the trim at the first `metering.evidence` event it
+/// has not acknowledged, with no row (cursor 0) and with a row behind it, and is named as the holder (DENY: no evidence
+/// is trimmed before CP-023 reads it). The events of other classes before it go as before.
+#[test]
+fn the_metering_consumer_holds_the_trim_at_its_first_unread_evidence() {
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    event(&mem, 1, OLD);
+    event_of(&mem, 2, OLD, EventClass::MeteringEvidence);
+    event(&mem, 3, OLD);
+    event_of(&mem, 4, OLD, EventClass::MeteringEvidence);
+    cursor(&mem, SEALER, 4);
+    cursor(&mem, RECLAIM_CONSUMER, 4);
+    // no cp023.metering row: held at order 2
+    assert_eq!(trim(&mem, &r, NOW), 1);
+    assert_eq!(retained(&mem), vec![2, 3, 4]);
+    assert_eq!(r.trim_held(), 1);
+    let c = ctx();
+    let held = || {
+        block_on(trim_outbox(
+            &mem,
+            &scope(&c),
+            P,
+            &MANDATORY_CONSUMERS,
+            &HELD,
+            crate::exec::audit_sealer::run_tests::bucket(),
+            NOW,
+            mint,
+        ))
+        .unwrap()
+    };
+    let t = held();
+    assert_eq!((t.trimmed, t.held_by.as_deref()), (0, Some(METERING)));
+    // a row that read through order 2 passes it and holds at the next evidence, order 4
+    cursor(&mem, METERING, 2);
+    assert_eq!(trim(&mem, &r, NOW), 2);
+    assert_eq!(retained(&mem), vec![4]);
+    let t = held();
+    assert_eq!((t.trimmed, t.held_by.as_deref()), (0, Some(METERING)));
+    // once it has read all of them, the rest goes
+    cursor(&mem, METERING, 4);
+    assert_eq!(trim(&mem, &r, NOW), 1);
+    assert!(retained(&mem).is_empty());
+}
+
+/// WP-D3-02 task 2 PRESERVE: a partition with no metering evidence trims as before, though `cp023.metering` has no
+/// row (it never holds another class), and the other consumers still hold their events.
+#[test]
+fn the_metering_consumer_never_holds_another_class() {
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    for o in 1..=3 {
+        event_of(&mem, o, OLD, EventClass::ObjectCommitted);
+    }
+    cursor(&mem, SEALER, 3);
+    cursor(&mem, RECLAIM_CONSUMER, 2);
+    assert_eq!(trim(&mem, &r, NOW), 2);
+    assert_eq!(retained(&mem), vec![3]);
+    cursor(&mem, RECLAIM_CONSUMER, 3);
+    assert_eq!(trim(&mem, &r, NOW), 1);
+    assert!(retained(&mem).is_empty());
 }

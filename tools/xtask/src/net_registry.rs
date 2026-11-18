@@ -73,12 +73,13 @@ const TLS_POLICIES: [&str; 6] = [
     "tls.quic",
 ];
 /// §3.7 pre-authentication classes.
-const PREAUTH: [(&str, &str); 5] = [
+const PREAUTH: [(&str, &str); 6] = [
     ("s3", "S3"),
     ("mgmt", "Management"),
     ("service-mtls", "Service"),
     ("kms", "Kms"),
     ("local", "Local"),
+    ("telemetry", "Telemetry"),
 ];
 /// SEAM-11 §3.8 `DeploymentRole` names.
 const ROLES: [(&str, &str); 11] = [
@@ -155,10 +156,27 @@ fn lookup<'a>(table: &[(&str, &'a str)], key: &str) -> Option<&'a str> {
     table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
 }
 
+/// Whether `u` is a provider process unit name: the rule of `nv_stx_net::registry::ProviderUnit::new` (1-63 bytes of
+/// lowercase ASCII letters, digits and `-`, starting with a letter), which the generated row's unit skips.
+fn provider_unit_ok(u: &str) -> bool {
+    (1..=63).contains(&u.len())
+        && u.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && u.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// The Rust expression of a `service` value; `None` when it is not one.
 fn service_expr(s: &str) -> Option<String> {
     if let Some(v) = lookup(&SERVICES, s) {
         return Some(format!("crate::registry::ServiceKind::{v}"));
+    }
+    // a provider process unit, `nv-stx-provider@<unit>` (S4.21: 0x0013 `lb.telemetry.wt` of `provider:cp-020`)
+    if let Some(unit) = s.strip_prefix("provider:") {
+        return provider_unit_ok(unit).then(|| {
+            format!(
+                "crate::registry::ServiceKind::ProviderProcess(crate::registry::ProviderUnit::registered(\"{unit}\"))"
+            )
+        });
     }
     let name = s.strip_prefix("third-party:")?;
     let ok = !name.is_empty()
@@ -554,6 +572,24 @@ mod tests {
         );
     }
 
+    /// S4.21: the CP-020 fast listener row (0x0013): a `provider:<unit>` service renders the provider process kind, and
+    /// the `telemetry` class and a UDP/QUIC transport render as such.
+    #[test]
+    fn a_provider_row_renders_its_unit() {
+        let row = "[[listener]]\nid = 0x0013\nname = \"lb.telemetry.wt\"\nservice = \"provider:cp-020\"\n\
+                   plane = \"management\"\ntransport = \"udp-quic\"\nalpn = [\"h3\"]\ndefault_port = 7446\n\
+                   tls_policy = \"tls.quic\"\npreauth = \"telemetry\"\nenabled_when = \"provider-installed:cp-020\"\n";
+        let out = generate_from(&format!("{HEAD}{row}")).expect("valid");
+        let body = &out[0].1;
+        assert!(body.contains(
+            "service: crate::registry::ServiceKind::ProviderProcess(crate::registry::ProviderUnit::registered(\"cp-020\")),"
+        ));
+        assert!(body.contains("ListenerTransport::UdpQuic { alpn: &[\"h3\"] }"));
+        assert!(body.contains("preauth: crate::registry::PreAuthClass::Telemetry,"));
+        assert!(body.contains("default_port: Some(7446),"));
+        assert!(body.contains("tls_policy: Some(\"tls.quic\"),"));
+    }
+
     #[test]
     fn socket_mode_renders_octal() {
         let out =
@@ -597,10 +633,20 @@ mod tests {
             &format!("{HEAD}{}", t.replace("\"s3\"\n", "\"open\"\n")),
             "not a §3.7 class",
         );
-        refused(
-            &format!("{HEAD}{}", t.replace("\"lb\"", "\"provider:cp-020\"")),
-            "service",
-        );
+        // a provider unit is `provider:<unit>` with the ProviderUnit rule; anything else is not a service form
+        for bad in [
+            "provider:",
+            "provider:CP-020",
+            "provider:cp_020",
+            "provider:-cp",
+            "providers:cp-020",
+            "nv-stx-provider@cp-020",
+        ] {
+            refused(
+                &format!("{HEAD}{}", t.replace("\"lb\"", &format!("\"{bad}\""))),
+                "service",
+            );
+        }
         refused(
             &format!(
                 "{HEAD}{}",

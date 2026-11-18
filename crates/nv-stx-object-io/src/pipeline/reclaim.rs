@@ -67,7 +67,7 @@ use nv_stx_metadata::records::multipart::{
     MultipartPart, MultipartUpload, UploadState,
 };
 use nv_stx_metadata::records::object_tags::ObjectTags;
-use nv_stx_metadata::records::outbox::{OutboxConsumer, OutboxEvent};
+use nv_stx_metadata::records::outbox::{OutboxConsumer, OutboxEvent, event_type};
 use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
 use nv_stx_metadata::records::publication::{
     ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion, ObjectVersionOrder,
@@ -4628,17 +4628,25 @@ pub struct Trimmed {
 /// by every consumer in `mandatory` (its `acked_order` is at or past the event) and its `time_ns` is at least
 /// [`OUTBOX_RETENTION_NS`] before `now_ns`. It stops at the first event that fails either test, so retained events
 /// stay gap-free and a trimmed prefix is all an optional consumer can meet (`MD_FEED_GAP`). A mandatory consumer with
-/// no cursor row holds the trim at order 0. At most [`TRIM_BATCH`] events per call, in one transaction committed
-/// under a standalone marker naming `marker_bucket`. The cursors are read at the transaction's snapshot; a cursor
-/// only moves forward, so a stale read only trims less. `now_ns` is the caller's commit clock, never a wall clock.
+/// no cursor row holds the trim at order 0. A consumer in `class_held` (WP-D3-02 task 2: `cp023.metering`) holds only
+/// the events of its one class (§3.12: an event waits for the mandatory consumers whose class filter includes it): the
+/// trim stops at the first event of that class past its cursor (no row: cursor 0), and passes the other classes. At
+/// most [`TRIM_BATCH`] events per call, in one transaction committed under a standalone marker naming `marker_bucket`.
+/// The cursors are read at the transaction's snapshot; a cursor only moves forward, so a stale read only trims less.
+/// `now_ns` is the caller's commit clock, never a wall clock.
 ///
 /// # Errors
 /// Store errors reading the cursors or the events, or committing the deletes.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the trim's inputs: store, scope, partition, both consumer sets, marker bucket, clock and minter"
+)]
 pub async fn trim_outbox<M: MetadataAuthority>(
     md: &M,
     scope: &MetadataScope,
     partition: u16,
     mandatory: &[&str],
+    class_held: &[(&str, EventClass)],
     marker_bucket: BucketId,
     now_ns: i64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
@@ -4662,6 +4670,18 @@ pub async fn trim_outbox<M: MetadataAuthority>(
             cursors.push((*id, acked));
         }
         let acked_by_all = cursors.iter().map(|(_, a)| *a).min().unwrap_or(0);
+        let mut class_cursors = Vec::with_capacity(class_held.len());
+        for (id, class) in class_held {
+            let ck = OutboxConsumerKey {
+                consumer_id: (*id).into(),
+                partition,
+            };
+            let acked = txn
+                .get::<OutboxConsumer>(&ck)
+                .await?
+                .map_or(0, |c| c.record.acked_order);
+            class_cursors.push((*id, event_type(*class), acked));
+        }
         let front = txn.outbox_from(partition, 1, TRIM_BATCH).await?;
         let mut done = Trimmed::default();
         for (k, ev) in &front {
@@ -4673,6 +4693,14 @@ pub async fn trim_outbox<M: MetadataAuthority>(
                     .iter()
                     .find(|(_, a)| *a < k.commit_order)
                     .map(|(id, _)| (*id).to_owned());
+                break;
+            }
+            // SEAM-25 INV-BIL-03: an event of a class-held consumer's class waits for that consumer's cursor
+            if let Some((id, _, _)) = class_cursors
+                .iter()
+                .find(|(_, t, a)| *t == ev.r#type && *a < k.commit_order)
+            {
+                done.held_by = Some((*id).to_owned());
                 break;
             }
             txn.delete::<OutboxEvent>(k)?;

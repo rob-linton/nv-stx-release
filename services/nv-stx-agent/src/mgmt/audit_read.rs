@@ -9,7 +9,8 @@
 //!   byte 1, the last returned position (u64 big-endian) and the first 16 bytes of SHA-256 over the domain
 //!   `nv-stx.audit-cursor.v1`, the caller's principal ID bytes, this node's ID bytes and the canonical filter (empty
 //!   in v1). Every way a cursor can be wrong is one refusal, `MGT_INVALID_CURSOR`; it is a position, never
-//!   authorization.
+//!   authorization. `GET /v1/system/plugin-installations` reuses this cursor form and these query words under its own
+//!   domain ([`cursor_in`], [`parse_query_in`]), so neither list's cursor resolves on the other.
 //! - The host journal never removes an audit record (compaction moves `0x0100` frames to `audit-` files, it never
 //!   drops them), so it reports no retention floor and `truncated_before` is null; [`page`] takes the floor so the gap
 //!   rule is exercised where a floor exists.
@@ -58,10 +59,11 @@ pub(crate) struct Query {
 }
 
 /// The cursor binding: the first 16 bytes of SHA-256(domain ‖ principal ‖ node ‖ canonical filter), the filter empty
-/// in v1.
-fn binding(principal: &[u8; 16], node: &[u8; 16]) -> [u8; 16] {
+/// in v1. `domain` is the list's own ([`CURSOR_DOMAIN`] for the audit list), so one list's cursor never resolves on
+/// another.
+fn binding(domain: &[u8], principal: &[u8; 16], node: &[u8; 16]) -> [u8; 16] {
     let mut ctx = digest::Context::new(&digest::SHA256);
-    ctx.update(CURSOR_DOMAIN);
+    ctx.update(domain);
     ctx.update(principal);
     ctx.update(node);
     let d = ctx.finish();
@@ -80,17 +82,33 @@ fn hex(b: &[u8]) -> String {
     s
 }
 
-/// The cursor after `position` for `principal` on `node`.
+/// The audit list's cursor after `position` for `principal` on `node`.
 pub(crate) fn cursor(position: u64, principal: &[u8; 16], node: &[u8; 16]) -> String {
+    cursor_in(CURSOR_DOMAIN, position, principal, node)
+}
+
+/// The cursor after `position` for `principal` on `node`, bound to the list `domain` names: the one cursor form of
+/// the agent's journal-position lists (the audit list's, and `GET /v1/system/plugin-installations`'s).
+pub(crate) fn cursor_in(
+    domain: &[u8],
+    position: u64,
+    principal: &[u8; 16],
+    node: &[u8; 16],
+) -> String {
     let mut b = Vec::with_capacity(CURSOR_LEN);
     b.push(CURSOR_VERSION);
     b.extend_from_slice(&position.to_be_bytes());
-    b.extend_from_slice(&binding(principal, node));
+    b.extend_from_slice(&binding(domain, principal, node));
     hex(&b)
 }
 
-/// The position a cursor carries, when it is exactly one this node issued to `principal`.
-fn position_of(c: &str, principal: &[u8; 16], node: &[u8; 16]) -> Result<u64, QueryError> {
+/// The position a cursor carries, when it is exactly one this node issued to `principal` for the list `domain` names.
+fn position_of(
+    domain: &[u8],
+    c: &str,
+    principal: &[u8; 16],
+    node: &[u8; 16],
+) -> Result<u64, QueryError> {
     // SEAM-17 INV-MGT-09: undecodable, wrong length, wrong version and another binding are one refusal
     if c.len() != CURSOR_LEN * 2 || !c.bytes().all(|x| matches!(x, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(QueryError::Cursor);
@@ -103,7 +121,7 @@ fn position_of(c: &str, principal: &[u8; 16], node: &[u8; 16]) -> Result<u64, Qu
         [v, rest @ ..] if *v == CURSOR_VERSION && rest.len() == CURSOR_LEN - 1 => {
             let (pos, bind) = rest.split_at(8);
             let pos = <[u8; 8]>::try_from(pos).map_err(|_| QueryError::Cursor)?;
-            if bind != binding(principal, node) {
+            if bind != binding(domain, principal, node) {
                 return Err(QueryError::Cursor);
             }
             Ok(u64::from_be_bytes(pos))
@@ -116,6 +134,17 @@ fn position_of(c: &str, principal: &[u8; 16], node: &[u8; 16]) -> Result<u64, Qu
 /// `cursor` at most once each; any other parameter, a malformed one or a page size outside `1..=500` is refused,
 /// never clamped (S6m-R2).
 pub(crate) fn parse_query(
+    query: Option<&str>,
+    principal: &[u8; 16],
+    node: &[u8; 16],
+) -> Result<Query, QueryError> {
+    parse_query_in(CURSOR_DOMAIN, query, principal, node)
+}
+
+/// [`parse_query`] for the list `domain` names: the same query words, bounds and cursor rules, its cursor bound to
+/// that list.
+pub(crate) fn parse_query_in(
+    domain: &[u8],
     query: Option<&str>,
     principal: &[u8; 16],
     node: &[u8; 16],
@@ -144,7 +173,9 @@ pub(crate) fn parse_query(
             .ok_or(QueryError::Field(PARAM_PAGE_SIZE))?,
         Some(_) => return Err(QueryError::Field(PARAM_PAGE_SIZE)),
     };
-    let after = cur.map(|c| position_of(c, principal, node)).transpose()?;
+    let after = cur
+        .map(|c| position_of(domain, c, principal, node))
+        .transpose()?;
     Ok(Query {
         page_size: usize::try_from(page_size).map_err(|_| QueryError::Field(PARAM_PAGE_SIZE))?,
         after,
@@ -389,17 +420,29 @@ mod tests {
         let c = cursor(7, &P, &N);
         assert_eq!(c.len(), 50);
         assert!(c.starts_with("010000000000000007"), "{c}");
-        assert_eq!(position_of(&c, &P, &N), Ok(7));
+        assert_eq!(position_of(CURSOR_DOMAIN, &c, &P, &N), Ok(7));
         assert_eq!(
             parse_query(Some(&format!("cursor={c}&page_size=2")), &P, &N),
             Ok(q(Some(7), 2))
         );
         let other_principal = cursor(7, &[0x12; 16], &N);
         let other_node = cursor(7, &P, &[0x41; 16]);
+        // another list's cursor (the installations list's) never resolves here, nor this one there
+        let other_list = cursor_in(nv_stx_mgmt_api::installation::LIST_CURSOR_DOMAIN, 7, &P, &N);
+        assert_eq!(
+            parse_query_in(
+                nv_stx_mgmt_api::installation::LIST_CURSOR_DOMAIN,
+                Some(&format!("cursor={c}")),
+                &P,
+                &N
+            ),
+            Err(QueryError::Cursor)
+        );
         let v2 = format!("02{}", &c[2..]);
         for bad in [
             other_principal.as_str(),
             other_node.as_str(),
+            other_list.as_str(),
             v2.as_str(),
             &c[..48],
             &format!("{c}00"),
@@ -408,7 +451,11 @@ mod tests {
             "",
             "zz",
         ] {
-            assert_eq!(position_of(bad, &P, &N), Err(QueryError::Cursor), "{bad}");
+            assert_eq!(
+                position_of(CURSOR_DOMAIN, bad, &P, &N),
+                Err(QueryError::Cursor),
+                "{bad}"
+            );
             assert_eq!(
                 parse_query(Some(&format!("cursor={bad}")), &P, &N),
                 Err(QueryError::Cursor),
