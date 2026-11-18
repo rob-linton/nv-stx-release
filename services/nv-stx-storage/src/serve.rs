@@ -454,7 +454,7 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
     let read: Option<tokio::runtime::Handle> = None;
     let code = rt.block_on(async {
         // boxed: clippy::large_futures measured this future at 16 KiB on the S4.21 branch, and first_tenant's realm
-        // start grows it further (train-20261114T234830Z)
+        // start grows it further (train-20261114T234830Z); the start future holds every scope the metadata paths build
         match Box::pin(start_and_serve(cfg, read)).await {
             Ok(()) => 0,
             Err(e) => {
@@ -980,6 +980,8 @@ pub(crate) async fn product_prestart(
                 .with_idle_trim(cfg.idle_trim_after_s)
                 // S4.4 slice 2: the scrub at `[scrub] bytes_per_s` (absent or 0: off)
                 .with_scrub(cfg.scrub_bytes_per_s)
+                // S6.23 L1: T of the release observer (`membership.release_after_ms`, default 10 min), as on the bed
+                .with_release_after(cfg.membership_release_after_ms)
                 // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI
                 // only when the key is set; set with no provider, or one the loader refuses, the start is refused
                 .with_ec(
@@ -1026,17 +1028,40 @@ pub(crate) async fn product_prestart(
                     // the META host's ResolveRead and listing wait for this process's background publications
                     host.set_bench(Arc::clone(ack));
                 }
-                // S6.23 M9-1: membership runs only when the ClusterMembership record names this node (read once,
-                // bounded); no record, a failed read or no entry leaves it off: no lease, no fence, no thread
+                // S6.23 M9-1: membership runs only when the ClusterMembership record names this node; no record or no
+                // entry leaves it off: no lease, no fence, no thread. S6.23 L1: a transient read failure is retried
+                // with backoff until the record answers, so a joined node never starts with membership off
                 let declared = bench.is_some()
-                    && crate::exec::membership::product_declared(
-                        authority.authority().cluster_membership(),
+                    && crate::exec::membership::product_declared_retrying(
+                        || authority.authority().cluster_membership(),
                         service.issuer.node,
                         crate::product_meta::PD_CONNECT_TIMEOUT,
                     )
                     .await;
                 let e = e.with_bench(bench).with_product_membership(declared);
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
+                // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node
+                #[cfg(feature = "dev-gate")]
+                let staged = cfg.dev_gate.as_ref().map(|g| g.release_digest);
+                #[cfg(not(feature = "dev-gate"))]
+                let staged = None;
+                // S2.7 task 3 slice 2: its descriptor, admitted now; a refused one stops the start (never configless)
+                #[cfg(feature = "dev-gate")]
+                let staged_descriptor = match &cfg.dev_gate_descriptor {
+                    None => None,
+                    Some(path) => {
+                        let bytes = std::fs::read(path).map_err(|e| {
+                            product_refused(format!("{}: {e}", crate::config::DESCRIPTOR_KEY))
+                        })?;
+                        let d = crate::scc_metadata::descriptor::StagedDescriptor::admit(&bytes)
+                            .map_err(|e| {
+                                product_refused(format!("{}: {e}", crate::config::DESCRIPTOR_KEY))
+                            })?;
+                        Some(Arc::new(d))
+                    }
+                };
+                #[cfg(not(feature = "dev-gate"))]
+                let staged_descriptor = None;
                 // S4.13 slice 1 (R32a rule 1): the accelerator capability answer, decided once here, before the
                 // supervisor channel is served; a CapabilityQuery is answered from it and never re-runs discovery
                 let capability = crate::capability::at_activation(
@@ -1051,6 +1076,10 @@ pub(crate) async fn product_prestart(
                     service,
                     e.s1_boot(),
                     time,
+                    crate::scc_metadata::Staged {
+                        release: staged,
+                        descriptor: staged_descriptor,
+                    },
                     crate::scc_metadata::backup_policy::backup_development(cfg),
                     // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
                     start

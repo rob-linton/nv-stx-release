@@ -156,6 +156,40 @@ struct State {
     /// S6.23: the (tenant, namespace) of every answered PUT whose live publication a writer lock refused in this
     /// process ([`BenchAck::floor_holds`]): their closed segments never join the replay floor until a restart.
     floor_held: BTreeSet<([u8; 16], [u8; 16])>,
+    /// S4.3 C2 (SEAM-03 ruling R-S43C1-b): the keys of each answered, unfinished ticket's sealed records, noted when
+    /// its job is handed over ([`Slot::send`], [`Slot::hold`]) and dropped when it finishes; the retirement census reads
+    /// it ([`BenchAck::pending_sealed_under`]). A ticket whose records are all raw has no entry.
+    sealed: HashMap<u64, PendingSeal>,
+}
+
+/// S4.3 C2: what one answered publication's sealed records are under (never logged: key bytes stay in process).
+#[derive(Debug, Clone)]
+struct PendingSeal {
+    /// The namespace the PUT writes into (a key is of one namespace's domain).
+    namespace: NamespaceScope,
+    /// The `KeyRef v1` of each sealed record whose key the sealer reported.
+    keys: Vec<[u8; nv_stx_object_io::pipeline::seal::KEY_REF_LEN]>,
+    /// A sealed record names no key (it could be under any version of its namespace's keys).
+    unknown: bool,
+}
+
+impl PendingSeal {
+    /// `job`'s entry: its records' keys, and whether a sealed one (by its receipt's representation) names none; `None`
+    /// when every record is raw.
+    fn of(job: &Job) -> Option<Self> {
+        let refs = job.ready.key_refs();
+        let unknown = job.ready.receipts().iter().any(|r| {
+            u32::from(r.representation.encryption.code)
+                != u32::from(nv_stx_format::record::ENCRYPTION_NONE)
+                && !refs.iter().any(|(id, _)| *id == r.record_id)
+        });
+        let keys: Vec<_> = refs.iter().map(|(_, k)| *k).collect();
+        (unknown || !keys.is_empty()).then(|| Self {
+            namespace: *job.ctx.scope(),
+            keys,
+            unknown,
+        })
+    }
 }
 
 /// S6.23 (q81, eventual cross-node visibility): the publication lag, from a one-sync PUT's answer to its background
@@ -1392,6 +1426,7 @@ impl BenchAck {
             s.keys.remove(&k);
         }
         s.stamps.remove(&t.seq);
+        s.sealed.remove(&t.seq);
         let zero = s.buckets.get_mut(&t.bucket).is_some_and(|q| {
             q.remove(&t.seq);
             q.is_empty()
@@ -1497,6 +1532,69 @@ impl BenchAck {
         self.lock().buckets.values().fold(0u64, |n, q| {
             n.saturating_add(u64::try_from(q.len()).unwrap_or(u64::MAX))
         })
+    }
+
+    /// S4.3 C2 (R-S43C1-b): notes the sealed records of `job`, answered under `ticket`, until the ticket finishes.
+    fn note_sealed(&self, ticket: &Ticket, job: &Job) {
+        if let Some(p) = PendingSeal::of(job) {
+            self.lock().sealed.insert(ticket.seq, p);
+        }
+    }
+
+    /// TEST ONLY: notes `ticket`'s sealed records as [`Slot::send`] would for a job of them (a live job's keys come only
+    /// from an object-io sealed session, which a census test cannot build).
+    #[cfg(test)]
+    pub(crate) fn note_sealed_for_test(
+        &self,
+        ticket: &Ticket,
+        namespace: NamespaceScope,
+        keys: Vec<[u8; nv_stx_object_io::pipeline::seal::KEY_REF_LEN]>,
+        unknown: bool,
+    ) {
+        self.lock().sealed.insert(
+            ticket.seq,
+            PendingSeal {
+                namespace,
+                keys,
+                unknown,
+            },
+        );
+    }
+
+    /// S4.3 C2 (SEAM-03 ruling R-S43C1-b), the retirement census's read: whether this node's acknowledged, unpublished
+    /// one-sync writes may hold a record sealed under the key version whose `KeyRef v1` is `key` (of `namespace`): a
+    /// live answered publication with a record under it, or with a sealed record of `namespace` that names no key.
+    /// Unknown counts as under it: while the start's crash replay has not settled the answered writes on disk (after a
+    /// restart their keys are not known), or while any answered write is kept unpublished for a later start
+    /// ([`super::bench_replay::GivenUp`], which records no key). Read only.
+    pub(crate) fn pending_sealed_under(&self, key: &[u8], namespace: &NamespaceScope) -> bool {
+        if self.replay_pending() {
+            tracing::warn!(
+                "storage: retirement census: the start's one-sync replay has not finished; pending keys unknown"
+            );
+            return true;
+        }
+        if self.given_up.get().is_some_and(|g| !g.is_empty()) {
+            tracing::warn!(
+                "storage: retirement census: an answered one-sync write is kept for a later start; its key is unknown"
+            );
+            return true;
+        }
+        let s = self.lock();
+        let (under, unknown) = s.sealed.values().fold((0u64, 0u64), |(u, n), p| {
+            (
+                u + u64::from(p.keys.iter().any(|k| k.as_slice() == key)),
+                n + u64::from(p.unknown && p.namespace == *namespace),
+            )
+        });
+        if under + unknown > 0 {
+            tracing::warn!(
+                under,
+                unknown,
+                "storage: retirement census: answered one-sync writes under the key are not published yet"
+            );
+        }
+        under + unknown > 0
     }
 
     /// S6.20 E3b-3: sets the T1 audit sealer whose reserve one-sync PUTs read (once; a second call is ignored).
@@ -3501,6 +3599,9 @@ fn answered_chunks(job: &Job) -> Option<AnsweredChunks> {
 /// The publication request of `job`, for `put` (the job's own, or with the arm's head-age guard).
 fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> {
     PublishRequest {
+        // S4.3 C2 (R-S43C1-c): an answered PUT is never refused for its lease (`answered` below); the census blocks on
+        // it instead while it is pending ([`BenchAck::pending_sealed_under`])
+        lease_guard: None,
         ctx: &job.ctx,
         put,
         verdict: &job.verdict,
@@ -3594,6 +3695,8 @@ impl Slot {
     /// publishes it itself ([`Unsent::publish_inline`]).
     pub(crate) fn send(self, job: Box<Job>) -> Result<(), Unsent> {
         let Self { jobs, place } = self;
+        // S4.3 C2 (R-S43C1-b): from its answer on, the census sees the job's sealed records until its ticket finishes
+        place.ack.note_sealed(&place.ticket, &job);
         #[cfg(test)]
         let jobs = thread_gone(jobs);
         jobs.send((Instant::now(), job, place))
@@ -3604,6 +3707,7 @@ impl Slot {
     /// publishes it before the answer ([`Unsent::publish_inline`]): the T1 reserve turned Unknown between the place
     /// and the answer, and an Unknown reserve never answers one-sync.
     pub(crate) fn hold(self, job: Box<Job>) -> Unsent {
+        self.place.ack.note_sealed(&self.place.ticket, &job);
         Unsent {
             job,
             place: self.place,
@@ -3727,7 +3831,10 @@ impl BenchPut {
                         "cp019.publish"
                     };
                     let took = u64::try_from(span_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    s.record(op, start, took, published.is_ok());
+                    // S3.7: the committed version, the join to its object.committed deliveries (a part's commit
+                    // publishes no version)
+                    let version = job.part.is_none().then(|| *job.put.generation.as_bytes());
+                    s.record(op, start, took, published.is_ok(), version);
                 }
                 match published {
                     Ok(()) => {
