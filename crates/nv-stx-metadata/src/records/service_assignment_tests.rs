@@ -148,10 +148,10 @@ fn the_stored_value_round_trips_and_its_revision_is_the_record_revision() {
     let skewed = encode_value(&kh, &h, &encode_body(&body).unwrap()).unwrap();
     assert!(decode_service_assignment(&k, &skewed).is_err());
     // DENY: another schema id under the family
-    let mut h2 = h.clone();
-    h2.schema_id = 0x033A;
-    h2.record_revision = 3;
-    let other = encode_value(&kh, &h2, &encode_body(&body).unwrap()).unwrap();
+    let mut h_other = h.clone();
+    h_other.schema_id = 0x033A;
+    h_other.record_revision = 3;
+    let other = encode_value(&kh, &h_other, &encode_body(&body).unwrap()).unwrap();
     assert!(decode_service_assignment(&k, &other).is_err());
     // DENY: the writer refuses a body that breaks a rule, and a key of another family
     let zero = ServiceAssignment {
