@@ -392,6 +392,8 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
         assert_eq!(v["op"], "ext.hook");
         assert_eq!(v["status"], status);
         assert_eq!(v["correlation"], "31".repeat(16));
+        // S3.7: the delivered version (commit 0x31's generation, 0x41), the join to its PUT's publication line
+        assert_eq!(v["version_generation"], "41".repeat(16));
         assert_eq!(v["ext"]["hook"], "object.committed");
         assert_eq!(v["ext"]["package_digest"], "d7".repeat(32));
         assert!(v["ext"]["binding_generation"].is_null());
