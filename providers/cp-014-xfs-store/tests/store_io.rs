@@ -2601,6 +2601,7 @@ mod data_io_modes {
             zero_ahead: true,
             read_advice: ReadAdvice::None,
             random_below_bytes: 0,
+            read_prefetch_bytes: 0,
         }
     }
 
@@ -2644,6 +2645,64 @@ mod data_io_modes {
             assert_eq!(got, (1, 2), "{mode:?}: {s:?}");
             assert_eq!(s.fadvise_errors, 0, "{mode:?}: {s:?}");
         }
+    }
+
+    /// S6.27 read depth `data_read_prefetch_bytes`: every window read of a record longer than one window prefetches
+    /// ahead of itself in `buffered` and `dontneed`, never in `direct`, never for a one-window record, never with the
+    /// key at 0 or under `random` advice; every read stays byte-exact (prefetch is advice, the bytes are the read's).
+    /// The oracle of each count is the number of window reads of the large record the test made.
+    #[test]
+    fn s627_window_reads_of_a_large_record_prefetch_ahead_and_stay_byte_exact() {
+        for mode in ReadMode::ALL {
+            for (prefetch, advice) in [
+                (4u64 << 20, ReadAdvice::None),
+                (0, ReadAdvice::None),
+                (4 << 20, ReadAdvice::Random),
+            ] {
+                let pool = pool_with(AllocationState::Active);
+                let st = store_io(
+                    &pool,
+                    ALIGN,
+                    DataIo {
+                        read_prefetch_bytes: prefetch,
+                        read_advice: advice,
+                        ..io(mode, false)
+                    },
+                );
+                let sc = scope(&OWNER, rw());
+                let d = OWNER.security_domain_id;
+                let small = pattern(1, 3000);
+                let big = pattern(2, (3 << 20) + 77);
+                let rs = block_on(st.write_records(
+                    &sc,
+                    batch(&[
+                        record(1, d, &small, &[profile_context()]),
+                        record(2, d, &big, &[profile_context()]),
+                    ]),
+                ))
+                .unwrap();
+                let at = format!("{mode:?} prefetch {prefetch} {advice:?}");
+                check_range(&st, &sc, &rs[0], &small, 0, 3000);
+                // the large record's four windows in order, as a GET reads them, then one from its middle
+                for w in 0..4u64 {
+                    let n = (1u64 << 20).min(big.len() as u64 - (w << 20));
+                    check_range(&st, &sc, &rs[1], &big, w << 20, n);
+                }
+                check_range(&st, &sc, &rs[1], &big, 12_345, 100_000);
+                let s = st.data_io_stats();
+                let on = prefetch > 0 && mode != ReadMode::Direct && advice != ReadAdvice::Random;
+                assert_eq!(s.prefetches, if on { 5 } else { 0 }, "{at}: {s:?}");
+                assert_eq!(s.fadvise_errors, 0, "{at}: {s:?}");
+            }
+        }
+        assert_eq!(
+            DataIo::default().read_prefetch_bytes,
+            if cfg!(target_arch = "x86_64") {
+                4 << 20
+            } else {
+                0
+            }
+        );
     }
 
     /// q121 `data_read_advice`: `sequential` (and S6.18 L2's `random`) advises each segment reader once at open in
@@ -3064,6 +3123,7 @@ mod data_io_modes {
                 zero_ahead: true,
                 read_advice: ReadAdvice::None,
                 random_below_bytes: 0,
+                read_prefetch_bytes: 0,
             }
         }
 

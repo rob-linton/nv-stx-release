@@ -54,7 +54,7 @@ use crate::admin::handlers::{
     ListKeysOp, OP_GET_KEY, OP_KEY_DESTRUCTION, OP_REGISTER_SECURITY_DOMAIN, OP_REVOKE_KEY,
     OP_ROTATE_KEY, RevokeOp, RotateOp, VerifiedAdminRequest,
 };
-use crate::destroy::{DestroyReason, KeyRetentionClearanceView};
+use crate::destroy::{ClearanceAnswer, DestroyReason};
 use crate::state::EntryContext;
 use crate::state::codec::Code;
 use crate::state::records::RevocationReason;
@@ -75,7 +75,7 @@ pub struct DestroyStandIns {
     /// The entry the request applies in.
     pub entry: EntryContext,
     /// Guard 2: the kernel's clearance, if it issued one.
-    pub clearance: Option<KeyRetentionClearanceView>,
+    pub clearance: ClearanceAnswer,
     /// Guard 3: SEAM-24 backup-key dependencies naming the version.
     pub backup_key_dependencies: u32,
     /// Guard 3: retained KMS backups holding the version.
