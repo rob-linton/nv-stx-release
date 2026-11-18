@@ -27,8 +27,9 @@
 //!   `audit.required` event is emitted into partition 0, and the outcome's `0x0B` record is inserted. All of it commits
 //!   together or none of it does; a concurrent change of the tenant's document conflicts instead of passing unseen.
 //! - **Tenant writes (S4.2-B, WP-D3-02 task 5).** [`put_namespace_limits`] still refuses a tenant target
-//!   (`ERR_FEATURE_PLANNED`, before anything is read); [`put_tenant_limits`] serves it, in ONE transaction under the
-//!   tenant target's `LimitsAdmin` scope:
+//!   (`ERR_FEATURE_PLANNED`, before anything is read); [`put_tenant_limits`] serves it, its document write in ONE
+//!   transaction under the tenant target's `LimitsAdmin` scope (after a read-only PRE run of the same checks and the
+//!   envelope refresh, "Enforced first" below):
 //!   1. **Role (SEAM-21 INV-ADM-19: only a super administrator sets a tenant's ceilings; SEAM-14 INV-AUZ-17).** The
 //!      role is never the request's and no owner check grants it. The actor's Principal `0x04` at the SYSTEM home is
 //!      read for update, the System RoleBinding `0x06` rows are read in one bounded range (the System scope at
@@ -53,8 +54,10 @@
 //!   All of it commits together or none of it does (SEAM-17 INV-MGT-12).
 //! - **Enforced first (S4.19 T3, SEAM-21 §3.8.3).** Before a namespace's document is written, [`put_namespace_limits`]
 //!   issues, installs and accepts the namespace's BudgetGrant in their own transactions ([`crate::budget_grant`]).
-//!   A tenant's document is still configured only (no envelope refresh), no `limits.changed` event is emitted, and
-//!   nothing charges a namespace's shards yet, so `/limits` reports `apply_state` `pending`.
+//!   (S4.19 envelope refresh) Before a tenant's document is written, [`put_tenant_limits`] brings the tenant envelope
+//!   to the candidate's ceilings in its own transaction ([`crate::budget_grant`], "Envelope refresh"). No
+//!   `limits.changed` event is emitted, and nothing charges a namespace's shards yet, so `/limits` reports
+//!   `apply_state` `pending`.
 
 use std::collections::BTreeMap;
 
@@ -577,16 +580,37 @@ fn system_rows_unread(e: MdError) -> MdError {
     refuse(auz::AUZ_DEPENDENCY_UNAVAILABLE)
 }
 
-async fn stage_put_tenant<T, D, F>(
+/// What a tenant limits change's checks found before anything is written: the doc write's stage, and (S4.19 envelope
+/// refresh) the read-only PRE transaction's, which runs the same checks first.
+enum TenantPrepared {
+    /// A committed request under the same key and digest: its stored outcome (nothing is to be written).
+    Replay(TenantLimitsWritten),
+    /// A fresh change that passed every check.
+    Fresh {
+        /// The document's key.
+        key: LimitsConfigKey,
+        /// The stored document's revision (`None`: no document).
+        current_revision: Option<u64>,
+        /// The stored generation (0: no document).
+        stored: u64,
+        /// The candidate document, at `stored + 1`, recording the scope's CommitId.
+        doc: LimitsConfigDocument,
+        /// The actor's AdminIdempotency key for the outcome.
+        idem_key: AdminIdempotencyKey,
+    },
+}
+
+/// The checks of a tenant limits change, in order, inside `txn` (module docs "Tenant writes", steps 1-4): the role
+/// from the locked System rows, the idempotency record, the tenant Active, `If-Match` and SEAM-21 §3.5, then the
+/// candidate document. Writes nothing.
+async fn prepare_tenant<T, D>(
     txn: &mut T,
     req: &PutScopeLimitsRequest<'_>,
-    super_admin: D,
-    audit: F,
-) -> Result<TenantLimitsWritten, MdError>
+    super_admin: &D,
+) -> Result<TenantPrepared, MdError>
 where
     T: BucketAdminTxn,
-    D: FnOnce(&SystemAuthzFacts) -> Result<(), ErrorCode>,
-    F: FnOnce(u64, u64) -> Result<(AdminAuditDraft, [u8; 16]), MdError>,
+    D: Fn(&SystemAuthzFacts) -> Result<(), ErrorCode>,
 {
     let scope = req.scope;
     let idem = req.idem;
@@ -626,12 +650,12 @@ where
         ) else {
             return Err(integrity("idempotency record names no outcome"));
         };
-        return Ok(TenantLimitsWritten {
+        return Ok(TenantPrepared::Replay(TenantLimitsWritten {
             generation,
             audit_seq: r.audit_commit_order,
             audit_event_id,
             replayed: true,
-        });
+        }));
     }
     // (3) review M1: the tenant exists and is Active, its 0x01 by exact key and locked, so a concurrent suspension or
     // deletion conflicts with this commit; absent or not Active is the namespace route's concealed not-found
@@ -686,7 +710,46 @@ where
     };
     // SEAM-03 INV-MD-38: the body's own rules before it is queued
     doc.check()?;
-    txn.put_if_revision(&key, &doc, current.map(|v| v.revision))?;
+    Ok(TenantPrepared::Fresh {
+        key,
+        current_revision: current.map(|v| v.revision),
+        stored,
+        doc,
+        idem_key,
+    })
+}
+
+async fn stage_put_tenant<T, D, F>(
+    txn: &mut T,
+    req: &PutScopeLimitsRequest<'_>,
+    super_admin: &D,
+    audit: F,
+) -> Result<TenantLimitsWritten, MdError>
+where
+    T: BucketAdminTxn,
+    D: Fn(&SystemAuthzFacts) -> Result<(), ErrorCode>,
+    F: FnOnce(u64, u64) -> Result<(AdminAuditDraft, [u8; 16]), MdError>,
+{
+    let (key, current_revision, stored, doc, idem_key) =
+        match prepare_tenant(txn, req, super_admin).await? {
+            TenantPrepared::Replay(w) => return Ok(w),
+            TenantPrepared::Fresh {
+                key,
+                current_revision,
+                stored,
+                doc,
+                idem_key,
+            } => (key, current_revision, stored, doc, idem_key),
+        };
+    let scope = req.scope;
+    let idem = req.idem;
+    let next = doc.configured_generation;
+    let commit = scope
+        .self_marked_commit()
+        .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+    // SEAM-21 INV-ADM-17: (S4.19 envelope refresh, §3.8.3 enforced-first) `put_tenant_limits` has already brought the
+    // tenant envelope to this document's ceilings in its own transaction; the document is written last
+    txn.put_if_revision(&key, &doc, current_revision)?;
     // (5) SEAM-18 INV-TEL-02: the change's T2 event commits with it or not at all (SEAM-17 INV-MGT-12)
     let (draft, audit_event_id) = audit(stored, next)?;
     let at = append_admin_audit(txn, scope, draft).await?;
@@ -739,16 +802,27 @@ where
 /// - `ERR_IDEMPOTENCY_KEY_REUSED`, `ERR_REVISION_CONFLICT`, SEAM-21 §3.5's refusals, `TEL_AUDIT_RESERVE_FULL`, the
 ///   store's failure class, `MD_CONFLICT` (a binding, principal or tenant changed after its locking read) or
 ///   `MD_AMBIGUOUS_COMMIT`. Every refusal writes nothing.
+///
+/// (S4.19 envelope refresh, SEAM-21 §3.8.3 enforced-first; module docs of [`crate::budget_grant`]) The checks above run
+/// first in a read-only PRE transaction (`super_admin` is asked there and again in the doc write); then the tenant
+/// envelope is brought to the candidate document's ceilings under `refresh`'s scope in its own transaction; then the
+/// document is written as above. A replay refreshes nothing. Besides the above:
+/// - `MD_SCOPE_VIOLATION`: `refresh`'s scope is not this tenant's envelope-refresh scope of this actor with its own
+///   CommitId, before anything is read.
+/// - `ADM_PARENT_LIMIT`: the namespaces' grants do not fit the new envelope; neither the envelope nor the document is
+///   written. `MD_CONFLICT` or `MD_BOUND_EXCEEDED` from the refresh's scan, `TEL_AUDIT_RESERVE_FULL` from its record.
+///   A refusal after the refresh committed leaves the envelope ahead; the retry under the same key finds it equal.
 pub async fn put_tenant_limits<A, D, F>(
     authority: &A,
     req: &PutScopeLimitsRequest<'_>,
+    refresh: &crate::budget_grant::EnvelopeRefresh<'_>,
     super_admin: D,
     audit: F,
 ) -> Result<TenantLimitsWritten, MdError>
 where
     A: MetadataAuthority,
     for<'t> A::Txn<'t>: BucketAdminTxn,
-    D: FnOnce(&SystemAuthzFacts) -> Result<(), ErrorCode>,
+    D: Fn(&SystemAuthzFacts) -> Result<(), ErrorCode>,
     F: FnOnce(u64, u64) -> Result<(AdminAuditDraft, [u8; 16]), MdError>,
 {
     check_scope(req.scope)?;
@@ -761,10 +835,26 @@ where
         return Err(NvStxError::builder(err::ERR_MALFORMED_MESSAGE).build());
     }
     req.patch.check().map_err(patch_error)?;
+    // SEAM-03 INV-MD-02: the refresh's scope is this change's, with its own CommitId, before anything is read
+    refresh.check(req.scope)?;
+    // PRE: the doc write's checks, read-only, rolled back whatever they found
+    let prepared = {
+        let mut txn = authority
+            .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
+            .await?;
+        let r = prepare_tenant(&mut txn, req, &super_admin).await;
+        let _ = txn.rollback().await;
+        r?
+    };
+    // SEAM-21 INV-ADM-04: (§3.8.3 enforced-first) the envelope first, from the document about to be written; a replay
+    // refreshes nothing
+    if let TenantPrepared::Fresh { doc, .. } = &prepared {
+        crate::budget_grant::apply_envelope_refresh(authority, req, refresh, doc).await?;
+    }
     let mut txn = authority
         .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
         .await?;
-    match stage_put_tenant(&mut txn, req, super_admin, audit).await {
+    match stage_put_tenant(&mut txn, req, &super_admin, audit).await {
         // the commit is self-marked (the scope's CommitId, recorded in the document)
         Ok(w) if !w.replayed => txn.commit(None).await.map(|_| w),
         Ok(w) => {

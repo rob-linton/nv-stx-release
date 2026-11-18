@@ -9,6 +9,8 @@
 //!   code 122 (a non-route sub-step of `metadata.namespace_limits.update`, origin ROUTE); the PUT's `RequestId` and, when
 //!   the dispatch carries one, its actor key digest. The infrastructure stream names no tenant or namespace outside
 //!   `details` (SEAM-18 0.16), so the envelope's stream and target scopes are both system.
+//! - **The envelope** (S4.19 envelope refresh): a tenant limits change that rewrites the tenant envelope appends the same
+//!   record for the envelope grant (no new kind or code), its namespace the envelope's own 16 zero bytes.
 //! - **The details**: ids only: the tenant, the namespace, the grant, its generation and the actor. Never a limit value
 //!   or an amount.
 //! - **Fail closed**: a codec refusal (a wiring fault, such as generation 0) answers `ERR_INTERNAL`, so the caller's
@@ -41,8 +43,9 @@ pub struct BudgetGrantIssuedFacts {
     pub event_id: AuditEventId,
     /// The grant's tenant.
     pub tenant: TenantId,
-    /// The grant's namespace.
-    pub namespace: NamespaceId,
+    /// The grant's namespace; `None` for the tenant envelope (S4.19 envelope refresh), written as the envelope record's
+    /// own `namespace_id`, 16 zero bytes.
+    pub namespace: Option<NamespaceId>,
     /// The issued grant.
     pub grant: GrantId,
     /// The issued grant's generation, at least 1.
@@ -117,7 +120,9 @@ pub fn budget_grant_issued_event_unencoded(f: &BudgetGrantIssuedFacts) -> AuditE
         details: Some(AuditDetails {
             details: Some(Details::AdmBudgetGrantIssued(proto::AdmBudgetGrantIssued {
                 tenant_id: f.tenant.as_bytes().to_vec(),
-                namespace_id: f.namespace.as_bytes().to_vec(),
+                namespace_id: f
+                    .namespace
+                    .map_or_else(|| vec![0; 16], |n| n.as_bytes().to_vec()),
                 grant_id: f.grant.as_bytes().to_vec(),
                 grant_generation: f.grant_generation,
                 actor: f.actor.as_bytes().to_vec(),
@@ -156,7 +161,7 @@ mod tests {
         BudgetGrantIssuedFacts {
             event_id: AuditEventId::from_bytes([0xA7; 16]).unwrap(),
             tenant: TenantId::from_bytes([0x11; 16]).unwrap(),
-            namespace: NamespaceId::from_bytes([0x22; 16]).unwrap(),
+            namespace: Some(NamespaceId::from_bytes([0x22; 16]).unwrap()),
             grant: GrantId::from_bytes([0x33; 16]).unwrap(),
             grant_generation: 3,
             actor: PrincipalId::from_bytes([0x44; 16]).unwrap(),
@@ -208,7 +213,7 @@ mod tests {
             panic!("not adm.budget_grant.issued");
         };
         assert_eq!(g.tenant_id, f.tenant.as_bytes().to_vec());
-        assert_eq!(g.namespace_id, f.namespace.as_bytes().to_vec());
+        assert_eq!(g.namespace_id, vec![0x22; 16]);
         assert_eq!(g.grant_id, f.grant.as_bytes().to_vec());
         assert_eq!(g.grant_generation, 3);
         assert_eq!(g.actor, f.actor.as_bytes().to_vec());
@@ -225,6 +230,21 @@ mod tests {
                 .idempotency_digest
                 .is_empty()
         );
+        // (S4.19 envelope refresh) the tenant envelope's record names no namespace: its own 16 zero bytes, and it
+        // still encodes and decodes as the same kind
+        let bytes = budget_grant_issued_event(&BudgetGrantIssuedFacts {
+            namespace: None,
+            ..f
+        })
+        .unwrap();
+        let d = decode(&bytes).unwrap();
+        assert_eq!(d.event().kind_code, ADM_BUDGET_GRANT_ISSUED);
+        let Some(Details::AdmBudgetGrantIssued(g)) =
+            d.event().details.as_ref().and_then(|d| d.details.as_ref())
+        else {
+            panic!("not adm.budget_grant.issued");
+        };
+        assert_eq!(g.namespace_id, vec![0; 16]);
     }
 
     /// DENY: a wiring fault (grant generation 0, occurred time 0) is refused by SEAM-18's codec and answers

@@ -24,6 +24,9 @@
 //!   `AUZ_DENIED`; `STALE` (the principal moved since its session) `AUZ_POLICY_CHANGED`; a time-limited binding with no
 //!   qualified time `AUZ_TIME_UNTRUSTED` (nv-stx7's rulings E and F). The change, the actor's AdminIdempotency record and its T2
 //!   `mgt.tenant.limits_updated` event commit together, and the 2xx carries that event's T2 `AuditRef` (head seq).
+//!   (S4.19 envelope refresh) This handler also mints the tenant envelope's `BudgetGrantAdminGrant` (kind 0x03, no
+//!   namespace) with its own CommitId and record facts (`envelope_refresh`); CP-019 refreshes the envelope from the
+//!   change first, in its own transaction, then writes the document.
 //!
 //! Every write and read runs under a `LimitsAdmin` scope of a kernel-minted `LimitsAdminGrant`: this instance admitted
 //! now and, for a namespace, the namespace live, `Active` and of the named tenant (an unknown namespace or another
@@ -32,7 +35,7 @@
 use nv_stx_admission::DimensionRegistry;
 use nv_stx_admission::bucket::LimitsPatch;
 use nv_stx_admission::scope::{LimitsScope, scope_view, usage_view};
-use nv_stx_cp_019_tikv_metadata::budget_grant::{EnforceFirst, IssueAuditContext};
+use nv_stx_cp_019_tikv_metadata::budget_grant::{EnforceFirst, EnvelopeRefresh, IssueAuditContext};
 use nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency;
 use nv_stx_cp_019_tikv_metadata::scope_limits::{
     NamespaceLimitsWritten, PutScopeLimitsRequest, TenantLimitsWritten, put_namespace_limits,
@@ -541,7 +544,7 @@ impl ProductHandler {
             &live,
             &self.local,
             scope.tenant,
-            scope.namespace,
+            Some(scope.namespace),
             nv_stx_metadata::records::budget_grant::GRANT_KIND_NAMESPACE,
             deadline,
         ) {
@@ -661,6 +664,17 @@ impl ProductHandler {
             tracing::error!("SCC tenant limits update: no CommitId or AuditEventId drawn");
             return problem(err::ERR_INTERNAL, id);
         };
+        // S4.19 envelope refresh: the tenant envelope's own BudgetGrantAdmin scope, its own CommitId and record facts
+        let (refresh_scope, refresh_audit) = match self.envelope_refresh(
+            input.tenant,
+            &input.caller,
+            id,
+            request.deadline_unix_ms,
+            boot_epoch,
+        ) {
+            Ok(r) => r,
+            Err(code) => return problem(code, id),
+        };
         let event = TenantLimitsEvent {
             event_id: *audit_event.as_bytes(),
             node: *self.local.issuer.node.as_bytes(),
@@ -718,10 +732,80 @@ impl ProductHandler {
                 registry: &registry,
                 idem: &idem,
             },
+            &EnvelopeRefresh {
+                scope: &refresh_scope,
+                audit: refresh_audit,
+            },
             decide,
             move |from, to| event.draft(from, to),
         ));
         tenant_limits_answer(result, input.tenant, id, commit)
+    }
+
+    /// S4.19 envelope refresh (SEAM-21 §3.8.3 enforced-first for a tenant limits change): a kernel-minted
+    /// `BudgetGrantAdminGrant` of the tenant's envelope (kind 0x03, no namespace; this instance admitted now) with a
+    /// fresh CommitId of its own, and the rewrite's `adm.budget_grant.issued` facts (a fresh AuditEventId, this node,
+    /// boot, the dispatch's request ID and actor key digest).
+    fn envelope_refresh(
+        &self,
+        tenant: nv_stx_types::id::TenantId,
+        caller: &Caller,
+        id: &[u8; 16],
+        deadline_unix_ms: u64,
+        boot_epoch: u32,
+    ) -> Result<(nv_stx_metadata::authority::MetadataScope, IssueAuditContext), ErrorCode> {
+        let deadline = deadline_of(deadline_unix_ms, nv_stx_kernel_clock::read())?;
+        let live = TenantLive {
+            local: self.local,
+            admission: self.admission_now()?,
+        };
+        // SEAM-03 INV-MD-02: the refresh's scope comes from the kernel's grant over the live view
+        let grant = match nv_stx_kernel::authority::mint_budget_grant_admin_grant(
+            &live,
+            &self.local,
+            tenant,
+            None,
+            nv_stx_metadata::records::budget_grant::GRANT_KIND_TENANT_ENVELOPE,
+            deadline,
+        ) {
+            Ok(g) => g,
+            Err(nv_stx_types::DomainError::ScopeMismatch) => {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            }
+            Err(e) => {
+                tracing::warn!(refusal = ?e, "SCC tenant limits: envelope grant refused");
+                return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+            }
+        };
+        // CommitId (0x0013) and AuditEventId (0x00A3) are the storage kernel's to mint (SEAM-02)
+        let mut entropy = crate::exec::entropy::OsEntropy::new();
+        let ids = (
+            nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::CommitKind>(
+                &mut entropy,
+            ),
+            nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::AuditEventKind>(
+                &mut entropy,
+            ),
+        );
+        let (Ok(commit), Ok(event_id)) = ids else {
+            tracing::error!("SCC tenant limits update: no envelope CommitId or AuditEventId drawn");
+            return Err(err::ERR_INTERNAL);
+        };
+        Ok((
+            nv_stx_metadata::authority::MetadataScope::for_budget_grant_admin(
+                grant,
+                caller.principal,
+                commit,
+            ),
+            IssueAuditContext {
+                event_id,
+                occurred_ns: crate::exec::audit_s1::wall_ns(),
+                node: *self.local.issuer.node.as_bytes(),
+                boot_epoch,
+                request_id: *id,
+                idempotency_digest: caller.actor_key_digest,
+            },
+        ))
     }
 }
 

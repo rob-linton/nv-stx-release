@@ -191,14 +191,14 @@ fn super_admin_store() -> Mem {
 /// `system.super-admin`, else `AUZ_DENIED`. It records the facts it was given.
 fn oracle(
     seen: &RefCell<Option<SystemAuthzFacts>>,
-) -> impl FnOnce(&SystemAuthzFacts) -> Result<(), ErrorCode> + '_ {
+) -> impl Fn(&SystemAuthzFacts) -> Result<(), ErrorCode> + '_ {
     oracle_at(seen, GEN)
 }
 /// [`oracle`] for a session verified at `psg`.
 fn oracle_at(
     seen: &RefCell<Option<SystemAuthzFacts>>,
     psg: u64,
-) -> impl FnOnce(&SystemAuthzFacts) -> Result<(), ErrorCode> + '_ {
+) -> impl Fn(&SystemAuthzFacts) -> Result<(), ErrorCode> + '_ {
     move |f| {
         *seen.borrow_mut() = Some(f.clone());
         let p = f.principal.as_ref().ok_or(auz::AUZ_DENIED)?;
@@ -223,6 +223,25 @@ fn audit(from: u64, to: u64) -> Result<(AdminAuditDraft, [u8; 16]), MdError> {
         [0xAE; 16],
     ))
 }
+/// (S4.19 envelope refresh) The envelope-refresh scope of `who`'s tenant change: its own CommitId, never the doc
+/// write's.
+fn refresh_scope(who: [u8; 16]) -> MetadataScope {
+    MetadataScope::for_test_budget_envelope_refresh(tenant(), pid(who), commit(0x7E), deadline())
+}
+/// The ENVELOPE step's scope and record facts.
+fn refresh_of(s: &MetadataScope) -> crate::budget_grant::EnvelopeRefresh<'_> {
+    crate::budget_grant::EnvelopeRefresh {
+        scope: s,
+        audit: crate::budget_grant::IssueAuditContext {
+            event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA8; 16]).unwrap(),
+            occurred_ns: 1_800_000_000_000_000_000,
+            node: [0x0D; 16],
+            boot_epoch: 1,
+            request_id: [0x52; 16],
+            idempotency_digest: None,
+        },
+    }
+}
 fn put(
     mem: &Mem,
     who: [u8; 16],
@@ -230,17 +249,30 @@ fn put(
     key: &ProfileIdempotency,
     seen: &RefCell<Option<SystemAuthzFacts>>,
 ) -> Result<TenantLimitsWritten, MdError> {
+    put_patch(mem, who, expected, key, &bytes(1 << 40), seen)
+}
+/// [`put`] of `patch`.
+fn put_patch(
+    mem: &Mem,
+    who: [u8; 16],
+    expected: u64,
+    key: &ProfileIdempotency,
+    patch: &LimitsPatch,
+    seen: &RefCell<Option<SystemAuthzFacts>>,
+) -> Result<TenantLimitsWritten, MdError> {
     let s = tenant_scope(who);
+    let r = refresh_scope(who);
     let registry = DimensionRegistry::production();
     block_on(put_tenant_limits(
         mem,
         &PutScopeLimitsRequest {
             scope: &s,
             expected_generation: expected,
-            patch: &bytes(1 << 40),
+            patch,
             registry: &registry,
             idem: key,
         },
+        &refresh_of(&r),
         oracle(seen),
         audit,
     ))
@@ -520,6 +552,7 @@ fn s42b_only_a_tenant_target_scope_of_the_actor_reaches_the_write() {
                 registry: &registry,
                 idem: &key,
             },
+            &refresh_of(&refresh_scope(ACTOR)),
             |_: &SystemAuthzFacts| Ok(()),
             audit,
         ));
@@ -537,6 +570,7 @@ fn s42b_only_a_tenant_target_scope_of_the_actor_reaches_the_write() {
             registry: &registry,
             idem: &zero,
         },
+        &refresh_of(&refresh_scope(ACTOR)),
         |_: &SystemAuthzFacts| Ok(()),
         audit,
     ));
@@ -553,7 +587,7 @@ fn put_deciding<D>(
     decide: D,
 ) -> Result<TenantLimitsWritten, MdError>
 where
-    D: FnOnce(&SystemAuthzFacts) -> Result<(), ErrorCode>,
+    D: Fn(&SystemAuthzFacts) -> Result<(), ErrorCode>,
 {
     let s = tenant_scope(who);
     let registry = DimensionRegistry::production();
@@ -566,6 +600,7 @@ where
             registry: &registry,
             idem: key,
         },
+        &refresh_of(&refresh_scope(who)),
         decide,
         audit,
     ))
@@ -881,3 +916,8 @@ fn s42b_append_admin_audit_admits_a_tenant_limits_scope_only() {
         assert_eq!(mem.reads(), reads, "refused before any read");
     }
 }
+
+// (S4.19 envelope refresh) the tenant change's ENVELOPE step, on this file's fixture
+#[cfg(test)]
+#[path = "scope_limits_envelope_tests.rs"]
+mod envelope_tests;

@@ -23,8 +23,18 @@
 //! A failure after step 2 leaves the committed steps in place; the PUT's retry under the same key finds the grant
 //! with equal amounts and finishes the remaining steps as no-ops or completions (no reconciler in this slice).
 //!
-//! Gaps (fail closed, listed in the slice report): no `limits.changed` emitter exists, so none is emitted; the tenant
-//! envelope is written once and never refreshed by a tenant limits change; a decrease (reclaim) is not offered.
+//! **Envelope refresh** (S4.19, owed by T3; SEAM-21 §3.8.3 enforced-first for a TENANT limits change):
+//! [`crate::scope_limits::put_tenant_limits`] runs one ENVELOPE step between its read-only PRE checks and its doc
+//! write, in its own infrastructure transaction under a `BudgetGrantAdmin` scope of the tenant's envelope (kind 0x03,
+//! no namespace; [`EnvelopeRefresh`]) with its own CommitId ([`stage_refresh`]): the envelope locked; absent, or its
+//! amounts already the candidate document's ([`envelope_amounts`], the bootstrap's own function), nothing is written;
+//! otherwise the one tenant scan, `Σ` counted NamespaceGrants <= the new envelope per dimension any of them names (else
+//! `ADM_PARENT_LIMIT`, nothing written, never clamped), the envelope rewritten by compare-and-set at its read revision
+//! at the next generation, and its `adm.budget_grant.issued` record in the same transaction. A failure before the doc
+//! write leaves the envelope ahead; the retry under the same key finds it equal and writes only the document.
+//!
+//! Gaps (fail closed, listed in the slice report): no `limits.changed` emitter exists, so none is emitted; a decrease
+//! (reclaim) of a namespace grant is not offered.
 
 use std::collections::BTreeMap;
 
@@ -128,7 +138,7 @@ impl EnforceFirst<'_> {
         let budget = |s: &MetadataScope| {
             s.purpose() == ScopePurpose::BudgetGrantAdmin
                 && s.tenant_id() == Some(tenant)
-                && s.budget_grant() == Some((namespace, GRANT_KIND_NAMESPACE))
+                && s.budget_grant() == Some((Some(namespace), GRANT_KIND_NAMESPACE))
                 && s.profile_actor() == Some(actor)
         };
         let install = self.install_scope.purpose() == ScopePurpose::LimitsAdmin
@@ -158,6 +168,42 @@ impl EnforceFirst<'_> {
             return Err(violation());
         }
         Ok(())
+    }
+}
+
+/// (S4.19 envelope refresh) The scope and fresh identity of a tenant limits change's ENVELOPE step (module docs).
+#[derive(Debug)]
+pub struct EnvelopeRefresh<'a> {
+    /// `MetadataScope::for_budget_grant_admin` of a kernel-minted grant for the tenant's envelope (kind 0x03, no
+    /// namespace), with its own CommitId.
+    pub scope: &'a MetadataScope,
+    /// The rewrite's `adm.budget_grant.issued` record facts (unused when nothing is written).
+    pub audit: IssueAuditContext,
+}
+
+impl EnvelopeRefresh<'_> {
+    /// The step's scope is this change's: `BudgetGrantAdmin` of `doc`'s tenant's envelope (kind 0x03, no namespace),
+    /// `doc`'s actor, and a CommitId of its own (never the doc write's).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` otherwise, before anything is read.
+    pub fn check(&self, doc: &MetadataScope) -> Result<(), MdError> {
+        let s = self.scope;
+        let (Some(tenant), Some(actor), Some(c0), Some(c1)) = (
+            doc.tenant_id(),
+            doc.profile_actor(),
+            doc.self_marked_commit(),
+            s.self_marked_commit(),
+        ) else {
+            return Err(violation());
+        };
+        // SEAM-03 INV-MD-02: only the envelope-refresh scope of this tenant and actor, with its own reconcile identity
+        let ok = s.purpose() == ScopePurpose::BudgetGrantAdmin
+            && s.tenant_id() == Some(tenant)
+            && s.budget_grant() == Some((None, GRANT_KIND_TENANT_ENVELOPE))
+            && s.profile_actor() == Some(actor)
+            && c0 != c1;
+        if ok { Ok(()) } else { Err(violation()) }
     }
 }
 
@@ -233,6 +279,13 @@ fn counted(v: LimitValue, envelope: u64) -> u64 {
     }
 }
 
+/// Whether a tenant-prefix row is a NamespaceGrant that counts against the envelope: Issued and Accepted, and (fail
+/// closed: the reclaimed part is not yet returned) Reclaiming. The issue and the envelope refresh count the same rows.
+fn counts_against_envelope(g: &BudgetGrant) -> bool {
+    g.grant_kind == u32::from(GRANT_KIND_NAMESPACE)
+        && (GRANT_STATE_ISSUED..=GRANT_STATE_RECLAIMING).contains(&g.state)
+}
+
 /// SEAM-21 INV-ADM-04: `Σ` the other namespaces' grants + `new` <= the envelope, per dimension of `new`.
 fn fits(
     envelope: &BudgetGrant,
@@ -270,7 +323,7 @@ fn fits(
 
 /// The tenant envelope's amounts: the tenant document's ceilings, and the registry default for every tenant-settable
 /// dimension this binary enforces that the document lacks.
-fn envelope_amounts(
+pub(crate) fn envelope_amounts(
     doc: Option<&LimitsConfigDocument>,
     registry: &DimensionRegistry,
 ) -> Result<Vec<GrantAmount>, MdError> {
@@ -500,16 +553,11 @@ pub(crate) async fn stage_issue<T: GuardedTxn>(
         .find(|(_, v)| v.record.grant_kind == u32::from(GRANT_KIND_TENANT_ENVELOPE))
         .map(|(_, v)| v.revision);
     let own_ns = namespace.as_bytes().as_slice();
-    // the other namespaces' NamespaceGrants that count against the envelope: Issued and Accepted, and (fail closed:
-    // the reclaimed part is not yet returned) Reclaiming
+    // the other namespaces' NamespaceGrants that count against the envelope
     let others: Vec<BudgetGrant> = rows
         .into_iter()
         .map(|(_, v)| v.record)
-        .filter(|g| {
-            g.grant_kind == u32::from(GRANT_KIND_NAMESPACE)
-                && g.namespace_id.as_slice() != own_ns
-                && (GRANT_STATE_ISSUED..=GRANT_STATE_RECLAIMING).contains(&g.state)
-        })
+        .filter(|g| counts_against_envelope(g) && g.namespace_id.as_slice() != own_ns)
         .collect();
     // (c) the namespace's own grant and the envelope by point read: the compare-and-set's base (the gate's rule)
     let grant_key = BudgetGrantKey::namespace_grant(tenant, namespace);
@@ -635,7 +683,7 @@ pub(crate) async fn stage_issue<T: GuardedTxn>(
     let event = budget_grant_issued_event(&BudgetGrantIssuedFacts {
         event_id: input.audit.event_id,
         tenant,
-        namespace,
+        namespace: Some(namespace),
         grant: issued.grant_id,
         grant_generation: issued.generation,
         actor: input.actor,
@@ -811,6 +859,149 @@ where
         .begin(s, TxnOptions::publication(s.deadline()))
         .await?;
     let r = stage_accept(&mut txn, tenant, namespace, &issued).await;
+    settle(txn, r).await
+}
+
+/// What the envelope refresh needs besides its transaction.
+pub(crate) struct RefreshInput<'a> {
+    pub(crate) tenant: TenantId,
+    pub(crate) actor: PrincipalId,
+    /// The tenant's candidate document (the doc write's body, at its next generation).
+    pub(crate) doc: &'a LimitsConfigDocument,
+    pub(crate) registry: &'a DimensionRegistry,
+    pub(crate) audit: &'a IssueAuditContext,
+}
+
+/// (S4.19 envelope refresh) The ENVELOPE step inside the refresh scope's transaction (module docs). The `bool` is
+/// whether anything was queued.
+pub(crate) async fn stage_refresh<T: GuardedTxn>(
+    txn: &mut T,
+    input: &RefreshInput<'_>,
+) -> Result<((), bool), MdError> {
+    let tenant = input.tenant;
+    let env_key = BudgetGrantKey::tenant_envelope(tenant);
+    // the envelope locked first: the compare-and-set's base, and the serialization point every issuer also rewrites
+    let Some(Versioned {
+        record: env,
+        revision,
+    }) = txn.get_for_update::<BudgetGrant>(&env_key).await?
+    else {
+        // no envelope yet: the tenant's first namespace grant bootstraps it from the then-current document
+        return Ok(((), false));
+    };
+    // SEAM-21 INV-ADM-04: the new envelope by the bootstrap's own function, from the document this change writes
+    let amounts = envelope_amounts(Some(input.doc), input.registry)?;
+    if amounts == env.amounts {
+        return Ok(((), false));
+    }
+    // SEAM-03 INV-MD-08: the one tenant scan, past its cap refused, never truncated
+    let rows = txn
+        .scan(
+            &ScopedRange::<BudgetGrant>::tenant_budgets(),
+            MAX_BUDGET_GRANT_SCAN.saturating_add(1),
+        )
+        .await?;
+    if rows.len() > MAX_BUDGET_GRANT_SCAN as usize {
+        return Err(bound_exceeded());
+    }
+    // SEAM-21 INV-ADM-04: an envelope the scan saw at another revision than the locked read means an issuer committed
+    // a grant the scan may miss: refused as retryable, nothing written (as the issue refuses it)
+    let scanned = rows
+        .iter()
+        .find(|(_, v)| v.record.grant_kind == u32::from(GRANT_KIND_TENANT_ENVELOPE))
+        .map(|(_, v)| v.revision);
+    if scanned != Some(revision) {
+        return Err(refuse(md::MD_CONFLICT));
+    }
+    let grants: Vec<BudgetGrant> = rows
+        .into_iter()
+        .map(|(_, v)| v.record)
+        .filter(counts_against_envelope)
+        .collect();
+    let generation = env
+        .grant_generation
+        .checked_add(1)
+        .ok_or_else(|| integrity("the envelope generation is exhausted"))?;
+    let now_ms = txn.start_ts() >> 18;
+    let next = BudgetGrant {
+        amounts,
+        grant_generation: generation,
+        source_generation: input.doc.configured_generation,
+        issued_tso_ms: now_ms,
+        accepted_tso_ms: now_ms,
+        ..env
+    };
+    // SEAM-21 INV-ADM-04: Σ counted NamespaceGrants <= the NEW envelope, per dimension any grant names: `fits` with a
+    // zero candidate (`Max(0)` counts 0) of every such dimension sums exactly the grants read; a raise or a decrease
+    // alike, never clamped (ADM_PARENT_LIMIT, nothing written)
+    let mut dims: Vec<u32> = grants
+        .iter()
+        .flat_map(|g| g.amounts.iter().map(|a| a.dimension))
+        .collect();
+    dims.sort_unstable();
+    dims.dedup();
+    let zero: Vec<GrantAmount> = dims
+        .into_iter()
+        .map(|dimension| GrantAmount {
+            dimension,
+            amount: LimitValue::Max(0).to_bytes(),
+        })
+        .collect();
+    fits(&next, &grants, &zero)?;
+    txn.put_if_revision(&env_key, &next, Some(revision))?;
+    let grant = GrantId::from_bytes(
+        <[u8; 16]>::try_from(next.grant_id.as_slice())
+            .map_err(|_| integrity("grant_id is not 16 bytes"))?,
+    )
+    .map_err(|_| integrity("grant_id is not a GrantId"))?;
+    // SEAM-18 INV-TEL-02: the rewrite's record in the same transaction, the issue's own `adm.budget_grant.issued`
+    // path for the envelope grant (no audit kind or code of its own); a builder or reserve refusal writes nothing
+    let event = budget_grant_issued_event(&BudgetGrantIssuedFacts {
+        event_id: input.audit.event_id,
+        tenant,
+        namespace: None,
+        grant,
+        grant_generation: generation,
+        actor: input.actor,
+        occurred_ns: input.audit.occurred_ns,
+        node: input.audit.node,
+        boot_epoch: input.audit.boot_epoch,
+        request_id: input.audit.request_id,
+        idempotency_digest: input.audit.idempotency_digest,
+    })?;
+    append_infra_audit(txn, event).await?;
+    Ok(((), true))
+}
+
+/// (S4.19 envelope refresh) The ENVELOPE step of a tenant limits change whose candidate document is `doc`, under
+/// `refresh`'s scope (already checked by [`EnvelopeRefresh::check`]), in its own transaction.
+///
+/// # Errors
+/// As [`stage_refresh`]: `ADM_PARENT_LIMIT`, `MD_CONFLICT`, `MD_BOUND_EXCEEDED`, `TEL_AUDIT_RESERVE_FULL`, a stored
+/// record this binary cannot read, the store's failure class. Every refusal writes nothing.
+pub(crate) async fn apply_envelope_refresh<A>(
+    authority: &A,
+    req: &PutScopeLimitsRequest<'_>,
+    refresh: &EnvelopeRefresh<'_>,
+    doc: &LimitsConfigDocument,
+) -> Result<(), MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
+    let tenant = req.scope.tenant_id().ok_or_else(violation)?;
+    let s = refresh.scope;
+    let mut txn = authority
+        .begin(s, TxnOptions::publication(s.deadline()))
+        .await?;
+    let input = RefreshInput {
+        tenant,
+        actor: req.idem.actor,
+        doc,
+        registry: req.registry,
+        audit: &refresh.audit,
+    };
+    let r = stage_refresh(&mut txn, &input).await;
     settle(txn, r).await
 }
 
