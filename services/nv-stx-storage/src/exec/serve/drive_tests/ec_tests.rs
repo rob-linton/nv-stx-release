@@ -1603,7 +1603,6 @@ async fn s412_m3_deleting_an_erasure_coded_object_frees_its_parity_records() {
                 withdraw: &[],
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
-                metered: false,
             },
         )
     })
@@ -2044,7 +2043,6 @@ async fn s43_compaction_after_deletes_returns_a_segments_space_and_survivors_rea
                     withdraw: &[],
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
-                    metered: false,
                 },
             )
         })
@@ -2170,7 +2168,6 @@ async fn mostly_dead(tag: &str, reclaim: &crate::exec::reclaim::Reclaimer) -> Mo
                     withdraw: &[],
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
-                    metered: false,
                 },
             )
         })
@@ -2290,7 +2287,6 @@ async fn s45_a_pool_past_high_water_compacts_below_the_mark_and_its_503_clears()
                     withdraw: &[],
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
-                    metered: false,
                 },
             )
         })
@@ -2618,7 +2614,7 @@ async fn s44_scrub_reports_nothing_for_segments_whose_header_never_became_durabl
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_counts_and_holds_a_segment_whose_payload_read_fails_eio() {
     use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
-    // Box::pin: clippy large_futures (16752 B on the S4.19 PR-B head, --all-features: failpoints-pf), as s44-hdr
+    // Box::pin: the S4.19 `budget_grant` field in `MetadataScope` pushed this future over 16 KiB (all-features clippy)
     let got = Box::pin(scrub_after("s44-eio", |m| {
         failpoints::arm(m.source.segment_id, Failpoint::ScrubReadEio, 1);
     }))
@@ -2632,7 +2628,7 @@ async fn s44_scrub_counts_and_holds_a_segment_whose_payload_read_fails_eio() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_reports_nothing_for_a_segment_replaced_under_its_walk() {
     use nv_stx_cp_014_xfs_store::failpoints;
-    // Box::pin: clippy large_futures (16752 B on the S4.19 PR-B head, --all-features: failpoints-pf), as s44-hdr
+    // Box::pin: the S4.19 `budget_grant` field in `MetadataScope` pushed this future over 16 KiB (all-features clippy)
     let (corrupt, total, held, _) = Box::pin(scrub_after("s44-m2", |m| {
         flip_record_byte(&m.source_file, &m.objects[3].1[0]);
         let path = m.source_file.clone();
@@ -4087,7 +4083,6 @@ async fn q125_deleting_a_copied_object_frees_every_copy_and_keeps_a_live_ones() 
                 withdraw: &[],
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
-                metered: false,
             },
         )
     })
@@ -5472,7 +5467,6 @@ async fn b1_complete(md: &Mem, key: &[u8], n: u8, parts: &[(u16, u8)]) -> u64 {
             release: None,
             versioning: None,
             retention_time: None,
-            metered: false,
         },
     )
     .await
@@ -5753,7 +5747,6 @@ async fn s412_b1_deleting_a_mixed_copies_and_coded_multipart_object_frees_every_
                 withdraw: &[],
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
-                metered: false,
             },
         )
     })
