@@ -1439,6 +1439,10 @@ async fn start_and_serve(
             return Err(e);
         }
     };
+    // S3.4 T7 follow-up M1: the plugin-work producer, built below only beside the dev worker's supervisor and only from
+    // `[metering]` (SEAM-25 owner ruling B2); held here for its final drain at step 9
+    #[cfg(feature = "dev-worker")]
+    let mut plugin_meters: Option<Arc<nv_stx_extension::broker::meters::PluginMeters>> = None;
     // D9-4 PILOT: the exec server over the bed metadata, when this process has it (the pool open pass gives it the
     // GET engine and the store once the pool is open)
     #[cfg(feature = "bed-config-source")]
@@ -1617,7 +1621,15 @@ async fn start_and_serve(
             // replaces itself (the worker supervisor; SEAM-16 §3.21). The config refuses it beside `[dev_gate]`
             #[cfg(feature = "dev-worker")]
             let host = match &cfg.dev_worker {
-                Some(w) => match crate::exec::put_admit::supervised(w) {
+                // S3.4 T7 follow-up M1: the broker's plugin-work counters on this supervisor, the one storage builds,
+                // when the bed assigned a producer; sealed and discarded, never appended (owner ruling B1)
+                Some(w) => match crate::exec::put_admit::supervised(w, {
+                    plugin_meters = cfg
+                        .metering
+                        .as_ref()
+                        .and_then(|m| crate::plugin_metering::start(m, &cfg.runtime_dir));
+                    plugin_meters.clone()
+                }) {
                     Ok(s) => {
                         let host = host.with_gate(s.gate.clone(), w.release_digest, None);
                         // S3.8 slice 4 (`[dev_worker] get_admit`): the same supervised worker answers get.admit on
@@ -1726,6 +1738,19 @@ async fn start_and_serve(
         }
         (None, _) => None,
     };
+    // S3.4 T7 follow-up M1: an assignment with no supervisor to count on (no `[dev_worker]`, no exec server, or a build
+    // without `dev-worker`) is inert, never a refusal: nothing is counted (SEAM-25 owner ruling B2)
+    #[cfg(feature = "dev-worker")]
+    let metered = plugin_meters.is_some();
+    #[cfg(all(feature = "bed-config-source", not(feature = "dev-worker")))]
+    let metered = false;
+    #[cfg(feature = "bed-config-source")]
+    if cfg.metering.is_some() && !metered {
+        tracing::warn!(
+            key = crate::config::METERING_KEY,
+            "plugin metering: [metering] is set but no plugin worker supervisor counts on it; it is inert (nothing is counted)"
+        );
+    }
     // the pools' rows and node, taken before the product identity moves into the acceptor (P7/P7b)
     #[cfg(all(
         not(feature = "bed-config-source"),
@@ -2023,6 +2048,12 @@ async fn start_and_serve(
     // the rows are written through it). A process that keeps no rows does nothing
     #[cfg(feature = "bed-config-source")]
     let _ = tokio::task::spawn_blocking(crate::exec::node_window::leave_at_stop).await;
+    // S3.4 T7 follow-up M1: the plugin-work producer's `final` checkpoints, once the listeners are closed (SEAM-25 §3.9
+    // rule 3); sealed, logged and discarded unappended (owner ruling B1)
+    #[cfg(feature = "dev-worker")]
+    if let Some(m) = &plugin_meters {
+        crate::plugin_metering::drain(m);
+    }
     #[cfg(feature = "provider-cp-019")]
     if let Some(b) = broker {
         b.stop();

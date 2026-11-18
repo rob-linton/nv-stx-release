@@ -278,6 +278,12 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     billing: BillingValues,
+    /// S3.4 T7 follow-up M1 ([`METERING_KEY`]): `[metering]`, this storage's SEAM-18 plugin-work producer assignment
+    /// ([`MeteringValues`]). Only a bed build (`bed-config-source`) accepts it (every other build: unknown key, exit
+    /// 78), so a product build builds no producer and counts nothing (SEAM-25 owner ruling B2).
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    metering: Option<MeteringValues>,
     /// S6.23 C1 ([`MEMBERSHIP_LEASE_TTL_KEY`], [`MEMBERSHIP_LEASE_RENEW_KEY`]; lane nv-stx3's ruled exception to "no
     /// new config keys", 15 November 2026): `[membership]`, the writer lease's timing. Only a bed build
     /// (`bed-config-source`, the only build with cluster one-sync) accepts it (every other build: unknown key, exit 78);
@@ -376,6 +382,80 @@ struct BillingValues {
 /// The key path of the metering switch (S6.25 item 1(b); SEAM-25 §3.22.4, SEAM-19 `billing.metering_enabled`).
 #[cfg(feature = "bed-config-source")]
 pub(crate) const METERING_ENABLED_KEY: &str = "billing.metering_enabled";
+
+/// `[metering]` (bed only, `bed-config-source` builds; S3.4 T7 follow-up M1): `producer_id` (the canonical `tp_` text of
+/// a SEAM-02 `ProducerId`, a stand-in for the installed telemetry assignment, never derived) and `producer_index` (the
+/// SEAM-18 index, 0-65535), both or neither: nv-stx-lb's bed `metering` table without its `append` key (the plugin-work
+/// producer has no append path; owner ruling B1).
+#[cfg(feature = "bed-config-source")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeteringValues {
+    #[serde(default)]
+    producer_id: Option<String>,
+    #[serde(default)]
+    producer_index: Option<u32>,
+}
+
+/// The key of the plugin-work producer assignment (S3.4 T7 follow-up M1).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const METERING_KEY: &str = "metering";
+/// Its `ProducerId`.
+#[cfg(feature = "bed-config-source")]
+const METERING_PRODUCER_ID_KEY: &str = "metering.producer_id";
+/// Its index.
+#[cfg(feature = "bed-config-source")]
+const METERING_PRODUCER_INDEX_KEY: &str = "metering.producer_index";
+
+/// The validated `[metering]` table: the producer assignment of the broker's `ExtensionHost` producer
+/// (`crate::plugin_metering`, `dev-worker` builds).
+#[cfg(feature = "bed-config-source")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(feature = "dev-worker"),
+    allow(
+        dead_code,
+        reason = "read by the plugin-work producer, which only a dev-worker build has"
+    )
+)]
+pub(crate) struct MeteringConfig {
+    /// The SEAM-18 `ProducerId` of this storage's `ExtensionHost` producer.
+    pub(crate) producer_id: nv_stx_types::id::ProducerId,
+    /// Its SEAM-18 index on the node.
+    pub(crate) producer_index: u16,
+}
+
+/// `[metering]` validated as nv-stx-lb validates its bed table: absent, or neither field, is no producer; a canonical
+/// `ProducerId` with a 0-65535 index is the assignment; anything else refuses the start (exit 78).
+#[cfg(feature = "bed-config-source")]
+fn metering(v: Option<&MeteringValues>) -> Result<Option<MeteringConfig>, StorageConfigError> {
+    match v.map(|m| (m.producer_id.as_deref(), m.producer_index)) {
+        None | Some((None, None)) => Ok(None),
+        Some((Some(id), Some(index))) => {
+            // SEAM-25 INV-BIL-30: the ProducerId is taken as assigned, a canonical SEAM-02 `tp_` ID, never derived
+            let producer_id = nv_stx_types::id::ProducerId::parse_text(id).map_err(|_| {
+                field(
+                    METERING_PRODUCER_ID_KEY,
+                    "must be a canonical ProducerId (tp_ + 26 base32)",
+                )
+            })?;
+            let producer_index = u16::try_from(index)
+                .map_err(|_| field(METERING_PRODUCER_INDEX_KEY, "must be 0-65535"))?;
+            Ok(Some(MeteringConfig {
+                producer_id,
+                producer_index,
+            }))
+        }
+        Some((Some(_), None)) => Err(field(
+            METERING_PRODUCER_INDEX_KEY,
+            "producer_id and producer_index come together",
+        )),
+        Some((None, Some(_))) => Err(field(
+            METERING_PRODUCER_ID_KEY,
+            "producer_id and producer_index come together",
+        )),
+    }
+}
 
 /// `[membership]` (bed only, `bed-config-source` builds): the S6.23 C1 writer lease's timing.
 #[cfg(feature = "bed-config-source")]
@@ -2037,6 +2117,10 @@ pub(crate) struct StorageConfig {
     /// metering evidence.
     #[cfg(feature = "bed-config-source")]
     pub(crate) metering_enabled: bool,
+    /// S3.4 T7 follow-up M1: `[metering]` ([`METERING_KEY`]), the plugin-work producer assignment; `None` (the
+    /// default) builds no producer and counts nothing.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) metering: Option<MeteringConfig>,
     /// S4.2: the provider release the broker's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]); `None` admits no
     /// provider.
     #[cfg(feature = "provider-cp-018")]
@@ -2740,6 +2824,8 @@ fn parse_inner(
         kms: kms_config(v.kms.as_ref())?,
         #[cfg(feature = "bed-config-source")]
         metering_enabled: v.billing.metering_enabled,
+        #[cfg(feature = "bed-config-source")]
+        metering: metering(v.metering.as_ref())?,
         #[cfg(feature = "provider-cp-018")]
         cp018_provider,
         #[cfg(feature = "dev-gate")]

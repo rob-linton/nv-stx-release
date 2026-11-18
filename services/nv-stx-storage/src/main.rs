@@ -74,6 +74,9 @@ mod meta_host;
 // S4.20 slice 1: storage's half of C2 AppendMeterCheckpoint (kernel-minted IDs), wired by the bed's META host only
 #[cfg(feature = "bed-config-source")]
 mod meter_log;
+// S3.4 T7 follow-up M1: the plugin-work producer of the dev worker's supervisor, built only from the bed's `[metering]`
+#[cfg(feature = "dev-worker")]
+mod plugin_metering;
 // S1.23 P3b: the C2 META host's serving rules (CP-019's adapter on the process runtime, behind `acceptor::MetaServe`),
 // shared by the bed's host and the product's
 #[cfg(feature = "provider-cp-019")]

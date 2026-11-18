@@ -90,7 +90,7 @@ pub(crate) const DEV_WORKER_BINDING: [u8; 16] = [0; 16];
 pub(crate) fn supervised_gate(
     w: &crate::config::DevWorkerConfig,
 ) -> std::io::Result<Arc<dyn HookDispatcher>> {
-    supervised(w).map(|s| s.gate)
+    supervised(w, None).map(|s| s.gate)
 }
 
 /// (S3.4) The supervised worker of `w` as both its ports: the `put.admit` gate and the committed feed's observer, one
@@ -101,9 +101,26 @@ pub(crate) struct Supervised {
     pub(crate) observe: Arc<dyn super::committed_feed::Observe>,
 }
 
-/// (S3.4) [`supervised_gate`], with the same supervisor as the committed feed's observer.
+/// (S3.4 T7 follow-up M1) `gate` counting its worker calls in the broker's plugin-work counters `meters`, when the bed
+/// assigned a producer (`crate::plugin_metering`); `None` counts nothing (SEAM-25 owner ruling B2).
 #[cfg(feature = "dev-worker")]
-pub(crate) fn supervised(w: &crate::config::DevWorkerConfig) -> std::io::Result<Supervised> {
+pub(crate) fn metered<L: nv_stx_extension::supervisor::WorkerLauncher>(
+    gate: nv_stx_extension::supervisor::SupervisedGate<L>,
+    meters: Option<Arc<nv_stx_extension::broker::meters::PluginMeters>>,
+) -> nv_stx_extension::supervisor::SupervisedGate<L> {
+    match meters {
+        Some(m) => gate.with_meters(m),
+        None => gate,
+    }
+}
+
+/// (S3.4) [`supervised_gate`], with the same supervisor as the committed feed's observer. (S3.4 T7 follow-up M1) With
+/// `meters`, every call that reached the worker is counted there ([`metered`]).
+#[cfg(feature = "dev-worker")]
+pub(crate) fn supervised(
+    w: &crate::config::DevWorkerConfig,
+    meters: Option<Arc<nv_stx_extension::broker::meters::PluginMeters>>,
+) -> std::io::Result<Supervised> {
     use nv_stx_extension::supervisor::{LocalDevLauncher, SupervisedGate, WorkerKey};
     let key = WorkerKey {
         binding: DEV_WORKER_BINDING,
@@ -126,17 +143,20 @@ pub(crate) fn supervised(w: &crate::config::DevWorkerConfig) -> std::io::Result<
             None => launcher,
         };
         // S3.7: `ext.hook.timeout` and `ext.worker.kill` from the bed fault path (a `dev-failpoints` build only)
-        let s = Arc::new(
+        let s = Arc::new(metered(
             super::failpoint::ExtArms::from_env().apply(SupervisedGate::new(launcher, key)),
-        );
+            meters,
+        ));
         return Ok(Supervised {
             gate: s.clone(),
             observe: s,
         });
     }
     let launcher = LocalDevLauncher::new(w.exe.clone(), w.scratch.clone())?;
-    let s =
-        Arc::new(super::failpoint::ExtArms::from_env().apply(SupervisedGate::new(launcher, key)));
+    let s = Arc::new(metered(
+        super::failpoint::ExtArms::from_env().apply(SupervisedGate::new(launcher, key)),
+        meters,
+    ));
     Ok(Supervised {
         gate: s.clone(),
         observe: s,
