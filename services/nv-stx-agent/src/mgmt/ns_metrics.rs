@@ -20,7 +20,9 @@
 //!   [`NOT_RECORDED`]: the namespace may be one the recorder could not admit, so it is never shown as having no data
 //!   (XO rulings on #2692 review L4 and M2, 16 November 2026).
 //! - **Isolation.** Namespace samples never enter `SystemMetricSource` or `system_exposition` (SEAM-18 INV-TEL-09,
-//!   INV-TEL-10); this module is their only holder. No route reads it in this slice (slices 2-3).
+//!   INV-TEL-10); this module is their only holder. Its one reader is the cluster-authority route
+//!   `GET /v1/namespaces/{namespace_id}/observability/metrics` (S4.22 task 2 slices 2-3, [`super::ns_metrics_route`]),
+//!   through [`NamespaceMetricStore::read`] for the namespace storage's evaluate allowed, and only after that allow.
 //!
 //! Blocking: a refresh does socket I/O (each send and receive bounded by [`SCC_TIMEOUT`]); an async caller runs it on a
 //! blocking thread.
@@ -154,13 +156,6 @@ impl NsMetricsSource for SupervisorLbScc {
 
 /// What the store shows for one namespace ([`NamespaceMetricStore::exposition`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "S4.22 slices 2-3 serve the namespace exposition routes"
-    )
-)]
 pub(crate) enum NsExposition {
     /// The namespace's exposition, rendered under `ExportScope::Namespace` only.
     Rendered(String),
@@ -176,14 +171,24 @@ pub(crate) enum NsExposition {
 }
 
 /// The text a caller shows for [`NsExposition::NotRecorded`], never "no data".
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "S4.22 slices 2-3 serve the namespace exposition routes"
-    )
-)]
 pub(crate) const NOT_RECORDED: &str = "not recorded (recorder cap)";
+
+/// What [`NamespaceMetricStore::read`] found for one namespace: [`NamespaceMetricStore::exposition`]'s `None` split by
+/// its cause, so a route can tell "nothing to read from" (no snapshot) from "nothing recorded" (absent) and from a
+/// render it refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NsRead {
+    /// No snapshot: the lb is not launched under a token this agent holds, unreachable, without the capability, or
+    /// its report was refused. Nothing is known about any namespace.
+    NoSnapshot,
+    /// A snapshot that holds no series of the namespace, from a recorder that held both its limits: absent, never 0
+    /// (SEAM-18 INV-TEL-15).
+    Absent,
+    /// The namespace's families did not render under its own scope (a foreign sample refuses the whole render).
+    RenderRefused,
+    /// What the namespace shows.
+    Shown(NsExposition),
+}
 
 /// The last fetched snapshot and when it was fetched.
 struct Held {
@@ -210,7 +215,7 @@ impl std::fmt::Debug for NamespaceMetricStore {
     not(test),
     allow(
         dead_code,
-        reason = "S4.22 slices 2-3 serve the namespace exposition routes"
+        reason = "the route reads `read`; `fetch`, `render`, `exposition` and `epoch` are the tests' views of it"
     )
 )]
 impl NamespaceMetricStore {
@@ -261,20 +266,38 @@ impl NamespaceMetricStore {
     /// series cap or left requests unrecorded at its namespace limit; `None` when there is no snapshot, the snapshot
     /// holds no series of `ns` and the recorder held both limits (absent, never 0), or the render refuses.
     pub(crate) fn exposition(&self, ns: &NamespaceId) -> Option<NsExposition> {
-        let (families, series_dropped, unrecorded) = self.lookup(ns)?;
+        match self.read(ns) {
+            NsRead::Shown(shown) => Some(shown),
+            NsRead::NoSnapshot | NsRead::Absent | NsRead::RenderRefused => None,
+        }
+    }
+
+    /// [`NamespaceMetricStore::exposition`] with its `None` split by cause ([`NsRead`]). Blocking (a refresh does
+    /// socket I/O).
+    pub(crate) fn read(&self, ns: &NamespaceId) -> NsRead {
+        let Some((families, series_dropped, unrecorded)) = self.lookup(ns) else {
+            return NsRead::NoSnapshot;
+        };
         let Some(families) = families else {
             // XO rulings on #2692 L4 and M2: past either recorder limit an absent namespace is "not recorded", never
             // "no data"
-            return (series_dropped > 0 || unrecorded > 0).then_some(NsExposition::NotRecorded {
-                series_dropped,
-                unrecorded,
-            });
+            return if series_dropped > 0 || unrecorded > 0 {
+                NsRead::Shown(NsExposition::NotRecorded {
+                    series_dropped,
+                    unrecorded,
+                })
+            } else {
+                NsRead::Absent
+            };
         };
         // SEAM-18 INV-TEL-09: one namespace's scope; a foreign sample refuses the whole render
-        render(&ExportScope::Namespace(ns.to_text()), &families)
-            .map(NsExposition::Rendered)
-            .map_err(|e| tracing::warn!(error = ?e, "namespace metrics: the render was refused"))
-            .ok()
+        match render(&ExportScope::Namespace(ns.to_text()), &families) {
+            Ok(text) => NsRead::Shown(NsExposition::Rendered(text)),
+            Err(e) => {
+                tracing::warn!(error = ?e, "namespace metrics: the render was refused");
+                NsRead::RenderRefused
+            }
+        }
     }
 
     /// `ns`'s rendered text only: [`NamespaceMetricStore::exposition`]'s `Rendered`, else `None`. A caller that
