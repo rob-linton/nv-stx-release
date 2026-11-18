@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -744,6 +744,9 @@ pub mod audit_details {
         /// 0x000C0004 `tel.capture.created` (SEAM-18; S2.11 slice 2b).
         #[prost(message, tag = "786436")]
         TelCaptureCreated(super::TelCaptureCreated),
+        /// 0x000C0005 `tel.profile.created` (SEAM-18; S2.11 slice 3).
+        #[prost(message, tag = "786437")]
+        TelProfileCreated(super::TelProfileCreated),
         /// 0x000F0001 `rpc.request.rejected` (SEAM-08; 0.15).
         #[prost(message, tag = "983041")]
         RpcRequestRejected(super::RpcRequestRejected),
@@ -1697,6 +1700,58 @@ pub struct TelCaptureCreated {
     pub may_contain_secrets: bool,
     /// Always `dev-capture`.
     #[prost(string, tag = "14")]
+    pub class: String,
+}
+
+/// `TelProfileCreated` (S2.11 slice 3): one controlled development CPU profile (perf.data) of one hosted provider
+/// process. Ids, digests, sizes and the parameters actually used only: never samples, a path, a symbol name or an
+/// environment.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TelProfileCreated {
+    /// Required; origin `CONSOLE_CHANNEL`.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B, SEAM-02 `CaptureId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub capture_id: Vec<u8>,
+    /// 16 B, the profiled provider's installation.
+    #[prost(bytes = "vec", tag = "3")]
+    pub installation_id: Vec<u8>,
+    /// 1-32 B, the hosted provider instance.
+    #[prost(string, tag = "4")]
+    pub instance: String,
+    /// 16 B, the development session.
+    #[prost(bytes = "vec", tag = "5")]
+    pub dev_session_id: Vec<u8>,
+    /// At least 1.
+    #[prost(uint64, tag = "6")]
+    pub development_epoch: u64,
+    /// At least 1: the deciding record the profile was bound to.
+    #[prost(uint64, tag = "7")]
+    pub journal_seq: u64,
+    /// 64 lowercase hex: the installation's release artifact digest.
+    #[prost(string, tag = "8")]
+    pub release_sha256: String,
+    /// The perf.data file's size, at least 1 (never empty).
+    #[prost(uint64, tag = "9")]
+    pub profile_size: u64,
+    /// 64 lowercase hex: SHA-256 of the perf.data file.
+    #[prost(string, tag = "10")]
+    pub profile_sha256: String,
+    /// 1-5: the seconds the helper actually recorded.
+    #[prost(uint64, tag = "11")]
+    pub seconds: u64,
+    /// 1-999: the sampling frequency the helper actually used.
+    #[prost(uint64, tag = "12")]
+    pub frequency_hz: u64,
+    /// Samples perf reported lost; `None` when not read (never 0 for unknown).
+    #[prost(uint64, optional, tag = "13")]
+    pub samples_lost: Option<u64>,
+    /// Always true.
+    #[prost(bool, tag = "14")]
+    pub may_contain_secrets: bool,
+    /// Always `dev-profile`.
+    #[prost(string, tag = "15")]
     pub class: String,
 }
 

@@ -20,7 +20,8 @@
         { "$ref": "#/$defs/install_release" },
         { "$ref": "#/$defs/activate_generation" },
         { "$ref": "#/$defs/install_unit" },
-        { "$ref": "#/$defs/dev_dump" }
+        { "$ref": "#/$defs/dev_dump" },
+        { "$ref": "#/$defs/dev_profile" }
       ]
     }
   },
@@ -82,6 +83,21 @@
         "instance": { "enum": ["cp-023", "cp-020", "cp-006", "cp-005", "nvi-06-dts", "authn-reference"] },
         "capture_id": { "description": "SEAM-02 CaptureId text (kind 0x00A8).", "type": "string", "pattern": "^cp_[0-9a-z]{26}$" },
         "session": { "description": "SEAM-02 DevSessionId text: the capture label's session.", "type": "string", "pattern": "^ds_[0-9a-z]{26}$" }
+      }
+    },
+    "dev_profile": {
+      "description": "S2.11 slice 3 (WP-D1-11; XO, 18 November 2026): a development CPU profile (perf record, frame-pointer call chains) of the running provider process of instance for seconds at hz, bound as dev_dump is. Development mode only. The helper starts the writer unit nvstx-dev-profile@<capture_id>.service (the target's account, CAP_PERFMON only) and seals and labels the profile itself.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verb", "installation_id", "instance", "capture_id", "session", "seconds", "hz"],
+      "properties": {
+        "verb": { "const": "dev_profile" },
+        "installation_id": { "description": "SEAM-02 InstallationId text.", "type": "string", "pattern": "^in_[0-9a-z]{26}$" },
+        "instance": { "enum": ["cp-023", "cp-020", "cp-006", "cp-005", "nvi-06-dts", "authn-reference"] },
+        "capture_id": { "description": "SEAM-02 CaptureId text (kind 0x00A8).", "type": "string", "pattern": "^cp_[0-9a-z]{26}$" },
+        "session": { "description": "SEAM-02 DevSessionId text: the profile label's session.", "type": "string", "pattern": "^ds_[0-9a-z]{26}$" },
+        "seconds": { "description": "Seconds sampled.", "type": "integer", "minimum": 1, "maximum": 5 },
+        "hz": { "description": "Samples per second.", "type": "integer", "minimum": 1, "maximum": 999 }
       }
     },
     "preset_dropin": {

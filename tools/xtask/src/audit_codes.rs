@@ -134,6 +134,9 @@ pub const CODES: &[(u32, &str)] = &[
     // S2.11 slice 2b (nv-stx3 as SEAM-18 owner, 18 November 2026; 116-120 are held by other lanes): the card op
     // dev.dumps.capture over the console channel, the action of its tel.capture.created record (not a registry row)
     (121, "dev.dumps.capture"),
+    // S2.11 slice 3 (nv-stx3 as SEAM-18 owner, 18 November 2026): the card op
+    // dev.profiles.start over the console channel, the action of its tel.profile.created record (not a registry row)
+    (123, "dev.profiles.start"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

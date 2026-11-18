@@ -1176,7 +1176,7 @@ fn counting(
     impl FnOnce() -> u8 + '_,
     impl FnOnce() -> u8 + '_,
     impl FnOnce() -> u8 + '_,
-    impl FnOnce(nv_stx_types::id::CaptureId) -> u8 + '_,
+    impl FnOnce(crate::dev_dump::Writer, nv_stx_types::id::CaptureId) -> u8 + '_,
 > {
     let hit = move || {
         calls.set(calls.get() + 1);
@@ -1187,7 +1187,7 @@ fn counting(
         core_update: hit,
         drain: hit,
         readahead: hit,
-        dump: move |_| hit(),
+        dump: move |_, _| hit(),
     }
 }
 
@@ -1200,7 +1200,7 @@ fn only(
     impl FnOnce() -> u8,
     impl FnOnce() -> u8,
     impl FnOnce() -> u8,
-    impl FnOnce(nv_stx_types::id::CaptureId) -> u8,
+    impl FnOnce(crate::dev_dump::Writer, nv_stx_types::id::CaptureId) -> u8,
 > {
     let action = move |mine: Verb| {
         move || {
@@ -1213,7 +1213,12 @@ fn only(
         core_update: action(Verb::CoreUpdate),
         drain: action(Verb::DrainQueue),
         readahead: action(Verb::PoolReadahead),
-        dump: move |c| action(Verb::DevDump(c))(),
+        dump: move |k, c| {
+            action(match k {
+                crate::dev_dump::Writer::Dump => Verb::DevDump(c),
+                crate::dev_dump::Writer::Profile => Verb::DevProfile(c),
+            })()
+        },
     }
 }
 
@@ -1243,6 +1248,37 @@ fn s211_dev_dump_argv_is_one_canonical_capture_id() {
     assert_eq!(parse_argv(&argv(&["dev-dump", CP])), Verb::DevDump(id));
     assert_eq!(
         dispatch(&argv(&["dev-dump", CP]), only(Verb::DevDump(id), 70)),
+        70
+    );
+}
+
+/// S2.11 slice 3: `dev-profile` takes the same one canonical capture ID and reaches the profile writer, never the
+/// dump writer; anything else is a usage error before any read.
+#[test]
+fn s211_dev_profile_argv_is_one_canonical_capture_id() {
+    const CP: &str = "cp_01h00000000000000000000000";
+    for words in [
+        &["dev-profile"][..],
+        &["dev-profile", CP, "x"],
+        &["dev-profile", "/tmp/x.json"],
+        &["dev-profile", "--seconds", "5"],
+        &["dev_profile", CP],
+    ] {
+        let calls = Cell::new(0);
+        assert_eq!(
+            dispatch(&argv(words), counting(&calls)),
+            EX_USAGE,
+            "{words:?}"
+        );
+        assert_eq!(calls.get(), 0, "{words:?} reached a verb");
+    }
+    let id: nv_stx_types::id::CaptureId = CP.parse().unwrap();
+    assert_eq!(
+        parse_argv(&argv(&["dev-profile", CP])),
+        Verb::DevProfile(id)
+    );
+    assert_eq!(
+        dispatch(&argv(&["dev-profile", CP]), only(Verb::DevProfile(id), 70)),
         70
     );
 }
