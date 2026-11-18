@@ -880,6 +880,29 @@ struct DevGateValues {
     /// when this principal may read every source it names. Ignored with lineage off.
     #[serde(default)]
     owner_principal: Option<String>,
+    /// S2.7 task 3 slice 2: the staged release's packed configuration descriptor (`config/descriptor.json` as
+    /// `nv-stx-plugin pack` writes it); absolute. Read and admitted at start (a refused one stops the start): its
+    /// installations pin its `schema_digest` and its bindings' settings are checked against it. Absent: the release is
+    /// configless, as before.
+    #[serde(default)]
+    descriptor: Option<String>,
+}
+
+/// The key path of the staged release's descriptor.
+#[cfg(feature = "dev-gate")]
+pub(crate) const DESCRIPTOR_KEY: &str = "dev_gate.descriptor";
+
+/// The validated `[dev_gate] descriptor`: an absolute path, read at start.
+#[cfg(feature = "dev-gate")]
+fn dev_gate_descriptor(v: Option<&DevGateValues>) -> Result<Option<PathBuf>, StorageConfigError> {
+    let Some(p) = v.and_then(|v| v.descriptor.as_deref()) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(p);
+    if !path.is_absolute() {
+        return Err(field(DESCRIPTOR_KEY, "must be an absolute path"));
+    }
+    Ok(Some(path))
 }
 
 /// The key path of the derived-output grant's ID.
@@ -2062,6 +2085,9 @@ pub(crate) struct StorageConfig {
     /// WP-D2-02 slice 2: `[dev_gate] pre_publish = true`, the gate also answers `object.pre-publish` at W5.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_pre_publish: bool,
+    /// S2.7 task 3 slice 2: `[dev_gate] descriptor`, the staged release's packed descriptor; `None`: configless.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_descriptor: Option<PathBuf>,
     /// WP-D2-03 task 8: `[dev_gate] get_admit = true`, the gate also answers `get.admit` on every GET.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_get_admit: bool,
@@ -2764,6 +2790,8 @@ fn parse_inner(
         dev_gate_lineage: lineage_owner(v.dev_gate.as_ref())?,
         #[cfg(feature = "dev-gate")]
         dev_gate_pre_publish: v.dev_gate.as_ref().is_some_and(|g| g.pre_publish),
+        #[cfg(feature = "dev-gate")]
+        dev_gate_descriptor: dev_gate_descriptor(v.dev_gate.as_ref())?,
         #[cfg(feature = "dev-gate")]
         dev_gate_get_admit: v.dev_gate.as_ref().is_some_and(|g| g.get_admit),
         #[cfg(feature = "dev-gate")]

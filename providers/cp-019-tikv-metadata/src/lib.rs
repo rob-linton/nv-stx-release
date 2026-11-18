@@ -86,6 +86,8 @@ pub mod meter_append;
 pub mod namespace_authz;
 /// KMS slice 2e (ii-a1): a namespace's next NamespaceSecurityProfile `0xC0` version, under the kernel-minted grant scope.
 pub mod namespace_profile;
+/// S2.7 task 3 slice 1: a bucket's new PluginBinding `0x80`, under the kernel-minted BindingAdmin grant scope.
+pub mod plugin_binding;
 /// CreatePrincipal metadata: a principal mirror row and its first S3 credential in one transaction (S1.14 task 3).
 pub mod principal_admin;
 /// S6 B1 (q40 B): storage's version-head cache with lease invalidation; every writer revokes in its commit.
@@ -102,6 +104,9 @@ pub mod scope_limits;
 pub mod scope_usage;
 /// S5.8 slice 1 (SEAM-14 part I): a `[System]` evaluate's subject `0x04` and System `0x06` rows, one snapshot, read-only.
 pub mod system_authz;
+/// S2.7 task 3 slice 1: a tenant's new TenantInstallation `0x07` with its T2 audit event, under the kernel-minted
+/// InstallationAdmin grant scope.
+pub mod tenant_installation;
 /// The LB adapter's skeleton fixture: `cfg(test)` or the sealed `test-doubles` feature only (SEAM-01 INV-WS-40).
 #[cfg(any(test, feature = "test-doubles"))]
 pub mod test_doubles;

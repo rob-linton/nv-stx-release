@@ -454,7 +454,7 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
     let read: Option<tokio::runtime::Handle> = None;
     let code = rt.block_on(async {
         // boxed: clippy::large_futures measured this future at 16 KiB on the S4.21 branch, and first_tenant's realm
-        // start grows it further (train-20261114T234830Z)
+        // start grows it further (train-20261114T234830Z); the start future holds every scope the metadata paths build
         match Box::pin(start_and_serve(cfg, read)).await {
             Ok(()) => 0,
             Err(e) => {
@@ -1028,6 +1028,28 @@ pub(crate) async fn product_prestart(
                     .await;
                 let e = e.with_bench(bench).with_product_membership(declared);
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
+                // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node
+                #[cfg(feature = "dev-gate")]
+                let staged = cfg.dev_gate.as_ref().map(|g| g.release_digest);
+                #[cfg(not(feature = "dev-gate"))]
+                let staged = None;
+                // S2.7 task 3 slice 2: its descriptor, admitted now; a refused one stops the start (never configless)
+                #[cfg(feature = "dev-gate")]
+                let staged_descriptor = match &cfg.dev_gate_descriptor {
+                    None => None,
+                    Some(path) => {
+                        let bytes = std::fs::read(path).map_err(|e| {
+                            product_refused(format!("{}: {e}", crate::config::DESCRIPTOR_KEY))
+                        })?;
+                        let d = crate::scc_metadata::descriptor::StagedDescriptor::admit(&bytes)
+                            .map_err(|e| {
+                                product_refused(format!("{}: {e}", crate::config::DESCRIPTOR_KEY))
+                            })?;
+                        Some(Arc::new(d))
+                    }
+                };
+                #[cfg(not(feature = "dev-gate"))]
+                let staged_descriptor = None;
                 // S4.13 slice 1 (R32a rule 1): the accelerator capability answer, decided once here, before the
                 // supervisor channel is served; a CapabilityQuery is answered from it and never re-runs discovery
                 let capability = crate::capability::at_activation(
@@ -1042,6 +1064,10 @@ pub(crate) async fn product_prestart(
                     service,
                     e.s1_boot(),
                     time,
+                    crate::scc_metadata::Staged {
+                        release: staged,
+                        descriptor: staged_descriptor,
+                    },
                     crate::scc_metadata::backup_policy::backup_development(cfg),
                     // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
                     start
