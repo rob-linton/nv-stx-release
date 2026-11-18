@@ -154,7 +154,7 @@ fn facts_of(
         generation: CredentialGeneration::new(b.credential_generation)?,
     };
     let job_row = rows.job.as_ref().map(|j| RequestedJobRow {
-        // SEAM-14 (nv-stx7's condition 3): the row names exactly this event, and this request's CommitId
+        // SEAM-14: (nv-stx7's condition 3) the row names exactly this event, and this request's CommitId
         names_event: j.job_id.as_slice() == job.as_bytes()
             && j.hook == super::FeedKind::REQUESTED.hook
             && j.input_partition == u32::from(event.partition)
@@ -185,7 +185,7 @@ fn facts_of(
         Some(RequestedGrantRow {
             grant: DestinationGrantId::from_bytes(g.grant_id.as_slice().try_into().ok()?).ok()?,
             bucket: BucketId::from_bytes(bucket).ok()?,
-            // SEAM-14 B2 (fail closed): Active, unexpired and for this node's extension release now
+            // SEAM-14: (B2, fail closed) Active, unexpired and for this node's extension release now
             covers: package.is_some_and(|p| g.covers(s.bucket.as_bytes(), &p, now_ms).is_ok()),
         })
     });

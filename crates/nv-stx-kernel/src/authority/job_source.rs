@@ -239,20 +239,20 @@ pub fn mint_requested_job_source_context(
     {
         return refuse(R::BindingMismatch);
     }
-    // SEAM-14 B2: the tenant and the namespace are not suspended
+    // SEAM-14: (B2) the tenant and the namespace are not suspended
     if facts.tenant_active != Some(true) {
         return refuse(R::ScopeSuspended);
     }
     let Some(ns) = live.namespace(&scope) else {
         return refuse(R::ScopeSuspended);
     };
-    // SEAM-14 B2 and INV-AUZ-63: the recorded epoch and policy generation are still live (equal, never newer)
+    // SEAM-14 INV-AUZ-63: (B2) the recorded epoch and policy generation are still live (equal, never newer)
     if ns.namespace_epoch.get() != b.namespace_epoch
         || ns.policy_generation.get() != b.policy_generation
     {
         return refuse(R::PolicyChanged);
     }
-    // SEAM-14 B2: the requester is still Active, at home in the scope's tenant (INV-DM-30)
+    // SEAM-14: (B2) the requester is still Active, at home in the scope's tenant (INV-DM-30)
     if !principal.active || principal.home != Some(scope.tenant) {
         return refuse(R::PrincipalInactive);
     }
@@ -269,7 +269,7 @@ pub fn mint_requested_job_source_context(
     {
         return refuse(R::CredentialChanged);
     }
-    // SEAM-14 B2 (fail closed): a covering grant now, and the source's bucket still the namespace's own (INV-DM-18)
+    // SEAM-14: (B2, fail closed) a covering grant now, and the source's bucket still the namespace's own (INV-DM-18)
     if !facts.grant.is_some_and(|g| g.covers) {
         return refuse(R::CapabilityGone);
     }

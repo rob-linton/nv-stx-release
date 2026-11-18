@@ -1668,7 +1668,7 @@ impl CommittedFeed {
                 Owed::Ended(JobState::Succeeded) => Settled::Delivered,
                 Owed::Ended(_) => Settled::Recorded,
                 Owed::Trimmed => {
-                    // SEAM-14 (nv-stx7's condition 5) and SEAM-03 (nv-stx5's condition 3): fail closed, explicitly
+                    // SEAM-14: (nv-stx7's condition 5; nv-stx5's SEAM-03 condition 3) fail closed, explicitly
                     tracing::warn!(
                         job = %job.to_text(),
                         code = "MD_FEED_GAP",
@@ -1684,7 +1684,7 @@ impl CommittedFeed {
                     .await
                 }
                 Owed::Mismatch => {
-                    // SEAM-14 (nv-stx7's condition 3): one event backs at most one job context
+                    // SEAM-14: (nv-stx7's condition 3) one event backs at most one job context
                     tracing::warn!(
                         job = %job.to_text(),
                         "job.requested feed: the job's row and its request event do not name each other; refused"

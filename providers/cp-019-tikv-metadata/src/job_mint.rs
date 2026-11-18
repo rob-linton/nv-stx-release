@@ -161,7 +161,7 @@ where
         .get::<Job>(&JobKey { job: pins.job })
         .await?
         .map(|v| v.record);
-    // SEAM-03 INV-MD-02 (nv-stx5's ruling (4)): the rows a revoke or suspend writes are read locked, so the mint's
+    // SEAM-03 INV-MD-02: (nv-stx5's ruling (4)) the rows a revoke or suspend writes are read locked, so the mint's
     // commit conflicts with one that lands after this read
     let principal = txn
         .get_for_update::<PrincipalRecord>(&PrincipalKey {
