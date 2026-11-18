@@ -606,6 +606,8 @@ fn allow_a_release_s_executable_launches_under_the_release_digest() {
         &PinnedExecutable::of_release(exe.clone(), digest, RELEASE),
         Duration::from_secs(15),
         &BindingConfigOffer::default(),
+        // no host grant: this test checks the release pin, not capabilities
+        None,
     )
     .expect("the release's worker starts");
     assert_eq!(w.digest(), RELEASE, "the session pins the release digest");

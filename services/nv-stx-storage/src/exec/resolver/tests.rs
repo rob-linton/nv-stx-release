@@ -135,7 +135,10 @@ pub(crate) fn resolver(root: &std::path::Path, n: u32, answer: Answer) -> (Resol
     (r, launches)
 }
 
-/// The binding `n` of `release` at `generation`, with `settings`.
+/// The namespace the test bindings are read under (the verified scope's, `binding_gate::resolved_plans`).
+pub(crate) const NS: [u8; 16] = [0x4E; 16];
+
+/// The binding `n` of `release` at `generation`, with `settings`, read under [`NS`].
 pub(crate) fn bound(n: u8, generation: u64, release: [u8; 32], settings: Option<&[u8]>) -> Bound {
     Bound {
         binding: [n; 16],
@@ -143,6 +146,7 @@ pub(crate) fn bound(n: u8, generation: u64, release: [u8; 32], settings: Option<
         release,
         settings: settings.map(<[u8]>::to_vec),
         set_generation: 1,
+        namespace: Some(NS),
     }
 }
 
@@ -183,7 +187,8 @@ fn s27_3e_a_binding_runs_on_its_own_worker_with_its_settings() {
             WorkerKey {
                 binding: [1; 16],
                 generation: 1,
-                digest: release
+                digest: release,
+                namespace: Some(NS),
             },
             br#"{"mode":"enforce"}"#.to_vec()
         )]
@@ -208,6 +213,51 @@ fn s27_3e_a_binding_runs_on_its_own_worker_with_its_settings() {
         ),
         Err(ExtError::ProviderUnavailable)
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// SEAM-16 INV-EXT-15 (S4.23 piece B): a bound worker's key carries the namespace of the scope its binding was read
+/// under, which scopes its egress grant.
+/// - DENY: a binding with no namespace is refused before any lookup or launch, never defaulted; while namespace A's
+///   worker serves, the same binding under namespace B is refused, never handed A's worker.
+/// - ALLOW: once A's worker is idle, B gets its own worker, launched with B's key; A's worker is never B's.
+#[test]
+fn s27_3e_a_worker_never_resolves_under_another_namespace() {
+    let root = scratch("resolve-ns");
+    let release = Plugin::new(WORKER).install(&root);
+    let (r, launches) = resolver(&root, 2, Answer::Policy);
+    let none = Bound {
+        namespace: None,
+        ..bound(1, 1, release, None)
+    };
+    assert!(matches!(r.bound(&none), Err(ExtError::ProviderUnavailable)));
+    assert!(
+        launches.lock().unwrap().is_empty(),
+        "no namespace: nothing launched"
+    );
+    // namespace A
+    let wa = r.bound(&bound(1, 1, release, None)).unwrap();
+    assert_eq!(wa.key.namespace, Some(NS));
+    // the worker launches on its first call, with A's key
+    assert_eq!(ask(&wa, DS), Ok(GateOutcome::Continue));
+    // namespace B while A's worker serves: refused, A's worker is not handed out
+    const NS_B: [u8; 16] = [0x42; 16];
+    let in_b = Bound {
+        namespace: Some(NS_B),
+        ..bound(1, 1, release, None)
+    };
+    assert!(matches!(r.bound(&in_b), Err(ExtError::ProviderUnavailable)));
+    assert_eq!(launches.lock().unwrap().len(), 1);
+    // A idle: B gets its own worker under B's key
+    drop(wa);
+    let wb = r.bound(&in_b).unwrap();
+    assert_eq!(wb.key.namespace, Some(NS_B));
+    assert_eq!(ask(&wb, DS), Ok(GateOutcome::Continue));
+    let l = launches.lock().unwrap();
+    assert_eq!(l.len(), 2);
+    assert_eq!(l[0].1.namespace, Some(NS));
+    assert_eq!(l[1].1.namespace, Some(NS_B));
+    drop(l);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -287,7 +337,8 @@ fn s27_3e_a_binding_never_runs_another_bindings_release() {
                 &WorkerKey {
                     binding: [0xA; 16],
                     generation: 1,
-                    digest: rb
+                    digest: rb,
+                    namespace: Some(NS),
                 },
                 &BindingConfigOffer::default()
             )

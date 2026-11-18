@@ -117,7 +117,12 @@ pub(crate) async fn resolved_plans<M: MetadataAuthority, const N: usize>(
     let read = read_bindings(&mut t, bucket).await;
     let _ = t.rollback().await;
     let read = read?;
-    Ok(hooks.map(|hook| plans_of(&read, Serves::Resolved, hook)))
+    // SEAM-16 INV-EXT-15: the worker's egress namespace is the verified scope's, the one the bindings were read under
+    let namespace = scope.namespace_id().map(|n| *n.as_bytes());
+    Ok(hooks.map(|hook| {
+        let (plan, b) = plans_of(&read, Serves::Resolved, hook);
+        (plan, b.map(|b| Bound { namespace, ..b }))
+    }))
 }
 
 /// (S4.23 slices 1b, 1c) The binding a hook runs under: the worker key's binding and generation, and the binding's
@@ -134,6 +139,10 @@ pub(crate) struct Bound {
     /// binding (SEAM-03 INV-MD-38): the generation its gate receipts and its version release row record. 0 only for a
     /// binding not named by a stored read ([`bound_from`] alone, tests).
     pub(crate) set_generation: u64,
+    /// (S2.7 3e, S4.23 piece B) The namespace of the verified request scope the bindings were read under
+    /// ([`resolved_plans`]): the worker key's namespace, which scopes the worker's egress grant (SEAM-16 INV-EXT-15).
+    /// `None` until a scope names it; the resolver refuses a `None`, never defaults it.
+    pub(crate) namespace: Option<[u8; 16]>,
 }
 
 impl core::fmt::Debug for Bound {
@@ -143,6 +152,7 @@ impl core::fmt::Debug for Bound {
             .field("generation", &self.generation)
             .field("set_generation", &self.set_generation)
             .field("release", &self.release)
+            .field("namespace", &self.namespace)
             .field("settings_len", &self.settings.as_ref().map(Vec::len))
             .finish()
     }
@@ -186,6 +196,8 @@ fn bound_from(hook: u32, bindings: &[PluginBinding], serves: Serves) -> (Plan, O
                 release,
                 settings: b.settings.clone(),
                 set_generation: 0,
+                // the read's scope names it (`resolved_plans`); a binding row never does
+                namespace: None,
             })
     };
     fn one<'a>(mut it: impl Iterator<Item = &'a PluginBinding>) -> Option<&'a PluginBinding> {
@@ -524,6 +536,7 @@ mod tests {
                 release: DEV,
                 settings: Some(br#"{"key_prefix":"in/"}"#.to_vec()),
                 set_generation: 0,
+                namespace: None,
             })
         );
         // a configless binding: no settings (the worker gets `{}`)
