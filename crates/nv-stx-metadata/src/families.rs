@@ -94,6 +94,9 @@ pub enum Shape {
     /// Namespace `0x1A` ReadLease (#1140): the leased record's family byte, one of [`READ_LEASED`], then that record's
     /// own key remainder, which must validate as that family's key under the same header.
     ReadLease,
+    /// Administrative `0x16` IntervalUsage (S4.20 P1b-1, SEAM-25 §3.24): `bucket_id` and `principal_id` are zero when
+    /// absent (a meter with no bucket; the anonymous principal); `namespace_id` never is.
+    IntervalUsage,
 }
 
 /// The logical families an ObjectGroup `0xE7` key may carry (D37 key layout K1/K2); any other is `MD_KEY_MALFORMED`.
@@ -136,7 +139,8 @@ mod table;
 /// NodeWindow `0x1B`; 139 with P9's administrative ClusterBootstrap `0x2B`; 140 with S6.23 C1's infrastructure
 /// MemberLease `0x21`; 141 with S6.23 M2's infrastructure ClusterMembership `0x22`; 142 with S6.23's infrastructure
 /// NodeMdCapabilities `0x23`; 144 with S6.23 (b2)'s namespace UnstampedDeleteMark `0x1C` and infrastructure
-/// DeleteMarkFloor `0x24`).
+/// DeleteMarkFloor `0x24`; 148 with S4.20 P1b-1's administrative IntakeCursor `0x14`, UsageBatch `0x15`, IntervalUsage
+/// `0x16` and GapRecord `0x1A`, SEAM-25's first rows in its reserved range).
 pub fn all() -> &'static [Family] {
     table::FAMILIES
 }
@@ -148,9 +152,13 @@ pub fn lookup(domain: Domain, tag: u8) -> Option<&'static Family> {
         .find(|f| f.domain == domain && f.tag == tag)
 }
 
-/// Administrative tags `0x10`-`0x1F` are SEAM-25's billing families; none is registered here yet.
+/// Administrative tags `0x10`-`0x1F` are SEAM-25's billing families; a tag of the range with no registry row is still
+/// reserved (S4.20 P1b-1 registered `0x14`, `0x15`, `0x16` and `0x1A`).
 pub fn reserved(domain: Domain, tag: u8) -> Option<&'static str> {
-    (domain == Domain::Administrative && (0x10..=0x1F).contains(&tag)).then_some("SEAM-25")
+    (domain == Domain::Administrative
+        && (0x10..=0x1F).contains(&tag)
+        && lookup(domain, tag).is_none())
+    .then_some("SEAM-25")
 }
 
 const MAX_SID: usize = 68;
@@ -363,9 +371,45 @@ pub fn validate_key(key: &[u8]) -> Result<(KeyHeader, &'static Family), MdCodecE
             validate_key(&inner)?;
             return Ok((h, f));
         }
+        Shape::IntervalUsage => {
+            // SEAM-03 INV-MD-06: (S4.20 P1b-1) the bucket and the principal are zero when absent; nothing else is
+            for (name, c) in f.tuple {
+                if *c == Comp::Id && matches!(*name, "bucket_id" | "principal_id") {
+                    r.id_or_zero()?;
+                } else {
+                    read_comp(&mut r, *c)?;
+                }
+            }
+        }
     }
     r.finish()?;
     Ok((h, f))
+}
+
+/// (S4.20 P1b-1) The 16-byte ID component `name` of `key`, after [`validate_key`] accepted the whole key: `Some` with
+/// its bytes, `None` when it is zero (only a zero-when-absent component can be). Only [`Shape::Plain`] and
+/// [`Shape::IntervalUsage`] tuples are walked: their components follow each other with no rule between them.
+///
+/// # Errors
+/// `MD_KEY_MALFORMED`: the key does not validate, its family has another shape, or its tuple has no ID component
+/// `name`.
+pub fn tuple_id(key: &[u8], name: &str) -> Result<Option<[u8; 16]>, MdCodecError> {
+    let (_, f) = validate_key(key)?;
+    if !matches!(f.shape, Shape::Plain | Shape::IntervalUsage) {
+        return Err(bad("tuple walk of an irregular shape"));
+    }
+    let (_, mut r) = read_header(key)?;
+    for (n, c) in f.tuple {
+        if *n == name && *c == Comp::Id {
+            return r.id_or_zero();
+        }
+        if *c == Comp::Id {
+            r.id_or_zero()?;
+        } else {
+            read_comp(&mut r, *c)?;
+        }
+    }
+    Err(bad("the family's tuple names no such ID component"))
 }
 
 #[cfg(test)]
@@ -384,7 +428,7 @@ mod tests {
 
     #[test]
     fn registry_size_and_lookup() {
-        assert_eq!(all().len(), 144);
+        assert_eq!(all().len(), 148);
         assert_eq!(
             lookup(Domain::Namespace, 0x1C).unwrap().name,
             "UnstampedDeleteMark"
@@ -411,8 +455,62 @@ mod tests {
             "EndpointRecord"
         );
         assert_eq!(lookup(Domain::Deployment, 0x02).unwrap().name, "SafePoint");
-        assert!(lookup(Domain::Administrative, 0x15).is_none());
-        assert_eq!(reserved(Domain::Administrative, 0x15), Some("SEAM-25"));
+        // S4.20 P1b-1: four rows of SEAM-25's range are registered and no longer reserved; the rest stay reserved
+        for (tag, name) in [
+            (0x14, "IntakeCursor"),
+            (0x15, "UsageBatch"),
+            (0x16, "IntervalUsage"),
+            (0x1A, "GapRecord"),
+        ] {
+            assert_eq!(lookup(Domain::Administrative, tag).unwrap().name, name);
+            assert_eq!(reserved(Domain::Administrative, tag), None);
+        }
+        assert!(lookup(Domain::Administrative, 0x10).is_none());
+        assert_eq!(reserved(Domain::Administrative, 0x10), Some("SEAM-25"));
+        assert_eq!(reserved(Domain::Administrative, 0x1F), Some("SEAM-25"));
+        assert_eq!(reserved(Domain::Namespace, 0x14), None);
+    }
+
+    fn admin(tag: u8) -> KeyBuf {
+        KeyBuf::administrative(crate::key::AdminScope::Tenant(T), tag).unwrap()
+    }
+
+    /// (S4.20 P1b-1) IntervalUsage: the bucket and the principal may be zero, the namespace never; `tuple_id` reads the
+    /// namespace of every intake family's key and refuses an irregular shape.
+    #[test]
+    fn interval_usage_zero_when_absent_and_tuple_id() {
+        let iu = |ns: Option<&[u8; 16]>, bucket: Option<&[u8; 16]>| {
+            let mut k = admin(0x16);
+            k.u64(5).u16(2);
+            k.id_or_zero(ns).unwrap();
+            k.id_or_zero(bucket).unwrap();
+            k.u8(2);
+            k.id_or_zero(None).unwrap();
+            k.finish().unwrap()
+        };
+        let ok = iu(Some(&N), None);
+        assert_eq!(validate_key(&ok).unwrap().1.name, "IntervalUsage");
+        assert_eq!(tuple_id(&ok, "namespace_id").unwrap(), Some(N));
+        assert_eq!(tuple_id(&ok, "bucket_id").unwrap(), None);
+        assert_eq!(
+            validate_key(&iu(None, Some(&X))).unwrap_err().code(),
+            "MD_KEY_MALFORMED"
+        );
+        let mut g = admin(0x1A);
+        g.id(&N).unwrap().id(&X).unwrap();
+        let g = g.finish().unwrap();
+        assert_eq!(tuple_id(&g, "namespace_id").unwrap(), Some(N));
+        assert!(tuple_id(&g, "tenant_id").is_err());
+        let mut c = admin(0x14);
+        c.id(&N).unwrap().u8(1).esc(&[0, 1]);
+        assert_eq!(
+            tuple_id(&c.finish().unwrap(), "namespace_id").unwrap(),
+            Some(N)
+        );
+        // an irregular shape is never walked
+        let mut q = ns(0x61);
+        q.u8(1).id_or_zero(None).unwrap().u16(1).u16(0);
+        assert!(tuple_id(&q.finish().unwrap(), "scope_id").is_err());
     }
 
     #[test]

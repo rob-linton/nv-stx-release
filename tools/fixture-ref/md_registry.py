@@ -30,7 +30,7 @@ SHAPE = {("namespace", 0x05): "policy-stripe", ("namespace", 0x07): "identity-ma
          ("namespace", 0x80): "plugin-binding", ("namespace", 0x81): "processing-state",
          ("namespace", 0xB0): "backup-record", ("infrastructure", 0x0A): "budget-grant",
          ("administrative", 0x0C): "account-mapping", ("namespace", 0xE7): "object-group",
-         ("namespace", 0x1A): "read-lease"}
+         ("namespace", 0x1A): "read-lease", ("administrative", 0x16): "interval-usage"}
 # Rows the code carries ahead of the document (order-free, CLAUDE.md "contracts follow code"): each is used only while
 # the document has no row for its (domain, tag); the daily docs PR adds the row and this entry then stops applying.
 PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
@@ -68,7 +68,22 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
            # S6.23 (b2): the cluster's one DeleteMarkFloor row, the S6.23 floor (tuple none); tag cleared against main
            # and every open PR branch (18 Nov 2026); the §3.4.5 row follows in the daily docs PR
            dict(domain="infrastructure", tag=0x24, name="DeleteMarkFloor",
-                tuple=[], alt=[], shape="plain", optional=False)]
+                tuple=[], alt=[], shape="plain", optional=False),
+           # S4.20 P1b-1 (SEAM-03 owner nv-stx5's yes with changes, 18 Nov 2026): the first four SEAM-25 administrative
+           # families of the reserved 0x10-0x1F range, CP-023's intake ledger (SEAM-25 §3.24; tuples from
+           # schemas/records/bil/families.v1.toml); the §3.4.6 rows follow in the daily docs PR. IntervalUsage's
+           # bucket_id and principal_id are zero when absent (a meter with no bucket; an anonymous principal)
+           dict(domain="administrative", tag=0x14, name="IntakeCursor",
+                tuple=["namespace_id:id128", "cursor_kind:u8", "cursor_key:esc"], alt=[], shape="plain",
+                optional=False),
+           dict(domain="administrative", tag=0x15, name="UsageBatch",
+                tuple=["namespace_id:id128", "cursor_kind:u8", "cursor_key:esc", "to_position:u64"], alt=[],
+                shape="plain", optional=False),
+           dict(domain="administrative", tag=0x16, name="IntervalUsage",
+                tuple=["interval_start_ms:u64", "meter_ordinal:u16", "namespace_id:id128", "bucket_id:id128",
+                       "principal_kind:u8", "principal_id:id128"], alt=[], shape="interval-usage", optional=False),
+           dict(domain="administrative", tag=0x1A, name="GapRecord",
+                tuple=["namespace_id:id128", "gap_id:id128"], alt=[], shape="plain", optional=False)]
 # Body schemas the code carries ahead of the §3.6.11 table (order-free, as PENDING): each is used only while the
 # document lists no body for its (domain, tag); the daily docs PR adds the §3.6.11 row and the entry then stops applying.
 # (domain, tag) -> [(schema_id, schema_version, message, file)].
@@ -84,7 +99,15 @@ PENDING_BODIES = {
     # 0x0344, checked free against main and every open PR branch, 17 November 2026)
     ("infrastructure", 0x0E): [(0x0343, 1, "ServiceAssignment", "service-assignment.v1.proto")],
     ("infrastructure", 0x11): [(0x0344, 1, "TelemetryAssignment", "telemetry-assignment.v1.proto")],
+    # S4.20 P1b-1: SEAM-25's intake ledger bodies (OD-BIL-12: 0x19xx), the owner's own proto files (§3.6.11: MD keeps
+    # no copy)
+    ("administrative", 0x14): [(0x1901, 1, "IntakeCursor", "schemas/records/bil/intake-cursor.v1.proto")],
+    ("administrative", 0x15): [(0x1902, 1, "UsageBatch", "schemas/records/bil/usage-batch.v1.proto")],
+    ("administrative", 0x16): [(0x1903, 1, "IntervalUsage", "schemas/records/bil/interval-usage.v1.proto")],
+    ("administrative", 0x1A): [(0x1904, 1, "GapRecord", "schemas/records/bil/gap-record.v1.proto")],
 }
+# The administrative families whose pending bodies carry SEAM-25's high byte 0x19 (S4.20 P1b-1), and nothing else may.
+BILLING_BODIES = (0x14, 0x15, 0x16, 0x1A)
 # Rows whose §3.4.4 cell describes the tuple in prose (no backticked components): the tuple, reviewed by hand. The
 # ReadLease row (#1140) is the leased record's family byte followed by that record's own key remainder, which the
 # read-lease shape validates as that family's key.
@@ -165,10 +188,11 @@ def rows(exact=True):
     # NodeWindow 0x1B (q90 Q1); 139 with the pending administrative ClusterBootstrap 0x2B (P9 9b-1); 140 with the
     # pending infrastructure MemberLease 0x21 (S6.23 C1); 141 with the pending infrastructure ClusterMembership 0x22
     # (S6.23 M2); 142 with the pending infrastructure NodeMdCapabilities 0x23 (S6.23 md.cleared_at gate); 144 with the
-    # pending namespace UnstampedDeleteMark 0x1C and infrastructure DeleteMarkFloor 0x24 (S6.23 (b2)).
+    # pending namespace UnstampedDeleteMark 0x1C and infrastructure DeleteMarkFloor 0x24 (S6.23 (b2)); 148 with the
+    # pending administrative IntakeCursor 0x14, UsageBatch 0x15, IntervalUsage 0x16 and GapRecord 0x1A (S4.20 P1b-1).
     # --check-lead lets the document lead: more rows there than in the code is not an error.
     if exact:
-        assert len(out) == 144, f"expected 144 families, found {len(out)}"
+        assert len(out) == 148, f"expected 148 families, found {len(out)}"
     return out
 
 
@@ -230,6 +254,10 @@ def body_schemas(fams):
             if sid >> 8 == 0x0E:
                 assert (dom, tag) in (("administrative", 0x06), ("namespace", 0x43)), (
                     f"pending schema_id 0x{sid:04X}: 0x0Exx only for the SEAM-14 role bindings"
+                )
+            elif sid >> 8 == 0x19:
+                assert dom == "administrative" and tag in BILLING_BODIES, (
+                    f"pending schema_id 0x{sid:04X}: 0x19xx only for the SEAM-25 intake ledger families"
                 )
             else:
                 assert sid >> 8 == 0x03, f"pending schema_id 0x{sid:04X}: an MD body's high byte is 0x03"
@@ -457,7 +485,8 @@ def fixtures(fams):
     ns = header("namespace")
     neg = {
         "neg-unknown-namespace-tag.hex": ("namespace tag 0x33 is not registered", ns + b"\x33"),
-        "neg-billing-reserved-tag.hex": ("administrative 0x15 is reserved for SEAM-25", header("administrative") + b"\x15"),
+        # S4.20 P1b-1: 0x15 is registered now; 0x10 (MeterDefinition) is still reserved, with no row
+        "neg-billing-reserved-tag.hex": ("administrative 0x10 is reserved for SEAM-25", header("administrative") + b"\x10"),
         "neg-zero-bucket-id.hex": ("ObjectHead with an all-zero bucket_id", ns + b"\x10" + bytes(16) + esc(b"k")),
         "neg-policy-stripe-bucket-zero-scope.hex": ("PolicyStripe Bucket kind with a zero scope_id",
                                                      ns + b"\x05\x02" + bytes(16) + b"\x00\x01"),
@@ -488,6 +517,11 @@ def fixtures(fams):
         "pos-read-lease-release-row.hex": ("ReadLease row of the version release row (0x81, zero binding)",
                                            ns + b"\x1a\x81" + bytes(16) + bytes(8) + bytes([0x5A] * 16) + esc(b"k")
                                            + bytes([0x5B] * 16)),
+        # S4.20 P1b-1: an IntervalUsage row of a meter with no bucket, charged to the anonymous principal (kind 2)
+        "pos-interval-usage-zero-bucket-anonymous.hex": ("IntervalUsage with a zero bucket_id and a zero principal_id",
+                                                         header("administrative") + b"\x16" + (5).to_bytes(8, "big")
+                                                         + b"\x00\x02" + bytes([0x5A] * 16) + bytes(16) + b"\x02"
+                                                         + bytes(16)),
     }
     for name, (desc, key) in pos.items():
         out[name] = ([desc, "expect: ok"], key)

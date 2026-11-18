@@ -148,4 +148,8 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Infrastructure, 0x23, "NodeMdCapabilities", Plain, false, [("node_id", Id)]),
     f!(Domain::Namespace, 0x1C, "UnstampedDeleteMark", Plain, false, [("bucket_id", Id)]),
     f!(Domain::Infrastructure, 0x24, "DeleteMarkFloor", Plain, false, []),
+    f!(Domain::Administrative, 0x14, "IntakeCursor", Plain, false, [("namespace_id", Id), ("cursor_kind", U8), ("cursor_key", Esc)]),
+    f!(Domain::Administrative, 0x15, "UsageBatch", Plain, false, [("namespace_id", Id), ("cursor_kind", U8), ("cursor_key", Esc), ("to_position", U64)]),
+    f!(Domain::Administrative, 0x16, "IntervalUsage", IntervalUsage, false, [("interval_start_ms", U64), ("meter_ordinal", U16), ("namespace_id", Id), ("bucket_id", Id), ("principal_kind", U8), ("principal_id", Id)]),
+    f!(Domain::Administrative, 0x1A, "GapRecord", Plain, false, [("namespace_id", Id), ("gap_id", Id)]),
 ];
