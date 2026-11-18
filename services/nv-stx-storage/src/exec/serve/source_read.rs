@@ -41,9 +41,11 @@ pub(in crate::exec) struct PinnedSource<'a> {
     pub(in crate::exec) size: u64,
 }
 
-/// Whether a failed GET may succeed later (an outage of the read path) or never will for this version.
+/// Whether a failed GET may succeed later (an outage of the read path) or never will for this version. A failure after
+/// bytes started (`Terminated`) is judged by its cause, so a store or backpressure failure mid-stream is retried, never
+/// taken for a permanent refusal (pilot review M2 of #2987, XO MAJOR).
 fn get_failure(e: &GetError) -> SourceReadError {
-    match e {
+    match e.cause() {
         GetError::Backpressure
         | GetError::NotLocal
         | GetError::Snapshot(_)
@@ -228,5 +230,34 @@ impl<S: ExecSource<StandIns = SharedBedSource>> ExecHost<S> {
             keys: self.keys.clone(),
             ext,
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod failure_tests {
+    use super::*;
+
+    /// (#2987 review M2, XO MAJOR) A failure after bytes started is judged by its cause: a store hiccup or backpressure
+    /// mid-stream is retried; a version that is gone stays a refusal, mid-stream or not.
+    #[test]
+    fn s39_a_mid_stream_failure_is_judged_by_its_cause() {
+        let mid = |cause: GetError| GetError::Terminated {
+            cause: Box::new(cause),
+        };
+        assert_eq!(
+            get_failure(&mid(GetError::Backpressure)),
+            SourceReadError::Retry
+        );
+        assert_eq!(
+            get_failure(&mid(GetError::PanicContained)),
+            SourceReadError::Retry
+        );
+        assert_eq!(get_failure(&GetError::Backpressure), SourceReadError::Retry);
+        assert_eq!(
+            get_failure(&mid(GetError::NotFound)),
+            SourceReadError::Refused
+        );
+        assert_eq!(get_failure(&GetError::NotFound), SourceReadError::Refused);
     }
 }
