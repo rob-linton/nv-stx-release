@@ -40,6 +40,7 @@
 //! ```
 
 use core::future::Future;
+use std::sync::Arc;
 use std::time::Instant;
 
 use core::num::NonZeroU64;
@@ -47,13 +48,14 @@ use nv_stx_errors::{NvStxError, md};
 
 use nv_stx_metadata::authority::{
     CensusCursor, CensusPage, CensusPart, MdError, MetadataScope, ReadSnapshot, ReadTs, RecordKey,
-    ScanKey, ScanRows, ScopedRange, SnapshotRecord, StagingLeasePage, Versioned,
+    ScanKey, ScanRows, ScopePurpose, ScopedRange, SnapshotRecord, StagingLeasePage, Versioned,
     directory_census_page, directory_census_range, snapshot_key, snapshot_range, snapshot_scope,
     staging_lease_page, staging_lease_range,
 };
 use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
 
 use crate::authority::decode_record;
+use crate::gc_safepoint::BrokerLease;
 use crate::lb_adapter::PolicySnapshot;
 
 /// Opens raw read-only snapshots at one timestamp: `TikvAuthority` in production, an in-memory store in unit tests.
@@ -68,6 +70,12 @@ pub(crate) trait SnapshotSource: Send + Sync {
         &self,
         at: Option<u64>,
     ) -> impl Future<Output = Result<(u64, Self::Raw), MdError>> + Send;
+
+    /// (S4.3 C2) This source's broker lease, whose `check_read_ts` the retirement census's pin check runs; `None` for
+    /// a source without one (unit tests and bed tools, as `TikvAuthority::gc_enter`).
+    fn gc_lease(&self) -> Option<Arc<BrokerLease>> {
+        None
+    }
 }
 
 /// A §3.7b `ReadSnapshot` over one raw snapshot, under one scope.
@@ -76,6 +84,8 @@ pub struct ScopedSnapshot<S> {
     /// The scope `snapshot_scope` returned: the caller's, with the hold bound as its deadline.
     scope: MetadataScope,
     ts: NonZeroU64,
+    /// (S4.3 C2) The opening source's broker lease (`SnapshotSource::gc_lease`), for the census pin check.
+    gc: Option<Arc<BrokerLease>>,
 }
 
 /// Opens a [`ScopedSnapshot`] under `scope` from `src`: the checks first, then exactly one raw snapshot.
@@ -98,6 +108,7 @@ pub(crate) async fn open<Src: SnapshotSource>(
         raw,
         scope: kept,
         ts,
+        gc: src.gc_lease(),
     })
 }
 
@@ -125,6 +136,8 @@ pub(crate) fn scoped_from_open<S: PolicySnapshot>(
         raw,
         scope: kept,
         ts,
+        // an exec view (ObjectIo) runs no census; its pin check would still read the SafePoint in the snapshot
+        gc: None,
     })
 }
 
@@ -239,6 +252,36 @@ impl<S: PolicySnapshot> ReadSnapshot for ScopedSnapshot<S> {
         staging_lease_page(&self.scope, pairs, limit, |k, v| {
             crate::authority::decode_header(k, v)
         })
+    }
+
+    async fn census_pin_blocks(&mut self) -> Result<bool, MdError> {
+        // SEAM-03 INV-MD-62: the hold bound, before any read
+        if self.scope.deadline().expired(Instant::now()) {
+            return Err(NvStxError::builder(md::MD_DEADLINE).build());
+        }
+        // SEAM-03 INV-MD-02: (R-S43C1-d) the pin check exists under the RetireCensus purpose only, for the scope's own
+        // namespace (both from the kernel's grant, never from a caller's field)
+        if self.scope.purpose() != ScopePurpose::RetireCensus {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let (Some(tenant), Some(namespace)) = (self.scope.tenant_id(), self.scope.namespace_id())
+        else {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        };
+        let census_ts = self.ts.get();
+        // SEAM-03 OD-MD-35: never a census read at or below the SafePoint this broker last read
+        if let Some(gc) = &self.gc {
+            gc.check_read_ts(census_ts)?;
+        }
+        // SEAM-03 INV-MD-07: (R-S43C1-d) the deployment-domain lease rows are read here, inside CP-019, in this same
+        // snapshot; the RetireCensus scope's family gate still admits none of them, and only the bool leaves
+        crate::gc_safepoint::census_pin_blocks(
+            &mut self.raw,
+            tenant.as_bytes(),
+            namespace.as_bytes(),
+            census_ts,
+        )
+        .await
     }
 }
 
