@@ -233,3 +233,42 @@ impl Body for OutboxConsumer {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)] // test code; SEAM-01 §3.11 allows unwrap in tests
+    use super::*;
+    use crate::records::publication::{decode_body, encode_body};
+
+    fn event(ty: &str) -> OutboxEvent {
+        OutboxEvent {
+            id: vec![7; 16],
+            r#type: ty.to_owned(),
+            time_ns: 1,
+            partition: 3,
+            commit_order: 9,
+            commit_id: Vec::new(),
+            policy_generation: 1,
+            trace_id: Vec::new(),
+            data: Vec::new(),
+            bytes_through: None,
+        }
+    }
+
+    /// (S3.9 slice 5a, the SEAM-03 owner's rolling-upgrade condition) what a binary does with an outbox row whose class
+    /// it does not know: R1 refuses it at decode (`MD_VALUE_MALFORMED`), so a node whose binary predates a class append
+    /// fails the read of any range holding such a row; the class filter's skip of an unregistered type
+    /// (`outbox_class_page_keeps_one_class_and_reports_how_far_it_read`) only runs on rows that decoded. Pinned with a
+    /// class no binary knows yet, standing in for `job.requested` read by a pre-5a binary: no writer may emit a newly
+    /// appended class until every node reading the outbox runs a binary that registers it. This binary registers
+    /// `job.requested`, so its rows decode here.
+    #[test]
+    fn a_row_of_an_unregistered_class_is_refused_at_decode() {
+        let later = event("nvstx.some-later-class.v1");
+        assert!(encode_body(&later).is_err());
+        assert!(decode_body::<OutboxEvent>(&prost::Message::encode_to_vec(&later)).is_err());
+        let requested = event(&event_type(EventClass::JobRequested));
+        let bytes = encode_body(&requested).unwrap();
+        assert_eq!(decode_body::<OutboxEvent>(&bytes).unwrap(), requested);
+    }
+}

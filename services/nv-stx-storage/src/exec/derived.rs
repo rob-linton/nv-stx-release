@@ -1459,4 +1459,4 @@ impl PublicationSink for DerivedSink {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

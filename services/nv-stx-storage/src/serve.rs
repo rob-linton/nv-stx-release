@@ -1692,6 +1692,13 @@ async fn start_and_serve(
                         let output = w.output_grant.map(|grant| {
                             crate::exec::committed_feed::OutputPort::new(grant, host.inline_max())
                         });
+                        // (S3.9 slice 5a) the same worker also takes job.requested jobs, through a second feed
+                        // with its own cursor and the same grant, sink and source reader
+                        let requested = crate::exec::committed_feed::WorkerDeliver::new(
+                            s.observe.clone(),
+                            w.release_digest,
+                        )
+                        .and_then(|d| d.for_kind(crate::exec::committed_feed::FeedKind::REQUESTED));
                         match crate::exec::committed_feed::WorkerDeliver::new(
                             s.observe,
                             w.release_digest,
@@ -1701,11 +1708,19 @@ async fn start_and_serve(
                                 // as the job's own kernel-minted context; the broker serves it only to a worker whose
                                 // grant holds `source.read`
                                 let source = host.source_reader(ext);
-                                host.with_committed(
+                                let host = host.with_committed(
                                     Box::new(d.with_output(output)),
-                                    sink,
-                                    Some(source),
-                                )
+                                    sink.clone(),
+                                    Some(source.clone()),
+                                );
+                                match requested {
+                                    Some(r) => host.with_requested(
+                                        Box::new(r.with_output(output)),
+                                        sink,
+                                        Some(source),
+                                    ),
+                                    None => host,
+                                }
                             }
                             _ => host,
                         }

@@ -660,7 +660,8 @@ pub fn serve_dev_gate(
         }
         let hook = HookId::from_code(method).ok_or(UNAVAILABLE)?;
         let answered = match hook.name() {
-            "object.committed" => serve_committed(worker, hook, body),
+            // (S3.9 slice 5a) a job.requested job carries the pinned version as a CommittedInput, as object.committed's
+            "object.committed" | "job.requested" => serve_committed(worker, hook, body),
             "object.pre-publish" => serve_pre_publish(worker, hook, body),
             "put.inspect" => serve_inspect(worker, hook, body),
             "multipart.part-ready" => serve_part(worker, hook, body),

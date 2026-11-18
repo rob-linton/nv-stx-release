@@ -749,6 +749,10 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// WP-D1-07 task 5 slice 2: the `object.committed` outbox consumer ([`ExecHost::with_committed`]). `None` (every
     /// build without a configured observer): no PUT writes the event, and nothing is delivered.
     committed: Option<Arc<CommittedFeed>>,
+    /// (S3.9 slice 5a) The `job.requested` outbox consumer ([`ExecHost::with_requested`]): explicit reprocessing
+    /// requests of one pinned version, delivered to hook 0x0016 under their own cursor. `None`: none is delivered.
+    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+    requested: Option<Arc<CommittedFeed>>,
     /// WP-D1-07 task 3, interim: the buckets bound to the gate ([`super::gate_buckets`]); `None` binds every bucket.
     gate_buckets: Option<Arc<super::gate_buckets::GateBuckets>>,
     /// S4.2 slice (d), (h): the built-in indexes' outbox consumer ([`ExecHost::with_builtin_indexes`]). `None` (the
@@ -1074,6 +1078,7 @@ impl<S: ExecSource> ExecHost<S> {
             gate_optional: false,
             binding_generation: 1,
             committed: None,
+            requested: None,
             gate_buckets: None,
             index: None,
             bench: None,
@@ -1234,6 +1239,46 @@ impl<S: ExecSource> ExecHost<S> {
         sink: Option<Arc<dyn nv_stx_extension_api::publication::PublicationSink>>,
         source: Option<Arc<dyn super::committed_feed::SourceRead>>,
     ) -> Self {
+        let feed = self.feed(
+            deliver,
+            sink,
+            source,
+            super::committed_feed::FeedKind::COMMITTED,
+        );
+        self.committed = Some(feed);
+        self
+    }
+
+    /// (S3.9 slice 5a) The `job.requested` consumer: a second feed over the same machinery, reading only class
+    /// `job.requested` under its own cursor and delivering its events through `deliver` (a port for hook 0x0016) as
+    /// jobs, published through `sink` and reading their pinned version through `source`, as
+    /// [`Self::with_committed`]'s are. A PUT never wakes it: its namespaces are found by its own idle scan.
+    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+    pub(crate) fn with_requested(
+        mut self,
+        deliver: Box<dyn super::committed_feed::Deliver>,
+        sink: Option<Arc<dyn nv_stx_extension_api::publication::PublicationSink>>,
+        source: Option<Arc<dyn super::committed_feed::SourceRead>>,
+    ) -> Self {
+        let feed = self.feed(
+            deliver,
+            sink,
+            source,
+            super::committed_feed::FeedKind::REQUESTED,
+        );
+        self.requested = Some(feed);
+        self
+    }
+
+    /// One outbox feed of `kind` over `deliver`, `sink` and `source`, its thread started.
+    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+    fn feed(
+        &self,
+        deliver: Box<dyn super::committed_feed::Deliver>,
+        sink: Option<Arc<dyn nv_stx_extension_api::publication::PublicationSink>>,
+        source: Option<Arc<dyn super::committed_feed::SourceRead>>,
+        kind: super::committed_feed::FeedKind,
+    ) -> Arc<CommittedFeed> {
         // S6.25 (F): idle namespaces' grants are minted and revalidated against this instance's own live view
         let grants = HostGrantLive {
             reads: ExecReads::new(self.meta.clone(), self.source.stand_ins()),
@@ -1241,6 +1286,7 @@ impl<S: ExecSource> ExecHost<S> {
             admitted: self.admitted.clone(),
         };
         let mut feed = CommittedFeed::new(deliver, self.spans.clone(), self.stamp)
+            .with_kind(kind)
             .with_grant_live(Box::new(grants))
             .with_buckets(self.gate_buckets.clone());
         if let Some(sink) = sink {
@@ -1251,8 +1297,7 @@ impl<S: ExecSource> ExecHost<S> {
         }
         let feed = Arc::new(feed);
         spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());
-        self.committed = Some(feed);
-        self
+        feed
     }
 
     /// (S3.2 output methods) The inline bound every PUT and derived output runs under (`EngineLimits::inline_max`):
@@ -2467,6 +2512,10 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             // S6.25 (F): every replayed namespace is handed to the committed feed, which grants and probes it on its
             // next pass, so an undelivered event no PUT will note again is delivered with no new commit
             if let Some(feed) = self.committed.as_ref() {
+                feed.scan_idle(&scopes);
+            }
+            // (S3.9 slice 5a) and to the job.requested feed, whose requests no PUT ever notes
+            if let Some(feed) = self.requested.as_ref() {
                 feed.scan_idle(&scopes);
             }
             // the sweep of the crashed process's leftover locks runs beside the data path, never before it: once

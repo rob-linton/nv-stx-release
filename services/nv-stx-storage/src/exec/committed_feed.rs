@@ -75,7 +75,7 @@ use nv_stx_metadata::authority::{
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::destination_grant::DestinationGrant;
-use nv_stx_metadata::records::outbox::OutboxConsumer;
+use nv_stx_metadata::records::outbox::{OutboxConsumer, OutboxEvent, class_of};
 use nv_stx_metadata::records::policy_state::BucketRecord;
 use nv_stx_metadata::records::publication::{MarkerOutcome, ObjectVersion, PublicationMarker};
 use nv_stx_object_io::pipeline::committed_event::Committed;
@@ -85,7 +85,7 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::scope::NamespaceScope;
 
-use super::binding_gate::{Bound, Plan, committed_plan_in};
+use super::binding_gate::{Bound, JOB_REQUESTED, OBJECT_COMMITTED, Plan, committed_plan_in};
 use super::entropy::OsEntropy;
 use super::gate_buckets::GateBuckets;
 use super::jobs::{Finish, JobInput, Jobs, Lease};
@@ -116,8 +116,58 @@ const PENDING_CAP: usize = 4_096;
 const LAG_LOG_EVERY_MS: u64 = 60_000;
 /// (Slice 5) The most dead-letter jobs one look replays.
 const REVIVE_CAP: usize = 64;
-/// The hook a delivery job delivers.
+/// The hook a delivery job of the `object.committed` feed delivers.
 const HOOK: &str = "object.committed";
+
+/// (S3.9 slice 5a) Which outbox class a feed consumes and the hook its jobs deliver. The feed's whole machinery (pages,
+/// cursor, jobs, resume, publication) is the same for each; only these differ, so two consumers never share a cursor, a
+/// job or a hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FeedKind {
+    /// The one class its pages read (SEAM-03 INV-MD-31: the class-filtered read) and its cursor registers.
+    pub(crate) class: EventClass,
+    /// The hook its jobs deliver (SEAM-16 hook catalogue name) and its code.
+    pub(crate) hook: &'static str,
+    pub(crate) hook_code: u32,
+    /// Its OutboxConsumer `0x72` consumer ID (1..=64 printable ASCII).
+    pub(crate) consumer: &'static str,
+    /// The PublicationMarker key of its cursor commits.
+    pub(crate) marker: &'static [u8],
+}
+
+impl FeedKind {
+    /// Each committed object version, delivered once to `object.committed`.
+    pub(crate) const COMMITTED: Self = Self {
+        class: EventClass::ObjectCommitted,
+        hook: HOOK,
+        hook_code: OBJECT_COMMITTED,
+        consumer: CONSUMER,
+        marker: MARKER_KEY,
+    };
+    /// (S3.9 slice 5a) Each authorised explicit reprocessing request (`job.requested` event, the pinned version's
+    /// `object.committed` data), delivered to `job.requested` (0x0016).
+    pub(crate) const REQUESTED: Self = Self {
+        class: EventClass::JobRequested,
+        hook: "job.requested",
+        hook_code: JOB_REQUESTED,
+        consumer: "dev-gate/job.requested",
+        marker: b"job-requested-feed",
+    };
+
+    /// The SEAM-16 §3.18.3 key of the job delivering `ev` in namespace `ns`. `object.committed`: one per version, never
+    /// the event's ID or order (a crash replay resolves to the first attempt's job). `job.requested`: one per request,
+    /// so a rerun of a version already summarised is a new job and a new output version, never a dedupe to the
+    /// original: the action is the hook and the processing revision the low 64 bits of the request's own commit ID
+    /// (the event carries it; a replay of the same request event keeps it).
+    pub(crate) fn idempotency(self, ns: &[u8; 16], ev: &CommittedEvent) -> Option<[u8; 32]> {
+        let revision = if self.class == EventClass::JobRequested {
+            u64::try_from(ev.operation_id & u128::from(u64::MAX)).ok()?
+        } else {
+            0
+        };
+        super::jobs::idempotency_key(ns, None, Some(&ev.generation), revision, self.hook)
+    }
+}
 /// (S6.25 (F)) How long an idle namespace's grant lives (its deadline; every page revalidates it).
 pub(crate) const GRANT_TTL: Duration = Duration::from_secs(3_600);
 /// (S3.4) The first wait before an idle namespace with no grant (not minted, probe failed, refused) is tried again.
@@ -574,6 +624,9 @@ pub(crate) struct CommittedFeed {
     idle: Mutex<IdleList>,
     /// (S3.4) The lifetime of the grants this feed mints, in ms: [`GRANT_TTL`] (a test shortens it).
     grant_ttl_ms: AtomicU64,
+    /// (S3.9 slice 5a) The class this feed consumes and the hook it delivers: [`FeedKind::COMMITTED`] unless built
+    /// [`Self::with_kind`].
+    kind: FeedKind,
 }
 
 impl core::fmt::Debug for CommittedFeed {
@@ -601,7 +654,14 @@ impl CommittedFeed {
             grant_live: None,
             idle: Mutex::new(IdleList::default()),
             grant_ttl_ms: AtomicU64::new(GRANT_TTL.as_secs().saturating_mul(1_000)),
+            kind: FeedKind::COMMITTED,
         }
+    }
+
+    /// (S3.9 slice 5a) This feed consuming `kind`'s class under its own cursor and delivering its hook.
+    pub(crate) fn with_kind(mut self, kind: FeedKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     /// (S3.4) The feed's clock (Unix ms): its job coordinator's, its tick stamp's without one; `None`: no reading
@@ -691,7 +751,7 @@ impl CommittedFeed {
                     continue;
                 }
             };
-            match outbox_scan::owed_partitions(md, port, &grant, CONSUMER).await {
+            match outbox_scan::owed_partitions(md, port, &grant, self.kind.consumer).await {
                 Ok(owed) if owed.is_empty() => {}
                 Ok(owed) => {
                     if entry.backoff > 0 {
@@ -803,8 +863,13 @@ impl CommittedFeed {
                     Err(e) => return PageScope::Failed(e),
                 };
                 // SEAM-14 INV-AUZ-30: S6.25 (F) condition 1, revalidated before every page; a refusal is logged there
-                match outbox_scan::delivery_scope(&*live, &port.local(), grant, CONSUMER, deadline)
-                {
+                match outbox_scan::delivery_scope(
+                    &*live,
+                    &port.local(),
+                    grant,
+                    self.kind.consumer,
+                    deadline,
+                ) {
                     Ok(s) => PageScope::Ready(Box::new(s), None),
                     Err(_) => PageScope::Dropped,
                 }
@@ -1006,9 +1071,7 @@ impl CommittedFeed {
             );
             return Some((Delivery::Refused, "EXT_CAPABILITY_DENIED"));
         };
-        let Some(idempotency) =
-            super::jobs::idempotency_key(&ns.1, None, Some(&ev.generation), 0, HOOK)
-        else {
+        let Some(idempotency) = self.kind.idempotency(&ns.1, ev) else {
             return Some((Delivery::Retry, "ERR_INTERNAL"));
         };
         let proposal = DerivedOutputProposal {
@@ -1123,14 +1186,12 @@ impl CommittedFeed {
             Some(j) => j,
             None => {
                 // slice 5: the §3.18.3 key of this version's delivery; never the event's ID or order
-                let Some(idempotency) =
-                    super::jobs::idempotency_key(&ns.1, None, Some(&ev.generation), 0, HOOK)
-                else {
+                let Some(idempotency) = self.kind.idempotency(&ns.1, ev) else {
                     return Settled::Retry;
                 };
                 let input = JobInput {
                     binding: None,
-                    hook: HOOK,
+                    hook: self.kind.hook,
                     partition,
                     order,
                     commit_id: Some(ev.operation_id.to_be_bytes()),
@@ -1504,7 +1565,7 @@ impl CommittedFeed {
         };
         let (due, later): (Vec<_>, Vec<_>) = found
             .into_iter()
-            .filter(|(_, j)| j.hook == HOOK)
+            .filter(|(_, j)| j.hook == self.kind.hook)
             .partition(|(_, j)| super::jobs::revive_due_ms(j) <= now);
         let next = later
             .iter()
@@ -1590,7 +1651,7 @@ impl CommittedFeed {
         to: u64,
     ) -> Result<(), NvStxError> {
         let ck = OutboxConsumerKey {
-            consumer_id: CONSUMER.into(),
+            consumer_id: self.kind.consumer.into(),
             partition,
         };
         let mut t = md
@@ -1627,7 +1688,7 @@ impl CommittedFeed {
                 let Ok(partition) = u16::try_from(j.input_partition) else {
                     continue;
                 };
-                if j.hook != HOOK || p.len() >= PENDING_CAP {
+                if j.hook != self.kind.hook || p.len() >= PENDING_CAP {
                     continue;
                 }
                 if let std::collections::hash_map::Entry::Vacant(v) =
@@ -1679,20 +1740,28 @@ impl CommittedFeed {
         run: &mut FeedRun,
     ) -> Result<Drained, NvStxError> {
         let ck = OutboxConsumerKey {
-            consumer_id: CONSUMER.into(),
+            consumer_id: self.kind.consumer.into(),
             partition,
         };
         // step 1: read, then roll back; no transaction is open while the observer runs
         let mut t = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
-        let page = read_page(&mut t, &ck, partition, self.deliver.package(), ns.1).await;
+        let page = read_page(
+            &mut t,
+            &ck,
+            partition,
+            self.deliver.package(),
+            ns.1,
+            self.kind,
+        )
+        .await;
         // S3.4: under a grant a full page with no object.committed event looks ahead in the same read for one; the
         // bucket is this namespace's own, read from its outbox under the page's FeedDelivery scope
         let ahead = match &page {
             Ok(p) if bucket.is_none() && p.first_bucket.is_none() && p.full => {
                 // from the last order the page's read covered (its other classes included)
-                Some(bucket_ahead(&mut t, partition, p.through).await)
+                Some(bucket_ahead(&mut t, partition, p.through, self.kind.class).await)
             }
             _ => None,
         };
@@ -1815,9 +1884,9 @@ impl CommittedFeed {
                 ck,
                 &OutboxConsumer {
                     bytes_acked: None,
-                    consumer_id: CONSUMER.into(),
+                    consumer_id: self.kind.consumer.into(),
                     mandatory: false,
-                    class_filter: vec![EventClass::ObjectCommitted.as_str().into()],
+                    class_filter: vec![self.kind.class.as_str().into()],
                     max_evidence_version: 0,
                     acked_order: to,
                     consumer_fence: fence,
@@ -1837,7 +1906,7 @@ impl CommittedFeed {
             commit_id: mint_bytes::<CommitKind>()?.to_vec(),
             outcome: MarkerOutcome::Committed as i32,
             bucket_id: bucket.as_bytes().to_vec(),
-            key: MARKER_KEY.to_vec(),
+            key: self.kind.marker.to_vec(),
             generation: mint_bytes::<InternalGenerationKind>()?.to_vec(),
             expires_after_ns: 0,
         };
@@ -1884,20 +1953,17 @@ async fn bucket_ahead<T: GuardedTxn + Send>(
     t: &mut T,
     partition: u16,
     mut after: u64,
+    class: EventClass,
 ) -> Result<Ahead, NvStxError> {
     for _ in 0..LOOKAHEAD_PAGES {
         // SEAM-03 INV-MD-31: the same class-filtered read as the page's own; the other classes are passed unseen
         let rows = t
-            .outbox_class_after(
-                partition,
-                after,
-                MAX_OUTBOX_READ,
-                EventClass::ObjectCommitted,
-            )
+            .outbox_class_after(partition, after, MAX_OUTBOX_READ, class)
             .await?;
         if let Some(c) = rows
             .events
             .iter()
+            .filter(|(_, ev)| of_class(ev, class))
             .find_map(|(_, ev)| Committed::decode(&ev.data))
         {
             return Ok(Ahead::Bucket(c.bucket));
@@ -1908,6 +1974,11 @@ async fn bucket_ahead<T: GuardedTxn + Send>(
         after = rows.through;
     }
     Ok(Ahead::Bound)
+}
+
+/// (S3.9 slice 5a) Whether `ev`'s `type` names exactly `class` (a feed decodes only its own class's events).
+fn of_class(ev: &OutboxEvent, class: EventClass) -> bool {
+    class_of(&ev.r#type) == Some(class)
 }
 
 /// One page read in step 1: the cursor, each `object.committed` event's commit order with its bucket's binding plan
@@ -1933,6 +2004,7 @@ async fn read_page<T: GuardedTxn + Send>(
     partition: u16,
     package: Option<[u8; 32]>,
     namespace: [u8; 16],
+    kind: FeedKind,
 ) -> Result<Page, NvStxError> {
     let acked = t
         .get::<OutboxConsumer>(ck)
@@ -1946,7 +2018,7 @@ async fn read_page<T: GuardedTxn + Send>(
         partition,
         acked,
         MAX_OUTBOX_READ,
-        EventClass::ObjectCommitted,
+        kind.class,
     )
     .await?;
     let (through, full) = (rows.through, rows.more);
@@ -1957,6 +2029,13 @@ async fn read_page<T: GuardedTxn + Send>(
     let mut first_bucket = None;
     for (k, ev) in rows.events {
         times.push(ev.time_ns);
+        // (S3.9 slice 5a) the class is checked before the shared data shape is decoded: the read is class-filtered,
+        // and this holds without it, so the object.committed feed never delivers a job.requested event, nor the
+        // reverse (each consumes the other's events unseen)
+        if !of_class(&ev, kind.class) {
+            events.push((k.commit_order, None));
+            continue;
+        }
         // WP-D2-05 slice 1 (SEAM-16 INV-EXT-35): an extension's own output never re-triggers the hook. Only a derived
         // publication writes the v2 origin byte (nothing a client sends reaches it), so a client's object under the
         // generated prefix is still delivered
@@ -1989,7 +2068,7 @@ async fn read_page<T: GuardedTxn + Send>(
         let (plan, binding) = match plans.get(c.bucket.as_bytes()) {
             Some(p) => p.clone(),
             None => {
-                let (p, b) = committed_plan_in(t, c.bucket, package).await?;
+                let (p, b) = committed_plan_in(t, c.bucket, package, kind.hook_code).await?;
                 let p = (p, b.map(Arc::new));
                 plans.insert(*c.bucket.as_bytes(), p.clone());
                 p
@@ -2342,6 +2421,13 @@ impl WorkerDeliver {
             package,
             output: None,
         })
+    }
+
+    /// (S3.9 slice 5a) This port delivering `kind`'s hook (the `job.requested` feed's: 0x0016) instead of
+    /// `object.committed`; `None` if the catalogue lacks it.
+    pub(crate) fn for_kind(mut self, kind: FeedKind) -> Option<Self> {
+        self.hook = nv_stx_extension_api::hooks::HookId::from_name(kind.hook)?;
+        Some(self)
     }
 
     /// (S3.2 output methods) This port with the worker's derived output published on `output`'s terms (`[dev_worker]

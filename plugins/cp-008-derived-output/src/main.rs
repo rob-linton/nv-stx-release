@@ -44,6 +44,13 @@ const MAX_KEY_LEN: usize = 128;
 /// (Slice 4) The deepest nesting the key scan follows; a deeper source has no key members.
 const MAX_DEPTH: usize = 64;
 
+/// (S3.9 slice 5a) An authorised explicit reprocessing request for one pinned version (`job.requested`): the same
+/// summary of that version, written as the job's derived output under its grant (a new version of the same key).
+#[hook("job.requested")]
+fn derive_on_request(ev: &CommittedEvent) -> Result<(), Reason> {
+    derive_on_commit(ev)
+}
+
 /// Writes the committed object's summary as the job's derived output. An `Err` is an author error the host retries and
 /// then dead-letters; it never changes the acknowledged PUT.
 #[hook("object.committed")]
@@ -83,7 +90,11 @@ fn derive_on_commit(ev: &CommittedEvent) -> Result<(), Reason> {
     Ok(())
 }
 
-nv_stx_plugin_sdk::plugin!("nv-stx-cp-008-derived-output", derive_on_commit);
+nv_stx_plugin_sdk::plugin!(
+    "nv-stx-cp-008-derived-output",
+    derive_on_commit,
+    derive_on_request
+);
 
 /// A host refusal as the hook's reason: its registered code only, never object data.
 fn refused(e: HostError) -> Reason {
