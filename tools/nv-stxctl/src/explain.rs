@@ -453,6 +453,7 @@ pub(crate) fn parse_lease_step(line: &str, job: &str) -> Option<LeaseStep> {
         },
         lease_fence: n(j, "lease_fence")?,
         attempt: n(j, "attempt")?,
+        version_generation: version_of(&v).ok()?,
     })
 }
 
@@ -495,7 +496,9 @@ fn run_job(job: &str, mount: &Path, out: &mut impl Write, err: &mut impl Write) 
             }
         }
     }
-    if deliveries.is_empty() {
+    // a job with lease steps but no delivery line yet (its worker still running, or its first heartbeat refused) is
+    // explained from its steps: a stuck job is the one these lines are for
+    if deliveries.is_empty() && lease_steps.is_empty() {
         let _ = writeln!(
             err,
             "nv-stxctl: no attempt of {job} under {} (NO DATA){}",
@@ -504,8 +507,7 @@ fn run_job(job: &str, mount: &Path, out: &mut impl Write, err: &mut impl Write) 
         );
         return EXIT_NOT_FOUND;
     }
-    let x =
-        JobExplanation::new(job, &deliveries, &publications, source).with_lease_steps(&lease_steps);
+    let x = JobExplanation::new(job, &deliveries, &lease_steps, &publications, source);
     let _ = writeln!(out, "{}", x.to_json());
     0
 }
@@ -1235,6 +1237,7 @@ mod tests {
         SpanAttr::VersionGeneration([0x3c; 16]).push_json(&mut publish);
         publish.push('}');
         let other = "jb_00000000000000000000000002";
+        const STUCK: &str = "jb_00000000000000000000000003";
         // S3.7 (WP-D2-07 task 1): a lease step line (`code` "" for none)
         let step = |start: u64, job: &str, step: &str, by: &str, n: u32, code: &str| {
             format!(
@@ -1258,9 +1261,11 @@ mod tests {
             "storage",
             "span.v1.jsonl",
             &format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 storage_dispatch(),
                 publish,
+                // a stuck job: its lease was granted, and no delivery line has been written yet
+                step(970, STUCK, "lease", "feed", 1, ""),
                 step(951, JOB, "finish", "feed", 2, ""),
                 attempt(950, JOB, 2, "ack"),
                 step(901, JOB, "lease", "feed", 1, ""),
@@ -1349,6 +1354,16 @@ mod tests {
             ],
             "{out}"
         );
+        // S3.7 (review M1): a job with lease steps but no delivery line is explained from its steps: no attempt, no
+        // outcome yet, its version and origin request from the step line
+        let (rc, out, err) = run_job(STUCK);
+        assert_eq!(rc, 0, "{err}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["attempts"], serde_json::json!([]));
+        assert!(v["latest_outcome"].is_null(), "{out}");
+        assert_eq!(v["lease_steps"].as_array().unwrap().len(), 1, "{out}");
+        assert_eq!(v["version_generation"], "3c".repeat(16));
+        assert_eq!(v["origin"]["request_id"], RQ);
         // DENY: a job with no attempt in the spool is NO DATA, never an empty success
         let (rc, out, err) = run_job("jb_00000000000000000000000009");
         assert_eq!((rc, out.as_str()), (EXIT_NOT_FOUND, ""));

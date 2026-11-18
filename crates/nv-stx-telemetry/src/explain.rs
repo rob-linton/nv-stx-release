@@ -701,7 +701,7 @@ pub struct JobExplanation {
     pub origin: Option<(String, String)>,
     /// The job's attempts, by start.
     pub attempts: Vec<ExplainStep>,
-    /// The steps the job took under its leases, by start (S3.7, WP-D2-07 task 1; [`Self::with_lease_steps`]).
+    /// The steps the job took under its leases, by start (S3.7, WP-D2-07 task 1).
     pub lease_steps: Vec<LeaseStep>,
     /// What was read of the storage spool.
     pub source: SourceRead,
@@ -728,16 +728,21 @@ pub struct LeaseStep {
     pub lease_fence: u64,
     /// The attempt the lease was granted for.
     pub attempt: u64,
+    /// The version the job delivers (hex), as the line names it.
+    pub version_generation: Option<String>,
 }
 
 impl JobExplanation {
     /// The explanation of job `job_id` from `deliveries` (the storage spool's `object.committed` delivery lines; those
-    /// of another job are ignored) and `publications` (its publication lines that name a version, each with the
-    /// request it names; the first naming the job's version is the origin).
+    /// of another job are ignored), `steps` (its lease step lines, S3.7 task 1; another job's are ignored) and
+    /// `publications` (its publication lines that name a version, each with the request it names; the first naming
+    /// the job's version is the origin). The version is the deliveries' and, for a job with lease steps but no
+    /// delivery line yet (its worker still running, or its first heartbeat refused), its steps'.
     #[must_use]
     pub fn new(
         job_id: &str,
         deliveries: &[SpanLine],
+        steps: &[LeaseStep],
         publications: &[(String, SpanLine)],
         source: SourceRead,
     ) -> Self {
@@ -750,7 +755,20 @@ impl JobExplanation {
             })
             .collect();
         mine.sort_by_key(|l| l.start_unix_ns);
-        let version_generation = mine.iter().find_map(|l| l.version_generation.clone());
+        let mut lease_steps: Vec<LeaseStep> = steps
+            .iter()
+            .filter(|s| s.job_id == job_id)
+            .cloned()
+            .collect();
+        lease_steps.sort_by_key(|s| s.start_unix_ns);
+        let version_generation = mine
+            .iter()
+            .find_map(|l| l.version_generation.clone())
+            .or_else(|| {
+                lease_steps
+                    .iter()
+                    .find_map(|s| s.version_generation.clone())
+            });
         let origin = version_generation.as_deref().and_then(|g| {
             publications
                 .iter()
@@ -763,23 +781,9 @@ impl JobExplanation {
             version_generation,
             origin,
             attempts: mine.into_iter().map(|l| step_of(l, 0)).collect(),
-            lease_steps: Vec::new(),
+            lease_steps,
             source,
         }
-    }
-
-    /// The explanation with `steps` (the spool's lease step lines; another job's are ignored) as its lease steps, by
-    /// start.
-    #[must_use]
-    pub fn with_lease_steps(mut self, steps: &[LeaseStep]) -> Self {
-        let mut mine: Vec<LeaseStep> = steps
-            .iter()
-            .filter(|s| s.job_id == self.job_id)
-            .cloned()
-            .collect();
-        mine.sort_by_key(|s| s.start_unix_ns);
-        self.lease_steps = mine;
-        self
     }
 
     /// The `nv-stx.job-explanation.v1` JSON (one object, no newline): the last attempt's outcome is the job's latest.
