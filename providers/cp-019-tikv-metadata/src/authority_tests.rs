@@ -2754,12 +2754,12 @@ fn s35_lineage_capability_exactly_when_field_24_on_write_and_read() {
 }
 
 /// S3.5 (b) (SEAM-03 INV-MD-39; the SEAM-03 co-owner's ruling of 18 November 2026, the md.binding-settings pattern): on
-/// the store path a PluginBinding's header requires `md.binding-output` (SEAM-02 §3.12 0x0007) exactly when its body
+/// the store path a PluginBinding's header requires `md.binding-output` (SEAM-02 §3.12 0x0008) exactly when its body
 /// carries field 17 `output`. `check_caps_rule` runs on every write (the commit) and every read (`decode_record`).
 /// PRESERVE: a binding without output and no capability, one with output and the capability, and one with settings and
 /// output and both capabilities, are written and read back. DENY: the capability without field 17, and field 17
 /// without the capability (or under the settings capability only), are refused on write and on read. An older reader
-/// (this broker's known set without 0x0007) answers `MD_UNKNOWN_REQUIRED_CAPABILITY`, never `MD_VALUE_MALFORMED`.
+/// (this broker's known set without 0x0008) answers `MD_UNKNOWN_REQUIRED_CAPABILITY`, never `MD_VALUE_MALFORMED`.
 #[test]
 fn s35b_binding_output_capability_exactly_when_field_17_on_write_and_read() {
     use nv_stx_metadata::authority::PluginBindingKey;
@@ -2859,7 +2859,7 @@ fn s35b_binding_output_capability_exactly_when_field_17_on_write_and_read() {
             "read {caps:?}"
         );
     }
-    // an older reader (the known set before 0x0007) refuses a binding with output naming the capability it lacks
+    // an older reader (the known set before 0x0008) refuses a binding with output naming the capability it lacks
     let (kh, _) = validate_key(&key).unwrap();
     let older: Vec<u16> = KNOWN_CAPS
         .iter()

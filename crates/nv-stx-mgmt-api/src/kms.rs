@@ -7,6 +7,12 @@
 //!   [`OFFICER_SHARE_LEN`] bytes (`shamir-gf256-v1`: `x u8 ‖ y[32]`); `nv-stxctl` refuses any other length before it
 //!   connects, and the KMS refuses one against its manifest (`malformed_share`).
 //! - **Answer.** [`UnsealProgressView`], the KMS's `UnsealProgress` as JSON. It never carries a share byte.
+//!
+//! `GET /v1/system/kms/status` (`system.kms.status.get`; WP-D3-14 task 5, the SEAM-17 owner's ruling of 16 November
+//! 2026): the same member's unseal progress, read with `GetMemberStatus` (kms-proto op `0x0120`). The interim stand-in
+//! for the seam row `S/kms/members/{member_id}/status` (`GetMemberStatus`, the progress subset). No body; the answer is
+//! [`KmsStatusView`]: the seal state, the threshold and the held count only (ruling C1: never a share byte, a holder or
+//! officer identity, or which shares arrived).
 
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +20,10 @@ use serde::{Deserialize, Serialize};
 pub const UNSEAL_SHARES_PATH: &str = "/v1/system/kms/unseal-shares";
 /// The operation name of the route.
 pub const OPERATION: &str = "system.kms.unseal_shares.create";
+/// The status route (SEAM-17 registry row `system.kms.status.get`).
+pub const STATUS_PATH: &str = "/v1/system/kms/status";
+/// The operation name of the status route.
+pub const STATUS_OPERATION: &str = "system.kms.status.get";
 /// The request's media type: the share's raw bytes.
 pub const SHARE_CONTENT_TYPE: &str = "application/octet-stream";
 /// The largest body the route reads (the registry row's `max_bytes`; `nv_stx_kms_proto::admin::MAX_SHARE`).
@@ -65,6 +75,19 @@ pub struct UnsealProgressView {
     pub refusal: UnsealRefusalView,
 }
 
+/// The 200 body of `GET /v1/system/kms/status`: the KMS's `UnsealProgress` for `GetMemberStatus`, its counts and seal
+/// state only (the ruling's C1). The words are [`UnsealProgressView`]'s, without its per-share `refusal`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KmsStatusView {
+    /// The member's seal state.
+    pub state: SealStateView,
+    /// Distinct valid shares the KMS holds now (0 when unsealed or when no ceremony is under way).
+    pub held: u32,
+    /// The manifest's threshold k.
+    pub threshold: u32,
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -95,5 +118,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// The status words are pinned: `state`, `held` and `threshold` only (the ruling's C1); a `refusal`, a share or an
+    /// officer member is refused on decode.
+    #[test]
+    fn the_status_view_words_are_pinned() {
+        let v = KmsStatusView {
+            state: SealStateView::Unsealed,
+            held: 0,
+            threshold: 2,
+        };
+        let text = serde_json::to_string(&v).unwrap();
+        assert_eq!(text, r#"{"state":"unsealed","held":0,"threshold":2}"#);
+        assert_eq!(serde_json::from_str::<KmsStatusView>(&text).unwrap(), v);
+        for extra in [
+            r#","refusal":"none""#,
+            r#","share":"x""#,
+            r#","officers":[]"#,
+        ] {
+            let bad = format!(r#"{{"state":"sealed","held":1,"threshold":3{extra}}}"#);
+            assert!(
+                serde_json::from_str::<KmsStatusView>(&bad).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

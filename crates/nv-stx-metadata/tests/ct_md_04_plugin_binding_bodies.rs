@@ -494,7 +494,7 @@ const VALID_BODY_HEX: &str = concat!(
 /// S3.5 (b) (the SEAM-03 co-owner's ruling of 18 November 2026), field 17 `output`.
 /// - PRESERVE: absent ⇒ the body is the hand-laid v1 body byte for byte and needs no capability.
 /// - ALLOW: present ⇒ the same bytes plus exactly field 17 (tag 17, wire type 2: `0x8a 0x01`, length 18, then
-///   `BindingOutput` field 1: `0x0a 0x10` and the 16 grant bytes), the capability `md.binding-output` (0x0007), and the
+///   `BindingOutput` field 1: `0x0a 0x10` and the 16 grant bytes), the capability `md.binding-output` (0x0008), and the
 ///   grant read back; with settings too, field 17 sits before field 32 and both capabilities are named, ascending.
 /// - DENY: an output with an empty, short, long or all-zero grant, and an output carrying the unbuilt `prefix` (field 2,
 ///   refused by R4 as an unknown field).

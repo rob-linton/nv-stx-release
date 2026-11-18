@@ -34,7 +34,7 @@ message PluginBinding {
                                        // replay_policy 21, capabilities_effective 22, processing_revision 23,
                                        // revocation_floor 24, 25-29 spare, created_by 30
   BindingOutput output = 17;           // S3.5 (b): absent = the binding publishes no derived output; present exactly
-                                       // when the value header's required_caps names md.binding-output (0x0007)
+                                       // when the value header's required_caps names md.binding-output (0x0008)
   reserved 18 to 31;
   optional bytes settings = 32;        // C2: the binding's settings values, RFC 8785 canonical JSON of one object,
                                        // 2..=16,384 bytes, never under a configless schema_digest; present exactly
