@@ -155,6 +155,13 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "system.plugin_installations.list",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7 3e's installation list, #2657, landed after slice 1)",
+    ),
+    allow(
+        Registry,
         "system.plugin_installations.update",
         ApiCallOnly,
         Some("slice 9"),
@@ -370,10 +377,7 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
          slice 1)",
     ),
-    // /dev/v1: 15
-    dev("dev.sessions.deployments.create", "slice 6"),
-    dev("dev.sessions.deployments.list", "slice 6"),
-    dev("dev.sessions.deployments.get", "slice 6"),
+    // /dev/v1: 12
     dev("dev.sessions.checkpoints.create", "slice 7"),
     dev("dev.sessions.checkpoints.list", "slice 7"),
     dev("dev.sessions.checkpoints.get", "slice 7"),

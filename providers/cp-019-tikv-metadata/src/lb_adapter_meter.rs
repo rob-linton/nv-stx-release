@@ -16,7 +16,8 @@
 //!    OutboxEventIds and runs CP-019's transaction (`meter_append`), which also holds every part's header to the
 //!    request's (`BIL_EVIDENCE_REJECTED`) and refuses an empty part list (`ERR_MALFORMED_MESSAGE`);
 //! 5. the answer, `Committed` or `Duplicate` with the first part's commit order, shape-checked and encoded. It carries
-//!    no read: the order only.
+//!    no read: the order only. (S4.21 task 5) A stale-by-one `Duplicate` (a late append of seq M after M + 1 committed
+//!    and deleted M's row) answers with the next checkpoint's (M + 1's) first commit order instead.
 //!
 //! **The sealed door.** The write scope (`MetadataScope::for_lb_meter_append`, feature `mint-lb-meter`, granted to
 //! CP-019 alone) is built only inside [`MeterAppend::run`], and a `MeterAppend` is built only by step 3, so storage's

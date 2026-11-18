@@ -2601,6 +2601,7 @@ mod data_io_modes {
             zero_ahead: true,
             read_advice: ReadAdvice::None,
             random_below_bytes: 0,
+            read_prefetch_bytes: 0,
         }
     }
 
@@ -2644,6 +2645,64 @@ mod data_io_modes {
             assert_eq!(got, (1, 2), "{mode:?}: {s:?}");
             assert_eq!(s.fadvise_errors, 0, "{mode:?}: {s:?}");
         }
+    }
+
+    /// S6.27 read depth `data_read_prefetch_bytes`: every window read of a record longer than one window prefetches
+    /// ahead of itself in `buffered` and `dontneed`, never in `direct`, never for a one-window record, never with the
+    /// key at 0 or under `random` advice; every read stays byte-exact (prefetch is advice, the bytes are the read's).
+    /// The oracle of each count is the number of window reads of the large record the test made.
+    #[test]
+    fn s627_window_reads_of_a_large_record_prefetch_ahead_and_stay_byte_exact() {
+        for mode in ReadMode::ALL {
+            for (prefetch, advice) in [
+                (4u64 << 20, ReadAdvice::None),
+                (0, ReadAdvice::None),
+                (4 << 20, ReadAdvice::Random),
+            ] {
+                let pool = pool_with(AllocationState::Active);
+                let st = store_io(
+                    &pool,
+                    ALIGN,
+                    DataIo {
+                        read_prefetch_bytes: prefetch,
+                        read_advice: advice,
+                        ..io(mode, false)
+                    },
+                );
+                let sc = scope(&OWNER, rw());
+                let d = OWNER.security_domain_id;
+                let small = pattern(1, 3000);
+                let big = pattern(2, (3 << 20) + 77);
+                let rs = block_on(st.write_records(
+                    &sc,
+                    batch(&[
+                        record(1, d, &small, &[profile_context()]),
+                        record(2, d, &big, &[profile_context()]),
+                    ]),
+                ))
+                .unwrap();
+                let at = format!("{mode:?} prefetch {prefetch} {advice:?}");
+                check_range(&st, &sc, &rs[0], &small, 0, 3000);
+                // the large record's four windows in order, as a GET reads them, then one from its middle
+                for w in 0..4u64 {
+                    let n = (1u64 << 20).min(big.len() as u64 - (w << 20));
+                    check_range(&st, &sc, &rs[1], &big, w << 20, n);
+                }
+                check_range(&st, &sc, &rs[1], &big, 12_345, 100_000);
+                let s = st.data_io_stats();
+                let on = prefetch > 0 && mode != ReadMode::Direct && advice != ReadAdvice::Random;
+                assert_eq!(s.prefetches, if on { 5 } else { 0 }, "{at}: {s:?}");
+                assert_eq!(s.fadvise_errors, 0, "{at}: {s:?}");
+            }
+        }
+        assert_eq!(
+            DataIo::default().read_prefetch_bytes,
+            if cfg!(target_arch = "x86_64") {
+                4 << 20
+            } else {
+                0
+            }
+        );
     }
 
     /// q121 `data_read_advice`: `sequential` (and S6.18 L2's `random`) advises each segment reader once at open in
@@ -3064,6 +3123,7 @@ mod data_io_modes {
                 zero_ahead: true,
                 read_advice: ReadAdvice::None,
                 random_below_bytes: 0,
+                read_prefetch_bytes: 0,
             }
         }
 
@@ -4145,6 +4205,152 @@ fn ct_pf_19_scrub_reports_exactly_the_corrupt_record_of_a_sealed_segment() {
     ] {
         assert!(st.verify_segment_blocking(&bad, &seg).is_err());
     }
+}
+
+/// S4.4 slice 3: three records (3 blocks + 100 B each) in one segment of `pool`, sealed.
+#[cfg(feature = "object-meta")]
+fn sealed_three(
+    pool: &Pool,
+) -> (
+    XfsStore,
+    StoreScope,
+    Vec<nv_stx_encoded_store::receipt::DurabilityReceipt>,
+) {
+    let st = store(pool);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let ps: Vec<Vec<u8>> = (0..3).map(|i| pattern(70 + i, 3 * 4096 + 100)).collect();
+    let recs: Vec<RecordWrite<'_>> = (0..3)
+        .map(|i| record(700 + i as u64, OWNER.security_domain_id, &ps[i], &tlvs))
+        .collect();
+    let rs = block_on(st.write_records(&sc, batch(&recs))).unwrap();
+    assert!(
+        rs.iter()
+            .all(|r| r.locator.segment_id == rs[0].locator.segment_id)
+    );
+    assert_eq!(
+        st.seal_lanes_blocking(std::time::Duration::ZERO).unwrap(),
+        1
+    );
+    (st, sc, rs)
+}
+
+/// S4.4 slice 3 (M1): a format finding inside the segment is a corrupt entry, never an `Err`; "not there" stays an
+/// `Err`. Oracles: the test's own flip offset and the header image's CRC rule (checked before any field).
+/// - DENY: one flipped segment-header byte gives exactly one entry: no record ID, offset 0, `PF_CHECKSUM_MISMATCH`.
+/// - PRESERVE: the clean segment verifies whole; a missing segment file is still `Err(PF_OWNERSHIP_MISMATCH)`.
+#[cfg(feature = "object-meta")]
+#[test]
+fn s44_scrub_reports_a_bad_segment_header_and_errs_on_a_missing_file() {
+    let pool = pool_with(AllocationState::Active);
+    let (st, sc, rs) = sealed_three(&pool);
+    let seg = rs[0].locator.segment_id;
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert_eq!((v.records_ok, v.corrupt.len(), v.changed), (3, 0, false));
+    let path = pool.file(&segment_path(&OWNER.allocation_id, &seg));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[200] ^= 0x01;
+    std::fs::write(&path, &bytes).unwrap();
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert_eq!(
+        v.corrupt,
+        vec![nv_stx_cp_014_xfs_store::lane::CorruptRecord {
+            record_id: None,
+            offset: 0,
+            code: pf::PF_CHECKSUM_MISMATCH,
+        }]
+    );
+    assert_eq!((v.records_ok, v.changed), (0, false));
+    std::fs::remove_file(&path).unwrap();
+    let e = st.verify_segment_blocking(&sc, &seg).unwrap_err();
+    assert_eq!(e.code(), pf::PF_OWNERSHIP_MISMATCH);
+}
+
+/// S4.4 slice 3 (XO, q134): a segment whose header never became durable (a crash between `Lane::create`'s create and
+/// its header `fdatasync`) is reported as nothing, as replay settles it as absent.
+/// - ALLOW: a 100-byte file, and a 4 KiB all-zero (torn) header followed by 8 KiB of zeros: 0 entries, not `changed`.
+/// - PRESERVE: the same torn header followed by one non-zero byte (records were written after it) is still reported.
+#[cfg(feature = "object-meta")]
+#[test]
+fn s44_scrub_reports_nothing_for_a_segment_whose_header_never_became_durable() {
+    let pool = pool_with(AllocationState::Active);
+    let (st, sc, rs) = sealed_three(&pool);
+    // a sibling of the sealed segment (same first byte, so the same `s/<ss>/` directory)
+    let mut seg = rs[0].locator.segment_id;
+    seg[15] ^= 0xff;
+    let path = pool.file(&segment_path(&OWNER.allocation_id, &seg));
+    for bytes in [vec![0x11u8; 100], vec![0u8; 4096 + 8192]] {
+        std::fs::write(&path, &bytes).unwrap();
+        let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+        assert_eq!(
+            (v.corrupt.len(), v.changed),
+            (0, false),
+            "len {}",
+            bytes.len()
+        );
+    }
+    let mut bytes = vec![0u8; 4096 + 8192];
+    bytes[4096 + 100] = 1;
+    std::fs::write(&path, &bytes).unwrap();
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert_eq!(v.corrupt.len(), 1, "PRESERVE: {v:?}");
+    assert_eq!(v.corrupt[0].offset, 0);
+}
+
+/// S4.4 slice 3, `failpoints` builds.
+/// - M1: `pf.scrub.read_eio` armed for the segment with 2 hits fails record 2's payload read: exactly one entry, record
+///   2's ID and offset, `PF_IO`; record 1 verified and the walk stopped there.
+/// - M2: record 3 has a flipped payload byte. CONTROL: it is reported. Then, after the walk and before the re-check,
+///   one header byte is flipped in place (same inode): `changed`, nothing reported; that bad header is then reported
+///   on the next pass; and a new file (new inode, header restored) is renamed over the name: `changed` again.
+#[cfg(all(feature = "object-meta", feature = "failpoints"))]
+#[test]
+fn s44_scrub_reports_eio_and_nothing_for_a_file_replaced_under_the_walk() {
+    use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
+    let pool = pool_with(AllocationState::Active);
+    let (st, sc, rs) = sealed_three(&pool);
+    let seg = rs[0].locator.segment_id;
+    failpoints::arm(seg, Failpoint::ScrubReadEio, 2);
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert_eq!(failpoints::remaining(seg, Failpoint::ScrubReadEio), 0);
+    assert_eq!(
+        v.corrupt,
+        vec![nv_stx_cp_014_xfs_store::lane::CorruptRecord {
+            record_id: Some(*rs[1].record_id.as_bytes()),
+            offset: rs[1].locator.offset,
+            code: pf::PF_IO,
+        }]
+    );
+    assert_eq!((v.records_ok, v.changed), (1, false));
+
+    flip_payload(&pool, &rs[2], 5);
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert_eq!(v.corrupt.len(), 1, "CONTROL: {v:?}");
+    assert_eq!(v.corrupt[0].record_id, Some(*rs[2].record_id.as_bytes()));
+    let path = pool.file(&segment_path(&OWNER.allocation_id, &seg));
+    // one header byte flipped, in place (same inode) or through a new file renamed over the name (a new inode)
+    let flip_header = |p: std::path::PathBuf, new_inode: bool| {
+        move || {
+            let mut bytes = std::fs::read(&p).unwrap();
+            bytes[200] ^= 0x01;
+            let to = if new_inode {
+                p.with_extension("new")
+            } else {
+                p.clone()
+            };
+            std::fs::write(&to, &bytes).unwrap();
+            std::fs::rename(&to, &p).unwrap();
+        }
+    };
+    failpoints::before_scrub_recheck(seg, flip_header(path.clone(), false));
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert!(v.changed && v.corrupt.is_empty(), "same inode: {v:?}");
+    // the header now fails on the same inode with the same bytes: reported
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert_eq!((v.corrupt.len(), v.corrupt[0].offset), (1, 0), "{v:?}");
+    failpoints::before_scrub_recheck(seg, flip_header(path, true));
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert!(v.changed && v.corrupt.is_empty(), "new inode: {v:?}");
 }
 
 /// S4.12b R1-S (SEAM-04 owner ruling of 16 November 2026; §3.18, INV-PF-09, INV-PF-11, INV-PF-20). `rewrite_record`
