@@ -550,3 +550,110 @@ fn s623_ra_c_a_released_single_holder_product_node_returns_and_keeps_every_ack()
     );
     assert!(a2.joined());
 }
+
+/// SKEW-STALE-READ (MAJOR, XO 18 Nov 2026; red first). X starts alone and answers PUTs one-sync, with no window
+/// (a product start keeps none). Y then joins the same ClusterMembership record and serves META reads behind the lb.
+/// DENY 1: X's next pass sees Y, and X answers no further PUT one-sync. DENY 2: Y serves no read of a bucket while X
+/// holds an answered, unpublished PUT of it (retryable refusal; never a stale 404 or an older version). ALLOW: once X
+/// has published, its pass says so, and Y's next pass reads that, Y serves. ALLOW (no single-node regression): before Y
+/// joins, X alone keeps one-sync.
+#[test]
+fn skew_a_lone_one_sync_node_demotes_on_a_join_and_the_joiner_serves_only_after() {
+    use super::bench_ack::BenchAck;
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::method as m;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .unwrap();
+    let (x, y) = (id(0x51), id(0x52));
+    let map = Arc::new(Map::default());
+    *map.record.lock().unwrap() = Some((record(vec![declared(0x51), declared(0x52)]), 4));
+    let node = |me: NodeId, inst: u8| {
+        let ack = Arc::new(BenchAck::default());
+        let lease = Arc::new(WriterLease::new(true, me, [inst; 16], 20_000, 5_000).require_join());
+        ack.set_lease(Arc::clone(&lease));
+        let a = Arc::clone(&ack);
+        let join = Join {
+            pending: Some(Arc::new(move || a.pending_all())),
+            ..product_join(&map)
+        };
+        (ack, lease, join, Rows::default())
+    };
+    let (b, key) = (
+        nv_stx_types::id::BucketId::from_bytes([0x42; 16]).unwrap(),
+        b"no/such/key".as_slice(),
+    );
+    let body = resolve_read(b, key);
+    let barrier = |ack: &Arc<BenchAck>| {
+        rt.block_on(ack.meta_barrier(m::RESOLVE_READ, &body, Duration::from_millis(50)))
+    };
+    // X joins alone and answers a PUT one-sync (ALLOW: the lone node's one-sync is kept)
+    let (xa, xl, xj, xr) = node(x, 7);
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    assert!(xl.held_for_ack(), "X holds its lease");
+    let t = xa.admit(b, key).expect("X alone answers one-sync");
+    // Y joins
+    let (ya, yl, yj, yr) = node(y, 8);
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert!(yl.joined(), "Y joined");
+    // X's next pass reads the record that names Y Joining
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    // DENY 1: no further one-sync answer on X
+    assert!(
+        xa.admit(b, b"another/key").is_none(),
+        "X still answers one-sync after Y joined"
+    );
+    // DENY 2: Y refuses the read while X's answered PUT is unpublished
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert!(
+        !barrier(&ya),
+        "Y served a read past X's answered, unpublished PUT (stale read)"
+    );
+    // ALLOW: X publishes; its pass records that; Y's pass reads it; Y serves
+    xa.finish(&t);
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert!(barrier(&ya), "Y still refuses after X published");
+}
+
+/// A valid ResolveRead body for `key` of `bucket` (the context `meta_host::tests`' shape; only the bucket and key
+/// matter to the read barrier).
+fn resolve_read(bucket: nv_stx_types::id::BucketId, key: &[u8]) -> Vec<u8> {
+    use core::num::NonZeroU64;
+    use nv_stx_metadata::lb_adapter::{LbVerifiedContext, ResolveRead, wire};
+    use nv_stx_types::generation::{CredentialGeneration, EndpointGeneration, PolicyGeneration};
+    use nv_stx_types::id::{CredentialId, EndpointId, NamespaceId, PrincipalId, TenantId};
+    use nv_stx_types::version::PublicVersionSelector;
+    use nv_stx_types::{CredentialRef, NamespaceScope, PolicyGuardKey, PolicyGuardSet};
+    let ctx = LbVerifiedContext {
+        endpoint: EndpointId::from_bytes([0x45; 16]).unwrap(),
+        endpoint_generation: EndpointGeneration::new(7).unwrap(),
+        scope: NamespaceScope {
+            tenant: TenantId::from_bytes([0x11; 16]).unwrap(),
+            namespace: NamespaceId::from_bytes([0x22; 16]).unwrap(),
+        },
+        principal: PrincipalId::from_bytes([0x0F; 16]).unwrap(),
+        credential: CredentialRef {
+            id: CredentialId::from_bytes([0x43; 16]).unwrap(),
+            generation: CredentialGeneration::new(3).unwrap(),
+        },
+        policy_generation: PolicyGeneration::new(4).unwrap(),
+        guards: PolicyGuardSet::new(vec![(
+            PolicyGuardKey::NsPolicy { stripe: 3 },
+            NonZeroU64::new(4).unwrap(),
+        )])
+        .unwrap(),
+    };
+    wire::encode_resolve_read(&ResolveRead {
+        ctx,
+        bucket,
+        key: key.to_vec(),
+        version: PublicVersionSelector::Current,
+        range: None,
+        window_pages: 1,
+        lineage_aware: true,
+        expected_selection: None,
+    })
+    .unwrap()
+}
