@@ -5,17 +5,21 @@
 //! `NamespaceAdminOp::BucketOwnershipTransfer`, the IDs are the storage kernel's, and CP-019 writes under the
 //! `BucketOwnershipAdmin` scope (purpose 40; `nv_stx_cp_019_tikv_metadata::bucket_ownership`).
 //!
-//! - **Metering.** While this exec host's EFFECTIVE metering switch is on (the value its PUT publishers pass to
-//!   `capture_put`, handed over at start: `serve.rs`, [`super::ProductHandler::with_metering`]) or was never handed
-//!   over, the transfer is `ERR_FEATURE_PLANNED` before anything is read or written: a PUT's evidence is attributed to
-//!   the bucket's owner, and no SEAM-25 attribution move exists yet.
+//! - **Metering.** This exec host's EFFECTIVE metering switch (the value its PUT publishers pass to `capture_put`,
+//!   handed over at start: `serve.rs`, [`super::ProductHandler::with_metering`]) goes to CP-019 with the request.
+//!   (S4.19 PR-B) With it on, the transfer needs the bucket's counted history and commits its SEAM-25
+//!   `AttributionTransfer` evidence with the owner change (`nv_stx_cp_019_tikv_metadata::owner_transfer`); with it
+//!   off, no evidence. A switch that was never handed over is still `ERR_FEATURE_PLANNED` before anything is read or
+//!   written (fail closed: an unknown switch never commits an owner change without its evidence). Nothing here turns
+//!   metering on: `[billing] metering_enabled` stays off by default (`config.rs`).
 //! - **Request.** The chain is `[tenant, namespace]`, fields 4, 9 and 14 are present ([`super::caller_of`]), `If-Match`
 //!   is required (the bucket's policy generation, >= 1), field 6 is exactly `bucket_id` (a text that is no BucketId is
 //!   the concealed not-found), and the body is exactly `{"new_owner_principal_id": "<PrincipalId text>"}`.
 //! - **Answer.** 200 with `{"bucket_id","owner_principal_id","etag"}`, the new policy generation as its revision and the
 //!   encoded T1 `AuditRef` of its row (a replay answers the first commit's). `MD_AMBIGUOUS_COMMIT` carries the commit to
 //!   reconcile by; any other refusal is its registered problem document.
-// SEAM-21 INV-ADM-15: owner-only slice; drain, capacity and attribution owed (no usage counter, reservation or meter moves)
+// SEAM-21 INV-ADM-15: (S4.19 PR-B) capacity, level move and attribution are CP-019's, in the owner change's transaction;
+// the §3.10 drain is owed
 
 use prost::Message as _;
 
@@ -85,27 +89,57 @@ pub(super) fn transfer_input(request: &DispatchRequest) -> Result<TransferInput,
 }
 
 /// The metering gate, then the request: `then` (the only path to CP-019) runs only when this host's effective switch
-/// is known and `Disabled` and the request is well formed.
+/// is known and the request is well formed, and is given that switch.
 ///
 /// # Errors
-/// `ERR_FEATURE_PLANNED` while metering is `Enabled` or was never handed over, before the request is read;
+/// `ERR_FEATURE_PLANNED` while the metering switch was never handed over, before the request is read;
 /// [`transfer_input`]'s.
 pub(super) fn admit_transfer<T>(
     metering: Option<Metering>,
     request: &DispatchRequest,
-    then: impl FnOnce(TransferInput) -> T,
+    then: impl FnOnce(TransferInput, Metering) -> T,
 ) -> Result<T, ErrorCode> {
-    // SEAM-25 INV-BIL-22: AttributionTransfer emission owed with the owner-scope slice: a PUT's metering evidence is
-    // attributed to the bucket's owner (`capture_put`), so while metering is on (or unknown) no owner may move (nv-stx8's
-    // C2)
-    if metering != Some(Metering::Disabled) {
+    // SEAM-25 INV-BIL-22: (S4.19 PR-B) a metered transfer commits its AttributionTransfer with the owner change
+    // (CP-019); an UNKNOWN switch still refuses, so no owner moves without the evidence a metering host owes
+    let Some(metering) = metering else {
         tracing::warn!(
-            metering = ?metering,
-            "SCC bucket ownership transfer refused: metering is on (or unknown) and no attribution transfer exists"
+            "SCC bucket ownership transfer refused: this host's metering switch is unknown"
         );
         return Err(err::ERR_FEATURE_PLANNED);
-    }
-    Ok(then(transfer_input(request)?))
+    };
+    Ok(then(transfer_input(request)?, metering))
+}
+
+/// (S4.19 PR-B) The metering side of a transfer while this host's switch is on: the storage kernel's `OutboxEventId`
+/// (`0x0022`) for its `metering.evidence` event, and as `transfer_operation` the route's `RequestId` `id` (the agent
+/// minted it; the T1 audit event carries the same `request_id`). The route is synchronous (`async_kind` none), so no
+/// SEAM-17 `OperationId` exists for it, and storage may not draw one (SEAM-02 §3.2: `0x0017` is not a kernel kind).
+///
+/// # Errors
+/// `ERR_INTERNAL` when no `OutboxEventId` is drawn.
+fn metered_transfer(
+    entropy: &mut crate::exec::entropy::OsEntropy,
+    id: &[u8; 16],
+    now_ns: i64,
+) -> Result<nv_stx_cp_019_tikv_metadata::bucket_ownership::MeteredTransfer, ErrorCode> {
+    let event = nv_stx_kernel::ids::mint::<
+        nv_stx_kernel::ids::Storage,
+        nv_stx_types::id::OutboxEventKind,
+    >(entropy)
+    .map_err(|_| {
+        tracing::error!(
+            "SCC bucket ownership transfer: no OutboxEventId drawn for its metering evidence"
+        );
+        err::ERR_INTERNAL
+    })?;
+    Ok(
+        nv_stx_cp_019_tikv_metadata::bucket_ownership::MeteredTransfer {
+            event_id: event,
+            transfer_operation: *id,
+            trace_id: Some(*id),
+            time_ns: now_ns,
+        },
+    )
 }
 
 /// The `mgt.bucket.ownership_transferred` event of one transfer (SEAM-18 kind `0x0007001A`; ids only).
@@ -318,8 +352,8 @@ impl ProductHandler {
                 }
             })
         };
-        match admit_transfer(self.metering, request, |input| {
-            self.transfer(id, request, &input)
+        match admit_transfer(self.metering, request, |input, metering| {
+            self.transfer(id, request, &input, metering)
         }) {
             Ok(Ok(answer)) => answer,
             Ok(Err(code)) | Err(code) => refuse(code),
@@ -332,6 +366,7 @@ impl ProductHandler {
         id: &[u8; 16],
         request: &DispatchRequest,
         input: &TransferInput,
+        metering: Metering,
     ) -> Result<DispatchResponse, ErrorCode> {
         // a live audit source names this process's real boot epoch; without one nothing is written
         let boot_epoch = boot_epoch_of(self.boot_epoch).ok_or(err::ERR_DEPENDENCY_UNAVAILABLE)?;
@@ -402,10 +437,17 @@ impl ProductHandler {
             committed_unix_ms: now.div_euclid(1_000_000).max(1),
             principal_state_generation: input.caller.principal_state_generation,
         };
+        let metered = match metering {
+            Metering::Disabled => None,
+            Metering::Enabled => Some(metered_transfer(&mut entropy, id, now)?),
+        };
         let req = nv_stx_cp_019_tikv_metadata::bucket_ownership::TransferRequest {
             bucket: input.bucket,
             target: input.target,
             expected_generation: input.if_match,
+            metering: metered,
+            // SEAM-21 INV-ADM-15: (XO Q2 (a)) no finite owner allowance exists on main until WP-D3-19 task 3's grants
+            target_allowance: None,
         };
         let result = self.rt.block_on(
             nv_stx_cp_019_tikv_metadata::bucket_ownership::transfer_bucket_ownership(

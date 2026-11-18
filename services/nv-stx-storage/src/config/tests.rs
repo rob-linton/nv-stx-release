@@ -2126,6 +2126,28 @@ fn the_data_path_build_takes_the_metering_switch_and_it_is_off_by_default() {
     assert!(matches!(refused(v), StorageConfigError::Effective(_)));
 }
 
+/// S4.19 PR-B (XO, 18 November 2026: metering ON collapses c32 throughput until the owed SEAM-21 fix): lifting the
+/// transfer's metering refusal turns nothing on. A default storage configuration (no `[billing]` table, as every shipped
+/// configuration in the repo is) starts the host with `Metering::Disabled`, through the same `metering_at_start` the
+/// start calls (`serve.rs`). PRESERVE: only an explicit `true` turns it on.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s419_prb_a_default_storage_config_starts_with_metering_off() {
+    use nv_stx_kernel::resources::metering::Metering;
+    let cfg = parse_t(&file(values("s419b-default"), ROLE)).expect("valid");
+    assert_eq!(
+        crate::exec::route_put::metering_at_start(cfg.metering_enabled),
+        Metering::Disabled
+    );
+    let mut v = values("s419b-on");
+    v["billing"] = json!({ "metering_enabled": true });
+    let on = parse_t(&file(v, ROLE)).expect("valid");
+    assert_eq!(
+        crate::exec::route_put::metering_at_start(on.metering_enabled),
+        Metering::Enabled
+    );
+}
+
 /// S6.23 C1 (lane nv-stx3's condition 4): `[membership]` tunes the writer lease. ALLOW: absent, or an empty table, is
 /// the defaults (20 000 ms TTL, 5 000 ms renewal); tuned values inside the rule reach the validated config. DENY: a
 /// TTL plus 1 s at or above 60 s (SEAM-11 OD-TOP-07's failure-declaration minimum) is refused naming the TTL key; a renewal
