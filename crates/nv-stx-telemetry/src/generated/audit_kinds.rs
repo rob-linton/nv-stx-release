@@ -126,6 +126,7 @@ pub const MGT_DEV_FAULT: u32 = 0x0007_0016;
 
 /// `mgt.tenant.limits_updated` (owner SEAM-17).
 pub const MGT_TENANT_LIMITS_UPDATED: u32 = 0x0007_0018;
+
 /// `mgt.namespace.job_requested` (owner SEAM-16).
 pub const MGT_NAMESPACE_JOB_REQUESTED: u32 = 0x0007_001C;
 
