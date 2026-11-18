@@ -251,6 +251,7 @@ fn role_launches_storage_runs_while_kms_hangs_and_after_unit_control() {
         Some(move || {
             ran_tx.send(u.load(Ordering::SeqCst)).unwrap();
         }),
+        None::<fn()>,
     );
     // the storage launch ran (on this thread, so already) after UnitControl, while the KMS launch is still blocked
     assert_eq!(
@@ -261,7 +262,45 @@ fn role_launches_storage_runs_while_kms_hangs_and_after_unit_control() {
     drop(release_kms);
     // no KMS launch at all: storage still launches
     let (ran_tx, ran_rx) = mpsc::channel::<()>();
-    super::serve::run_role_launches(None, None::<fn()>, Some(move || ran_tx.send(()).unwrap()));
+    super::serve::run_role_launches(
+        None,
+        None::<fn()>,
+        Some(move || ran_tx.send(()).unwrap()),
+        None::<fn()>,
+    );
+    assert!(ran_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+}
+
+/// S4.22: the lb launch runs after this start's UnitControl requests and after the storage launch returned, while a
+/// KMS launch still hangs; on an lb-only card (no KMS and no storage launch) the lb still launches.
+#[test]
+fn role_launches_lb_runs_after_storage_while_kms_hangs() {
+    use std::sync::{Arc, Mutex};
+    let order = Arc::new(Mutex::new(Vec::<&str>::new()));
+    let (o_unit, o_storage, o_lb) = (Arc::clone(&order), Arc::clone(&order), Arc::clone(&order));
+    let unit_control = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        o_unit.lock().unwrap().push("unit_control");
+    });
+    let (release_kms, kms_gate) = mpsc::channel::<()>();
+    super::serve::run_role_launches(
+        Some(unit_control),
+        Some(move || {
+            let _ = kms_gate.recv();
+        }),
+        Some(move || o_storage.lock().unwrap().push("storage")),
+        Some(move || o_lb.lock().unwrap().push("lb")),
+    );
+    // both ran on this thread, so already, in order, while the KMS launch is still blocked
+    assert_eq!(*order.lock().unwrap(), ["unit_control", "storage", "lb"]);
+    drop(release_kms);
+    let (ran_tx, ran_rx) = mpsc::channel::<()>();
+    super::serve::run_role_launches(
+        None,
+        None::<fn()>,
+        None::<fn()>,
+        Some(move || ran_tx.send(()).unwrap()),
+    );
     assert!(ran_rx.recv_timeout(Duration::from_secs(2)).is_ok());
 }
 

@@ -145,7 +145,9 @@ macro_rules! host_methods {
         /// egress (`EXT_UNSUPPORTED`), past 4 calls in this invocation (`EXT_WORKER_RESOURCE_EXCEEDED`), when the
         /// destination did not answer (`EXT_DEPENDENCY_UNAVAILABLE`), or outside a running handler (`no_invocation`).
         /// A destination outside `[a-z0-9][a-z0-9._-]{0,63}`, an id outside `[A-Za-z0-9_-]{1,128}` or a larger body is
-        /// refused before sending.
+        /// refused before sending. In an `object.committed` observer, any outcome but a 2xx (an `Err` included) makes
+        /// the host deliver the event again later, whatever the observer answers, and give up after its job's attempts
+        /// (S4.23 piece C): the observer needs no retry of its own.
         pub fn webhook(
             &self,
             destination: &str,

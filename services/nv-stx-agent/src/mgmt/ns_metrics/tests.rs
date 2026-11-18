@@ -18,7 +18,7 @@ use super::*;
 
 const TOKEN: [u8; 32] = [7; 32];
 
-fn ns(i: u128) -> NamespaceId {
+pub(crate) fn ns(i: u128) -> NamespaceId {
     NamespaceId::from_bytes(i.to_be_bytes()).unwrap()
 }
 
@@ -60,14 +60,14 @@ fn namespaces(epoch_bump: u64) -> Vec<(NamespaceId, Vec<Family>)> {
 
 /// What the scripted lb does.
 #[derive(Clone)]
-struct Script {
-    token: [u8; 32],
+pub(crate) struct Script {
+    pub(crate) token: [u8; 32],
     caps: Vec<String>,
     parts: Vec<NamespaceMetricsReport>,
 }
 
 impl Script {
-    fn good(epoch: u64) -> Self {
+    pub(crate) fn good(epoch: u64) -> Self {
         Self {
             token: TOKEN,
             caps: vec![CAP_NS_METRICS_V1.to_owned()],
@@ -117,14 +117,14 @@ impl SccTransport for Conn {
 }
 
 /// The scripted lb behind a [`SupervisorLbScc`]: its script (replaceable), the packets it received and the dials.
-struct Lb {
-    script: Arc<Mutex<Script>>,
+pub(crate) struct Lb {
+    pub(crate) script: Arc<Mutex<Script>>,
     got: Arc<Mutex<Vec<ScBody>>>,
-    dials: Arc<AtomicUsize>,
+    pub(crate) dials: Arc<AtomicUsize>,
 }
 
 impl Lb {
-    fn new(script: Script) -> (Self, Arc<SupervisorLbScc>) {
+    pub(crate) fn new(script: Script) -> (Self, Arc<SupervisorLbScc>) {
         let lb = Self {
             script: Arc::new(Mutex::new(script)),
             got: Arc::new(Mutex::new(Vec::new())),
@@ -146,7 +146,7 @@ impl Lb {
         (lb, Arc::new(scc))
     }
 
-    fn queries(&self) -> usize {
+    pub(crate) fn queries(&self) -> usize {
         self.got
             .lock()
             .unwrap()

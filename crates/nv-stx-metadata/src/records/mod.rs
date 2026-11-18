@@ -101,6 +101,9 @@ pub mod node_window;
 // MemberLease infrastructure 0x21: one storage node's writer lease and membership heartbeat (S6.23 slice C1; pilot
 // schema 0x033A; CP-019 bed-only access).
 pub mod member_lease;
+// NodeMdCapabilities infrastructure 0x23: the metadata capabilities one storage node's binary supports, written with
+// its MemberLease acquire or rejoin (S6.23, the md.cleared_at gate; pilot schema 0x0346; CP-019 access only).
+pub mod node_md_capabilities;
 // Infrastructure AuditEvent 0x12 and AuditHead 0x13, the infrastructure T2 audit stream (S6.23 M6b-1; the
 // Administrative bodies 0x1202/0x1203 reused; CP-019 bed-only access).
 pub mod infra_audit;
