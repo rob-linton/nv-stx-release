@@ -1484,8 +1484,8 @@ impl FrontInputs {
         // fail closed until answered; the SEAM-25 owner ruling B2 text goes to the daily docs PR): the producer is the
         // one storage answers to C2 OwnMeterProducer, asked in the background; nothing is counted until then, and no
         // request waits on it. The S4.20 gate (XO, 17 November 2026, measure first): it appends (C2 method 7) only with
-        // `metering.append` on, default off, exactly as the bed's; off, its checkpoints are sealed, inspected and
-        // discarded (owner ruling B1). A later PR flips the default once the S4.20 A/B shows no regression
+        // `metering.append` on, default on since the S4.20 A/B (XO ruling of 17 November 2026), exactly as the bed's;
+        // off, its checkpoints are sealed, inspected and discarded (owner ruling B1)
         #[cfg(not(feature = "bed-file-identity"))]
         let metering = pipeline::metering::own::start(
             meta.clone(),
