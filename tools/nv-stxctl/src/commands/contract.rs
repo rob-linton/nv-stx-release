@@ -329,6 +329,16 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
          slice 1)",
     ),
+    // S4.2-C: the System super-admin grant, cluster authority only (421 on agent.mgmt), reachable through `api call
+    // --authority cluster` until S2.19 slice 11 adds its verb
+    allow(
+        Registry,
+        "system.role_bindings.create",
+        ApiCallOnly,
+        Some("slice 11"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
+    ),
     allow(
         Registry,
         "tenants.usage.get",
