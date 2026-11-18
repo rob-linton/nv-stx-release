@@ -88,10 +88,11 @@ pub struct Instance {
 /// one family is `nv-stx.mgmt-handler.v1`, so it is a management handler; cp-020's primary family is
 /// `nv-stx.telemetry.v1` (it serves the management family only on its second socket), so it is `general`.
 /// authn-reference (S4.7) serves `nv-stx.authn.v1`, SEAM-14's reference `AuthenticationProvider` (nv-stx6's ruling 3,
-/// 10 November 2026); it is not a CP-numbered component, so it is selected by its package name. The two NVIDIA
-/// integration adapters (S4.28 R2b; SEAM-26 §3.14, no CP number) are `integration-adapter`s selected by package name,
-/// each release carrying its own account's fragment.
-pub const INSTANCES: [Instance; 5] = [
+/// 10 November 2026); it is not a CP-numbered component, so it is selected by its package name. cp-006 (S4.22)
+/// serves `nv-stx.telemetry-export.v1` to nv-stx-agent, so it is `general`; its release brings its account. The two
+/// NVIDIA integration adapters (S4.28 R2b; SEAM-26 §3.14, no CP number) are `integration-adapter`s selected by package
+/// name, each release carrying its own account's fragment.
+pub const INSTANCES: [Instance; 6] = [
     Instance {
         name: "cp-023",
         select: Selector::Cp("CP-023"),
@@ -114,6 +115,14 @@ pub const INSTANCES: [Instance; 5] = [
         kind: ProductServiceKind::AuthenticationProvider,
         sysusers: Some(include_bytes!(
             "../../../packaging/providers/authn-reference/sysusers.d/nv-stx-provider.conf"
+        )),
+    },
+    Instance {
+        name: "cp-006",
+        select: Selector::Cp("CP-006"),
+        kind: ProductServiceKind::General,
+        sysusers: Some(include_bytes!(
+            "../../../packaging/providers/cp-006/sysusers.d/nv-stx-provider.conf"
         )),
     },
     Instance {

@@ -20,10 +20,11 @@ use nv_stx_config::core_layout::{FragmentRule, parse_release_sysusers, parse_sys
 const FRAGMENT: &str = "data/sysusers.d/nv-stx-provider.conf";
 
 /// SEAM-19 §3.4's accounts table, written out: each provider account and its supplementary groups.
-const SEAM_ACCOUNTS: [(&str, &[&str]); 5] = [
+const SEAM_ACCOUNTS: [(&str, &[&str]); 6] = [
     ("nvstx-cp023", &["nvstx-mdadmin"]),
     ("nvstx-authnreference", &[]),
     ("nvstx-cp020", &[]),
+    ("nvstx-cp006", &[]),
     // S4.28 R2b: the NVIDIA integration adapters' accounts, no supplementary group (owed: SEAM-19 §3.4 table rows)
     ("nvstx-nvi06dts", &[]),
     ("nvstx-nvi11bmc", &[]),
@@ -287,10 +288,35 @@ fn ct_dep_40_a_release_fragment_beyond_its_own_account_is_refused() {
     let r = run_sys(&b, &op(20), &install(&d), &mut s);
     refused(&b, &op(20), r, "DEP_HELPER_REFUSED", "unknown_account");
     assert!(s.calls.is_empty());
+    // S4.22: the cp-006 release may create only nvstx-cp006, in no supplementary group: not another instance's
+    // account, not nvstx-cp006 joining a group outside its ceiling (not even the one nvstx-cp023 may join), and not a
+    // pinned id
+    for (n, (text, rule)) in (30u32..).zip([
+        ("u nvstx-cp023 - - - -\n", "unknown_account"),
+        ("u nvstx-cp020 - - - -\n", "unknown_account"),
+        (
+            "u nvstx-cp006 - - - -\nm nvstx-cp006 nvstx-mdadmin\n",
+            "unknown_account",
+        ),
+        (
+            "u nvstx-cp006 - - - -\nm nvstx-cp006 nvstx-agent\n",
+            "unknown_account",
+        ),
+        ("u nvstx-cp006 987 - - -\n", "id_pinned"),
+    ]) {
+        let d = stage_with(&b, "cp-006", Some(text.as_bytes()));
+        let r = run_sys(&b, &op(n), &install(&d), &mut s);
+        refused(&b, &op(n), r, "DEP_HELPER_REFUSED", rule);
+        assert!(s.calls.is_empty(), "{text:?}: systemd-sysusers ran");
+    }
     // PRESERVE
     let d = stage_with(&b, "cp-023", Some(&shipped("cp-023")));
     executed(&b, &op(21), run_sys(&b, &op(21), &install(&d), &mut s));
     assert_eq!(s.calls, [Call::Sysusers(d)]);
+    // PRESERVE (S4.22): cp-006's shipped fragment on the same bed runs it once more
+    let d6 = stage_with(&b, "cp-006", Some(&shipped("cp-006")));
+    executed(&b, &op(22), run_sys(&b, &op(22), &install(&d6), &mut s));
+    assert_eq!(s.calls, [Call::Sysusers(d), Call::Sysusers(d6)]);
 }
 
 /// cp-020's account (§3.4 accounts table: `nvstx-cp020`, no supplementary group) has one source, the helper at
@@ -479,14 +505,14 @@ fn ct_dep_40_s428_the_dts_release_gets_no_credential_directory() {
     assert_eq!(names, ["nvi-11-bmc"]);
 }
 
-/// DENY (ii), manifest half: a fragment in a release whose instance has no account the helper starts (cp-006), or in a
-/// plugin release, is refused before anything is written; PRESERVE: the same release without the fragment installs
-/// and runs nothing.
+/// DENY (ii), manifest half: a fragment in a release whose instance has no account the helper starts (cp-005; S4.22
+/// gave cp-006 one), or in a plugin release, is refused before anything is written; PRESERVE: the same release without
+/// the fragment installs and runs nothing.
 #[test]
 fn ct_dep_40_a_fragment_outside_a_provider_with_an_account_writes_nothing() {
     let b = bed();
     let mut s = Sysusers::new(&b);
-    let d = stage_with(&b, "cp-006", Some(&shipped("cp-023")));
+    let d = stage_with(&b, "cp-005", Some(&shipped("cp-023")));
     let r = run_sys(&b, &op(1), &install(&d), &mut s);
     refused(&b, &op(1), r, "DEP_HELPER_REFUSED", "no service account");
     no_release(&b, &d);
@@ -500,7 +526,7 @@ fn ct_dep_40_a_fragment_outside_a_provider_with_an_account_writes_nothing() {
     no_release(&b, &d);
     assert!(s.calls.is_empty());
     // PRESERVE: no fragment, no account step
-    let d = stage_with(&b, "cp-006", None);
+    let d = stage_with(&b, "cp-005", None);
     executed(&b, &op(3), run_sys(&b, &op(3), &install(&d), &mut s));
     assert!(s.calls.is_empty());
 }

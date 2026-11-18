@@ -970,15 +970,38 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         );
         std::sync::Arc::new(relay)
     });
+    // WP-D3-14 task 5: the officer unseal-share end writes a share only to a peer running as the KMS unit account
+    // (SEAM-22 INV-KMS-13), its uid resolved here from /etc/passwd; unresolved, every submission answers 503
+    let kms_unseal = kms_scc.as_ref().map(|scc| {
+        let account = crate::service_admission::SUPERVISED_UNITS
+            .iter()
+            .find(|u| u.role == nv_stx_types::ServiceRole::Kms)
+            .map(|u| u.account);
+        let kms_uid = account.and_then(|a| match nv_stx_net::proc_ids::read_account_uid(a) {
+            Ok(uid) => Some(uid),
+            Err(e) => {
+                tracing::warn!(
+                    account = a,
+                    refusal = %e,
+                    "KMS card: the KMS unit account's uid is unresolved; the unseal-share route answers 503"
+                );
+                None
+            }
+        });
+        std::sync::Arc::new(mgmt::kms_unseal::SupervisorUnseal::new(
+            std::sync::Arc::clone(scc),
+            kms_uid,
+        )) as std::sync::Arc<dyn mgmt::kms_unseal::KmsUnseal>
+    });
     // #2250 review M1: one storage SCC session, shared by the cluster session check and the relayed profile write.
     // Also the one storage launch-token handle (nv-stx3's condition): the storage launch below holds its token here,
     // and any later storage SCC user (a storage-faults relay) takes this same Arc
     let storage_scc = std::sync::Arc::new(mgmt::cluster_session::SupervisorStorageScc::new(
         runtime_dir.join("supervisor/storage/supervisor.sock"),
     ));
-    // S4.22 task 2 slice 1b (ruling R10): the lb's SCC handle behind the namespace metric store. Ruling R13: nothing on
-    // main launches the lb with an instance token yet, so it holds none, dials nothing and the store stays empty
-    // (slice 1b-2 adds the launcher)
+    // S4.22 task 2 slice 1b (ruling R10): the lb's SCC handle behind the namespace metric store. On an lb card the lb
+    // launcher below (S4.22, the lb an activated role) holds each launch's token here; until then it holds none, dials
+    // nothing and the store stays empty
     let lb_scc = std::sync::Arc::new(mgmt::ns_metrics::SupervisorLbScc::new(
         runtime_dir.join("supervisor/lb/supervisor.sock"),
     ));
@@ -1068,9 +1091,60 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             unit = mgmt::storage_launch::STORAGE_UNIT,
             "storage launch: the storage account is not installed; storage is not launched here"
         );
-        // no launcher will reconcile a storage activation: an unsettled data-service upgrade settles now
+        // no launcher will reconcile a storage activation: an unsettled storage data-service upgrade settles now
         if let Some(p) = &packages {
-            mgmt::package::service_upgrades::resume_activations(p);
+            mgmt::package::service_upgrades::resume_activations(
+                p,
+                nv_stx_types::ServiceRole::Storage,
+            );
+        }
+    }
+    // S4.22 (the XO's option (b); SEAM-19 co-owner conditions (a)-(c), 17 November 2026): on an lb card (the lb unit's
+    // account installed, the helper's role_eligible signal) the agent reconciles the lb's activation records with
+    // roles/lb (journalling a pre-existing link's active record only when the packages store admitted that release
+    // under the trust policy), adopts the nv-stx-lb its earlier run launched, or restarts it with a fresh instance
+    // token bound to the standing active record, holding the token on the lb SCC handle above. No record and no
+    // adoptable release launches and stops nothing. In the role-launch thread, after storage's start (the lb's session
+    // needs storage); then it is attached to the packages store, so a data-service upgrade of an lb release activates
+    // and launches the lb without an agent restart
+    let lb_launcher = crate::service_admission::UnitSource::Passwd(PathBuf::from(
+        crate::service_admission::PASSWD,
+    ))
+    .installed_in(
+        &crate::service_admission::ADMISSION_UNITS,
+        nv_stx_types::ServiceRole::Lb,
+    )
+    .then(|| {
+        let mode = devmode.clone();
+        let trust: std::sync::Arc<dyn mgmt::lb_launch::LbTrust> = match &packages {
+            Some(p) => p.clone(),
+            None => std::sync::Arc::new(mgmt::lb_launch::NoPackages),
+        };
+        std::sync::Arc::new(mgmt::lb_launch::LbLauncher {
+            scc: std::sync::Arc::clone(&lb_scc),
+            journal: node.journal.clone(),
+            helper: std::sync::Arc::new(mgmt::kms_launch::QueuePort::below(&runtime_dir)),
+            release: std::sync::Arc::new(mgmt::lb_launch::CardLb::production()),
+            trust,
+            disk: std::sync::Arc::new(mgmt::kms_launch::CardRoles::production(
+                mgmt::lb_launch::LB_ROLE.0,
+            )),
+            units: std::sync::Arc::new(mgmt::kms_launch::Systemd),
+            copies: std::sync::Arc::clone(&launch_copies),
+            node: node.node_id,
+            epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
+            config: Some(role_config.clone()),
+            relaunch: mgmt::storage_launch::Relaunch::default(),
+        })
+    });
+    if lb_launcher.is_none() {
+        tracing::info!(
+            unit = mgmt::lb_launch::LB_UNIT,
+            "lb launch: the lb account is not installed; the lb is not launched here"
+        );
+        // no launcher will reconcile an lb activation: an unsettled lb data-service upgrade settles now
+        if let Some(p) = &packages {
+            mgmt::package::service_upgrades::resume_activations(p, nv_stx_types::ServiceRole::Lb);
         }
     }
     // bed only (sealed feature `bed-probe-root`): a bench host has no helper or systemd, so the bed launcher starts
@@ -1100,9 +1174,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             Err(e) => return terminal(Some(&notifier), exit::CONFIG, None, &e),
         }
     }
-    if kms_launcher.is_some() || storage_launcher.is_some() {
+    if kms_launcher.is_some() || storage_launcher.is_some() || lb_launcher.is_some() {
         let storage_packages = packages.clone();
+        let lb_packages = packages.clone();
         let storage_here = storage_launcher.is_some();
+        let lb_here = lb_launcher.is_some();
         let spawned = std::thread::Builder::new()
             .name("role-launch".into())
             .spawn(move || {
@@ -1119,17 +1195,31 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                             ));
                         }
                     }),
+                    lb_launcher.map(|l| {
+                        move || {
+                            // S4.22: as storage's, after storage's start returned
+                            drop(l.run_at_start(
+                                lb_packages.as_ref(),
+                                mgmt::lb_launch::RELAUNCH_TICK,
+                            ));
+                        }
+                    }),
                 );
             });
         if let Err(e) = spawned {
             tracing::error!(error = %e, "role launch: the launch thread did not start; nothing launched");
-            // no storage launcher is attached, so an unsettled data-service upgrade settles now (failed with the
+            // no launcher is attached, so an unsettled data-service upgrade of its role settles now (failed with the
             // prerequisite error unless the journal already shows its activation's outcome)
-            if storage_here && let Some(p) = &packages {
-                tracing::error!(
-                    "storage launch: no storage launcher is attached; data-service upgrades are refused until the next agent start"
-                );
-                mgmt::package::service_upgrades::resume_activations(p);
+            for (here, role) in [
+                (storage_here, nv_stx_types::ServiceRole::Storage),
+                (lb_here, nv_stx_types::ServiceRole::Lb),
+            ] {
+                if here && let Some(p) = &packages {
+                    tracing::error!(role = ?role,
+                        "role launch: no launcher of the role is attached; its data-service upgrades are refused until the next agent start"
+                    );
+                    mgmt::package::service_upgrades::resume_activations(p, role);
+                }
             }
         }
     } else {
@@ -1220,6 +1310,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 mgmt::search::UnixBrokerClient::under(&runtime_dir),
             )))
             .with_kms_relay(kms_relay)
+            // WP-D3-14 task 5: on a KMS card, the officer unseal-share route reaches the KMS on the same supervisor
+            // socket and under the same launch rule (nothing dialled without a launch the helper ran)
+            .with_kms_unseal(kms_unseal)
             // S4.22 slice 1b: the lb's namespace metrics over its SCC, kept apart from the system-scope source above
             .with_ns_metrics(Some(std::sync::Arc::new(
                 mgmt::ns_metrics::NamespaceMetricStore::new(lb_scc),
@@ -1609,14 +1702,17 @@ pub(crate) fn watchdog_alive(
 /// wait for this start's provider `UnitControl` requests (`unit_control`, joined once), then the KMS launch runs on its
 /// own `kms-launch` thread and the storage launch on this one, so a slow or refused KMS launch (each helper request
 /// waits at most `kms_launch::RESULT_WAIT`, 60 s) never holds the storage launch back. A KMS thread that cannot be
-/// spawned launches no KMS (logged at error); the storage launch still runs.
-pub(crate) fn run_role_launches<K, S>(
+/// spawned launches no KMS (logged at error); the storage launch still runs. S4.22: the lb launch runs on this thread
+/// after the storage launch returned (the lb's session needs storage), and on an lb-only card on its own.
+pub(crate) fn run_role_launches<K, S, L>(
     unit_control: Option<std::thread::JoinHandle<()>>,
     kms: Option<K>,
     storage: Option<S>,
+    lb: Option<L>,
 ) where
     K: FnOnce() + Send + 'static,
     S: FnOnce(),
+    L: FnOnce(),
 {
     if let Some(t) = unit_control {
         let _ = t.join();
@@ -1630,6 +1726,9 @@ pub(crate) fn run_role_launches<K, S>(
     }
     if let Some(s) = storage {
         s();
+    }
+    if let Some(l) = lb {
+        l();
     }
 }
 
