@@ -26,10 +26,11 @@ use std::num::NonZeroU64;
 
 use nv_stx_config::devmode::NodeMode;
 use nv_stx_console_proto::envelope::{
-    BodyDescriptor, ChannelRequest, ChannelResponse, DEV_CAPABILITIES_GET_OP, DEV_FAULTS_ARM_OP,
-    DEV_FAULTS_DISARM_OP, DEV_PROCESSES_LIST_OP, DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP,
-    DEV_WORKSPACE_RESET_OP, DevCapabilities, DevProcess, DevProcesses, DevStateSnapshot,
-    DevWorkspaceReset, DevWorkspaceResult, MAX_DEV_PROCESSES,
+    BodyDescriptor, ChannelRequest, ChannelResponse, DEV_CAPABILITIES_GET_OP, DEV_DUMPS_CAPTURE_OP,
+    DEV_DUMPS_LIST_OP, DEV_FAULTS_ARM_OP, DEV_FAULTS_DISARM_OP, DEV_PROCESSES_LIST_OP,
+    DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP, DevCapabilities,
+    DevProcess, DevProcesses, DevStateSnapshot, DevWorkspaceReset, DevWorkspaceResult,
+    MAX_DEV_PROCESSES,
 };
 use nv_stx_console_proto::hello::ModeCode;
 use nv_stx_errors::{ErrorCode, con, err};
@@ -60,6 +61,10 @@ pub(crate) enum Handler {
     FaultsDisarm,
     /// [`workspace`] (WP-D1-04 task 5): `reseed` for `dev.workspace.reseed`.
     Workspace { reseed: bool },
+    /// [`dumps`] (S2.11 slice 2): `dev.dumps.capture`, through the helper.
+    DumpsCapture,
+    /// [`dumps`] (S2.11 slice 2): `dev.dumps.list`.
+    DumpsList,
 }
 
 /// What an op reads at the request: the binding as the journal holds it now (generations, revision, key epoch,
@@ -119,6 +124,16 @@ pub(crate) const DEV_OPS: &[DevOp] = &[
         name: DEV_WORKSPACE_RESEED_OP,
         read: false,
         handler: Handler::Workspace { reseed: true },
+    },
+    DevOp {
+        name: DEV_DUMPS_CAPTURE_OP,
+        read: false,
+        handler: Handler::DumpsCapture,
+    },
+    DevOp {
+        name: DEV_DUMPS_LIST_OP,
+        read: true,
+        handler: Handler::DumpsList,
     },
 ];
 
@@ -217,7 +232,16 @@ pub(crate) fn answer(
             Ok(r) => r.encode(),
             Err(code) => return refusal(request_id, code),
         },
+        // served by [`dumps`], off the channel's task; never reaches here
+        Handler::DumpsCapture | Handler::DumpsList => {
+            return refusal(request_id, err::ERR_INTERNAL);
+        }
     };
+    ok(request_id, body)
+}
+
+/// The 200 RESPONSE of an encoded body; an encoding failure is `ERR_INTERNAL`.
+fn ok<E>(request_id: nv_stx_types::id::RequestId, body: Result<Vec<u8>, E>) -> ChannelResponse {
     match body {
         Ok(b) => ChannelResponse {
             request_id,
@@ -229,6 +253,52 @@ pub(crate) fn answer(
             critical_keys: Vec::new(),
         },
         Err(_) => refusal(request_id, err::ERR_INTERNAL),
+    }
+}
+
+/// `dev.dumps.capture` and `dev.dumps.list` of `req`, which passed the §3.12 checks ([`crate::mgmt::dev_dumps`]): the
+/// binding's console delegate is the owner; the helper wait and the directory read run on a blocking thread. A card
+/// without a packages store answers `ERR_UNSUPPORTED`.
+pub(crate) async fn dumps(
+    op: &DevOp,
+    req: &ChannelRequest,
+    binding: nv_stx_types::id::ConsoleBindingId,
+    packages: Option<&std::sync::Arc<crate::mgmt::package::PackageHost>>,
+) -> ChannelResponse {
+    use crate::mgmt::dev_dumps;
+    let request_id = req.request_id;
+    let Some(p) = packages.cloned() else {
+        return refusal(request_id, err::ERR_UNSUPPORTED);
+    };
+    let Some(owner) = super::dispatch::delegate_principal(binding) else {
+        return refusal(request_id, err::ERR_INTERNAL);
+    };
+    let Some(dev) = req.dev.clone() else {
+        return refusal(request_id, err::ERR_MALFORMED_MESSAGE);
+    };
+    let capture = op.handler == Handler::DumpsCapture;
+    let body = match &req.body {
+        BodyDescriptor::Inline(b) => b.clone(),
+        _ if capture => return refusal(request_id, err::ERR_MALFORMED_MESSAGE),
+        _ => Vec::new(),
+    };
+    let done = tokio::task::spawn_blocking(move || {
+        if capture {
+            dev_dumps::capture(&p, owner, &dev, &body, dev_dumps::CAPTURE_WAIT).map(|c| c.encode())
+        } else {
+            dev_dumps::list(
+                &p,
+                owner,
+                std::path::Path::new(nv_stx_config::dev_dump::DEV_DUMPS_DIR),
+            )
+            .map(|l| l.encode())
+        }
+    })
+    .await;
+    match done {
+        Ok(Ok(body)) => ok(request_id, body),
+        Ok(Err(code)) => refusal(request_id, code),
+        Err(_) => refusal(request_id, err::ERR_OUTCOME_UNKNOWN),
     }
 }
 

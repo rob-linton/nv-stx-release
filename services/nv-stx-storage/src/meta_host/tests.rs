@@ -1065,7 +1065,8 @@ mod bench {
     }
 }
 
-/// S6.23 M5a, nv-stx's SEAM-08 conditions on C2 method 14 (`ReadClusterMembership`, bed only).
+/// S6.23 M5a, nv-stx's SEAM-08 conditions on C2 method 14 (`ReadClusterMembership`; the product host's are in
+/// `product_meta::tests::cluster_membership`).
 mod cluster_membership {
     use super::*;
 
@@ -1123,8 +1124,8 @@ mod cluster_membership {
         assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 
-    /// PRESERVE: a META host the bed did not give the membership authority (`set_membership` never called, as every
-    /// product start) answers method 14 `METHOD_UNSUPPORTED`, even for the exact key.
+    /// PRESERVE: a META host the start did not give the membership read (`set_membership` never called, as an older
+    /// storage) answers method 14 `METHOD_UNSUPPORTED`, even for the exact key.
     #[test]
     fn s623_m5a_a_host_without_the_membership_authority_answers_method_unsupported() {
         let rt = runtime();

@@ -10,6 +10,9 @@
 //!   [`nv_stx_telemetry::explain`]'s `nv-stx.causal-explanation.v1` JSON on stdout. A malformed line is skipped and
 //!   counted on stderr.
 //! - A spool that is missing or unreadable is a coverage gap in the explanation, never an empty success.
+//! - S3.7 (WP-D2-07 tasks 1-2): `deliveries` lists the committed feed's `object.committed` `ext.hook` lines (written
+//!   under no request or trace) whose `version_generation` is a version this request's publication committed: the
+//!   asynchronous half of a PUT, each retry its own step. None found is an empty list, never a gap.
 //! - Local and read-only: no socket, no management route, no write. The spools are written by bed builds today
 //!   (`bed-config-source`, `bed-file-identity`); a product build's development span ring is slice b.
 //! - Exit codes (SEAM-20 §3.26): 0 when the request has a span (the explanation may still report gaps); 5 when no
@@ -20,8 +23,8 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use nv_stx_telemetry::explain::{
-    HookRef, InlineChild, SPAN_LOSS_OP, SPAN_SCHEMA, SourceRead, SpanLine, SpanLoss, SpanService,
-    explain_with_losses,
+    HookRef, InlineChild, ROOT_PARENT, SPAN_LOSS_OP, SPAN_SCHEMA, SourceRead, SpanLine, SpanLoss,
+    SpanService, explain_with_losses,
 };
 use serde_json::Value;
 
@@ -33,7 +36,7 @@ pub(crate) const USAGE: &str =
 /// SEAM-20 §3.26 exit 5: not found.
 const EXIT_NOT_FOUND: u8 = 5;
 /// The span file in each service's spool directory.
-const SPAN_FILE: &str = "span.v1.jsonl";
+pub(crate) const SPAN_FILE: &str = "span.v1.jsonl";
 
 /// A parsed `development explain`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +53,7 @@ pub(crate) fn is_explain(argv: &[&str]) -> bool {
 }
 
 /// Whether `s` is a canonical request ID text (`rq_` and 26 base32 characters, SEAM-07 INV-S3-40).
-fn request_text(s: &str) -> bool {
+pub(crate) fn request_text(s: &str) -> bool {
     s.strip_prefix("rq_").is_some_and(|t| {
         t.len() == 26
             && t.bytes()
@@ -100,6 +103,77 @@ fn n(v: &Value, k: &str) -> Option<u64> {
     v.get(k)?.as_u64()
 }
 
+/// The line's `ext` hook, if any; `Err(())` when it is malformed.
+fn hook_of(v: &Value) -> Result<Option<HookRef>, ()> {
+    Ok(match v.get("ext") {
+        None | Some(Value::Null) => None,
+        Some(x) => Some(HookRef {
+            hook: s(x, "hook").ok_or(())?,
+            package_digest: s(x, "package_digest").ok_or(())?,
+            // S3.7 (WP-D2-07 task 4): absent (an older spool) or null is unknown; any other non-u64 is malformed
+            binding_generation: match x.get("binding_generation") {
+                None | Some(Value::Null) => None,
+                Some(g) => Some(g.as_u64().ok_or(())?),
+            },
+            mode: s(x, "mode").ok_or(())?,
+            outcome: s(x, "outcome").ok_or(())?,
+        }),
+    })
+}
+
+/// The `version_generation` a line names (S3.7: 32 lowercase hex digits), if any; `Err(())` when it is malformed.
+fn version_of(v: &Value) -> Result<Option<String>, ()> {
+    match v.get("version_generation") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(g))
+            if g.len() == 32 && g.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            Ok(Some(g.clone()))
+        }
+        Some(_) => Err(()),
+    }
+}
+
+/// The `object.committed` delivery `line` is, if it is one (S3.7, WP-D2-07 tasks 1-2): a storage `ext.hook` line the
+/// committed feed wrote under no request or trace, naming the delivered version. It is read as a root of its own
+/// (no trace, parent [`ROOT_PARENT`]); any other line, or a malformed one, is `None`.
+pub(crate) fn parse_delivery(line: &str) -> Option<SpanLine> {
+    // cheap test first: a spool holds thousands of span lines and a delivery is rare
+    if !line.contains("\"object.committed\"") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v.get("schema").and_then(Value::as_str) != Some(SPAN_SCHEMA)
+        || v.get("op").and_then(Value::as_str) != Some("ext.hook")
+        || v.get("svc").and_then(Value::as_str) != Some(SpanService::Storage.name())
+        || v.get("request_id").is_some()
+    {
+        return None;
+    }
+    let hook = hook_of(&v).ok()??;
+    if hook.hook != "object.committed" {
+        return None;
+    }
+    Some(SpanLine {
+        svc: SpanService::Storage,
+        op: s(&v, "op")?,
+        trace_id: String::new(),
+        span_id: s(&v, "span_id"),
+        parent_span_id: ROOT_PARENT.to_owned(),
+        start_unix_ns: n(&v, "start_unix_ns")?,
+        duration_ns: n(&v, "duration_ns")?,
+        status: s(&v, "status")?,
+        code: s(&v, "code"),
+        calls: n(&v, "calls"),
+        failed: n(&v, "failed"),
+        hook: Some(hook),
+        policy_generation: None,
+        quota: None,
+        version_generation: Some(version_of(&v).ok()??),
+        inline: Vec::new(),
+    })
+}
+
 /// One span line of `want`, if `line` is a well-formed `nv-stx.span.v1` line naming it. `Err(())` is a malformed
 /// line; `Ok(None)` a well-formed line of another request (or none).
 pub(crate) fn parse_line(line: &str, want: &str) -> Result<Option<SpanLine>, ()> {
@@ -110,15 +184,7 @@ pub(crate) fn parse_line(line: &str, want: &str) -> Result<Option<SpanLine>, ()>
     if v.get("request_id").and_then(Value::as_str) != Some(want) {
         return Ok(None);
     }
-    let ext = match v.get("ext") {
-        None | Some(Value::Null) => None,
-        Some(x) => Some(HookRef {
-            hook: s(x, "hook").ok_or(())?,
-            package_digest: s(x, "package_digest").ok_or(())?,
-            mode: s(x, "mode").ok_or(())?,
-            outcome: s(x, "outcome").ok_or(())?,
-        }),
-    };
+    let ext = hook_of(&v)?;
     let mut inline = Vec::new();
     if let Some(c) = v.get("children") {
         for (op, a) in c.as_object().ok_or(())? {
@@ -154,6 +220,7 @@ pub(crate) fn parse_line(line: &str, want: &str) -> Result<Option<SpanLine>, ()>
         hook: ext,
         policy_generation: n(&v, "policy_generation"),
         quota: s(&v, "quota"),
+        version_generation: version_of(&v)?,
         inline,
     }))
 }
@@ -190,6 +257,7 @@ fn read_spool(
     want: &str,
     out: &mut Vec<SpanLine>,
     losses: &mut Vec<SpanLoss>,
+    deliveries: &mut Vec<SpanLine>,
 ) -> (SourceRead, u64) {
     let base = mount.join("nv-stx-spool").join(svc.name()).join(SPAN_FILE);
     let rotated = base.with_extension("jsonl.1");
@@ -213,6 +281,11 @@ fn read_spool(
             }
             match parse_line(&line, want) {
                 Ok(Some(l)) if l.svc == svc => out.push(l),
+                Ok(None) if svc == SpanService::Storage => {
+                    // S3.7: a delivery names no request; kept for the join after both spools are read, bounded by
+                    // the spool's own size (`SPAN_FILE_CAP`, rotated once)
+                    deliveries.extend(parse_delivery(&line));
+                }
                 Ok(_) => {}
                 Err(()) => skipped = skipped.saturating_add(1),
             }
@@ -233,8 +306,16 @@ pub(crate) fn run(e: &Explain, out: &mut impl Write, err: &mut impl Write) -> u8
     let mut lines = Vec::new();
     let mut losses = Vec::new();
     let mut sources = Vec::new();
+    let mut deliveries = Vec::new();
     for svc in SpanService::ALL {
-        let (read, skipped) = read_spool(&e.mount, svc, &e.request, &mut lines, &mut losses);
+        let (read, skipped) = read_spool(
+            &e.mount,
+            svc,
+            &e.request,
+            &mut lines,
+            &mut losses,
+            &mut deliveries,
+        );
         if skipped > 0 {
             let _ = writeln!(
                 err,
@@ -253,7 +334,7 @@ pub(crate) fn run(e: &Explain, out: &mut impl Write, err: &mut impl Write) -> u8
         );
         return EXIT_NOT_FOUND;
     }
-    let x = explain_with_losses(&e.request, &lines, &losses, &sources);
+    let x = explain_with_losses(&e.request, &lines, &losses, &sources).with_deliveries(&deliveries);
     let _ = writeln!(out, "{}", x.to_json());
     0
 }
@@ -323,6 +404,29 @@ mod tests {
             t = "ab".repeat(16),
             st = if failed == 0 { "OK" } else { "FAILED" }
         )
+    }
+
+    /// S3.7 (WP-D2-07 task 4): a storage `ext.hook` line's `binding_generation` is read (a value, or null / absent from
+    /// an older spool as unknown); any other type makes the line malformed.
+    #[test]
+    fn a_hook_line_carries_its_binding_generation() {
+        let line = |g: &str| {
+            format!(
+                "{{\"schema\":\"nv-stx.span.v1\",\"svc\":\"storage\",\"request_id\":\"{RQ}\",\"trace_id\":\"{t}\",\
+                 \"parent_span_id\":\"bbbbbbbbbbbbbbbb\",\"op\":\"ext.hook\",\"start_unix_ns\":5,\"duration_ns\":1,\
+                 \"status\":\"OK\",\"ext\":{{\"hook\":\"put.admit\",\"package_digest\":\"{d}\"{g},\"mode\":\"veto\",\
+                 \"outcome\":\"continue\"}}}}",
+                t = "ab".repeat(16),
+                d = "cd".repeat(32)
+            )
+        };
+        let generation =
+            |g: &str| parse_line(&line(g), RQ).map(|l| l.unwrap().hook.unwrap().binding_generation);
+        assert_eq!(generation(",\"binding_generation\":7"), Ok(Some(7)));
+        assert_eq!(generation(",\"binding_generation\":null"), Ok(None));
+        assert_eq!(generation(""), Ok(None));
+        assert_eq!(generation(",\"binding_generation\":\"7\""), Err(()));
+        assert_eq!(generation(",\"binding_generation\":-1"), Err(()));
     }
 
     #[test]
@@ -690,6 +794,84 @@ mod tests {
         assert_eq!(step("kernel.quota.reserve")["quota"], "unlimited");
         assert_eq!(step("kernel.quota.reserve")["kind"], "quota");
         assert_eq!(v["publication"], "ambiguous", "{v}");
+        let _ = std::fs::remove_dir_all(&m);
+    }
+
+    /// S3.7 (WP-D2-07 tasks 1-2): end to end through the spools, a PUT's publication line names its version and the
+    /// committed feed's `object.committed` lines (no request, no trace) of that version are listed as its deliveries;
+    /// a delivery of another version, or one whose version is malformed, is not. A request line whose version is
+    /// malformed is a malformed line.
+    #[test]
+    fn a_put_lists_its_committed_deliveries_from_the_storage_spool() {
+        use nv_stx_telemetry::explain::SpanAttr;
+        let with_version = |line: String, g: [u8; 16]| {
+            let mut l = line;
+            l.pop();
+            SpanAttr::VersionGeneration(g).push_json(&mut l);
+            l.push('}');
+            l
+        };
+        // the form storage's `hook_line` writes: a root of its own, the commit as correlation, then the version
+        let delivery = |start: u64, version: &str, outcome: &str| {
+            format!(
+                "{{\"schema\":\"nv-stx.span.v1\",\"svc\":\"storage\",\"span_id\":\"cccccccccccccccc\",\
+                 \"op\":\"ext.hook\",\"start_unix_ns\":{start},\"duration_ns\":3,\"calls\":1,\"failed\":0,\
+                 \"status\":\"OK\",\"correlation\":\"{c}\",\"version_generation\":\"{version}\",\
+                 \"ext\":{{\"hook\":\"object.committed\",\"package_digest\":\"{d}\",\"binding_generation\":null,\
+                 \"mode\":\"async\",\"outcome\":\"{outcome}\"}}}}",
+                c = "31".repeat(16),
+                d = "d7".repeat(32)
+            )
+        };
+        let m = mount("deliveries");
+        write(
+            &m,
+            "lb",
+            "span.v1.jsonl",
+            &format!(
+                "{}\n{}\n",
+                lb_root("PutObject", "200"),
+                lb_child("exec.dispatch", 150)
+            ),
+        );
+        write(
+            &m,
+            "storage",
+            "span.v1.jsonl",
+            &format!(
+                "{}\n{}\n{}\n{}\n{}\n",
+                storage_dispatch(),
+                with_version(storage_child("cp019.publish", 230, 0), [0x3c; 16]),
+                delivery(900, &"3c".repeat(16), "ack"),
+                delivery(901, &"4d".repeat(16), "ack"),
+                delivery(902, "3C3C", "ack"),
+            ),
+        );
+        let e = parse_argv(&[
+            "development",
+            "explain",
+            "--request",
+            RQ,
+            "--mount",
+            m.to_str().unwrap(),
+        ])
+        .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run(&e, &mut out, &mut err), 0);
+        assert!(String::from_utf8(err).unwrap().is_empty());
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        let d = v["deliveries"].as_array().unwrap();
+        assert_eq!(d.len(), 1, "{v}");
+        assert_eq!(d[0]["start_unix_ns"], 900);
+        assert_eq!(d[0]["hook"]["hook"], "object.committed");
+        assert_eq!(d[0]["hook"]["outcome"], "ack");
+        assert_eq!(d[0]["version_generation"], "3c".repeat(16));
+        assert_eq!(d[0]["parent_span_id"], ROOT_PARENT);
+        assert_eq!(v["publication"], "confirmed", "{v}");
+        // a request line with a malformed version is a malformed line
+        let bad = storage_child("cp019.publish", 1, 0)
+            .replace("\"status\"", "\"version_generation\":7,\"status\"");
+        assert!(parse_line(&bad, RQ).is_err());
         let _ = std::fs::remove_dir_all(&m);
     }
 }

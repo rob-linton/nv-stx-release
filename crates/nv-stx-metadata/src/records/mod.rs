@@ -99,9 +99,17 @@ pub mod node_window;
 // MemberLease infrastructure 0x21: one storage node's writer lease and membership heartbeat (S6.23 slice C1; pilot
 // schema 0x033A; CP-019 bed-only access).
 pub mod member_lease;
+// S4.21 5a: the infrastructure assignment records behind AppendMeterCheckpoint's acceptance rule, ServiceAssignment
+// 0x0E (pilot schema 0x0343) and TelemetryAssignment 0x11 with the SEAM-18 producer mapping (pilot schema 0x0344);
+// CP-019 access only (`infra_assign`, `assign_cache`).
+pub mod service_assignment;
+pub mod telemetry_assignment;
 // NodeMdCapabilities infrastructure 0x23: the metadata capabilities one storage node's binary supports, written with
 // its MemberLease acquire or rejoin (S6.23, the md.cleared_at gate; pilot schema 0x0346; CP-019 access only).
 pub mod node_md_capabilities;
+// S6.23 (b2): UnstampedDeleteMark namespace 0x1C (a bucket's latest head-clearing write with no order stamp; pilot
+// schema 0x0348) and DeleteMarkFloor infrastructure 0x24 (the S6.23 floor singleton; pilot schema 0x0349).
+pub mod delete_mark;
 // Infrastructure AuditEvent 0x12 and AuditHead 0x13, the infrastructure T2 audit stream (S6.23 M6b-1; the
 // Administrative bodies 0x1202/0x1203 reused; CP-019 bed-only access).
 pub mod infra_audit;

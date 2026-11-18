@@ -7607,6 +7607,7 @@ mod bed_rerun {
                             release: None,
                             versioning: None,
                             retention_time: None,
+                            metered: false,
                         },
                     ))
                     .expect("the Complete over the paged part commits");
@@ -8692,6 +8693,7 @@ mod bed_rerun {
                         release: None,
                         versioning: None,
                         retention_time: None,
+                        metered: false,
                     },
                 ));
                 assert_eq!(
@@ -8797,6 +8799,7 @@ mod bed_rerun {
                     release: None,
                     versioning: None,
                     retention_time: None,
+                    metered: false,
                 };
                 let initiated = |mem: &crate::exec::audit_sealer::run_tests::Mem| {
                     mem.rows_of::<MultipartUpload>()
@@ -10316,6 +10319,7 @@ mod bed_rerun {
                             versioning: None,
                             marker_generation: None,
                             bypass_governance: false,
+                            metered: false,
                         },
                     ))
                     .expect("the DELETE commits while A is unpublished");
@@ -10440,6 +10444,7 @@ mod bed_rerun {
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
+                        metered: false,
                     },
                 )
                 .expect("the DELETE commits");
@@ -10638,6 +10643,7 @@ mod bed_rerun {
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
+                        metered: false,
                     },
                 )
                 .expect("the DELETE commits");
@@ -10875,6 +10881,7 @@ mod bed_rerun {
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
+                        metered: false,
                     },
                 )
                 .expect_err("the DELETE's reconcile fails");
@@ -17023,4 +17030,32 @@ fn background_tick_skips_without_a_synced_stamp() {
             "the noted namespace's sweep visits"
         );
     }
+}
+
+/// S4.3 C2 (SEAM-03 ruling R-S43C1-c): the G and D storage hands object-io's publication guard are the KMS's own
+/// retirement numbers (`nv_stx_kms_client::retire`, which the KMS's RetireKey gate reads), and, as a second oracle,
+/// the ruling's literal values (G = 3 600 s, D = 30 s); a body with no lease deadline gets no guard.
+#[test]
+fn s43c2_storage_passes_the_retire_g_and_d_to_the_publication_guard() {
+    use nv_stx_kms_client::retire;
+    use nv_stx_object_io::pipeline::lease_guard::PublicationTiming;
+    let g = super::super::put::lease_guard(Some(7)).expect("a deadline is guarded");
+    assert_eq!(
+        g.timing(),
+        PublicationTiming {
+            grace_ms: retire::PUBLISH_GRACE_MS,
+            commit_max_ms: retire::PUBLICATION_COMMIT_MAX_MS,
+        }
+    );
+    assert_eq!(
+        (g.timing().grace_ms, g.timing().commit_max_ms),
+        (3_600_000, 30_000)
+    );
+    assert_eq!(g.oldest_deadline_ns(), 7);
+    assert!(super::super::put::lease_guard(None).is_none());
+    // the guard's clock is CLOCK_BOOTTIME: it never runs backwards and is past boot
+    use nv_stx_locks::time::MonotonicClock;
+    let c = super::super::put::LeaseClock;
+    let (a, b) = (c.boottime_ns(), c.boottime_ns());
+    assert!(a > 0 && b >= a);
 }
