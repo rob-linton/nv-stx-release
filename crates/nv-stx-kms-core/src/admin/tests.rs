@@ -1581,6 +1581,45 @@ impl Bed {
         handle_admin(self.store.as_mut().unwrap(), verified, rotation)
     }
 
+    /// [`Bed::rotate`] carrying the `RequestDedup` identity of `request_id` and `body` (as `verify_admin_request`
+    /// binds it).
+    fn rotate_dedup(
+        &mut self,
+        ctx: &AdminContext,
+        kid: KeyId,
+        request_id: u8,
+        body: &[u8],
+    ) -> Result<AdminOutcome, AdminRefusal> {
+        let nonce = self.admitted(ctx, u64::MAX);
+        let d = super::verify::admin_dedup(&id16(request_id), 0x0220, body).unwrap();
+        let verified =
+            VerifiedAdminRequest::seal(ctx.clone(), RotateOp { key_id: kid }, u64::MAX, nonce)
+                .with_dedup(d);
+        handle_admin(self.store.as_mut().unwrap(), verified, &fresh_software)
+    }
+
+    /// [`Bed::revoke`] carrying the `RequestDedup` identity of `request_id` and `body`.
+    fn revoke_dedup(
+        &mut self,
+        ctx: &AdminContext,
+        kid: KeyId,
+        n: u64,
+        request_id: u8,
+        body: &[u8],
+    ) -> Result<AdminOutcome, AdminRefusal> {
+        let nonce = self.admitted(ctx, u64::MAX);
+        let op = RevokeOp {
+            key: KeyVersionTarget {
+                key_id: kid,
+                version: v(n),
+            },
+            reason: RevocationReason::KeyCompromised,
+        };
+        let d = super::verify::admin_dedup(&id16(request_id), 0x0222, body).unwrap();
+        let verified = VerifiedAdminRequest::seal(ctx.clone(), op, u64::MAX, nonce).with_dedup(d);
+        handle_admin(self.store.as_mut().unwrap(), verified, &no_successor)
+    }
+
     /// v`n` of `kid` in `scope`, or `None` when the store holds no such version.
     fn rec_opt(&self, scope: NamespaceScope, kid: KeyId, n: u64) -> Option<KeyVersionRecord> {
         self.store()
@@ -1700,7 +1739,7 @@ fn inproc_retire_a_complete_campaign_retires_the_decrypt_only_version() {
         Some(STOP),
         "the rotation's stop time"
     );
-    let ctx = bed.ctx(requester(), 3, QUIET);
+    let ctx = bed.ctx(requester(), 3, RETIRE_AT);
     assert_eq!(
         bed.retire(&ctx, kid_a(), 3, quiet_census()).unwrap(),
         AdminOutcome::Retired
@@ -1730,22 +1769,22 @@ fn inproc_retire_deny_incomplete_campaign_role_foreign_and_state_then_preserve()
     bed.rotate(&ctx, kid_a(), &fresh_software).unwrap();
     let before = bed.rec(3);
 
-    let ctx = bed.ctx(requester(), 3, QUIET);
+    let ctx = bed.ctx(requester(), 3, RETIRE_AT);
     let err = bed.retire(&ctx, kid_a(), 3, None).unwrap_err();
     assert_eq!(err, AdminRefusal::ApprovalRequired);
     assert_eq!(err.code(), Some("KMS_APPROVAL_REQUIRED"));
     assert_eq!(bed.rec(3), before, "an incomplete campaign changes nothing");
 
-    let mut read_only = bed.ctx(requester(), 3, QUIET);
+    let mut read_only = bed.ctx(requester(), 3, RETIRE_AT);
     read_only.roles = [AdminRole::ReadOnly].into_iter().collect();
     assert_eq!(
         bed.retire(&read_only, kid_a(), 3, quiet_census()),
         Err(AdminRefusal::Denied)
     );
 
-    let ctx = bed.ctx(requester(), 2, QUIET);
+    let ctx = bed.ctx(requester(), 2, RETIRE_AT);
     let foreign = bed.retire(&ctx, kid_b(), 2, quiet_census()).unwrap_err();
-    let ctx = bed.ctx(requester(), 2, QUIET);
+    let ctx = bed.ctx(requester(), 2, RETIRE_AT);
     let unknown = bed
         .retire(
             &ctx,
@@ -1762,7 +1801,7 @@ fn inproc_retire_deny_incomplete_campaign_role_foreign_and_state_then_preserve()
     );
 
     for n in [4, 1, 2] {
-        let ctx = bed.ctx(requester(), n, QUIET);
+        let ctx = bed.ctx(requester(), n, RETIRE_AT);
         let err = bed.retire(&ctx, kid_a(), n, quiet_census()).unwrap_err();
         assert_eq!(err.code(), Some("KMS_STATE_CONFLICT"), "v{n}: {err:?}");
     }
@@ -1770,7 +1809,7 @@ fn inproc_retire_deny_incomplete_campaign_role_foreign_and_state_then_preserve()
     assert_eq!(bed.rec(3), before);
 
     // PRESERVE: the legitimate retire on the same bed
-    let ctx = bed.ctx(requester(), 3, QUIET);
+    let ctx = bed.ctx(requester(), 3, RETIRE_AT);
     assert_eq!(
         bed.retire(&ctx, kid_a(), 3, quiet_census()).unwrap(),
         AdminOutcome::Retired
@@ -1780,14 +1819,18 @@ fn inproc_retire_deny_incomplete_campaign_role_foreign_and_state_then_preserve()
 
 /// A rotation at `T0` stops the old version at the entry's upper bound.
 const STOP: u64 = (T0 + WIDTH) as u64;
-/// `STOP` + the lease ceiling + the drift margin: the first time a census may prove the version quiet.
-const QUIET: i64 = T0 + WIDTH + 900_000 + 1_000;
+/// `STOP` + `RETIRE_QUIET_AFTER_MS`: the first time a census may prove the version quiet.
+const QUIET: i64 = T0 + WIDTH + RETIRE_QUIET_AFTER_MS as i64;
+/// A census read at `QUIET` takes effect once every snapshot opened before it has ended (R-S43C1-e): the KMS's time for
+/// the allowed retires.
+const RETIRE_AT: i64 = QUIET + (RETIRE_SNAPSHOT_HOLD_MS + TSO_TRUSTED_SKEW_MS) as i64;
 
 /// A complete census read at `at` (Unix ms), with the oldest open staging lease created at `staging`.
 fn census_at(at: i64, staging: Option<i64>) -> Option<CompleteCensus> {
     Some(CompleteCensus {
         census_at_ms: u64::try_from(at).unwrap(),
         oldest_open_staging_ms: staging.map(|t| u64::try_from(t).unwrap()),
+        census_until_ms: u64::try_from(at).unwrap(),
     })
 }
 
@@ -1798,12 +1841,14 @@ fn quiet_census() -> Option<CompleteCensus> {
 
 /// DENY (S4.3 C1, SEAM-22 owner ruling of 16 Nov 2026): a complete census that could predate the version's last
 /// seal is refused `KMS_APPROVAL_REQUIRED`, the version unchanged:
-/// - read at stop + 899 s, inside the lease ceiling (with the KMS's own time past it);
-/// - read at stop + 901 s, but with a staging lease created at stop + 10 s still open;
-/// - read at stop + 901 s, the KMS's own time still at stop + 899 s;
+/// - read 1 s before the quiet bound (with the KMS's own time past it);
+/// - read at the quiet bound, but with a staging lease created at stop + 10 s still open;
+/// - read at the quiet bound, the KMS's own time still 1 s short of it;
+/// - read at the quiet bound, the KMS's own time 1 s short of the snapshot hold after the census (R-S43C1-e);
 /// - stamped after the KMS's own time (a census from the future).
 ///
-/// Then ALLOW at stop + 901 s with every staging lease closed, or open ones created after stop + 900 s.
+/// Then ALLOW at the quiet bound (stop + 900 + 3600 + 30 + 61 + 1 s) with every staging lease closed, or open ones
+/// created after stop + 900 s.
 #[test]
 fn inproc_retire_deny_a_census_before_the_version_went_quiet_then_allow() {
     let mut bed = Bed::new("retire-quiet");
@@ -1813,24 +1858,41 @@ fn inproc_retire_deny_a_census_before_the_version_went_quiet_then_allow() {
     let stop = i64::try_from(STOP).unwrap();
     for (now, census, why) in [
         (
-            QUIET,
-            census_at(stop + 899_000, None),
-            "census at stop + 899 s",
+            RETIRE_AT,
+            census_at(QUIET - 1_000, None),
+            "census 1 s before the bound",
         ),
         (
-            QUIET,
+            RETIRE_AT,
             census_at(QUIET, Some(stop + 10_000)),
             "staging lease from stop + 10 s still open",
         ),
+        (QUIET - 1_000, census_at(QUIET, None), "KMS time 1 s short"),
         (
-            stop + 899_000,
+            RETIRE_AT - 1_000,
             census_at(QUIET, None),
-            "KMS time at stop + 899 s",
+            "KMS time 1 s short of the snapshot hold after the census",
         ),
         (
-            QUIET,
-            census_at(QUIET + 60_000, None),
+            RETIRE_AT,
+            census_at(RETIRE_AT + 60_000, None),
             "census in the KMS's future",
+        ),
+        (
+            RETIRE_AT,
+            census_at(QUIET, None).map(|c| CompleteCensus {
+                census_until_ms: c.census_at_ms + 5_000,
+                ..c
+            }),
+            "the census's upper bound 5 s later: the hold counts from it",
+        ),
+        (
+            RETIRE_AT,
+            census_at(QUIET, None).map(|c| CompleteCensus {
+                census_until_ms: c.census_at_ms - 1,
+                ..c
+            }),
+            "an upper bound below the lower one",
         ),
     ] {
         let ctx = bed.ctx(requester(), 3, now);
@@ -1840,7 +1902,7 @@ fn inproc_retire_deny_a_census_before_the_version_went_quiet_then_allow() {
         assert_eq!(bed.rec(3), before, "{why}: nothing changes");
     }
     // ALLOW: an open staging lease created at stop + 900 s cannot hold a DEK under the version
-    let ctx = bed.ctx(requester(), 3, QUIET);
+    let ctx = bed.ctx(requester(), 3, RETIRE_AT);
     assert_eq!(
         bed.retire(&ctx, kid_a(), 3, census_at(QUIET, Some(stop + 900_000)))
             .unwrap(),
@@ -1854,7 +1916,7 @@ fn inproc_retire_deny_a_census_before_the_version_went_quiet_then_allow() {
 #[test]
 fn retire_issuance_stopped_needs_a_recorded_stop() {
     let census = quiet_census().unwrap();
-    let at = now(QUIET);
+    let at = now(RETIRE_AT);
     assert!(!issuance_stopped(None, &census, &at));
     assert!(issuance_stopped(Some(STOP), &census, &at));
     assert!(
@@ -1865,7 +1927,10 @@ fn retire_issuance_stopped_needs_a_recorded_stop() {
         !issuance_stopped(Some(u64::MAX), &census, &at),
         "no overflow"
     );
-    assert_eq!(RETIRE_DRIFT_MARGIN_MS, 1_000);
+    assert_eq!(
+        RETIRE_QUIET_AFTER_MS, 4_592_000,
+        "stop + 900 + 3600 + 30 + 61 + 1 s"
+    );
 }
 
 // ---- op 0x0220 RotateKey -------------------------------------------------------------------------------------
@@ -1903,6 +1968,72 @@ fn inproc_rotate_a_key_admin_rotates_and_the_old_version_is_decrypt_only() {
         bed.rec_in(scope_b(), kid_b(), 2).state,
         KeyVersionState::Active
     );
+}
+
+/// SEAM-22 §3.10 `RequestDedup` on the admin path (S4.14, family 0x22): a rotate retried with the same `request_id`
+/// and op body answers the rotation it committed and adds no version; the same ID with another body is
+/// `KMS_STATE_CONFLICT` and changes nothing; a fresh ID rotates again. A revoke retried likewise answers its
+/// `RevocationSeq` and commits no second revocation record (a revoke without the ID is refused: v4 is no longer
+/// `Active` or `DecryptOnly`). The store's record check opens the rows.
+#[test]
+fn inproc_admin_dedup_a_retried_rotate_or_revoke_answers_what_it_committed() {
+    let mut bed = Bed::new("admin-dedup");
+    let ctx = bed.ctx(requester(), 3, T0);
+    let rotated = AdminOutcome::Rotated {
+        active: kref(scope_a(), kid_a(), 4),
+        previous: v(3),
+    };
+    assert_eq!(
+        bed.rotate_dedup(&ctx, kid_a(), 0x71, b"r1").unwrap(),
+        rotated
+    );
+    // the retry: same ID, same body -> the committed answer, no v5
+    assert_eq!(
+        bed.rotate_dedup(&ctx, kid_a(), 0x71, b"r1").unwrap(),
+        rotated
+    );
+    assert_eq!(bed.rec_opt(scope_a(), kid_a(), 5), None);
+    assert_eq!(bed.rec(4).state, KeyVersionState::Active);
+    // the same ID with another body: a conflict, nothing written
+    assert_eq!(
+        bed.rotate_dedup(&ctx, kid_a(), 0x71, b"r2"),
+        Err(AdminRefusal::StateConflict(
+            crate::state::store::DEDUP_MISMATCH
+        ))
+    );
+    assert_eq!(bed.rec_opt(scope_a(), kid_a(), 5), None);
+    // a fresh ID is a new rotation
+    assert_eq!(
+        bed.rotate_dedup(&ctx, kid_a(), 0x72, b"r1").unwrap(),
+        AdminOutcome::Rotated {
+            active: kref(scope_a(), kid_a(), 5),
+            previous: v(4),
+        }
+    );
+    // revoke v4 (DecryptOnly now) once, then its retry answers the same RevocationSeq with no second record
+    let ctx4 = bed.ctx(requester(), 4, T0);
+    let first = bed.revoke_dedup(&ctx4, kid_a(), 4, 0x73, b"k1").unwrap();
+    let AdminOutcome::Revoked { revocation_seq } = first.clone() else {
+        panic!("{first:?}");
+    };
+    assert_eq!(
+        bed.revoke_dedup(&ctx4, kid_a(), 4, 0x73, b"k1").unwrap(),
+        first
+    );
+    assert_eq!(bed.revocation(revocation_seq.0 + 1), None);
+    assert!(matches!(
+        bed.revoke(&ctx4, kid_a(), 4),
+        Err(AdminRefusal::StateConflict(_))
+    ));
+    // the same ID under the revoke op's digest never matches the rotate row of 0x71
+    assert_eq!(
+        bed.revoke_dedup(&ctx4, kid_a(), 5, 0x71, b"r1"),
+        Err(AdminRefusal::StateConflict(
+            crate::state::store::DEDUP_MISMATCH
+        ))
+    );
+    assert_eq!(bed.rec(5).state, KeyVersionState::Active);
+    assert!(bed.store().verify_records().unwrap() > 0);
 }
 
 /// DENY (SEAM-22 INV-KMS-22; SEAM-14 INV-AUZ-15), each paired with the PRESERVE rotate that follows on the same bed:

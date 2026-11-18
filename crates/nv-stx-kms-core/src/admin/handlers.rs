@@ -47,8 +47,8 @@ use crate::state::records::{
     DestroyIntent, DestroyStage, KeyMaterialRef, KeyVersionRecord, RevocationReason,
 };
 use crate::state::store::{
-    AdmittedNonce, DestroyRead, DestroyStep, FirstKeyMaterial, NonceWriteFailed,
-    RUNTIME_ROOTS_REFUSAL, Registered, SecurityDomainRegistration, VersionCreate,
+    AdminDedup, AdmittedNonce, DEDUP_MISMATCH, DestroyRead, DestroyStep, FirstKeyMaterial,
+    NonceWriteFailed, RUNTIME_ROOTS_REFUSAL, Registered, SecurityDomainRegistration, VersionCreate,
 };
 use crate::state::{EntryContext, Store, StoreError, destroy_commitment};
 
@@ -185,6 +185,7 @@ pub struct VerifiedAdminRequest {
     op: AdminAction,
     expires_ms: u64,
     nonce: AdmittedNonce,
+    dedup: Option<AdminDedup>,
 }
 
 impl VerifiedAdminRequest {
@@ -200,7 +201,15 @@ impl VerifiedAdminRequest {
             op: op.into(),
             expires_ms,
             nonce,
+            dedup: None,
         }
+    }
+
+    /// Binds the request's `request_id` and op-body digest (SEAM-22 §3.10 `RequestDedup`, family 0x22): a rotate or
+    /// revoke retried with both answers what it committed and changes nothing (crate-private, like [`Self::seal`]).
+    pub(crate) fn with_dedup(mut self, dedup: AdminDedup) -> Self {
+        self.dedup = Some(dedup);
+        self
     }
 
     /// The verified caller.
@@ -307,17 +316,24 @@ pub struct CompleteCensus {
     pub census_at_ms: u64,
     /// Creation time (Unix ms) of the oldest `StagingLease` open at that snapshot; `None` when none was.
     pub oldest_open_staging_ms: Option<u64>,
+    /// The same instant's qualified upper bound (Unix ms).
+    pub census_until_ms: u64,
 }
 
-/// The drift margin on top of [`LEASE_TTL_CEILING_MS`] before a stopped version counts as quiet (S4.3 C1).
-pub const RETIRE_DRIFT_MARGIN_MS: u64 = 1_000;
+pub use nv_stx_kms_proto::retire::{
+    CLOCK_RATE_SLACK_MS, RETIRE_DRIFT_MARGIN_MS, RETIRE_QUIET_AFTER_MS, RETIRE_SNAPSHOT_HOLD_MS,
+    TSO_TRUSTED_SKEW_MS,
+};
 
 /// A complete census proves the version can no longer be sealed under (S4.3 C1, SEAM-22 owner ruling of 16 Nov
-/// 2026). Since `DecryptOnly` the KMS grants no write lease under it, but a lease granted while it was `Active` lasts
-/// up to [`LEASE_TTL_CEILING_MS`], and a PUT that took a DEK under it may seal while its staging lease is open. So:
-/// the version has a recorded stop `s`; the census and the KMS's own time are both at or after
-/// `s + ceiling + margin`, and the census is not in the KMS's future; and no staging lease created before
-/// `s + ceiling` was still open at the census.
+/// 2026; SEAM-03 R-S43C1-c). Since `DecryptOnly` the KMS grants no write lease under it, but a lease granted while it
+/// was `Active` lasts up to [`LEASE_TTL_CEILING_MS`], and a record sealed under it may still publish while storage's
+/// publication guard allows (`nv_stx_kms_proto::retire`). So: the version has a recorded stop `s`; the census and the
+/// KMS's own time are both at or after `s + RETIRE_QUIET_AFTER_MS`, and the census is not in the KMS's future; no
+/// staging lease created before `s + ceiling` was still open at the census; and (R-S43C1-e) the KMS's own time is at
+/// least `RETIRE_SNAPSHOT_HOLD_MS` + `TSO_TRUSTED_SKEW_MS` past the census's qualified UPPER bound, so no read
+/// snapshot opened before the census is still alive. `TSO_TRUSTED_SKEW_MS` is an assumption: PD's TSO physical clock
+/// within 1 s of trusted time (no SEAM-06 bound covers PD; MINOR-LOG 16 Nov 2026).
 #[must_use]
 pub fn issuance_stopped(
     decrypt_only_since_ms: Option<u64>,
@@ -330,7 +346,7 @@ pub fn issuance_stopped(
     let ceiling = u64::from(LEASE_TTL_CEILING_MS);
     let (Some(staging_floor), Some(quiet)) = (
         since.checked_add(ceiling),
-        since.checked_add(ceiling + RETIRE_DRIFT_MARGIN_MS),
+        since.checked_add(RETIRE_QUIET_AFTER_MS),
     ) else {
         return false;
     };
@@ -340,8 +356,17 @@ pub fn issuance_stopped(
     ) else {
         return false;
     };
-    census.census_at_ms >= quiet
+    // R-S43C1-e: every read snapshot opened before the census has ended
+    let Some(snapshots_ended) = census
+        .census_until_ms
+        .checked_add(RETIRE_SNAPSHOT_HOLD_MS + TSO_TRUSTED_SKEW_MS)
+    else {
+        return false;
+    };
+    census.census_until_ms >= census.census_at_ms
+        && census.census_at_ms >= quiet
         && lower >= quiet
+        && lower >= snapshots_ended
         && census.census_at_ms <= upper
         && census
             .oldest_open_staging_ms
@@ -834,6 +859,7 @@ pub fn handle_register_security_domain(
         op,
         expires_ms,
         nonce,
+        dedup: _,
     } = verified;
     // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
     let refuse = |r: AdminRefusal| -> AdminRefusal {
@@ -898,6 +924,7 @@ pub fn handle_list_keys(
         op,
         expires_ms,
         nonce,
+        dedup: _,
     } = verified;
     // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
     let refuse = |r: AdminRefusal| -> AdminRefusal {
@@ -965,6 +992,7 @@ pub fn handle_get_key(
         op,
         expires_ms,
         nonce,
+        dedup: _,
     } = verified;
     // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
     let refuse = |r: AdminRefusal| -> AdminRefusal {
@@ -1040,6 +1068,7 @@ pub fn handle_rotate(
         op,
         expires_ms,
         nonce,
+        dedup,
     } = verified;
     // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
     let refuse = |r: AdminRefusal| -> AdminRefusal {
@@ -1072,11 +1101,15 @@ pub fn handle_rotate(
         &ctx.scope,
         &op.key_id,
         &nonce,
+        dedup.as_ref(),
         |cur, next| rotation(cur, next).ok_or(StoreError::Unsupported(NO_SUCCESSOR)),
     ) {
         Ok((key, previous)) => Ok((key, previous)),
         Err(AdminRefusal::NonceUnavailable) => Err(AdminRefusal::NonceUnavailable),
         Err(AdminRefusal::Store(StoreError::NotFound(_))) => Err(refuse(AdminRefusal::NotFound)),
+        Err(AdminRefusal::Store(StoreError::Conflict(DEDUP_MISMATCH))) => {
+            Err(refuse(AdminRefusal::StateConflict(DEDUP_MISMATCH)))
+        }
         Err(AdminRefusal::Store(StoreError::Conflict(_))) => Err(refuse(
             AdminRefusal::StateConflict("the lineage has no Active version"),
         )),
@@ -1109,6 +1142,7 @@ pub fn handle_revoke(
         op,
         expires_ms,
         nonce,
+        dedup,
     } = verified;
     // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
     let refuse = |r: AdminRefusal| -> AdminRefusal {
@@ -1143,11 +1177,15 @@ pub fn handle_revoke(
         op.key.version,
         op.reason,
         &nonce,
+        dedup.as_ref(),
     ) {
         Ok(seq) => Ok(seq),
         // the op's own transaction failed on its nonce: nothing committed, and nothing more is written
         Err(AdminRefusal::NonceUnavailable) => Err(AdminRefusal::NonceUnavailable),
         Err(AdminRefusal::Store(StoreError::NotFound(_))) => Err(refuse(AdminRefusal::NotFound)),
+        Err(AdminRefusal::Store(StoreError::Conflict(DEDUP_MISMATCH))) => {
+            Err(refuse(AdminRefusal::StateConflict(DEDUP_MISMATCH)))
+        }
         Err(AdminRefusal::Store(
             StoreError::IllegalTransition { .. } | StoreError::Conflict(_),
         )) => Err(refuse(AdminRefusal::StateConflict(
@@ -1177,6 +1215,7 @@ pub fn handle_retire(store: &Store, verified: VerifiedAdminRequest) -> Result<()
         op,
         expires_ms,
         nonce,
+        dedup: _,
     } = verified;
     // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
     let refuse = |r: AdminRefusal| -> AdminRefusal {
@@ -1247,6 +1286,7 @@ pub fn handle_destroy(
         op,
         expires_ms,
         nonce,
+        dedup: _,
     } = verified;
     // SEAM-14 OD-AUZ-27: (owner decision, 9 Nov 2026, amended) a refused op's nonce is persisted in one separate write,
     // the same for every refusal (module docs "The admitted nonce"); if that write fails the answer is

@@ -51,6 +51,7 @@ pub(crate) mod racks_ticket;
 // S4.2 C2: a bucket's version counts through the CP-019 broker (the search's client)
 pub(crate) mod version_counts;
 // WP-D0-07 S1.7 PR-2: POST /v1/system/plugin-installations, SEAM-19 §3.17 steps 1-4 through the helper
+pub(crate) mod dev_dumps;
 pub(crate) mod installations;
 // S4.28 slice 1: node /capabilities integrations[] from the agent's own state (SEAM-26 §3.12; no vendor call)
 pub(crate) mod integrations;

@@ -1834,6 +1834,89 @@ impl Record for AdminReplayMark {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// 0x2223 AdminDedupRecord (family 0x22 RequestDedup, sealed; chosen here, S4.14, a SEAM-22 additive record)
+
+/// What a deduplicated `KmsAdmin` request committed: the answer a retry with the same `request_id` and op body gets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminDedupOutcome {
+    /// Op `0x0222`: the `RevocationSeq` its `RevocationRecord` committed at (tag 1).
+    Revoked {
+        /// The authority's `RevocationSeq` after that revocation.
+        revocation_seq: u64,
+    },
+    /// Op `0x0220`: the new `Active` version and the one that became `DecryptOnly` (tag 2).
+    Rotated {
+        /// The new version's reference.
+        active: KeyRef,
+        /// The version that was `Active` before.
+        previous: KeyVersion,
+    },
+}
+
+/// One `KmsAdmin` request that committed (struct 0x2223, key `22 ‖ tenant ‖ namespace ‖ request_id`; SEAM-22 §3.10
+/// "Idempotency" `RequestDedup`, chosen here for the admin path): until `until_ms` a request under the same scope and
+/// `request_id` with the same `body_digest` answers `outcome` and changes nothing; another digest is a conflict.
+///
+/// DM-CBE/1: `body_digest` (32 bytes), `until_ms` u64, then the outcome's tag u8 and its fields (`Revoked`:
+/// `revocation_seq` u64; `Rotated`: `KeyRef v1` (96 bytes), `previous` u64).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminDedupRecord {
+    /// SHA-256 over the op code (u16, big-endian) and the op body exactly as received.
+    pub body_digest: [u8; 32],
+    /// Unix milliseconds (trusted time) after which the row no longer deduplicates.
+    pub until_ms: u64,
+    /// What the request committed.
+    pub outcome: AdminDedupOutcome,
+}
+
+impl Record for AdminDedupRecord {
+    const FAMILY: Family = Family::RequestDedup;
+    const STRUCT_CODE: u16 = 0x2223;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        let mut w = writer_for::<Self>();
+        w.raw(&self.body_digest);
+        w.u64(self.until_ms);
+        match &self.outcome {
+            AdminDedupOutcome::Revoked { revocation_seq } => {
+                w.u8(1);
+                w.u64(*revocation_seq);
+            }
+            AdminDedupOutcome::Rotated { active, previous } => {
+                w.u8(2);
+                write_keyref(&mut w, active);
+                w.u64(previous.get());
+            }
+        }
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let body_digest = prim(r.array::<32>())?;
+        let until_ms = prim(r.u64())?;
+        let outcome = match prim(r.u8())? {
+            1 => AdminDedupOutcome::Revoked {
+                revocation_seq: prim(r.u64())?,
+            },
+            2 => {
+                let active = read_keyref(&mut r, "active")?;
+                let previous = KeyVersion::new(prim(r.u64())?)
+                    .map_err(|_| RecordError::Invalid("previous"))?;
+                AdminDedupOutcome::Rotated { active, previous }
+            }
+            _ => return Err(RecordError::Malformed),
+        };
+        finish(&r)?;
+        Ok(AdminDedupRecord {
+            body_digest,
+            until_ms,
+            outcome,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // 0x227E RevocationFloorRecord (family 0x7F, sealed; S4.14 slice 3, a SEAM-22 additive record)
 
 /// The revocation floor of a restored authority (struct 0x227E, key `7F ‖ "revocation_floor"`; chosen here): every
