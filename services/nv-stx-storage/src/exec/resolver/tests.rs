@@ -237,6 +237,8 @@ fn s27_3e_a_worker_never_resolves_under_another_namespace() {
     // namespace A
     let wa = r.bound(&bound(1, 1, release, None)).unwrap();
     assert_eq!(wa.key.namespace, Some(NS));
+    // the worker launches on its first call, with A's key
+    assert_eq!(ask(&wa, DS), Ok(GateOutcome::Continue));
     // namespace B while A's worker serves: refused, A's worker is not handed out
     const NS_B: [u8; 16] = [0x42; 16];
     let in_b = Bound {

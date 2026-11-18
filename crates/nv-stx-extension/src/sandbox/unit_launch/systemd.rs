@@ -502,6 +502,7 @@ mod tests {
                 binding: [2; 16],
                 generation: 1,
                 digest,
+                namespace: None,
             };
             assert!(matches!(
                 launcher.launch(&key, &BindingConfigOffer::default()),
