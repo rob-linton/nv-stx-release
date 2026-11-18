@@ -33,6 +33,24 @@ pub fn client(cas: Vec<CertificateDer<'static>>) -> Result<Arc<ClientConfig>, St
     Ok(Arc::new(cfg))
 }
 
+/// The one ALPN token the management client offers: it speaks HTTP/1.1 ([`crate::mgmt`]).
+pub const MGMT_ALPN: &[u8] = b"http/1.1";
+
+/// `cfg` (from [`client`]) offering ALPN [`MGMT_ALPN`], for the agent's management listener. That listener serves its
+/// node certificate only to a ClientHello that offers a management token (`h2` or `http/1.1`; SEAM-12 INV-NET-38,
+/// `nv_stx_net::tls::node_cert`) and otherwise fails the handshake with alert `access_denied`. `cfg` itself is not
+/// changed, so the S3 driver's ClientHello (no ALPN) stays as it is.
+pub fn with_mgmt_alpn(cfg: &ClientConfig) -> Arc<ClientConfig> {
+    let mut c = cfg.clone();
+    c.alpn_protocols = vec![MGMT_ALPN.to_vec()];
+    Arc::new(c)
+}
+
+/// [`client`] trusting exactly `cas`, offering ALPN [`MGMT_ALPN`] ([`with_mgmt_alpn`]).
+pub fn mgmt_client(cas: Vec<CertificateDer<'static>>) -> Result<Arc<ClientConfig>, String> {
+    Ok(with_mgmt_alpn(client(cas)?.as_ref()))
+}
+
 /// A server config presenting `chain` with `key`.
 pub fn server(
     chain: Vec<CertificateDer<'static>>,

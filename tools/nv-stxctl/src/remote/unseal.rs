@@ -15,6 +15,9 @@
 //! - **Exit.** A 2xx whose progress holds the share is 0; a share the KMS refused is the refusal's SEAM-20 exit
 //!   ([`refusal_exit`]) with its word on stderr; a problem answer is its kind's exit; a lost answer is
 //!   `outcome_unknown` (12), never success.
+//!
+//! `keys unseal-share status` is an ordinary read (`GET /v1/system/kms/status`, `system.kms.status.get`, through the
+//! shared GET path); [`status_table`] is its table form.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -22,7 +25,9 @@ use std::io::{self, Read, Write};
 use nv_stx_errors::map::cli::exit_code;
 use nv_stx_errors::{Effect, ErrorKind};
 use nv_stx_identity::tls::mgmt::MgmtPin;
-use nv_stx_mgmt_api::kms::{OFFICER_SHARE_LEN, UnsealProgressView, UnsealRefusalView};
+use nv_stx_mgmt_api::kms::{
+    KmsStatusView, OFFICER_SHARE_LEN, SealStateView, UnsealProgressView, UnsealRefusalView,
+};
 use nv_stx_mgmt_api::package::UploadClient;
 use zeroize::Zeroizing;
 
@@ -95,6 +100,20 @@ pub(crate) fn refusal_exit(refusal: UnsealRefusalView) -> Option<u8> {
         UnsealRefusalView::UnsealFailed => ErrorKind::Internal,
     };
     Some(exit_code(kind, Effect::None).unwrap_or(EXIT_INTERNAL))
+}
+
+/// The `keys unseal-share status` table: key/value rows STATE, HELD and THRESHOLD. `None` when the body is not exactly
+/// the status view, and the raw body is printed instead.
+pub(crate) fn status_table(body: &[u8]) -> Option<String> {
+    let v: KmsStatusView = serde_json::from_slice(body).ok()?;
+    let state = match v.state {
+        SealStateView::Sealed => "sealed",
+        SealStateView::Unsealed => "unsealed",
+    };
+    Some(format!(
+        "STATE      {state}\nHELD       {}\nTHRESHOLD  {}\n",
+        v.held, v.threshold
+    ))
 }
 
 /// Reads the share from `fd`, sends it to the node and prints the KMS's progress (module docs).
