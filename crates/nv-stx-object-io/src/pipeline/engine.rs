@@ -119,6 +119,10 @@ pub enum PutCondition {
         at: i64,
         /// Above this order time an absent head publishes; at or below it the publication is held.
         absent_after: i64,
+        /// S6.23 (b2), the SEAM-03 owner's mark rule: the UnstampedDeleteMark window in order ns (the writers' renewal
+        /// interval). Over a head with no current version the publication is also held while the bucket's mark, read
+        /// locked in the publication transaction, satisfies `mark + mark_window > at`.
+        mark_window: i64,
     },
 }
 
