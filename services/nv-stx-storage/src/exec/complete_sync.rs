@@ -119,7 +119,7 @@ pub(crate) fn one_sync_alone(
     let n = COMPLETE_MULTI_HOLDER
         .fetch_add(1, Ordering::Relaxed)
         .saturating_add(1);
-    if n == 1 || n % 100 == 0 {
+    if n == 1 || n.is_multiple_of(100) {
         if at_start {
             tracing::warn!(
                 complete_multi_holder = n,
