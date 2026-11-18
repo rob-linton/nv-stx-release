@@ -29,11 +29,18 @@ pub const LINEAGE_CAP: u16 = 0x0005;
 /// [`check_cleared_at_caps`]).
 // SEAM-03 INV-MD-39: SEAM-02 §3.12 md.cleared_at 0x0006 (owner ruling 18 Nov 2026, row pending in the daily docs PR)
 pub const CLEARED_AT_CAP: u16 = 0x0006;
+/// SEAM-02 §3.12 `compact_code` of `md.delete-mark` (minimum version 1, semantics MD): the binary writes an
+/// UnstampedDeleteMark `0x1C` row in the same transaction as every head-clearing write that carries no order stamp (S6.23
+/// (b2), [`super::delete_mark`]). No record's `required_caps` names it: it is advertised only (NodeMdCapabilities
+/// `0x23`), so a joiner under the S6.23 floor is admitted only when it lists it.
+// SEAM-03 INV-MD-39: SEAM-02 §3.12 md.delete-mark 0x0007 (SEAM-03 owner's yes of 18 Nov 2026, row pending in the daily
+// docs PR)
+pub const DELETE_MARK_CAP: u16 = 0x0007;
 /// SEAM-02 §3.12 `compact_code` of `md.binding-output` (minimum version 1, semantics MD): the value header's
 /// `required_caps` names it exactly when a PluginBinding body carries field 17 `output` (S3.5 (b),
 /// [`check_output_caps`]).
-// SEAM-03 INV-MD-39: SEAM-02 §3.12 md.binding-output 0x0007 (owner ruling 18 Nov 2026, row pending in the daily docs PR)
-pub const BINDING_OUTPUT_CAP: u16 = 0x0007;
+// SEAM-03 INV-MD-39: SEAM-02 §3.12 md.binding-output 0x0008 (owner ruling 18 Nov 2026, row pending in the daily docs PR)
+pub const BINDING_OUTPUT_CAP: u16 = 0x0008;
 /// The shortest settings value: `{}`.
 pub const MIN_SETTINGS_LEN: usize = 2;
 /// The longest settings value (16 KiB, inside the 64 KiB value bound).
@@ -592,7 +599,7 @@ mod tests {
     /// capability without the field (and on another schema), and the field without the capability.
     #[test]
     fn s35b_binding_output_capability_iff_output() {
-        assert_eq!(BINDING_OUTPUT_CAP, 0x0007);
+        assert_eq!(BINDING_OUTPUT_CAP, 0x0008);
         check_output_caps(&[], None).unwrap();
         check_output_caps(&[], Some(false)).unwrap();
         check_output_caps(&[BINDING_OUTPUT_CAP], Some(true)).unwrap();

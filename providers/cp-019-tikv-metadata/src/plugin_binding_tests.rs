@@ -418,7 +418,7 @@ fn gated_store(g: u8, grant_bucket: u8) -> Mem {
 
 /// S3.5 (b) ALLOW (tenancy): an output grant of the binding's own namespace covering its bucket and release is checked
 /// under the BindingAdmin gate, read with a lock, and stored as field 17; the binding reads back with the grant, and its
-/// value header names `md.binding-output` (0x0007).
+/// value header names `md.binding-output` (0x0008).
 #[test]
 fn s35b_an_own_grant_covering_the_bucket_is_stored_and_read_back() {
     let mem = gated_store(0xD8, BK);
@@ -437,7 +437,7 @@ fn s35b_an_own_grant_covering_the_bucket_is_stored_and_read_back() {
     let header = decode_value(&kh, &mem.snapshot()[&raw], crate::authority::KNOWN_CAPS)
         .unwrap()
         .header;
-    assert_eq!(header.required_caps, vec![0x0007]);
+    assert_eq!(header.required_caps, vec![0x0008]);
     // the grant was read with a lock (a concurrent revoke conflicts with this commit)
     let gk = DestinationGrantKey {
         grant: grant_id(0xD8),

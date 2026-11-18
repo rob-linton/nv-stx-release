@@ -7,7 +7,7 @@
 //!   `binding_id` and generation 0 ([`crate::authority::PluginBindingKey::head`]). It holds SEAM-16's
 //!   `BindingSetGeneration` for the scope; a scope with no head row is at generation 0, never bound.
 //! - (S3.5 (b), the SEAM-03 owner's ruling of 18 November 2026) field 17 `output` ([`BindingOutput`]) names the
-//!   binding's DestinationGrant; the value header requires `md.binding-output` (0x0007) exactly when it is present
+//!   binding's DestinationGrant; the value header requires `md.binding-output` (0x0008) exactly when it is present
 //!   ([`super::binding_settings::check_output_caps`]), so a binding without it keeps its earlier bytes and header.
 //!
 //! Decoding goes through [`super::publication::decode_body`]: wire decode, the canonical re-encode check (R4), then

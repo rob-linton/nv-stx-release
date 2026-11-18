@@ -1719,6 +1719,9 @@ pub const KNOWN_CAPS: &[u16] = &[
     BINDING_SETTINGS_CAP,
     LINEAGE_CAP,
     CLEARED_AT_CAP,
+    // S6.23 (b2): advertised only (no record requires it): this binary marks every head-clearing write with no order
+    // stamp (UnstampedDeleteMark 0x1C)
+    nv_stx_metadata::records::binding_settings::DELETE_MARK_CAP,
     BINDING_OUTPUT_CAP,
 ];
 
@@ -3037,9 +3040,36 @@ impl TikvAuthority {
                 return Err(e);
             }
         };
+        // S6.23 (b2): every node this write adds is an add under the S6.23 floor (its capabilities row checked and its
+        // added_tso written in this transaction, or nothing is written); the stored record decoded above already
+        let added = match stored
+            .as_deref()
+            .map(|v| decode_cluster_membership(&key, v))
+            .transpose()
+        {
+            Ok(old) => delete_mark_floor::added_nodes(old.as_ref().map(|(r, _)| r), &new),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e.into());
+            }
+        };
+        let tso = txn.start_timestamp().version();
+        let joins = match Self::join_floor_writes(&mut txn, &added, tso).await {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
         if let Err(e) = txn.put(key, value).await {
             let _ = txn.rollback().await;
             return Err(map_client_error(&e, None));
+        }
+        for (k, v) in joins {
+            if let Err(e) = txn.put(k, v).await {
+                let _ = txn.rollback().await;
+                return Err(map_client_error(&e, None));
+            }
         }
         // a concurrent writer of the record surfaces here as MD_CONFLICT (the caller re-reads and retries)
         match txn.commit().await {
@@ -5914,6 +5944,9 @@ impl crate::bucket_admin::BucketAdminTxn for TikvTxn<'_> {
 /// so its pessimistic transaction runs on this authority's own client.
 #[path = "membership_declare.rs"]
 pub mod membership_declare;
+// S6.23 (b2): the join declaration (advertise), the S6.23 floor, the add's floor rule and the absent-head bound
+#[path = "delete_mark_floor.rs"]
+pub mod delete_mark_floor;
 
 #[cfg(test)]
 #[path = "authority_tests.rs"]

@@ -2235,6 +2235,31 @@
       }
     },
     {
+      "operation": "system.kms.status.get",
+      "method": "GET",
+      "path_template": "/v1/system/kms/status",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.kms.status.get" },
+      "roles": ["node.admin", "node.operator", "node.read-only", "node.kms-officer"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "KmsStatusView",
+      "openapi": {
+        "summary": "This card's nv-stx-kms unseal progress (SEAM-22 §3.14 U2 officer ceremony, op 0x0120 GetMemberStatus, the progress subset; WP-D3-14 task 5, node-authority member-local path). Interim stand-in, ruled by the SEAM-17 owner on 16 November 2026, for the seam row S/kms/members/{member_id}/status -> GetMemberStatus (subset): the member is this card's own KMS and no member ID crosses the request. The agent asks its own KMS over the supervisor socket's unseal connection (only while it holds a launch it supervises, and only of a peer running as the KMS unit account) and answers state (sealed or unsealed), held (distinct valid shares the KMS holds now) and threshold (k): counts and states only, never a share byte, a holder or officer identity, or which shares arrived. Reads no body; a read, so not audited. Needs an unrestricted session holding node.admin, node.operator, node.read-only or node.kms-officer; the restricted claim session or a principal without one of them is 403, decided before the KMS-card check, so the refusal is the same on a KMS card and off one; served only on a KMS card: off one the route is absent (the concealed 404 for a caller holding a role). No reachable KMS role, or no launch the agent supervises, is 503; an answer that is not the status progress is 500. Never channel-delegable",
+        "success": { "status": 200, "description": "The KMS's seal state, threshold and held share count" },
+        "problems": [401, 403, 404, 500, 503]
+      }
+    },
+    {
       "operation": "search.query",
       "method": "POST",
       "path_template": "/v1/search",
