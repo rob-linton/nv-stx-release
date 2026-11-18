@@ -80,6 +80,12 @@ pub struct HookRef {
     pub mode: String,
     /// The outcome's code name.
     pub outcome: String,
+    /// `object.pre-publish`'s receipt step (S3.7, WP-D2-07 task 1): `minted` or `reused`; `None` for another hook, a
+    /// call that recorded no receipt or an older spool line.
+    pub receipt: Option<String>,
+    /// `object.pre-publish`'s release decision (a kernel `ReleaseState` name: `released`, `denied`, ...); `None` when
+    /// no decision was taken or for an older spool line.
+    pub release: Option<String>,
     /// The job an asynchronous delivery ran as (its `jb_` text; S3.7, WP-D2-07 task 4), `None` for a synchronous hook
     /// or an older spool line.
     pub job_id: Option<String>,
@@ -135,6 +141,9 @@ pub struct SpanLine {
     pub quota: Option<String>,
     /// The version a publication committed or a delivery carried ([`SpanAttr::VersionGeneration`], hex).
     pub version_generation: Option<String>,
+    /// How many outbox events a committed publication emitted with its version ([`SpanAttr::Published`]; S3.7,
+    /// WP-D2-07 task 1), `None` for another line, a failed publication or an older spool line.
+    pub outbox_events: Option<u64>,
     /// A GET root's inline classes.
     pub inline: Vec<InlineChild>,
 }
@@ -180,6 +189,16 @@ pub enum SpanAttr {
     /// delivery carried (S3.7, WP-D2-07 tasks 1-2): the one value that joins a PUT to its deliveries, which run on the
     /// feed's own thread under no trace. An internal ID, never a key, bucket or metadata value.
     VersionGeneration([u8; 16]),
+    /// A committed publication (`cp019.publish`; S3.7, WP-D2-07 task 1): `version_generation` as
+    /// [`Self::VersionGeneration`], and `"outbox_events":<n>`, how many outbox events the commit emitted with the
+    /// version (the audit event, and a `gc.handoff`, an `object.committed` or a `metering.evidence` where taken). A
+    /// count only, never an event's ID or body.
+    Published {
+        /// The committed version's InternalGenerationId.
+        version: [u8; 16],
+        /// The outbox events its transaction emitted.
+        outbox_events: u32,
+    },
 }
 
 impl SpanAttr {
@@ -189,15 +208,27 @@ impl SpanAttr {
             Self::PolicyGeneration(g) => write!(o, ",\"policy_generation\":{g}"),
             Self::Quota(q) => write!(o, ",\"quota\":\"{}\"", q.name()),
             Self::VersionGeneration(g) => {
-                o.push_str(",\"version_generation\":\"");
-                for b in g {
-                    let _ = write!(o, "{b:02x}");
-                }
-                o.push('"');
+                push_version(o, g);
                 Ok(())
+            }
+            Self::Published {
+                version,
+                outbox_events,
+            } => {
+                push_version(o, version);
+                write!(o, ",\"outbox_events\":{outbox_events}")
             }
         };
     }
+}
+
+/// `,"version_generation":"<32 hex>"`.
+fn push_version(o: &mut String, g: [u8; 16]) {
+    o.push_str(",\"version_generation\":\"");
+    for b in g {
+        let _ = write!(o, "{b:02x}");
+    }
+    o.push('"');
 }
 
 /// What the caller could read of one service's span spool.
@@ -420,6 +451,8 @@ pub struct ExplainStep {
     pub quota: Option<String>,
     /// The version a publication committed or a delivery carried (hex).
     pub version_generation: Option<String>,
+    /// The outbox events a committed publication emitted with its version.
+    pub outbox_events: Option<u64>,
 }
 
 impl ExplainStep {
@@ -630,6 +663,10 @@ fn step_json(o: &mut String, s: &ExplainStep) {
             json_str(o, &h.mode);
             o.push_str(",\"outcome\":");
             json_str(o, &h.outcome);
+            o.push_str(",\"receipt\":");
+            opt_str(o, h.receipt.as_deref());
+            o.push_str(",\"release\":");
+            opt_str(o, h.release.as_deref());
             o.push_str(",\"job_id\":");
             opt_str(o, h.job_id.as_deref());
             o.push_str(",\"lease_fence\":");
@@ -645,6 +682,8 @@ fn step_json(o: &mut String, s: &ExplainStep) {
     opt_str(o, s.quota.as_deref());
     o.push_str(",\"version_generation\":");
     opt_str(o, s.version_generation.as_deref());
+    o.push_str(",\"outbox_events\":");
+    opt_u64(o, s.outbox_events);
     o.push('}');
 }
 
@@ -767,6 +806,7 @@ fn step_of(l: &SpanLine, depth: u32) -> ExplainStep {
         policy_generation: l.policy_generation,
         quota: l.quota.clone(),
         version_generation: l.version_generation.clone(),
+        outbox_events: l.outbox_events,
     }
 }
 
@@ -956,6 +996,7 @@ fn place<'a>(
             policy_generation: None,
             quota: None,
             version_generation: None,
+            outbox_events: None,
         });
     }
     let Some(id) = l.span_id.as_deref() else {

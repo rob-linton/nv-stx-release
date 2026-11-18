@@ -149,6 +149,21 @@ fn hook_of(v: &Value) -> Result<Option<HookRef>, ()> {
             },
             mode: s(x, "mode").ok_or(())?,
             outcome: s(x, "outcome").ok_or(())?,
+            // S3.7 (WP-D2-07 task 1): object.pre-publish's receipt step and release decision; absent or null when the
+            // call took no such step (or an older spool), and a value outside the writer's names is malformed
+            receipt: opt_name(x, "receipt", &["minted", "reused"])?,
+            release: opt_name(
+                x,
+                "release",
+                &[
+                    "released",
+                    "pending",
+                    "denied",
+                    "indeterminate",
+                    "error",
+                    "expired",
+                ],
+            )?,
             // S3.7 (WP-D2-07 task 4): a delivery's job and lease; absent or null on a synchronous hook or an older
             // spool, and a job ID that is not a canonical `jb_` ID, or a non-u64 counter, is malformed
             job_id: match x.get("job_id") {
@@ -162,6 +177,15 @@ fn hook_of(v: &Value) -> Result<Option<HookRef>, ()> {
             attempt: opt_count(x, "attempt")?,
         }),
     })
+}
+
+/// The name at `k` if it is one of `names`, `None` when absent or null; `Err(())` for anything else.
+fn opt_name(x: &Value, k: &str, names: &[&str]) -> Result<Option<String>, ()> {
+    match x.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(v)) if names.contains(&v.as_str()) => Ok(Some(v.clone())),
+        Some(_) => Err(()),
+    }
 }
 
 /// The u64 at `k`, `None` when absent or null; `Err(())` for any other type.
@@ -221,6 +245,7 @@ pub(crate) fn parse_delivery(line: &str) -> Option<SpanLine> {
         policy_generation: None,
         quota: None,
         version_generation: Some(version_of(&v).ok()??),
+        outbox_events: None,
         inline: Vec::new(),
     })
 }
@@ -272,6 +297,8 @@ pub(crate) fn parse_line(line: &str, want: &str) -> Result<Option<SpanLine>, ()>
         policy_generation: n(&v, "policy_generation"),
         quota: s(&v, "quota"),
         version_generation: version_of(&v)?,
+        // S3.7 (WP-D2-07 task 1): a committed publication's outbox count; absent or null is unknown
+        outbox_events: opt_count(&v, "outbox_events")?,
         inline,
     }))
 }
@@ -570,6 +597,59 @@ mod tests {
         assert_eq!(job(",\"job_id\":\"jb_short\""), Err(()));
         assert_eq!(job(",\"job_id\":7"), Err(()));
         assert_eq!(job(",\"attempt\":\"2\""), Err(()));
+    }
+
+    /// S3.7 (WP-D2-07 task 1): an `object.pre-publish` line's receipt step and release decision are read, and a
+    /// publication line's outbox count. ALLOW: the writer's names and a count; PRESERVE: absent or null (an older
+    /// spool, or a call that took no such step) is unknown; DENY: any other value makes the line malformed.
+    #[test]
+    fn a_pre_publish_line_carries_its_receipt_release_and_a_publish_line_its_outbox() {
+        let hook = |g: &str| {
+            format!(
+                "{{\"schema\":\"nv-stx.span.v1\",\"svc\":\"storage\",\"request_id\":\"{RQ}\",\"trace_id\":\"{t}\",\
+                 \"parent_span_id\":\"bbbbbbbbbbbbbbbb\",\"op\":\"ext.hook\",\"start_unix_ns\":5,\"duration_ns\":1,\
+                 \"status\":\"OK\",\"ext\":{{\"hook\":\"object.pre-publish\",\"package_digest\":\"{d}\",\
+                 \"binding_generation\":null,\"mode\":\"sync\",\"outcome\":\"publish\"{g}}}}}",
+                t = "ab".repeat(16),
+                d = "cd".repeat(32)
+            )
+        };
+        let steps = |g: &str| {
+            parse_line(&hook(g), RQ).map(|l| {
+                let h = l.unwrap().hook.unwrap();
+                (h.receipt, h.release)
+            })
+        };
+        assert_eq!(
+            steps(",\"receipt\":\"minted\",\"release\":\"released\""),
+            Ok((Some("minted".to_owned()), Some("released".to_owned())))
+        );
+        assert_eq!(
+            steps(",\"receipt\":\"reused\",\"release\":\"denied\""),
+            Ok((Some("reused".to_owned()), Some("denied".to_owned())))
+        );
+        assert_eq!(steps(""), Ok((None, None)));
+        assert_eq!(
+            steps(",\"receipt\":null,\"release\":null"),
+            Ok((None, None))
+        );
+        assert_eq!(steps(",\"receipt\":\"forged\""), Err(()));
+        assert_eq!(steps(",\"release\":\"Released\""), Err(()));
+        assert_eq!(steps(",\"release\":1"), Err(()));
+        let publish = |g: &str| {
+            format!(
+                "{{\"schema\":\"nv-stx.span.v1\",\"svc\":\"storage\",\"request_id\":\"{RQ}\",\"trace_id\":\"{t}\",\
+                 \"parent_span_id\":\"bbbbbbbbbbbbbbbb\",\"op\":\"cp019.publish\",\"start_unix_ns\":5,\
+                 \"duration_ns\":1,\"calls\":1,\"failed\":0,\"status\":\"OK\",\"version_generation\":\"{v}\"{g}}}",
+                t = "ab".repeat(16),
+                v = "3c".repeat(16)
+            )
+        };
+        let outbox = |g: &str| parse_line(&publish(g), RQ).map(|l| l.unwrap().outbox_events);
+        assert_eq!(outbox(",\"outbox_events\":3"), Ok(Some(3)));
+        assert_eq!(outbox(""), Ok(None));
+        assert_eq!(outbox(",\"outbox_events\":\"3\""), Err(()));
+        assert_eq!(outbox(",\"outbox_events\":-1"), Err(()));
     }
 
     #[test]

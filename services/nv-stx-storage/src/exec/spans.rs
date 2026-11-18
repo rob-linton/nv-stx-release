@@ -210,6 +210,10 @@ pub(crate) struct Child {
 /// the request's metadata, key or bucket (INV-TEL-09, INV-TEL-10). `binding_generation` is the generation of the
 /// bucket's own `PluginBinding` the gate ran under (S4.23's bound path; S3.7 gap 1), and `null` only where no binding
 /// is known at the call: the development gate's interim list, an unbound bucket, a delivery off any binding.
+/// `receipt` and `release` (S3.7, WP-D2-07 task 1: receipt mint and release decision) are `object.pre-publish`'s only:
+/// whether the gate's processing receipt was minted by this call or reused, and the kernel's release decision on it
+/// (a [`ReleaseState`](nv_stx_types::processing::ReleaseState) name); each is left out of the line when the call took
+/// no such step (another hook, no receipt book, a refused or skipped answer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HookSpan {
     pub(crate) hook: &'static str,
@@ -217,6 +221,8 @@ pub(crate) struct HookSpan {
     pub(crate) mode: &'static str,
     pub(crate) outcome: &'static str,
     pub(crate) binding_generation: Option<u64>,
+    pub(crate) receipt: Option<&'static str>,
+    pub(crate) release: Option<&'static str>,
 }
 
 impl HookSpan {
@@ -224,6 +230,22 @@ impl HookSpan {
     fn generation_json(&self) -> String {
         self.binding_generation
             .map_or_else(|| "null".to_owned(), |g| g.to_string())
+    }
+
+    /// The `receipt` and `release` members (`,"receipt":"…","release":"…"`), each only when the call took that step.
+    fn processing_json(&self) -> String {
+        let mut o = String::new();
+        if let Some(r) = self.receipt {
+            o.push_str(",\"receipt\":\"");
+            o.push_str(r);
+            o.push('"');
+        }
+        if let Some(r) = self.release {
+            o.push_str(",\"release\":\"");
+            o.push_str(r);
+            o.push('"');
+        }
+        o
     }
 }
 
@@ -786,12 +808,13 @@ pub(crate) fn child_line(env: &proto::Envelope, parent: [u8; 8], c: &Child) -> S
     let ext = c.ext.map_or(String::new(), |h| {
         format!(
             ",\"ext\":{{\"hook\":\"{}\",\"package_digest\":\"{}\",\"binding_generation\":{},\"mode\":\"{}\",\
-             \"outcome\":\"{}\"}}",
+             \"outcome\":\"{}\"{}}}",
             h.hook,
             hex(&h.package),
             h.generation_json(),
             h.mode,
-            h.outcome
+            h.outcome,
+            h.processing_json()
         )
     });
     let mut attr = String::new();
@@ -1069,6 +1092,29 @@ mod tests {
         assert!(f.get("version_generation").is_none());
     }
 
+    /// S3.7 (WP-D2-07 task 1): an `object.pre-publish` line names its receipt step and the kernel's release decision.
+    #[test]
+    fn a_pre_publish_line_names_its_receipt_and_release() {
+        let env = envelope(*rid().as_bytes());
+        let mut c = Child::new(EXT_HOOK);
+        c.add(Timer::start(), true);
+        c.ext = Some(HookSpan {
+            hook: "object.pre-publish",
+            package: [0xc3; 32],
+            mode: "sync",
+            outcome: "publish",
+            binding_generation: Some(4),
+            receipt: Some("minted"),
+            release: Some("released"),
+        });
+        let l = child_line(&env, [0x34; 8], &c);
+        let v: serde_json::Value = serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l}"));
+        assert_eq!(v["ext"]["hook"], "object.pre-publish");
+        assert_eq!(v["ext"]["binding_generation"], 4);
+        assert_eq!(v["ext"]["receipt"], "minted");
+        assert_eq!(v["ext"]["release"], "released");
+    }
+
     /// WP-D1-07 task 6 (SEAM-18 §3.14): the `ext.hook` line is valid JSON naming the hook, the package's release digest,
     /// a null binding generation, the mode and the outcome, under the Dispatch's span; every other class's line has no
     /// `ext` object.
@@ -1083,6 +1129,8 @@ mod tests {
             mode: "sync",
             outcome: "EXT_HOOK_DENIED",
             binding_generation: None,
+            receipt: None,
+            release: None,
         });
         let l = child_line(&env, [0x34; 8], &c);
         let v: serde_json::Value = serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l}"));
@@ -1094,6 +1142,9 @@ mod tests {
         assert!(v["ext"]["binding_generation"].is_null(), "{l}");
         assert_eq!(v["ext"]["mode"], "sync");
         assert_eq!(v["ext"]["outcome"], "EXT_HOOK_DENIED");
+        // S3.7 task 1: a hook that took no receipt or release step names neither
+        assert!(v["ext"].get("receipt").is_none(), "{l}");
+        assert!(v["ext"].get("release").is_none(), "{l}");
         let mut plain = Child::new("cp019.view");
         plain.add(Timer::start(), true);
         let l = child_line(&env, [0x34; 8], &plain);
@@ -1337,6 +1388,8 @@ mod tests {
             mode: "sync",
             outcome: "EXT_HOOK_DENIED",
             binding_generation: None,
+            receipt: Some("minted"),
+            release: None,
         };
         open();
         Timer::start().end("cp019.view", true);

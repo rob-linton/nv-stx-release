@@ -818,6 +818,8 @@ impl CommittedFeed {
                     mode: "async",
                     outcome,
                     binding_generation,
+                    receipt: None,
+                    release: None,
                 },
                 Some(&delivered),
             ));
