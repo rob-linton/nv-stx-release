@@ -262,6 +262,33 @@ fn s419a_a_negative_shard_sum_is_refused_never_clamped() {
     assert_eq!(u.committed, 40);
 }
 
+/// S4.19 PR-A, SEAM-21 owner nv-stx8's amended (3) (e) DENY: /usage never renders a negative value. A namespace whose
+/// only bucket's shards sum below zero (one shard 0 with coverage SINCE_CREATE, so the bucket claimed to be counted)
+/// answers 0 committed and 0 reserved with that bucket uncounted and the coverage partial; its owner's row is 0 and not
+/// counted. Never the negative sum, and never "complete".
+#[test]
+fn s419a_e_usage_never_renders_a_negative_sum() {
+    let mem = owned();
+    with_principal(&mem, 0x16);
+    with_bucket_in(&mem, NS, 0x30, b"below-zero", 0x16, true);
+    with_shard(&mem, NS, 0x30, 0, -3, 0, COVERAGE_SINCE_CREATE);
+    with_shard(&mem, NS, 0x30, 6, -9, 0, COVERAGE_UNKNOWN);
+    let u = usage_of(&mem, actor()).unwrap();
+    assert_eq!((u.buckets, u.uncounted_buckets), (1, 1));
+    assert_eq!((u.committed, u.reserved), (0, 0));
+    assert!(!u.complete());
+    assert_eq!(
+        u.owners,
+        vec![OwnerUsage {
+            owner: PrincipalId::from_bytes([0x16; 16]).unwrap(),
+            buckets: 1,
+            committed: 0,
+            reserved: 0,
+            counted: false,
+        }]
+    );
+}
+
 /// S4.19 PR-A DENY (isolation): another namespace's buckets and shards (same tenant, same bucket IDs) never reach this
 /// namespace's usage or owners; ALLOW: this namespace's own do.
 #[test]

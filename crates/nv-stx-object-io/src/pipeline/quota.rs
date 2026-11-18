@@ -59,8 +59,9 @@ use nv_stx_metadata::records::publication::{
     EntryKind, MarkerOutcome, ObjectHead, PublicationMarker,
 };
 use nv_stx_metadata::records::quota::{
-    COVERAGE_UNKNOWN, METERED_SHARDS, QuotaReservation, RESERVATION_KIND_PUT_OBJECT,
-    RESERVATION_STATE_RESERVED, ReservationEntry, SCOPE_KIND_BUCKET, UsageCounterShard,
+    COVERAGE_SINCE_CREATE, COVERAGE_UNKNOWN, METERED_SHARDS, QuotaReservation,
+    RESERVATION_KIND_PUT_OBJECT, RESERVATION_STATE_RESERVED, ReservationEntry, SCOPE_KIND_BUCKET,
+    UsageCounterShard,
 };
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{BucketId, CommitId, ReservationId};
@@ -293,8 +294,9 @@ enum Decrement {
 /// passing the sum check on one snapshot. The commit's shard gives up `min(amount, Σ)`, so Σ committed never goes below
 /// zero. When less than `amount` is freed (bytes that were never counted: a bucket created while metering was off, or
 /// a metering-off interval), or Σ read below zero (a legacy or corrupt counter, treated as 0 and brought back to 0),
-/// shard 0's coverage is dropped (the bucket reads uncounted, never silently exact) and one warning names the bucket.
-/// Never a refusal.
+/// shard 0's coverage is dropped (the bucket reads uncounted, never silently exact) and one event names the bucket, the
+/// sum read, the decrement and the shard: a warning when the bucket was counted (coverage SINCE_CREATE), a debug line
+/// when it was already uncounted. Coverage only ever drops here. Never a refusal.
 async fn decrement_unlimited<T: GuardedTxn + Send>(
     txn: &mut T,
     bucket: BucketId,
@@ -332,14 +334,33 @@ async fn decrement_unlimited<T: GuardedTxn + Send>(
         i64::try_from(held + (floor - freed - sum)).map_err(|_| refuse(err::ERR_INTERNAL))?;
     let mut body = metered_body(bucket, key.shard, next, own);
     if clamped {
-        tracing::warn!(
-            origin = ORIGIN,
-            bucket = ?bucket,
-            counted = i64::try_from(sum).unwrap_or(i64::MIN),
-            freed = amount,
-            "quota: a metered decrement exceeds an unlimited bucket's counted usage; the sum stops at zero and the \
-             bucket is marked uncounted"
-        );
+        let counted = i64::try_from(sum).unwrap_or(i64::MIN);
+        // SEAM-21 INV-ADM-03: (nv-stx8 amended (3) (b)) one event per clamp or repair: WARN when it ends a bucket's
+        // exact count (coverage SINCE_CREATE as read), DEBUG on a bucket already uncounted
+        if read
+            .first()
+            .and_then(Option::as_ref)
+            .is_some_and(|z| z.record.coverage == COVERAGE_SINCE_CREATE)
+        {
+            tracing::warn!(
+                origin = ORIGIN,
+                bucket = ?bucket,
+                counted,
+                decrement = amount,
+                shard = key.shard,
+                "quota: a metered decrement exceeds a counted bucket's usage; the sum stops at zero and the bucket \
+                 is marked uncounted"
+            );
+        } else {
+            tracing::debug!(
+                origin = ORIGIN,
+                bucket = ?bucket,
+                counted,
+                decrement = amount,
+                shard = key.shard,
+                "quota: a metered decrement exceeds an uncounted bucket's usage; the sum stops at zero"
+            );
+        }
         if key.shard == SHARD {
             body.coverage = COVERAGE_UNKNOWN;
         } else if let Some(z) = read

@@ -38,7 +38,8 @@ use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_metadata::records::publication::Body as _;
 use nv_stx_metadata::records::publication::PublicationMarker;
 use nv_stx_metadata::records::quota::{
-    COVERAGE_UNKNOWN, MAX_SHARDS, METERED_SHARDS, SCOPE_KIND_BUCKET, UsageCounterShard,
+    COVERAGE_SINCE_CREATE, COVERAGE_UNKNOWN, MAX_SHARDS, METERED_SHARDS, SCOPE_KIND_BUCKET,
+    UsageCounterShard,
 };
 use nv_stx_types::id::{BucketId, CommitId};
 
@@ -308,11 +309,30 @@ async fn shards_follow_limit<T: BucketAdminTxn>(
     // coverage dropped, never refused: the limit is still set, and the bucket reads uncounted, never negative
     let negative = sum < 0;
     if negative {
-        tracing::warn!(
-            bucket = ?bucket,
-            counted = i64::try_from(sum).unwrap_or(i64::MIN),
-            "bucket limits: a bucket's usage shards sum below zero; folded to 0 and marked uncounted"
-        );
+        let counted = i64::try_from(sum).unwrap_or(i64::MIN);
+        // SEAM-21 INV-ADM-03: (nv-stx8 amended (3) (b)) one event per repair: WARN when it ends a bucket's exact count
+        // (shard 0's coverage SINCE_CREATE as read), DEBUG on a bucket already uncounted; the repair lands on shard 0
+        if read.iter().any(|(s, v)| {
+            *s == 0
+                && v.as_ref()
+                    .is_some_and(|v| v.record.coverage == COVERAGE_SINCE_CREATE)
+        }) {
+            tracing::warn!(
+                bucket = ?bucket,
+                counted,
+                decrement = 0u64,
+                shard = 0u16,
+                "bucket limits: a counted bucket's usage shards sum below zero; folded to 0 and marked uncounted"
+            );
+        } else {
+            tracing::debug!(
+                bucket = ?bucket,
+                counted,
+                decrement = 0u64,
+                shard = 0u16,
+                "bucket limits: an uncounted bucket's usage shards sum below zero; folded to 0"
+            );
+        }
     }
     let moved = read
         .iter()
