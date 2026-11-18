@@ -584,6 +584,7 @@ impl FeedState {
 /// check's, `revocation_feed_unconfigured`), empty when there are none. An advisory never makes storage not ready (the
 /// SEAM-19 key owner's condition (a)). S4.17's q122 follow-up: the agent reads them back from this unit's
 /// `StatusText` into `GET /v1/readiness` `data.advisories` (`AdvisoryCode::status_part`/`from_status`).
+#[cfg(test)]
 pub(crate) fn feed_status(state: &FeedState) -> String {
     advisory_status(state, false)
 }
