@@ -234,6 +234,8 @@ use rustls::{ClientConnection, StreamOwned};
 
 mod call;
 mod family;
+// WP-D3-14 task 5: `keys unseal-share submit --share-fd N`
+mod unseal;
 // S4.21: `racks snapshot` and `racks watch`, the commands this build serves at cluster authority
 pub(crate) mod racks;
 
@@ -279,6 +281,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      accounts list\n          \
      accounts create --login <login> --roles <role>[,<role>] --password-file <file> [--idempotency-key <key>]   (key generated when absent; or --password-ssm <parameter> for the file, through the profile's ssm_helper)\n          \
      accounts disable <principal_id> [--idempotency-key <key>]   (key generated when absent)\n          \
+     keys unseal-share submit --share-fd <n>   (one officer share, its raw bytes on an inherited descriptor, never an argument; a KMS card, node.admin)\n          \
      me show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...   (--authority cluster: the agent.mgmt.cluster endpoint)\n          \
      index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster)\n          \
@@ -422,6 +425,10 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("accounts list", "system.accounts.list"),
     ("accounts create", "system.accounts.create"),
     ("accounts disable", "system.accounts.disable"),
+    (
+        "keys unseal-share submit",
+        "system.kms.unseal_shares.create",
+    ),
     ("me show", "me.get"),
     ("search", "search.query"),
     ("index list", "namespaces.buckets.metadata_indexes.list"),
@@ -736,6 +743,9 @@ pub(crate) enum Command {
         /// The caller's `--idempotency-key`, else one generated when the request is built (WP-D1-14 task 3).
         key: Option<String>,
     },
+    /// `keys unseal-share submit --share-fd <n>` (WP-D3-14 task 5, [`unseal`]): `POST /v1/system/kms/unseal-shares` with
+    /// the officer share read from descriptor `share_fd` when the request is built, never from argv.
+    UnsealShareSubmit { share_fd: u32 },
     /// `me show` (S0.7 WP-M0-07 task 7): `GET /v1/me`. The table is key/value rows PRINCIPAL, LOGIN, AUDIENCE, ROLES,
     /// RESTRICTED, SESSION and EXPIRES.
     MeShow,
@@ -1779,6 +1789,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::TrustUpdate { .. }
         | Command::AccountCreate { .. }
         | Command::AccountDisable { .. }
+        | Command::UnsealShareSubmit { .. }
         | Command::Call(_) => None,
     }
 }
@@ -2167,6 +2178,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     // S2.3 G9: `upgrades plan`'s own options (with --idempotency-key)
     let (mut expected_core, mut expected_config, mut expected_epoch, mut drain_deadline) =
         (None, None, None, None);
+    // WP-D3-14 task 5: `keys unseal-share submit`'s descriptor
+    let mut share_fd_flag = None;
     // S4.21: `racks watch`'s own options; `--count <n>` there, where `search`'s `--count` is a bare flag
     let (mut count_value, mut duration) = (None, None);
     // storage admission by nv-stxctl: `service-upgrades plan`'s `--kind`, `service-upgrades start --wait`'s limit
@@ -2230,6 +2243,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 return Err(login::PASSWORD_ARGUMENT.to_owned());
             }
             "--key" | "--private-key" => return Err(login::KEY_FILE_ARGUMENT.to_owned()),
+            // SEAM-17 INV-MGT-37: an officer share only ever comes from a descriptor (per SEAM-22 INV-KMS-13)
+            "--share" | "--share-file" => return Err(unseal::SHARE_ARGUMENT.to_owned()),
+            _ if a.starts_with("--share=") || a.starts_with("--share-file=") => {
+                return Err(unseal::SHARE_ARGUMENT.to_owned());
+            }
             _ if a.starts_with("--key=")
                 || a.starts_with("--private-key=")
                 || a.starts_with("--key-file=") =>
@@ -2290,6 +2308,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--expected-config-generation" => &mut expected_config,
             "--expected-development-epoch" => &mut expected_epoch,
             "--drain-deadline" => &mut drain_deadline,
+            "--share-fd" => &mut share_fd_flag,
             "--kind" => &mut su_kind,
             "--wait-timeout-s" => &mut wait_timeout_s,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
@@ -2318,6 +2337,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--url, --ca-sha256, --spki-sha256 and --groups belong to `console register` only"
                 .to_owned(),
         );
+    }
+    if share_fd_flag.is_some() && !matches!(words.as_slice(), ["keys", "unseal-share", "submit"]) {
+        return Err("--share-fd belongs to `keys unseal-share submit` only".to_owned());
     }
     let core_planning = matches!(words.as_slice(), ["upgrades", "plan", _]);
     if !core_planning
@@ -2657,6 +2679,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["config", "show"], None) => Command::ConfigShow,
         (["config", "export"], None) => Command::ConfigExport,
         (["accounts", "list"], None) => Command::AccountsList,
+        // WP-D3-14 task 5: the descriptor is checked here, its share read only when the request is built
+        (["keys", "unseal-share", "submit"], None) => {
+            let Some(fd) = share_fd_flag else {
+                return Err("keys unseal-share submit needs --share-fd <n>".to_owned());
+            };
+            Command::UnsealShareSubmit {
+                share_fd: unseal::share_fd(fd)?,
+            }
+        }
         (["accounts", "create"], None) => {
             let (Some(l), Some(r)) = (login, roles) else {
                 return Err(
@@ -4424,6 +4455,10 @@ pub(crate) fn run_paced(
         }
         Command::Upload { file, resume } => {
             return upload::run(r, pin, &client, file, resume.as_deref(), out, err);
+        }
+        // WP-D3-14 task 5: the share stays in its own zeroizing buffer, never in `payload`
+        Command::UnsealShareSubmit { share_fd } => {
+            return unseal::run(r, pin, &client, *share_fd, out, err);
         }
         Command::FamilyStatus(f) => {
             return family::run(r, pin, &host, token.as_deref(), f, out, err);
