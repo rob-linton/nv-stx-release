@@ -59,6 +59,11 @@ pub(in crate::exec) mod ec_tests;
 #[cfg(test)]
 pub(in crate::exec) mod cp011_e2e;
 
+// q150 P1 slice 2: crash-replay evidence for the product one-sync CompleteMultipartUpload, on this module's real pools
+#[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
+#[cfg(test)]
+mod complete_crash;
+
 /// The one full literal of a [`PublishRequest`] in this crate's tests (the same values as object-io's own
 /// `PublishRequest::test_default`, which another crate cannot see): fixed non-zero test IDs, no records, `None` and
 /// `false` for every optional input. A test overrides only what it is about with `..publish_request_default(..)`.
