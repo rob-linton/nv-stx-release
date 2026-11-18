@@ -47,6 +47,9 @@ pub mod installation;
 /// `GET /v1/system/nodes/{node_id}/inventory`.
 pub mod inventory;
 pub mod jcs;
+/// One officer unseal share for the card's own sealed nv-stx-kms (SEAM-22 §3.14 U2; WP-D3-14 task 5):
+/// `POST /v1/system/kms/unseal-shares`, and its progress read `GET /v1/system/kms/status`.
+pub mod kms;
 /// The node agent's own `nvstx.log.v1` log (SEAM-17 §3.12 Evidence row; SEAM-18 §3.4): `GET /v1/system/logs`.
 pub mod logs;
 pub mod meta;
