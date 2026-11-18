@@ -1,10 +1,12 @@
-//! WP-D1-02 task 8 (DEV-1 task 8): profile deployment, a pinned set of provider digests installed on one card in
-//! dependency order, nothing auto-installed. Each member is one ordinary `install` job ([`super::jobs`]), created one
+//! WP-D1-02 task 8 (DEV-1 task 8): profile deployment, a pinned set of provider and plugin digests installed on one card
+//! in dependency order, nothing auto-installed. Each member is one ordinary `install` job ([`super::jobs`]), created one
 //! at a time by the same code and checks as `POST S/deployment-jobs` with `action: "install"`, and run by the executor
 //! ([`super::rollout`]); this module only orders the set and starts the next job when the last one completed.
 //!
 //! - `POST /v1/system/profile-deployments` (`Idempotency-Key`, `console:jobs.run`, as a job's create), body
 //!   `{"targets": {"devices": ["nd_…"]}, "installs": [{"artifact": "sha256:…", "target_instance": "cp-0xx"}, …]}`.
+//!   `target_instance` names a provider's hosted instance and is absent for a plugin (the card's plugin form, S2.7 3e
+//!   B1; S2.6): the job rules refuse a plugin naming one, or a provider naming none, `MGT_FIELD_INVALID`.
 //!   Every refusal answers a problem with **nothing recorded** (no profile, no job, no audit record), in order:
 //!   - the body's shapes: unknown members, a missing device, a non-canonical `nd_…` or a malformed digest are
 //!     `ERR_MALFORMED_MESSAGE`; more than one device `ERR_UNSUPPORTED` (one card, as an installation job); no install
@@ -97,24 +99,29 @@ struct Targets {
 #[serde(deny_unknown_fields)]
 struct Install {
     artifact: String,
-    target_instance: String,
+    /// A provider's hosted instance; absent for a plugin, which the card installs by its plugin form (S2.7 3e B1).
+    #[serde(default)]
+    target_instance: Option<String>,
 }
 
 /// The `POST S/deployment-jobs` body of a step's install job: one card, the card's v1 `InstallationCreate` at generation
-/// 0 (module doc).
-fn step_body(artifact: &str, device: &str, target_instance: &str) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
+/// 0 (module doc), naming `target_instance` only when the step has one. The job rules decide the form against the
+/// cached kind ([`super::jobs`]): a plugin naming an instance, or a provider naming none, is `MGT_FIELD_INVALID`.
+fn step_body(artifact: &str, device: &str, target_instance: Option<&str>) -> Vec<u8> {
+    let mut v = serde_json::json!({
         "artifact": artifact,
         "targets": {"devices": [device]},
         "action": INSTALL,
         "create": {
             "release": {"artifact_digest": artifact},
-            "target_instance": target_instance,
             "expected_generation": "0",
             "desired_state": "active",
         },
-    }))
-    .unwrap_or_default()
+    });
+    if let Some(t) = target_instance {
+        v["create"]["target_instance"] = t.into();
+    }
+    serde_json::to_vec(&v).unwrap_or_default()
 }
 
 /// The `Idempotency-Key` of step `index`'s job in profile `id`: the same on every pass and after a restart, so the job
@@ -131,7 +138,9 @@ pub(crate) fn step_key(id: &str, index: usize) -> String {
 #[derive(Debug, Serialize)]
 struct StepView<'a> {
     artifact: &'a str,
-    target_instance: &'a str,
+    /// A provider step's instance; absent for a plugin step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_instance: Option<&'a str>,
     job: Option<&'a str>,
     /// The step's job's state (`created`, `running`, `completed`, `failed`), absent until it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -161,7 +170,7 @@ fn view<'a>(p: &'a ProfileDeployment, e: &'a Enrollment) -> ProfileView<'a> {
             .iter()
             .map(|s| StepView {
                 artifact: &s.artifact,
-                target_instance: &s.target_instance,
+                target_instance: s.target_instance.as_deref(),
                 job: s.job.as_deref(),
                 job_state: s
                     .job
@@ -395,7 +404,7 @@ pub(crate) fn create_blocking(
             c,
             principal,
             &step_key(&id, k),
-            &step_body(&s.artifact, device, &s.target_instance),
+            &step_body(&s.artifact, device, s.target_instance.as_deref()),
         ) {
             Ok(p) => p,
             Err(r) => {
@@ -593,7 +602,7 @@ fn start(c: &Console, p: &ProfileDeployment, k: usize) {
         return;
     };
     let key = step_key(&p.id, k);
-    let body = step_body(&s.artifact, &p.device, &s.target_instance);
+    let body = step_body(&s.artifact, &p.device, s.target_instance.as_deref());
     let prepared = match jobs::prepare(c, &p.created_by, &key, &body) {
         Ok(x) => x,
         Err(r) => {
