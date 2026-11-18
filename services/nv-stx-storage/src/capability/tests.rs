@@ -21,7 +21,7 @@ use nv_stx_cp_015_nvidia_transport::discovery::{DEFAULT_DEVICES, NodeMode, Signa
 use nv_stx_net::proc_ids::{ProcIdsError, ProcessIds};
 use nv_stx_types::ArtifactDigest;
 
-use super::{Held, agent_account_uid, at_activation, document_trusted, source};
+use super::{DocOwner, Held, agent_account_uid, at_activation, document_trusted, source};
 
 const SHIM: &[u8] = b"shim bytes (a test payload, never loaded)\n";
 const SELECTED: ArtifactDigest = ArtifactDigest([0x5e; 32]);
@@ -113,14 +113,20 @@ impl Bed {
         std::fs::metadata(self.doc_path()).ok().map(|m| m.uid())
     }
 
+    fn owner(&self) -> DocOwner {
+        DocOwner {
+            ids: self.ids(),
+            agent_uid: self.agent(),
+        }
+    }
+
     fn source(&self, mode: NodeMode) -> Result<SignatureState, &'static str> {
         source(
             node(),
             SELECTED,
             GENERATION,
-            Some(&self.doc_path()),
-            self.ids(),
-            self.agent(),
+            Some(self.doc_path().as_path()),
+            self.owner(),
             mode,
             &self.root(),
         )
@@ -142,9 +148,8 @@ fn s413_a_trusted_document_for_this_launch_admits_a_signed_shim() {
         node(),
         SELECTED,
         GENERATION,
-        Some(&b.doc_path()),
-        b.ids(),
-        b.agent(),
+        Some(b.doc_path().as_path()),
+        b.owner(),
         NodeMode::Production,
         &b.root(),
     )
@@ -177,8 +182,8 @@ fn s413_the_documents_rdma_claims_are_the_sources_claims() {
             node(),
             SELECTED,
             GENERATION,
-            Some(&b.doc_path()),
-            b.ids(),
+            Some(b.doc_path().as_path()),
+            b.owner(),
             NodeMode::Production,
             &b.root(),
         )
@@ -259,9 +264,11 @@ fn s413_an_untrusted_document_admits_nothing() {
             node(),
             SELECTED,
             GENERATION,
-            Some(&b.doc_path()),
-            Ok(ids(owner, owner.wrapping_add(1))),
-            Some(owner),
+            Some(b.doc_path().as_path()),
+            DocOwner {
+                ids: Ok(ids(owner, owner.wrapping_add(1))),
+                agent_uid: Some(owner),
+            },
             NodeMode::Production,
             &b.root(),
         )
@@ -273,9 +280,11 @@ fn s413_an_untrusted_document_admits_nothing() {
             node(),
             SELECTED,
             GENERATION,
-            Some(&b.doc_path()),
-            Err(ProcIdsError::StatusUnreadable),
-            Some(owner),
+            Some(b.doc_path().as_path()),
+            DocOwner {
+                ids: Err(ProcIdsError::StatusUnreadable),
+                agent_uid: Some(owner),
+            },
             NodeMode::Production,
             &b.root(),
         )
@@ -295,8 +304,7 @@ fn s413_a_missing_mismatched_or_malformed_document_admits_nothing() {
             selected,
             generation,
             doc,
-            b.ids(),
-            b.agent(),
+            b.owner(),
             NodeMode::Production,
             &b.root(),
         )
@@ -307,24 +315,28 @@ fn s413_a_missing_mismatched_or_malformed_document_admits_nothing() {
         Some("document_path_unknown")
     );
     assert_eq!(
-        at(Some(&b.doc_path()), SELECTED, GENERATION),
+        at(Some(b.doc_path().as_path()), SELECTED, GENERATION),
         Some("document_missing")
     );
     b.write(b"{\"schema\":", 0o440);
     assert_eq!(
-        at(Some(&b.doc_path()), SELECTED, GENERATION),
+        at(Some(b.doc_path().as_path()), SELECTED, GENERATION),
         Some("document_malformed")
     );
     b.write(&b.doc(Signature::Signed).encode().unwrap(), 0o440);
     assert_eq!(
-        at(Some(&b.doc_path()), ArtifactDigest([0x5f; 32]), GENERATION),
+        at(
+            Some(b.doc_path().as_path()),
+            ArtifactDigest([0x5f; 32]),
+            GENERATION
+        ),
         Some("document_selects_another_release")
     );
     assert_eq!(
-        at(Some(&b.doc_path()), SELECTED, GENERATION + 1),
+        at(Some(b.doc_path().as_path()), SELECTED, GENERATION + 1),
         Some("document_for_another_config_generation")
     );
-    assert_eq!(at(Some(&b.doc_path()), SELECTED, GENERATION), None);
+    assert_eq!(at(Some(b.doc_path().as_path()), SELECTED, GENERATION), None);
     // a symlink in place of the document is never followed
     let link = b.dir.join("role").join("link.json");
     std::os::unix::fs::symlink(b.doc_path(), &link).unwrap();
@@ -399,11 +411,14 @@ fn s413_only_the_agent_or_root_may_own_the_document() {
     b.write(&b.doc(Signature::Signed).encode().unwrap(), 0o440);
     let owner = std::fs::metadata(b.doc_path()).unwrap().uid();
     let third = source(
+        node(),
         SELECTED,
         GENERATION,
-        Some(&b.doc_path()),
-        b.ids(),
-        Some(owner.wrapping_add(3)),
+        Some(b.doc_path().as_path()),
+        DocOwner {
+            ids: b.ids(),
+            agent_uid: Some(owner.wrapping_add(3)),
+        },
         NodeMode::Production,
         &b.root(),
     );

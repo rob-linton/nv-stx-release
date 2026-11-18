@@ -86,8 +86,7 @@ pub(crate) fn at_activation(
         selected,
         cfg.generation,
         cfg.admitted_native.as_deref(),
-        ids,
-        agent_uid,
+        DocOwner { ids, agent_uid },
         mode,
         &root,
     ) {
@@ -165,6 +164,14 @@ pub(crate) fn document_trusted(
     Ok(())
 }
 
+/// The two process-identity inputs of the admitted-native document's owner check (R-S413-2b condition 6): this
+/// process's ids (or why they are unreadable) and the `nvstx-agent` account's uid (`None`: root only).
+#[cfg(feature = "provider-cp-015")]
+pub(crate) struct DocOwner {
+    pub(crate) ids: Result<nv_stx_net::proc_ids::ProcessIds, nv_stx_net::proc_ids::ProcIdsError>,
+    pub(crate) agent_uid: Option<u32>,
+}
+
 /// The discovery source of the selected shim release `selected`, for storage's configuration generation
 /// `generation`, from the admitted-native document at `doc` (module docs): the document's trust, shape, selection
 /// and generation, then CP-015's admission under `shim_root` in `mode`; the document's RDMA claims on `node`.
@@ -177,8 +184,7 @@ pub(crate) fn source(
     selected: nv_stx_types::ArtifactDigest,
     generation: u64,
     doc: Option<&std::path::Path>,
-    ids: Result<nv_stx_net::proc_ids::ProcessIds, nv_stx_net::proc_ids::ProcIdsError>,
-    agent_uid: Option<u32>,
+    owner: DocOwner,
     mode: nv_stx_cp_015_nvidia_transport::discovery::NodeMode,
     shim_root: &std::path::Path,
 ) -> Result<nv_stx_cp_015_nvidia_transport::discovery::ShimSource, &'static str> {
@@ -210,8 +216,8 @@ pub(crate) fn source(
     if !meta.is_file() {
         return Err("document_not_a_regular_file");
     }
-    let ids = ids.map_err(|_| "process_ids_unreadable")?;
-    document_trusted(meta.permissions().mode(), meta.uid(), ids, agent_uid)?;
+    let ids = owner.ids.map_err(|_| "process_ids_unreadable")?;
+    document_trusted(meta.permissions().mode(), meta.uid(), ids, owner.agent_uid)?;
     let mut bytes = Vec::new();
     let limit = u64::try_from(an::MAX_BYTES)
         .unwrap_or(u64::MAX)
