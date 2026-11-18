@@ -1252,13 +1252,21 @@ impl<S: ExecSource> ExecHost<S> {
         self.limits.inline_max
     }
 
-    /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
-    /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under the DestinationGrant `grant` names
-    /// (`None` names none: every output is refused; WP-D2-05 slice D); (S4.7) `time` is the qualified time a folder
-    /// bucket's decision reads; (SEAM-14 §3.16) `authz` the authorization providers the invoking principal's product
-    /// decision may resolve (`None`: none admitted). Build it after [`Self::with_config_limits`] and
-    /// [`Self::with_content_type_index`].
-    #[cfg(feature = "dev-gate")]
+    /// (WP-D2-05 slice 1; S3.5 part (c): every `data-path` build) The derived-output sink over this host's metadata,
+    /// pool, keys, limits, audit sealer, index feed and reclaimer, for the extension `ext`. A job under a PluginBinding
+    /// publishes under that binding's `output.destination_grant`; `grant` is the host's own pointer for a job under no
+    /// binding record (the bed's `[dev_gate]`/`[dev_worker] output_grant`; `None`, a product host's: such an output is
+    /// refused; WP-D2-05 slice D). (S4.7) `time` is the qualified time a folder bucket's decision reads; (SEAM-14
+    /// §3.16) `authz` the authorization providers the invoking principal's product decision may resolve (`None`: none
+    /// admitted). The grant check reads the host's stamp clock (`derived::grant_clock`). Build it after
+    /// [`Self::with_config_limits`] and [`Self::with_content_type_index`].
+    #[cfg_attr(
+        not(feature = "dev-gate"),
+        allow(
+            dead_code,
+            reason = "S3.5 part (c): a product start builds no sink until a product worker port delivers jobs (S4.23 task 5)"
+        )
+    )]
     pub(crate) fn derived_sink(
         &self,
         grant: Option<nv_stx_types::id::DestinationGrantId>,
@@ -1266,13 +1274,10 @@ impl<S: ExecSource> ExecHost<S> {
         lineage: Option<super::derived::LineageBinding>,
         time: super::derived::FolderClock,
         authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
-    ) -> Arc<super::derived::DerivedSink>
-    where
-        S: ExecSource<StandIns = SharedBedSource>,
-    {
+    ) -> Arc<super::derived::DerivedSink<S::StandIns>> {
         if grant.is_none() {
             tracing::warn!(
-                "exec: no destination grant is named ([dev_gate] output_grant): every derived output is refused"
+                "exec: no host destination grant is named ([dev_gate] output_grant): a derived output of a job under no binding record is refused; a bound job's grant is its binding's output.destination_grant"
             );
         }
         if lineage.is_some() {
@@ -1291,7 +1296,7 @@ impl<S: ExecSource> ExecHost<S> {
             index: self.index.clone(),
             reclaim: self.reclaim.clone(),
             grant,
-            now_ms: super::derived::bed_now_ms,
+            now_ms: super::derived::grant_clock(self.stamp),
             stamp: self.stamp,
             ext,
             bench: self.bench.clone(),

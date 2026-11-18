@@ -64,7 +64,7 @@ use std::time::{Duration, Instant};
 
 use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_extension_api::publication::{
-    DerivedOutput, DerivedOutputProposal, JobFence, PublicationSink, PublishFailure,
+    DerivedOutput, DerivedOutputProposal, JobFence, OutputGrant, PublicationSink, PublishFailure,
 };
 use nv_stx_kernel::authority::OutboxScanGrant;
 use nv_stx_kernel::ids::{self, Storage};
@@ -909,6 +909,8 @@ impl CommittedFeed {
                 fence: lease.fence,
             },
             invoker: ev.invoker,
+            // S3.5 part (c): the grant pointer of the binding this job runs under, as the page read it
+            grant: output_grant(ev.binding.as_deref()),
         };
         match sink.publish_derived(ctx, &proposal).await {
             Ok(v) => {
@@ -1933,6 +1935,17 @@ async fn read_page<T: GuardedTxn + Send>(
     })
 }
 
+/// (S3.5 part (c)) The DestinationGrant pointer of a derived output whose job runs under `binding`: that PluginBinding's
+/// field 17 `output.destination_grant` (`None`: the binding publishes no derived output), or with no binding record the
+/// host's own (a development bed's configured pointer; a product sink has none).
+pub(crate) fn output_grant(binding: Option<&Bound>) -> OutputGrant {
+    match binding {
+        // SEAM-16 INV-EXT-14: a bound job's pointer is its binding's alone; the host's never stands in for it
+        Some(b) => OutputGrant::Binding(b.output),
+        None => OutputGrant::Host,
+    }
+}
+
 /// The registered name of `code`, for a job's outcome; `ERR_INTERNAL` for a code the registry lacks.
 fn code_name(code: nv_stx_errors::ErrorCode) -> &'static str {
     nv_stx_errors::registry::lookup(code).map_or("ERR_INTERNAL", |c| c.name())
@@ -2163,8 +2176,9 @@ pub(crate) const DEFAULT_OUTPUT_RATIO_PERMILLE: u64 = 8000;
 #[cfg(feature = "dev-worker")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OutputPort {
-    /// The DestinationGrant `[dev_worker] output_grant` names: the only grant the worker's `begin_output` may name. A
-    /// pointer only: the port reads its record at begin and at finish, and the sink again in the publication.
+    /// The DestinationGrant `[dev_worker] output_grant` names (S3.5 part (c): for a job under a binding record, that
+    /// binding's `output.destination_grant` instead): the only grant the worker's `begin_output` may name. A pointer
+    /// only: the port reads its record at begin and at finish, and the sink again in the publication.
     pub(crate) grant: nv_stx_types::id::DestinationGrantId,
     /// The sink's inline bound (`EngineLimits::inline_max`, `namespace_profiles.inline_max_bytes`): slice 1 publishes
     /// inline only, so a larger output could never be published.
@@ -2233,8 +2247,15 @@ impl WorkerDeliver {
         lease: Option<&dyn FeedLease>,
     ) -> (Delivery, &'static str, Option<DerivedOutput>) {
         // S3.2 output methods: the job's lease, answering the host's grant, checking it at begin and finish, and holding
-        // the one output the worker stages
-        let staging = lease.map(|l| OutputLease::new(l, self.output, ev, self.package));
+        // the one output the worker stages. S3.5 part (c): under a binding record the port answers that binding's own
+        // output grant, the very pointer the sink publishes under (`output_grant`), and no port when it names none
+        let port = match output_grant(ev.binding.as_deref()) {
+            OutputGrant::Binding(grant) => self
+                .output
+                .and_then(|p| grant.map(|grant| OutputPort { grant, ..p })),
+            OutputGrant::Host => self.output,
+        };
+        let staging = lease.map(|l| OutputLease::new(l, port, ev, self.package));
         let lease = staging.as_ref().map(|l| l as &dyn JobLease);
         let md: Vec<(&[u8], &[u8])> = ev
             .user_metadata

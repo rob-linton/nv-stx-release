@@ -77,13 +77,34 @@ pub(crate) async fn put_admit_plan<M: MetadataAuthority>(
 }
 
 /// (S4.23 slices 1b, 1c) The binding a hook runs under: the worker key's binding and generation, and the binding's
-/// validated settings (canonical JSON, field 32; `None` for a configless binding). `Debug` shows the settings' length
-/// only (tenant data).
+/// validated settings (canonical JSON, field 32; `None` for a configless binding). (S3.5 part (c)) With the
+/// DestinationGrant its field 17 `output` names, the pointer its derived outputs publish under (`None`: the binding
+/// publishes no derived output). `Debug` shows the settings' length only (tenant data).
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Bound {
     pub(crate) binding: [u8; 16],
     pub(crate) generation: u64,
     pub(crate) settings: Option<Vec<u8>>,
+    pub(crate) output: Option<nv_stx_types::id::DestinationGrantId>,
+}
+
+impl Bound {
+    /// The binding `b` as a hook runs under it; `None` when a field fails its check. Every stored binding passed R22
+    /// on read, so this never fails; a failure is no binding, never a guess (an output grant that fails its check is
+    /// never read as "no output").
+    pub(crate) fn of(b: &PluginBinding) -> Option<Self> {
+        let binding = <[u8; 16]>::try_from(b.binding_id.as_slice()).ok()?;
+        let output = match &b.output {
+            None => None,
+            Some(o) => Some(o.grant().ok()?),
+        };
+        Some(Self {
+            binding,
+            generation: b.generation,
+            settings: b.settings.clone(),
+            output,
+        })
+    }
 }
 
 impl core::fmt::Debug for Bound {
@@ -92,6 +113,7 @@ impl core::fmt::Debug for Bound {
             .field("binding", &self.binding)
             .field("generation", &self.generation)
             .field("settings_len", &self.settings.as_ref().map(Vec::len))
+            .field("output", &self.output)
             .finish()
     }
 }
@@ -127,16 +149,7 @@ fn bound_from(
     let of_release = |b: &&PluginBinding| {
         b.subscription(hook).is_some() && package.is_some() && b.release().ok() == package
     };
-    let bound_of = |b: &PluginBinding| {
-        // every stored binding passed R22 on read, so this never fails; a failure is no binding, never a guess
-        <[u8; 16]>::try_from(b.binding_id.as_slice())
-            .ok()
-            .map(|binding| Bound {
-                binding,
-                generation: b.generation,
-                settings: b.settings.clone(),
-            })
-    };
+    let bound_of = Bound::of;
     fn one<'a>(mut it: impl Iterator<Item = &'a PluginBinding>) -> Option<&'a PluginBinding> {
         match (it.next(), it.next()) {
             (Some(b), None) => Some(b),
@@ -456,6 +469,7 @@ mod tests {
                 binding: [1; 16],
                 generation: 3,
                 settings: Some(br#"{"key_prefix":"in/"}"#.to_vec()),
+                output: None,
             })
         );
         // a configless binding: no settings (the worker gets `{}`)

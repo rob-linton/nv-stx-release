@@ -13,7 +13,7 @@ use core::pin::Pin;
 
 use nv_stx_errors::ErrorCode;
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::{BucketId, PrincipalId};
+use nv_stx_types::id::{BucketId, DestinationGrantId, PrincipalId};
 use nv_stx_types::name::ObjectKey;
 
 use crate::errors::ExtError;
@@ -108,6 +108,21 @@ pub struct DerivedOutputProposal {
     /// input); `None` when the version names none. In a bucket with folders the kernel decides the output's creation
     /// for it, and `None` is refused there.
     pub invoker: Option<PrincipalId>,
+    /// (S3.5 part (c)) Where the output's DestinationGrant pointer comes from: the job's binding as the kernel read it
+    /// with the committed event (never provider input), or the host's own when the job runs under no binding record.
+    pub grant: OutputGrant,
+}
+
+/// (S3.5 part (c), SEAM-16 §3.8 `output`, SEAM-14 §3.16) The source of a derived output's DestinationGrant pointer. A
+/// pointer only: the sink reads the grant's record in each publication attempt and the record is the authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputGrant {
+    /// The job runs under no PluginBinding record: the sink's own pointer (a development bed's configured one; a
+    /// product sink has none, so the output is refused).
+    Host,
+    /// The job runs under a PluginBinding: its field 17 `output.destination_grant`, `None` when the binding names no
+    /// output. The host's pointer never stands in for it, so a binding without an output publishes nothing.
+    Binding(Option<DestinationGrantId>),
 }
 
 /// What a publication came to.

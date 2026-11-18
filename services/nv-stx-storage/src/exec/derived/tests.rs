@@ -94,6 +94,7 @@ fn proposal(bucket: BucketId, key: &[u8], body: usize) -> DerivedOutputProposal 
             fence: FENCE,
         },
         invoker: None,
+        grant: OutputGrant::Host,
     }
 }
 
