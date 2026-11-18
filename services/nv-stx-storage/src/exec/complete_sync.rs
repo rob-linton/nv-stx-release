@@ -72,67 +72,23 @@ pub(crate) fn may_try_one_sync(object_meta: bool, pre_publish_bound: bool, pinne
     object_meta && !pre_publish_bound && !pinned
 }
 
-/// q150 P1: what a product start read of the ClusterMembership record, for this node ([`product_alone`]). Read once,
-/// bounded, by `membership::product_membership`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProductMembership {
-    /// The read answered: no record (membership off).
-    NoRecord,
-    /// A record that does not name this node.
-    NotNamed,
-    /// A record that names this node Removed.
-    Removed,
-    /// The read failed or did not finish in time.
-    Unreadable,
-    /// A record that names this node, with `others` other members in a state that may hold a one-sync ack.
-    Declared {
-        /// The ack-capable members other than this node.
-        others: usize,
-    },
-}
-
-/// q150 P1: whether a product start is provably alone, so its Completes may take the one-sync path: the signed
-/// catalog names exactly one storage node (`holders`: `Catalog::holder_count`, `None` with no catalog) and the
-/// membership record is absent or names no ack-capable member besides this node. A failed or late read, a record that
-/// does not name this node, or names it Removed, is never alone (fail closed: two-sync).
-pub(crate) fn product_alone(holders: Option<usize>, view: &ProductMembership) -> bool {
-    holders == Some(1)
-        && matches!(
-            view,
-            ProductMembership::NoRecord | ProductMembership::Declared { others: 0 }
-        )
-}
-
-/// q150 P1: a product Complete's membership gate (the bed's is [`one_sync_membership`]): one-sync only on a start
-/// decided alone (`at_start`, [`product_alone`]) and, with a writer lease set (a declared node), only while the lease's
-/// last read of the record counts exactly one ack-capable member (`WriterLease::ack_members`, `None` before a read or
-/// after a failed one: two-sync). A no is counted in [`COMPLETE_MULTI_HOLDER`] and logged at a limited rate (the first,
-/// then every 100th); the client never sees a refusal, only the mode falls back.
-pub(crate) fn one_sync_alone(
-    at_start: bool,
-    lease: Option<&super::writer_lease::WriterLease>,
-) -> bool {
-    let members = lease.map(super::writer_lease::WriterLease::ack_members);
-    if at_start && members.is_none_or(|m| m == Some(1)) {
+/// q150 P1 rework: a product (windowless) Complete's membership gate (the bed's is [`one_sync_membership`]), read for
+/// THIS Complete, never at the start: one-sync only while `BenchAck::may_answer_windowless` holds (the writer lease
+/// held for an ack, this process's own committed windowless flag, not demoted, no process fallback). A no is counted in [`COMPLETE_MULTI_HOLDER`] and logged at a limited rate (the first, then every 100th);
+/// the client never sees a refusal, only the mode falls back.
+pub(crate) fn one_sync_windowless(ack: &super::bench_ack::BenchAck) -> bool {
+    if ack.may_answer_windowless() {
         return true;
     }
     let n = COMPLETE_MULTI_HOLDER
         .fetch_add(1, Ordering::Relaxed)
         .saturating_add(1);
     if n == 1 || n.is_multiple_of(100) {
-        if at_start {
-            tracing::warn!(
-                complete_multi_holder = n,
-                ack_members = ?members.flatten(),
-                "q150 P1: the writer lease does not read this node as the only ack-capable member; a Complete takes \
-                 two-sync"
-            );
-        } else {
-            tracing::info!(
-                complete_multi_holder = n,
-                "q150 P1: this start is not alone; a Complete takes two-sync"
-            );
-        }
+        tracing::info!(
+            complete_multi_holder = n,
+            "q150 P1: this node may not answer windowless one-sync acks now (no held lease, no committed windowless \
+             flag, demoted, or the process fallback); a Complete takes two-sync"
+        );
     }
     false
 }

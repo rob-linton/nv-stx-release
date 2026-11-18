@@ -6570,8 +6570,8 @@ impl<S: ExecSource> SessionExec<S> {
             })
             .collect();
         // q87 MP2b (option (A) only): one fdatasync, answered before the publication; `None` is two-sync below. q150 P1:
-        // a product build too, only on a start decided alone (`complete_one_sync`'s gate); the replay side is data-path
-        // because main's product crash replay reads carriers on every build
+        // a product build too, only while this node may answer windowless acks (`complete_one_sync`'s gate, read per
+        // Complete); the replay side is data-path because main's product crash replay reads carriers on every build
         // WP-D2-02 (SEAM-16 INV-EXT-18, SEAM-05 INV-IO-01): with a bound object.pre-publish gate a Complete is never
         // answered before its publication (the gate runs on the synchronous path only), as a PUT's early answer
         // S4.7 folder ACL slice B (SEAM-08 CompleteTarget.expected_head): a pinned Complete is never answered before its
@@ -6979,7 +6979,7 @@ pub(crate) fn complete_failed(
 }
 
 impl<S: ExecSource> SessionExec<S> {
-    /// q87 MP2b (option (A); q150 P1: a product start decided alone too): the one-sync Complete of `tmpl`
+    /// q87 MP2b (option (A); q150 P1: a product node under windowless acks too): the one-sync Complete of `tmpl`
     /// (`complete_sync` module doc): its key's next place, then `T_c` (a TSO), then
     /// [`super::complete_sync::complete_early`] off the session thread, then the answer and the publication's hand-off. `None`: nothing was written, the slot is dropped and the key's earlier answered
     /// publications have ended; the caller takes the two-sync path.
@@ -7011,8 +7011,9 @@ impl<S: ExecSource> SessionExec<S> {
         // that keeps a window, under CP-017's cross-node barrier (C8d), installed here AND advertised by the fresh window
         // row of every ack-capable member of the membership record (XO must-fix (1): a peer on an older build, or one
         // rolled back, has no barrier); never by holders[]. Otherwise two-sync, decided before anything is written.
-        // q150 P1: a start that keeps no window (a product start) answers one-sync only when decided alone at its start
-        // (one catalog holder, no other ack-capable member) and, with a writer lease, while the lease reads one member
+        // q150 P1 rework: a start that keeps no window (a product start) answers one-sync only under #3047's windowless
+        // acks, read for this Complete (`BenchAck::may_answer_windowless`: lease held, own committed flag, not demoted,
+        // no process fallback)
         let window = self.host.source.window_source().is_some();
         let admitted = if window {
             super::complete_sync::one_sync_membership(
@@ -7021,7 +7022,7 @@ impl<S: ExecSource> SessionExec<S> {
                     && super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope()),
             )
         } else {
-            super::complete_sync::one_sync_alone(self.host.product_alone, ack.lease().as_deref())
+            super::complete_sync::one_sync_windowless(ack)
         };
         if !admitted {
             ack.fell_back();

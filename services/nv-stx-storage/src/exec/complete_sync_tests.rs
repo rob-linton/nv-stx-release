@@ -405,7 +405,7 @@ fn c10_the_bed_complete_arm_checks_its_membership_before_anything_else() {
             .unwrap_or_else(|| panic!("{needle} not in the arm"))
     };
     // q150 P1: the bed's gate is the window branch, unchanged; a start with no window (a product start) asks
-    // `one_sync_alone` instead (`q150_p1_the_product_branch_is_checked_before_anything_else`)
+    // `one_sync_windowless` instead (`q150_p1_the_product_branch_is_checked_before_anything_else`)
     let gate = at(
         "let admitted = if window {\n            super::complete_sync::one_sync_membership(\n                window,\n                self.host.reclaim.live().has_remote()\n                    && super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope()),\n            )\n        } else {",
     );
@@ -577,164 +577,52 @@ fn s623_c1_the_complete_arm_checks_the_lease_after_the_hand_off_and_before_the_a
     );
 }
 
-/// q150 P1: whether a product start is provably alone ([`super::complete_sync::product_alone`]). DENY: a catalog that
-/// names two holders or none (no catalog), a failed or late read, a record that does not name this node or names it
-/// Removed, and a record naming another ack-capable member. ALLOW: one holder with no record, and one holder with a
-/// record naming only this node.
+/// q150 P1 rework: a product Complete's per-request gate ([`super::complete_sync::one_sync_windowless`]) reads
+/// `BenchAck::may_answer_windowless` at each call, never a value cached at the start: the same `BenchAck` answers
+/// differently as its state moves between calls. DENY (each counted in `COMPLETE_MULTI_HOLDER`): no windowless state
+/// and no lease; the windowless state with no lease; a lease set but never acquired; an acquired, joined lease with no
+/// committed flag; then, after an ALLOW, the lease demoted (`one_sync_off`). ALLOW: a held lease, the committed flag,
+/// not demoted, no process fallback.
 #[test]
-fn q150_p1_a_product_start_is_alone_only_with_one_holder_and_no_other_member() {
-    use super::complete_sync::{ProductMembership as V, product_alone};
-    for (holders, view, alone) in [
-        (Some(2), V::NoRecord, false),
-        (None, V::NoRecord, false),
-        (Some(0), V::NoRecord, false),
-        (Some(2), V::Declared { others: 0 }, false),
-        (Some(1), V::Unreadable, false),
-        (Some(1), V::NotNamed, false),
-        (Some(1), V::Removed, false),
-        (Some(1), V::Declared { others: 1 }, false),
-        (Some(1), V::NoRecord, true),
-        (Some(1), V::Declared { others: 0 }, true),
-    ] {
-        assert_eq!(
-            product_alone(holders, &view),
-            alone,
-            "holders {holders:?}, {view:?}"
-        );
+fn q150_p1_a_product_complete_is_one_sync_only_while_it_may_answer_windowless() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use nv_stx_types::id::NodeId;
+
+    use super::complete_sync::{COMPLETE_MULTI_HOLDER, one_sync_windowless};
+    use super::membership::{PeerGate, Windowless};
+    use super::writer_lease::{DEFAULT_RENEW_MS, DEFAULT_TTL_MS, LeaseCas, LeasePort, WriterLease};
+
+    /// Grants every write of the lease row at generation 1.
+    struct Grant;
+    impl LeasePort for Grant {
+        fn acquire(&self, _: NodeId, _: [u8; 16], _: u32, _: u32) -> Result<LeaseCas, NvStxError> {
+            Ok(LeaseCas::Written {
+                generation: 1,
+                revision: 1,
+                took_over: false,
+            })
+        }
+        fn renew(
+            &self,
+            _: NodeId,
+            _: [u8; 16],
+            generation: u64,
+            _: Option<u64>,
+        ) -> Result<LeaseCas, NvStxError> {
+            Ok(LeaseCas::Written {
+                generation,
+                revision: 2,
+                took_over: false,
+            })
+        }
     }
-}
 
-/// q150 P1: the product start's view of the membership record ([`super::membership::product_membership`]): a failed or
-/// late read is `Unreadable` (never `NoRecord`); `Declared` counts only the other members whose state may hold an ack
-/// (a Fenced or Drained peer is not counted, a seeded one is).
-#[test]
-fn q150_p1_the_product_membership_view_counts_other_ack_capable_members() {
-    use std::time::Duration;
-
-    use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
-    use nv_stx_types::id::NodeId;
-
-    use super::complete_sync::ProductMembership as V;
-    use super::membership::product_membership;
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .unwrap();
-    let me = NodeId::from_bytes([0x4C; 16]).unwrap();
-    let bound = Duration::from_millis(200);
-    let member = |n: u8, state: MemberState| Member {
-        node: vec![n; 16],
-        state: state as i32,
-        instance_generation: 1,
-        protocol: 1,
-        fenced_at_generation: 0,
-    };
-    let record = |members: Vec<Member>| {
-        Some((
-            ClusterMembership {
-                cluster_epoch: 1,
-                protocol_floor: 1,
-                created_on_empty: false,
-                members,
-            },
-            2,
-        ))
-    };
-    let view = |r: Option<(ClusterMembership, u64)>| {
-        rt.block_on(product_membership(
-            async move { Ok::<_, NvStxError>(r) },
-            me,
-            bound,
-        ))
-    };
-    assert_eq!(view(None), V::NoRecord);
-    assert_eq!(
-        view(record(vec![member(0x4D, MemberState::Active)])),
-        V::NotNamed
-    );
-    assert_eq!(
-        view(record(vec![member(0x4C, MemberState::Removed)])),
-        V::Removed
-    );
-    assert_eq!(
-        view(record(vec![member(0x4C, MemberState::Joining)])),
-        V::Declared { others: 0 }
-    );
-    assert_eq!(
-        view(record(vec![
-            member(0x4C, MemberState::Active),
-            member(0x4D, MemberState::Fenced),
-            member(0x4E, MemberState::Drained),
-        ])),
-        V::Declared { others: 0 }
-    );
-    assert_eq!(
-        view(record(vec![
-            member(0x4C, MemberState::Active),
-            member(0x4D, MemberState::Joining),
-            Member::seeded([0x4E; 16]),
-        ])),
-        V::Declared { others: 2 }
-    );
-    assert_eq!(
-        rt.block_on(product_membership(
-            async { Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build()) },
-            me,
-            bound
-        )),
-        V::Unreadable
-    );
-    assert_eq!(
-        rt.block_on(product_membership(
-            async {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                Ok(None)
-            },
-            me,
-            bound
-        )),
-        V::Unreadable
-    );
-}
-
-/// q150 P1: a product Complete's per-request gate ([`super::complete_sync::one_sync_alone`]). DENY: a start not
-/// decided alone (with or without a lease), and a writer lease whose last read counts no snapshot (`None`) or two
-/// ack-capable members; each no is counted in `COMPLETE_MULTI_HOLDER`. ALLOW: a start decided alone with no lease (an
-/// undeclared node), or with a lease that reads exactly one member.
-#[test]
-fn q150_p1_a_product_complete_is_one_sync_only_while_alone() {
-    use std::sync::atomic::Ordering;
-
-    use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
-    use nv_stx_types::id::NodeId;
-
-    use super::complete_sync::{COMPLETE_MULTI_HOLDER, one_sync_alone};
-    use super::writer_lease::{DEFAULT_RENEW_MS, DEFAULT_TTL_MS, WriterLease};
-
-    let joining = |n: u8| Member {
-        node: vec![n; 16],
-        state: MemberState::Joining as i32,
-        instance_generation: 1,
-        protocol: 1,
-        fenced_at_generation: 0,
-    };
-    let record = |members: Vec<Member>| ClusterMembership {
-        cluster_epoch: 1,
-        protocol_floor: 1,
-        created_on_empty: false,
-        members,
-    };
-    let lease = WriterLease::new(
-        true,
-        NodeId::from_bytes([0x4C; 16]).unwrap(),
-        [0xA1; 16],
-        DEFAULT_TTL_MS,
-        DEFAULT_RENEW_MS,
-    );
-    let check = |at_start: bool, lease: Option<&WriterLease>, one_sync: bool, why: &str| {
+    let ack = super::bench_ack::object_meta_gate(None, true).expect("one-sync on");
+    let check = |one_sync: bool, why: &str| {
         let before = COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed);
-        assert_eq!(one_sync_alone(at_start, lease), one_sync, "{why}");
+        assert_eq!(one_sync_windowless(&ack), one_sync, "{why}");
         // other tests bump the process-wide count concurrently: a no always adds at least one
         if !one_sync {
             assert!(
@@ -743,38 +631,49 @@ fn q150_p1_a_product_complete_is_one_sync_only_while_alone() {
             );
         }
     };
-    check(false, None, false, "DENY: not alone at the start");
-    check(true, None, true, "ALLOW: alone, no lease (undeclared)");
     check(
-        true,
-        Some(&lease),
         false,
-        "DENY: no membership snapshot yet",
+        "DENY: no windowless state, no lease (a bed or one-sync-off build)",
     );
-    lease.note_members(Some(&record(vec![joining(0x4C)])));
+    let w = Arc::new(Windowless {
+        gate: PeerGate::unread(),
+        flaggable: true,
+        settled: Arc::new(|| true),
+        declared: AtomicBool::new(false),
+    });
+    ack.set_windowless(Arc::clone(&w));
+    check(false, "DENY: no lease");
+    let lease = Arc::new(
+        WriterLease::new(
+            true,
+            NodeId::from_bytes([0x4C; 16]).unwrap(),
+            [0xA1; 16],
+            DEFAULT_TTL_MS,
+            DEFAULT_RENEW_MS,
+        )
+        .require_join(),
+    );
+    ack.set_lease(Arc::clone(&lease));
+    check(false, "DENY: the lease never acquired");
+    let _ = lease.renew_once(&Grant);
+    lease.note_joined();
+    assert!(lease.held_for_ack());
+    check(false, "DENY: no committed windowless flag");
+    // the join CAS's commit (`membership::join_once_as`) sets it
+    w.note_declared(true);
     check(
         true,
-        Some(&lease),
-        true,
-        "ALLOW: the lease reads one member",
+        "ALLOW: held lease, committed flag, not demoted, no fallback",
     );
-    check(false, Some(&lease), false, "DENY: not alone at the start");
-    lease.note_members(Some(&record(vec![joining(0x4C), joining(0x4D)])));
-    check(
-        true,
-        Some(&lease),
-        false,
-        "DENY: the lease reads two members",
-    );
-    lease.note_members(None);
-    check(true, Some(&lease), false, "DENY: the record unreadable");
+    lease.note_one_sync_off("q150 P1 rework test");
+    check(false, "DENY: demoted after an ALLOW (read per Complete)");
 }
 
-/// q150 P1: in the Complete arm (`SessionExec::complete_one_sync`) a start with no window asks the product gate
-/// (`one_sync_alone` over the start's decision and the writer lease) before the ceiling probe, the audit reserve, the
-/// key's place and the carrier, so a product Complete that is not alone writes nothing one-sync; the arm is no longer
-/// bed-only. And the product start decides `alone` from the catalog's holders and the membership view, and hands it to
-/// the host.
+/// q150 P1 rework: in the Complete arm (`SessionExec::complete_one_sync`) a start with no window asks the product gate
+/// (`one_sync_windowless(ack)`, i.e. `BenchAck::may_answer_windowless` for this Complete) before the ceiling probe, the
+/// audit reserve, the key's place and the carrier, so a product Complete that may not answer windowless writes nothing
+/// one-sync; the arm is not bed-only. The product start decides nothing for Completes: it only sets the windowless state
+/// on its `BenchAck`, with the flag false until its join commits.
 #[test]
 fn q150_p1_the_product_branch_is_checked_before_anything_else() {
     let src = include_str!("serve.rs");
@@ -791,7 +690,7 @@ fn q150_p1_the_product_branch_is_checked_before_anything_else() {
             .unwrap_or_else(|| panic!("{needle} not in the arm"))
     };
     let gate = at(
-        "        } else {\n            super::complete_sync::one_sync_alone(self.host.product_alone, ack.lease().as_deref())\n        };\n        if !admitted {\n            ack.fell_back();\n            return two_sync();\n        }",
+        "        } else {\n            super::complete_sync::one_sync_windowless(ack)\n        };\n        if !admitted {\n            ack.fell_back();\n            return two_sync();\n        }",
     );
     assert!(
         at("let admitted = if window {") < gate,
@@ -802,18 +701,14 @@ fn q150_p1_the_product_branch_is_checked_before_anything_else() {
     assert!(gate < at("bench.start("), "before the key's place");
     assert!(gate < at("complete_early("), "before the carrier");
     let start = include_str!("../serve.rs");
-    let alone = start
-        .find("crate::exec::complete_sync::product_alone(holders, v)")
-        .expect("the product start decides alone");
-    let handed = start
-        .find(".with_product_alone(alone)")
-        .expect("the product start hands the decision to the host");
-    assert!(alone < handed);
+    let set = start
+        .find("ack.set_windowless(Arc::new(crate::exec::membership::Windowless {")
+        .expect("the product start sets the windowless state");
     assert!(
-        start
-            .find("crate::exec::membership::product_membership(")
-            .is_some_and(|read| read < alone),
-        "the view is read before the decision"
+        start[set..]
+            .find("declared: std::sync::atomic::AtomicBool::new(false),")
+            .is_some_and(|d| d < 600),
+        "the flag starts false (set only by the join's commit)"
     );
 }
 
@@ -845,6 +740,8 @@ fn q150_p1_a_versioned_bucket_complete_takes_two_sync_before_the_plan() {
     OneSyncFallback {
         process: None,
         buckets: vec![versioned],
+        puts_only: Vec::new(),
+        multi_holder: false,
     }
     .apply(&ack);
     assert!(ack.admit(versioned, b"k").is_none(), "DENY: no place");

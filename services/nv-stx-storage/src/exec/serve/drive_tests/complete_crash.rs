@@ -552,6 +552,7 @@ impl Node {
                 namespace_epoch: c.fencing().namespace_epoch,
             }),
             buckets: std::collections::HashMap::from([(b.bucket, b)]),
+            versioned: std::collections::HashSet::new(),
         }
     }
 
@@ -769,6 +770,7 @@ fn complete_req<'a>(
     CompleteRequest {
         expected_head: None,
         if_none_match_any: false,
+        metered: false,
         ctx: c,
         bucket: bucket(),
         key: k,

@@ -1247,6 +1247,21 @@ impl BenchAck {
         self.windowless.get().cloned()
     }
 
+    /// q150 P1 rework (#3047's windowless acks): whether a windowless (product) process may answer a one-sync Complete
+    /// now. Evaluated per Complete, never cached at the start. True iff all hold: its writer lease is set and
+    /// [`held_for_ack`](super::writer_lease::WriterLease::held_for_ack); its own join committed an entry declaring
+    /// windowless acks and no flag-clear has committed since ([`super::membership::Windowless::declared`]); it is not
+    /// demoted ([`super::writer_lease::WriterLease::one_sync_off`]); and no process fallback
+    /// ([`Self::two_sync_everywhere`]). A process with no windowless state (one-sync off, reader-only, a bed) or no
+    /// lease answers false.
+    pub(crate) fn may_answer_windowless(&self) -> bool {
+        let (Some(w), Some(lease)) = (self.windowless.get(), self.lease.get()) else {
+            return false;
+        };
+        // SEAM-05 INV-IO-01: a windowless node answers one-sync only under its own committed flag, as the sole member
+        lease.held_for_ack() && w.declared() && !lease.one_sync_off() && !self.two_sync_everywhere()
+    }
+
     /// S6.23 C1: sets this process's writer lease (once; a second call is ignored). Set at the start, before any PUT
     /// is served, on a bed naming more than one storage node or (S6.23 M9-1) a declared product node.
     pub(crate) fn set_lease(&self, lease: Arc<super::writer_lease::WriterLease>) {

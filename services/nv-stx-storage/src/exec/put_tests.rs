@@ -8757,7 +8757,7 @@ mod bed_rerun {
                     ),
                     "the bed arm passes the Complete's pin and its If-None-Match to the gate"
                 );
-                // q150 P1: the gate is no longer behind the bed feature (a product start decided alone tries it too)
+                // q150 P1: the gate is no longer behind the bed feature (a product node under windowless acks tries it too)
                 assert!(
                     arm[..gate]
                         .lines()

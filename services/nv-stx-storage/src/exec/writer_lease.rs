@@ -866,6 +866,8 @@ pub(crate) fn renew_and_join(
                     w.gate.set(super::membership::GateState::Unread, &[]);
                     if lease.joined() {
                         lease.note_one_sync_off("the cluster membership record is gone");
+                        // q150 P1 rework: no entry declares windowless acks for this node any more
+                        w.note_declared(false);
                     }
                 }
                 // S6.23 (b2): a joined process holding its renewed lease writes the S6.23 floor once every member

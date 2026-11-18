@@ -1025,6 +1025,7 @@ pub(crate) async fn product_prestart(
                             weak.upgrade()
                                 .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
                         }),
+                        declared: std::sync::atomic::AtomicBool::new(false),
                     }));
                     // the META host's ResolveRead and listing wait for this process's background publications
                     host.set_bench(Arc::clone(ack));

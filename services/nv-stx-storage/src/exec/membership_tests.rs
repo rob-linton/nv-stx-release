@@ -1354,14 +1354,20 @@ fn s623_m9_2b_a_removed_node_still_running_never_acks_again() {
 /// A windowless (product) `Join` over `store` (a product start's: it seeds or adds itself), with its gate and settled
 /// check set on `ack` as `serve.rs` sets them.
 fn windowless_join(store: &Arc<Record>, ack: &Arc<BenchAck>) -> Join {
+    windowless_join_as(store, ack, true)
+}
+
+/// [`windowless_join`] with `flaggable` as given (`false`: a reader-only process, one-sync off).
+fn windowless_join_as(store: &Arc<Record>, ack: &Arc<BenchAck>, flaggable: bool) -> Join {
     let weak = Arc::downgrade(ack);
     let w = Arc::new(super::membership::Windowless {
         gate: super::membership::PeerGate::unread(),
-        flaggable: true,
+        flaggable,
         settled: Arc::new(move || {
             weak.upgrade()
                 .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
         }),
+        declared: std::sync::atomic::AtomicBool::new(false),
     });
     ack.set_windowless(Arc::clone(&w));
     let a = Arc::clone(ack);
@@ -1605,10 +1611,130 @@ fn skew_a_partitioned_windowless_node_stops_one_sync_within_its_lease() {
     );
 }
 
-/// nv-stx Q4 (C8d/C10 pin): a windowless node keeps no NodeWindow rows, so its Complete never takes one-sync, whatever
-/// the cross-node barrier says (`one_sync_membership(window: false, _)` is false).
+/// q150 P1 rework (replaces #3047's `skew_a_windowless_node_completes_two_sync` pin; nv-stx Q4): a windowless node's
+/// Complete is one-sync only under `BenchAck::may_answer_windowless`, read per Complete. X joins alone: its join CAS
+/// commits its own flag, so the flag is set and a Complete may be one-sync. Y joins. DENY 1: X's next pass demotes it
+/// (the flag itself still set: only a committed clear resets it). DENY 2: at the pass after, its flag-clear CAS
+/// commits, the flag follows (false) and its Complete takes two-sync (counted).
 #[test]
-fn skew_a_windowless_node_completes_two_sync() {
-    assert!(!super::complete_sync::one_sync_membership(false, true));
-    assert!(!super::complete_sync::one_sync_membership(false, false));
+fn q150_p1_a_demoted_windowless_node_completes_two_sync_after_its_flag_clear_commits() {
+    use super::complete_sync::{COMPLETE_MULTI_HOLDER, one_sync_windowless};
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (ack, lease) = bed_lease(X, &clock);
+    // the start replay is done (the flag clear waits for it: `Windowless::settled`)
+    ack.mark_replayed();
+    let j = windowless_join(&store, &ack);
+    let w = ack.windowless().expect("set by the join");
+    assert!(!w.declared(), "nothing committed before the join");
+    assert!(!ack.may_answer_windowless(), "DENY: not joined yet");
+    assert_eq!(
+        renew_and_join(&lease, &Grant(1), Some(&j)),
+        Renewal::Renewed
+    );
+    assert!(store.get().0.member(&X).unwrap().windowless_acks);
+    assert!(w.declared(), "the join CAS committed the flag");
+    assert!(ack.may_answer_windowless(), "ALLOW: the lone flagged node");
+    assert!(one_sync_windowless(&ack));
+    // Y joins (a window-keeping join that adds itself Joining: a member that may hold an ack)
+    join_once(&join(&store, &[], false), id(Y), 3, &Clock::default()).unwrap();
+    assert_eq!(
+        renew_and_join(&lease, &Grant(1), Some(&j)),
+        Renewal::Renewed
+    );
+    assert!(lease.one_sync_off(), "demoted");
+    assert!(
+        store.get().0.member(&X).unwrap().windowless_acks,
+        "the clear waits for a later pass"
+    );
+    assert!(w.declared(), "only a committed clear resets the flag");
+    assert!(!ack.may_answer_windowless(), "DENY 1: demoted");
+    assert_eq!(
+        renew_and_join(&lease, &Grant(1), Some(&j)),
+        Renewal::Renewed
+    );
+    assert!(
+        !store.get().0.member(&X).unwrap().windowless_acks,
+        "the flag-clear CAS committed"
+    );
+    assert!(!w.declared(), "the flag follows the committed clear");
+    assert!(lease.held_for_ack(), "the lease alone would still allow");
+    assert!(!ack.may_answer_windowless(), "DENY 2: the flag is cleared");
+    let before = COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed);
+    assert!(
+        !one_sync_windowless(&ack),
+        "a demoted node's Complete takes two-sync"
+    );
+    // other tests bump the process-wide count concurrently: a no always adds at least one
+    assert!(
+        COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed) > before,
+        "counted"
+    );
+}
+
+/// q150 P1 rework: `BenchAck::may_answer_windowless`'s four conditions. ALLOW: a flagged node (its own join committed
+/// the flag) with a held lease, one-sync on and no process fallback. DENY: the same node once its lease lapses (cut off,
+/// past the TTL less the ack margin on its own clock), and a second such node once `two_sync_process` is called, each
+/// with its flag still set; a bed node (no windowless state) with a held lease; a reader-only node (one-sync off), whose
+/// join commits no flag.
+#[test]
+fn q150_p1_a_flagged_node_with_a_held_lease_may_answer_windowless_until_its_lease_lapses_or_the_process_falls_back()
+ {
+    // ALLOW, then the lease lapses
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (ack, lease) = bed_lease(X, &clock);
+    let j = windowless_join(&store, &ack);
+    let w = ack.windowless().unwrap();
+    assert_eq!(
+        renew_and_join(&lease, &Grant(1), Some(&j)),
+        Renewal::Renewed
+    );
+    assert!(lease.held_for_ack() && w.declared() && !lease.one_sync_off());
+    assert!(!ack.two_sync_everywhere());
+    assert!(ack.may_answer_windowless(), "ALLOW");
+    assert_eq!(
+        renew_and_join(&lease, &Partitioned, Some(&j)),
+        Renewal::Failed
+    );
+    clock.sleep(Duration::from_millis(u64::from(DEFAULT_TTL_MS) / 2));
+    assert!(ack.may_answer_windowless(), "ALLOW: within the TTL");
+    clock.sleep(Duration::from_millis(u64::from(DEFAULT_TTL_MS)));
+    let _ = renew_and_join(&lease, &Partitioned, Some(&j));
+    assert!(!lease.held_for_ack());
+    assert!(w.declared() && !lease.one_sync_off());
+    assert!(!ack.may_answer_windowless(), "DENY: the lease lapsed");
+    // the process fallback
+    let clock2 = Arc::new(Clock::default());
+    let store2 = Arc::new(Record::default());
+    let (ack2, lease2) = bed_lease(X, &clock2);
+    let j2 = windowless_join(&store2, &ack2);
+    assert_eq!(
+        renew_and_join(&lease2, &Grant(1), Some(&j2)),
+        Renewal::Renewed
+    );
+    assert!(ack2.may_answer_windowless(), "ALLOW");
+    ack2.two_sync_process("q150 P1 rework test");
+    assert!(lease2.held_for_ack() && ack2.windowless().unwrap().declared());
+    assert!(!ack2.may_answer_windowless(), "DENY: the process fallback");
+    // a bed node: a held lease, no windowless state
+    let store3 = Arc::new(Record::default());
+    let (ack3, lease3) = bed_lease(Y, &Arc::new(Clock::default()));
+    assert_eq!(
+        renew_and_join(&lease3, &Grant(1), Some(&join(&store3, &[Y], true))),
+        Renewal::Renewed
+    );
+    assert!(lease3.held_for_ack() && ack3.windowless().is_none());
+    assert!(!ack3.may_answer_windowless(), "DENY: no windowless state");
+    // a reader-only node: its join commits no flag
+    let store4 = Arc::new(Record::default());
+    let (ack4, lease4) = bed_lease(Z, &Arc::new(Clock::default()));
+    let j4 = windowless_join_as(&store4, &ack4, false);
+    assert_eq!(
+        renew_and_join(&lease4, &Grant(1), Some(&j4)),
+        Renewal::Renewed
+    );
+    assert!(lease4.joined() && !store4.get().0.member(&Z).unwrap().windowless_acks);
+    assert!(!ack4.windowless().unwrap().declared());
+    assert!(!ack4.may_answer_windowless(), "DENY: reader-only");
 }

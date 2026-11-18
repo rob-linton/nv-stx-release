@@ -682,6 +682,7 @@ fn skew_a_lone_one_sync_node_demotes_on_a_join_and_the_joiner_serves_only_after(
                 weak.upgrade()
                     .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
             }),
+            declared: std::sync::atomic::AtomicBool::new(false),
         });
         ack.set_windowless(Arc::clone(&w));
         let join = Join {
@@ -794,6 +795,7 @@ fn product_node(
             weak.upgrade()
                 .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
         }),
+        declared: std::sync::atomic::AtomicBool::new(false),
     });
     ack.set_windowless(Arc::clone(&w));
     let a = Arc::clone(&ack);
