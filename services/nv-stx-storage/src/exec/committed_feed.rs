@@ -88,7 +88,7 @@ use nv_stx_types::scope::NamespaceScope;
 use super::binding_gate::{Bound, Plan, committed_plan_in};
 use super::entropy::OsEntropy;
 use super::gate_buckets::GateBuckets;
-use super::jobs::{Finish, JobInput, Jobs, Lease};
+use super::jobs::{AuditNode, Finish, JobInput, Jobs, Lease};
 use super::outbox_scan::{self, GrantLive, Minted, ProbeStop};
 use super::spans::{self, ExecSpans};
 use nv_stx_extension::broker::job::JobLease;
@@ -948,7 +948,7 @@ impl CommittedFeed {
     async fn deliver_job<M: MetadataAuthority>(
         &self,
         md: &M,
-        ctx: Option<&RequestContext>,
+        (ctx, node): (Option<&RequestContext>, AuditNode),
         scope: &MetadataScope,
         bucket: BucketId,
         ns: NsKey,
@@ -992,7 +992,7 @@ impl CommittedFeed {
                 return Settled::Retry;
             }
             tracing::warn!(job = ?j, "object.committed feed: no binding may run a recorded job any more; cancelled");
-            if jobs.cancel(md, scope, bucket, j).await.is_ok() {
+            if jobs.cancel(md, scope, bucket, j, node).await.is_ok() {
                 return Settled::Recorded;
             }
             // a job that already ended settles as its record says; anything else is tried again
@@ -1095,7 +1095,7 @@ impl CommittedFeed {
             // slice 5: a refusal is recorded once, never retried or replayed
             Delivery::Refused => Finish::Refused(outcome),
         };
-        let settled = match jobs.finish(md, scope, bucket, &lease, how).await {
+        let settled = match jobs.finish(md, scope, bucket, &lease, how, node).await {
             Ok(JobState::Succeeded) => Settled::Delivered,
             Ok(JobState::DeadLetter) => Settled::Recorded,
             Ok(_) | Err(_) => return Settled::Retry,
@@ -1258,8 +1258,14 @@ impl CommittedFeed {
                         FeedAuthority::Live { ctx, .. } => Some(&**ctx),
                         FeedAuthority::Grant(_) => None,
                     };
+                    // (S3.7 task 4a) a job's ext.job.finished event names this storage instance as its source: the
+                    // context's issuer, or the grant's minter (SEAM-14 condition 2: never a principal)
+                    let node = AuditNode(match &auth {
+                        FeedAuthority::Live { ctx, .. } => ctx.issuer().node,
+                        FeedAuthority::Grant(g) => g.minted_by().node,
+                    });
                     match self
-                        .drain_page(md, source, &scope, bucket, ns, p, &mut run)
+                        .drain_page(md, (source, node), &scope, bucket, ns, p, &mut run)
                         .await
                     {
                         Ok(Drained::More) => {}
@@ -1556,7 +1562,7 @@ impl CommittedFeed {
     async fn drain_page<M: MetadataAuthority>(
         &self,
         md: &M,
-        ctx: Option<&RequestContext>,
+        (ctx, node): (Option<&RequestContext>, AuditNode),
         scope: &MetadataScope,
         bucket: Option<BucketId>,
         ns: NsKey,
@@ -1615,7 +1621,16 @@ impl CommittedFeed {
         for (i, (order, ev)) in events.iter().enumerate() {
             let Some((plan, ev)) = ev else { continue };
             match self
-                .deliver_job(md, ctx, scope, bucket, ns, partition, *order, (*plan, ev))
+                .deliver_job(
+                    md,
+                    (ctx, node),
+                    scope,
+                    bucket,
+                    ns,
+                    partition,
+                    *order,
+                    (*plan, ev),
+                )
                 .await
             {
                 Settled::Delivered => run.delivered = run.delivered.saturating_add(1),

@@ -211,13 +211,13 @@ use crate::authority::StripeScope;
 use crate::authority::TenantRecordKey;
 use crate::authority::Versioned;
 use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
+use crate::outbox::EventClass;
 use crate::records::cluster_session::{
     ClusterSessionRecord, KIND_ACCESS_TOKEN, REVOKE_LOGOUT, STATE_ACTIVE, STATE_REVOKED,
 };
 use crate::records::idempotency::IdempotencyRecord;
 use crate::records::idempotency::METER_CHECKPOINT_OPERATION;
 use crate::records::ingress_group::FAMILY_INGRESS_GROUP;
-use crate::outbox::EventClass;
 use crate::records::job::Job;
 use crate::records::job::JobState;
 use crate::records::outbox::OutboxConsumer;

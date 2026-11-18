@@ -311,7 +311,11 @@ fn s37_4a_deny_a_non_audit_event() {
     scope_violation(
         g.put(
             &event_key(0, 5, &s),
-            &outbox(EventClass::ObjectCommitted, 0, audit(Shape::Finished, JOB_A)),
+            &outbox(
+                EventClass::ObjectCommitted,
+                0,
+                audit(Shape::Finished, JOB_A),
+            ),
             Some(None),
         ),
         "an object.committed event",
@@ -454,7 +458,11 @@ fn s37_4a_outbox_scan_still_writes_nothing() {
     );
     scope_violation(emit(&mut g, &s, JOB_A), "OutboxScan event insert");
     scope_violation(
-        g.put(&job_key(JOB_A, &s), &job(JOB_A, JobState::Succeeded), Some(Some(4))),
+        g.put(
+            &job_key(JOB_A, &s),
+            &job(JOB_A, JobState::Succeeded),
+            Some(Some(4)),
+        ),
         "OutboxScan job write",
     );
 }

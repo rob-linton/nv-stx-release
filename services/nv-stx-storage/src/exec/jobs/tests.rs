@@ -94,7 +94,8 @@ fn a_job_is_claimed_heartbeated_checkpointed_and_finished_under_its_lease() {
     // a checkpoint over 4 KiB is refused
     assert!(block_on(jobs.checkpoint(&mem, &s, bucket(), &lease, &[0; 4097])).is_err());
 
-    let done = block_on(jobs.finish(&mem, &s, bucket(), &lease, Finish::Done)).unwrap();
+    let done =
+        block_on(jobs.finish(&mem, &s, bucket(), &lease, Finish::Done, test_audit_node())).unwrap();
     assert_eq!(done, JobState::Succeeded);
     assert_eq!(job(&mem, &s, j).job_state(), Some(JobState::Succeeded));
     assert!(entry(&mem, &s, JobState::Running, 1_010_000 + LEASE_MS, j).is_none());
@@ -130,7 +131,14 @@ fn a_second_claimer_is_refused_while_the_lease_runs_and_takes_over_only_after_it
     let taken = job(&mem, &s, j);
     fenced_code(block_on(a.heartbeat(&mem, &s, bucket(), &la)));
     fenced_code(block_on(a.checkpoint(&mem, &s, bucket(), &la, b"late")));
-    fenced_code(block_on(a.finish(&mem, &s, bucket(), &la, Finish::Done)));
+    fenced_code(block_on(a.finish(
+        &mem,
+        &s,
+        bucket(),
+        &la,
+        Finish::Done,
+        test_audit_node(),
+    )));
     assert_eq!(job(&mem, &s, j), taken);
 }
 
@@ -158,6 +166,7 @@ fn a_resume_after_the_lease_expired_fails_explicitly() {
         bucket(),
         &lease,
         Finish::Done,
+        test_audit_node(),
     )));
     assert_eq!(
         job(&mem, &s, j),
@@ -180,7 +189,7 @@ fn a_cancel_is_durable_fences_the_holder_and_refuses_an_ended_job() {
     let jobs = Jobs::with_holder(A, now);
     // a queued job
     let q = block_on(jobs.enqueue(&mem, &s, bucket(), input())).unwrap();
-    block_on(jobs.cancel(&mem, &s, bucket(), q)).unwrap();
+    block_on(jobs.cancel(&mem, &s, bucket(), q, test_audit_node())).unwrap();
     let jq = job(&mem, &s, q);
     assert_eq!(jq.job_state(), Some(JobState::Cancelled));
     assert_eq!(jq.fence, 0);
@@ -190,13 +199,19 @@ fn a_cancel_is_durable_fences_the_holder_and_refuses_an_ended_job() {
         "off the queue"
     );
     fenced_code(block_on(jobs.claim(&mem, &s, bucket(), q)));
-    fenced_code(block_on(jobs.cancel(&mem, &s, bucket(), q)));
+    fenced_code(block_on(jobs.cancel(
+        &mem,
+        &s,
+        bucket(),
+        q,
+        test_audit_node(),
+    )));
     assert_eq!(job(&mem, &s, q), jq, "refused steps write nothing");
     // a running job
     let r = block_on(jobs.enqueue(&mem, &s, bucket(), input())).unwrap();
     let lease = block_on(jobs.claim(&mem, &s, bucket(), r)).unwrap();
     block_on(jobs.heartbeat(&mem, &s, bucket(), &lease)).unwrap();
-    block_on(Jobs::with_holder(B, now).cancel(&mem, &s, bucket(), r)).unwrap();
+    block_on(Jobs::with_holder(B, now).cancel(&mem, &s, bucket(), r, test_audit_node())).unwrap();
     let jr = job(&mem, &s, r);
     assert_eq!(jr.job_state(), Some(JobState::Cancelled));
     assert_eq!(jr.fence, 2);
@@ -213,6 +228,7 @@ fn a_cancel_is_durable_fences_the_holder_and_refuses_an_ended_job() {
         bucket(),
         &lease,
         Finish::Done,
+        test_audit_node(),
     )));
     assert_eq!(job(&mem, &s, r), jr);
 }
@@ -271,6 +287,7 @@ fn a_binding_bump_while_the_job_runs_refuses_the_old_worker_s_late_finish() {
         bucket(),
         &lease,
         Finish::Done,
+        test_audit_node(),
     )));
     assert_eq!(job(&mem, &s, j), r, "the late finish wrote nothing");
 
@@ -279,7 +296,7 @@ fn a_binding_bump_while_the_job_runs_refuses_the_old_worker_s_late_finish() {
     let l5 = block_on(fresh.claim(&mem, &s, bucket(), j)).unwrap();
     assert_eq!((l5.binding_generation, l5.fence), (5, 3));
     block_on(fresh.heartbeat(&mem, &s, bucket(), &l5)).unwrap();
-    block_on(fresh.finish(&mem, &s, bucket(), &l5, Finish::Done)).unwrap();
+    block_on(fresh.finish(&mem, &s, bucket(), &l5, Finish::Done, test_audit_node())).unwrap();
     assert_eq!(job(&mem, &s, j).job_state(), Some(JobState::Succeeded));
     // DENY: an ended job is never rebound
     fenced_code(block_on(fresh.rebind(&mem, &s, bucket(), j, &BD, 6)));
@@ -352,7 +369,7 @@ fn a_heartbeat_flood_writes_the_job_at_most_once_per_renew_interval() {
     )));
     assert_eq!(mem.counts().1, 0, "refused on the read, nothing committed");
     // and once the job is cancelled (fenced), the worker's own lease is refused too
-    block_on(Jobs::with_holder(B, now).cancel(&mem, &s, bucket(), j)).unwrap();
+    block_on(Jobs::with_holder(B, now).cancel(&mem, &s, bucket(), j, test_audit_node())).unwrap();
     fenced_code(block_on(w.heartbeat(&mem, &s, bucket(), &lease)));
 }
 
@@ -486,7 +503,15 @@ fn a_refused_or_exhausted_job_is_dead_lettered_with_its_outcome() {
     block_on(jobs.heartbeat(&mem, &s, bucket(), &lease)).unwrap();
     let before = job(&mem, &s, r);
     assert!(
-        block_on(jobs.finish(&mem, &s, bucket(), &lease, Finish::Refused("not a code"))).is_err()
+        block_on(jobs.finish(
+            &mem,
+            &s,
+            bucket(),
+            &lease,
+            Finish::Refused("not a code"),
+            test_audit_node()
+        ))
+        .is_err()
     );
     assert_eq!(job(&mem, &s, r), before);
     let st = block_on(jobs.finish(
@@ -495,6 +520,7 @@ fn a_refused_or_exhausted_job_is_dead_lettered_with_its_outcome() {
         bucket(),
         &lease,
         Finish::Refused("EXT_HOOK_DENIED"),
+        test_audit_node(),
     ))
     .unwrap();
     assert_eq!(st, JobState::DeadLetter);
@@ -513,6 +539,7 @@ fn a_refused_or_exhausted_job_is_dead_lettered_with_its_outcome() {
             bucket(),
             &l,
             Finish::Retry("EXT_PROVIDER_UNAVAILABLE"),
+            test_audit_node(),
         ))
         .unwrap();
         let want = if attempt < 5 {
@@ -546,7 +573,7 @@ fn an_enqueue_with_a_held_idempotency_key_resolves_to_its_job() {
     let first = block_on(jobs.enqueue(&mem, &s, bucket(), i)).unwrap();
     let lease = block_on(jobs.claim(&mem, &s, bucket(), first)).unwrap();
     block_on(jobs.heartbeat(&mem, &s, bucket(), &lease)).unwrap();
-    block_on(jobs.finish(&mem, &s, bucket(), &lease, Finish::Done)).unwrap();
+    block_on(jobs.finish(&mem, &s, bucket(), &lease, Finish::Done, test_audit_node())).unwrap();
     let done = job(&mem, &s, first);
     let again = JobInput { order: 9, ..i };
     assert_eq!(
@@ -574,7 +601,15 @@ fn only_an_exhausted_availability_dead_letter_is_replayed_and_only_when_due() {
     let refused = block_on(jobs.enqueue(&mem, &s, bucket(), input())).unwrap();
     let l = block_on(jobs.claim(&mem, &s, bucket(), refused)).unwrap();
     block_on(jobs.heartbeat(&mem, &s, bucket(), &l)).unwrap();
-    block_on(jobs.finish(&mem, &s, bucket(), &l, Finish::Refused("EXT_HOOK_DENIED"))).unwrap();
+    block_on(jobs.finish(
+        &mem,
+        &s,
+        bucket(),
+        &l,
+        Finish::Refused("EXT_HOOK_DENIED"),
+        test_audit_node(),
+    ))
+    .unwrap();
     let e = block_on(jobs.enqueue(&mem, &s, bucket(), input())).unwrap();
     for _ in 0..5 {
         let l = block_on(jobs.claim(&mem, &s, bucket(), e)).unwrap();
@@ -585,6 +620,7 @@ fn only_an_exhausted_availability_dead_letter_is_replayed_and_only_when_due() {
             bucket(),
             &l,
             Finish::Retry("EXT_PROVIDER_UNAVAILABLE"),
+            test_audit_node(),
         ))
         .unwrap();
         NOW.store(job(&mem, &s, e).next_due_ms.max(now()), Ordering::SeqCst);
