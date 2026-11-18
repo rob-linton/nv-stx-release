@@ -109,7 +109,7 @@ fn audit_of(from: u64, to: u64) -> Result<(OutboxEventDraft, [u8; 16]), MdError>
 
 /// Stores `record` at `key` as CP-019 stores a tenant's administrative row (owned by [`T`], no namespace), read back
 /// through CP-019's own decoder.
-fn plant_admin<R: Record>(mem: &Mem, key: Vec<u8>, record: &R) {
+pub(crate) fn plant_admin<R: Record>(mem: &Mem, key: Vec<u8>, record: &R) {
     let mut body = Vec::new();
     record.encode_body(&mut body).unwrap();
     let header = ValueHeader {

@@ -129,6 +129,9 @@ mod membership_tests;
 // S6.23 M9-1: the product join, the declared node's lease thread and the hosted start's product arms
 #[cfg(all(test, feature = "data-path"))]
 mod membership_product_tests;
+// S6.23 L1: a product node releases a dead peer after T (the product default)
+#[cfg(all(test, feature = "data-path"))]
+mod membership_release_product_tests;
 // S6.23 P1: a deterministic simulation driving the window, the writer lease and the join, checked from its own log
 #[cfg(all(test, feature = "bed-config-source"))]
 mod membership_sim;
