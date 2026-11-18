@@ -45,7 +45,11 @@
 //!    (or a verified existing tree) the installed fragment is read beneath the release, with no symlink, and held to
 //!    `parse_release_sysusers` for that account and ceiling. A fragment refused there leaves the inert tree in place
 //!    (a re-run refuses it the same way, and no account means no start). The caller (`unit_control.rs`) then runs
-//!    `systemd-sysusers` on the installed file.
+//!    `systemd-sysusers` on the installed file;
+//! 8. (S4.28 R2b, XO q134) then, for an instance whose compiled row has a `credential_dir`, the caller resolves the
+//!    account it just applied from `/etc/passwd` and `/etc/group` and [`credential_dir`] makes the directory 0700
+//!    owned by that account. This is the first point where the account certainly exists (it comes only with the
+//!    release, §3.4), and a re-run of the same InstallRelease repairs the directory.
 //!
 //! **ActivateGeneration** `{target: {installation}, artifact, generation}` (Q2, Q3, Q5):
 //! 1. the epoch; the instance is an entry of the closed `HOSTABLE_PROVIDERS` list (the parser's [`HostedInstance`]);
@@ -125,8 +129,9 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
 
 use nv_stx_config::bootstrap::{
-    INTERIM_PROVIDER_ENTRYPOINTS, INTERIM_PROVIDER_UNITS, interim_provider_account_groups,
-    interim_provider_entrypoint, interim_provider_service_account,
+    INTERIM_PROVIDER_ENTRYPOINTS, INTERIM_PROVIDER_UNITS, InterimProviderUnit,
+    PROVIDER_CREDENTIAL_PARENT, interim_provider_account_groups, interim_provider_entrypoint,
+    interim_provider_service_account,
 };
 use nv_stx_config::core_layout::{MAX_FRAGMENT_BYTES, RELEASE_SYSUSERS, parse_release_sysusers};
 use nv_stx_config::helper::{HostedInstance, MAX_GENERATION};
@@ -858,12 +863,12 @@ struct Dest<'a> {
     shown: String,
 }
 
-/// What InstallRelease did: its detail, and whether the installed release carries a checked `sysusers.d` fragment
-/// that the caller applies next (module doc, step 7).
+/// What InstallRelease did: its detail, and the provider instance whose account the installed release's checked
+/// `sysusers.d` fragment declares, which the caller applies next (module doc, step 7); `None` when it carries none.
 #[derive(Debug)]
 pub(crate) struct Installed {
     pub(crate) detail: String,
-    pub(crate) sysusers: bool,
+    pub(crate) sysusers: Option<&'static str>,
 }
 
 /// The one account a release's fragment may declare, derived from the verified manifest and the compiled tables.
@@ -964,7 +969,7 @@ pub(crate) fn install_release(
         let detail = install_tree(root, &m, &exp, &dest, o, ports)?;
         return Ok(Installed {
             detail,
-            sysusers: false,
+            sysusers: None,
         });
     }
     let name = hex(&artifact.0);
@@ -979,8 +984,70 @@ pub(crate) fn install_release(
     }
     Ok(Installed {
         detail,
-        sysusers: account.is_some(),
+        sysusers: account.map(|a| a.instance),
     })
+}
+
+/// S4.28 R2b (XO q134: no operator step): `row`'s credential directory ([`InterimProviderUnit::credential_dir`],
+/// always `/etc/nv-stx/providers/<instance>`), made a directory 0700 owned by `uid`:`gid` (the instance's §3.2
+/// account, resolved by the caller after the account was applied). `/etc` must exist root-owned; `/etc/nv-stx` and
+/// `/etc/nv-stx/providers` are created root 0755 when absent. Every component is opened beneath its parent's
+/// descriptor with no symlink followed. An existing directory with that owner and mode is left alone; another owner or
+/// mode is corrected through its descriptor; a symlink, file or anything else at the path refuses, and is never
+/// followed or removed. Nothing inside the directory (the credential file) is opened. `Ok(None)` for a row with none.
+pub(crate) fn credential_dir(
+    root: &OwnedFd,
+    o: &Owners,
+    row: &InterimProviderUnit,
+    uid: u32,
+    gid: u32,
+) -> Result<Option<&'static str>, Refusal> {
+    let Some(path) = row.credential_dir else {
+        return Ok(None);
+    };
+    // the compiled path is exactly the parent and the row's own instance, one plain component
+    let leaf = path
+        .strip_prefix(PROVIDER_CREDENTIAL_PARENT)
+        .and_then(|r| r.strip_prefix('/'))
+        .filter(|l| *l == row.instance && plain_component(l))
+        .ok_or_else(|| {
+            Refusal::refused(format!(
+                "{path} is not {PROVIDER_CREDENTIAL_PARENT}/{}",
+                row.instance
+            ))
+        })?;
+    trust(root, "the root directory", o.root_uid, FileType::Directory)?;
+    let etc = dir_at(root, "etc", o.root_uid)?;
+    let nvstx = ensure_dir(&etc, "nv-stx", o)?;
+    let providers = ensure_dir(&nvstx, "providers", o)?;
+    let created = match mkdirat(&providers, leaf, Mode::from_raw_mode(0o700)) {
+        Ok(()) => true,
+        Err(Errno::EXIST) => false,
+        Err(e) => return Err(errno(path, e)),
+    };
+    // SEAM-19 INV-DEP-36: a planted symlink or file in place of the directory is refused, never followed or removed
+    let fd = openat(&providers, leaf, dir_flags(), Mode::empty()).map_err(|e| match e {
+        Errno::NOTDIR | Errno::LOOP => Refusal::refused(format!(
+            "{path} is not a directory reached without a symlink"
+        )),
+        e => errno(path, e),
+    })?;
+    let st = fstat(&fd).map_err(|e| errno(path, e))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        return Err(Refusal::refused(format!("{path} is not a directory")));
+    }
+    if st.st_uid != uid || st.st_gid != gid {
+        fchown(&fd, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
+            .map_err(|e| errno(path, e))?;
+    }
+    // after the chown, which may clear set-id bits: exactly rwx for the account, nothing for anyone else
+    if st.st_mode & 0o7777 != 0o700 || st.st_uid != uid || st.st_gid != gid {
+        fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(|e| errno(path, e))?;
+    }
+    if created {
+        fsync(&providers).map_err(|e| errno("the parent of a new directory", e))?;
+    }
+    Ok(Some(path))
 }
 
 /// InstallRelease's steps 3 to 6 (module doc) into `dest`.

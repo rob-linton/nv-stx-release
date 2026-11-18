@@ -4,8 +4,8 @@
 //!
 //! - Every operation without `x-nv-stx-stage` is routed: for the session's creator it answers something other than
 //!   the concealed 404 an unrouted path gets, and a JSON success carries exactly the members its documented schema
-//!   lists. The three card reads need an active session with a live channel, so they are checked against the router's
-//!   own parser ([`card_read_path`]) instead.
+//!   lists. The four card reads and the dump capture need an active session with a live channel, so they are checked
+//!   against the router's own parser ([`card_read_path`]) instead.
 //! - Every planned operation (`x-nv-stx-stage`) answers 501 `unsupported_feature` with `ERR_FEATURE_PLANNED` to the
 //!   session's creator (SEAM-17 INV-MGT-34; nv-stx3's ruling (a) on #1798, 10 November 2026), while an undocumented
 //!   path stays the concealed 404 (PRESERVE: the unknown path below).
@@ -190,6 +190,7 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                 "deployments" => {
                     serde_json::json!({"artifact_digest": digest, "artifact_kind": "core", "target": card})
                 }
+                "dumps" => serde_json::json!({"installation_id": format!("in_{}", "1".repeat(26))}),
                 "core-bootstraps" => serde_json::json!({
                     "host_key_fingerprint": format!("SHA256:{}", "Ab1+/".repeat(8) + "xyz"),
                     "account": "ubuntu", "artifact_digest": digest,
@@ -252,11 +253,16 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                     CardRead::Capabilities
                 } else if template.ends_with("/processes") {
                     CardRead::Processes
+                } else if template.ends_with("/dumps") {
+                    CardRead::Dumps
                 } else {
                     CardRead::State
                 };
                 assert_eq!(read, (ds.as_str(), card.as_str(), want), "{what}");
-                assert_eq!(m, "GET", "{what}");
+                // the dump capture is the one card call that is a POST (S2.11 slice 2); it needs the same active
+                // session and live channel
+                assert!(m == "GET" || (m == "POST" && want == CardRead::Dumps), "{what}");
+                assert_eq!(st, 404, "{what}: {out}");
                 continue;
             }
             if let Some(FaultPath::Item(s, n)) = fault_path(&path) {
@@ -294,8 +300,9 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
         // 12 planned: the whole D/debug-sessions family is retired by q78 (SEAM-17 owner ruling, 10 November 2026), the
         // four D/runs operations are served since WP-D1-09, D/reset and D/reseed since WP-D1-04 task 5, the four
         // D/faults operations since S2.13 WP-D1-13, and the three D/deployments operations since S2.6
-        // and the third card read, D/cards/{node_id}/processes, since S2.11
-        assert_eq!((served, held), (37, 12));
+        // the third card read, D/cards/{node_id}/processes, since S2.11, and the two D/cards/{node_id}/dumps operations
+        // (list and capture) since S2.11 slice 2
+        assert_eq!((served, held), (39, 12));
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);

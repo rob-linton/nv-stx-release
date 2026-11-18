@@ -1177,6 +1177,45 @@ fn ct_dep_40_each_instance_needs_its_own_hosted_entry_and_account() {
     assert!(!dropin(&b, AUTHN.service).exists());
 }
 
+/// S4.28 R2b: the BMC inventory adapter's account (§3.2 rule: `nvstx-nvi11bmc`, no supplementary group).
+const NVI11_PW: &str =
+    "nvstx-nvi11bmc:x:985:985:nv-stx provider nvi-11-bmc:/nonexistent:/usr/sbin/nologin";
+const NVI11_GR: &str = "nvstx-nvi11bmc:x:985:";
+
+/// The BMC inventory adapter's row of the compiled table, found by its socket.
+fn nvi11() -> &'static InterimProviderUnit {
+    interim_provider_unit("nv-stx-provider@nvi-11-bmc.socket").unwrap()
+}
+
+const BMC_URL: &str = "https://192.0.2.10";
+const BMC_PIN: &str =
+    "spki-sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// A bed hosting nvi-11-bmc with its account and admitted release, its node.toml ending in `bmc` (a `[bmc]` table's
+/// text, or nothing).
+fn bmc_bed(bmc: &str) -> Bed {
+    let b = bed_with(Some("[\"nvi-11-bmc\"]"));
+    let node = b.dir.join("etc/nv-stx/node.toml");
+    let text = std::fs::read_to_string(&node).unwrap();
+    std::fs::write(&node, format!("{text}{bmc}")).unwrap();
+    mode(&node, 0o644);
+    accounts(
+        &b.dir,
+        &format!("{CP023_PW}\n{NVI11_PW}\n"),
+        &format!("{CP023_GR}\n{NVI11_GR}\n"),
+    );
+    let exe = b
+        .state
+        .join(format!("releases/{D}/bin/{}", nvi11().entrypoint));
+    std::fs::write(&exe, b"exe").unwrap();
+    mode(&exe, 0o555);
+    let inst = b.state.join("installations/nvi-11-bmc");
+    std::fs::create_dir_all(&inst).unwrap();
+    mode(&inst, 0o755);
+    std::os::unix::fs::symlink(format!("../../releases/{D}"), inst.join("active")).unwrap();
+    b
+}
+
 /// S4.22: CP-006's service account (§3.2 account rule and §3.4 accounts table: `nvstx-cp006`, no supplementary group).
 const CP006_PW: &str = "nvstx-cp006:x:987:987:nv-stx cp-006:/nonexistent:/usr/sbin/nologin";
 const CP006_GR: &str = "nvstx-cp006:x:987:";
@@ -1205,6 +1244,77 @@ fn cp006_bed(hosted: &str) -> Bed {
     mode(&inst, 0o755);
     std::os::unix::fs::symlink(format!("../../releases/{D}"), inst.join("active")).unwrap();
     b
+}
+
+/// S4.28 R2b, ALLOW: nvi-11-bmc's Start writes its service drop-in with the BMC address and pin node.toml's `[bmc]`
+/// sets, as `NVSTX_NVI11BMC_BASE_URL` and `NVSTX_NVI11BMC_TLS_PIN` after the fixed lines, and nothing else from
+/// node.toml: no credential, no credential path (the adapter reads its default 0600 file by reference). Its socket
+/// drop-in carries its account and `nvstx-agent`.
+#[test]
+fn ct_dep_40_s428_bmc_adapter_start_writes_its_node_settings_and_no_credential() {
+    let row = nvi11();
+    let b = bmc_bed(&format!(
+        "[bmc]\nbase_url = \"{BMC_URL}\"\ntls_pin = \"{BMC_PIN}\"\n"
+    ));
+    put(&b, &request(row.socket, "start", &admitted(), 3));
+    let mut r = Rec {
+        service_dropin: dropin(&b, row.service),
+        ..rec(&b)
+    };
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    assert_eq!(r.calls, [Call::DaemonReload, Call::StartSocket(row)]);
+    let uid = b.host.agent.clone().unwrap().uid;
+    let want = format!(
+        "[Service]\nExecStart=/var/lib/nv-stx/releases/{D}/bin/nv-stx-nvi-11-bmc\n\
+         User=nvstx-nvi11bmc\nGroup=nvstx-nvi11bmc\n\
+         Environment=NVSTX_PROVIDER_RELEASE_DIGEST={D}\nEnvironment=NVSTX_PROVIDER_HOST_UID={uid}\n\
+         Environment=NVSTX_NVI11BMC_BASE_URL={BMC_URL}\n\
+         Environment=NVSTX_NVI11BMC_TLS_PIN={BMC_PIN}\n"
+    );
+    assert_eq!(r.service_dropin_at_start, [Some(want.clone())]);
+    assert!(!want.contains("CREDENTIAL"), "{want}");
+    assert_eq!(
+        std::fs::read_to_string(dropin(&b, row.socket)).unwrap(),
+        "[Socket]\nSocketUser=nvstx-nvi11bmc\nSocketGroup=nvstx-agent\n"
+    );
+}
+
+/// S4.28 R2b, DENY: nvi-11-bmc's Start is refused, with no systemctl call and no drop-in, when node.toml sets no
+/// `[bmc]` or only one of its values, and when a value breaks its rule (a non-https URL, another port, a userinfo
+/// credential in the URL, a malformed pin): node.toml itself is then refused.
+#[test]
+fn ct_dep_40_s428_bmc_adapter_start_needs_valid_node_settings() {
+    let row = nvi11();
+    let refused_start = |bmc: &str, cause: &str| {
+        let b = bmc_bed(bmc);
+        put(&b, &request(row.socket, "start", &admitted(), 3));
+        denied(&b, cause);
+        assert!(!dropin(&b, row.service).exists(), "{bmc}");
+        assert!(!dropin(&b, row.socket).exists(), "{bmc}");
+    };
+    refused_start("", "node.toml does not set `bmc.base_url`");
+    refused_start(
+        &format!("[bmc]\nbase_url = \"{BMC_URL}\"\n"),
+        "node.toml does not set `bmc.tls_pin`",
+    );
+    for url in [
+        "http://192.0.2.10",
+        "https://192.0.2.10:8443",
+        "https://user:pw@192.0.2.10",
+        "https://bmc.example",
+    ] {
+        refused_start(
+            &format!("[bmc]\nbase_url = \"{url}\"\ntls_pin = \"{BMC_PIN}\"\n"),
+            "/etc/nv-stx/node.toml: node.toml: `bmc.base_url`",
+        );
+    }
+    let upper = BMC_PIN.to_uppercase();
+    for pin in ["spki-sha256:0123", "sha256:00", upper.as_str()] {
+        refused_start(
+            &format!("[bmc]\nbase_url = \"{BMC_URL}\"\ntls_pin = \"{pin}\"\n"),
+            "/etc/nv-stx/node.toml: node.toml: `bmc.tls_pin`",
+        );
+    }
 }
 
 /// ALLOW (S4.22): cp-006 hosted, with its admitted release and account, gives exactly
@@ -2109,7 +2219,7 @@ fn cp020_rendered_drop_in_composes_with_the_template() {
         include_str!("../../../../../packaging/core/systemd/nv-stx-provider@.service");
     let fast: std::net::SocketAddr = "10.9.1.2:7446".parse().unwrap();
     let text =
-        CP020.rendered_service_dropin(D, 4242, 4243, "nvstx-cp020", "nvstx-cp020", Some(fast));
+        CP020.rendered_service_dropin(D, 4242, 4243, "nvstx-cp020", "nvstx-cp020", "", Some(fast));
     let pairs: Vec<(String, String)> = text
         .lines()
         .filter(|l| !l.is_empty() && !l.starts_with('['))

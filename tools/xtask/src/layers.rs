@@ -9182,6 +9182,8 @@ mod tests {
             "InstallationId",
             // the login transaction ID (WP-D3-07 slice 4b, XO GO option 4, code first)
             "LoginTransactionId",
+            // the dump capture ID (S2.11 slice 2, XO rulings of 17 November 2026, code first)
+            "CaptureId",
         ] {
             for src in forms(k) {
                 let v = mint_call_violations("nv-stx-agent", &src, &l);
@@ -9217,7 +9219,7 @@ mod tests {
             Some(
                 [
                     "0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x0042", "0x004E",
-                    "0x00A3", "0x00D0", "0x00D5"
+                    "0x00A3", "0x00A8", "0x00D0", "0x00D5"
                 ]
                 .map(String::from)
                 .to_vec()
@@ -13850,9 +13852,23 @@ mod tests {
                 "s-net-redfish",
                 &[("src/lib.rs", "pub enum ApiKind {\n    Redfish,\n}\n")],
             ),
+            // S4.28 R2 (XO ruling: INV-WS-62 is not widened): a hosting name carrying the token, the BMC adapter's
+            // pre-rename account, is refused in the core crate that holds the hosting tables
+            src_pkg(
+                "nv-stx-config",
+                "s-config-redfish",
+                &[(
+                    "src/bootstrap.rs",
+                    "pub const A: &str = \"nvstx-nvi11redfish\";\n",
+                )],
+            ),
             verifier(product),
         ]);
         assert!(f.has("INV-WS-62: (d) nv-stx-agent: src/lib.rs"), "{f:?}");
+        assert!(
+            f.has("INV-WS-62: (d) nv-stx-config: src/bootstrap.rs"),
+            "{f:?}"
+        );
         assert!(
             f.has("INV-WS-62: (c) nv-stx-net: src/lib.rs:2: identifier `Redfish`"),
             "{f:?}"
