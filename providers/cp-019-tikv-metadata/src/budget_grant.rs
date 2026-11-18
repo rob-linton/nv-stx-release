@@ -1,7 +1,8 @@
 //! S4.19 T3 (WP-D3-19 task 3, "BudgetGrant issuance"; SEAM-21 §3.8.2 two-step, §3.8.3 enforced-first): the
 //! enforced half of a namespace limits PUT. [`crate::scope_limits::put_namespace_limits`] runs these steps, in this
-//! order (owner rulings, nv-stx7 as SEAM-14 owner), each its own transaction with its own self-marked CommitId:
-//! different authorities never share a transaction (SEAM-03 §3.13).
+//! order (owner rulings, nv-stx7 as SEAM-14 owner; #3002 M1 order change: nv-stx7, nv-stx8 as SEAM-21 owner, nv-stx5
+//! as SEAM-03 owner, 18 Nov), each its own transaction with its own self-marked CommitId: different authorities never
+//! share a transaction (SEAM-03 §3.13).
 //!
 //! 1. **PRE** (read-only namespace transaction under the doc write's `LimitsAdmin` scope, rolled back): the doc write's
 //!    own checks ([`crate::scope_limits::prepare`]: owner check, idempotency record, `If-Match`, SEAM-21 §3.5 against
@@ -15,17 +16,24 @@
 //!    per dimension (else `ADM_PARENT_LIMIT`), the namespace's grant inserted or moved by compare-and-set (equal
 //!    amounts: nothing written; a decrease: `ERR_FEATURE_PLANNED`), and its `adm.budget_grant.issued` record appended
 //!    to the infrastructure audit stream in the same transaction.
-//! 3. **INSTALL** (namespace transaction, a second `LimitsAdmin` scope): the GrantInstance `0x62` Active at the grant's
-//!    generation and fence, and one namespace UsageCounterShard `0x61` per granted `Max` dimension (shard 0).
+//! 3. **INSTALL + DOCUMENT** (ONE namespace transaction under the doc write's `LimitsAdmin` scope): the GrantInstance
+//!    `0x62` Active at the grant's generation and fence, one namespace UsageCounterShard `0x61` per granted `Max`
+//!    dimension (shard 0), then the doc write with its `If-Match`, T1 audit row and idempotency record. The install
+//!    commits only with its document: a PUT whose `If-Match` lost a race to another PUT's document (`ERR_REVISION_CONFLICT`)
+//!    installs nothing, so what the namespace enforces never exceeds its configured document (#3002 review M1).
 //! 4. **ACCEPT** (infrastructure transaction, `BudgetGrantAdmin` scope): the grant `Issued` -> `Accepted` at the same
 //!    generation and fence; a moved generation or fence is `MD_CONFLICT`.
 //!
 //! A failure after step 2 leaves the committed steps in place; the PUT's retry under the same key finds the grant
-//! with equal amounts and finishes the remaining steps as no-ops or completions (no reconciler in this slice).
+//! with equal amounts and finishes the remaining steps as no-ops or completions. A refused step 3 leaves the grant
+//! `Issued` and never installed: it still counts toward `Σ grants <= envelope` (the safe direction) until the owed
+//! grant reconciler (MINOR-LOG, owner nv-stx8). A replay after a lost step 4 answers the stored outcome and leaves
+//! the grant `Issued` with its instance Active (the same reconciler).
 //!
-//! (S4.19 T3 follow-up, SEAM-21 §3.8.3) The INSTALL transaction that writes or changes the instance also appends one
-//! `limits.changed { Namespace, namespace_id, grant_generation }` (`limits-changed.v1.proto`) to the namespace's outbox
-//! partition 0; an install that finds the same generation and fence already Active writes and emits nothing.
+//! (S4.19 T3 follow-up, SEAM-21 §3.8.3) The step 3 transaction, when it writes or changes the instance, also appends
+//! one `limits.changed { Namespace, namespace_id, grant_generation }` (`limits-changed.v1.proto`) to the namespace's
+//! outbox partition 0, with the document's T1 audit row in one `emit_all` (a second `emit` in one transaction would
+//! read the head as stored); an install that finds the same generation and fence already Active emits nothing.
 //!
 //! Gaps (fail closed, listed in the slice report): the tenant envelope is written once and never refreshed by a tenant
 //! limits change; a decrease (reclaim) is not offered; bucket and principal scopes emit no `limits.changed` yet.
@@ -92,13 +100,11 @@ pub struct IssueAuditContext {
 }
 
 /// The scopes and fresh identities of the enforced-first steps (module docs). Each scope is self-marked with its own
-/// CommitId; none is the doc write's.
+/// CommitId; none is the doc write's (the install runs in the doc write's own transaction and scope, step 3).
 #[derive(Debug)]
 pub struct EnforceFirst<'a> {
     /// `MetadataScope::for_budget_grant_admin` of a kernel-minted grant for the namespace's NamespaceGrant: the issue.
     pub issue_scope: &'a MetadataScope,
-    /// A second `MetadataScope::for_limits_admin` of the namespace: the install.
-    pub install_scope: &'a MetadataScope,
     /// Another `MetadataScope::for_budget_grant_admin` of the same grant: the acceptance.
     pub accept_scope: &'a MetadataScope,
     /// A fresh GrantId (storage pilot mint); used only when the namespace has no grant yet.
@@ -125,8 +131,8 @@ fn bound_exceeded() -> MdError {
 
 impl EnforceFirst<'_> {
     /// Each step's scope is this change's: the issue and accept scopes `BudgetGrantAdmin` of `doc`'s tenant, namespace
-    /// and kind 0x01, the install scope a `LimitsAdmin` scope of `doc`'s namespace, all with `doc`'s actor and each with
-    /// its own CommitId (four distinct ones with the doc write's).
+    /// and kind 0x01, both with `doc`'s actor and each with its own CommitId (three distinct ones with the doc
+    /// write's, whose scope also carries the install, step 3).
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` otherwise, before anything is read.
@@ -145,19 +151,14 @@ impl EnforceFirst<'_> {
                 && s.budget_grant() == Some((namespace, GRANT_KIND_NAMESPACE))
                 && s.profile_actor() == Some(actor)
         };
-        let install = self.install_scope.purpose() == ScopePurpose::LimitsAdmin
-            && self.install_scope.tenant_id() == Some(tenant)
-            && self.install_scope.limits_namespace() == Some(namespace)
-            && self.install_scope.profile_actor() == Some(actor);
-        let (Some(c1), Some(c2), Some(c3)) = (
+        let (Some(c1), Some(c3)) = (
             self.issue_scope.self_marked_commit(),
-            self.install_scope.self_marked_commit(),
             self.accept_scope.self_marked_commit(),
         ) else {
             return Err(violation());
         };
         // SEAM-03 INV-MD-02: never one CommitId for two transactions (each step reconciles on its own identity)
-        let ids = [c0, c1, c2, c3];
+        let ids = [c0, c1, c3];
         let distinct = ids
             .iter()
             .enumerate()
@@ -165,7 +166,6 @@ impl EnforceFirst<'_> {
         // two records never share a GrantId
         if !(budget(self.issue_scope)
             && budget(self.accept_scope)
-            && install
             && distinct
             && self.grant_id != self.envelope_id)
         {
@@ -669,18 +669,21 @@ pub(crate) struct InstallEvent {
     pub(crate) event_id: OutboxEventId,
     /// Advisory (ordering is the commit order): the change's wall-clock time.
     pub(crate) time_ns: i64,
-    /// The install scope's own CommitId.
+    /// The doc write scope's own CommitId (step 3's one transaction).
     pub(crate) commit_id: Option<CommitId>,
     pub(crate) policy_generation: u64,
 }
 
-/// Step 3 inside the install scope's transaction (module docs). The `bool` is whether anything was queued.
+/// Step 3's install, inside the doc write's transaction (module docs), queued before the document. `None`: the same
+/// generation and fence are already Active, nothing queued. Otherwise the instance and shards are queued and the
+/// install's `limits.changed` draft is returned, for the caller to emit with the document's audit row in one
+/// `emit_all` (SEAM-03 INV-MD-31: a second `emit` in one transaction would claim the same order).
 pub(crate) async fn stage_install<T: GuardedTxn>(
     txn: &mut T,
     namespace: NamespaceId,
     issued: &Issued,
     event: &InstallEvent,
-) -> Result<((), bool), MdError> {
+) -> Result<Option<OutboxEventDraft>, MdError> {
     let key = GrantInstanceKey {
         grant_kind: GRANT_KIND_NAMESPACE,
         grant: issued.grant_id,
@@ -692,7 +695,7 @@ pub(crate) async fn stage_install<T: GuardedTxn>(
             && v.record.grant_generation == issued.generation
             && v.record.fence == issued.fence
     }) {
-        return Ok(((), false));
+        return Ok(None);
     }
     let now_ms = txn.start_ts() >> 18;
     let instance = GrantInstance {
@@ -739,8 +742,9 @@ pub(crate) async fn stage_install<T: GuardedTxn>(
     // limits emits exactly one `limits.changed` at the installed grant generation, the value `/limits` reports as
     // `enforced_generation` (never the configured document's); the no-op return above emits nothing
     let data = LimitsChanged::namespace(*namespace.as_bytes(), issued.generation).encode_data()?;
-    // SEAM-03 INV-MD-30: a namespace-level event: partition 0, at the head's next order through `emit` (INV-MD-31)
-    txn.emit(OutboxEventDraft {
+    // SEAM-03 INV-MD-30: a namespace-level event: partition 0, at the head's next order through the caller's `emit_all`
+    // (INV-MD-31)
+    Ok(Some(OutboxEventDraft {
         event_id: event.event_id,
         class: EventClass::LimitsChanged,
         partition: 0,
@@ -749,9 +753,7 @@ pub(crate) async fn stage_install<T: GuardedTxn>(
         policy_generation: event.policy_generation,
         trace_id: None,
         data,
-    })
-    .await?;
-    Ok(((), true))
+    }))
 }
 
 /// Step 4 inside the accept scope's transaction (module docs). The `bool` is whether anything was queued.
@@ -792,15 +794,17 @@ pub(crate) async fn stage_accept<T: GuardedTxn>(
     }
 }
 
-/// Steps 1-4 (module docs) for `req`, under `enforce`'s scopes (already checked by [`EnforceFirst::check`]).
+/// Steps 1-2 (module docs) for `req`, under `enforce`'s scopes (already checked by [`EnforceFirst::check`]). `None`: a
+/// replay (the doc write answers the stored outcome) or a change that grants nothing; otherwise the namespace's grant
+/// as issued, or carried forward with equal amounts, for step 3's install.
 ///
 /// # Errors
 /// As [`crate::scope_limits::put_namespace_limits`]'s for these steps.
-pub(crate) async fn apply_enforced_first<A>(
+pub(crate) async fn issue_enforced_first<A>(
     authority: &A,
     req: &PutScopeLimitsRequest<'_>,
     enforce: &EnforceFirst<'_>,
-) -> Result<(), MdError>
+) -> Result<Option<Issued>, MdError>
 where
     A: MetadataAuthority,
     for<'t> A::Txn<'t>: BucketAdminTxn,
@@ -818,7 +822,7 @@ where
     };
     // a replay: the doc write answers the stored outcome; nothing is issued again
     let Some(candidate) = candidate else {
-        return Ok(());
+        return Ok(None);
     };
     // 2. ISSUE
     let s = enforce.issue_scope;
@@ -837,28 +841,30 @@ where
         audit: &enforce.audit,
     };
     let r = stage_issue(&mut txn, &input).await;
-    let Some(issued) = settle(txn, r).await? else {
-        return Ok(());
-    };
-    // 3. INSTALL
-    let s = enforce.install_scope;
-    let mut txn = authority
-        .begin(s, TxnOptions::publication(s.deadline()))
-        .await?;
-    let event = InstallEvent {
-        event_id: enforce.limits_event_id,
-        time_ns: enforce.audit.occurred_ns,
-        commit_id: s.self_marked_commit().copied(),
-        policy_generation: enforce.policy_generation,
-    };
-    let r = stage_install(&mut txn, namespace, &issued, &event).await;
-    settle(txn, r).await?;
-    // 4. ACCEPT
+    settle(txn, r).await
+}
+
+/// Step 4 (module docs): accepts `issued` once its install committed with the document (step 3).
+///
+/// # Errors
+/// As [`crate::scope_limits::put_namespace_limits`]'s for this step.
+pub(crate) async fn accept_enforced_first<A>(
+    authority: &A,
+    req: &PutScopeLimitsRequest<'_>,
+    enforce: &EnforceFirst<'_>,
+    issued: &Issued,
+) -> Result<(), MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
+    let tenant = req.scope.tenant_id().ok_or_else(violation)?;
+    let namespace = req.scope.limits_namespace().ok_or_else(violation)?;
     let s = enforce.accept_scope;
     let mut txn = authority
         .begin(s, TxnOptions::publication(s.deadline()))
         .await?;
-    let r = stage_accept(&mut txn, tenant, namespace, &issued).await;
+    let r = stage_accept(&mut txn, tenant, namespace, issued).await;
     settle(txn, r).await
 }
 

@@ -51,10 +51,11 @@
 //!      `TEL_AUDIT_RESERVE_FULL`, writes nothing), then the outcome's `0x0B` record naming the event's head seq.
 //!
 //!   All of it commits together or none of it does (SEAM-17 INV-MGT-12).
-//! - **Enforced first (S4.19 T3, SEAM-21 §3.8.3).** Before a namespace's document is written, [`put_namespace_limits`]
-//!   issues, installs and accepts the namespace's BudgetGrant in their own transactions ([`crate::budget_grant`]).
-//!   A tenant's document is still configured only (no envelope refresh), no `limits.changed` event is emitted, and
-//!   nothing charges a namespace's shards yet, so `/limits` reports `apply_state` `pending`.
+//! - **Enforced first (S4.19 T3, SEAM-21 §3.8.3).** [`put_namespace_limits`] issues the namespace's BudgetGrant in its
+//!   own transaction, installs it in the document's own transaction (#3002 M1: the install commits only with the
+//!   document, so enforcement never exceeds it), then accepts it ([`crate::budget_grant`]). A tenant's document is
+//!   still configured only (no envelope refresh), and nothing charges a namespace's shards yet, so `/limits` reports
+//!   `apply_state` `pending`.
 
 use std::collections::BTreeMap;
 
@@ -342,10 +343,16 @@ pub(crate) async fn prepare<T: BucketAdminTxn>(
     })
 }
 
+/// The doc write with step 3's install of `install`'s grant (module docs of [`crate::budget_grant`]) in the same
+/// transaction, queued only once the doc write's own checks pass (a replay or a refusal reads no instance or shard).
 async fn stage_put<T: BucketAdminTxn, F: ProfileAudit>(
     txn: &mut T,
     req: &PutScopeLimitsRequest<'_>,
     audit: F,
+    install: Option<(
+        &crate::budget_grant::Issued,
+        &crate::budget_grant::InstallEvent,
+    )>,
 ) -> Result<NamespaceLimitsWritten, MdError> {
     let (key, current_revision, stored, next, configured) = match prepare(txn, req).await? {
         Prepared::Replay(w) => return Ok(w),
@@ -372,13 +379,38 @@ async fn stage_put<T: BucketAdminTxn, F: ProfileAudit>(
     };
     // SEAM-03 INV-MD-38: the body's own rules before it is queued (a writer never stores what a reader refuses)
     doc.check()?;
-    // SEAM-21 INV-ADM-17: (S4.19 T3, §3.8.3 enforced-first) `put_namespace_limits` has already issued, installed and
-    // accepted the namespace's grant from these terms in their own transactions; the document is written last, at the
-    // grant's `source_generation`
+    // SEAM-21 INV-ADM-17: (§3.8.3, #3002 M1) step 3's install, in this transaction, once the doc write's checks
+    // passed; it writes one instance and one shard per granted `Max` dimension, at most the dimension registry's rows
+    // (the patch names each dimension once), so the transaction stays bounded
+    let changed = match install {
+        Some((issued, event)) => {
+            let namespace = scope
+                .limits_namespace()
+                .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+            crate::budget_grant::stage_install(txn, namespace, issued, event).await?
+        }
+        None => None,
+    };
+    // SEAM-21 INV-ADM-17: (S4.19 T3, §3.8.3 enforced-first; #3002 M1) `put_namespace_limits` has already issued the
+    // namespace's grant from these terms, and its install is queued in THIS transaction: the document, at the grant's
+    // `source_generation`, commits with the install or neither does (a lost `If-Match` installs nothing)
     txn.put_if_revision(&key, &doc, current_revision)?;
     // SEAM-18 INV-TEL-02: the change's T1 audit row commits with it or not at all (SEAM-17 §3.6 "Storage")
     let (draft, audit_event_id) = audit(stored, next)?;
-    let at = txn.emit(draft).await?;
+    let at = match changed {
+        None => txn.emit(draft).await?,
+        // SEAM-03 INV-MD-31: one partition's events of one transaction go through ONE `emit_all` (consecutive orders)
+        Some(changed) if changed.partition == draft.partition => txn
+            .emit_all(vec![changed, draft])
+            .await?
+            .pop()
+            .ok_or_else(|| integrity("outbox emit gave no position"))?,
+        // different partitions have different heads
+        Some(changed) => {
+            txn.emit(changed).await?;
+            txn.emit(draft).await?
+        }
+    };
     // SEAM-20 INV-ERR-24: the outcome's idempotency record, in the same transaction; insert-if-absent, so a concurrent
     // first request under the same key conflicts instead of overwriting
     txn.put_if_revision(
@@ -410,10 +442,10 @@ async fn stage_put<T: BucketAdminTxn, F: ProfileAudit>(
 
 /// Applies a namespace limits change ENFORCED-FIRST (SEAM-21 §3.8.3; S4.19 T3, module docs of
 /// [`crate::budget_grant`]): a read-only PRE transaction runs the doc write's checks; then the namespace's BudgetGrant
-/// is issued (infrastructure), installed (namespace) and accepted (infrastructure), each in its own transaction under
-/// `enforce`'s scopes; then the configured document is written with its T1 audit row and idempotency record in one
-/// transaction, or the stored outcome of an earlier commit under the same key and digest is answered (a replay
-/// issues nothing).
+/// is issued (infrastructure, under `enforce`'s issue scope); then ONE namespace transaction installs it and writes
+/// the configured document with its T1 audit row and idempotency record (#3002 M1: enforcement never exceeds the
+/// document), or answers the stored outcome of an earlier commit under the same key and digest (a replay issues and
+/// installs nothing); then the grant is accepted (infrastructure, `enforce`'s accept scope).
 ///
 /// # Errors
 /// - `MD_SCOPE_VIOLATION`: not a self-marked `LimitsAdmin` scope whose actor is `idem.actor`, or `enforce`'s scopes
@@ -422,17 +454,20 @@ async fn stage_put<T: BucketAdminTxn, F: ProfileAudit>(
 ///   `Issued`/`Accepted`, nothing written.
 /// - `ADM_LIMIT_ENCODING_INVALID`: an empty change or one naming a dimension twice, before anything is read.
 /// - `ERR_IDEMPOTENCY_KEY_REUSED`: the key fingerprint's record holds another binding digest.
-/// - `ERR_REVISION_CONFLICT`: `expected_generation` is not the stored generation (0 for no document).
+/// - `ERR_REVISION_CONFLICT`: `expected_generation` is not the stored generation (0 for no document); after the
+///   issue, the install is not committed either (the grant stays `Issued`, never installed).
 /// - `AUZ_DENIED`, `ADM_DIMENSION_UNSUPPORTED`, `ERR_UNSUPPORTED`, `ADM_PARENT_LIMIT`: SEAM-21 §3.5's refusals;
 ///   `ADM_PARENT_LIMIT` also for a grant that does not fit its tenant envelope (INV-ADM-04).
-/// - `MD_CONFLICT`: the owner rows moved between the PRE check and the issue, or the grant moved before its install
-///   or acceptance.
+/// - `MD_CONFLICT`: the owner rows moved between the PRE check and the issue, or a hot row (instance, shard, document)
+///   moved under the install-and-document transaction (retryable). A failed acceptance after that transaction committed
+///   is logged and answered as the committed change (the grant stays `Issued`).
 /// - `MD_BOUND_EXCEEDED`: the tenant holds more than `MAX_BUDGET_GRANT_SCAN` BudgetGrant rows.
 /// - `TEL_AUDIT_RESERVE_FULL`: the infrastructure audit stream is at a reserve floor; nothing issued.
 /// - `ADM_DIMENSION_UNKNOWN` / `MD_VALUE_MALFORMED`: a stored record this binary cannot read.
 /// - the audit closures' refusals; `MD_AMBIGUOUS_COMMIT` with a step's `CommitId`, or the store's failure class.
 ///   A refusal in the PRE check or the issue writes nothing anywhere; a refusal after the issue leaves the committed
-///   steps (a retry under the same key finishes them as no-ops).
+///   steps (a retry under the same key finishes them as no-ops); a refusal of the install-and-document transaction
+///   (a conflict on a hot shard `0x61` included: `MD_CONFLICT`, retryable) commits neither.
 pub async fn put_namespace_limits<A, F>(
     authority: &A,
     req: &PutScopeLimitsRequest<'_>,
@@ -460,24 +495,45 @@ where
     req.patch.check().map_err(patch_error)?;
     // SEAM-03 INV-MD-02: each step's scope is this change's, with its own CommitId, before anything is read
     enforce.check(req.scope)?;
-    // SEAM-21 OD-ADM-10: §3.8.3 enforced-first, owner check -> issue -> install -> accept -> configured document (owner rulings, nv-stx7)
-    crate::budget_grant::apply_enforced_first(authority, req, enforce).await?;
+    // SEAM-21 OD-ADM-10: §3.8.3 enforced-first, owner check -> issue -> install + configured document -> accept (owner
+    // rulings, nv-stx7; #3002 M1 order: nv-stx7, nv-stx8, nv-stx5, 18 Nov)
+    let issued = crate::budget_grant::issue_enforced_first(authority, req, enforce).await?;
+    let event = crate::budget_grant::InstallEvent {
+        event_id: enforce.limits_event_id,
+        time_ns: enforce.audit.occurred_ns,
+        commit_id: req.scope.self_marked_commit().copied(),
+        policy_generation: enforce.policy_generation,
+    };
     let mut txn = authority
         .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
         .await?;
-    match stage_put(&mut txn, req, audit).await {
+    let written = match stage_put(&mut txn, req, audit, issued.as_ref().map(|i| (i, &event))).await
+    {
         // the commit is self-marked (the scope's CommitId, recorded in the document): no marker row
-        Ok(w) if !w.replayed => txn.commit(None).await.map(|_| w),
-        // a replay wrote nothing: the transaction is let go
+        Ok(w) if !w.replayed => txn.commit(None).await.map(|_| w)?,
+        // a replay wrote nothing (its install and acceptance are the first request's): the transaction is let go
         Ok(w) => {
             let _ = txn.rollback().await;
-            Ok(w)
+            return Ok(w);
         }
         Err(e) => {
             let _ = txn.rollback().await;
-            Err(e)
+            return Err(e);
         }
+    };
+    // the change is configured and enforced once step 3 committed: a lost acceptance leaves the grant `Issued` with its
+    // instance Active (the owed grant reconciler, MINOR-LOG), never a failed answer for a committed change
+    if let Some(issued) = &issued
+        && let Err(e) =
+            crate::budget_grant::accept_enforced_first(authority, req, enforce, issued).await
+    {
+        tracing::warn!(
+            code = %e.code(),
+            grant_generation = issued.generation,
+            "namespace limits: committed with its install; the grant's acceptance failed and stays Issued"
+        );
     }
+    Ok(written)
 }
 
 /// A tenant limits change's outcome: the new generation and where its T2 audit event sits; for a replay, the first
