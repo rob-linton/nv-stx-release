@@ -29,7 +29,9 @@
     clippy::expect_used,
     clippy::panic,
     clippy::print_stdout,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::duplicate_mod,
+    reason = "a real-TiKV test: the CP-019 harness files are shared with exec::serve::lineage_e2e_tests"
 )]
 
 #[allow(dead_code)]
