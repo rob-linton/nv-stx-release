@@ -6657,6 +6657,7 @@ async fn s412b_r1e_b_the_scrub_of_another_namespace_reaches_no_stripe() {
         &req.key,
         stripe,
         None,
+        None,
     )
     .await;
     assert!(
@@ -6677,6 +6678,7 @@ async fn s412b_r1e_b_the_scrub_of_another_namespace_reaches_no_stripe() {
         req.bucket,
         &req.key,
         stripe,
+        None,
         None,
     )
     .await
@@ -6866,7 +6868,7 @@ async fn s412b_m3_a_scrub_context_deletes_nothing_whatever_the_reclaimer_flag() 
         .await
         .unwrap_err();
     assert_eq!(e.code(), violation, "retire (handoffs)");
-    let e = trim_outbox(&md, &scope, 0, &[], bucket, i64::MAX, &mut mint)
+    let e = trim_outbox(&md, &scope, 0, &[], &[], bucket, i64::MAX, &mut mint)
         .await
         .unwrap_err();
     assert_eq!(e.code(), violation, "outbox trim");
@@ -8165,6 +8167,616 @@ async fn s412b_r1i_deny_disagreeing_or_unverified_data_headers_derive_no_parity_
             "{what}: member 5 keeps its old copy"
         );
     }
+}
+
+// ---- S4.12b part (b): the scrub repairs a lost DATA member of a SEALED stripe, with no GET ------------------------------
+
+/// What a [`ScrubDouble`] answers a scrub open.
+#[derive(Clone, Copy, Debug)]
+enum ScrubAnswer {
+    /// Opens as [`AadXorOpener`] does (the AEAD verify over the escrow-framed header), under its revocation sequence.
+    Open,
+    /// As `Open`, then the revocation sequence advances (a revocation between the unwrap and the offer, R1' test (b)).
+    RevokedAfterUnwrap,
+    /// The envelope does not authenticate under the granted key (a tampered escrow): `Authentication`.
+    Tampered,
+    /// The KMS refuses the key: `KeyUnavailable { busy }` (`busy`: RATE_LIMITED or UNAVAILABLE).
+    Refused { busy: bool },
+    /// The key path refuses with `OpenError::Key(code)` (cp011's own context guard: `ERR_CONCEALED_DENIED`;
+    /// `bucket_keys`: `ERR_UNSUPPORTED` or `ERR_INTERNAL`), every call.
+    KeyErr(nv_stx_errors::ErrorCode),
+    /// As `KeyErr` on the first call, then `Open` (the namespace's next member opens in the same pass).
+    KeyErrThenOpen(nv_stx_errors::ErrorCode),
+    /// Must never be called (a plain stripe's scrub, a refused context): panics, after counting the call.
+    Never,
+}
+
+/// S4.12b part (b): the scrub's opener double (design §4: the AAD-checking [`AadXorOpener`] behind the scrub's door).
+/// It counts its scrub opens, holds a stand-in DEK only inside each open (a flag set while it lives), and records
+/// whether that DEK was alive when the scrub asked whether its key use is still current (the last step before the
+/// offer).
+struct ScrubDouble {
+    answer: Mutex<ScrubAnswer>,
+    calls: AtomicUsize,
+    seq: AtomicU64,
+    dek_alive: Arc<std::sync::atomic::AtomicBool>,
+    dek_alive_at_offer: std::sync::atomic::AtomicBool,
+    checks: AtomicUsize,
+}
+
+impl ScrubDouble {
+    fn new(answer: ScrubAnswer) -> Arc<Self> {
+        Arc::new(Self {
+            answer: Mutex::new(answer),
+            calls: AtomicUsize::new(0),
+            seq: AtomicU64::new(7),
+            dek_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            dek_alive_at_offer: std::sync::atomic::AtomicBool::new(false),
+            checks: AtomicUsize::new(0),
+        })
+    }
+    fn set(&self, answer: ScrubAnswer) {
+        *self.answer.lock().unwrap() = answer;
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::Acquire)
+    }
+}
+
+/// A stand-in DEK: alive while it exists.
+struct DekFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl DekFlag {
+    fn new(flag: &Arc<std::sync::atomic::AtomicBool>) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(Arc::clone(flag))
+    }
+}
+
+impl Drop for DekFlag {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl nv_stx_object_io::pipeline::seal::RecordOpener for ScrubDouble {
+    fn open(
+        &self,
+        ctx: &nv_stx_types::context::RequestContext,
+        header: &nv_stx_format::record::RecordHeaderV1,
+        superseding: Option<&nv_stx_object_io::pipeline::seal::Superseding>,
+        buf: &mut [u8],
+    ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
+        AadXorOpener.open(ctx, header, superseding, buf)
+    }
+
+    fn open_for_scrub(
+        &self,
+        ctx: &nv_stx_types::context::RequestContext,
+        header: &nv_stx_format::record::RecordHeaderV1,
+        superseding: Option<&nv_stx_object_io::pipeline::seal::Superseding>,
+        buf: &mut [u8],
+    ) -> Result<nv_stx_object_io::pipeline::seal::KeyUse, nv_stx_object_io::pipeline::seal::OpenError>
+    {
+        use nv_stx_object_io::pipeline::seal::{KeyUse, OpenError};
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        let answer = *self.answer.lock().unwrap();
+        match answer {
+            ScrubAnswer::Never => panic!("the opener was called where it must never be"),
+            ScrubAnswer::Tampered => {
+                buf.fill(0);
+                Err(OpenError::Authentication)
+            }
+            ScrubAnswer::Refused { busy } => {
+                buf.fill(0);
+                Err(OpenError::KeyUnavailable { busy })
+            }
+            ScrubAnswer::KeyErr(code) | ScrubAnswer::KeyErrThenOpen(code) => {
+                if matches!(answer, ScrubAnswer::KeyErrThenOpen(_)) {
+                    self.set(ScrubAnswer::Open);
+                }
+                buf.fill(0);
+                Err(OpenError::Key(
+                    nv_stx_errors::NvStxError::builder(code).build(),
+                ))
+            }
+            ScrubAnswer::Open | ScrubAnswer::RevokedAfterUnwrap => {
+                // the "unwrap": a DEK for this one open, under the session's revocation sequence now
+                let dek = DekFlag::new(&self.dek_alive);
+                let used = KeyUse::at(self.seq.load(Ordering::Acquire));
+                let opened = AadXorOpener.open(ctx, header, superseding, buf);
+                drop(dek);
+                if matches!(answer, ScrubAnswer::RevokedAfterUnwrap) {
+                    self.seq.fetch_add(1, Ordering::AcqRel);
+                }
+                opened.map(|()| used)
+            }
+        }
+    }
+
+    fn key_use_current(
+        &self,
+        _ctx: &nv_stx_types::context::RequestContext,
+        used: nv_stx_object_io::pipeline::seal::KeyUse,
+    ) -> bool {
+        self.checks.fetch_add(1, Ordering::AcqRel);
+        if self.dek_alive.load(Ordering::Acquire) {
+            self.dek_alive_at_offer.store(true, Ordering::Release);
+        }
+        used.revocation_seq() == self.seq.load(Ordering::Acquire)
+    }
+}
+
+/// S4.12b part (b): the host's scrub mint double. It seeds nothing (the namespace is noted), and its scrub-open mint
+/// answers `ctx` (the kernel's scrub-open context in the allow cases; a noted request context or another bucket's or
+/// namespace's in the deny cases), counting each mint.
+struct OpenMint {
+    ctx: Mutex<Option<Arc<nv_stx_types::context::RequestContext>>>,
+    opens: AtomicUsize,
+}
+
+impl OpenMint {
+    fn answering(ctx: Option<Arc<nv_stx_types::context::RequestContext>>) -> Self {
+        Self {
+            ctx: Mutex::new(ctx),
+            opens: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl crate::exec::reclaim::ScrubMint for Arc<OpenMint> {
+    fn seeds(&self) -> Vec<nv_stx_types::scope::NamespaceScope> {
+        Vec::new()
+    }
+    fn mint(
+        &self,
+        _scope: nv_stx_types::scope::NamespaceScope,
+    ) -> crate::exec::reclaim::ScrubMinted<'_> {
+        Box::pin(async { None })
+    }
+    fn mint_open(
+        &self,
+        _scope: nv_stx_types::scope::NamespaceScope,
+        _bucket: nv_stx_types::id::BucketId,
+    ) -> nv_stx_object_io::pipeline::scrub_open::MintedOpen<
+        '_,
+        Arc<nv_stx_types::context::RequestContext>,
+    > {
+        self.opens.fetch_add(1, Ordering::AcqRel);
+        let got = self.ctx.lock().unwrap().clone();
+        Box::pin(async move { got })
+    }
+}
+
+/// S4.12b part (b): a sealed one-stripe 4+2 PUT of [`body`] at StorageFormatVersion 2 (encrypt then code, the
+/// [`AadXorSealer`]), published; as the R1g tests write it. Returns the bed, the rows, the request and the encrypted
+/// bucket's request context.
+async fn sealed_stripe(
+    tag: &str,
+    id: u8,
+) -> (
+    Bed,
+    Mem,
+    PutRequest,
+    Arc<nv_stx_types::context::RequestContext>,
+) {
+    use crate::exec::audit_sealer::run_tests::{ctx_for_format, tid};
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+    let bed = ec_plain_sealed_bed(tag);
+    let enc = ctx_for_format(
+        *ctx().scope(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::encrypted(nv_stx_types::ReprTag {
+                code: 0x0202,
+                version: 1,
+            })
+            .unwrap(),
+            security_domain: tid(0x0F),
+        },
+        nv_stx_format::ec_fragment::STORAGE_FORMAT_V2,
+    );
+    let body = body();
+    let req = put_req(LEN as u64, tag.as_bytes());
+    let limits = ec_limits(LEN as u64, 4, &EngineLimits::DEFAULT).unwrap();
+    let scopes = write_scopes(&bed.pools, &enc, CAP).unwrap();
+    let w = ec_wiring(&bed, &enc, &scopes, 0, 1, None);
+    let mut s = PutSession::begin_sealed(
+        &enc,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x43; 16]).unwrap(),
+        Box::new(AadXorSealer),
+    )
+    .unwrap();
+    assert!(s.set_ec(&enc, w.coded.unwrap()).unwrap());
+    assert!(s.set_descriptor_auth(Arc::new(TestDescriptorAuth)));
+    let mut rids = EcIds(Ids(id, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    let md = publish_ready(&enc, &req, &ready).await;
+    (bed, md, req, enc)
+}
+
+/// Member `i` of the one stripe in `md`.
+fn stripe_member(md: &Mem, i: u32) -> RecordDirectoryEntry {
+    md.rows_of::<RecordDirectoryEntry>()
+        .into_iter()
+        .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == i))
+        .expect("the stripe's member")
+}
+
+/// S4.12b part (b): a reclaimer that scrubs (repair queue, the stripes' coder and descriptor authenticator), holds the
+/// scrub `opener` and the scrub `mint`, and has noted `noted` (the request context of the object's PUT).
+fn sealed_scrubber(
+    queue: &Arc<nv_stx_object_io::pipeline::repair::RepairQueue>,
+    opener: Arc<dyn nv_stx_object_io::pipeline::seal::RecordOpener>,
+    mint: &Arc<OpenMint>,
+    noted: &nv_stx_types::context::RequestContext,
+) -> crate::exec::reclaim::Reclaimer {
+    let r = crate::exec::reclaim::Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(r.set_repair_queue(Arc::clone(queue)));
+    assert!(r.set_parity_coder(crate::ec::tests::test_coder()));
+    assert!(r.set_descriptor_auth(Arc::new(TestDescriptorAuth)));
+    assert!(r.set_record_opener(opener));
+    assert!(r.set_scrub_mint(Box::new(Arc::clone(mint))));
+    r.note(noted, CAP);
+    r
+}
+
+/// The kernel's scrub-open context for the bucket of `enc` (its namespace's).
+fn kernel_open_ctx(
+    enc: &nv_stx_types::context::RequestContext,
+) -> Arc<nv_stx_types::context::RequestContext> {
+    crate::exec::audit_sealer::run_tests::scrub_open_ctx_of(
+        enc,
+        *enc.scope(),
+        enc.bucket().unwrap(),
+    )
+}
+
+/// S4.12b part (b) ALLOW (XO MAJOR; the design's allow test; nv-stx's (d), nv-stx7's R1'): sealed data member 1 of a
+/// 4+2 stripe is corrupt on disk and no GET ever reads the object. The first reclaimer pass scrubs the stripe, rebuilds
+/// member 1's ciphertext, opens it once under the kernel's scrub-open context (minted for this stripe) and offers the
+/// verified ciphertext: `scrub_bad` 1, one queued member, one open, no DEK alive at the offer. The second pass repairs it
+/// on its own pool under the same record ID, with the same sealed representation. The object then reads back exact with
+/// pool 0 lost (which needs member 1), opened from member 1's rewritten header by the AAD-checking opener.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_b_the_scrub_repairs_a_lost_sealed_data_member_with_no_get() {
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    let (bed, md, req, enc) = sealed_stripe("sb-allow", 0xD1).await;
+    let before = stripe_member(&md, 1);
+    corrupt(&bed.roots[1]);
+    let queue = Arc::new(RepairQueue::new());
+    let opener = ScrubDouble::new(ScrubAnswer::Open);
+    let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
+    let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
+
+    let first = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!(first.scrub_bad, 1, "the scrub found member 1: {first:?}");
+    assert_eq!(first.scrub_unverifiable, 0, "{first:?}");
+    assert_eq!(queue.len(), 1, "and offered its verified ciphertext");
+    assert_eq!(opener.calls(), 1, "one open");
+    assert_eq!(
+        mint.opens.load(Ordering::Acquire),
+        1,
+        "one context, minted for the stripe"
+    );
+    assert!(
+        opener.checks.load(Ordering::Acquire) >= 1,
+        "the key use was checked before the offer"
+    );
+    assert!(
+        !opener.dek_alive_at_offer.load(Ordering::Acquire),
+        "R1': no DEK alive at the offer"
+    );
+
+    let second = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!(second.repaired_members, 1, "{second:?}");
+    assert!(queue.is_empty());
+    let after = stripe_member(&md, 1);
+    let (old, new) = (
+        decode_locator(&before.placements[0].locator).unwrap(),
+        decode_locator(&after.placements[0].locator).unwrap(),
+    );
+    assert_eq!(after.record_id, before.record_id, "the same record");
+    assert_eq!(new.pool_id, old.pool_id, "on its own pool");
+    assert_ne!(new.segment_id, old.segment_id, "in another segment");
+    assert_eq!(
+        after.representation, before.representation,
+        "the same sealed representation"
+    );
+    let get = engine(&bed, rows_copy(&md));
+    assert!(get.set_record_opener(Arc::new(AadXorOpener)));
+    reads_exact(&get, &req, &body(), &bed.pools, &[0]).await;
+}
+
+/// S4.12b part (b) DENY (the design's tampered-escrow deny; nv-stx's (b) and (f)): sealed data member 1's header is
+/// unreadable and its escrow entry tampered (its escrow-framed header does not authenticate under the granted key). The
+/// scrub's open fails: `scrub_bad` 1 (an integrity finding), nothing queued, and the next pass switches no row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_b_a_tampered_escrow_gives_no_scrub_offer_and_an_integrity_finding() {
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    let (bed, md, _req, enc) = sealed_stripe("sb-tamper", 0xD2).await;
+    let before = stripe_member(&md, 1);
+    corrupt_header(&bed.roots[1]);
+    let queue = Arc::new(RepairQueue::new());
+    let opener = ScrubDouble::new(ScrubAnswer::Tampered);
+    let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
+    let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
+    let first = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!(first.scrub_bad, 1, "an integrity finding: {first:?}");
+    assert_eq!(first.scrub_unverifiable, 0, "{first:?}");
+    assert_eq!(opener.calls(), 1, "the one open failed");
+    assert!(queue.is_empty(), "no offer from an unverified escrow");
+    let second = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!(second.repaired_members, 0, "{second:?}");
+    assert_eq!(stripe_member(&md, 1), before, "no row switch");
+}
+
+/// S4.12b part (b) DENY (the design's wrong-tenant-or-bucket deny; nv-stx7's condition 2 and test (a); nv-stx's (b)
+/// and (f)): sealed data member 1 is corrupt. Whatever the scrub-open mint answers that is not the kernel's scrub-open
+/// context of the stripe's bucket and namespace is refused by object-io's guard before any open: the noted tenant
+/// request context of the object's own bucket (a), the kernel's scrub-open context of another bucket of the namespace,
+/// and one of the same bucket ID in another namespace. Each: zero opener calls, nothing queued, `scrub_bad` 1 (the guard
+/// tripping is a finding). PRESERVE on the same stripe: the kernel's own scrub-open context opens and offers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_b_a_context_for_another_bucket_or_namespace_or_a_tenant_context_never_opens() {
+    use crate::exec::audit_sealer::run_tests::{scrub_open_ctx_of, tid};
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    let (bed, md, _req, enc) = sealed_stripe("sb-guard", 0xD3).await;
+    corrupt(&bed.roots[1]);
+    let own = enc.bucket().unwrap().clone();
+    let mut other_bucket = own.clone();
+    other_bucket.bucket = tid(0x5B);
+    let mut other_scope = *enc.scope();
+    other_scope.namespace = tid(0x77);
+    let cases: [(&str, Arc<nv_stx_types::context::RequestContext>); 3] = [
+        ("the noted tenant request context", Arc::clone(&enc)),
+        (
+            "another bucket's scrub-open context",
+            scrub_open_ctx_of(&enc, *enc.scope(), &other_bucket),
+        ),
+        (
+            "another namespace's scrub-open context",
+            scrub_open_ctx_of(&enc, other_scope, &own),
+        ),
+    ];
+    for (name, wrong) in cases {
+        let queue = Arc::new(RepairQueue::new());
+        let opener = ScrubDouble::new(ScrubAnswer::Never);
+        let mint = Arc::new(OpenMint::answering(Some(wrong)));
+        let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
+        let run = pass_without(&bed, &md, &reclaim, None).await;
+        assert_eq!(opener.calls(), 0, "{name}: refused before any open");
+        assert!(queue.is_empty(), "{name}: nothing offered");
+        assert_eq!(
+            run.scrub_bad, 1,
+            "{name}: the guard tripping is a finding: {run:?}"
+        );
+        assert_eq!(mint.opens.load(Ordering::Acquire), 1, "{name}");
+    }
+    // PRESERVE
+    let queue = Arc::new(RepairQueue::new());
+    let opener = ScrubDouble::new(ScrubAnswer::Open);
+    let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
+    let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
+    pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!((opener.calls(), queue.len()), (1, 1), "PRESERVE");
+}
+
+/// S4.12b part (b), nv-stx7's R1' test (b): the revocation sequence advances between the unwrap and the offer. The AEAD
+/// verify passed, but nothing is offered: unverifiable this pass (not `scrub_bad`), no DEK alive when it was checked.
+/// The next pass, with the sequence steady, offers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_b_a_revocation_between_unwrap_and_offer_gives_no_offer() {
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    let (bed, md, _req, enc) = sealed_stripe("sb-revoked", 0xD4).await;
+    corrupt(&bed.roots[1]);
+    let queue = Arc::new(RepairQueue::new());
+    let opener = ScrubDouble::new(ScrubAnswer::RevokedAfterUnwrap);
+    let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
+    let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
+    let run = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!(opener.calls(), 1);
+    assert!(queue.is_empty(), "no offer after the sequence moved");
+    assert_eq!(
+        (run.scrub_bad, run.scrub_unverifiable),
+        (0, 1),
+        "unverifiable, never scrub_bad: {run:?}"
+    );
+    assert_eq!(opener.checks.load(Ordering::Acquire), 1);
+    assert!(
+        !opener.dek_alive_at_offer.load(Ordering::Acquire),
+        "no DEK alive at the check"
+    );
+    // PRESERVE: the next pass retries and offers
+    opener.set(ScrubAnswer::Open);
+    let run = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!((run.scrub_bad, queue.len()), (1, 1), "{run:?}");
+}
+
+/// S4.12b part (b), nv-stx7's condition 5 and test (c): an unwrap the KMS refuses as unavailable or destroyed
+/// (`KEY_UNAVAILABLE`, `KeyUnavailable { busy: false }`; the status mapping is cp011's unit test) gives no offer and NO
+/// integrity finding: `scrub_bad` 0, counted unverifiable, nothing queued. PRESERVE: once the key is released, the next
+/// pass offers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_b_an_unwrap_refused_as_unavailable_is_unverifiable_never_scrub_bad() {
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    let (bed, md, _req, enc) = sealed_stripe("sb-refused", 0xD5).await;
+    corrupt(&bed.roots[1]);
+    let queue = Arc::new(RepairQueue::new());
+    let opener = ScrubDouble::new(ScrubAnswer::Refused { busy: false });
+    let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
+    let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
+    for _ in 0..2 {
+        let run = pass_without(&bed, &md, &reclaim, None).await;
+        assert_eq!(
+            (run.scrub_bad, run.scrub_unverifiable),
+            (0, 1),
+            "no integrity finding: {run:?}"
+        );
+        assert!(queue.is_empty());
+    }
+    assert_eq!(
+        opener.calls(),
+        2,
+        "a quiet refusal holds nothing: each pass retries"
+    );
+    opener.set(ScrubAnswer::Open);
+    let run = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!((run.scrub_bad, queue.len()), (1, 1), "PRESERVE: {run:?}");
+}
+
+/// S4.12b part (b), nv-stx7's R2 (and condition 6): sealed data members 1 and 2 are corrupt and the KMS answers the
+/// first unwrap RATE_LIMITED or UNAVAILABLE (busy). The pass stops that namespace's opens at once: one call, member 2 not
+/// tried, both unverifiable, nothing queued, no retry. The next full pass, still within the 60 s hold, opens nothing.
+/// Once the hold has passed (shortened here), the next pass opens both and offers both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_b_a_busy_kms_answer_holds_the_namespace_until_a_later_pass_and_60_s() {
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    let (bed, md, _req, enc) = sealed_stripe("sb-busy", 0xD6).await;
+    corrupt(&bed.roots[1]);
+    corrupt(&bed.roots[2]);
+    let queue = Arc::new(RepairQueue::new());
+    let opener = ScrubDouble::new(ScrubAnswer::Refused { busy: true });
+    let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
+    let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
+    let run = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!(opener.calls(), 1, "stopped after the busy answer, no retry");
+    assert_eq!((run.scrub_bad, run.scrub_unverifiable), (0, 2), "{run:?}");
+    assert!(queue.is_empty());
+    opener.set(ScrubAnswer::Open);
+    let run = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!(opener.calls(), 1, "the next pass is within 60 s: held");
+    assert_eq!((run.scrub_bad, run.scrub_unverifiable), (0, 2), "{run:?}");
+    reclaim.set_open_hold(Duration::ZERO);
+    let run = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!(opener.calls(), 3, "after the hold, both members open");
+    assert_eq!((run.scrub_bad, queue.len()), (2, 2), "{run:?}");
+}
+
+/// S4.12b part (b), MED-1 of the review of df9c9d8a9 (nv-stx's (f), nv-stx7's R2): the opener's OWN context guard
+/// refuses the scrub-open context (cp011's `ERR_CONCEALED_DENIED`). That is a guard trip: `scrub_bad` 1 (an integrity
+/// finding), never unverifiable, nothing queued, and NO hold: the very next pass, well inside 60 s, opens again.
+/// PRESERVE: once the opener accepts the context, the next pass offers the member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_b_the_openers_guard_refusal_is_scrub_bad_and_holds_nothing() {
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    let (bed, md, _req, enc) = sealed_stripe("sb-oguard", 0xD7).await;
+    corrupt(&bed.roots[1]);
+    let queue = Arc::new(RepairQueue::new());
+    let opener = ScrubDouble::new(ScrubAnswer::KeyErr(
+        nv_stx_errors::err::ERR_CONCEALED_DENIED,
+    ));
+    let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
+    let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
+    let run = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!(opener.calls(), 1);
+    assert_eq!(
+        (run.scrub_bad, run.scrub_unverifiable),
+        (1, 0),
+        "a guard trip is scrub_bad: {run:?}"
+    );
+    assert!(queue.is_empty(), "nothing offered");
+    let run = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!(
+        opener.calls(),
+        2,
+        "no hold: the next pass, inside 60 s, opens again"
+    );
+    assert_eq!((run.scrub_bad, run.scrub_unverifiable), (1, 0), "{run:?}");
+    assert!(queue.is_empty());
+    // PRESERVE
+    opener.set(ScrubAnswer::Open);
+    let run = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!(
+        (opener.calls(), run.scrub_bad, queue.len()),
+        (3, 1, 1),
+        "PRESERVE: {run:?}"
+    );
+}
+
+/// S4.12b part (b), MED-1 of the review of df9c9d8a9 (nv-stx7's R2 and condition 5): sealed data members 1 and 2 are
+/// corrupt and the first member's open fails on a NON-busy key error (`bucket_keys`' `ERR_UNSUPPORTED`). That member
+/// is unverifiable this pass, never `scrub_bad`, and it holds nothing: the namespace's other member is still opened in
+/// the same pass and its verified ciphertext offered. The next pass, well inside 60 s, opens the first member again
+/// (no hold) and offers it, while the second is repaired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_b_a_non_busy_key_error_is_unverifiable_and_holds_no_other_member() {
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    let (bed, md, _req, enc) = sealed_stripe("sb-keyerr", 0xD8).await;
+    corrupt(&bed.roots[1]);
+    corrupt(&bed.roots[2]);
+    let queue = Arc::new(RepairQueue::new());
+    let opener = ScrubDouble::new(ScrubAnswer::KeyErrThenOpen(
+        nv_stx_errors::err::ERR_UNSUPPORTED,
+    ));
+    let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
+    let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
+    let run = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!(
+        opener.calls(),
+        2,
+        "the namespace's other member is still opened in the same pass"
+    );
+    assert_eq!(
+        (run.scrub_bad, run.scrub_unverifiable),
+        (1, 1),
+        "the refused member is unverifiable, the other offered: {run:?}"
+    );
+    assert_eq!(queue.len(), 1, "the other member's verified ciphertext");
+    let run = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!(run.repaired_members, 1, "{run:?}");
+    assert_eq!(
+        opener.calls(),
+        3,
+        "no hold: the refused member is opened again by the next pass, inside 60 s"
+    );
+    assert_eq!(
+        (run.scrub_bad, run.scrub_unverifiable, queue.len()),
+        (1, 0, 1),
+        "{run:?}"
+    );
+}
+
+/// S4.12b part (b), nv-stx's (a) (SEAM-05 INV-IO-10): a PLAIN stripe's lost data member is repaired by the scrub exactly
+/// as before, with ZERO opener calls and no scrub-open mint, though the reclaimer holds both (the opener double panics if
+/// called).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_b_a_plain_stripes_scrub_repair_makes_zero_opener_calls() {
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    let bed = bed("sb-plain");
+    let body = body();
+    let (md, req) = put(&bed, b"sb-plain", &body, true).await;
+    corrupt(&bed.roots[1]);
+    let queue = Arc::new(RepairQueue::new());
+    let opener = ScrubDouble::new(ScrubAnswer::Never);
+    let mint = Arc::new(OpenMint::answering(None));
+    let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &ctx());
+    let first = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!((first.scrub_bad, queue.len()), (1, 1), "{first:?}");
+    let second = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!(second.repaired_members, 1, "{second:?}");
+    assert_eq!(opener.calls(), 0, "a plain stripe never reaches the opener");
+    assert_eq!(
+        mint.opens.load(Ordering::Acquire),
+        0,
+        "nor the scrub-open mint"
+    );
+    reads_exact(
+        &engine(&bed, rows_copy(&md)),
+        &req,
+        &body,
+        &bed.pools,
+        &[0, 4],
+    )
+    .await;
 }
 
 // ---- S4.12 D1: a narrower stripe k' = n - m when fewer than k + m pools take the namespace's writes ----------------

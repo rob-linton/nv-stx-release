@@ -147,6 +147,9 @@ pub(crate) mod gate_buckets;
 // S4.2 slice (d): the built-in content_type index's outbox consumer (IndexEntry 0x50), fed as the feed is
 #[cfg(feature = "data-path")]
 pub(crate) mod index_feed;
+// WP-D3-02 task 2: CP-023's mandatory `cp023.metering` outbox consumer, registered at start, held in the trim
+#[cfg(feature = "data-path")]
+pub(crate) mod metering_consumer;
 // WP-D2-04 task 2 slice 1: the job coordinator's Job 0x82 / JobQueueIndex 0x83 steps, driven by the committed feed
 #[cfg(feature = "data-path")]
 pub(crate) mod jobs;
