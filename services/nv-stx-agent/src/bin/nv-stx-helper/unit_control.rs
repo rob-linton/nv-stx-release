@@ -95,8 +95,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nv_stx_config::bootstrap::{
-    INTERIM_RELEASES_DIR, InterimMgmtSocket, InterimProviderUnit, MAX_BOOTSTRAP_BYTES,
-    MGMT_DATA_HOSTS, NodeBootstrap, interim_provider_service_account, interim_provider_unit,
+    INTERIM_PROVIDER_UNITS, INTERIM_RELEASES_DIR, InterimMgmtSocket, InterimProviderUnit,
+    MAX_BOOTSTRAP_BYTES, MGMT_DATA_HOSTS, NodeBootstrap, interim_provider_service_account,
+    interim_provider_unit,
 };
 use nv_stx_config::core_layout::{AGENT_HOME, RELEASE_SYSUSERS, SYSTEMD_SYSUSERS};
 use nv_stx_config::devmode::{NEVER_ENTERED, NodeMode};
@@ -884,6 +885,9 @@ pub(crate) enum Plan {
         user: &'static str,
         /// The service drop-in's `Group=`, from the compiled table.
         group: &'static str,
+        /// The service drop-in's `Environment=` lines of the row's node.toml settings, checked (S4.28 R2b;
+        /// [`node_environment`]); empty for a row with none.
+        node_env: String,
     },
     Stop(&'static InterimProviderUnit),
     /// Start or restart a role unit with the launch's instance token in its environment.
@@ -902,6 +906,18 @@ pub(crate) enum Plan {
 /// with no `0x8032` record ever).
 fn hosted(h: &Host, instance: &str) -> Result<bool, Refusal> {
     Ok(read_node(h)?.providers.hosts(instance))
+}
+
+/// The service drop-in lines of `row`'s node.toml settings (S4.28 R2b; `InterimProviderUnit::node_environment`):
+/// empty, and node.toml not read, for a row with none; otherwise read from the root-owned `/etc/nv-stx/node.toml` and
+/// checked again by the writer. A missing or refused value refuses the Start before anything is written.
+fn node_environment(h: &Host, row: &InterimProviderUnit) -> Result<String, Refusal> {
+    if row.node_environment.is_empty() {
+        return Ok(String::new());
+    }
+    let node = read_node(h)?;
+    row.node_environment(&node.bmc)
+        .map_err(|e| Refusal::refused(format!("Start of {} is refused: {e}", row.instance)))
 }
 
 /// The root-owned `/etc/nv-stx/node.toml`, parsed: a regular file of root's, neither group- nor other-writable and at
@@ -1145,6 +1161,7 @@ pub(crate) fn authorize(
         agent_uid: agent.uid,
         user,
         group,
+        node_env: node_environment(h, row)?,
     })
 }
 
@@ -1202,6 +1219,7 @@ fn authorize_unrecorded(
         agent_uid: agent.uid,
         user,
         group,
+        node_env: node_environment(h, row)?,
     })
 }
 
@@ -1445,8 +1463,10 @@ fn release_hex(release: &ArtifactDigest) -> String {
 
 /// The service drop-in's exact text (`InterimProviderUnit::service_dropin`): the one `ExecStart=` (the row's
 /// entrypoint under the admitted release's directory), the service account from the compiled table, the admitted
-/// release (64 lowercase hex, the form the providers parse), the host account's uid, the row's fixed environment and,
+/// release (64 lowercase hex, the form the providers parse), the host account's uid, the row's fixed environment and
+/// its checked node.toml settings (`node_env`, S4.28 R2b) and,
 /// for a row with a fast listener, its node.toml address ([`fast_addr`]), nothing from the request.
+#[allow(clippy::too_many_arguments)] // the row, the release, two uids, the account, then node.toml's two inputs
 pub(crate) fn service_dropin(
     unit: &InterimProviderUnit,
     release: &ArtifactDigest,
@@ -1454,6 +1474,7 @@ pub(crate) fn service_dropin(
     agent_uid: u32,
     user: &str,
     group: &str,
+    node_env: &str,
     fast_addr: Option<std::net::SocketAddr>,
 ) -> String {
     unit.rendered_service_dropin(
@@ -1462,6 +1483,7 @@ pub(crate) fn service_dropin(
         agent_uid,
         user,
         group,
+        node_env,
         fast_addr,
     )
 }
@@ -1745,6 +1767,7 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
             agent_uid,
             user,
             group,
+            node_env,
         } => {
             // a row whose release cannot carry its account (cp-020) gets it from the helper first: the compiled line,
             // idempotent; then it must be usable exactly as a release's account is, before anything is written
@@ -1753,9 +1776,12 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
                 ran(sys.run(call), call)?;
                 service_account(&h.root, h.root_uid, unit.instance)?;
             }
-            // SEAM-19 INV-DEP-34: start runs only after both drop-ins are durably in place and systemd reloaded them
+            // SEAM-19 INV-DEP-34: start runs only after both drop-ins are durably in place and systemd reloaded them;
+            // S4.28 R2b: a row's node.toml settings, checked at authorization, close its [Service] lines
             let fast = fast_addr(h, unit);
-            let service = service_dropin(unit, release, *host_uid, *agent_uid, user, group, fast);
+            let service = service_dropin(
+                unit, release, *host_uid, *agent_uid, user, group, node_env, fast,
+            );
             // An upgrade or reinstall rewrites the service drop-in (its ExecStart names the release); a running
             // service keeps the old one until restarted, so it is restarted only then. A Start that leaves the
             // drop-in unchanged (a socket repair) never bounces a running provider.
@@ -1892,13 +1918,40 @@ fn act(
         HelperAction::InstallRelease { artifact } => {
             epoch_current(req, journal)?;
             let done = install::install_release(&h.root, &owners, artifact, ports)?;
-            if !done.sysusers {
+            let Some(instance) = done.sysusers else {
                 return Ok(done.detail);
-            }
+            };
             // §3.4: the release's own account, from its installed and checked fragment, by a fixed program and path
             let call = Call::Sysusers(*artifact);
             ran(sys.run(call), call)?;
-            Ok(format!("{}; its service account applied", done.detail))
+            // S4.28 R2b (XO q134): the instance's credential directory, owned by the account just applied (the first
+            // point it certainly exists), from the compiled row only
+            let Some(row) = INTERIM_PROVIDER_UNITS
+                .iter()
+                .find(|r| r.instance == instance && r.credential_dir.is_some())
+            else {
+                return Ok(format!("{}; its service account applied", done.detail));
+            };
+            // SEAM-19 INV-DEP-34: the account comes from the compiled table, never from the release or the request
+            let (user, group) = interim_provider_service_account(instance).ok_or_else(|| {
+                Refusal::refused(format!(
+                    "{instance} has no service account in the compiled table"
+                ))
+            })?;
+            let (passwd, groups) = account_files(&h.root, h.root_uid)?;
+            let (uid, gid) =
+                accounts::service_account(&passwd, &groups, user, group).map_err(|e| {
+                    Refusal::refused(format!(
+                        "service account {user}:{group} is not usable: {}",
+                        e.rule
+                    ))
+                })?;
+            let dir = install::credential_dir(&h.root, &owners, row, uid, gid)?;
+            Ok(format!(
+                "{}; its service account applied; {} is its account's 0700 directory",
+                done.detail,
+                dir.unwrap_or_default()
+            ))
         }
         HelperAction::ActivateGeneration {
             target: ActivationTarget::Installation(instance),

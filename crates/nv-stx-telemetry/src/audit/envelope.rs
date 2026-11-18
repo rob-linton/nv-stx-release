@@ -320,6 +320,8 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_PACKAGE_STAGED_REMOVED, &LEAF),
         (kinds::EXT_INSTALLATION_REMOVED, &LEAF),
         (kinds::EXT_INSTALLATION_REVOKED, &LEAF),
+        (kinds::EXT_BINDING_CREATED, &LEAF),
+        (kinds::EXT_TENANT_INSTALLATION_CREATED, &LEAF),
         (kinds::EXT_INSTALLATION_INSTALLED, &LEAF),
         (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
@@ -434,6 +436,8 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtPackageStagedRemoved(_) => kinds::EXT_PACKAGE_STAGED_REMOVED,
         Details::ExtInstallationRemoved(_) => kinds::EXT_INSTALLATION_REMOVED,
         Details::ExtInstallationRevoked(_) => kinds::EXT_INSTALLATION_REVOKED,
+        Details::ExtBindingCreated(_) => kinds::EXT_BINDING_CREATED,
+        Details::ExtTenantInstallationCreated(_) => kinds::EXT_TENANT_INSTALLATION_CREATED,
         Details::ExtInstallationInstalled(_) => kinds::EXT_INSTALLATION_INSTALLED,
         Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
@@ -975,6 +979,42 @@ fn installation_revoked_ok(r: &proto::ExtInstallationRevoked) -> Result<(), Audi
         ),
         "details.mode",
     )
+}
+
+/// A 32-byte digest that is not all-zero.
+fn digest32(b: &[u8]) -> bool {
+    b.len() == 32 && b.iter().any(|x| *x != 0)
+}
+
+/// `ExtBindingCreated` (S2.7 task 3): the binding and installation IDs (16 bytes, not all-zero), the release digest (32
+/// bytes, not all-zero) and an effective state of 1 `Pending` or 2 `Active` (R22's codes). Nothing else.
+fn binding_created_ok(b: &proto::ExtBindingCreated) -> Result<(), AuditCodecError> {
+    ensure(id16(&b.binding_id), "details.binding_id")?;
+    ensure(id16(&b.installation_id), "details.installation_id")?;
+    ensure(digest32(&b.release_digest), "details.release_digest")?;
+    ensure(
+        matches!(b.effective_state, 1 | 2),
+        "details.effective_state",
+    )
+}
+
+/// `ExtTenantInstallationCreated` (S2.7 task 3): the installation ID (16 bytes, not all-zero), the release digest (32
+/// bytes, not all-zero), the schema digest (32 bytes, all-zero only for a configless release), 1..=26 allowed hook codes
+/// packed one per byte, in 1..=27, strictly increasing, and a generation of at least 1.
+fn tenant_installation_created_ok(
+    t: &proto::ExtTenantInstallationCreated,
+) -> Result<(), AuditCodecError> {
+    ensure(id16(&t.installation_id), "details.installation_id")?;
+    ensure(digest32(&t.release_digest), "details.release_digest")?;
+    ensure(t.schema_digest.len() == 32, "details.schema_digest")?;
+    ensure(
+        !t.allowed_hooks.is_empty()
+            && t.allowed_hooks.len() <= 26
+            && t.allowed_hooks.iter().all(|h| (1..=27).contains(h))
+            && t.allowed_hooks.windows(2).all(|w| w.first() < w.get(1)),
+        "details.allowed_hooks",
+    )?;
+    ensure(t.generation >= 1, "details.generation")
 }
 
 /// `top.membership.changed` (S6.23 M6b; nv-stx3's rulings of 16 November 2026): the status is PROVISIONAL, FINAL or
@@ -1668,6 +1708,8 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::ExtPackageStagedRemoved(r) => staged_removed_ok(r),
         Details::ExtInstallationRemoved(r) => installation_removed_ok(r),
         Details::ExtInstallationRevoked(r) => installation_revoked_ok(r),
+        Details::ExtBindingCreated(b) => binding_created_ok(b),
+        Details::ExtTenantInstallationCreated(t) => tenant_installation_created_ok(t),
         Details::ExtInstallationFailed(c) => {
             installation_change_ok(c)?;
             ensure(error_code_ok(&c.code), "details.code")

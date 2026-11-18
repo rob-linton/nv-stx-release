@@ -1,9 +1,11 @@
-//! S4.20 slice 1: storage's half of C2 `AppendMeterCheckpoint` (SEAM-03 §3.16; SEAM-25 INV-BIL-30), in a
-//! `bed-config-source` build only. CP-019's adapter accepts the request and hands over a `MeterAppend`; this log mints
+//! S4.20 slice 1: storage's half of C2 `AppendMeterCheckpoint` (SEAM-03 §3.16; SEAM-25 INV-BIL-30), in every build that
+//! links CP-019 (S4.21 5a: the product META host wires it too). CP-019's adapter accepts the request and hands over a
+//! `MeterAppend`; this log mints
 //! the transaction's IDs with the storage kernel (SEAM-02: CommitId 0x0013, one OutboxEventId 0x0022 per part, as
 //! `scc_metadata` mints its own) and runs the append against the build's metadata authority. It never builds a scope,
 //! names a namespace or chooses a producer: those are the adapter's, behind its sealed door. No body is logged.
-// SEAM-03 INV-MD-61 OD-MD-29: a bed stand-in of the broker's meter intake (C4: never T1-100 evidence)
+// SEAM-03 INV-MD-61 OD-MD-29: the broker's meter intake, storage's half; the bed's acceptance facts are stand-in rows
+// (C4: never T1-100 evidence), the product's the assignment records (S4.21 5a)
 
 use std::sync::Arc;
 

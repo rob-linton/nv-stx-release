@@ -80,7 +80,7 @@
       "properties": {
         "verb": { "const": "dev_dump" },
         "installation_id": { "description": "SEAM-02 InstallationId text.", "type": "string", "pattern": "^in_[0-9a-z]{26}$" },
-        "instance": { "enum": ["cp-023", "cp-020", "cp-006", "cp-005", "nvi-06-dts", "authn-reference"] },
+        "instance": { "enum": ["cp-023", "cp-020", "cp-006", "cp-005", "nvi-06-dts", "nvi-11-bmc", "authn-reference"] },
         "capture_id": { "description": "SEAM-02 CaptureId text (kind 0x00A8).", "type": "string", "pattern": "^cp_[0-9a-z]{26}$" },
         "session": { "description": "SEAM-02 DevSessionId text: the capture label's session.", "type": "string", "pattern": "^ds_[0-9a-z]{26}$" }
       }
@@ -126,7 +126,7 @@
           "additionalProperties": false,
           "required": ["installation"],
           "properties": {
-            "installation": { "enum": ["cp-023", "cp-020", "cp-006", "cp-005", "nvi-06-dts", "authn-reference"] }
+            "installation": { "enum": ["cp-023", "cp-020", "cp-006", "cp-005", "nvi-06-dts", "nvi-11-bmc", "authn-reference"] }
           }
         },
         {
