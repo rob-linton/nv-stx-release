@@ -2047,6 +2047,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -2283,6 +2284,7 @@ dependencies = [
  "nv-stx-package",
  "nv-stx-transport",
  "nv-stx-types",
+ "serde",
  "serde_json",
  "tracing",
 ]
@@ -2343,8 +2345,10 @@ dependencies = [
  "bytes",
  "http",
  "kio",
+ "nv-stx-config",
  "nv-stx-extension-api",
  "nv-stx-mgmt-api",
+ "nv-stx-net",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
  "nv-stx-telemetry",
@@ -3078,6 +3082,7 @@ dependencies = [
  "nv-stx-transport",
  "nv-stx-types",
  "nv-stx-version-lifecycle-reference",
+ "object",
  "prometheus",
  "prost 0.14.4",
  "rcgen",
@@ -3198,6 +3203,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+ "zeroize",
 ]
 
 [[package]]

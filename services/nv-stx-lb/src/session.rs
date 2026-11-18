@@ -2826,7 +2826,8 @@ const BIND_WAIT: Duration = Duration::from_secs(5);
 async fn bind_relay(conn: &mut Conn) -> Result<Option<Arc<relay::Relay>>, SessionError> {
     use nv_stx_rpc::exec::{method, service};
     use nv_stx_transport::local_ipc::relay::RelayPool;
-    // the slot-size knob: the pool's bytes stay POOL_BYTES at either size
+    // the slot-size knob: the pool's bytes stay relay::pool_bytes() (NVSTX_RELAY_POOL_MIB, 4 MiB by default) at either
+    // size
     let slot_size = relay::slot_size();
     let pool = match RelayPool::create(relay::pool_slots(slot_size), slot_size) {
         Ok(p) => p,

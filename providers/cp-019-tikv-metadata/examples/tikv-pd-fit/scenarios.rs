@@ -2640,6 +2640,7 @@ pub(crate) fn connect_and_run(
         let all = async {
             match (connect().await, connect().await) {
                 // boxed: every scenario's scope is held across its awaits, so the whole run is a large future
+                // (and the scenarios' future holds every transaction it opens; clippy large_futures)
                 (Ok(client), Ok(raw)) => {
                     let mut out = Box::pin(run(&TikvAuthority::new(client), &raw, probe)).await;
                     // S-MV (S4.15 MV-c): three authorities of their own (no sealer, a sealer, a failing sealer)
@@ -9303,6 +9304,7 @@ async fn s34_delete(
             head_revision: h.revision + 1,
             last_commit_id: commit.as_bytes().to_vec(),
             payload_inline: false,
+            cleared_at_tso: 0,
         };
         t.put_if_revision(&hk, &emptied, Some(h.revision))?;
         t.delete::<ObjectVersion>(&vk)?;

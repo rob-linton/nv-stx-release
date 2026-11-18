@@ -117,6 +117,9 @@ pub(crate) mod member_clock;
 pub(crate) mod writer_lease;
 #[cfg(all(test, feature = "bed-config-source"))]
 mod writer_lease_tests;
+// S6.23 (the SEAM-03 owner's md.cleared_at gate): the one stamp-or-not decision of this process's DELETEs
+#[cfg(feature = "data-path")]
+pub(crate) mod cleared_at_gate;
 // S6.23 M2: this process's own ClusterMembership 0x22 entry, Joining before its first one-sync ack; M9-1: in a product
 // build too, where a node joins only an entry the record already holds (no record created)
 #[cfg(feature = "data-path")]
@@ -141,6 +144,9 @@ pub(crate) mod gate_buckets;
 // S4.2 slice (d): the built-in content_type index's outbox consumer (IndexEntry 0x50), fed as the feed is
 #[cfg(feature = "data-path")]
 pub(crate) mod index_feed;
+// WP-D3-02 task 2: CP-023's mandatory `cp023.metering` outbox consumer, registered at start, held in the trim
+#[cfg(feature = "data-path")]
+pub(crate) mod metering_consumer;
 // WP-D2-04 task 2 slice 1: the job coordinator's Job 0x82 / JobQueueIndex 0x83 steps, driven by the committed feed
 #[cfg(feature = "data-path")]
 pub(crate) mod jobs;

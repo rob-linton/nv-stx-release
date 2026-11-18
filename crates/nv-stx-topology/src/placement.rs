@@ -27,6 +27,31 @@ pub const CLUSTER_REPAIR_RESERVE_PCT: u8 = 20;
 // The reserve is exactly the room above high-water: on one pool the two lines coincide.
 const _: () = assert!(POOL_HIGH_WATER_PCT as u16 + CLUSTER_REPAIR_RESERVE_PCT as u16 == 100);
 
+/// WP-D3-05 slice 5 (§3.20 check 5, OD-TOP-11): whether `need` more bytes of a new protected write keep the free
+/// capacity of the eligible pools at or above the cluster repair reserve, [`CLUSTER_REPAIR_RESERVE_PCT`] of their
+/// usable bytes, summed over every `Active` pool of known, consistent size: a shared reserve counted once. On one pool
+/// it is that pool's high-water line. `None` when no such pool is given: nothing is known, so the caller's per-pool
+/// verdict stays the authority.
+pub fn cluster_reserve_kept(
+    pools: impl IntoIterator<Item = PoolCapacityView>,
+    need: u64,
+) -> Option<bool> {
+    let (mut usable, mut free, mut known) = (0u128, 0u128, false);
+    for p in pools {
+        // SEAM-11 INV-TOP-11 OD-TOP-11: an inactive pool, or one of unknown or inconsistent size, is never room
+        if p.state != PoolState::Active || p.usable_bytes == 0 || p.free_bytes > p.usable_bytes {
+            continue;
+        }
+        usable += u128::from(p.usable_bytes);
+        free += u128::from(p.free_bytes);
+        known = true;
+    }
+    known.then(|| {
+        free.checked_sub(u128::from(need))
+            .is_some_and(|left| left * 100 >= usable * u128::from(CLUSTER_REPAIR_RESERVE_PCT))
+    })
+}
+
 /// An opaque pool handle (§3.20): the pool's registration ID, never a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OpaquePoolRef([u8; 16]);
