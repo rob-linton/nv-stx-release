@@ -289,6 +289,7 @@ mod tests {
                 deadline_ms: 2_000,
             }],
             order: 1,
+            output: None,
             settings: None,
         }
     }

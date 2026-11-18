@@ -301,7 +301,8 @@ pub enum ScopePurpose {
     /// `metadata.plugin_bindings.*` mutation under a kernel-minted [`BucketBindingGrant`]
     /// ([`MetadataScope::for_binding_admin`]): its one bucket's PluginBinding `0x80` rows and head row (point gets,
     /// range reads inside that bucket's prefix, writes and deletes), a point get of exactly that bucket's BucketRecord
-    /// `0x03`, its own actor's Idempotency `0x0B` rows (get, insert-if-absent) and outbox partition 0 (append only).
+    /// `0x03`, its own actor's Idempotency `0x0B` rows (get, insert-if-absent), outbox partition 0 (append only) and
+    /// (S3.5 (b)) a point get of one DestinationGrant `0x44` row of its namespace (the create's output grant).
     /// Every other family, bucket, actor or partition, and any call past the deadline, is `MD_SCOPE_VIOLATION`
     /// ([`crate::scope_gate`]). 27, not 19: `LimitsAdmin` holds 19 and 23-26 are given out (BackupPolicyAdmin,
     /// TenantCreate, RoleBindingRead, RoleBindingAdmin), SEAM-03 owner nv-stx5's allocation of 14 November 2026; no

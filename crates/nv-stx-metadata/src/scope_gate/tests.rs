@@ -94,12 +94,13 @@ const LB_METER_ALLOWS: &[(u8, FamilyOp)] = &[
 const NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS: &[(u8, FamilyOp)] = &[(0x01, Get), (0x04, Get)];
 /// BindingAdmin (S2.7 task 3, nv-stx5's ruling of 14 November 2026, conditions 1-4): PluginBinding 0x80 get, range
 /// read, put and delete (narrowed to the grant bucket by `ScopeGate`), BucketRecord 0x03 get, Idempotency 0x0B get and
-/// put (own actor, insert-if-absent), OutboxEvent 0x70 put and OutboxPartitionHead 0x71 get and put (partition 0). No
-/// administrative family, nothing else.
+/// put (own actor, insert-if-absent), OutboxEvent 0x70 put and OutboxPartitionHead 0x71 get and put (partition 0), and
+/// (S3.5 (b)) DestinationGrant 0x44 get (one grant of the namespace). No administrative family, nothing else.
 const BINDING_ADMIN_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x03, Get),
     (0x0B, Get),
     (0x0B, Put),
+    (0x44, Get),
     (0x70, Put),
     (0x71, Get),
     (0x71, Put),

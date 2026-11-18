@@ -61,6 +61,7 @@ fn valid() -> PluginBinding {
             },
         ],
         order: 1,
+        output: None,
         settings: None,
     }
 }
@@ -469,4 +470,101 @@ fn c2_settings_field_32_bytes_capability_and_redaction() {
     let shown = format!("{with:?}");
     assert!(shown.contains("settings_len: Some(69)"), "{shown}");
     assert!(!shown.contains("secret-looking-value"), "{shown}");
+}
+
+/// The bytes of a lower-case hex string (test input only).
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// `valid()`'s body v1, laid by hand (an independent protobuf encoder, not prost): fields 1-8, 10, two field-12
+/// subscriptions and 13, nothing else. Fixed before S3.5 (b), so a binding without output keeps its bytes.
+const VALID_BODY_HEX: &str = concat!(
+    "0a10444444444444444444444444444444441003",
+    "1a1033333333333333333333333333333333",
+    "22105555555555555555555555555555555528013220",
+    "abababababababababababababababababababababababababababababababab",
+    "3a20cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "40015002620908011001180120d00f6204080810036801",
+);
+
+/// S3.5 (b) (the SEAM-03 co-owner's ruling of 18 November 2026), field 17 `output`.
+/// - PRESERVE: absent ⇒ the body is the hand-laid v1 body byte for byte and needs no capability.
+/// - ALLOW: present ⇒ the same bytes plus exactly field 17 (tag 17, wire type 2: `0x8a 0x01`, length 18, then
+///   `BindingOutput` field 1: `0x0a 0x10` and the 16 grant bytes), the capability `md.binding-output` (0x0007), and the
+///   grant read back; with settings too, field 17 sits before field 32 and both capabilities are named, ascending.
+/// - DENY: an output with an empty, short, long or all-zero grant, and an output carrying the unbuilt `prefix` (field 2,
+///   refused by R4 as an unknown field).
+#[test]
+fn s35b_output_field_17_bytes_capability_and_refusals() {
+    use nv_stx_metadata::records::binding_settings::{BINDING_OUTPUT_CAP, BINDING_SETTINGS_CAP};
+    use nv_stx_metadata::records::plugin_binding::BindingOutput;
+    use nv_stx_types::id::DestinationGrantId;
+    let plain = valid();
+    let mut plain_bytes = Vec::new();
+    plain.encode_body(&mut plain_bytes).unwrap();
+    assert_eq!(plain_bytes, unhex(VALID_BODY_HEX), "no field 17: v1 bytes");
+    assert!(Record::required_caps(&plain).is_empty());
+    let grant = DestinationGrantId::from_bytes([0x6D; 16]).unwrap();
+    let with = PluginBinding {
+        output: Some(BindingOutput::of(grant)),
+        ..valid()
+    };
+    let mut with_bytes = Vec::new();
+    with.encode_body(&mut with_bytes).unwrap();
+    let mut want = plain_bytes.clone();
+    want.extend_from_slice(&[0x8a, 0x01, 0x12, 0x0a, 0x10]);
+    want.extend_from_slice(&[0x6D; 16]);
+    assert_eq!(with_bytes, want, "field 17 is appended, nothing else moves");
+    let back = round_trip(&with).unwrap();
+    assert_eq!(back, with);
+    assert_eq!(back.output.unwrap().grant().unwrap(), grant);
+    assert_eq!(Record::required_caps(&with), vec![BINDING_OUTPUT_CAP]);
+    // with settings: field 17, then field 32; both capabilities
+    let settings = br#"{"mode":"observe"}"#.to_vec();
+    let both = PluginBinding {
+        settings: Some(settings.clone()),
+        ..with.clone()
+    };
+    let mut both_bytes = Vec::new();
+    both.encode_body(&mut both_bytes).unwrap();
+    let mut want_both = want.clone();
+    want_both.extend_from_slice(&[0x82, 0x02, u8::try_from(settings.len()).unwrap()]);
+    want_both.extend_from_slice(&settings);
+    assert_eq!(both_bytes, want_both);
+    assert_eq!(round_trip(&both).unwrap(), both);
+    assert_eq!(
+        Record::required_caps(&both),
+        vec![BINDING_SETTINGS_CAP, BINDING_OUTPUT_CAP]
+    );
+    // DENY: a grant that is not 16 non-zero bytes
+    for g in [vec![], vec![0x6D; 15], vec![0x6D; 17], vec![0; 16]] {
+        refused(
+            &PluginBinding {
+                output: Some(BindingOutput {
+                    destination_grant: g.clone(),
+                }),
+                ..valid()
+            },
+            &format!("output grant {g:02x?}"),
+        );
+    }
+    // DENY on read: the same bytes with an empty output (`0x8a 0x01 0x00`), and with a field-2 prefix inside it
+    let mut empty = plain_bytes.clone();
+    empty.extend_from_slice(&[0x8a, 0x01, 0x00]);
+    assert!(
+        PluginBinding::decode_body(&empty, 1).is_err(),
+        "empty output"
+    );
+    let mut prefixed = plain_bytes.clone();
+    prefixed.extend_from_slice(&[0x8a, 0x01, 0x15, 0x0a, 0x10]);
+    prefixed.extend_from_slice(&[0x6D; 16]);
+    prefixed.extend_from_slice(&[0x12, 0x01, b'p']);
+    assert!(
+        PluginBinding::decode_body(&prefixed, 1).is_err(),
+        "an unbuilt output.prefix"
+    );
 }

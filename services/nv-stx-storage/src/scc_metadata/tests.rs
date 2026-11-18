@@ -1434,6 +1434,17 @@ fn s27_a_binding_create_is_admitted_and_its_subscriptions_sorted() {
     );
     let i = plugin_binding::create_input(&binding_request(&with)).unwrap();
     assert_eq!(i.settings, Some(serde_json::json!({"mode": "observe"})));
+    assert_eq!(i.output, None);
+    // (S3.5 (b)) an output grant is carried as the 16 bytes its 32 hex digits name, read later by CP-019
+    let with = binding_body(subs).replace(
+        r#""subscriptions""#,
+        &format!(
+            r#""output":{{"destination_grant":"{}"}},"subscriptions""#,
+            "6d".repeat(16)
+        ),
+    );
+    let i = plugin_binding::create_input(&binding_request(&with)).unwrap();
+    assert_eq!(i.output.map(|g| *g.as_bytes()), Some([0x6d; 16]));
 }
 
 /// S2.7 task 3 slice 1, DENY: a two-entry chain and a missing field 4 are malformed; an If-Match is 412; each body
@@ -1475,6 +1486,36 @@ fn s27_a_malformed_binding_create_is_refused_before_any_grant() {
         binding_body("[]"),
         format!(
             r#"{{"installation_id":"{install}","release_digest":"sha256:AB","subscriptions":[{{"hook":"put.admit","mode":"sync","deadline_ms":5}}]}}"#
+        ),
+        // (S3.5 (b)) an output grant that is not 32 lower-case hex digits, all zero, missing, or with the unbuilt prefix
+        ok.replace(
+            r#""subscriptions""#,
+            &format!(
+                r#""output":{{"destination_grant":"{}"}},"subscriptions""#,
+                "6D".repeat(16)
+            ),
+        ),
+        ok.replace(
+            r#""subscriptions""#,
+            &format!(
+                r#""output":{{"destination_grant":"{}"}},"subscriptions""#,
+                "6d".repeat(15)
+            ),
+        ),
+        ok.replace(
+            r#""subscriptions""#,
+            &format!(
+                r#""output":{{"destination_grant":"{}"}},"subscriptions""#,
+                "00".repeat(16)
+            ),
+        ),
+        ok.replace(r#""subscriptions""#, r#""output":{},"subscriptions""#),
+        ok.replace(
+            r#""subscriptions""#,
+            &format!(
+                r#""output":{{"destination_grant":"{}","prefix":"out/"}},"subscriptions""#,
+                "6d".repeat(16)
+            ),
         ),
     ];
     for (i, body) in bad.iter().enumerate() {
