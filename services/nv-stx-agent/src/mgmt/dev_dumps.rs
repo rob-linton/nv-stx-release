@@ -304,9 +304,10 @@ pub(crate) fn list(p: &PackageHost, owner: PrincipalId, dir: &Path) -> Result<De
 /// 2. the capture's label is sealed ([`open_sealed`]), names this capture and an installation the delegate created
 ///    ([`installations::created_ids`]), and its core is sealed and at most [`dd::MAX_CORE_FILE_BYTES`] long, else
 ///    `ERR_CONCEALED_NOT_FOUND` (another binding's, an unknown and an unreadable capture answer alike);
-/// 3. at offset 0 only: the journal holds the capture's `tel.capture.created` record, whose core SHA-256 the answer
-///    carries for the client's whole-file check, else `ERR_FAILED_PREREQUISITE` (a capture whose outcome was unknown
-///    was never recorded, and is not fetched);
+/// 3. at every offset: the journal holds the capture's `tel.capture.created` record, else `ERR_FAILED_PREREQUISITE`
+///    (a capture whose outcome was unknown was never recorded, and no byte of it is fetched: the core may hold keys
+///    and tenant data, and every byte served has its audit record; XO, 18 November 2026); the answer at offset 0
+///    carries the record's core SHA-256 for the client's whole-file check;
 /// 4. the core's bytes from `offset`, at most `length` (none at or past the end), and its size when read.
 ///
 /// Blocking: run it off the channel's task.
@@ -322,16 +323,10 @@ pub(crate) fn fetch(
     use std::os::unix::fs::{FileExt, MetadataExt};
     let f = DevDumpFetch::decode(body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
     let cp = f.capture_id;
-    let want_record = f.offset == 0;
     let (owned, recorded) = p.install_txn(|t| {
         let frames = t.journal.frames();
         let owned: Vec<InstallationId> = installations::created_ids(frames, owner).collect();
-        let recorded = if want_record {
-            recorded_sha256(frames, cp)
-        } else {
-            None
-        };
-        Ok((owned, recorded))
+        Ok((owned, recorded_sha256(frames, cp)))
     })?;
     let hidden = err::ERR_CONCEALED_NOT_FOUND;
     let owner_uid = std::fs::metadata(dir).map_err(|_| hidden)?.uid();
@@ -349,15 +344,11 @@ pub(crate) fn fetch(
         tracing::warn!(f.capture_id = %cp, f.size = total, "dev.dumps.fetch: the core is longer than the writer can write");
         return Err(hidden);
     }
-    let sha256 = if want_record {
-        let Some(h) = recorded else {
-            tracing::warn!(f.capture_id = %cp, "dev.dumps.fetch: no tel.capture.created record for the capture");
-            return Err(err::ERR_FAILED_PREREQUISITE);
-        };
-        Some(h)
-    } else {
-        None
+    let Some(recorded) = recorded else {
+        tracing::warn!(f.capture_id = %cp, f.offset = f.offset, "dev.dumps.fetch: no tel.capture.created record for the capture");
+        return Err(err::ERR_FAILED_PREREQUISITE);
     };
+    let sha256 = (f.offset == 0).then_some(recorded);
     let n = f.length.min(total.saturating_sub(f.offset));
     let mut data = vec![0u8; usize::try_from(n).map_err(|_| err::ERR_INTERNAL)?];
     let mut got = 0usize;
@@ -389,6 +380,8 @@ fn recorded_sha256(frames: &[nv_stx_journal::frame::Frame], cp: CaptureId) -> Op
         .iter()
         .rev()
         .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+        // only a frame holding the capture ID's 16 bytes is decoded (one lookup per request stays cheap)
+        .filter(|f| f.payload.windows(16).any(|w| w == cp.as_bytes()))
         .find_map(|f| {
             let ev = nv_stx_telemetry::audit::decode(&f.payload).ok()?;
             match ev.event().details.as_ref()?.details.as_ref()? {

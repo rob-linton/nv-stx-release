@@ -319,7 +319,7 @@ fn s211_only_an_executed_capture_is_audited_before_its_answer() {
 
 /// ALLOW and DENY of `dev.dumps.fetch` (S2.11 slice 2b): the owner reads the recorded capture's core in chunks, the
 /// first carrying the `tel.capture.created` record's SHA-256; another binding's and a FIFO core answer
-/// `ERR_CONCEALED_NOT_FOUND`, an unrecorded capture is not fetched at offset 0, and a zero length is malformed.
+/// `ERR_CONCEALED_NOT_FOUND`, an unrecorded capture is not fetched at any offset, and a zero length is malformed.
 #[test]
 fn s211_the_owner_fetches_a_recorded_capture_in_chunks() {
     use nv_stx_console_proto::envelope::{DevDumpChunk, DevDumpFetch};
@@ -412,11 +412,15 @@ fn s211_the_owner_fetches_a_recorded_capture_in_chunks() {
             Some(err::ERR_CONCEALED_NOT_FOUND)
         );
     }
-    // DENY: a capture with no tel.capture.created record is not fetched
-    assert_eq!(
-        fetch(BINDING, &req(cp(0x42), 0, 10)).err(),
-        Some(err::ERR_FAILED_PREREQUISITE)
-    );
+    // DENY: a capture with no tel.capture.created record is not fetched, at offset 0 nor at any later offset (XO,
+    // 18 November 2026: every byte served has its audit record)
+    for offset in [0, 61_440, 99_999] {
+        assert_eq!(
+            fetch(BINDING, &req(cp(0x42), offset, 10)).err(),
+            Some(err::ERR_FAILED_PREREQUISITE),
+            "{offset}"
+        );
+    }
     // DENY: a zero length is malformed
     let mut zero = req(cp(0x41), 0, 1);
     *zero.last_mut().unwrap() = 0;
