@@ -11,6 +11,11 @@
 //! - Administrative: exact point gets of the tenant's own LimitsConfig `0x09` document, its TenantRecord `0x01` and the
 //!   actor's Principal `0x04` homed in the tenant.
 //!
+//! (S4.19 T3 user grant) A kind-0x02 scope (PrincipalNamespaceGrant, its target user named) swaps the kind-0x01 pins
+//! for its own: the grant key `(tenant, 0x02, namespace, user)`, the user's PrincipalEnvelope `(tenant, 0x04, 0, user)`
+//! in the envelope's place (insert-if-absent or the identical-body compare-and-set), and the user's Principal `0x04`
+//! homed in the tenant in the LimitsConfig document's place. The tenant range and the audit pins are the same.
+//!
 //! Nothing else: no delete, no marker, no other key, family or domain (`MD_SCOPE_VIOLATION`).
 
 use crate::authority::{
@@ -18,6 +23,7 @@ use crate::authority::{
     MetadataScope, PrincipalKey, RecordKey, TenantRecordKey,
 };
 use crate::key::{DomainClass, KeyRange, read_header, strinc};
+use crate::records::budget_grant::{GRANT_KIND_NAMESPACE, GRANT_KIND_PRINCIPAL_NAMESPACE};
 use crate::records::infra_audit::{
     FAMILY_INFRA_AUDIT_EVENT, FAMILY_INFRA_AUDIT_HEAD, INFRA_AUDIT_PARTITION,
 };
@@ -60,25 +66,46 @@ impl BudgetGate {
         ) else {
             return Self::default();
         };
-        let grant = BudgetGrantKey {
-            tenant,
-            grant_kind: kind,
-            namespace: Some(namespace),
-            user: None,
-        }
-        .encode(scope)
-        .ok();
-        let envelope = BudgetGrantKey::tenant_envelope(tenant).encode(scope).ok();
+        // SEAM-03 INV-MD-02: (S4.19 T3 user grant) the admitted set is a pure function of the scope's (kind, namespace,
+        // user): kind 0x01 (no user) pins exactly the namespace's grant, the 0x03 tenant envelope and the tenant's
+        // LimitsConfig document; kind 0x02 (its user) pins exactly (t, 0x02, ns, user), that user's 0x04
+        // PrincipalEnvelope (t, 0x04, 0, user) and that user's Principal row, and no LimitsConfig document. Any other
+        // (kind, user) pairing (the kernel mints none) reaches nothing.
+        let (grant, envelope, doc) = match (kind, scope.target_user()) {
+            (GRANT_KIND_NAMESPACE, None) => (
+                BudgetGrantKey::namespace_grant(tenant, namespace)
+                    .encode(scope)
+                    .ok(),
+                BudgetGrantKey::tenant_envelope(tenant).encode(scope).ok(),
+                Some((
+                    FAMILY_LIMITS_CONFIG,
+                    LimitsConfigKey::tenant(tenant).encode(scope),
+                )),
+            ),
+            (GRANT_KIND_PRINCIPAL_NAMESPACE, Some(user)) => (
+                BudgetGrantKey::principal_grant(tenant, namespace, user)
+                    .encode(scope)
+                    .ok(),
+                BudgetGrantKey::principal_envelope(tenant, user)
+                    .encode(scope)
+                    .ok(),
+                Some((
+                    FAMILY_PRINCIPAL,
+                    PrincipalKey {
+                        home: Some(tenant),
+                        principal: user,
+                    }
+                    .encode(scope),
+                )),
+            ),
+            _ => return Self::default(),
+        };
         let tenant_prefix = {
             let mut p = crate::key::KeyBuf::infrastructure(FAMILY_BUDGET_GRANT);
             p.id(tenant.as_bytes()).ok().map(|p| p.as_bytes().to_vec())
         };
         let mut admin = Vec::new();
-        for (family, key) in [
-            (
-                FAMILY_LIMITS_CONFIG,
-                LimitsConfigKey::tenant(tenant).encode(scope),
-            ),
+        for (family, key) in doc.into_iter().chain([
             (
                 FAMILY_TENANT_RECORD,
                 TenantRecordKey { tenant }.encode(scope),
@@ -91,7 +118,7 @@ impl BudgetGate {
                 }
                 .encode(scope),
             ),
-        ] {
+        ]) {
             if let Ok(k) = key {
                 admin.push((family, k));
             }

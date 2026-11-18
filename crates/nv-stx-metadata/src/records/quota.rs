@@ -20,8 +20,8 @@ pub const QUOTA_RESERVATION_SCHEMA_VERSION: u16 = 1;
 pub const USAGE_COUNTER_SHARD_SCHEMA_ID: u16 = 0x1503;
 /// `schema_version` of the UsageCounterShard body.
 pub const USAGE_COUNTER_SHARD_SCHEMA_VERSION: u16 = 1;
-/// SEAM-21 §3.3 `scope_kind` Bucket: `scope_id` is the bucket ID.
-pub const SCOPE_KIND_BUCKET: u32 = 0x04;
+/// SEAM-21 §3.3 `scope_kind` Bucket: `scope_id` is the bucket ID (the one code table, [`super::scope_kind`]).
+pub const SCOPE_KIND_BUCKET: u32 = super::scope_kind::SCOPE_KIND_BUCKET as u32;
 /// SEAM-21 §3.7.3 `ReservationKind::PutObject`.
 pub const RESERVATION_KIND_PUT_OBJECT: u32 = 1;
 /// SEAM-21 §3.7.3 `state` `Reserved`: committed and released reservations are deleted, so it is the only state.

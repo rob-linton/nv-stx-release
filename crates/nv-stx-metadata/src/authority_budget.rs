@@ -26,7 +26,8 @@ use crate::records::admin_audit::{
 };
 use crate::records::budget_grant::{
     BUDGET_GRANT_SCHEMA_VERSION, BudgetGrant, GRANT_INSTANCE_SCHEMA_VERSION, GRANT_KIND_NAMESPACE,
-    GRANT_KIND_PRINCIPAL_NAMESPACE, GRANT_KIND_TENANT_ENVELOPE, GrantInstance,
+    GRANT_KIND_PRINCIPAL_ENVELOPE, GRANT_KIND_PRINCIPAL_NAMESPACE, GRANT_KIND_TENANT_ENVELOPE,
+    GrantInstance,
 };
 use crate::records::infra_audit::{
     FAMILY_INFRA_AUDIT_EVENT, FAMILY_INFRA_AUDIT_HEAD, infra_audit_event_key, infra_audit_head_key,
@@ -57,7 +58,8 @@ fn scope_violation() -> MdError {
 }
 
 /// BudgetGrant `0x0A` key (§3.4.5; SEAM-21 §3.8.1): `(tenant_id, grant_kind, namespace_id, user_id)`, `None` written
-/// as 16 zero bytes. Kinds 0x01 (namespace, no user), 0x02 (namespace and user) and 0x03 (neither) only.
+/// as 16 zero bytes. Kinds 0x01 (namespace, no user), 0x02 (namespace and user), 0x03 (neither) and (S4.19 T3 user
+/// grant) 0x04 (user, no namespace) only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BudgetGrantKey {
     pub tenant: TenantId,
@@ -89,12 +91,43 @@ impl BudgetGrantKey {
         }
     }
 
-    /// Whether the kind's present fields match it (SEAM-21 §3.8.1 table; 0x00 and 0x04 have no writer: fail closed).
+    /// (S4.19 T3 user grant) A principal's grant in one namespace (kind 0x02): `(tenant, namespace, principal)`.
+    #[must_use]
+    pub const fn principal_grant(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        principal: PrincipalId,
+    ) -> Self {
+        Self {
+            tenant,
+            grant_kind: GRANT_KIND_PRINCIPAL_NAMESPACE,
+            namespace: Some(namespace),
+            user: Some(principal),
+        }
+    }
+
+    /// (S4.19 T3 user grant) A principal's envelope (kind 0x04): `(tenant, 0, principal)`.
+    #[must_use]
+    pub const fn principal_envelope(tenant: TenantId, principal: PrincipalId) -> Self {
+        Self {
+            tenant,
+            grant_kind: GRANT_KIND_PRINCIPAL_ENVELOPE,
+            namespace: None,
+            user: Some(principal),
+        }
+    }
+
+    /// Whether the kind's present fields match it EXACTLY (SEAM-21 §3.8.1 table; nv-stx5's condition 1): 0x01 needs a
+    /// namespace and no principal, 0x02 both, 0x03 neither, 0x04 a principal and no namespace; 0x00 (no writer) and
+    /// every other kind are refused (fail closed). A zero ID is `None` here: `id_or_zero` reads it as absent.
+    // SEAM-03 INV-MD-38: a key whose shape does not match its kind is never built or read back
     fn well_formed(&self) -> bool {
+        let (n, u) = (self.namespace.is_some(), self.user.is_some());
         match self.grant_kind {
-            GRANT_KIND_NAMESPACE => self.namespace.is_some() && self.user.is_none(),
-            GRANT_KIND_PRINCIPAL_NAMESPACE => self.namespace.is_some() && self.user.is_some(),
-            GRANT_KIND_TENANT_ENVELOPE => self.namespace.is_none() && self.user.is_none(),
+            GRANT_KIND_NAMESPACE => n && !u,
+            GRANT_KIND_PRINCIPAL_NAMESPACE => n && u,
+            GRANT_KIND_TENANT_ENVELOPE => !n && !u,
+            GRANT_KIND_PRINCIPAL_ENVELOPE => !n && u,
             _ => false,
         }
     }

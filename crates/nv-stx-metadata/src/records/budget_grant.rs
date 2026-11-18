@@ -28,6 +28,9 @@ pub const GRANT_KIND_NAMESPACE: u8 = 0x01;
 pub const GRANT_KIND_PRINCIPAL_NAMESPACE: u8 = 0x02;
 /// SEAM-21 §3.8.1 `grant_kind` `TenantEnvelope`: `(tenant, 0, 0)`.
 pub const GRANT_KIND_TENANT_ENVELOPE: u8 = 0x03;
+/// (S4.19 T3 user grant) SEAM-21 §3.8.1 `grant_kind` `PrincipalEnvelope`: `(tenant, 0, principal)`, the user's
+/// enforced allowance every one of its PrincipalNamespaceGrants must fit.
+pub const GRANT_KIND_PRINCIPAL_ENVELOPE: u8 = 0x04;
 
 /// BudgetGrant `state` `Issued` (step one of §3.8.2).
 pub const GRANT_STATE_ISSUED: u32 = 1;
@@ -85,7 +88,8 @@ pub struct BudgetGrant {
     /// SEAM-02 `GrantId` (0x00B1), 16 B non-zero; minted by the storage kernel at issue (the fence is never in it).
     #[prost(bytes = "vec", tag = "1")]
     pub grant_id: Vec<u8>,
-    /// SEAM-21 §3.8.1 `grant_kind`: 0x01, 0x02 or 0x03 in this release; equal to the key's.
+    /// SEAM-21 §3.8.1 `grant_kind`: 0x01, 0x02, 0x03 or (S4.19 T3 user grant) 0x04 in this release; equal to the
+    /// key's.
     #[prost(uint32, tag = "2")]
     pub grant_kind: u32,
     /// TenantId, 16 B non-zero; equal to the key's.
@@ -213,12 +217,14 @@ impl Body for BudgetGrant {
     const SCHEMA_ID: u16 = BUDGET_GRANT_SCHEMA_ID;
     fn check(&self) -> Result<(), MdCodecError> {
         id(&self.grant_id, "grant_id is not a 16-byte non-zero id")?;
-        // (fail closed: kinds 0x00 SystemGuaranteeLedger and 0x04 PrincipalEnvelope have no writer in this release)
+        // (fail closed: kind 0x00 SystemGuaranteeLedger has no writer in this release; S4.19 T3 user grant writes the
+        // 0x04 PrincipalEnvelope beside a 0x02 issue)
         let (namespace, user) = match u8::try_from(self.grant_kind) {
             Ok(GRANT_KIND_NAMESPACE) => (true, false),
             Ok(GRANT_KIND_PRINCIPAL_NAMESPACE) => (true, true),
             Ok(GRANT_KIND_TENANT_ENVELOPE) => (false, false),
-            _ => return Err(bad("grant_kind is not 0x01, 0x02 or 0x03")),
+            Ok(GRANT_KIND_PRINCIPAL_ENVELOPE) => (false, true),
+            _ => return Err(bad("grant_kind is not 0x01, 0x02, 0x03 or 0x04")),
         };
         let envelope = !namespace;
         id(

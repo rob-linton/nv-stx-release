@@ -1770,6 +1770,9 @@ pub struct LimitsAdminGrant {
     tenant: crate::id::TenantId,
     /// `Some`: a namespace's document, the namespace live and of `tenant`; `None`: the tenant's own.
     namespace: Option<crate::id::NamespaceId>,
+    /// (S4.19 T3 user grant) `Some(u)`: the TenantUser target (no namespace: the T2 writer of user `u`'s limits) or a
+    /// namespace's install of user `u`'s PrincipalNamespaceGrant; `None`: a tenant or namespace target as before.
+    user: Option<crate::id::PrincipalId>,
     minted_by: ServiceInstanceRef,
     deadline: nv_stx_errors::Deadline,
 }
@@ -1788,9 +1791,37 @@ impl LimitsAdminGrant {
         Self {
             tenant,
             namespace,
+            user: None,
             minted_by,
             deadline,
         }
+    }
+
+    /// (S4.19 T3 user grant) The kernel's constructor of a user target: `namespace` `None` for the TenantUser writer,
+    /// `Some` for a namespace's install of `user`'s grant. Its caller checked the namespace against the live view; the
+    /// user's tenancy is CP-019's exact Principal `0x04` read, never this grant's.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint_for_user(
+        _seal: &crate::MintToken,
+        tenant: crate::id::TenantId,
+        namespace: Option<crate::id::NamespaceId>,
+        user: crate::id::PrincipalId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant,
+            namespace,
+            user: Some(user),
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// (S4.19 T3 user grant) The user the grant targets, or `None` for a tenant or namespace target.
+    pub fn user(&self) -> Option<crate::id::PrincipalId> {
+        self.user
     }
 
     /// The tenant whose administrative scope holds the document.
@@ -1816,6 +1847,7 @@ impl core::fmt::Debug for LimitsAdminGrant {
         f.debug_struct("LimitsAdminGrant")
             .field("tenant", &self.tenant)
             .field("namespace", &self.namespace)
+            .field("user", &self.user)
             .finish_non_exhaustive()
     }
 }
@@ -1849,14 +1881,18 @@ pub struct BudgetGrantAdminGrant {
     tenant: crate::id::TenantId,
     /// The namespace the grant is for, live and Active under `tenant` when minted.
     namespace: crate::id::NamespaceId,
-    /// SEAM-21 §3.8.1 `grant_kind`; the kernel admits only 0x01 (NamespaceGrant) in this slice.
+    /// SEAM-21 §3.8.1 `grant_kind`; the kernel admits 0x01 (NamespaceGrant) and (S4.19 T3 user grant) 0x02
+    /// (PrincipalNamespaceGrant) only.
     grant_kind: u8,
+    /// (S4.19 T3 user grant) The principal of a 0x02 grant; `None` for a 0x01 grant (the kernel pairs them).
+    user: Option<crate::id::PrincipalId>,
     minted_by: ServiceInstanceRef,
     deadline: nv_stx_errors::Deadline,
 }
 
 impl BudgetGrantAdminGrant {
-    /// The kernel's constructor; its caller checked the target against the live view.
+    /// The kernel's constructor; its caller checked the target against the live view and paired `grant_kind` with
+    /// `user` (0x01 with none, 0x02 with one).
     // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
     #[cfg(feature = "mint-context")]
     pub fn mint(
@@ -1864,6 +1900,7 @@ impl BudgetGrantAdminGrant {
         tenant: crate::id::TenantId,
         namespace: crate::id::NamespaceId,
         grant_kind: u8,
+        user: Option<crate::id::PrincipalId>,
         minted_by: ServiceInstanceRef,
         deadline: nv_stx_errors::Deadline,
     ) -> Self {
@@ -1871,9 +1908,15 @@ impl BudgetGrantAdminGrant {
             tenant,
             namespace,
             grant_kind,
+            user,
             minted_by,
             deadline,
         }
+    }
+
+    /// (S4.19 T3 user grant) The principal of a 0x02 grant; `None` for a 0x01 grant.
+    pub fn user(&self) -> Option<crate::id::PrincipalId> {
+        self.user
     }
 
     /// The tenant whose infrastructure grant rows the write touches.
@@ -1904,6 +1947,7 @@ impl core::fmt::Debug for BudgetGrantAdminGrant {
             .field("tenant", &self.tenant)
             .field("namespace", &self.namespace)
             .field("grant_kind", &self.grant_kind)
+            .field("user", &self.user)
             .finish_non_exhaustive()
     }
 }

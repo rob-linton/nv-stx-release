@@ -94,9 +94,11 @@ fn s419_t3_budget_grant_keys_are_built_only_under_the_tenants_scope() {
         BudgetGrantKey::tenant_envelope(tenant(1)).encode(&object_io_scope()),
         "a namespace scope",
     );
+    // (S4.19 T3 user grant) 0x04 with a principal and no namespace is keyed now; its broken shapes stay refused
+    // (`s419_t3_user_grant_key_shapes_are_exact`)
     for (kind, n, u) in [
         (0x00, None, None),
-        (0x04, None, Some(actor())),
+        (0x04, None, None),
         (0x01, None, None),
         (0x01, Some(ns(2)), Some(actor())),
         (0x03, Some(ns(2)), None),
@@ -113,6 +115,100 @@ fn s419_t3_budget_grant_keys_are_built_only_under_the_tenants_scope() {
             "kind {kind:#04x} {n:?} {u:?}"
         );
     }
+}
+
+fn user() -> PrincipalId {
+    PrincipalId::from_bytes([0x77; 16]).unwrap()
+}
+
+/// (S4.19 T3 user grant) A kind-0x02 BudgetGrantAdmin scope of tenant 1, namespace 2, target user 0x77.
+fn user_budget_scope(t: u8) -> MetadataScope {
+    MetadataScope::for_test_principal_budget_grant_admin(
+        tenant(t),
+        ns(2),
+        user(),
+        actor(),
+        CommitId::from_bytes([0xC4; 16]).unwrap(),
+        deadline(),
+    )
+}
+
+/// (S4.19 T3 user grant) ALLOW: golden key bytes hand-encoded from `key-layout.v1.toml`'s BudgetGrant row
+/// `(tenant_id:id128, grant_kind:u8, namespace_id:id128|zero, user_id:id128|zero)` under `01 10 0A`: one
+/// PrincipalNamespaceGrant (0x02, namespace and user) and one PrincipalEnvelope (0x04, zero namespace, user); both pass
+/// the families table and read back from a scan. DENY: every malformed tuple of the two kinds (0x02 without a namespace
+/// or a user; 0x04 with a namespace or without a user), each `MD_KEY_MALFORMED` at encode and at scan decode.
+#[test]
+fn s419_t3_user_grant_key_shapes_are_exact() {
+    let s = user_budget_scope(1);
+    assert_eq!(s.target_user(), Some(user()));
+    assert_eq!(s.budget_grant(), Some((ns(2), 0x02)));
+    let g = BudgetGrantKey::principal_grant(tenant(1), ns(2), user())
+        .encode(&s)
+        .unwrap();
+    let mut want = vec![0x01, 0x10, 0x0A];
+    want.extend_from_slice(&[1; 16]);
+    want.push(0x02);
+    want.extend_from_slice(&[2; 16]);
+    want.extend_from_slice(&[0x77; 16]);
+    assert_eq!(g, want);
+    assert_eq!(validate_key(&g).unwrap().1.name, "BudgetGrant");
+    let e = BudgetGrantKey::principal_envelope(tenant(1), user())
+        .encode(&s)
+        .unwrap();
+    let mut want = vec![0x01, 0x10, 0x0A];
+    want.extend_from_slice(&[1; 16]);
+    want.push(0x04);
+    want.extend_from_slice(&[0; 16]);
+    want.extend_from_slice(&[0x77; 16]);
+    assert_eq!(e, want);
+    assert_eq!(validate_key(&e).unwrap().1.name, "BudgetGrant");
+    for k in [&g, &e] {
+        let back = BudgetGrantKey::decode_under(&s, k).unwrap();
+        assert_eq!(back.encode(&s).unwrap(), *k);
+    }
+    // DENY: each malformed tuple, at encode and when a scanned key carries it
+    for (kind, n, u) in [
+        (0x02, None, Some(user())),
+        (0x02, Some(ns(2)), None),
+        (0x02, None, None),
+        (0x04, Some(ns(2)), Some(user())),
+        (0x04, None, None),
+        (0x04, Some(ns(2)), None),
+    ] {
+        let k = BudgetGrantKey {
+            tenant: tenant(1),
+            grant_kind: kind,
+            namespace: n,
+            user: u,
+        };
+        assert!(!k.well_formed(), "kind {kind:#04x} {n:?} {u:?}");
+        assert_eq!(
+            k.encode(&s).unwrap_err().code(),
+            md::MD_KEY_MALFORMED,
+            "kind {kind:#04x} {n:?} {u:?}"
+        );
+        let mut raw = vec![0x01, 0x10, 0x0A];
+        raw.extend_from_slice(&[1; 16]);
+        raw.push(kind);
+        raw.extend_from_slice(n.as_ref().map_or(&[0; 16], |n| n.as_bytes()));
+        raw.extend_from_slice(u.as_ref().map_or(&[0; 16], |u| u.as_bytes()));
+        assert_eq!(
+            BudgetGrantKey::decode_under(&s, &raw).unwrap_err().code(),
+            md::MD_KEY_MALFORMED,
+            "scanned kind {kind:#04x} {n:?} {u:?}"
+        );
+    }
+    // a 0x06 UsageCounterShard key: `<ns header> 61 ‖ 06 ‖ principal ‖ dimension:u16 ‖ shard:u16`, golden tail
+    let os = object_io_scope();
+    let k = crate::authority::UsageCounterShardKey::principal_in_namespace(user(), 4, 0)
+        .encode(&os)
+        .unwrap();
+    assert_eq!(validate_key(&k).unwrap().1.name, "UsageCounterShard");
+    let mut tail = vec![0x61, 0x06];
+    tail.extend_from_slice(&[0x77; 16]);
+    tail.extend_from_slice(&[0x00, 0x04, 0x00, 0x00]);
+    assert_eq!(&k[k.len() - tail.len()..], tail.as_slice());
 }
 
 /// ALLOW: the tenant range is `[01 10 0A ‖ tenant, strinc(…))`, resumable inside it, and its keys read back.

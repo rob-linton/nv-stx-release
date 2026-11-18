@@ -61,6 +61,22 @@ pub fn is_tenant_limits_admin(scope: &MetadataScope) -> bool {
         && scope.tenant_id().is_some()
         && scope.namespace_id().is_none()
         && scope.limits_namespace().is_none()
+        && scope.target_user().is_none()
+}
+
+/// (S4.19 T3 user grant) Whether `scope` is a tenant user target's `LimitsAdmin` scope (`TenantUser(user_id)`):
+/// Administrative, its tenant named, no namespace, its target user named. It appends its change's T2 event like a tenant
+/// target (the same `0x20`/`0x21`/`0x22` keys of its own tenant) and its actor's AdminIdempotency `0x0B` rows, reads its
+/// owner rows and its target user's Principal `0x04` (homed in its tenant), and nothing else: no LimitsConfig `0x09`
+/// document and no System RoleBinding `0x06` row (bindings are not resolvable for a tenant scope on this base).
+#[must_use]
+pub fn is_tenant_user_limits_admin(scope: &MetadataScope) -> bool {
+    scope.purpose() == ScopePurpose::LimitsAdmin
+        && scope.domain() == DomainClass::Administrative
+        && scope.tenant_id().is_some()
+        && scope.namespace_id().is_none()
+        && scope.limits_namespace().is_none()
+        && scope.target_user().is_some()
 }
 
 /// The Administrative scope of an Administrative audit scope: its tenant's, or the system's when it names no tenant.
@@ -70,7 +86,9 @@ pub fn is_tenant_limits_admin(scope: &MetadataScope) -> bool {
 // SEAM-03 INV-MD-02: only the two audit purposes, Administrative and namespace-free, build these keys; the tenant comes
 // from the scope, never from the key's caller. (S4.2-B) A tenant target's LimitsAdmin scope too, its tenant's only
 pub fn admin_scope_of(scope: &MetadataScope) -> Result<AdminScope, MdError> {
-    if !(is_admin_audit(scope.purpose()) || is_tenant_limits_admin(scope))
+    if !(is_admin_audit(scope.purpose())
+        || is_tenant_limits_admin(scope)
+        || is_tenant_user_limits_admin(scope))
         || scope.domain() != DomainClass::Administrative
         || scope.namespace_id().is_some()
     {

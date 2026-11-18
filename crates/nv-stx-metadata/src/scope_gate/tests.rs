@@ -1845,3 +1845,7 @@ fn s412b_parity_scrub_and_the_scrub_operations_are_paired_both_ways() {
 // S4.19 T3: the BudgetGrantAdmin gate and the LimitsAdmin install (nv-stx5's C5)
 #[path = "tests_budget_grant.rs"]
 mod budget_grant;
+
+// S4.19 T3 user grant: the kind-0x02 BudgetGrantAdmin pins, the TenantUser writer and the user install
+#[path = "tests_user_grant.rs"]
+mod user_grant;

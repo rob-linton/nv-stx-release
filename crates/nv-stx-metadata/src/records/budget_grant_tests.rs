@@ -235,3 +235,52 @@ fn every_broken_instance_rule_is_refused() {
         assert!(encode_body(&i).is_err(), "{what}: a writer never stores it");
     }
 }
+
+/// (S4.19 T3 user grant) ALLOW: a 0x04 PrincipalEnvelope names its tenant and principal, no namespace, and may carry
+/// `UnlimitedWithinParent` and `Disabled` amounts as an envelope does; it round trips. DENY: a 0x04 with a namespace,
+/// with no principal, or with a guarantee (a principal scope holds none); kind 0x05 and 0x00 stay unkeyed.
+#[test]
+fn s419_t3_a_principal_envelope_names_its_principal_and_no_namespace() {
+    let p = BudgetGrant {
+        grant_kind: u32::from(GRANT_KIND_PRINCIPAL_ENVELOPE),
+        namespace_id: vec![0; 16],
+        user_id: vec![0x0F; 16],
+        amounts: vec![
+            GrantAmount {
+                dimension: 0x0001,
+                amount: vec![1],
+            },
+            GrantAmount {
+                dimension: 0x0004,
+                amount: vec![2],
+            },
+        ],
+        state: GRANT_STATE_ACCEPTED,
+        source_generation: 0,
+        ..grant()
+    };
+    p.check().unwrap();
+    assert_eq!(
+        decode_body::<BudgetGrant>(&encode_body(&p).unwrap()).unwrap(),
+        p
+    );
+    type B = fn(&mut BudgetGrant);
+    let cases: [(&str, B); 5] = [
+        ("a namespace", |g| g.namespace_id = vec![0x22; 16]),
+        ("no principal", |g| g.user_id = vec![0; 16]),
+        ("a guarantee", |g| {
+            g.guaranteed = vec![GrantGuarantee {
+                dimension: 4,
+                bytes: 1,
+            }]
+        }),
+        ("kind 5", |g| g.grant_kind = 5),
+        ("kind 0", |g| g.grant_kind = 0),
+    ];
+    for (what, f) in cases {
+        let mut g = p.clone();
+        f(&mut g);
+        assert!(g.check().is_err(), "{what}");
+        assert!(encode_body(&g).is_err(), "{what}: a writer never stores it");
+    }
+}

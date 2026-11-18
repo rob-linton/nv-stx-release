@@ -59,14 +59,34 @@ fn deny_an_unregistered_scope_kind() {
     });
 }
 
+/// (S4.19 T3 user grant, nv-stx8's ruling (c)) a registered kind nothing emits is still refused: System, Tenant,
+/// Bucket and the user-level Principal scope; 0x03 and 0x06 are the two this release emits.
 #[test]
-fn deny_a_registered_scope_kind_other_than_namespace() {
-    for k in [0x01, 0x02, 0x04, 0x05, 0x06] {
+fn deny_a_registered_scope_kind_other_than_namespace_or_principal_in_namespace() {
+    for k in [0x01, 0x02, 0x04, 0x05] {
         refused(&LimitsChanged {
             scope_kind: k,
             ..LimitsChanged::namespace(NS, 7)
         });
     }
+}
+
+const P: [u8; 16] = [0x5A; 16];
+
+/// (S4.19 T3 user grant) ALLOW: the principal-in-namespace event (scope_kind 0x06, the principal as scope_id) encodes to
+/// golden bytes hand-encoded from `limits-changed.v1.proto` (field 1 varint 6, field 2 16 bytes, field 3 varint 9) and
+/// decodes back. DENY: its zero principal and its generation 0.
+#[test]
+fn allow_the_principal_in_namespace_event_encodes_to_the_golden_bytes_and_decodes_back() {
+    let mut golden = vec![0x08, 0x06, 0x12, 0x10];
+    golden.extend_from_slice(&P);
+    golden.extend_from_slice(&[0x18, 0x09]);
+    let e = LimitsChanged::principal_in_namespace(P, 9);
+    assert_eq!(e.scope_kind, 0x06);
+    assert_eq!(e.encode_data().unwrap(), golden);
+    assert_eq!(LimitsChanged::decode_data(&golden).unwrap(), e);
+    refused(&LimitsChanged::principal_in_namespace([0; 16], 9));
+    refused(&LimitsChanged::principal_in_namespace(P, 0));
 }
 
 #[test]

@@ -565,6 +565,10 @@ pub struct MetadataScope {
     /// (S4.19 T3) A `BudgetGrantAdmin` scope's grant: the namespace and SEAM-21 `grant_kind` whose BudgetGrant `0x0A`
     /// row it may write (beside its tenant's envelope). `None` for every other scope.
     budget_grant: Option<(NamespaceId, u8)>,
+    /// (S4.19 T3 user grant) The user a scope acts on, from its kernel-minted grant: a `LimitsAdmin` TenantUser target
+    /// (Administrative, no namespace) or a namespace target's install of the user's grant, or a `BudgetGrantAdmin` scope
+    /// of `grant_kind` 0x02. `None` for every other scope.
+    target_user: Option<PrincipalId>,
 }
 
 /// What a scope is built from, all taken from one `RequestContext`.
@@ -929,6 +933,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             budget_grant: None,
+            target_user: None,
         }
     }
 
@@ -1046,6 +1051,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             budget_grant: None,
+            target_user: None,
         }
     }
 
@@ -1170,6 +1176,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             budget_grant: None,
+            target_user: None,
         }
     }
 
@@ -1201,6 +1208,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             budget_grant: None,
+            target_user: None,
         }
     }
 
@@ -1394,6 +1402,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             budget_grant: None,
+            target_user: None,
         }
     }
 
@@ -1476,6 +1485,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             budget_grant: None,
+            target_user: None,
         }
     }
 
@@ -1572,13 +1582,16 @@ impl MetadataScope {
     /// 4); it only narrows which `0x0B` rows the scope reaches, never what the grant admits.
     // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
     pub fn for_limits_admin(grant: LimitsAdminGrant, commit: CommitId, actor: PrincipalId) -> Self {
-        Self::limits_admin(
+        let mut s = Self::limits_admin(
             grant.tenant(),
             grant.namespace(),
             grant.deadline(),
             commit,
             Some(actor),
-        )
+        );
+        // (S4.19 T3 user grant) the grant's user, if any: the TenantUser target or a user install (gate pins below)
+        s.target_user = grant.user();
+        s
     }
 
     /// (WP-D3-19 task 2) A test `LimitsAdmin` scope that no kernel minted, as [`MetadataScope::for_limits_admin`]
@@ -1593,6 +1606,30 @@ impl MetadataScope {
         actor: Option<PrincipalId>,
     ) -> Self {
         Self::limits_admin(tenant, namespace, deadline, commit, actor)
+    }
+
+    /// (S4.19 T3 user grant) A test `LimitsAdmin` scope of a user target that no kernel minted, as
+    /// [`MetadataScope::for_limits_admin`] builds one from a user grant: `namespace` `None` for the TenantUser writer,
+    /// `Some` for a namespace's install of `user`'s grant. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_user_limits_admin(
+        tenant: TenantId,
+        namespace: Option<NamespaceId>,
+        user: PrincipalId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: Option<PrincipalId>,
+    ) -> Self {
+        let mut s = Self::limits_admin(tenant, namespace, deadline, commit, actor);
+        s.target_user = Some(user);
+        s
+    }
+
+    /// (S4.19 T3 user grant) The user a `LimitsAdmin` user target or a `BudgetGrantAdmin` 0x02 scope acts on; `None`
+    /// for every other scope.
+    pub fn target_user(&self) -> Option<PrincipalId> {
+        self.target_user
     }
 
     fn limits_admin(
@@ -1625,6 +1662,7 @@ impl MetadataScope {
             limits_namespace: namespace,
             meter_producer: None,
             budget_grant: None,
+            target_user: None,
         }
     }
 
@@ -1640,14 +1678,17 @@ impl MetadataScope {
         actor: PrincipalId,
         commit: CommitId,
     ) -> Self {
-        Self::budget_grant_admin(
+        let mut s = Self::budget_grant_admin(
             grant.tenant(),
             grant.namespace(),
             grant.grant_kind(),
             actor,
             commit,
             grant.deadline(),
-        )
+        );
+        // (S4.19 T3 user grant) a 0x02 grant's principal (the kernel paired kind and user)
+        s.target_user = grant.user();
+        s
     }
 
     /// (S4.19 T3) A test `BudgetGrantAdmin` scope that no kernel minted, as [`MetadataScope::for_budget_grant_admin`]
@@ -1663,6 +1704,30 @@ impl MetadataScope {
         deadline: Deadline,
     ) -> Self {
         Self::budget_grant_admin(tenant, namespace, grant_kind, actor, commit, deadline)
+    }
+
+    /// (S4.19 T3 user grant) A test `BudgetGrantAdmin` scope of a 0x02 grant of `user`, as
+    /// [`MetadataScope::for_budget_grant_admin`] builds one from a kernel grant of kind 0x02. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_principal_budget_grant_admin(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        user: PrincipalId,
+        actor: PrincipalId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        let mut s = Self::budget_grant_admin(
+            tenant,
+            namespace,
+            crate::records::budget_grant::GRANT_KIND_PRINCIPAL_NAMESPACE,
+            actor,
+            commit,
+            deadline,
+        );
+        s.target_user = Some(user);
+        s
     }
 
     fn budget_grant_admin(
@@ -1692,6 +1757,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             budget_grant: Some((namespace, grant_kind)),
+            target_user: None,
         }
     }
 
@@ -3406,7 +3472,13 @@ impl RecordKey for PrincipalKey {
                 // SEAM-03 INV-MD-02: (S4.7 slice 5, nv-stx5's ruling) a RoleBindingAdmin create also names its
                 // subject's row, under the same tenant: one exact key, never a range
                 || (scope.purpose == ScopePurpose::RoleBindingAdmin
-                    && scope.binding_subject() == Some(&self.principal)));
+                    && scope.binding_subject() == Some(&self.principal))
+                // SEAM-03 INV-MD-02: (S4.19 T3 user grant) a LimitsAdmin TenantUser or a kind-0x02 BudgetGrantAdmin
+                // scope also names its target user's row, under its own tenant: one exact key, never another principal
+                || (matches!(
+                    scope.purpose,
+                    ScopePurpose::LimitsAdmin | ScopePurpose::BudgetGrantAdmin
+                ) && scope.target_user.as_ref() == Some(&self.principal)));
         // SEAM-03 INV-MD-02: (P9 9b-3) the bootstrap scope names a Principal homed in its latched tenant only (the root
         // is homed Tenant(t), nv-stx8, 13 November 2026)
         let bootstrap_root = self.home.is_some() && bootstrap_tenant(scope) == self.home.as_ref();
@@ -4119,7 +4191,13 @@ impl RecordKey for AdminIdempotencyKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
         // SEAM-03 INV-MD-02: (S4.2-B) the tenant target's own actor under its own tenant, one exact key
         let tenant = match scope.tenant {
-            Some(t) if crate::admin_audit::is_tenant_limits_admin(scope) => t,
+            // (S4.19 T3 user grant) a tenant user target's too, under the same rules
+            Some(t)
+                if crate::admin_audit::is_tenant_limits_admin(scope)
+                    || crate::admin_audit::is_tenant_user_limits_admin(scope) =>
+            {
+                t
+            }
             _ => return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build()),
         };
         if scope.profile_actor.map(|a| *a.as_bytes()) != Some(self.actor_id) {
@@ -4352,15 +4430,20 @@ pub enum QuotaScope {
     Namespace(NamespaceId),
     /// `scope_kind` `0x04`: a bucket of the namespace.
     Bucket(BucketId),
+    /// (S4.19 T3 user grant) `scope_kind` `0x06`: a principal in the transaction's own namespace (the namespace is the
+    /// key header's, SEAM-21 §3.3), sized from its PrincipalNamespaceGrant's instance.
+    PrincipalInNamespace(PrincipalId),
 }
 
 impl QuotaScope {
-    /// The SEAM-21 §3.3 `scope_kind` byte: `0x03` Namespace, `0x04` Bucket.
+    /// The SEAM-21 §3.3 `scope_kind` byte ([`crate::records::scope_kind`]): `0x03` Namespace, `0x04` Bucket, `0x06`
+    /// PrincipalInNamespace.
     #[must_use]
     pub const fn scope_kind(&self) -> u8 {
         match self {
             Self::Namespace(_) => QUOTA_SCOPE_NAMESPACE,
             Self::Bucket(_) => QUOTA_SCOPE_BUCKET,
+            Self::PrincipalInNamespace(_) => QUOTA_SCOPE_PRINCIPAL_IN_NAMESPACE,
         }
     }
 
@@ -4370,6 +4453,7 @@ impl QuotaScope {
         match self {
             Self::Namespace(n) => n.as_bytes(),
             Self::Bucket(b) => b.as_bytes(),
+            Self::PrincipalInNamespace(p) => p.as_bytes(),
         }
     }
 
@@ -4383,6 +4467,9 @@ impl QuotaScope {
             QUOTA_SCOPE_BUCKET => BucketId::from_bytes(id)
                 .map(Self::Bucket)
                 .map_err(|_| "quota scope_id is not a BucketId"),
+            QUOTA_SCOPE_PRINCIPAL_IN_NAMESPACE => PrincipalId::from_bytes(id)
+                .map(Self::PrincipalInNamespace)
+                .map_err(|_| "quota scope_id is not a PrincipalId"),
             _ => Err("quota record of a scope this release does not key"),
         }
     }
@@ -4411,7 +4498,7 @@ impl QuotaReservationKey {
     pub fn bucket_id(&self) -> Option<BucketId> {
         match self.scope {
             QuotaScope::Bucket(b) => Some(b),
-            QuotaScope::Namespace(_) => None,
+            QuotaScope::Namespace(_) | QuotaScope::PrincipalInNamespace(_) => None,
         }
     }
 }
@@ -4456,6 +4543,21 @@ impl UsageCounterShardKey {
             shard,
         }
     }
+
+    /// (S4.19 T3 user grant) A principal-in-namespace shard (`scope_kind` `0x06`, `scope_id` the principal; the
+    /// namespace is the key header's), sized from the principal's PrincipalNamespaceGrant instance.
+    #[must_use]
+    pub const fn principal_in_namespace(
+        principal: PrincipalId,
+        dimension: u16,
+        shard: u16,
+    ) -> Self {
+        Self {
+            scope: QuotaScope::PrincipalInNamespace(principal),
+            dimension,
+            shard,
+        }
+    }
 }
 
 impl ReadSetKey for UsageCounterShardKey {
@@ -4470,9 +4572,12 @@ impl ReadSetKey for UsageCounterShardKey {
 }
 
 /// SEAM-21 §3.3 `scope_kind` Bucket, a key byte of [`QuotaReservationKey`] and [`UsageCounterShardKey`].
-const QUOTA_SCOPE_BUCKET: u8 = 0x04;
+const QUOTA_SCOPE_BUCKET: u8 = crate::records::scope_kind::SCOPE_KIND_BUCKET;
 /// SEAM-21 §3.3 `scope_kind` Namespace (S4.19 T3).
-const QUOTA_SCOPE_NAMESPACE: u8 = 0x03;
+const QUOTA_SCOPE_NAMESPACE: u8 = crate::records::scope_kind::SCOPE_KIND_NAMESPACE;
+/// (S4.19 T3 user grant) SEAM-21 §3.3 `scope_kind` PrincipalInNamespace.
+const QUOTA_SCOPE_PRINCIPAL_IN_NAMESPACE: u8 =
+    crate::records::scope_kind::SCOPE_KIND_PRINCIPAL_IN_NAMESPACE;
 
 read_set_key!(QuotaReservationKey, UsageCounterShardKey);
 
