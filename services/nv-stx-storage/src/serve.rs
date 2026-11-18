@@ -1000,6 +1000,18 @@ pub(crate) async fn product_prestart(
                     ack.set_multi_record(cfg.object_meta_one_sync_multi_record);
                     // q79 C4: chained one-sync, off unless the key turns it on (no v6 replay before C5)
                     ack.set_chained(cfg.object_meta_one_sync_chained);
+                }
+                // SEAM-05 S6.29-P4d: once multi-node product one-sync is on, a multi-holder node with one-sync off gets
+                // a reader-only BenchAck (as a bed's, `bench_ack::reader_only`), so its window starts and its reads,
+                // ResolveRead and listings wait on the other nodes' rows; while the predicate is false, unchanged
+                let bench = crate::exec::bench_ack::product_reader_only(
+                    bench,
+                    crate::exec::bench_ack::product_read_gate(
+                        crate::exec::bench_ack::product_cluster_one_sync_ready(),
+                        crate::exec::bench_ack::stand_ins_multi_holder(&start.catalog),
+                    ),
+                );
+                if let Some(ack) = &bench {
                     crate::exec::bench_ack::catalog_fallback(
                         cfg.object_meta_one_sync,
                         &start.catalog,

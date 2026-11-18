@@ -661,3 +661,228 @@ fn p4c_a_multi_holder_product_complete_takes_two_sync_with_the_barrier_installed
     );
     assert!(arm < gate && gate < arm + src[arm..].find("bench.start(").unwrap());
 }
+
+/// S6.29-P4d: a multi-holder product node with one-sync off, and every BenchAck the gate covers (production calls it
+/// with `product_cluster_one_sync_ready`, `false` today).
+fn p4d_reader(ready: bool, catalog: usize) -> Option<Arc<BenchAck>> {
+    use super::bench_ack::{product_read_gate, product_reader_only};
+    use super::node_window::product_multi_holder;
+    product_reader_only(
+        object_meta_gate(None, false),
+        product_read_gate(ready, product_multi_holder(Some(catalog), None)),
+    )
+}
+
+/// What `ExecHost::start_product_window` does to `ack` on a multi-holder product start whose window does not start
+/// (no node identity): the gate set, no window.
+fn p4d_windowless(ready: bool) -> Arc<BenchAck> {
+    let ack = p4d_reader(ready, 2).unwrap_or_else(|| object_meta_gate(None, true).expect("on"));
+    if super::bench_ack::product_read_gate(ready, starts_product_window(product_holders(2, None))) {
+        ack.require_window();
+    }
+    ack
+}
+
+/// The GET read barrier of the exec server's Dispatch (`bench_ack::read_barrier`) for `bucket()`.
+fn p4d_get(ack: &BenchAck) -> bool {
+    use nv_stx_rpc::proto::exec as px;
+    super::bench_ack::read_barrier(
+        ack,
+        Some(&px::target_identity::Kind::Read(px::ReadTarget::default())),
+        Some(bucket()),
+        &ns(),
+    )
+}
+
+/// S6.29-P4d DENY (multi-node product one-sync on, `ready` true). A multi-holder product node with one-sync off gets a
+/// reader-only BenchAck (every PUT two-sync, no early place), so its window starts and its reads go through the
+/// barrier; a declared node whose membership count is not known yet counts as multi-holder (fail closed).
+#[test]
+fn p4d_ready_multi_holder_one_sync_off_gets_a_reader_only_bench_ack() {
+    use super::bench_ack::{product_read_gate, product_reader_only};
+    use super::node_window::product_multi_holder;
+    let ack = p4d_reader(true, 2).expect("DENY: a multi-holder node keeps a BenchAck");
+    assert!(ack.two_sync_everywhere(), "its PUTs take two-sync");
+    assert!(ack.admit(bucket(), b"k").is_none(), "no early place");
+    assert!(!ack.window_kept(), "the exec start sets the window");
+    let lease = WriterLease::new(true, id(A), [7; 16], 20_000, 5_000);
+    assert!(
+        product_reader_only(
+            None,
+            product_read_gate(true, product_multi_holder(Some(1), Some(&lease)))
+        )
+        .is_some(),
+        "an unknown membership count is multi-holder (fail closed)"
+    );
+    // a BenchAck already present (one-sync on) is kept as it is
+    let on = object_meta_gate(None, true);
+    let kept = product_reader_only(on.clone(), true).unwrap();
+    assert!(Arc::ptr_eq(&kept, on.as_ref().unwrap()));
+    assert!(!kept.two_sync_everywhere());
+    // pinned in the product start: the reader-only BenchAck is decided after the one-sync gate and before the fallback,
+    // the META host's barrier and the exec server take it
+    let raw = include_str!("../serve.rs");
+    let src: String = raw
+        .lines()
+        .map(|l| l.find("//").map_or(l, |c| &l[..c]))
+        .collect::<String>()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let gate = once(
+        &src,
+        "letbench=crate::exec::bench_ack::object_meta_gate(None,cfg.object_meta_one_sync);",
+    );
+    let reader = once(
+        &src,
+        "letbench=crate::exec::bench_ack::product_reader_only(bench,crate::exec::bench_ack::product_read_gate(\
+         crate::exec::bench_ack::product_cluster_one_sync_ready(),\
+         crate::exec::bench_ack::stand_ins_multi_holder(&start.catalog),),);",
+    );
+    let fallback = gate
+        + src[gate..]
+            .find("crate::exec::bench_ack::catalog_fallback(")
+            .unwrap();
+    let meta = gate
+        + src[gate..]
+            .find("host.set_bench(Arc::clone(ack));")
+            .unwrap();
+    let exec = once(
+        &src,
+        "lete=e.with_bench(bench).with_product_membership(declared);",
+    );
+    assert!(gate < reader && reader < fallback && fallback < meta && meta < exec);
+}
+
+/// S6.29-P4d DENY (multi-node product one-sync on). A multi-holder product node whose window did not start (no node
+/// identity) refuses its cross-node read barrier: the Dispatch GET barrier, the bounded barrier a writer-lock change
+/// spends, and so the existing retryable refusal (`MD_AUTHORITY_UNAVAILABLE`), never a pass. One-sync on or off alike.
+/// The gate is set in the window start before any return that leaves no window (pinned).
+#[test]
+fn p4d_ready_multi_holder_without_a_window_refuses_the_read() {
+    for ack in [p4d_windowless(true), {
+        let on = object_meta_gate(None, true).expect("on");
+        on.require_window();
+        on
+    }] {
+        assert!(!ack.window_kept());
+        assert!(
+            !cross_node_barrier(&ack, &ns(), bucket()),
+            "DENY: no window"
+        );
+        assert!(
+            !super::bench_ack::cross_node_barrier_within(&ack, &ns(), bucket(), Duration::ZERO),
+            "DENY: the writer-lock change's bounded barrier"
+        );
+        assert!(!p4d_get(&ack), "DENY: the GET's Dispatch barrier");
+    }
+    let src = serve_src();
+    let start = once(&src, "fnstart_product_window(");
+    let body = &src[start..start + src[start + 3..].find("fn").unwrap()];
+    let at = |n: &str| body.find(n).unwrap_or_else(|| panic!("{n}: {body}"));
+    let decided = "if!starts_product_window(count){return;}";
+    let decide = at(decided);
+    let require = at(
+        "letrequired=super::bench_ack::product_read_gate(super::bench_ack::product_cluster_one_sync_ready(),",
+    );
+    let set = at("ifrequired{bench.require_window();}");
+    let node = at("letOk(node)=nv_stx_types::id::NodeId::from_bytes(");
+    assert!(decide < require && require < set && set < node);
+    assert!(
+        !body[decide + decided.len()..set].contains("return"),
+        "no return before the gate"
+    );
+    assert_eq!(body.matches("bench.require_window();").count(), 1);
+}
+
+/// S6.29-P4d ALLOW (multi-node product one-sync on). A multi-holder product node WITH its window answers the barrier
+/// exactly as one without the gate: passes while no other node lists the bucket, holds (and refuses at the bound)
+/// while another node's unsettled row lists it.
+#[test]
+fn p4d_ready_multi_holder_with_a_window_passes_as_before() {
+    let port = Arc::new(Rows::default());
+    port.put(&ns(), empty_row(B, 900));
+    let gated = p4d_windowless(true);
+    let plain = object_meta_gate(None, true).expect("on");
+    for ack in [&gated, &plain] {
+        let w = Arc::new(NodeWindows::new(id(A), Arc::clone(&port) as _));
+        w.ready();
+        ack.set_window(w);
+        assert!(ack.window_kept());
+    }
+    assert!(cross_node_barrier(&gated, &ns(), bucket()), "ALLOW");
+    assert!(cross_node_barrier(&plain, &ns(), bucket()));
+    assert!(p4d_get(&gated), "ALLOW: the GET's Dispatch barrier");
+    // as before: another node's unsettled listing holds both alike
+    port.put(&ns(), listing_row(B, 950));
+    for ack in [&gated, &plain] {
+        assert!(!super::bench_ack::cross_node_barrier_within(
+            ack,
+            &ns(),
+            bucket(),
+            Duration::from_millis(50)
+        ));
+    }
+}
+
+/// S6.29-P4d ALLOW (no single-node change). A lone product node (one holder, membership off or a known count of one)
+/// gets no BenchAck with one-sync off, its one-sync BenchAck is never gated, and with no window it passes the barrier
+/// with no metadata call. The bed's path is not the product gate's (`bench_ack::reader_only`).
+#[test]
+fn p4d_lone_product_node_is_unchanged() {
+    use super::bench_ack::{product_read_gate, stand_ins_multi_holder};
+    use super::node_window::product_multi_holder;
+    assert!(p4d_reader(true, 1).is_none(), "ALLOW: no BenchAck");
+    assert!(!product_read_gate(
+        true,
+        product_multi_holder(Some(1), None)
+    ));
+    assert!(
+        !product_read_gate(true, product_multi_holder(None, None)),
+        "no catalog"
+    );
+    assert!(!stand_ins_multi_holder(
+        &nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::None
+    ));
+    let lease = WriterLease::new(true, id(A), [7; 16], 20_000, 5_000);
+    lease.note_members(Some(&record(vec![(A, MemberState::Joining)])));
+    assert!(!product_read_gate(
+        true,
+        product_multi_holder(Some(1), Some(&lease))
+    ));
+    let ack = object_meta_gate(None, true).expect("on");
+    assert!(
+        cross_node_barrier(&ack, &ns(), bucket()),
+        "ALLOW: no window, no gate"
+    );
+    assert!(p4d_get(&ack));
+}
+
+/// S6.29-P4d ALLOW (today, `product_cluster_one_sync_ready` false). Nothing changes on any product start: no reader-only
+/// BenchAck on a multi-holder node with one-sync off, no gate on a windowless one (its barrier passes, as before P4d),
+/// and the production gate is the predicate's.
+#[test]
+fn p4d_predicate_false_changes_nothing() {
+    use super::bench_ack::product_read_gate;
+    assert!(
+        !product_cluster_one_sync_ready(),
+        "the flip lands on its own"
+    );
+    for multi in [false, true] {
+        assert!(!product_read_gate(false, multi));
+        assert!(!product_read_gate(product_cluster_one_sync_ready(), multi));
+    }
+    for catalog in [1, 2, 3] {
+        assert!(
+            p4d_reader(false, catalog).is_none(),
+            "{catalog}: no BenchAck"
+        );
+    }
+    let ack = p4d_windowless(false);
+    assert!(!ack.window_kept());
+    assert!(
+        cross_node_barrier(&ack, &ns(), bucket()),
+        "ALLOW: as before"
+    );
+    assert!(p4d_get(&ack));
+}

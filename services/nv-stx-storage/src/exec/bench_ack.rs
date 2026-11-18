@@ -302,6 +302,12 @@ pub(crate) struct BenchAck {
     /// q90 Q2: this node's NodeWindow rows, set by every bed start (S6.23 M1) and (S6.29-P4a) by a product start on a
     /// multi-holder catalog; unset (a single-holder product start): no NodeWindow call anywhere.
     window: std::sync::OnceLock<Arc<super::node_window::NodeWindows>>,
+    /// SEAM-05 S6.29-P4d: this process's cross-node read barrier needs its window ([`BenchAck::require_window`]): set
+    /// by a multi-holder product start behind [`product_read_gate`], before any read is served. Set and no window (no
+    /// node identity at the window start): [`cross_node_barrier_within`] and [`BenchAck::meta_barrier`] refuse
+    /// (retryable), never pass. Unset (a bed, a lone product node, every product start while
+    /// [`product_cluster_one_sync_ready`] is false): a node with no window passes as before.
+    window_required: std::sync::atomic::AtomicBool,
     /// S6.23 C1: this process's writer lease (`super::writer_lease`), set at the start of a bed naming more than one
     /// storage node, before any PUT is served; S6.23 M9-1: also at a product start whose ClusterMembership record
     /// names this node. Unset (one storage node, or an undeclared product start): every lease check passes.
@@ -869,6 +875,45 @@ pub(crate) fn reader_only(ack: Option<Arc<BenchAck>>, bed: bool) -> Option<Arc<B
     Some(ack)
 }
 
+/// SEAM-05 S6.29-P4d: THE read-barrier gate of a multi-holder product node, apart from the const so it is testable
+/// (`ready`: [`product_cluster_one_sync_ready`] in production; `multi_holder`: the product start's multi-holder rule,
+/// `node_window::product_multi_holder` / `node_window::starts_product_window`). `true`: once multi-node product one-sync
+/// is on, another node may hold answered, unpublished writes, so this node keeps a `BenchAck` even with one-sync off
+/// ([`product_reader_only`]) and its cross-node barrier refuses while it has no window ([`BenchAck::require_window`]).
+/// `false` (a lone product node, and every product start while the predicate is false): unchanged. A bed never calls
+/// it ([`reader_only`], [`starts_window`]).
+pub(crate) const fn product_read_gate(ready: bool, multi_holder: bool) -> bool {
+    ready && multi_holder
+}
+
+/// SEAM-05 S6.29-P4d: whether a product start's signed catalog (`stand_ins`) names more than one holder, as
+/// `node_window::product_multi_holder` decides it before any writer lease exists (catalog `holders[]` count only; no
+/// catalog: `false`). No metadata call.
+pub(crate) fn stand_ins_multi_holder(stand_ins: &ProductStandIns) -> bool {
+    let catalog = match stand_ins {
+        ProductStandIns::Catalog(c) => Some(c.holder_count()),
+        ProductStandIns::None => None,
+    };
+    super::node_window::product_multi_holder(catalog, None)
+}
+
+/// SEAM-05 S6.29-P4d: the product twin of [`reader_only`]. A product start with one-sync off has no `BenchAck`
+/// ([`object_meta_gate`] answers `None`), so its reads would wait on no other node. Behind [`product_read_gate`]
+/// (`gate`) it gets a reader-only one: every PUT of the process takes two-sync (no place, so its rows never list a
+/// bucket, and no early answer), and the exec start keeps its window (`ExecHost::start_product_window`). `gate` false,
+/// or a `BenchAck` already present: `ack` as given.
+pub(crate) fn product_reader_only(ack: Option<Arc<BenchAck>>, gate: bool) -> Option<Arc<BenchAck>> {
+    if ack.is_some() || !gate {
+        return ack;
+    }
+    let ack = Arc::new(BenchAck::default());
+    ack.two_sync_process(
+        "one-sync is off on a multi-holder product node: this node's PUTs take two-sync and its reads wait on the \
+         other nodes' windows",
+    );
+    Some(ack)
+}
+
 /// Option (A)'s versioning rule (XO, 9 November 2026): the crash replay calls a mark whose head holds a newer generation
 /// Superseded and does not publish it, which loses nothing only in an unversioned bucket (under S3 versioning that
 /// acknowledged PUT must stay readable as a noncurrent version). S6.19 (automatic fallback): the start goes on, and the
@@ -1318,6 +1363,17 @@ impl BenchAck {
         self.window.get().is_some()
     }
 
+    /// SEAM-05 S6.29-P4d: from now on this process's cross-node read barrier refuses while it keeps no window (fail
+    /// closed). Set once, at a multi-holder product start behind [`product_read_gate`], before any read is served.
+    pub(crate) fn require_window(&self) {
+        self.window_required.store(true, Ordering::Release);
+    }
+
+    /// SEAM-05 S6.29-P4d: whether a read that finds no window here is refused ([`Self::require_window`]).
+    fn windowless_refuses(&self) -> bool {
+        self.window.get().is_none() && self.window_required.load(Ordering::Acquire)
+    }
+
     /// Whether every PUT of this process takes two-sync (S6.19's process fallback, [`Self::two_sync_process`]).
     pub(crate) fn two_sync_everywhere(&self) -> bool {
         self.process_two_sync.load(Ordering::Acquire)
@@ -1706,6 +1762,10 @@ impl BenchAck {
                 let bound = bound.min(READ_BARRIER);
                 // S6.25 (q77): this node's pending publications of the keys the read names, never the whole bucket
                 if !self.wait_read_async(&r, bound).await {
+                    return false;
+                }
+                // SEAM-05 S6.29-P4d: a multi-holder product node that should keep a window and has none refuses
+                if self.windowless_refuses() {
                     return false;
                 }
                 // q90 Q3: then every other node's window for the bucket (its rows are read on a blocking thread); a bed's,
@@ -2169,7 +2229,9 @@ pub(crate) fn meta_scope(method: u16, body: &[u8]) -> Option<nv_stx_types::Names
 }
 
 /// q90 Q3: the cross-node half of a barrier on this node: `true` when no other node's window holds `bucket` past the
-/// request's arrival, or when there is no window (a single-holder product start, which keeps none: no call).
+/// request's arrival, or when there is no window (a single-holder product start, which keeps none: no call). SEAM-05
+/// S6.29-P4d: `false` with no window on a node that requires one ([`BenchAck::require_window`], a multi-holder product
+/// node behind [`product_read_gate`]): fail closed, refused by the caller as for a barrier that ran out.
 pub(crate) fn cross_node_barrier(
     ack: &BenchAck,
     scope: &nv_stx_types::NamespaceScope,
@@ -2186,6 +2248,10 @@ pub(crate) fn cross_node_barrier_within(
     bucket: BucketId,
     bound: Duration,
 ) -> bool {
+    // SEAM-05 S6.29-P4d: a multi-holder product node that should keep a window and has none never passes
+    if ack.windowless_refuses() {
+        return false;
+    }
     ack.window
         .get()
         .is_none_or(|w| w.hold_for(scope, bucket, bound.min(READ_BARRIER), &std::thread::sleep))
