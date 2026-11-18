@@ -96,6 +96,7 @@ use nv_stx_types::name::ObjectKey;
 
 use super::engine::{ExpectedHead, MAX_INLINE_RECORDS, PutCondition, PutMetadata};
 use super::gc_handoff::{self, Handoff};
+use super::lease_guard::{LeaseGuard, guard_of, guarded_commit};
 use super::publication::{
     GateFacts, PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, Pacer as _, PublishGate,
     PublishRequest, ReleaseRecord, StagedManifest, TokioPacer, VersionBody, VersionFacts, backoff,
@@ -262,6 +263,24 @@ async fn run<'m, Md, A>(
     marker: &MarkerPut,
     commit_id: CommitId,
     site: Site,
+    attempt: A,
+) -> Result<u64, NvStxError>
+where
+    Md: MetadataAuthority,
+    A: AsyncFnMut(&mut Md::Txn<'m>) -> Result<(), NvStxError>,
+{
+    run_guarded(md, ctx, marker, commit_id, site, None, attempt).await
+}
+
+/// [`run`] with each attempt's commit under `guard` (S4.3 C2, R-S43C1-c: an UploadPart's staging commit; every other
+/// multipart transaction passes `None`): its check inside the transaction just before the commit, the commit within D.
+async fn run_guarded<'m, Md, A>(
+    md: &'m Md,
+    ctx: &RequestContext,
+    marker: &MarkerPut,
+    commit_id: CommitId,
+    site: Site,
+    guard: Option<LeaseGuard<'_>>,
     mut attempt: A,
 ) -> Result<u64, NvStxError>
 where
@@ -278,15 +297,19 @@ where
             .begin(&scope, TxnOptions::publication(ctx.deadline()))
             .await?;
         match attempt(&mut txn).await {
-            Ok(()) => match txn.commit(Some(marker.clone())).await {
-                Ok(CommitOutcome::Committed { commit_ts }) => return Ok(commit_ts),
-                Err(e) if e.code() == md::MD_CONFLICT => {}
-                // SEAM-05 INV-IO-21: an undetermined commit carries its CommitId and is never retried or replayed
-                Err(e) if e.code() == md::MD_AMBIGUOUS_COMMIT => {
-                    return Err(commit_ambiguous(commit_id));
+            Ok(()) => {
+                match guarded_commit(guard, txn, commit_id, |t| t.commit(Some(marker.clone())))
+                    .await
+                {
+                    Ok(CommitOutcome::Committed { commit_ts }) => return Ok(commit_ts),
+                    Err(e) if e.code() == md::MD_CONFLICT => {}
+                    // SEAM-05 INV-IO-21: an undetermined commit carries its CommitId and is never retried or replayed
+                    Err(e) if e.code() == md::MD_AMBIGUOUS_COMMIT => {
+                        return Err(commit_ambiguous(commit_id));
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
-            },
+            }
             Err(e) => {
                 let _ = txn.rollback().await;
                 if e.code() != md::MD_CONFLICT {
@@ -564,6 +587,12 @@ async fn commit_part_with<Md: MetadataAuthority>(
         .ok()
         .filter(|n| *n > 0)
         .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    // S4.3 C2 (R-S43C1-c): an UploadPart's own staging commit (UploadPartCopy's too) is guarded unless it was answered
+    // before this publication (q87 MP1's ordered part), and a part already late stages no leaf page
+    let guard = if by_order { None } else { guard_of(staged) };
+    if guard.is_some() {
+        super::lease_guard::precheck(staged)?;
+    }
     // q79 C7: a part over one page stages its leaf pages first (each its own transaction); its commit then writes the
     // Interior root over them, and their records' entries are already written
     let (leaves, skipped) = if req.leaves.is_empty() {
@@ -606,7 +635,7 @@ async fn commit_part_with<Md: MetadataAuthority>(
         upload: req.upload_id,
         part: req.part_number,
     };
-    let commit_ts = run(md, staged.ctx, &marker, staged.commit_id, site, async |txn| {
+    let commit_ts = run_guarded(md, staged.ctx, &marker, staged.commit_id, site, guard, async |txn| {
         // A new part number reads the upload without a lock. Locking it made every concurrent part of one upload queue
         // on its one record, and the stock aws-cli's ten parts in flight then failed IO_PUBLISH_CONFLICT (bed, 7
         // November 2026). Such a part writes only its own keys: the part, a fresh manifest page and fresh directory
@@ -949,8 +978,12 @@ async fn stage_part_leaves<Md: MetadataAuthority>(
             let _ = txn.rollback().await;
             return Err(failed(&e));
         }
-        if let Err(e) = txn.commit(Some(marker)).await {
-            return Err(failed(&e));
+        // S4.3 C2 (R-S43C1-c): a leaf's directory rows name the part's records, so its commit is guarded as the part's
+        let guard = if by_order { None } else { guard_of(staged) };
+        match guarded_commit(guard, txn, *commit, |t| t.commit(Some(marker))).await {
+            Ok(_) => {}
+            Err(e) if e.code() == io::IO_ADMISSION_REJECTED => return Err(e),
+            Err(e) => return Err(failed(&e)),
         }
         entries.push(entry);
     }
@@ -1276,6 +1309,10 @@ pub struct CompleteRequest<'a> {
     /// read for update in C7, as a PUT publication checks it; a miss is `IO_PRECONDITION_FAILED` (412) and nothing is
     /// published. `false`: unconditional.
     pub if_none_match_any: bool,
+    /// (S4.19 PR-A) The node's metering switch is on (`[billing] metering_enabled`): an unlimited bucket's assembled
+    /// length is counted on its metered counter ([`super::quota::charge_metered_in`]). `false` (the default
+    /// configuration) charges exactly as before ([`super::quota::charge_in`]): no other usage read or write.
+    pub metered: bool,
 }
 
 /// (WP-D2-02) What an `object.pre-publish` gate is shown for a CompleteMultipartUpload, read before the commit
@@ -1840,12 +1877,13 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         // SEAM-21 INV-ADM-02: (owner ruling R7, F8) on a limited bucket the assembled length, net of the version it
         // replaces (the bucket is unversioned, checked above), is charged here, W1 and E8 in this one transaction; a
         // Complete that does not fit is ADM_QUOTA_EXCEEDED and nothing commits, so multipart never bypasses the limit
-        super::quota::charge_in(
-            txn,
-            req.bucket,
-            super::quota::net_delta(a.total, true, current.as_ref()),
-        )
-        .await?;
+        let delta = super::quota::net_delta(a.total, true, current.as_ref());
+        // SEAM-21 INV-ADM-03: (S4.19 PR-A, XO ruling Q1) the metering-off Complete gains no usage read or write
+        if req.metered {
+            super::quota::charge_metered_in(txn, req.bucket, req.commit_id, delta).await?;
+        } else {
+            super::quota::charge_in(txn, req.bucket, delta).await?;
+        }
         let no_metadata = PutMetadata::default();
         let facts = VersionFacts {
             ctx,
