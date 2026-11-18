@@ -20,6 +20,7 @@ mod build;
 mod check;
 mod core_cmd;
 mod dev;
+mod dev_session;
 mod failure;
 mod pack;
 mod recover;
@@ -59,6 +60,9 @@ nv-stx-plugin dev --callback config.validate --field <id> --value <json> [--fiel
 [--dir <project> | --worker <exe>] [--config <file.json>] [--dep <field>=<json>]...\n       \
 nv-stx-plugin dev --serve <socket> [--dir <project> | --worker <exe>] [--config <file.json>] \
 [--webhook-destinations <file.toml>]\n       \
+nv-stx-plugin dev --session <ds_…> --target <nd_…> --deploy <package.nvx> [--instance <name>, a provider only] \
+[--wait <s>] [--idempotency-key <key>] [--profile <p> | --endpoint <url> --pin <sha256:…> --token-file <f>] \
+[--nv-stxctl <exe>]\n       \
 nv-stx-plugin core bootstrap --package <core.nvx> [--deb <file>] --trust-policy <file.json> --host <h> \
 --account <login> --known-hosts <file> --session <ds_…> [--profile <p> | --endpoint <url> --pin <sha256:…> \
 --token-file <f>] [--nv-stxctl <exe>] [--ssh <exe>] [--ssh-keygen <exe>]\n       \
@@ -532,6 +536,22 @@ fn main() -> ExitCode {
                     ExitCode::from(report.exit)
                 }
                 Err(f) => fail("test", f),
+            }
+        }
+        // WP-D1-06 task 3 (S2.6): attach to an existing PDK session and install through its D/deployments
+        Some((verb, rest)) if verb == "dev" && dev_session::is_session(rest) => {
+            match dev_session::parse(rest)
+                .map_err(Failure::usage)
+                .and_then(|a| dev_session::run(&a))
+            {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(f) => fail("dev", f),
             }
         }
         // WP-D1-07 slice 1: one gate on the project's worker; slice 2: `--serve`, the bed's put.admit provider. Local

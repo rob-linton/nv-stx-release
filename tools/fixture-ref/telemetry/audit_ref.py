@@ -1053,6 +1053,8 @@ K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
 # WP-D3-14 task 5: POST /v1/system/kms/unseal-shares's J1 record, action 116 (SEAM-17 MGT audit_code)
 K_KMS_UNSEAL_SHARE_SUBMITTED, SYSTEM_KMS_UNSEAL_SHARES_CREATE = 0x00040002, 116
+# S4.2-B: PATCH /v1/tenants/{tenant_id}/limits's T2 record, action 100 (SEAM-17 MGT audit_code); no details message
+K_TENANT_LIMITS_UPDATED, TENANT_LIMITS_UPDATE = 0x00070018, 100
 # S4.19 T3 (nv-stx3 as SEAM-18 owner, 18 November 2026): a bucket's owner moved within one namespace; MGT audit_code 120
 K_BUCKET_OWNERSHIP_TRANSFERRED, BUCKET_OWNERSHIP_TRANSFER = 0x0007001A, 120
 NEW_OWNER = bytes.fromhex("7072000000000000000000000000001a")  # the transfer's target principal
@@ -1813,6 +1815,19 @@ def goldens():
         "common": common("namespaces.limits.update", origin=2), "from_generation": 1, "to_generation": 2,
         "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
     g["kind-mgt-namespace-limits-updated"] = ev
+    # S4.2-B: CP-019 commits a tenant's limits generation 2 for a super administrator's PATCH
+    # /v1/tenants/{tenant_id}/limits, its T2 record appended in the generation transaction (the tenant's stream,
+    # partition 0); actor the dispatch's principal, target the tenant, action 100, the generations in field 16 and the
+    # actor key digest in field 15, no details message
+    tenant_scope = {"kind": 3, "tenant_id": TENANT}
+    ev = base(86, K_TENANT_LIMITS_UPDATED)
+    ev.update(stream={"scope": dict(tenant_scope), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(tenant_scope), "resource_kind": "tenant", "resource_id": TENANT},
+              action=TENANT_LIMITS_UPDATE, request_id=REQ, idempotency_digest=IDEM,
+              revisions={"old_revision": 1, "new_revision": 2})
+    g["kind-mgt-tenant-limits-updated"] = ev
     # S4.19 T3: CP-019 moves a bucket's owner from the dispatch's principal to another member, its T1 record the
     # transfer transaction's own audit.required event in outbox partition 0; actor the dispatch's principal, target the
     # bucket; details IDs only

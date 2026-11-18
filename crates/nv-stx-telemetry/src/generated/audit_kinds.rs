@@ -124,6 +124,8 @@ pub const MGT_NAMESPACE_LIMITS_UPDATED: u32 = 0x0007_0015;
 /// `mgt.dev.fault` (owner SEAM-17).
 pub const MGT_DEV_FAULT: u32 = 0x0007_0016;
 
+/// `mgt.tenant.limits_updated` (owner SEAM-17).
+pub const MGT_TENANT_LIMITS_UPDATED: u32 = 0x0007_0018;
 /// `mgt.bucket.ownership_transferred` (owner SEAM-14).
 pub const MGT_BUCKET_OWNERSHIP_TRANSFERRED: u32 = 0x0007_001A;
 
@@ -677,6 +679,13 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-17",
     },
     KindRow {
+        code: MGT_TENANT_LIMITS_UPDATED,
+        name: "mgt.tenant.limits_updated",
+        streams: &[Stream::Administrative],
+        requirement: Requirement::A1,
+        details_schema: "none",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
         code: MGT_BUCKET_OWNERSHIP_TRANSFERRED,
         name: "mgt.bucket.ownership_transferred",
         streams: &[Stream::Namespace],
