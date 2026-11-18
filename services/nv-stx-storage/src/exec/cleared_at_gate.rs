@@ -65,7 +65,7 @@ impl StampGate {
             Some(g) => g,
             None => read_into(&mut cached, key, now, read)?,
         };
-        Ok(decide(&gate))
+        Ok(windowed(decide(&gate), renew))
     }
 
     /// S6.23 HIGH-1 (nv-stx5's C1 ruling): the decision over a gate read now, the cached one dropped first. A DELETE
@@ -154,6 +154,17 @@ pub(crate) fn gate_unavailable() -> NvStxError {
     NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build()
 }
 
+/// S6.23 (b2): a closed gate's decision carries the mark window, the renewal interval the gate is cached for (the
+/// reader's window is its own renewal interval): an unstamped clear marks its bucket at most once per window.
+pub(crate) fn windowed(stamp: OrderStamp, renew: Duration) -> OrderStamp {
+    match stamp {
+        OrderStamp::None => OrderStamp::Closed {
+            mark_window_ms: u32::try_from(renew.as_millis()).unwrap_or(u32::MAX),
+        },
+        other => other,
+    }
+}
+
 /// The decision over one gate: stamp (at the gate's membership revision, re-checked in the stamping transaction)
 /// exactly when every member advertises `md.cleared_at`.
 pub(crate) fn decide(gate: &CapabilityGate) -> OrderStamp {
@@ -220,11 +231,14 @@ mod tests {
             }
         );
         assert_eq!(reads.get(), 1);
-        // the interval elapsed: re-read
+        // the interval elapsed: re-read; S6.23 (b2): a closed gate's decision carries the mark window (the interval)
+        let closed = OrderStamp::Closed {
+            mark_window_ms: 5_000,
+        };
         assert_eq!(
             g.order_stamp(key, t0 + renew, renew, read(gate(false, 7)))
                 .unwrap(),
-            OrderStamp::None
+            closed
         );
         assert_eq!(reads.get(), 2);
         // a membership change, then a lease generation change, each drop it at once
@@ -246,7 +260,7 @@ mod tests {
         assert_eq!(
             g.order_stamp(regen, t0 + renew, renew, read(gate(false, 8)))
                 .unwrap(),
-            OrderStamp::None
+            closed
         );
         assert_eq!(reads.get(), 4);
         // a failed read (the interval elapsed again): no stamp, and the old gate is dropped, nothing cached, so the next
@@ -286,5 +300,17 @@ mod tests {
         assert_eq!(reads.get(), 6);
         assert!(g.fresh_stamp(regen, later, failing).is_err());
         assert_eq!(decide(&gate(false, 9)), OrderStamp::None);
+        assert_eq!(windowed(OrderStamp::None, renew), closed);
+        assert_eq!(
+            windowed(
+                OrderStamp::Gated {
+                    membership_revision: 9
+                },
+                renew
+            ),
+            OrderStamp::Gated {
+                membership_revision: 9
+            }
+        );
     }
 }

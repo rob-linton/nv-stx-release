@@ -707,6 +707,10 @@ async fn route<S: AsyncRead + Unpin>(
     if super::kms_unseal::is_route(&head) {
         return super::kms_unseal::route(s, head, &session, host, request).await;
     }
+    // WP-D3-14 task 5: the KMS status read checks its roles before the KMS role and reads no body
+    if super::kms_unseal::is_status_route(&head) {
+        return super::kms_unseal::status_route(&session, host).await;
+    }
     // WP-D0-07 S1.7: the upload routes bound their own bodies (a chunk is larger than 16 KiB)
     if head.target == UPLOADS_PATH || head.target.starts_with(&format!("{UPLOADS_PATH}/")) {
         return package::route(s, head, &session, host).await;
@@ -934,6 +938,8 @@ async fn route<S: AsyncRead + Unpin>(
         "system.kms.admin_requests.create" => concealed(),
         // served above, before the body is read (WP-D3-14 task 5); a target with a query string is not that route
         "system.kms.unseal_shares.create" => concealed(),
+        // served above, without a body (WP-D3-14 task 5); a target with a query string is not that route
+        "system.kms.status.get" => concealed(),
         // served above, before the body is read (WP-D3-22 task 3)
         "system.observability.config.validate" => concealed(),
         // S4.22 S1: the stored export-sink configuration, for node.admin only

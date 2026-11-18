@@ -1313,8 +1313,10 @@ pub(crate) struct ProfileDeployment {
 pub(crate) struct ProfileStep {
     /// `sha256:<hex>`, the pinned `ArtifactDigest`.
     pub(crate) artifact: String,
-    /// The hosted provider instance the step's `InstallationCreate` names.
-    pub(crate) target_instance: String,
+    /// The hosted provider instance the step's `InstallationCreate` names; absent for a plugin step (the card's plugin
+    /// form, S2.7 3e B1). A record written before plugin steps always carries one, and reads back the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_instance: Option<String>,
     /// The step's install job, `dj_…`; absent until the step starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) job: Option<String>,
