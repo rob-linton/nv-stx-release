@@ -1000,7 +1000,7 @@ fn job_finished_ok(j: &proto::ExtJobFinished) -> Result<(), AuditCodecError> {
 }
 
 /// The hooks whose refusals `ext.hook.denied` records (S3.7 task 4b): the PUT's metadata gates.
-pub const HOOK_DENIED_HOOKS: [&str; 2] = ["put.admit", "object.pre-publish"];
+const HOOK_DENIED_HOOKS: [&str; 2] = ["put.admit", "object.pre-publish"];
 
 /// `ExtHookDenied` (S3.7 task 4b): a hook of [`HOOK_DENIED_HOOKS`], a refusal code that is a SEAM-20 code name, and a
 /// bucket ID of 16 bytes that is not all-zero, or empty exactly on an overflow record. Nothing else (CT-TEL-12: no key,

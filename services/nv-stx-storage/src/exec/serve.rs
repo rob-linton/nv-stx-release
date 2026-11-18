@@ -4446,6 +4446,12 @@ impl<S: ExecSource> SessionExec<S> {
             pre_publish: self.host.pre_publish.clone(),
             put_inspect: self.host.put_inspect.clone(),
             part_ready: self.host.part_ready.clone(),
+            // S3.7 task 4b: the W5 pre-publish refusal also goes to the S1 writer as ext.hook.denied
+            hook_audit: self
+                .host
+                .s1
+                .clone()
+                .map(|s| s as Arc<dyn super::hook_denied::DenialSink>),
             put_zero_copy: self.host.put_zero_copy,
         };
         match route_put(args, io) {
@@ -7244,7 +7250,12 @@ fn gated_complete<S: ExecSource>(
     g: &super::pre_publish::PrePublishGate,
     req: &CompleteRequest<'_>,
 ) -> Result<CompleteOutcome, NvStxError> {
-    complete_gated_with(g, req, |req, gate| {
+    // S3.7 task 4b: the gate's refusal also goes to the S1 writer as ext.hook.denied, never changing it
+    let audit = host
+        .s1
+        .as_deref()
+        .map(|s| s as &dyn super::hook_denied::DenialSink);
+    complete_gated_audited(audit, g, req, |req, gate| {
         host.rt
             .block_on(complete_upload_gated(host.meta.authority(), req, gate))
     })
@@ -7267,6 +7278,17 @@ type CompleteGate<'g> = dyn Fn(
 /// version transaction on that transaction's own reads of the BucketRecord and policy stripe 0 (WP-D2-03 task 4, Q3
 /// (c); SEAM-16 INV-EXT-26, SEAM-05 INV-IO-05): an answer whose pipeline or policy generation moved publishes nothing.
 pub(super) fn complete_gated_with<R>(
+    g: &super::pre_publish::PrePublishGate,
+    req: &CompleteRequest<'_>,
+    complete: impl FnOnce(&CompleteRequest<'_>, &CompleteGate<'_>) -> Result<R, NvStxError>,
+) -> Result<R, NvStxError> {
+    complete_gated_audited(None, g, req, complete)
+}
+
+/// [`complete_gated_with`], whose answer gate also hands its refusal to `audit` as `ext.hook.denied` (S3.7 task 4b;
+/// [`super::hook_denied`]); the refusal the gate returns is unchanged.
+pub(super) fn complete_gated_audited<R>(
+    audit: Option<&dyn super::hook_denied::DenialSink>,
     g: &super::pre_publish::PrePublishGate,
     req: &CompleteRequest<'_>,
     complete: impl FnOnce(&CompleteRequest<'_>, &CompleteGate<'_>) -> Result<R, NvStxError>,
@@ -7296,7 +7318,10 @@ pub(super) fn complete_gated_with<R>(
             // decision as a PUT's (a missing or not-clean receipt publishes nothing)
             Some((req.generation, c.parts_digest)),
         )
-        .map_err(|(_, code)| NvStxError::builder(code).build())
+        .map_err(|(_, code)| {
+            super::hook_denied::record(audit, req.ctx, super::hook_denied::PRE_PUBLISH, code);
+            NvStxError::builder(code).build()
+        })
     };
     complete(req, &gate)
 }
@@ -7755,7 +7780,13 @@ impl<S: ExecSource> SessionExec<S> {
                 let list = self.host.gate_buckets.clone();
                 let meta = self.host.meta.clone();
                 let rt = self.host.rt.clone();
-                match super::put_admit::then_put(
+                // S3.7 task 4b: a refusal also goes to the S1 writer as ext.hook.denied, never changing it
+                let s1 = self.host.s1.clone();
+                let audit = s1
+                    .as_deref()
+                    .map(|s| s as &dyn super::hook_denied::DenialSink);
+                match super::put_admit::then_put_audited(
+                    audit,
                     &*gate,
                     package,
                     optional,

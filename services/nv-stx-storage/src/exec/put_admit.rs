@@ -432,6 +432,30 @@ pub(crate) fn then_put<M: MetadataAuthority, R>(
     Ok(put())
 }
 
+/// [`then_put`], whose refusal is also handed to `audit` as `ext.hook.denied` (S3.7 task 4b; [`super::hook_denied`]):
+/// the refusal returned is exactly `then_put`'s, whatever the hand-over does, and an admitted PUT hands nothing over.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "then_put's inputs, one each, and the audit sink"
+)]
+pub(crate) fn then_put_audited<M: MetadataAuthority, R>(
+    audit: Option<&dyn super::hook_denied::DenialSink>,
+    gate: &dyn HookDispatcher,
+    package: Option<[u8; 32]>,
+    optional: bool,
+    bound: Option<(Option<&GateBuckets>, &M)>,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = GateAnswer>>) -> GateAnswer,
+    ctx: &RequestContext,
+    t: &px::PutTarget,
+    put: impl FnOnce() -> R,
+) -> Result<R, (RpcStatus, ErrorCode)> {
+    let out = then_put(gate, package, optional, bound, block_on, ctx, t, put);
+    if let Err((_, c)) = &out {
+        super::hook_denied::record(audit, ctx, super::hook_denied::PUT_ADMIT, *c);
+    }
+    out
+}
+
 /// The registered code a failed gate refuses with: a missing provider, a worker that missed its deadline or crashed
 /// (WP-D1-07 task 7, both `gate_indeterminate`), and every other failure as unavailable. All of them refuse.
 pub(crate) fn gate_failure(e: ExtError) -> ErrorCode {

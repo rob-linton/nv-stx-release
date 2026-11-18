@@ -2624,6 +2624,7 @@ mod bed_rerun {
                     pre_publish,
                     put_inspect: None,
                     part_ready: None,
+                    hook_audit: None,
                     put_zero_copy: false,
                 },
                 script,
@@ -2686,6 +2687,7 @@ mod bed_rerun {
                     pre_publish: None,
                     put_inspect: None,
                     part_ready: None,
+                    hook_audit: None,
                     put_zero_copy: zero_copy,
                 },
                 script,
@@ -3745,6 +3747,7 @@ mod bed_rerun {
                         pre_publish: None,
                         put_inspect: None,
                         part_ready: None,
+                        hook_audit: None,
                         put_zero_copy: false,
                     },
                     script,
@@ -3988,6 +3991,7 @@ mod bed_rerun {
                         pre_publish: None,
                         put_inspect: None,
                         part_ready: None,
+                        hook_audit: None,
                         put_zero_copy: false,
                     },
                     script,
@@ -7153,6 +7157,7 @@ mod bed_rerun {
                             pre_publish: None,
                             put_inspect: None,
                             part_ready: None,
+                            hook_audit: None,
                             put_zero_copy: false,
                         },
                         &mut s,
@@ -8212,6 +8217,7 @@ mod bed_rerun {
                             pre_publish: None,
                             put_inspect: None,
                             part_ready: None,
+                            hook_audit: None,
                             put_zero_copy: false,
                         },
                         &mut s,
@@ -14958,6 +14964,47 @@ mod pre_publish_w5 {
             "{early:?}"
         );
         assert!(gate.1.lock().unwrap().is_empty(), "the gate was not asked");
+    }
+
+    /// S3.7 task 4b (`ext.hook.denied` via S1): DENY: a whole PUT the W5 pre-publish gate vetoes hands exactly one
+    /// `object.pre-publish` refusal to the audit sink (the code it answers with) and publishes nothing. ALLOW: a PUT
+    /// the gate publishes hands nothing over.
+    #[test]
+    fn s37_4b_a_vetoed_put_hands_one_pre_publish_denial_over_and_a_published_one_none() {
+        use crate::exec::hook_denied::{DenialSink, Recorded};
+        let one = |answer: Result<PrePublishOutcome, ExtError>| {
+            let mut fx = Fx::std();
+            let store = MemStore::default();
+            let mut put = open(&mut fx, &store, 3);
+            let rec = Arc::new(Recorded::default());
+            put.set_pre_publish(Some(PrePublishGate {
+                gate: Arc::new(Gate(answer, Mutex::new(Vec::new()))),
+                package: [0x5A; 32],
+                optional: false,
+                receipts: None,
+            }));
+            put.set_hook_audit(Some(rec.clone() as Arc<dyn DenialSink>));
+            send(&fx, &mut put, b"abc");
+            let publisher = Pub::new(Then::Commit);
+            let a = run(&fx, &mut put, &permit_abc(), &publisher);
+            if matches!(a, PutAnswer::Refused(_)) {
+                nothing_published(&put, &publisher);
+            }
+            let got = rec.0.lock().unwrap().clone();
+            (a, got)
+        };
+        let (a, got) = one(Ok(PrePublishOutcome::Deny {
+            reason: nv_stx_extension_api::hooks::BoundedReason::new("no"),
+        }));
+        assert!(matches!(a, PutAnswer::Refused(_)), "{a:?}");
+        assert_eq!(got.len(), 1, "one veto, one hand-over");
+        assert_eq!(
+            (got[0].hook, got[0].code),
+            ("object.pre-publish", "EXT_HOOK_DENIED")
+        );
+        let (a, got) = one(publish(&[]));
+        assert!(!matches!(a, PutAnswer::Refused(_)), "{a:?}");
+        assert!(got.is_empty(), "nothing for a published PUT");
     }
 
     fn publish(p: &[(&str, &str)]) -> Result<PrePublishOutcome, ExtError> {
