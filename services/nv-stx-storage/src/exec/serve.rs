@@ -836,6 +836,18 @@ impl<S: ExecSource> ExecHost<S> {
             false
         }
     }
+
+    /// S6.29-P4c (P4b review M3): whether this is a product start on a multi-holder catalog
+    /// (`node_window::product_multi_holder` over the catalog's `holders[]` and this process's writer lease), whether or
+    /// not it kept a window. `false` for a bed source. No metadata call.
+    fn catalog_multi_holder(&self) -> bool {
+        let catalog = self
+            .source
+            .product_window()
+            .map(|(holders, _)| holders.len());
+        let lease = self.bench.as_ref().and_then(|b| b.lease());
+        super::node_window::product_multi_holder(catalog, lease.as_deref())
+    }
 }
 
 /// S4.6 Object Lock slice 2: a product build's retention time: SEAM-06 trusted time is not wired into storage yet
@@ -1658,10 +1670,11 @@ impl<S: ExecSource> ExecHost<S> {
     /// `holders[]` nodes; `namespaces`: the catalog's), after [`Self::start_product_lease`] (when membership is on) and
     /// before the META reads open. As a bed's start: the buckets the replay left unpublished are held, the rows are set
     /// on `bench` and rewritten by their own thread, and a clean stop leaves; unlike it, the rows are written only once
-    /// the lease's join committed (`node_window::spawn_ticks_after_join`), they advertise no CP-017 barrier (none is
-    /// installed), and a cross-node read is served only while the namespace's rows cover the holders
-    /// (`node_window::HolderFloor`). Its writes stay two-sync (`bench_ack::product_cluster_one_sync_ready`). With one
-    /// holder (membership off) nothing is started and no NodeWindow call is made.
+    /// the lease's join committed (`node_window::spawn_ticks_after_join`), and a cross-node read is served only while the
+    /// namespace's rows cover the holders (`node_window::HolderFloor`). As a bed's, its rows advertise CP-017's
+    /// cross-node barrier (S6.29-P4c: every start installs it before the reclaimer spawns, so q79 C10 reads the same
+    /// bit). Its writes stay two-sync (`bench_ack::product_cluster_one_sync_ready`). With one holder (membership off)
+    /// nothing is started and no NodeWindow call is made.
     fn start_product_window(
         &self,
         bench: &Arc<super::bench_ack::BenchAck>,
@@ -1688,7 +1701,7 @@ impl<S: ExecSource> ExecHost<S> {
             meta: self.meta.clone(),
             rt: self.rt.clone(),
         });
-        let windows = Arc::new(NodeWindows::new(node, port).advertising(0));
+        let windows = Arc::new(NodeWindows::new(node, port));
         // S6.23 M4: while this node is Joining, its cross-node barrier waits on the membership's UNKNOWN members
         if let Some(l) = &lease {
             windows.gate_on(Arc::clone(l));
@@ -2322,9 +2335,10 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             stripe = ?self.stripe,
             "exec: data path ready (pilot)"
         );
-        // q79 C8d (nv-stx's ruling, condition 3): every bed start installs the cross-node barrier of CP-017's upload-level
-        // retires, whatever its holder count now (a node may join later); a product start runs no multi-node one-sync
-        #[cfg(feature = "bed-config-source")]
+        // q79 C8d (nv-stx's ruling, condition 3): every start, a bed's and (S6.29-P4c) a product's, installs the cross-node
+        // barrier of CP-017's upload-level retires before the reclaimer spawns, whatever its holder count now (a node may
+        // join later). Fail closed: unreadable rows wait, and with no node identity every listing row counts. A lone node
+        // pays one row read per upload-level retire and passes
         {
             let own =
                 nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes()).ok();
@@ -4843,14 +4857,15 @@ impl<S: ExecSource> SessionExec<S> {
         };
         // S6.25 slices 1 and 2b, S6.23 M3: the local fence, the cross-node barrier and the transaction's window check, in
         // one place, over every node with a NodeWindow row in the namespace, read fresh (never the bed's holders[]).
-        // S6.29-P4b: a multi-holder product node (its window kept) drains the others the same way, its transaction also
-        // point-reading ClusterMembership 0x22 (`membership`); a lone product node keeps no window and reads nothing
+        // S6.29-P4b: a multi-holder product node drains the others the same way, its transaction also point-reading
+        // ClusterMembership 0x22 (`membership`); P4c (review M3): decided by the catalog, never by its own window, so a
+        // windowless multi-holder node fences too; a lone product node reads nothing
         let rows = super::writer_lock::MetaWindows {
             meta: self.host.meta.authority(),
             ns: *admitted.ctx.scope(),
         };
         let bed = self.host.bed_source();
-        let product = super::bench_ack::product_fences(self.host.bench.as_deref(), bed);
+        let product = super::bench_ack::product_fences(self.host.catalog_multi_holder(), bed);
         let windows: Option<&dyn nv_stx_object_io::pipeline::writer_lock::FreshWindows> =
             if bed || product { Some(&rows) } else { None };
         // this node is its service identity's node (as `start_window`'s), never its window: review HIGH-1
@@ -5025,11 +5040,11 @@ impl<S: ExecSource> SessionExec<S> {
             commit_id,
         };
         let bed = self.host.bed_source();
-        // S6.29-P4b: a multi-holder product node (its window kept) fences the other nodes in the delete's own
-        // transaction: the bucket record locked, ClusterMembership 0x22 point-read locked, every NodeWindow row read
-        // fresh; another live node's listing refuses it retryably (503). A lone product node takes the plain delete
-        // below: no NodeWindow or 0x22 read
-        let product = super::bench_ack::product_fences(self.host.bench.as_deref(), bed);
+        // S6.29-P4b: a multi-holder product node fences the other nodes in the delete's own transaction: the bucket
+        // record locked, ClusterMembership 0x22 point-read locked, every NodeWindow row read fresh; another live node's
+        // listing refuses it retryably (503). P4c (review M3): decided by the catalog, never by its own window. A lone
+        // product node takes the plain delete below: no NodeWindow or 0x22 read
+        let product = super::bench_ack::product_fences(self.host.catalog_multi_holder(), bed);
         // q90 Q3 (review M2): the delete's own transaction locks the other nodes' window rows and refuses while one
         // lists the bucket, so no PUT another node answers after the barrier above lands in a bucket this deletes
         // (a bed's: no window, nothing fenced, in a lone product start)
@@ -6671,8 +6686,13 @@ impl<S: ExecSource> SessionExec<S> {
         // q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE), S6.23 M3: a Complete answers one-sync only on a start
         // that keeps a window, under CP-017's cross-node barrier (C8d), installed here AND advertised by the fresh window
         // row of every ack-capable member of the membership record (XO must-fix (1): a peer on an older build, or one
-        // rolled back, has no barrier); never by holders[]. Otherwise two-sync, decided before anything is written
-        let window = self.host.source.window_source().is_some();
+        // rolled back, has no barrier); never by holders[]. Otherwise two-sync, decided before anything is written.
+        // S6.29-P4c: a product start's window counts only once product multi-node one-sync is on
+        let window = super::complete_sync::complete_window(
+            self.host.source.window_source().is_some(),
+            ack.window_kept(),
+            super::bench_ack::product_cluster_one_sync_ready(),
+        );
         if !super::complete_sync::one_sync_membership(
             window,
             self.host.reclaim.live().has_remote()

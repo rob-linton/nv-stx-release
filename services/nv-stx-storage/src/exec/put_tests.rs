@@ -13313,7 +13313,7 @@ mod bed_rerun {
             }
 
             /// S6.29-P4b ALLOW (ruling 4, no single-node change): a lone product node passes no rows source and
-            /// `membership` off (`bench_ack::product_fences` is false without a window), so its lock change is the
+            /// `membership` off (`bench_ack::product_fences` is false on a single-holder catalog), so its lock change is the
             /// transaction alone: it commits, and makes no NodeWindow read and no `0x22` read, even with another node's
             /// row listing the bucket in the store.
             #[test]
@@ -13321,7 +13321,10 @@ mod bed_rerun {
                 let rt = timed_runtime();
                 let md = Arc::new(Outbox::default());
                 let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
-                assert!(!crate::exec::bench_ack::product_fences(Some(&ack), false));
+                assert!(!crate::exec::bench_ack::product_fences(
+                    crate::exec::node_window::product_multi_holder(Some(1), ack.lease().as_deref()),
+                    false
+                ));
                 let ctx = s625_ctx();
                 let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
                 s625_put_window(&md.mem, &ctx, &rt, 2, &[tid(BUCKET)], 5);
@@ -13340,6 +13343,70 @@ mod bed_rerun {
                 assert!(out.is_ok(), "{out:?}");
                 assert_eq!(md.mem.window_reads.load(AtomicOrdering::SeqCst), 0);
                 assert_eq!(md.mem.membership_reads.load(AtomicOrdering::SeqCst), 0);
+            }
+
+            /// S6.29-P4c (P4b review M3) DENY: a product node on a two-holder catalog that keeps NO window of its own
+            /// (one-sync off: no `BenchAck` at all) still takes the product fence, decided from the catalog
+            /// (`node_window::product_multi_holder`), never from its window: while node 2's row lists the bucket its
+            /// lock change is refused `MD_AUTHORITY_UNAVAILABLE` (retryable), nothing written, its transaction having
+            /// read the rows and the `0x22` record; with no node identity it is refused as well (fail closed). ALLOW
+            /// (no single-node change): the same node on a one-holder catalog takes no fence, commits, and makes no
+            /// NodeWindow or `0x22` read. Red with `product_fences` back on the node's own window (the windowless
+            /// multi-holder acquire commits over node 2's listing).
+            #[test]
+            fn p4c_a_windowless_multi_holder_product_node_still_fences_its_lock_change() {
+                use crate::exec::bench_ack::product_fences;
+                use crate::exec::node_window::product_multi_holder;
+                for (catalog, own) in [
+                    (2usize, Some(s625_node(1))),
+                    (2, None),
+                    (1, Some(s625_node(1))),
+                ] {
+                    let what = format!("catalog {catalog}, identity {}", own.is_some());
+                    let rt = timed_runtime();
+                    let md = Arc::new(Outbox::default());
+                    let ctx = s625_ctx();
+                    let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                    let fresh = S625Fresh(&md.mem);
+                    s625_put_window(&md.mem, &ctx, &rt, 2, &[tid(BUCKET)], 5);
+                    // as the handler decides it: no BenchAck, so no lease and no window of its own
+                    let product = product_fences(product_multi_holder(Some(catalog), None), false);
+                    assert_eq!(product, catalog > 1, "{what}");
+                    let windows: Option<
+                        &dyn nv_stx_object_io::pipeline::writer_lock::FreshWindows,
+                    > = if product { Some(&fresh) } else { None };
+                    let (out, took) = s625_change_as(
+                        &md.mem,
+                        &ctx,
+                        &key,
+                        None,
+                        windows,
+                        product,
+                        own,
+                        Duration::from_millis(400),
+                        &s625_acquire_op(),
+                        0x5A,
+                    );
+                    if product {
+                        assert_eq!(
+                            out.expect_err(&what).code(),
+                            md::MD_AUTHORITY_UNAVAILABLE,
+                            "{what}"
+                        );
+                        assert!(took < Duration::from_secs(2), "{what}: {took:?}");
+                        assert!(s625_lock_record(&md.mem, &ctx, &key).is_none(), "{what}");
+                        if own.is_some() {
+                            assert!(
+                                md.mem.membership_reads.load(AtomicOrdering::SeqCst) > 0,
+                                "{what}: the lock transaction read the 0x22 record"
+                            );
+                        }
+                    } else {
+                        assert!(out.is_ok(), "{what}: {out:?}");
+                        assert_eq!(md.mem.window_reads.load(AtomicOrdering::SeqCst), 0);
+                        assert_eq!(md.mem.membership_reads.load(AtomicOrdering::SeqCst), 0);
+                    }
+                }
             }
 
             /// S6.23 M3 DENY (supersedes slice 2b's one-node PRESERVE, which skipped every row on a one-holder bed): the

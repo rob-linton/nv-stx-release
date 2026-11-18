@@ -3,6 +3,11 @@
 //! written only once its join committed, started after the lease and before the META reads open; its writes stay
 //! two-sync behind `bench_ack::product_cluster_one_sync_ready`; and a namespace whose rows do not cover the holders
 //! refuses a cross-node read (retryable), never serves it stale.
+//!
+//! S6.29-P4c (q79 C8d in the product build): every start, a product's included, installs CP-017's cross-node reclaim
+//! barrier before its reclaimer, unconditionally; the barrier waits on another node's unsettled listing; the product
+//! rows advertise it; and a multi-holder product Complete still takes two-sync, counted, while
+//! `bench_ack::product_cluster_one_sync_ready` is false.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -265,7 +270,8 @@ fn p4a_product_window_starts_after_the_lease_and_before_mark_replayed() {
         at("bench.set_window(Arc::clone(&windows));")
             < at("spawn_ticks_after_join(windows,pending,namespaces,lease)")
     );
-    assert!(body.contains("NodeWindows::new(node,port).advertising(0)"));
+    // S6.29-P4c: the product rows advertise CP-017's barrier as a bed's do (every start installs it)
+    assert!(body.contains("letwindows=Arc::new(NodeWindows::new(node,port));"));
     assert!(
         !body.contains("spawn_ticks("),
         "never the bed's ungated thread"
@@ -280,7 +286,8 @@ fn p4a_product_window_starts_after_the_lease_and_before_mark_replayed() {
 
 /// Behaviour of the join gate: a product node's rows are not written (no settle, no refresh) while its lease's join
 /// has not committed, even with a crashed process's row listing a bucket; once the join commits the thread settles that
-/// row (the bucket drained) and keeps rewriting it, and the product rows advertise no CP-017 barrier.
+/// row (the bucket drained) and keeps rewriting it. S6.29-P4c: the product rows advertise CP-017's cross-node barrier,
+/// which every start now installs before its reclaimer.
 #[test]
 fn p4a_product_rows_are_written_only_after_the_join() {
     let port = Arc::new(Rows::default());
@@ -288,11 +295,12 @@ fn p4a_product_rows_are_written_only_after_the_join() {
     let mut stale = empty_row(A, 50);
     stale.buckets = vec![bucket().as_bytes().to_vec()];
     stale.mark = 40;
-    stale.features = NODE_WINDOW_UPLOAD_BARRIER;
+    // written by a build that installed no barrier (pre-P4c)
+    stale.features = 0;
     port.put(&ns(), stale);
     port.put(&ns(), empty_row(B, 60));
     let lease = Arc::new(WriterLease::new(true, id(A), [7; 16], 20_000, 5_000).require_join());
-    let w = Arc::new(NodeWindows::new(id(A), Arc::clone(&port) as _).advertising(0));
+    let w = Arc::new(NodeWindows::new(id(A), Arc::clone(&port) as _));
     w.ready();
     spawn_ticks_after_join(
         Arc::clone(&w),
@@ -319,10 +327,10 @@ fn p4a_product_rows_are_written_only_after_the_join() {
     }
     let row = port.get(&ns(), A).unwrap();
     assert!(row.buckets.is_empty(), "settled after the join");
-    assert_eq!(
+    assert_ne!(
         row.features & NODE_WINDOW_UPLOAD_BARRIER,
         0,
-        "no CP-017 barrier advertised"
+        "the rewrite advertises CP-017's barrier (the crashed row did not)"
     );
     assert!(port.writes.load(Ordering::Relaxed) >= 1);
 }
@@ -344,9 +352,7 @@ fn p4a_multi_holder_product_writes_stay_two_sync() {
     let ack: Arc<BenchAck> = object_meta_gate(None, true).expect("on");
     f.apply(&ack);
     let port = Arc::new(Rows::default());
-    ack.set_window(Arc::new(
-        NodeWindows::new(id(A), Arc::clone(&port) as _).advertising(0),
-    ));
+    ack.set_window(Arc::new(NodeWindows::new(id(A), Arc::clone(&port) as _)));
     assert!(ack.window_kept());
     assert!(ack.two_sync_everywhere());
     assert!(
@@ -364,7 +370,7 @@ fn p4a_multi_holder_product_writes_stay_two_sync() {
 fn p4a_rows_fewer_than_holders_refuse_the_read() {
     let port = Arc::new(Rows::default());
     port.put(&ns(), empty_row(B, 900));
-    let w = NodeWindows::new(id(B), Arc::clone(&port) as _).advertising(0);
+    let w = NodeWindows::new(id(B), Arc::clone(&port) as _);
     w.require_holders(HolderFloor {
         catalog: vec![id(A), id(B)],
         lease: None,
@@ -447,7 +453,7 @@ fn p4a_mixed_holder_read_is_served_while_multi_node_one_sync_is_off() {
     // what the start builds with the predicate false: a window with no floor; holder A (pre-P4a) has no row
     let port = Arc::new(Rows::default());
     port.put(&ns(), empty_row(B, 900));
-    let w = NodeWindows::new(id(B), Arc::clone(&port) as _).advertising(0);
+    let w = NodeWindows::new(id(B), Arc::clone(&port) as _);
     w.ready();
     w.refresh(&ns(), &NoPlaces);
     let none = |_: Duration| {};
@@ -456,4 +462,190 @@ fn p4a_mixed_holder_read_is_served_while_multi_node_one_sync_is_off() {
         "ALLOW: a mixed-holder read is served, not refused"
     );
     assert_eq!(w.refusal_count(), 0);
+}
+
+/// q79 C8d (condition 3) in the product build (S6.29-P4c), pinned in the source (the start has no in-process harness):
+/// the start every host runs, a product source's included (`DataSink::hosted` of the generic `ExecHost<S>`, under no
+/// feature), installs CP-017's cross-node barrier in a plain block right after the data path is ready and right before
+/// the one reclaimer spawn: behind no `cfg`, no `if`, no holder count and no `window_source`. Its `own` is the service
+/// identity (`None`: every listing row counts). It is the one install, and it precedes the data path's publication.
+#[test]
+fn p4c_every_start_installs_the_barrier_before_the_reclaimer() {
+    let src = serve_src();
+    let hosted = once(&src, "impl<S:ExecSource>DataSinkforExecHost<S>{fnhosted(");
+    let install = once(
+        &src,
+        "\"exec:datapathready(pilot)\");{letown=nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes()).ok();\
+         letmeta=self.meta.clone();letremote=Arc::new(super::node_window::RemoteReclaimWindows{meta,own});\
+         let_=self.reclaim.live().set_remote(remote);}spawn_reclaimer(self.reclaim.clone(),",
+    );
+    assert!(hosted < install, "in the start every source runs");
+    assert!(
+        !src[hosted + 1..install].contains("impl<"),
+        "inside that same start"
+    );
+    assert_eq!(src.matches("set_remote(").count(), 1, "one install");
+    assert_eq!(
+        src.matches("spawn_reclaimer(self.reclaim.clone(),").count(),
+        1,
+        "one reclaimer spawn"
+    );
+    assert!(
+        install < once(&src, "let_=self.data.set(DataPath{"),
+        "installed before the data path is published"
+    );
+    // the raw source: the block sits at the start's own indentation, under no attribute
+    let raw = include_str!("serve.rs");
+    let at = raw
+        .find("let _ = self.reclaim.live().set_remote(remote);")
+        .unwrap();
+    let block = raw[..at].rfind("\n        {\n").unwrap();
+    let head = &raw[raw[..block].rfind(");").unwrap()..block];
+    assert!(
+        head.lines()
+            .skip(1)
+            .all(|l| l.trim_start().starts_with("//")),
+        "only comments between the ready log and the block: {head}"
+    );
+}
+
+/// A row of `node` listing `bucket()`, settled at `mark` (a product row: it advertises CP-017's barrier).
+fn listing_row(node: u8, mark: u64) -> NodeWindow {
+    let mut w = empty_row(node, mark);
+    w.buckets = vec![bucket().as_bytes().to_vec()];
+    w.features = NODE_WINDOW_UPLOAD_BARRIER;
+    w
+}
+
+/// What `RemoteReclaimWindows::pending` runs (`node_window::settled_wait` with its bound), as `own`, over `port`'s rows
+/// of `ns()` instead of CP-019's `bed_node_windows`; `on_sleep(n)` runs at the `n`th row period. (pending, row scans).
+fn product_barrier(port: &Arc<Rows>, own: Option<NodeId>, on_sleep: impl Fn(u32)) -> (bool, u64) {
+    use super::node_window::{RECLAIM_WINDOW_BOUND, settled_wait};
+    let before = port.scans.load(Ordering::Relaxed);
+    let sleeps = AtomicU64::new(0);
+    let pending = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(settled_wait(
+            || {
+                let r = port.rows(&ns());
+                async move { r }
+            },
+            own,
+            bucket(),
+            RECLAIM_WINDOW_BOUND,
+            |_| {
+                let n = sleeps.fetch_add(1, Ordering::Relaxed) + 1;
+                on_sleep(u32::try_from(n).unwrap());
+                async {}
+            },
+        ));
+    (pending, port.scans.load(Ordering::Relaxed) - before)
+}
+
+/// q79 C8d (conditions 1 and 3) on a product start's rows (S6.29-P4c). DENY: another node's row listing the bucket and
+/// not settled past the retire's arrival holds it for the whole bound; a node outside the catalog (joined later) the
+/// same; with no identity of its own the start counts its own listing too (fail closed). ALLOW: a lone product node
+/// (no row anywhere, or only its own) passes on one row read with no wait; a peer that settles past the arrival
+/// releases it at its next re-read; a peer listing another bucket never holds it.
+#[test]
+fn p4c_the_product_barrier_waits_on_another_nodes_unsettled_listing() {
+    const C: u8 = 0xC3;
+    let none = |_: u32| {};
+    // ALLOW: a lone node pays one row read and passes
+    let port = Arc::new(Rows::default());
+    assert_eq!(product_barrier(&port, Some(id(A)), none), (false, 1));
+    port.put(&ns(), listing_row(A, 1));
+    assert_eq!(product_barrier(&port, Some(id(A)), none), (false, 1));
+    // DENY: no identity, so its own listing counts
+    assert!(product_barrier(&port, None, none).0);
+    // DENY: a peer's unsettled listing holds the retire for the bound (re-read every row period)
+    port.put(&ns(), listing_row(B, 1));
+    let (pending, scans) = product_barrier(&port, Some(id(A)), none);
+    assert!(pending, "DENY: B never settled past the arrival");
+    assert!(scans > 1, "re-read while it waited ({scans})");
+    // ALLOW: B settles past the arrival before the next re-read
+    let (pending, scans) = product_barrier(&port, Some(id(A)), |n| {
+        if n == 1 {
+            port.put(&ns(), listing_row(B, u64::MAX / 2));
+        }
+    });
+    assert_eq!((pending, scans), (false, 2), "released at the re-read");
+    // DENY: a node the catalog does not name, joined after the start
+    port.put(&ns(), listing_row(C, 1));
+    assert!(product_barrier(&port, Some(id(A)), none).0);
+    // ALLOW: a peer listing another bucket only
+    let mut other = empty_row(C, 1);
+    other.buckets = vec![vec![0x0C; 16]];
+    port.put(&ns(), other);
+    assert_eq!(product_barrier(&port, Some(id(A)), none), (false, 1));
+}
+
+/// CP-017's hook as installed: present (`LiveLeases::has_remote`); its answer is not read by the Complete gate.
+#[derive(Debug)]
+struct Installed;
+
+impl nv_stx_object_io::pipeline::reclaim::RemoteWindows for Installed {
+    fn pending<'a>(
+        &'a self,
+        _: NamespaceScope,
+        _: BucketId,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async { true })
+    }
+}
+
+/// S6.29-P4c DENY (q79 C10 with the hook installed on a product start): a multi-holder product node keeps its window
+/// and has CP-017's barrier installed (and, at best, advertised by every member), yet while
+/// `product_cluster_one_sync_ready` is false its Complete takes two-sync and is counted as a fallback (`ack.fell_back`,
+/// `COMPLETE_MULTI_HOLDER`): its window does not count (`complete_window`). PRESERVE: a bed window under the barrier
+/// keeps one-sync; the product window counts once the predicate flips. The arm's gate is pinned in the source.
+#[test]
+fn p4c_a_multi_holder_product_complete_takes_two_sync_with_the_barrier_installed() {
+    use super::complete_sync::{COMPLETE_MULTI_HOLDER, complete_window, one_sync_membership};
+    let live = nv_stx_object_io::pipeline::reclaim::LiveLeases::default();
+    assert!(
+        live.set_remote(Arc::new(Installed)),
+        "the hook is installed"
+    );
+    assert!(!product_cluster_one_sync_ready());
+    let ack = object_meta_gate(None, true).expect("on");
+    OneSyncFallback::of_holders(
+        true,
+        2,
+        "the signed catalog",
+        product_cluster_one_sync_ready(),
+    )
+    .apply(&ack);
+    ack.set_window(Arc::new(NodeWindows::new(
+        id(A),
+        Arc::new(Rows::default()) as _,
+    )));
+    let (fell, counted) = (
+        ack.fallbacks(),
+        COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed),
+    );
+    // the arm's gate on a product start: no bed window; the barrier installed and advertised (the most permissive case)
+    let advertised = true;
+    let window = complete_window(false, ack.window_kept(), product_cluster_one_sync_ready());
+    assert!(!window, "a product window does not count yet");
+    if !one_sync_membership(window, live.has_remote() && advertised) {
+        ack.fell_back();
+    }
+    assert_eq!(ack.fallbacks(), fell + 1, "counted as a fallback");
+    assert!(COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed) > counted);
+    // PRESERVE
+    assert!(complete_window(true, true, false), "a bed window");
+    assert!(complete_window(false, true, true), "after the flip");
+    assert!(!complete_window(false, false, true), "no window");
+    let src = serve_src();
+    let arm = once(&src, "fncomplete_one_sync(");
+    let gate = once(
+        &src,
+        "letwindow=super::complete_sync::complete_window(self.host.source.window_source().is_some(),ack.window_kept(),\
+         super::bench_ack::product_cluster_one_sync_ready(),);if!super::complete_sync::one_sync_membership(window,\
+         self.host.reclaim.live().has_remote()&&super::bench_ack::holders_advertise_barrier(ack,a.ctx.scope()),)\
+         {ack.fell_back();returntwo_sync();}",
+    );
+    assert!(arm < gate && gate < arm + src[arm..].find("bench.start(").unwrap());
 }

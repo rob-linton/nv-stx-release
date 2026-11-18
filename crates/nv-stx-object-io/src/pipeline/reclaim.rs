@@ -217,7 +217,8 @@ impl LiveLeases {
     }
 
     /// q79 C8d: whether an upload-level retire of `bucket` must wait for another node's window: `false` with no hook
-    /// (one storage node, or a product start, whose multi-node start takes two-sync), else the hook's answer, and `true`
+    /// (none installed: storage installs it on every start, a bed's and a product's, before its reclaimer runs), else
+    /// the hook's answer, and `true`
     /// for a scope that names no tenant or namespace (fail closed). Each wait is counted ([`REMOTE_WINDOW_WAITS`]).
     pub async fn remote_pending(&self, scope: &MetadataScope, bucket: BucketId) -> bool {
         let Some(remote) = self.remote.get() else {

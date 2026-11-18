@@ -828,8 +828,10 @@ pub(crate) fn cluster_window(one_sync: bool, holders: usize) -> bool {
 /// keeps its window (its reads wait on the other nodes' rows) but every PUT of the process takes two-sync, counted, the
 /// client never refused ([`catalog_fallback`] through [`OneSyncFallback::of_holders`]). Multi-node one-sync needs the
 /// cross-node fences on DeleteBucket and writer-lock changes (P4b: wired, [`product_fences`]) and CP-017's cross-node
-/// reclaim barrier, C8d (P4c), in a product build; the PR that lands the last of them flips this one function, and nothing else gates product
-/// multi-node one-sync. A gate of its own: it is not "the C8d hook is installed" (q79 C10 reads that hook separately).
+/// reclaim barrier, C8d, in a product build (P4c: installed on every start); both are in, and this stays `false` until
+/// the flip lands on its own. Flipping this one function is all that gates product multi-node one-sync (a product
+/// Complete's window counts only behind it, `complete_sync::complete_window`). A gate of its own: it is not "the C8d
+/// hook is installed" (q79 C10 reads that hook separately).
 pub(crate) const fn product_cluster_one_sync_ready() -> bool {
     false
 }
@@ -2193,8 +2195,9 @@ pub(crate) fn cross_node_barrier_within(
 /// in a fresh NodeWindow row of `scope` ([`super::node_window::NodeWindows::holders_advertise`]). S6.23 M3 (design rev 2
 /// §3 M3, M8 condition 3): the threshold is the ack-capable member count of the ClusterMembership record, from the
 /// snapshot the `writer-lease` thread caches (advisory use only; [`super::writer_lease::WriterLease::ack_members`]),
-/// never `holders[]`. `false` without a window of this node's own, without a lease or a readable record (fail closed:
-/// two-sync), or on a product start, which keeps none.
+/// never `holders[]`. `false` without a window of this node's own, or without a lease or a readable record (fail
+/// closed: two-sync). S6.29-P4c: a multi-holder product start's rows advertise the barrier too (every start installs
+/// it); its Complete still takes two-sync until `product_cluster_one_sync_ready` (`complete_sync::complete_window`).
 pub(crate) fn holders_advertise_barrier(
     ack: &BenchAck,
     scope: &nv_stx_types::NamespaceScope,
@@ -2249,13 +2252,16 @@ pub(crate) fn fence_nodes(
 }
 
 /// S6.29-P4b: whether this start's cross-node fences (DeleteBucket, a writer-lock change) run as a multi-holder product
-/// node's: a product start (`bed` false) that keeps a window (`ack`'s, set only on a multi-holder catalog,
-/// `node_window::starts_product_window`). Those fences read the other nodes' NodeWindow rows and point-read the
-/// ClusterMembership `0x22` record inside the change's own CP-019 transaction (CP-019 `delete_bucket_member_fenced`,
-/// object-io `WindowGuard::membership`). `false` for a bed (its own fences, unchanged) and for a lone product node,
-/// which keeps no window: its DeleteBucket and lock changes take no fence and make no NodeWindow or `0x22` call.
-pub(crate) fn product_fences(ack: Option<&BenchAck>, bed: bool) -> bool {
-    !bed && ack.is_some_and(|a| a.window.get().is_some())
+/// node's: a product start (`bed` false) on a multi-holder catalog (`multi_holder`, `node_window::product_multi_holder`:
+/// the decision `node_window::starts_product_window` makes). Those fences read the other nodes' NodeWindow rows and
+/// point-read the ClusterMembership `0x22` record inside the change's own CP-019 transaction (CP-019
+/// `delete_bucket_member_fenced`, object-io `WindowGuard::membership`). S6.29-P4c (P4b review M3): never gated on this
+/// node's own window, so a multi-holder node that keeps none (one-sync off, a failed window start, no node identity)
+/// still fences; with no node identity the change is refused retryably (fail closed). `false` for a bed (its own
+/// fences, unchanged) and for a lone product node: its DeleteBucket and lock changes take no fence and make no
+/// NodeWindow or `0x22` call.
+pub(crate) fn product_fences(multi_holder: bool, bed: bool) -> bool {
+    !bed && multi_holder
 }
 
 /// The exec server's read barrier for one Dispatch: a GET, DELETE or Complete of a key waits for that key's background

@@ -76,8 +76,8 @@
 //!   lease and join first, then the window, then the META reads open (`ExecHost::start_product_window`), and its rows
 //!   are written only once the join committed ([`spawn_ticks_after_join`]): a row written before the node's lease row
 //!   would make it unreleasable. Its writes stay two-sync (`bench_ack::product_cluster_one_sync_ready`), so its rows
-//!   list no bucket of its own (a held bucket of a replay excepted), and its rows advertise no CP-017 barrier
-//!   ([`NodeWindows::advertising`]): a product start installs none.
+//!   list no bucket of its own (a held bucket of a replay excepted). S6.29-P4c: like a bed's, its rows advertise
+//!   CP-017's cross-node barrier, which every start installs before its reclaimer spawns ([`RemoteReclaimWindows`]).
 //!   - **Rows fewer than holders** ([`HolderFloor`]): a lone product node keeps no window, so its answered,
 //!     unpublished one-sync writes are listed nowhere. On a multi-holder catalog a read is served across nodes only
 //!     while the namespace's rows cover the holders (each other catalog holder has a row; with membership on, at least
@@ -242,9 +242,9 @@ fn lease_in_tso() -> u64 {
         .saturating_mul(1 << 18)
 }
 
-/// q79 C10: what a bed node's rows advertise. Every bed start that keeps rows also installs CP-017's cross-node
-/// barrier (`Server::start_window` and `set_remote` run in the same bed start), so its rows carry the bit. A product
-/// start installs none (S6.29-P4a), so its rows advertise nothing ([`NodeWindows::advertising`]).
+/// q79 C10: what this node's rows advertise. Every start that keeps rows also installs CP-017's cross-node barrier
+/// (`set_remote` runs in every start, a bed's and, S6.29-P4c, a product's, before the reclaimer spawns), so its rows
+/// carry the bit.
 const ADVERTISED: u32 = NODE_WINDOW_UPLOAD_BARRIER;
 
 /// q90 Q4b instrumentation (XO: name the PUT c32 cost from counters before any fix): cumulative, logged every
@@ -391,8 +391,6 @@ pub(crate) struct NodeWindows {
     /// S6.23 M4: this process's writer lease, whose membership verdict gates the cross-node barrier while it is
     /// Joining ([`Self::gate_on`]); unset (tests of the window alone): never gated.
     membership: std::sync::OnceLock<Arc<super::writer_lease::WriterLease>>,
-    /// q79 C10: the feature bits this node's rows carry ([`ADVERTISED`] unless [`Self::advertising`] said otherwise).
-    advertised: u32,
     /// S6.29-P4a: the rows a cross-node read needs before it is served ([`Self::require_holders`]); unset (a bed, or a
     /// test of the window alone): no floor.
     holders: std::sync::OnceLock<HolderFloor>,
@@ -444,18 +442,8 @@ impl NodeWindows {
             stats_logged: AtomicU64::new(0),
             listed_fast: Mutex::new(HashMap::new()),
             membership: std::sync::OnceLock::new(),
-            advertised: ADVERTISED,
             holders: std::sync::OnceLock::new(),
         }
-    }
-
-    /// S6.29-P4a: these rows carry `features` instead of [`ADVERTISED`]. A product start passes 0: it installs no
-    /// CP-017 cross-node barrier, so its rows must not tell a multi-node Complete (q79 C10) that it does. Set before the
-    /// rows are shared.
-    #[must_use]
-    pub(crate) fn advertising(mut self, features: u32) -> Self {
-        self.advertised = features;
-        self
     }
 
     /// S6.29-P4a: from now on a cross-node read ([`Self::hold_for`], [`Self::fast_pass`]) is served only while the
@@ -1300,9 +1288,9 @@ impl NodeWindows {
             seen: seen.map_or(row.seen, |c| c.max(row.seen)),
             // S6.23: a row a leaving process writes with no bucket is departed
             features: if buckets.is_empty() && self.leaving.load(Ordering::Acquire) {
-                self.advertised | NODE_WINDOW_DEPARTED
+                ADVERTISED | NODE_WINDOW_DEPARTED
             } else {
-                self.advertised
+                ADVERTISED
             },
         };
         match self.port.write(ns, &window, row.revision) {
@@ -1508,6 +1496,18 @@ pub(crate) fn starts_product_window(holders: Option<usize>) -> bool {
     holders.is_none_or(|n| n > 1)
 }
 
+/// S6.29-P4c (P4b review M3): whether a product start's catalog is multi-holder, as [`starts_product_window`] decides
+/// it from [`product_holders`] (`catalog`: the signed catalog's `holders[]` count, `None` for a bed source or no
+/// catalog; `lease`: a declared node's writer lease). Decided from the catalog and the cached membership count alone,
+/// never from whether this node kept a window: a multi-holder node whose window did not start (one-sync off, no node
+/// identity) is still multi-holder. No metadata call.
+pub(crate) fn product_multi_holder(
+    catalog: Option<usize>,
+    lease: Option<&super::writer_lease::WriterLease>,
+) -> bool {
+    catalog.is_some_and(|n| starts_product_window(product_holders(n, lease)))
+}
+
 /// S6.29-P4a: the rows a multi-holder product's cross-node read needs before it is served ([`NodeWindows::require_holders`]).
 /// A lone node keeps no window, so its answered, unpublished one-sync writes are listed in no row: a namespace whose
 /// rows do not cover every holder may hide one, and a read there waits and is refused (retryable), never served stale.
@@ -1578,7 +1578,8 @@ pub(crate) fn own_rows_clear(
 /// (object-io `RemoteWindows`). It reads every node's row of the namespace at one fresh snapshot at call time, so a node
 /// that joined after this start is seen, and answers pending while another node's row lists the bucket and has not
 /// settled past that snapshot (the q90 barrier's rule, `NodeWindow::holds`). Fail closed: unreadable rows are pending,
-/// and with no node identity of its own every listing row counts. Installed on every bed start, whatever the holder
+/// and with no node identity of its own every listing row counts. Installed on every start (a bed's and, S6.29-P4c, a
+/// product's), whatever the holder
 /// count; with one storage node it costs one row read and passes.
 pub(crate) struct RemoteReclaimWindows {
     pub(crate) meta: crate::meta_serve::SharedAuthority,

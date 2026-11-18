@@ -1,6 +1,7 @@
 //! S6.29-P4b: the cross-node fences on DeleteBucket and on writer-lock changes in a product build (built in every
 //! `data-path` test build, the product's included). Which start fences how ([`product_fences`]): a bed keeps its own
-//! fences unchanged; a multi-holder product node (its window kept) fences in the change's own CP-019 transaction with
+//! fences unchanged; a multi-holder product node (S6.29-P4c, P4b review M3: decided by its catalog, whether or not it
+//! kept a window) fences in the change's own CP-019 transaction with
 //! the ClusterMembership `0x22` record point-read locked there (CP-019 `delete_bucket_member_fenced`, object-io
 //! `WindowGuard::membership`; their deny/allow and in-transaction order tests live with them, and the lock change's over
 //! `lock_change` in `put_tests`); a lone product node takes no fence and makes no NodeWindow or `0x22` call. The rows a
@@ -20,7 +21,8 @@ use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::NodeId;
 
 use super::bench_ack::{BenchAck, object_meta_gate, product_fences};
-use super::node_window::{NodeWindows, WindowPort};
+use super::node_window::{NodeWindows, WindowPort, product_multi_holder};
+use super::writer_lease::WriterLease;
 
 fn id(n: u8) -> NodeId {
     NodeId::from_bytes([n; 16]).unwrap()
@@ -50,22 +52,80 @@ fn windowed() -> Arc<BenchAck> {
     ack
 }
 
-/// ALLOW (no single-node change) and DENY. A lone product node (no `BenchAck`, or one with no window: one-sync on a
-/// single-holder catalog) takes no product fence; a multi-holder product node (its window kept) does; a bed never does
-/// (its own fences, unchanged), window or not.
+/// ALLOW (no single-node change) and DENY. S6.29-P4c (P4b review M3): the decision is the catalog's
+/// (`node_window::product_multi_holder`, the start's own window decision), never whether this node kept a window. A
+/// lone product node (one holder, membership off, or a declared node whose membership count is known to be one) takes
+/// no product fence, window or not; a multi-holder product node does, window or not (one-sync off, a failed window
+/// start); a declared node whose count is not known yet does (fail closed); a bed never does (its own fences,
+/// unchanged), and a source with no catalog (a bed's) is never multi-holder. Makes no metadata call (`NoPort` panics on
+/// one).
 #[test]
-fn p4b_only_a_product_node_that_keeps_a_window_takes_the_product_fences() {
+fn p4b_only_a_multi_holder_product_start_takes_the_product_fences() {
+    let fences = |catalog: Option<usize>, ack: Option<&BenchAck>, bed: bool| {
+        let lease = ack.and_then(BenchAck::lease);
+        product_fences(product_multi_holder(catalog, lease.as_deref()), bed)
+    };
     let lone = object_meta_gate(None, true).unwrap();
-    let multi = windowed();
-    assert!(!product_fences(None, false), "a lone node, one-sync off");
+    let windowed = windowed();
+    assert!(!fences(Some(1), None, false), "a lone node, one-sync off");
     assert!(
-        !product_fences(Some(&lone), false),
+        !fences(Some(1), Some(&lone), false),
         "a lone node, one-sync on"
     );
-    assert!(product_fences(Some(&multi), false), "a multi-holder node");
-    assert!(!product_fences(Some(&multi), true), "a bed node");
-    assert!(!product_fences(Some(&lone), true));
-    assert!(!product_fences(None, true));
+    assert!(
+        !fences(Some(1), Some(&windowed), false),
+        "a lone node: never by its window"
+    );
+    assert!(
+        fences(Some(2), None, false),
+        "DENY: a multi-holder node with one-sync off (no window)"
+    );
+    assert!(
+        fences(Some(2), Some(&lone), false),
+        "DENY: a multi-holder node whose window did not start"
+    );
+    assert!(
+        fences(Some(2), Some(&windowed), false),
+        "a multi-holder node"
+    );
+    assert!(!fences(Some(2), Some(&windowed), true), "a bed node");
+    assert!(!fences(Some(2), None, true));
+    assert!(!fences(None, Some(&windowed), false), "no catalog");
+    // a declared node: the membership record's ack-capable count, unknown = multi-holder (fail closed)
+    let lease = WriterLease::new(true, id(1), [7; 16], 20_000, 5_000);
+    assert!(product_fences(
+        product_multi_holder(Some(1), Some(&lease)),
+        false
+    ));
+    lease.note_members(Some(&membership(&[1])));
+    assert!(!product_fences(
+        product_multi_holder(Some(1), Some(&lease)),
+        false
+    ));
+    lease.note_members(Some(&membership(&[1, 2])));
+    assert!(product_fences(
+        product_multi_holder(Some(1), Some(&lease)),
+        false
+    ));
+}
+
+/// A ClusterMembership record naming `nodes`, every one Active.
+fn membership(nodes: &[u8]) -> ClusterMembership {
+    ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: 1,
+        created_on_empty: false,
+        members: nodes
+            .iter()
+            .map(|n| Member {
+                node: vec![*n; 16],
+                state: MemberState::Active as i32,
+                instance_generation: 1,
+                protocol: 1,
+                fenced_at_generation: 0,
+            })
+            .collect(),
+    }
 }
 
 /// `exec/serve.rs`, comments and whitespace removed (the handlers run over a live CP-019 authority, so their arms are
@@ -98,7 +158,7 @@ fn p4b_delete_bucket_fences_a_multi_holder_product_and_leaves_a_lone_node_unfenc
     );
     let decided = once(
         &src,
-        "letproduct=super::bench_ack::product_fences(self.host.bench.as_deref(),bed);#[cfg(feature=\"bed-config-source\")]letothers=ifbed{",
+        "letproduct=super::bench_ack::product_fences(self.host.catalog_multi_holder(),bed);#[cfg(feature=\"bed-config-source\")]letothers=ifbed{",
     );
     assert!(decided < product);
     let own = once(
@@ -112,6 +172,28 @@ fn p4b_delete_bucket_fences_a_multi_holder_product_and_leaves_a_lone_node_unfenc
     assert!(decided < others && others < own && own < product);
 }
 
+/// S6.29-P4c (P4b review M3): both handlers' decision input is the host's catalog reading, which counts the signed
+/// catalog's `holders[]` (and a declared node's cached membership count) and never looks at this node's window.
+#[test]
+fn p4c_the_fence_decision_reads_the_catalog_never_the_window() {
+    let src = serve_src();
+    let at = once(&src, "fncatalog_multi_holder(&self)->bool{");
+    let body = &src[at..at + src[at..].find("}").unwrap()];
+    assert_eq!(
+        body,
+        "fncatalog_multi_holder(&self)->bool{letcatalog=self.source.product_window().map(|(holders,_)|holders.len());\
+         letlease=self.bench.as_ref().and_then(|b|b.lease());\
+         super::node_window::product_multi_holder(catalog,lease.as_deref())"
+    );
+    assert!(!body.contains("window_kept") && !body.contains("window.get"));
+    assert_eq!(
+        src.matches("super::bench_ack::product_fences(self.host.catalog_multi_holder(),bed)")
+            .count(),
+        2,
+        "DeleteBucket and the lock change"
+    );
+}
+
 /// The writer-lock handler: the row source is passed for a bed or a multi-holder product node only (a lone product node
 /// passes none, so `lock_change` reads no row and no `0x22` record), and `membership` is exactly the product decision
 /// (a bed's fence counts every row, as before).
@@ -120,7 +202,7 @@ fn p4b_lock_change_passes_rows_and_membership_only_to_a_multi_holder_product() {
     let src = serve_src();
     let decided = once(
         &src,
-        "letbed=self.host.bed_source();letproduct=super::bench_ack::product_fences(self.host.bench.as_deref(),bed);letwindows:Option<&dynnv_stx_object_io::pipeline::writer_lock::FreshWindows>=ifbed||product{Some(&rows)}else{None};",
+        "letbed=self.host.bed_source();letproduct=super::bench_ack::product_fences(self.host.catalog_multi_holder(),bed);letwindows:Option<&dynnv_stx_object_io::pipeline::writer_lock::FreshWindows>=ifbed||product{Some(&rows)}else{None};",
     );
     let call = once(
         &src,
