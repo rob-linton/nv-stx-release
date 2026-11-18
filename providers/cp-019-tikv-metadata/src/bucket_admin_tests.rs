@@ -344,7 +344,11 @@ impl GuardedTxn for MemTxn<'_> {
         R::Key: nv_stx_metadata::authority::ScanKey,
     {
         use nv_stx_metadata::authority::ScanKey as _;
-        if let Some(g) = &self.gate {
+        // (S4.19 T1 slice 3) TikvTxn::scan never calls `scan_of`, only `scan_range` with the bounds, and the tenant
+        // inventory purpose refuses the bound-less `scan_of` by design: the harness follows production's order
+        if let Some(g) = &self.gate
+            && self.scope.purpose() != ScopePurpose::TenantInventoryRead
+        {
             g.scan_of::<R>()?;
         }
         let b = r.bounds(&self.scope)?;
