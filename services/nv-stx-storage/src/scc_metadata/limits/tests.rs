@@ -279,6 +279,7 @@ fn ns_usage(committed: u64, reserved: u64, buckets: u64, uncounted: u64) -> Name
         uncounted_buckets: uncounted,
         committed,
         reserved,
+        owners: Vec::new(),
     }
 }
 

@@ -16,7 +16,9 @@
 //!
 //! The production registry ([`DimensionRegistry::production`]) enforces `logical_total_bytes` only (SEAM-21 slice 2:
 //! storage's W1 reservation and E8 conversion), so in production a write naming any other dimension is refused
-//! `ADM_DIMENSION_UNSUPPORTED`. A write does not touch the bucket's usage shard (owner ruling R2).
+//! `ADM_DIMENSION_UNSUPPORTED`. (S4.19 PR-A) A write folds the bucket's usage shards into shard 0 and seals the rest
+//! when it makes the bucket limited, and unseals them otherwise ([`shards_follow_limit`]); it never changes the
+//! bucket's usage total (owner ruling R2).
 //!
 //! **Deferred (SEAM-21 §3.8.3, slice 2):** the `limits.changed` and `bucket.config-changed` outbox events, the
 //! parent-ceiling check (`ADM_PARENT_LIMIT`) and the guarantee ledger.
@@ -28,13 +30,16 @@ use nv_stx_admission::{BurstPolicy, DimensionCode, DimensionRegistry, LimitTerms
 use nv_stx_errors::{adm, err};
 use nv_stx_metadata::authority::{
     BucketLimitsKey, BucketRecordKey, CommitOutcome, GuardedTxn as _, MarkerPut, MdError,
-    MetadataAuthority, MetadataScope, OP_GET_BUCKET_LIMITS, OP_PUT_BUCKET_LIMITS, TxnOptions,
-    commit_placed,
+    MetadataAuthority, MetadataScope, OP_GET_BUCKET_LIMITS, OP_PUT_BUCKET_LIMITS, ScopedRange,
+    TxnOptions, UsageCounterShardKey, commit_placed,
 };
 use nv_stx_metadata::records::bucket_limits::{BucketLimitEntry, BucketLimitsDocument};
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_metadata::records::publication::Body as _;
 use nv_stx_metadata::records::publication::PublicationMarker;
+use nv_stx_metadata::records::quota::{
+    COVERAGE_UNKNOWN, MAX_SHARDS, METERED_SHARDS, SCOPE_KIND_BUCKET, UsageCounterShard, sum_shards,
+};
 use nv_stx_types::id::{BucketId, CommitId};
 
 use crate::bucket_admin::{BucketAdminTxn, check_scope, integrity, marker, refuse};
@@ -234,6 +239,113 @@ where
     out
 }
 
+/// (S4.19 PR-A, the fold) Brings `bucket`'s UsageCounterShard `0x61` rows in line with its new `logical_total_bytes`
+/// term `ceiling` (`None`: the registry default), in the limits write's own transaction:
+/// - `Max(n)` (limited): every shard but 0 is folded into shard 0 and sealed, so the limited path, which reads and
+///   writes shard 0 only, sees the bucket's whole usage, and no shard 1..7 holds usage while the bucket is limited.
+///   Shards 0..[`METERED_SHARDS`] are read locked whether present or not, plus any other shard the bucket's range
+///   holds, and every one of 1..[`METERED_SHARDS`] is written sealed (present or not), so a metered PUT whose
+///   snapshot predates this write meets the seal (or the lock) and counts on shard 0 instead.
+/// - otherwise: sealed shards are removed (they hold nothing), so metered writes count on them again. `Disabled`
+///   also clears shard 0's coverage: nothing counts the bucket any more (SEAM-21 owner nv-stx8's condition (a)).
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a bucket whose shards sum below zero (corruption: refused, never clamped) or hold more
+/// than [`MAX_SHARDS`] rows; the store's failure class.
+async fn shards_follow_limit<T: BucketAdminTxn>(
+    txn: &mut T,
+    bucket: BucketId,
+    ceiling: Option<LimitValue>,
+) -> Result<(), MdError> {
+    let dimension = DimensionCode::LOGICAL_TOTAL_BYTES.0;
+    let key = |shard: u16| UsageCounterShardKey {
+        bucket,
+        dimension,
+        shard,
+    };
+    let rows = txn
+        .scan(
+            &ScopedRange::<UsageCounterShard>::bucket_shards(&bucket),
+            MAX_SHARDS + 1,
+        )
+        .await?;
+    if rows.len() > usize::try_from(MAX_SHARDS).unwrap_or(usize::MAX) {
+        return Err(integrity("a bucket holds more usage shards than the bound"));
+    }
+    let limited = matches!(ceiling, Some(LimitValue::Max(_)));
+    let mut shards: Vec<u16> = (0..METERED_SHARDS).collect();
+    for (k, _) in &rows {
+        if k.dimension == dimension && !shards.contains(&k.shard) {
+            shards.push(k.shard);
+        }
+    }
+    if !limited {
+        let disabled = matches!(ceiling, Some(LimitValue::Disabled));
+        for (k, v) in rows.iter().filter(|(k, _)| k.dimension == dimension) {
+            let locked = txn.get_for_update::<UsageCounterShard>(k).await?;
+            let Some(locked) = locked else { continue };
+            if locked.record.sealed {
+                txn.delete::<UsageCounterShard>(k)?;
+            } else if disabled && k.shard == 0 && v.record.coverage != COVERAGE_UNKNOWN {
+                let mut cleared = locked.record.clone();
+                cleared.coverage = COVERAGE_UNKNOWN;
+                txn.put_if_revision(k, &cleared, Some(locked.revision))?;
+            }
+        }
+        return Ok(());
+    }
+    // the limited path counts on shard 0 alone from here on: everything else moves there
+    let mut read = Vec::with_capacity(shards.len());
+    for s in shards {
+        read.push((s, txn.get_for_update::<UsageCounterShard>(&key(s)).await?));
+    }
+    let sum = sum_shards(
+        read.iter()
+            .filter_map(|(_, v)| v.as_ref().map(|v| &v.record)),
+    )?;
+    let moved = read
+        .iter()
+        .filter(|(s, v)| *s != 0 && v.as_ref().is_some_and(|v| v.record.committed != 0))
+        .count();
+    for (s, v) in &read {
+        if *s == 0 {
+            continue;
+        }
+        if v.as_ref().is_some_and(|v| v.record.sealed) {
+            continue;
+        }
+        let sealed = UsageCounterShard {
+            scope_kind: SCOPE_KIND_BUCKET,
+            scope_id: bucket.as_bytes().to_vec(),
+            dimension: u32::from(dimension),
+            shard: u32::from(*s),
+            sealed: true,
+            ..UsageCounterShard::default()
+        };
+        txn.put_if_revision(&key(*s), &sealed, v.as_ref().map(|v| v.revision))?;
+    }
+    if moved > 0 {
+        let zero = read
+            .iter()
+            .find(|(s, _)| *s == 0)
+            .and_then(|(_, v)| v.as_ref());
+        let mut body = zero.map_or_else(
+            || UsageCounterShard {
+                scope_kind: SCOPE_KIND_BUCKET,
+                scope_id: bucket.as_bytes().to_vec(),
+                dimension: u32::from(dimension),
+                shard: 0,
+                ..UsageCounterShard::default()
+            },
+            |z| z.record.clone(),
+        );
+        body.committed = i64::try_from(sum.committed)
+            .map_err(|_| integrity("a bucket's usage overflows its shard"))?;
+        txn.put_if_revision(&key(0), &body, zero.map(|z| z.revision))?;
+    }
+    Ok(())
+}
+
 async fn stage_put<T: BucketAdminTxn>(
     txn: &mut T,
     req: &PutBucketLimitsRequest<'_>,
@@ -259,6 +371,16 @@ async fn stage_put<T: BucketAdminTxn>(
     // SEAM-03 INV-MD-38: the body's own rules before it is queued (a writer never stores what a reader refuses)
     doc.check()?;
     txn.put_if_revision(&key, &doc, current.map(|v| v.revision))?;
+    // SEAM-21 INV-ADM-03: (S4.19 PR-A) the bucket's usage shards follow its new logical_total_bytes term in this
+    // transaction: limited folds into shard 0, otherwise unsealed
+    shards_follow_limit(
+        txn,
+        req.bucket,
+        configured
+            .get(&DimensionCode::LOGICAL_TOTAL_BYTES)
+            .map(|t| t.ceiling),
+    )
+    .await?;
     // Per SEAM-21 §3.8.3: the `limits.changed` and `bucket.config-changed` outbox events are deferred to slice 2; nothing
     // consumes them yet, and the document's generation is the change's only record
     Ok((marker(req.bucket, req.commit_id), next))

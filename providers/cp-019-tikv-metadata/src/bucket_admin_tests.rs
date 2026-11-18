@@ -580,6 +580,7 @@ pub(crate) fn create<'a>(
         created_at_ns: 1_700_000_000_000_000_000,
         commit_id: commit(c),
         object_lock: None,
+        metered: false,
     }
 }
 
