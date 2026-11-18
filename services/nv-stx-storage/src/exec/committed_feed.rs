@@ -838,6 +838,8 @@ impl CommittedFeed {
         let proposal = DerivedOutputProposal {
             bucket: ev.bucket_id,
             source_key: ev.key.clone(),
+            // S3.5 slice 3b-ii: the committed version's own generation, the exact source a lineage record names
+            source_generation: ev.generation,
             output,
             idempotency,
             job: JobFence {
