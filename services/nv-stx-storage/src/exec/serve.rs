@@ -6535,9 +6535,9 @@ pub(crate) fn complete_failed(
 }
 
 impl<S: ExecSource> SessionExec<S> {
-    /// q87 MP2b (option (A); q150 P1: a product start decided alone too): the one-sync Complete of `tmpl` (`complete_sync` module doc): its key's next
-    /// place, then `T_c` (a TSO), then [`super::complete_sync::complete_early`] off the session thread, then the answer
-    /// and the publication's hand-off. `None`: nothing was written, the slot is dropped and the key's earlier answered
+    /// q87 MP2b (option (A); q150 P1: a product start decided alone too): the one-sync Complete of `tmpl`
+    /// (`complete_sync` module doc): its key's next place, then `T_c` (a TSO), then
+    /// [`super::complete_sync::complete_early`] off the session thread, then the answer and the publication's hand-off. `None`: nothing was written, the slot is dropped and the key's earlier answered
     /// publications have ended; the caller takes the two-sync path.
     fn complete_one_sync(
         &self,
