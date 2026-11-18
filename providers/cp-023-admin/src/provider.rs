@@ -219,6 +219,10 @@ pub fn route(
         crate::role_bindings::REVOKE_OPERATION => {
             crate::role_bindings::revoke(&request, &TenantHomePrecheck, forward)
         }
+        // (S4.2-C) the System super-admin grant: a system-home pre-check, then CP-019's in-transaction decision
+        crate::system_role_bindings::OPERATION => {
+            crate::system_role_bindings::create(&request, forward)
+        }
         // S2.7 task 3 slice 1: the bucket owner's binding create (owner decision CP-019's, plugin_binding module docs)
         crate::plugin_binding::OPERATION => crate::plugin_binding::create(&request, forward),
         // S2.7 task 3 slice 3: the bucket owner's binding enable and disable (decided by CP-019, the same docs)
