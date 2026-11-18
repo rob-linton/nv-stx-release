@@ -229,9 +229,9 @@ use crate::authority::RecordKey;
 use crate::authority::STRIPE_SCOPE_NAMESPACE;
 use crate::authority::ScopePurpose;
 use crate::authority::StripeScope;
-use crate::authority::SystemFirstGrantKey;
 use crate::authority::TenantRecordKey;
 use crate::authority::Versioned;
+use crate::authority::{SystemFirstGrantKey, SystemFirstGrantRoleKey};
 use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
 use crate::records::cluster_session::{
     ClusterSessionRecord, KIND_ACCESS_TOKEN, REVOKE_LOGOUT, STATE_ACTIVE, STATE_REVOKED,
@@ -1029,6 +1029,15 @@ impl ScopeGate {
             authz_exact.push((
                 FAMILY_SYSTEM_FIRST_GRANT,
                 SystemFirstGrantKey.encode(scope)?,
+            ));
+            // SEAM-03 INV-MD-02: (S5.8 slice 3) the one role-suffixed marker, system.infrastructure-admin's, pinned
+            // exactly; no other role's suffixed key is ever admitted
+            authz_exact.push((
+                FAMILY_SYSTEM_FIRST_GRANT,
+                SystemFirstGrantRoleKey::new(
+                    crate::records::system_first_grant::INFRASTRUCTURE_ADMIN_ROLE_ID,
+                )?
+                .encode(scope)?,
             ));
         }
         Ok(Self {

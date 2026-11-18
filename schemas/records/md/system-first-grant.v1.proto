@@ -20,4 +20,8 @@ message SystemFirstGrant {
   bytes principal_id = 2;  // the system-home principal it bound, 16 B, never all-zero
   bytes granted_by = 3;    // the system root that granted it, 16 B, never all-zero
   bytes commit_id = 4;     // the CommitId of the writing transaction, 16 B, never all-zero
+  bytes role_id = 5;       // (S5.8 slice 3) the role first-granted: absent under the bare key `01 20 00 2C`, which is
+                           // system.super-admin's marker (the #2942 bytes unchanged); under the role-suffixed key
+                           // `01 20 00 2C ‖ role_id` exactly that suffix, 16 B, never all-zero and never
+                           // system.super-admin. A body whose role is not its key's suffix is MD_VALUE_MALFORMED
 }

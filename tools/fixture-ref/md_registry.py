@@ -73,7 +73,12 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
            # single-use "first super-admin granted" marker (tuple none); tag cleared against main and every origin
            # branch (18 November 2026); the §3.4.6 row follows in the daily docs PR
            dict(domain="administrative", tag=0x2C, name="SystemFirstGrant",
-                tuple=[], alt=[], shape="plain", optional=False)]
+                tuple=[], alt=["role_id:id128"], shape="system-first-grant", optional=False)]
+# S5.8 slice 3 (SEAM-03 owner nv-stx5's ruling of 19 November 2026): the same family's second key shape, the bare key
+# plus a 16-byte role_id of a role other than system.super-admin (whose marker is the bare key); the shape's rule is
+# `Shape::SystemFirstGrant` in crates/nv-stx-metadata/src/families.rs
+SUPER_ADMIN_ROLE_ID = bytes(14) + b"\x01\x01"
+INFRA_ADMIN_ROLE_ID = bytes(14) + b"\x01\x03"
 # Body schemas the code carries ahead of the §3.6.11 table (order-free, as PENDING): each is used only while the
 # document lists no body for its (domain, tag); the daily docs PR adds the §3.6.11 row and the entry then stops applying.
 # (domain, tag) -> [(schema_id, schema_version, message, file)].
@@ -475,6 +480,12 @@ def fixtures(fams):
                                       ns + b"\xe7" + bytes([0x5A] * 16) + esc(b"k") + b"\x10"),
         "neg-read-lease-unleased-family.hex": ("ReadLease row of ObjectVersionOrder 0x19, not a leased family",
                                                ns + b"\x1a\x19" + bytes([0x5A] * 16) + esc(b"k") + (~5 & (2**64 - 1)).to_bytes(8, "big")),
+        "neg-system-first-grant-super-admin-suffix.hex": ("SystemFirstGrant suffixed with system.super-admin, whose marker is the bare key",
+                                                          header("administrative") + b"\x2c" + SUPER_ADMIN_ROLE_ID),
+        "neg-system-first-grant-zero-role-suffix.hex": ("SystemFirstGrant suffixed with an all-zero role",
+                                                        header("administrative") + b"\x2c" + bytes(16)),
+        "neg-system-first-grant-short-suffix.hex": ("SystemFirstGrant with a 15-byte suffix",
+                                                    header("administrative") + b"\x2c" + INFRA_ADMIN_ROLE_ID[:15]),
         "neg-read-lease-bad-remainder.hex": ("ReadLease row of an ObjectHead with an all-zero bucket_id",
                                              ns + b"\x1a\x10" + bytes(16) + esc(b"k")),
     }
@@ -491,6 +502,8 @@ def fixtures(fams):
                                              + bytes(8) + bytes([0x5A] * 16)),
         "pos-staging-object-head.hex": ("ObjectHead in the NamespaceStaging domain 0x31",
                                         bytes([0x01, 0x31]) + T + N + R + b"\x10" + bytes([0x5A] * 16) + esc(b"k")),
+        "pos-system-first-grant-role-suffix.hex": ("SystemFirstGrant suffixed with system.infrastructure-admin",
+                                                   header("administrative") + b"\x2c" + INFRA_ADMIN_ROLE_ID),
         "pos-read-lease-release-row.hex": ("ReadLease row of the version release row (0x81, zero binding)",
                                            ns + b"\x1a\x81" + bytes(16) + bytes(8) + bytes([0x5A] * 16) + esc(b"k")
                                            + bytes([0x5B] * 16)),

@@ -218,8 +218,8 @@ fn ct_md_04_every_family_key_fixture() {
     // MemberLease and its key fixture; S6.23 M2 infrastructure 0x22 ClusterMembership and its key fixture; S6.23
     // infrastructure 0x23 NodeMdCapabilities and its key fixture; S6.23 (b2) namespace 0x1C UnstampedDeleteMark and
     // infrastructure 0x24 DeleteMarkFloor and their key fixtures; S4.2-C administrative 0x2C SystemFirstGrant and its
-    // key fixture
-    assert_eq!(seen, 161, "fixture set changed or missing");
+    // key fixture; S5.8 slice 3 adds the SystemFirstGrant role-suffixed key's one positive and three negatives
+    assert_eq!(seen, 165, "fixture set changed or missing");
     assert_eq!(
         families_ok.len(),
         145,

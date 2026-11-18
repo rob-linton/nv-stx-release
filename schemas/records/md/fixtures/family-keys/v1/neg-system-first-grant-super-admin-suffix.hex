@@ -1,0 +1,5 @@
+# SystemFirstGrant suffixed with system.super-admin, whose marker is the bare key
+# expect: MD_KEY_MALFORMED
+01 20 01 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 2C 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 01 01

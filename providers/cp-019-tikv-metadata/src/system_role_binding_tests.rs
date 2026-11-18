@@ -720,34 +720,186 @@ fn s58_a_super_admin_grants_infrastructure_admin_and_every_other_shape_is_refuse
     );
 }
 
-/// S5.8 slice 3, the root's first grant stays pinned to `system.super-admin`. DENY: it naming infrastructure-admin
-/// is `AUZ_ESCALATION_REJECTED` with nothing written and the marker still absent; the root after its first grant is
-/// refused for either role. ALLOW: the root's first grant of super-admin still commits afterwards.
+/// The infrastructure-admin first-grant marker (the role-suffixed key of the same family).
+fn infra_marker(mem: &Mem) -> Option<RoleFirstGrant> {
+    mem.get::<RoleFirstGrant>(
+        &grant_scope(ROOT, P, 0x01),
+        &SystemFirstGrantRoleKey::new(INFRA_ADMIN).unwrap(),
+    )
+    .map(|v| v.record)
+}
+
+/// S5.8 slice 3, one first grant per role. ALLOW: the root's first grant of infrastructure-admin commits with its own
+/// suffixed marker (body role = key suffix), the bare marker untouched, and the root's first grant of super-admin is
+/// still open afterwards (the two markers are independent). DENY (nothing written): the root again for either role
+/// (`AUZ_DENIED`), a first grant with an expiry (`AUZ_ESCALATION_REJECTED`), and a non-root actor with no binding
+/// naming infrastructure-admin (`AUZ_DENIED`), whose first grant never touches the marker.
 #[test]
-fn s58_the_first_grant_is_super_admin_only_and_the_root_is_refused_after_it() {
+fn s58_the_root_first_grants_infrastructure_admin_once_with_its_own_marker() {
     let mem = store();
     let before = mem.snapshot();
+    // DENY: a first grant with an expiry; a non-root actor with no binding
     let key = idem(ROOT, 1, 0xD1);
     assert_eq!(
-        code(grant_with(&mem, ROOT, P, 0xC1, &key, &infra_spec(None))),
+        code(grant_with(
+            &mem,
+            ROOT,
+            P,
+            0xC1,
+            &key,
+            &infra_spec(Some(1_900_000_000_000_000_000))
+        )),
         auz::AUZ_ESCALATION_REJECTED
+    );
+    let key = idem(Q, 2, 0xD2);
+    assert_eq!(
+        code(grant_with(&mem, Q, P, 0xC1, &key, &infra_spec(None))),
+        auz::AUZ_DENIED
     );
     assert_eq!(mem.snapshot(), before);
-    assert!(marker(&mem).is_none());
-    // ALLOW: the one first grant, super-admin
-    grant(&mem, ROOT, P, 0xC1, 2).unwrap();
-    assert!(marker(&mem).is_some());
-    let after = mem.snapshot();
-    // the root holds no binding of its own, so after the first grant it is refused for either role
+    assert!(infra_marker(&mem).is_none() && marker(&mem).is_none());
+    // ALLOW: the root's first infrastructure-admin grant
     let key = idem(ROOT, 3, 0xD3);
+    let w = grant_with(&mem, ROOT, P, 0xC1, &key, &infra_spec(None)).unwrap();
+    assert!(w.first_grant);
+    let m = infra_marker(&mem).unwrap();
+    assert_eq!(m.0.role_id, INFRA_ADMIN.to_vec());
+    assert_eq!(m.0.binding_id, vec![0xC1; 16]);
+    assert!(marker(&mem).is_none(), "the bare marker is super-admin's");
     assert_eq!(
-        code(grant_with(&mem, ROOT, Q, 0xC2, &key, &infra_spec(None))),
-        auz::AUZ_ESCALATION_REJECTED
+        binding_row(&mem, 0xC1).unwrap().role_id,
+        INFRA_ADMIN.to_vec()
     );
+    let after = mem.snapshot();
+    // DENY: the root's second infrastructure-admin first grant
     let key = idem(ROOT, 4, 0xD4);
     assert_eq!(
-        code(grant_with(&mem, ROOT, Q, 0xC2, &key, &spec(None))),
+        code(grant_with(&mem, ROOT, Q, 0xC2, &key, &infra_spec(None))),
         auz::AUZ_DENIED
     );
     assert_eq!(mem.snapshot(), after);
+    // ALLOW: super-admin's own first grant is still open (its marker is the bare key)
+    grant(&mem, ROOT, Q, 0xC3, 5).unwrap();
+    assert!(marker(&mem).is_some());
+    assert_eq!(
+        infra_marker(&mem).unwrap(),
+        m,
+        "super-admin's grant leaves the other marker alone"
+    );
+    // DENY: the root after both
+    let after = mem.snapshot();
+    let key = idem(ROOT, 6, 0xD6);
+    assert_eq!(
+        code(grant_with(&mem, ROOT, P, 0xC4, &key, &infra_spec(None))),
+        auz::AUZ_DENIED
+    );
+    assert_eq!(code(grant(&mem, ROOT, P, 0xC4, 7)), auz::AUZ_DENIED);
+    assert_eq!(mem.snapshot(), after);
+}
+
+/// Mirror of `s42c_of_two_concurrent_first_grants_exactly_one_commits` for infrastructure-admin: both stage against an
+/// absent suffixed marker, the first commits, the second's commit is `AUZ_POLICY_CHANGED`; and a grant whose
+/// transaction began before another committed reads the marker absent at its start and present when locked:
+/// `AUZ_POLICY_CHANGED` before anything is written. Exactly one binding, one marker naming it, one T2 event.
+#[test]
+fn s58_of_two_concurrent_infrastructure_admin_first_grants_exactly_one_commits() {
+    use nv_stx_metadata::authority::MetadataAuthority as _;
+    let mem = store();
+    let (sa, sb) = (grant_scope(ROOT, P, 0xC1), grant_scope(ROOT, Q, 0xC2));
+    let (ka, kb) = (idem(ROOT, 1, 0xD1), idem(ROOT, 2, 0xD2));
+    let sp = infra_spec(None);
+    let (asked_a, asked_b) = (Cell::new(0), Cell::new(0));
+    let mut ta = block_on(mem.begin(&sa, TxnOptions::publication(sa.deadline()))).unwrap();
+    let mut tb = block_on(mem.begin(&sb, TxnOptions::publication(sb.deadline()))).unwrap();
+    let a = block_on(stage(
+        &mut ta,
+        &sa,
+        pid(P),
+        &sp,
+        &ka,
+        oracle(&asked_a),
+        audit,
+    ));
+    let b = block_on(stage(
+        &mut tb,
+        &sb,
+        pid(Q),
+        &sp,
+        &kb,
+        oracle(&asked_b),
+        audit,
+    ));
+    assert!(a.as_ref().unwrap().first_grant && b.as_ref().unwrap().first_grant);
+    block_on(finish(ta, a)).unwrap();
+    assert_eq!(code(block_on(finish(tb, b))), auz::AUZ_POLICY_CHANGED);
+    assert_eq!(system_bindings(&mem), 1);
+    assert_eq!(infra_marker(&mem).unwrap().0.binding_id, vec![0xC1; 16]);
+    assert!(marker(&mem).is_none());
+    assert_eq!(t2_events(&mem), 1);
+
+    let mem = store();
+    let mut tb = block_on(mem.begin(&sb, TxnOptions::publication(sb.deadline()))).unwrap();
+    mem.freeze();
+    grant_with(&mem, ROOT, P, 0xC1, &ka, &sp).unwrap();
+    let before = mem.snapshot();
+    let asked = Cell::new(0);
+    let b = block_on(stage(&mut tb, &sb, pid(Q), &sp, &kb, oracle(&asked), audit));
+    assert_eq!(code(block_on(finish(tb, b))), auz::AUZ_POLICY_CHANGED);
+    mem.thaw();
+    assert_eq!(mem.snapshot(), before);
+}
+
+/// Ownership in key and value at the store: a suffixed marker planted under another role's key, and a role body under
+/// the bare key, are refused on read (`MD_VALUE_MALFORMED`), never released; the same body under its own key reads.
+#[test]
+fn s58_a_marker_body_under_another_roles_key_is_refused_on_read() {
+    let mem = store();
+    let s = grant_scope(ROOT, P, 0x01);
+    let body = RoleFirstGrant(SystemFirstGrant {
+        binding_id: vec![0xB1; 16],
+        principal_id: P.to_vec(),
+        granted_by: ROOT.to_vec(),
+        commit_id: vec![0xC1; 16],
+        role_id: INFRA_ADMIN.to_vec(),
+    });
+    let ns_admin_key = SystemFirstGrantRoleKey::new(NS_ADMIN)
+        .unwrap()
+        .encode(&s)
+        .unwrap();
+    let bare_key = SystemFirstGrantKey.encode(&s).unwrap();
+    let own_key = SystemFirstGrantRoleKey::new(INFRA_ADMIN)
+        .unwrap()
+        .encode(&s)
+        .unwrap();
+    plant_system(&mem, ns_admin_key.clone(), &body);
+    plant_system(&mem, bare_key.clone(), &body);
+    plant_system(&mem, own_key, &body);
+    assert!(infra_marker(&mem).is_some());
+    // the stored bytes decode (the owner stamp is the system's), and `owns_key`, the hook `check_self_key` and the
+    // snapshot reads refuse a mismatch with (`MD_VALUE_MALFORMED`), says no for the two planted under a wrong key
+    for key in [&ns_admin_key, &bare_key] {
+        let stored = mem.snapshot().get(key).cloned().unwrap();
+        let v = crate::authority::decode_record::<RoleFirstGrant>(key, &stored).unwrap();
+        assert!(!v.record.owns_key(key).unwrap(), "{key:02x?}");
+    }
+    let own = SystemFirstGrantRoleKey::new(INFRA_ADMIN)
+        .unwrap()
+        .encode(&s)
+        .unwrap();
+    assert!(body.owns_key(&own).unwrap());
+}
+
+/// The two Id constants nv-stx-metadata keeps (it has no nv-stx-auth edge) equal the catalogue's.
+#[test]
+fn s58_the_metadata_crates_role_ids_are_the_catalogues() {
+    assert_eq!(
+        nv_stx_metadata::records::system_first_grant::SUPER_ADMIN_ROLE_ID,
+        nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN
+    );
+    assert_eq!(
+        nv_stx_metadata::records::system_first_grant::INFRASTRUCTURE_ADMIN_ROLE_ID,
+        nv_stx_auth::catalogue::ROLE_SYSTEM_INFRASTRUCTURE_ADMIN
+    );
+    assert_eq!(GRANTABLE_ROLES[0], SUPER_ADMIN);
+    assert_eq!(GRANTABLE_ROLES[1], INFRA_ADMIN);
 }

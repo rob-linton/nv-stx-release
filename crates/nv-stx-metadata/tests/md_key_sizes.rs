@@ -395,6 +395,31 @@ fn simple_put_write_set_is_nineteen_keys_of_registered_families() {
     }
 }
 
+/// S5.8 slice 3: the SystemFirstGrant `0x2C` second key shape, the bare key plus one 16-byte role_id. The bare System
+/// key is 4 bytes and the suffixed one 20 (the tenant-scope form of the report, 20 and 36); both validate, and they
+/// never alias (different lengths).
+#[test]
+fn the_system_first_grant_role_suffixed_key_is_the_bare_key_plus_one_id() {
+    let infra = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x03];
+    let bare = KeyBuf::administrative(AdminScope::System, 0x2C)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let mut k = KeyBuf::administrative(AdminScope::System, 0x2C).unwrap();
+    k.id(&infra).unwrap();
+    let suffixed = k.finish().unwrap();
+    assert_eq!((bare.len(), suffixed.len()), (4, 20));
+    assert_eq!(&suffixed[..4], bare.as_slice());
+    assert_eq!(&suffixed[4..], infra.as_slice());
+    assert_eq!(validate_key(&bare).unwrap().1.name, "SystemFirstGrant");
+    assert_eq!(validate_key(&suffixed).unwrap().1.name, "SystemFirstGrant");
+    // the tenant-scope form the report measures: bare 20 (its row), suffixed 36
+    let t = [TENANT; 16];
+    let mut k = KeyBuf::administrative(AdminScope::Tenant(t), 0x2C).unwrap();
+    k.id(&infra).unwrap();
+    assert_eq!(k.finish().unwrap().len(), 36);
+}
+
 #[test]
 fn committed_report_matches_the_measurement() {
     let got = report(&measure());

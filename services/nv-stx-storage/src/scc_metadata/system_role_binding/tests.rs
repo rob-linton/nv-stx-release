@@ -580,3 +580,25 @@ fn s58_a_grant_of_infrastructure_admin_needs_a_delegable_infrastructure_admin_so
         );
     }
 }
+
+/// S5.8 slice 3: the first-grant ground is role-blind, and the marker it opens is CP-019's, per role. ALLOW: the root
+/// (system-home, Active at its session's generation, no binding) has the first-grant ground for infrastructure-admin as
+/// for super-admin. DENY: a non-root with no binding, and the root at a moved generation, have none.
+#[test]
+fn s58_the_root_has_the_first_grant_ground_for_infrastructure_admin_and_a_non_root_does_not() {
+    use nv_stx_errors::auz;
+    let none: [Row; 0] = [];
+    let infra = ROLE_SYSTEM_INFRASTRUCTURE_ADMIN;
+    assert_eq!(
+        grounds_for(infra, &facts(true, 3, &none), true, SUBJECT, None, None),
+        Ok(SystemGrantGrounds::FirstGrant)
+    );
+    assert_eq!(
+        grounds_for(infra, &facts(true, 3, &none), false, SUBJECT, None, None),
+        Err(auz::AUZ_DENIED)
+    );
+    assert_eq!(
+        grounds_for(infra, &facts(true, 4, &none), true, SUBJECT, None, None),
+        Err(auz::AUZ_POLICY_CHANGED)
+    );
+}
