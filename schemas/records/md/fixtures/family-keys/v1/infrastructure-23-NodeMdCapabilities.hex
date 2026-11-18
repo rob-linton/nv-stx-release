@@ -1,0 +1,4 @@
+# NodeMdCapabilities (infrastructure 0x23), tuple node_id:id128
+# expect: ok
+01 10 23 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A
