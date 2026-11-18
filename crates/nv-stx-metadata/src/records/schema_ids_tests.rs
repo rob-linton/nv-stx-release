@@ -97,6 +97,7 @@ const BODIES: &[(&str, u16)] = bodies![
     record_directory::RecordOwner,
     record_directory::RecordPin,
     record_directory::SupersedingEnvelope,
+    tenant_installation::TenantInstallation,
     tenant_name_index::TenantNameIndex,
     tenant_record::TenantRecord,
     time_state::NodeTimeStatus,

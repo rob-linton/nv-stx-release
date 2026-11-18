@@ -324,6 +324,12 @@ fn s118_every_other_purpose_is_refused_for_the_three_key_types() {
                 home,
                 principal: PrincipalId::from_bytes([0x04; 16]).unwrap(),
             };
+            // (S4.19 PR-A, /usage owners[]) a namespace target's LimitsAdmin scope builds a principal's key homed in
+            // its own tenant (one exact key; the system home stays refused, and its gate test pins the rest)
+            if p == ScopePurpose::LimitsAdmin && home.is_some() {
+                k.encode(&s).unwrap();
+                continue;
+            }
             scope_violation(k.encode(&s).map(|_| ()), &what);
         }
         if restricts(p) {

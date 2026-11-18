@@ -368,6 +368,60 @@ fn ct_mgt_80_golden_fixtures() {
     }
 }
 
+fn bucket() -> ScopeRef {
+    ScopeRef {
+        kind: ScopeKind::Bucket as i32,
+        id: (0xa1u8..=0xb0).collect(),
+    }
+}
+
+/// S2.7 task 3 (SEAM-17 owners nv-stx3 and nv-stx, 14 November 2026): `ScopeKind` 3 is a bucket, wire value spelled
+/// here, and a chain naming one is exactly `[tenant, namespace, bucket]`, once each.
+#[test]
+fn ct_mgt_80_bucket_chain() {
+    assert_eq!(ScopeKind::Bucket as i32, 3);
+    // Allow: the one bucket shape decodes
+    let ok = DispatchRequest {
+        target_chain: vec![tenant(), namespace(), bucket()],
+        ..update()
+    };
+    assert_eq!(decode_request(&ok.encode_to_vec()), Ok(ok.clone()));
+    // Deny: a bucket without its namespace right before it, out of order, twice, or with a zero id; an unknown kind
+    let zero = ScopeRef {
+        id: vec![0; 16],
+        ..bucket()
+    };
+    // 4 is System since S5.8 slice 1 and 5 is Cluster since S6.23 M9-2, so the unknown kind is the next undeclared one
+    let unknown = ScopeRef {
+        kind: 6,
+        ..bucket()
+    };
+    for chain in [
+        vec![bucket()],
+        vec![tenant(), bucket()],
+        vec![namespace(), bucket()],
+        vec![tenant(), bucket(), namespace()],
+        vec![tenant(), namespace(), bucket(), bucket()],
+        vec![tenant(), namespace(), namespace(), bucket()],
+        vec![tenant(), tenant(), namespace(), bucket()],
+        vec![tenant(), namespace(), zero],
+        vec![tenant(), namespace(), unknown],
+    ] {
+        let r = DispatchRequest {
+            target_chain: chain,
+            ..update()
+        };
+        assert_eq!(
+            check_request(&r),
+            Err(DispatchRefusal::TargetChain),
+            "{:?}",
+            r.target_chain
+        );
+    }
+    // a chain with no bucket keeps its earlier rules
+    assert_eq!(check_request(&update()), Ok(()));
+}
+
 #[test]
 fn ct_mgt_80_request_body_bound() {
     // Allow: a body of exactly 1 MiB, with the other fields, fits the encoded bound and decodes.
@@ -746,7 +800,7 @@ fn s58_path_params_query_and_the_system_chain() {
     assert_eq!(decode_request(&raw), Ok(ok.clone()));
     // nv-stx3's ruling change (16 November 2026): System = 4; 3 is Bucket's (#2394), never System's
     assert_eq!(ScopeKind::System as i32, 4);
-    assert!(ScopeKind::try_from(3).is_err());
+    assert_eq!(ScopeKind::try_from(3), Ok(ScopeKind::Bucket));
     // at every bound: 8 path parameters with unique names (one of 64 bytes) and 128-byte visible values (`!` and
     // `~`, the range's ends); 16 query entries with a 64-byte name, a 1024-byte value and an empty one
     let long_name = format!("a{}", "_".repeat(MAX_PARAM_NAME_BYTES - 1));
