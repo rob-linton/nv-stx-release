@@ -34,6 +34,8 @@ use crate::mgmt::cluster_session::{
 mod login;
 // S4.2 (XO ruling A, 17 November 2026): the CP-019 broker rows on agent.mgmt.cluster
 mod broker;
+// S1.19 B5-09: metadata quorum loss at the cluster session resolve (SEAM-20 OD-ERR-18 interim (b); SEAM-14 §6)
+mod quorum;
 
 const MINUTE_MS: u64 = 60_000;
 /// The session's authentication time, Unix ms.
@@ -1112,6 +1114,14 @@ fn the_token_and_its_hash_never_reach_a_log() {
         .unwrap()
     });
     let garbage: Answer = Arc::new(|_: &DispatchRequest| ok(vec![0xff, 0xff]));
+    // B5-09: storage's 503 for metadata quorum loss, whose new log line names the cause class only
+    let quorum: Answer = Arc::new(|req: &DispatchRequest| {
+        nv_stx_mgmt_api::dispatch::problem_response(
+            nv_stx_errors::md::MD_QUORUM_UNAVAILABLE,
+            &<[u8; 16]>::try_from(req.request_id.as_slice()).unwrap(),
+        )
+        .unwrap()
+    });
     let log = Arc::new(Mutex::new(String::new()));
     let cases: Vec<(Answer, u16)> = vec![
         // the check passes: the route's own answer with no handler attached (asserted by detail below)
@@ -1119,6 +1129,7 @@ fn the_token_and_its_hash_never_reach_a_log() {
         (storage_with(&access(), record(&access(), 9), 3), 401),
         (storage_with(&tok, record(&tok, 9), 0), 401),
         (refused, 503),
+        (quorum, 503),
         (garbage, 503),
         // TT-A1: an older storage's answer, without time
         (storage_at(&tok, record(&tok, 9), 3, None), 503),
@@ -1142,6 +1153,11 @@ fn the_token_and_its_hash_never_reach_a_log() {
             && text.contains("malformed")
             && text.contains("clock_state=absent"),
         "the capture saw the refusals: {text}"
+    );
+    // B5-09 (the SEAM-14 owner's requirement 4): the cause class, never anything token-derived
+    assert!(
+        text.contains("cause=quorum_unavailable") && text.contains("cause=dependency_unavailable"),
+        "the capture saw both cause classes: {text}"
     );
     assert!(!text.contains(tok.text()), "token text in a log line");
     assert!(!text.contains(&hex), "hash hex in a log line");
