@@ -85,7 +85,10 @@
 //! (point get, insert-if-absent) and outbox partition 0 (events inserted, the head moved by compare-and-set), and reads
 //! (never writes) its namespace's PluginBinding `0x80` rows and DestinationGrant `0x44` rows for the 403. Its events
 //! are `audit.required` or `job.requested` only. Under every other purpose, restricted or not, an OutboxEvent `0x70`
-//! write of class `job.requested` is refused: the job request's scope is the class's only producer.
+//! write of class `job.requested` is refused: the job request's scope is the class's only producer. (5b review HIGH,
+//! nv-stx5's ruling of 19 November 2026) For the route's action check it also reads, never writes, the owner check's
+//! two exact administrative rows (its tenant's `0x01`, its actor's `0x04`) and its own namespace's role bindings
+//! `0x43` (point get, the one bounded range read): `NamespaceProfileAdmin`'s read set, nothing beyond it.
 //!
 //! (S3.9 slice 5b B2; nv-stx5's SEAM-03 ruling of 18 November 2026, purpose 45) [`ScopePurpose::JobRequestedMint`]
 //! reads by exact point get only, every key pinned when the scope was built from the revalidated event: the event's own
@@ -253,6 +256,8 @@ fn owner_checked(purpose: ScopePurpose) -> bool {
         || purpose == ScopePurpose::LimitsAdmin
         // (S3.9 slice 5b B2, nv-stx5's ruling (1)) the mint reads the same two exact rows by the same mechanism
         || purpose == ScopePurpose::JobRequestedMint
+        // (5b review HIGH, nv-stx5's ruling of 19 November 2026) a job request runs the profile route's owner check
+        || purpose == ScopePurpose::JobRequestAdmin
 }
 
 /// What a typed operation does to a family.
@@ -475,7 +480,10 @@ pub fn family_admitted(
             _ => false,
         };
     }
-    if namespace_admin(purpose) && domain == DomainClass::Administrative {
+    // (5b review HIGH, nv-stx5's ruling of 19 November 2026) a job request's owner check reads the same two rows
+    if (namespace_admin(purpose) || purpose == ScopePurpose::JobRequestAdmin)
+        && domain == DomainClass::Administrative
+    {
         // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) the owner check's point gets only: its own tenant's
         // TenantRecord 0x01 and its own actor's Principal 0x04, each one exact key (`ScopeGate` pins the bytes); no
         // other administrative family, no range read, no write
@@ -535,6 +543,9 @@ pub fn family_admitted(
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
                 | (FAMILY_PLUGIN_BINDING, Get | Scan)
                 | (FAMILY_DESTINATION_GRANT, Get)
+                // (5b review HIGH, nv-stx5's ruling of 19 November 2026) the namespace's own role bindings, read only:
+                // a member's `mgmt:namespaces.jobs.create` grant (namespace.admin)
+                | (FAMILY_NAMESPACE_ROLE_BINDING, Get | Scan)
         ),
         // SEAM-03 INV-MD-02: S6.25 (F) ruling 2 (SEAM-14), the scan's reads, the job rows, the own cursor, and the
         // event's bucket and version read-only
@@ -965,7 +976,10 @@ impl ScopeGate {
             }
             // SEAM-03 INV-MD-02: (S4.7) any of this namespace's role bindings, for the update's grant check; `admit`
             // refuses every write of them; a limits scope never reads them
-            FAMILY_NAMESPACE_ROLE_BINDING => namespace_admin(self.purpose),
+            // (5b review HIGH) and a job request's action check, read only as well
+            FAMILY_NAMESPACE_ROLE_BINDING => {
+                namespace_admin(self.purpose) || self.purpose == ScopePurpose::JobRequestAdmin
+            }
             // SEAM-03 INV-MD-02: (KMS 2e (ii-a2)) only the scope's own actor's idempotency records; (S3.9 slice 5b B2)
             // a mint's one dedupe marker, already pinned exactly by `own_key`
             FAMILY_IDEMPOTENCY => {
@@ -977,7 +991,14 @@ impl ScopeGate {
             }
             // SEAM-03 INV-MD-02: (S3.9 slice 5b B2) the mint's job and grant rows, already pinned exactly by `own_key`;
             // `family_admitted` keeps them read-only
-            FAMILY_JOB | FAMILY_DESTINATION_GRANT => self.purpose == ScopePurpose::JobRequestedMint,
+            FAMILY_JOB => self.purpose == ScopePurpose::JobRequestedMint,
+            // (5b review HIGH) a job request, now owner-checked, keeps its 403 reads: its namespace's binding head and
+            // rows and grant rows (already pinned to the scope's header; `family_admitted` keeps them read-only)
+            FAMILY_DESTINATION_GRANT => matches!(
+                self.purpose,
+                ScopePurpose::JobRequestedMint | ScopePurpose::JobRequestAdmin
+            ),
+            FAMILY_PLUGIN_BINDING => self.purpose == ScopePurpose::JobRequestAdmin,
             // SEAM-03 INV-MD-30: (KMS 2e (ii-a2)) the namespace-level partition 0 only: its head, its events
             FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
             FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
@@ -1014,6 +1035,12 @@ impl ScopeGate {
             // binding rows and grant rows (already pinned to the scope's header; `family_admitted` keeps them read-only)
             FAMILY_POLICY_STRIPE if job => false,
             FAMILY_PLUGIN_BINDING | FAMILY_DESTINATION_GRANT => job,
+            // SEAM-03 INV-MD-02: (5b review HIGH, nv-stx5's ruling of 19 November 2026) the action check's reads: its
+            // namespace's role bindings (read only) and the owner check's two exact administrative rows
+            FAMILY_NAMESPACE_ROLE_BINDING => job,
+            FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL => {
+                job && self.profile_admin_key(family, key) == Some(true)
+            }
             // SEAM-03 INV-MD-61: only the scope's own producer's idempotency records, never another producer's
             FAMILY_IDEMPOTENCY => self
                 .profile_idem

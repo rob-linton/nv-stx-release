@@ -25,7 +25,8 @@
         "nvstx:GetBucketLimits",
         "nvstx:PutBucketLimits",
         "mgmt:namespaces.observability.racks.read",
-        "mgmt:namespaces.observability.metrics.get"
+        "mgmt:namespaces.observability.metrics.get",
+        "mgmt:namespaces.jobs.create"
       ],
       "never_combined_with": [
         "namespace.key-admin"

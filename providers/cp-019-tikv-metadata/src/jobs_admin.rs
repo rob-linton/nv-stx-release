@@ -11,6 +11,13 @@
 //! DestinationGrant row this node publishes job outputs under, and the caller's [`JobCapability`] judges them: no
 //! `job.requested` binding with a covering grant is `EXT_CAPABILITY_DENIED`, the route's 403, with nothing written.
 //!
+//! First of all, the same transaction decides the route's own action, `mgmt:namespaces.jobs.create` (5b review HIGH,
+//! nv-stx7's SEAM-14 ruling of 19 November 2026), by the profile route's owner check
+//! ([`crate::namespace_profile::owner_check_for`]): the tenant's Active root, or an Active member at its session's
+//! generation holding it through a `namespace.admin` binding of this namespace, read locked; anything else is
+//! `AUZ_DENIED` with nothing written. The route answers it after storage's concealed source check, so a 403 never tells
+//! an invisible source from a missing one.
+//!
 //! No Job record is written here (option (a)): the requested feed enqueues the job from the event, under the ID this
 //! answer names (`JobId` = the request's CommitId bytes). The source's visibility and the caller's read decision were
 //! settled before (storage's `job_request`, the kernel's acceptance); this module trusts nothing of the request but
@@ -90,6 +97,9 @@ fn malformed(why: &'static str) -> MdError {
 ///
 /// # Errors
 /// - `MD_SCOPE_VIOLATION`: not a self-marked `JobRequestAdmin` scope of `idem.actor`, before anything is read.
+/// - `AUZ_DENIED`: the caller is neither the tenant's Active root nor granted `mgmt:namespaces.jobs.create` by a role
+///   binding of this namespace (5b review HIGH), checked first in the transaction, a replay included; nothing is
+///   written.
 /// - `ERR_IDEMPOTENCY_KEY_REUSED`: the key's record holds another binding digest or operation; nothing is written.
 /// - `EXT_CAPABILITY_DENIED`: `capability.covers` refused the rows; nothing is written.
 /// - `MD_VALUE_MALFORMED`: drafts outside the module docs' shape (another class or partition, another commit), a
@@ -118,7 +128,7 @@ where
     let mut txn = authority
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
-    let staged = stage(&mut txn, idem, commit, job, capability, drafts).await;
+    let staged = stage(&mut txn, scope, idem, commit, job, capability, drafts).await;
     match staged {
         Ok((w, true)) => txn.commit(None).await.map(|_| w),
         Ok((w, false)) => {
@@ -177,6 +187,7 @@ async fn capability_rows<T: GuardedTxn + Send>(
 
 async fn stage<T: GuardedTxn + Send, C, F>(
     txn: &mut T,
+    scope: &MetadataScope,
     idem: &ProfileIdempotency,
     commit: nv_stx_types::id::CommitId,
     job: JobId,
@@ -187,6 +198,17 @@ where
     C: FnOnce(&CapabilityRows) -> bool + Send,
     F: FnOnce() -> Result<JobRequestDrafts, MdError> + Send,
 {
+    // SEAM-14 INV-AUZ-62: (5b review HIGH, nv-stx7's ruling of 19 November 2026) the route's own action,
+    // `mgmt:namespaces.jobs.create`, first in this transaction, as the profile route's owner check: the tenant's Active
+    // root, or an Active member granted it by a namespace.admin binding of this namespace, read locked so a revoke
+    // conflicts with this commit. Refused: AUZ_DENIED with nothing written (no job, event or idempotency record)
+    crate::namespace_profile::owner_check_for(
+        txn,
+        scope,
+        idem,
+        nv_stx_auth::catalogue::ACTION_NAMESPACE_JOBS_CREATE,
+    )
+    .await?;
     if let Some(prior) = txn.get::<IdempotencyRecord>(&idem_key(idem)).await? {
         let r = prior.record;
         // SEAM-20 INV-ERR-24: a key reused for another request is refused, never answered

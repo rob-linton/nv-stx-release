@@ -67,7 +67,8 @@ fn write(mem: &Mem, s: &MetadataScope, i: &ProfileIdempotency) -> Result<JobRequ
 
 #[test]
 fn s39_5_allow_one_request_writes_its_record_audit_row_and_event_and_a_replay_writes_nothing() {
-    let mem = Mem::default();
+    // the actor is the tenant's Active root: it passes the action check (5b review HIGH)
+    let mem = owned();
     let s = job_scope(A);
     let fp = NEXT_FP.fetch_add(1, Ordering::SeqCst);
     let w = write(&mem, &s, &job_idem(fp, 0xD1)).unwrap();
@@ -78,9 +79,10 @@ fn s39_5_allow_one_request_writes_its_record_audit_row_and_event_and_a_replay_wr
     assert_eq!(rows_of(&mem, 0x70), 2);
     assert_eq!(rows_of(&mem, 0x71), 1);
     assert_eq!(rows_of(&mem, 0x0B), 1);
+    // (the store also holds the owner check's two seeded rows, the tenant's 0x01 and the actor's 0x04)
     assert_eq!(
         mem.snapshot().len(),
-        4,
+        4 + 2,
         "nothing else: no Job row (option (a))"
     );
     let ev = mem
@@ -142,7 +144,7 @@ fn s39_5_allow_one_request_writes_its_record_audit_row_and_event_and_a_replay_wr
 
 #[test]
 fn s39_5_deny_a_reused_key_or_drafts_outside_the_shape_write_nothing() {
-    let mem = Mem::default();
+    let mem = owned();
     let s = job_scope(A);
     let fp = NEXT_FP.fetch_add(1, Ordering::SeqCst);
     write(&mem, &s, &job_idem(fp, 0xD1)).unwrap();
@@ -197,7 +199,7 @@ fn s39_5_deny_a_reused_key_or_drafts_outside_the_shape_write_nothing() {
 /// transaction (absent here: `None`).
 #[test]
 fn s39_5_deny_no_covering_binding_is_capability_denied_and_writes_nothing() {
-    let mem = Mem::default();
+    let mem = owned();
     let s = job_scope(A);
     let before = mem.snapshot();
     let fp = NEXT_FP.fetch_add(1, Ordering::SeqCst);
@@ -219,4 +221,75 @@ fn s39_5_deny_no_covering_binding_is_capability_denied_and_writes_nothing() {
     .unwrap_err();
     assert_eq!(e.code(), nv_stx_errors::ext::EXT_CAPABILITY_DENIED);
     assert_eq!(mem.snapshot(), before);
+}
+
+/// 5b review HIGH (nv-stx7's SEAM-14 ruling of 19 November 2026): the route's own action, `mgmt:namespaces.jobs.create`,
+/// is decided first in the write's transaction, on role bindings read locked. DENY (`AUZ_DENIED`, nothing written: no
+/// idempotency record, no audit row, no `job.requested` event; the capability check and the drafts are never reached):
+/// an Active member who holds no binding (a source reader only), a member whose namespace.admin is on another namespace
+/// (by its scope, or stored there), a member holding namespace.key-admin. ALLOW: a member holding namespace.admin on
+/// this namespace queues the job; (PRESERVE) the tenant's Active root still does.
+#[test]
+fn s39_5b_deny_a_caller_without_jobs_create_allow_namespace_admin_and_the_root() {
+    use nv_stx_auth::catalogue::{ROLE_NAMESPACE_ADMIN, ROLE_NAMESPACE_KEY_ADMIN};
+    use nv_stx_metadata::records::role_binding::binding_subject::Subject;
+    let me = || Subject::PrincipalId(actor().as_bytes().to_vec());
+    let s = job_scope(A);
+    let deny = |mem: &Mem, case: &str| {
+        let before = mem.snapshot();
+        let fp = NEXT_FP.fetch_add(1, Ordering::SeqCst);
+        let never = JobCapability {
+            bucket: bucket(),
+            grant: None,
+            covers: |_: &CapabilityRows| -> bool {
+                panic!("a denied request never reaches the capability check")
+            },
+        };
+        let e = block_on(write_job_request(
+            mem,
+            &s,
+            &job_idem(fp, 0xD1),
+            never,
+            || panic!("a denied request never builds drafts"),
+        ))
+        .unwrap_err();
+        assert_eq!(e.code(), nv_stx_errors::auz::AUZ_DENIED, "{case}");
+        assert_eq!(mem.snapshot(), before, "{case}: nothing written");
+    };
+    deny(&member(), "a member with no binding");
+    for (stored_in, b, case) in [
+        (
+            A,
+            binding(0xB1, me(), ROLE_NAMESPACE_ADMIN, B),
+            "namespace.admin scoped to another namespace",
+        ),
+        (
+            B,
+            binding(0xB1, me(), ROLE_NAMESPACE_ADMIN, B),
+            "namespace.admin stored in another namespace",
+        ),
+        (
+            A,
+            binding(0xB1, me(), ROLE_NAMESPACE_KEY_ADMIN, A),
+            "namespace.key-admin",
+        ),
+    ] {
+        let mem = member();
+        plant_binding(&mem, stored_in, &b);
+        deny(&mem, case);
+    }
+
+    // ALLOW: the member holding namespace.admin on this namespace
+    let mem = member();
+    plant_binding(&mem, A, &binding(0xB1, me(), ROLE_NAMESPACE_ADMIN, A));
+    let fp = NEXT_FP.fetch_add(1, Ordering::SeqCst);
+    let w = write(&mem, &s, &job_idem(fp, 0xD1)).unwrap();
+    assert!(!w.replayed);
+    assert_eq!(rows_of(&mem, 0x70), 2);
+    assert_eq!(rows_of(&mem, 0x0B), 1);
+
+    // ALLOW (PRESERVE): the tenant's Active root, with no binding at all
+    let mem = owned();
+    let fp = NEXT_FP.fetch_add(1, Ordering::SeqCst);
+    assert!(!write(&mem, &s, &job_idem(fp, 0xD1)).unwrap().replayed);
 }

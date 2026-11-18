@@ -3,9 +3,9 @@
 //! source rows of `seed_job_source`). ALLOW: the root names a versioned version and the null version and reads the
 //! exact generation, its sequence and length, the R4 guard set and an owner-only allow on `s3:GetObjectVersion`.
 //! CONCEALED (`None`, one answer for all): a missing version, a delete marker, a versioned ID naming a null version,
-//! the null version of a key with none, another namespace's bucket ID, a principal who is not a member. A member who
-//! may not read gets the deny decision, for the kernel's acceptance to refuse (and storage to conceal). FAIL CLOSED: no
-//! tenant mirror, no namespace stand-in (`AUZ_DEPENDENCY_UNAVAILABLE`).
+//! the null version of a key with none, another namespace's bucket ID, a principal who is not a member, (5b review M2)
+//! a missing or another tenant's namespace (no stand-in). A member who may not read gets the deny decision, for the
+//! kernel's acceptance to refuse (and storage to conceal). FAIL CLOSED: no tenant mirror (`AUZ_DEPENDENCY_UNAVAILABLE`).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use core::task::{Context, Poll, Waker};
@@ -125,7 +125,7 @@ fn s39_5_deny_a_member_who_may_not_read_gets_the_deny_for_the_kernel() {
 }
 
 #[test]
-fn s39_5_fail_closed_without_a_tenant_mirror_or_a_namespace_stand_in() {
+fn s39_5_fail_closed_without_a_tenant_mirror() {
     let e = read(
         &world(false),
         false,
@@ -133,8 +133,29 @@ fn s39_5_fail_closed_without_a_tenant_mirror_or_a_namespace_stand_in() {
     )
     .unwrap_err();
     assert_eq!(e.code(), auz::AUZ_DEPENDENCY_UNAVAILABLE);
-    let mut a = ask(OWNER, bucket(), versioned(JOB_GEN));
-    a.scope.namespace = nv_stx_types::id::NamespaceId::from_bytes([0x29; 16]).unwrap();
-    let e = read(&world(false), true, &a).unwrap_err();
-    assert_eq!(e.code(), auz::AUZ_DEPENDENCY_UNAVAILABLE);
+}
+
+/// 5b review M2 (XO MAJOR of 19 November 2026): a namespace with no stand-in here, missing or another tenant's (the
+/// same namespace bytes under another tenant), is the one concealed answer, as a missing source; never a 503 that tells
+/// it from a visible namespace. PRESERVE: the visible namespace still reads.
+#[test]
+fn s39_5b_a_missing_or_foreign_namespace_is_concealed_as_a_missing_source() {
+    let m = world(false);
+    let mut missing = ask(OWNER, bucket(), versioned(JOB_GEN));
+    missing.scope.namespace = nv_stx_types::id::NamespaceId::from_bytes([0x29; 16]).unwrap();
+    assert!(read(&m, true, &missing).unwrap().is_none(), "missing");
+    let mut foreign = ask(OWNER, bucket(), versioned(JOB_GEN));
+    foreign.scope.tenant = nv_stx_types::id::TenantId::from_bytes([0x12; 16]).unwrap();
+    assert!(read(&m, true, &foreign).unwrap().is_none(), "foreign");
+    assert!(
+        read(&m, true, &ask(OWNER, bucket(), versioned(0x70)))
+            .unwrap()
+            .is_none(),
+        "the missing version they look like"
+    );
+    assert!(
+        read(&m, true, &ask(OWNER, bucket(), versioned(JOB_GEN)))
+            .unwrap()
+            .is_some()
+    );
 }

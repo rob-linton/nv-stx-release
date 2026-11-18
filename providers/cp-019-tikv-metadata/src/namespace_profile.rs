@@ -279,6 +279,29 @@ pub(crate) async fn owner_check<T: BucketAdminTxn>(
     scope: &MetadataScope,
     idem: &ProfileIdempotency,
 ) -> Result<(), MdError> {
+    owner_check_for(
+        txn,
+        scope,
+        idem,
+        nv_stx_auth::catalogue::ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE,
+    )
+    .await
+}
+
+/// [`owner_check`] for the route whose catalogue action is `action`: the tenant's Active root, or an Active member at
+/// its session's generation granted `action` by a role binding of the scope's namespace, read locked in `txn`.
+///
+/// (S3.9 slice 5b review HIGH, nv-stx7's SEAM-14 ruling of 19 November 2026) The job request decides
+/// `mgmt:namespaces.jobs.create` here ([`crate::jobs_admin`]).
+///
+/// # Errors
+/// `AUZ_DENIED` for every way the check fails; a store failure as the store's own error.
+pub(crate) async fn owner_check_for<T: GuardedTxn>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    idem: &ProfileIdempotency,
+    action: &str,
+) -> Result<(), MdError> {
     // SEAM-03 INV-MD-02: the tenant comes from the verified scope, never the request (nv-stx5's ruling B)
     let tenant = scope
         .tenant_id()
@@ -319,7 +342,7 @@ pub(crate) async fn owner_check<T: BucketAdminTxn>(
             && p.record.principal_id.as_slice() == actor
             && p.record.home_tenant_id.as_slice() == tenant.as_bytes().as_slice());
     if member
-        && role_grants(txn, scope, tenant, idem.actor)
+        && role_grants(txn, scope, tenant, idem.actor, action)
             .await
             .map_err(fault)?
     {
@@ -392,11 +415,12 @@ const OWN_BINDINGS_MAX: usize = 32;
 /// [`effective_permission`](nv_stx_auth::rbac::effective_permission). Reads this namespace's `0x43` rows in the
 /// update's own transaction and re-reads the caller's own `Active` ones locked, so a concurrent revoke conflicts with
 /// this commit instead of racing it. No trusted time reaches this check, so a time-bound binding grants nothing.
-async fn role_grants<T: BucketAdminTxn>(
+async fn role_grants<T: GuardedTxn>(
     txn: &mut T,
     scope: &MetadataScope,
     tenant: nv_stx_types::id::TenantId,
     actor: PrincipalId,
+    action: &str,
 ) -> Result<bool, MdError> {
     use nv_stx_auth::rbac::{AuthzTarget, Permission, PrincipalView, effective_permission};
     use nv_stx_metadata::authority::ScopedRange;
@@ -452,8 +476,7 @@ async fn role_grants<T: BucketAdminTxn>(
         assurance: 1,
         active_tenant_root_of: None,
     };
-    let Ok(action) = nv_stx_auth::catalogue::ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE.parse()
-    else {
+    let Ok(action) = action.parse() else {
         return Ok(false);
     };
     let target = AuthzTarget {

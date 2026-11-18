@@ -35,6 +35,12 @@ pub const ACTION_NAMESPACE_RACKS_READ: &str = "mgmt:namespaces.observability.rac
 /// `namespace.admin` binding on the namespace, decided by the same `internal.auz.evaluate`.
 pub const ACTION_NAMESPACE_METRICS_GET: &str = "mgmt:namespaces.observability.metrics.get";
 
+/// (S3.9 slice 5b review HIGH; nv-stx7's SEAM-14 owner ruling of 19 November 2026) The namespace job request, `POST
+/// /v1/namespaces/{namespace_id}/jobs`: `mgmt:` + SEAM-17 `namespaces.jobs.create`. Held by the built-in
+/// `namespace.admin` only (never `namespace.key-admin`, never a system role); decided in CP-019's job-request
+/// transaction after the source's concealed visibility check and before the covering-grant check.
+pub const ACTION_NAMESPACE_JOBS_CREATE: &str = "mgmt:namespaces.jobs.create";
+
 /// (S5.8 slice 1, SEAM-14 part I; nv-stx7's owner ruling of 15 November 2026; SEAM-14 §3.22 row
 /// `S/ingress-groups/...`, `mgmt:system.ingress_groups.*`) The cluster's ingress-group reads (`GET
 /// S/ingress-groups/{ingress_group_id}` and its `/frontend-config`): scope System, system-only. Held by the built-in
@@ -147,6 +153,15 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    ActionRow {
+        id: ACTION_NAMESPACE_JOBS_CREATE,
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
 ];
 
 /// The reserved RoleId of the built-in `namespace.key-admin`: fourteen zero bytes, then `01 0D`. Built-in roles take
@@ -213,6 +228,8 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
             ACTION_PUT_BUCKET_LIMITS,
             ACTION_NAMESPACE_RACKS_READ,
             ACTION_NAMESPACE_METRICS_GET,
+            // (S3.9 slice 5b review HIGH, nv-stx7's ruling of 19 November 2026) the namespace job request
+            ACTION_NAMESPACE_JOBS_CREATE,
         ],
         never_combined_with: &["namespace.key-admin"],
     },

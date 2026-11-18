@@ -234,6 +234,40 @@ fn s39_5_deny_every_hidden_source_is_one_byte_identical_404() {
     }
 }
 
+/// 5b review M2 (XO MAJOR of 19 November 2026): a foreign namespace (namespace A's bytes under another tenant) and a
+/// missing one answer the same bytes as a missing version: the one concealed 404, never a 503.
+#[test]
+fn s39_5b_deny_a_foreign_namespace_is_the_same_404_as_a_missing_one() {
+    let concealed = refuse(err::ERR_CONCEALED_NOT_FOUND, &RID);
+    let fx = fixture(None, true);
+    let at = |tenant: [u8; 16], namespace: [u8; 16]| {
+        let mut r = request(OWNER, body(bucket(), key_text(), &versioned(JOB_GEN)));
+        r.target_chain = vec![
+            ScopeRef {
+                kind: ScopeKind::Tenant as i32,
+                id: tenant.to_vec(),
+            },
+            ScopeRef {
+                kind: ScopeKind::Namespace as i32,
+                id: namespace.to_vec(),
+            },
+        ];
+        let input = admit(&on(), &r)?;
+        run(source(&world(false), &&fx, None, &input))
+    };
+    let a = *ns_a().namespace.as_bytes();
+    for (tenant, namespace, why) in [
+        ([0x12; 16], a, "another tenant's namespace"),
+        (TENANT, [0x29; 16], "a missing namespace"),
+    ] {
+        let code = at(tenant, namespace).unwrap_err();
+        assert_eq!(code, err::ERR_CONCEALED_NOT_FOUND, "{why}");
+        assert_eq!(refuse(code, &RID), concealed, "{why}");
+    }
+    // PRESERVE: the visible namespace still passes
+    assert!(at(TENANT, a).is_ok());
+}
+
 /// The kernel ruling's call-site set: the acceptance refuses another principal's decision, a stale policy generation
 /// and a decision for another target, each concealed; the matching decision is accepted.
 #[test]

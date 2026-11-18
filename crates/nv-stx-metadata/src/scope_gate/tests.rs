@@ -120,6 +120,9 @@ const JOB_REQUEST_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x80, Get),
     (0x80, Scan),
     (0x44, Get),
+    // (5b review HIGH, nv-stx5's ruling of 19 November 2026) the action check's role bindings, read only
+    (0x43, Get),
+    (0x43, Scan),
 ];
 
 const DOMAINS: [DomainClass; 5] = [
@@ -265,7 +268,9 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                 ] {
                     let admin_reads = matches!(
                         purpose,
-                        ScopePurpose::NamespaceProfileAdmin | ScopePurpose::RoleBindingAdmin
+                        ScopePurpose::NamespaceProfileAdmin
+                            | ScopePurpose::RoleBindingAdmin
+                            | ScopePurpose::JobRequestAdmin
                     ) && domain == DomainClass::Administrative
                         && NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.contains(&(family, op));
                     let want = (domain == DomainClass::Namespace && allows.contains(&(family, op)))
@@ -289,7 +294,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
     // the two lists, exactly once each: nothing outside them was admitted
     assert_eq!(
         allowed,
-        2 * NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
+        3 * NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
             + FEED_DELIVERY_ALLOWS.len()
             + JOB_REQUEST_ALLOWS.len()
             + LB_METER_ALLOWS.len()

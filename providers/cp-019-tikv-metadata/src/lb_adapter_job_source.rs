@@ -4,8 +4,10 @@
 //!
 //! In this order; every refusal is the one concealed answer (`Ok(None)`), byte-identical at the route whichever step
 //! refused (A4: a missing version, a foreign namespace, a bucket not visible and a deny all look alike):
-//! 1. **The namespace.** Its [`GuardStandIns::namespace_authority`] stand-in; none is `AUZ_DEPENDENCY_UNAVAILABLE`,
-//!    fail closed, never a default.
+//! 1. **The namespace.** Its [`GuardStandIns::namespace_authority`] stand-in; none (another tenant's namespace, a
+//!    missing one, one newer than the catalog) is the concealed answer, nothing read and never a default (5b review M2,
+//!    XO MAJOR of 19 November 2026: a 503 there told a foreign namespace from a visible one; the same rule as
+//!    storage's `namespace_known`).
 //! 2. **The bucket**, by ID under the scope's own key (another namespace's ID is not under it), Active, with its policy
 //!    state; then the namespace view and the bucket context by exec_reads' own rules.
 //! 3. **The caller (A2).** The POST's verified session principal, Active and homed in the tenant (its mirror facts).
@@ -150,8 +152,8 @@ async fn selected<P: PolicySnapshot>(
 /// providers. `Ok(None)` is the one concealed answer.
 ///
 /// # Errors
-/// `AUZ_DEPENDENCY_UNAVAILABLE` with no namespace stand-in, no tenant mirror, or an evaluator not admitted or giving no
-/// decision; `MD_VALUE_MALFORMED` for a malformed row; the store's failure class (`MD_QUORUM_UNAVAILABLE`).
+/// `AUZ_DEPENDENCY_UNAVAILABLE` with no tenant mirror, or an evaluator not admitted or giving no decision (no namespace
+/// stand-in is the concealed `Ok(None)`); `MD_VALUE_MALFORMED` for a malformed row; the store's failure class (`MD_QUORUM_UNAVAILABLE`).
 pub async fn read_job_source<S, G>(
     store: &S,
     stand_ins: &G,
@@ -163,10 +165,11 @@ where
     G: GuardStandIns,
 {
     let scope = &ask.scope;
-    // SEAM-03 OD-MD-36: without the namespace's stand-in nothing is read; never a default view
+    // SEAM-03 OD-MD-36: without the namespace's stand-in nothing is read; never a default view. (5b review M2, XO
+    // MAJOR) concealed, as a missing source (A4): another tenant's namespace answers what a missing one does
     let Some(stand_in) = stand_ins.namespace_authority(scope) else {
-        tracing::warn!("md.broker: job source read: no namespace authority here; refused");
-        return Err(code(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+        tracing::info!("md.broker: job source read: no namespace authority here; concealed");
+        return Ok(None);
     };
     let mut snap = store.snapshot().await?;
     // SEAM-03 INV-MD-05: another namespace's bucket ID is not under this key; the same answer as none

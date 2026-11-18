@@ -3307,9 +3307,11 @@ pub const FAMILY_TENANT_RECORD: u8 = 0x01;
 /// keys. (WP-D3-19 task 2) A `LimitsAdmin` scope of either target runs the same owner check.
 fn profile_admin_of(scope: &MetadataScope, tenant: &TenantId) -> bool {
     let shape = match scope.purpose {
+        // (S3.9 slice 5b review HIGH, nv-stx5's ruling of 19 November 2026) and a job request's owner check
         ScopePurpose::NamespaceProfileAdmin
         | ScopePurpose::RoleBindingAdmin
-        | ScopePurpose::BackupPolicyAdmin => {
+        | ScopePurpose::BackupPolicyAdmin
+        | ScopePurpose::JobRequestAdmin => {
             scope.domain == DomainClass::Namespace && scope.namespace.is_some()
         }
         // (S3.9 slice 5b B2, nv-stx5's ruling (1)) a job.requested mint reads the same two exact rows: its tenant's and

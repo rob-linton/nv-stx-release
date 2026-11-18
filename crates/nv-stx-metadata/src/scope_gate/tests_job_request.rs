@@ -112,19 +112,25 @@ fn s39_5_job_request_admin_inserts_only_its_own_idempotency_record_and_partition
         "event overwrite",
     );
     scope_violation(g.get::<OutboxEvent>(&event_key(&s, 0)), "event read");
-    // DENY: nothing administrative (no owner check: the caller's read decision is the authority), no marker
-    if let Ok(k) = (crate::authority::TenantRecordKey { tenant: tenant() }).encode(&s) {
+    // DENY: no administrative row but the owner check's two exact ones (5b review HIGH, nv-stx5's ruling of 19
+    // November 2026: its own tenant's 0x01 and actor's 0x04, pinned; their ALLOW is
+    // `s39_5b_job_request_admin_reads_its_own_role_bindings_and_owner_rows_only`), no marker
+    if let Ok(k) = (crate::authority::TenantRecordKey {
+        tenant: nv_stx_types::id::TenantId::from_bytes([2; 16]).unwrap(),
+    })
+    .encode(&s)
+    {
         scope_violation(
             g.get::<crate::records::tenant_record::TenantRecord>(&k),
-            "TenantRecord 0x01",
+            "another tenant's TenantRecord 0x01",
         );
     }
     let p = crate::authority::PrincipalKey {
         home: Some(tenant()),
-        principal: actor(),
+        principal: PrincipalId::from_bytes([0x5B; 16]).unwrap(),
     };
     if let Ok(k) = p.encode(&s) {
-        scope_violation(g.get::<PrincipalRecord>(&k), "Principal 0x04");
+        scope_violation(g.get::<PrincipalRecord>(&k), "another principal's 0x04");
     }
     scope_violation(g.marker(&standalone()), "commit marker");
     scope_violation(g.unchecked(), "lock ahead / guard / fenced read");
@@ -258,4 +264,81 @@ fn s39_5_job_request_admin_reads_its_own_bindings_and_grants_only() {
     scope_violation(g.delete::<PluginBinding>(&row(&s)), "binding delete");
     scope_violation(g.delete::<DestinationGrant>(&grant(&s)), "grant delete");
     scope_violation(g.scan(0x44), "grant range read");
+}
+
+/// (5b review HIGH, nv-stx5's ruling of 19 November 2026) The route's action check (`mgmt:namespaces.jobs.create`) is
+/// decided in the write's own transaction on the profile route's read set. ALLOW: its tenant's `0x01` and its actor's
+/// `0x04` (point gets), its own namespace's role bindings `0x43` (point get, range read). DENY: another namespace's
+/// `0x43`; another principal's `0x04` or another tenant's `0x01`; any write or delete of `0x43`, `0x01` or `0x04`.
+#[test]
+fn s39_5b_job_request_admin_reads_its_own_role_bindings_and_owner_rows_only() {
+    use crate::authority::{NamespaceRoleBindingKey, PrincipalKey, TenantRecordKey};
+    use crate::records::tenant_record::TenantRecord;
+    use nv_stx_types::id::{RoleBindingId, TenantId};
+    let s = job_scope(2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let binding = |s: &MetadataScope| {
+        NamespaceRoleBindingKey {
+            binding: RoleBindingId::from_bytes([0xB1; 16]).unwrap(),
+        }
+        .encode(s)
+        .unwrap()
+    };
+    let tenant_key = TenantRecordKey { tenant: tenant() }.encode(&s).unwrap();
+    let actor_key = PrincipalKey {
+        home: Some(tenant()),
+        principal: actor(),
+    }
+    .encode(&s)
+    .unwrap();
+    // ALLOW
+    g.get::<NamespaceRoleBinding>(&binding(&s)).unwrap();
+    g.scan_of::<NamespaceRoleBinding>().unwrap();
+    g.get::<TenantRecord>(&tenant_key).unwrap();
+    g.get::<PrincipalRecord>(&actor_key).unwrap();
+    // DENY: another namespace's binding, another principal's 0x04, another tenant's 0x01
+    scope_violation(
+        g.get::<NamespaceRoleBinding>(&binding(&job_scope(3))),
+        "another namespace's 0x43",
+    );
+    // another principal's 0x04: its key is not even built under this scope
+    let other_principal = PrincipalKey {
+        home: Some(tenant()),
+        principal: PrincipalId::from_bytes([0x5B; 16]).unwrap(),
+    };
+    scope_violation(
+        other_principal.encode(&s).map(|_| ()),
+        "another principal's 0x04 key",
+    );
+    if let Ok(other_tenant) = (TenantRecordKey {
+        tenant: TenantId::from_bytes([2; 16]).unwrap(),
+    })
+    .encode(&s)
+    {
+        scope_violation(
+            g.get::<TenantRecord>(&other_tenant),
+            "another tenant's 0x01",
+        );
+    }
+    // DENY: every write and delete of the three
+    for expected in [None, Some(None), Some(Some(7))] {
+        scope_violation(
+            g.put::<NamespaceRoleBinding>(&binding(&s), &NamespaceRoleBinding::default(), expected),
+            "0x43 write",
+        );
+        scope_violation(
+            g.put::<TenantRecord>(&tenant_key, &TenantRecord::default(), expected),
+            "0x01 write",
+        );
+        scope_violation(
+            g.put::<PrincipalRecord>(&actor_key, &PrincipalRecord::default(), expected),
+            "0x04 write",
+        );
+    }
+    scope_violation(
+        g.delete::<NamespaceRoleBinding>(&binding(&s)),
+        "0x43 delete",
+    );
+    scope_violation(g.delete::<TenantRecord>(&tenant_key), "0x01 delete");
+    scope_violation(g.delete::<PrincipalRecord>(&actor_key), "0x04 delete");
 }
