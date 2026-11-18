@@ -163,6 +163,9 @@ pub const EXT_INSTALLATION_REVOKED: u32 = 0x0008_000B;
 /// `ext.installation.installed` (owner SEAM-16).
 pub const EXT_INSTALLATION_INSTALLED: u32 = 0x0008_0011;
 
+/// `ext.job.requested_minted` (owner SEAM-16).
+pub const EXT_JOB_REQUESTED_MINTED: u32 = 0x0008_0013;
+
 /// `bak.policy.created` (owner SEAM-24).
 pub const BAK_POLICY_CREATED: u32 = 0x0009_0001;
 
@@ -790,6 +793,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Node],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#ExtInstallationChange",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_JOB_REQUESTED_MINTED,
+        name: "ext.job.requested_minted",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ExtJobRequestedMinted",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-16",
     },
