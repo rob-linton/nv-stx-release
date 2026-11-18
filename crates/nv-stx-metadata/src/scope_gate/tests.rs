@@ -164,6 +164,10 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
     if purpose == ScopePurpose::IngressGroups {
         return MetadataScope::for_test_ingress_groups(deadline());
     }
+    // (S5.8 slice 2) the write scope always carries its grant's facts, as its product constructor builds it
+    if purpose == ScopePurpose::IngressGroupsWrite {
+        return s58_writes::write_scope();
+    }
     // (S4.12b part (b)) the scrub's scope always carries a scrub operation, as `for_maintenance` builds it
     if purpose == ScopePurpose::ParityScrub {
         return MetadataScope::for_test_operation(
@@ -1349,6 +1353,7 @@ every_purpose! {
     GcPlanning,
     IdentityAdmin,
     IngressGroups,
+    IngressGroupsWrite,
     LbAdapter,
     LimitsAdmin,
     Management,
@@ -1846,6 +1851,10 @@ mod role_binding;
 // (S5.8 slice 1) the IngressGroups (32) and RoleBindingRead (25) scopes
 #[path = "tests_s58_reads.rs"]
 mod s58_reads;
+
+// (S5.8 slice 2) the IngressGroupsWrite (45) scope and the product AdminAudit scope of the system's stream
+#[path = "tests_s58_writes.rs"]
+pub(super) mod s58_writes;
 
 // (S4.2-B) a tenant target's LimitsAdmin scope: its role check, its AdminIdempotency 0x0B and its T2 append
 #[path = "tests_limits_tenant.rs"]

@@ -95,8 +95,13 @@ pub struct RoleBindingKey {
 
 impl RecordKey for RoleBindingKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        // SEAM-03 INV-MD-02: (item 4 (b)) the System scope's rows only, and only under the read scope
-        if !role_binding_read_scope(scope) {
+        // SEAM-03 INV-MD-02: (item 4 (b)) the System scope's rows only, and only under the read scope; (S5.8 slice 2,
+        // nv-stx7's binding-lock ruling) or exactly the one binding an IngressGroupsWrite scope's grant decided on
+        let write_binding = scope.purpose == super::ScopePurpose::IngressGroupsWrite
+            && scope
+                .ingress_write()
+                .is_some_and(|f| f.binding == self.binding);
+        if !role_binding_read_scope(scope) && !write_binding {
             return Err(
                 nv_stx_errors::NvStxError::builder(nv_stx_errors::md::MD_SCOPE_VIOLATION).build(),
             );
