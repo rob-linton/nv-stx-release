@@ -64,13 +64,14 @@
 //!   enrollment grant, whose signed bytes go only to a new 0600 `--out` file, or revoke one.
 //! - `console deploy <sha256:…> --targets <nd_…> [--action stage|core_upgrade|service_upgrade] [--idempotency-key
 //!   <key>]` (`service_upgrade`: S1.10 slice 2, a cached native dependency through the card's S/service-upgrades), its
-//!   plugin-installation actions `--action install --instance <name>`, `--action update --instance <name>
+//!   plugin-installation actions `--action install [--instance <name>]` (no instance: a plugin, the card's plugin form),
+//!   `--action update --instance <name>
 //!   --expected-generation <n>` and `--action set_state --installation <in_…> --desired enabled|disabled --if-match
 //!   <rev>` (WP-D1-14, S2.14), and `console jobs list|show <dj_…>|devices <dj_…>` (WP-D1-02 slice 1 and task 6; SEAM-23
 //!   §3.18, §3.19, §3.23): a deployment job that stages one cached package on one card over its channel, upgrades its
 //!   core, or installs, updates, enables or disables a plugin installation through the card's own routes, and its
 //!   per-card rollout states ([`jobs`]).
-//! - `console profile deploy --device <nd_…> --install <sha256:…>=<instance> [--install …] [--idempotency-key <key>]`
+//! - `console profile deploy --device <nd_…> --install <sha256:…>[=<instance>] [--install …] [--idempotency-key <key>]`
 //!   and `console profile show <dj_…>` (WP-D1-02 task 8): a profile deployment, a pinned set of provider digests the
 //!   console installs on one card in dependency order, one install job at a time, nothing auto-installed
 //!   ([`profiles`]).
@@ -101,7 +102,8 @@
 //! - `console dev core-bootstraps record|list|show <ds> …` (WP-D1-04, [`dev_core_bootstraps`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/core-bootstraps` records of `nv-stx-plugin core bootstrap`.
 //! - `console dev deployments create|list|show <ds> …` (S2.6, [`dev_deployments`]): the PDK console's
-//!   `/dev/v1/sessions/{ds}/deployments`, a core artifact deployed to one of the session's cards.
+//!   `/dev/v1/sessions/{ds}/deployments`, a core upgrade or a plugin or provider install on one of the session's
+//!   cards.
 //! - `console dev builds request|list|show|cancel <ds> …` (WP-D1-04, [`dev_builds`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/builds` records, which the off-card runner moves on.
 //! - `console dev runs submit|list|show|cancel <ds> …` (WP-D1-04, [`dev_runs`]): the PDK console's
@@ -657,10 +659,18 @@ pub(crate) fn parse_argv_with(
         ["console", "dev", "core-bootstraps", rest @ ..] => {
             ConsoleCommand::DevCoreBootstraps(dev_core_bootstraps::parse(rest, &dev_flags)?)
         }
-        // `--idempotency-key` is also `deploy`'s flag and the scan above filed it there; `create` takes it here
-        ["console", "dev", "deployments", rest @ ..] => ConsoleCommand::DevDeployments(
-            dev_deployments::parse(rest, &dev_flags, idempotency_key.take())?,
-        ),
+        // `--idempotency-key` and `--instance` are also `deploy`'s flags and the scan above filed them there; `create`
+        // takes them here
+        ["console", "dev", "deployments", rest @ ..] => {
+            if let Some(i) = instance.take() {
+                dev_flags.push(("--instance", i));
+            }
+            ConsoleCommand::DevDeployments(dev_deployments::parse(
+                rest,
+                &dev_flags,
+                idempotency_key.take(),
+            )?)
+        }
         ["console", "dev", "builds", rest @ ..] => {
             ConsoleCommand::DevBuilds(dev_builds::parse(rest, &dev_flags)?)
         }
@@ -806,7 +816,7 @@ pub(crate) fn parse_argv_with(
                  [--expected-generation <n>] \
                  [--installation <in_…> --desired enabled|disabled --if-match <rev>] [--idempotency-key <key>]`, \
                  `console jobs list|show <dj_…>|devices <dj_…>`, `console profile deploy --device <nd_…> \
-                 --install <sha256:…>=<instance> [--install …] [--idempotency-key <key>]`, `console profile show \
+                 --install <sha256:…>[=<instance>] [--install …] [--idempotency-key <key>]`, `console profile show \
                  <dj_…>`, \
                  `console trust show|set --file <policy.json> --if-match <generation> [--timestamp \
                  <envelope.dsse.json>]`, `console dev sessions \
