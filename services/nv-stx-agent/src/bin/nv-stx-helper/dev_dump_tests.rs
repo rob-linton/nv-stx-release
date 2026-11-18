@@ -1035,7 +1035,7 @@ fn s211_cp023_profile_in_development_end_to_end() {
     );
     let a = seen.borrow().join(" ");
     for want in [
-        format!("record -p {PID} -F 99 -g --call-graph fp -m 16 -N -B --max-size=67108864 -o "),
+        format!("record -p {PID} -F 99 -g --call-graph fp -m 16 -N -B --max-size=64M -o "),
         "-- /usr/bin/sleep 5".to_owned(),
     ] {
         assert!(a.contains(&want), "{a}");

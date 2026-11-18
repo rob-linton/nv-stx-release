@@ -1218,7 +1218,8 @@ pub(crate) fn perf_args(
         "16".to_owned(),
         "-N".to_owned(),
         "-B".to_owned(),
-        format!("--max-size={}", dd::MAX_PROFILE_BYTES),
+        // perf's parser needs a unit (B/K/M/G): a bare number is a usage error (exit 129; review H1)
+        format!("--max-size={}M", dd::MAX_PROFILE_BYTES >> 20),
         "-o".to_owned(),
     ]
     .into_iter()
