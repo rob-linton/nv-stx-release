@@ -1901,7 +1901,10 @@ pub(crate) fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>
 /// member may have deleted the never-published key without writing a stamped head).
 pub(crate) fn g3_unordered(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
     #[cfg(feature = "object-meta")]
-    if let PutCondition::HeadOrderedBefore { at, absent_after } = cond {
+    if let PutCondition::HeadOrderedBefore {
+        at, absent_after, ..
+    } = cond
+    {
         return match head {
             None => at <= absent_after,
             Some(h) => h.record.current.is_empty() && h.record.cleared_at_tso == 0,
@@ -1909,6 +1912,35 @@ pub(crate) fn g3_unordered(cond: &PutCondition, head: Option<&Versioned<ObjectHe
     }
     let _ = (cond, head);
     false
+}
+
+/// S6.23 (b2): whether `bucket`'s UnstampedDeleteMark, read locked in `txn`, holds a late publication answered at
+/// `at` (`mark + window > at`, both as order times; `mark_holds`). No mark holds nothing; a mark that does not decode
+/// is the read's error (the publication fails and its record is kept, never published over an unread mark).
+///
+/// # Errors
+/// The read's.
+#[cfg(feature = "object-meta")]
+async fn unstamped_delete_holds<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: nv_stx_types::id::BucketId,
+    at: i64,
+    window: i64,
+) -> Result<bool, NvStxError> {
+    use nv_stx_metadata::authority::UnstampedDeleteMarkKey;
+    use nv_stx_metadata::records::delete_mark::{UnstampedDeleteMark, mark_holds};
+    let mark = txn
+        .get_for_update::<UnstampedDeleteMark>(&UnstampedDeleteMarkKey { bucket })
+        .await?;
+    let held = mark
+        .is_some_and(|m| mark_holds(tso_order_ns(m.record.unstamped_delete_at_tso), window, at));
+    if held {
+        tracing::info!(
+            "S6.23 (b2): a released node's late publication over a key with no current version is held: its bucket \
+             marks a DELETE with no order stamp within the window of the answer"
+        );
+    }
+    Ok(held)
 }
 
 /// S6.23: a PD TSO as an order time in ns, the same mapping as storage's commit stamps (`route_put::tso_ns`): its
@@ -2255,6 +2287,18 @@ async fn attempt<T: GuardedTxn + Send>(
     // S6.23 (XO design B): a held late publication never lands over a DELETE it cannot order (no stamp): refused,
     // never 412 and never retried as a guard-key conflict, nothing written (the caller keeps its record)
     if g3_unordered(&req.put.conditional, current.as_ref()) {
+        return Err(selection_moved());
+    }
+    // SEAM-05 INV-IO-45: S6.23 (b2), the SEAM-03 owner's mark rule: a held late publication over a head with no current
+    // version is also held while its bucket's UnstampedDeleteMark is within the window of its answer (a DELETE with no
+    // order stamp ran then, which no head records). Read locked here, so a DELETE marking concurrently conflicts
+    #[cfg(feature = "object-meta")]
+    if let PutCondition::HeadOrderedBefore {
+        at, mark_window, ..
+    } = &req.put.conditional
+        && current.as_ref().is_none_or(|h| h.record.current.is_empty())
+        && unstamped_delete_holds(txn, req.put.bucket, *at, *mark_window).await?
+    {
         return Err(selection_moved());
     }
     if !g3_holds(&req.put.conditional, current.as_ref()) {
