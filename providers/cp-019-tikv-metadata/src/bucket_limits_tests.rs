@@ -582,3 +582,43 @@ fn s419a_h1_d_a_fold_over_a_negative_sum_sets_the_limit_at_zero_uncounted() {
     put(&mem, A, 0x66, 0, &limit(LimitValue::Max(10)), &reg, 0x4A).unwrap();
     assert_eq!(shard_of(&mem, 0x66, 0), Some((0, COVERAGE_UNKNOWN, false)));
 }
+
+/// S4.19 PR-A, SEAM-21 owner nv-stx8's amended (3) (e) ALLOW, with (a): a bucket as object-io leaves it after a metered
+/// DELETE of bytes that were never counted (sum 0 over a positive and a negative shard, shard 0's coverage dropped)
+/// still takes a limits PUT: the limit is set, the fold writes shard 0 = 0 and seals the rest, and coverage stays
+/// partial. Back to unlimited, coverage is still partial: no limits write brings SINCE_CREATE back (one way).
+#[test]
+fn s419a_e_a_limit_put_after_a_clamped_delete_sets_the_limit_and_coverage_stays_partial() {
+    let mem = Mem::default();
+    let reg = DimensionRegistry::production();
+    new_bucket(&mem, A, 0x67, b"clamped", 0x4B);
+    plant_shard(&mem, 0x67, 0, 0, COVERAGE_UNKNOWN);
+    plant_shard(&mem, 0x67, 2, 10, COVERAGE_UNKNOWN);
+    plant_shard(&mem, 0x67, 4, -10, COVERAGE_UNKNOWN);
+    put(&mem, A, 0x67, 0, &limit(LimitValue::Max(100)), &reg, 0x4C).unwrap();
+    let got = read(&mem, A, 0x67).unwrap();
+    assert_eq!(got.generation, 1, "the limit is set");
+    assert_eq!(
+        got.configured[&DimensionCode::LOGICAL_TOTAL_BYTES].ceiling,
+        LimitValue::Max(100)
+    );
+    assert_eq!(shard_of(&mem, 0x67, 0), Some((0, COVERAGE_UNKNOWN, false)));
+    for s in 1..METERED_SHARDS {
+        assert_eq!(
+            shard_of(&mem, 0x67, s),
+            Some((0, COVERAGE_UNKNOWN, true)),
+            "shard {s}"
+        );
+    }
+    put(
+        &mem,
+        A,
+        0x67,
+        1,
+        &limit(LimitValue::UnlimitedWithinParent),
+        &reg,
+        0x4D,
+    )
+    .unwrap();
+    assert_eq!(shard_of(&mem, 0x67, 0), Some((0, COVERAGE_UNKNOWN, false)));
+}

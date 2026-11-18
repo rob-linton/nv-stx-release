@@ -1165,6 +1165,182 @@ fn s419a_h1_c_two_concurrent_deletes_on_absent_shards_never_take_the_sum_below_z
     assert_eq!(sum_of(&md, &ctx, b), 0, "never below zero");
 }
 
+/// S4.19 PR-A, SEAM-21 owner nv-stx8's amended (3) (e) ALLOW, with (a): a metered bucket (shard 0 coverage
+/// SINCE_CREATE) holding 60 bytes published while metering was off. Their metered DELETE succeeds, the sum stays at 0
+/// and coverage drops to partial. Counted writes and frees after that never bring SINCE_CREATE back (coverage drops one
+/// way). The bucket still takes a limit: with `Max(100)` set, a 30-byte PUT is reserved, published and counted on shard
+/// 0, and an 80-byte one is refused `ADM_QUOTA_EXCEEDED` at W1.
+#[test]
+fn s419a_e_an_uncounted_delete_succeeds_at_zero_partial_and_the_bucket_still_takes_a_limit() {
+    let (md, ctx, b) = unlimited();
+    plant_shard(&md, &ctx, b, 0, 0, COVERAGE_SINCE_CREATE);
+    let c = Case::new(0x11, 0x61, &[60]);
+    put(&md, &ctx, &c, RES);
+    assert_eq!(sum_of(&md, &ctx, b), 0, "published with metering off");
+    delete_of(&md, &ctx, &c, 0xD4, true).unwrap();
+    assert_eq!(sum_of(&md, &ctx, b), 0, "never below zero");
+    assert_eq!(
+        shards_of(&md, &ctx, b)[0].2,
+        COVERAGE_UNKNOWN,
+        "coverage partial"
+    );
+    // (a) one way: a counted PUT and its DELETE (both within the sum) leave coverage partial
+    let k = case_at(0x12, b"k", 10);
+    put_on(&md, &ctx, &k, [0x52; 16]);
+    assert_eq!(sum_of(&md, &ctx, b), 10);
+    delete_of(&md, &ctx, &k, 0xD2, true).unwrap();
+    assert_eq!(sum_of(&md, &ctx, b), 0);
+    assert!(
+        shards_of(&md, &ctx, b)
+            .iter()
+            .all(|s| s.2 != COVERAGE_SINCE_CREATE),
+        "{:?}",
+        shards_of(&md, &ctx, b)
+    );
+    // the bucket still takes a limit, and the limited path counts and refuses as before
+    seed_limit(&md, &ctx, b, LimitValue::Max(100));
+    let fits = case_at(0x13, b"fits", 30);
+    assert_eq!(
+        put_on(&md, &ctx, &fits, [0x53; 16]),
+        Some(reserved([0x53; 16], 30, 100))
+    );
+    assert_eq!(shard(&md, &ctx, b), Some((30, 0)));
+    let over = case_at(0x14, b"over", 80);
+    let e = w1(&md, &ctx, &over, [0x54; 16], 0, false).unwrap_err();
+    assert_eq!(e.code(), adm::ADM_QUOTA_EXCEEDED);
+}
+
+/// S4.19 PR-A, SEAM-21 owner nv-stx8's amended (3): a negative sum found by a metered DELETE (a legacy or corrupt
+/// counter) is repaired to 0 in the DELETE's own transaction and the bucket marked uncounted, never refused and never
+/// left below zero. DENY half: a counted bucket (coverage SINCE_CREATE) loses its exact count. PRESERVE half: an already
+/// uncounted bucket is repaired the same way and stays uncounted.
+#[test]
+fn s419a_e_a_negative_sum_found_by_a_delete_is_repaired_to_zero_and_uncounted() {
+    for coverage in [COVERAGE_SINCE_CREATE, COVERAGE_UNKNOWN] {
+        let (md, ctx, b) = unlimited();
+        plant_shard(&md, &ctx, b, 0, 0, coverage);
+        plant_shard(&md, &ctx, b, 6, -9, COVERAGE_UNKNOWN);
+        let c = Case::new(0x11, 0x61, &[60]);
+        put(&md, &ctx, &c, RES);
+        assert_eq!(sum_of(&md, &ctx, b), -9);
+        delete_of(&md, &ctx, &c, 0xD4, true).unwrap();
+        assert_eq!(sum_of(&md, &ctx, b), 0, "repaired to zero ({coverage})");
+        assert_eq!(
+            shards_of(&md, &ctx, b)[0].2,
+            COVERAGE_UNKNOWN,
+            "uncounted ({coverage})"
+        );
+    }
+}
+
+/// S4.19 PR-A, SEAM-21 owner nv-stx8's amended (3) (c). DENY: a DELETE whose locked counter-shard read conflicts on
+/// every attempt (another transaction holds an absent shard's lock) is retried within the bounded budget
+/// ([`PUBLISH_CONFLICT_RETRIES`]) and ends `IO_PUBLISH_CONFLICT` (kind overloaded, retry backoff, effect none: S3 503
+/// SlowDown) with no commit and nothing written: the object is never removed without its decrement. ALLOW: a counter
+/// write landing between the DELETE's locked reads and its commit (a concurrent counted write on that absent shard)
+/// conflicts the commit; the retry re-reads the sum and commits the emptied head and the decrement in ONE
+/// transaction.
+#[test]
+fn s419a_c_a_counter_conflict_on_delete_retries_then_slows_down_never_deleting_without_the_decrement()
+ {
+    use crate::pipeline::publication::tests::Rows;
+    let (md, ctx, b) = unlimited();
+    plant_shard(&md, &ctx, b, 0, 0, COVERAGE_SINCE_CREATE);
+    let k = case_at(0x12, b"k", 10);
+    put_on(&md, &ctx, &k, [0x52; 16]);
+    assert_eq!(sum_of(&md, &ctx, b), 10);
+    let shard5 = UsageCounterShardKey {
+        bucket: b,
+        dimension: DIMENSION,
+        shard: 5,
+    }
+    .encode(&scope(&ctx))
+    .unwrap();
+    let (rows, begins, commits) = {
+        let mut s = md.0.lock().unwrap();
+        s.held.insert(shard5.clone());
+        (s.rows.clone(), s.begins, s.commits)
+    };
+    let e = delete_of(&md, &ctx, &k, 0xD3, true).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::io::IO_PUBLISH_CONFLICT);
+    assert_eq!(e.kind(), nv_stx_errors::ErrorKind::Overloaded);
+    assert_eq!(e.retry(), nv_stx_errors::RetryClass::Backoff);
+    assert_eq!(e.effect(), nv_stx_errors::Effect::None);
+    {
+        let mut s = md.0.lock().unwrap();
+        assert_eq!(
+            s.begins - begins,
+            usize::try_from(PUBLISH_CONFLICT_RETRIES).unwrap() + 1,
+            "bounded retries"
+        );
+        assert_eq!(s.commits, commits, "no attempt reached its commit");
+        assert_eq!(s.rows, rows, "nothing removed, nothing freed");
+        s.held.remove(&shard5);
+    }
+    // ALLOW: the holder lets go; a counted write of 4 bytes on shard 5 lands between the reads and the first commit
+    let mut body = Vec::new();
+    UsageCounterShard {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: b.as_bytes().to_vec(),
+        dimension: u32::from(DIMENSION),
+        shard: 5,
+        committed: 4,
+        ..UsageCounterShard::default()
+    }
+    .encode_body(&mut body)
+    .unwrap();
+    let first = {
+        let mut s = md.0.lock().unwrap();
+        s.locked_reads_conflict = true;
+        let first = s.commits + 1;
+        let mut pending = Some((shard5, body));
+        s.before_commit = Some(Box::new(move |n: usize, rows: &mut Rows| {
+            if n == first
+                && let Some((key, body)) = pending.take()
+            {
+                rows.insert(key, (body, 1));
+            }
+        }));
+        first
+    };
+    delete_of(&md, &ctx, &k, 0xD3, true).unwrap();
+    let s = md.0.lock().unwrap();
+    assert_eq!(s.commits, first + 1, "one conflicted commit, one retry");
+    let families: Vec<&str> = s
+        .applied
+        .last()
+        .unwrap()
+        .iter()
+        .map(|(k, _)| family(k))
+        .collect();
+    assert!(
+        families.contains(&"ObjectHead") && families.contains(&"UsageCounterShard"),
+        "the emptied head and the decrement commit together: {families:?}"
+    );
+    drop(s);
+    assert!(
+        read::<ObjectHead>(
+            &md,
+            &ctx,
+            &ObjectHeadKey {
+                bucket: b,
+                key: k.put.key.clone()
+            }
+        )
+        .is_some_and(|h| h.record.current.is_empty())
+    );
+    assert_eq!(
+        sum_of(&md, &ctx, b),
+        4,
+        "10 + 4 - 10: the retry re-read the sum"
+    );
+    assert_eq!(
+        shards_of(&md, &ctx, b)[0].2,
+        COVERAGE_SINCE_CREATE,
+        "no clamp"
+    );
+}
+
 /// S4.19 PR-A, MED-3 (rolling upgrade): a limited bucket's PUT and DELETE with metering off write every shard as v1,
 /// body bytes equal to the v1 writer's (the oracle: the proto3 wire hand-encoded from `usage-counter-shard.v1.proto`
 /// for the emptied shard 0, and the v1 reader's rules for every write). v2 appears only with a v2 field: a metered
