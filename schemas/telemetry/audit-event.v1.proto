@@ -303,6 +303,7 @@ message AuditDetails {
     BakDestinationGranted bak_destination_granted = 589826;           // 0x00090002, SEAM-24 (S4.18 B4)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
+    MgtBucketOwnershipTransferred mgt_bucket_ownership_transferred = 458778;  // 0x0007001A, SEAM-14 (S4.19 T3)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
@@ -495,6 +496,16 @@ message MgtDevFault {
   uint64 max_hits = 10;                         // arm: 1-1000000, else 0
   bytes request_id = 11;                        // 16 B, the nvcc/1 request, or empty (disarm_all)
   uint32 removed = 12;                          // disarm_all: the arms storage removed (>= 1), else 0
+}
+
+// mgt.bucket.ownership_transferred (S4.19 T3; nv-stx3 as SEAM-18 owner, 18 November 2026): a bucket's owner moved
+// within one namespace, committed by CP-019 in the transfer's own transaction (T1). IDs only: never a bucket name, a
+// key or a policy; the actor is the event's actor.
+message MgtBucketOwnershipTransferred {
+  MgtCommon common = 1;                         // required
+  bytes bucket_id = 2;                          // 16 B, required: the bucket
+  bytes from_principal_id = 3;                  // 16 B, required: the owner before the transfer
+  bytes to_principal_id = 4;                    // 16 B, required: the owner after it
 }
 
 // mgt.account.created and mgt.account.disabled (S0.7 WP-M0-07 task 7): never the login, the password or its verifier.

@@ -1049,6 +1049,9 @@ pub(crate) async fn product_prestart(
                     // (S4.18 B3a) a dev-gate build serves CP-005's repository read through this exec server, deciding
                     // with the configured CP-018 release only (none admitted: a namespace selecting it is refused)
                     |h| {
+                        // S4.19 T3 (nv-stx8): the ownership transfer reads this exec host's EFFECTIVE metering switch,
+                        // the value its PUT publishers pass to `capture_put`
+                        let h = h.with_metering(e.metering());
                         #[cfg(all(feature = "dev-gate", feature = "provider-cp-018"))]
                         let h = h.with_repository_reader(
                             e.repository_reader(),

@@ -340,6 +340,7 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_DESTINATION_GRANTED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
+        (kinds::MGT_BUCKET_OWNERSHIP_TRANSFERRED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -453,6 +454,7 @@ fn member_number(d: &Details) -> u32 {
         Details::BakDestinationGranted(_) => kinds::BAK_DESTINATION_GRANTED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
+        Details::MgtBucketOwnershipTransferred(_) => kinds::MGT_BUCKET_OWNERSHIP_TRANSFERRED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -1270,6 +1272,13 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::MgtDevFault(m) => {
             common_ok(m.common.as_ref())?;
             mgt_dev_fault_ok(m)
+        }
+        Details::MgtBucketOwnershipTransferred(m) => {
+            common_ok(m.common.as_ref())?;
+            // S4.19 T3: IDs only, the bucket and the owners before and after; never a name, key or policy
+            ensure(id16(&m.bucket_id), "details.bucket_id")?;
+            ensure(id16(&m.from_principal_id), "details.from_principal_id")?;
+            ensure(id16(&m.to_principal_id), "details.to_principal_id")
         }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;

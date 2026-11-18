@@ -121,6 +121,9 @@ pub const MGT_NAMESPACE_LIMITS_UPDATED: u32 = 0x0007_0015;
 /// `mgt.dev.fault` (owner SEAM-17).
 pub const MGT_DEV_FAULT: u32 = 0x0007_0016;
 
+/// `mgt.bucket.ownership_transferred` (owner SEAM-14).
+pub const MGT_BUCKET_OWNERSHIP_TRANSFERRED: u32 = 0x0007_001A;
+
 /// `ext.package.verified` (owner SEAM-16).
 pub const EXT_PACKAGE_VERIFIED: u32 = 0x0008_0001;
 
@@ -660,6 +663,15 @@ pub const KINDS: &[KindRow] = &[
         details_schema: "audit-event.v1.proto#MgtDevFault",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-17",
+    },
+    KindRow {
+        code: MGT_BUCKET_OWNERSHIP_TRANSFERRED,
+        name: "mgt.bucket.ownership_transferred",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtBucketOwnershipTransferred",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-14",
     },
     KindRow {
         code: EXT_PACKAGE_VERIFIED,

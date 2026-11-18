@@ -401,6 +401,15 @@ pub enum ScopePurpose {
     /// marker, other family, other scope or staging key is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Which bindings
     /// are `Active` is the reader's question, not the gate's.
     RoleBindingRead = 25,
+    /// (S4.19 T3; the XO's ruling (b) of 18 November 2026 with nv-stx5's SEAM-03 conditions C1-C6; 40, allocated by nv-stx5
+    /// from the SEAM-03 purpose ledger on 18 November 2026: 35 is #2790's BackupTicket) One forwarded bucket ownership transfer under a kernel-minted
+    /// [`NamespaceProfileGrant`] ([`MetadataScope::for_bucket_ownership_admin`]): its one bucket's BucketRecord `0x03`
+    /// and BucketNameCatalog `0x02` entry (point get, and a compare-and-set that changes only `owner_principal`, plus the
+    /// record's `bucket_policy_generation + 1`), that bucket's policy stripes, its target's principal mirror (point get),
+    /// the namespace's `0x43` rows (read only), its actor's Idempotency `0x0B` rows, outbox partition 0, and exact point
+    /// gets of its tenant's `0x01`, its actor's `0x04` and its target's `0x04`; every delete, insert, other bucket and
+    /// other family is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    BucketOwnershipAdmin = 40,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -547,6 +556,9 @@ pub struct MetadataScope {
     /// (S4.7 slice 5) A `RoleBindingAdmin` create scope's subject: the one other Principal `0x04` row (under the
     /// scope's tenant) it may point-get. `None` for every other scope, and for a revoke.
     binding_subject: Option<PrincipalId>,
+    /// (S4.19 T3) A `BucketOwnershipAdmin` scope's bucket: the only BucketRecord `0x03`, BucketNameCatalog `0x02` entry
+    /// and bucket policy stripes it may reach. `None` for every other scope.
+    ownership_bucket: Option<BucketId>,
     /// (WP-D3-19 task 2) A `LimitsAdmin` scope's namespace target: `Some(n)` when the grant was for namespace `n`'s
     /// document (the scope may then also read its tenant's), `None` for the tenant's own and for every other scope.
     limits_namespace: Option<NamespaceId>,
@@ -914,6 +926,7 @@ impl MetadataScope {
             self_marked: Some(commit),
             profile_actor: None,
             binding_subject: None,
+            ownership_bucket: None,
             limits_namespace: None,
             meter_producer: None,
         }
@@ -1030,6 +1043,7 @@ impl MetadataScope {
             self_marked: Some(commit),
             profile_actor: None,
             binding_subject: None,
+            ownership_bucket: None,
             limits_namespace: None,
             meter_producer: None,
         }
@@ -1153,6 +1167,7 @@ impl MetadataScope {
             self_marked: None,
             profile_actor: None,
             binding_subject: None,
+            ownership_bucket: None,
             limits_namespace: None,
             meter_producer: None,
         }
@@ -1183,6 +1198,7 @@ impl MetadataScope {
             self_marked: Some(grant.commit()),
             profile_actor: None,
             binding_subject: None,
+            ownership_bucket: None,
             limits_namespace: None,
             meter_producer: None,
         }
@@ -1325,6 +1341,55 @@ impl MetadataScope {
         s
     }
 
+    /// (S4.19 T3; nv-stx5's SEAM-03 conditions of 18 November 2026) The scope of one forwarded bucket ownership
+    /// transfer, built from a kernel-minted [`NamespaceProfileGrant`] as [`MetadataScope::for_role_binding_admin`] builds
+    /// its own: the grant's tenant, namespace, epoch and deadline, `commit` as its reconcile identity (self-marked),
+    /// `actor` the dispatch's principal, `target` the one other Principal `0x04` row (and principal mirror) it may
+    /// point-get, `bucket` the one bucket whose rows it may reach. What the store admits under it is
+    /// [`crate::scope_gate`]'s (purpose 40).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for another operation.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field; the target
+    // and the bucket only narrow which rows are reachable
+    pub fn for_bucket_ownership_admin(
+        grant: NamespaceProfileGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+        target: PrincipalId,
+        bucket: BucketId,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: a grant for any other operation never transfers a bucket
+        if grant.op() != NamespaceAdminOp::BucketOwnershipTransfer {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut scope = Self::namespace_admin(grant, commit, actor);
+        scope.purpose = ScopePurpose::BucketOwnershipAdmin;
+        scope.binding_subject = Some(target);
+        scope.ownership_bucket = Some(bucket);
+        Ok(scope)
+    }
+
+    /// (S4.19 T3) A test `BucketOwnershipAdmin` scope that no kernel minted, as
+    /// [`MetadataScope::for_bucket_ownership_admin`] builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_bucket_ownership_admin(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+        target: PrincipalId,
+        bucket: BucketId,
+    ) -> Self {
+        let mut s = Self::for_test_namespace_profile_as(tenant, namespace, commit, deadline, actor);
+        s.purpose = ScopePurpose::BucketOwnershipAdmin;
+        s.binding_subject = Some(target);
+        s.ownership_bucket = Some(bucket);
+        s
+    }
+
     /// (S4.21 evaluate; nv-stx5's SEAM-03 ruling of 14 November 2026, item 1) The read-only `NamespaceAuthzRead` scope
     /// of a kernel-minted [`NamespaceAuthzReadGrant`] (consumed: one grant, one dispatch): the grant's namespace, its
     /// subject as the one principal whose rows it reaches, the grant's deadline, not self-marked (it writes nothing).
@@ -1375,6 +1440,7 @@ impl MetadataScope {
             self_marked: None,
             profile_actor: None,
             binding_subject: Some(subject),
+            ownership_bucket: None,
             limits_namespace: None,
             meter_producer: None,
         }
@@ -1428,6 +1494,7 @@ impl MetadataScope {
         Self {
             purpose: ScopePurpose::RoleBindingRead,
             binding_subject: Some(subject),
+            ownership_bucket: None,
             ..Self::cluster_session_read(deadline)
         }
     }
@@ -1456,6 +1523,7 @@ impl MetadataScope {
             self_marked: None,
             profile_actor: None,
             binding_subject: None,
+            ownership_bucket: None,
             limits_namespace: None,
             meter_producer: None,
         }
@@ -1483,6 +1551,10 @@ impl MetadataScope {
     /// for every other scope.
     pub fn profile_actor(&self) -> Option<&PrincipalId> {
         self.profile_actor.as_ref()
+    }
+    /// (S4.19 T3) A `BucketOwnershipAdmin` scope's one bucket; `None` for every other scope.
+    pub fn ownership_bucket(&self) -> Option<&BucketId> {
+        self.ownership_bucket.as_ref()
     }
     /// (S4.7 slice 5) A `RoleBindingAdmin` create scope's subject (the one other `0x04` row it reaches); `None` for
     /// every other scope.
@@ -1604,6 +1676,7 @@ impl MetadataScope {
             self_marked: Some(commit),
             profile_actor: actor,
             binding_subject: None,
+            ownership_bucket: None,
             limits_namespace: namespace,
             meter_producer: None,
         }
@@ -3108,7 +3181,8 @@ fn profile_admin_of(scope: &MetadataScope, tenant: &TenantId) -> bool {
     let shape = match scope.purpose {
         ScopePurpose::NamespaceProfileAdmin
         | ScopePurpose::RoleBindingAdmin
-        | ScopePurpose::BackupPolicyAdmin => {
+        | ScopePurpose::BackupPolicyAdmin
+        | ScopePurpose::BucketOwnershipAdmin => {
             scope.domain == DomainClass::Namespace && scope.namespace.is_some()
         }
         // (WP-D3-19 task 2, XO ruling of 14 November 2026) either target: a namespace's scope, or the tenant's own
@@ -3314,6 +3388,10 @@ impl RecordKey for PrincipalKey {
                 // SEAM-03 INV-MD-02: (S4.7 slice 5, nv-stx5's ruling) a RoleBindingAdmin create also names its
                 // subject's row, under the same tenant: one exact key, never a range
                 || (scope.purpose == ScopePurpose::RoleBindingAdmin
+                    && scope.binding_subject() == Some(&self.principal))
+                // SEAM-03 INV-MD-02: (S4.19 T3) a BucketOwnershipAdmin transfer names its target's row, under the same
+                // tenant: one exact key, never a range
+                || (scope.purpose == ScopePurpose::BucketOwnershipAdmin
                     && scope.binding_subject() == Some(&self.principal)));
         // SEAM-03 INV-MD-02: (P9 9b-3) the bootstrap scope names a Principal homed in its latched tenant only (the root
         // is homed Tenant(t), nv-stx8, 13 November 2026)

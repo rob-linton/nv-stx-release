@@ -759,6 +759,24 @@ details_schema = "audit-event.v1.proto#MgtDevFault"
 owner_seam     = "SEAM-17"
 arch_source    = "PDE §4 L88 (named faults on owned resources); PDE §6 L131; ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.18.6"
 
+# `ownership_transferred` (WP-D3-19 task 3):
+# `POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/ownership` (cluster authority, MGT audit_code 120) moved a
+# bucket's owner_principal within one namespace. Written by CP-019 as the `audit.required` outbox event of the
+# transfer's own transaction (T1, outbox partition 0), with the BucketRecord and BucketNameEntry owner compare-and-set,
+# the BucketPolicy generation bump and the idempotency record, so all commit together or not at all. Never sampled.
+# Actor the dispatch's principal, target the bucket (`resource_kind` "bucket", its 16-byte ID), `action` 120, origin
+# http-cluster (a route). Details: IDs only, the bucket_id, from_principal_id and to_principal_id (the actor is the
+# event's actor); never a bucket name, a key or a policy.
+# (S4.19 T3; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot)
+[[kind]]
+code           = 0x0007001A
+name           = "mgt.bucket.ownership_transferred"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtBucketOwnershipTransferred"
+owner_seam     = "SEAM-14"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit); SEAM-21 §3.10 (bucket ownership transfer)"
+
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
 # the disable route); actor node-root in the disable request, or the system `agent` when the agent resumes an

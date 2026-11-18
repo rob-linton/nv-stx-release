@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 
 pub mod billing;
+// S4.19 T3: the owner-only bucket ownership transfer
+pub mod bucket_ownership;
 // S5.8 slice 1 part F: the ingress-group reads (`get`, `frontend_config`)
 pub mod ingress_groups;
 pub mod limits;

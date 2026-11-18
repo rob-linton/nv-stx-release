@@ -24,7 +24,8 @@
       "actions": [
         "nvstx:GetBucketLimits",
         "nvstx:PutBucketLimits",
-        "mgmt:namespaces.observability.racks.read"
+        "mgmt:namespaces.observability.racks.read",
+        "mgmt:namespaces.buckets.ownership.transfer"
       ],
       "never_combined_with": [
         "namespace.key-admin"

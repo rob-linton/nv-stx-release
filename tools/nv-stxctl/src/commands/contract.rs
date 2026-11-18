@@ -300,6 +300,13 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "namespaces.buckets.ownership.transfer",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 T3 added the route)",
+    ),
+    allow(
+        Registry,
         "namespaces.observability.racks.sessions.create",
         ApiCallOnly,
         Some("a later slice"),

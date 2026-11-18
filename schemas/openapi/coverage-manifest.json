@@ -278,9 +278,12 @@
         "GET /v1/tenants/{tenant_id}/usage (metadata.tenant_usage.get): owner check at the tenant first, then the sum of the catalog's namespaces of the tenant (at most 64), each read in its own transaction (not one snapshot across namespaces);",
         "a record fault, or a namespace that is not active (e.g.",
         "being deleted), is counted in unreadable_namespaces, never skipped;",
-        "any other failed namespace read refuses the whole read (conditions 3 and 4)."
+        "any other failed namespace read refuses the whole read (conditions 3 and 4).",
+        "S4.19 T3: POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/ownership (CP-023 metadata.bucket_ownership.transfer, audit code 120), owner-only: the owner in BucketRecord and BucketNameEntry, the BucketPolicy generation, the idempotency record and the T1 audit row in one CP-019 transaction;",
+        "refused (501) while the node meters; capacity reservation, the SEAM-21 §3.10 drain and the attribution move are owed."
       ],
       "operations": [
+        "namespaces.buckets.ownership.transfer",
         "namespaces.limits.get",
         "namespaces.limits.update",
         "namespaces.usage.get",
@@ -291,6 +294,7 @@
       "requirement_refs": [
         "COV API-B05",
         "SEAM-17 §3.2 ProductDispatch",
+        "SEAM-21 §3.10",
         "SEAM-21 §3.20",
         "SEAM-21 §3.5"
       ],
@@ -306,6 +310,10 @@
         "deny_a_read_by_anyone_but_the_tenants_active_root",
         "deny_a_stale_if_match_and_the_second_of_two_writes_from_one_generation",
         "deny_a_tenant_change_as_planned_and_allow_the_tenant_read",
+        "s419_t3_a_transfer_is_refused_while_metering_is_on_and_reaches_cp019_when_off",
+        "s419_t3_allow_a_transfer_carries_the_callers_fields_and_the_bucket",
+        "s419_t3_allow_the_owner_transfers_and_owner_policy_audit_move_in_one_transaction",
+        "s419_t3_deny_another_tenants_caller_with_the_missing_bucket_answer",
         "s419a_another_namespaces_shards_are_unreachable",
         "s419a_over_the_bucket_bound_is_refused_never_truncated",
         "s419a_usage_sums_every_shard_and_lists_owners_with_coverage",

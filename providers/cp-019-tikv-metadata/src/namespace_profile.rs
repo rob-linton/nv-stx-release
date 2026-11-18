@@ -319,9 +319,15 @@ pub(crate) async fn owner_check<T: BucketAdminTxn>(
             && p.record.principal_id.as_slice() == actor
             && p.record.home_tenant_id.as_slice() == tenant.as_bytes().as_slice());
     if member
-        && role_grants(txn, scope, tenant, idem.actor)
-            .await
-            .map_err(fault)?
+        && role_grants(
+            txn,
+            scope,
+            tenant,
+            idem.actor,
+            nv_stx_auth::catalogue::ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE,
+        )
+        .await
+        .map_err(fault)?
     {
         return Ok(());
     }
@@ -388,15 +394,17 @@ const BINDINGS_SCANNED_MAX: u32 = nv_stx_metadata::authority::MAX_SCAN_READ;
 /// The most of the caller's own `Active` bindings the grant check locks: over it, nothing is granted.
 const OWN_BINDINGS_MAX: usize = 32;
 
-/// Whether a role binding of `scope`'s namespace grants `actor` the profile update, by SEAM-14's
+/// Whether a role binding of `scope`'s namespace grants `actor` the catalogue `action` (the profile update, or (S4.19
+/// T3) the bucket ownership transfer), by SEAM-14's
 /// [`effective_permission`](nv_stx_auth::rbac::effective_permission). Reads this namespace's `0x43` rows in the
-/// update's own transaction and re-reads the caller's own `Active` ones locked, so a concurrent revoke conflicts with
+/// write's own transaction and re-reads the caller's own `Active` ones locked, so a concurrent revoke conflicts with
 /// this commit instead of racing it. No trusted time reaches this check, so a time-bound binding grants nothing.
-async fn role_grants<T: BucketAdminTxn>(
+pub(crate) async fn role_grants<T: BucketAdminTxn>(
     txn: &mut T,
     scope: &MetadataScope,
     tenant: nv_stx_types::id::TenantId,
     actor: PrincipalId,
+    action: &str,
 ) -> Result<bool, MdError> {
     use nv_stx_auth::rbac::{AuthzTarget, Permission, PrincipalView, effective_permission};
     use nv_stx_metadata::authority::ScopedRange;
@@ -452,8 +460,7 @@ async fn role_grants<T: BucketAdminTxn>(
         assurance: 1,
         active_tenant_root_of: None,
     };
-    let Ok(action) = nv_stx_auth::catalogue::ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE.parse()
-    else {
+    let Ok(action) = action.parse() else {
         return Ok(false);
     };
     let target = AuthzTarget {

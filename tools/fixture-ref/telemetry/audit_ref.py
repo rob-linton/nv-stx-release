@@ -634,6 +634,12 @@ def validate_member(name, m):
         common_ok(m.get("common"))
         need(m.get("to_generation", 0) == m.get("from_generation", 0) + 1, "details.to_generation")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "mgt_bucket_ownership_transferred":
+        # S4.19 T3: IDs only, the bucket and the owners before and after; never a name, key or policy
+        common_ok(m.get("common"))
+        need(id16(m.get("bucket_id", b"")), "details.bucket_id")
+        need(id16(m.get("from_principal_id", b"")), "details.from_principal_id")
+        need(id16(m.get("to_principal_id", b"")), "details.to_principal_id")
     elif name == "mgt_dev_fault":
         # S2.13 PR-3, from the proto's field comments: an arm or disarm names one storage fault (an arm also its
         # lifetime and hit bound, a disarm neither), a disarm-all only the count storage removed
@@ -1027,6 +1033,9 @@ K_BAK_POLICY_CREATED, K_BAK_DESTINATION_GRANTED, BACKUP_POLICY_CREATE = 0x000900
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
+# S4.19 T3 (nv-stx3 as SEAM-18 owner, 18 November 2026): a bucket's owner moved within one namespace; MGT audit_code 120
+K_BUCKET_OWNERSHIP_TRANSFERRED, BUCKET_OWNERSHIP_TRANSFER = 0x0007001A, 120
+NEW_OWNER = bytes.fromhex("7072000000000000000000000000001a")  # the transfer's target principal
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -1772,6 +1781,19 @@ def goldens():
         "common": common("namespaces.limits.update", origin=2), "from_generation": 1, "to_generation": 2,
         "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
     g["kind-mgt-namespace-limits-updated"] = ev
+    # S4.19 T3: CP-019 moves a bucket's owner from the dispatch's principal to another member, its T1 record the
+    # transfer transaction's own audit.required event in outbox partition 0; actor the dispatch's principal, target the
+    # bucket; details IDs only
+    ev = base(86, K_BUCKET_OWNERSHIP_TRANSFERRED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "bucket", "resource_id": BUCKET},
+              action=BUCKET_OWNERSHIP_TRANSFER, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"mgt_bucket_ownership_transferred": {
+        "common": common("namespaces.buckets.ownership.transfer", origin=2), "bucket_id": BUCKET,
+        "from_principal_id": PRINCIPAL, "to_principal_id": NEW_OWNER}}
+    g["kind-mgt-bucket-ownership-transferred"] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -2219,6 +2241,12 @@ def refusals(g):
     mutate("refuse-namespace-limits-key-not-fingerprint", "kind-mgt-namespace-limits-updated",
            "Invalid(details.key_fingerprint)",
            lambda e: e["details"][nsl].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
+    # S4.19 T3: an ownership record whose bucket is not a 16-byte ID, or that names no new owner
+    bot = "mgt_bucket_ownership_transferred"
+    mutate("refuse-bucket-ownership-bucket-short", "kind-mgt-bucket-ownership-transferred",
+           "Invalid(details.bucket_id)", lambda e: e["details"][bot].update(bucket_id=b"\x01" * 15))
+    mutate("refuse-bucket-ownership-to-missing", "kind-mgt-bucket-ownership-transferred",
+           "Invalid(details.to_principal_id)", lambda e: e["details"][bot].update(to_principal_id=b""))
     # S2.13 PR-3: a storage-fault relay record outside its form (an unknown action, a disarm with a lifetime, an arm
     # without its request, a raw-prefix-sized length, a disarm-all naming a session or removing nothing)
     for n, pair, field, value in (

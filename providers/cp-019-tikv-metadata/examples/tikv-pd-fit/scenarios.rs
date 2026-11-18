@@ -3411,6 +3411,8 @@ pub(crate) async fn run(
         s16_shared_lock_waiters(auth, &a, bucket).await,
     ));
     out.push(("s20_insert_race", s20_insert_race(auth, &a, bucket).await));
+    // boxed: its two racing transactions' futures sit just over clippy's `large_futures` bound (S4.19 T3 grew the
+    // metadata scope by the transfer's bucket)
     out.push((
         "s21_abandon_race",
         Box::pin(s21_abandon_race(auth, &a, bucket)).await,
