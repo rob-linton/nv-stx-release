@@ -42,6 +42,10 @@ nv-stx-kms-proto = { workspace = true }
 nv-stx-identity = { workspace = true }
 rustls = { workspace = true }
 zeroize = { workspace = true }
+# S4.14 (nv-stx6's SEAM-16 MED on #2748): the endpoint record's file-trust check, open with O_NOFOLLOW and the
+# process's own euid. Already in this crate's normal graph through nv-stx-provider-sdk with these features; no crate
+# enters the lock file
+rustix = { workspace = true, features = ["fs", "process"] }
 # S5.8 slice 1 part F: the ingress-group routes. SEAM-12's pure IngressGroupNet, FrontendModel mapping, render and lint
 # (L5 -> L2, no I/O on this path); aws-lc-rs (already in this crate's graph through nv-stx-runtime; SEAM-01 INV-WS-52,
 # the one crypto API first-party code calls) for the opaque backend names' HMAC-SHA256 (INV-NET-27) and the rendered

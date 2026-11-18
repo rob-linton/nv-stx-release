@@ -32,7 +32,9 @@
 //! `agent.mgmt` address and identity that a provider can read (SEAM-11/SEAM-12 own those; CP-023 never reads TiKV).
 //! The smallest real source is the record the agent writes for this unit: a JSON file named by
 //! [`ENV_KMS_ENDPOINT_RECORD`] holding `{node_id, mk_fingerprint, address}` ([`KmsEndpoint::from_record`]). Without
-//! it the key routes answer 503; nothing falls back to another source.
+//! it the key routes answer 503; nothing falls back to another source. The record is trusted only as a regular file
+//! opened with `O_NOFOLLOW`, owned by root or this process's own account and not group- or other-writable (its
+//! writer must produce exactly that); anything else is no endpoint (503).
 
 use std::fmt;
 use std::io::{Read, Write};
@@ -155,7 +157,19 @@ impl KmsEndpoint {
     /// # Errors
     /// The reason, never the record's contents.
     pub fn from_record(path: &Path) -> Result<Self, &'static str> {
-        let f = std::fs::File::open(path).map_err(|_| "unreadable")?;
+        use rustix::fs::{Mode, OFlags};
+        use std::os::unix::fs::MetadataExt;
+        // the record pins the KMS card's identity: a symlink is never followed and the opened file itself is judged
+        // (fstat on the descriptor, no window between the check and the read)
+        let fd = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| "unreadable")?;
+        let f = std::fs::File::from(fd);
+        let meta = f.metadata().map_err(|_| "unreadable")?;
+        record_trusted(meta.uid(), meta.mode(), rustix::process::geteuid().as_raw())?;
         let mut b = Vec::new();
         f.take(MAX_RECORD + 1)
             .read_to_end(&mut b)
@@ -178,6 +192,28 @@ impl KmsEndpoint {
             fingerprint: self.fingerprint,
         }
     }
+}
+
+/// The endpoint record's file-trust check (nv-stx6's SEAM-16 condition on #2748): a regular file owned by root or by
+/// this process's own account, and not group- or other-writable. Anyone else who could write it could point the key
+/// routes' mTLS pin at a card of their choosing.
+///
+/// # Errors
+/// The reason, never the record's contents.
+pub(crate) fn record_trusted(uid: u32, mode: u32, own_uid: u32) -> Result<(), &'static str> {
+    const S_IFMT: u32 = 0o170_000;
+    const S_IFREG: u32 = 0o100_000;
+    const GROUP_OR_OTHER_WRITE: u32 = 0o022;
+    if mode & S_IFMT != S_IFREG {
+        return Err("not a regular file");
+    }
+    if uid != 0 && uid != own_uid {
+        return Err("owner");
+    }
+    if mode & GROUP_OR_OTHER_WRITE != 0 {
+        return Err("group or other writable");
+    }
+    Ok(())
 }
 
 /// CP-023's own client leaf: its `svc` chain and the key in its own store (never carried in a dispatch).

@@ -388,6 +388,14 @@ impl KmsSession {
         Some((authority, self.highest_stamp?.member_id()))
     }
 
+    /// (S4.12b part (b), nv-stx7's R1') The highest revocation sequence this session has seen, read only. Known limit:
+    /// it moves only on `HELLO_ACK` and on lease grants (this client does not yet consume revocation notices), so an
+    /// unchanged value is the best this session can say, never a proof that nothing was revoked.
+    #[must_use]
+    pub const fn highest_revocation_seq(&self) -> u64 {
+        self.highest_revocation_seq
+    }
+
     fn run_hello(&mut self) -> Result<(), ClientError> {
         let h = &self.hello;
         let (profile_id, profile_version) = REQUIRED_PROFILE

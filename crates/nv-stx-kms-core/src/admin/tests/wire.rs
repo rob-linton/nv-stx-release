@@ -125,10 +125,11 @@ static FEED: FreshFeed = FreshFeed;
 fn facts(bed: &Bed) -> DestroyStandIns {
     DestroyStandIns {
         entry: bed.entry(T0),
-        clearance: Some(KeyRetentionClearanceView {
+        clearance: Ok(KeyRetentionClearanceView {
             namespace: scope_a(),
             key_version: kref(scope_a(), kid_a(), 1),
             checked_protection_generation_watermark: 17,
+            data_backups: crate::destroy::BackupDependencyRead::None,
         }),
         backup_key_dependencies: 0,
         retained_kms_backups: 0,

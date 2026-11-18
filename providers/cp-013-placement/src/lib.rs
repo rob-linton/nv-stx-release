@@ -3,14 +3,15 @@
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements the seams in `seams-consumed`).
 //! So far: [`LocalDevPlacement`], the `local-dev` allocation slice of DEV-0 (SEAM-11 §3.20, §9; WP-D0-15 task 5). It
 //! proposes; `nv-stx-kernel`'s placement guard decides. [`pick_home`] (WP-D3-05 slice 1) scores which of the pools the
-//! guard already admitted a write takes first.
+//! guard already admitted a write takes first. [`LocalDevPlacement`]'s relocation (WP-D3-05 slice 5) proposes the
+//! node's other granted pool with the most room as the destination of moved slots.
 #![forbid(unsafe_code)]
 
 use nv_stx_topology::placement::{
-    AllocationProposal, AllocationRequest, CLUSTER_REPAIR_RESERVE_PCT, NodeLifecycle,
-    POOL_HIGH_WATER_PCT, PlacementError, PlacementPolicy, PoolCapacityView, PoolState,
-    ProposalRationale, ProtectionPolicyId, RelocationRequest, ScopedInventory, SlotTarget,
-    WriteClass,
+    AllocationProposal, AllocationRequest, CLUSTER_REPAIR_RESERVE_PCT, NodeLifecycle, NodeView,
+    OpaquePoolRef, POOL_HIGH_WATER_PCT, PlacementError, PlacementPolicy, PoolCapacityView,
+    PoolState, ProposalRationale, ProtectionPolicyId, RelocationRequest, ScopedInventory,
+    SlotTarget, WriteClass,
 };
 
 /// CP-013's `local-dev` planner: every slot on the one member, ready node's first granted, active pool that stays
@@ -18,20 +19,72 @@ use nv_stx_topology::placement::{
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LocalDevPlacement;
 
-/// Whether `need` more bytes of `class` keep `pool` at or below its limit: high-water, or its usable bytes for a class
-/// that [`WriteClass::may_use_repair_reserve`]. An unknown or inconsistent size never fits.
-fn fits(pool: &PoolCapacityView, need: u64, class: WriteClass) -> bool {
-    let Some(used) = pool.usable_bytes.checked_sub(pool.free_bytes) else {
-        return false;
-    };
+/// The room `pool` keeps below its limit after `need` more bytes of `class`, in hundredths of a byte: high-water, or
+/// its usable bytes for a class that [`WriteClass::may_use_repair_reserve`]. `None` when it does not fit; an unknown or
+/// inconsistent size never fits.
+fn room(pool: &PoolCapacityView, need: u64, class: WriteClass) -> Option<u128> {
+    let used = pool.usable_bytes.checked_sub(pool.free_bytes)?;
+    if pool.usable_bytes == 0 {
+        return None;
+    }
     // SEAM-11 INV-TOP-11 OD-TOP-11: repair and relocation may fill the repair reserve, up to usable
     let pct = if class.may_use_repair_reserve() {
         POOL_HIGH_WATER_PCT + CLUSTER_REPAIR_RESERVE_PCT
     } else {
         POOL_HIGH_WATER_PCT
     };
-    let after = u128::from(used) + u128::from(need);
-    pool.usable_bytes > 0 && after * 100 <= u128::from(pool.usable_bytes) * u128::from(pct)
+    let after = (u128::from(used) + u128::from(need)) * 100;
+    (u128::from(pool.usable_bytes) * u128::from(pct)).checked_sub(after)
+}
+
+/// Whether `need` more bytes of `class` keep `pool` at or below its limit ([`room`]).
+fn fits(pool: &PoolCapacityView, need: u64, class: WriteClass) -> bool {
+    room(pool, need, class).is_some()
+}
+
+/// The bytes `req` asks for in all, or `InvalidRequest` when it asks for no slot or overflows.
+fn needed(req: &AllocationRequest) -> Result<u64, PlacementError> {
+    req.slot_bytes
+        .checked_mul(u64::from(req.slots))
+        .filter(|_| req.slots > 0)
+        .ok_or(PlacementError::InvalidRequest)
+}
+
+/// The one member, ready node of `inv`, or `NotOneEligibleNode`.
+fn one_node<'a>(inv: &ScopedInventory<'a>) -> Result<&'a NodeView, PlacementError> {
+    // SEAM-11 INV-TOP-11: local-dev is one node; two eligible nodes or none is no proposal, never another shape
+    let mut eligible = inv
+        .snapshot
+        .nodes
+        .iter()
+        .filter(|n| n.lifecycle == NodeLifecycle::Member && n.instance_ready);
+    match (eligible.next(), eligible.next()) {
+        (Some(node), None) => Ok(node),
+        _ => Err(PlacementError::NotOneEligibleNode),
+    }
+}
+
+/// Every slot of `req` on `pool` of `node`, as a proposal from `inv`.
+fn on_pool(
+    req: &AllocationRequest,
+    inv: &ScopedInventory<'_>,
+    node: &NodeView,
+    pool: OpaquePoolRef,
+) -> AllocationProposal {
+    let slots = (0..req.slots)
+        .map(|index| SlotTarget {
+            index,
+            node: node.node,
+            pool,
+            node_epoch: node.placement_epoch,
+        })
+        .collect();
+    AllocationProposal {
+        slots,
+        topology_generation: inv.snapshot.generation,
+        cluster_epoch: inv.cluster_epoch,
+        rationale: ProposalRationale::SingleNodeLocalDev,
+    }
 }
 
 impl PlacementPolicy for LocalDevPlacement {
@@ -43,23 +96,11 @@ impl PlacementPolicy for LocalDevPlacement {
         if req.policy.id != ProtectionPolicyId::LocalDev {
             return Err(PlacementError::UnsupportedPolicy);
         }
-        let need = req
-            .slot_bytes
-            .checked_mul(u64::from(req.slots))
-            .filter(|_| req.slots > 0)
-            .ok_or(PlacementError::InvalidRequest)?;
+        let need = needed(req)?;
         if inv.namespace_grants.namespace != req.namespace {
             return Err(PlacementError::GrantMismatch);
         }
-        // SEAM-11 INV-TOP-11: local-dev is one node; two eligible nodes or none is no proposal, never another shape
-        let mut eligible = inv
-            .snapshot
-            .nodes
-            .iter()
-            .filter(|n| n.lifecycle == NodeLifecycle::Member && n.instance_ready);
-        let (Some(node), None) = (eligible.next(), eligible.next()) else {
-            return Err(PlacementError::NotOneEligibleNode);
-        };
+        let node = one_node(inv)?;
         // SEAM-11 INV-TOP-12: the planner proposes only from its scoped inventory, here this namespace's grants
         let mut candidates = inv
             .pools
@@ -77,29 +118,51 @@ impl PlacementPolicy for LocalDevPlacement {
         let pool = candidates
             .find(|p| fits(p, need, req.class))
             .ok_or(PlacementError::OverHighWater)?;
-        let slots = (0..req.slots)
-            .map(|index| SlotTarget {
-                index,
-                node: node.node,
-                pool: pool.pool,
-                node_epoch: node.placement_epoch,
-            })
-            .collect();
-        Ok(AllocationProposal {
-            slots,
-            topology_generation: inv.snapshot.generation,
-            cluster_epoch: inv.cluster_epoch,
-            rationale: ProposalRationale::SingleNodeLocalDev,
-        })
+        Ok(on_pool(req, inv, node, pool.pool))
     }
 
+    /// WP-D3-05 slice 5 (§3.29; the destination S4.4's rebalance moves to): every slot of `req.current` moved together
+    /// to one other pool of the one eligible node: an `Active` pool in the namespace's grants, holding none of the
+    /// current slots, with room for the request under its class; the one with the most room left wins (the first in
+    /// inventory order of equals). It proposes; the kernel guard validates the result as an allocation of `req.base`.
     fn propose_relocation(
         &self,
-        _req: &RelocationRequest,
-        _inv: &ScopedInventory<'_>,
+        req: &RelocationRequest,
+        inv: &ScopedInventory<'_>,
     ) -> Result<AllocationProposal, PlacementError> {
-        // one node: there is nowhere to move a slot to
-        Err(PlacementError::RelocationUnsupported)
+        let base = &req.base;
+        if base.policy.id != ProtectionPolicyId::LocalDev {
+            return Err(PlacementError::UnsupportedPolicy);
+        }
+        let need = needed(base)?;
+        if req.current.len() != usize::from(base.slots) {
+            return Err(PlacementError::InvalidRequest);
+        }
+        if inv.namespace_grants.namespace != base.namespace {
+            return Err(PlacementError::GrantMismatch);
+        }
+        let node = one_node(inv)?;
+        // SEAM-11 INV-TOP-12: only this namespace's granted pools, and never a pool a moved slot is on now
+        let mut candidates = inv
+            .pools
+            .iter()
+            .filter(|p| {
+                p.node == node.node
+                    && p.state == PoolState::Active
+                    && inv.namespace_grants.holds(&p.pool)
+                    && !req.current.iter().any(|s| s.pool == p.pool)
+            })
+            .peekable();
+        if candidates.peek().is_none() {
+            return Err(PlacementError::NoEligiblePool);
+        }
+        // SEAM-11 INV-TOP-11 OD-TOP-11: a pool past its class limit after the move is no destination, never a fallback
+        let pool = candidates
+            .filter_map(|p| room(p, need, base.class).map(|r| (r, p.pool)))
+            .min_by_key(|&(r, _)| std::cmp::Reverse(r))
+            .map(|(_, pool)| pool)
+            .ok_or(PlacementError::OverHighWater)?;
+        Ok(on_pool(base, inv, node, pool))
     }
 }
 

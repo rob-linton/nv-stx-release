@@ -258,6 +258,44 @@ impl KmsProvider {
         r
     }
 
+    /// (S4.12b part (b), nv-stx7's R1') [`Self::unwrap_deks`], and the scope's session's highest revocation sequence read
+    /// under the same lock right after the answer (an `UnwrapDeks` never moves it, so it is the sequence the unwrap ran
+    /// under). The caller compares it with [`Self::revocation_seq`] before it acts on what the DEKs opened.
+    ///
+    /// # Errors
+    /// As [`Self::unwrap_deks`].
+    pub fn unwrap_deks_observed(
+        &self,
+        domain: KeyDomain,
+        items: &[UnwrapRequest],
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+    ) -> Result<(Vec<Unwrapped>, u64), ClientError> {
+        let arena = self.arena()?;
+        let scope = domain.scope();
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = self
+            .session(&mut sessions, scope)
+            .map_err(ClientError::Key)?;
+        let r = session.unwrap_deks(domain, items, trace_context, arena);
+        let seq = session.highest_revocation_seq();
+        if r.is_err() {
+            sessions.remove(scope);
+        }
+        r.map(|answers| (answers, seq))
+    }
+
+    /// (S4.12b part (b), nv-stx7's R1') Read only: the highest revocation sequence of `scope`'s open session, or `None`
+    /// when no session is open for it (none was, or the last call closed it). Opens nothing and sends nothing. Known
+    /// limit: the sequence moves only on `HELLO_ACK` and lease grants ([`KmsSession::highest_revocation_seq`]).
+    #[must_use]
+    pub fn revocation_seq(&self, scope: &NamespaceScope) -> Option<u64> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(scope)
+            .map(KmsSession::highest_revocation_seq)
+    }
+
     /// `RewrapEnvelopes` on `domain`'s scope: one new WRAPPED_DEK value or refusal status per item, in order
     /// ([`KmsSession::rewrap_envelopes`]). No DEK reaches this process.
     ///
@@ -491,5 +529,41 @@ mod tests {
             (NODE_MODE_DEVELOPMENT, 5)
         );
         assert!(p.lb_ingress.is_empty());
+    }
+
+    /// S4.12b part (b) (nv-stx7's R1'): the revocation-sequence getter is read only. A provider with no session for a
+    /// scope answers `None` and opens nothing (its status stays `Acquiring`: no connect was attempted), and the
+    /// `Absent` handle answers `None` with no call.
+    #[test]
+    fn the_revocation_seq_getter_reads_only_and_answers_none_without_a_session() {
+        use crate::session::{ClientKey, LocalKmsConfig};
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        let local = LocalKmsConfig {
+            socket: std::env::temp_dir().join(format!(
+                "nvstx-kms-client-seq-{}-nobody-listens.sock",
+                std::process::id()
+            )),
+            pinned_root: CertificateDer::from(vec![0u8; 4]),
+            expected_kms_uri: "spiffe://dev-test/kms".to_owned(),
+            chain: vec![CertificateDer::from(vec![0u8; 4])],
+            key: ClientKey::Der(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(vec![0u8; 4]))),
+            io_timeout: std::time::Duration::from_millis(50),
+            call_deadline_ms: 50,
+        };
+        let provider = KmsProvider::new(local, hello(DecisionMode::Development, 5).unwrap());
+        let scope = NamespaceScope {
+            tenant: nv_stx_types::id::TenantId::from_bytes([0x44; 16]).unwrap(),
+            namespace: nv_stx_types::id::NamespaceId::from_bytes([0x55; 16]).unwrap(),
+        };
+        assert_eq!(provider.revocation_seq(&scope), None);
+        assert_eq!(
+            provider.status(),
+            DataKmsStatus::Acquiring,
+            "the getter attempted no connect"
+        );
+        assert_eq!(
+            crate::KeyProviderHandle::Absent.revocation_seq(&scope),
+            None
+        );
     }
 }
