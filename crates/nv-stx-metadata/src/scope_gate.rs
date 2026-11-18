@@ -161,6 +161,13 @@
 //! insert-if-absent or compare-and-set, and its OWN namespace's UsageCounterShard `0x61` rows (`scope_kind` `0x03`) by
 //! get and insert-if-absent or compare-and-set; a bucket shard (`0x04`) stays read-only and another namespace's shard
 //! is refused.
+//!
+//! (S4.3 PR-C slice C1; SEAM-03 owner nv-stx5's ruling R-S43C1 of 16 November 2026) [`ScopePurpose::RetireCensus`] is
+//! read-only: point gets and range reads of its own namespace's RecordDirectory `0x22` (plain and in its ObjectGroup
+//! `0xE7` form), StagingLease `0x24` and SupersedingEnvelope `0x26` rows. Every write, delete, marker and unchecked
+//! operation, every other family and every other domain is refused. It is the one restricted purpose a read snapshot
+//! serves (`authority::snapshot_scope`); the snapshot's reads check this same table (`authority::snapshot_key`,
+//! `snapshot_range`, and the census pages' `directory_census_range` and `staging_lease_range`).
 
 use nv_stx_errors::{NvStxError, md};
 
@@ -197,6 +204,8 @@ use crate::authority::FAMILY_PRODUCT_REALM;
 use crate::authority::FAMILY_PUBLICATION_MARKER;
 use crate::authority::FAMILY_RECORD_DIRECTORY;
 use crate::authority::FAMILY_SESSION;
+use crate::authority::FAMILY_STAGING_LEASE;
+use crate::authority::FAMILY_SUPERSEDING_ENVELOPE;
 use crate::authority::FAMILY_TENANT_NAME_INDEX;
 use crate::authority::FAMILY_TENANT_RECORD;
 use crate::authority::FAMILY_USAGE_COUNTER_SHARD;
@@ -288,6 +297,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::OutboxScan
             | ScopePurpose::ParityScrub
+            | ScopePurpose::RetireCensus
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::RoleBindingRead
     )
@@ -444,6 +454,19 @@ pub fn family_admitted(
             }
             _ => false,
         };
+    }
+    if purpose == ScopePurpose::RetireCensus {
+        // SEAM-03 INV-MD-02: (S4.3 PR-C C1, nv-stx5's ruling R-S43C1) read only: its own namespace's RecordDirectory
+        // 0x22 (plain, and grouped under 0xE7, whose logical family this is), StagingLease 0x24 and SupersedingEnvelope
+        // 0x26 rows, point get and range read; no write, no delete, no other family or domain
+        return domain == DomainClass::Namespace
+            && matches!(
+                (family, op),
+                (
+                    FAMILY_RECORD_DIRECTORY | FAMILY_STAGING_LEASE | FAMILY_SUPERSEDING_ENVELOPE,
+                    Get | Scan
+                )
+            );
     }
     if purpose == ScopePurpose::IngressGroups {
         // SEAM-03 INV-MD-02: (S5.8 slice 1, nv-stx5's ruling of 15 November 2026, item 3 (b), (c)) infrastructure
@@ -1686,6 +1709,8 @@ impl ScopeGate {
             // (S4.19 T3) self-marked: the infrastructure domain has no marker row
             | ScopePurpose::BudgetGrantAdmin
             | ScopePurpose::NamespaceAuthzRead
+            // (S4.3 PR-C C1) the retirement census is read-only
+            | ScopePurpose::RetireCensus
             // (S1.18 (C)) both audit scopes are self-marked: an Administrative scope has no marker row
             | ScopePurpose::AdminAudit
             | ScopePurpose::AdminAuditSeal

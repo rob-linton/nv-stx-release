@@ -4,7 +4,7 @@
 //!
 //! - Every operation without `x-nv-stx-stage` is routed: for the session's creator it answers something other than
 //!   the concealed 404 an unrouted path gets, and a JSON success carries exactly the members its documented schema
-//!   lists. The two card reads need an active session with a live channel, so they are checked against the router's
+//!   lists. The three card reads need an active session with a live channel, so they are checked against the router's
 //!   own parser ([`card_read_path`]) instead.
 //! - Every planned operation (`x-nv-stx-stage`) answers 501 `unsupported_feature` with `ERR_FEATURE_PLANNED` to the
 //!   session's creator (SEAM-17 INV-MGT-34; nv-stx3's ruling (a) on #1798, 10 November 2026), while an undocumented
@@ -248,7 +248,13 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
             served += 1;
             if let Some(read) = card_read_path(&path) {
                 // routed by the parser api.rs dispatches on; answered 404 here only because the session is not active
-                let want = if template.ends_with("/capabilities") { CardRead::Capabilities } else { CardRead::State };
+                let want = if template.ends_with("/capabilities") {
+                    CardRead::Capabilities
+                } else if template.ends_with("/processes") {
+                    CardRead::Processes
+                } else {
+                    CardRead::State
+                };
                 assert_eq!(read, (ds.as_str(), card.as_str(), want), "{what}");
                 assert_eq!(m, "GET", "{what}");
                 continue;
@@ -288,7 +294,8 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
         // 12 planned: the whole D/debug-sessions family is retired by q78 (SEAM-17 owner ruling, 10 November 2026), the
         // four D/runs operations are served since WP-D1-09, D/reset and D/reseed since WP-D1-04 task 5, the four
         // D/faults operations since S2.13 WP-D1-13, and the three D/deployments operations since S2.6
-        assert_eq!((served, held), (36, 12));
+        // and the third card read, D/cards/{node_id}/processes, since S2.11
+        assert_eq!((served, held), (37, 12));
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);
