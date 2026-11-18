@@ -5,8 +5,10 @@
 //! key with another digest; drafts of another class, partition or commit; a scope of another purpose or actor.
 
 use super::*;
-use crate::jobs_admin::{JobRequestDrafts, JobRequested, write_job_request};
-use nv_stx_types::id::JobId;
+use crate::jobs_admin::{
+    CapabilityRows, JobCapability, JobRequestDrafts, JobRequested, write_job_request,
+};
+use nv_stx_types::id::{BucketId, JobId};
 
 fn job_scope(ns: u8) -> MetadataScope {
     MetadataScope::for_test_job_request_admin(
@@ -46,8 +48,21 @@ fn drafts() -> Result<JobRequestDrafts, MdError> {
     })
 }
 
+fn bucket() -> BucketId {
+    BucketId::from_bytes([0xB0; 16]).unwrap()
+}
+
+/// A capability check that admits, having seen no binding head and no grant (none named).
+fn capable() -> JobCapability<impl FnOnce(&CapabilityRows) -> bool + Send> {
+    JobCapability {
+        bucket: bucket(),
+        grant: None,
+        covers: |r: &CapabilityRows| r.bindings.is_none() && r.grant.is_none(),
+    }
+}
+
 fn write(mem: &Mem, s: &MetadataScope, i: &ProfileIdempotency) -> Result<JobRequested, MdError> {
-    block_on(write_job_request(mem, s, i, drafts))
+    block_on(write_job_request(mem, s, i, capable(), drafts))
 }
 
 #[test]
@@ -105,9 +120,18 @@ fn s39_5_allow_one_request_writes_its_record_audit_row_and_event_and_a_replay_wr
     assert_eq!((rec.audit_partition, rec.audit_commit_order), (0, 1));
     // REPLAY: the same key and digest answers the same job and its audit row, and writes nothing
     let before = mem.snapshot();
-    let again = block_on(write_job_request(&mem, &s, &job_idem(fp, 0xD1), || {
-        panic!("a replay never builds drafts")
-    }))
+    let never = JobCapability {
+        bucket: bucket(),
+        grant: None,
+        covers: |_: &CapabilityRows| -> bool { panic!("a replay is never re-judged") },
+    };
+    let again = block_on(write_job_request(
+        &mem,
+        &s,
+        &job_idem(fp, 0xD1),
+        never,
+        || panic!("a replay never builds drafts"),
+    ))
     .unwrap();
     assert_eq!(
         (again.job, again.audit, again.replayed),
@@ -145,9 +169,13 @@ fn s39_5_deny_a_reused_key_or_drafts_outside_the_shape_write_nothing() {
         },
     ] {
         let fresh = NEXT_FP.fetch_add(1, Ordering::SeqCst);
-        let e = block_on(write_job_request(&mem, &s, &job_idem(fresh, 0xD1), || {
-            Ok(bad)
-        }))
+        let e = block_on(write_job_request(
+            &mem,
+            &s,
+            &job_idem(fresh, 0xD1),
+            capable(),
+            || Ok(bad),
+        ))
         .unwrap_err();
         assert_eq!(e.code(), nv_stx_errors::md::MD_VALUE_MALFORMED);
     }
@@ -161,5 +189,34 @@ fn s39_5_deny_a_reused_key_or_drafts_outside_the_shape_write_nothing() {
     };
     let e = write(&mem, &s, &other).unwrap_err();
     assert_eq!(e.code(), nv_stx_errors::md::MD_SCOPE_VIOLATION);
+    assert_eq!(mem.snapshot(), before);
+}
+
+/// The route's 403: a new request whose capability check refuses is `EXT_CAPABILITY_DENIED` and writes nothing (no
+/// record, no audit row, no event); drafts are never built. The check sees the named grant's row as read in the
+/// transaction (absent here: `None`).
+#[test]
+fn s39_5_deny_no_covering_binding_is_capability_denied_and_writes_nothing() {
+    let mem = Mem::default();
+    let s = job_scope(A);
+    let before = mem.snapshot();
+    let fp = NEXT_FP.fetch_add(1, Ordering::SeqCst);
+    let refused = JobCapability {
+        bucket: bucket(),
+        grant: Some(nv_stx_types::id::DestinationGrantId::from_bytes([0xD8; 16]).unwrap()),
+        covers: |r: &CapabilityRows| {
+            assert!(r.bindings.is_none() && r.grant.is_none());
+            false
+        },
+    };
+    let e = block_on(write_job_request(
+        &mem,
+        &s,
+        &job_idem(fp, 0xD1),
+        refused,
+        || panic!("a refused request never builds drafts"),
+    ))
+    .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::ext::EXT_CAPABILITY_DENIED);
     assert_eq!(mem.snapshot(), before);
 }

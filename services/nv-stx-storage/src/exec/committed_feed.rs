@@ -1964,7 +1964,7 @@ async fn bucket_ahead<T: GuardedTxn + Send>(
             .events
             .iter()
             .filter(|(_, ev)| of_class(ev, class))
-            .find_map(|(_, ev)| Committed::decode(&ev.data))
+            .find_map(|(_, ev)| source_of(class, &ev.data).map(|(c, _)| c))
         {
             return Ok(Ahead::Bucket(c.bucket));
         }
@@ -1979,6 +1979,20 @@ async fn bucket_ahead<T: GuardedTxn + Send>(
 /// (S3.9 slice 5a) Whether `ev`'s `type` names exactly `class` (a feed decodes only its own class's events).
 fn of_class(ev: &OutboxEvent, class: EventClass) -> bool {
     class_of(&ev.r#type) == Some(class)
+}
+
+/// (S3.9 slice 5) The source version `data` names for a feed of `class`: an `object.committed` event's payload, or a
+/// `job.requested` event's source with the POST decision's binding (`super::requested_event`). A requested event without
+/// a valid binding names nothing (nv-stx7's condition 2: never run unbound).
+fn source_of(
+    class: EventClass,
+    data: &[u8],
+) -> Option<(Committed, Option<super::requested_event::JobBinding>)> {
+    if class == EventClass::JobRequested {
+        super::requested_event::RequestedEvent::decode(data).map(|r| (r.source, Some(r.binding)))
+    } else {
+        Committed::decode(data).map(|c| (c, None))
+    }
 }
 
 /// One page read in step 1: the cursor, each `object.committed` event's commit order with its bucket's binding plan
@@ -2043,7 +2057,7 @@ async fn read_page<T: GuardedTxn + Send>(
             events.push((k.commit_order, None));
             continue;
         }
-        let Some(c) = Committed::decode(&ev.data) else {
+        let Some((c, _binding)) = source_of(kind.class, &ev.data) else {
             tracing::warn!(
                 partition,
                 order = k.commit_order,

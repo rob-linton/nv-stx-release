@@ -369,6 +369,126 @@ pub fn store(profile_a: Vec<u8>, profile_b: Vec<u8>) -> MemPolicyStore {
     m
 }
 
+/// (S3.9 slice 5) The key of the job request's source in A's bucket [`BUCKET`].
+pub const JOB_KEY: &[u8] = b"src/a.txt";
+/// (S3.9 slice 5) The versioned object version of [`JOB_KEY`] (seq 2, 5 bytes).
+pub const JOB_GEN: u8 = 0x61;
+/// (S3.9 slice 5) The delete marker of [`JOB_KEY`] (seq 3, the current version).
+pub const JOB_MARKER: u8 = 0x62;
+/// (S3.9 slice 5) The null object version of [`JOB_KEY`] (seq 1) when seeded.
+pub const JOB_NULL: u8 = 0x63;
+
+#[allow(clippy::unwrap_used)]
+fn job_version(
+    g: u8,
+    seq: u64,
+    public: nv_stx_metadata::records::publication::PublicVersionKind,
+    kind: nv_stx_metadata::records::publication::EntryKind,
+) -> nv_stx_metadata::records::publication::ObjectVersion {
+    use nv_stx_metadata::records::publication::{EntryKind, ObjectVersion, Representation};
+    let object = kind == EntryKind::Object;
+    let payload: &[u8] = if object { b"hello" } else { b"" };
+    let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, payload);
+    ObjectVersion {
+        generation: vec![g; 16],
+        version_seq: seq,
+        public_version: public as i32,
+        kind: kind as i32,
+        commit_id: vec![0x98; 16],
+        committed_at_ns: 1_762_000_000_123_456_789,
+        logical_length: if object { 5 } else { 0 },
+        etag: if object { b"\"s1\"".to_vec() } else { vec![] },
+        representation: Some(Representation {
+            encryption_profile: vec![0x36; 16],
+            pipeline_digest_alg: 1,
+            pipeline_digest: vec![0x37; 32],
+            record_format_version: 1,
+        }),
+        policy_generation: 4,
+        placement_generation: 9,
+        owner_principal: vec![OWNER; 16],
+        payload_sha256: if object {
+            sha.as_ref().to_vec()
+        } else {
+            vec![]
+        },
+        inline_payload: payload.to_vec(),
+        ..Default::default()
+    }
+}
+
+/// (S3.9 slice 5) Seeds, under A's bucket [`BUCKET`] and [`JOB_KEY`]: the versioned object [`JOB_GEN`], the delete
+/// marker [`JOB_MARKER`] (current) and, when `with_null`, the null object [`JOB_NULL`] the head names.
+#[allow(clippy::unwrap_used)]
+pub fn seed_job_source(m: &mut MemPolicyStore, with_null: bool) {
+    use nv_stx_metadata::authority::{ObjectHeadKey, ObjectVersionKey};
+    use nv_stx_metadata::records::publication::{
+        EntryKind, HeadSummary, ObjectHead, PublicVersionKind,
+    };
+    let s = ns_a();
+    let bucket = BucketId::from_bytes([BUCKET; 16]).unwrap();
+    let key = nv_stx_types::name::ObjectKey::from_wire_bytes(JOB_KEY).unwrap();
+    let at = |g: u8| {
+        ObjectVersionKey {
+            bucket,
+            key: key.clone(),
+            generation: nv_stx_types::id::InternalGenerationId::from_bytes([g; 16]).unwrap(),
+        }
+        .encode_in(&s)
+        .unwrap()
+    };
+    let mut rows = vec![
+        (
+            JOB_GEN,
+            job_version(JOB_GEN, 2, PublicVersionKind::Versioned, EntryKind::Object),
+        ),
+        (
+            JOB_MARKER,
+            job_version(
+                JOB_MARKER,
+                3,
+                PublicVersionKind::Versioned,
+                EntryKind::DeleteMarker,
+            ),
+        ),
+    ];
+    if with_null {
+        rows.push((
+            JOB_NULL,
+            job_version(JOB_NULL, 1, PublicVersionKind::Null, EntryKind::Object),
+        ));
+    }
+    for (g, v) in rows {
+        put(m, &s, at(g), &v);
+    }
+    let head = ObjectHead {
+        current: vec![JOB_MARKER; 16],
+        current_kind: EntryKind::DeleteMarker as i32,
+        last_version_seq: 3,
+        summary: Some(HeadSummary {
+            logical_length: 0,
+            etag: vec![],
+            last_modified_ns: 1,
+            storage_class: 0,
+            tso_ordered: false,
+        }),
+        head_revision: 1,
+        last_commit_id: vec![0x98; 16],
+        null_version: if with_null {
+            vec![JOB_NULL; 16]
+        } else {
+            Vec::new()
+        },
+        ..Default::default()
+    };
+    put(
+        m,
+        &s,
+        ObjectHeadKey { bucket, key }.encode_in(&s).unwrap(),
+        &head,
+    );
+}
+
 /// The namespace stand-in: owner-only (`Selection::None`), or the selected `provider`.
 #[must_use]
 #[allow(clippy::unwrap_used)]
