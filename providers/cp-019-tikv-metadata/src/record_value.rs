@@ -52,7 +52,8 @@ pub fn encode_owned_at<R: Record>(
         family: R::FAMILY,
         protection: ValueProtection::None,
         schema_id: R::SCHEMA_ID,
-        schema_version: R::SCHEMA_VERSION,
+        // (S4.19 PR-A) the body's own version, as the transaction writer stamps it
+        schema_version: body.schema_version(),
         flags: 0,
         owner_tenant: *owner.tenant.as_bytes(),
         owner_namespace: *owner.namespace.as_bytes(),

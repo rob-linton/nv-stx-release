@@ -75,7 +75,9 @@
 //! Either target makes the owner check's two exact administrative point gets (XO ruling of 14 November 2026: the
 //! reads are owner-only too). A namespace target also reaches what the namespace profile update does: its own actor's
 //! `0x0B` rows and outbox partition 0 as `emit` writes it, and (S4.19 slice (c)) reads its own BucketRecord `0x03`
-//! rows (point get and range read) and their UsageCounterShard `0x61` rows (point get) for `/usage`. No other scan, no
+//! rows (point get and range read) and their UsageCounterShard `0x61` rows (point get; (S4.19 PR-A) and range read,
+//! every shard of a bucket) for `/usage`, and (S4.19 PR-A, owners[]) point gets of Principal `0x04` rows homed in its
+//! own tenant (prefix `01 20 01 tenant 04` and one ID; never the system home or another tenant). No other scan, no
 //! delete, plain
 //! put, marker, other family or domain; the unchecked operations are refused; its commit is self-marked (the document
 //! records the CommitId).
@@ -517,7 +519,8 @@ pub fn family_admitted(
                     | (FAMILY_OUTBOX_EVENT, Put)
                     | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
                     | (FAMILY_BUCKET_RECORD, Get | Scan)
-                    | (FAMILY_USAGE_COUNTER_SHARD, Get)
+                    // (S4.19 PR-A) every shard of a bucket by range read (`ScopedRange::bucket_shards`)
+                    | (FAMILY_USAGE_COUNTER_SHARD, Get | Scan)
             ),
             _ => false,
         };
@@ -678,6 +681,10 @@ pub struct ScopeGate {
     /// namespace's NsPolicy stripe 0, and the subject's Principal `0x04` under the scope's tenant and under the system
     /// home. `RoleBindingRead` (S5.8 slice 1): the subject's Principal `0x04` at the system home.
     authz_exact: Vec<(u8, Vec<u8>)>,
+    /// (S4.19 PR-A) A namespace target's `LimitsAdmin`: the key prefix of its own tenant's Principal `0x04` rows
+    /// (`01 20 01 tenant 04`), so `/usage` resolves a bucket owner of that tenant by one exact point get (prefix and
+    /// one 16-byte ID); `None` under every other scope.
+    usage_owner_prefix: Option<Vec<u8>>,
     /// `ClusterSessionRevoke` (S4.21 cluster logout): each Session `0x28` row this transaction point-read, with its value
     /// and revision (`None`: absent or not decodable), the base the revoke's compare-and-set must move from.
     sessions: Vec<(Vec<u8>, SessionSeen)>,
@@ -910,6 +917,20 @@ impl ScopeGate {
             ScopePurpose::BindingAdmin | ScopePurpose::InstallationAdmin
         )
         .then(|| scope.deadline());
+        // SEAM-03 INV-MD-02: (S4.19 PR-A, /usage owners[]) a namespace target's LimitsAdmin scope may point-get any
+        // Principal 0x04 row homed in its own tenant, never another home; built from the verified scope alone
+        let usage_owner_prefix = match (scope.purpose(), scope.tenant_id(), scope.profile_actor()) {
+            (ScopePurpose::LimitsAdmin, Some(tenant), Some(actor)) if n.is_some() => {
+                let mut k = PrincipalKey {
+                    home: Some(tenant),
+                    principal: *actor,
+                }
+                .encode(scope)?;
+                k.truncate(k.len().saturating_sub(16));
+                Some(k)
+            }
+            _ => None,
+        };
         let mut authz_exact = Vec::new();
         if scope.purpose() == ScopePurpose::NamespaceAuthzRead {
             // SEAM-03 INV-MD-02: (S4.21, nv-stx5's item 3) every exact key is built from the verified scope alone
@@ -967,6 +988,7 @@ impl ScopeGate {
             boot_tenant_header,
             bindings: Vec::new(),
             authz_exact,
+            usage_owner_prefix,
             sessions: Vec::new(),
             system_admin: scope.domain() == DomainClass::Administrative
                 && t.is_none()
@@ -988,6 +1010,12 @@ impl ScopeGate {
             self.profile_admin
                 .iter()
                 .any(|(f, k)| *f == family && k.as_slice() == key)
+                // SEAM-03 INV-MD-02: (S4.19 PR-A) a /usage owner's row: its own tenant's prefix and one ID, no
+                // trailing byte
+                || (family == FAMILY_PRINCIPAL
+                    && self.usage_owner_prefix.as_ref().is_some_and(|p| {
+                        key.len() == p.len().saturating_add(16) && key.starts_with(p)
+                    }))
         })
     }
 
