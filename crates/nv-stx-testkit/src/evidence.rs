@@ -51,8 +51,10 @@ pub const VIRTUALIZATION: &[&str] = &["metal", "virtual"];
 /// Registered `target.write_cache` values (SEAM-01 §3.22): the data device's volatile write cache as observed.
 pub const WRITE_CACHE: &[&str] = &["enabled", "disabled", "not-exposed"];
 
-/// Registered run `labels` (SEAM-01 §3.20 vocabulary; append-only).
-pub const LABELS: &[&str] = &["throttled"];
+/// Registered run `labels` (SEAM-01 §3.20 vocabulary; append-only). `fault-dry-run` (WP-D4-02 task 3, XO 17 Nov
+/// 2026): a tier-B `scenario run --dry-run-faults` record, whose fault steps were prechecked and never fired, so it
+/// shows nothing about fault behaviour whatever its outcome.
+pub const LABELS: &[&str] = &["throttled", "fault-dry-run"];
 
 /// The five reported outcome classes (SEAM-01 §3.20; INV-WS-26).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

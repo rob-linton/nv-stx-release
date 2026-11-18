@@ -33,7 +33,7 @@ pub(crate) const USAGE: &str =
 /// SEAM-20 §3.26 exit 5: not found.
 const EXIT_NOT_FOUND: u8 = 5;
 /// The span file in each service's spool directory.
-const SPAN_FILE: &str = "span.v1.jsonl";
+pub(crate) const SPAN_FILE: &str = "span.v1.jsonl";
 
 /// A parsed `development explain`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +50,7 @@ pub(crate) fn is_explain(argv: &[&str]) -> bool {
 }
 
 /// Whether `s` is a canonical request ID text (`rq_` and 26 base32 characters, SEAM-07 INV-S3-40).
-fn request_text(s: &str) -> bool {
+pub(crate) fn request_text(s: &str) -> bool {
     s.strip_prefix("rq_").is_some_and(|t| {
         t.len() == 26
             && t.bytes()
@@ -115,6 +115,11 @@ pub(crate) fn parse_line(line: &str, want: &str) -> Result<Option<SpanLine>, ()>
         Some(x) => Some(HookRef {
             hook: s(x, "hook").ok_or(())?,
             package_digest: s(x, "package_digest").ok_or(())?,
+            // S3.7 (WP-D2-07 task 4): absent (an older spool) or null is unknown; any other non-u64 is malformed
+            binding_generation: match x.get("binding_generation") {
+                None | Some(Value::Null) => None,
+                Some(g) => Some(g.as_u64().ok_or(())?),
+            },
             mode: s(x, "mode").ok_or(())?,
             outcome: s(x, "outcome").ok_or(())?,
         }),
@@ -323,6 +328,29 @@ mod tests {
             t = "ab".repeat(16),
             st = if failed == 0 { "OK" } else { "FAILED" }
         )
+    }
+
+    /// S3.7 (WP-D2-07 task 4): a storage `ext.hook` line's `binding_generation` is read (a value, or null / absent from
+    /// an older spool as unknown); any other type makes the line malformed.
+    #[test]
+    fn a_hook_line_carries_its_binding_generation() {
+        let line = |g: &str| {
+            format!(
+                "{{\"schema\":\"nv-stx.span.v1\",\"svc\":\"storage\",\"request_id\":\"{RQ}\",\"trace_id\":\"{t}\",\
+                 \"parent_span_id\":\"bbbbbbbbbbbbbbbb\",\"op\":\"ext.hook\",\"start_unix_ns\":5,\"duration_ns\":1,\
+                 \"status\":\"OK\",\"ext\":{{\"hook\":\"put.admit\",\"package_digest\":\"{d}\"{g},\"mode\":\"veto\",\
+                 \"outcome\":\"continue\"}}}}",
+                t = "ab".repeat(16),
+                d = "cd".repeat(32)
+            )
+        };
+        let generation =
+            |g: &str| parse_line(&line(g), RQ).map(|l| l.unwrap().hook.unwrap().binding_generation);
+        assert_eq!(generation(",\"binding_generation\":7"), Ok(Some(7)));
+        assert_eq!(generation(",\"binding_generation\":null"), Ok(None));
+        assert_eq!(generation(""), Ok(None));
+        assert_eq!(generation(",\"binding_generation\":\"7\""), Err(()));
+        assert_eq!(generation(",\"binding_generation\":-1"), Err(()));
     }
 
     #[test]

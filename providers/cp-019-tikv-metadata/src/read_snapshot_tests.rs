@@ -876,3 +876,7 @@ fn scan_reads_one_records_rows_newest_first_inside_its_namespace() {
     assert_eq!(theirs.len(), 1);
     assert_eq!(theirs[0].0, key(0x31, 5));
 }
+
+// (S4.3 PR-C C1) the RetireCensus snapshot's census reads, over this module's store and fixtures
+#[path = "read_snapshot_census_tests.rs"]
+mod census;

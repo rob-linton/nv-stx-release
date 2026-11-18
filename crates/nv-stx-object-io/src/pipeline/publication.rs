@@ -1783,6 +1783,8 @@ pub(crate) fn version_rows(
         }),
         head_revision,
         last_commit_id: commit_id.clone(),
+        // SEAM-03 INV-MD-38: S6.23, a head with a current version carries no DELETE order stamp
+        cleared_at_tso: 0,
     };
     let key = f.key;
     Ok(PublicationSet {
@@ -1875,16 +1877,84 @@ pub(crate) fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>
                 && h.record.current_kind == EntryKind::Object as i32
                 && h.record.summary.as_ref().is_some_and(|s| s.etag == *etag)
         }),
-        // BENCH ARM (A): a current version of unknown age is never replaced
+        // BENCH ARM (A): a current version of unknown age is never replaced; S6.23 (XO ruling on Q4): an emptied head
+        // is ordered by its DELETE's stamp when it carries one (a strict `<`, as the head's own time)
         #[cfg(feature = "object-meta")]
-        PutCondition::HeadOlderThan(at) => head.is_none_or(|h| {
-            h.record.current.is_empty()
-                || h.record
+        PutCondition::HeadOlderThan(at) | PutCondition::HeadOrderedBefore { at, .. } => head
+            .is_none_or(|h| {
+                if h.record.current.is_empty() {
+                    return h.record.cleared_at_tso == 0
+                        || tso_order_ns(h.record.cleared_at_tso) < *at;
+                }
+                h.record
                     .summary
                     .as_ref()
                     .is_some_and(|s| s.last_modified_ns < *at)
-        }),
+            }),
     }
+}
+
+/// S6.23 (XO design B): whether `cond` is [`PutCondition::HeadOrderedBefore`] over a head it cannot order against a
+/// DELETE, which that publication refuses rather than publish over the DELETE: an emptied head with no DELETE order
+/// stamp (`cleared_at_tso` 0: an older binary's DELETE, or one written while the md.cleared_at gate was closed), and
+/// (the SEAM-03 owner's gate ruling (c)) an absent head unless the answer is later than `absent_after` (before then a
+/// member may have deleted the never-published key without writing a stamped head).
+pub(crate) fn g3_unordered(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
+    #[cfg(feature = "object-meta")]
+    if let PutCondition::HeadOrderedBefore {
+        at, absent_after, ..
+    } = cond
+    {
+        return match head {
+            None => at <= absent_after,
+            Some(h) => h.record.current.is_empty() && h.record.cleared_at_tso == 0,
+        };
+    }
+    let _ = (cond, head);
+    false
+}
+
+/// S6.23 (b2): whether `bucket`'s UnstampedDeleteMark, read locked in `txn`, holds a late publication answered at
+/// `at` (`mark + window > at`, both as order times; `mark_holds`). No mark holds nothing; a mark that does not decode
+/// is the read's error (the publication fails and its record is kept, never published over an unread mark).
+///
+/// # Errors
+/// The read's.
+#[cfg(feature = "object-meta")]
+async fn unstamped_delete_holds<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: nv_stx_types::id::BucketId,
+    at: i64,
+    window: i64,
+) -> Result<bool, NvStxError> {
+    use nv_stx_metadata::authority::UnstampedDeleteMarkKey;
+    use nv_stx_metadata::records::delete_mark::{UnstampedDeleteMark, mark_holds};
+    let mark = txn
+        .get_for_update::<UnstampedDeleteMark>(&UnstampedDeleteMarkKey { bucket })
+        .await?;
+    let held = mark
+        .is_some_and(|m| mark_holds(tso_order_ns(m.record.unstamped_delete_at_tso), window, at));
+    if held {
+        tracing::info!(
+            "S6.23 (b2): a released node's late publication over a key with no current version is held: its bucket \
+             marks a DELETE with no order stamp within the window of the answer"
+        );
+    }
+    Ok(held)
+}
+
+/// S6.23: a PD TSO as an order time in ns, the same mapping as storage's commit stamps (`route_put::tso_ns`): its
+/// physical milliseconds (the TSO's high bits, above the 18-bit logical count) × 10⁶ plus its logical count, saturating.
+#[must_use]
+pub fn tso_order_ns(ts: u64) -> i64 {
+    let ms = ts >> 18;
+    let logical = ts & ((1u64 << 18) - 1);
+    i64::try_from(ms)
+        .ok()
+        .and_then(|ms| ms.checked_mul(1_000_000))
+        .zip(i64::try_from(logical).ok())
+        .and_then(|(ns, l)| ns.checked_add(l))
+        .unwrap_or(i64::MAX)
 }
 
 /// (S4.7 folder ACL slice B) Guard G3's `HeadIs(Selection)` arm on the head read for update: whether the head still
@@ -2207,6 +2277,23 @@ async fn attempt<T: GuardedTxn + Send>(
     check_version_absent(req, existing.as_ref())?;
     // SEAM-05 INV-IO-07: G3 is checked on the locked head inside the transaction, and the head write below commits
     // only at the revision read here, so a concurrent head change conflicts and is re-evaluated
+    // S6.23 (XO design B): a held late publication never lands over a DELETE it cannot order (no stamp): refused,
+    // never 412 and never retried as a guard-key conflict, nothing written (the caller keeps its record)
+    if g3_unordered(&req.put.conditional, current.as_ref()) {
+        return Err(selection_moved());
+    }
+    // SEAM-05 INV-IO-45: S6.23 (b2), the SEAM-03 owner's mark rule: a held late publication over a head with no current
+    // version is also held while its bucket's UnstampedDeleteMark is within the window of its answer (a DELETE with no
+    // order stamp ran then, which no head records). Read locked here, so a DELETE marking concurrently conflicts
+    #[cfg(feature = "object-meta")]
+    if let PutCondition::HeadOrderedBefore {
+        at, mark_window, ..
+    } = &req.put.conditional
+        && current.as_ref().is_none_or(|h| h.record.current.is_empty())
+        && unstamped_delete_holds(txn, req.put.bucket, *at, *mark_window).await?
+    {
+        return Err(selection_moved());
+    }
     if !g3_holds(&req.put.conditional, current.as_ref()) {
         return Err(precondition_failed());
     }

@@ -238,6 +238,13 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
         true,
     ),
     row("GET", "/dev/v1/sessions/*/cards/*/state", DEV_SESSION, true),
+    // S2.11: the card's processes, a read like the two above
+    row(
+        "GET",
+        "/dev/v1/sessions/*/cards/*/processes",
+        DEV_SESSION,
+        true,
+    ),
     row("GET", "/dev/v1/sessions/*/readiness", DEV_SESSION, true),
     row("POST", "/dev/v1/sessions/*/os-actions", DEV_SESSION, false),
     row("GET", "/dev/v1/sessions/*/builds", DEV_SESSION, true),
@@ -503,6 +510,12 @@ mod tests {
             DEV_SESSION,
             true,
         ),
+        (
+            "GET",
+            "/dev/v1/sessions/ds_x/cards/nd_x/processes",
+            DEV_SESSION,
+            true,
+        ),
         ("GET", "/dev/v1/sessions/ds_x/builds", DEV_SESSION, true),
         ("POST", "/dev/v1/sessions/ds_x/builds", DEV_SESSION, false),
         ("GET", "/dev/v1/sessions/ds_x/builds/1", DEV_SESSION, false),
@@ -665,6 +678,8 @@ mod tests {
             ("POST", "/dev/v1/sessions/ds_x/start"),
             ("POST", "/dev/v1/sessions/ds_x/stop"),
             ("POST", "/dev/v1/sessions/ds_x/cards/nd_x/state"),
+            ("POST", "/dev/v1/sessions/ds_x/cards/nd_x/processes"),
+            ("GET", "/dev/v1/sessions/ds_x/cards//processes"),
             ("GET", "/dev/v1/sessions/ds_x/cards//capabilities"),
         ] {
             let need = required(method, target);

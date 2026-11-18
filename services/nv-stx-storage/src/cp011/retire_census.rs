@@ -1,0 +1,305 @@
+//! S4.3 PR-C slice C1 (SEAM-03 owner nv-stx5's ruling R-S43C1 of 16 November 2026; the XO's split of the same day):
+//! the key-version retirement census of one exact `KeyRef` v, storage's half of `RetireKey` (`RetireKeyBody.census`).
+//! Storage reports facts only; the KMS decides whether they are late enough after v stopped issuing.
+//!
+//! - **One snapshot.** The census opens ONE read snapshot under the kernel-minted `RetireCensus` scope
+//!   ([`MetadataScope::for_retire_census`]), which admits only gets and scans of the namespace's RecordDirectory
+//!   `0x22`, StagingLease `0x24` and SupersedingEnvelope `0x26` rows. `snapshot_commit_ts` is that snapshot's read
+//!   timestamp; `census_at_ms` is the lower bound of the qualified trusted time the caller read right before.
+//! - **Rows by range.** Both RecordDirectory ranges are paged to the end: plain `ns ‖ 0x22 ‖ *`, then grouped
+//!   `ns ‖ 0xE7 ‖ *` (whose other grouped families count toward the bound and are not returned). A row counts in every
+//!   protection state (staged, protected, retiring, retired), because the census reads no version row: a noncurrent or
+//!   withdrawn version's records count like the current one's.
+//! - **What counts.** A record counts when its directory `key_ref` is exactly v, unless its newest SupersedingEnvelope
+//!   `0x26` row names v's key (authority, domain, key ID) at a later version (R-S43C1). It also counts when that newest
+//!   row is exactly v: a record created under an earlier version and rewrapped to v has its current envelope under v
+//!   (`RewrapCensus.outstanding`: the newest `0x26` row, else the in-record envelope). A row with no `key_ref`, or of
+//!   another key lineage, does not count. A `key_ref` that is not a valid `KeyRef` fails the census; it is never skipped.
+//! - **Complete or nothing.** At most [`CENSUS_MAX_ROWS`] raw rows are read; a census that reaches the bound with any
+//!   range unread is `ERR_LIMIT_EXCEEDED`, and a store, cursor or deadline failure is the snapshot's error. Neither
+//!   returns a census.
+//! - **Pins.** The census is refused (`ERR_FAILED_PREREQUISITE`) while a snapshot lease, backup pin or reclaim floor of
+//!   the namespace is older than the census snapshot (SEAM-03 §3.14-§3.15), read through [`CensusPins`]. No such read
+//!   exists yet: the only product implementation, [`UnreadablePins`], refuses every census (`ERR_NOT_AVAILABLE`).
+//! - **Staging.** StagingLease `0x24` rows carry no creation time, so any open row reports
+//!   `oldest_open_staging_ms = 1` (an unknown age, which the KMS treats as older than any stop); none reports 0.
+//!   Multi-node one-sync (M9 part 3) needs a TiKV-visible marker of an acknowledged, unpublished write, which is a real
+//!   `0x24` writer; until then this clause sees only what is in TiKV.
+//! - **Fail closed.** [`retire_census`] refuses every census until [`PUBLICATION_GUARD_IN_PLACE`] is true.
+//!
+//! Read only: the census holds a snapshot source and no transaction. It logs counts only.
+#![cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the management route that runs the census is S4.3 PR-C's follow-up"
+    )
+)]
+
+use nv_stx_errors::{ErrorCode, NvStxError, err, lk, md};
+use nv_stx_kms_client::pool::{KeyRef, RewrapCensus};
+use nv_stx_locks::QualifiedNow;
+use nv_stx_metadata::authority::{
+    CensusPart, MAX_SCAN_READ, MetadataScope, ReadSnapshot, ScopedRange,
+};
+use nv_stx_metadata::records::record_directory::{RecordDirectoryEntry, SupersedingEnvelope};
+use nv_stx_object_io::pipeline::get::SnapshotSource;
+use nv_stx_types::context::RetireCensusGrant;
+use nv_stx_types::id::RecordId;
+use nv_stx_types::scope::NamespaceScope;
+
+/// The most raw RecordDirectory rows one census reads, both ranges together (a grouped range's other families
+/// included). A larger namespace cannot complete a census, so its key versions cannot retire, until a `key_ref` index
+/// (a format change) exists.
+pub(crate) const CENSUS_MAX_ROWS: u64 = 1_000_000;
+
+/// nv-stx5's ruling R-S43C1-b: before any key version may retire, a publication guard must refuse, inside the
+/// publication transaction, a record sealed under a DEK lease past its deadline, on PUT, UploadPart,
+/// CompleteMultipartUpload, CopyObject and UploadPartCopy; and the census must be refused while the node's pending
+/// one-sync set holds an acknowledged, unpublished record under the version. That is S4.3 slice C2, which flips this
+/// const. Until then [`retire_census`] refuses every census: "publication guard not in place".
+pub(crate) const PUBLICATION_GUARD_IN_PLACE: bool = false;
+
+/// The static origin of every census refusal (operator audience only).
+const ORIGIN: &str = "nv-stx-storage/cp011.retire_census";
+
+fn refused(code: ErrorCode) -> NvStxError {
+    NvStxError::builder(code).origin(ORIGIN).build()
+}
+
+/// The namespace's oldest MVCC pin a census must not be older than: its snapshot leases, its backup pins and its
+/// reclaim floor (SEAM-03 §3.14-§3.15).
+pub(crate) trait CensusPins: Sync {
+    /// The oldest timestamp any snapshot lease, backup pin or reclaim floor of `namespace` protects; `None` when the
+    /// namespace holds none.
+    ///
+    /// # Errors
+    /// Any failure to read them; the census is then refused, never taken as "no pin".
+    fn oldest_pin_ts(
+        &self,
+        namespace: &NamespaceScope,
+    ) -> impl Future<Output = Result<Option<u64>, NvStxError>> + Send;
+}
+
+/// The product's [`CensusPins`]: storage has no read of a namespace's pins today. Namespace snapshot leases are
+/// deployment-domain ProtectedTimestampLease `0x05` rows that only CP-019's GC coordinator scans and the `RetireCensus`
+/// scope cannot read; no backup pin or reclaim floor exists (object-io's `reclaim_floor` is `None`). So every census is
+/// refused with `ERR_NOT_AVAILABLE`, never taken as "no pin".
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct UnreadablePins;
+
+impl CensusPins for UnreadablePins {
+    async fn oldest_pin_ts(&self, _: &NamespaceScope) -> Result<Option<u64>, NvStxError> {
+        tracing::warn!(
+            "storage: retirement census: no read of the namespace's snapshot leases, backup pins or reclaim floor; refused"
+        );
+        Err(refused(err::ERR_NOT_AVAILABLE))
+    }
+}
+
+/// `RetireKey`'s census of `v`, refused until the publication guard exists: [`census_counts`], then the refusal
+/// "publication guard not in place" (`ERR_FEATURE_DISABLED`) while [`PUBLICATION_GUARD_IN_PLACE`] is false.
+///
+/// # Errors
+/// [`census_counts`]' refusals; `ERR_FEATURE_DISABLED` for every complete census while the guard is not in place.
+pub(crate) async fn retire_census<S: SnapshotSource, P: CensusPins>(
+    snaps: &S,
+    grant: RetireCensusGrant,
+    now: &QualifiedNow,
+    pins: &P,
+    v: &KeyRef,
+) -> Result<RewrapCensus, NvStxError> {
+    let census = census_counts(snaps, grant, now, pins, v).await?;
+    // R-S43C1-b: no version retires before the publication guard and the pending one-sync blocker exist (slice C2)
+    if !PUBLICATION_GUARD_IN_PLACE {
+        tracing::warn!(
+            outstanding = census.outstanding,
+            "storage: retirement census: publication guard not in place"
+        );
+        return Err(refused(err::ERR_FEATURE_DISABLED));
+    }
+    Ok(census)
+}
+
+/// The census of the exact key `v` in `grant`'s namespace (module docs): one snapshot under the grant's `RetireCensus`
+/// scope, both RecordDirectory ranges to the end within [`CENSUS_MAX_ROWS`], each counted row's newest `0x26` row in
+/// the same snapshot, the namespace's pins against the snapshot, and its open StagingLease rows. `now` is the qualified
+/// trusted time the caller read right before; its lower bound is `census_at_ms`.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`: `v` is a key of another namespace than the grant's.
+/// - `LK_TIME_UNQUALIFIED`: `now`'s lower bound is not a positive Unix ms.
+/// - `ERR_LIMIT_EXCEEDED`: the bound was reached with a range unread (incomplete).
+/// - `MD_VALUE_MALFORMED`: a directory or `0x26` `key_ref` that is not a valid `KeyRef`.
+/// - `ERR_FAILED_PREREQUISITE`: a pin of the namespace is older than the snapshot; the pin read's error.
+/// - The snapshot's: its open, a page, a cursor, its deadline (`MD_DEADLINE`) or a malformed row.
+pub(crate) async fn census_counts<S: SnapshotSource, P: CensusPins>(
+    snaps: &S,
+    grant: RetireCensusGrant,
+    now: &QualifiedNow,
+    pins: &P,
+    v: &KeyRef,
+) -> Result<RewrapCensus, NvStxError> {
+    census_within(snaps, grant, now, pins, v, CENSUS_MAX_ROWS).await
+}
+
+/// [`census_counts`] under a row bound of `max_rows` (tests run it with a small one).
+pub(super) async fn census_within<S: SnapshotSource, P: CensusPins>(
+    snaps: &S,
+    grant: RetireCensusGrant,
+    now: &QualifiedNow,
+    pins: &P,
+    v: &KeyRef,
+    max_rows: u64,
+) -> Result<RewrapCensus, NvStxError> {
+    let namespace = grant.scope();
+    // a census answers for its own namespace's keys only
+    if *v.domain().scope() != namespace {
+        tracing::warn!(
+            "storage: retirement census: the key is not of the grant's namespace; refused"
+        );
+        return Err(refused(md::MD_SCOPE_VIOLATION));
+    }
+    // SEAM-06 INV-LK-35: the census time is the qualified lower bound, never a host clock
+    let Some(census_at_ms) = u64::try_from(now.lower().as_millis())
+        .ok()
+        .filter(|ms| *ms > 0)
+    else {
+        tracing::warn!("storage: retirement census: no positive qualified time; refused");
+        return Err(refused(lk::LK_TIME_UNQUALIFIED));
+    };
+    let scope = MetadataScope::for_retire_census(grant);
+    let mut snap = snaps.open_snapshot(&scope).await?;
+    let snapshot_commit_ts = snap.read_ts().store_version();
+    if snapshot_commit_ts == 0 {
+        return Err(refused(err::ERR_INTERNAL));
+    }
+    let want = v.to_bytes();
+    let (mut scanned, mut counted, mut matched) = (0u64, 0u64, 0u64);
+    for part in [CensusPart::Plain, CensusPart::Grouped] {
+        let mut after = None;
+        loop {
+            let left = max_rows.saturating_sub(scanned);
+            if left == 0 {
+                // incomplete: the bound is reached with this range not read to its end
+                tracing::warn!(
+                    scanned,
+                    max_rows,
+                    "storage: retirement census: row bound reached; incomplete, refused"
+                );
+                return Err(refused(err::ERR_LIMIT_EXCEEDED));
+            }
+            let limit = u32::try_from(left.min(u64::from(MAX_SCAN_READ))).unwrap_or(MAX_SCAN_READ);
+            let page = snap
+                .scan_directory_census(part, after.take(), limit)
+                .await
+                .inspect_err(|e| {
+                    tracing::warn!(code = %e.code(), scanned, "storage: retirement census: a page failed; incomplete, refused");
+                })?;
+            scanned = scanned.saturating_add(u64::from(page.scanned));
+            for (record, row) in &page.rows {
+                match under_v(&mut snap, record, &row.record, v, &want).await? {
+                    Under::No => {}
+                    Under::Lineage => matched += 1,
+                    Under::Yes => {
+                        matched += 1;
+                        counted += 1;
+                    }
+                }
+            }
+            match page.next {
+                Some(c) => after = Some(c),
+                None => break,
+            }
+        }
+    }
+    // No census while an older reader of the namespace may still see rows below the snapshot (SEAM-03 §3.14-§3.15)
+    if let Some(pin) = pins.oldest_pin_ts(&namespace).await?
+        && pin < snapshot_commit_ts
+    {
+        tracing::warn!(
+            "storage: retirement census: a pin of the namespace is older than the census snapshot; refused"
+        );
+        return Err(refused(err::ERR_FAILED_PREREQUISITE));
+    }
+    // StagingLease rows carry no creation time: any open one is of unknown age (1, older than any stop)
+    let staging = snap.scan_staging_leases(None, 1).await?;
+    let oldest_open_staging_ms = u64::from(!staging.rows.is_empty());
+    tracing::info!(
+        scanned,
+        lineage_rows = matched,
+        outstanding = counted,
+        staging_open = !staging.rows.is_empty(),
+        "storage: retirement census complete"
+    );
+    Ok(RewrapCensus {
+        outstanding: counted,
+        snapshot_commit_ts,
+        census_at_ms,
+        oldest_open_staging_ms,
+    })
+}
+
+/// Whether one directory row's record has its current envelope under `v`.
+enum Under {
+    /// Another key lineage, or no key.
+    No,
+    /// v's lineage, its current envelope under another version.
+    Lineage,
+    /// Its current envelope is under v.
+    Yes,
+}
+
+/// The same key as `v` up to its version: authority, domain and key ID.
+fn same_lineage(a: &KeyRef, v: &KeyRef) -> bool {
+    a.authority() == v.authority() && a.domain() == v.domain() && a.key_id() == v.key_id()
+}
+
+fn key_ref_of(bytes: &[u8]) -> Result<KeyRef, NvStxError> {
+    KeyRef::from_bytes(bytes).map_err(|_| {
+        tracing::warn!("storage: retirement census: a key_ref is not a KeyRef; refused");
+        refused(md::MD_VALUE_MALFORMED)
+    })
+}
+
+/// The census rule for one row (module docs): its `key_ref` and, for a row of v's lineage, its newest `0x26` row read
+/// in the census snapshot.
+async fn under_v<Sn: ReadSnapshot>(
+    snap: &mut Sn,
+    record: &RecordId,
+    entry: &RecordDirectoryEntry,
+    v: &KeyRef,
+    want: &[u8],
+) -> Result<Under, NvStxError> {
+    if entry.key_ref.is_empty() {
+        return Ok(Under::No);
+    }
+    let created = key_ref_of(&entry.key_ref)?;
+    // a record has one key lineage: a rewrap moves it to another version of its own key ID only
+    if created.key_id() != v.key_id() {
+        return Ok(Under::No);
+    }
+    let newest = snap
+        .scan::<SupersedingEnvelope>(&ScopedRange::of_record(record), 1)
+        .await?;
+    let created_under_v = entry.key_ref.as_slice() == want;
+    let Some((_, row)) = newest.into_iter().next() else {
+        return Ok(if created_under_v {
+            Under::Yes
+        } else {
+            Under::Lineage
+        });
+    };
+    let current = key_ref_of(&row.record.key_ref)?;
+    let rewrapped_to_v = row.record.key_ref.as_slice() == want;
+    // R-S43C1: a newer version of v's own key supersedes the creation envelope
+    let superseded = same_lineage(&current, v) && current.version().get() > v.version().get();
+    Ok(if rewrapped_to_v || (created_under_v && !superseded) {
+        Under::Yes
+    } else {
+        Under::Lineage
+    })
+}
+
+#[cfg(test)]
+mod tests;

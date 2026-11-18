@@ -9,6 +9,13 @@
 //!   job, i.e. the card's `/v1/system/upgrades` with `artifact_kind = core` over the channel (DIST §2.2 L69, never
 //!   SSH replacement). It reports the channel drop and decides completion only by the loaded digest after the
 //!   reconnect (DIST §2.2 L71): upload or restart success is never proof.
+//!   - With `--session <ds_…>` (WP-D1-06 task 6 proper, S2.6) the job is created through the development session's
+//!     `D/deployments` (`nv-stxctl console dev deployments create`, SEAM-17 §3.18.5): the console checks the session
+//!     permits `deployments` and pinned the target card. The create carries an `Idempotency-Key` (generated, or the
+//!     `--idempotency-key` of an earlier run to replay it), and the job is read back through `D/deployments/{dj}`
+//!     until it is terminal or `--wait` has passed. A refusal is "nothing done"; an answer that names no job is
+//!     outcome unknown, with the replay command.
+//!   - Without `--session` the job is created through `S/deployment-jobs` (`nv-stxctl console deploy`).
 //!
 //! Both drive `nv-stxctl` for the console calls (its pinned console TLS and session token; the caller passes its
 //! console flags through), and `ssh`/`ssh-keygen` (OpenSSH) for the card.
@@ -26,13 +33,14 @@ use std::io::Write;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// The `nv-stxctl` global options a caller may pass through for the console (its §3.24.1 console authority). None of
 /// them carries a secret: the token stays in the file `--token-file` names.
-const CONSOLE_FLAGS: [&str; 4] = ["--profile", "--endpoint", "--pin", "--token-file"];
+pub(crate) const CONSOLE_FLAGS: [&str; 4] = ["--profile", "--endpoint", "--pin", "--token-file"];
 
 /// `core update --wait` default: the console's reconnect timeout (600 s) plus the plan and install time.
-const DEFAULT_WAIT_S: u32 = 900;
+pub(crate) const DEFAULT_WAIT_S: u32 = 900;
 
 /// Parsed `core bootstrap` arguments.
 #[derive(Debug, PartialEq, Eq)]
@@ -53,8 +61,17 @@ pub(crate) struct UpdateArgs {
     pub(crate) package: PathBuf,
     pub(crate) target: String,
     pub(crate) wait_s: u32,
+    /// `--session <ds_…>`: create the job through the session's `D/deployments` (task 6); else `S/deployment-jobs`.
+    pub(crate) session: Option<String>,
+    /// `--idempotency-key`: the `D/deployments` create's key, to replay an earlier run; generated when absent.
+    pub(crate) key: Option<String>,
+    /// How often the session path reads the job back.
+    pub(crate) poll: Duration,
     pub(crate) tools: Tools,
 }
+
+/// How often `core update --session` reads the deployment back.
+pub(crate) const POLL: Duration = Duration::from_secs(5);
 
 /// The external programs and the console flags passed to `nv-stxctl`.
 #[derive(Debug, PartialEq, Eq)]
@@ -96,7 +113,7 @@ fn valid_account(a: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-fn prefixed_id(s: &str, prefix: &str) -> bool {
+pub(crate) fn prefixed_id(s: &str, prefix: &str) -> bool {
     s.strip_prefix(prefix)
         .is_some_and(|r| word(r, 64, b"") && !r.is_empty())
 }
@@ -131,7 +148,14 @@ pub(crate) fn parse_core(args: &[String]) -> Result<CoreCmd, String> {
                 "--ssh-keygen",
             ]
         } else {
-            &["--package", "--target", "--wait", "--nv-stxctl"]
+            &[
+                "--package",
+                "--target",
+                "--wait",
+                "--session",
+                "--idempotency-key",
+                "--nv-stxctl",
+            ]
         };
         if !allowed.contains(&name) && !CONSOLE_FLAGS.contains(&name) {
             return Err(format!("core {verb}: unexpected argument {a:?}"));
@@ -215,16 +239,39 @@ pub(crate) fn parse_core(args: &[String]) -> Result<CoreCmd, String> {
                 .filter(|n| (1..=86_400).contains(n))
                 .ok_or_else(|| format!("core update: --wait {w:?} is not 1-86400 seconds"))?,
         };
+        let session = vals.get("--session").cloned();
+        if let Some(s) = &session
+            && !prefixed_id(s, "ds_")
+        {
+            return Err(format!("core update: --session {s:?} is not a ds_… ID"));
+        }
+        let key = vals.get("--idempotency-key").cloned();
+        if let Some(k) = &key {
+            if session.is_none() {
+                return Err(
+                    "core update: --idempotency-key belongs to the session path (--session ds_…)"
+                        .to_owned(),
+                );
+            }
+            if nv_stx_mgmt_api::package::idempotency(k).is_err() {
+                return Err(format!(
+                    "core update: --idempotency-key {k:?} is not 16-128 of [A-Za-z0-9._~-]"
+                ));
+            }
+        }
         Ok(CoreCmd::Update(UpdateArgs {
             package: need("--package")?.into(),
             target,
             wait_s,
+            session,
+            key,
+            poll: POLL,
             tools,
         }))
     }
 }
 
-fn read(path: &Path) -> Result<Vec<u8>, Failure> {
+pub(crate) fn read(path: &Path) -> Result<Vec<u8>, Failure> {
     std::fs::read(path).map_err(|e| Failure::io(path, &e))
 }
 
@@ -423,7 +470,7 @@ fn install_script(deb: &CheckedCoreDeb, sha_hex: &str) -> String {
 /// `nv-stxctl --authority console <console flags> --output json <args>`. `--authority console` always: without it an
 /// explicit `--endpoint`/`--pin` falls back to node authority and the console verbs are unknown there (a console
 /// profile agrees with it; a node profile is refused by nv-stxctl).
-fn ctl(t: &Tools, args: &[&str]) -> Result<(bool, String, String), Failure> {
+pub(crate) fn ctl(t: &Tools, args: &[&str]) -> Result<(bool, String, String), Failure> {
     let mut v = vec!["--authority".to_owned(), "console".to_owned()];
     v.extend(t.console.iter().cloned());
     v.extend(["--output".to_owned(), "json".to_owned()]);
@@ -579,6 +626,9 @@ pub(crate) fn run_update(a: &UpdateArgs) -> Result<Value, Failure> {
             format!("the upload of {pkg} to the console failed: {}", err.trim()),
         ));
     }
+    if let Some(ds) = &a.session {
+        return session_update(a, ds, &artifact);
+    }
     let wait = format!("--wait={}", a.wait_s);
     let (_, out, err) = ctl(
         &a.tools,
@@ -631,11 +681,183 @@ pub(crate) fn run_update(a: &UpdateArgs) -> Result<Value, Failure> {
                 ),
             )
         })?;
-    judge(&dj, &artifact, &row)
+    judge(
+        &dj,
+        &artifact,
+        &row,
+        &format!("nv-stxctl console jobs devices {dj}"),
+    )
 }
 
-/// The rollout row's verdict: `active` with the target as the loaded digest is the only success.
-pub(crate) fn judge(dj: &str, artifact: &str, row: &Value) -> Result<Value, Failure> {
+/// A fresh `Idempotency-Key`: `nvsp-core-` and 128 random bits in hex (42 bytes of `[a-z0-9-]`).
+fn fresh_key() -> Result<String, Failure> {
+    fresh_key_with("nvsp-core")
+}
+
+/// A fresh `Idempotency-Key`: `<prefix>-` and 128 random bits in hex; `prefix` is `[a-z0-9-]`, at most 32 bytes.
+pub(crate) fn fresh_key_with(prefix: &str) -> Result<String, Failure> {
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b))
+        .map_err(|e| Failure::internal(format!("/dev/urandom: {e}")))?;
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Ok(format!("{prefix}-{hex}"))
+}
+
+/// The `kind` of a problem document's public `code` (SEAM-20 §3.12), if it names one.
+pub(crate) fn problem_kind(v: &Value) -> Option<ErrorKind> {
+    let code = v.get("code")?.as_str()?;
+    (0u16..=255)
+        .filter_map(ErrorKind::from_wire)
+        .find(|k| k.public_code() == code)
+}
+
+/// The rollout row of `target` in a `D/deployments/{dj}` view.
+fn device_row(job: &Value, target: &str) -> Option<Value> {
+    job.get("devices")?
+        .as_array()?
+        .iter()
+        .find(|r| r.get("node_id").and_then(Value::as_str) == Some(target))
+        .cloned()
+}
+
+/// `core update --session` (task 6 proper): the job through the session's `D/deployments`, read back through
+/// `D/deployments/{dj}` until it is terminal or `--wait` has passed, then judged by the target's rollout row.
+fn session_update(a: &UpdateArgs, ds: &str, artifact: &str) -> Result<Value, Failure> {
+    let key = match &a.key {
+        Some(k) => k.clone(),
+        None => fresh_key()?,
+    };
+    let replay = format!(
+        "nv-stx-plugin core update --package {} --target {} --session {ds} --idempotency-key {key}",
+        a.package.display(),
+        a.target
+    );
+    let (dj, row) = session_job(&SessionJob {
+        tools: &a.tools,
+        ds,
+        target: &a.target,
+        artifact,
+        kind_args: &[],
+        key: &key,
+        wait_s: a.wait_s,
+        poll: a.poll,
+        replay: &replay,
+        what: "core deployment",
+    })?;
+    let reread = format!("nv-stxctl console dev deployments show {ds} {dj}");
+    let mut summary = judge(&dj, artifact, &row, &reread)?;
+    summary["session_id"] = Value::String(ds.to_owned());
+    summary["idempotency_key"] = Value::String(key);
+    Ok(summary)
+}
+
+/// One deployment created through a development session's `D/deployments` (`nv-stxctl console dev deployments
+/// create`) and read back through `D/deployments/{dj}` until it is terminal or the wait has passed.
+pub(crate) struct SessionJob<'a> {
+    pub(crate) tools: &'a Tools,
+    pub(crate) ds: &'a str,
+    pub(crate) target: &'a str,
+    pub(crate) artifact: &'a str,
+    /// The `create` options after `--target`: none for a core, `--kind …` (and a provider's `--instance …`) else.
+    pub(crate) kind_args: &'a [&'a str],
+    pub(crate) key: &'a str,
+    pub(crate) wait_s: u32,
+    pub(crate) poll: Duration,
+    /// The command that replays the run with the same key.
+    pub(crate) replay: &'a str,
+    /// What is deployed, for the messages ("core deployment", "plugin install").
+    pub(crate) what: &'a str,
+}
+
+/// Runs `j`: the deployment's `dj_…` and the target's last-read rollout row. A console refusal (a problem document)
+/// is "nothing done" with its kind; an answer naming no job is outcome unknown with the replay command; a target row
+/// that was never read is outcome unknown with the re-read command.
+pub(crate) fn session_job(j: &SessionJob<'_>) -> Result<(String, Value), Failure> {
+    let ds = j.ds;
+    let replay = j.replay;
+    let started = Instant::now();
+    let mut argv = vec![
+        "console",
+        "dev",
+        "deployments",
+        "create",
+        ds,
+        j.artifact,
+        "--target",
+        j.target,
+    ];
+    argv.extend_from_slice(j.kind_args);
+    argv.extend(["--idempotency-key", j.key]);
+    let (_, out, err) = ctl(j.tools, &argv)?;
+    let answer = serde_json::from_str::<Value>(&out).ok();
+    let Some(dj) = answer
+        .as_ref()
+        .and_then(|j| j.get("deployment_job_id")?.as_str())
+        .map(str::to_owned)
+    else {
+        // a problem document is the console's refusal: no job was created
+        if let Some(kind) = answer.as_ref().and_then(problem_kind) {
+            return Err(Failure::after(
+                kind,
+                Effect::None,
+                format!(
+                    "session {ds}: the console refused the {} ({}); nothing was sent to the card",
+                    j.what,
+                    err.trim()
+                ),
+            ));
+        }
+        // SEAM-20 INV-ERR-14: a lost answer to a create is never "nothing done"
+        return Err(Failure::after(
+            ErrorKind::OutcomeUnknown,
+            Effect::Unknown,
+            format!(
+                "session {ds}: the deployment's answer was not read ({}); the console may have created it: \
+                 `nv-stxctl console dev deployments list {ds}` tells, and a replay answers the same job: {replay}",
+                err.trim()
+            ),
+        ));
+    };
+    let reread = format!("nv-stxctl console dev deployments show {ds} {dj}");
+    let limit = Duration::from_secs(u64::from(j.wait_s));
+    let mut job = answer.unwrap_or_default();
+    loop {
+        let terminal = matches!(
+            job.get("state").and_then(Value::as_str),
+            Some("completed" | "failed" | "cancelled")
+        );
+        let elapsed = started.elapsed();
+        if terminal || elapsed >= limit {
+            break;
+        }
+        std::thread::sleep(j.poll.min(limit.saturating_sub(elapsed)));
+        let (_, out, _) = ctl(j.tools, &["console", "dev", "deployments", "show", ds, &dj])?;
+        // a read that fails keeps the last view; the next poll (or the limit) decides
+        if let Ok(v) = serde_json::from_str::<Value>(&out)
+            && v.get("deployment_job_id").and_then(Value::as_str) == Some(dj.as_str())
+        {
+            job = v;
+        }
+    }
+    let row = device_row(&job, j.target).ok_or_else(|| {
+        Failure::after(
+            ErrorKind::OutcomeUnknown,
+            Effect::Unknown,
+            format!(
+                "job {dj}: the card's rollout was not read (job state {}); re-read: {reread}",
+                job.get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+            ),
+        )
+    })?;
+    Ok((dj, row))
+}
+
+/// The rollout row's verdict: `active` with the target as the loaded digest is the only success. `reread` is the
+/// command that reads the row again.
+pub(crate) fn judge(dj: &str, artifact: &str, row: &Value, reread: &str) -> Result<Value, Failure> {
     let s = |k: &str| row.get(k).and_then(Value::as_str);
     let summary = json!({
         "deployment_job_id": dj,
@@ -659,7 +881,7 @@ pub(crate) fn judge(dj: &str, artifact: &str, row: &Value) -> Result<Value, Fail
             Effect::Unknown,
             format!(
                 "job {dj}: not active with the target loaded (channel drop and reconnect not confirmed): {summary}; \
-                 re-read: nv-stxctl console jobs devices {dj}"
+                 re-read: {reread}"
             ),
         )),
     }

@@ -1,4 +1,6 @@
-//! `plugins import-dir <dir>` (WP-D3-29 task 3, card-direct half; SEAM-23 §3.16 offline bundles, SEAM-19 §3.14).
+//! `plugins import-dir <dir>` (WP-D3-29 task 3, card-direct half; SEAM-23 §3.16 offline bundles, SEAM-19 §3.14), and
+//! `console packages import-dir <dir>` (WP-D3-26 task 2): the same run over the console's upload contract
+//! ([`run_over`]).
 //!
 //! - **The bundle** is one directory holding the profile (the one `.nvx` whose manifest `artifact_kind` is
 //!   `profile`), one `.nvx` for each of the profile's pins (its manifest `dependencies[]`, each matched by digest, name
@@ -8,8 +10,8 @@
 //!   digest, an unreadable artifact or a malformed envelope is refused with exit 2, naming the file.
 //! - **The trust envelope is shape-checked, then skipped**: import-dir never changes the trust policy, and the CLI
 //!   never builds a policy from the envelope. The envelope is applied together with the policy it signs, through
-//!   `trust update --timestamp` (`X-Nv-Stx-Trust-Timestamp`). The summary says `applied: false` and why; the card
-//!   still verifies every artifact under the policy in force.
+//!   `trust update --timestamp` on a card or `console trust set --timestamp` on a console (`X-Nv-Stx-Trust-Timestamp`).
+//!   The summary says `applied: false` and why; the card still verifies every artifact under the policy in force.
 //! - **Order:** the pins in `dependencies[]` order, then the profile, each through `plugins upload`'s flow on the
 //!   file handle the preflight opened. The first failure stops the run.
 //! - **Output:** each upload's progress on stderr as `plugins upload` prints it; one JSON summary on stdout.
@@ -40,7 +42,7 @@ pub(crate) const TRUST_TIMESTAMP_TYPE: &str = "application/vnd.nv-stx.trust-time
 /// The largest trust envelope read.
 const MAX_ENVELOPE: u64 = 1 << 20;
 /// Why the envelope is not sent (the summary's `trust.reason`).
-pub(crate) const TRUST_REASON: &str = "import-dir does not change the trust policy; apply the envelope with the policy it signs: `trust update --timestamp`";
+pub(crate) const TRUST_REASON: &str = "import-dir does not change the trust policy; apply the envelope with the policy it signs: `trust update --timestamp` on a card, `console trust set --timestamp` on a console";
 
 /// One `.nvx` of the bundle, opened by the preflight.
 struct Member {
@@ -323,10 +325,22 @@ fn outcome(buf: &[u8], entry: &mut serde_json::Map<String, Value>, verified: boo
     }
 }
 
-/// Runs `plugins import-dir <dir>`.
+/// Runs `plugins import-dir <dir>` against the node `r`.
 pub(super) fn run(
     r: &Remote,
     pin: MgmtPin,
+    client: &UploadClient<'_>,
+    dir: &Path,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    run_over(&upload::NodeLink { r, pin }, client, dir, out, err)
+}
+
+/// Stages the bundle `dir` over `link`: a node's management API (`plugins import-dir`) or the console's (`console
+/// packages import-dir`, WP-D3-26 task 2), which serve the same SEAM-17 §3.14.2 upload contract.
+pub(crate) fn run_over(
+    link: &dyn upload::Link,
     client: &UploadClient<'_>,
     dir: &Path,
     out: &mut impl Write,
@@ -350,7 +364,7 @@ pub(super) fn run(
         profile.want.expected_digest,
         bundle.order.len().saturating_sub(1)
     );
-    // the trust slot, before any artifact is staged, sends nothing: no node route takes the envelope (SEAM-17
+    // the trust slot, before any artifact is staged, sends nothing: no upload route takes the envelope (SEAM-17
     // §3.12), and the CLI never builds a policy from it
     let _ = writeln!(err, "trust {}: not applied: {TRUST_REASON}", bundle.trust);
     let mut artifacts = Vec::new();
@@ -375,7 +389,7 @@ pub(super) fn run(
         let mut buf = Vec::new();
         // SEAM-20 INV-ERR-14: the reserve key is the artifact's digest, so a rerun replays a verified session and
         // resumes an open one instead of opening a second
-        let own = upload::run_open(r, pin, client, &m.handle, &m.want, &mut buf, err);
+        let own = upload::run_open_over(link, client, &m.handle, &m.want, &mut buf, err);
         outcome(&buf, &mut entry, own == 0);
         if own == 0 {
             staged = staged.saturating_add(1);
