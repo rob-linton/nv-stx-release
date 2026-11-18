@@ -2074,6 +2074,42 @@ mod jobs {
         assert!(!of_class(&unknown, EventClass::ObjectCommitted));
     }
 
+    /// (S3.9 slice 5a, SEAM-03 owner ruling (ii) point 2) DENY: a row of a class this binary does not register (here in
+    /// the very data shape both feeds decode) is delivered by neither feed, and neither feed stalls on it: each passes it
+    /// unseen and its cursor reaches the end.
+    #[test]
+    fn s39_5a_an_unknown_class_row_is_delivered_by_neither_feed() {
+        static NOW: AtomicU64 = AtomicU64::new(97_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        shaped(&mem, 1, EventClass::ObjectCommitted, b"k1", 0x31, 0x21);
+        shaped(&mem, 2, EventClass::ObjectCommitted, b"k2", 0x32, 0x22);
+        shaped(&mem, 3, EventClass::JobRequested, b"k3", 0x33, 0x23);
+        mem.outbox
+            .lock()
+            .unwrap()
+            .get_mut(&(P, 2))
+            .unwrap()
+            .1
+            .r#type = "nvstx.some-later-class.v1".into();
+        let (fc, sc) = feed();
+        let fc = fc.with_jobs(Jobs::with_holder(A, now));
+        let (fr, sr) = feed();
+        let fr = fr
+            .with_kind(FeedKind::REQUESTED)
+            .with_jobs(Jobs::with_holder(B, now));
+        fc.committed(&c, bucket(), P);
+        fr.committed(&c, bucket(), P);
+        assert_eq!(block_on(fc.run_once(&mem)).delivered, 1);
+        assert_eq!(block_on(fr.run_once(&mem)).delivered, 1);
+        assert_eq!(keys(&sc), vec![b"k1".to_vec()]);
+        assert_eq!(keys(&sr), vec![b"k3".to_vec()]);
+        assert_eq!(acked_by(&mem, &c, "dev-gate/object.committed"), 3);
+        assert_eq!(acked_by(&mem, &c, "dev-gate/job.requested"), 3);
+    }
+
     /// (S3.9 slice 5a) A request is its own job: a `job.requested` event of a version whose `object.committed` job
     /// already ran is a second job (its key the request's, never the version's), so its rerun is delivered, never
     /// deduped to the original; a second request of the same version is a third; the same request event met again
