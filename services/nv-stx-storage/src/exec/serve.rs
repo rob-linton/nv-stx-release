@@ -2089,6 +2089,7 @@ impl<S: ExecSource> ExecHost<S> {
                     namespace = %scope.namespace,
                     refused = n.refused,
                     quarantined = n.quarantined,
+                    kept_versioned = n.kept_versioned,
                     segments = scanned.len(),
                     "BENCH REPLAY: answered PUTs were refused (no live namespace view or stand-in, a bucket not \
                      Active, or a writer lock) or quarantined; their segments stay off the replay floor and every \
@@ -2115,6 +2116,7 @@ impl<S: ExecSource> ExecHost<S> {
                 held_unresolved = n.held_unresolved,
                 reconciled_superseded = n.reconciled_superseded,
                 replay_quarantined = n.quarantined,
+                kept_versioned = n.kept_versioned,
                 v1_audit_ids_reminted = n.v1_audit_ids_reminted,
                 "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
             );
@@ -6982,6 +6984,12 @@ impl<S: ExecSource> SessionExec<S> {
             self.host.reclaim.live().has_remote()
                 && super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope()),
         ) {
+            ack.fell_back();
+            return two_sync();
+        }
+        // S6.24 slice 1 (XO ruling R0): an Enabled bucket's PUTs keep one-sync on a bed build, its Completes do not (a
+        // one-sync Complete names no version); decided before anything is written
+        if ack.puts_only(bucket) {
             ack.fell_back();
             return two_sync();
         }
