@@ -4,9 +4,11 @@
 //! The order of a session is [`crate::consensus::peer::PeerSession`]'s: no unseal frame before peer admission
 //! (INV-KMS-09), none to or from an approved pending join, and an `UNSEAL_TRANSFER` only as the answer to this
 //! session's own `UNSEAL_REQUEST`, once (INV-KMS-10). On top of that gate:
-//! - the unsealed member answers ([`answer_request`]) only while policy `peer_unseal` is true (SEAM-22 OD-KMS-05 (a),
-//!   the default), only when it holds ARR ([`HeldArr`], kept only under that policy), only to a request that names the
-//!   admitted peer itself, and only for its own recovery generation;
+//! - the unsealed member answers ([`answer_request`]) only on a session that proves its peer was admitted as a
+//!   committed member and asked ([`PeerSession::unseal_requester`]; the answer takes the session, never a member ID),
+//!   only while policy `peer_unseal` is true (SEAM-22 OD-KMS-05 (a), the default), only when it holds ARR
+//!   ([`HeldArr`], kept only under that policy), only to a request that names that admitted peer itself, and only
+//!   for its own recovery generation;
 //! - the transfer body is built in a locked, non-dumpable arena slot ([`TransferBody`]) and decoded on the other side
 //!   straight into locked slots ([`receive_transfer`], which wipes the bytes it read), and must echo the request's
 //!   nonce;
@@ -26,6 +28,7 @@ use core::fmt;
 use nv_stx_types::id::KmsMemberId;
 use zeroize::Zeroize;
 
+use crate::consensus::peer::PeerSession;
 use crate::hierarchy::KEY_LEN;
 use crate::seal::shamir::SECRET_LEN;
 use crate::seal::unseal::{HeldArr, PeerArr};
@@ -112,6 +115,8 @@ impl Default for PeerUnsealPolicy {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum UnsealRefused {
+    /// The session is not an admitted, committed member's with an `UNSEAL_REQUEST` received and unanswered.
+    NotAdmitted,
     /// Policy `peer_unseal` is false.
     PolicyOff,
     /// This member holds no ARR (sealed, or unsealed under `peer_unseal = false`).
@@ -129,6 +134,9 @@ pub enum UnsealRefused {
 impl fmt::Display for UnsealRefused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            UnsealRefused::NotAdmitted => f.write_str(
+                "peer unseal: no admitted, committed member's request outstanding on the session",
+            ),
             UnsealRefused::PolicyOff => f.write_str("peer unseal: policy peer_unseal is false"),
             UnsealRefused::NoArr => f.write_str("peer unseal: this member holds no ARR"),
             UnsealRefused::OtherMember => {
@@ -227,20 +235,27 @@ impl Writer<'_> {
     }
 }
 
-/// The unsealed member's answer to `req` from `peer`, the member this session admitted (§3.13 `UNSEAL_TRANSFER`): its
-/// ARR, its recovery generation, every SEK generation it holds and the request's nonce, built in a locked slot. The
-/// session gate is the caller's: it calls this only after `PeerSession::receive(UNSEAL_REQUEST)` accepted the frame,
-/// and sends the body only if `PeerSession::send(UNSEAL_TRANSFER)` does.
+/// The unsealed member's answer to `req`, received on `session` (§3.13 `UNSEAL_TRANSFER`): its ARR, its recovery
+/// generation, every SEK generation it holds and the request's nonce, built in a locked slot. Whom it goes to comes
+/// only from `session` ([`PeerSession::unseal_requester`]): a session whose peer passed admission as a committed
+/// member and whose `UNSEAL_REQUEST` was received and is unanswered. The caller then sends the body only if
+/// `PeerSession::send(UNSEAL_TRANSFER)` accepts it.
 ///
 /// # Errors
-/// [`UnsealRefused`]: the policy is off, no ARR is held, the request names another member or another recovery
-/// generation, or the body cannot be built in locked memory.
+/// [`UnsealRefused`]: the session is not an admitted, committed member's with a request outstanding, the policy is
+/// off, no ARR is held, the request names another member or another recovery generation, or the body cannot be built
+/// in locked memory.
 pub fn answer_request(
     policy: PeerUnsealPolicy,
-    peer: KmsMemberId,
+    session: &PeerSession,
     req: &UnsealRequest,
     held: Option<&HeldArr>,
 ) -> Result<TransferBody, UnsealRefused> {
+    // SEAM-22 INV-KMS-09, INV-KMS-10: ARR goes only to the member admission checked on this session, a committed
+    // member that asked on it; never to a peer ID the caller names
+    let peer = session
+        .unseal_requester()
+        .ok_or(UnsealRefused::NotAdmitted)?;
     // SEAM-22 OD-KMS-05: a site with peer_unseal = false unseals only with officers
     if !policy.peer_unseal {
         return Err(UnsealRefused::PolicyOff);

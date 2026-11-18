@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::consensus::peer::tests::{World, after_hello, member_31, mid};
-use crate::consensus::peer::{PeerFrameType, PeerGateError};
+use crate::consensus::peer::{PeerFrameType, PeerGateError, PeerSession};
 use crate::seal::peer_unseal::{
     PeerUnsealError, PeerUnsealPolicy, UnsealRefused, UnsealRequest, answer_request,
     receive_transfer,
@@ -56,11 +56,21 @@ fn request(g: &Genesis) -> UnsealRequest {
     }
 }
 
+/// The giver's end of a session on which committed member 0x31 was admitted and its `UNSEAL_REQUEST` received.
+fn asked() -> PeerSession {
+    let (mut sealed, mut giver) = after_hello();
+    sealed.admit(&World::ok().facts()).unwrap();
+    giver.admit(&World::ok().facts()).unwrap();
+    sealed.send(PeerFrameType::UnsealRequest).unwrap();
+    giver.receive(PeerFrameType::UnsealRequest).unwrap();
+    giver
+}
+
 /// A unsealed with `peer_unseal = true`, and the transfer body it builds for `req` (as wire bytes).
 fn a_transfer(g: &Genesis, req: &UnsealRequest) -> (UnsealedStore, HeldArr, Vec<u8>) {
     let (a, held) =
         open_store_keep_arr(g.dir.path(), &g.opts, &[g.pinned()], &g.manifest, &g.shares).unwrap();
-    let body = answer_request(PeerUnsealPolicy::default(), mid(0x31), req, Some(&held)).unwrap();
+    let body = answer_request(PeerUnsealPolicy::default(), &asked(), req, Some(&held)).unwrap();
     let wire = body.expose(<[u8]>::to_vec).unwrap();
     (a, held, wire)
 }
@@ -98,13 +108,7 @@ fn u1_allow_a_committed_member_is_unsealed_by_an_admitted_peer() {
     assert_eq!(got, req);
     let (a, held) =
         open_store_keep_arr(g.dir.path(), &g.opts, &[g.pinned()], &g.manifest, &g.shares).unwrap();
-    let body = answer_request(
-        PeerUnsealPolicy::default(),
-        admitted.member_id,
-        &got,
-        Some(&held),
-    )
-    .unwrap();
+    let body = answer_request(PeerUnsealPolicy::default(), &giver, &got, Some(&held)).unwrap();
     giver.send(PeerFrameType::UnsealTransfer).unwrap();
     let mut wire = body.expose(<[u8]>::to_vec).unwrap();
     sealed.receive(PeerFrameType::UnsealTransfer).unwrap();
@@ -119,7 +123,7 @@ fn u1_allow_a_committed_member_is_unsealed_by_an_admitted_peer() {
     );
     // under peer_unseal = false a member unseals the same way and keeps no ARR
     let req2 = request(&g);
-    let body = answer_request(PeerUnsealPolicy::default(), mid(0x31), &req2, Some(&held)).unwrap();
+    let body = answer_request(PeerUnsealPolicy::default(), &asked(), &req2, Some(&held)).unwrap();
     let mut wire = body.expose(<[u8]>::to_vec).unwrap();
     let t = receive_transfer(&mut wire, &req2.nonce).unwrap();
     let (_, none) =
@@ -135,15 +139,25 @@ fn u1_deny_at_the_giver_policy_off_no_arr_other_member_other_generation() {
         open_store_keep_arr(g.dir.path(), &g.opts, &[g.pinned()], &g.manifest, &g.shares).unwrap();
     let off = PeerUnsealPolicy { peer_unseal: false };
     assert!(matches!(
-        answer_request(off, mid(0x31), &req, Some(&held)),
+        answer_request(off, &asked(), &req, Some(&held)),
         Err(UnsealRefused::PolicyOff)
     ));
     assert!(matches!(
-        answer_request(PeerUnsealPolicy::default(), mid(0x31), &req, None),
+        answer_request(PeerUnsealPolicy::default(), &asked(), &req, None),
         Err(UnsealRefused::NoArr)
     ));
+    // the session admitted 0x31; a request naming 0x32 on it is not 0x32's
+    let for_another = UnsealRequest {
+        member_id: mid(0x32),
+        ..req
+    };
     assert!(matches!(
-        answer_request(PeerUnsealPolicy::default(), mid(0x32), &req, Some(&held)),
+        answer_request(
+            PeerUnsealPolicy::default(),
+            &asked(),
+            &for_another,
+            Some(&held)
+        ),
         Err(UnsealRefused::OtherMember)
     ));
     let other_generation = UnsealRequest {
@@ -153,14 +167,60 @@ fn u1_deny_at_the_giver_policy_off_no_arr_other_member_other_generation() {
     assert!(matches!(
         answer_request(
             PeerUnsealPolicy::default(),
-            mid(0x31),
+            &asked(),
             &other_generation,
             Some(&held)
         ),
         Err(UnsealRefused::RecoveryGeneration)
     ));
     // allow: the same request from the peer itself
-    assert!(answer_request(PeerUnsealPolicy::default(), mid(0x31), &req, Some(&held)).is_ok());
+    assert!(answer_request(PeerUnsealPolicy::default(), &asked(), &req, Some(&held)).is_ok());
+}
+
+/// The XO's MAJOR on #3058 (review M1): who receives ARR comes only from the session, never from a member ID the
+/// caller names. DENY: no transfer is built on a session whose peer was never admitted, was admitted as an approved
+/// pending join, was admitted but sent no request, whose request was already answered, or that is closed. ALLOW: the
+/// admitted committed member's outstanding request.
+#[test]
+fn u1_deny_an_answer_on_a_session_without_an_admitted_committed_request() {
+    let g = genesis("u1-session");
+    let req = request(&g);
+    let (_a, held) =
+        open_store_keep_arr(g.dir.path(), &g.opts, &[g.pinned()], &g.manifest, &g.shares).unwrap();
+    let answer = |s: &PeerSession| {
+        answer_request(PeerUnsealPolicy::default(), s, &req, Some(&held)).map(|_| ())
+    };
+    let refused = |s: &PeerSession, why: &str| {
+        assert!(
+            matches!(answer(s), Err(UnsealRefused::NotAdmitted)),
+            "{why}: {:?}",
+            answer(s)
+        );
+    };
+    // never admitted (the hello exchange only)
+    let (_, giver) = after_hello();
+    refused(&giver, "unadmitted");
+    // an approved pending join
+    let mut join = World::ok();
+    join.committed.retain(|m| m.member_id != mid(0x31));
+    join.pending_joins.push(member_31());
+    let (_, mut giver) = after_hello();
+    giver.admit(&join.facts()).unwrap();
+    refused(&giver, "pending join");
+    // admitted and committed, but no request received
+    let (_, mut giver) = after_hello();
+    giver.admit(&World::ok().facts()).unwrap();
+    refused(&giver, "no request");
+    // the request was already answered once
+    let mut giver = asked();
+    giver.send(PeerFrameType::UnsealTransfer).unwrap();
+    refused(&giver, "answered");
+    // closed while the request was outstanding
+    let mut giver = asked();
+    giver.close();
+    refused(&giver, "closed");
+    // allow
+    assert!(answer(&asked()).is_ok());
 }
 
 #[test]
