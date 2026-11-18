@@ -8313,7 +8313,7 @@ mod bed_rerun {
             ///   key has no head (the head moved off it) is `IO_SELECTION_MOVED`: no head, no version and the upload
             ///   still `Initiated` (nothing published, the upload open for the client's retry).
             /// - ALLOW: the same Complete pinned to "no version" (the head unchanged) commits and the head selects it.
-            #[cfg(feature = "bed-config-source")]
+            /// - q150 P1: the arm and its gate compile in every data-path build, so this runs in a product build too.
             #[test]
             fn s47_folder_put_a_pinned_complete_never_answers_early_and_a_moved_head_publishes_nothing()
              {
@@ -8355,6 +8355,15 @@ mod bed_rerun {
                         "may_try_one_sync(\n            self.host.bench.as_ref().is_some_and(|b| b.object_meta()),\n            self.host.pre_publish.is_some(),\n            expected_head.is_some() || t.if_none_match_any,\n        )"
                     ),
                     "the bed arm passes the Complete's pin and its If-None-Match to the gate"
+                );
+                // q150 P1: the gate is no longer behind the bed feature (a product start decided alone tries it too)
+                assert!(
+                    arm[..gate]
+                        .lines()
+                        .rev()
+                        .take(8)
+                        .all(|l| l.trim() != "#[cfg(feature = \"bed-config-source\")]"),
+                    "the Complete arm's gate compiles in every data-path build"
                 );
                 assert!(
                     gate < arm
