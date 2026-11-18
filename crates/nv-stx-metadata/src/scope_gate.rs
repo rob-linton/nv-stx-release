@@ -16,7 +16,11 @@
 //!   delivery reads for the bucket's name and the version's user metadata; get and range-read (read only)
 //!   PluginBinding `0x80`, the event's bucket's binding head and rows, which decide whether the bucket's bindings
 //!   observe the event (WP-D1-07 task 3 part 2). Any outbox write or delete (`0x70`, `0x71`), any write or delete of
-//!   `0x03`, `0x11` or `0x80`, and every other family is refused.
+//!   `0x03`, `0x11` or `0x80`, and every other family is refused, with one exception (S3.7 task 4a; SEAM-03, SEAM-14
+//!   and SEAM-18 rulings of 18 November 2026): the job step that moves a job it read as non-terminal to succeeded,
+//!   dead-letter or cancelled may insert ONE `audit.required` event of kind `ext.job.finished` (system actor
+//!   `storage`, naming that same job) into partition 0, with partition 0's head read and moved by compare-and-set.
+//!   The pairing is checked at commit ([`ScopeGate::marker`]); an event or head move without it is refused.
 //!   PublicationMarker `0x16` is write-only and only as the commit's own standalone marker, in a transaction that also
 //!   wrote an admitted row ([`ScopeGate::marker`]): no typed get, put or delete of `0x16`, no marker-only commit.
 //!
@@ -213,7 +217,12 @@ use crate::records::cluster_session::{
 use crate::records::idempotency::IdempotencyRecord;
 use crate::records::idempotency::METER_CHECKPOINT_OPERATION;
 use crate::records::ingress_group::FAMILY_INGRESS_GROUP;
+use crate::outbox::EventClass;
+use crate::records::job::Job;
+use crate::records::job::JobState;
 use crate::records::outbox::OutboxConsumer;
+use crate::records::outbox::OutboxEvent;
+use crate::records::outbox::class_of;
 use crate::records::role_binding::{
     FAMILY_NAMESPACE_ROLE_BINDING, FAMILY_ROLE_BINDING, NamespaceRoleBinding, RoleBindingState,
 };
@@ -502,6 +511,12 @@ pub fn family_admitted(
                 // binding head and rows read only, so a delivery under the grant follows the same binding plan as one
                 // under a live context (SEAM-16 INV-EXT-18)
                 | (FAMILY_PLUGIN_BINDING, Get | Scan)
+                // SEAM-03 INV-MD-02: (S3.7 task 4a; nv-stx5's SEAM-03, nv-stx7's SEAM-14 and nv-stx3's SEAM-18 rulings
+                // of 18 November 2026) the one outbox write of a job step that ends its job: an ext.job.finished
+                // event in partition 0, inserted, with the head moved by compare-and-set; `ScopeGate::put` and
+                // `ScopeGate::marker` narrow it to exactly that
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
         // SEAM-03 INV-MD-61: (S4.20 slice 1, nv-stx5's ruling Q2) the LB adapter's one write: outbox partition 0 (event
         // insert-if-absent, head get and compare-and-set), the scope's own producer's 0x0B rows (get,
@@ -618,6 +633,25 @@ pub struct ScopeGate {
     /// `LbAdapter` (S4.21 task 5): the key of the own producer's meter `0x0B` row this transaction inserted, if any:
     /// a delete is admitted only beside that insert (the Committed path of an append).
     meter_inserted: Option<Vec<u8>>,
+    /// `FeedDelivery` (S3.7 task 4a): what the transaction's job step read and wrote toward its one audit event,
+    /// allocated on first use (boxed so every other purpose's gate, and each transaction future holding one, stays
+    /// its old size; `None` reads as nothing read or written).
+    feed_audit: Option<Box<FeedAudit>>,
+}
+
+/// `FeedDelivery` (S3.7 task 4a): a transaction's job step and its one `ext.job.finished` audit event.
+#[derive(Debug, Default)]
+struct FeedAudit {
+    /// Each Job `0x82` row this transaction point-read, with its state code (`None`: absent or not decodable), the
+    /// base a terminal move is judged from.
+    jobs_read: Vec<(Vec<u8>, Option<u32>)>,
+    /// The JobId of the `0x82` row this transaction moved from a state read as non-terminal to a terminal one
+    /// (succeeded, dead-letter, cancelled), if any.
+    job_ended: Option<Vec<u8>>,
+    /// The JobId the `ext.job.finished` event this transaction inserted names, if any.
+    job_audited: Option<Vec<u8>>,
+    /// Whether this transaction moved outbox partition 0's head.
+    head_moved: bool,
 }
 
 /// A `0x28` row a revoke read: its value and revision (`None`: absent).
@@ -834,6 +868,7 @@ impl ScopeGate {
                 .flatten(),
             meter_rows: Vec::new(),
             meter_inserted: None,
+            feed_audit: None,
         })
     }
 
@@ -1069,7 +1104,87 @@ impl ScopeGate {
         {
             return Err(violation());
         }
+        // SEAM-03 INV-MD-30: (S3.7 task 4a) a delivery reads partition 0's head only, the one its audit emit moves
+        if self.purpose == ScopePurpose::FeedDelivery
+            && R::FAMILY == FAMILY_OUTBOX_PARTITION_HEAD
+            && !self.partition_zero(R::FAMILY, key)
+        {
+            return Err(violation());
+        }
         Ok(())
+    }
+
+    /// Whether `key` (of `family`, already checked to be this scope's) is outbox partition 0's head or an event in
+    /// partition 0 (`OutboxEventDraft::partition` 0, the namespace-level partition).
+    fn partition_zero(&self, family: u8, key: &[u8]) -> bool {
+        let tail = key
+            .get(self.header.len().saturating_add(1)..)
+            .unwrap_or_default();
+        match family {
+            FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
+            FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
+            _ => false,
+        }
+    }
+
+    /// Under `FeedDelivery` (S3.7 task 4a): a write of `v` (`R`) at `key` that belongs to the one outbox write a job
+    /// step may make. A Job `0x82` put is recorded when it moves the job from a state this transaction read as
+    /// non-terminal to a terminal one; an outbox event is admitted only as the insert into partition 0 of one
+    /// `audit.required` event of kind `ext.job.finished` by the system actor, whose JobId is recorded; the head of
+    /// partition 0 moves only by compare-and-set. [`Self::marker`] pairs the event with the move at commit.
+    fn feed_write<R: Record>(
+        &mut self,
+        key: &[u8],
+        v: &R,
+        expected: Option<Option<u64>>,
+    ) -> Result<(), MdError> {
+        match R::FAMILY {
+            FAMILY_JOB if R::DOMAIN == DomainClass::Namespace => {
+                let read = self
+                    .feed_audit
+                    .as_deref()
+                    .map(|a| a.jobs_read.as_slice())
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|(k, _)| k.as_slice() == key)
+                    .and_then(|(_, s)| *s)
+                    .and_then(JobState::from_code);
+                let new = job_of(v);
+                if let (Some(was), Some(j)) = (read, new)
+                    && !terminal(was)
+                    && JobState::from_code(j.state).is_some_and(terminal)
+                {
+                    self.feed_audit_mut().job_ended = Some(j.job_id);
+                }
+                Ok(())
+            }
+            // SEAM-03 INV-MD-31: the head moves only by compare-and-set at the revision read, never a blind put
+            FAMILY_OUTBOX_PARTITION_HEAD => {
+                if expected.is_none() || !self.partition_zero(R::FAMILY, key) {
+                    return Err(violation());
+                }
+                self.feed_audit_mut().head_moved = true;
+                Ok(())
+            }
+            FAMILY_OUTBOX_EVENT => {
+                // SEAM-03 INV-MD-02: inserted, never overwritten; partition 0; one event per transaction
+                if expected != Some(None)
+                    || !self.partition_zero(R::FAMILY, key)
+                    || self
+                        .feed_audit
+                        .as_deref()
+                        .is_some_and(|a| a.job_audited.is_some())
+                {
+                    return Err(violation());
+                }
+                let job = outbox_of(v)
+                    .and_then(|e| job_finished_of(&e))
+                    .ok_or_else(violation)?;
+                self.feed_audit_mut().job_audited = Some(job);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// After a point read of `R` at `key` answered `got`: a `FeedDelivery` gate remembers each own cursor row's value,
@@ -1099,6 +1214,17 @@ impl ScopeGate {
             let seen = got.and_then(|v| binding_of(&v.record).map(|b| (b, v.revision)));
             self.bindings.retain(|(k, _)| k.as_slice() != key);
             self.bindings.push((key.to_vec(), seen));
+            return;
+        }
+        // (S3.7 task 4a) a FeedDelivery gate remembers each Job 0x82 row it point-read: the base of a terminal move
+        if self.purpose == ScopePurpose::FeedDelivery
+            && R::DOMAIN == DomainClass::Namespace
+            && R::FAMILY == FAMILY_JOB
+        {
+            let seen = got.and_then(|v| job_of(&v.record)).map(|j| j.state);
+            let a = self.feed_audit_mut();
+            a.jobs_read.retain(|(k, _)| k.as_slice() != key);
+            a.jobs_read.push((key.to_vec(), seen));
             return;
         }
         if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
@@ -1286,6 +1412,10 @@ impl ScopeGate {
                 return Err(violation());
             }
         }
+        // SEAM-03 INV-MD-02: (S3.7 task 4a) a delivery's job and audit writes (`feed_write`)
+        if self.purpose == ScopePurpose::FeedDelivery {
+            self.feed_write(key, v, expected)?;
+        }
         if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             self.wrote = true;
             return Ok(());
@@ -1444,8 +1574,28 @@ impl ScopeGate {
             {
                 Err(violation())
             }
+            // SEAM-03 INV-MD-02: (S3.7 task 4a; SEAM-14 condition 3) checked at commit, whatever the write order: an
+            // audit event or a head move commits only with the terminal move of the very job the event names
+            ScopePurpose::FeedDelivery if !self.feed_audit_paired() => Err(violation()),
             _ => Ok(()),
         }
+    }
+
+    /// `FeedDelivery`: the transaction's outbox writes are none at all, or exactly one `ext.job.finished` event with
+    /// partition 0's head moved, naming the job this transaction moved to a terminal state.
+    fn feed_audit_paired(&self) -> bool {
+        let Some(a) = self.feed_audit.as_deref() else {
+            return true;
+        };
+        match &a.job_audited {
+            None => !a.head_moved,
+            Some(job) => a.head_moved && a.job_ended.as_ref() == Some(job),
+        }
+    }
+
+    /// `FeedDelivery`: the transaction's job-step audit state, allocated on first use.
+    fn feed_audit_mut(&mut self) -> &mut FeedAudit {
+        self.feed_audit.get_or_insert_with(Box::default)
     }
 }
 
@@ -1621,6 +1771,59 @@ fn binding_of<R: Record>(v: &R) -> Option<NamespaceRoleBinding> {
         <NamespaceRoleBinding as Record>::SCHEMA_VERSION,
     )
     .ok()
+}
+
+/// The body of a namespace Job `0x82` record, through its own codec (`None` for any other record or a body that fails
+/// it).
+fn job_of<R: Record>(v: &R) -> Option<Job> {
+    if R::DOMAIN != DomainClass::Namespace || R::FAMILY != FAMILY_JOB {
+        return None;
+    }
+    let mut body = Vec::new();
+    v.encode_body(&mut body).ok()?;
+    <Job as Record>::decode_body(&body, <Job as Record>::SCHEMA_VERSION).ok()
+}
+
+/// The body of an OutboxEvent `0x70` record, through its own codec (`None` for any other record or a body that fails
+/// it).
+fn outbox_of<R: Record>(v: &R) -> Option<OutboxEvent> {
+    if R::DOMAIN != DomainClass::Namespace || R::FAMILY != FAMILY_OUTBOX_EVENT {
+        return None;
+    }
+    let mut body = Vec::new();
+    v.encode_body(&mut body).ok()?;
+    <OutboxEvent as Record>::decode_body(&body, <OutboxEvent as Record>::SCHEMA_VERSION).ok()
+}
+
+/// A job state that ends the job (SEAM-16 §3.18.1): succeeded, dead-letter or cancelled.
+const fn terminal(s: JobState) -> bool {
+    matches!(
+        s,
+        JobState::Succeeded | JobState::DeadLetter | JobState::Cancelled
+    )
+}
+
+/// (S3.7 task 4a) The JobId of `e` when it is the one outbox event a `FeedDelivery` transaction may insert: partition 0,
+/// class `audit.required`, carrying a SEAM-18 event that its codec accepts, of kind `ext.job.finished`, by the system
+/// actor `storage` (SEAM-14 condition 2: never a principal under a grant). `None` for anything else.
+fn job_finished_of(e: &OutboxEvent) -> Option<Vec<u8>> {
+    use nv_stx_telemetry::audit::proto::{actor::Actor as ActorForm, audit_details::Details};
+    if e.partition != 0 || class_of(&e.r#type) != Some(EventClass::AuditRequired) {
+        return None;
+    }
+    let d = nv_stx_telemetry::audit::decode(&e.data).ok()?;
+    let ev = d.event();
+    if ev.kind_code != nv_stx_telemetry::audit::kinds::EXT_JOB_FINISHED {
+        return None;
+    }
+    match ev.actor.as_ref().and_then(|a| a.actor.as_ref()) {
+        Some(ActorForm::System(s)) if s.service == "storage" => {}
+        _ => return None,
+    }
+    match ev.details.as_ref().and_then(|x| x.details.as_ref()) {
+        Some(Details::ExtJobFinished(j)) => Some(j.job_id.clone()),
+        _ => None,
+    }
 }
 
 // the hand-written allow-list over every family code (ruling D3), and the cursor rules
