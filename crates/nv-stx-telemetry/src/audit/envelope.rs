@@ -306,6 +306,8 @@ const MGT_MEMBER: Shape = Shape {
 const DETAILS: Shape = Shape {
     oneof: true,
     subs: &[
+        (kinds::AUZ_SYSTEM_READ_ALLOWED, &MGT_MEMBER),
+        (kinds::AUZ_SYSTEM_READ_DENIED, &MGT_MEMBER),
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
@@ -460,6 +462,8 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtSystemRoleBindingCreated(_) => kinds::MGT_SYSTEM_ROLE_BINDING_CREATED,
+        Details::AuzSystemReadAllowed(_) => kinds::AUZ_SYSTEM_READ_ALLOWED,
+        Details::AuzSystemReadDenied(_) => kinds::AUZ_SYSTEM_READ_DENIED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -1187,6 +1191,30 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             common_ok(m.common.as_ref())?;
             ensure(id16(&m.claim_id), "details.claim_id")?;
             ensure(m.secret_generation >= 1, "details.secret_generation")
+        }
+        Details::AuzSystemReadAllowed(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S4.19 T1 slice 5) the granting binding by its 16-byte ID, never a name
+            ensure(id16(&m.binding_id), "details.binding_id")?;
+            // a get names its tenant and no count; a list names no tenant and its count (0-256)
+            ensure(
+                match (m.tenant_id.as_slice(), m.returned) {
+                    ([], Some(n)) => n <= 256,
+                    (t, None) => id16(t),
+                    _ => false,
+                },
+                "details.tenant_id",
+            )
+        }
+        Details::AuzSystemReadDenied(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(
+                !matches!(
+                    proto::AuzSystemReadDenial::try_from(m.reason),
+                    Err(_) | Ok(proto::AuzSystemReadDenial::Unspecified)
+                ),
+                "details.reason",
+            )
         }
         Details::MgtLocalOnlyRefused(m) => {
             common_ok(m.common.as_ref())?;

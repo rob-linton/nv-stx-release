@@ -116,6 +116,10 @@ pub mod system_authz;
 /// S4.2-C: one System-scope `system.super-admin` binding, by a super administrator or the system root's single-use first
 /// grant, with its T2 audit event.
 pub mod system_role_binding;
+/// S4.19 T1 slice 5: every tenant's TenantRecord `0x01`, get and list in TenantNameIndex `0x02` order, for a system-role
+/// caller storage already authorized, under the kernel-minted read-only SystemInventoryRead grant scope (purpose 44), in
+/// one transaction that writes nothing.
+pub mod system_tenants;
 /// S2.7 task 3 slice 1: a tenant's new TenantInstallation `0x07` with its T2 audit event, under the kernel-minted
 /// InstallationAdmin grant scope.
 pub mod tenant_installation;

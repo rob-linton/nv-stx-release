@@ -36,16 +36,32 @@
 //!   binding of the action, so an evaluate would conceal it; CP-019 decides the grant (a super administrator's, or the
 //!   root's first) on the System rows and the first-grant marker it locks in the write's own transaction (nv-stx7's
 //!   SEAM-14 owner ruling of 18 November 2026).
+//! - **(S4.19 T1 slice 5) The system tenant reads.** `tenants.get` and `tenants.list` for a system principal
+//!   ([`is_system_tenants_row`]; SEAM-14 §3.22, nv-stx7's yes of 18 November 2026): storage's evaluate for the row's
+//!   action over `[System(cluster)]` first, before any tenant row is read. Only an Active System-scope
+//!   `system.super-admin` or `system.read-only` binding allows it (`rbac::system_permission`'s closed set). Then one
+//!   read `DISPATCH` to CP-023 on the `[System(cluster)]` chain, the get with its canonical `tenant_id` (a malformed one
+//!   is the plain 404 `AUZ_NOT_FOUND`, nothing sent), forwarded to CP-019's `metadata.system_tenants.*`. Every refusal
+//!   of the decision is the system deny 403 `AUZ_DENIED`: `CONCEALED` (no binding, a revoked, expired or not-yet-active
+//!   one, another system role), a second `STALE` (the stale session), a restricted session and a session of another
+//!   audience (a node-only caller). SEAM-18 (nv-stx3 as owner): each allowed read writes `auz.system_read.allowed`
+//!   (binding, the get's tenant or the list's count) to this node's J1 stream before the 200, durable, or the read is
+//!   refused 503 `ERR_DEPENDENCY_UNAVAILABLE` and nothing is served; each such deny writes `auz.system_read.denied` with
+//!   its real reason before the 403 (a failed write is logged, the deny still answered). Tenant callers are unchanged.
 //! - **Dispatch.** Then one `DISPATCH` to CP-023, a read: field 3 the cluster authority, field 4 the principal, field 14
 //!   the state generation the `ALLOW` answered for, no idempotency binding, no `If-Match`, no body. CP-023's nested
 //!   `metadata.dispatch` is relayed under the same inner-hop check as every cluster row.
 
-use nv_stx_auth::catalogue::{ACTION_SYSTEM_INGRESS_GROUPS_READ, ACTION_TENANT_LIMITS_UPDATE};
+use nv_stx_auth::catalogue::{
+    ACTION_SYSTEM_INGRESS_GROUPS_READ, ACTION_TENANT_LIMITS_UPDATE, ACTION_TENANTS_GET,
+    ACTION_TENANTS_LIST,
+};
 use nv_stx_mgmt_api::dispatch::{ParamsField, PathParam};
 use nv_stx_types::action::ActionId;
 use nv_stx_types::id::IngressGroupId;
 
 use super::super::cluster_session::evaluate::{self, SystemPermit, SystemRefused};
+use super::super::system_read_audit::{self as read_audit, Denial, ReadOutcome, SystemRead};
 use super::*;
 
 /// `GET S/ingress-groups/{ingress_group_id}` (CP-023's `ingress_groups::OP_GET`).
@@ -95,6 +111,18 @@ pub(crate) const OP_SYSTEM_ROLE_BINDINGS_CREATE: &str = "system.role_bindings.cr
 /// Whether `row` is the System super-admin grant (module docs, "The System super-admin grant").
 pub(crate) fn is_system_grant_row(row: &RouteSpec) -> bool {
     row.operation.0 == OP_SYSTEM_ROLE_BINDINGS_CREATE
+}
+
+/// `GET /v1/tenants/{tenant_id}` and `GET /v1/tenants` (CP-023's `tenants::GET_OPERATION` / `LIST_OPERATION`): a
+/// system principal's tenant reads (S4.19 T1 slice 5, module docs "The system tenant reads").
+pub(crate) const OP_TENANTS_GET: &str = "tenants.get";
+pub(crate) const OP_TENANTS_LIST: &str = "tenants.list";
+/// The get's path parameter (CP-023's `tenants::PARAM_TENANT_ID`).
+pub(crate) const PARAM_TENANT_ID: &str = "tenant_id";
+
+/// Whether `row` is one of the system tenant reads (module docs, "The system tenant reads").
+pub(crate) fn is_system_tenants_row(row: &RouteSpec) -> bool {
+    matches!(row.operation.0, OP_TENANTS_GET | OP_TENANTS_LIST)
 }
 
 /// What a System request checked before anything is sent.
@@ -352,16 +380,15 @@ impl ClusterDispatch {
 }
 
 impl ClusterDispatch {
-    /// (S4.19 task 1; SEAM-14 owner nv-stx7's condition 5) A system principal's `tenants.get` or `tenants.list`
-    /// ([`super::TENANT_READS`]): storage's System evaluate for the row's action, then the answer; nothing is ever sent
-    /// to CP-023 and the path's tenant ID is never read (so nothing says whether it exists). (S4.19 task 1 slice 2) The
-    /// same for `namespaces.buckets.get` and `.list`: their namespace and bucket IDs are never read. (Slice 3) And for
+    /// (S4.19 task 1; SEAM-14 owner nv-stx7's condition 5) A system principal's tenant-scope read
+    /// ([`super::TENANT_READS`], except `tenants.get` and `.list`, which are [`Self::system_tenants_read`]'s since S4.19
+    /// T1 slice 5): storage's System evaluate for the row's action, then the answer; nothing is ever sent to CP-023.
+    /// (S4.19 task 1 slice 2) For `namespaces.buckets.get` and `.list`: their namespace and bucket IDs are never read. (Slice 3) And for
     /// `tenants.users.get` and `.list`: their tenant and principal IDs are never read. (Slice 4) And for
     /// `tenants.namespaces.list` and `namespaces.get`: their tenant and namespace IDs are never read.
     ///
-    /// - Storage's explicit `ALLOW` (the §3.22 super administrator, or `system.read-only`, once SEAM-14 grants either
-    ///   the action): `ERR_FEATURE_PLANNED` (501), since the system-scope tenant scan does not exist yet. Today no System
-    ///   role holds a Tenant-scope action (`rbac::system_permission`), so storage answers every system principal
+    /// - Storage's explicit `ALLOW`: `ERR_FEATURE_PLANNED` (501). No System role holds these Tenant-scope actions
+    ///   (`rbac::system_permission`'s closed set holds only the tenant reads), so storage answers every system principal
     ///   `CONCEALED`.
     /// - `CONCEALED`: the system deny `AUZ_DENIED`, the same 403 a refused System row gets; never the concealed
     ///   not-found. `STALE` and `UNAVAILABLE` as [`Self::run_system`] answers them.
@@ -385,9 +412,8 @@ impl ClusterDispatch {
         if session.restriction != Restriction::None {
             return Refused::Code(auz::AUZ_DENIED);
         }
+        // (S4.19 T1 slice 5) `tenants.get` and `.list` are [`Self::system_tenants_read`]'s
         let action = match input.row.operation.0 {
-            "tenants.get" => nv_stx_auth::catalogue::ACTION_TENANTS_GET,
-            "tenants.list" => nv_stx_auth::catalogue::ACTION_TENANTS_LIST,
             // (S4.19 task 1 slice 2) the namespace bucket reads: the path's namespace and bucket IDs are never read
             "namespaces.buckets.get" => nv_stx_auth::catalogue::ACTION_NAMESPACE_BUCKETS_GET,
             "namespaces.buckets.list" => nv_stx_auth::catalogue::ACTION_NAMESPACE_BUCKETS_LIST,
@@ -445,6 +471,194 @@ impl ClusterDispatch {
     }
 }
 
+impl ClusterDispatch {
+    /// (S4.19 T1 slice 5) A system principal's `tenants.get` or `tenants.list` (module docs, "The system tenant
+    /// reads"); `reresolve` verifies the session again after a `STALE`.
+    ///
+    /// # Errors
+    /// [`Refused`]: 412, the system deny `AUZ_DENIED`, a session refusal's 401, `MGT_FIELD_INVALID` for a query, the
+    /// plain `AUZ_NOT_FOUND` for a malformed tenant ID, 503 (storage, or an allowed read's record not written).
+    pub(super) fn system_tenants_read(
+        &self,
+        session: &VerifiedClusterSession,
+        reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
+        input: &RouteInput<'_>,
+        request: &RequestId,
+    ) -> Result<Routed, Refused> {
+        let get = input.row.operation.0 == OP_TENANTS_GET;
+        let (action, audit_action) = if get {
+            (ACTION_TENANTS_GET, read_audit::ACTION_TENANTS_GET)
+        } else {
+            (ACTION_TENANTS_LIST, read_audit::ACTION_TENANTS_LIST)
+        };
+        let record = |outcome: ReadOutcome| SystemRead {
+            principal: *session.principal_id.as_bytes(),
+            session: *session.session_id.as_bytes(),
+            action: audit_action,
+            request_id: *request.as_bytes(),
+            outcome,
+        };
+        // (SEAM-18, nv-stx3 as owner) every system deny of these reads is recorded with its real reason before the
+        // answer; a record that is not written is logged and the deny still answered
+        let deny = |why: Denial| -> Refused {
+            tracing::info!(
+                reason = ?why,
+                action = %action,
+                code = %auz::AUZ_DENIED,
+                "cluster dispatch: a system tenant read refused"
+            );
+            if (self.system_read_audit)(&record(ReadOutcome::Denied(why))).is_err() {
+                tracing::warn!("cluster dispatch: the system read's denied record was not written");
+            }
+            Refused::Code(auz::AUZ_DENIED)
+        };
+        // SEAM-17 INV-MGT-11: several tags are 412 on every row; the row has no revision rule
+        if input.if_match.is_err() {
+            return Err(Refused::Code(err::ERR_REVISION_CONFLICT));
+        }
+        // SEAM-17 INV-MGT-03: a session that is not the cluster's (a node-only caller) gets the system deny
+        let Audience::ClusterMgmt(cluster) = session.audience else {
+            return Err(deny(Denial::OtherAudience));
+        };
+        // nv-stx7's R6 (SEAM-14 §3.8 check 6): a restricted session's restriction never admits a product row
+        if session.restriction != Restriction::None {
+            return Err(deny(Denial::RestrictedSession));
+        }
+        // the routes take no query parameter: any query is refused, never ignored
+        if input.query.is_some_and(|q| !q.is_empty()) {
+            return Err(Refused::Field(ParamsField::Query.path()));
+        }
+        let parsed: ActionId = action
+            .parse()
+            .map_err(|_| Refused::Code(err::ERR_INTERNAL))?;
+        // SEAM-14 INV-AUZ-22: only storage's explicit ALLOW, its echo checked, is permission; it runs before any tenant
+        // row is read or anything is sent to CP-023
+        let permit = match evaluate::authorize_system(
+            &*self.storage,
+            request,
+            session,
+            reresolve,
+            &parsed,
+            cluster,
+        ) {
+            Ok(p) => p,
+            // nv-stx7's addition (b): the client sees the deny byte for byte; the cause stays in the log and the record
+            Err(SystemRefused::Concealed) => return Err(deny(Denial::NoGrant)),
+            // a re-resolved session no longer a system principal is the same deny
+            Err(SystemRefused::Code(code)) if code == auz::AUZ_DENIED => {
+                return Err(deny(Denial::NoGrant));
+            }
+            // (SEAM-14 §3.22, the stale session) a second STALE is the system deny
+            Err(SystemRefused::Stale) => return Err(deny(Denial::StaleSession)),
+            Err(SystemRefused::Code(code)) if is_session_refusal(code) => {
+                return Err(Refused::Unauthenticated(code));
+            }
+            Err(SystemRefused::Code(code)) => return Err(Refused::Code(code)),
+        };
+        // only a binding grants a tenant read (the system root's implicit role holds none): an allow without one is a
+        // broken answer, never served unaudited
+        let Some(binding) = permit.binding() else {
+            tracing::error!(
+                "cluster dispatch: a system tenant read allowed with no granting binding"
+            );
+            return Err(Refused::Code(err::ERR_INTERNAL));
+        };
+        // the get's tenant ID is read only after the decision; a malformed one is a tenant with no record
+        let tenant = if get {
+            let [(PARAM_TENANT_ID, text)] = input.params else {
+                return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
+            };
+            let Some(t) = TenantId::parse_text(text)
+                .ok()
+                .filter(|t| t.to_text() == *text)
+            else {
+                return Err(Refused::Code(auz::AUZ_NOT_FOUND));
+            };
+            Some(t)
+        } else {
+            None
+        };
+        let authority = AuthorityScope::Cluster(cluster);
+        let generation = CredentialGeneration::new(CLUSTER_SESSION_CREDENTIAL_GENERATION)
+            .ok_or(Refused::Code(err::ERR_INTERNAL))?;
+        let principal = PrincipalContext {
+            principal: session.principal_id,
+            kind: session.principal_kind,
+            home: session.principal_home,
+            credential: CredentialRef {
+                id: session.session_id,
+                generation,
+            },
+            authority,
+        };
+        let outer = DispatchRequest {
+            request_id: request.as_bytes().to_vec(),
+            operation: input.row.operation.0.to_owned(),
+            target_chain: vec![ScopeRef {
+                kind: ScopeKind::System as i32,
+                id: cluster.as_bytes().to_vec(),
+            }],
+            authority: Some(dispatch::AuthorityScope::from_domain(&authority)),
+            principal: Some(dispatch::PrincipalContext::from_domain(&principal)),
+            if_match: None,
+            idempotency: None,
+            body: Vec::new(),
+            // the agent has no wall clock (XO ruling TT-A1): the handler's and storage's own caps bound it
+            deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
+            development_epoch: self.development_epoch(),
+            principal_state_generation: permit.principal_state_generation(),
+            path_params: tenant
+                .map(|t| {
+                    vec![PathParam {
+                        name: PARAM_TENANT_ID.to_owned(),
+                        value: t.to_text(),
+                    }]
+                })
+                .unwrap_or_default(),
+            query: Vec::new(),
+        };
+        if dispatch::check_request(&outer).is_err() {
+            tracing::error!(
+                "cluster dispatch: the system tenant read's dispatch breaks its own schema; refused"
+            );
+            return Err(Refused::Code(err::ERR_INTERNAL));
+        }
+        let routed = self.send(session, input.row, &outer)?;
+        let Routed::Ok(_, body, _) = &routed else {
+            // a refusal by CP-023 or CP-019 (the plain 404, the cap's MD_BOUND_EXCEEDED, a 503) answers as it is
+            return Ok(routed);
+        };
+        let returned = if get {
+            None
+        } else {
+            // the count the 200 answers: the list's own body, never a guess
+            let n = serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v.get("tenants").and_then(|t| t.as_array()).map(Vec::len))
+                .and_then(|n| u32::try_from(n).ok());
+            let Some(n) = n else {
+                tracing::error!("cluster dispatch: a system tenant list answered no tenants array");
+                return Err(Refused::Code(err::ERR_INTERNAL));
+            };
+            Some(n)
+        };
+        // (SEAM-18, nv-stx3 as owner) the allowed record is durable before the 200, or nothing is served
+        let allowed = record(ReadOutcome::Allowed {
+            binding,
+            tenant: tenant.map(|t| *t.as_bytes()),
+            returned,
+        });
+        if (self.system_read_audit)(&allowed).is_err() {
+            tracing::warn!(
+                action = %action,
+                "cluster dispatch: a system tenant read's allowed record was not written; refused"
+            );
+            return Err(Refused::Code(err::ERR_DEPENDENCY_UNAVAILABLE));
+        }
+        Ok(routed)
+    }
+}
+
 /// A re-resolve's refusal of the session, or a second `STALE`: the 401 of its code, as the session check's own.
 fn is_session_refusal(code: ErrorCode) -> bool {
     [
@@ -459,3 +673,7 @@ fn is_session_refusal(code: ErrorCode) -> bool {
 #[cfg(test)]
 #[path = "cluster_dispatch_system_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "cluster_dispatch_system_tenants_tests.rs"]
+mod tenants_tests;

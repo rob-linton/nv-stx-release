@@ -34,6 +34,7 @@ use nv_stx_types::context::OutboxScanPass;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::context::RetireCensusGrant;
 use nv_stx_types::context::RoleBindingReadGrant;
+use nv_stx_types::context::SystemInventoryReadGrant;
 use nv_stx_types::context::SystemRoleBindingGrant;
 use nv_stx_types::context::TenantInstallationGrant;
 use nv_stx_types::context::TenantInventoryReadGrant;
@@ -454,6 +455,15 @@ pub enum ScopePurpose {
     /// append rows (`0x20` insert-if-absent, `0x21` compare-and-set, the `0x22` newest-batch range); every delete,
     /// overwrite, other family, other scope or tenant key is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     SystemRoleBindingAdmin = 38,
+    /// (S4.19 T1 slice 5, `GET /v1/tenants[/{tenant_id}]` for a system caller; SEAM-03 owner nv-stx5, purpose 44; 43 is
+    /// held by nv-stx6) One forwarded `metadata.system_tenants.get` / `.list` dispatch's read-only SYSTEM tenant
+    /// inventory read under a kernel-minted [`SystemInventoryReadGrant`] ([`MetadataScope::for_system_inventory_read`]):
+    /// an Administrative scope of no tenant and no namespace that reaches only the System header's TenantNameIndex `0x02`
+    /// rows (one range read confined to `01 20 00 02`) and TenantRecord `0x01` rows (exact point gets). Never a put,
+    /// delete, audit or T2 row, a tenant-home Principal `0x04`, a `0x01` range read or any other family: every other
+    /// family, op or key is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Who may read was decided before the
+    /// transaction (the agent's System evaluate); it names no principal and writes nothing, so it is not self-marked.
+    SystemInventoryRead = 44,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -1929,6 +1939,49 @@ impl MetadataScope {
             operation: None,
             self_marked: None,
             profile_actor: Some(actor),
+            binding_bucket: None,
+            binding_subject: None,
+            limits_namespace: None,
+            meter_producer: None,
+        }
+    }
+
+    /// (S4.19 T1 slice 5; SEAM-03 owner nv-stx5, purpose 44) The read-only `SystemInventoryRead` scope of a
+    /// kernel-minted [`SystemInventoryReadGrant`] (consumed: one grant, one dispatch): Administrative, no tenant, no
+    /// namespace, no principal context and no actor (the decision was the agent's System evaluate, before the
+    /// transaction), the grant's deadline, not self-marked (it writes nothing). The store admits under it only what
+    /// [`crate::scope_gate`] lists for the purpose.
+    // SEAM-03 INV-MD-02: (S4.19 T1 slice 5, purpose 44) built only from verified authority (the kernel's grant), never
+    // from a request field
+    pub fn for_system_inventory_read(grant: SystemInventoryReadGrant) -> Self {
+        Self::system_inventory_read(None, grant.deadline())
+    }
+
+    /// (S4.19 T1 slice 5) A test `SystemInventoryRead` scope that no kernel minted, as
+    /// [`MetadataScope::for_system_inventory_read`] builds one; `tenant` `Some` builds a tenant-carrying shape no product
+    /// constructor builds, so the gate's refusal of it can be shown. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_system_inventory_read(tenant: Option<TenantId>, deadline: Deadline) -> Self {
+        Self::system_inventory_read(tenant, deadline)
+    }
+
+    fn system_inventory_read(tenant: Option<TenantId>, deadline: Deadline) -> Self {
+        Self {
+            domain: DomainClass::Administrative,
+            tenant,
+            namespace: None,
+            principal: None,
+            delivery_consumer: None,
+            authority: AuthorityKind::Kernel,
+            purpose: ScopePurpose::SystemInventoryRead,
+            policy_generation: PolicyGeneration::FIRST,
+            namespace_epoch: NamespaceEpoch::FIRST,
+            budget: OBJECT_IO_BUDGET,
+            deadline,
+            operation: None,
+            self_marked: None,
+            profile_actor: None,
             binding_bucket: None,
             binding_subject: None,
             limits_namespace: None,
@@ -3531,6 +3584,16 @@ fn inventory_tenant(scope: &MetadataScope) -> Option<TenantId> {
     })
 }
 
+/// (S4.19 T1 slice 5; SEAM-03 owner nv-stx5, purpose 44) Whether `scope` is the system tenant inventory read's exact
+/// shape: `SystemInventoryRead`, Administrative, no tenant, no namespace. Every other scope, and a tenant-carrying one
+/// of that purpose (only a test builds one), is `false`.
+pub(crate) fn system_inventory_of(scope: &MetadataScope) -> bool {
+    scope.purpose == ScopePurpose::SystemInventoryRead
+        && scope.domain == DomainClass::Administrative
+        && scope.tenant.is_none()
+        && scope.namespace.is_none()
+}
+
 /// TenantRecord `0x01` key: the tenant's administrative scope, family `0x01`, empty tuple, `01 20 01 ‖ tenant ‖ 01`.
 /// Only a `NamespaceProfileAdmin` or a `LimitsAdmin` scope of that same tenant builds it:
 /// the tenant comes from the verified scope, never from a request (nv-stx5's ruling B).
@@ -3543,7 +3606,12 @@ impl RecordKey for TenantRecordKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
         // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) one exact get of the scope's own tenant's 0x01 row;
         // (P9 9b-3) or the bootstrap scope's latched tenant's, the tenant taken from the scope
-        if !profile_admin_of(scope, &self.tenant) && bootstrap_tenant(scope) != Some(&self.tenant) {
+        // (S4.19 T1 slice 5, purpose 44) or the system inventory read's, any tenant's 0x01 by its exact key (the read
+        // reaches every tenant by design; its gate pins the key shape)
+        if !profile_admin_of(scope, &self.tenant)
+            && bootstrap_tenant(scope) != Some(&self.tenant)
+            && !system_inventory_of(scope)
+        {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         Ok(KeyBuf::administrative(
@@ -3668,14 +3736,48 @@ pub struct TenantNameIndexKey {
 
 impl RecordKey for TenantNameIndexKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        // SEAM-03 INV-MD-02: (P9 9b-3) the tenant-rows bootstrap scope alone names a tenant-name row
-        if bootstrap_tenant(scope).is_none() {
+        // SEAM-03 INV-MD-02: (P9 9b-3) the tenant-rows bootstrap scope alone names a tenant-name row to write; (S4.19 T1
+        // slice 5, purpose 44) the system inventory read names one only as its list's resume bound (its gate admits no
+        // point read or write of the family)
+        if bootstrap_tenant(scope).is_none() && !system_inventory_of(scope) {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         let mut k =
             KeyBuf::administrative(crate::key::AdminScope::System, FAMILY_TENANT_NAME_INDEX)?;
         k.esc(self.name.as_str().as_bytes());
         Ok(k.finish()?)
+    }
+}
+
+impl ScanKey for TenantNameIndexKey {
+    const FAMILY: u8 = FAMILY_TENANT_NAME_INDEX;
+    /// A `0x02` key's scope is the System header, which only [`Self::decode_under`] can prove: refused here.
+    fn decode_tail(_: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        Err(MdCodecError::KeyMalformed("a tenant name key's header is the system's").into())
+    }
+    // SEAM-03 INV-MD-02: (S4.19 T1 slice 5, purpose 44) a scanned key is parsed only under the system inventory read's
+    // scope and only after its header is proven to be the System TenantNameIndex header; the name is a canonical
+    // TenantName (SEAM-02) or the row does not read
+    fn decode_under(scope: &MetadataScope, key: &[u8]) -> Result<Self, MdError> {
+        let (h, mut r) = crate::key::read_header(key)?;
+        if !system_inventory_of(scope)
+            || h.admin_scope != Some(crate::key::AdminScope::System)
+            || h.domain != DomainClass::Administrative
+            || h.family != FAMILY_TENANT_NAME_INDEX
+            || h.record_family != FAMILY_TENANT_NAME_INDEX
+        {
+            return Err(MdCodecError::KeyMalformed(
+                "scanned key outside the system tenant-name header",
+            )
+            .into());
+        }
+        let raw = r.esc()?;
+        r.finish()?;
+        let text = core::str::from_utf8(&raw)
+            .map_err(|_| MdCodecError::KeyMalformed("tenant name is not UTF-8"))?;
+        let name = nv_stx_types::name::TenantName::parse(text)
+            .map_err(|_| MdCodecError::KeyMalformed("tenant name is not a TenantName"))?;
+        Ok(Self { name })
     }
 }
 
@@ -6534,14 +6636,22 @@ impl<R: Record> ScopedRange<R> {
             && self.lead_byte.is_none())
         .then(|| inventory_tenant(scope))
         .flatten();
+        // SEAM-03 INV-MD-02: (S4.19 T1 slice 5, purpose 44) the system inventory read's one range: the System header's
+        // TenantNameIndex 0x02 rows, with no lead
+        let system_names = R::DOMAIN == DomainClass::Administrative
+            && R::FAMILY == FAMILY_TENANT_NAME_INDEX
+            && system_inventory_of(scope)
+            && self.lead.is_none()
+            && self.lead_byte.is_none();
         if R::DOMAIN != DomainClass::Namespace
             && !system_bindings
+            && !system_names
             && own_installations.is_none()
             && own_principals.is_none()
         {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
-        let mut p = if system_bindings {
+        let mut p = if system_bindings || system_names {
             KeyBuf::administrative(crate::key::AdminScope::System, R::FAMILY)?
         } else if let Some(t) = own_installations.or(own_principals) {
             KeyBuf::administrative(crate::key::AdminScope::Tenant(*t.as_bytes()), R::FAMILY)?

@@ -268,6 +268,36 @@ details_schema = "auz-audit-details.v1.proto#PeerNamespaceMismatch (owed)"
 owner_seam     = "SEAM-14"
 arch_source    = "MVP §16 L1091 (security audit; one namespace's administrator cannot inspect another's records); MVP §16 L1107 (security observations of unsure tenant attribution stay system-only); MVP §6 L448 (credential, endpoint binding and namespace service identity agree)"
 
+# (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot) A system-role caller's tenant read
+# on agent.mgmt.cluster (SEAM-14 §3.22: `tenants.get` / `tenants.list` through an Active System-scope
+# `system.super-admin` or `system.read-only` binding), recorded by the serving agent on its J1 node stream through its
+# audit-only journal door, never from the metadata read path. `action` = the route's MGT audit_code (127 `tenants.get`,
+# 128 `tenants.list`); actor the caller's principal with its session; outcome succeeded. The allowed record is durable
+# before the 200, or the read is refused (fail closed). Details: the granting binding, the get's target tenant, the
+# list's count returned. Tenant-scope callers are not recorded here.
+[[kind]]
+code           = 0x00010005
+name           = "auz.system_read.allowed"
+stream         = "node"
+requirement    = "A2"
+details_schema = "audit-event.v1.proto#AuzSystemReadAllowed"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (security audit); ADMIN §2 L80-L83 (the super administrator and the system read-only role); SEAM-14 §3.22 (the super administrator's tenant answer); SEAM-18 §3.7 J1 (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot)"
+
+# (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot) The same routes refused to a system
+# caller with the system deny (403 AUZ_DENIED): no granting binding (none, revoked, expired, not yet active, another
+# system role), a second stale answer, a restricted session, or a session of another audience. Outcome denied with the
+# code the client got; the details carry the real reason, which the client never sees (internal only). Written before
+# the answer; a failed write is logged and the deny is still answered.
+[[kind]]
+code           = 0x00010006
+name           = "auz.system_read.denied"
+stream         = "node"
+requirement    = "A2"
+details_schema = "audit-event.v1.proto#AuzSystemReadDenied"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (security audit); SEAM-14 §3.22; SEAM-18 §3.7 J1 (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot)"
+
 # Core enable (WP-D0-11 (S1.11) (d), XO rulings Q1-Q3 of 7 November 2026): the J1 record of the first enable, which
 # activates the node (SEAM-13 §3.5), written in the same journal batch as the first identity floors, before READY=1.
 # `action` 1 = `core.enable` (SEAM-19); the actor is System `nv-stxctl core enable`, claim class RuntimeObserved.

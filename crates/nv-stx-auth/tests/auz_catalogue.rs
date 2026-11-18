@@ -163,13 +163,17 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     id[14] = 0x01;
     id[15] = 0x01;
     assert_eq!(catalogue::ROLE_SYSTEM_SUPER_ADMIN, id);
-    // (S4.2-C, nv-stx7's ruling item 1) row 1 also holds the System super-admin grant, exactly these two
+    // (S4.2-C, nv-stx7's ruling item 1) row 1 also holds the System super-admin grant; (S4.19 T1 slice 5, SEAM-14
+    // §3.22, nv-stx7's yes of 18 November 2026) and the two tenant reads of `catalogue::SYSTEM_TENANT_READ_ACTIONS`:
+    // exactly these four
     const GRANT: &str = "mgmt:system.role_bindings.create";
+    const GET: &str = "mgmt:tenants.get";
+    const LIST: &str = "mgmt:tenants.list";
     let rust = catalogue::builtin_role(&RoleId::from_bytes(id).unwrap()).unwrap();
     assert_eq!(rust.name, "system.super-admin");
     assert_eq!(rust.scope_kind.as_str(), "system");
     assert!(rust.system_only);
-    assert_eq!(rust.actions, [LIMITS, GRANT]);
+    assert_eq!(rust.actions, [LIMITS, GRANT, GET, LIST]);
     let roles = load("roles-builtin.v1.json");
     let row = roles["roles"]
         .as_array()
@@ -180,7 +184,10 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     assert_eq!(row["id"], "00000000000000000000000000000101");
     assert_eq!(row["scope_kind"], "system");
     assert_eq!(row["system_only"], true);
-    assert_eq!(row["actions"], serde_json::json!([LIMITS, GRANT]));
+    assert_eq!(
+        row["actions"],
+        serde_json::json!([LIMITS, GRANT, GET, LIST])
+    );
     assert!(
         !row["actions"]
             .as_array()
@@ -373,12 +380,13 @@ fn s36_the_tenant_root_holds_exactly_the_installation_reads_and_no_role_does() {
 
 /// S4.19 task 1 (SEAM-14 owner nv-stx7's conditions 2 and 5). ALLOW: the two tenant reads, spelled here from their
 /// SEAM-17 operation names, are Tenant-scope, non-system-only rows of both catalogues, and the tenant root holds each
-/// implicitly; its closed set is exactly the S3.6 reads and these. DENY: no built-in role, in Rust or JSON, holds
-/// either; neighbours (`tenants.limits.get`, a prefix, a case variant, a create) are not held; and no system principal
-/// holds them today, the system root included (`system_permission` takes System-scope actions only), so a system
-/// caller's evaluate is the system deny.
+/// implicitly; its closed set is exactly the S3.6 reads and these. DENY: neighbours (`tenants.limits.get`, a prefix, a
+/// case variant, a create) are not held; and no system principal holds them without a binding, the system root
+/// included. (S4.19 T1 slice 5, SEAM-14 §3.22, nv-stx7's yes of 18 November 2026: a deliberate change of this test's
+/// role half, not a weakening) exactly two built-in roles, in Rust and in JSON, hold each: `system.super-admin` and
+/// `system.read-only`; no other role does.
 #[test]
-fn s419_t1_the_tenant_root_holds_exactly_the_tenant_reads_and_no_role_or_system_caller_does() {
+fn s419_t1_the_tenant_root_holds_exactly_the_tenant_reads_and_only_two_system_roles_do() {
     use nv_stx_auth::rbac::{Permission, system_permission};
     use nv_stx_types::id::PrincipalId;
     use nv_stx_types::principal::PrincipalHome;
@@ -401,22 +409,32 @@ fn s419_t1_the_tenant_root_holds_exactly_the_tenant_reads_and_no_role_or_system_
         assert_eq!(rust.scope_kind, catalogue::ScopeKind::Tenant);
         assert!(!rust.system_only && !rust.data_access && !rust.requires_reason);
         assert!(catalogue::tenant_root_holds(id), "{id}");
-        assert!(
-            catalogue::BUILTIN_ROLES.iter().all(|r| !r.allows(id)),
-            "{id} is held by no role"
+        let mut holders: Vec<&str> = catalogue::BUILTIN_ROLES
+            .iter()
+            .filter(|r| r.allows(id))
+            .map(|r| r.name)
+            .collect();
+        holders.sort_unstable();
+        assert_eq!(
+            holders,
+            ["system.read-only", "system.super-admin"],
+            "{id}: exactly the two system roles"
         );
-        assert!(
-            roles["roles"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|r| r["actions"]
+        let mut json_holders: Vec<&str> = roles["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                r["actions"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .all(|a| a != id.as_str())),
-            "{id} is held by no JSON role"
-        );
+                    .any(|a| a == id.as_str())
+            })
+            .map(|r| r["name"].as_str().unwrap())
+            .collect();
+        json_holders.sort_unstable();
+        assert_eq!(json_holders, holders, "{id}: the JSON roles agree");
         let action: ActionId = id.parse().unwrap();
         let root = PrincipalId::from_bytes([0x5A; 16]).unwrap();
         for system_root in [true, false] {

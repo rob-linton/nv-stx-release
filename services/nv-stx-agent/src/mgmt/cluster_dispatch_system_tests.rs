@@ -211,6 +211,7 @@ fn allow() -> SystemAnswer {
     SystemAnswer::Allow {
         snapshot_ts: 7,
         facts_digest: [0xFD; 32],
+        binding: Some([0xB1; 16]),
     }
 }
 
@@ -1019,38 +1020,12 @@ fn tenants_path(tenant: Option<&str>) -> String {
     tenant.map_or_else(|| "/v1/tenants".to_owned(), |t| format!("/v1/tenants/{t}"))
 }
 
-/// S4.19 task 1, DENY (SEAM-14 owner nv-stx7's condition 5): a system principal that HOLDS the action (storage's
-/// System evaluate answers `ALLOW`) gets `ERR_FEATURE_PLANNED` (501) on both the get and the list, after exactly one
-/// evaluate for the row's own action, and never the concealed not-found: on the get of a tenant ID that names no tenant
-/// and of a malformed one alike, the path's ID is never read. Nothing is sent to CP-023.
-#[test]
-fn s419_t1_an_authorized_system_principal_gets_planned_never_a_404() {
-    let real = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
-    let unknown = TenantId::from_bytes([0x7E; 16]).unwrap().to_text();
-    for (tenant, action) in [
-        (Some(real.as_str()), "mgmt:tenants.get"),
-        (Some(unknown.as_str()), "mgmt:tenants.get"),
-        (Some("tn_zzzzzzzzzzzzzzzzzzzzzzzzzz"), "mgmt:tenants.get"),
-        (None, "mgmt:tenants.list"),
-    ] {
-        let path = tenants_path(tenant);
-        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
-        let i = input(&path, &params, None);
-        let (r, h, s) = run(&system_session(), &i, vec![allow()], never);
-        let refused = r.unwrap_err();
-        assert_eq!(refused, Refused::Code(err::ERR_FEATURE_PLANNED), "{path}");
-        assert_ne!(refused, Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
-        assert_eq!(rendered(err::ERR_FEATURE_PLANNED).0, 501);
-        assert_eq!(s.asks(), 1, "{path}");
-        assert_eq!(s.asked.lock().unwrap()[0].1.action.as_str(), action);
-        assert!(h.seen.lock().unwrap().is_empty(), "nothing sent to CP-023");
-        assert!(s.forwards.lock().unwrap().is_empty());
-    }
-}
+// (S4.19 T1 slice 5) An authorized system principal's tenant get and list are served since SEAM-14 §3.22 (no longer
+// `ERR_FEATURE_PLANNED`): `cluster_dispatch_system_tenants_tests` proves them through the real CP-023 route.
 
-/// S4.19 task 1, DENY (nv-stx7's condition 5): a system principal WITHOUT the action (storage answers `CONCEALED`, as it
-/// does for every system principal today: no System role holds a Tenant-scope action) gets the system deny, the
-/// `AUZ_DENIED` 403 problem byte for byte, on both routes; never a 404. Nothing is sent to CP-023.
+/// S4.19 task 1, DENY (nv-stx7's condition 5): a system principal WITHOUT the action (storage answers `CONCEALED`: no
+/// Active `system.super-admin` or `system.read-only` binding, S4.19 T1 slice 5) gets the system deny, the `AUZ_DENIED`
+/// 403 problem byte for byte, on both routes; never a 404. Nothing is sent to CP-023.
 #[test]
 fn s419_t1_an_unauthorized_system_principal_gets_the_system_deny() {
     let real = TenantId::from_bytes([0x61; 16]).unwrap().to_text();

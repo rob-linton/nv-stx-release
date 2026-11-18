@@ -531,6 +531,16 @@ def validate_member(name, m):
         common_ok(m.get("common"))
         need(id16(m.get("claim_id", b"")), "details.claim_id")
         need(m.get("secret_generation", 0) >= 1, "details.secret_generation")
+    elif name == "auz_system_read_allowed":
+        # S4.19 T1 slice 5: the granting binding by its 16-byte ID; a get names its tenant and no count, a list no
+        # tenant and its count (0-256)
+        common_ok(m.get("common"))
+        need(id16(m.get("binding_id", b"")), "details.binding_id")
+        t, n = m.get("tenant_id", b""), m.get("returned")
+        need((t == b"" and n is not None and n <= 256) or (n is None and id16(t)), "details.tenant_id")
+    elif name == "auz_system_read_denied":
+        common_ok(m.get("common"))
+        need(m.get("reason", 0) in (1, 2, 3, 4), "details.reason")
     elif name == "mgt_local_only_refused":
         common_ok(m.get("common"))
         need(1 <= utf8len(m.get("route", "")) <= 128, "details.route")
@@ -1087,6 +1097,9 @@ K_KMS_UNSEAL_SHARE_SUBMITTED, SYSTEM_KMS_UNSEAL_SHARES_CREATE = 0x00040002, 116
 K_TENANT_LIMITS_UPDATED, TENANT_LIMITS_UPDATE = 0x00070018, 100
 # S4.2-C: POST /v1/system/role-bindings's T2 record, action 119 (SEAM-17 MGT audit_code); the built-in system.super-admin
 K_SYSTEM_ROLE_BINDING_CREATED, SYSTEM_ROLE_BINDINGS_CREATE = 0x00070019, 119
+# S4.19 T1 slice 5: a system-role caller's tenant reads, J1 node stream, actions 127 tenants.get and 128 tenants.list
+K_AUZ_SYSTEM_READ_ALLOWED, K_AUZ_SYSTEM_READ_DENIED = 0x00010005, 0x00010006
+TENANTS_GET, TENANTS_LIST = 127, 128
 ROLE_SUPER_ADMIN = bytes(14) + b"\x01\x01"
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
@@ -1916,6 +1929,29 @@ def goldens():
             "common": common("system.role_bindings.create", origin=2), "principal_id": REQ2,
             "role_id": ROLE_SUPER_ADMIN, "first_grant": first, "not_after_ns": not_after}}
         g[name] = ev
+    # S4.19 T1 slice 5: a system-role caller's tenant get and list on agent.mgmt.cluster, recorded by the agent on its
+    # J1 node stream before the answer: the caller (with its session) as the actor, action the route's MGT audit_code
+    # (127 tenants.get, 128 tenants.list); allowed with the granting binding and the get's tenant or the list's count,
+    # denied with the client's code and the real reason (internal only)
+    for n, name, action, target, details in (
+            (89, "kind-auz-system-read-allowed-get", TENANTS_GET,
+             {"scope": dict(NODE_SCOPE), "resource_kind": "tenant", "resource_id": REQ2},
+             {"auz_system_read_allowed": {"common": common("tenants.get", origin=2), "binding_id": eid(189),
+                                          "tenant_id": REQ2}}),
+            (90, "kind-auz-system-read-allowed-list", TENANTS_LIST,
+             {"scope": dict(NODE_SCOPE), "resource_kind": "tenant"},
+             {"auz_system_read_allowed": {"common": common("tenants.list", origin=2), "binding_id": eid(190),
+                                          "returned": 0}}),
+            (91, "kind-auz-system-read-denied", TENANTS_LIST,
+             {"scope": dict(NODE_SCOPE), "resource_kind": "tenant"},
+             {"auz_system_read_denied": {"common": common("tenants.list", origin=2), "reason": 1}})):
+        kind = K_AUZ_SYSTEM_READ_DENIED if "denied" in name else K_AUZ_SYSTEM_READ_ALLOWED
+        ev = base(n, kind)
+        ev.update(source=agent, action=action, request_id=REQ, claim_class=3, target=target, details=details,
+                  actor={"principal": {"principal_id": PRINCIPAL, "realm": "local", "session_id": SESSION}})
+        if kind == K_AUZ_SYSTEM_READ_DENIED:
+            ev["outcome"] = {"denied": {"reason": "AUZ_DENIED"}}
+        g[name] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -2388,6 +2424,25 @@ def refusals(g):
            "Invalid(details.role_id)", lambda e: e["details"][srb].update(role_id=b""))
     mutate("refuse-system-role-binding-first-grant-expiry", "kind-mgt-system-role-binding-created-first",
            "Invalid(details.not_after_ns)", lambda e: e["details"][srb].update(not_after_ns=1))
+    # S4.19 T1 slice 5: a system read record naming no binding, a get with a count or no tenant, a list with a tenant,
+    # no count or a count past the cap, a denial with no reason or an unknown one
+    sra, srd = "auz_system_read_allowed", "auz_system_read_denied"
+    mutate("refuse-system-read-no-binding", "kind-auz-system-read-allowed-get",
+           "Invalid(details.binding_id)", lambda e: e["details"][sra].update(binding_id=bytes(16)))
+    mutate("refuse-system-read-get-with-count", "kind-auz-system-read-allowed-get",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(returned=1))
+    mutate("refuse-system-read-get-no-tenant", "kind-auz-system-read-allowed-get",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(tenant_id=b""))
+    mutate("refuse-system-read-list-with-tenant", "kind-auz-system-read-allowed-list",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(tenant_id=REQ2))
+    mutate("refuse-system-read-list-no-count", "kind-auz-system-read-allowed-list",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].pop("returned"))
+    mutate("refuse-system-read-list-past-cap", "kind-auz-system-read-allowed-list",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(returned=257))
+    mutate("refuse-system-read-denied-no-reason", "kind-auz-system-read-denied",
+           "Invalid(details.reason)", lambda e: e["details"][srd].update(reason=0))
+    mutate("refuse-system-read-denied-unknown-reason", "kind-auz-system-read-denied",
+           "Invalid(details.reason)", lambda e: e["details"][srd].update(reason=5))
     # S2.13 PR-3: a storage-fault relay record outside its form (an unknown action, a disarm with a lifetime, an arm
     # without its request, a raw-prefix-sized length, a disarm-all naming a session or removing nothing)
     for n, pair, field, value in (

@@ -596,7 +596,8 @@ pub(crate) fn evaluate(
 /// [`evaluate_permits`] are unchanged (their namespace target cannot name the System scope; INV-AUZ-17 there).
 ///
 /// The rules, each fail closed:
-/// - the action is in the catalogue and its scope kind is System (any other action is `UnknownAction`);
+/// - the action is in the catalogue and its scope kind is System, or (S4.19 T1 slice 5, SEAM-14 §3.22) it is one of the
+///   closed [`crate::catalogue::SYSTEM_TENANT_READ_ACTIONS`] (any other action is `UnknownAction`);
 /// - only a System-home principal (INV-AUZ-17: a tenant-home principal, the tenant root included, never holds a System
 ///   action) (`SystemOnly`);
 /// - a `requires_reason` action is refused (the evaluate carries no reason) (`ReasonRequired`);
@@ -642,10 +643,13 @@ pub(crate) fn system_permission_over(
 ) -> Permission {
     use crate::catalogue::ScopeKind;
     let action = action.as_str();
-    let Some(row) = actions
-        .iter()
-        .find(|a| a.id == action && a.scope_kind == ScopeKind::System)
-    else {
+    // SEAM-14 INV-AUZ-16: (S4.19 T1 slice 5; §3.22, nv-stx7's yes of 18 November 2026) a System-scope action, or one of
+    // the closed set of Tenant-scope tenant reads a System role may hold on the System target; nothing else
+    let Some(row) = actions.iter().find(|a| {
+        a.id == action
+            && (a.scope_kind == ScopeKind::System
+                || crate::catalogue::SYSTEM_TENANT_READ_ACTIONS.contains(&a.id))
+    }) else {
         return Permission::Deny(Denied::UnknownAction);
     };
     // SEAM-14 INV-AUZ-17: a System action is never effective for a tenant-home principal, the tenant root included

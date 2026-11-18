@@ -57,29 +57,33 @@ pub const ACTION_TENANT_PLUGIN_INSTALLATIONS_GET: &str = "mgmt:tenants.plugin_in
 pub const ACTION_TENANT_PLUGIN_INSTALLATIONS_LIST: &str = "mgmt:tenants.plugin_installations.list";
 /// (S4.19 task 1; SEAM-14 owner nv-stx7's yes, conditions 1-7) One tenant's own record: `mgmt:` + SEAM-17
 /// `tenants.get`. Scope Tenant, not system-only, held by no role: only the tenant's Active root holds it, implicitly
-/// ([`TENANT_ROOT_IMPLICIT_ACTIONS`]). No System role holds it either (none of the §3.22 super administrator's or
-/// `system.read-only`'s rows is in [`BUILTIN_ROLES`] yet, and [`crate::rbac::system_permission`] takes System-scope
-/// actions only), so a system principal's evaluate is the system deny until SEAM-14 grants one.
+/// ([`TENANT_ROOT_IMPLICIT_ACTIONS`]). (S4.19 T1 slice 5; SEAM-14 §3.22, nv-stx7's yes of 18 November 2026,
+/// conditions 1-6) On the System target exactly two built-in roles hold it, `system.super-admin` and
+/// `system.read-only`, through an Active System-scope binding ([`SYSTEM_TENANT_READ_ACTIONS`]); no other role does.
 pub const ACTION_TENANTS_GET: &str = "mgmt:tenants.get";
 /// (S4.19 task 1) The tenant list: `mgmt:` + SEAM-17 `tenants.list`, as the get (a tenant caller's list is its own
-/// home tenant only).
+/// home tenant only; (slice 5) a system caller's is every tenant).
 pub const ACTION_TENANTS_LIST: &str = "mgmt:tenants.list";
+/// (S4.19 T1 slice 5; SEAM-14 §3.22, nv-stx7's yes of 18 November 2026, closed action sets) The Tenant-scope actions a
+/// System role may hold on the System target ([`crate::rbac::system_permission`]): the tenant reads, and nothing else.
+/// Matched exactly; a new member is a SEAM-14 decision, never a code default.
+pub static SYSTEM_TENANT_READ_ACTIONS: &[&str] = &[ACTION_TENANTS_GET, ACTION_TENANTS_LIST];
 /// (S4.19 task 1 slice 2; SEAM-14 owner nv-stx7's yes, conditions 1-10) One bucket of a namespace: `mgmt:` + SEAM-17
 /// `namespaces.buckets.get`. Scope Tenant (the decision is the namespace's tenant's root's), not system-only, held by
 /// no role: only that tenant's Active root holds it, implicitly ([`TENANT_ROOT_IMPLICIT_ACTIONS`]); no System role
-/// holds it either, as [`ACTION_TENANTS_GET`].
+/// holds it either (it is not in [`SYSTEM_TENANT_READ_ACTIONS`]).
 pub const ACTION_NAMESPACE_BUCKETS_GET: &str = "mgmt:namespaces.buckets.get";
 /// (S4.19 task 1 slice 2) A namespace's bucket list: `mgmt:` + SEAM-17 `namespaces.buckets.list`, as the get.
 pub const ACTION_NAMESPACE_BUCKETS_LIST: &str = "mgmt:namespaces.buckets.list";
 /// (S4.19 task 1 slice 3; SEAM-14 owner nv-stx7's yes of 18 November 2026) One tenant-homed principal of a tenant:
 /// `mgmt:` + SEAM-17 `tenants.users.get`. Scope Tenant, not system-only, held by no role: only the tenant's Active root
-/// holds it, implicitly ([`TENANT_ROOT_IMPLICIT_ACTIONS`]); no System role holds it either, as [`ACTION_TENANTS_GET`].
+/// holds it, implicitly ([`TENANT_ROOT_IMPLICIT_ACTIONS`]); no System role holds it either (not in [`SYSTEM_TENANT_READ_ACTIONS`]).
 pub const ACTION_TENANT_USERS_GET: &str = "mgmt:tenants.users.get";
 /// (S4.19 task 1 slice 3) A tenant's user list: `mgmt:` + SEAM-17 `tenants.users.list`, as the get.
 pub const ACTION_TENANT_USERS_LIST: &str = "mgmt:tenants.users.list";
 /// (S4.19 task 1 slice 4; SEAM-14 owner nv-stx7's yes of 18 November 2026) A tenant's namespace list: `mgmt:` + SEAM-17
 /// `tenants.namespaces.list`. Scope Tenant, not system-only, held by no role: only the tenant's Active root holds it,
-/// implicitly ([`TENANT_ROOT_IMPLICIT_ACTIONS`]); no System role holds it either, as [`ACTION_TENANTS_GET`].
+/// implicitly ([`TENANT_ROOT_IMPLICIT_ACTIONS`]); no System role holds it either (not in [`SYSTEM_TENANT_READ_ACTIONS`]).
 pub const ACTION_TENANT_NAMESPACES_LIST: &str = "mgmt:tenants.namespaces.list";
 /// (S4.19 task 1 slice 4) One namespace of the caller's tenant: `mgmt:` + SEAM-17 `namespaces.get`, as the list.
 pub const ACTION_NAMESPACES_GET: &str = "mgmt:namespaces.get";
@@ -347,10 +351,16 @@ pub const ROLE_SYSTEM_INFRASTRUCTURE_ADMIN: [u8; 16] =
 /// (S4.2-B) The reserved RoleId of the built-in `system.super-admin`, row 1 of the SEAM-14 §3.9 built-in role table (an
 /// existing role, not a new one): fourteen zero bytes, then `01 01`, its ID taken from its table position as
 /// `0x0103` (row 3, `system.infrastructure-admin`), `0x010B` (row 11) and `0x010D` (row 13) are (nv-stx7's SEAM-14
-/// ruling C). It holds catalogue actions only, never a wildcard: today `mgmt:tenants.limits.update` and (S4.2-C)
-/// `mgmt:system.role_bindings.create`.
+/// ruling C). It holds catalogue actions only, never a wildcard: today `mgmt:tenants.limits.update`, (S4.2-C)
+/// `mgmt:system.role_bindings.create` and (S4.19 T1 slice 5) the tenant reads `mgmt:tenants.get` / `.list`.
 pub const ROLE_SYSTEM_SUPER_ADMIN: [u8; 16] =
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01];
+
+/// (S4.19 T1 slice 5; SEAM-14 owner nv-stx7's yes of 18 November 2026) The reserved RoleId of the built-in
+/// `system.read-only`, row 5 of the SEAM-14 §3.9 built-in role table: fourteen zero bytes, then `01 05` (the table-row
+/// convention of `0x0101` and `0x0103`). It holds catalogue reads only, never a wildcard and never a write: today the
+/// tenant reads `mgmt:tenants.get` / `.list`; its other §3.9 `*.get` / `*.list` rows join route by route.
+pub const ROLE_SYSTEM_READ_ONLY: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x05];
 
 /// One `roles-builtin.v1.json` row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -420,10 +430,23 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         name: "system.super-admin",
         scope_kind: ScopeKind::System,
         system_only: true,
+        // (S4.19 T1 slice 5) plus the SEAM-14 §3.22 tenant reads, every tenant
         actions: &[
             ACTION_TENANT_LIMITS_UPDATE,
             ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
+            ACTION_TENANTS_GET,
+            ACTION_TENANTS_LIST,
         ],
+        never_combined_with: &[],
+    },
+    // (S4.19 T1 slice 5; nv-stx7's yes of 18 November 2026) reads only: the tenant reads, for now; its other §3.9
+    // `*.get` / `*.list` rows join route by route, never a write, a secret reference or raw evidence
+    BuiltinRole {
+        id: ROLE_SYSTEM_READ_ONLY,
+        name: "system.read-only",
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        actions: &[ACTION_TENANTS_GET, ACTION_TENANTS_LIST],
         never_combined_with: &[],
     },
 ];

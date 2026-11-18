@@ -16,6 +16,12 @@ pub const AUZ_CREDENTIAL_SEAL_INTEGRITY_FAILED: u32 = 0x0001_0003;
 /// `auz.peer.namespace_mismatch` (owner SEAM-14).
 pub const AUZ_PEER_NAMESPACE_MISMATCH: u32 = 0x0001_0004;
 
+/// `auz.system_read.allowed` (owner SEAM-14).
+pub const AUZ_SYSTEM_READ_ALLOWED: u32 = 0x0001_0005;
+
+/// `auz.system_read.denied` (owner SEAM-14).
+pub const AUZ_SYSTEM_READ_DENIED: u32 = 0x0001_0006;
+
 /// `io.object.published` (owner SEAM-05).
 pub const IO_OBJECT_PUBLISHED: u32 = 0x0002_0001;
 
@@ -358,6 +364,24 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Infrastructure],
         requirement: Requirement::A1,
         details_schema: "auz-audit-details.v1.proto#PeerNamespaceMismatch (owed)",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-14",
+    },
+    KindRow {
+        code: AUZ_SYSTEM_READ_ALLOWED,
+        name: "auz.system_read.allowed",
+        streams: &[Stream::Node],
+        requirement: Requirement::A2,
+        details_schema: "audit-event.v1.proto#AuzSystemReadAllowed",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-14",
+    },
+    KindRow {
+        code: AUZ_SYSTEM_READ_DENIED,
+        name: "auz.system_read.denied",
+        streams: &[Stream::Node],
+        requirement: Requirement::A2,
+        details_schema: "audit-event.v1.proto#AuzSystemReadDenied",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-14",
     },

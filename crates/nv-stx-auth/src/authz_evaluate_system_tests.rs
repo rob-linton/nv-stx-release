@@ -142,6 +142,13 @@ fn every_system_outcome_round_trips_through_the_echo_check() {
         SystemAnswer::Allow {
             snapshot_ts: 42,
             facts_digest: DIGEST,
+            binding: None,
+        },
+        // (S4.19 T1 slice 5) and with its granting binding (echo field 10)
+        SystemAnswer::Allow {
+            snapshot_ts: 42,
+            facts_digest: DIGEST,
+            binding: Some([0xB1; 16]),
         },
         SystemAnswer::Concealed,
         SystemAnswer::Stale,
@@ -162,6 +169,7 @@ fn a_system_echo_that_differs_is_refused() {
         SystemAnswer::Allow {
             snapshot_ts: 42,
             facts_digest: DIGEST,
+            binding: None,
         },
     );
     let others = [
@@ -203,6 +211,7 @@ fn the_system_result_decoder_refuses_inconsistent_answers_and_the_other_kind() {
                 SystemAnswer::Allow {
                     snapshot_ts: 42,
                     facts_digest: DIGEST,
+                    binding: Some([0xB1; 16]),
                 },
             )
             .as_slice(),
@@ -228,19 +237,54 @@ fn the_system_result_decoder_refuses_inconsistent_answers_and_the_other_kind() {
             x.unavailable_code = "AUZ_DEPENDENCY_UNAVAILABLE".into();
         }),
         edit(&|x| x.echo = None),
+        // (S4.19 T1 slice 5) a granting binding of 15 or 17 bytes, all-zero, or on another outcome
+        edit(&|x| x.echo.as_mut().unwrap().granting_binding_id = vec![0xB1; 15]),
+        edit(&|x| x.echo.as_mut().unwrap().granting_binding_id = vec![0xB1; 17]),
+        edit(&|x| x.echo.as_mut().unwrap().granting_binding_id = vec![0; 16]),
+        edit(&|x| {
+            let e = x.echo.as_mut().unwrap();
+            e.snapshot_ts = 0;
+            e.facts_digest.clear();
+            x.outcome = AuthzEvaluateOutcome::Concealed as i32;
+        }),
     ];
     for b in &bad {
         assert!(decode_system_result(b).is_err(), "{b:?}");
     }
+    // PRESERVE beside them: the unedited answer reads, with its binding
+    assert_eq!(
+        decode_system_result(&good().encode_to_vec())
+            .unwrap()
+            .checked(&r),
+        Ok(SystemAnswer::Allow {
+            snapshot_ts: 42,
+            facts_digest: DIGEST,
+            binding: Some([0xB1; 16]),
+        })
+    );
     // the two kinds never cross
     let sys_allow = encode_system_result(
         &r,
         SystemAnswer::Allow {
             snapshot_ts: 42,
             facts_digest: DIGEST,
+            binding: None,
         },
     );
     assert_eq!(decode_result(&sys_allow), Err(Malformed));
+    // (S4.19 T1 slice 5) a namespace answer carrying a granting binding is malformed
+    let mut ns = AuthzEvaluateResult::decode(
+        encode_result(
+            &namespace(),
+            Answer::Allow {
+                policy_generation: 9,
+            },
+        )
+        .as_slice(),
+    )
+    .unwrap();
+    ns.echo.as_mut().unwrap().granting_binding_id = vec![0xB1; 16];
+    assert_eq!(decode_result(&ns.encode_to_vec()), Err(Malformed));
     let sys_concealed = encode_system_result(&r, SystemAnswer::Concealed);
     assert_eq!(decode_result(&sys_concealed), Err(Malformed));
     let ns_concealed = encode_result(&namespace(), Answer::Concealed);

@@ -51,6 +51,8 @@ outbox-scan-mint = []
 # (INV-WS-09). It also gates `authority::mint_limits_admin_grant` (WP-D3-19 task 2) and (S4.19 T1 slice 3, SEAM-03
 # owner nv-stx5's yes of 18 November 2026, purpose 42, C5) `authority::mint_tenant_inventory_read_grant`, the sealed
 # read-only grant one forwarded `metadata.tenant_users.*` read takes its tenant's 0x01 and tenant-homed 0x04 rows under
+# and (S4.19 T1 slice 5, purpose 44) `authority::mint_system_inventory_read_grant`, the sealed read-only grant one
+# forwarded `metadata.system_tenants.*` read takes the System TenantNameIndex 0x02 and the TenantRecord 0x01 rows under
 namespace-profile-mint = []
 # S2.7 task 3 (SEAM-02 owner nv-stx's ruling of 14 November 2026): `authority::mint_bucket_binding_grant`, the sealed
 # grant one forwarded `metadata.plugin_bindings.*` dispatch writes its bucket's PluginBinding `0x80` rows under. Granted

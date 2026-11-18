@@ -331,6 +331,9 @@ pub(crate) struct ClusterDispatch {
     handler: Arc<dyn RouteHandler>,
     storage: Arc<dyn StorageScc>,
     development: DevelopmentSource,
+    /// (S4.19 T1 slice 5) Where a system-role caller's tenant read is recorded (SEAM-18 `auz.system_read.*`); until
+    /// [`Self::with_system_read_audit`] names the journal, every allowed one is refused (fail closed).
+    system_read_audit: super::system_read_audit::SystemReadAudit,
 }
 
 impl ClusterDispatch {
@@ -340,7 +343,19 @@ impl ClusterDispatch {
             handler,
             storage,
             development: Arc::new(|| None),
+            system_read_audit: super::system_read_audit::refusing_sink(),
         }
+    }
+
+    /// (S4.19 T1 slice 5) The sink a system-role caller's tenant read is recorded through (the agent's J1 journal door
+    /// in production wiring, [`super::system_read_audit::journal_sink`]).
+    #[must_use]
+    pub(crate) fn with_system_read_audit(
+        mut self,
+        audit: super::system_read_audit::SystemReadAudit,
+    ) -> Self {
+        self.system_read_audit = audit;
+        self
     }
 
     /// The mode source field 13 is filled from (the agent's `DevMode` state in production wiring).
@@ -365,6 +380,13 @@ impl ClusterDispatch {
     ) -> Result<Routed, Refused> {
         if system::is_system_row(input.row) {
             return self.run_system(session, reresolve, input, request);
+        }
+        // (S4.19 T1 slice 5; SEAM-14 §3.22) a system principal's tenant get and list: storage's evaluate, then the
+        // system read, audited ([`system`])
+        if system::is_system_tenants_row(input.row)
+            && session.principal_home == PrincipalHome::System
+        {
+            return self.system_tenants_read(session, reresolve, input, request);
         }
         // (S4.2-C) the System super-admin grant: built for a system principal only, decided by CP-019 ([`system`])
         if system::is_system_grant_row(input.row) {

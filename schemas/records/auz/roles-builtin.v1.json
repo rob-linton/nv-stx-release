@@ -48,7 +48,20 @@
       "system_only": true,
       "actions": [
         "mgmt:tenants.limits.update",
-        "mgmt:system.role_bindings.create"
+        "mgmt:system.role_bindings.create",
+        "mgmt:tenants.get",
+        "mgmt:tenants.list"
+      ],
+      "never_combined_with": []
+    },
+    {
+      "id": "00000000000000000000000000000105",
+      "name": "system.read-only",
+      "scope_kind": "system",
+      "system_only": true,
+      "actions": [
+        "mgmt:tenants.get",
+        "mgmt:tenants.list"
       ],
       "never_combined_with": []
     }

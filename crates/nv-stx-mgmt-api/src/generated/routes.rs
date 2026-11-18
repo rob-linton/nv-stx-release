@@ -2209,7 +2209,7 @@ pub static ROUTES: &[crate::route::RouteSpec] = &[
         channel_group: None,
         page_bounds: None,
         dev_only: false,
-        audit_code: None,
+        audit_code: Some(128),
     },
     crate::route::RouteSpec {
         operation: crate::route::OperationName("tenants.get"),
@@ -2228,7 +2228,7 @@ pub static ROUTES: &[crate::route::RouteSpec] = &[
         channel_group: None,
         page_bounds: None,
         dev_only: false,
-        audit_code: None,
+        audit_code: Some(127),
     },
     crate::route::RouteSpec {
         operation: crate::route::OperationName("namespaces.buckets.list"),

@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "65541, 65542, 131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -678,6 +678,12 @@ pub mod audit_details {
         /// 0x00070019 `mgt.system.role_binding_created` (SEAM-17; S4.2-C).
         #[prost(message, tag = "458777")]
         MgtSystemRoleBindingCreated(super::MgtSystemRoleBindingCreated),
+        /// 0x00010005 `auz.system_read.allowed` (SEAM-14; S4.19 T1 slice 5).
+        #[prost(message, tag = "65541")]
+        AuzSystemReadAllowed(super::AuzSystemReadAllowed),
+        /// 0x00010006 `auz.system_read.denied` (SEAM-14; S4.19 T1 slice 5).
+        #[prost(message, tag = "65542")]
+        AuzSystemReadDenied(super::AuzSystemReadDenied),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -1174,6 +1180,53 @@ pub struct MgtAccountChanged {
     /// 1-3: bit 0 `node.operator`, bit 1 `node.read-only` (no repeated field, §3.5).
     #[prost(uint32, tag = "3")]
     pub role_set: u32,
+}
+
+/// `AuzSystemReadAllowed` (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 November 2026): a system-role caller's
+/// tenant read, recorded by the agent on its J1 node stream before the 200. The actor is the caller with its session;
+/// the action the route's MGT audit_code (127 `tenants.get`, 128 `tenants.list`).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuzSystemReadAllowed {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the System-scope RoleBinding that granted the read, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub binding_id: Vec<u8>,
+    /// `tenants.get`: 16 B, the tenant read, never all zero; `tenants.list`: empty.
+    #[prost(bytes = "vec", tag = "3")]
+    pub tenant_id: Vec<u8>,
+    /// `tenants.list`: the tenants answered (0-256); absent on `tenants.get`.
+    #[prost(uint32, optional, tag = "4")]
+    pub returned: Option<u32>,
+}
+
+/// `AuzSystemReadDenial`: why a system caller's read was refused (internal only; the client sees `AUZ_DENIED`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum AuzSystemReadDenial {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// Storage's evaluate answered `CONCEALED`: no Active binding grants the read.
+    NoGrant = 1,
+    /// The principal moved again after the session was re-resolved.
+    StaleSession = 2,
+    /// A restricted session never reaches a product row.
+    RestrictedSession = 3,
+    /// A session that is not the cluster's (a node-only caller).
+    OtherAudience = 4,
+}
+
+/// `AuzSystemReadDenied` (S4.19 T1 slice 5): the same routes refused to a system caller with the system deny; the
+/// outcome is denied with the client's code, the reason here internal only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuzSystemReadDenied {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// [`AuzSystemReadDenial`], required (never 0).
+    #[prost(enumeration = "AuzSystemReadDenial", tag = "2")]
+    pub reason: i32,
 }
 
 /// `LocalOnlyTransport`.

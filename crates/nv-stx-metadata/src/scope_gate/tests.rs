@@ -192,6 +192,11 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
             nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
         );
     }
+    // (S4.19 T1 slice 5, purpose 44) the system inventory read is the System's Administrative scope, no tenant, as its
+    // product constructor builds it
+    if purpose == ScopePurpose::SystemInventoryRead {
+        return MetadataScope::for_test_system_inventory_read(None, deadline());
+    }
     // (S4.2-C) the System grant's scope, as its product constructor builds it
     if purpose == ScopePurpose::SystemRoleBindingAdmin {
         return MetadataScope::for_test_system_role_binding_admin(
@@ -1411,6 +1416,7 @@ every_purpose! {
     RetireCensus,
     RoleBindingAdmin,
     RoleBindingRead,
+    SystemInventoryRead,
     SystemRoleBindingAdmin,
     TenantInventoryRead,
 }
@@ -1892,6 +1898,10 @@ mod retire_census;
 // (S4.19 T1 slice 3, purpose 42, C1-C3) the TenantInventoryRead scope
 #[path = "tests_inventory.rs"]
 mod inventory;
+
+// (S4.19 T1 slice 5, purpose 44) the SystemInventoryRead scope
+#[path = "tests_system_inventory.rs"]
+mod system_inventory;
 
 // (S4.19 T1 slice 2, C5 (a)) the LimitsAdmin family-generic range-read arm
 #[path = "tests_limits_scan.rs"]

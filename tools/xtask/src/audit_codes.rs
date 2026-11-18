@@ -139,6 +139,11 @@ pub const CODES: &[(u32, &str)] = &[
     // (system.kms.unseal_shares.create, plugin binding config, backups/bucket integrity), so this takes 119; owed to
     // the XO's number register
     (119, "system.role_bindings.create"),
+    // S4.19 T1 slice 5 (nv-stx3 as SEAM-18 owner, 18 November 2026, the audit ledger; 120-126 are held by other lanes):
+    // a system-role caller's tenant get and list, audited on the agent's node stream (auz.system_read.*); the GET rows
+    // carry the code as the racks read's 102 does
+    (127, "tenants.get"),
+    (128, "tenants.list"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

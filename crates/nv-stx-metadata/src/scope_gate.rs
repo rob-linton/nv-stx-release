@@ -180,6 +180,13 @@
 //! is at most `strinc` of it and which are not empty. No put, delete or audit/T2 family; never LocalCredential `0x25`,
 //! the PrincipalByLoginName `0x05` index, a system-home principal (`01 20 00`) or another tenant's row; a tenantless
 //! scope opens no transaction; no marker, no unchecked operation.
+//!
+//! (S4.19 T1 slice 5; SEAM-03 owner nv-stx5, purpose 44) [`ScopePurpose::SystemInventoryRead`] is read-only IN THE GATE
+//! and confined to the SYSTEM administrative header `01 20 00`: range reads of TenantNameIndex `0x02` whose start lies
+//! under `01 20 00 02`, whose end is at most `strinc` of it and which are not empty, and point gets of TenantRecord
+//! `0x01` rows, each exactly one tenant's `01 20 01 ‖ tenant ‖ 01` key and nothing after it. No put, delete or
+//! audit/T2 family; no `0x02` point read, no `0x01` range read, never a Principal `0x04` (tenant- or system-homed) or
+//! any other family; a scope carrying a tenant or a namespace opens no transaction; no marker, no unchecked operation.
 
 use nv_stx_errors::{NvStxError, md};
 
@@ -312,6 +319,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::RetireCensus
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::RoleBindingRead
+            | ScopePurpose::SystemInventoryRead
             | ScopePurpose::TenantInventoryRead
             | ScopePurpose::SystemRoleBindingAdmin
     )
@@ -437,6 +445,17 @@ pub fn family_admitted(
             && matches!(
                 (family, op),
                 (FAMILY_TENANT_RECORD, Get) | (FAMILY_PRINCIPAL, Get | Scan)
+            );
+    }
+    if purpose == ScopePurpose::SystemInventoryRead {
+        // SEAM-03 INV-MD-02: (S4.19 T1 slice 5, purpose 44) read only: the System TenantNameIndex 0x02 by its one bounded
+        // range read and the TenantRecord 0x01 rows by point get (`ScopeGate` pins the range to the System header and
+        // each 0x01 key to one tenant's exact key); no Put, no Delete, no 0x02 point read, no 0x01 range read, no
+        // Principal 0x04, no audit/T2 family, nothing in another domain
+        return domain == DomainClass::Administrative
+            && matches!(
+                (family, op),
+                (FAMILY_TENANT_NAME_INDEX, Scan) | (FAMILY_TENANT_RECORD, Get)
             );
     }
     if purpose == ScopePurpose::AdminAuditSeal {
@@ -766,6 +785,24 @@ pub struct ScopeGate {
 type SessionSeen = Option<(ClusterSessionRecord, u64)>;
 
 /// An administrative key header (`01 20 scope [tenant]`): a family key under `scope` less its family byte.
+/// (S4.19 T1 slice 5, purpose 44) Whether `key` is exactly one tenant's TenantRecord `0x01` key: the header proves a
+/// tenant administrative scope and family `0x01`, and the key is byte for byte that tenant's `0x01` key, so no tuple,
+/// suffix or other family follows.
+fn exact_tenant_record_key(key: &[u8]) -> bool {
+    let Ok((h, _)) = crate::key::read_header(key) else {
+        return false;
+    };
+    let Some(AdminScope::Tenant(t)) = h.admin_scope else {
+        return false;
+    };
+    h.domain == DomainClass::Administrative
+        && h.family == FAMILY_TENANT_RECORD
+        && h.record_family == FAMILY_TENANT_RECORD
+        && crate::key::KeyBuf::administrative(AdminScope::Tenant(t), FAMILY_TENANT_RECORD)
+            .and_then(|k| k.finish())
+            .is_ok_and(|k| k.as_slice() == key)
+}
+
 fn admin_header(scope: AdminScope) -> Result<Vec<u8>, MdError> {
     let mut k = crate::key::KeyBuf::administrative(scope, FAMILY_CLUSTER_BOOTSTRAP)?.finish()?;
     k.pop();
@@ -799,6 +836,15 @@ impl ScopeGate {
         // other shape opens no transaction (only a test can build one)
         if scope.purpose() == ScopePurpose::TenantInventoryRead
             && (scope.tenant_id().is_none()
+                || scope.namespace_id().is_some()
+                || scope.domain() != DomainClass::Administrative)
+        {
+            return Err(violation());
+        }
+        // SEAM-03 INV-MD-02: (S4.19 T1 slice 5, purpose 44) a SystemInventoryRead scope is always the System's
+        // Administrative scope, no tenant and no namespace: any other shape opens no transaction (only a test builds one)
+        if scope.purpose() == ScopePurpose::SystemInventoryRead
+            && (scope.tenant_id().is_some()
                 || scope.namespace_id().is_some()
                 || scope.domain() != DomainClass::Administrative)
         {
@@ -855,6 +901,11 @@ impl ScopeGate {
             }
             // (S4.2-C) the System grant's header `01 20 00`; a scope that is not its exact shape gets none
             _ if is_system_role_binding_admin(scope) => admin_header(AdminScope::System)?,
+            // SEAM-03 INV-MD-02: (S4.19 T1 slice 5, purpose 44) the System administrative header `01 20 00`: every 0x02
+            // range bound must sit under it (the 0x01 point keys are checked by their exact shape)
+            (None, None) if scope.purpose() == ScopePurpose::SystemInventoryRead => {
+                admin_header(AdminScope::System)?
+            }
             // (WP-D3-19 task 2) the tenant administrative header `01 20 01 tenant`
             (Some(t), None) if scope.purpose() == ScopePurpose::LimitsAdmin => {
                 let mut k = crate::key::KeyBuf::administrative(
@@ -1275,6 +1326,13 @@ impl ScopeGate {
         if !self.restricted() {
             return Ok(());
         }
+        // SEAM-03 INV-MD-02: (S4.19 T1 slice 5, purpose 44) a point read names exactly one tenant's TenantRecord 0x01
+        // key, `01 20 01 ‖ tenant ‖ 01` with nothing after it; anything else (a 0x02 or 0x04 key, a prefix, a widened
+        // or a system-scope 0x01 key) is refused
+        if self.purpose == ScopePurpose::SystemInventoryRead {
+            let ok = family == FAMILY_TENANT_RECORD && exact_tenant_record_key(key);
+            return if ok { Ok(()) } else { Err(violation()) };
+        }
         if self.purpose == ScopePurpose::TenantInventoryRead {
             let ok = match family {
                 // SEAM-03 INV-MD-02: (S4.19 T1 slice 3, nv-stx5's yes, 18 Nov, purpose 42, C3) exactly the scope
@@ -1580,6 +1638,11 @@ impl ScopeGate {
         if self.purpose == ScopePurpose::TenantInventoryRead {
             return Err(violation());
         }
+        // SEAM-03 INV-MD-02: (S4.19 T1 slice 5, purpose 44) the system inventory's range read needs its bounds checked
+        // (`scan_range`); one asked without them is refused, never widened
+        if self.purpose == ScopePurpose::SystemInventoryRead {
+            return Err(violation());
+        }
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
         // SEAM-03 INV-MD-02: (S4.2-B) only a tenant target's role check range-reads the System 0x06 rows (the codec
         // builds its bounds under the System header alone); a namespace target's scope never does
@@ -1652,6 +1715,24 @@ impl ScopeGate {
         };
         if t2_append && !own_t2 {
             return Err(violation());
+        }
+        if self.purpose == ScopePurpose::SystemInventoryRead {
+            // SEAM-03 INV-MD-02: (S4.19 T1 slice 5, purpose 44) the start inside the System header's TenantNameIndex
+            // prefix `01 20 00 02` (the header built by the gate from the verified scope), the end at most strinc of
+            // it, and a non-empty range; a scope of any other shape has no header and range-reads nothing
+            if self.header.is_empty() || R::FAMILY != FAMILY_TENANT_NAME_INDEX {
+                return Err(violation());
+            }
+            let mut prefix = self.header.clone();
+            prefix.push(FAMILY_TENANT_NAME_INDEX);
+            let end = crate::key::strinc(&prefix)?;
+            if !range.start.starts_with(prefix.as_slice())
+                || range.end.as_slice() > end.as_slice()
+                || range.start >= range.end
+            {
+                return Err(violation());
+            }
+            return Ok(());
         }
         if self.purpose == ScopePurpose::TenantInventoryRead {
             // SEAM-03 INV-MD-02: (S4.19 T1 slice 3, nv-stx5's yes, 18 Nov, purpose 42, C2) the start inside the scope
@@ -2045,7 +2126,10 @@ impl ScopeGate {
             | ScopePurpose::IngressGroups
             // SEAM-03 INV-MD-02: (S4.19 T1 slice 3, nv-stx5's yes, 18 Nov, purpose 42, C1) the inventory read writes
             // nothing, its marker included
-            | ScopePurpose::TenantInventoryRead => Err(violation()),
+            | ScopePurpose::TenantInventoryRead
+            // SEAM-03 INV-MD-02: (S4.19 T1 slice 5, purpose 44) the system inventory read writes nothing, its marker
+            // included
+            | ScopePurpose::SystemInventoryRead => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {
