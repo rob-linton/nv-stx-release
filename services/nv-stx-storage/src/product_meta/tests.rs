@@ -1474,3 +1474,131 @@ mod start_order {
         let _ = fs::remove_dir_all(&w.dir);
     }
 }
+
+/// S6.23 L1: C2 `ReadClusterMembership` (method 14) through a product-typed META host (the product adapter over the
+/// stand-ins, as `serve` builds it), in a product build. The read is a counting double of the start's
+/// `meta_serve::membership_read`; the lb's own codec (`decode_cluster_membership`) is the oracle for the answer.
+mod cluster_membership {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use nv_stx_metadata::records::cluster_membership::{
+        ClusterMembership, Member, cluster_membership_key, decode_cluster_membership,
+    };
+    use nv_stx_rpc::meta::method::READ_CLUSTER_MEMBERSHIP;
+
+    use super::*;
+    use crate::acceptor::{MetaFailure, MetaServe};
+    use crate::meta_serve::MembershipRead;
+
+    fn record() -> ClusterMembership {
+        ClusterMembership {
+            cluster_epoch: 3,
+            protocol_floor: 1,
+            created_on_empty: false,
+            members: vec![Member::seeded([0x11; 16]), Member::seeded([0x22; 16])],
+        }
+    }
+
+    /// A read answering `answer` (`None`: no record) and counting its calls.
+    fn read_of(
+        answer: Option<(ClusterMembership, u64)>,
+        reads: &Arc<AtomicUsize>,
+    ) -> MembershipRead {
+        let reads = Arc::clone(reads);
+        Arc::new(move || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            let answer = answer.clone();
+            Box::pin(async move { Ok(answer) })
+        })
+    }
+
+    fn host(
+        rt: &tokio::runtime::Runtime,
+    ) -> crate::meta_serve::MetaHost<
+        ProductStandIns,
+        ProductStandIns,
+        MemPolicyStore,
+        ProductStandIns,
+        SharedRings,
+        SyncedUpper,
+        SharedRings,
+        ProductStandIns,
+    > {
+        crate::meta_serve::MetaHost::from_adapter(
+            adapter(
+                ProductStandIns::None,
+                MemPolicyStore::default(),
+                ClusterId::from_bytes(CLUSTER).unwrap(),
+                Arc::new(delivered()),
+                SyncedUpper::new(synced),
+            ),
+            rt.handle().clone(),
+        )
+    }
+
+    fn method() -> u16 {
+        u16::try_from(READ_CLUSTER_MEMBERSHIP).unwrap()
+    }
+
+    /// ALLOW: with the read set (as `serve` sets it), the exact key is answered with the record at its revision, which
+    /// the lb's codec decodes back to the same record; no record is answered empty. DENY: a body other than the key
+    /// (one byte changed, a byte more, empty) is `MD_KEY_MALFORMED` and the record is never read.
+    #[test]
+    fn s623_l1_a_product_meta_host_serves_method_14_and_refuses_a_wrong_key_unread() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let key = cluster_membership_key().unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let h = host(&rt);
+        h.set_membership(read_of(Some((record(), 9)), &reads));
+        let mut changed = key.clone();
+        *changed.last_mut().unwrap() ^= 0x01;
+        let mut longer = key.clone();
+        longer.push(0);
+        for body in [changed, longer, Vec::new()] {
+            match h.serve_meta(&lb(), method(), &body, Duration::from_secs(5)) {
+                Err(MetaFailure::Failed(e)) => {
+                    assert_eq!(e.code(), nv_stx_errors::md::MD_KEY_MALFORMED);
+                }
+                other => panic!("not a key refusal: {:?}", other.map(|b| b.len())),
+            }
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "no read for a wrong key");
+        let Ok(answer) = h.serve_meta(&lb(), method(), &key, Duration::from_secs(5)) else {
+            panic!("method 14 was not answered");
+        };
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            decode_cluster_membership(&key, &answer).unwrap(),
+            (record(), 9),
+            "the lb decodes the record at its revision"
+        );
+        let none = host(&rt);
+        none.set_membership(read_of(None, &reads));
+        let Ok(empty) = none.serve_meta(&lb(), method(), &key, Duration::from_secs(5)) else {
+            panic!("method 14 was not answered");
+        };
+        assert!(empty.is_empty(), "no record: an empty answer");
+    }
+
+    /// PRESERVE: a host whose start set no read answers method 14 `METHOD_UNSUPPORTED` (an older storage's answer, which
+    /// the lb treats as a failed read and keeps its last view).
+    #[test]
+    fn s623_l1_a_meta_host_without_the_read_answers_method_unsupported() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let key = cluster_membership_key().unwrap();
+        assert!(matches!(
+            host(&rt).serve_meta(&lb(), method(), &key, Duration::from_secs(5)),
+            Err(MetaFailure::MethodUnsupported)
+        ));
+    }
+}

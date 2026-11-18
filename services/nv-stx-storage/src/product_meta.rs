@@ -482,6 +482,7 @@ pub(crate) fn serve(
     cfg: &StorageConfig,
     rt: tokio::runtime::Handle,
 ) -> Arc<ProductMetaHost> {
+    let membership = crate::meta_serve::membership_read(Arc::clone(&adapter.ports().store.0));
     let host = MetaHost::from_adapter(adapter, rt);
     // SEAM-14 INV-AUZ-62: only the configured CP-018 release decides a namespace that selects it; any other selection,
     // or none configured, stays 503
@@ -489,6 +490,9 @@ pub(crate) fn serve(
     let host = host.with_configured_cp018(cfg);
     #[cfg(not(feature = "provider-cp-018"))]
     let _ = cfg;
+    // S6.23 L1: the product lb routes by the ClusterMembership record it reads through this host (C2 method 14), from
+    // the same authority the adapter reads
+    host.set_membership(membership);
     let host = Arc::new(host);
     spawn_lease_keeper(Arc::clone(&host));
     host

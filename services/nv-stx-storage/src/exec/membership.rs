@@ -937,6 +937,74 @@ pub(crate) async fn product_declared<F>(read: F, node: NodeId, bound: Duration) 
 where
     F: core::future::Future<Output = Result<Option<(ClusterMembership, u64)>, NvStxError>>,
 {
+    declared_once(read, node, bound)
+        .await
+        .unwrap_or_else(|why| {
+            tracing::info!(
+                why,
+                "S6.23 M9-1: membership is off for this process (no lease, no fence)"
+            );
+            false
+        })
+}
+
+/// The first backoff of [`product_declared_retrying`]; it doubles up to [`DECLARED_RETRY_MAX`].
+pub(crate) const DECLARED_RETRY_FIRST: Duration = Duration::from_millis(250);
+/// The longest wait between two start-time reads of [`product_declared_retrying`].
+pub(crate) const DECLARED_RETRY_MAX: Duration = Duration::from_secs(10);
+
+/// S6.23 L1 (XO MAJOR on #2965): [`product_declared`] at a product start, except that a read that fails retryably
+/// (an error whose class is Backoff, Reselect or Refresh) or does not finish within `bound` is tried again, after a
+/// backoff from [`DECLARED_RETRY_FIRST`] doubling to [`DECLARED_RETRY_MAX`], until it answers. A transient TiKV fault at
+/// start therefore never leaves a joined node running with membership off, never renewing, until a peer releases it
+/// and the product lb bars a live node. Only an answer decides (named: on; Removed, not named, no record: off), and so
+/// does an error that retrying cannot change (class No or AfterChange: off, as [`product_declared`]). Each retry logs
+/// one WARN with the error code. `read` makes one fresh read per attempt.
+pub(crate) async fn product_declared_retrying<R, F>(read: R, node: NodeId, bound: Duration) -> bool
+where
+    R: Fn() -> F,
+    F: core::future::Future<Output = Result<Option<(ClusterMembership, u64)>, NvStxError>>,
+{
+    let mut wait = DECLARED_RETRY_FIRST;
+    let mut attempt: u32 = 1;
+    loop {
+        let outcome = match tokio::time::timeout(bound, read()).await {
+            Ok(Err(e))
+                if matches!(
+                    e.retry(),
+                    nv_stx_errors::RetryClass::Backoff
+                        | nv_stx_errors::RetryClass::Reselect
+                        | nv_stx_errors::RetryClass::Refresh
+                ) =>
+            {
+                Err(e.code().to_string())
+            }
+            Err(_) => Err("timeout".to_owned()),
+            Ok(answer) => Ok(answer),
+        };
+        match outcome {
+            Ok(answer) => return product_declared(async { answer }, node, bound).await,
+            Err(code) => {
+                tracing::warn!(
+                    code = %code,
+                    attempt,
+                    retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                    "S6.23 L1: the start-time ClusterMembership read failed; retrying (membership is decided only by \
+                     an answer)"
+                );
+                tokio::time::sleep(wait).await;
+                wait = wait.saturating_mul(2).min(DECLARED_RETRY_MAX);
+                attempt = attempt.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// One start-time read: `Ok(on)` from an answer, `Err(why)` for an answer or failure that leaves membership off.
+async fn declared_once<F>(read: F, node: NodeId, bound: Duration) -> Result<bool, &'static str>
+where
+    F: core::future::Future<Output = Result<Option<(ClusterMembership, u64)>, NvStxError>>,
+{
     let why = match tokio::time::timeout(bound, read).await {
         Ok(Ok(Some((r, _))))
             if r.member(node.as_bytes())
@@ -950,18 +1018,14 @@ where
                 "S6.23 M9-1: the ClusterMembership record names this node; membership is on (writer lease, join, \
                  commit fence; no cross-node window)"
             );
-            return true;
+            return Ok(true);
         }
         Ok(Ok(Some(_))) => "the ClusterMembership record does not name this node",
         Ok(Ok(None)) => "no ClusterMembership record",
         Ok(Err(_)) => "the ClusterMembership read failed",
         Err(_) => "the ClusterMembership read did not finish in time",
     };
-    tracing::info!(
-        why,
-        "S6.23 M9-1: membership is off for this process (no lease, no fence)"
-    );
-    false
+    Err(why)
 }
 
 /// The [`MembershipPort`] over CP-019's ClusterMembership calls (the bed's, and a declared product node's).

@@ -29,6 +29,10 @@ pub mod admin_audit;
 pub mod principal_mirror;
 // PluginBinding 0x80: one binding generation and the bucket's binding-set head row (§3.6.11 R22, R23; WP-D1-07 task 3).
 pub mod plugin_binding;
+// TenantInstallation 0x07 body v1, administrative tenant scope (S2.7 task 3; pilot schema 0x033C).
+pub mod tenant_installation;
+#[cfg(test)]
+mod tenant_installation_tests;
 // A binding's settings values, PluginBinding field 32, and capability `md.binding-settings` (WP-D1-08 task 2, C2).
 pub mod binding_settings;
 // The MVCC GC coordination records: SafePoint 0x02, RegistrationEpoch 0x03, GcCoordinatorLease 0x04 and
