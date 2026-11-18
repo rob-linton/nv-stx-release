@@ -103,6 +103,9 @@ pub mod telemetry_assignment;
 // NodeMdCapabilities infrastructure 0x23: the metadata capabilities one storage node's binary supports, written with
 // its MemberLease acquire or rejoin (S6.23, the md.cleared_at gate; pilot schema 0x0346; CP-019 access only).
 pub mod node_md_capabilities;
+// S6.23 (b2): UnstampedDeleteMark namespace 0x1C (a bucket's latest head-clearing write with no order stamp; pilot
+// schema 0x0348) and DeleteMarkFloor infrastructure 0x24 (the S6.23 floor singleton; pilot schema 0x0349).
+pub mod delete_mark;
 // Infrastructure AuditEvent 0x12 and AuditHead 0x13, the infrastructure T2 audit stream (S6.23 M6b-1; the
 // Administrative bodies 0x1202/0x1203 reused; CP-019 bed-only access).
 pub mod infra_audit;

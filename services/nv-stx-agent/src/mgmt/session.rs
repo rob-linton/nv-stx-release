@@ -707,6 +707,10 @@ async fn route<S: AsyncRead + Unpin>(
     if super::kms_unseal::is_route(&head) {
         return super::kms_unseal::route(s, head, &session, host, request).await;
     }
+    // WP-D3-14 task 5: the KMS status read checks its roles before the KMS role and reads no body
+    if super::kms_unseal::is_status_route(&head) {
+        return super::kms_unseal::status_route(&session, host).await;
+    }
     // WP-D0-07 S1.7: the upload routes bound their own bodies (a chunk is larger than 16 KiB)
     if head.target == UPLOADS_PATH || head.target.starts_with(&format!("{UPLOADS_PATH}/")) {
         return package::route(s, head, &session, host).await;
@@ -934,6 +938,8 @@ async fn route<S: AsyncRead + Unpin>(
         "system.kms.admin_requests.create" => concealed(),
         // served above, before the body is read (WP-D3-14 task 5); a target with a query string is not that route
         "system.kms.unseal_shares.create" => concealed(),
+        // served above, without a body (WP-D3-14 task 5); a target with a query string is not that route
+        "system.kms.status.get" => concealed(),
         // served above, before the body is read (WP-D3-22 task 3)
         "system.observability.config.validate" => concealed(),
         // S4.22 S1: the stored export-sink configuration, for node.admin only
@@ -2226,6 +2232,12 @@ async fn cluster_route<S: AsyncRead + Unpin>(
         )
         .await;
     }
+    // S4.22 task 2 slices 2-3: the namespace metrics row (builtin, cluster only): the racks rows' membership check
+    // first, then the agent's own namespace metric store, only on storage's explicit ALLOW
+    if row.operation.0 == super::ns_metrics_route::OPERATION {
+        let query = rq.target.split_once('?').map(|(_, q)| q.to_owned());
+        return ns_metrics_route(host, row, params, path, query, session, request, reverify).await;
+    }
     // S4.2 (XO ruling A, 17 November 2026): the CP-019 broker rows, ProductDispatch(Metadata), are the agent's own:
     // the verified cluster session's principal goes to storage's broker, whose membership check is the tenancy check
     if super::broker_dispatch::is_broker_row(row) {
@@ -2444,8 +2456,31 @@ async fn racks_route(
         Ok(Ok(Racks::Routed(Routed::Problem(status, body)))) => {
             Answer::Text(status, "application/problem+json", body)
         }
-        // a re-resolve that refused the session, or a second STALE: the 401 of its code, as the session check's own
-        Ok(Err(Refused::Code(code)))
+        Ok(Err(
+            refused @ (Refused::Code(_)
+            | Refused::Status(..)
+            | Refused::Field(_)
+            | Refused::Unauthenticated(_)),
+        )) => namespace_route_refusal(refused),
+        Ok(Err(Refused::Unknown(_))) | Err(_) => {
+            tracing::warn!(
+                f.status = 503,
+                "racks route: the dispatch task ended without an answer; 503 EXT_PROVIDER_UNAVAILABLE"
+            );
+            Answer::Refused(Refusal::problem(
+                nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
+            ))
+        }
+    }
+}
+
+/// The answer of a namespace route's refusal (the racks rows and the namespace metrics row alike): a re-resolve that
+/// refused the session, or a second STALE, is the 401 of its code, as the session check's own; any other code its
+/// problem. [`super::cluster_dispatch::Refused::Unknown`] (a dispatch whose answer never came) is the caller's to map.
+fn namespace_route_refusal(refused: super::cluster_dispatch::Refused) -> Answer {
+    use super::cluster_dispatch::Refused;
+    match refused {
+        Refused::Code(code)
             if [
                 auz::AUZ_TOKEN_INVALID,
                 auz::AUZ_TOKEN_EXPIRED,
@@ -2456,18 +2491,80 @@ async fn racks_route(
         {
             Answer::Unauthenticated(code)
         }
-        Ok(Err(Refused::Code(code))) => Answer::Refused(Refusal::problem(code)),
-        Ok(Err(Refused::Status(code, status))) => Answer::Refused(Refusal::status(code, status)),
-        Ok(Err(Refused::Field(name))) => Answer::Refused(Refusal::field(name)),
-        Ok(Err(Refused::Unauthenticated(code))) => Answer::Unauthenticated(code),
-        Ok(Err(Refused::Unknown(_))) | Err(_) => {
-            tracing::warn!(
-                f.status = 503,
-                "racks route: the dispatch task ended without an answer; 503 EXT_PROVIDER_UNAVAILABLE"
+        Refused::Code(code) => Answer::Refused(Refusal::problem(code)),
+        Refused::Status(code, status) => Answer::Refused(Refusal::status(code, status)),
+        Refused::Field(name) => Answer::Refused(Refusal::field(name)),
+        Refused::Unauthenticated(code) => Answer::Unauthenticated(code),
+        Refused::Unknown(_) => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+    }
+}
+
+/// S4.22 task 2 slices 2-3: `GET /v1/namespaces/{namespace_id}/observability/metrics` of a verified cluster session
+/// ([`super::ns_metrics_route`]): the path's namespace and the session only, the racks rows' membership check
+/// (storage's evaluate) first, the agent's namespace metric store only on its explicit ALLOW. The query is checked only
+/// after the ALLOW; the body is never read.
+#[allow(clippy::too_many_arguments)] // the racks route's inputs plus the query
+async fn ns_metrics_route(
+    host: &Arc<ClaimHost>,
+    row: &'static nv_stx_mgmt_api::route::RouteSpec,
+    params: Vec<(&'static str, &str)>,
+    path: &str,
+    query: Option<String>,
+    session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
+    request: &nv_stx_types::id::RequestId,
+    reverify: (Arc<super::cluster_session::ClusterVerifier>, Option<String>),
+) -> Answer {
+    // no storage SCC: the membership check cannot be asked, so nothing is answered (as the evaluate's own 503)
+    let Some(storage) = host.storage_scc.clone() else {
+        tracing::warn!(
+            f.route = row.path_template,
+            f.status = 503,
+            "namespace metrics route: no storage SCC on this host; 503 AUZ_DEPENDENCY_UNAVAILABLE"
+        );
+        return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    };
+    let store = host.ns_metrics.clone();
+    let (session, request, path) = (*session, *request, path.to_owned());
+    let params: Vec<(&'static str, String)> =
+        params.into_iter().map(|(k, v)| (k, v.to_owned())).collect();
+    let subscriber = tracing::dispatcher::get_default(Clone::clone);
+    let answered = tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&subscriber, || {
+            let params: Vec<(&'static str, &str)> =
+                params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let input = super::cluster_dispatch::RouteInput {
+                row,
+                path: &path,
+                params: &params,
+                if_match: Ok(None),
+                idempotency_key: Ok(None),
+                body: &[],
+                query: query.as_deref(),
+            };
+            let (verifier, presented) = reverify;
+            super::ns_metrics_route::run(
+                &*storage,
+                store.as_deref(),
+                &session,
+                || verifier.reverify(presented.as_deref(), &request),
+                &input,
+                &request,
+            )
+        })
+    })
+    .await;
+    match answered {
+        Ok(Ok(answer)) => {
+            let (media_type, body) = answer.into_text();
+            Answer::Text(200, media_type, body)
+        }
+        Ok(Err(refused)) => namespace_route_refusal(refused),
+        Err(_) => {
+            tracing::error!(
+                f.route = row.path_template,
+                "namespace metrics route: the read task ended without an answer; 500"
             );
-            Answer::Refused(Refusal::problem(
-                nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
-            ))
+            Answer::Refused(Refusal::problem(err::ERR_INTERNAL))
         }
     }
 }

@@ -71,6 +71,9 @@ pub struct HookRef {
     pub hook: String,
     /// The package's release digest (hex).
     pub package_digest: String,
+    /// The generation of the plugin binding the hook ran under (S3.7, WP-D2-07 task 4: per-hook provenance), when the
+    /// span carries one; `None` for an older spool line or a binding whose generation was unknown.
+    pub binding_generation: Option<u64>,
     /// The hook mode.
     pub mode: String,
     /// The outcome's code name.
@@ -544,6 +547,8 @@ fn step_json(o: &mut String, s: &ExplainStep) {
             json_str(o, &h.hook);
             o.push_str(",\"package_digest\":");
             json_str(o, &h.package_digest);
+            o.push_str(",\"binding_generation\":");
+            opt_u64(o, h.binding_generation);
             o.push_str(",\"mode\":");
             json_str(o, &h.mode);
             o.push_str(",\"outcome\":");
