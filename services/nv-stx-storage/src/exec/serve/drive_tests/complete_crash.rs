@@ -264,6 +264,13 @@ impl RecordIds for Rids {
     }
 }
 
+/// A written part: its request, the session's result and, for a one-sync part, its held last record.
+type WrittenPart<'s> = (
+    PutRequest,
+    PutReady,
+    Option<DeferredRecord<'s, DriveSet<XfsStore>>>,
+);
+
 // ---------------------------------------------------------------- one node
 
 /// One storage node: one real CP-014 pool of the context's namespace, the metadata double (it survives a kill), and
@@ -412,14 +419,7 @@ impl Node {
         body: &[u8],
         record_size: u64,
         defer: bool,
-    ) -> Result<
-        (
-            PutRequest,
-            PutReady,
-            Option<DeferredRecord<'s, DriveSet<XfsStore>>>,
-        ),
-        NvStxError,
-    > {
+    ) -> Result<WrittenPart<'s>, NvStxError> {
         let c = ctx();
         let req = self.part_req(n, body.len());
         let home = write_scopes(&self.pools, &c, CAP).unwrap()[0].1.clone();
