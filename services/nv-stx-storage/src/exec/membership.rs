@@ -1263,7 +1263,11 @@ pub(crate) const DECLARED_RETRY_MAX: Duration = Duration::from_secs(10);
 /// unless the record names this node Removed). An error that retrying cannot change (class No or AfterChange) leaves
 /// membership off (one INFO line): every PUT then takes two-sync and the read gate stays shut, so it is never a stale
 /// read. Each retry logs one WARN with the error code. `read` makes one fresh read per attempt.
-pub(crate) async fn product_membership_on_retrying<R, F>(read: R, node: NodeId, bound: Duration) -> bool
+pub(crate) async fn product_membership_on_retrying<R, F>(
+    read: R,
+    node: NodeId,
+    bound: Duration,
+) -> bool
 where
     R: Fn() -> F,
     F: core::future::Future<Output = Result<Option<(ClusterMembership, u64)>, NvStxError>>,
