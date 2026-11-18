@@ -740,6 +740,10 @@ struct Window {
 /// `k` usable members returns its unreadable members too (counted; nothing offered), and a sealed stripe that lost all
 /// its parity has it offered from a frame derived from its verified data headers ([`sealed_parity_header_from_data`]).
 ///
+/// S4.12b part (b) (XO MAJOR): with `open` (the host's opener, per-stripe scrub-open mint and the namespace's budget
+/// for the pass), an unreadable DATA member of a SEALED stripe is verified by one open under the kernel's scrub-open
+/// context and its ciphertext offered (`scrub_open::ScrubOpen`); one left unverifiable this pass is not returned.
+///
 /// # Errors
 /// `IO_INTEGRITY_FAILURE` for a stripe of another namespace; metadata failures.
 #[cfg(feature = "ec-provisional")]
@@ -756,6 +760,7 @@ pub async fn scrub_stripe<A: MetadataAuthority, S: EncodedStore>(
     key: &nv_stx_types::name::ObjectKey,
     stripe: nv_stx_types::id::EcGroupId,
     auth: Option<&dyn super::stripe_auth::DescriptorAuth>,
+    open: Option<&super::scrub_open::ScrubOpen<'_>>,
 ) -> Result<Option<Vec<usize>>, NvStxError> {
     let mut txn = md
         .begin(
@@ -778,7 +783,10 @@ pub async fn scrub_stripe<A: MetadataAuthority, S: EncodedStore>(
     let Some(s) = read.map_err(GetError::into_error)? else {
         return Ok(None);
     };
-    ec::scrub_read(&s, store, ctx, scopes)
+    // S4.12b part (b): a sealed member's SupersedingEnvelope row is read only for a member the scrub is about to open
+    let rows = ec::ScrubSuperseding { md, scope };
+    let open = open.map(|o| (o, &rows as &dyn ec::SupersedingSource));
+    ec::scrub_read(&s, store, ctx, scopes, open)
         .await
         .map(Some)
         .map_err(GetError::into_error)
@@ -998,6 +1006,32 @@ async fn fetch_sealed<S: EncodedStore>(
     out
 }
 
+/// The checks a sealed record passes before any opener sees it (SEAM-05 INV-IO-12): `header` names the directory's
+/// record, security domain, length and representation (`expected`), and `payload` is the whole record with the
+/// directory's `payload_crc32c`. Shared by a GET's [`open_sealed`] and (S4.12b part (b)) the scrub's open of a rebuilt
+/// sealed member, which takes no lease.
+fn sealed_facts(
+    header: &RecordHeaderV1,
+    expected: &ExpectedRecord,
+    payload: &[u8],
+) -> Result<(), Integrity> {
+    // SEAM-05 INV-IO-12: the bytes are the whole record the directory names, before it is opened
+    if header_facts(header) != expected.facts
+        || u64::try_from(payload.len()).ok() != Some(expected.facts.stored_length)
+    {
+        return Err(Integrity::WindowMismatch);
+    }
+    let actual = nv_stx_format::crc32c::crc32c(payload);
+    if actual != expected.payload_crc32c {
+        return Err(Integrity::Record(VerifyError::Crc {
+            block: None,
+            expected: expected.payload_crc32c,
+            actual,
+        }));
+    }
+    Ok(())
+}
+
 /// A sealed record's whole stored bytes and header, read (or, S4.12b C1, rebuilt from its stripe and framed with its
 /// escrowed header), checked and opened in place, then the window's part served: the header must name the directory's
 /// record, security domain, length and representation, and the bytes must have the directory's `payload_crc32c`; then
@@ -1018,26 +1052,16 @@ fn open_sealed(
             Some(&win.expected.facts.record_id),
         )
     };
-    let stored = win.expected.facts.stored_length;
-    // SEAM-05 INV-IO-12: the bytes are the whole record the directory names, before it is opened
-    if header_facts(header) != win.expected.facts
-        || u64::try_from(payload.len()).ok() != Some(stored)
-    {
-        return Err(report(Integrity::WindowMismatch));
-    }
-    let actual = nv_stx_format::crc32c::crc32c(payload);
-    if actual != win.expected.payload_crc32c {
-        return Err(report(Integrity::Record(VerifyError::Crc {
-            block: None,
-            expected: win.expected.payload_crc32c,
-            actual,
-        })));
-    }
+    sealed_facts(header, &win.expected, payload).map_err(report)?;
     // SEAM-15 INV-KEY-28: plaintext exists only once the tag verified; a refusal leaves zeros, never bytes
     opener
         .open(&win.ctx, header, win.superseding.as_deref(), payload)
         .map_err(|e| match e {
-            OpenError::Authentication => report(Integrity::Sealed),
+            // (S4.12b part (b), nv-stx7's R3) a KMS refusal that is not the envelope's integrity renders exactly as
+            // before it had its own variant: the record does not open here, IO_INTEGRITY_FAILURE, no byte
+            OpenError::Authentication | OpenError::KeyUnavailable { .. } => {
+                report(Integrity::Sealed)
+            }
             OpenError::Key(e) => GetError::Key(e),
         })?;
     let start = usize::try_from(win.start).map_err(|_| GetError::Internal)?;
