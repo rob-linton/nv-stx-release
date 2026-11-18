@@ -131,7 +131,7 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             limits::OP_NAMESPACE_LIMITS_UPDATE,
         ),
-        // S4.19 T3: the owner-only bucket ownership transfer within one namespace (purpose 35)
+        // S4.19 T3: the owner-only bucket ownership transfer within one namespace (purpose 40)
         (
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,

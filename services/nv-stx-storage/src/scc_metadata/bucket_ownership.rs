@@ -3,7 +3,7 @@
 //! as the role-binding write's ([`super::role_binding`]): the metering switch is read first, then the request is
 //! checked, this process's audit boot epoch is required, the kernel mints the namespace grant over the live view for
 //! `NamespaceAdminOp::BucketOwnershipTransfer`, the IDs are the storage kernel's, and CP-019 writes under the
-//! `BucketOwnershipAdmin` scope (purpose 35; `nv_stx_cp_019_tikv_metadata::bucket_ownership`).
+//! `BucketOwnershipAdmin` scope (purpose 40; `nv_stx_cp_019_tikv_metadata::bucket_ownership`).
 //!
 //! - **Metering.** While this exec host's EFFECTIVE metering switch is on (the value its PUT publishers pass to
 //!   `capture_put`, handed over at start: `serve.rs`, [`super::ProductHandler::with_metering`]) or was never handed

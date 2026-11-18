@@ -109,7 +109,7 @@ const ROLE_BINDING_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x71, Put),
 ];
 
-/// BucketOwnershipAdmin (S4.19 T3, nv-stx5's conditions C1-C6 of 18 November 2026, purpose 35): BucketNameCatalog
+/// BucketOwnershipAdmin (S4.19 T3, nv-stx5's conditions C1-C6 of 18 November 2026, purpose 40): BucketNameCatalog
 /// 0x02 and BucketRecord 0x03 get and put (pinned to its one bucket, narrowed by `ScopeGate::put` to an owner
 /// compare-and-set), PolicyStripe 0x05 get and put (its bucket's stripes; its target's mirror read only),
 /// Idempotency 0x0B get and put, NamespaceRoleBinding 0x43 get and range read, OutboxEvent 0x70 put and
@@ -1820,7 +1820,7 @@ mod namespace_authz;
 #[path = "tests_role_binding.rs"]
 mod role_binding;
 
-// (S4.19 T3) the BucketOwnershipAdmin scope (purpose 35)
+// (S4.19 T3) the BucketOwnershipAdmin scope (purpose 40)
 #[path = "tests_bucket_ownership.rs"]
 mod bucket_ownership;
 

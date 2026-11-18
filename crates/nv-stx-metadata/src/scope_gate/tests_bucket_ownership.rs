@@ -1,5 +1,5 @@
 //! S4.19 T3 (the XO's ruling (b) and nv-stx5's SEAM-03 conditions C1-C6 of 18 November 2026): the
-//! `BucketOwnershipAdmin` scope (purpose 35). One deny and one allow per rule: its one bucket's 0x03 and 0x02 rows, moved
+//! `BucketOwnershipAdmin` scope (purpose 40). One deny and one allow per rule: its one bucket's 0x03 and 0x02 rows, moved
 //! only by a compare-and-set from the row it read that changes the owner to its target (and the record's policy
 //! generation by one); its bucket's policy stripes, never the namespace's or another bucket's; its target's principal
 //! mirror read only; the namespace's 0x43 read only; its tenant's 0x01, its actor's and its target's 0x04, no other

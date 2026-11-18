@@ -401,15 +401,15 @@ pub enum ScopePurpose {
     /// marker, other family, other scope or staging key is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Which bindings
     /// are `Active` is the reader's question, not the gate's.
     RoleBindingRead = 25,
-    /// (S4.19 T3; the XO's ruling (b) of 18 November 2026 with nv-stx5's SEAM-03 conditions C1-C6; 35, the next number
-    /// after the highest in use) One forwarded bucket ownership transfer under a kernel-minted
+    /// (S4.19 T3; the XO's ruling (b) of 18 November 2026 with nv-stx5's SEAM-03 conditions C1-C6; 40, allocated by nv-stx5
+    /// from the SEAM-03 purpose ledger on 18 November 2026: 35 is #2790's BackupTicket) One forwarded bucket ownership transfer under a kernel-minted
     /// [`NamespaceProfileGrant`] ([`MetadataScope::for_bucket_ownership_admin`]): its one bucket's BucketRecord `0x03`
     /// and BucketNameCatalog `0x02` entry (point get, and a compare-and-set that changes only `owner_principal`, plus the
     /// record's `bucket_policy_generation + 1`), that bucket's policy stripes, its target's principal mirror (point get),
     /// the namespace's `0x43` rows (read only), its actor's Idempotency `0x0B` rows, outbox partition 0, and exact point
     /// gets of its tenant's `0x01`, its actor's `0x04` and its target's `0x04`; every delete, insert, other bucket and
     /// other family is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
-    BucketOwnershipAdmin = 35,
+    BucketOwnershipAdmin = 40,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -1346,7 +1346,7 @@ impl MetadataScope {
     /// its own: the grant's tenant, namespace, epoch and deadline, `commit` as its reconcile identity (self-marked),
     /// `actor` the dispatch's principal, `target` the one other Principal `0x04` row (and principal mirror) it may
     /// point-get, `bucket` the one bucket whose rows it may reach. What the store admits under it is
-    /// [`crate::scope_gate`]'s (purpose 35).
+    /// [`crate::scope_gate`]'s (purpose 40).
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` for a grant minted for another operation.

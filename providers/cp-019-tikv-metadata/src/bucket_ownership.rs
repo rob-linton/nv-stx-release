@@ -1,6 +1,6 @@
 //! S4.19 T3 (WP-D3-19 task 3, the XO's ruling (b) of 18 November 2026): a bucket's ownership transfer within its
 //! namespace, owner-only, for the forwarded `metadata.bucket_ownership.transfer` dispatch (SEAM-17 §3.2.1), under the
-//! `BucketOwnershipAdmin` scope (purpose 35; nv-stx5's SEAM-03 conditions C1-C6). One namespace transaction, in this
+//! `BucketOwnershipAdmin` scope (purpose 40; nv-stx5's SEAM-03 conditions C1-C6). One namespace transaction, in this
 //! order (each refusal writes nothing):
 //!
 //! 1. **Caller.** The scope's tenant's TenantRecord `0x01` is Active and the actor's Principal `0x04` is Active at the
@@ -144,7 +144,7 @@ fn record_fault(e: &MdError) -> bool {
     .contains(&e.code())
 }
 
-// SEAM-03 INV-MD-02: only the transfer's purpose-35 scope, self-marked, of the dispatch's actor, naming this very
+// SEAM-03 INV-MD-02: only the transfer's purpose-40 scope, self-marked, of the dispatch's actor, naming this very
 // bucket and target
 fn scope_checked(
     scope: &MetadataScope,
