@@ -534,7 +534,18 @@ fn only_a_listed_bucket_s_events_reach_the_provider() {
     assert_eq!(keys(&port), vec![b"k3".to_vec()]);
     assert_eq!(port.seen.lock().unwrap()[0].bucket, name.as_bytes());
     sink.sync();
-    assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
+    // one delivery line, and (S3.7, WP-D2-07 task 1) its job's four lease steps: lease, heartbeat, checkpoint, finish
+    let text = std::fs::read_to_string(&file).unwrap();
+    let count = |op: &str| text.lines().filter(|l| l.contains(op)).count();
+    assert_eq!(
+        (
+            count("\"op\":\"ext.hook\""),
+            count("\"op\":\"ext.job."),
+            text.lines().count()
+        ),
+        (1, 4, 5),
+        "{text}"
+    );
     let _ = std::fs::remove_dir_all(&mount);
 }
 
