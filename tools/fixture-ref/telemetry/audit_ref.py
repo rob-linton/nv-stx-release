@@ -1088,6 +1088,8 @@ K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
 # WP-D3-14 task 5: POST /v1/system/kms/unseal-shares's J1 record, action 116 (SEAM-17 MGT audit_code)
 K_KMS_UNSEAL_SHARE_SUBMITTED, SYSTEM_KMS_UNSEAL_SHARES_CREATE = 0x00040002, 116
+# S4.2-B: PATCH /v1/tenants/{tenant_id}/limits's T2 record, action 100 (SEAM-17 MGT audit_code); no details message
+K_TENANT_LIMITS_UPDATED, TENANT_LIMITS_UPDATE = 0x00070018, 100
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -1896,6 +1898,19 @@ def goldens():
         "common": common("namespaces.limits.update", origin=2), "from_generation": 1, "to_generation": 2,
         "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
     g["kind-mgt-namespace-limits-updated"] = ev
+    # S4.2-B: CP-019 commits a tenant's limits generation 2 for a super administrator's PATCH
+    # /v1/tenants/{tenant_id}/limits, its T2 record appended in the generation transaction (the tenant's stream,
+    # partition 0); actor the dispatch's principal, target the tenant, action 100, the generations in field 16 and the
+    # actor key digest in field 15, no details message
+    tenant_scope = {"kind": 3, "tenant_id": TENANT}
+    ev = base(86, K_TENANT_LIMITS_UPDATED)
+    ev.update(stream={"scope": dict(tenant_scope), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(tenant_scope), "resource_kind": "tenant", "resource_id": TENANT},
+              action=TENANT_LIMITS_UPDATE, request_id=REQ, idempotency_digest=IDEM,
+              revisions={"old_revision": 1, "new_revision": 2})
+    g["kind-mgt-tenant-limits-updated"] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)

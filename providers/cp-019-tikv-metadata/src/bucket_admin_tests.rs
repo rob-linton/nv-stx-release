@@ -214,7 +214,8 @@ pub(crate) struct MemTxn<'a> {
     mem: &'a Mem,
     scope: MetadataScope,
     writes: Vec<Write>,
-    /// The real gate of this transaction's scope, on a [`Mem::gated`] store only.
+    /// The real gate of this transaction's scope, on a [`Mem::gated`] store, and (S4.2-B) always for a tenant target's
+    /// LimitsAdmin scope.
     gate: Option<nv_stx_metadata::scope_gate::ScopeGate>,
 }
 
@@ -342,6 +343,9 @@ impl GuardedTxn for MemTxn<'_> {
         R::Key: nv_stx_metadata::authority::ScanKey,
     {
         use nv_stx_metadata::authority::ScanKey as _;
+        if let Some(g) = &self.gate {
+            g.scan_of::<R>()?;
+        }
         let b = r.bounds(&self.scope)?;
         let rows = self.mem.visible();
         rows.range(b.start..b.end)
@@ -359,6 +363,33 @@ impl GuardedTxn for MemTxn<'_> {
         k: &R::Key,
     ) -> Result<Option<Versioned<R>>, MdError> {
         self.read(k, true)
+    }
+    // (S4.2-B) the T2 append's newest-batch read, as `TikvTxn`'s: one partition of the scope's own 0x22 range, newest
+    // first, through the gate's bounded-range check, read unlocked (the snapshot)
+    async fn last_admin_audit_batch(
+        &mut self,
+        partition: u16,
+    ) -> Result<
+        Option<(
+            nv_stx_metadata::admin_audit::AdminAuditBatchKey,
+            nv_stx_metadata::records::admin_audit::AdminAuditBatch,
+        )>,
+        MdError,
+    > {
+        let r = nv_stx_metadata::admin_audit::admin_audit_batch_range(&self.scope, partition)?;
+        if let Some(g) = &self.gate {
+            g.scan_range::<nv_stx_metadata::records::admin_audit::AdminAuditBatch>(&r)?;
+        }
+        let rows = self.mem.visible();
+        let Some((k, v)) = rows.range(r.start..r.end).next_back() else {
+            return Ok(None);
+        };
+        let key = nv_stx_metadata::admin_audit::AdminAuditBatchKey::decode_under(&self.scope, k)?;
+        let body = crate::authority::decode_record::<
+            nv_stx_metadata::records::admin_audit::AdminAuditBatch,
+        >(k, v)?
+        .record;
+        Ok(Some((key, body)))
     }
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
         self.queue(k, Some(v), Expect::Any)
@@ -528,7 +559,9 @@ impl MetadataAuthority for Mem {
     async fn begin(&self, scope: &MetadataScope, opts: TxnOptions) -> Result<MemTxn<'_>, MdError> {
         opts.check()?;
         self.begins.fetch_add(1, Ordering::SeqCst);
-        let gate = if self.gated {
+        // (S4.2-B) a tenant target's LimitsAdmin transaction asks the real gate before every read and write, as
+        // `TikvTxn` does, even on an ungated store; other scopes are gated only on a `Mem::gated` store
+        let gate = if self.gated || nv_stx_metadata::admin_audit::is_tenant_limits_admin(scope) {
             Some(nv_stx_metadata::scope_gate::ScopeGate::new(scope)?)
         } else {
             None
