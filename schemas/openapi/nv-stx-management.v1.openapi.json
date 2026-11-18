@@ -922,6 +922,27 @@
         "required": ["key_id", "alg", "fingerprint"],
         "type": "object"
       },
+      "KmsStatusView": {
+        "additionalProperties": false,
+        "description": "This card's nv-stx-kms unseal progress (SEAM-22 §3.14 UnsealProgress of GetMemberStatus, the progress subset; nv_stx_mgmt_api::kms::KmsStatusView): counts and the seal state only, never a share byte, a holder or officer identity, or which shares arrived.",
+        "properties": {
+          "held": {
+            "description": "distinct valid shares the KMS holds now (0 when unsealed or when no ceremony is under way)",
+            "maximum": 16,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": { "enum": ["sealed", "unsealed"], "type": "string" },
+          "threshold": {
+            "description": "the manifest's threshold k",
+            "maximum": 16,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": ["state", "held", "threshold"],
+        "type": "object"
+      },
       "LimitsPatch": {
         "additionalProperties": false,
         "description": "PATCH /v1/tenants/{tenant_id}/limits and /v1/namespaces/{namespace_id}/limits (WP-D3-19 task 2, API-B05; SEAM-21 §3.5 typed set/unset per dimension): set replaces a dimension's whole terms, unset returns it to the registry default; a dimension appears at most once and at least one is named. Ceiling and burst are SEAM-21 tri-state forms, decimals are strings. Only server-whitelisted terms are writable: usage, effective values and generations are server-owned",
@@ -3503,6 +3524,40 @@
         ],
         "type": "object"
       },
+      "UnsealProgressView": {
+        "additionalProperties": false,
+        "description": "The KMS's unseal progress after one submitted officer share (SEAM-22 §3.14 UnsealProgress; nv_stx_mgmt_api::kms::UnsealProgressView). Never carries a share byte.",
+        "properties": {
+          "held": {
+            "description": "distinct valid shares the KMS holds now (0 once unsealed, after an abort, an expiry or a refused set)",
+            "maximum": 16,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refusal": {
+            "description": "why this share was refused; none when it was held",
+            "enum": [
+              "none",
+              "malformed_share",
+              "not_an_officer",
+              "already_submitted",
+              "commitment_mismatch",
+              "already_unsealed",
+              "unseal_failed"
+            ],
+            "type": "string"
+          },
+          "state": { "enum": ["sealed", "unsealed"], "type": "string" },
+          "threshold": {
+            "description": "the manifest's threshold k",
+            "maximum": 16,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": ["state", "held", "threshold", "refusal"],
+        "type": "object"
+      },
       "UpgradePlanRequest": {
         "additionalProperties": false,
         "description": "POST /v1/system/upgrades (SEAM-17 §3.15): nv-stx-mgmt-api `upgrade::UpgradePlanRequest`. Every member is required. expected_config_generation is the generation GET /v1/system/config reports, and \"0\" means no config applied yet, which matches only a node that has applied none (XO ruling on SEAM-17, 9 November 2026); a missing member is refused, never read as 0",
@@ -4398,6 +4453,42 @@
         "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "ProductDispatch"
       }
+    },
+    "/v1/namespaces/{namespace_id}/observability/metrics": {
+      "get": {
+        "operationId": "namespaces.observability.metrics.get",
+        "responses": {
+          "200": {
+            "description": "The namespace's exposition, content type text/plain; version=0.0.4; charset=utf-8 (not JSON); or, when the lb recorder dropped points at its series cap or left requests unrecorded at its namespace limit and holds no series of this namespace, the one line `not recorded (recorder cap)` with content type text/plain; charset=utf-8 (no counts)"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One namespace's metrics (S4.22 task 2 slices 2-3; SEAM-18 §3.11 plane P3, scope Namespace, §3.29 Prometheus mapping): the lb's per-namespace S3 request series the agent holds from the lb's supervisor channel, served by the agent itself (builtin, no product handler). Cluster authority only, on agent.mgmt.cluster: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Authorized exactly as the racks snapshot: the agent asks storage's internal.auz.evaluate for mgmt:namespaces.observability.metrics.get on [the caller's home tenant, the path's namespace] and reads the namespace's series only on its explicit allow: a namespace that is unknown, of another tenant or not granted to the caller is the same concealed 404; a system principal is 403. After the allow: any query is 422 MGT_FIELD_INVALID; no lb snapshot held (the lb not launched under a token the agent holds, unreachable or refusing) is 503 ERR_DEPENDENCY_UNAVAILABLE; a snapshot with no series of the namespace from a recorder that held its limits is the concealed 404 (absent, never an empty 200 that reads as zero); a render refused is 500 ERR_INTERNAL, never a partial body. The 200 is never a sample of another namespace or of the system scope, and /v1/system/metrics never carries this namespace's samples (INV-TEL-09, INV-TEL-10)",
+        "x-nv-stx-action": "mgmt:namespaces.observability.metrics.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
     },
     "/v1/namespaces/{namespace_id}/observability/racks/sessions": {
       "parameters": [
@@ -5517,6 +5608,73 @@
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-max-body-bytes": 16384,
         "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/kms/status": {
+      "get": {
+        "operationId": "system.kms.status.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/KmsStatusView" } }
+            },
+            "description": "The KMS's seal state, threshold and held share count"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This card's nv-stx-kms unseal progress (SEAM-22 §3.14 U2 officer ceremony, op 0x0120 GetMemberStatus, the progress subset; WP-D3-14 task 5, node-authority member-local path). Interim stand-in, ruled by the SEAM-17 owner on 16 November 2026, for the seam row S/kms/members/{member_id}/status -> GetMemberStatus (subset): the member is this card's own KMS and no member ID crosses the request. The agent asks its own KMS over the supervisor socket's unseal connection (only while it holds a launch it supervises, and only of a peer running as the KMS unit account) and answers state (sealed or unsealed), held (distinct valid shares the KMS holds now) and threshold (k): counts and states only, never a share byte, a holder or officer identity, or which shares arrived. Reads no body; a read, so not audited. Needs an unrestricted session holding node.admin, node.operator, node.read-only or node.kms-officer; the restricted claim session or a principal without one of them is 403, decided before the KMS-card check, so the refusal is the same on a KMS card and off one; served only on a KMS card: off one the route is absent (the concealed 404 for a caller holding a role). No reachable KMS role, or no launch the agent supervises, is 503; an answer that is not the status progress is 500. Never channel-delegable",
+        "x-nv-stx-action": "mgmt:system.kms.status.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin", "node.operator", "node.read-only", "node.kms-officer"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/kms/unseal-shares": {
+      "post": {
+        "operationId": "system.kms.unseal_shares.create",
+        "requestBody": {
+          "content": {
+            "application/octet-stream": { "schema": { "contentEncoding": "binary", "maxLength": 64, "type": "string" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UnsealProgressView" } }
+            },
+            "description": "The KMS's unseal progress after this share (never the share)"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One officer unseal share for this card's sealed nv-stx-kms (SEAM-22 §3.14 U2 officer ceremony, op 0x0121 SubmitUnsealShare; WP-D3-14 task 5, node-authority member-local path). The body is the raw share bytes (application/octet-stream, x ‖ y, at most 64 bytes, the kms-proto MAX_SHARE; a larger Content-Length is 413 before a byte is read, an empty body 400); the agent sends it to its own KMS over the supervisor socket as one unseal request packet and answers the KMS's UnsealProgress as JSON: state sealed or unsealed, held (distinct valid shares the KMS holds now), threshold (k) and the refusal of this share (none when it was held). A share refused by the KMS (malformed, not an officer's, already submitted, the set not matching the commitment, already unsealed, unseal failed) is that refusal inside the 200, never the share. The share is never logged, journalled, audited or echoed (SEAM-22 INV-KMS-13); each submission that reaches the KMS step writes one J1 kms.unseal.share_submitted record (the principal, the outcome, held and threshold, never a share byte or its length) before the answer, and a full audit share is 503 TEL_AUDIT_RESERVE_FULL with nothing sent. Needs an unrestricted node.kms-officer session; interim, node.admin as well while the node is in development mode only (the SEAM-17 owner's ruling of 16 November 2026: node.kms-officer comes from the KMS card's unseal manifest, not built yet); any other role, or node.admin in production, is 403 before the body is read; served only on a KMS card: off one the route is absent (the concealed 404 for a node administrator). No reachable KMS role, or no launch the agent supervises, is 503. Never channel-delegable",
+        "x-nv-stx-action": "mgmt:system.kms.unseal_shares.create",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 64,
+        "x-nv-stx-roles": ["node.kms-officer"],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -7580,7 +7738,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Change a tenant's configured limits (WP-D3-19; SEAM-21 §3.5). PLANNED: answers 501 ERR_FEATURE_PLANNED in this release, because no transactional tenant audit stream exists yet and no mutation is acknowledged without its audit in the same commit (SEAM-17 INV-MGT-12; XO ruling of 14 November 2026). Super administrator only once served; If-Match and Idempotency-Key are required",
+        "summary": "Change a tenant's configured limits (WP-D3-19; SEAM-21 §3.5; S4.2-B). A system-home super administrator only (mgmt:tenants.limits.update through a System system.super-admin binding; a tenant-home principal, the tenant's root included, is 403): one CP-019 transaction checks the binding it locks, the actor's idempotency record, the LimitsConfig compare-and-set and appends the tenant's T2 administrative audit event (mgt.tenant.limits_updated, SEAM-17 INV-MGT-12). If-Match and Idempotency-Key are required",
         "x-nv-stx-action": "mgmt:tenants.limits.update",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,

@@ -25,7 +25,8 @@ use crate::lease_cbe::LEASE_RECORD_STRUCT_CODE;
 use crate::policy::{AuditIndex, DomainState, KeyVersionState, LeaseRecord, RestorePhase};
 use crate::seal::manifest::{ReleaseFloor, artifact_name_ok};
 use crate::state::codec::{
-    Code, Record, RecordError, enc, finish, prim, read_seq, reader_for, seq_len, value, writer_for,
+    Code, Record, RecordError, SCHEMA_V1, SCHEMA_V2, enc, finish, prim, read_seq, reader_for,
+    reader_for_versions, seq_len, value, writer_for,
 };
 use crate::state::families::Family;
 
@@ -1095,6 +1096,11 @@ pub struct KeyVersionRecord {
     pub backup_coverage: Option<KmsBackupId>,
     /// The destruction in progress (§3.20), if any.
     pub destroy: Option<DestroyIntent>,
+    /// The KMS's qualified trusted time (Unix ms, the interval's upper bound) of the version's `Active` →
+    /// `DecryptOnly` transition, written in that transition's transaction and never moved after it (`Recover` and
+    /// `Reinstate` keep it: the earliest stop wins). `None` for a version that never made that transition, and for one
+    /// read from schema version 1, which did not record it (S4.3 C1, SEAM-22 owner ruling of 16 Nov 2026).
+    pub decrypt_only_since_ms: Option<u64>,
 }
 
 const MATERIAL_SOFTWARE: u16 = 1;
@@ -1123,6 +1129,12 @@ impl KeyVersionRecord {
         if self.wrap_alg != WRAP_ALG_KMS_KWP_CTX_V1 {
             return Err(RecordError::Invalid("wrap_alg"));
         }
+        // an Active version has not stopped issuing; a stop at time 0 is no recorded time
+        if self.decrypt_only_since_ms == Some(0)
+            || (self.state == KeyVersionState::Active && self.decrypt_only_since_ms.is_some())
+        {
+            return Err(RecordError::Invalid("decrypt_only_since_ms"));
+        }
         // SEAM-22 INV-KMS-19: DestroyPending exists only with a committed (Cooling) intent, and an intent only on a
         // version the §3.7 machine lets it describe.
         let consistent = match (&self.destroy, self.state) {
@@ -1145,6 +1157,9 @@ impl KeyVersionRecord {
 impl Record for KeyVersionRecord {
     const FAMILY: Family = Family::Version;
     const STRUCT_CODE: u16 = 0x2214;
+    // schema 2 appends `decrypt_only_since_ms`; a schema-1 value still reads, with no stop time
+    const SCHEMA_VERSION: u16 = SCHEMA_V2;
+    const READ_SCHEMA_VERSIONS: &'static [u16] = &[SCHEMA_V1, SCHEMA_V2];
 
     fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
         self.check()?;
@@ -1180,11 +1195,18 @@ impl Record for KeyVersionRecord {
                 intent.write(&mut w)?;
             }
         }
+        match self.decrypt_only_since_ms {
+            None => w.u8(0),
+            Some(ms) => {
+                w.u8(1);
+                w.u64(ms);
+            }
+        }
         Ok(w.into_bytes())
     }
 
     fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
-        let mut r = reader_for::<Self>(bytes)?;
+        let (mut r, schema) = reader_for_versions::<Self>(bytes)?;
         let key = read_keyref(&mut r, "key")?;
         let state = KeyVersionState::read(&mut r)?;
         let state_generation = prim(r.u64())?;
@@ -1217,6 +1239,11 @@ impl Record for KeyVersionRecord {
         } else {
             None
         };
+        let decrypt_only_since_ms = if schema >= SCHEMA_V2 && read_tag(&mut r)? {
+            Some(prim(r.u64())?)
+        } else {
+            None
+        };
         finish(&r)?;
         let rec = KeyVersionRecord {
             key,
@@ -1230,6 +1257,7 @@ impl Record for KeyVersionRecord {
             export_permitted,
             backup_coverage,
             destroy,
+            decrypt_only_since_ms,
         };
         rec.check()?;
         Ok(rec)

@@ -80,6 +80,15 @@
 //! put, marker, other family or domain; the unchecked operations are refused; its commit is self-marked (the document
 //! records the CommitId).
 //!
+//! (S4.2-B, WP-D3-02 task 5; SEAM-03 owner nv-stx5) A TENANT target's `LimitsAdmin` scope (Administrative, no namespace)
+//! also reaches, under its own tenant's administrative header only: its own actor's AdminIdempotency `0x0B` rows (point
+//! get, insert-if-absent); the T2 append's rows as `ScopePurpose::AdminAudit` reaches them (AuditEvent `0x20`
+//! insert-if-absent, AuditHead `0x21` get and compare-and-set, the AuditBatch `0x22` range read bounded to one
+//! partition), each key exact. For its role check (SEAM-21 INV-ADM-19, only a super administrator sets a tenant's
+//! ceilings) it reads, under the System header only: its own actor's Principal `0x04` at the system home (that exact
+//! key) and the System RoleBinding `0x06` rows (exact keys, and one range whose bounds are exactly the System `0x06`
+//! header). A namespace target reaches none of these, and nothing of them is written but the three rows above.
+//!
 //! (S1.18 cluster session verifier, step 3; nv-stx5's SEAM-03 ruling of 13 November 2026, conditions 1-4)
 //! [`ScopePurpose::ClusterSessionRead`] is read-only and exact: point gets of the administrative CredentialHashIndex
 //! `0x29` (system scope, credential kind 1, one SHA-256 digest), Session `0x28` (system scope, one session ID) and
@@ -143,15 +152,23 @@
 //! every range read must lie inside one partition of the family under that header ([`ScopeGate::scan_range`]): an
 //! unbounded or foreign-prefix range is refused before the store sees it. Every other family and domain, every marker
 //! (both scopes are self-marked) and the unchecked operations are refused.
+//!
+//! (S4.3 PR-C slice C1; SEAM-03 owner nv-stx5's ruling R-S43C1 of 16 November 2026) [`ScopePurpose::RetireCensus`] is
+//! read-only: point gets and range reads of its own namespace's RecordDirectory `0x22` (plain and in its ObjectGroup
+//! `0xE7` form), StagingLease `0x24` and SupersedingEnvelope `0x26` rows. Every write, delete, marker and unchecked
+//! operation, every other family and every other domain is refused. It is the one restricted purpose a read snapshot
+//! serves (`authority::snapshot_scope`); the snapshot's reads check this same table (`authority::snapshot_key`,
+//! `snapshot_range`, and the census pages' `directory_census_range` and `staging_lease_range`).
 
 use nv_stx_errors::{NvStxError, md};
 
 use crate::admin_audit::{
     FAMILY_ADMIN_AUDIT_BATCH, FAMILY_ADMIN_AUDIT_EVENT, FAMILY_ADMIN_AUDIT_HEAD, admin_scope_of,
-    is_admin_audit,
+    is_admin_audit, is_tenant_limits_admin,
 };
 // One name per `use`, so that two changes importing a new name touch different lines.
 use crate::authority::BACKUP_KIND_POLICY;
+use crate::authority::FAMILY_ADMIN_IDEMPOTENCY;
 use crate::authority::FAMILY_BACKUP_RECORD;
 use crate::authority::FAMILY_BUCKET_RECORD;
 use crate::authority::FAMILY_CLUSTER_BOOTSTRAP;
@@ -176,6 +193,8 @@ use crate::authority::FAMILY_PRODUCT_REALM;
 use crate::authority::FAMILY_PUBLICATION_MARKER;
 use crate::authority::FAMILY_RECORD_DIRECTORY;
 use crate::authority::FAMILY_SESSION;
+use crate::authority::FAMILY_STAGING_LEASE;
+use crate::authority::FAMILY_SUPERSEDING_ENVELOPE;
 use crate::authority::FAMILY_TENANT_NAME_INDEX;
 use crate::authority::FAMILY_TENANT_RECORD;
 use crate::authority::FAMILY_USAGE_COUNTER_SHARD;
@@ -263,6 +282,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::OutboxScan
             | ScopePurpose::ParityScrub
+            | ScopePurpose::RetireCensus
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::RoleBindingRead
     )
@@ -399,6 +419,19 @@ pub fn family_admitted(
             _ => false,
         };
     }
+    if purpose == ScopePurpose::RetireCensus {
+        // SEAM-03 INV-MD-02: (S4.3 PR-C C1, nv-stx5's ruling R-S43C1) read only: its own namespace's RecordDirectory
+        // 0x22 (plain, and grouped under 0xE7, whose logical family this is), StagingLease 0x24 and SupersedingEnvelope
+        // 0x26 rows, point get and range read; no write, no delete, no other family or domain
+        return domain == DomainClass::Namespace
+            && matches!(
+                (family, op),
+                (
+                    FAMILY_RECORD_DIRECTORY | FAMILY_STAGING_LEASE | FAMILY_SUPERSEDING_ENVELOPE,
+                    Get | Scan
+                )
+            );
+    }
     if purpose == ScopePurpose::IngressGroups {
         // SEAM-03 INV-MD-02: (S5.8 slice 1, nv-stx5's ruling of 15 November 2026, item 3 (b), (c)) infrastructure
         // IngressGroup 0x0B point gets only (`ScopeGate` pins each to one exact key); no range read, no write, no delete,
@@ -429,9 +462,18 @@ pub fn family_admitted(
             // put only; `ScopeGate` narrows the keys to the target's and its tenant's, and a put to the target's. A
             // namespace target's owner check reads 0x01 and 0x04 by point get, each pinned to one exact key by
             // `ScopeGate` (the scope's tenant's 0x01 and its actor's 0x04, for either target)
+            // (S4.2-B) and, for a tenant target only (`ScopeGate` pins each key to the tenant target, its actor and its
+            // tenant's header, or the System header for the role check): its actor's AdminIdempotency 0x0B, the T2
+            // append's 0x20/0x21/0x22 as AdminAudit has them, and the System 0x06 rows read only
             DomainClass::Administrative => matches!(
                 (family, op),
-                (FAMILY_LIMITS_CONFIG, Get | Put) | (FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL, Get)
+                (FAMILY_LIMITS_CONFIG, Get | Put)
+                    | (FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL, Get)
+                    | (FAMILY_ADMIN_IDEMPOTENCY, Get | Put)
+                    | (FAMILY_ADMIN_AUDIT_EVENT, Put)
+                    | (FAMILY_ADMIN_AUDIT_HEAD, Get | Put)
+                    | (FAMILY_ADMIN_AUDIT_BATCH, Scan)
+                    | (FAMILY_ROLE_BINDING, Get | Scan)
             ),
             // SEAM-03 INV-MD-02: (a namespace target, XO ruling R(1) of 14 November 2026) the mutation's own
             // idempotency record and its T1 outbox emit, as NamespaceProfileAdmin; `ScopeGate` narrows each to the
@@ -566,6 +608,9 @@ pub struct ScopeGate {
     limits_target: Option<Vec<u8>>,
     /// `LimitsAdmin`: the encoded key of its tenant's document, the one other `0x09` key it may read.
     limits_parent: Option<Vec<u8>>,
+    /// (S4.2-B) Whether the scope is a TENANT target's `LimitsAdmin` scope: only such a gate admits the AdminIdempotency
+    /// `0x0B`, T2 audit `0x20`-`0x22`, System `0x06` and system-home `0x04` keys `family_admitted` lists for the purpose.
+    limits_tenant: bool,
     /// `NamespaceProfileAdmin` (KMS 2e (ii-a2)) and a namespace target's `LimitsAdmin` (WP-D3-19 task 2): the exact
     /// administrative keys the owner check reads, each with its family: the scope's tenant's TenantRecord `0x01` and,
     /// when the scope names an actor, that actor's Principal `0x04` under the same tenant.
@@ -714,6 +759,16 @@ impl ScopeGate {
                 p.extend_from_slice(actor.as_bytes());
                 Some(p)
             }
+            // SEAM-03 INV-MD-02: (S4.2-B) a tenant target's own actor's AdminIdempotency 0x0B rows, under its tenant's
+            // administrative header (the header above), never another actor's or another tenant's
+            (ScopePurpose::LimitsAdmin, Some(actor))
+                if is_tenant_limits_admin(scope) && !header.is_empty() =>
+            {
+                let mut p = header.clone();
+                p.push(FAMILY_ADMIN_IDEMPOTENCY);
+                p.extend_from_slice(actor.as_bytes());
+                Some(p)
+            }
             // SEAM-03 INV-MD-61: (S4.20 slice 1) an LbAdapter meter scope's own producer only, the acceptance rule's
             // recorded ProducerId; a scope with no producer reaches no 0x0B row
             (ScopePurpose::LbAdapter, _) => match scope.meter_producer() {
@@ -745,6 +800,18 @@ impl ScopeGate {
                 let k = PrincipalKey {
                     home: Some(tenant),
                     principal: *principal,
+                };
+                profile_admin.push((FAMILY_PRINCIPAL, k.encode(scope)?));
+            }
+            // SEAM-03 INV-MD-02: (S4.2-B) a tenant target's role check reads its actor's 0x04 at the system home too,
+            // that one exact key (SEAM-21 INV-ADM-19: the super administrator is a system-home principal)
+            if let Some(actor) = scope
+                .profile_actor()
+                .filter(|_| is_tenant_limits_admin(scope))
+            {
+                let k = PrincipalKey {
+                    home: None,
+                    principal: *actor,
                 };
                 profile_admin.push((FAMILY_PRINCIPAL, k.encode(scope)?));
             }
@@ -798,6 +865,7 @@ impl ScopeGate {
             profile_idem,
             limits_target,
             limits_parent,
+            limits_tenant: is_tenant_limits_admin(scope),
             profile_admin,
             boot_tenant_header,
             bindings: Vec::new(),
@@ -846,6 +914,15 @@ impl ScopeGate {
             FAMILY_BACKUP_RECORD => backup && tail.first() == Some(&BACKUP_KIND_POLICY),
             FAMILY_DESTINATION => backup,
             FAMILY_LIMITS_CONFIG => self.purpose == ScopePurpose::LimitsAdmin,
+            // SEAM-03 INV-MD-02: (S4.2-B) a tenant target's role check (System 0x06, pinned exactly by `own_key`) and
+            // its T2 append (0x20-0x22 under its own tenant's header, pinned exactly by `own_key`); never a namespace
+            // target's
+            FAMILY_ROLE_BINDING
+            | FAMILY_ADMIN_AUDIT_EVENT
+            | FAMILY_ADMIN_AUDIT_HEAD
+            | FAMILY_ADMIN_AUDIT_BATCH => {
+                self.purpose == ScopePurpose::LimitsAdmin && self.limits_tenant
+            }
             // SEAM-03 INV-MD-16: (S4.7 slice 5) the namespace's own NsPolicy stripes only, never a bucket's
             FAMILY_POLICY_STRIPE => {
                 self.purpose == ScopePurpose::RoleBindingAdmin
@@ -921,6 +998,22 @@ impl ScopeGate {
             } else {
                 Err(violation())
             };
+        }
+        // SEAM-03 INV-MD-02: (S4.2-B) a tenant target's role check reads exactly one System 0x06 row per key, and its
+        // T2 append names exactly one 0x20/0x21/0x22 row under its own tenant's header; a namespace target names none
+        if self.purpose == ScopePurpose::LimitsAdmin {
+            let pinned = match family {
+                FAMILY_ROLE_BINDING => Some(self.limits_tenant && exact_system_binding_key(key)),
+                FAMILY_ADMIN_AUDIT_EVENT | FAMILY_ADMIN_AUDIT_HEAD | FAMILY_ADMIN_AUDIT_BATCH => {
+                    Some(self.limits_tenant && exact_admin_audit_key(&self.header, family, key))
+                }
+                _ => None,
+            };
+            match pinned {
+                Some(true) => return Ok(()),
+                Some(false) => return Err(violation()),
+                None => {}
+            }
         }
         if matches!(
             self.purpose,
@@ -1101,7 +1194,17 @@ impl ScopeGate {
     /// `MD_SCOPE_VIOLATION` outside the purpose's set.
     // SEAM-03 INV-MD-02: a grant scope range-reads only the ruled families, through `scan` as through the named reads
     pub fn scan_of<R: Record>(&self) -> Result<(), MdError> {
-        self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)
+        self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
+        // SEAM-03 INV-MD-02: (S4.2-B) only a tenant target's role check range-reads the System 0x06 rows (the codec
+        // builds its bounds under the System header alone); a namespace target's scope never does
+        if self.purpose == ScopePurpose::LimitsAdmin
+            && R::DOMAIN == DomainClass::Administrative
+            && R::FAMILY == FAMILY_ROLE_BINDING
+            && !self.limits_tenant
+        {
+            return Err(violation());
+        }
+        Ok(())
     }
 
     /// (S1.18 (C)) Before a range read of `R` over `range`: the family's range read must be admitted, and under an
@@ -1114,7 +1217,14 @@ impl ScopeGate {
     // SEAM-03 INV-MD-07: (nv-stx5's condition 1) every audit scan is bounded to the scope's own partition prefix
     pub fn scan_range<R: Record>(&self, range: &KeyRange) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
-        if !is_admin_audit(self.purpose) {
+        // (S4.2-B) a tenant target's LimitsAdmin T2 append reads the newest batch under the same bound
+        let t2_append = self.purpose == ScopePurpose::LimitsAdmin
+            && R::DOMAIN == DomainClass::Administrative
+            && R::FAMILY == FAMILY_ADMIN_AUDIT_BATCH;
+        if t2_append && !self.limits_tenant {
+            return Err(violation());
+        }
+        if !is_admin_audit(self.purpose) && !t2_append {
             return Ok(());
         }
         if self.header.is_empty() {
@@ -1240,6 +1350,9 @@ impl ScopeGate {
                     expected.is_some() && self.limits_target.as_deref() == Some(key)
                 }
                 FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
+                // SEAM-03 INV-MD-02: (S4.2-B) the T2 head moves by compare-and-set after its locking read (a tenant
+                // target only: `own_key` pinned the key); the event and the AdminIdempotency record are inserted
+                FAMILY_ADMIN_AUDIT_HEAD => expected.is_some() && self.limits_tenant,
                 _ => expected == Some(None),
             };
             if !ok {
@@ -1406,6 +1519,8 @@ impl ScopeGate {
             | ScopePurpose::BackupPolicyAdmin
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::NamespaceAuthzRead
+            // (S4.3 PR-C C1) the retirement census is read-only
+            | ScopePurpose::RetireCensus
             // (S1.18 (C)) both audit scopes are self-marked: an Administrative scope has no marker row
             | ScopePurpose::AdminAudit
             | ScopePurpose::AdminAuditSeal

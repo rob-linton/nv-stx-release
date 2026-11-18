@@ -1,14 +1,15 @@
 //! The activated roles' `RoleActivation` bookkeeping (`0x0084`, `nv_stx_config::role_activation`; the SEAM-19
 //! co-owners' ruling 2 of 13 November 2026), shared by the kms launcher (`super::kms_launch`) and, since storage became
 //! an activated role (storage admission without an agent restart, PR1; the XO's q134), the storage launcher
-//! (`super::storage_launch`). One code path for both roles: the role is a [`RoleSpec`].
+//! (`super::storage_launch`), and since S4.22 (the XO's option (b)) the lb launcher (`super::lb_launch`). One code path
+//! for every activated role: the role is a [`RoleSpec`].
 //!
 //! - **Fold** ([`fold`]): the role's last record and last `active` record, from a cleanly replayed journal only.
 //! - **Reconciliation at start** ([`reconcile_locked`]): `roles/<role>/active` and `roles/<role>/generation` are read
 //!   and `role_activation::reconcile` applied (ruling 2, C2): `active` or `failed` is journalled as it says, and the
 //!   standing `active` record's (seq, release) is returned for the launch. On `FailClosed` nothing is launched and the
 //!   state is logged at error.
-//! - **The adopted link** ([`RoleSpec::adopts_link`], storage only). A storage card whose link was written before
+//! - **The adopted link** ([`RoleSpec::adopts_link`], storage and lb; the lb as storage, `super::lb_launch`). A storage card whose link was written before
 //!   storage was activated has no `generation` file, and the agent's first start journals the link's `active` record at
 //!   generation 1 (`super::storage_launch`). For such a role, while its standing `active` record is generation 1 of the
 //!   release the link names, an absent `generation` file reads as that generation 1: the same rule the helper's role

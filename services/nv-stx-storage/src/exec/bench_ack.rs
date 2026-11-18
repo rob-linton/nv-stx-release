@@ -57,6 +57,7 @@ use nv_stx_object_io::pipeline::multipart::{
 };
 use nv_stx_object_io::pipeline::publication::{ChunkIds, PublishOutcome, PublishRequest};
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady};
+use nv_stx_object_io::pipeline::versioning::{PublishDisposition, UNVERSIONED_PUBLISH};
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::context::RequestContext;
@@ -136,6 +137,10 @@ struct State {
     /// S6.19 (automatic fallback, §9.12.4 item 2): the buckets whose PUTs take two-sync (versioned at the start's read;
     /// option (A)'s replay rule serves unversioned buckets only until S6.24).
     two_sync_buckets: HashSet<BucketId>,
+    /// S6.24 slice 1 (XO ruling R0, bed builds only): the Enabled buckets whose PUTs keep one-sync at this start
+    /// ([`versioning_split`]); their Completes take two-sync ([`BenchAck::puts_only`]): a one-sync Complete names no
+    /// version.
+    puts_only: HashSet<BucketId>,
     /// E3b-2 HIGH fix: the key writers ([`fence_key_writer`]) in flight, per key; while a key has one, a PUT of it takes
     /// no early place ([`BenchAck::admit`] answers `None`), as E1's [`DeleteFence`] does for a bucket.
     writers: HashMap<KeyRef, usize>,
@@ -279,6 +284,12 @@ pub(crate) struct BenchAck {
     /// each is an integrity alarm ([`publish_answered`]), unreachable while every writer of the key's lock record fences
     /// the key first ([`fence_key_writer`]) and the permit view reads the lock.
     answered_publications_lock_refused: AtomicU64,
+    /// S6.24 slice 1: eligible PUTs whose permit view (at their `T`) found a bucket versioning one-sync does not serve
+    /// in this build ([`enabled_one_sync`]), taken two-sync.
+    versioned_two_sync: AtomicU64,
+    /// S6.24 slice 1 (c): answered PUTs of a versioned bucket whose live publication found a newer version current; each
+    /// is kept unpublished for the next start (never dropped) with an ERROR alarm ([`publish_answered`]).
+    answered_versioned_kept: AtomicU64,
     /// S6.19 (automatic fallback): every PUT of this process takes two-sync (more than one storage node, or the
     /// buckets' versioning could not be read at the start), never a refused start.
     process_two_sync: std::sync::atomic::AtomicBool,
@@ -868,16 +879,49 @@ pub(crate) fn reader_only(ack: Option<Arc<BenchAck>>, bed: bool) -> Option<Arc<B
 /// publications and calls [`BenchAck::two_sync_bucket`] before it commits ([`versioning_drain`], S6.25; S6.24 lifts
 /// this).
 pub(crate) fn versioned_buckets(buckets: &[(Vec<u8>, i32)]) -> Option<Vec<BucketId>> {
+    versioning_split(buckets).map(|(two_sync, _)| two_sync)
+}
+
+/// S6.24 slice 1: [`versioned_buckets`]'s read split in two: the buckets whose PUTs take two-sync, and the Enabled
+/// buckets whose PUTs keep one-sync ([`enabled_one_sync`]; always empty outside `bed-config-source` builds). Every
+/// bucket that is not Unversioned must parse, whichever list it goes to; `None` otherwise (fail-safe, as before).
+pub(crate) fn versioning_split(
+    buckets: &[(Vec<u8>, i32)],
+) -> Option<(Vec<BucketId>, Vec<BucketId>)> {
     use nv_stx_metadata::records::policy_state::Versioning;
-    buckets
-        .iter()
-        .filter(|(_, v)| *v != Versioning::Unversioned as i32)
-        .map(|(b, _)| {
-            <[u8; 16]>::try_from(b.as_slice())
-                .ok()
-                .and_then(|b| BucketId::from_bytes(b).ok())
-        })
-        .collect()
+    let mut two_sync = Vec::new();
+    let mut puts_only = Vec::new();
+    for (b, v) in buckets {
+        if *v == Versioning::Unversioned as i32 {
+            continue;
+        }
+        let id = <[u8; 16]>::try_from(b.as_slice())
+            .ok()
+            .and_then(|b| BucketId::from_bytes(b).ok())?;
+        if enabled_one_sync(*v) {
+            puts_only.push(id);
+        } else {
+            two_sync.push(id);
+        }
+    }
+    Some((two_sync, puts_only))
+}
+
+/// S6.24 slice 1: whether a PUT of a bucket whose stored versioning is `state` (not Unversioned) may be answered
+/// one-sync. XO ruling R0 (17 November 2026): versioned one-sync stays off product until S6.26's 1-node versioned row is
+/// green, so only a `bed-config-source` build answers an Enabled bucket's PUT one-sync; Suspended (and anything else)
+/// takes two-sync in every build, and product, default and generic builds keep Enabled on two-sync.
+pub(crate) fn enabled_one_sync(state: i32) -> bool {
+    // S6.24 R0 (XO, 17 Nov 2026): bed-only until S6.26's 1-node versioned row is green; product enable is its own PR
+    #[cfg(feature = "bed-config-source")]
+    {
+        state == nv_stx_metadata::records::policy_state::Versioning::Enabled as i32
+    }
+    #[cfg(not(feature = "bed-config-source"))]
+    {
+        let _ = state;
+        false
+    }
 }
 
 /// S6.19 (automatic fallback, MASTER_PLAN §9.12.4 item 2): where option (A)'s one-sync cannot serve safely yet. Never a
@@ -890,6 +934,14 @@ pub(crate) struct OneSyncFallback {
     pub(crate) process: Option<String>,
     /// The PUTs of these (versioned) buckets take two-sync.
     pub(crate) buckets: Vec<BucketId>,
+    /// S6.24 slice 1 (XO ruling R0, bed builds only): these Enabled buckets' PUTs keep one-sync; their Completes take
+    /// two-sync ([`BenchAck::puts_only`]). Always empty outside `bed-config-source` builds, and empty when `holders`
+    /// names more than one storage node ([`Self::multi_holder`]).
+    pub(crate) puts_only: Vec<BucketId>,
+    /// More than one storage node in `holders[]` ([`Self::of_holders`]). S6.24 slice 1 is single-node only (XO,
+    /// 17 November 2026): another node may commit a versioning change while this one holds an answered version, so
+    /// every versioned bucket's PUTs take two-sync here.
+    pub(crate) multi_holder: bool,
 }
 
 impl OneSyncFallback {
@@ -917,6 +969,8 @@ impl OneSyncFallback {
         Self {
             process,
             buckets: Vec::new(),
+            puts_only: Vec::new(),
+            multi_holder: holders > 1,
         }
     }
 
@@ -957,8 +1011,16 @@ impl OneSyncFallback {
                 }
             }
         }
-        match versioned_buckets(&states) {
-            Some(v) => self.buckets = v,
+        match versioning_split(&states) {
+            Some((mut two_sync, puts_only)) => {
+                // S6.24 slice 1 (XO, 17 Nov 2026): single-node only; with more than one holder Enabled stays two-sync
+                if self.multi_holder {
+                    two_sync.extend(puts_only);
+                } else {
+                    self.puts_only = puts_only;
+                }
+                self.buckets = two_sync;
+            }
             None => self.process = Some("a bucket record's ID did not parse".to_owned()),
         }
     }
@@ -970,6 +1032,9 @@ impl OneSyncFallback {
         }
         for b in &self.buckets {
             ack.two_sync_bucket(*b);
+        }
+        for b in &self.puts_only {
+            ack.puts_only_bucket(*b);
         }
     }
 }
@@ -995,6 +1060,8 @@ where
         return OneSyncFallback {
             process: one_sync.then(|| "no signed metadata catalog".to_owned()),
             buckets: Vec::new(),
+            puts_only: Vec::new(),
+            multi_holder: false,
         };
     };
     // q90: a product start keeps no NodeWindow rows, so more than one holder still takes two-sync
@@ -1113,8 +1180,8 @@ impl BenchAck {
         let _ = self.lease.set(lease);
     }
 
-    /// S6.23 M4: this process's writer lease, once set (the start gates its window's barrier on it).
-    #[cfg(any(test, feature = "bed-config-source"))]
+    /// S6.23 M4: this process's writer lease, once set (the start gates its window's barrier on it; the stamp gate
+    /// and the second pass read it in every build).
     pub(crate) fn lease(&self) -> Option<Arc<super::writer_lease::WriterLease>> {
         self.lease.get().cloned()
     }
@@ -1341,6 +1408,23 @@ impl BenchAck {
         }
     }
 
+    /// S6.24 slice 1 (XO ruling R0, bed builds only): `bucket` is Enabled and its PUTs keep one-sync, versioned at
+    /// their `T`; its Completes take two-sync ([`Self::puts_only`]).
+    pub(crate) fn puts_only_bucket(&self, bucket: BucketId) {
+        if self.lock().puts_only.insert(bucket) {
+            tracing::info!(
+                "S6.24: an Enabled bucket's PUTs keep one-sync (bed build); its Completes take two-sync"
+            );
+        }
+    }
+
+    /// S6.24 slice 1: whether `bucket`'s Completes take two-sync while its PUTs keep one-sync
+    /// ([`Self::puts_only_bucket`]).
+    #[cfg(any(test, feature = "bed-config-source"))]
+    pub(crate) fn puts_only(&self, bucket: BucketId) -> bool {
+        self.lock().puts_only.contains(&bucket)
+    }
+
     /// The bucket's background publications not yet finished.
     pub(crate) fn pending(&self, bucket: BucketId) -> usize {
         self.lock().buckets.get(&bucket).map_or(0, BTreeSet::len)
@@ -1427,6 +1511,31 @@ impl BenchAck {
         self.lock_enabled.load(Ordering::Relaxed)
     }
 
+    /// S6.24 slice 1: an eligible PUT's permit view found its bucket's versioning not served one-sync in this build
+    /// ([`enabled_one_sync`]), so it took two-sync.
+    pub(crate) fn versioned_two_sync(&self) {
+        let n = self
+            .versioned_two_sync
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        tracing::debug!(
+            n,
+            "S6.24: a versioned bucket not served one-sync here; this PUT takes two-sync"
+        );
+    }
+
+    /// The count of [`Self::versioned_two_sync`] (tests).
+    #[cfg(test)]
+    pub(crate) fn versioned_two_sync_count(&self) -> u64 {
+        self.versioned_two_sync.load(Ordering::Relaxed)
+    }
+
+    /// S6.24 slice 1 (c): the answered versioned PUTs kept unpublished after their live publication met a newer head.
+    #[cfg(test)]
+    pub(crate) fn answered_versioned_kept(&self) -> u64 {
+        self.answered_versioned_kept.load(Ordering::Relaxed)
+    }
+
     /// S6.25 slice 1 item 1: an eligible PUT's permit view held a writer lock on its key that the publication guard
     /// refuses (`code`), so it took two-sync.
     pub(crate) fn locked_two_sync(&self, code: nv_stx_errors::ErrorCode) {
@@ -1473,6 +1582,8 @@ impl BenchAck {
             answered_publications_lock_refused = self
                 .answered_publications_lock_refused
                 .load(Ordering::Relaxed),
+            versioned_two_sync = self.versioned_two_sync.load(Ordering::Relaxed),
+            answered_versioned_kept = self.answered_versioned_kept.load(Ordering::Relaxed),
             orphaned_parts = ORPHANED_PARTS.load(Ordering::Relaxed),
             no_lease_two_sync = self.no_lease_two_sync.load(Ordering::Relaxed),
             grouped = self.groups.grouped.load(Ordering::Relaxed),
@@ -1604,6 +1715,24 @@ impl BenchAck {
         if let Some(g) = self.given_up.get() {
             g.note_kept(job);
         }
+        #[cfg(feature = "bed-config-source")]
+        if let Some(w) = self.window.get() {
+            w.hold_refused(job.put.bucket);
+        }
+    }
+
+    /// S6.24 slice 1 (c): `job`, an answered PUT of a versioned bucket, met a newer head at its live publication (G3
+    /// `HeadOlderThan` refused it; nothing was written, its marker stays absent). It is kept, never dropped: its
+    /// namespace's closed segments stay off the replay floor ([`Self::floor_holds`]), so the next start's replay reads
+    /// its carrier again (and keeps it again with its own alarm until slice 2 publishes it noncurrent); on a cluster node
+    /// its bucket stays listed in this node's window rows. Unlike [`Self::hold_lock_refused`] it is not noted for a
+    /// DELETE of its key to withdraw: under versioning that DELETE adds a delete marker, and the acked version must stay.
+    /// Called before the job's ticket is released (as [`Self::hold_lock_refused`]).
+    fn hold_versioned_kept(&self, job: &Job) {
+        let scope = job.ctx.scope();
+        self.lock()
+            .floor_held
+            .insert((*scope.tenant.as_bytes(), *scope.namespace.as_bytes()));
         #[cfg(feature = "bed-config-source")]
         if let Some(w) = self.window.get() {
             w.hold_refused(job.put.bucket);
@@ -2319,6 +2448,18 @@ pub(crate) struct Job {
     /// q87 MP2b: `Some` for an early-answered CompleteMultipartUpload, whose publication is the order-ruled
     /// `multipart::complete_upload_ordered` over its pinned root page (never `put`'s version, never a part).
     pub(crate) complete: Option<JobComplete>,
+    /// S6.24 slice 1: the versioning a live early-answered PUT was answered under, decided at its `T` by the bound
+    /// provider on the bucket's state in its permit view (`put::version_policy().on_publish`). `None` for a job not
+    /// decided at an ack (a part, a Complete, a replayed carrier: slice 3 carries it on the record).
+    pub(crate) disposition: Option<PublishDisposition>,
+}
+
+impl Job {
+    /// S6.24 slice 1: the job was answered under a versioned disposition (anything but the unversioned row), so a
+    /// newer head never makes it superseded: S3 versioning keeps it as a version ([`publish_answered`]).
+    pub(crate) fn versioned(&self) -> bool {
+        self.disposition.is_some_and(|d| d != UNVERSIONED_PUBLISH)
+    }
 }
 
 /// q87 MP2b: the Complete a [`Job`] publishes. `Job.put` names its key and token-bound generation, `Job.manifest_id`
@@ -2729,7 +2870,8 @@ pub(crate) fn publish_settled_with(
 /// S6.23 restart replay: [`publish_settled`] for the start's replay, except that a writer lock's refusal over an absent
 /// marker (the job dropped, nothing written) answers the lock's code as an error. The replay then counts the answered
 /// PUT as left unpublished, never as published, so its segments stay off the replay floor and every later start
-/// replays it, as the alarm says (`super::bench_replay`'s publish step).
+/// replays it, as the alarm says (`super::bench_replay`'s publish step). S6.23 (XO design B): answers how it settled,
+/// so a superseded write is never counted published.
 ///
 /// # Errors
 /// As [`publish_settled`]; the writer lock's code ([`writer_lock_refusal`]) for a refusal over an absent marker.
@@ -2737,11 +2879,26 @@ pub(crate) fn publish_replayed(
     publisher: &dyn BgPublish,
     rt: &tokio::runtime::Handle,
     job: &Job,
-) -> Result<(), NvStxError> {
+) -> Result<Published, NvStxError> {
     match settle_with(publisher, rt, job, SETTLE_BUDGET, settle_pause)? {
-        Settled::Committed | Settled::Superseded => Ok(()),
+        Settled::Committed => Ok(Published::Committed),
+        Settled::Superseded => Ok(Published::Superseded),
+        Settled::Unordered => Ok(Published::Unordered),
         Settled::LockRefused(code) => Err(NvStxError::builder(code).build()),
     }
+}
+
+/// S6.23 (XO design B): how a replayed publication settled ([`publish_replayed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Published {
+    /// This job's own commit landed (or its marker says it did).
+    Committed,
+    /// A newer version, or a later DELETE's order stamp, won (G3): nothing was written.
+    Superseded,
+    /// A released node's held write (`PutCondition::HeadOrderedBefore`) met an emptied head with no DELETE order stamp
+    /// (an older binary's DELETE): it cannot be ordered against that DELETE, so nothing was written and its record is
+    /// kept (`held_unresolved`).
+    Unordered,
 }
 
 /// How [`settle_with`] settled a job.
@@ -2751,6 +2908,8 @@ enum Settled {
     Committed,
     /// A newer version of the key was current: nothing was written.
     Superseded,
+    /// S6.23 (XO design B): [`Published::Unordered`], nothing written (a replayed release-era job only).
+    Unordered,
     /// S6.25 slice 1 (note 1, S6.22 v5 §8): a writer lock on the key refused the publication (its code) and the
     /// marker, read only, is absent. The job is dropped for this process: nothing was written (the marker stays absent,
     /// never CASed), the head is untouched, and the next start's replay retries it: S6.23, the live arm keeps its
@@ -2789,9 +2948,29 @@ fn settle_with(
     use nv_stx_object_io::pipeline::engine::PutCondition;
     use nv_stx_object_io::pipeline::reconcile::MarkerState;
     // last writer wins (small-put-parity-replay.md §3): evaluated as G3 on the head the publication locks, so an older
-    // answer published late (after a newer PUT of the key committed) never replaces the newer version
+    // answer published late (after a newer PUT of the key committed) never replaces the newer version. S6.23 (XO design
+    // B): a released node's held write (the replay sets `HeadOrderedBefore` on a release-era job) is also never
+    // published over an emptied head it cannot order (no DELETE stamp), nor over an absent head the md.cleared_at gate
+    // does not vouch for (its `absent_after`, kept as the replay set it), nor (S6.23 (b2)) while its bucket's
+    // UnstampedDeleteMark is within `mark_window` of the answer
+    let absent_after = match job.put.conditional {
+        PutCondition::HeadOrderedBefore {
+            absent_after,
+            mark_window,
+            ..
+        } => Some((absent_after, mark_window)),
+        _ => None,
+    };
+    let ordered = absent_after.is_some();
     let guarded = PutRequest {
-        conditional: PutCondition::HeadOlderThan(job.committed_at_ns),
+        conditional: match absent_after {
+            Some((absent_after, mark_window)) => PutCondition::HeadOrderedBefore {
+                at: job.committed_at_ns,
+                absent_after,
+                mark_window,
+            },
+            None => PutCondition::HeadOlderThan(job.committed_at_ns),
+        },
         ..job.put.clone()
     };
     let started = Instant::now();
@@ -2847,6 +3026,12 @@ fn settle_with(
                     );
                     settled(stalled, attempt);
                     return Ok(Settled::Superseded);
+                }
+                // S6.23 (XO design B): a held write over an emptied head with no DELETE stamp: never published, never
+                // retried (the head stays unorderable), the record kept by the replay
+                Err(e) if ordered && e.code() == io::IO_SELECTION_MOVED => {
+                    settled(stalled, attempt);
+                    return Ok(Settled::Unordered);
                 }
                 // SEAM-06 INV-LK-04: S6.25 note 1 (S6.22 v5 §8), a writer lock refused the publication inside its
                 // transaction; every retry would meet the same lock, so it is never retried without end. SEAM-05
@@ -2983,8 +3168,25 @@ pub(crate) fn publish_answered(
     if ack.settles().is_some() {
         return match settle_with(publisher, rt, job, SETTLE_BUDGET, settle_pause)? {
             Settled::Committed => Ok(()),
+            // SEAM-05 INV-IO-01: S6.24 slice 1 (c), an acked version is never dropped: a versioned job meeting a newer
+            // head is kept unpublished for the next start, with an ERROR alarm
+            Settled::Superseded if job.versioned() => {
+                versioned_kept_alarm(ack, job);
+                Ok(())
+            }
             Settled::Superseded => {
                 superseded_alarm(ack, job);
+                Ok(())
+            }
+            // S6.23 (XO design B): only a replayed release-era job is ordered strictly, never a live one; were one to
+            // reach here it is kept as a refused one is (never published over an unorderable DELETE, never dropped)
+            Settled::Unordered => {
+                tracing::error!(
+                    commit_id = ?job.commit_id,
+                    "S6.23: a live answered PUT met an emptied head with no DELETE stamp under the strict guard; kept \
+                     unpublished for the next start"
+                );
+                ack.hold_lock_refused(job);
                 Ok(())
             }
             // S6.25 note 1: counted; the ERROR alarm was logged by the settle. Dropped: terminal for this process (no
@@ -3031,6 +3233,37 @@ fn superseded_alarm(ack: &BenchAck, job: &Job) {
         "OPTION (A) INTEGRITY ALARM: an answered PUT's publication was superseded after its answer; its audit event \
          never commits (a key writer took a later commit time without the key fence)"
     );
+}
+
+/// S6.24 slice 1 (c): an answered PUT of a versioned bucket whose live publication found a newer version current. Under
+/// S3 versioning it must stay readable as a noncurrent version, so it is never dropped: it is kept unpublished for the
+/// next start ([`BenchAck::hold_versioned_kept`], its marker absent and never CASed), counted
+/// ([`BenchAck::answered_versioned_kept`]) and logged at ERROR naming its bucket, key (in its redacted form, SEAM-18
+/// INV-TEL-10) and generation. Unreachable on one node while every key writer fences the key and publications run in
+/// stamp order; slice 2 publishes such a version noncurrent.
+fn versioned_kept_alarm(ack: &BenchAck, job: &Job) {
+    ack.hold_versioned_kept(job);
+    let n = ack
+        .answered_versioned_kept
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    tracing::error!(
+        code = %io::IO_INTEGRITY_FAILURE,
+        bucket = ?job.put.bucket,
+        key = %redacted_key(job.put.key.as_bytes()),
+        generation = ?job.put.generation,
+        commit_id = ?job.commit_id,
+        committed_at_ns = job.committed_at_ns,
+        answered_versioned_kept = n,
+        "S6.24 INTEGRITY ALARM: an answered PUT of a versioned bucket met a newer version at its publication; kept \
+         unpublished (marker absent, never dropped), its namespace's segments off the replay floor, so the next start \
+         reads it again"
+    );
+}
+
+/// An object key in the S3-class redacted form a system log may carry (SEAM-18 INV-TEL-10: no key bytes).
+pub(crate) fn redacted_key(key: &[u8]) -> String {
+    format!("<redacted len={}>", key.len())
 }
 
 /// Publishes `job` once, on the calling thread: `Ok` only when this job's commit is the one that committed. An

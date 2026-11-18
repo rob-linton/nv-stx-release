@@ -689,6 +689,7 @@ fn outcome_label(o: &AdminOutcome) -> &'static str {
         AdminOutcome::Destroy(DestroyOutcome::Cancelled { .. }) => "cancelled",
         AdminOutcome::Destroy(DestroyOutcome::Destroyed { .. }) => "destroyed",
         AdminOutcome::Revoked { .. } => "revoked",
+        AdminOutcome::Retired => "retired",
         AdminOutcome::Rotated { .. } => "rotated",
         AdminOutcome::Key(_) => "key-read",
         AdminOutcome::Keys(_) => "keys-listed",
@@ -881,6 +882,7 @@ mod tests {
             export_permitted: true,
             backup_coverage: None,
             destroy: None,
+            decrypt_only_since_ms: None,
         };
         let none = NamespaceRoots::default();
         let next = kref(5, 2);
