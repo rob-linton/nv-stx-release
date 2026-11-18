@@ -45,6 +45,43 @@ pub fn class_of(event_type: &str) -> Option<EventClass> {
         .and_then(EventClass::parse)
 }
 
+/// The longest class name a well-formed `type` carries (every registered name is far shorter).
+pub const MAX_CLASS_NAME_LEN: usize = 64;
+
+/// (S3.9 slice 5a, SEAM-03 owner ruling (ii), 18 November 2026) What a §3.6.6 `type` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutboxType<'a> {
+    /// A class this binary registers.
+    Registered(EventClass),
+    /// A well-formed `nvstx.<name>.v1` whose class this binary does not register: a class appended by a later release,
+    /// met during a rolling upgrade. Decoded, never delivered, never matched by a class filter, never streamed to the
+    /// LB; trimmed by the same retention floor as every other row.
+    Unknown(&'a str),
+}
+
+/// What `event_type` names: `None` unless it is a well-formed `nvstx.<name>.v1`, `<name>` 1..=[`MAX_CLASS_NAME_LEN`]
+/// bytes of lower-case ASCII letters, digits, `.` and `-`, starting and ending with a letter or digit (every
+/// registered name has this form).
+pub fn type_of(event_type: &str) -> Option<OutboxType<'_>> {
+    let name = event_type
+        .strip_prefix("nvstx.")
+        .and_then(|s| s.strip_suffix(".v1"))?;
+    let edge = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let well_formed = name.len() <= MAX_CLASS_NAME_LEN
+        && edge(name.as_bytes().first())
+        && edge(name.as_bytes().last())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
+    if !well_formed {
+        return None;
+    }
+    Some(match EventClass::parse(name) {
+        Some(c) => OutboxType::Registered(c),
+        None => OutboxType::Unknown(name),
+    })
+}
+
 /// OutboxEvent body, family `0x70`, keyed `(partition:u16, commit_order:u64, event_id)`.
 #[derive(Clone, PartialEq, ::prost::Message)]
 #[prost(skip_debug)]
@@ -107,8 +144,12 @@ impl Body for OutboxEvent {
     fn check(&self) -> Result<(), MdCodecError> {
         // SEAM-03 INV-MD-38: R1, R2 over the §3.6.6 fields
         id(&self.id, "outbox event id is not a 16-byte non-zero id")?;
-        if class_of(&self.r#type).is_none() {
-            return Err(bad("outbox event type is not nvstx.<registered class>.v1"));
+        // (S3.9 slice 5a, SEAM-03 owner ruling (ii)) a well-formed type of a class this binary does not register decodes
+        // as `OutboxType::Unknown` (a later release's class during a rolling upgrade); a malformed one is refused
+        if type_of(&self.r#type).is_none() {
+            return Err(bad(
+                "outbox event type is not a well-formed nvstx.<class>.v1",
+            ));
         }
         if self.partition > u32::from(u16::MAX) {
             return Err(bad("outbox partition is not a u16"));
@@ -255,20 +296,71 @@ mod tests {
         }
     }
 
-    /// (S3.9 slice 5a, the SEAM-03 owner's rolling-upgrade condition) what a binary does with an outbox row whose class
-    /// it does not know: R1 refuses it at decode (`MD_VALUE_MALFORMED`), so a node whose binary predates a class append
-    /// fails the read of any range holding such a row; the class filter's skip of an unregistered type
-    /// (`outbox_class_page_keeps_one_class_and_reports_how_far_it_read`) only runs on rows that decoded. Pinned with a
-    /// class no binary knows yet, standing in for `job.requested` read by a pre-5a binary: no writer may emit a newly
-    /// appended class until every node reading the outbox runs a binary that registers it. This binary registers
-    /// `job.requested`, so its rows decode here.
+    /// (S3.9 slice 5a, SEAM-03 owner ruling (ii) point 4) A well-formed row of a class this binary does not register (a
+    /// later release's class met during a rolling upgrade) decodes, as `OutboxType::Unknown`, so a read of a range
+    /// holding it never fails; the class filter skips it (`authority_tests`). Every other field rule stays strict.
     #[test]
-    fn a_row_of_an_unregistered_class_is_refused_at_decode() {
+    fn an_unregistered_class_decodes_as_unknown_and_is_skipped() {
         let later = event("nvstx.some-later-class.v1");
-        assert!(encode_body(&later).is_err());
-        assert!(decode_body::<OutboxEvent>(&prost::Message::encode_to_vec(&later)).is_err());
+        let bytes = prost::Message::encode_to_vec(&later);
+        let got = decode_body::<OutboxEvent>(&bytes).unwrap();
+        assert_eq!(got, later);
+        assert_eq!(
+            type_of(&got.r#type),
+            Some(OutboxType::Unknown("some-later-class"))
+        );
+        assert_eq!(class_of(&got.r#type), None, "no class: nothing matches it");
+        // the other field rules still refuse such a row
+        for broken in [
+            OutboxEvent {
+                id: vec![0; 16],
+                ..later.clone()
+            },
+            OutboxEvent {
+                commit_order: 0,
+                ..later.clone()
+            },
+            OutboxEvent {
+                policy_generation: 0,
+                ..later.clone()
+            },
+        ] {
+            assert!(decode_body::<OutboxEvent>(&prost::Message::encode_to_vec(&broken)).is_err());
+        }
         let requested = event(&event_type(EventClass::JobRequested));
         let bytes = encode_body(&requested).unwrap();
         assert_eq!(decode_body::<OutboxEvent>(&bytes).unwrap(), requested);
+        assert_eq!(
+            type_of(&requested.r#type),
+            Some(OutboxType::Registered(EventClass::JobRequested))
+        );
+    }
+
+    /// (S3.9 slice 5a, ruling (ii) point 4) DENY: a malformed `type` is still refused at decode (`MD_VALUE_MALFORMED`):
+    /// empty, no prefix or version, another version, an empty or over-long name, upper case, a space, a leading or
+    /// trailing separator.
+    #[test]
+    fn a_malformed_type_is_still_refused() {
+        let long = format!("nvstx.{}.v1", "a".repeat(MAX_CLASS_NAME_LEN + 1));
+        for ty in [
+            "",
+            "gc.handoff",
+            "nvstx.gc.handoff",
+            "nvstx.gc.handoff.v2",
+            "nvstx..v1",
+            "nvstx.Gc.handoff.v1",
+            "nvstx.gc handoff.v1",
+            "nvstx.-gc.v1",
+            "nvstx.gc..v1",
+            "nvstx.gc_handoff.v1",
+            long.as_str(),
+        ] {
+            assert_eq!(type_of(ty), None, "{ty:?}");
+            let e = event(ty);
+            let err = decode_body::<OutboxEvent>(&prost::Message::encode_to_vec(&e)).unwrap_err();
+            assert_eq!(err.code(), "MD_VALUE_MALFORMED", "{ty:?}");
+        }
+        let at_cap = format!("nvstx.{}.v1", "a".repeat(MAX_CLASS_NAME_LEN));
+        assert!(matches!(type_of(&at_cap), Some(OutboxType::Unknown(_))));
     }
 }

@@ -273,3 +273,39 @@ fn one_trim_transaction_stays_within_the_mutation_bound_and_the_pass_takes_the_r
     assert!(retained(&mem).is_empty());
     assert_eq!(mem.counts().1, 2, "two more transactions (255 + 90)");
 }
+
+/// (S3.9 slice 5a, SEAM-03 owner ruling (ii) point 3) An `Unknown` row (a later release's class this binary does not
+/// register) is trimmed by the very floor every row is, never earlier: it survives while a mandatory consumer's cursor
+/// is below it, and while it is inside the retention window even once every cursor passed it; only then is it trimmed.
+#[test]
+fn an_unknown_row_is_trimmed_only_at_the_floor_every_row_is() {
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    for o in 1..=3 {
+        event(&mem, o, OLD);
+    }
+    event(&mem, 4, FRESH);
+    for o in [2, 4] {
+        mem.outbox
+            .lock()
+            .unwrap()
+            .get_mut(&(P, o))
+            .unwrap()
+            .1
+            .r#type = "nvstx.some-later-class.v1".into();
+    }
+    // the sealer acked only order 1: the unknown row 2 is kept, with everything after it
+    cursor(&mem, SEALER, 1);
+    cursor(&mem, RECLAIM_CONSUMER, 4);
+    assert_eq!(trim(&mem, &r, NOW), 1);
+    assert_eq!(retained(&mem), vec![2, 3, 4]);
+    // every cursor past all four: 2 and 3 are trimmed; the unknown row 4 is inside the window and stays
+    cursor(&mem, SEALER, 4);
+    assert_eq!(trim(&mem, &r, NOW), 2);
+    assert_eq!(retained(&mem), vec![4]);
+    // once it is past the window too, it goes like any other row
+    assert_eq!(trim(&mem, &r, NOW + 24 * HOUR), 1);
+    assert!(retained(&mem).is_empty());
+}
