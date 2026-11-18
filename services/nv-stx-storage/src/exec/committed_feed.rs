@@ -1489,7 +1489,7 @@ impl CommittedFeed {
                         ns,
                         partition,
                         order,
-                        (plan, &ev),
+                        (plan, &*ev),
                     )
                     .await
                 }
@@ -2403,7 +2403,7 @@ enum Owed {
     /// The job row and the event at its position do not name each other.
     Mismatch,
     /// The event to deliver the job with, and its bucket's binding plan.
-    Event(Plan, CommittedEvent),
+    Event(Plan, Box<CommittedEvent>),
 }
 
 /// (S3.9 slice 5b) The owed `job` of a feed of `kind` and the request event at `order` of `partition` it names, read
@@ -2459,7 +2459,7 @@ async fn owed_read<T: GuardedTxn + Send>(
         &mut PageReads::default(),
     )
     .await?;
-    Ok(got.map_or(Owed::Mismatch, |(plan, e)| Owed::Event(plan, e)))
+    Ok(got.map_or(Owed::Mismatch, |(plan, e)| Owed::Event(plan, Box::new(e))))
 }
 
 /// (S3.9 slice 5b) Replays the dead-letter `job` (row `j`) of a feed of `kind`, at `partition`: its request event is
