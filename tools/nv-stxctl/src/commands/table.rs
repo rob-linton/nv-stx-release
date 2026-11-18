@@ -578,6 +578,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[Arg::req("--share-fd", "secret_fd")],
         "Submits one officer unseal share to the card's sealed KMS; its raw bytes only from an inherited descriptor.",
     ),
+    // WP-D3-14 task 5 (the SEAM-17 owner's ruling of 16 November 2026): the unseal progress, counts and seal state only
+    node(
+        "keys.unseal-share.status",
+        &["keys", "unseal-share", "status"],
+        &[R("system.kms.status.get")],
+        &[],
+        "The card's KMS unseal progress: its seal state, threshold and held share count.",
+    ),
     node(
         "me.show",
         &["me", "show"],
@@ -2033,19 +2041,43 @@ pub(crate) const COMMANDS: &[Command] = &[
         "console.dev.deployments.create",
         &["console", "dev", "deployments", "create"],
         &[D("dev.sessions.deployments.create")],
-        &[DS, Arg::pos("digest"), Arg::req("--target", "node_id"), KEY],
-        "Deploys a core artifact to one of the session's cards (a core_upgrade deployment job).",
+        &[
+            DS,
+            Arg::pos("digest"),
+            Arg::req("--target", "node_id"),
+            Arg::opt("--kind", "deployment_kind"),
+            Arg::opt("--instance", "instance").cond(),
+            KEY,
+        ],
+        "Deploys a core (a core_upgrade deployment job), or installs a plugin or a provider (--instance, provider \
+         only), on one of the session's cards.",
     )
-    .ex(&[&[
-        "console",
-        "dev",
-        "deployments",
-        "create",
-        "ds_00000000000000000000000001",
-        "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
-        "--target",
-        "nd_00000000000000000000000001",
-    ]]),
+    .ex(&[
+        &[
+            "console",
+            "dev",
+            "deployments",
+            "create",
+            "ds_00000000000000000000000001",
+            "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            "--target",
+            "nd_00000000000000000000000001",
+        ],
+        &[
+            "console",
+            "dev",
+            "deployments",
+            "create",
+            "ds_00000000000000000000000001",
+            "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            "--target",
+            "nd_00000000000000000000000001",
+            "--kind",
+            "provider",
+            "--instance",
+            "cp-023",
+        ],
+    ]),
     console(
         "console.dev.deployments.list",
         &["console", "dev", "deployments", "list"],
@@ -2231,6 +2263,11 @@ pub(crate) const VALUES: &[Value] = &[
         "deploy_action",
         "stage, core_upgrade, service_upgrade, install, update or set_state",
         "stage",
+    ),
+    v(
+        "deployment_kind",
+        "core (the default), plugin or provider",
+        "plugin",
     ),
     v("desired_state", "enabled or disabled", "enabled"),
     v(
@@ -2423,7 +2460,7 @@ pub(crate) const VALUES: &[Value] = &[
     v("profile", "a profile name", "lab"),
     v(
         "profile_install",
-        "<sha256:…>=<instance>: a pinned release and its provider instance",
+        "<sha256:…>[=<instance>]: a pinned release and, for a provider, its instance (a plugin names none)",
         "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff=cp-024",
     ),
     v(
@@ -2604,6 +2641,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.accounts.create", "AccountView"),
     ("system.accounts.disable", "AccountView"),
     ("system.kms.unseal_shares.create", "UnsealProgressView"),
+    ("system.kms.status.get", "KmsStatusView"),
     ("system.console_bindings.create", "RegisterConsoleAccepted"),
     ("system.console_bindings.get", "ConsoleBindingView"),
     (

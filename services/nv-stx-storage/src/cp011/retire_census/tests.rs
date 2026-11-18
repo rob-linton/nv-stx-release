@@ -16,7 +16,7 @@ use nv_stx_kms_client::pool::{KeyDomain, KeyVersion};
 use nv_stx_kms_client::provider::KeyPurpose;
 use nv_stx_locks::{TimeEvidenceId, UnixMillis};
 use nv_stx_metadata::authority::{
-    CensusCursor, CensusPage, MdError, Record, RecordDirectoryKey, ScanKey, ScanRows,
+    CensusCursor, CensusPage, MdError, Record, RecordDirectoryKey, ScanKey, ScanRows, ScopePurpose,
     SnapshotRecord, StagingLeasePage, SupersedingEnvelopeKey, Versioned, directory_census_page,
     directory_census_range, snapshot_key, snapshot_range, snapshot_scope, staging_lease_page,
     staging_lease_range,
@@ -37,6 +37,7 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::profile::{NamespaceProfileRef, TrustClass};
+use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
 use super::*;
@@ -49,6 +50,8 @@ const SNAP_TS: u64 = 0x0051_0000;
 const NOW_MS: i64 = 1_800_000_000_000;
 /// v's version.
 const V: u64 = 3;
+/// `aes-256-gcm` (SEAM-02 representation codes): a sealed record.
+const SEALED_SUITE: u32 = 0x0202;
 
 fn ns() -> NamespaceScope {
     NamespaceScope {
@@ -183,6 +186,8 @@ fn entry(record: u8, state: ProtectionState, key_ref: Vec<u8>) -> RecordDirector
 struct CensusSnap {
     scope: MetadataScope,
     rows: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Its `census_pin_blocks` answer; `None` answers as a snapshot without the read (`ERR_FEATURE_DISABLED`).
+    pin_blocks: Option<bool>,
 }
 
 impl ReadSnapshot for CensusSnap {
@@ -288,6 +293,12 @@ impl ReadSnapshot for CensusSnap {
         );
         std::future::ready(out)
     }
+    fn census_pin_blocks(&mut self) -> impl Future<Output = Result<bool, MdError>> + Send {
+        std::future::ready(
+            self.pin_blocks
+                .ok_or_else(|| NvStxError::builder(err::ERR_FEATURE_DISABLED).build()),
+        )
+    }
 }
 
 impl CensusSnap {
@@ -305,6 +316,8 @@ impl CensusSnap {
 struct Store {
     rows: BTreeMap<Vec<u8>, Vec<u8>>,
     opens: AtomicU32,
+    /// Each snapshot's `census_pin_blocks` answer.
+    pin_blocks: Option<bool>,
 }
 
 impl SnapshotSource for Store {
@@ -318,6 +331,7 @@ impl SnapshotSource for Store {
             snapshot_scope(scope, None, Instant::now()).map(|scope| CensusSnap {
                 scope,
                 rows: self.rows.clone(),
+                pin_blocks: self.pin_blocks,
             }),
         )
     }
@@ -406,13 +420,34 @@ impl Store {
     }
 }
 
-/// Pins as a fixed answer.
+/// Pins as the namespace's oldest pin timestamp (`None`: no pin), checked against the census snapshot it is asked in.
 struct Pins(Option<u64>);
 
 impl CensusPins for Pins {
-    async fn oldest_pin_ts(&self, n: &NamespaceScope) -> Result<Option<u64>, NvStxError> {
-        assert_eq!(*n, ns(), "the pins read is the census namespace's");
-        Ok(self.0)
+    async fn blocks<Sn: ReadSnapshot>(&self, snap: &mut Sn) -> Result<bool, NvStxError> {
+        let s = snap.scope();
+        assert_eq!(
+            (s.tenant_id(), s.namespace_id()),
+            (Some(ns().tenant), Some(ns().namespace)),
+            "the pins read is the census namespace's"
+        );
+        assert_eq!(
+            s.purpose(),
+            ScopePurpose::RetireCensus,
+            "in the census snapshot"
+        );
+        Ok(self
+            .0
+            .is_some_and(|pin| pin < snap.read_ts().store_version()))
+    }
+}
+
+/// S4.3 C2: no acknowledged one-sync write pending (a double of the node's set).
+struct NoPending;
+
+impl PendingPublications for NoPending {
+    fn pending_under(&self, _: &KeyRef) -> bool {
+        false
     }
 }
 
@@ -421,7 +456,7 @@ fn under(r: &KeyRef) -> Vec<u8> {
 }
 
 async fn census(store: &Store) -> Result<RewrapCensus, NvStxError> {
-    census_counts(store, grant(), &qnow(NOW_MS), &Pins(None), &v()).await
+    census_counts(store, grant(), &qnow(NOW_MS), &Pins(None), &NoPending, &v()).await
 }
 
 /// DENY (R-S43C1): a record of a noncurrent version still under v counts: the census reads no version row, so the
@@ -493,20 +528,38 @@ async fn s43c1_census_refuses_past_the_row_bound() {
         );
     // four raw rows: two plain, the grouped 0x11 and the grouped 0x22
     for bound in [1, 2, 3, 4] {
-        let e = census_within(&store, grant(), &qnow(NOW_MS), &Pins(None), &v(), bound)
-            .await
-            .unwrap_err();
+        let e = census_within(
+            &store,
+            grant(),
+            &qnow(NOW_MS),
+            &Pins(None),
+            &NoPending,
+            &v(),
+            bound,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(e.code(), err::ERR_LIMIT_EXCEEDED, "bound {bound}");
     }
-    let c = census_within(&store, grant(), &qnow(NOW_MS), &Pins(None), &v(), 5)
-        .await
-        .unwrap();
+    let c = census_within(
+        &store,
+        grant(),
+        &qnow(NOW_MS),
+        &Pins(None),
+        &NoPending,
+        &v(),
+        5,
+    )
+    .await
+    .unwrap();
     assert_eq!(c.outstanding, 0);
 }
 
-/// DENY: a pin of the namespace older than the census snapshot refuses the census (`ERR_FAILED_PREREQUISITE`), and the
-/// product's pins (no read API today) refuse every census (`ERR_NOT_AVAILABLE`). ALLOW: a pin at the snapshot's own
-/// timestamp or later, or none, does not.
+/// DENY: a pin of the namespace older than the census snapshot refuses the census (`ERR_FAILED_PREREQUISITE`); the
+/// product's pins (R-S43C1-d: the census snapshot's own `census_pin_blocks`) refuse it when the snapshot answers that a
+/// pin blocks, and refuse with the snapshot's error (`ERR_FEATURE_DISABLED`) when it cannot read its pins, never "no
+/// pin". ALLOW: a pin at the snapshot's own timestamp or later, or none, does not, nor does the product's pins when the
+/// snapshot answers that none blocks.
 #[tokio::test]
 async fn s43c1_census_refuses_an_older_pin() {
     let store = Store::default().plain(&entry(0x61, ProtectionState::Protected, Vec::new()));
@@ -515,17 +568,57 @@ async fn s43c1_census_refuses_an_older_pin() {
         grant(),
         &qnow(NOW_MS),
         &Pins(Some(SNAP_TS - 1)),
+        &NoPending,
         &v(),
     )
     .await
     .unwrap_err();
     assert_eq!(older.code(), err::ERR_FAILED_PREREQUISITE);
-    let product = census_counts(&store, grant(), &qnow(NOW_MS), &UnreadablePins, &v())
-        .await
-        .unwrap_err();
-    assert_eq!(product.code(), err::ERR_NOT_AVAILABLE);
+    let product = census_counts(
+        &store,
+        grant(),
+        &qnow(NOW_MS),
+        &SnapshotPins,
+        &NoPending,
+        &v(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(product.code(), err::ERR_FEATURE_DISABLED);
+    let blocking = Store {
+        pin_blocks: Some(true),
+        ..Store::default()
+    }
+    .plain(&entry(0x61, ProtectionState::Protected, Vec::new()));
+    let e = census_counts(
+        &blocking,
+        grant(),
+        &qnow(NOW_MS),
+        &SnapshotPins,
+        &NoPending,
+        &v(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code(), err::ERR_FAILED_PREREQUISITE);
+    let clear = Store {
+        pin_blocks: Some(false),
+        ..Store::default()
+    }
+    .plain(&entry(0x61, ProtectionState::Protected, Vec::new()));
+    let c = census_counts(
+        &clear,
+        grant(),
+        &qnow(NOW_MS),
+        &SnapshotPins,
+        &NoPending,
+        &v(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(c.snapshot_commit_ts, SNAP_TS);
     for pin in [Some(SNAP_TS), Some(SNAP_TS + 1), None] {
-        let c = census_counts(&store, grant(), &qnow(NOW_MS), &Pins(pin), &v())
+        let c = census_counts(&store, grant(), &qnow(NOW_MS), &Pins(pin), &NoPending, &v())
             .await
             .unwrap();
         assert_eq!(c.snapshot_commit_ts, SNAP_TS, "{pin:?}");
@@ -566,12 +659,19 @@ async fn s43c1_census_refuses_a_malformed_row_another_namespace_and_no_time() {
         KeyId::from_bytes([0xB2; 16]).unwrap(),
         KeyVersion::new(V).unwrap(),
     );
-    let e = census_counts(&store, grant(), &qnow(NOW_MS), &Pins(None), &other)
-        .await
-        .unwrap_err();
+    let e = census_counts(
+        &store,
+        grant(),
+        &qnow(NOW_MS),
+        &Pins(None),
+        &NoPending,
+        &other,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
     for ms in [0, -1] {
-        let e = census_counts(&store, grant(), &qnow(ms), &Pins(None), &v())
+        let e = census_counts(&store, grant(), &qnow(ms), &Pins(None), &NoPending, &v())
             .await
             .unwrap_err();
         assert_eq!(e.code(), lk::LK_TIME_UNQUALIFIED, "{ms}");
@@ -580,6 +680,35 @@ async fn s43c1_census_refuses_a_malformed_row_another_namespace_and_no_time() {
         store.opens.load(Ordering::SeqCst),
         opened,
         "no snapshot opened"
+    );
+}
+
+/// DENY (C1 review M1): a sealed record with no `key_ref` (sealed before PR-B, or a crash-recovered one-sync PUT) and
+/// no `0x26` row has an unknown key, so it is counted; one whose newest `0x26` row is v is counted; ALLOW one whose
+/// newest `0x26` row is v+1 of v's key, a plain record with no key, and a sealed one rewrapped to another key.
+#[tokio::test]
+async fn s43c1_census_counts_a_sealed_record_with_no_key_ref() {
+    let sealed = |record| {
+        let mut e = entry(record, ProtectionState::Protected, Vec::new());
+        e.representation.as_mut().unwrap().encryption = Some(ReprTag {
+            code: SEALED_SUITE,
+            version: 1,
+        });
+        e
+    };
+    let store = Store::default()
+        .plain(&sealed(0xA1))
+        .plain(&sealed(0xA2))
+        .rewrapped(0xA2, &v())
+        .plain(&sealed(0xA3))
+        .rewrapped(0xA3, &key(0xB2, V + 1))
+        .plain(&entry(0xA4, ProtectionState::Protected, Vec::new()))
+        .plain(&sealed(0xA5))
+        .rewrapped(0xA5, &key(0xC3, V));
+    let c = census(&store).await.unwrap();
+    assert_eq!(
+        c.outstanding, 2,
+        "0xA1 (unknown key) and 0xA2 (rewrapped to v)"
     );
 }
 
@@ -610,24 +739,96 @@ async fn s43c1_census_allows_zero_when_nothing_is_under_v() {
             snapshot_commit_ts: SNAP_TS,
             census_at_ms: u64::try_from(NOW_MS).unwrap(),
             oldest_open_staging_ms: 0,
+            census_until_ms: u64::try_from(NOW_MS + 5).unwrap(),
         }
     );
     assert_eq!(store.opens.load(Ordering::SeqCst), 1, "one snapshot");
 }
 
-/// DENY (the XO's fail-closed split; nv-stx5's ruling R-S43C1-b): with a complete census of zero, no older pin and no
-/// open staging, `retire_census` still refuses with "publication guard not in place" (`ERR_FEATURE_DISABLED`) and
-/// returns no census; the store's rows are unchanged (the census holds a snapshot source only, no transaction).
+/// ALLOW (S4.3 C2: the publication guard and the pending one-sync blocker are in place, R-S43C1-b): a complete census
+/// of zero, with no older pin (a pins double), no open staging and nothing pending, now passes the guard stage:
+/// `retire_census` returns the census itself; the store's rows are unchanged (a snapshot source only, no transaction).
 #[tokio::test]
-async fn s43c1_retire_census_refuses_publication_guard_not_in_place() {
+async fn s43c2_retire_census_of_a_complete_zero_census_passes_the_guard_stage() {
     let store = Store::default().plain(&entry(0xA1, ProtectionState::Protected, Vec::new()));
     let before = store.rows.clone();
     let zero = census(&store).await.unwrap();
     assert_eq!((zero.outstanding, zero.oldest_open_staging_ms), (0, 0));
-    const { assert!(!PUBLICATION_GUARD_IN_PLACE) };
-    let e = retire_census(&store, grant(), &qnow(NOW_MS), &Pins(None), &v())
+    const { assert!(PUBLICATION_GUARD_IN_PLACE) };
+    let c = retire_census(
+        &store,
+        grant(),
+        &qnow(NOW_MS),
+        &Pins(None),
+        &NoPending,
+        &v(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(c, zero);
+    assert_eq!(store.rows, before, "nothing written");
+}
+
+fn bucket() -> BucketId {
+    BucketId::from_bytes([0x42; 16]).unwrap()
+}
+
+/// DENY (R-S43C1-b): while this node's pending one-sync set (the product's, `BenchAck`) holds an answered, unpublished
+/// record under v, the census is refused `ERR_FAILED_PREREQUISITE`, and so is `retire_census`; so it is for a pending
+/// sealed record of v's namespace that names no key. ALLOW: once that publication finished, and for a pending record
+/// under another version of the key.
+#[tokio::test]
+async fn s43c2_census_refuses_a_pending_answered_record_under_v() {
+    use crate::exec::bench_ack::BenchAck;
+    let store = Store::default().plain(&entry(0xA1, ProtectionState::Protected, Vec::new()));
+    let ack = BenchAck::default();
+    let refused = async |ack: &BenchAck| {
+        census_counts(&store, grant(), &qnow(NOW_MS), &Pins(None), ack, &v())
+            .await
+            .map(|c| c.outstanding)
+            .map_err(|e| e.code())
+    };
+    // under v
+    let t = ack.admit(bucket(), b"pending").unwrap();
+    ack.note_sealed_for_test(&t, ns(), vec![v().to_bytes()], false);
+    assert_eq!(refused(&ack).await, Err(err::ERR_FAILED_PREREQUISITE));
+    let e = retire_census(&store, grant(), &qnow(NOW_MS), &Pins(None), &ack, &v())
         .await
         .unwrap_err();
-    assert_eq!(e.code(), err::ERR_FEATURE_DISABLED);
-    assert_eq!(store.rows, before, "nothing written");
+    assert_eq!(e.code(), err::ERR_FAILED_PREREQUISITE);
+    // its publication finished (committed): nothing pending
+    ack.finish(&t);
+    assert_eq!(refused(&ack).await, Ok(0));
+    // under v+1 of the same key: not under v
+    let t = ack.admit(bucket(), b"pending").unwrap();
+    ack.note_sealed_for_test(&t, ns(), vec![key(0xB2, V + 1).to_bytes()], false);
+    assert_eq!(refused(&ack).await, Ok(0));
+    ack.finish(&t);
+    // a sealed record of v's namespace whose key is unknown: counted as under v
+    let t = ack.admit(bucket(), b"pending").unwrap();
+    ack.note_sealed_for_test(&t, ns(), Vec::new(), true);
+    assert_eq!(refused(&ack).await, Err(err::ERR_FAILED_PREREQUISITE));
+    ack.finish(&t);
+    assert_eq!(refused(&ack).await, Ok(0));
+}
+
+/// Restart (R-S43C1-b): after a restart the start's one-sync replay has not yet settled the answered records on disk,
+/// whose keys are not known, so the census is refused; once the replay published them (`mark_replayed`) and nothing
+/// else is pending, it passes. (That the replay's publication is never lease-guarded and still publishes:
+/// `bench_replay_tests::s43c2_a_replayed_answered_record_publishes_unguarded_after_a_restart`.)
+#[tokio::test]
+async fn s43c2_census_refuses_until_the_restart_replay_settled_the_answered_records() {
+    let store = Store::default().plain(&entry(0xA1, ProtectionState::Protected, Vec::new()));
+    // a restarted process with one-sync on: the replay has not finished
+    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+    assert!(ack.replay_pending());
+    let e = census_counts(&store, grant(), &qnow(NOW_MS), &Pins(None), &*ack, &v())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), err::ERR_FAILED_PREREQUISITE);
+    ack.mark_replayed();
+    let c = retire_census(&store, grant(), &qnow(NOW_MS), &Pins(None), &*ack, &v())
+        .await
+        .unwrap();
+    assert_eq!(c.outstanding, 0);
 }
