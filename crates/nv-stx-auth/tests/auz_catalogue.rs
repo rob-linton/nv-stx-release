@@ -150,3 +150,64 @@ fn the_racks_read_row_is_as_ruled_and_only_namespace_admin_holds_it() {
         .collect();
     assert_eq!(json_holders, ["namespace.admin"]);
 }
+
+/// (S4.22 task 2 slices 2-3) the namespace metrics read, `mgmt:` + the SEAM-17 operation of `GET
+/// /v1/namespaces/{namespace_id}/observability/metrics` (spelled here from the operation name): the racks read's row
+/// fields in both files; held by `namespace.admin` alone (ALLOW), never by `namespace.key-admin` or a system role (DENY).
+#[test]
+fn the_namespace_metrics_row_is_the_racks_reads_twin_and_only_namespace_admin_holds_it() {
+    const RACKS: &str = "mgmt:namespaces.observability.racks.read";
+    let metrics = format!("mgmt:{}", "namespaces.observability.metrics.get");
+    let actions = load("actions.v1.json");
+    let rows = actions["actions"].as_array().unwrap();
+    let row_of = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap().clone();
+    let mut row = row_of(&metrics);
+    let mut racks = row_of(RACKS);
+    row.as_object_mut().unwrap().remove("id");
+    racks.as_object_mut().unwrap().remove("id");
+    assert_eq!(row, racks, "every field but the id is the racks read's");
+    let rust = catalogue::action(&metrics).unwrap();
+    assert_eq!(rust.id, catalogue::ACTION_NAMESPACE_METRICS_GET);
+    let racks_rust = catalogue::action(RACKS).unwrap();
+    assert_eq!(
+        (
+            rust.scope_kind,
+            rust.system_only,
+            rust.requires_reason,
+            rust.min_assurance,
+            rust.separation_of_duties,
+            rust.data_access
+        ),
+        (
+            racks_rust.scope_kind,
+            racks_rust.system_only,
+            racks_rust.requires_reason,
+            racks_rust.min_assurance,
+            racks_rust.separation_of_duties,
+            racks_rust.data_access
+        )
+    );
+    let id: ActionId = metrics.parse().unwrap();
+    assert_eq!(id.plane(), "mgmt");
+    let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(&metrics))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["namespace.admin"]);
+    let roles = load("roles-builtin.v1.json");
+    let json_holders: Vec<&str> = roles["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == metrics.as_str())
+        })
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(json_holders, ["namespace.admin"]);
+}

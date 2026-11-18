@@ -10,7 +10,7 @@
 //! 3. a `request_id` in the done ring gets its recorded result written again, and nothing runs;
 //! 4. authorizes it ([`authorize`]); anything else is refused with `DEP_HELPER_REFUSED`, the cause named in the
 //!    result, and no systemctl call. A **role unit** must be a row of the compiled, closed [`ROLE_UNITS`] set
-//!    (`nv-stx-kms.service` and `nv-stx-storage.service`; [`authorize_role`]):`Start` and `Restart` need an `instance_token` (the §3.7
+//!    (`nv-stx-kms.service`, `nv-stx-storage.service` and, since S4.22, `nv-stx-lb.service`; [`authorize_role`]):`Start` and `Restart` need an `instance_token` (the §3.7
 //!    `InstanceToken`, which the request parser already narrowed to 64 lowercase hex, not all zero), `expected_release`
 //!    equal to the role's admitted release (`roles/<role>/active`, §3.9; `release.rs`) and the persisted epoch; `Stop`
 //!    needs only the row and refuses a token: it reads no journal and checks neither the epoch nor `expected_release`,
@@ -19,8 +19,8 @@
 //!    `active` record in the host journal, which the helper reads itself), whose artifact and generation equal both
 //!    `roles/<role>/active` and `roles/<role>/generation` (the co-owners' Q-a and ruling 2, C3, slice (b0)); an
 //!    `activating` record never authorizes a start. One exception, for a row with [`RoleUnit::adopts_link`] only
-//!    (storage): a role's generation-1 `active` record whose artifact is the link stands for that link with no
-//!    `generation` file, the state of a card whose storage link was written before storage was activated and that the
+//!    (storage and lb): a role's generation-1 `active` record whose artifact is the link stands for that link with no
+//!    `generation` file, the state of a card whose role link was written before the role was activated and that the
 //!    agent's start adopted ([`current_activation`]). Otherwise the unit must be `nv-stx-provider@<i>.socket` with `<i>` in the closed charset and
 //!    the closed hostable list, and the socket of a row of the compiled table
 //!    `nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS` (CP-023; since WP-D3-07 slice 4c, `authn-reference`; and
@@ -174,7 +174,7 @@ pub(crate) struct RoleUnit {
     /// Whether a start or restart is bound to the role's journalled activation ([`Activation`]); compiled here only.
     pub(crate) activation: Activation,
     /// Whether the role's generation-1 `active` `RoleActivation` record may stand for a `roles/<role>/active` link that
-    /// has no `generation` file ([`current_activation`]): storage only. A storage card's link was written before
+    /// has no `generation` file ([`current_activation`]): storage and lb (S4.22), never kms. A storage card's link was written before
     /// storage was an activated role (by hand, `tools/bench/s118-b2/b2-root.sh`), and the agent's first start after the
     /// upgrade journals that link's `active` record instead of asking an operator to admit it again (the XO's q134,
     /// change 1); the agent cannot write the `generation` file, and the hand-laid release has no staged manifest for
@@ -218,6 +218,22 @@ pub(crate) const ROLE_UNITS: &[RoleUnit] = &[
         kind: ArtifactKind::DataService,
         class: ExecutionClass::DataService,
         account: "nvstx-storage",
+        activation: Activation::Required,
+        adopts_link: true,
+    },
+    // The lb role (packaging/lb/systemd/nv-stx-lb.service: `User=nvstx-lb`, `ExecStart=` below
+    // `roles/lb/active/bin/nv-stx-lb`; a data-service release, SEAM-19 §3.2 "Ingress" row). `Required` since lb joined
+    // `nv_stx_config::role_activation::ACTIVATED_ROLES` (S4.22, the XO's option (b)); it adopts a link written before
+    // it was activated, as storage does (the agent's adopt-on-start, `mgmt::lb_launch`).
+    RoleUnit {
+        unit: "nv-stx-lb.service",
+        role: "lb",
+        entrypoint: "nv-stx-lb",
+        env_file: "nv-stx-lb.service.env",
+        service_role: ServiceRole::Lb,
+        kind: ArtifactKind::DataService,
+        class: ExecutionClass::DataService,
+        account: "nvstx-lb",
         activation: Activation::Required,
         adopts_link: true,
     },
@@ -1285,7 +1301,7 @@ fn persisted_epoch(req: &HelperRequest, journal: &mut dyn JournalSource) -> Resu
 /// `activating` or `failed` record, a superseded `active` record and a link or generation the record does not match
 /// (a partial switch included) are refused: a start never passes on `activating`.
 ///
-/// **The adopted link** (a row with [`RoleUnit::adopts_link`], storage only; the XO's q134, change 1): with no
+/// **The adopted link** (a row with [`RoleUnit::adopts_link`], storage and lb; the XO's q134, change 1): with no
 /// `roles/<role>/generation` file, the role's `active` record of generation 1 whose artifact is the release the link
 /// names (checked above) passes, as the record the agent's start journalled for a link written before the role was
 /// activated. No activation ran through this helper for that record, so the role-eligibility signal
@@ -1343,14 +1359,14 @@ fn current_activation(
 }
 
 /// The row of `role` if an activation verb may name it: an activated role (the co-owners' Q2 lift and the XO's q134:
-/// kms and storage; the parser already refused every other role, checked again here) whose compiled row is
+/// kms and storage; S4.22: lb; the parser already refused every other role, checked again here) whose compiled row is
 /// [`Activation::Required`]. Reads no journal, so any other role is refused before any journal read or write.
 fn activatable_role(role: ServiceRole) -> Result<&'static RoleUnit, Refusal> {
     role_row(role)
         .filter(|r| r.activation == Activation::Required && role_activation::activated(role))
         .ok_or_else(|| {
             Refusal::refused(format!(
-                "role {role:?} is reserved: only kms and storage are activated"
+                "role {role:?} is reserved: only kms, storage and lb are activated"
             ))
         })
 }

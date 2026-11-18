@@ -1056,6 +1056,13 @@ fn cli_calls_resolve_to_their_operations() {
                 namespace: namespace_text(),
             }),
         ),
+        // S4.22 task 2 slices 2-3: one namespace's metrics, one GET
+        (
+            "metrics",
+            get(Command::NsMetrics {
+                namespace: namespace_text(),
+            }),
+        ),
         (
             "racks watch",
             get_request(
@@ -7119,7 +7126,7 @@ fn ustar(name: &str, data: &[u8]) -> Vec<u8> {
 
 /// A minimal `.nvx`: `nvx-layout`, `manifest.json` and the two-block zero tail. Harness data for the CLI's reader, not a
 /// SEAM-19 golden (no profile golden exists in `fixtures/artifact` or `nvx.py`); the card is never involved.
-fn nvx(manifest: &str) -> Vec<u8> {
+pub(crate) fn nvx(manifest: &str) -> Vec<u8> {
     let mut b = ustar("nvx-layout", b"nvx 1\n");
     b.extend(ustar("manifest.json", manifest.as_bytes()));
     b.extend([0u8; 1024]);
@@ -7135,7 +7142,7 @@ fn digest_text(b: &[u8]) -> String {
 }
 
 /// A manifest with the fields the CLI reads, plus `dependencies[]` as `(name, artifact_kind, artifact_digest)`.
-fn manifest(kind: &str, name: &str, deps: &[(&str, &str, &str)]) -> String {
+pub(crate) fn manifest(kind: &str, name: &str, deps: &[(&str, &str, &str)]) -> String {
     let deps: Vec<serde_json::Value> = deps
         .iter()
         .map(|(n, k, d)| serde_json::json!({"name": n, "artifact_kind": k, "artifact_digest": d}))
@@ -7151,16 +7158,16 @@ const ENVELOPE: &str = r#"{"payloadType":"application/vnd.nv-stx.trust-timestamp
 
 /// One bundle file as the test wrote it.
 #[derive(Clone, Debug)]
-struct Art {
-    file: String,
-    kind: &'static str,
-    name: String,
-    digest: String,
-    bytes: Vec<u8>,
+pub(crate) struct Art {
+    pub(crate) file: String,
+    pub(crate) kind: &'static str,
+    pub(crate) name: String,
+    pub(crate) digest: String,
+    pub(crate) bytes: Vec<u8>,
 }
 
 impl Art {
-    fn size(&self) -> u64 {
+    pub(crate) fn size(&self) -> u64 {
         self.bytes.len() as u64
     }
 }
@@ -7180,7 +7187,7 @@ fn art(dir: &Path, file: &str, kind: &'static str, name: &str, deps: &[(&str, &s
 }
 
 /// A valid bundle in `dir`: `a.nvx` (plugin `a`), `p.nvx` (the profile pinning `a`) and `trust.dsse.json`.
-fn bundle(dir: &Path) -> (Art, Art) {
+pub(crate) fn bundle(dir: &Path) -> (Art, Art) {
     std::fs::create_dir_all(dir).unwrap();
     let a = art(dir, "a.nvx", "plugin", "a", &[]);
     let p = art(dir, "p.nvx", "profile", "p", &[("a", "plugin", &a.digest)]);
@@ -7188,11 +7195,11 @@ fn bundle(dir: &Path) -> (Art, Art) {
     (a, p)
 }
 
-const IA: &str = "pu_00000000000000000000000002";
-const IP: &str = "pu_00000000000000000000000003";
+pub(crate) const IA: &str = "pu_00000000000000000000000002";
+pub(crate) const IP: &str = "pu_00000000000000000000000003";
 
 /// The upload session the double answers for `a`.
-fn session(
+pub(crate) fn session(
     a: &Art,
     id: &str,
     state: &str,
@@ -7215,7 +7222,7 @@ fn session(
     })
 }
 
-fn verified(a: &Art, id: &str) -> String {
+pub(crate) fn verified(a: &Art, id: &str) -> String {
     let mut s = session(a, id, "verified", &[(0, a.size())], 1 << 20);
     s["verification"] = serde_json::json!({
         "artifact_digest": a.digest, "signature_status": "verified",
@@ -7225,7 +7232,7 @@ fn verified(a: &Art, id: &str) -> String {
 }
 
 /// A fresh upload of `a` under `id`: reserve (open, nothing received), the one chunk, complete (verified).
-fn fresh(a: &Art, id: &str) -> Vec<(u16, String)> {
+pub(crate) fn fresh(a: &Art, id: &str) -> Vec<(u16, String)> {
     vec![
         (201, session(a, id, "open", &[], 1 << 20).to_string()),
         (
@@ -7239,7 +7246,7 @@ fn fresh(a: &Art, id: &str) -> Vec<(u16, String)> {
 /// The import-dir double: one connection per answer, in order. It keeps each request's full head and reads the body to
 /// its `Content-Length` before answering, so an unread byte never turns the close into a reset; `accepted` counts every
 /// connection, also one that never sent a head.
-fn serve_full(
+pub(crate) fn serve_full(
     cfg: Arc<ServerConfig>,
     answers: Vec<(u16, String)>,
 ) -> (u16, std::sync::mpsc::Receiver<String>, Arc<AtomicU32>) {
@@ -7286,7 +7293,7 @@ fn serve_full(
 }
 
 /// A request head's header `name` (case-insensitive).
-fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     head.lines().find_map(|l| {
         l.split_once(':')
             .filter(|(k, _)| k.eq_ignore_ascii_case(name))
@@ -7295,7 +7302,7 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// A request head's request line.
-fn request_line(head: &str) -> &str {
+pub(crate) fn request_line(head: &str) -> &str {
     head.lines().next().unwrap_or_default()
 }
 
@@ -7356,7 +7363,7 @@ fn denied(dir: &Path, tag: &str, names: &[&str]) {
     }
 }
 
-const UPLOADS: &str = "/v1/system/plugin-packages/uploads";
+pub(crate) const UPLOADS: &str = "/v1/system/plugin-packages/uploads";
 
 /// The grammar: `plugins import-dir <dir>`. DENY: no directory, an extra word, `--resume`.
 #[test]
