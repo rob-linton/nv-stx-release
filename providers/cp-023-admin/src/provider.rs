@@ -233,6 +233,10 @@ pub fn route(
         crate::tenants::GET_OPERATION | crate::tenants::LIST_OPERATION => {
             crate::tenants::read(&request, forward)
         }
+        // S4.19 task 1 slice 2: a namespace's buckets, get and list (decided by CP-019, namespace_buckets module docs)
+        crate::namespace_buckets::GET_OPERATION | crate::namespace_buckets::LIST_OPERATION => {
+            crate::namespace_buckets::read(&request, forward)
+        }
         _ => return handle(family, method, body),
     };
     Ok(prost::Message::encode_to_vec(&answer))

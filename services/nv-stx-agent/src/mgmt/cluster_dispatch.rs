@@ -867,8 +867,17 @@ const CONCEALED_TENANT_READS: [&str; 3] = [
 /// the system-scope tenant scan does not exist; anything else is the system deny `AUZ_DENIED`. Never the concealed
 /// not-found: a super administrator is never told a real tenant is missing. A tenant principal's get targets its own
 /// home tenant only (another's, an unknown and a malformed ID are the concealed not-found); its list is `[its home
-/// tenant]`, the one tenant it is admitted to.
-pub(crate) const TENANT_READS: [&str; 2] = ["tenants.get", "tenants.list"];
+/// tenant]`, the one tenant it is admitted to. (S4.19 task 1 slice 2, nv-stx7's condition 5 one level down) The
+/// namespace bucket reads `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}` and
+/// `GET /v1/namespaces/{namespace_id}/buckets` take the same system path (the system-scope bucket scan does not exist
+/// either); a tenant principal's target is `[its home tenant, namespace]` (and the bucket), and a namespace of another
+/// tenant, an unknown one and a malformed ID are the concealed not-found (storage's kernel grant refuses the first two).
+pub(crate) const TENANT_READS: [&str; 4] = [
+    "tenants.get",
+    "tenants.list",
+    "namespaces.buckets.get",
+    "namespaces.buckets.list",
+];
 
 /// A tenant or namespace row's target chain (module docs): `[home tenant, namespace]` or `[home tenant]`, and the
 /// path parameters outside the chain (S4.18 B3a: the verify row's `policy_id`, field 6).

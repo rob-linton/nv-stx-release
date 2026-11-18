@@ -64,17 +64,26 @@ pub const ACTION_TENANTS_GET: &str = "mgmt:tenants.get";
 /// (S4.19 task 1) The tenant list: `mgmt:` + SEAM-17 `tenants.list`, as the get (a tenant caller's list is its own
 /// home tenant only).
 pub const ACTION_TENANTS_LIST: &str = "mgmt:tenants.list";
+/// (S4.19 task 1 slice 2; SEAM-14 owner nv-stx7's yes, conditions 1-10) One bucket of a namespace: `mgmt:` + SEAM-17
+/// `namespaces.buckets.get`. Scope Tenant (the decision is the namespace's tenant's root's), not system-only, held by
+/// no role: only that tenant's Active root holds it, implicitly ([`TENANT_ROOT_IMPLICIT_ACTIONS`]); no System role
+/// holds it either, as [`ACTION_TENANTS_GET`].
+pub const ACTION_NAMESPACE_BUCKETS_GET: &str = "mgmt:namespaces.buckets.get";
+/// (S4.19 task 1 slice 2) A namespace's bucket list: `mgmt:` + SEAM-17 `namespaces.buckets.list`, as the get.
+pub const ACTION_NAMESPACE_BUCKETS_LIST: &str = "mgmt:namespaces.buckets.list";
 
 /// (S3.6 task 1; nv-stx7's condition 2) The tenant root's closed implicit set, the tenant-scope twin of the system root's
 /// implicit `system.infrastructure-admin` set: the actions the tenant's Active root holds with no binding, and the only
 /// ones. Matched exactly ([`tenant_root_holds`]); no role holds them. The decision that the caller IS that root is
 /// CP-019's owner check (the TenantRecord's `root_principal`, at the session's generation), never this table's.
-/// (S4.19 task 1) Plus the tenant reads.
+/// (S4.19 task 1) Plus the tenant reads, and (slice 2) the namespace bucket reads.
 pub static TENANT_ROOT_IMPLICIT_ACTIONS: &[&str] = &[
     ACTION_TENANT_PLUGIN_INSTALLATIONS_GET,
     ACTION_TENANT_PLUGIN_INSTALLATIONS_LIST,
     ACTION_TENANTS_GET,
     ACTION_TENANTS_LIST,
+    ACTION_NAMESPACE_BUCKETS_GET,
+    ACTION_NAMESPACE_BUCKETS_LIST,
 ];
 
 /// SEAM-14 §3.9 `ScopeKind`: the kind of target an action applies to, and the kind of scope a role binds at.
@@ -212,6 +221,24 @@ pub static ACTIONS: &[ActionRow] = &[
     },
     ActionRow {
         id: ACTION_TENANTS_LIST,
+        scope_kind: ScopeKind::Tenant,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_NAMESPACE_BUCKETS_GET,
+        scope_kind: ScopeKind::Tenant,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_NAMESPACE_BUCKETS_LIST,
         scope_kind: ScopeKind::Tenant,
         system_only: false,
         requires_reason: false,

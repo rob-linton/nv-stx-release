@@ -302,8 +302,9 @@ fn s36_the_tenant_root_holds_exactly_the_installation_reads_and_no_role_does() {
             "{id} is held by no JSON role"
         );
     }
-    // (S4.19 task 1) the set is these two and the tenant reads, exactly (pinned by name in the S4.19 test below)
-    assert_eq!(catalogue::TENANT_ROOT_IMPLICIT_ACTIONS.len(), 4);
+    // (S4.19 task 1) the set is these two, the tenant reads and (slice 2) the namespace bucket reads, exactly (pinned
+    // by name in the S4.19 tests below)
+    assert_eq!(catalogue::TENANT_ROOT_IMPLICIT_ACTIONS.len(), 6);
     for not in [
         "mgmt:tenants.plugin_installations.create",
         "mgmt:system.ingress_groups.read",
@@ -377,9 +378,12 @@ fn s419_t1_the_tenant_root_holds_exactly_the_tenant_reads_and_no_role_or_system_
     }
     let mut set: Vec<&str> = catalogue::TENANT_ROOT_IMPLICIT_ACTIONS.to_vec();
     set.sort_unstable();
+    // (S4.19 task 1 slice 2) plus the namespace bucket reads
     assert_eq!(
         set,
         [
+            "mgmt:namespaces.buckets.get",
+            "mgmt:namespaces.buckets.list",
             "mgmt:tenants.get",
             "mgmt:tenants.list",
             "mgmt:tenants.plugin_installations.get",
@@ -393,6 +397,89 @@ fn s419_t1_the_tenant_root_holds_exactly_the_tenant_reads_and_no_role_or_system_
         "mgmt:tenants.get.x",
         "mgmt:Tenants.get",
         "mgmt:tenants.LIST",
+    ] {
+        assert!(!catalogue::tenant_root_holds(not), "{not}");
+    }
+}
+
+/// S4.19 task 1 slice 2 (SEAM-14 owner nv-stx7's conditions 2 and 5, one level down). ALLOW: the two namespace bucket
+/// reads, spelled here from their SEAM-17 operation names, are Tenant-scope, non-system-only, non-data-access rows of
+/// both catalogues, and the tenant root holds each implicitly; its closed set is exactly six reads (S3.6's two, the
+/// tenant reads and these). DENY: no built-in role, in Rust or JSON, holds either; neighbours (the namespace usage
+/// read, a bucket create, a prefix, a case variant) are not held; and no system principal holds them today, the system
+/// root included, so a system caller's evaluate is the system deny.
+#[test]
+fn s419_t1b_the_tenant_root_holds_exactly_six_reads_and_no_role_or_system_caller_holds_the_bucket_reads()
+ {
+    use nv_stx_auth::rbac::{Permission, system_permission};
+    use nv_stx_types::id::PrincipalId;
+    use nv_stx_types::principal::PrincipalHome;
+    let reads = [
+        format!("mgmt:{}", "namespaces.buckets.get"),
+        format!("mgmt:{}", "namespaces.buckets.list"),
+    ];
+    let actions = load("actions.v1.json");
+    let roles = load("roles-builtin.v1.json");
+    for id in &reads {
+        let row = actions["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id.as_str())
+            .expect("the read is in actions.v1.json");
+        assert_eq!(row["scope_kind"], "tenant", "{id}");
+        assert_eq!(row["system_only"], false, "{id}");
+        assert_eq!(row["data_access"], false, "{id}");
+        let rust = catalogue::action(id).expect("the read is in the Rust catalogue");
+        assert_eq!(rust.scope_kind, catalogue::ScopeKind::Tenant);
+        assert!(!rust.system_only && !rust.data_access && !rust.requires_reason);
+        assert!(catalogue::tenant_root_holds(id), "{id}");
+        assert!(
+            catalogue::BUILTIN_ROLES.iter().all(|r| !r.allows(id)),
+            "{id} is held by no role"
+        );
+        assert!(
+            roles["roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|a| a != id.as_str())),
+            "{id} is held by no JSON role"
+        );
+        let action: ActionId = id.parse().unwrap();
+        let root = PrincipalId::from_bytes([0x5A; 16]).unwrap();
+        for system_root in [true, false] {
+            assert!(
+                matches!(
+                    system_permission(root, PrincipalHome::System, system_root, &action, &[], 0),
+                    Permission::Deny(_)
+                ),
+                "{id}: no system principal holds it (root {system_root})"
+            );
+        }
+    }
+    assert_eq!(catalogue::TENANT_ROOT_IMPLICIT_ACTIONS.len(), 6);
+    for held in [
+        "mgmt:tenants.plugin_installations.get",
+        "mgmt:tenants.plugin_installations.list",
+        "mgmt:tenants.get",
+        "mgmt:tenants.list",
+        "mgmt:namespaces.buckets.get",
+        "mgmt:namespaces.buckets.list",
+    ] {
+        assert!(catalogue::tenant_root_holds(held), "{held}");
+    }
+    for not in [
+        "mgmt:namespaces.usage.get",
+        "mgmt:namespaces.buckets.create",
+        "mgmt:namespaces.buckets",
+        "mgmt:namespaces.buckets.get.x",
+        "mgmt:Namespaces.buckets.get",
+        "mgmt:namespaces.buckets.LIST",
     ] {
         assert!(!catalogue::tenant_root_holds(not), "{not}");
     }

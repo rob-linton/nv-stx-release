@@ -348,6 +348,10 @@ impl GuardedTxn for MemTxn<'_> {
             g.scan_of::<R>()?;
         }
         let b = r.bounds(&self.scope)?;
+        // (S4.19 task 1 slice 2) TikvTxn's order: the purpose's gate sees the bounds before the store is asked
+        if let Some(g) = &self.gate {
+            g.scan_range::<R>(&b)?;
+        }
         let rows = self.mem.visible();
         rows.range(b.start..b.end)
             .take(usize::try_from(limit).unwrap())

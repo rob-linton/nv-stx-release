@@ -1092,3 +1092,108 @@ fn s419_t1_a_tenant_callers_list_is_its_own_home_tenant_only() {
     assert!(seen[0].path_params.is_empty() && seen[0].idempotency.is_none());
     assert!(seen[0].if_match.is_none());
 }
+
+/// S4.19 task 1 slice 2: the bucket get's path for `ns` and `bucket`, and the list's (`None`).
+fn buckets_path(ns: &str, bucket: Option<&str>) -> String {
+    bucket.map_or_else(
+        || format!("/v1/namespaces/{ns}/buckets"),
+        |b| format!("/v1/namespaces/{ns}/buckets/{b}"),
+    )
+}
+
+/// S4.19 task 1 slice 2, DENY (SEAM-14 owner nv-stx7's condition 5 one level down): a system principal that HOLDS the
+/// action (storage's System evaluate answers `ALLOW`, stubbed here: no System role holds it today) gets
+/// `ERR_FEATURE_PLANNED` (501) on the bucket get and list, after exactly one evaluate for the row's own action, and
+/// never the concealed not-found: for a namespace that names none and for malformed namespace and bucket IDs alike, the
+/// path's IDs are never read. Nothing is sent to CP-023.
+#[test]
+fn s419_t1b_an_authorized_system_principal_gets_planned_never_a_404_on_bucket_reads() {
+    let ns = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16])
+        .unwrap()
+        .to_text();
+    let unknown = nv_stx_types::id::NamespaceId::from_bytes([0x7E; 16])
+        .unwrap()
+        .to_text();
+    let bk = nv_stx_types::id::BucketId::from_bytes([0x30; 16])
+        .unwrap()
+        .to_text();
+    for (path, action) in [
+        (buckets_path(&ns, Some(&bk)), "mgmt:namespaces.buckets.get"),
+        (
+            buckets_path(&unknown, Some(&bk)),
+            "mgmt:namespaces.buckets.get",
+        ),
+        (
+            buckets_path(&ns, Some("bk_zzzzzzzzzzzzzzzzzzzzzzzzzz")),
+            "mgmt:namespaces.buckets.get",
+        ),
+        (buckets_path(&ns, None), "mgmt:namespaces.buckets.list"),
+        (buckets_path(&unknown, None), "mgmt:namespaces.buckets.list"),
+        (
+            buckets_path("ns_zzzzzzzzzzzzzzzzzzzzzzzzzz", None),
+            "mgmt:namespaces.buckets.list",
+        ),
+    ] {
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&system_session(), &i, vec![allow()], never);
+        let refused = r.unwrap_err();
+        assert_eq!(refused, Refused::Code(err::ERR_FEATURE_PLANNED), "{path}");
+        assert_ne!(refused, Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+        assert_eq!(rendered(err::ERR_FEATURE_PLANNED).0, 501);
+        assert_eq!(s.asks(), 1, "{path}");
+        assert_eq!(s.asked.lock().unwrap()[0].1.action.as_str(), action);
+        assert!(h.seen.lock().unwrap().is_empty(), "nothing sent to CP-023");
+        assert!(s.forwards.lock().unwrap().is_empty());
+    }
+}
+
+/// S4.19 task 1 slice 2, DENY (nv-stx7's condition 5): a system principal WITHOUT the action (storage answers
+/// `CONCEALED`, as it does for every system principal today) gets the system deny, the `AUZ_DENIED` 403 problem byte for
+/// byte, on the bucket get and list; never a 404. Nothing is sent to CP-023.
+#[test]
+fn s419_t1b_an_unauthorized_system_principal_gets_the_system_deny_on_bucket_reads() {
+    let ns = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16])
+        .unwrap()
+        .to_text();
+    let bk = nv_stx_types::id::BucketId::from_bytes([0x30; 16])
+        .unwrap()
+        .to_text();
+    for path in [buckets_path(&ns, Some(&bk)), buckets_path(&ns, None)] {
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&system_session(), &i, vec![SystemAnswer::Concealed], never);
+        let refused = r.unwrap_err();
+        assert_eq!(refused, Refused::Code(auz::AUZ_DENIED), "{path}");
+        let shown = rendered(auz::AUZ_DENIED);
+        assert_eq!(shown.0, 403);
+        assert_ne!(shown, rendered(err::ERR_CONCEALED_NOT_FOUND));
+        assert_eq!(s.asks(), 1);
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}
+
+/// S4.19 task 1 slice 2, ALLOW (tenancy): a tenant caller's bucket list asks storage no System evaluate and dispatches
+/// to CP-023 the list of `[its own home tenant, the path's namespace]`; CP-023's answer comes back.
+#[test]
+fn s419_t1b_a_tenant_callers_bucket_list_is_dispatched_for_its_home_tenant() {
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes([0x61; 16]).unwrap());
+    let ns = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16])
+        .unwrap()
+        .to_text();
+    let path = buckets_path(&ns, None);
+    let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+    let i = input(&path, &params, None);
+    let (r, h, s) = run(&tenant, &i, vec![], never);
+    assert!(matches!(r.unwrap(), Routed::Ok(200, _, _)));
+    assert_eq!(s.asks(), 0, "no System evaluate for a tenant caller");
+    let seen = h.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].operation, "namespaces.buckets.list");
+    assert_eq!(seen[0].target_chain.len(), 2);
+    assert_eq!(seen[0].target_chain[0].id, [0x61; 16].to_vec());
+    assert_eq!(seen[0].target_chain[1].kind, ScopeKind::Namespace as i32);
+    assert_eq!(seen[0].target_chain[1].id, [0x81; 16].to_vec());
+    assert!(seen[0].path_params.is_empty() && seen[0].idempotency.is_none());
+}

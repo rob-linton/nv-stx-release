@@ -1131,6 +1131,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     const DISPATCHED: &[&str] = &[
         "DELETE /v1/system/membership/members/{node_id}",
         "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id}",
+        // S4.19 task 1 slice 2: the namespace bucket list and get (ProductAdmin)
+        "GET /v1/namespaces/{namespace_id}/buckets",
+        "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts",
         "GET /v1/namespaces/{namespace_id}/limits",

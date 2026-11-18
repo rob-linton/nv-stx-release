@@ -719,6 +719,92 @@ fn s419_t1_b_on_as_tenant_is_exactly_a_missing_tenant() {
     }
 }
 
+/// S4.19 task 1 slice 2: the bucket get's path for `ns` and `bucket`, and the list's (`None`).
+fn buckets_path(ns: &str, bucket: Option<&str>) -> String {
+    bucket.map_or_else(
+        || format!("/v1/namespaces/{ns}/buckets"),
+        |b| format!("/v1/namespaces/{ns}/buckets/{b}"),
+    )
+}
+
+/// S4.19 task 1 slice 2, ALLOW (tenancy; SEAM-03 owner nv-stx5's C2): the bucket get and list on the caller's own
+/// namespace target `[the caller's home tenant, namespace]` (and the get's bucket), the tenant from the session and the
+/// IDs from the path, never a path parameter, with no If-Match and no idempotency binding (read rows).
+#[test]
+fn s419_t1b_bucket_reads_target_the_callers_home_tenant_and_the_paths_ids() {
+    let ns = NamespaceId::from_bytes([0x81; 16]).unwrap();
+    let bk = BucketId::from_bytes([0x30; 16]).unwrap();
+    let g = read_outer(
+        &session(),
+        &buckets_path(&ns.to_text(), Some(&bk.to_text())),
+    )
+    .unwrap();
+    let l = read_outer(&session(), &buckets_path(&ns.to_text(), None)).unwrap();
+    for (r, op, len) in [
+        (&g, "namespaces.buckets.get", 3),
+        (&l, "namespaces.buckets.list", 2),
+    ] {
+        assert_eq!(r.operation, op);
+        assert_eq!(r.target_chain.len(), len, "{op}");
+        assert_eq!(r.target_chain[0].kind, ScopeKind::Tenant as i32);
+        assert_eq!(r.target_chain[0].id, TENANT.to_vec());
+        assert_eq!(r.target_chain[1].kind, ScopeKind::Namespace as i32);
+        assert_eq!(r.target_chain[1].id, [0x81; 16].to_vec());
+        assert!(r.path_params.is_empty(), "{op}");
+        assert!(r.if_match.is_none() && r.idempotency.is_none() && r.body.is_empty());
+        assert_eq!(r.principal_state_generation, PSG);
+    }
+    assert_eq!(g.target_chain[2].kind, ScopeKind::Bucket as i32);
+    assert_eq!(g.target_chain[2].id, [0x30; 16].to_vec());
+}
+
+/// S4.19 task 1 slice 2, DENY (tenancy; nv-stx7's conditions 1 and 5 one level down; nv-stx5's C2): B's get and list
+/// on A's namespace are, field for field, B's get and list on a namespace ID that names no namespace: the chain carries
+/// B's own home tenant, never A's, so storage's kernel grant refuses both alike with the concealed not-found; nothing in
+/// the request says whose the namespace is. A malformed namespace ID and a malformed bucket ID (C5: a bucket ID that is
+/// not an ID, never a name) are the concealed not-found before anything is built. A system principal reaching the
+/// tenant target directly is the system deny, never that 404.
+#[test]
+fn s419_t1b_b_on_as_namespace_is_exactly_a_missing_namespace() {
+    let a_ns = NamespaceId::from_bytes([0x82; 16]).unwrap().to_text();
+    let missing_ns = NamespaceId::from_bytes([0x7E; 16]).unwrap().to_text();
+    let bk = BucketId::from_bytes([0x30; 16]).unwrap().to_text();
+    for bucket in [Some(bk.as_str()), None] {
+        let on_a = read_outer(&session(), &buckets_path(&a_ns, bucket)).unwrap();
+        let mut on_missing = read_outer(&session(), &buckets_path(&missing_ns, bucket)).unwrap();
+        // the caller's own home tenant, never the namespace's owner
+        assert_eq!(on_a.target_chain[0].id, TENANT.to_vec());
+        // the two differ in the namespace ID's bytes alone
+        on_missing.target_chain[1].id = vec![0x82; 16];
+        assert_eq!(on_a, on_missing, "{bucket:?}");
+    }
+    let concealed = Refused::Code(err::ERR_CONCEALED_NOT_FOUND);
+    for path in [
+        buckets_path("ns_zzzzzzzzzzzzzzzzzzzzzzzzzz", Some(&bk)),
+        buckets_path("ns_zzzzzzzzzzzzzzzzzzzzzzzzzz", None),
+        buckets_path("not-an-id", None),
+        buckets_path(&a_ns, Some("bk_zzzzzzzzzzzzzzzzzzzzzzzzzz")),
+        buckets_path(&a_ns, Some("photos")),
+        buckets_path(
+            &a_ns,
+            Some(&TenantId::from_bytes([0x30; 16]).unwrap().to_text()),
+        ),
+    ] {
+        assert_eq!(
+            read_outer(&session(), &path).unwrap_err(),
+            concealed,
+            "{path}"
+        );
+    }
+    for path in [buckets_path(&a_ns, Some(&bk)), buckets_path(&a_ns, None)] {
+        assert_eq!(
+            read_outer(&system_session(), &path).unwrap_err(),
+            Refused::Code(auz::AUZ_DENIED),
+            "{path}"
+        );
+    }
+}
+
 /// S4.18 B4: a row with no revision precondition (the backup-policy create) reads no If-Match. ALLOW: without the
 /// header it is dispatched with `if_match` absent; a stray header is neither forwarded nor bound, so the same request
 /// with and without it has one binding digest. DENY: it still needs its Idempotency-Key.

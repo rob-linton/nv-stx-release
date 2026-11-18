@@ -15,6 +15,8 @@ pub mod ingress_groups;
 pub mod limits;
 /// S6.23 M9-2: the cluster-membership routes' handlers (`S/membership`, GET and declare).
 pub mod membership;
+/// S4.19 task 1 slice 2: a namespace's bucket reads (`namespaces.buckets.get`, `.list`), decided by CP-019.
+pub mod namespace_buckets;
 pub mod plugin_binding;
 pub mod provider;
 pub mod role_bindings;
