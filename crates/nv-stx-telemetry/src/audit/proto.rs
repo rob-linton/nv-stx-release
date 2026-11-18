@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524311, 524312, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -624,6 +624,12 @@ pub mod audit_details {
         /// 0x00080011 `ext.installation.installed` (SEAM-16; S2.7 3e B1, a plugin create).
         #[prost(message, tag = "524305")]
         ExtInstallationInstalled(super::ExtInstallationChange),
+        /// 0x00080017 `ext.tenant_installation.enabled` (SEAM-16; S2.7 task 3 lend).
+        #[prost(message, tag = "524311")]
+        ExtTenantInstallationEnabled(super::ExtTenantInstallationEnabled),
+        /// 0x00080018 `ext.tenant_installation.disabled` (SEAM-16; S2.7 task 3 lend).
+        #[prost(message, tag = "524312")]
+        ExtTenantInstallationDisabled(super::ExtTenantInstallationDisabled),
         /// 0x000A0009 `dep.upgrade.planned` (SEAM-19).
         #[prost(message, tag = "655369")]
         DepUpgradePlanned(super::DepUpgradePlanned),
@@ -2011,6 +2017,55 @@ pub struct ExtTenantInstallationCreated {
     /// The installation's generation, at least 1.
     #[prost(uint64, tag = "5")]
     pub generation: u64,
+}
+
+/// `ExtTenantInstallationEnabled` (SEAM-16; S2.7 task 3 lend): the details of `ext.tenant_installation.enabled`, a
+/// tenant installation (`0x07`) desired `Enabled` by its tenant root (or found so: then `old_desired_state` equals
+/// `new_desired_state` and the generation is unchanged).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtTenantInstallationEnabled {
+    /// 16 bytes, the SEAM-02 `InstallationId`, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub installation_id: Vec<u8>,
+    /// 16 bytes, the installation's tenant, never all-zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub tenant_id: Vec<u8>,
+    /// The record's `desired_state` before: 1 `Enabled` or 2 `Disabled`.
+    #[prost(uint32, tag = "3")]
+    pub old_desired_state: u32,
+    /// The record's `desired_state` after: 1 `Enabled`.
+    #[prost(uint32, tag = "4")]
+    pub new_desired_state: u32,
+    /// The record's generation after the write, at least 1.
+    #[prost(uint64, tag = "5")]
+    pub generation: u64,
+    /// 32 bytes, the release the installation pins, never all-zero.
+    #[prost(bytes = "vec", tag = "6")]
+    pub release_digest: Vec<u8>,
+}
+
+/// `ExtTenantInstallationDisabled` (SEAM-16; S2.7 task 3 lend): the details of `ext.tenant_installation.disabled`, the
+/// same shape as [`ExtTenantInstallationEnabled`]; `new_desired_state` is 2 `Disabled`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtTenantInstallationDisabled {
+    /// 16 bytes, the SEAM-02 `InstallationId`, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub installation_id: Vec<u8>,
+    /// 16 bytes, the installation's tenant, never all-zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub tenant_id: Vec<u8>,
+    /// The record's `desired_state` before: 1 `Enabled` or 2 `Disabled`.
+    #[prost(uint32, tag = "3")]
+    pub old_desired_state: u32,
+    /// The record's `desired_state` after: 2 `Disabled`.
+    #[prost(uint32, tag = "4")]
+    pub new_desired_state: u32,
+    /// The record's generation after the write, at least 1.
+    #[prost(uint64, tag = "5")]
+    pub generation: u64,
+    /// 32 bytes, the release the installation pins, never all-zero.
+    #[prost(bytes = "vec", tag = "6")]
+    pub release_digest: Vec<u8>,
 }
 
 /// `ExtBindingEnabled` (SEAM-16; S2.7 task 3 slice 3): the details of `ext.binding.enabled`, a bucket's plugin binding

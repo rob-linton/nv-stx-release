@@ -1156,6 +1156,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/search",
         "POST /v1/system/membership/members/{node_id}/drain",
         "POST /v1/tenants/{tenant_id}/plugin-installations",
+        "POST /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/disable",
+        "POST /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/enable",
         "PUT /v1/system/membership/members/{node_id}",
     ];
     let mut dispatched: Vec<String> = dispatch

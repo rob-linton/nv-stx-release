@@ -64,7 +64,7 @@ use nv_stx_mgmt_api::scc::{
 };
 use nv_stx_package::sha256;
 use nv_stx_types::generation::{CredentialGeneration, DevelopmentEpoch};
-use nv_stx_types::id::{BindingId, BucketId, NamespaceId, RequestId, TenantId};
+use nv_stx_types::id::{BindingId, BucketId, InstallationId, NamespaceId, RequestId, TenantId};
 use nv_stx_types::principal::{AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome};
 use prost::Message as _;
 
@@ -93,6 +93,10 @@ pub(crate) fn instance_of(role: ProviderRole) -> Option<&'static str> {
 /// (S2.7 task 3 slice 3) The plugin binding routes' path parameter (`route-registry.v1.json` `path_params`), carried
 /// under the same name in field 6.
 pub(crate) const PLUGIN_BINDING_ID: &str = "plugin_binding_id";
+
+/// (S2.7 task 3 lend) The tenant installation routes' path parameter (`route-registry.v1.json` `path_params`), carried
+/// under the same name in field 6.
+pub(crate) const INSTALLATION_ID: &str = "installation_id";
 
 /// What became of one dispatch to the product handler.
 #[derive(Debug)]
@@ -865,9 +869,13 @@ fn tenant_target(
         // (S2.7 task 3; SEAM-14 owner nv-stx7's ruling) a create route's resource is the tenant's: a system principal
         // sees it as absent, never as a forbidden one; (slice 3) so is a bucket's resource, a binding's enable and
         // disable included
-        let bucket_route = input.params.iter().any(|(n, _)| *n == "bucket_id");
+        // (S2.7 task 3 lend) and so is a tenant installation's enable and disable
+        let resource_route = input
+            .params
+            .iter()
+            .any(|(n, _)| *n == "bucket_id" || *n == INSTALLATION_ID);
         return Err(Refused::Code(
-            if input.row.revision == RevisionRule::Create || bucket_route {
+            if input.row.revision == RevisionRule::Create || resource_route {
                 err::ERR_CONCEALED_NOT_FOUND
             } else {
                 auz::AUZ_DENIED
@@ -926,6 +934,27 @@ fn tenant_target(
                     id: tenant.as_bytes().to_vec(),
                 }],
                 None,
+            )
+        }
+        // (S2.7 task 3 lend) a tenant installation's enable and disable: the chain [tenant], only the caller's own home
+        // tenant, and the installation as path parameter installation_id in its canonical text, looked up only under
+        // that tenant (CP-019); another tenant's ID and a malformed installation ID are the concealed not-found before
+        // anything is sent
+        [("tenant_id", t), (INSTALLATION_ID, i)] => {
+            if TenantId::parse_text(t).ok() != Some(tenant) {
+                tracing::info!(
+                    "cluster dispatch: an installation route for another tenant; refused"
+                );
+                return Err(Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+            }
+            let i = InstallationId::parse_text(i)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (
+                vec![ScopeRef {
+                    kind: ScopeKind::Tenant as i32,
+                    id: tenant.as_bytes().to_vec(),
+                }],
+                Some((INSTALLATION_ID, i.to_text())),
             )
         }
         [("namespace_id", ns)] => (namespace_chain(ns)?, None),

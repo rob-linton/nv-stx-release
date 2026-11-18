@@ -232,6 +232,17 @@ pub fn route(
         crate::tenant_installation::OPERATION => {
             crate::tenant_installation::create(&request, forward)
         }
+        // S2.7 task 3 lend: the tenant root's installation enable and disable (decided by CP-019, the same docs)
+        crate::tenant_installation::ENABLE_OPERATION => crate::tenant_installation::change(
+            &request,
+            forward,
+            crate::tenant_installation::Verb::Enable,
+        ),
+        crate::tenant_installation::DISABLE_OPERATION => crate::tenant_installation::change(
+            &request,
+            forward,
+            crate::tenant_installation::Verb::Disable,
+        ),
         _ => return handle(family, method, body),
     };
     Ok(prost::Message::encode_to_vec(&answer))

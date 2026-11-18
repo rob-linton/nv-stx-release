@@ -106,6 +106,17 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             tenant_installation::OP_INSTALLATION_CREATE,
         ),
+        // S2.7 task 3 lend: the tenant root's installation enable and disable
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_installation::OP_INSTALLATION_ENABLE,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_installation::OP_INSTALLATION_DISABLE,
+        ),
         // (S4.7 slice 5) the tenant root's role-binding create and revoke (nv-stx5's SEAM-03 ruling, purpose 26)
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -1640,6 +1651,12 @@ impl MetadataHandler for ProductHandler {
                 self.change_binding(&id, request, plugin_binding::Change::Disable)
             }
             tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
+            tenant_installation::OP_INSTALLATION_ENABLE => {
+                self.change_installation(&id, request, tenant_installation::Verb::Enable)
+            }
+            tenant_installation::OP_INSTALLATION_DISABLE => {
+                self.change_installation(&id, request, tenant_installation::Verb::Disable)
+            }
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
             role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),
             backup_policy::OP_BACKUP_POLICY_CREATE => self.create_backup_policy(&id, request),

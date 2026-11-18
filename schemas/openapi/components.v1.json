@@ -2537,6 +2537,16 @@
           "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
         }
       },
+      "TenantInstallationChanged": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A tenant installation after an enable or disable (S2.7 task 3 lend, API-B29): its ID and its generation after the change, a JSON decimal string (also the ETag); the generation is unchanged when the installation already was in the asked state. A replay of the same request answers the same body",
+        "required": ["installation_id", "generation"],
+        "properties": {
+          "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
       "LimitsPatch": {
         "type": "object",
         "additionalProperties": false,

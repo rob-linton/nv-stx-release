@@ -138,6 +138,10 @@ pub const CODES: &[(u32, &str)] = &[
     // WP-D3-14 task 5 (S4.14): POST /v1/system/kms/unseal-shares; 106-115 are taken on main or open PR branches
     // (16 November 2026)
     (116, "system.kms.unseal_shares.create"),
+    // S2.7 task 3 lend: the tenant installation enable and disable (nv-stx3 as SEAM-18 owner, 19 Nov 2026, code first
+    // under pilot; 117-136 are held by other lanes)
+    (137, "tenants.plugin_installations.enable"),
+    (138, "tenants.plugin_installations.disable"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

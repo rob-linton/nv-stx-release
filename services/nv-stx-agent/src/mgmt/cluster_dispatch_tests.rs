@@ -735,6 +735,139 @@ fn s27c_binding_change_routes_conceal_malformed_ids_and_system_principals() {
     assert!(s.forwards.lock().unwrap().is_empty());
 }
 
+/// The enable or disable route (`verb`) of tenant `tenant`'s installation `install` (both texts), with `if_match`, a
+/// key and no body.
+fn installation_outer(
+    s: &VerifiedClusterSession,
+    tenant: &str,
+    install: &str,
+    verb: &str,
+    if_match: Option<&'static str>,
+) -> Result<DispatchRequest, Refused> {
+    let path: &'static str = Box::leak(
+        format!("/v1/tenants/{tenant}/plugin-installations/{install}/{verb}").into_boxed_str(),
+    );
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    assert_eq!(row.revision, RevisionRule::None, "{path}");
+    outer_request(
+        s,
+        &RouteInput {
+            row,
+            path,
+            params: &p,
+            if_match: Ok(if_match),
+            idempotency_key: Ok(Some(KEY)),
+            body: b"",
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+}
+
+/// S2.7 task 3 lend, ALLOW (tenancy): the installation enable and disable routes' chain is exactly `[home tenant]`, and
+/// the installation travels only as field 6 `installation_id` in its canonical text, with the key's binding and no
+/// If-Match (the rows take none: a tag sent is not carried).
+#[test]
+fn s27ti_installation_change_routes_target_the_callers_own_installation() {
+    let t = TenantId::from_bytes(TENANT).unwrap().to_text();
+    let i = InstallationId::from_bytes([0x42; 16]).unwrap().to_text();
+    for (verb, op) in [
+        ("enable", "tenants.plugin_installations.enable"),
+        ("disable", "tenants.plugin_installations.disable"),
+    ] {
+        let o = installation_outer(&session(), &t, &i, verb, Some("\"r1\"")).unwrap();
+        assert_eq!(o.operation, op);
+        assert_eq!(o.target_chain.len(), 1);
+        assert_eq!(o.target_chain[0].kind, ScopeKind::Tenant as i32);
+        assert_eq!(o.target_chain[0].id, TENANT.to_vec());
+        assert_eq!(
+            o.path_params,
+            [dispatch::PathParam {
+                name: "installation_id".into(),
+                value: i.clone(),
+            }]
+        );
+        assert!(o.query.is_empty() && o.body.is_empty());
+        assert!(o.if_match.is_none() && o.idempotency.is_some());
+        assert!(dispatch::check_request(&o).is_ok(), "{verb}");
+    }
+}
+
+/// S2.7 task 3 lend, DENY (tenancy): another tenant's ID (well formed or not), a malformed installation ID and another
+/// kind's ID (a binding's `bd_`), and a system principal on either route are each the concealed not-found before
+/// anything is dispatched (never `AUZ_DENIED`, never a hint that the installation exists); through the whole route,
+/// nothing reaches the handler or storage.
+#[test]
+fn s27ti_installation_change_routes_conceal_other_tenants_bad_ids_and_system_principals() {
+    let concealed = Refused::Code(err::ERR_CONCEALED_NOT_FOUND);
+    let t = TenantId::from_bytes(TENANT).unwrap().to_text();
+    let other = TenantId::from_bytes([0x62; 16]).unwrap().to_text();
+    let i = InstallationId::from_bytes([0x42; 16]).unwrap().to_text();
+    let bd = i.replacen("in_", "bd_", 1);
+    let mut system = session();
+    system.principal_home = PrincipalHome::System;
+    for verb in ["enable", "disable"] {
+        for (tenant, install) in [
+            (other.as_str(), i.as_str()),
+            ("tn_zzzzzzzzzzzzzzzzzzzzzzzzzz", i.as_str()),
+            (t.as_str(), "in_zzzzzzzzzzzzzzzzzzzzzzzzzz"),
+            (t.as_str(), bd.as_str()),
+        ] {
+            assert_eq!(
+                installation_outer(&session(), tenant, install, verb, None).unwrap_err(),
+                concealed,
+                "{verb} {tenant} {install}"
+            );
+        }
+        assert_eq!(
+            installation_outer(&system, &t, &i, verb, None).unwrap_err(),
+            concealed,
+            "{verb}"
+        );
+    }
+    let h = Arc::new(Handler {
+        nested: Vec::new(),
+        answer: Ok(stored()),
+        relayed: Mutex::new(Vec::new()),
+        calls: Mutex::new(0),
+        roles: Mutex::new(Vec::new()),
+        method: dispatch::METHOD_METADATA_DISPATCH,
+    });
+    let s = Arc::new(Storage {
+        forwards: Mutex::new(Vec::new()),
+        answer: Ok(stored()),
+    });
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    for path in [
+        format!("/v1/tenants/{other}/plugin-installations/{i}/enable"),
+        format!("/v1/tenants/{t}/plugin-installations/in_zzzzzzzzzzzzzzzzzzzzzzzzzz/disable"),
+    ] {
+        let path: &'static str = Box::leak(path.into_boxed_str());
+        let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+        let r = d.run(
+            &session(),
+            no_reresolve,
+            &RouteInput {
+                row,
+                path,
+                params: &p,
+                if_match: Ok(None),
+                idempotency_key: Ok(Some(KEY)),
+                body: b"",
+                query: None,
+            },
+            &rid(),
+        );
+        assert_eq!(r.unwrap_err(), concealed, "{path}");
+    }
+    assert_eq!(*h.calls.lock().unwrap(), 0);
+    assert!(s.forwards.lock().unwrap().is_empty());
+}
+
 /// S4.18 B4: a row with no revision precondition (the backup-policy create) reads no If-Match. ALLOW: without the
 /// header it is dispatched with `if_match` absent; a stray header is neither forwarded nor bound, so the same request
 /// with and without it has one binding digest. DENY: it still needs its Idempotency-Key.
