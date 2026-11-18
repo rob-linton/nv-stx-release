@@ -796,4 +796,4 @@ impl PeerSession {
 
 #[cfg(test)]
 #[path = "peer_tests.rs"]
-mod tests;
+pub(crate) mod tests;
