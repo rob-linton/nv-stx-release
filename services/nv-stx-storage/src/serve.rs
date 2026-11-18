@@ -1384,6 +1384,48 @@ async fn start_and_serve(
                 )));
             }
         }
+        // WP-D3-02 task 2: CP-023's mandatory `cp023.metering` consumer (metering.evidence only) in every partition of
+        // the same namespaces, before anything is served, so their evidence is retained for CP-023; a stored
+        // registration is kept. A failure or a timeout refuses the start (fail closed)
+        let updated_ns = nv_stx_kernel_clock::read()
+            .ok()
+            .and_then(|r| i64::try_from(r.realtime_ns).ok())
+            .unwrap_or(0);
+        let pass = crate::exec::metering_consumer::register_at_start(
+            b.meta.authority(),
+            &namespaces,
+            updated_ns,
+        );
+        match tokio::time::timeout(INDEX_START_TIMEOUT, pass).await {
+            Ok(Ok(registered)) => tracing::info!(
+                registered,
+                namespaces = namespaces.len(),
+                consumer = crate::exec::metering_consumer::CONSUMER,
+                "storage: the metering outbox consumer is registered"
+            ),
+            Ok(Err(e)) => {
+                tracing::error!(
+                    code = %e.code(),
+                    consumer = crate::exec::metering_consumer::CONSUMER,
+                    "storage: the metering outbox consumer could not be registered; not starting"
+                );
+                return Err(StartError::Internal(format!(
+                    "metering consumer: not registered ({})",
+                    e.code()
+                )));
+            }
+            Err(_) => {
+                tracing::error!(
+                    timeout_s = INDEX_START_TIMEOUT.as_secs(),
+                    consumer = crate::exec::metering_consumer::CONSUMER,
+                    "storage: the metering outbox consumer was not registered in time; not starting"
+                );
+                return Err(StartError::Internal(format!(
+                    "metering consumer: not registered within {} s",
+                    INDEX_START_TIMEOUT.as_secs()
+                )));
+            }
+        }
     }
     // step 5
     prepare_pools(cfg)?;

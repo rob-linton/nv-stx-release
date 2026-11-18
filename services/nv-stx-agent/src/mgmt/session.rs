@@ -828,6 +828,12 @@ async fn route<S: AsyncRead + Unpin>(
         "system.plugin_installations.get" => {
             super::installations::get_route(&params, &session, host)
         }
+        // the installations, paged (SEAM-17 §3.14.3 "GET lists/reads"), for node.admin only
+        "system.plugin_installations.list" => super::installations::list_route(
+            rq.target.split_once('?').map(|(_, q)| q),
+            &session,
+            host,
+        ),
         // EX-D0-04: one staged artifact's identity and configuration descriptor, for node.admin only
         "system.plugin_packages.staged.get" => {
             package::staged_get::get_route(&params, &session, host)
