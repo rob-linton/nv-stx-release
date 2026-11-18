@@ -13,8 +13,9 @@
 //! overwrite never replaces an older version's summary and two versions delivered out of order never collide. Slice 3
 //! adds the source bytes' SHA-256 (`sha256`, lower-case hex), read sequentially through `read_range` (`source.read`):
 //! the host reads exactly the committed version the event names. Without a source handle, or on any read refusal, the
-//! job answers an author error and writes nothing: a summary never lacks its hash. The top-level JSON keys are a
-//! later slice.
+//! job answers an author error and writes nothing: a summary never lacks its hash. Slice 4 adds the bounded list of the
+//! source's top-level JSON keys (`top_level_keys`, with `top_level_keys_truncated`) when the source is a JSON object of
+//! at most [`KEYS_SCAN_MAX`] bytes, scanned from the same bytes the hash reads; any other source has neither member.
 #![forbid(unsafe_code)]
 
 use nv_stx_plugin_sdk::digest::{Sha256, sha256};
@@ -30,10 +31,18 @@ const OUTPUT_SUFFIX: &str = ".summary.json";
 /// The output's content type.
 const CONTENT_TYPE: &str = "application/json";
 /// The summary format, written into every summary so a reader can tell formats apart (v2 adds the version members, v3
-/// the source bytes' `sha256`).
-const FORMAT: &str = "cp-008.summary.v3";
+/// the source bytes' `sha256`, v4 the top-level JSON keys).
+const FORMAT: &str = "cp-008.summary.v4";
 /// The CP-007 user metadata key whose value the summary records when present.
 const SCHEMA_VERSION_KEY: &str = "schema-version";
+/// (Slice 4) The largest source whose top-level JSON keys are listed: a larger one has no key members.
+const KEYS_SCAN_MAX: u64 = 1024 * 1024;
+/// (Slice 4) The most keys listed; past it `top_level_keys_truncated` is true.
+const MAX_KEYS: usize = 32;
+/// (Slice 4) The longest key listed, in UTF-8 bytes; a longer key is left out and `top_level_keys_truncated` is true.
+const MAX_KEY_LEN: usize = 128;
+/// (Slice 4) The deepest nesting the key scan follows; a deeper source has no key members.
+const MAX_DEPTH: usize = 64;
 
 /// Writes the committed object's summary as the job's derived output. An `Err` is an author error the host retries and
 /// then dead-letters; it never changes the acknowledged PUT.
@@ -52,9 +61,11 @@ fn derive_on_commit(ev: &CommittedEvent) -> Result<(), Reason> {
             "the event names no committed version: no per-version output key",
         ));
     };
-    // slice 3: the source bytes' hash first; no handle or a refused read writes nothing
-    let digest = source_sha256(ev)?;
-    let body = summary(ev, seq, kind, &digest);
+    // slice 3: the source bytes' hash first; no handle or a refused read writes nothing (slice 4: with the bytes of a
+    // source small enough for its top-level keys to be listed)
+    let (digest, kept) = source_sha256(ev)?;
+    let keys = kept.as_deref().and_then(top_level_keys).map(bounded_keys);
+    let body = summary(ev, seq, kind, &digest, keys.as_ref());
     let key = output_key(ev.key(), seq);
     let mut idem = Sha256::new();
     idem.update(FORMAT.as_bytes());
@@ -82,20 +93,25 @@ fn refused(e: HostError) -> Reason {
 /// (Slice 3) The SHA-256 of the committed object's bytes, read from offset 0 to the end in [`READ_MAX_LEN`] chunks
 /// through the event's Source handle (the host reads the committed version the event names). No handle (the binding
 /// lacks `source.read`), a refused read, a read that makes no progress before the end, or a length other than the
-/// event's is an author error carrying only the host's code.
-fn source_sha256(ev: &CommittedEvent) -> Result<[u8; 32], Reason> {
+/// event's is an author error carrying only the host's code. (Slice 4) With the hash, the bytes themselves when the
+/// event's length is at most [`KEYS_SCAN_MAX`] (for the key scan), else `None`.
+fn source_sha256(ev: &CommittedEvent) -> Result<([u8; 32], Option<Vec<u8>>), Reason> {
     let Some(src) = ev.source() else {
         return Err(Reason::new(
             "no source handle: the summary's sha256 needs source.read",
         ));
     };
     let mut hash = Sha256::new();
+    let mut kept = (ev.size() <= KEYS_SCAN_MAX).then(Vec::new);
     let mut offset = 0u64;
     loop {
         let chunk = ev
             .read_range(src, offset, READ_MAX_LEN)
             .map_err(|e| Reason::new(&format!("source read refused: {}", e.code())))?;
         hash.update(&chunk.bytes);
+        if let Some(k) = kept.as_mut() {
+            k.extend_from_slice(&chunk.bytes);
+        }
         let n = u64::try_from(chunk.bytes.len()).unwrap_or(u64::MAX);
         offset = offset.saturating_add(n);
         if chunk.eof {
@@ -110,7 +126,229 @@ fn source_sha256(ev: &CommittedEvent) -> Result<[u8; 32], Reason> {
             "source read ended at another length than the event's",
         ));
     }
-    Ok(hash.finish())
+    Ok((hash.finish(), kept))
+}
+
+/// (Slice 4) The top-level keys of `b` when it is exactly one JSON object (RFC 8259; whitespace around it allowed), in
+/// document order with escapes decoded; `None` for anything else: another JSON value, invalid JSON, invalid UTF-8 or a
+/// lone surrogate in a string, or nesting deeper than [`MAX_DEPTH`].
+fn top_level_keys(b: &[u8]) -> Option<Vec<String>> {
+    let mut i = 0;
+    skip_ws(b, &mut i);
+    expect(b, &mut i, b'{')?;
+    let mut keys = Vec::new();
+    skip_ws(b, &mut i);
+    if b.get(i) == Some(&b'}') {
+        i += 1;
+    } else {
+        loop {
+            skip_ws(b, &mut i);
+            keys.push(json_string(b, &mut i)?);
+            skip_ws(b, &mut i);
+            expect(b, &mut i, b':')?;
+            skip_value(b, &mut i, 1)?;
+            skip_ws(b, &mut i);
+            match b.get(i)? {
+                b',' => i += 1,
+                b'}' => {
+                    i += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    skip_ws(b, &mut i);
+    (i == b.len()).then_some(keys)
+}
+
+/// (Slice 4) `keys` as the summary lists them: duplicates removed, sorted by UTF-16 code units (the order RFC 8785
+/// sorts member names in), keys over [`MAX_KEY_LEN`] bytes left out, at most [`MAX_KEYS`]; with whether anything was
+/// left out.
+fn bounded_keys(mut keys: Vec<String>) -> (Vec<String>, bool) {
+    keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    keys.dedup();
+    let before = keys.len();
+    keys.retain(|k| k.len() <= MAX_KEY_LEN);
+    let mut truncated = keys.len() != before;
+    if keys.len() > MAX_KEYS {
+        keys.truncate(MAX_KEYS);
+        truncated = true;
+    }
+    (keys, truncated)
+}
+
+fn skip_ws(b: &[u8], i: &mut usize) {
+    while matches!(b.get(*i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        *i += 1;
+    }
+}
+
+fn expect(b: &[u8], i: &mut usize, c: u8) -> Option<()> {
+    (b.get(*i) == Some(&c)).then(|| *i += 1)
+}
+
+/// One JSON value at `*i` skipped (strings checked as [`json_string`] does), at nesting `depth`.
+fn skip_value(b: &[u8], i: &mut usize, depth: usize) -> Option<()> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    skip_ws(b, i);
+    match *b.get(*i)? {
+        b'"' => json_string(b, i).map(|_| ()),
+        b'{' => {
+            *i += 1;
+            skip_ws(b, i);
+            if b.get(*i) == Some(&b'}') {
+                *i += 1;
+                return Some(());
+            }
+            loop {
+                skip_ws(b, i);
+                json_string(b, i)?;
+                skip_ws(b, i);
+                expect(b, i, b':')?;
+                skip_value(b, i, depth + 1)?;
+                skip_ws(b, i);
+                match b.get(*i)? {
+                    b',' => *i += 1,
+                    b'}' => {
+                        *i += 1;
+                        return Some(());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            *i += 1;
+            skip_ws(b, i);
+            if b.get(*i) == Some(&b']') {
+                *i += 1;
+                return Some(());
+            }
+            loop {
+                skip_value(b, i, depth + 1)?;
+                skip_ws(b, i);
+                match b.get(*i)? {
+                    b',' => *i += 1,
+                    b']' => {
+                        *i += 1;
+                        return Some(());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b't' => literal(b, i, b"true"),
+        b'f' => literal(b, i, b"false"),
+        b'n' => literal(b, i, b"null"),
+        b'-' | b'0'..=b'9' => number(b, i),
+        _ => None,
+    }
+}
+
+fn literal(b: &[u8], i: &mut usize, word: &[u8]) -> Option<()> {
+    b.get(*i..*i + word.len())
+        .filter(|w| *w == word)
+        .map(|_| *i += word.len())
+}
+
+/// A JSON number (RFC 8259 §6): `-`? int frac? exp?, int being `0` or a non-zero digit then digits.
+fn number(b: &[u8], i: &mut usize) -> Option<()> {
+    let digits = |i: &mut usize| {
+        let start = *i;
+        while b.get(*i).is_some_and(u8::is_ascii_digit) {
+            *i += 1;
+        }
+        *i > start
+    };
+    if b.get(*i) == Some(&b'-') {
+        *i += 1;
+    }
+    match b.get(*i)? {
+        b'0' => *i += 1,
+        b'1'..=b'9' => {
+            digits(i);
+        }
+        _ => return None,
+    }
+    if b.get(*i) == Some(&b'.') {
+        *i += 1;
+        digits(i).then_some(())?;
+    }
+    if matches!(b.get(*i), Some(b'e' | b'E')) {
+        *i += 1;
+        if matches!(b.get(*i), Some(b'+' | b'-')) {
+            *i += 1;
+        }
+        digits(i).then_some(())?;
+    }
+    Some(())
+}
+
+/// The JSON string at `*i` (its opening quote), escapes decoded: `None` for an unescaped control character, a bad
+/// escape, a lone surrogate, invalid UTF-8 or no closing quote.
+fn json_string(b: &[u8], i: &mut usize) -> Option<String> {
+    expect(b, i, b'"')?;
+    let mut out = Vec::new();
+    loop {
+        match *b.get(*i)? {
+            b'"' => {
+                *i += 1;
+                return String::from_utf8(out).ok();
+            }
+            b'\\' => {
+                *i += 1;
+                let c = match *b.get(*i)? {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'/' => '/',
+                    b'b' => '\u{08}',
+                    b'f' => '\u{0c}',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    b'u' => {
+                        let hi = hex4(b, *i + 1)?;
+                        *i += 4;
+                        if (0xD800..0xDC00).contains(&hi) {
+                            // a high surrogate must be followed by `\u` and a low one
+                            if b.get(*i + 1..*i + 3)? != b"\\u" {
+                                return None;
+                            }
+                            let lo = hex4(b, *i + 3)?;
+                            if !(0xDC00..0xE000).contains(&lo) {
+                                return None;
+                            }
+                            *i += 6;
+                            char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))?
+                        } else {
+                            char::from_u32(hi)?
+                        }
+                    }
+                    _ => return None,
+                };
+                *i += 1;
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+            c if c < 0x20 => return None,
+            c => {
+                out.push(c);
+                *i += 1;
+            }
+        }
+    }
+}
+
+/// The four hex digits at `at` as a number.
+fn hex4(b: &[u8], at: usize) -> Option<u32> {
+    let s = core::str::from_utf8(b.get(at..at + 4)?).ok()?;
+    if !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(s, 16).ok()
 }
 
 /// `bytes` as lower-case hex.
@@ -131,8 +369,15 @@ fn output_key(key: &str, seq: u64) -> Vec<u8> {
 
 /// The summary of version `seq` (kind `kind`) of `ev` as RFC 8785 canonical JSON: members sorted by key (all ASCII
 /// here, so byte order is the UTF-16 order JCS asks for), strings escaped as JCS does, the length and ordinal integers
-/// (exact as an IEEE double up to 2^53); (slice 3) `digest` is the source bytes' SHA-256, written as lower-case hex.
-fn summary(ev: &CommittedEvent, seq: u64, kind: VersionKind, digest: &[u8; 32]) -> String {
+/// (exact as an IEEE double up to 2^53); (slice 3) `digest` is the source bytes' SHA-256, written as lower-case hex;
+/// (slice 4) `keys`, when the source is a listable JSON object, is its bounded key list and whether it was cut.
+fn summary(
+    ev: &CommittedEvent,
+    seq: u64,
+    kind: VersionKind,
+    digest: &[u8; 32],
+    keys: Option<&(Vec<String>, bool)>,
+) -> String {
     let mut out = String::with_capacity(256);
     out.push('{');
     out.push_str("\"bucket\":");
@@ -151,6 +396,17 @@ fn summary(ev: &CommittedEvent, seq: u64, kind: VersionKind, digest: &[u8; 32]) 
     push_string(&mut out, &hex(digest));
     out.push_str(",\"size\":");
     out.push_str(&ev.size().to_string());
+    if let Some((list, truncated)) = keys {
+        out.push_str(",\"top_level_keys\":[");
+        for (n, k) in list.iter().enumerate() {
+            if n > 0 {
+                out.push(',');
+            }
+            push_string(&mut out, k);
+        }
+        out.push_str("],\"top_level_keys_truncated\":");
+        out.push_str(if *truncated { "true" } else { "false" });
+    }
     out.push_str(",\"version_kind\":");
     push_string(&mut out, kind.as_str());
     out.push_str(",\"version_seq\":");
@@ -195,32 +451,116 @@ mod author_unit_tests {
         CommittedEvent::new("b1", key, size, md, content_type)
     }
 
-    /// The golden expected output (`tests/golden/summary-v3.json`, no trailing newline): the summary of version 7
-    /// (versioned) of a 4096-byte `application/json` object `data/2026/report.json` of bucket `b1` with CP-007
-    /// `schema-version` `3`, whose bytes are 4096 zeros (the golden's `sha256` was computed by coreutils
-    /// `head -c 4096 /dev/zero | sha256sum`, not by this SDK).
+    /// The golden expected output (`tests/golden/summary-v4.json`, no trailing newline): the summary of version 7
+    /// (versioned) of the 94-byte `application/json` object `data/2026/report.json` of bucket `b1` with CP-007
+    /// `schema-version` `3`, whose bytes are `tests/golden/source-v4.json`. The golden's `sha256` was computed by
+    /// coreutils `sha256sum` over that file and its key list written by hand (duplicate `name` once, `caf\u00e9`
+    /// decoded, sorted), neither by this code.
     #[test]
     fn unit_summary_matches_the_golden_output() {
-        let golden = include_str!("../tests/golden/summary-v3.json");
+        let golden = include_str!("../tests/golden/summary-v4.json");
+        let source = include_bytes!("../tests/golden/source-v4.json");
         let e = ev(
             "data/2026/report.json",
-            4096,
+            94,
             &[("schema-version", "3"), ("owner", "team-a")],
             "application/json",
         );
-        let digest = sha256(&[0u8; 4096]);
-        assert_eq!(summary(&e, 7, VersionKind::Versioned, &digest), golden);
+        let keys = top_level_keys(source).map(bounded_keys);
+        assert_eq!(
+            summary(
+                &e,
+                7,
+                VersionKind::Versioned,
+                &sha256(source),
+                keys.as_ref()
+            ),
+            golden
+        );
     }
 
     /// Without `schema-version` the member is absent (never `null`), and the members stay sorted (`sha256` between
-    /// `key` and `size`). The empty object's hash is SHA-256 of no bytes (FIPS 180-4's well-known value).
+    /// `key` and `size`). The empty object's hash is SHA-256 of no bytes (FIPS 180-4's well-known value). An empty
+    /// source is not a JSON object: no key members.
     #[test]
     fn unit_summary_without_a_schema_version() {
         let e = ev("k", 0, &[], "");
+        assert_eq!(top_level_keys(b""), None);
         assert_eq!(
-            summary(&e, 1, VersionKind::Null, &sha256(b"")),
-            r#"{"bucket":"b1","content_type":"","format":"cp-008.summary.v3","key":"k","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","size":0,"version_kind":"null","version_seq":1}"#
+            summary(&e, 1, VersionKind::Null, &sha256(b""), None),
+            r#"{"bucket":"b1","content_type":"","format":"cp-008.summary.v4","key":"k","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","size":0,"version_kind":"null","version_seq":1}"#
         );
+    }
+
+    /// (Slice 4) ALLOW: an object's top-level keys only (nested keys never), escapes decoded (including a surrogate
+    /// pair), whitespace around and inside allowed; the empty object lists none, untruncated.
+    #[test]
+    fn unit_top_level_keys_of_an_object() {
+        assert_eq!(
+            top_level_keys(
+                br#" { "a" : {"inner":1}, "b\"q" : [ {"deep":2} ], "\ud83d\ude00":0 } "#
+            ),
+            Some(vec![
+                "a".to_owned(),
+                "b\"q".to_owned(),
+                "\u{1F600}".to_owned()
+            ])
+        );
+        assert_eq!(top_level_keys(b"{}"), Some(Vec::new()));
+        assert_eq!(bounded_keys(Vec::new()), (Vec::new(), false));
+    }
+
+    /// (Slice 4) DENY: anything but exactly one JSON object has no key list: another value, trailing bytes, invalid
+    /// JSON, a raw control character, a lone surrogate, invalid UTF-8, a bad number, nesting past the bound.
+    #[test]
+    fn unit_no_keys_for_anything_but_one_json_object() {
+        let deep = format!("{{\"k\":{}{}}}", "[".repeat(70), "]".repeat(70));
+        for bad in [
+            &b"[1,2]"[..],
+            b"\"s\"",
+            b"42",
+            b"{\"a\":1} x",
+            b"{\"a\":1,}",
+            b"{\"a\" 1}",
+            b"{\"a\":01}",
+            b"{\"a\":1.}",
+            b"{\"a\":tru}",
+            b"{\"a\nb\":1}",
+            b"{\"\\ud83d\":1}",
+            b"{\"\\ude00\":1}",
+            b"{\"\xff\":1}",
+            b"{\"a\":1",
+            deep.as_bytes(),
+        ] {
+            assert_eq!(
+                top_level_keys(bad),
+                None,
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    /// (Slice 4) The bound: duplicates once, sorted by UTF-16 code units (a supplementary character's surrogates sort
+    /// before U+FFFF, the reverse of UTF-8 byte order), at most 32 keys and none over 128 bytes; anything left out sets
+    /// `truncated`.
+    #[test]
+    fn unit_key_list_is_bounded_and_sorted_as_jcs_sorts() {
+        let (keys, cut) = bounded_keys(vec![
+            "\u{1F600}".to_owned(),
+            "\u{FFFF}".to_owned(),
+            "b".to_owned(),
+            "a".to_owned(),
+            "b".to_owned(),
+        ]);
+        assert_eq!(keys, ["a", "b", "\u{1F600}", "\u{FFFF}"]);
+        assert!(!cut);
+        let many: Vec<String> = (0..40).map(|n| format!("k{n:02}")).collect();
+        let (keys, cut) = bounded_keys(many);
+        assert_eq!((keys.len(), cut), (32, true));
+        assert_eq!(keys[31], "k31");
+        let (keys, cut) = bounded_keys(vec!["x".repeat(129), "y".to_owned()]);
+        assert_eq!((keys, cut), (vec!["y".to_owned()], true));
     }
 
     /// The hash is written as lower-case hex, every byte two digits: SHA-256("abc") is FIPS 180-4's example B.1.
