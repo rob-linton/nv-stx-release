@@ -732,6 +732,7 @@ fn the_processes_list_reads_the_provider_set_at_the_request() {
             ProviderStatus::not_installed(),
             ProviderStatus::not_installed(),
             ProviderStatus::not_installed(),
+            ProviderStatus::not_installed(),
         ]),
     );
     let read = |providers: Option<&ProviderSet>| {
@@ -783,14 +784,22 @@ fn the_processes_list_reads_the_provider_set_at_the_request() {
                 up_for_s: Some(up_for),
             },
             none("nvi-06-dts", "not_installed"),
+            none("nvi-11-bmc", "not_installed"),
         ]
     );
     // no provider set: every hosted instance is not_installed
     assert_eq!(
         read(None).processes,
-        ["cp-005", "cp-006", "cp-020", "cp-023", "nvi-06-dts"]
-            .map(|i| none(i, "not_installed"))
-            .to_vec()
+        [
+            "cp-005",
+            "cp-006",
+            "cp-020",
+            "cp-023",
+            "nvi-06-dts",
+            "nvi-11-bmc"
+        ]
+        .map(|i| none(i, "not_installed"))
+        .to_vec()
     );
 }
 

@@ -338,7 +338,12 @@ impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
             }
         }
         .map(|(outcome, _evidence)| outcome);
-        t.end("cp019.publish", out.is_ok());
+        // S3.7: the committed version, the join to its object.committed deliveries
+        t.end_with(
+            "cp019.publish",
+            out.is_ok(),
+            Some(SpanAttr::VersionGeneration(*req.put.generation.as_bytes())),
+        );
         if let (Some(sealer), Err(e)) = (self.3, &out) {
             sealer.publish_failed(req.ctx, req.put.bucket, e);
         }

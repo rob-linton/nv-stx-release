@@ -1774,7 +1774,7 @@ fn a_pdk_session_reads_the_real_cards_dev_capabilities_over_the_channel() {
     assert_eq!(
         json(&body),
         serde_json::json!({
-            "processes": (["cp-005", "cp-006", "cp-020", "cp-023", "nvi-06-dts"].map(idle)),
+            "processes": (["cp-005", "cp-006", "cp-020", "cp-023", "nvi-06-dts", "nvi-11-bmc"].map(idle)),
         })
     );
 }
