@@ -16,7 +16,8 @@
 //!   record (one batch, one `fdatasync`) written before the 2xx: reserve (`open`), every chunk that grows the received
 //!   ranges (after the chunk's bytes are `fdatasync`ed: an acknowledged chunk survives a kill, SEAM-17 R42, which
 //!   replaced PR-2a's 64 MiB progress stride), complete (`completing`, the full ranges) and each terminal state. A failed append answers the persistence error and the in-memory session
-//!   does not change. A reserve needs [`JOURNAL_FLOOR`] left in the journal's state share. Compaction folds the
+//!   does not change. A reserve, and a chunk that grows the ranges, needs [`JOURNAL_FLOOR`] left in the journal's state
+//!   share (`ERR_RESERVE_EXHAUSTED` otherwise, the session unchanged). Compaction folds the
 //!   records under [`UploadProgressFold`]: a settled upload's frames all go. At start the store folds the
 //!   records ([`fold_progress`]): the last record of an upload wins, and only an `open` or `completing` session that has not
 //!   expired and whose artifact file still holds every received byte comes back, as `open`. Everything else, and every
@@ -3635,6 +3636,15 @@ impl PackageHost {
                 // identical re-send adds nothing and writes no record. The range is kept only once its record is durable
                 let now = covered(&received);
                 if now > u.journalled {
+                    // review HIGH-1: one record per growing chunk must never crowd out the node's other writes (nothing
+                    // compacts the journal in production yet), so a growing chunk is refused, the session unchanged, once
+                    // less than JOURNAL_FLOOR of the journal's state share is left, as a reserve is
+                    let share = self.journal.lock().ok().and_then(|j| j.state_share());
+                    if share
+                        .is_none_or(|(used, budget)| used.saturating_add(JOURNAL_FLOOR) >= budget)
+                    {
+                        return refuse(Refusal::problem(err::ERR_RESERVE_EXHAUSTED));
+                    }
                     if let Err(code) = self.persist(u, ProgressState::Open, &received) {
                         return refuse(Refusal::problem(code));
                     }

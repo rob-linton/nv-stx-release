@@ -3930,9 +3930,11 @@ fn every_acknowledged_chunk_is_journalled_once() {
     assert!(v["state"] == "verified" || v["state"] == "failed", "{v}");
 }
 
-/// XO ruling on PR-2a HIGH-1: DENY a reserve while less than 256 KiB of the journal's state share is left
-/// (ERR_RESERVE_EXHAUSTED; here a 512 KiB share filled with real frames); ALLOW a reserve with the share free, and the
-/// open session's chunks and a replay of its reservation still pass at the floor.
+/// XO ruling on PR-2a HIGH-1, and the R42 review's HIGH-1 (one record per growing chunk must not crowd out the node's
+/// other writes): while less than 256 KiB of the journal's state share is left (here a 512 KiB share filled with real
+/// frames), DENY a reserve and DENY a chunk that grows the ranges (ERR_RESERVE_EXHAUSTED, the session's ranges
+/// unchanged); ALLOW a reserve with the share free, an identical re-send of an acknowledged chunk (no record), a replay
+/// of the reservation, and the node's other writes in the floor that is left.
 #[test]
 fn a_reserve_is_refused_near_the_journal_budget() {
     let d = tmp("floor");
@@ -3944,6 +3946,8 @@ fn a_reserve_is_refused_near_the_journal_budget() {
     let (_, admin) = tokens(&h);
     let body = reservation("core", "0.3.0", SIGNED_DIGEST, 16);
     let id = reserved(&h, &admin, "ik_floor_first_0123", &body);
+    let signed = fixture("valid-signed-fixture.nvx");
+    assert_eq!(put(&h, &admin, &id, 0, &signed[..8], None).0, 200);
     {
         let mut s = store.lock().unwrap();
         while s.usage().journal_used + JOURNAL_FLOOR < s.usage().budgets.journal {
@@ -3954,13 +3958,26 @@ fn a_reserve_is_refused_near_the_journal_budget() {
     }
     let (s, b) = reserve(&h, &admin, "ik_floor_second_012", &body);
     assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
-    let signed = fixture("valid-signed-fixture.nvx");
-    assert_eq!(put(&h, &admin, &id, 0, &signed[..16], None).0, 200);
+    // DENY: a chunk that would grow the ranges needs a record, and the floor is reached
+    let (s, b) = put(&h, &admin, &id, 8, &signed[8..16], None);
+    assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
+    assert_eq!(
+        json(&get(&h, &admin, &id).1)["received"],
+        serde_json::json!([{"start": 0, "end": 8}])
+    );
+    // ALLOW: an identical re-send adds no byte and needs no record
+    assert_eq!(put(&h, &admin, &id, 0, &signed[..8], None).0, 200);
     let (s, b) = reserve(&h, &admin, "ik_floor_first_0123", &body);
     assert_eq!(
         (s, json(&b)["upload_id"].as_str()),
         (201, Some(id.as_str()))
     );
+    // ALLOW: the floor stays for the node's other writes
+    store
+        .lock()
+        .unwrap()
+        .append_batch(&[(0x0042, 1, vec![0u8; 1024])])
+        .unwrap();
 }
 
 fn progress_refs(frames: &[Frame]) -> Vec<&Frame> {
