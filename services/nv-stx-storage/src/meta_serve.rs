@@ -43,6 +43,58 @@ impl SharedAuthority {
     }
 }
 
+/// SEAM-03 §3.14 (WP-D3-02 task 3; S6.29-P2 closes XO residual R-GC): the GC coordinator thread of a process whose
+/// authority holds an MVCC broker lease, for the life of the process, beside that lease's one keeper (the bed's
+/// `exec::serve` `spawn_gc`, the product's `product_meta::serve`). Every `coordinator_renew_every` it ticks the single-
+/// epoch `GcCoordinator`: at most one instance of the deployment holds the coordinator epoch (CAS in the transaction
+/// that writes the safe point), and only that one advances the safe point, once per `cycle`, to the minimum over every
+/// broker lease's active set (Active and in-grace Expired rows), never past `now - min_mvcc_history`; a coordinator
+/// whose epoch is not current does not advance. Answers whether the thread started: `false` without a broker lease
+/// (nothing to coordinate under) or when the thread could not start (logged; this instance then never advances the safe
+/// point, and another instance's coordinator still can).
+pub(crate) fn spawn_gc_coordinator(meta: SharedAuthority, rt: tokio::runtime::Handle) -> bool {
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::{GcConfig, Tick};
+    let Some(coordinator) = gc_coordinator(meta.authority().gc_lease()) else {
+        return false;
+    };
+    let cfg = GcConfig::default();
+    let spawned = std::thread::Builder::new()
+        .name("nvstx-mvcc-gc".into())
+        .spawn(move || {
+            let mut last = None;
+            loop {
+                std::thread::sleep(cfg.coordinator_renew_every);
+                let t = rt.block_on(meta.authority().gc_tick(&coordinator));
+                // a role change is worth one line; a steady state is not
+                let role = std::mem::discriminant(&t);
+                if last != Some(role) {
+                    tracing::info!(tick = ?t, "storage: MVCC GC coordinator");
+                    last = Some(role);
+                }
+                if let Tick::Advanced { .. } = t {
+                    tracing::debug!(tick = ?t, "storage: MVCC GC cycle");
+                }
+            }
+        });
+    if spawned.is_err() {
+        tracing::error!(
+            "storage: the MVCC GC coordinator thread did not start; this instance never advances the safe point"
+        );
+        return false;
+    }
+    true
+}
+
+/// The GC coordinator of a process: one exactly when its authority holds an MVCC broker `lease`, as that broker
+/// instance, at the seam's timings (`GcConfig::default`, the timings the product and the bed register their leases
+/// with: `product_meta::connect`, `meta_host`).
+fn gc_coordinator(
+    lease: Option<&Arc<nv_stx_cp_019_tikv_metadata::gc_safepoint::BrokerLease>>,
+) -> Option<nv_stx_cp_019_tikv_metadata::gc_safepoint::GcCoordinator> {
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::{GcConfig, GcCoordinator};
+    lease.map(|l| GcCoordinator::new(l.instance(), GcConfig::default()))
+}
+
 impl PolicyStateStore for SharedAuthority {
     type Snapshot = <TikvAuthority as PolicyStateStore>::Snapshot;
 
@@ -521,3 +573,29 @@ fn search_barrier(
 
 #[cfg(test)]
 pub(crate) mod search_cp018_tests;
+
+#[cfg(test)]
+mod gc_coordinator_tests {
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::{BrokerLease, GcConfig};
+    use nv_stx_metadata::authority::MAX_SNAPSHOT_HOLD;
+
+    /// S6.29-P2 DENY: a process whose authority holds no MVCC broker lease (a one-shot tool's) runs no coordinator;
+    /// ALLOW: one that holds a lease (every product and bed start) runs one, as that lease's broker instance.
+    #[test]
+    fn s629_p2_a_coordinator_runs_exactly_when_the_authority_holds_a_broker_lease() {
+        assert!(super::gc_coordinator(None).is_none());
+        let lease = BrokerLease::new(GcConfig::default()).expect("the seam's defaults are valid");
+        assert!(super::gc_coordinator(Some(&lease)).is_some());
+    }
+
+    /// S6.29-P2 (nv-stx5's Q4 condition): the product's timings are the bed's (`GcConfig::default`) and keep the
+    /// hold bound: `min_mvcc_history` above every snapshot hold (OD-MD-35) and at least `broker_ttl + grace + one
+    /// renewal`, so a live reader whose renewal is late is never overtaken by the safe point.
+    #[test]
+    fn s629_p2_the_product_gc_timings_never_overtake_a_late_renewing_reader() {
+        let c = GcConfig::default();
+        assert!(c.check().is_ok());
+        assert!(c.min_mvcc_history > MAX_SNAPSHOT_HOLD);
+        assert!(c.min_mvcc_history >= c.broker_ttl + c.grace + c.broker_renew_every);
+    }
+}
