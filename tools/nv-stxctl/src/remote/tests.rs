@@ -6110,6 +6110,94 @@ fn the_bucket_versions_verb_parses_sends_its_target_and_renders_its_table() {
     assert!(!String::from_utf8(out).unwrap().contains("VERSIONS"));
 }
 
+/// `job reprocess` (S3.9 slice 5, API-P04). ALLOW: the verb parses (with the caller's key, or none: one is made at
+/// send), takes `null` as a version, and sends `POST /v1/namespaces/{namespace_id}/jobs`. DENY: a missing option, a
+/// `--tenant` (the tenant is the session's), a namespace or bucket of the wrong kind or one that would reshape the target,
+/// an empty or over-long object key (refused, never truncated), a version that is no version ID (`latest`), a malformed
+/// key, and `--object-key`/`--version-id` on another verb are usage errors; the concealed 404 exits non-zero.
+#[test]
+fn s39_5_the_job_reprocess_verb_parses_and_sends_its_target() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let (tn, ns, bk) = (tenant_text(), namespace_text(), bucket_id_text());
+    let (tn, ns, bk) = (tn.as_str(), ns.as_str(), bk.as_str());
+    let base = [
+        "job",
+        "reprocess",
+        "--namespace",
+        ns,
+        "--bucket-id",
+        bk,
+        "--object-key",
+        "in/a b.txt",
+        "--version-id",
+        "null",
+    ];
+    let command = |key: Option<&str>| Command::JobReprocess {
+        namespace: ns.to_owned(),
+        body: nv_stx_mgmt_api::jobs::JobCreate {
+            bucket_id: bk.to_owned(),
+            key: "in/a b.txt".to_owned(),
+            version_id: "null".to_owned(),
+        },
+        key: key.map(str::to_owned),
+    };
+    assert_eq!(parse(&base), Ok(command(None)));
+    assert_eq!(
+        parse(&[&base[..], &["--idempotency-key", "k-1"]].concat()),
+        Ok(command(Some("k-1")))
+    );
+    assert!(USAGE.contains("job reprocess --namespace <namespace_id> --bucket-id <bucket_id>"));
+    let long = "k".repeat(1025);
+    let other_bucket = format!("{bk}/../{bk}");
+    for (opt, v) in [
+        ("--namespace", bk),
+        ("--namespace", "ns_x"),
+        ("--bucket-id", ns),
+        ("--bucket-id", other_bucket.as_str()),
+        ("--object-key", long.as_str()),
+        ("--version-id", "latest"),
+    ] {
+        let mut words = base;
+        let at = words.iter().position(|w| *w == opt).unwrap() + 1;
+        words[at] = v;
+        assert!(parse(&words).is_err(), "{opt} {v:.40}");
+    }
+    for bad in [
+        &base[..8],
+        &[&base[..], &["--tenant", tn]].concat(),
+        &[&base[..], &["--idempotency-key", "bad key\r\n"]].concat(),
+        &["trust", "show", "--object-key", "a"],
+        &["trust", "show", "--version-id", "null"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    // the round trip: one POST of the documented target
+    let view = format!(
+        r#"{{"job_id":"jb_00000000000000000000000001","state":"queued","hook":"job.requested","bucket_id":"{bk}","version_id":"null"}}"#
+    );
+    let (code, _, lines) = run_seq(
+        command(Some("k-1")),
+        Output::Json,
+        vec![(201, view)],
+        "job-reprocess",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec![format!("POST /v1/namespaces/{ns}/jobs HTTP/1.1")]
+    );
+    // DENY: storage's concealed refusal is a 404 problem
+    let problem = r#"{"type":"about:blank","title":"Not Found","status":404,"code":"not_found","detail_code":"ERR_CONCEALED_NOT_FOUND"}"#;
+    let (code, _, _) = run_seq(
+        command(Some("k-1")),
+        Output::Json,
+        vec![(404, problem.to_owned())],
+        "job-reprocess-404",
+    );
+    assert_ne!(code, 0);
+}
+
 /// `index list` (S4.2 g, ADMIN `GET B/metadata-indexes`). ALLOW: the verb parses, sends
 /// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes?tenant_id=<id>`, and the answer renders as
 /// FIELD STATE GENERATION REQUIRED WATERMARK-TS FRONTIER rows (`-` for no watermark). DENY: a missing option, a value
