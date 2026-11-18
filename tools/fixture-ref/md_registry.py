@@ -80,6 +80,10 @@ PENDING_BODIES = {
     # S5.8 slice 1 (SEAM-03 owner nv-stx5's ruling of 15 November 2026, item 1): the infrastructure IngressGroup body,
     # SEAM-12 §3.9 `IngressGroupNet` schema 1 plus SEAM-11's revision; the proto is the path SEAM-12 §3.9 names
     ("infrastructure", 0x0B): [(0x0340, 1, "IngressGroup", "schemas/records/ingress-group.v1.proto")],
+    # S4.21 5a: the assignment records behind AppendMeterCheckpoint's acceptance rule (pilot allocations 0x0343 and
+    # 0x0344, checked free against main and every open PR branch, 17 November 2026)
+    ("infrastructure", 0x0E): [(0x0343, 1, "ServiceAssignment", "service-assignment.v1.proto")],
+    ("infrastructure", 0x11): [(0x0344, 1, "TelemetryAssignment", "telemetry-assignment.v1.proto")],
 }
 # Rows whose §3.4.4 cell describes the tuple in prose (no backticked components): the tuple, reviewed by hand. The
 # ReadLease row (#1140) is the leased record's family byte followed by that record's own key remainder, which the

@@ -43,8 +43,8 @@ use nv_stx_metadata::authority::{
     OP_CREATE_DESTINATION_GRANT, OP_DELETE_BUCKET, OP_DELETE_BUCKET_POLICY,
     OP_GET_OBJECT_LOCK_CONFIGURATION, OP_PUT_BUCKET_POLICY, OP_PUT_BUCKET_VERSIONING,
     OP_PUT_OBJECT_LOCK_CONFIGURATION, OP_REVOKE_DESTINATION_GRANT, OutboxEventDraft,
-    PolicyStripeKey, STRIPES, ScopePurpose, StripeScope, TxnOptions, bucket_content_ranges,
-    commit_placed,
+    PolicyStripeKey, STRIPES, ScopePurpose, StripeScope, TxnOptions, UsageCounterShardKey,
+    bucket_content_ranges, commit_placed,
 };
 use nv_stx_metadata::key::KeyRange;
 use nv_stx_metadata::outbox::EventClass;
@@ -58,6 +58,9 @@ use nv_stx_metadata::records::policy_state::{
 use nv_stx_metadata::records::publication::Body as _;
 use nv_stx_metadata::records::publication::{
     MarkerOutcome, ObjectHead, PolicyStripe, PublicationMarker,
+};
+use nv_stx_metadata::records::quota::{
+    COVERAGE_SINCE_CREATE, SCOPE_KIND_BUCKET, UsageCounterShard,
 };
 use nv_stx_types::context::OperationCode;
 use nv_stx_types::generation::{BucketGeneration, PipelineGeneration};
@@ -402,6 +405,10 @@ pub struct CreateBucketRequest<'a> {
     /// the record is written versioning Enabled with this field 64, in the create's own transaction (nv-stx-8c
     /// condition 6); `None` for a plain bucket (Unversioned, no field 64), exactly as before.
     pub object_lock: Option<LockConfigWrite<'a>>,
+    /// (S4.19 PR-A) The creating node's metering switch is on (`[billing] metering_enabled`): the create also writes
+    /// the bucket's UsageCounterShard `0x61` shard 0 with `coverage` SINCE_CREATE (counted from its first byte).
+    /// `false`: no usage row, so the bucket's coverage is unknown (uncounted), exactly as before.
+    pub metered: bool,
 }
 
 /// One write of a bucket's Object Lock configuration, BucketRecord field 64 (S4.6 Object Lock slice 2), with the
@@ -552,6 +559,18 @@ pub(crate) async fn resolve_encryption<T: BucketAdminTxn>(
     }
 }
 
+/// (S4.19 PR-A) The shard 0 a bucket created while metering is on starts with: nothing counted, coverage SINCE_CREATE.
+fn coverage_row(bucket: BucketId) -> UsageCounterShard {
+    UsageCounterShard {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: bucket.as_bytes().to_vec(),
+        dimension: u32::from(nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0),
+        shard: 0,
+        coverage: COVERAGE_SINCE_CREATE,
+        ..UsageCounterShard::default()
+    }
+}
+
 pub(crate) async fn stage_create<T: BucketAdminTxn>(
     txn: &mut T,
     req: &CreateBucketRequest<'_>,
@@ -636,6 +655,19 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
         &new.document,
         None,
     )?;
+    // SEAM-21 INV-ADM-03: (S4.19 PR-A, coverage) created while metering is on, the bucket is counted from its first
+    // byte: shard 0 records that (coverage SINCE_CREATE), expected absent, in the create's own transaction
+    if req.metered {
+        txn.put_if_revision(
+            &UsageCounterShardKey {
+                bucket: req.bucket,
+                dimension: nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
+                shard: 0,
+            },
+            &coverage_row(req.bucket),
+            None,
+        )?;
+    }
     // S4.6 Object Lock slice 2 (nv-stx-8c condition 2): a lock configuration written commits with its
     // `bucket.config-changed` event, last before the commit (OD-MD-06)
     if let Some(lock) = &req.object_lock {

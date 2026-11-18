@@ -26,15 +26,15 @@ use std::time::Duration;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_errors::{ErrorCode, net};
 use nv_stx_kernel::ids::{self, Agent};
-use nv_stx_net::tls::{NodeCertSource, ServerIdentity, TlsConfigError, TlsPolicyId, server_config};
+use nv_stx_net::tls::{ServerIdentity, TlsConfigError, TlsPolicyId, server_config};
 use nv_stx_types::DomainError;
 use nv_stx_types::id::{IdEntropy, RequestKind};
 use rustls::ServerConfig;
-use rustls::sign::CertifiedKey;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
+use super::leaf_renew::MgmtLeaf;
 use super::local::ClaimHost;
 use super::session;
 
@@ -52,27 +52,13 @@ const ACCEPT_BACKLOG: u32 = 64;
 /// The one ALPN protocol served.
 const HTTP_1_1: &[u8] = b"http/1.1";
 
-/// The node's one certificate, fixed for this process (renewal is later).
-#[derive(Debug)]
-struct Fixed(Arc<CertifiedKey>);
-
-impl NodeCertSource for Fixed {
-    fn current(&self) -> Option<Arc<CertifiedKey>> {
-        Some(Arc::clone(&self.0))
-    }
-}
-
-/// The `tls.mgmt` server configuration for the node's chain.
+/// The `tls.mgmt` server configuration for the node's chain: every handshake resolves the chain `leaf` holds then, so
+/// a re-mint ([`super::leaf_renew`]) takes effect without a restart.
 ///
 /// # Errors
 /// `nv-stx-net`'s [`TlsConfigError`].
-pub(crate) fn tls_config(
-    certified: Arc<CertifiedKey>,
-) -> Result<Arc<ServerConfig>, TlsConfigError> {
-    let mut cfg = server_config(
-        TlsPolicyId::Mgmt,
-        ServerIdentity::Node(Arc::new(Fixed(certified))),
-    )?;
+pub(crate) fn tls_config(leaf: Arc<MgmtLeaf>) -> Result<Arc<ServerConfig>, TlsConfigError> {
+    let mut cfg = server_config(TlsPolicyId::Mgmt, ServerIdentity::Node(leaf))?;
     cfg.alpn_protocols = vec![HTTP_1_1.to_vec()];
     Ok(Arc::new(cfg))
 }
@@ -83,13 +69,10 @@ pub(crate) fn tls_config(
 /// # Errors
 /// `nv-stx-net`'s [`TlsConfigError`].
 pub(crate) fn tls_config_with_clients(
-    certified: Arc<CertifiedKey>,
+    leaf: Arc<MgmtLeaf>,
     clients: Arc<dyn rustls::server::danger::ClientCertVerifier>,
 ) -> Result<Arc<ServerConfig>, TlsConfigError> {
-    let mut cfg = nv_stx_net::tls::mgmt_server_config(
-        ServerIdentity::Node(Arc::new(Fixed(certified))),
-        clients,
-    )?;
+    let mut cfg = nv_stx_net::tls::mgmt_server_config(ServerIdentity::Node(leaf), clients)?;
     cfg.alpn_protocols = vec![HTTP_1_1.to_vec()];
     Ok(Arc::new(cfg))
 }
