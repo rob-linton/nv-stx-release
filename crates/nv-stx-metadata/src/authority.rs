@@ -17,6 +17,7 @@ use core::future::Future;
 use nv_stx_errors::{Deadline, NvStxError, md};
 // One name per `use`, so that two changes importing a new name touch different lines.
 use nv_stx_types::context::BackupPolicyGrant;
+use nv_stx_types::context::BucketBindingGrant;
 use nv_stx_types::context::ClusterAccountLookupGrant;
 use nv_stx_types::context::ClusterBootstrapGrant;
 use nv_stx_types::context::ClusterSessionIssueGrant;
@@ -33,6 +34,7 @@ use nv_stx_types::context::OutboxScanPass;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::context::RetireCensusGrant;
 use nv_stx_types::context::RoleBindingReadGrant;
+use nv_stx_types::context::TenantInstallationGrant;
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::BindingId;
 use nv_stx_types::id::BucketId;
@@ -295,6 +297,16 @@ pub enum ScopePurpose {
     /// other family, kind, overwrite, delete and range read is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     BackupPolicyAdmin = 23,
     BackupRead = 5,
+    /// (S2.7 task 3; nv-stx5's SEAM-03 ruling of 14 November 2026, conditions 1-5) One forwarded
+    /// `metadata.plugin_bindings.*` mutation under a kernel-minted [`BucketBindingGrant`]
+    /// ([`MetadataScope::for_binding_admin`]): its one bucket's PluginBinding `0x80` rows and head row (point gets,
+    /// range reads inside that bucket's prefix, writes and deletes), a point get of exactly that bucket's BucketRecord
+    /// `0x03`, its own actor's Idempotency `0x0B` rows (get, insert-if-absent) and outbox partition 0 (append only).
+    /// Every other family, bucket, actor or partition, and any call past the deadline, is `MD_SCOPE_VIOLATION`
+    /// ([`crate::scope_gate`]). 27, not 19: `LimitsAdmin` holds 19 and 23-26 are given out (BackupPolicyAdmin,
+    /// TenantCreate, RoleBindingRead, RoleBindingAdmin), SEAM-03 owner nv-stx5's allocation of 14 November 2026; no
+    /// purpose code is stored.
+    BindingAdmin = 27,
     BucketAdmin = 10,
     Catalog = 3,
     /// (S1.18 cluster session issuer; nv-stx5's SEAM-03 ruling Q2 of 13 November 2026: a new purpose, never a widened
@@ -350,6 +362,14 @@ pub enum ScopePurpose {
     /// IngressGroup `0x0B` rows only; every range read, write, delete, marker, other family or other domain is
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     IngressGroups = 32,
+    /// (S2.7 task 3 slice 1; SEAM-03 owner nv-stx5's ruling of 14 November 2026) A tenant root's tenant installation
+    /// create ([`MetadataScope::for_installation_admin`], from a kernel-minted `TenantInstallationGrant`): an
+    /// Administrative scope of the grant's tenant that reaches only one TenantInstallation `0x07` row of that tenant
+    /// (get, insert-if-absent), its own actor's AdminIdempotency `0x0B` rows (get, insert-if-absent), exact locked gets of
+    /// the tenant's TenantRecord `0x01` and the actor's Principal `0x04` (read only), and the T2 administrative audit
+    /// append's rows (as [`ScopePurpose::AdminAudit`]); the deadline is checked at every call. Every other family,
+    /// tenant, actor or operation is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    InstallationAdmin = 22,
     LbAdapter = 2,
     /// (WP-D3-19 task 2, S4.19 slice (b)) One forwarded tenant or namespace limits read or write under a kernel-minted
     /// [`LimitsAdminGrant`] ([`MetadataScope::for_limits_admin`]): an administrative scope of the grant's tenant that
@@ -553,8 +573,12 @@ pub struct MetadataScope {
     /// for every other scope.
     self_marked: Option<CommitId>,
     /// (KMS 2e (ii-a2)) A `NamespaceProfileAdmin` scope's actor: the only actor whose Idempotency `0x0B` rows it may
-    /// read and insert (`None`: no `0x0B` row at all). `None` for every other scope.
+    /// read and insert (`None`: no `0x0B` row at all). (S2.7 task 3) Also a `BindingAdmin` scope's actor, with the same
+    /// meaning. `None` for every other scope.
     profile_actor: Option<PrincipalId>,
+    /// (S2.7 task 3) A `BindingAdmin` scope's one bucket, the grant's claim: the only bucket whose `0x80` and `0x03` rows
+    /// it reaches. `None` for every other scope.
+    binding_bucket: Option<BucketId>,
     /// (S4.7 slice 5) A `RoleBindingAdmin` create scope's subject: the one other Principal `0x04` row (under the
     /// scope's tenant) it may point-get. `None` for every other scope, and for a revoke.
     binding_subject: Option<PrincipalId>,
@@ -924,6 +948,7 @@ impl MetadataScope {
             operation: None,
             self_marked: Some(commit),
             profile_actor: None,
+            binding_bucket: None,
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
@@ -1040,6 +1065,7 @@ impl MetadataScope {
             operation: None,
             self_marked: Some(commit),
             profile_actor: None,
+            binding_bucket: None,
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
@@ -1163,6 +1189,7 @@ impl MetadataScope {
             operation: None,
             self_marked: None,
             profile_actor: None,
+            binding_bucket: None,
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
@@ -1193,6 +1220,7 @@ impl MetadataScope {
             operation: None,
             self_marked: Some(grant.commit()),
             profile_actor: None,
+            binding_bucket: None,
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
@@ -1291,6 +1319,131 @@ impl MetadataScope {
         s
     }
 
+    /// (S2.7 task 3; nv-stx5's SEAM-03 ruling and nv-stx's SEAM-02 ruling of 14 November 2026) The `BindingAdmin` scope of
+    /// a kernel-minted [`BucketBindingGrant`] (consumed: one grant, one scope): the grant's tenant, namespace, epoch and
+    /// bucket, no principal, `actor` (the dispatch's verified principal, SEAM-17 §3.2.1 field 4) as the only actor whose
+    /// `0x0B` rows it reaches, `commit` as its reconcile identity (self-marked), and the earlier of the grant's deadline
+    /// and `deadline` (the dispatch's). The bucket is the grant's claim: the CP-019 op resolves it under the namespace
+    /// with the owner check before any `0x80` access. The store admits under it only the rows
+    /// [`ScopePurpose::BindingAdmin`] lists ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_binding_admin(
+        grant: BucketBindingGrant,
+        actor: PrincipalId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        let s = grant.scope();
+        let mut scope = Self::build(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline().earliest(deadline),
+            },
+            ScopePurpose::BindingAdmin,
+            None,
+        );
+        scope.self_marked = Some(commit);
+        scope.profile_actor = Some(actor);
+        scope.binding_bucket = Some(grant.bucket_named());
+        scope
+    }
+
+    /// (S2.7 task 3) A test `BindingAdmin` scope that no kernel minted, as [`MetadataScope::for_binding_admin`] builds
+    /// one from a grant. `test-doubles` only, like [`MetadataScope::for_test`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_binding_admin(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        bucket: BucketId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        let mut s = Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            ScopePurpose::BindingAdmin,
+            None,
+        );
+        s.self_marked = Some(commit);
+        s.profile_actor = Some(actor);
+        s.binding_bucket = Some(bucket);
+        s
+    }
+
+    /// (S2.7 task 3 slice 1; nv-stx5's SEAM-03 ruling of 14 November 2026) The `InstallationAdmin` scope of a
+    /// kernel-minted [`TenantInstallationGrant`] (consumed): Administrative, the grant's tenant, no namespace or
+    /// principal, `actor` (the dispatch's verified principal, SEAM-17 §3.2.1 field 4) as the only actor whose `0x0B` and
+    /// `0x04` rows it reaches, `commit` as its reconcile identity (self-marked), and the earlier of the grant's deadline
+    /// and `deadline`. The store admits under it only the rows [`ScopePurpose::InstallationAdmin`] lists
+    /// ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_installation_admin(
+        grant: TenantInstallationGrant,
+        actor: PrincipalId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::installation_admin(
+            grant.tenant(),
+            commit,
+            grant.deadline().earliest(deadline),
+            actor,
+        )
+    }
+
+    /// (S2.7 task 3 slice 1) A test `InstallationAdmin` scope that no kernel minted, as
+    /// [`MetadataScope::for_installation_admin`] builds one. `test-doubles` only, like [`MetadataScope::for_test`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_installation_admin(
+        tenant: TenantId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        Self::installation_admin(tenant, commit, deadline, actor)
+    }
+
+    fn installation_admin(
+        tenant: TenantId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        Self {
+            domain: DomainClass::Administrative,
+            tenant: Some(tenant),
+            namespace: None,
+            principal: None,
+            delivery_consumer: None,
+            authority: AuthorityKind::Kernel,
+            purpose: ScopePurpose::InstallationAdmin,
+            policy_generation: PolicyGeneration::FIRST,
+            namespace_epoch: NamespaceEpoch::FIRST,
+            budget: OBJECT_IO_BUDGET,
+            deadline,
+            operation: None,
+            self_marked: Some(commit),
+            profile_actor: Some(actor),
+            binding_bucket: None,
+            binding_subject: None,
+            limits_namespace: None,
+            meter_producer: None,
+        }
+    }
+
     /// (S4.7 slice 5; nv-stx5's SEAM-03 ruling of 14 November 2026) The `RoleBindingAdmin` scope (purpose 26) of a
     /// kernel-minted [`NamespaceProfileGrant`] (consumed: one grant, one scope), built as
     /// [`MetadataScope::for_namespace_profile`] builds its own: the grant's tenant, namespace, epoch and deadline,
@@ -1386,6 +1539,7 @@ impl MetadataScope {
             self_marked: None,
             profile_actor: None,
             binding_subject: Some(subject),
+            binding_bucket: None,
             limits_namespace: None,
             meter_producer: None,
         }
@@ -1505,6 +1659,7 @@ impl MetadataScope {
             operation,
             self_marked: None,
             profile_actor: None,
+            binding_bucket: None,
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
@@ -1534,6 +1689,11 @@ impl MetadataScope {
     pub fn profile_actor(&self) -> Option<&PrincipalId> {
         self.profile_actor.as_ref()
     }
+    /// (S2.7 task 3) A `BindingAdmin` scope's one bucket; `None` for every other scope.
+    pub fn binding_bucket(&self) -> Option<&BucketId> {
+        self.binding_bucket.as_ref()
+    }
+
     /// (S4.7 slice 5) A `RoleBindingAdmin` create scope's subject (the one other `0x04` row it reaches); `None` for
     /// every other scope.
     pub fn binding_subject(&self) -> Option<&PrincipalId> {
@@ -1653,6 +1813,7 @@ impl MetadataScope {
             operation: None,
             self_marked: Some(commit),
             profile_actor: actor,
+            binding_bucket: None,
             binding_subject: None,
             limits_namespace: namespace,
             meter_producer: None,
@@ -2483,6 +2644,13 @@ pub trait Record: Sized + Send + Sync {
     fn required_caps(&self) -> Vec<u16> {
         Vec::new()
     }
+    /// The `schema_version` the store writes in this body's value header (§3.5): [`Record::SCHEMA_VERSION`] by
+    /// default. (S4.19 PR-A) A body whose newer version only adds fields may name the older version when it sets none
+    /// of them, so a node that reads only the older version still reads it during a rolling upgrade: UsageCounterShard
+    /// writes v1 unless a v2 field is needed. [`Record::decode_body`] must read every version this answers.
+    fn schema_version(&self) -> u16 {
+        Self::SCHEMA_VERSION
+    }
 }
 
 pub(crate) fn check_schema_version(found: u16, known: u16) -> Result<(), MdError> {
@@ -3173,6 +3341,10 @@ fn profile_admin_of(scope: &MetadataScope, tenant: &TenantId) -> bool {
         | ScopePurpose::BackupPolicyAdmin => {
             scope.domain == DomainClass::Namespace && scope.namespace.is_some()
         }
+        // (S2.7 task 3 slice 1, nv-stx5's ruling) the tenant installation create's owner check reads the same two rows
+        ScopePurpose::InstallationAdmin => {
+            scope.domain == DomainClass::Administrative && scope.namespace.is_none()
+        }
         // (WP-D3-19 task 2, XO ruling of 14 November 2026) either target: a namespace's scope, or the tenant's own
         // administrative one (the reads run the owner check too)
         ScopePurpose::LimitsAdmin => match scope.domain {
@@ -3230,6 +3402,39 @@ impl Record for crate::records::tenant_record::TenantRecord {
     }
 }
 
+/// (S2.7 task 3) The administrative TenantInstallation family tag (§3.4.6 row `0x07`, tuple `install_id`, tenant scope).
+pub const FAMILY_TENANT_INSTALLATION: u8 = 0x07;
+
+/// (S2.7 task 3; nv-stx5's SEAM-03 ruling of 14 November 2026, item 3) TenantInstallation `0x07` key:
+/// `01 20 01 ‖ tenant ‖ 07 ‖ install_id`. It names no tenant: the tenant is always the verified scope's own (a
+/// `BindingAdmin` scope's, from its grant's chain), never a request's, so another tenant's installation cannot be named
+/// (INV-MD-02). Every other purpose is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TenantInstallationKey {
+    pub install: nv_stx_types::id::InstallationId,
+}
+
+impl RecordKey for TenantInstallationKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-02: the tenant comes from the verified scope only, and only the purposes that read or write an
+        // installation build the key
+        let Some(tenant) = scope.tenant.filter(|_| {
+            matches!(
+                scope.purpose,
+                ScopePurpose::BindingAdmin | ScopePurpose::InstallationAdmin
+            )
+        }) else {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        };
+        let mut k = KeyBuf::administrative(
+            crate::key::AdminScope::Tenant(*tenant.as_bytes()),
+            FAMILY_TENANT_INSTALLATION,
+        )?;
+        k.id(self.install.as_bytes())?;
+        Ok(k.finish()?)
+    }
+}
+
 /// Whether `scope` is an administrative system-level scope (no tenant, no namespace) of one of `purposes`: the S1.18
 /// cluster scopes, built only from their kernel-minted grants.
 fn cluster_admin_of(scope: &MetadataScope, purposes: &[ScopePurpose]) -> bool {
@@ -3260,6 +3465,29 @@ impl RecordKey for TenantNameIndexKey {
             KeyBuf::administrative(crate::key::AdminScope::System, FAMILY_TENANT_NAME_INDEX)?;
         k.esc(self.name.as_str().as_bytes());
         Ok(k.finish()?)
+    }
+}
+
+impl Record for crate::records::tenant_installation::TenantInstallation {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_TENANT_INSTALLATION;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 =
+        crate::records::tenant_installation::TENANT_INSTALLATION_SCHEMA_VERSION;
+    type Key = TenantInstallationKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, Self::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    // SEAM-03 INV-MD-38: (nv-stx5's ruling, item 1) the body names its own install_id, equal to the key's
+    fn self_key(&self) -> Result<Option<Self::Key>, MdError> {
+        let install = nv_stx_types::id::InstallationId::from_bytes(body_id16(&self.install_id)?)
+            .map_err(|_| MdCodecError::ValueMalformed("install_id"))?;
+        Ok(Some(TenantInstallationKey { install }))
     }
 }
 
@@ -3391,6 +3619,14 @@ impl RecordKey for PrincipalKey {
         let system_subject = self.home.is_none()
             && cluster_admin_of(scope, &[ScopePurpose::RoleBindingRead])
             && scope.binding_subject() == Some(&self.principal);
+        // SEAM-03 INV-MD-02: (S4.19 PR-A, /usage owners[]; SEAM-17 co-owner nv-stx3's condition) a namespace target's
+        // LimitsAdmin scope names a bucket owner's row homed in its own tenant only (never the system home or another
+        // tenant's), so an owner of another tenant is never resolved, only concealed
+        let usage_owner = scope.purpose == ScopePurpose::LimitsAdmin
+            && scope.domain == DomainClass::Namespace
+            && scope.namespace.is_some()
+            && self.home.is_some()
+            && self.home == scope.tenant;
         // SEAM-03 INV-MD-02: (S4.2-B) a tenant target's LimitsAdmin scope names its own actor's row at the system home,
         // the role check's one System 0x04 read (SEAM-21 INV-ADM-19): one exact key, never another principal
         let limits_actor_system = self.home.is_none()
@@ -3403,6 +3639,7 @@ impl RecordKey for PrincipalKey {
             && !account_lookup_scope(scope)
             && !authz_subject
             && !system_subject
+            && !usage_owner
             && !limits_actor_system
         {
             cluster_session_scope(scope)?;
@@ -4078,7 +4315,8 @@ pub const FAMILY_ADMIN_IDEMPOTENCY: u8 = 0x0B;
 /// (S4.2-B, WP-D3-02 task 5) AdminIdempotency `0x0B` key (§3.4.6): `(actor_id:id128, idem_key:esc)` under a tenant's
 /// administrative header `01 20 01 ‖ tenant`, the same tuple and `idem_key` text as the namespace family's
 /// [`IdempotencyRecordKey`]. Only a tenant target's `LimitsAdmin` scope builds it, for its own actor only, under its own
-/// tenant: any other scope, actor or header answers `MD_SCOPE_VIOLATION`.
+/// tenant; (S2.7 task 3 slice 1, nv-stx5's SEAM-03 ruling of 14 November 2026) and the verified `InstallationAdmin`
+/// scope under its own tenant. Any other scope, actor or header answers `MD_SCOPE_VIOLATION`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminIdempotencyKey {
     pub actor_id: [u8; 16],
@@ -4087,14 +4325,18 @@ pub struct AdminIdempotencyKey {
 
 impl RecordKey for AdminIdempotencyKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        // SEAM-03 INV-MD-02: (S4.2-B) the tenant target's own actor under its own tenant, one exact key
+        // SEAM-03 INV-MD-02: the tenant comes from the verified scope only: the installation create's own tenant, or
+        // (S4.2-B) the tenant target's own actor under its own tenant, one exact key
         let tenant = match scope.tenant {
-            Some(t) if crate::admin_audit::is_tenant_limits_admin(scope) => t,
+            Some(t) if scope.purpose == ScopePurpose::InstallationAdmin => t,
+            Some(t) if crate::admin_audit::is_tenant_limits_admin(scope) => {
+                if scope.profile_actor.map(|a| *a.as_bytes()) != Some(self.actor_id) {
+                    return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+                }
+                t
+            }
             _ => return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build()),
         };
-        if scope.profile_actor.map(|a| *a.as_bytes()) != Some(self.actor_id) {
-            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
-        }
         let mut k = KeyBuf::administrative(
             crate::key::AdminScope::Tenant(*tenant.as_bytes()),
             FAMILY_ADMIN_IDEMPOTENCY,
@@ -4371,6 +4613,28 @@ impl ScanKey for QuotaReservationKey {
     }
 }
 
+/// (S4.19 PR-A) a scanned UsageCounterShard `0x61` key read back, so a reader sums every shard present under one
+/// bucket ([`ScopedRange::bucket_shards`]) instead of assuming a shard count; any other scope kind is
+/// `MD_KEY_MALFORMED`, never read as a bucket.
+impl ScanKey for UsageCounterShardKey {
+    const FAMILY: u8 = FAMILY_USAGE_COUNTER_SHARD;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        if r.byte()? != QUOTA_SCOPE_BUCKET {
+            return Err(MdCodecError::KeyMalformed(
+                "usage counter of a scope this release does not key",
+            )
+            .into());
+        }
+        let bucket = BucketId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("bucket_id is not a BucketId"))?;
+        Ok(Self {
+            bucket,
+            dimension: r.u16()?,
+            shard: r.u16()?,
+        })
+    }
+}
+
 /// The bucket a bucket-scope quota body names: its scope kind must be Bucket and its scope ID a `BucketId`.
 fn quota_bucket(kind: u32, scope_id: &[u8]) -> Result<BucketId, MdError> {
     if kind != u32::from(QUOTA_SCOPE_BUCKET) {
@@ -4444,11 +4708,21 @@ impl Record for crate::records::quota::UsageCounterShard {
         Ok(())
     }
     fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
-        check_schema_version(
+        // (S4.19 PR-A) v2 is written; v1 is still read, under its own rules
+        if schema_version != crate::records::quota::USAGE_COUNTER_SHARD_SCHEMA_V1 {
+            check_schema_version(
+                schema_version,
+                crate::records::quota::USAGE_COUNTER_SHARD_SCHEMA_VERSION,
+            )?;
+        }
+        Ok(crate::records::quota::decode_usage_counter_shard(
+            body,
             schema_version,
-            crate::records::quota::USAGE_COUNTER_SHARD_SCHEMA_VERSION,
-        )?;
-        Ok(bodies::decode_body(body)?)
+        )?)
+    }
+    fn schema_version(&self) -> u16 {
+        // (S4.19 PR-A, MED-3) v1 whenever no v2 field is needed, byte-identical to the v1 writer's value
+        self.write_schema_version()
     }
     fn self_key(&self) -> Result<Option<UsageCounterShardKey>, MdError> {
         // SEAM-03 INV-MD-38: the body names its scope, dimension and shard
@@ -5907,8 +6181,24 @@ pub struct ScopedRange<R: Record> {
     /// (S4.7) A one-byte lead after the family header: IdentityMapping `0x07`'s `subject_kind`, so a listing reads
     /// one kind's subject rows and never the `0xFF` SID rows of the same family.
     lead_byte: Option<u8>,
+    /// (S4.19 PR-A) A 16-byte ID after [`Self::lead_byte`]: the UsageCounterShard `0x61` rows of one bucket
+    /// (`0x04 ‖ bucket_id`).
+    byte_lead_id: Option<[u8; 16]>,
     after: Option<R::Key>,
     _record: core::marker::PhantomData<fn() -> R>,
+}
+
+impl ScopedRange<crate::records::quota::UsageCounterShard> {
+    /// (S4.19 PR-A) Every UsageCounterShard `0x61` row of `bucket` in the scope (every dimension and shard present),
+    /// so a reader sums the shards that exist instead of assuming a shard count.
+    #[must_use]
+    pub fn bucket_shards(bucket: &BucketId) -> Self {
+        Self {
+            lead_byte: Some(QUOTA_SCOPE_BUCKET),
+            byte_lead_id: Some(*bucket.as_bytes()),
+            ..Self::family()
+        }
+    }
 }
 
 impl<R: Record> ScopedRange<R> {
@@ -5918,6 +6208,7 @@ impl<R: Record> ScopedRange<R> {
         Self {
             lead: None,
             lead_byte: None,
+            byte_lead_id: None,
             after: None,
             _record: core::marker::PhantomData,
         }
@@ -5982,6 +6273,9 @@ impl<R: Record> ScopedRange<R> {
         }
         if let Some(b) = self.lead_byte {
             p.u8(b);
+            if let Some(id) = &self.byte_lead_id {
+                p.id(id)?;
+            }
         }
         let prefix = p.as_bytes().to_vec();
         let end = crate::key::strinc(&prefix)?;
@@ -7826,6 +8120,23 @@ pub trait ReadSnapshot: Send {
         limit: u32,
     ) -> impl Future<Output = Result<StagingLeasePage, MdError>> + Send {
         let _ = (after, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+
+    /// (S4.3 C2; nv-stx5's ruling R-S43C1-d) Whether an MVCC pin of this snapshot's namespace blocks a retirement census
+    /// taken at [`ReadSnapshot::read_ts`] (the census timestamp), under a `RetireCensus` scope only. The implementor
+    /// reads its pins in this same snapshot, never below the GC safe point, and answers only the bool: no pin row, ID or
+    /// timestamp leaves it. `true` when any pin that is not released, covers the namespace and protects a timestamp
+    /// below the census timestamp exists, or when a pin's kind, state or owner scope is not one it knows. A pin row that
+    /// fails its strict decode is an error, never `false` (INV-MD-19). The default refuses with `ERR_FEATURE_DISABLED`:
+    /// a snapshot that cannot read its pins never answers "no pin".
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); `MD_DEADLINE` past the snapshot's hold bound and `MD_SCOPE_VIOLATION` for a
+    /// purpose other than `RetireCensus`, both before any read; `MD_SNAPSHOT_TOO_OLD` for a snapshot at or below the GC
+    /// safe point; `MD_VALUE_MALFORMED` (or the value codec's code) for a pin row that fails decode;
+    /// `ERR_LIMIT_EXCEEDED` for more pin rows than the deployment bound; the store's failure class.
+    fn census_pin_blocks(&mut self) -> impl Future<Output = Result<bool, MdError>> + Send {
         async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
 

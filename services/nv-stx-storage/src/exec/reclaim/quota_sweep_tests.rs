@@ -101,6 +101,8 @@ fn the_pass_releases_an_expired_reservation_and_keeps_a_live_one() {
             fence: 0,
             constraint_generation: 0,
             updated_tso_ms: 0,
+            coverage: 0,
+            sealed: false,
         },
     );
     reservation(&mem, &c, bucket, 0x31, 60, 0);
