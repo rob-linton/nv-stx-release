@@ -16,6 +16,9 @@ use rustls::{ServerConfig, ServerConnection};
 
 use super::*;
 
+/// WP-D3-14 task 5: `keys unseal-share submit --share-fd N`.
+mod unseal;
+
 #[derive(Debug)]
 struct Fixed(Arc<CertifiedKey>);
 impl ResolvesServerCert for Fixed {
@@ -1029,6 +1032,11 @@ fn cli_calls_resolve_to_their_operations() {
             client
                 .account_disable(PR, "ik_accounts000000000000001")
                 .unwrap(),
+        ),
+        // WP-D3-14 task 5: the head unseal::run sends before the share
+        (
+            "keys unseal-share submit",
+            client.unseal_share_head(33).unwrap(),
         ),
         ("me show", get(Command::MeShow)),
         ("search", client.search_head(2).unwrap()),
@@ -7679,6 +7687,90 @@ fn import_dir_stages_the_pin_then_the_profile_and_installs_nothing() {
         run.err
     );
     assert!(run.err.contains("none installed"), "{}", run.err);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A core/role bundle in `dir` (S5.3 T5, WP-D4-03 task 5; the shape `cargo xtask package-profile` writes): one release
+/// of each of core, kms-service, data-service and management-service, and `profile.nvx` pinning the four in that order.
+fn role_bundle(dir: &Path) -> (Vec<Art>, Art) {
+    std::fs::create_dir_all(dir).unwrap();
+    let pins = vec![
+        art(dir, "core.nvx", "core", "nv-stx-core", &[]),
+        art(dir, "kms.nvx", "kms-service", "nv-stx-kms", &[]),
+        art(dir, "storage.nvx", "data-service", "nv-stx-storage", &[]),
+        art(
+            dir,
+            "verifier.nvx",
+            "management-service",
+            "nv-stx-verifier",
+            &[],
+        ),
+    ];
+    let deps: Vec<(&str, &str, &str)> = pins
+        .iter()
+        .map(|a| (a.name.as_str(), a.kind, a.digest.as_str()))
+        .collect();
+    let p = art(dir, "profile.nvx", "profile", "nv-stx-profile", &deps);
+    std::fs::write(dir.join("trust.dsse.json"), ENVELOPE).unwrap();
+    (pins, p)
+}
+
+/// S5.3 T5 ALLOW: import-dir takes core and role releases as pins, not only plugins. A profile pinning core,
+/// kms-service, data-service and management-service passes the preflight, and the run stages the four pins in the
+/// profile's `dependencies[]` order and then the profile (reserve, chunk, complete each), installs nothing and exits 0.
+#[test]
+fn import_dir_stages_core_and_role_pins_then_the_profile() {
+    let dir = tmp("idroles");
+    let (pins, p) = role_bundle(&dir);
+    let order: Vec<&Art> = pins.iter().chain([&p]).collect();
+    let ids: Vec<String> = (10..15).map(|n| format!("pu_{n:026}")).collect();
+    let answers = order
+        .iter()
+        .zip(&ids)
+        .flat_map(|(a, id)| fresh(a, id))
+        .collect();
+    let run = run_dir(&dir, answers, "roles");
+    assert_eq!(run.code, 0, "{}", run.err);
+    let lines: Vec<&str> = run.heads.iter().map(|h| request_line(h)).collect();
+    let want: Vec<String> = ids
+        .iter()
+        .flat_map(|id| {
+            [
+                format!("POST {UPLOADS} HTTP/1.1"),
+                format!("PUT {UPLOADS}/{id}/chunks/0 HTTP/1.1"),
+                format!("POST {UPLOADS}/{id}/complete HTTP/1.1"),
+            ]
+        })
+        .collect();
+    assert_eq!(lines, want);
+    assert_eq!(run.accepted, 15);
+    let s = run.summary.expect("one JSON summary");
+    let arts = s["artifacts"].as_array().unwrap();
+    assert_eq!(arts.len(), 5);
+    for (got, (art, id)) in arts.iter().zip(order.iter().zip(&ids)) {
+        assert_eq!(got["file"], art.file.as_str());
+        assert_eq!(got["digest"], art.digest.as_str());
+        assert_eq!(got["artifact_kind"], art.kind);
+        assert_eq!(got["state"], "staged");
+        assert_eq!(got["upload_id"], id.as_str());
+    }
+    assert_eq!(s["profile"]["file"], "profile.nvx");
+    assert_eq!(s["installed"], 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// S5.3 T5 DENY: a role release in the bundle that the profile does not pin (a second kms-service `.nvx` beside the
+/// pinned one) is refused with exit 2 before any connection, naming the file.
+#[test]
+fn import_dir_refuses_an_unpinned_role_release_before_any_request() {
+    let dir = tmp("idrolestray");
+    role_bundle(&dir);
+    let extra = art(&dir, "kms-next.nvx", "kms-service", "nv-stx-kms-next", &[]);
+    denied(
+        &dir,
+        "role-unpinned",
+        &["kms-next.nvx", "not pinned", &extra.digest],
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
