@@ -62,7 +62,9 @@ pub(crate) mod kms_unseal;
 pub(crate) mod launch_copy;
 pub(crate) mod listener;
 pub(crate) mod local;
-// The activated roles' shared RoleActivation bookkeeping (kms and storage): fold, reconcile, journal-first activation
+// S4.22 (the XO's option (b)): the lb card launches nv-stx-lb, an activated role, bound to its RoleActivation records
+pub(crate) mod lb_launch;
+// The activated roles' shared RoleActivation bookkeeping (kms, storage and lb): fold, reconcile, journal-first activation
 pub(crate) mod role_launch;
 // Storage launch token: the storage card launches nv-stx-storage and holds each launch's instance token (SEAM-19 §3.7)
 pub(crate) mod storage_launch;
@@ -76,6 +78,8 @@ pub(crate) mod log_read;
 pub(crate) mod metrics_read;
 // S4.22 task 2 slice 1b: the lb's per-namespace S3 request metrics, fetched over its SCC (never system scope)
 pub(crate) mod ns_metrics;
+// S4.22 task 2 slices 2-3: GET N/observability/metrics on agent.mgmt.cluster, the racks route's membership check first
+pub(crate) mod ns_metrics_route;
 // WP-D3-22 task 3: POST /v1/system/observability/config/validate, the export-sink document check
 pub(crate) mod observability;
 // S4.22 S1: the stored export-sink configuration, its 0x80B0 record and PUT/GET /v1/system/observability/config
