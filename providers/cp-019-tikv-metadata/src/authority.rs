@@ -4517,6 +4517,8 @@ impl TikvTxn<'_> {
                     Op::Put {
                         header: ValueHeader {
                             required_caps: v.required_caps(),
+                            // (S4.19 PR-A) the body's own version: an older one when it needs no newer field
+                            schema_version: v.schema_version(),
                             ..header_of::<R>(&self.scope)?
                         },
                         body,

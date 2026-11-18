@@ -301,7 +301,8 @@ impl MemTxn<'_> {
                     family: R::FAMILY,
                     protection: ValueProtection::None,
                     schema_id: R::SCHEMA_ID,
-                    schema_version: R::SCHEMA_VERSION,
+                    // as CP-019's writer: the body's own version (S4.19 PR-A)
+                    schema_version: v.schema_version(),
                     flags: 0,
                     owner_tenant: owner(self.scope.tenant_id().map(|t| *t.as_bytes())),
                     owner_namespace: owner(

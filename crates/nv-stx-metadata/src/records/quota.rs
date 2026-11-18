@@ -27,7 +27,7 @@ pub const USAGE_COUNTER_SHARD_SCHEMA_ID: u16 = 0x1503;
 /// sum must be at or above zero, [`sum_shards`]) and shard 0 carries `coverage` (field 11); a shard may be `sealed`
 /// (field 12). The decoder still reads v1 ([`USAGE_COUNTER_SHARD_SCHEMA_V1`]): its rules (no negative `committed`, no
 /// field 11 or 12) and `coverage` 0. A v1 binary refuses a v2 value, so a node is never rolled back past its first v2
-/// write.
+/// write; a body that needs no v2 field is still written as v1 ([`UsageCounterShard::write_schema_version`]).
 pub const USAGE_COUNTER_SHARD_SCHEMA_VERSION: u16 = 2;
 /// The first `schema_version` of the UsageCounterShard body, still read (S4.19 PR-A).
 pub const USAGE_COUNTER_SHARD_SCHEMA_V1: u16 = 1;
@@ -178,6 +178,21 @@ pub fn sum_shards<'a>(
         committed: u64::try_from(committed).map_err(|_| bad("shard committed sum overflows"))?,
         reserved,
     })
+}
+
+impl UsageCounterShard {
+    /// (S4.19 PR-A, MED-3) The `schema_version` this body is written at: v1 ([`USAGE_COUNTER_SHARD_SCHEMA_V1`]) when it
+    /// needs no v2 field (`coverage` 0, not `sealed`, `committed` at or above zero), so its body bytes (fields 11 and 12
+    /// at their defaults are not encoded) and header are exactly what a v1 writer stores and a v1 reader still reads
+    /// during a rolling upgrade, e.g. every limited bucket's shard with metering off; v2 otherwise.
+    #[must_use]
+    pub fn write_schema_version(&self) -> u16 {
+        if self.coverage == COVERAGE_UNKNOWN && !self.sealed && self.committed >= 0 {
+            USAGE_COUNTER_SHARD_SCHEMA_V1
+        } else {
+            USAGE_COUNTER_SHARD_SCHEMA_VERSION
+        }
+    }
 }
 
 /// (S4.19 PR-A) Decodes a UsageCounterShard body stored at `schema_version` 1 or 2 (any other is the caller's
@@ -358,6 +373,47 @@ mod tests {
         b.committed = -101;
         assert!(sum_shards([&a, &b]).is_err());
         assert_eq!(sum_shards([]).unwrap(), ShardSum::default());
+    }
+
+    /// (S4.19 PR-A, MED-3) PRESERVE: a body that needs no v2 field is written as v1, and its body bytes are the v1
+    /// writer's (the oracle is the proto3 wire hand-encoded from `usage-counter-shard.v1.proto` fields 1..10, not this
+    /// struct), so a not-yet-upgraded node still reads it. v2 only for coverage, a seal or a negative shard.
+    #[test]
+    fn a_shard_with_no_v2_field_is_written_as_v1_with_v1_bytes() {
+        let mut s = shard();
+        s.coverage = COVERAGE_UNKNOWN;
+        assert_eq!(s.write_schema_version(), USAGE_COUNTER_SHARD_SCHEMA_V1);
+        let mut v1 = vec![0x08, 0x04, 0x12, 0x10];
+        v1.extend_from_slice(&[0x53; 16]);
+        // dimension 4; committed 4096 (varint 80 20); reserved 1024 (varint 80 08); zero fields are not encoded
+        v1.extend_from_slice(&[0x18, 0x04, 0x30, 0x80, 0x20, 0x38, 0x80, 0x08]);
+        assert_eq!(encode_body(&s).unwrap(), v1);
+        assert_eq!(
+            decode_usage_counter_shard(&v1, USAGE_COUNTER_SHARD_SCHEMA_V1).unwrap(),
+            s
+        );
+        // zero committed and reserved (a limited bucket after its last DELETE): still v1
+        s.committed = 0;
+        s.reserved = 0;
+        assert_eq!(s.write_schema_version(), USAGE_COUNTER_SHARD_SCHEMA_V1);
+        // each v2 field alone makes it v2
+        assert_eq!(
+            shard().write_schema_version(),
+            USAGE_COUNTER_SHARD_SCHEMA_VERSION
+        );
+        let mut neg = s.clone();
+        neg.committed = -1;
+        assert_eq!(
+            neg.write_schema_version(),
+            USAGE_COUNTER_SHARD_SCHEMA_VERSION
+        );
+        let mut sealed = s;
+        sealed.shard = 1;
+        sealed.sealed = true;
+        assert_eq!(
+            sealed.write_schema_version(),
+            USAGE_COUNTER_SHARD_SCHEMA_VERSION
+        );
     }
 
     /// PRESERVE: both bodies round trip.

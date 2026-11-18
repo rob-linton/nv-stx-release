@@ -2433,6 +2433,13 @@ pub trait Record: Sized + Send + Sync {
     fn required_caps(&self) -> Vec<u16> {
         Vec::new()
     }
+    /// The `schema_version` the store writes in this body's value header (§3.5): [`Record::SCHEMA_VERSION`] by
+    /// default. (S4.19 PR-A) A body whose newer version only adds fields may name the older version when it sets none
+    /// of them, so a node that reads only the older version still reads it during a rolling upgrade: UsageCounterShard
+    /// writes v1 unless a v2 field is needed. [`Record::decode_body`] must read every version this answers.
+    fn schema_version(&self) -> u16 {
+        Self::SCHEMA_VERSION
+    }
 }
 
 pub(crate) fn check_schema_version(found: u16, known: u16) -> Result<(), MdError> {
@@ -4342,6 +4349,10 @@ impl Record for crate::records::quota::UsageCounterShard {
             body,
             schema_version,
         )?)
+    }
+    fn schema_version(&self) -> u16 {
+        // (S4.19 PR-A, MED-3) v1 whenever no v2 field is needed, byte-identical to the v1 writer's value
+        self.write_schema_version()
     }
     fn self_key(&self) -> Result<Option<UsageCounterShardKey>, MdError> {
         // SEAM-03 INV-MD-38: the body names its scope, dimension and shard
