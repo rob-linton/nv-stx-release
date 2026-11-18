@@ -89,6 +89,7 @@ const BODIES: &[(&str, u16)] = bodies![
     publication::VersionReleaseRow,
     quota::QuotaReservation,
     quota::UsageCounterShard,
+    usage_delta::UsageDelta,
     record_directory::RecordDirectoryEntry,
     record_directory::RecordOwner,
     record_directory::RecordPin,

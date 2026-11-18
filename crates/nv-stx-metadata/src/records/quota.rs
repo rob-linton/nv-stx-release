@@ -213,8 +213,9 @@ pub fn decode_usage_counter_shard(
     Ok(s)
 }
 
-/// A scope kind other than System (0x01) and the invalid 0x00, each with a non-zero 16-byte ID.
-fn scope(kind: u32, scope_id: &[u8]) -> Result<(), MdCodecError> {
+/// A scope kind other than System (0x01) and the invalid 0x00, each with a non-zero 16-byte ID (also the UsageDelta
+/// `0x64` body's rule).
+pub(super) fn check_scope(kind: u32, scope_id: &[u8]) -> Result<(), MdCodecError> {
     if !(0x02..=0x06).contains(&kind) {
         return Err(bad("quota scope_kind is not 0x02..=0x06"));
     }
@@ -252,7 +253,7 @@ impl Body for QuotaReservation {
             return Err(bad("reservation has not 1..=16 entries"));
         }
         for e in &self.entries {
-            scope(e.scope_kind, &e.scope_id)?;
+            check_scope(e.scope_kind, &e.scope_id)?;
             dimension_and_shard(e.dimension, e.shard)?;
             if e.amount == 0 {
                 return Err(bad("reservation entry amount is 0"));
@@ -265,7 +266,7 @@ impl Body for QuotaReservation {
 impl Body for UsageCounterShard {
     const SCHEMA_ID: u16 = USAGE_COUNTER_SHARD_SCHEMA_ID;
     fn check(&self) -> Result<(), MdCodecError> {
-        scope(self.scope_kind, &self.scope_id)?;
+        check_scope(self.scope_kind, &self.scope_id)?;
         dimension_and_shard(self.dimension, self.shard)?;
         // (S4.19 PR-A) a single shard may be negative; the scope's sum may not ([`sum_shards`])
         if self.coverage > COVERAGE_SINCE_CREATE {
