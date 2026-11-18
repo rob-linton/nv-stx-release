@@ -20,6 +20,12 @@
 //! - 404 BEFORE 403: a hidden source asked with a port that could not run the job answers the 404, not the 403.
 //! - DENY 403: a visible source with no covering grant (the port names none) answers `EXT_CAPABILITY_DENIED`, and
 //!   nothing is written.
+//! - (S3.9 slice 5b B2, dev-gate) the mint of the written job's source context through the feed's own step
+//!   (`committed_feed::requested_mint::mint`), with the requester's Session `0x28` seeded raw. ALLOW: the session
+//!   Active at the generation the POST verified mints a read-only context of the requester's principal and credential,
+//!   and the raw scan gains exactly one audit row and one `0x0B` marker; a retry mints again and writes nothing. DENY
+//!   (credential changed): a second job whose session the credential rotation moved past the recorded generation is
+//!   refused, with exactly one audit row and one marker; a retry writes nothing.
 //!
 //! The oracle for "written" and "nothing written" is the raw scan of the namespace's key range, never the answer.
 //! Harness failures panic `NO DATA`, product findings `PRODUCT FAILURE`. Level generic-host (an x86_64 AWS builder),
@@ -424,7 +430,266 @@ async fn halves(t: &real_tikv::RealTikv) -> Result<Vec<String>, Failure> {
     lines.push(
         "REPLAY: same Idempotency-Key -> the same job_id and audit ref, nothing written".into(),
     );
+    // (S3.9 slice 5b B2) the mint is the dev-gate feed's (`committed_feed::requested_mint`)
+    #[cfg(feature = "dev-gate")]
+    lines.extend(Box::pin(mints(&a, &written)).await?);
     Ok(lines)
+}
+
+/// (S3.9 slice 5b B2) The live view the mint reads: this instance admitted, namespace A at the view's values, its
+/// bucket.
+#[cfg(feature = "dev-gate")]
+#[derive(Clone)]
+struct MintLive {
+    namespace: nv_stx_kernel::authority::LiveNamespace,
+    bucket: nv_stx_types::context::BucketContext,
+}
+
+#[cfg(feature = "dev-gate")]
+impl nv_stx_kernel::authority::LiveAuthority for MintLive {
+    fn admission(
+        &self,
+        s: &nv_stx_types::topology::ServiceInstanceRef,
+    ) -> Option<nv_stx_types::context::AdmissionRef> {
+        let l = grant_local();
+        (*s == l.issuer).then_some(l.admission)
+    }
+    fn namespace(&self, s: &NamespaceScope) -> Option<nv_stx_kernel::authority::LiveNamespace> {
+        (*s == ns_a()).then_some(self.namespace)
+    }
+    fn endpoint(
+        &self,
+        _: &NamespaceScope,
+        _: nv_stx_types::id::EndpointId,
+    ) -> Option<nv_stx_types::generation::EndpointGeneration> {
+        None
+    }
+    fn bucket(
+        &self,
+        s: &NamespaceScope,
+        b: BucketId,
+    ) -> Option<nv_stx_types::context::BucketContext> {
+        (*s == ns_a() && b == self.bucket.bucket).then(|| self.bucket.clone())
+    }
+}
+
+#[cfg(feature = "dev-gate")]
+impl crate::exec::outbox_scan::GrantLive for MintLive {
+    fn local(&self) -> nv_stx_kernel::authority::LocalService {
+        grant_local()
+    }
+    fn live(&self, _: NamespaceScope) -> crate::exec::outbox_scan::LiveFuture<'_> {
+        let l = self.clone();
+        Box::pin(async move {
+            Ok(Box::new(l) as Box<dyn nv_stx_kernel::authority::LiveAuthority + Send>)
+        })
+    }
+}
+
+/// (S3.9 slice 5b B2) The mint of the job the ALLOW write requested (CommitId `0x40..`, its `job.requested` event the
+/// second of partition 0), through the feed's own mint step (`requested_mint::mint`) over the real store, with the
+/// requester's session seeded as the cluster session issue stores it.
+///
+/// - ALLOW: the session Active at the generation the POST verified mints the job's source context (read only, the
+///   requester's principal and credential), and commits exactly one audit row and one marker; a retried mint mints
+///   again and writes nothing.
+/// - DENY (credential changed): the next job, whose session the requester's credential rotation moved past the
+///   recorded generation, is refused, and commits exactly one audit row and one marker; a retry writes nothing.
+#[cfg(feature = "dev-gate")]
+async fn mints(a: &TikvAuthority, written: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<String>, Failure> {
+    use crate::exec::committed_feed::requested_mint::{MintIdentity, Minted, mint};
+    use crate::exec::requested_event::RequestedEvent;
+    use nv_stx_cp_019_tikv_metadata::test_doubles::MemPolicyStore;
+    use nv_stx_cp_019_tikv_metadata::test_doubles::backup_read::{PSG, session_row};
+    use nv_stx_metadata::authority::{OutboxEventKey, Record};
+    use nv_stx_metadata::records::cluster_session::STATE_ACTIVE;
+    use nv_stx_metadata::records::outbox::OutboxEvent;
+    let mut lines = Vec::new();
+    let fx = fixture(None, true);
+    let input = admit(&on(), &ask(OWNER, &versioned(JOB_GEN), 0x05, bucket()))
+        .map_err(|c| Failure::NoData(format!("mint: admit {c}")))?;
+    let view = source(a, &&fx, None, &input)
+        .await
+        .map_err(|c| Failure::NoData(format!("mint: source {c}")))?;
+    let v = view.namespace.clone();
+    let port = MintLive {
+        namespace: nv_stx_kernel::authority::LiveNamespace {
+            profile: nv_stx_types::profile::NamespaceProfileRef {
+                profile_id: v.profile_id,
+                profile_version: v.profile_version,
+                trust_class: v.trust_class,
+            },
+            policy_generation: v.policy_generation,
+            storage_format: nv_stx_types::context::StorageFormatVersion(
+                v.storage_format_version.get(),
+            ),
+            namespace_epoch: v.namespace_epoch,
+        },
+        bucket: view.bucket.clone(),
+    };
+    // the request's session (credential 0x6c..), Active at the generation the POST verified (field 14)
+    let session = [0x6c; 16];
+    let mut m = MemPolicyStore::default();
+    session_row(&mut m, session, OWNER, STATE_ACTIVE, PSG);
+    put_raw_rows(a, m.stored_rows())
+        .await
+        .map_err(|e| Failure::NoData(format!("seed session: {:?}", e.code())))?;
+    // the event the write committed, read back raw: the mint's pins
+    let event_of = |rows: &[(Vec<u8>, Vec<u8>)],
+                    id: u8|
+     -> Result<(OutboxEventKey, RequestedEvent), Failure> {
+        for (k, bytes) in rows {
+            let Ok((kh, _)) = validate_key(k) else {
+                continue;
+            };
+            if kh.record_family != 0x70 {
+                continue;
+            }
+            let val = nv_stx_metadata::value::decode_value(&kh, bytes, &[])
+                .map_err(|e| Failure::NoData(format!("event value: {e:?}")))?;
+            let ev = <OutboxEvent as Record>::decode_body(&val.body, val.header.schema_version)
+                .map_err(|e| Failure::NoData(format!("event body: {:?}", e.code())))?;
+            if ev.id == vec![id; 16] {
+                let r = RequestedEvent::decode(&ev.data).ok_or_else(|| {
+                    Failure::Product("the job.requested event has no binding".into())
+                })?;
+                let key = OutboxEventKey {
+                    partition: 0,
+                    commit_order: ev.commit_order,
+                    event: nv_stx_types::id::OutboxEventId::from_bytes([id; 16]).unwrap(),
+                };
+                return Ok((key, r));
+            }
+        }
+        Err(Failure::NoData(format!("no outbox event {id:#04x}")))
+    };
+    let (key, request) = event_of(written, 0x40 ^ 0xF0)?;
+    let job = nv_stx_types::id::JobId::from_bytes([0x40; 16]).unwrap();
+    // the job row the feed enqueued at the request (written raw: the feed's enqueue is not under test here)
+    seed_job(a, job, key.commit_order).await?;
+    let page_ctx = crate::exec::audit_sealer::run_tests::ctx_for(ns_a(), view.bucket.encryption);
+    let page = MetadataScope::for_maintenance(
+        &page_ctx,
+        nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(20)),
+    );
+    let id = MintIdentity {
+        cluster: nv_stx_types::id::ClusterId::from_bytes([0x0c; 16]).unwrap(),
+        boot_epoch: 2,
+    };
+    let before = scan_ns(a).await?;
+    match mint(a, &page, &port, id, key, job, &request, Some(RELEASE)).await {
+        Minted::Context(ctx) => {
+            check(
+                ctx.principal().principal == input.caller.principal
+                    && ctx.access() == nv_stx_types::context::AccessClass::Read
+                    && ctx.principal().credential.id.as_bytes() == &session,
+                || format!("ALLOW mint: the context {:?}", ctx.principal()),
+            )?;
+        }
+        Minted::Refused(c) => return Err(Failure::Product(format!("ALLOW mint refused: {c}"))),
+        Minted::Retry => return Err(Failure::Product("ALLOW mint not decided".into())),
+    }
+    let minted = scan_ns(a).await?;
+    check(
+        count(&minted, 0x70) == count(&before, 0x70) + 1
+            && count(&minted, 0x0B) == count(&before, 0x0B) + 1
+            && minted.len() == before.len() + 2,
+        || {
+            format!(
+                "ALLOW mint wrote {} rows after {}",
+                minted.len(),
+                before.len()
+            )
+        },
+    )?;
+    let again = mint(a, &page, &port, id, key, job, &request, Some(RELEASE)).await;
+    check(matches!(again, Minted::Context(_)), || {
+        "a retried mint did not mint".into()
+    })?;
+    check(scan_ns(a).await? == minted, || {
+        "a retried mint wrote".into()
+    })?;
+    lines.push("ALLOW mint: the requester's read-only context; +1 audit row, +1 marker; a retry writes nothing".into());
+
+    // DENY (credential changed): a second request (CommitId 0x42), then the requester's credential rotation moves its
+    // session's generation past the one the POST recorded
+    let second = create(
+        a,
+        runs(),
+        &ask(OWNER, &versioned(JOB_GEN), 0x06, bucket()),
+        0x42,
+    )
+    .await;
+    check(second.status == 201, || {
+        format!("second request: {second:?}")
+    })?;
+    let after_second = scan_ns(a).await?;
+    let (key2, request2) = event_of(&after_second, 0x42 ^ 0xF0)?;
+    let job2 = nv_stx_types::id::JobId::from_bytes([0x42; 16]).unwrap();
+    seed_job(a, job2, key2.commit_order).await?;
+    let mut m = MemPolicyStore::default();
+    session_row(&mut m, session, OWNER, STATE_ACTIVE, PSG + 1);
+    put_raw_rows(a, m.stored_rows())
+        .await
+        .map_err(|e| Failure::NoData(format!("rotate session: {:?}", e.code())))?;
+    let before = scan_ns(a).await?;
+    let got = mint(a, &page, &port, id, key2, job2, &request2, Some(RELEASE)).await;
+    check(
+        matches!(got, Minted::Refused("EXT_CAPABILITY_DENIED")),
+        || "DENY credential changed: not refused".into(),
+    )?;
+    let refused = scan_ns(a).await?;
+    check(
+        count(&refused, 0x70) == count(&before, 0x70) + 1
+            && count(&refused, 0x0B) == count(&before, 0x0B) + 1,
+        || "DENY credential changed: not exactly one audit row and one marker".into(),
+    )?;
+    let again = mint(a, &page, &port, id, key2, job2, &request2, Some(RELEASE)).await;
+    check(matches!(again, Minted::Refused(_)), || {
+        "a retried refusal did not refuse".into()
+    })?;
+    check(scan_ns(a).await? == refused, || {
+        "a retried refusal wrote".into()
+    })?;
+    lines.push(
+        "DENY credential changed: session generation +1 -> refused (8), +1 audit row, +1 marker; a retry writes nothing"
+            .into(),
+    );
+    Ok(lines)
+}
+
+/// The queued Job `0x82` row of `job` at input `order` of partition 0, written raw under namespace A.
+#[cfg(feature = "dev-gate")]
+async fn seed_job(
+    a: &TikvAuthority,
+    job: nv_stx_types::id::JobId,
+    order: u64,
+) -> Result<(), Failure> {
+    use nv_stx_metadata::authority::JobKey;
+    use nv_stx_metadata::records::job::{JOB_KIND_HOOK_DELIVERY, Job, JobState};
+    let s = ns_a();
+    let k = JobKey { job }
+        .encode_in(&s)
+        .map_err(|e| Failure::NoData(format!("job key: {:?}", e.code())))?;
+    let v = encode_owned(
+        &s,
+        &k,
+        &Job {
+            job_id: job.as_bytes().to_vec(),
+            kind: JOB_KIND_HOOK_DELIVERY,
+            hook: "job.requested".into(),
+            state: u32::from(JobState::Queued.code()),
+            input_partition: 0,
+            input_order: order,
+            input_commit_id: job.as_bytes().to_vec(),
+            updated_ns: 1,
+            ..Job::default()
+        },
+    )
+    .map_err(|e| Failure::NoData(format!("job value: {:?}", e.code())))?;
+    put_raw_rows(a, vec![(k, v)])
+        .await
+        .map_err(|e| Failure::NoData(format!("seed job: {:?}", e.code())))
 }
 
 fn target_tmp() -> PathBuf {
@@ -449,7 +714,7 @@ fn s39_5_job_request_e2e_on_pinned_tikv_pd() {
             .finish(),
     );
     let outcome = rt.block_on(Box::pin(async {
-        tokio::time::timeout(Duration::from_secs(300), halves(&t))
+        tokio::time::timeout(Duration::from_secs(300), Box::pin(halves(&t)))
             .await
             .unwrap_or_else(|_| Err(Failure::NoData("the run exceeded 300 s".into())))
     }));
