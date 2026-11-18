@@ -7975,6 +7975,23 @@ pub trait ReadSnapshot: Send {
         async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
 
+    /// (S4.3 C2; nv-stx5's ruling R-S43C1-d) Whether an MVCC pin of this snapshot's namespace blocks a retirement census
+    /// taken at [`ReadSnapshot::read_ts`] (the census timestamp), under a `RetireCensus` scope only. The implementor
+    /// reads its pins in this same snapshot, never below the GC safe point, and answers only the bool: no pin row, ID or
+    /// timestamp leaves it. `true` when any pin that is not released, covers the namespace and protects a timestamp
+    /// below the census timestamp exists, or when a pin's kind, state or owner scope is not one it knows. A pin row that
+    /// fails its strict decode is an error, never `false` (INV-MD-19). The default refuses with `ERR_FEATURE_DISABLED`:
+    /// a snapshot that cannot read its pins never answers "no pin".
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); `MD_DEADLINE` past the snapshot's hold bound and `MD_SCOPE_VIOLATION` for a
+    /// purpose other than `RetireCensus`, both before any read; `MD_SNAPSHOT_TOO_OLD` for a snapshot at or below the GC
+    /// safe point; `MD_VALUE_MALFORMED` (or the value codec's code) for a pin row that fails decode;
+    /// `ERR_LIMIT_EXCEEDED` for more pin rows than the deployment bound; the store's failure class.
+    fn census_pin_blocks(&mut self) -> impl Future<Output = Result<bool, MdError>> + Send {
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+
     /// Resolves `sel` at [`ReadSnapshot::read_ts`]: the head, then the version, so the release row, the manifest and
     /// the directory entries the caller reads next come from the same timestamp (SEAM-05 R1). `Current` and `Null`
     /// only; `Id(VersionToken)` is `ERR_FEATURE_DISABLED` (§3.7a) before any read.
