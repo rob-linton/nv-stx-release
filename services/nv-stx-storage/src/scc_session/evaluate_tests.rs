@@ -12,7 +12,7 @@
 
 use super::*;
 use nv_stx_auth::authz_evaluate::{
-    Answer, EvaluateRequest, MAX_BODY, Unavailable, decode_result, encode_request,
+    Answer, EvaluateRequest, MAX_BODY, Unavailable, decode_request, decode_result, encode_request,
 };
 use nv_stx_auth::catalogue::{ROLE_NAMESPACE_ADMIN, ROLE_NAMESPACE_KEY_ADMIN};
 use nv_stx_metadata::authority::{NamespaceRoleBindingKey, PolicyStripeKey, StripeScope};
@@ -270,6 +270,155 @@ fn s421_concealed_for_every_no_and_byte_identical_to_an_unknown_namespace() {
     let d = deps();
     d.bind(TENANT, NS_A, 0x15, [0xC5; 16], Vec::new());
     assert_eq!(concealed_bytes(&d, TENANT, NS_A), none);
+}
+
+/// S4.22 task 2 slices 2-3: the namespace metrics read, `mgmt:namespaces.observability.metrics.get`, decided exactly as
+/// the racks read on the same store (the agent's route asks this evaluate, as the racks route does).
+/// - ALLOW: a `namespace.admin` binding on the namespace.
+/// - CONCEALED, byte for byte the racks read's concealed answer but for the echoed action: no binding; a binding on
+///   another namespace of the same tenant; `namespace.key-admin` on the namespace; a principal of another tenant
+///   holding `namespace.admin` in its own tenant's namespace of the same ID.
+#[test]
+fn s422_the_namespace_metrics_read_is_decided_as_the_racks_read() {
+    const METRICS: &str = "mgmt:namespaces.observability.metrics.get";
+    let metrics = |rid: [u8; 16], tenant: [u8; 16]| EvaluateRequest {
+        action: METRICS.parse().unwrap(),
+        ..rq(rid, tenant, NS_A, GEN)
+    };
+    let decide = |d: &Deps, r: &EvaluateRequest| {
+        let l = launch();
+        let mut s = opened(&l, d);
+        answered(&evaluate_as(&mut s, &host(), r), r)
+    };
+    // ALLOW
+    let d = deps();
+    d.bind(TENANT, NS_A, 0x21, ROLE_NAMESPACE_ADMIN, Vec::new());
+    assert_eq!(
+        decide(&d, &metrics(fresh(), TENANT)),
+        Answer::Allow {
+            policy_generation: POLICY
+        }
+    );
+    // CONCEALED: no binding, a binding on B, key-admin on A, and the racks read concealed alike on each
+    let on_b = deps();
+    on_b.bind(TENANT, NS_B, 0x22, ROLE_NAMESPACE_ADMIN, Vec::new());
+    let key_admin = deps();
+    key_admin.bind(TENANT, NS_A, 0x23, ROLE_NAMESPACE_KEY_ADMIN, Vec::new());
+    for d in [deps(), on_b, key_admin] {
+        assert_eq!(decide(&d, &metrics(fresh(), TENANT)), Answer::Concealed);
+        assert_eq!(
+            decide(&d, &rq(fresh(), TENANT, NS_A, GEN)),
+            Answer::Concealed
+        );
+    }
+    // CONCEALED: a principal of TENANT_2 with namespace.admin on TENANT_2's A asks TENANT's A; PRESERVE in its own
+    let d = Deps::new();
+    d.namespace(TENANT, NS_A);
+    d.namespace(TENANT_2, NS_A);
+    d.subject(Some(TENANT_2), PRINCIPAL_ACTIVE, GEN);
+    d.bind(TENANT_2, NS_A, 0x24, ROLE_NAMESPACE_ADMIN, Vec::new());
+    assert_eq!(decide(&d, &metrics(fresh(), TENANT)), Answer::Concealed);
+    assert_eq!(
+        decide(&d, &metrics(fresh(), TENANT_2)),
+        Answer::Allow {
+            policy_generation: POLICY
+        }
+    );
+}
+
+/// The agent's pinned `internal.auz.evaluate` bodies (nv-stx-agent `mgmt/session/tests/ns_metrics.rs`,
+/// `s422_ns_metrics_the_evaluate_the_agent_sends_is_the_pinned_wire_request`): its member asking A's and B's
+/// namespace metrics route, hex.
+const AGENT_GOLDEN_A: &str = include_str!(
+    "../../../nv-stx-agent/src/mgmt/session/tests/fixtures/s422-ns-metrics-evaluate-a.hex"
+);
+const AGENT_GOLDEN_B: &str = include_str!(
+    "../../../nv-stx-agent/src/mgmt/session/tests/fixtures/s422-ns-metrics-evaluate-b.hex"
+);
+/// The agent tests' identities, written out from its `cluster.rs` (`HOME_TENANT`), `racks.rs` (`NS_A`, `NS_B`) and
+/// `ns_metrics.rs` (`MEMBER`); its session record stands at generation 3 ([`GEN`]).
+const AGENT_HOME_TENANT: [u8; 16] = [0x61; 16];
+const AGENT_NS_A: &str = "ns_01h00000000000000000000035";
+const AGENT_NS_B: &str = "ns_01h00000000000000000000036";
+const AGENT_MEMBER: [u8; 16] = [0xa1; 16];
+
+fn unhex(s: &str) -> Vec<u8> {
+    let s = s.trim();
+    assert!(s.len().is_multiple_of(2), "odd hex");
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// S4.22 (XO tenancy MAJOR on #2921 M1): the bytes the agent's namespace metrics route actually sends (pinned on the
+/// agent side through its real cluster listener) decided by this storage's real evaluator over the real catalogue, so
+/// a miswire between the two (a wrong action, the namespace taken from anywhere but the path) fails one side or the
+/// other. Each body is decoded as received; only its request ID is replaced by a fresh one (the dispatch's own).
+/// - ALLOW: `namespace.admin` on A, the member asking A.
+/// - CONCEALED: the member asking B with `namespace.admin` on A only; the member asking A with it on B only (and
+///   PRESERVE: the same member asking B is then allowed).
+// SEAM-14 INV-AUZ-15: the decided target is the namespace the agent's request names
+#[test]
+fn s422_the_agents_pinned_evaluate_request_is_decided_by_the_real_evaluator() {
+    let home = AGENT_HOME_TENANT;
+    let ns_a = *NamespaceId::parse_text(AGENT_NS_A).unwrap().as_bytes();
+    let ns_b = *NamespaceId::parse_text(AGENT_NS_B).unwrap().as_bytes();
+    // the agent's member is the principal this file's seeding helpers bind
+    assert_eq!(PID, AGENT_MEMBER);
+    let pinned = |golden: &str, ns: [u8; 16]| {
+        let mut r = decode_request(&unhex(golden)).unwrap();
+        // the pinned contract, read from the agent's bytes
+        assert_eq!(
+            r.action.as_str(),
+            "mgmt:namespaces.observability.metrics.get"
+        );
+        assert_eq!(r.principal, PrincipalId::from_bytes(AGENT_MEMBER).unwrap());
+        assert_eq!(r.principal_state_generation.get(), GEN);
+        assert_eq!(r.tenant, TenantId::from_bytes(home).unwrap());
+        assert_eq!(r.namespace, NamespaceId::from_bytes(ns).unwrap());
+        r.request_id = fresh();
+        r
+    };
+    let store = || {
+        let d = Deps::new();
+        d.namespace(home, ns_a);
+        d.namespace(home, ns_b);
+        d.subject(Some(home), PRINCIPAL_ACTIVE, GEN);
+        d
+    };
+    let decide = |d: &Deps, r: &EvaluateRequest| {
+        let l = launch();
+        let mut s = opened(&l, d);
+        answered(&evaluate_as(&mut s, &host(), r), r)
+    };
+    // ALLOW: namespace.admin on A, the member asking A
+    let admin_a = store();
+    admin_a.bind(home, ns_a, 0x31, ROLE_NAMESPACE_ADMIN, Vec::new());
+    assert_eq!(
+        decide(&admin_a, &pinned(AGENT_GOLDEN_A, ns_a)),
+        Answer::Allow {
+            policy_generation: POLICY
+        }
+    );
+    // CONCEALED: the member asking B, holding namespace.admin on A only
+    assert_eq!(
+        decide(&admin_a, &pinned(AGENT_GOLDEN_B, ns_b)),
+        Answer::Concealed
+    );
+    // CONCEALED: namespace.admin on B only, asking A; PRESERVE: the same store allows B
+    let admin_b = store();
+    admin_b.bind(home, ns_b, 0x32, ROLE_NAMESPACE_ADMIN, Vec::new());
+    assert_eq!(
+        decide(&admin_b, &pinned(AGENT_GOLDEN_A, ns_a)),
+        Answer::Concealed
+    );
+    assert_eq!(
+        decide(&admin_b, &pinned(AGENT_GOLDEN_B, ns_b)),
+        Answer::Allow {
+            policy_generation: POLICY
+        }
+    );
 }
 
 /// The SEAM-17 co-owner's item 2: the decision itself refuses a principal outside the namespace's tenant asking for

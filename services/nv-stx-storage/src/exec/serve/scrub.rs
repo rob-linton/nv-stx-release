@@ -4,9 +4,11 @@
 //! prefix CRC, block table, `payload_crc32c` and trailer, and the seal index digest; SEAM-04 §3.19 step 3). Each
 //! corrupt record is reported (one ERROR line with the code, pool, allocation, segment, record ID and offset, never a
 //! payload byte, and `nvstx_pf_scrub_corrupt_records_total`) and its segment is held: CP-017 never compacts or
-//! reclaims it, so its bad copy is never relocated or freed. S4.4 slice 3: a record whose ID reads is also handed to the
-//! reclaimer ([`Reclaimer::suspect`]), whose next pass routes it to the S4.12b repair: an erasure-coded member through
-//! its stripe's scrub, a copy of a record with other copies from one of them; a single copy stays reported and held.
+//! reclaims it, so its bad copy is never relocated or freed. A media error (a failed read, a header that fails its
+//! codec) counts and holds the same way (S4.4 slice 3); a segment that changed under the walk is neither. S4.4 slice 3
+//! (#2884): a record whose ID reads is also handed to the reclaimer ([`Reclaimer::suspect`]), whose next pass routes it
+//! to the S4.12b repair: an erasure-coded member through its stripe's scrub, a copy of a record with other copies from
+//! one of them; a single copy stays reported and held.
 //! The hold lives in memory; the next start's scrub finds the record again. The verification runs on this thread,
 //! never on an async worker.
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -111,7 +113,9 @@ impl Scrubber {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .select(now, &keys);
         let mut run = ScrubRun::default();
-        for (store, scope, segment, _) in chosen.iter().filter_map(|&i| listed.get(i)) {
+        // S4.4 task 4 (CT-EXT-68): CP-016's picks admitted as positions in this list only
+        let admitted = super::super::reclaim::admit_selection(&chosen, listed.len());
+        for (store, scope, segment, _) in admitted.iter().filter_map(|&i| listed.get(i)) {
             let v = match store.verify_segment_blocking(scope, segment) {
                 Ok(v) => v,
                 Err(e) => {
@@ -127,6 +131,12 @@ impl Scrubber {
                 records_ok = v.records_ok,
                 "scrub: segment verified"
             );
+            if v.changed {
+                // recycled or reclaimed under the walk: the damage it met may be the new life's bytes, so no count and
+                // no hold; the planner picks the segment again later
+                tracing::debug!(segment = %hex(segment), "scrub: the segment changed under the walk; not reported");
+                continue;
+            }
             if v.corrupt.is_empty() {
                 continue;
             }
