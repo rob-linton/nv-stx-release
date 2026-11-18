@@ -445,5 +445,4 @@ pub(crate) async fn mint<M: MetadataAuthority>(
 }
 
 #[cfg(test)]
-#[path = "requested_mint_tests.rs"]
 mod tests;
