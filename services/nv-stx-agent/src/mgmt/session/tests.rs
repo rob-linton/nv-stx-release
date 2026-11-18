@@ -1152,6 +1152,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/namespaces/{namespace_id}/role-bindings",
         "POST /v1/search",
         "POST /v1/system/membership/members/{node_id}/drain",
+        // S5.8 slice 2: the ingress group's write
+        "PUT /v1/system/ingress-groups/{ingress_group_id}",
         "PUT /v1/system/membership/members/{node_id}",
     ];
     let mut dispatched: Vec<String> = dispatch
