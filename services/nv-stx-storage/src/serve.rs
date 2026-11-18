@@ -1001,14 +1001,20 @@ pub(crate) async fn product_prestart(
                     // q79 C4: chained one-sync, off unless the key turns it on (no v6 replay before C5)
                     ack.set_chained(cfg.object_meta_one_sync_chained);
                 }
-                // SEAM-05 S6.29-P4d: once multi-node product one-sync is on, a multi-holder node with one-sync off gets
-                // a reader-only BenchAck (as a bed's, `bench_ack::reader_only`), so its window starts and its reads,
-                // ResolveRead and listings wait on the other nodes' rows; while the predicate is false, unchanged
+                // SEAM-05 S6.29-P4d: once multi-node product one-sync is on, a node with one-sync off gets a
+                // reader-only BenchAck (as a bed's, `bench_ack::reader_only`), so the exec start can keep its window and
+                // its reads, ResolveRead and listings wait on the other nodes' rows; while the predicate is false,
+                // unchanged. S6.29-P4e (pilot review M1): every node with a catalog, whatever its `holders[]` count: a
+                // one-holder catalog may sit in a ClusterMembership of more, which is not read until below, so the
+                // exec start (`ExecHost::start_product_window`, membership-aware) alone decides whether a window is
+                // started and required. Side effect after the flip: a declared lone one-sync-off node now has a
+                // BenchAck, so `declared` below can be true and the exec start runs `start_product_lease` and its
+                // member fence for it, as it already does for a declared one-sync-on node
                 let bench = crate::exec::bench_ack::product_reader_only(
                     bench,
                     crate::exec::bench_ack::product_read_gate(
                         crate::exec::bench_ack::product_cluster_one_sync_ready(),
-                        crate::exec::bench_ack::stand_ins_multi_holder(&start.catalog),
+                        crate::exec::bench_ack::stand_ins_has_catalog(&start.catalog),
                     ),
                 );
                 if let Some(ack) = &bench {

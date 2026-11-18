@@ -662,14 +662,15 @@ fn p4c_a_multi_holder_product_complete_takes_two_sync_with_the_barrier_installed
     assert!(arm < gate && gate < arm + src[arm..].find("bench.start(").unwrap());
 }
 
-/// S6.29-P4d: a multi-holder product node with one-sync off, and every BenchAck the gate covers (production calls it
-/// with `product_cluster_one_sync_ready`, `false` today).
-fn p4d_reader(ready: bool, catalog: usize) -> Option<Arc<BenchAck>> {
+/// S6.29-P4d: the product prestart's BenchAck of a node with a catalog and one-sync off (production calls the gate with
+/// `product_cluster_one_sync_ready`, `false` today). S6.29-P4e (pilot review M1): the prestart passes
+/// `stand_ins_has_catalog`, so the catalog's `holders[]` count (`_catalog`) no longer enters it; the exec start decides
+/// the window ([`p4e_exec_start`]).
+fn p4d_reader(ready: bool, _catalog: usize) -> Option<Arc<BenchAck>> {
     use super::bench_ack::{product_read_gate, product_reader_only};
-    use super::node_window::product_multi_holder;
     product_reader_only(
         object_meta_gate(None, false),
-        product_read_gate(ready, product_multi_holder(Some(catalog), None)),
+        product_read_gate(ready, true),
     )
 }
 
@@ -737,7 +738,7 @@ fn p4d_ready_multi_holder_one_sync_off_gets_a_reader_only_bench_ack() {
         &src,
         "letbench=crate::exec::bench_ack::product_reader_only(bench,crate::exec::bench_ack::product_read_gate(\
          crate::exec::bench_ack::product_cluster_one_sync_ready(),\
-         crate::exec::bench_ack::stand_ins_multi_holder(&start.catalog),),);",
+         crate::exec::bench_ack::stand_ins_has_catalog(&start.catalog),),);",
     );
     let fallback = gate
         + src[gate..]
@@ -826,13 +827,19 @@ fn p4d_ready_multi_holder_with_a_window_passes_as_before() {
 }
 
 /// S6.29-P4d ALLOW (no single-node change). A lone product node (one holder, membership off or a known count of one)
-/// gets no BenchAck with one-sync off, its one-sync BenchAck is never gated, and with no window it passes the barrier
-/// with no metadata call. The bed's path is not the product gate's (`bench_ack::reader_only`).
+/// is never required to keep a window, its one-sync BenchAck is never gated, and with no window it passes the barrier
+/// with no metadata call. The bed's path is not the product gate's (`bench_ack::reader_only`). S6.29-P4e: with one-sync
+/// off it now gets a reader-only BenchAck at the prestart (every catalog node does), which leaves its reads passing.
 #[test]
 fn p4d_lone_product_node_is_unchanged() {
-    use super::bench_ack::{product_read_gate, stand_ins_multi_holder};
+    use super::bench_ack::{product_read_gate, stand_ins_has_catalog};
     use super::node_window::product_multi_holder;
-    assert!(p4d_reader(true, 1).is_none(), "ALLOW: no BenchAck");
+    let reader = p4d_reader(true, 1).expect("S6.29-P4e: a reader-only BenchAck");
+    assert_eq!(p4e_exec_start(&reader, true, 1), None, "no window");
+    assert!(
+        cross_node_barrier(&reader, &ns(), bucket()),
+        "ALLOW: reads pass"
+    );
     assert!(!product_read_gate(
         true,
         product_multi_holder(Some(1), None)
@@ -841,7 +848,7 @@ fn p4d_lone_product_node_is_unchanged() {
         !product_read_gate(true, product_multi_holder(None, None)),
         "no catalog"
     );
-    assert!(!stand_ins_multi_holder(
+    assert!(!stand_ins_has_catalog(
         &nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::None
     ));
     let lease = WriterLease::new(true, id(A), [7; 16], 20_000, 5_000);
@@ -885,4 +892,157 @@ fn p4d_predicate_false_changes_nothing() {
         "ALLOW: as before"
     );
     assert!(p4d_get(&ack));
+}
+
+/// S6.29-P4e: what `ExecHost::start_product_window` decides on `ack` (its text pinned by
+/// `p4d_ready_multi_holder_without_a_window_refuses_the_read`), with `ready` in place of
+/// `product_cluster_one_sync_ready`: `None` when it starts no window; else whether the window is required (set on
+/// `ack`). The holder count is the start's: `ack`'s writer lease (membership) when set, else the catalog's `holders[]`.
+/// The window itself is not started here (the windowless case: no node identity).
+fn p4e_exec_start(ack: &BenchAck, ready: bool, catalog: usize) -> Option<bool> {
+    let lease = ack.lease();
+    let count = product_holders(catalog, lease.as_deref());
+    if !starts_product_window(count) {
+        return None;
+    }
+    let required = super::bench_ack::product_read_gate(ready, starts_product_window(count));
+    if required {
+        ack.require_window();
+    }
+    Some(required)
+}
+
+/// A declared node's writer lease whose last ClusterMembership read counted `members` ack-capable members.
+fn p4e_lease(members: &[u8]) -> Arc<WriterLease> {
+    let lease = WriterLease::new(true, id(A), [7; 16], 20_000, 5_000);
+    lease.note_members(Some(&record(
+        members.iter().map(|n| (*n, MemberState::Active)).collect(),
+    )));
+    assert_eq!(lease.ack_members(), Some(members.len()), "harness");
+    Arc::new(lease)
+}
+
+/// S6.29-P4e DENY (pilot review M1; multi-node product one-sync on). A catalog naming one holder in a ClusterMembership
+/// of two ack members: before P4e the prestart counted the catalog alone and left a one-sync-off node with no BenchAck,
+/// so no window and no barrier (a stale read after the flip). Now the prestart gives it a reader-only BenchAck, the
+/// exec start counts the membership's two members and requires the window, and with no window the GET's Dispatch
+/// barrier, the cross-node barrier and the writer-lock change's bounded barrier all refuse (retryable). Once its window
+/// is set, the same reads pass.
+#[test]
+fn p4e_one_holder_catalog_in_a_two_member_cluster_gets_a_window_requirement() {
+    use super::bench_ack::product_read_gate;
+    use super::node_window::product_multi_holder;
+    // the defect: the catalog count alone said "lone"
+    assert!(!product_read_gate(
+        true,
+        product_multi_holder(Some(1), None)
+    ));
+    let ack = p4d_reader(true, 1).expect("DENY: a reader-only BenchAck at the prestart");
+    assert!(ack.two_sync_everywhere(), "its PUTs take two-sync");
+    assert!(ack.admit(bucket(), b"k").is_none(), "no early place");
+    ack.set_lease(p4e_lease(&[A, B]));
+    assert_eq!(
+        p4e_exec_start(&ack, true, 1),
+        Some(true),
+        "DENY: the membership's two members require the window"
+    );
+    assert!(!ack.window_kept());
+    assert!(
+        !cross_node_barrier(&ack, &ns(), bucket()),
+        "DENY: no window"
+    );
+    assert!(
+        !super::bench_ack::cross_node_barrier_within(&ack, &ns(), bucket(), Duration::ZERO),
+        "DENY: the writer-lock change's bounded barrier"
+    );
+    assert!(!p4d_get(&ack), "DENY: the GET's Dispatch barrier");
+    // a declared node whose membership count is not known yet is required too (fail closed)
+    let unknown = p4d_reader(true, 1).expect("a reader-only BenchAck");
+    unknown.set_lease(Arc::new(WriterLease::new(
+        true,
+        id(A),
+        [7; 16],
+        20_000,
+        5_000,
+    )));
+    assert_eq!(p4e_exec_start(&unknown, true, 1), Some(true));
+    assert!(!cross_node_barrier(&unknown, &ns(), bucket()));
+    // with its window, the required node's reads pass while no other node lists the bucket
+    let port = Arc::new(Rows::default());
+    port.put(&ns(), empty_row(B, 900));
+    let w = Arc::new(NodeWindows::new(id(A), Arc::clone(&port) as _));
+    w.ready();
+    ack.set_window(w);
+    assert!(cross_node_barrier(&ack, &ns(), bucket()), "ALLOW: windowed");
+    assert!(p4d_get(&ack));
+    // pinned: the prestart decision reads whether there is a catalog, never its holder count
+    let raw = include_str!("../serve.rs");
+    let src: String = raw
+        .lines()
+        .map(|l| l.find("//").map_or(l, |c| &l[..c]))
+        .collect::<String>()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    once(
+        &src,
+        "crate::exec::bench_ack::product_read_gate(crate::exec::bench_ack::product_cluster_one_sync_ready(),\
+         crate::exec::bench_ack::stand_ins_has_catalog(&start.catalog),)",
+    );
+}
+
+/// S6.29-P4e ALLOW (multi-node product one-sync on). A node lone by both counts (a one-holder catalog with membership
+/// off, or a declared node whose membership counts one member) gets the reader-only BenchAck too, but the exec start
+/// starts no window and requires none, so its reads pass the barrier with no metadata call, as before. Its PUTs take
+/// two-sync, as before (one-sync is off).
+#[test]
+fn p4e_lone_by_catalog_and_membership_keeps_reads_passing() {
+    let undeclared = p4d_reader(true, 1).expect("a reader-only BenchAck");
+    let declared = p4d_reader(true, 1).expect("a reader-only BenchAck");
+    declared.set_lease(p4e_lease(&[A]));
+    for ack in [&undeclared, &declared] {
+        assert!(ack.two_sync_everywhere(), "its PUTs take two-sync");
+        assert_eq!(p4e_exec_start(ack, true, 1), None, "no window started");
+        assert!(!ack.window_kept());
+        assert!(cross_node_barrier(ack, &ns(), bucket()), "ALLOW");
+        assert!(super::bench_ack::cross_node_barrier_within(
+            ack,
+            &ns(),
+            bucket(),
+            Duration::ZERO
+        ));
+        assert!(p4d_get(ack), "ALLOW: the GET's Dispatch barrier");
+    }
+    // a catalog of two in a membership of one: the membership decides, no window
+    let shrunk = p4d_reader(true, 2).expect("a reader-only BenchAck");
+    shrunk.set_lease(p4e_lease(&[A]));
+    assert_eq!(p4e_exec_start(&shrunk, true, 2), None);
+    assert!(cross_node_barrier(&shrunk, &ns(), bucket()));
+}
+
+/// S6.29-P4e ALLOW (today, `product_cluster_one_sync_ready` false). Nothing changes: no product node with one-sync
+/// off gets a BenchAck, with or without a catalog, and the exec start requires no window on any count, so a windowless
+/// node's reads pass, as before P4d.
+#[test]
+fn p4e_predicate_false_changes_nothing() {
+    use super::bench_ack::{product_read_gate, product_reader_only};
+    assert!(
+        !product_cluster_one_sync_ready(),
+        "the flip lands on its own"
+    );
+    for has_catalog in [false, true] {
+        let gate = product_read_gate(product_cluster_one_sync_ready(), has_catalog);
+        assert!(!gate);
+        assert!(product_reader_only(object_meta_gate(None, false), gate).is_none());
+    }
+    // a one-sync-on node (it has a BenchAck regardless) in a two-member cluster with a one-holder catalog: the window
+    // starts but is not required, so with none its reads pass
+    let on = object_meta_gate(None, true).expect("on");
+    on.set_lease(p4e_lease(&[A, B]));
+    assert_eq!(
+        p4e_exec_start(&on, product_cluster_one_sync_ready(), 1),
+        Some(false)
+    );
+    assert!(cross_node_barrier(&on, &ns(), bucket()), "ALLOW: as before");
+    assert!(p4d_get(&on));
 }

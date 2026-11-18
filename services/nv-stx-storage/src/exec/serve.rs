@@ -1691,7 +1691,9 @@ impl<S: ExecSource> ExecHost<S> {
             return;
         }
         // SEAM-05 S6.29-P4d: once multi-node product one-sync is on, this multi-holder node's cross-node read barrier
-        // needs its window: set before any return below that leaves none, so a windowless node refuses (fail closed)
+        // needs its window: set before any return below that leaves none, so a windowless node refuses (fail closed).
+        // S6.29-P4e: this is the one place that decides it, from `count` (membership when declared, else the catalog);
+        // the prestart gave every catalog node a BenchAck, so a one-holder catalog in a larger membership arrives here
         let required = super::bench_ack::product_read_gate(
             super::bench_ack::product_cluster_one_sync_ready(),
             starts_product_window(count),

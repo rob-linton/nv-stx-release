@@ -303,7 +303,8 @@ pub(crate) struct BenchAck {
     /// multi-holder catalog; unset (a single-holder product start): no NodeWindow call anywhere.
     window: std::sync::OnceLock<Arc<super::node_window::NodeWindows>>,
     /// SEAM-05 S6.29-P4d: this process's cross-node read barrier needs its window ([`BenchAck::require_window`]): set
-    /// by a multi-holder product start behind [`product_read_gate`], before any read is served. Set and no window (no
+    /// by a multi-holder product start behind [`product_read_gate`], before any read is served (S6.29-P4e: multi-holder
+    /// as the exec start counts it, membership included: `node_window::product_holders`). Set and no window (no
     /// node identity at the window start): [`cross_node_barrier_within`] and [`BenchAck::meta_barrier`] refuse
     /// (retryable), never pass. Unset (a bed, a lone product node, every product start while
     /// [`product_cluster_one_sync_ready`] is false): a node with no window passes as before.
@@ -875,41 +876,43 @@ pub(crate) fn reader_only(ack: Option<Arc<BenchAck>>, bed: bool) -> Option<Arc<B
     Some(ack)
 }
 
-/// SEAM-05 S6.29-P4d: THE read-barrier gate of a multi-holder product node, apart from the const so it is testable
-/// (`ready`: [`product_cluster_one_sync_ready`] in production; `multi_holder`: the product start's multi-holder rule,
-/// `node_window::product_multi_holder` / `node_window::starts_product_window`). `true`: once multi-node product one-sync
-/// is on, another node may hold answered, unpublished writes, so this node keeps a `BenchAck` even with one-sync off
-/// ([`product_reader_only`]) and its cross-node barrier refuses while it has no window ([`BenchAck::require_window`]).
-/// `false` (a lone product node, and every product start while the predicate is false): unchanged. A bed never calls
-/// it ([`reader_only`], [`starts_window`]).
-pub(crate) const fn product_read_gate(ready: bool, multi_holder: bool) -> bool {
-    ready && multi_holder
+/// SEAM-05 S6.29-P4d: THE read-barrier gate of a product node, apart from the const so it is testable (`ready`:
+/// [`product_cluster_one_sync_ready`] in production; `eligible`: what the caller can know at its point of the start).
+/// S6.29-P4e (pilot review M1): it has two callers, and only the second counts holders. The prestart passes
+/// [`stand_ins_has_catalog`]: the ClusterMembership record is not readable there, so every product node with a catalog
+/// gets a reader-only `BenchAck` ([`product_reader_only`]), whatever its catalog `holders[]` count. The exec start
+/// (`ExecHost::start_product_window`), which reads membership, passes `node_window::starts_product_window` over
+/// `node_window::product_holders` and so alone decides whether a window is started and required
+/// ([`BenchAck::require_window`]). `true`: once multi-node product one-sync is on, another node may hold answered,
+/// unpublished writes, so this node keeps a `BenchAck` even with one-sync off and, when the exec start counts more
+/// than one holder, its cross-node barrier refuses while it has no window. `false` (every product start while the
+/// predicate is false): unchanged. A bed never calls it ([`reader_only`], [`starts_window`]).
+pub(crate) const fn product_read_gate(ready: bool, eligible: bool) -> bool {
+    ready && eligible
 }
 
-/// SEAM-05 S6.29-P4d: whether a product start's signed catalog (`stand_ins`) names more than one holder, as
-/// `node_window::product_multi_holder` decides it before any writer lease exists (catalog `holders[]` count only; no
-/// catalog: `false`). No metadata call.
-pub(crate) fn stand_ins_multi_holder(stand_ins: &ProductStandIns) -> bool {
-    let catalog = match stand_ins {
-        ProductStandIns::Catalog(c) => Some(c.holder_count()),
-        ProductStandIns::None => None,
-    };
-    super::node_window::product_multi_holder(catalog, None)
+/// SEAM-05 S6.29-P4e: whether a product start has a signed catalog (`stand_ins`), the prestart's input to
+/// [`product_read_gate`]. Its `holders[]` count is deliberately not read: a catalog naming one holder may sit in a
+/// ClusterMembership naming more, which only the exec start can read (`node_window::product_holders`). No catalog:
+/// `false` (no `product_window`, so no window could start). No metadata call.
+pub(crate) fn stand_ins_has_catalog(stand_ins: &ProductStandIns) -> bool {
+    matches!(stand_ins, ProductStandIns::Catalog(_))
 }
 
 /// SEAM-05 S6.29-P4d: the product twin of [`reader_only`]. A product start with one-sync off has no `BenchAck`
 /// ([`object_meta_gate`] answers `None`), so its reads would wait on no other node. Behind [`product_read_gate`]
 /// (`gate`) it gets a reader-only one: every PUT of the process takes two-sync (no place, so its rows never list a
-/// bucket, and no early answer), and the exec start keeps its window (`ExecHost::start_product_window`). `gate` false,
-/// or a `BenchAck` already present: `ack` as given.
+/// bucket, and no early answer), and the exec start decides its window (`ExecHost::start_product_window`: started and
+/// required on more than one holder by membership or catalog; none on a lone node, whose barrier passes as before).
+/// `gate` false, or a `BenchAck` already present: `ack` as given.
 pub(crate) fn product_reader_only(ack: Option<Arc<BenchAck>>, gate: bool) -> Option<Arc<BenchAck>> {
     if ack.is_some() || !gate {
         return ack;
     }
     let ack = Arc::new(BenchAck::default());
     ack.two_sync_process(
-        "one-sync is off on a multi-holder product node: this node's PUTs take two-sync and its reads wait on the \
-         other nodes' windows",
+        "one-sync is off on a product node: this node's PUTs take two-sync and, with more than one holder, its reads \
+         wait on the other nodes' windows",
     );
     Some(ack)
 }
