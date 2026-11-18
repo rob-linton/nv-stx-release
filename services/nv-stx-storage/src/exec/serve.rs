@@ -4652,6 +4652,8 @@ impl<S: ExecSource> SessionExec<S> {
                     trace_id: Some(*admitted.ctx.request_id().as_bytes()),
                 }
             }),
+            // S4.19 PR-A: created while metering is on, the bucket is counted from its first byte (coverage)
+            metered: super::route_put::metered(self.host.metering),
         };
         match self
             .host
@@ -5873,6 +5875,7 @@ impl<S: ExecSource> SessionExec<S> {
                 .body()
                 .ops
                 .contains(nv_stx_auth::capability::CapOps::RETENTION_BYPASS),
+            metered: super::route_put::metered(self.host.metering),
         };
         let cap = *a.capability.header().capability_id.as_bytes();
         // S6.23 (the md.cleared_at gate): the one stamp-or-not decision, under the key writer fence taken above. A gate
@@ -6569,6 +6572,7 @@ impl<S: ExecSource> SessionExec<S> {
                 gated: None,
                 gate: None,
                 release: None,
+                metered: super::route_put::metered(self.host.metering),
             };
             if let Some(answer) = self.complete_one_sync(a, tmpl, io) {
                 return answer;
@@ -6630,6 +6634,7 @@ impl<S: ExecSource> SessionExec<S> {
             // S4.6 Object Lock slice 2 step 2d (owner ruling nv-stx-8c 7(ii)): G11 in the Complete's transaction, with
             // this publication's one time sample (7(iii)), taken here, before it
             retention_time: super::put::retention_time_sample(),
+            metered: super::route_put::metered(self.host.metering),
         };
         // one transaction whose time grows with the part count (3.7 ms a part measured on b1, 7 November 2026): it runs
         // off the session thread, which keeps answering PING meanwhile, so the lb's liveness never ends the session

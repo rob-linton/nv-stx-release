@@ -1309,6 +1309,10 @@ pub struct CompleteRequest<'a> {
     /// read for update in C7, as a PUT publication checks it; a miss is `IO_PRECONDITION_FAILED` (412) and nothing is
     /// published. `false`: unconditional.
     pub if_none_match_any: bool,
+    /// (S4.19 PR-A) The node's metering switch is on (`[billing] metering_enabled`): an unlimited bucket's assembled
+    /// length is counted on its metered counter ([`super::quota::charge_metered_in`]). `false` (the default
+    /// configuration) charges exactly as before ([`super::quota::charge_in`]): no other usage read or write.
+    pub metered: bool,
 }
 
 /// (WP-D2-02) What an `object.pre-publish` gate is shown for a CompleteMultipartUpload, read before the commit
@@ -1873,12 +1877,13 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         // SEAM-21 INV-ADM-02: (owner ruling R7, F8) on a limited bucket the assembled length, net of the version it
         // replaces (the bucket is unversioned, checked above), is charged here, W1 and E8 in this one transaction; a
         // Complete that does not fit is ADM_QUOTA_EXCEEDED and nothing commits, so multipart never bypasses the limit
-        super::quota::charge_in(
-            txn,
-            req.bucket,
-            super::quota::net_delta(a.total, true, current.as_ref()),
-        )
-        .await?;
+        let delta = super::quota::net_delta(a.total, true, current.as_ref());
+        // SEAM-21 INV-ADM-03: (S4.19 PR-A, XO ruling Q1) the metering-off Complete gains no usage read or write
+        if req.metered {
+            super::quota::charge_metered_in(txn, req.bucket, req.commit_id, delta).await?;
+        } else {
+            super::quota::charge_in(txn, req.bucket, delta).await?;
+        }
         let no_metadata = PutMetadata::default();
         let facts = VersionFacts {
             ctx,

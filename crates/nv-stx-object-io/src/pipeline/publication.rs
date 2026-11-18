@@ -2179,6 +2179,13 @@ async fn attempt<T: GuardedTxn + Send>(
             ahead.push(r);
         }
     }
+    // SEAM-21 INV-ADM-03: (S4.19 PR-A) with metering on and no W1 decision, the commit's metered shard locks here too,
+    // in the same place; with metering off nothing is added (the D36 default path reads and writes no usage)
+    let metered_key = (metering == Metering::Enabled && req.quota.is_none())
+        .then(|| super::quota::metered_key(req.put.bucket, req.commit_id));
+    if let Some(k) = &metered_key {
+        ahead.push(k);
+    }
     // SEAM-03 OD-MD-06: the outbox partition head stays last in the lock order
     ahead.push(&outbox_head);
     // WP-D0-13 task 5 (G1's epoch, G4's lock-record read), as `fenced_bucket`: the writer-lock guard is declared first,
@@ -2329,6 +2336,14 @@ async fn attempt<T: GuardedTxn + Send>(
             .is_some_and(|b| b.record.versioning == Versioning::Unversioned as i32);
         let d = super::quota::net_delta(req.put.len, unversioned, current.as_ref());
         super::quota::convert_in(txn, req.put.bucket, q, d).await?;
+    } else if metered_key.is_some() && metered.is_some() {
+        // SEAM-21 INV-ADM-02: (S4.19 PR-A, XO ruling Q1) metering on, no W1 decision: an unlimited bucket's net change
+        // is counted at W6 on the head read above, in this transaction; never reached with metering off
+        let unversioned = bucket
+            .as_ref()
+            .is_some_and(|b| b.record.versioning == Versioning::Unversioned as i32);
+        let d = super::quota::net_delta(req.put.len, unversioned, current.as_ref());
+        super::quota::count_in(txn, req.put.bucket, req.commit_id, d).await?;
     }
     let mut set = build_over(req, current.as_ref(), body.clone(), disposition)?;
     // S3.5 slice 2 (SEAM-16 §3.17, INV-EXT-27): a derived output's lineage. The version names the artifact (field 24,
