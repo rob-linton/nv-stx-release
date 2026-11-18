@@ -35,7 +35,8 @@ L5  = ["nv-stx-cp-005-backup", "nv-stx-cp-006-telemetry-export", "nv-stx-cp-009-
        "nv-stx-attest-tpm", "nv-stx-attest-bf3",   # attestation providers, no CP number (0.50; SEAM-16 §3.19.6)
        "nv-stx-dev-gate",   # the bed-only development gate, storage's `dev-gate` feature only (check-layers, WP-D1-07)
        "nv-stx-version-lifecycle-reference",   # reference version-lifecycle provider (AWS versioning table), no CP number; storage's provider-version-lifecycle feature only (S4.6)
-       "nv-stx-nvi-06-dts"]   # NVI-06 DTS read-only adapter, no CP number (SEAM-26 §3.14, S4.28); a process provider no service links
+       "nv-stx-nvi-06-dts",   # NVI-06 DTS read-only adapter, no CP number (SEAM-26 §3.14, S4.28); a process provider no service links
+       "nv-stx-nvi-11-redfish"]   # NVI-11 BMC Redfish read-only inventory, no CP number (SEAM-26 §3.16, S4.28 R1); hosting-neutral, no service links it
 L5p = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-rt", "nv-stx-plugin-sdk-macros"]
 L6  = ["nv-stx-cp-001-notifications", "nv-stx-cp-002-inventory", "nv-stx-cp-003-bulk-jobs",
        "nv-stx-cp-004-lifecycle", "nv-stx-cp-007-validator", "nv-stx-cp-008-derived-output",

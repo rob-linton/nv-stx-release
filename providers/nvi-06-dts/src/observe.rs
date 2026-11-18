@@ -274,6 +274,8 @@ impl Observer {
             reads_failed: self.reads_failed,
             counter_resets: self.resets,
             latest,
+            // the DTS adapter reads counters, never an inventory
+            inventory: None,
         })
     }
 }
