@@ -3071,7 +3071,7 @@ pub async fn apply_migration<M: MetadataAuthority, S: EncodedStore>(
     if reclaim_floor(scope).is_some() {
         return Ok(0);
     }
-    // SEAM-04 §3.18: every source span read and verified before the first write
+    // SEAM-04: (§3.18) every source span read and verified before the first write
     let mut sources = Vec::with_capacity(c.live.len());
     for live in &c.live {
         let Ok(len) = usize::try_from(live.locator.span_len) else {
