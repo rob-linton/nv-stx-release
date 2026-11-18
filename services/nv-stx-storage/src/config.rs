@@ -211,6 +211,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_random_below_bytes: Option<u64>,
+    /// S6.27 read depth ([`DATA_READ_PREFETCH_BYTES_KEY`]): how far a window read of a large record advises `WILLNEED`
+    /// past itself; 0 turns it off. Absent: CP-014's architecture default (4 MiB on x86_64, off elsewhere). `data-path`
+    /// builds only; above 64 MiB refuses the start (exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_read_prefetch_bytes: Option<u64>,
     /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
     /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
     /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
@@ -361,7 +367,8 @@ fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
 #[serde(deny_unknown_fields)]
 struct BillingValues {
     /// SEAM-25 §3.22.4 `metering_enabled`: `false` (the default) until CP-023 is installed. `true` writes
-    /// development-only lifecycle evidence (no consumer, no trimmer; one WARN at start).
+    /// development-only lifecycle evidence (retained for the registered `cp023.metering` consumer, which nothing reads
+    /// yet; one WARN at start).
     #[serde(default)]
     metering_enabled: bool,
 }
@@ -539,6 +546,10 @@ pub(crate) const DATA_WRITE_DIRECT_KEY: &str = "data_write_direct";
 #[cfg(feature = "data-path")]
 pub(crate) const DATA_RANDOM_BELOW_BYTES_KEY: &str = "data_random_below_bytes";
 
+/// S6.27 read depth: the key of a window read's prefetch past itself (the architecture default when absent, 0 off).
+#[cfg(feature = "data-path")]
+pub(crate) const DATA_READ_PREFETCH_BYTES_KEY: &str = "data_read_prefetch_bytes";
+
 /// q121: the key of the GET segment readers' file advice (`none`, `sequential` or `random`; the architecture default
 /// when absent).
 #[cfg(feature = "data-path")]
@@ -570,6 +581,10 @@ fn direct_min_object_bytes(n: Option<u64>) -> Result<u64, StorageConfigError> {
 /// S6.29: the data I/O the values name, each key refused at start (exit 78) outside its words or bounds, never
 /// clamped or defaulted silently.
 #[cfg(feature = "data-path")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per data I/O key, each checked on its own (S6.27 adds data_read_prefetch_bytes)"
+)]
 fn data_io(
     read_mode: Option<&str>,
     write_dontneed: Option<bool>,
@@ -578,10 +593,11 @@ fn data_io(
     zero_ahead_off: bool,
     read_advice: Option<&str>,
     random_below_bytes: Option<u64>,
+    read_prefetch_bytes: Option<u64>,
 ) -> Result<nv_stx_cp_014_xfs_store::data_io::DataIo, StorageConfigError> {
     use nv_stx_cp_014_xfs_store::data_io::{
         DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, RANDOM_BELOW_BYTES_CEILING,
-        ReadAdvice, ReadMode,
+        READ_PREFETCH_BYTES_CEILING, ReadAdvice, ReadMode,
     };
     let d = DataIo::default();
     let read_mode = match read_mode {
@@ -616,6 +632,16 @@ fn data_io(
             ));
         }
     };
+    let read_prefetch_bytes = match read_prefetch_bytes {
+        None => d.read_prefetch_bytes,
+        Some(n) if n <= READ_PREFETCH_BYTES_CEILING => n,
+        Some(_) => {
+            return Err(field(
+                DATA_READ_PREFETCH_BYTES_KEY,
+                "0 (off) to 67108864 (64 MiB)",
+            ));
+        }
+    };
     Ok(DataIo {
         read_mode,
         write_dontneed: write_dontneed.unwrap_or(d.write_dontneed),
@@ -624,6 +650,7 @@ fn data_io(
         zero_ahead: !zero_ahead_off,
         read_advice,
         random_below_bytes,
+        read_prefetch_bytes,
     })
 }
 
@@ -834,11 +861,50 @@ struct DevGateValues {
     /// publication. Absent: every output is refused (`EXT_CAPABILITY_DENIED`) and its job dead-lettered, never `Done`.
     #[serde(default)]
     output_grant: Option<String>,
+    /// (S3.5 slice 3b-ii) Write a lineage record (SEAM-16 §3.17, the DerivedArtifact `0x17` row and ObjectVersion
+    /// field 24) with every derived output, in its publication transaction. Absent or `false`: no lineage is written and
+    /// a derived output publishes exactly as before.
+    #[serde(default)]
+    lineage: bool,
+    /// (S3.5 slice 4, XO pre-key item 5) The owner principal of the gate's binding: its PrincipalId, 32 lower-case hex
+    /// digits. Required with `lineage = true` (absent or malformed refuses the table): a lineage record is written only
+    /// when this principal may read every source it names. Ignored with lineage off.
+    #[serde(default)]
+    owner_principal: Option<String>,
 }
 
 /// The key path of the derived-output grant's ID.
 #[cfg(feature = "dev-gate")]
 pub(crate) const OUTPUT_GRANT_KEY: &str = "dev_gate.output_grant";
+
+/// The key path of the lineage binding's owner principal.
+#[cfg(feature = "dev-gate")]
+pub(crate) const OWNER_PRINCIPAL_KEY: &str = "dev_gate.owner_principal";
+
+/// (S3.5 slice 4) The validated `[dev_gate] lineage` with its `owner_principal`: `None` with lineage off; with it on,
+/// the owner, which must be a PrincipalId (32 lower-case hex digits, not all zero).
+///
+/// # Errors
+/// [`OWNER_PRINCIPAL_KEY`] when lineage is on and the owner is absent or malformed.
+#[cfg(feature = "dev-gate")]
+fn lineage_owner(
+    v: Option<&DevGateValues>,
+) -> Result<Option<nv_stx_types::id::PrincipalId>, StorageConfigError> {
+    let Some(v) = v.filter(|v| v.lineage) else {
+        return Ok(None);
+    };
+    v.owner_principal
+        .as_deref()
+        .and_then(id16)
+        .and_then(|b| nv_stx_types::id::PrincipalId::from_bytes(b).ok())
+        .map(Some)
+        .ok_or_else(|| {
+            field(
+                OWNER_PRINCIPAL_KEY,
+                "is required with lineage = true: a PrincipalId, 32 lower-case hex digits, not all zero",
+            )
+        })
+}
 
 /// A 16-byte opaque ID from 32 lower-case hex digits; `None` for anything else, or all zeros.
 #[cfg(feature = "dev-gate")]
@@ -1955,6 +2021,11 @@ pub(crate) struct StorageConfig {
     /// names none and every output is refused.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_output_grant: Option<nv_stx_types::id::DestinationGrantId>,
+    /// (S3.5 slice 3b-ii) `[dev_gate] lineage = true`: every derived output is published with its lineage record.
+    /// `None` (the default, lineage off): none is written. (S3.5 slice 4) With it on, the binding's owner principal
+    /// (`[dev_gate] owner_principal`, required), who must be allowed to read every source a record names.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_lineage: Option<nv_stx_types::id::PrincipalId>,
     /// WP-D2-02 slice 2: `[dev_gate] pre_publish = true`, the gate also answers `object.pre-publish` at W5.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_pre_publish: bool,
@@ -2625,6 +2696,7 @@ fn parse_inner(
             v.data_zero_ahead_off,
             v.data_read_advice.as_deref(),
             v.data_random_below_bytes,
+            v.data_read_prefetch_bytes,
         )?,
         #[cfg(feature = "data-path")]
         direct_min_object_bytes: direct_min_object_bytes(v.data_direct_min_object_bytes)?,
@@ -2648,6 +2720,8 @@ fn parse_inner(
         cp018_provider,
         #[cfg(feature = "dev-gate")]
         dev_gate_output_grant: output_grant(v.dev_gate.as_ref())?,
+        #[cfg(feature = "dev-gate")]
+        dev_gate_lineage: lineage_owner(v.dev_gate.as_ref())?,
         #[cfg(feature = "dev-gate")]
         dev_gate_pre_publish: v.dev_gate.as_ref().is_some_and(|g| g.pre_publish),
         #[cfg(feature = "dev-gate")]

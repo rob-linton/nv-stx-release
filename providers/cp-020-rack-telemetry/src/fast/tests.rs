@@ -331,6 +331,30 @@ fn the_session_ceiling_holds_and_frees() {
     assert!(hub.try_session().is_some());
 }
 
+/// #2566 review MED: the pre-authentication cap holds and frees on its own counter; a full pre-authentication set
+/// takes no session slot, and a full session set takes no pre-authentication slot.
+#[test]
+fn the_preauth_cap_holds_and_frees_apart_from_the_sessions() {
+    let (hub, _) = hub();
+    let hub = Arc::new(
+        Arc::into_inner(hub)
+            .unwrap()
+            .with_max_sessions(1)
+            .with_max_preauth(2),
+    );
+    let a = hub.try_preauth().unwrap();
+    let _b = hub.try_preauth().unwrap();
+    assert!(hub.try_preauth().is_none());
+    assert_eq!((hub.preauth_in_use(), hub.sessions_in_use()), (2, 0));
+    let s = hub.try_session().unwrap();
+    assert!(hub.try_session().is_none());
+    assert_eq!(hub.preauth_in_use(), 2);
+    drop(a);
+    assert!(hub.try_preauth().is_some());
+    drop(s);
+    assert_eq!(hub.sessions_in_use(), 0);
+}
+
 #[test]
 fn debug_shows_no_ticket_material() {
     let (hub, _) = hub();
