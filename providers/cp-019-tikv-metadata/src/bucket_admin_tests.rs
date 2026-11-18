@@ -91,9 +91,20 @@ pub(crate) struct Mem {
     /// (S4.7 slice 5) When set, what an unlocked read (`get`, `scan`) sees: a start-timestamp snapshot taken before
     /// another transaction committed, as TiKV's; a locking read (`get_for_update`) still sees the latest rows.
     frozen: Mutex<Option<BTreeMap<Vec<u8>, Vec<u8>>>>,
+    /// (S4.21 task 5) When set ([`Mem::gated`]), each transaction asks the real `ScopeGate` before every point read,
+    /// put and delete and shows it every point read's answer, in `TikvTxn`'s order. Off by default (the family rule
+    /// only), so every other test sees the double unchanged.
+    gated: bool,
 }
 
 impl Mem {
+    /// (S4.21 task 5) A store whose transactions run the real `ScopeGate`, as `TikvTxn` does.
+    pub(crate) fn gated() -> Self {
+        Self {
+            gated: true,
+            ..Self::default()
+        }
+    }
     /// (S4.7 slice 5) Freezes what unlocked reads see at the rows as they are now, until [`Mem::thaw`].
     pub(crate) fn freeze(&self) {
         *self.frozen.lock().unwrap() = Some(self.snapshot());
@@ -206,12 +217,22 @@ pub(crate) struct MemTxn<'a> {
     /// The transaction's start ts: a test TSO drawn at begin, as TiKV's is from PD (S4.18 T2-1c-2: the A-commit
     /// stores it as `accepted_commit_ts`, above the ticket's barrier).
     start: u64,
+    /// The real gate of this transaction's scope, on a [`Mem::gated`] store only.
+    gate: Option<nv_stx_metadata::scope_gate::ScopeGate>,
 }
 
 impl MemTxn<'_> {
-    fn read<R: Record>(&self, k: &R::Key, locked: bool) -> Result<Option<Versioned<R>>, MdError> {
+    fn read<R: Record>(
+        &mut self,
+        k: &R::Key,
+        locked: bool,
+    ) -> Result<Option<Versioned<R>>, MdError> {
         self.mem.reads.fetch_add(1, Ordering::SeqCst);
         let key = k.encode(&self.scope)?;
+        // TikvTxn's order: the purpose's gate before the store is asked
+        if let Some(g) = &self.gate {
+            g.get::<R>(&key)?;
+        }
         self.mem
             .read_log
             .lock()
@@ -222,9 +243,13 @@ impl MemTxn<'_> {
         } else {
             self.mem.visible().get(&key).cloned()
         };
-        bytes
+        let got = bytes
             .map(|b| crate::authority::decode_record::<R>(&key, &b))
-            .transpose()
+            .transpose()?;
+        if let Some(g) = &mut self.gate {
+            g.read::<R>(&key, got.as_ref());
+        }
+        Ok(got)
     }
 
     fn queue<R: Record>(
@@ -263,6 +288,21 @@ impl MemTxn<'_> {
                     Expect::Revision(r) => Some(Some(r)),
                 },
             )?;
+        }
+        // (S4.21 task 5) TikvTxn's `queue`: every put and delete passes the real gate on a gated store
+        if let Some(g) = &mut self.gate {
+            match v {
+                Some(v) => g.put(
+                    &key,
+                    v,
+                    match expect {
+                        Expect::Any => None,
+                        Expect::Absent => Some(None),
+                        Expect::Revision(r) => Some(Some(r)),
+                    },
+                )?,
+                None => g.delete::<R>(&key)?,
+            }
         }
         // CP-019's header_of: a system-scope administrative value's owner is all-zero, (P9 9b-3) the bootstrap scope's
         // system rows too, whatever tenant the scope carries; a tenant one's names no namespace (WP-D3-19 task 2, a
@@ -490,11 +530,17 @@ impl MetadataAuthority for Mem {
     async fn begin(&self, scope: &MetadataScope, opts: TxnOptions) -> Result<MemTxn<'_>, MdError> {
         opts.check()?;
         self.begins.fetch_add(1, Ordering::SeqCst);
+        let gate = if self.gated {
+            Some(nv_stx_metadata::scope_gate::ScopeGate::new(scope)?)
+        } else {
+            None
+        };
         Ok(MemTxn {
             mem: self,
             scope: scope.clone(),
             writes: Vec::new(),
             start: crate::test_doubles::mem_tso(),
+            gate,
         })
     }
 
