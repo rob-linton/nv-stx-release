@@ -907,21 +907,60 @@ pub(crate) fn release_pass(lease: &WriterLease, join: &Join, stored: &(ClusterMe
     }
 }
 
+/// SEAM-05 S6.29-P4f (P4e review MED-1): what a product start's ClusterMembership read answered
+/// ([`product_membership`]). Membership runs only on [`Self::Declared`] ([`Self::declared`]); the other two leave it
+/// off (no lease, no fence, no thread), as `false` did before P4f.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProductMembership {
+    /// The record names this node (any state but Removed): membership is on.
+    Declared,
+    /// The record was read: there is none, it does not name this node, or it names it Removed. The signed catalog's
+    /// `holders[]` count is authoritative for this node.
+    NotDeclared,
+    /// The read failed or did not finish within its bound: this node cannot know how many holders the cluster has.
+    Unknown,
+}
+
+impl ProductMembership {
+    /// Whether membership runs (the writer lease, the join, the commit fence): [`Self::Declared`] only.
+    pub(crate) fn declared(self) -> bool {
+        self == Self::Declared
+    }
+
+    /// SEAM-05 S6.29-P4f (XO ruling: fail closed): whether this start treats its holder count as unknown, behind
+    /// `bench_ack::product_read_gate` (`ready`: `bench_ack::product_cluster_one_sync_ready` in production). `true`
+    /// (an [`Self::Unknown`] read once multi-node product one-sync is on): every PUT of the process takes two-sync
+    /// (`bench_ack::unknown_membership_two_sync`) and the exec start starts and requires its window
+    /// (`node_window::product_start_holders`), never falling back to the catalog count. `false` (any read while the
+    /// predicate is false): [`Self::Unknown`] is today's undeclared start.
+    pub(crate) const fn unknown_under(self, ready: bool) -> bool {
+        super::bench_ack::product_read_gate(ready, matches!(self, Self::Unknown))
+    }
+}
+
 /// S6.23 M9-1: whether the ClusterMembership record `read` answers names `node` (any entry: a declared node, or one that
-/// joined or was fenced before), awaited once within `bound` at a product start. No record, a failed or late read, or
-/// no entry for `node`: `false` (membership stays off: no lease, no fence, no thread), with one INFO line saying which.
-/// S6.23 M9-2b: a Removed entry is `false` too: a removed node that restarts runs no membership (as before M9), rather
-/// than a join refused on every pass.
-pub(crate) async fn product_declared<F>(read: F, node: NodeId, bound: Duration) -> bool
+/// joined or was fenced before), awaited once within `bound` at a product start. No record or no entry for `node`:
+/// [`ProductMembership::NotDeclared`]; a failed or late read: [`ProductMembership::Unknown`] (SEAM-05 S6.29-P4f). Both
+/// leave membership off (no lease, no fence, no thread), with one INFO line saying which. S6.23 M9-2b: a Removed entry
+/// is `NotDeclared` too: a removed node that restarts runs no membership (as before M9), rather than a join refused on
+/// every pass.
+pub(crate) async fn product_membership<F>(
+    read: F,
+    node: NodeId,
+    bound: Duration,
+) -> ProductMembership
 where
     F: core::future::Future<Output = Result<Option<(ClusterMembership, u64)>, NvStxError>>,
 {
-    let why = match tokio::time::timeout(bound, read).await {
+    let (why, answer) = match tokio::time::timeout(bound, read).await {
         Ok(Ok(Some((r, _))))
             if r.member(node.as_bytes())
                 .is_some_and(|m| m.member_state() == MemberState::Removed) =>
         {
-            "the ClusterMembership record names this node Removed"
+            (
+                "the ClusterMembership record names this node Removed",
+                ProductMembership::NotDeclared,
+            )
         }
         Ok(Ok(Some((r, revision)))) if r.member(node.as_bytes()).is_some() => {
             tracing::info!(
@@ -929,18 +968,31 @@ where
                 "S6.23 M9-1: the ClusterMembership record names this node; membership is on (writer lease, join, \
                  commit fence; no cross-node window)"
             );
-            return true;
+            return ProductMembership::Declared;
         }
-        Ok(Ok(Some(_))) => "the ClusterMembership record does not name this node",
-        Ok(Ok(None)) => "no ClusterMembership record",
-        Ok(Err(_)) => "the ClusterMembership read failed",
-        Err(_) => "the ClusterMembership read did not finish in time",
+        Ok(Ok(Some(_))) => (
+            "the ClusterMembership record does not name this node",
+            ProductMembership::NotDeclared,
+        ),
+        Ok(Ok(None)) => (
+            "no ClusterMembership record",
+            ProductMembership::NotDeclared,
+        ),
+        // SEAM-05 S6.29-P4f: a failed or late read is not "no record": the holder count is unknown
+        Ok(Err(_)) => (
+            "the ClusterMembership read failed",
+            ProductMembership::Unknown,
+        ),
+        Err(_) => (
+            "the ClusterMembership read did not finish in time",
+            ProductMembership::Unknown,
+        ),
     };
     tracing::info!(
         why,
         "S6.23 M9-1: membership is off for this process (no lease, no fence)"
     );
-    false
+    answer
 }
 
 /// The [`MembershipPort`] over CP-019's ClusterMembership calls (the bed's, and a declared product node's).

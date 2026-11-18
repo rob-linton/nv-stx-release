@@ -805,6 +805,11 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// the membership fence before the replay, then the writer lease and the join after it; never the cross-node window.
     /// `false` (every undeclared product start, and the bed, whose window path runs the lease): none of it.
     product_membership: bool,
+    /// SEAM-05 S6.29-P4f: the product start's ClusterMembership read failed or was late, once multi-node product one-sync
+    /// is on ([`ExecHost::with_unknown_membership`]): [`Self::start_product_window`] counts the holders as unknown, so
+    /// the window starts and is required. `false` (every start while `bench_ack::product_cluster_one_sync_ready` is
+    /// false, a bed, a readable membership): unchanged.
+    product_membership_unknown: bool,
     /// S4.6 Object Lock slice 2, TEST BUILDS ONLY: the qualified time a retention write evaluates against. No product
     /// configuration reaches it (the field does not exist outside `cfg(test)`); a product build has no SEAM-06 trusted
     /// time yet (OD-LK-25), so every time-dependent retention change answers `LK_TIME_UNQUALIFIED` (503).
@@ -1114,6 +1119,7 @@ impl<S: ExecSource> ExecHost<S> {
             ),
             release_after_ms: super::membership::DEFAULT_RELEASE_AFTER_MS,
             product_membership: false,
+            product_membership_unknown: false,
             #[cfg(test)]
             test_now: None,
         }
@@ -1383,6 +1389,14 @@ impl<S: ExecSource> ExecHost<S> {
     /// on (a `bench`); `false` changes nothing.
     pub(crate) fn with_product_membership(mut self, declared: bool) -> Self {
         self.product_membership = declared;
+        self
+    }
+
+    /// SEAM-05 S6.29-P4f: the product start's ClusterMembership read failed or was late and multi-node product one-sync
+    /// is on (`membership::ProductMembership::unknown_under`): the window decision counts the holders as unknown
+    /// (`node_window::product_start_holders`). `false` changes nothing.
+    pub(crate) fn with_unknown_membership(mut self, unknown: bool) -> Self {
+        self.product_membership_unknown = unknown;
         self
     }
 
@@ -1682,11 +1696,17 @@ impl<S: ExecSource> ExecHost<S> {
         namespaces: Vec<NamespaceScope>,
     ) {
         use super::node_window::{
-            HolderFloor, MdWindow, NodeWindows, PendingPlaces, product_holders,
+            HolderFloor, MdWindow, NodeWindows, PendingPlaces, product_start_holders,
             spawn_ticks_after_join, starts_product_window,
         };
         let lease = bench.lease();
-        let count = product_holders(holders.len(), lease.as_deref());
+        // SEAM-05 S6.29-P4f: an unknown membership (a failed or late read, once the predicate is true) is an unknown
+        // count: the window starts and is required, never the catalog's count
+        let count = product_start_holders(
+            holders.len(),
+            lease.as_deref(),
+            self.product_membership_unknown,
+        );
         if !starts_product_window(count) {
             return;
         }

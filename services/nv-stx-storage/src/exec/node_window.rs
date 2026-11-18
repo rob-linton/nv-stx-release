@@ -1490,6 +1490,21 @@ pub(crate) fn product_holders(
     }
 }
 
+/// SEAM-05 S6.29-P4f (P4e review MED-1, XO: fail closed): the holder count the exec start's window decision uses
+/// (`ExecHost::start_product_window`). `unknown_membership` (the start's ClusterMembership read failed or was late,
+/// behind the predicate: `membership::ProductMembership::unknown_under`): `None`, the count is not known, so the window
+/// is started and required; it never falls back to the catalog count. Otherwise [`product_holders`].
+pub(crate) fn product_start_holders(
+    catalog: usize,
+    lease: Option<&super::writer_lease::WriterLease>,
+    unknown_membership: bool,
+) -> Option<usize> {
+    if unknown_membership {
+        return None;
+    }
+    product_holders(catalog, lease)
+}
+
 /// S6.29-P4a: whether a product start keeps a window: more than one holder, or a count not known yet (fail closed: a
 /// window only adds waits). One holder keeps none, so a lone product node's PUT and GET make no NodeWindow call.
 pub(crate) fn starts_product_window(holders: Option<usize>) -> bool {

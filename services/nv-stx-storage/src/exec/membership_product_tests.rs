@@ -15,9 +15,18 @@ use nv_stx_types::id::NodeId;
 
 use super::member_clock::Boottime;
 use super::membership::{
-    DEFAULT_RELEASE_AFTER_MS, Join, MEMBERSHIP_PROTOCOL, MembershipPort, join_once,
-    product_declared,
+    DEFAULT_RELEASE_AFTER_MS, Join, MEMBERSHIP_PROTOCOL, MembershipPort, ProductMembership,
+    join_once, product_membership,
 };
+
+/// The pre-P4f boolean answer (membership on or off), exactly as the product start reads it
+/// (`ProductMembership::declared`).
+async fn product_declared<F>(read: F, node: NodeId, bound: Duration) -> bool
+where
+    F: core::future::Future<Output = Result<Option<(ClusterMembership, u64)>, NvStxError>>,
+{
+    product_membership(read, node, bound).await.declared()
+}
 use super::writer_lease::{LeaseCas, LeasePort, WriterLease, renew_and_join, spawn_renewals};
 
 fn id(n: u8) -> NodeId {
@@ -269,6 +278,82 @@ fn s623_m9_1_product_membership_runs_the_lease_thread_only_when_declared() {
     while lease.held_for_ack() {
         assert!(Instant::now() < until, "a fenced lease stayed held");
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// SEAM-05 S6.29-P4f (P4e review MED-1): the start-time read's tri-state, one row per read outcome. A readable answer
+/// is Declared (the record names this node, in any state but Removed) or NotDeclared (Removed, not named, no record:
+/// the catalog count is authoritative); a failed read and a read slower than its bound are Unknown, never NotDeclared.
+/// Only Declared turns membership on, and Unknown is fail-closed only behind the predicate (`unknown_under`).
+#[test]
+fn p4f_product_membership_maps_each_read_outcome() {
+    use ProductMembership::{Declared, NotDeclared, Unknown};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let me = id(0x4C);
+    let bound = Duration::from_millis(200);
+    let ok = |r: Option<(ClusterMembership, u64)>| async move { Ok::<_, NvStxError>(r) };
+    let mut removed = declared(0x4C);
+    removed.state = MemberState::Removed as i32;
+    let readable = [
+        (
+            "Some named",
+            Some((record(vec![declared(0x4C)]), 2)),
+            Declared,
+        ),
+        (
+            "Some named, two members",
+            Some((record(vec![declared(0x4C), declared(0x4D)]), 2)),
+            Declared,
+        ),
+        (
+            "Some Removed",
+            Some((record(vec![removed]), 3)),
+            NotDeclared,
+        ),
+        (
+            "Some not named",
+            Some((record(vec![declared(0x4D)]), 2)),
+            NotDeclared,
+        ),
+        ("None", None, NotDeclared),
+    ];
+    for (case, read, want) in readable {
+        assert_eq!(
+            rt.block_on(product_membership(ok(read), me, bound)),
+            want,
+            "{case}"
+        );
+    }
+    let failed = rt.block_on(product_membership(
+        async { Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build()) },
+        me,
+        bound,
+    ));
+    assert_eq!(failed, Unknown, "Err: the read failed");
+    let late = rt.block_on(product_membership(
+        async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(Some((record(vec![declared(0x4C)]), 2)))
+        },
+        me,
+        bound,
+    ));
+    assert_eq!(
+        late, Unknown,
+        "timeout: even a record naming this node, too late"
+    );
+    // membership runs on Declared only (today's `true`)
+    assert!(Declared.declared());
+    assert!(!NotDeclared.declared() && !Unknown.declared());
+    // fail closed only behind the predicate, and only for Unknown
+    assert!(Unknown.unknown_under(true));
+    assert!(!Declared.unknown_under(true) && !NotDeclared.unknown_under(true));
+    for m in [Declared, NotDeclared, Unknown] {
+        assert!(!m.unknown_under(false), "{m:?}");
+        assert!(!m.unknown_under(super::bench_ack::product_cluster_one_sync_ready()));
     }
 }
 

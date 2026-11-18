@@ -217,7 +217,8 @@ fn p4a_single_holder_product_starts_no_window_and_makes_no_window_call() {
     let start = once(&src, "fnstart_product_window(");
     let decide = once(
         &src,
-        "letcount=product_holders(holders.len(),lease.as_deref());if!starts_product_window(count){return;}",
+        "letcount=product_start_holders(holders.len(),lease.as_deref(),self.product_membership_unknown,);\
+         if!starts_product_window(count){return;}",
     );
     let port = start + src[start..].find("letport=Arc::new(MdWindow{").unwrap();
     assert!(
@@ -750,7 +751,7 @@ fn p4d_ready_multi_holder_one_sync_off_gets_a_reader_only_bench_ack() {
             .unwrap();
     let exec = once(
         &src,
-        "lete=e.with_bench(bench).with_product_membership(declared);",
+        "lete=e.with_bench(bench).with_product_membership(declared).with_unknown_membership(unknown);",
     );
     assert!(gate < reader && reader < fallback && fallback < meta && meta < exec);
 }
@@ -900,8 +901,15 @@ fn p4d_predicate_false_changes_nothing() {
 /// `ack`). The holder count is the start's: `ack`'s writer lease (membership) when set, else the catalog's `holders[]`.
 /// The window itself is not started here (the windowless case: no node identity).
 fn p4e_exec_start(ack: &BenchAck, ready: bool, catalog: usize) -> Option<bool> {
+    p4f_exec_start(ack, ready, catalog, false)
+}
+
+/// S6.29-P4f: [`p4e_exec_start`] with the host's `product_membership_unknown` flag (`unknown`, set by the prestart from
+/// `ProductMembership::unknown_under`), counted as `ExecHost::start_product_window` counts it
+/// (`node_window::product_start_holders`, pinned in `p4a_single_holder_product_starts_no_window_and_makes_no_window_call`).
+fn p4f_exec_start(ack: &BenchAck, ready: bool, catalog: usize, unknown: bool) -> Option<bool> {
     let lease = ack.lease();
-    let count = product_holders(catalog, lease.as_deref());
+    let count = super::node_window::product_start_holders(catalog, lease.as_deref(), unknown);
     if !starts_product_window(count) {
         return None;
     }
@@ -1045,4 +1053,269 @@ fn p4e_predicate_false_changes_nothing() {
     );
     assert!(cross_node_barrier(&on, &ns(), bucket()), "ALLOW: as before");
     assert!(p4d_get(&on));
+}
+
+/// A product start's bounded ClusterMembership read (`authority.cluster_membership()` in production).
+type P4fRead = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Option<(ClusterMembership, u64)>, NvStxError>>>,
+>;
+
+/// The read's bound in these tests (`product_meta::PD_CONNECT_TIMEOUT` in production).
+const P4F_BOUND: Duration = Duration::from_millis(200);
+
+/// A read that answers `r`.
+fn p4f_read(r: Option<(ClusterMembership, u64)>) -> P4fRead {
+    Box::pin(async move { Ok(r) })
+}
+
+/// A read that fails (retryable, as a PD outage answers).
+fn p4f_read_fails() -> P4fRead {
+    Box::pin(async { Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build()) })
+}
+
+/// A read that would have named this node in a two-member cluster, answered after its bound.
+fn p4f_read_late() -> P4fRead {
+    Box::pin(async {
+        tokio::time::sleep(P4F_BOUND * 25).await;
+        Ok(Some((
+            record(vec![(A, MemberState::Active), (B, MemberState::Active)]),
+            2,
+        )))
+    })
+}
+
+/// S6.29-P4f: the product prestart's BenchAck and membership steps (`serve.rs`, pinned in
+/// `p4f_membership_read_failure_requires_the_window`), with `ready` in place of `product_cluster_one_sync_ready` and
+/// node A: the one-sync gate (`one_sync`), the reader-only BenchAck of a catalog node, the bounded read (only with a
+/// BenchAck), then on an unknown count behind the gate every PUT two-sync. Answers the BenchAck, the read's answer and
+/// the exec host's `product_membership_unknown` flag.
+fn p4f_prestart(
+    ready: bool,
+    one_sync: bool,
+    read: P4fRead,
+) -> (
+    Option<Arc<BenchAck>>,
+    super::membership::ProductMembership,
+    bool,
+) {
+    use super::bench_ack::{product_read_gate, product_reader_only, unknown_membership_two_sync};
+    use super::membership::{ProductMembership, product_membership};
+    let bench = product_reader_only(
+        object_meta_gate(None, one_sync),
+        product_read_gate(ready, true),
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let membership = if bench.is_some() {
+        rt.block_on(product_membership(read, id(A), P4F_BOUND))
+    } else {
+        ProductMembership::NotDeclared
+    };
+    let unknown = membership.unknown_under(ready);
+    if unknown && let Some(ack) = &bench {
+        unknown_membership_two_sync(ack);
+    }
+    (bench, membership, unknown)
+}
+
+/// S6.29-P4f DENY (P4e review MED-1, XO ruling: fail closed; multi-node product one-sync on). The start-time
+/// ClusterMembership read fails, or does not finish within its bound, on a node whose signed catalog names one holder
+/// (the cluster would say two). Before P4f that was "no record": membership off, the catalog's one holder, no window,
+/// and no lease, so `lease_held` answered true and one-sync could ack. Now the count is unknown: every PUT of the
+/// process takes two-sync (no early place from admit), whatever one-sync says, and the exec start starts and requires
+/// its window, so with none the GET's Dispatch barrier, the cross-node barrier and the writer-lock change's bounded
+/// barrier refuse (the existing retryable path); once its window is set, reads pass.
+#[test]
+fn p4f_membership_read_failure_requires_the_window() {
+    use super::membership::ProductMembership;
+    for one_sync in [true, false] {
+        for (how, read) in [
+            ("the read failed", p4f_read_fails()),
+            ("the read timed out", p4f_read_late()),
+        ] {
+            let case = format!("one-sync {one_sync}, {how}");
+            let (bench, membership, unknown) = p4f_prestart(true, one_sync, read);
+            let ack = bench.expect("a BenchAck");
+            assert_eq!(membership, ProductMembership::Unknown, "{case}");
+            assert!(!membership.declared(), "{case}: membership stays off");
+            assert!(unknown, "{case}");
+            assert!(ack.lease().is_none(), "{case}: no writer lease");
+            assert!(
+                ack.lease_held(),
+                "{case}: the reason the process must not ack one-sync"
+            );
+            assert!(ack.two_sync_everywhere(), "DENY {case}: every PUT two-sync");
+            assert!(
+                ack.admit(bucket(), b"k").is_none(),
+                "DENY {case}: no early place"
+            );
+            // the defect: the catalog's one holder alone starts no window
+            assert_eq!(p4f_exec_start(&ack, true, 1, false), None, "{case}");
+            assert_eq!(
+                p4f_exec_start(&ack, true, 1, unknown),
+                Some(true),
+                "DENY {case}: an unknown count starts and requires the window"
+            );
+            assert!(!ack.window_kept());
+            assert!(!cross_node_barrier(&ack, &ns(), bucket()), "DENY {case}");
+            assert!(
+                !super::bench_ack::cross_node_barrier_within(&ack, &ns(), bucket(), Duration::ZERO),
+                "DENY {case}: the writer-lock change's bounded barrier"
+            );
+            assert!(!p4d_get(&ack), "DENY {case}: the GET's Dispatch barrier");
+            // with its window, reads pass while no other node lists the bucket
+            let port = Arc::new(Rows::default());
+            port.put(&ns(), empty_row(B, 900));
+            let w = Arc::new(NodeWindows::new(id(A), Arc::clone(&port) as _));
+            w.ready();
+            ack.set_window(w);
+            assert!(
+                cross_node_barrier(&ack, &ns(), bucket()),
+                "{case}: windowed"
+            );
+            assert!(p4d_get(&ack), "{case}: windowed");
+        }
+    }
+    // pinned in the product prestart: the tri-state read (only with a BenchAck), membership on Declared only, the
+    // gated unknown flag, the two-sync before the exec host is built, and the flag handed to the exec host
+    let raw = include_str!("../serve.rs");
+    let src: String = raw
+        .lines()
+        .map(|l| l.find("//").map_or(l, |c| &l[..c]))
+        .collect::<String>()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let read = once(
+        &src,
+        "letmembership=ifbench.is_some(){crate::exec::membership::product_membership(\
+         authority.authority().cluster_membership(),service.issuer.node,crate::product_meta::PD_CONNECT_TIMEOUT,)\
+         .await}else{crate::exec::membership::ProductMembership::NotDeclared};",
+    );
+    let declared = once(&src, "letdeclared=membership.declared();");
+    let gated = once(
+        &src,
+        "letunknown=membership.unknown_under(crate::exec::bench_ack::product_cluster_one_sync_ready()",
+    );
+    let two_sync = once(
+        &src,
+        "ifunknown&&letSome(ack)=&bench{crate::exec::bench_ack::unknown_membership_two_sync(ack);}",
+    );
+    let exec = once(
+        &src,
+        "lete=e.with_bench(bench).with_product_membership(declared).with_unknown_membership(unknown);",
+    );
+    assert!(read < declared && declared < gated && gated < two_sync && two_sync < exec);
+    // and the exec host keeps the flag for its window start (whose count is pinned in the P4a test)
+    once(
+        &serve_src(),
+        "fnwith_unknown_membership(mutself,unknown:bool)->Self{self.product_membership_unknown=unknown;self}",
+    );
+}
+
+/// S6.29-P4f ALLOW (multi-node product one-sync on). A lone node whose read succeeds keeps reads passing: the record
+/// names it with one member (membership on; the lease counts one member), or there is no record (the catalog's one
+/// holder decides). No unknown flag, no window required, and the barriers pass with no metadata call; membership adds
+/// no two-sync (a one-sync-off node is two-sync as before P4f, a one-sync-on node with no record still places).
+#[test]
+fn p4f_lone_node_with_a_successful_read_keeps_reads_passing() {
+    use super::membership::ProductMembership;
+    for one_sync in [true, false] {
+        let (bench, membership, unknown) = p4f_prestart(
+            true,
+            one_sync,
+            p4f_read(Some((record(vec![(A, MemberState::Active)]), 2))),
+        );
+        let declared = bench.expect("a BenchAck");
+        assert_eq!(membership, ProductMembership::Declared);
+        assert!(!unknown);
+        assert_eq!(
+            declared.two_sync_everywhere(),
+            !one_sync,
+            "no two-sync added"
+        );
+        // what the exec start's lease reads: one member
+        declared.set_lease(p4e_lease(&[A]));
+        let (bench, membership, unknown) = p4f_prestart(true, one_sync, p4f_read(None));
+        let none = bench.expect("a BenchAck");
+        assert_eq!(membership, ProductMembership::NotDeclared);
+        assert!(!unknown);
+        assert_eq!(none.two_sync_everywhere(), !one_sync, "no two-sync added");
+        for (case, ack) in [("declared, one member", &declared), ("no record", &none)] {
+            assert_eq!(
+                p4f_exec_start(ack, true, 1, unknown),
+                None,
+                "{case}: no window"
+            );
+            assert!(!ack.window_kept());
+            assert!(cross_node_barrier(ack, &ns(), bucket()), "ALLOW {case}");
+            assert!(
+                super::bench_ack::cross_node_barrier_within(ack, &ns(), bucket(), Duration::ZERO),
+                "ALLOW {case}"
+            );
+            assert!(p4d_get(ack), "ALLOW {case}: the GET's Dispatch barrier");
+        }
+        if one_sync {
+            assert!(none.admit(bucket(), b"k").is_some(), "one-sync kept");
+        }
+    }
+}
+
+/// S6.29-P4f ALLOW (today, `product_cluster_one_sync_ready` false). A failed or late read is today's `false`:
+/// membership off, no unknown flag, no two-sync added (one-sync still places), the catalog count decides the window and
+/// nothing requires one, so a windowless node's reads pass. A one-sync-off node has no BenchAck and reads nothing.
+#[test]
+fn p4f_predicate_false_changes_nothing() {
+    use super::membership::ProductMembership;
+    use super::node_window::product_start_holders;
+    assert!(
+        !product_cluster_one_sync_ready(),
+        "the flip lands on its own"
+    );
+    let ready = product_cluster_one_sync_ready();
+    let (bench, membership, unknown) = p4f_prestart(ready, false, p4f_read_fails());
+    assert!(bench.is_none(), "one-sync off: no BenchAck, no read");
+    assert_eq!(membership, ProductMembership::NotDeclared);
+    assert!(!unknown);
+    for (how, read) in [
+        ("the read failed", p4f_read_fails()),
+        ("the read timed out", p4f_read_late()),
+    ] {
+        let (bench, membership, unknown) = p4f_prestart(ready, true, read);
+        let ack = bench.expect("one-sync on");
+        assert_eq!(membership, ProductMembership::Unknown, "{how}");
+        assert!(!membership.declared(), "{how}: membership off, as today");
+        assert!(!unknown, "{how}: no unknown flag");
+        assert!(ack.lease().is_none());
+        assert!(!ack.two_sync_everywhere(), "{how}: no two-sync added");
+        for catalog in [1, 2] {
+            assert_eq!(
+                product_start_holders(catalog, None, unknown),
+                product_holders(catalog, None),
+                "{how}: the catalog count, as today"
+            );
+        }
+        assert_eq!(
+            p4f_exec_start(&ack, ready, 1, unknown),
+            None,
+            "{how}: no window"
+        );
+        assert!(
+            cross_node_barrier(&ack, &ns(), bucket()),
+            "{how}: as before"
+        );
+        assert!(p4d_get(&ack));
+        assert_eq!(
+            p4f_exec_start(&ack, ready, 2, unknown),
+            Some(false),
+            "{how}: a multi-holder window is not required"
+        );
+        assert!(
+            cross_node_barrier(&ack, &ns(), bucket()),
+            "{how}: as before"
+        );
+        assert!(ack.admit(bucket(), b"k").is_some(), "{how}: one-sync kept");
+    }
 }

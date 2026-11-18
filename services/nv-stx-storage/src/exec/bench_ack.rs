@@ -917,6 +917,21 @@ pub(crate) fn product_reader_only(ack: Option<Arc<BenchAck>>, gate: bool) -> Opt
     Some(ack)
 }
 
+/// SEAM-05 S6.29-P4f (P4e review MED-1, XO: fail closed): a product start whose ClusterMembership read failed or was
+/// late, once multi-node product one-sync is on (`membership::ProductMembership::unknown_under`). Membership is off, so
+/// this process has no writer lease and [`BenchAck::lease_held`] would answer `true`: every PUT of the process takes
+/// two-sync instead (no place, no early answer), whatever one-sync and the catalog say. One WARN line names the cause
+/// even when another fallback already took the process to two-sync.
+pub(crate) fn unknown_membership_two_sync(ack: &BenchAck) {
+    tracing::warn!(
+        "S6.29-P4f: the ClusterMembership read failed or did not finish in time; this node's holder count is unknown: \
+         every PUT takes two-sync and the exec start requires a window (reads refuse, retryable, while it has none)"
+    );
+    ack.two_sync_process(
+        "the ClusterMembership read failed or did not finish in time: this node's holder count is unknown",
+    );
+}
+
 /// Option (A)'s versioning rule (XO, 9 November 2026): the crash replay calls a mark whose head holds a newer generation
 /// Superseded and does not publish it, which loses nothing only in an unversioned bucket (under S3 versioning that
 /// acknowledged PUT must stay readable as a noncurrent version). S6.19 (automatic fallback): the start goes on, and the

@@ -1034,14 +1034,30 @@ pub(crate) async fn product_prestart(
                 }
                 // S6.23 M9-1: membership runs only when the ClusterMembership record names this node (read once,
                 // bounded); no record, a failed read or no entry leaves it off: no lease, no fence, no thread
-                let declared = bench.is_some()
-                    && crate::exec::membership::product_declared(
+                let membership = if bench.is_some() {
+                    crate::exec::membership::product_membership(
                         authority.authority().cluster_membership(),
                         service.issuer.node,
                         crate::product_meta::PD_CONNECT_TIMEOUT,
                     )
-                    .await;
-                let e = e.with_bench(bench).with_product_membership(declared);
+                    .await
+                } else {
+                    crate::exec::membership::ProductMembership::NotDeclared
+                };
+                let declared = membership.declared();
+                // SEAM-05 S6.29-P4f (P4e review MED-1, XO: fail closed): once multi-node product one-sync is on, a
+                // failed or late read leaves the holder count unknown: every PUT takes two-sync (no lease would
+                // otherwise answer `lease_held` true) and the exec start requires a window, never the catalog count.
+                // While the predicate is false, `unknown` is false and an unknown read is today's undeclared start
+                let unknown = membership
+                    .unknown_under(crate::exec::bench_ack::product_cluster_one_sync_ready());
+                if unknown && let Some(ack) = &bench {
+                    crate::exec::bench_ack::unknown_membership_two_sync(ack);
+                }
+                let e = e
+                    .with_bench(bench)
+                    .with_product_membership(declared)
+                    .with_unknown_membership(unknown);
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
                 // S4.13 slice 1 (R32a rule 1): the accelerator capability answer, decided once here, before the
                 // supervisor channel is served; a CapabilityQuery is answered from it and never re-runs discovery
