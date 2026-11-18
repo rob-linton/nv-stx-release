@@ -1005,7 +1005,11 @@ fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCod
         ensure(m.released_by.is_empty(), "details.released_by")?;
         ensure(m.release_tso == 0, "details.release_tso")?;
         return ensure(
-            m.pending_buckets == 0 && m.late_published == 0 && m.dropped == 0,
+            m.pending_buckets == 0
+                && m.late_published == 0
+                && m.dropped == 0
+                && m.superseded == 0
+                && m.held_unresolved == 0,
             "details.final_counts",
         );
     }
@@ -1018,7 +1022,7 @@ fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCod
     if status == Ok(proto::TopMembershipStatus::Provisional) {
         // SEAM-18 INV-TEL-54: a PROVISIONAL record carries no FINAL count
         ensure(
-            m.late_published == 0 && m.dropped == 0,
+            m.late_published == 0 && m.dropped == 0 && m.superseded == 0 && m.held_unresolved == 0,
             "details.final_counts",
         )?;
     }

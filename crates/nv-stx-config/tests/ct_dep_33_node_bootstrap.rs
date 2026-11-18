@@ -407,6 +407,39 @@ fn ct_dep_33_cluster_binds_are_off_by_default_and_distinct() {
     assert_eq!(b.management.bind.len(), 1);
 }
 
+/// S4.21 (XO decision (b)): CP-020's fast-address drop-in is written from node configuration: the first management
+/// bind's address (the Management plane) with the port the caller passes (the SEAM-12 row's), never the agent's own
+/// port; IPv6 in brackets. DENY: port 0 writes nothing, and a wildcard never reaches it (the bind is refused at parse).
+#[test]
+fn ct_dep_33_cp020_fast_dropin_is_the_management_address_and_the_given_port() {
+    let b = NodeBootstrap::parse(MINIMAL).unwrap();
+    assert_eq!(
+        b.cp020_fast_addr(7446),
+        Some("10.9.1.2:7446".parse::<SocketAddr>().unwrap())
+    );
+    assert_eq!(
+        b.cp020_fast_dropin(7446).as_deref(),
+        Some("[Service]\nEnvironment=NVSTX_CP020_FAST_ADDR=10.9.1.2:7446\n")
+    );
+    assert_eq!(
+        nv_stx_config::bootstrap::CP020_FAST_ADDR_ENV,
+        "NVSTX_CP020_FAST_ADDR"
+    );
+    let v6 = MINIMAL.replace("\"10.9.1.2:7443\"", "\"[fd00::2]:7443\", \"10.9.1.2:7443\"");
+    let b6 = NodeBootstrap::parse(&v6).unwrap();
+    assert_eq!(
+        b6.cp020_fast_dropin(7446).as_deref(),
+        Some("[Service]\nEnvironment=NVSTX_CP020_FAST_ADDR=[fd00::2]:7446\n")
+    );
+    // DENY
+    assert_eq!(b.cp020_fast_addr(0), None);
+    assert_eq!(b.cp020_fast_dropin(0), None);
+    assert_eq!(
+        invalid(&MINIMAL.replace("10.9.1.2:7443", "0.0.0.0:7443")),
+        "management.bind"
+    );
+}
+
 #[test]
 fn ct_dep_33_interface_preset_budget_and_owner_rules() {
     for bad in [

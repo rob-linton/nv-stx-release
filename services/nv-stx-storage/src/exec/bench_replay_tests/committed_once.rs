@@ -196,13 +196,14 @@ impl ReplayPort for Port<'_> {
     }
 
     /// The background thread's (and the replay's) `publish_settled`.
-    fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+    fn publish(&self, job: &Job) -> Result<crate::exec::bench_ack::Published, NvStxError> {
         // with a timer: the real publication's conflict backoff sleeps on it (SEAM-05 INV-IO-52)
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
         crate::exec::bench_ack::publish_settled(self, rt.handle(), job)
+            .map(|()| crate::exec::bench_ack::Published::Committed)
     }
 
     /// S6.25 (P): the product's hand-off, as `MdReplay` makes it (the committed feed; no index feed here).
