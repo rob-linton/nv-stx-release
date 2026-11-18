@@ -2353,6 +2353,11 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             per_pool.clone(),
             self.rt.clone(),
         );
+        // S6.29-P4c: whether the reclaimer runs under CP-017's cross-node barrier, visible at runtime
+        tracing::info!(
+            cross_node_barrier = self.reclaim.live().has_remote(),
+            "exec: reclaimer started"
+        );
         // S4.4 slice 2: the scrub, only when `[scrub] bytes_per_s` is above 0 (off by default: no disk reader is added)
         if self.scrub_bytes_per_s > 0 {
             let mut cap = [0u8; 16];

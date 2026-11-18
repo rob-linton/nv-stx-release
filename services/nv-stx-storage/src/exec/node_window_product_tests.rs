@@ -494,6 +494,18 @@ fn p4c_every_start_installs_the_barrier_before_the_reclaimer() {
         install < once(&src, "let_=self.data.set(DataPath{"),
         "installed before the data path is published"
     );
+    // the runtime proof: right after the spawn, the start logs the install's state as the reclaimer sees it
+    let spawn = once(&src, "spawn_reclaimer(self.reclaim.clone(),");
+    let started = once(
+        &src,
+        "tracing::info!(cross_node_barrier=self.reclaim.live().has_remote(),\"exec:reclaimerstarted\");",
+    );
+    assert!(spawn < started, "logged after the reclaimer spawns");
+    assert_eq!(
+        src[spawn..started].matches(';').count(),
+        1,
+        "nothing but the spawn between them"
+    );
     // the raw source: the block sits at the start's own indentation, under no attribute
     let raw = include_str!("serve.rs");
     let at = raw
