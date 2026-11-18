@@ -2,6 +2,8 @@
 //! installation. DENY: another binding's and an unknown installation answer alike (`ERR_CONCEALED_NOT_FOUND`), before the mode;
 //! a production node or a stale epoch is `CON_MODE_EPOCH_STALE`, with no helper request queued. ALLOW: the owner in
 //! development at the request's epoch is bound to cp-023's deciding record; the list shows only the owner's labels.
+//! Audit (SEAM-18 A1): an executed capture writes exactly one `tel.capture.created` before it is answered; a refused
+//! and an outcome-unknown capture write none.
 
 use nv_stx_config::dev_dump::{self as dd, CaptureLabel};
 use nv_stx_config::devmode::NodeMode;
@@ -55,7 +57,7 @@ fn s211_a_dump_is_decided_only_for_the_owner_in_development() {
     let frames = journal_frames(&h);
     let dev = dev_binding(2);
     // ALLOW: the owner, development at the request's epoch: cp-023's deciding record
-    let (instance, seq) = dev_dumps::decide(
+    let (instance, seq, release) = dev_dumps::decide(
         &frames,
         mode(NodeMode::Development, 2),
         principal(BINDING),
@@ -65,6 +67,7 @@ fn s211_a_dump_is_decided_only_for_the_owner_in_development() {
     .unwrap();
     assert_eq!(instance.as_str(), "cp-023");
     assert!(frames.iter().any(|f| f.seq == seq));
+    assert_eq!(release, provider().0);
     // DENY: another binding's installation and an unknown one answer alike, whatever the mode
     let absent = InstallationId::from_bytes([0x5e; 16]).unwrap();
     for m in [
@@ -187,5 +190,118 @@ fn s211_the_dump_list_shows_only_the_owners_captures() {
             .unwrap()
             .dumps
             .is_empty()
+    );
+}
+
+/// The `tel.capture.created` records in the journal: (action, capture ID, core sha256, may_contain_secrets, class).
+fn capture_audits(h: &Arc<ClaimHost>) -> Vec<(u32, Vec<u8>, String, bool, String)> {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    journal_frames(h)
+        .iter()
+        .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+        .filter_map(|f| {
+            let ev = nv_stx_telemetry::audit::decode(&f.payload).unwrap();
+            let e = ev.event();
+            match e.details.as_ref().and_then(|d| d.details.as_ref()) {
+                Some(Details::TelCaptureCreated(c)) => {
+                    assert_eq!(
+                        e.kind_code,
+                        nv_stx_telemetry::audit::kinds::TEL_CAPTURE_CREATED
+                    );
+                    Some((
+                        e.action,
+                        c.capture_id.clone(),
+                        c.core_sha256.clone(),
+                        c.may_contain_secrets,
+                        c.class.clone(),
+                    ))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// ALLOW and DENY of step 5 (SEAM-18 A1, nv-stx3's conditions of 18 November 2026): an executed capture is answered
+/// only after its one `tel.capture.created` record (action 121, secret-bearing, class `dev-capture`) is in the
+/// journal; a refused capture keeps the helper's code and an outcome-unknown one is `ERR_OUTCOME_UNKNOWN`, and
+/// neither writes a record.
+#[test]
+fn s211_only_an_executed_capture_is_audited_before_its_answer() {
+    let d = tmp("dd-audit");
+    let (h, id) = mine(&d.0);
+    let p = h.packages.clone().unwrap();
+    let cp = CaptureId::from_bytes([0x31; 16]).unwrap();
+    let pending = dev_dumps::Pending {
+        principal: principal(BINDING),
+        node: node(),
+        capture_id: cp,
+        request_id: nv_stx_types::id::OperationId::from_bytes([0x32; 16]).unwrap(),
+        installation_id: id,
+        instance: "cp-023".parse().unwrap(),
+        dev_session: DevSessionId::from_bytes([0x42; 16]).unwrap(),
+        development_epoch: NonZeroU64::new(2).unwrap(),
+        journal_seq: 7,
+        release: provider().0,
+    };
+    let report = |c: CaptureId| {
+        dd::DumpReport {
+            capture_id: c,
+            size: 4096,
+            sha256: [0xab; 32],
+            truncated_bytes: 0,
+            unreadable_segments: 1,
+        }
+        .to_detail()
+    };
+    // DENY: refused, no result in time, a failed request, and a report naming another capture write no record
+    let refused = Ok(Some((
+        Outcome::Refused,
+        Some("ERR_CONCEALED_DENIED".to_owned()),
+        String::new(),
+    )));
+    assert_eq!(
+        dev_dumps::settle(&p, &pending, refused).err(),
+        Some(err::ERR_CONCEALED_DENIED)
+    );
+    assert_eq!(
+        dev_dumps::settle(&p, &pending, Ok(None)).err(),
+        Some(err::ERR_OUTCOME_UNKNOWN)
+    );
+    let failed = Err(std::io::Error::other("queue gone"));
+    assert_eq!(
+        dev_dumps::settle(&p, &pending, failed).err(),
+        Some(err::ERR_OUTCOME_UNKNOWN)
+    );
+    let foreign = Ok(Some((
+        Outcome::Executed,
+        None,
+        report(CaptureId::from_bytes([0x33; 16]).unwrap()),
+    )));
+    assert_eq!(
+        dev_dumps::settle(&p, &pending, foreign).err(),
+        Some(err::ERR_INTERNAL)
+    );
+    assert!(capture_audits(&h).is_empty());
+    // ALLOW: executed: exactly one record, then the answer
+    let done = dev_dumps::settle(
+        &p,
+        &pending,
+        Ok(Some((Outcome::Executed, None, report(cp)))),
+    )
+    .unwrap();
+    assert_eq!(
+        (done.capture_id, done.size, done.sha256),
+        (cp, 4096, [0xab; 32])
+    );
+    assert_eq!(
+        capture_audits(&h),
+        vec![(
+            121,
+            cp.as_bytes().to_vec(),
+            "ab".repeat(32),
+            true,
+            "dev-capture".to_owned()
+        )]
     );
 }

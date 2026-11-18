@@ -14,7 +14,9 @@
 //!    dumpable by name and marker ([`dd::dumpable_unit`], CT-DEP-45: `ERR_CONCEALED_DENIED` for a key-holding one);
 //! 4. one helper `dev_dump` request bound to that record, waited for at most [`CAPTURE_WAIT`]: the helper re-checks
 //!    all of it (its module doc) and writes the core; a refusal is the helper's code, no result in time is
-//!    `ERR_OUTCOME_UNKNOWN` (the capture may still be written: `dev.dumps.list` shows it).
+//!    `ERR_OUTCOME_UNKNOWN` (the capture may still be written: `dev.dumps.list` shows it);
+//! 5. executed only: the J1 `tel.capture.created` record is durable before the capture is answered ([`settle`]);
+//!    a refused or unknown capture writes none.
 //!
 //! **list** (a read): the labels in [`dd::DEV_DUMPS_DIR`]`/<capture>/` (root `nvstx-agent` 0440, sealed by the
 //! helper) of installations the binding's delegate created, at most `MAX_DEV_DUMPS`, ascending by capture ID; an
@@ -58,15 +60,15 @@ pub(crate) fn capture(
     let c = DevDumpCapture::decode(body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
     let id = c.installation_id;
     let bound = p.install_txn(|t| {
-        let (instance, seq) = decide(t.journal.frames(), t.mode, owner, dev, &id)?;
+        let (instance, seq, release) = decide(t.journal.frames(), t.mode, owner, dev, &id)?;
         let node = t
             .journal
             .node_id()
             .and_then(|n| NodeId::from_bytes(n).ok())
             .ok_or(err::ERR_INTERNAL)?;
-        Ok((instance, seq, node, t.mode.epoch))
+        Ok((instance, seq, release, node, t.mode.epoch))
     })?;
-    let (instance, seq, node, epoch) = bound;
+    let (instance, seq, release, node, epoch) = bound;
     let mut rng = OsEntropy(SystemRandom::new());
     let capture_id = CaptureId::generate(&mut rng).map_err(|_| err::ERR_INTERNAL)?;
     let request_id = OperationId::generate(&mut rng).map_err(|_| err::ERR_INTERNAL)?;
@@ -85,13 +87,80 @@ pub(crate) fn capture(
     let (queue, results, _) = p.helper();
     // 4. the helper, bounded
     tracing::info!(f.capture_id = %capture_id, f.installation_id = %id.to_text(), f.instance = instance.as_str(),
-        f.dev_session_id = %dev.dev_session_id.to_text(), f.journal_seq = seq,
-        "dev.dumps.capture: dump requested (tel.capture.created pending its audit code)");
-    match helper::submit(queue, results, &req, wait) {
+        f.dev_session_id = %dev.dev_session_id.to_text(), f.journal_seq = seq, "dev.dumps.capture: dump requested");
+    let pending = Pending {
+        principal: owner,
+        node,
+        capture_id,
+        request_id,
+        installation_id: id,
+        instance,
+        dev_session: dev.dev_session_id,
+        development_epoch: dev.development_epoch,
+        journal_seq: seq,
+        release,
+    };
+    settle(p, &pending, helper::submit(queue, results, &req, wait))
+}
+
+/// What a capture's answer and its `tel.capture.created` record need besides the helper's report.
+pub(crate) struct Pending {
+    pub(crate) principal: PrincipalId,
+    pub(crate) node: NodeId,
+    pub(crate) capture_id: CaptureId,
+    pub(crate) request_id: OperationId,
+    pub(crate) installation_id: InstallationId,
+    pub(crate) instance: HostedInstance,
+    pub(crate) dev_session: nv_stx_types::id::DevSessionId,
+    pub(crate) development_epoch: std::num::NonZeroU64,
+    pub(crate) journal_seq: u64,
+    pub(crate) release: [u8; 32],
+}
+
+/// Step 5: the helper's `submitted` outcome. Executed: the report is read, then the card's J1 `tel.capture.created`
+/// record (0x000C0004, action 121) is written through the journal's audit-only door, durable before the capture is
+/// answered (SEAM-18 INV-TEL-02, A1); a record not written is `ERR_OUTCOME_UNKNOWN` (the capture exists, unanswered).
+/// Refused: the helper's code, no record. No result or a failed request: `ERR_OUTCOME_UNKNOWN`, no record, and the
+/// warning carries the capture ID so a later reconcile finds the capture.
+pub(crate) fn settle(
+    p: &PackageHost,
+    w: &Pending,
+    submitted: std::io::Result<Option<(Outcome, Option<String>, String)>>,
+) -> Result<DevDumpCaptured, ErrorCode> {
+    let capture_id = w.capture_id;
+    match submitted {
         Ok(Some((Outcome::Executed, _, detail))) => {
             let r = DumpReport::from_detail(&detail).ok_or(err::ERR_INTERNAL)?;
             if r.capture_id != capture_id {
                 return Err(err::ERR_INTERNAL);
+            }
+            let c = super::console_audit::CaptureCreated {
+                principal: *w.principal.as_bytes(),
+                capture_id: *capture_id.as_bytes(),
+                installation_id: *w.installation_id.as_bytes(),
+                instance: w.instance.as_str().to_owned(),
+                dev_session: *w.dev_session.as_bytes(),
+                development_epoch: w.development_epoch,
+                journal_seq: w.journal_seq,
+                release: w.release,
+                core_size: r.size,
+                core_sha256: r.sha256,
+                truncated_bytes: r.truncated_bytes,
+                unreadable_segments: r.unreadable_segments,
+            };
+            let written = p.install_txn(|t| {
+                let at = super::claim_audit::unix_ns(t.now_unix_ms).ok_or(err::ERR_INTERNAL)?;
+                let ev = super::console_audit::capture_created_decoded(*w.node.as_bytes(), at, &c)
+                    .map_err(|_| err::ERR_INTERNAL)?;
+                t.journal
+                    .append_audit_event(&ev)
+                    .map(|_| ())
+                    .map_err(|_| err::ERR_OUTCOME_UNKNOWN)
+            });
+            if written.is_err() {
+                tracing::warn!(f.capture_id = %capture_id, f.request_id = %w.request_id,
+                    "dev.dumps.capture: the capture was written but its tel.capture.created record was not; not acknowledged");
+                return Err(err::ERR_OUTCOME_UNKNOWN);
             }
             Ok(DevDumpCaptured {
                 capture_id,
@@ -110,12 +179,12 @@ pub(crate) fn capture(
             Err(code)
         }
         Ok(None) => {
-            tracing::warn!(f.capture_id = %capture_id, f.request_id = %request_id,
+            tracing::warn!(f.capture_id = %capture_id, f.request_id = %w.request_id,
                 "dev.dumps.capture: no helper result in time; the outcome is unknown");
             Err(err::ERR_OUTCOME_UNKNOWN)
         }
         Err(e) => {
-            tracing::error!(f.capture_id = %capture_id, f.error_kind = ?e.kind(),
+            tracing::warn!(f.capture_id = %capture_id, f.request_id = %w.request_id, f.error_kind = ?e.kind(),
                 "dev.dumps.capture: the helper request failed; the outcome is unknown");
             Err(err::ERR_OUTCOME_UNKNOWN)
         }
@@ -123,14 +192,14 @@ pub(crate) fn capture(
 }
 
 /// Steps 2 and 3 of the capture over the journal's `frames` and the node's `mode` (module doc): the instance and
-/// the deciding record's seq the helper request is bound to.
+/// the deciding record's seq the helper request is bound to, and its release artifact digest.
 pub(crate) fn decide(
     frames: &[nv_stx_journal::frame::Frame],
     mode: ModeState,
     owner: PrincipalId,
     dev: &DevBinding,
     id: &InstallationId,
-) -> Result<(HostedInstance, u64), ErrorCode> {
+) -> Result<(HostedInstance, u64, [u8; 32]), ErrorCode> {
     // 2. ownership first, from the journal, before the installation is read
     if !installations::created_by(frames, owner, id) {
         return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -148,17 +217,17 @@ pub(crate) fn decide(
         )
     }))
     .map_err(|_| err::ERR_DEPENDENCY_UNAVAILABLE)?;
-    let (instance, seq) = HOSTABLE_PROVIDERS
+    let (instance, seq, release) = HOSTABLE_PROVIDERS
         .iter()
         .find_map(|i| {
             fold.deciding(i)
                 .filter(|(_, r)| r.installation_id == *id && provider_run::runs(r))
-                .and_then(|(s, _)| i.parse::<HostedInstance>().ok().map(|h| (h, s)))
+                .and_then(|(s, r)| i.parse::<HostedInstance>().ok().map(|h| (h, s, r.artifact)))
         })
         .ok_or(err::ERR_FAILED_PREREQUISITE)?;
     // CT-DEP-45: a key-holding (or unmarked) provider never dumps
     dd::dumpable_unit(&dd::provider_service(instance)).map_err(|_| err::ERR_CONCEALED_DENIED)?;
-    Ok((instance, seq))
+    Ok((instance, seq, release))
 }
 
 /// `dev.dumps.list` for the binding's console delegate `owner`, from the labels below `dir` (module doc).
