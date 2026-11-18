@@ -4722,6 +4722,7 @@ mod put_admit_gate {
             gated: None,
             gate: None,
             release: None,
+            metered: false,
         };
         let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16]).unwrap();
         let book = Arc::new(ReceiptBook::with_clock(node, PKG, 1, Some(60_000), || 1_000).unwrap());
@@ -4857,6 +4858,7 @@ mod put_admit_gate {
             gated: None,
             gate: None,
             release: None,
+            metered: false,
         };
         let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16]).unwrap();
         let gate = |receipts| crate::exec::pre_publish::PrePublishGate {
@@ -6230,6 +6232,7 @@ mod delete_spans {
             versioning: None,
             marker_generation: None,
             bypass_governance: false,
+            metered: false,
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
