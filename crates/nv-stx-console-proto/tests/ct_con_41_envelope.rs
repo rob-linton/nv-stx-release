@@ -655,6 +655,211 @@ fn dev_state_snapshot_round_trips_and_refuses_zero_generations_and_unknown_modes
     }
 }
 
+/// S2.11 WP-D1-11, the `dev.processes.list` answer. ALLOW: the op carries group `dev`; a running entry (digest and
+/// uptime) and a `not_installed` one (both `null`) round-trip byte-exactly against an encoding built here from
+/// nv-stx-dcbor values (never the body encoder), as does the empty list; an unlisted top-level key and an entry key
+/// above 4 are ignored (R-C1). DENY: an unknown critical key is `UnknownCriticalKey`; key 0 or a text key in an entry
+/// is `UnknownKey`; a missing key 3, entries out of order or repeated, a 31-byte digest, a text uptime, a bad instance
+/// and more than `MAX_DEV_PROCESSES` entries are `Rule`, on decode and on encode alike.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_processes_round_trip_and_refuse_unknown_keys_and_disorder() {
+    use nv_stx_console_proto::action_groups::ActionGroup;
+    use nv_stx_console_proto::envelope::{
+        DEV_PROCESSES_LIST_OP, DevProcess, DevProcesses, MAX_DEV_PROCESSES, console_op_group,
+    };
+    use nv_stx_types::ArtifactDigest;
+    assert_eq!(DEV_PROCESSES_LIST_OP, "dev.processes.list");
+    assert_eq!(
+        console_op_group(DEV_PROCESSES_LIST_OP),
+        Some(ActionGroup::Dev)
+    );
+    let t = |s: &str| DValue::Text(s.to_owned());
+    let u = DValue::Uint;
+    let entry = |kv: Vec<(DValue, DValue)>| DValue::Map(kv);
+    let good_entry = |instance: &str| {
+        entry(vec![
+            (u(1), t(instance)),
+            (u(2), t("not_installed")),
+            (u(3), DValue::Null),
+            (u(4), DValue::Null),
+        ])
+    };
+    let top = |entries: Vec<DValue>, extra: Vec<(DValue, DValue)>| {
+        let mut m = vec![(u(1), DValue::Array(entries))];
+        m.extend(extra);
+        nv_stx_dcbor::encode(&DValue::Map(m)).unwrap()
+    };
+
+    // ALLOW: byte-exact against the hand-built encoding
+    let x = DevProcesses {
+        processes: vec![
+            DevProcess {
+                instance: "cp-005".to_owned(),
+                state: "not_installed".to_owned(),
+                running_release: None,
+                up_for_s: None,
+            },
+            DevProcess {
+                instance: "cp-023".to_owned(),
+                state: "running".to_owned(),
+                running_release: Some(ArtifactDigest([0xab; 32])),
+                up_for_s: Some(90),
+            },
+        ],
+        critical_keys: Vec::new(),
+    };
+    let want = top(
+        vec![
+            good_entry("cp-005"),
+            entry(vec![
+                (u(1), t("cp-023")),
+                (u(2), t("running")),
+                (u(3), DValue::Bytes(vec![0xab; 32])),
+                (u(4), u(90)),
+            ]),
+        ],
+        vec![],
+    );
+    assert_eq!(x.encode().unwrap(), want);
+    assert_eq!(DevProcesses::decode(&want).unwrap(), x);
+    let empty = DevProcesses::default();
+    assert_eq!(empty.encode().unwrap(), top(vec![], vec![]));
+    assert_eq!(DevProcesses::decode(&top(vec![], vec![])).unwrap(), empty);
+    // ALLOW: an unlisted top-level key and an entry key above 4 are ignored
+    let mut wide = vec![
+        (u(1), t("cp-023")),
+        (u(2), t("not_installed")),
+        (u(3), DValue::Null),
+        (u(4), DValue::Null),
+    ];
+    wide.push((u(5), u(1)));
+    let ignored = top(vec![entry(wide)], vec![(u(9), u(1))]);
+    assert_eq!(
+        DevProcesses::decode(&ignored).unwrap().processes[0].instance,
+        "cp-023"
+    );
+
+    // DENY: an unknown critical key
+    let crit = top(
+        vec![good_entry("cp-023")],
+        vec![(u(0), DValue::Array(vec![u(2)]))],
+    );
+    assert_eq!(
+        DevProcesses::decode(&crit).unwrap_err(),
+        BodyError::UnknownCriticalKey(2)
+    );
+    let mut bad_crit = x.clone();
+    bad_crit.critical_keys = vec![2];
+    assert_eq!(
+        bad_crit.encode().unwrap_err(),
+        BodyError::UnknownCriticalKey(2)
+    );
+    // DENY: key 0, or a key that is not an unsigned integer, inside an entry
+    for k in [u(0), t("x")] {
+        let e = entry(vec![
+            (u(1), t("cp-023")),
+            (u(2), t("running")),
+            (u(3), DValue::Null),
+            (u(4), DValue::Null),
+            (k.clone(), u(1)),
+        ]);
+        assert_eq!(
+            DevProcesses::decode(&top(vec![e], vec![])).unwrap_err(),
+            BodyError::UnknownKey,
+            "{k:?}"
+        );
+    }
+    // DENY (Rule) on decode: a missing key, a wrong form, disorder, a repeat, too many entries
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "no key 1",
+            nv_stx_dcbor::encode(&DValue::Map(vec![])).unwrap(),
+        ),
+        (
+            "no key 3",
+            top(
+                vec![entry(vec![
+                    (u(1), t("cp-023")),
+                    (u(2), t("running")),
+                    (u(4), DValue::Null),
+                ])],
+                vec![],
+            ),
+        ),
+        (
+            "31-byte digest",
+            top(
+                vec![entry(vec![
+                    (u(1), t("cp-023")),
+                    (u(2), t("running")),
+                    (u(3), DValue::Bytes(vec![1; 31])),
+                    (u(4), u(1)),
+                ])],
+                vec![],
+            ),
+        ),
+        (
+            "text uptime",
+            top(
+                vec![entry(vec![
+                    (u(1), t("cp-023")),
+                    (u(2), t("running")),
+                    (u(3), DValue::Null),
+                    (u(4), t("1")),
+                ])],
+                vec![],
+            ),
+        ),
+        (
+            "out of order",
+            top(vec![good_entry("cp-023"), good_entry("cp-005")], vec![]),
+        ),
+        (
+            "repeated",
+            top(vec![good_entry("cp-023"), good_entry("cp-023")], vec![]),
+        ),
+        ("bad instance", top(vec![good_entry("CP-023")], vec![])),
+        (
+            "too many",
+            top(
+                (0..=MAX_DEV_PROCESSES)
+                    .map(|i| good_entry(&format!("p{i:03}")))
+                    .collect(),
+                vec![],
+            ),
+        ),
+    ];
+    for (what, b) in cases {
+        assert_eq!(
+            DevProcesses::decode(&b).unwrap_err().class(),
+            "Rule",
+            "{what}"
+        );
+    }
+    // DENY (Rule) on encode: what the decoder refuses is never written
+    let p = |i: &str| DevProcess {
+        instance: i.to_owned(),
+        state: "running".to_owned(),
+        running_release: None,
+        up_for_s: None,
+    };
+    for bad in [
+        vec![p("cp-023"), p("cp-005")],
+        vec![p("cp-023"), p("cp-023")],
+        vec![p("")],
+        (0..=MAX_DEV_PROCESSES)
+            .map(|i| p(&format!("p{i:03}")))
+            .collect(),
+    ] {
+        let d = DevProcesses {
+            processes: bad,
+            critical_keys: Vec::new(),
+        };
+        assert_eq!(d.encode().unwrap_err().class(), "Rule", "{d:?}");
+    }
+}
+
 // ---- WP-D1-11: dev.faults.arm
 
 mod fault_arm {

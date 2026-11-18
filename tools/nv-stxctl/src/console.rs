@@ -51,7 +51,7 @@
 //!   `GET /v1/system/enrollment-grants[/{eg}]`, the unattended enrollment grants' metadata (state, expiry, the allowed
 //!   fingerprints and delegated actions; never the signed grant or its digest). Read-only; an unknown grant is the
 //!   console's concealed 404, exit 5. The ID is checked as an `EnrollmentGrantId` before any connection.
-//! - `console dev sessions create|list|show|readiness|capabilities|state|start|stop|reset|reseed` (WP-D1-04,
+//! - `console dev sessions create|list|show|readiness|capabilities|state|processes|start|stop|reset|reseed` (WP-D1-04,
 //!   [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
 //! - `console groups …` (WP-D3-29 task 5): the console's device groups ([`groups`]).
 //! - `console administrators create <login> --role <role> --password-file <path>` and
@@ -101,7 +101,8 @@
 //! - `console dev core-bootstraps record|list|show <ds> …` (WP-D1-04, [`dev_core_bootstraps`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/core-bootstraps` records of `nv-stx-plugin core bootstrap`.
 //! - `console dev deployments create|list|show <ds> …` (S2.6, [`dev_deployments`]): the PDK console's
-//!   `/dev/v1/sessions/{ds}/deployments`, a core artifact deployed to one of the session's cards.
+//!   `/dev/v1/sessions/{ds}/deployments`, a core upgrade or a plugin or provider install on one of the session's
+//!   cards.
 //! - `console dev builds request|list|show|cancel <ds> …` (WP-D1-04, [`dev_builds`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/builds` records, which the off-card runner moves on.
 //! - `console dev runs submit|list|show|cancel <ds> …` (WP-D1-04, [`dev_runs`]): the PDK console's
@@ -649,10 +650,18 @@ pub(crate) fn parse_argv_with(
         ["console", "dev", "core-bootstraps", rest @ ..] => {
             ConsoleCommand::DevCoreBootstraps(dev_core_bootstraps::parse(rest, &dev_flags)?)
         }
-        // `--idempotency-key` is also `deploy`'s flag and the scan above filed it there; `create` takes it here
-        ["console", "dev", "deployments", rest @ ..] => ConsoleCommand::DevDeployments(
-            dev_deployments::parse(rest, &dev_flags, idempotency_key.take())?,
-        ),
+        // `--idempotency-key` and `--instance` are also `deploy`'s flags and the scan above filed them there; `create`
+        // takes them here
+        ["console", "dev", "deployments", rest @ ..] => {
+            if let Some(i) = instance.take() {
+                dev_flags.push(("--instance", i));
+            }
+            ConsoleCommand::DevDeployments(dev_deployments::parse(
+                rest,
+                &dev_flags,
+                idempotency_key.take(),
+            )?)
+        }
         ["console", "dev", "builds", rest @ ..] => {
             ConsoleCommand::DevBuilds(dev_builds::parse(rest, &dev_flags)?)
         }
@@ -802,7 +811,7 @@ pub(crate) fn parse_argv_with(
                  <dj_…>`, \
                  `console trust show|set --file <policy.json> --if-match <generation> [--timestamp \
                  <envelope.dsse.json>]`, `console dev sessions \
-                 create|list|show|readiness|capabilities|state|start|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
+                 create|list|show|readiness|capabilities|state|processes|start|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
                  record|list|show`, `console dev bundles create|list|show`, `console dev core-bootstraps \
                  record|list|show`, `console dev deployments create|list|show`, `console dev builds \
                  request|list|show|cancel`, `console dev runs \

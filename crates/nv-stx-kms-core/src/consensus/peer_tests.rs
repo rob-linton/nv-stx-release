@@ -318,7 +318,14 @@ fn member_31() -> PeerMemberView {
         member_id: mid(0x31),
         kms_cert_spki_sha256: [0xc1; 32],
         hardening_digest: [0xd1; 32],
+        admission_id: [0xa1; 16],
     }
+}
+
+/// Another card, admitted for its own certificate (SPKI `c2`), presenting that certificate.
+fn another_card(w: &mut World) {
+    w.peer_spki_sha256 = [0xc2; 32];
+    w.admission.as_mut().unwrap().subject_spki_sha256 = [0xc2; 32];
 }
 
 /// The owned facts of one admission: member 0x31 of authority 0x0a, epoch 4, `prod`, every check passing.
@@ -343,6 +350,7 @@ impl World {
             member_id: mid(0x32),
             kms_cert_spki_sha256: [0xc2; 32],
             hardening_digest: [0xd2; 32],
+            admission_id: [0xa2; 16],
         };
         World {
             chain_valid: true,
@@ -350,7 +358,9 @@ impl World {
             admission: Some(PeerAdmissionDecision {
                 role_kms: true,
                 current: true,
-                floored: false,
+                admission_id: member_31().admission_id,
+                subject_spki_sha256: member_31().kms_cert_spki_sha256,
+                floor: AdmissionFloorRead::Clear,
             }),
             tls_profile_verified: true,
             presented_hardening_digest: Some(member_31().hardening_digest),
@@ -416,13 +426,13 @@ fn allow_a_committed_member_and_an_approved_pending_join() {
 #[test]
 fn deny_each_of_the_eight_checks_alone() {
     type Break = fn(&mut World);
-    let cases: [(Break, PeerAdmissionRefusal); 13] = [
+    let cases: [(Break, PeerAdmissionRefusal); 16] = [
         // 1. chain
         (
             |w| w.chain_valid = false,
             PeerAdmissionRefusal::ChainInvalid,
         ),
-        // 2. admission decision: none, another role, stale, floored
+        // 2. admission decision: none, another role, stale, for another SPKI, floored, stale feed watermark
         (|w| w.admission = None, PeerAdmissionRefusal::NoAdmission),
         (
             |w| w.admission.as_mut().unwrap().role_kms = false,
@@ -433,17 +443,27 @@ fn deny_each_of_the_eight_checks_alone() {
             PeerAdmissionRefusal::AdmissionStale,
         ),
         (
-            |w| w.admission.as_mut().unwrap().floored = true,
+            |w| w.admission.as_mut().unwrap().subject_spki_sha256 = [0xc2; 32],
+            PeerAdmissionRefusal::AdmissionSubjectMismatch,
+        ),
+        (
+            |w| w.admission.as_mut().unwrap().floor = AdmissionFloorRead::Floored,
             PeerAdmissionRefusal::AdmissionFloored,
         ),
-        // 3. membership: an unknown ID; another card's certificate claiming this member
+        (
+            |w| w.admission.as_mut().unwrap().floor = AdmissionFloorRead::FeedStale,
+            PeerAdmissionRefusal::AdmissionFeedStale,
+        ),
+        // 3. membership: an unknown ID; another card's certificate claiming this member; a decision for another
+        //    admission than the member's record names
         (
             |w| w.hello.member_id = mid(0x77),
             PeerAdmissionRefusal::NotAMember,
         ),
+        (another_card, PeerAdmissionRefusal::CertificateMismatch),
         (
-            |w| w.peer_spki_sha256 = [0xc2; 32],
-            PeerAdmissionRefusal::CertificateMismatch,
+            |w| w.admission.as_mut().unwrap().admission_id = [0xa2; 16],
+            PeerAdmissionRefusal::AdmissionIdMismatch,
         ),
         // 4. a removed ID, even if it still sits in a list
         (
@@ -501,7 +521,7 @@ fn deny_each_of_the_eight_checks_alone() {
 fn a_refused_admission_closes_the_session_an_admitted_one_opens_it() {
     let (mut i, mut r) = after_hello();
     let mut bad = World::ok();
-    bad.peer_spki_sha256 = [0xc2; 32];
+    another_card(&mut bad);
     assert_eq!(
         r.admit(&bad.facts()),
         Err(PeerAdmitError::Refused(

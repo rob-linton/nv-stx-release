@@ -1514,15 +1514,15 @@ fn the_bed_metering_table_is_a_canonical_producer_id_and_a_u16_index() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
-/// S4.20 (XO ruling, 16 November 2026): `metering.append` is a product key in every build, default false. ALLOW: absent
-/// table, an empty table and `append = false` are off; `append = true` is carried, with or without (inert, a warning)
-/// a producer assignment. DENY: a non-boolean `append`, and an unknown key beside it.
+/// S4.20: `metering.append` is a product key in every build, default on since the hot-path A/B (XO ruling, 17 November
+/// 2026). ALLOW: an absent table, an empty table and `append = true` are on, `append = false` is off; either is carried
+/// with or without (inert) a producer assignment. DENY: a non-boolean `append`, and an unknown key beside it.
 #[test]
-fn metering_append_is_a_boolean_key_in_every_build_default_off() {
+fn metering_append_is_a_boolean_key_in_every_build_default_on() {
     let c = parse_mapped(&file(values("append-absent"), ROLE)).expect("valid");
-    assert!(!c.metering_append, "absent table: off");
+    assert!(c.metering_append, "absent table: on");
     for (tag, table, want) in [
-        ("append-empty", json!({}), false),
+        ("append-empty", json!({}), true),
         ("append-false", json!({ "append": false }), false),
         ("append-true", json!({ "append": true }), true),
     ] {

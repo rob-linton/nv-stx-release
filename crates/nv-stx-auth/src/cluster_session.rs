@@ -10,7 +10,10 @@
 //! 1. The presented text is an access token (`nvx1a_`, strict parse): else `AUZ_TOKEN_INVALID`, the same answer as an
 //!    unknown token, so the parser is no oracle; nothing is asked.
 //! 2. The lookup answers: a failure is `AUZ_DEPENDENCY_UNAVAILABLE` (503, never a 401 that sends the client to log in
-//!    again).
+//!    again), except metadata quorum loss, which the caller classified from the store's own typed answer
+//!    ([`ResolveFailure::QuorumUnavailable`]) and which stays SEAM-03 `MD_QUORUM_UNAVAILABLE` (SEAM-14 §6, never an
+//!    `AUZ_*` code; SEAM-20 OD-ERR-18). Both are 503 and retryable, decided before anything token-specific, so every
+//!    token that parsed gets the same answer.
 //! 3. Trusted time came with the answer (SEAM-14 §3.7 L721, OD-AUZ-05; XO ruling TT-A1: storage's qualified time, SEAM-06
 //!    T2, over the SCC, as the caller judged it): else `AUZ_TIME_UNTRUSTED` (503, retryable), whatever the answer
 //!    found, so an untrusted clock answers every token alike (storage reads its time before any record, §3.8
@@ -48,8 +51,6 @@ use nv_stx_types::generation::PrincipalStateGeneration;
 use nv_stx_types::id::{ClusterId, CredentialId, PrincipalId};
 use nv_stx_types::principal::{AuthorityScope, PrincipalHome, PrincipalKind};
 
-use crate::AuthError;
-use crate::local::StoreError;
 use crate::realm::Audience;
 use crate::session::{Assurance, Restriction, SessionState};
 use crate::token::{self, TokenHash, TokenKind};
@@ -167,8 +168,64 @@ pub struct ResolveAnswer {
     pub found: Option<(ResolvedSession, ClusterId)>,
 }
 
+/// Why one lookup failed, as the caller classified it. Exhaustive (never `#[non_exhaustive]`, no catch-all), so a new
+/// cause cannot reach a caller's match unnamed. Classified by cause only, never by a count or a timing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolveFailure {
+    /// The store could not be read, or its answer could not be classified: a timeout, a broken channel, a refusal
+    /// other than quorum loss, anything unparsed. [`ClusterRefusal::DependencyUnavailable`].
+    Unavailable,
+    /// The store itself answered metadata quorum loss: SEAM-03's typed `MD_QUORUM_UNAVAILABLE` (CP-019's
+    /// classification of the TiKV/PD error, carried in storage's answer). Never inferred.
+    /// [`ClusterRefusal::QuorumUnavailable`].
+    QuorumUnavailable,
+}
+
 /// One lookup by access-token hash; `Err` when the store cannot be read.
-pub type ResolveFn<'a> = &'a mut dyn FnMut(&TokenHash) -> Result<ResolveAnswer, StoreError>;
+pub type ResolveFn<'a> = &'a mut dyn FnMut(&TokenHash) -> Result<ResolveAnswer, ResolveFailure>;
+
+/// Why [`verify_cluster_access`] refused. Exhaustive (never `#[non_exhaustive]`), so the host's mapping to a code names
+/// every case with no catch-all arm. None carries a token, hash, session or principal field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClusterRefusal {
+    /// `AUZ_TOKEN_INVALID` (401): malformed, unknown, another audience or authority, out of bounds, or a principal
+    /// absent, not Active or at another state generation: one answer for each (INV-AUZ-41).
+    TokenInvalid,
+    /// `AUZ_DEPENDENCY_UNAVAILABLE` (503, retryable): the lookup failed for any cause but quorum loss.
+    DependencyUnavailable,
+    /// SEAM-03 `MD_QUORUM_UNAVAILABLE` (503, retryable): the store answered metadata quorum loss (SEAM-14 §6
+    /// "Metadata quorum loss": never an `AUZ_*` code; a management route renders it SEAM-20 OD-ERR-18 (b)).
+    QuorumUnavailable,
+    /// `AUZ_TIME_UNTRUSTED` (503, retryable): the answer brought no trusted time.
+    TimeUntrusted,
+    /// `AUZ_TOKEN_EXPIRED` (401).
+    TokenExpired,
+    /// `AUZ_SESSION_REVOKED` (401).
+    SessionRevoked,
+}
+
+impl ClusterRefusal {
+    /// The registered code this refusal renders (SEAM-14 §6; `MD_QUORUM_UNAVAILABLE` is SEAM-03's).
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::TokenInvalid => "AUZ_TOKEN_INVALID",
+            Self::DependencyUnavailable => "AUZ_DEPENDENCY_UNAVAILABLE",
+            // SEAM-20 OD-ERR-18: SEAM-14 §6 quorum loss propagates MD_QUORUM_UNAVAILABLE, never an AUZ code
+            Self::QuorumUnavailable => "MD_QUORUM_UNAVAILABLE",
+            Self::TimeUntrusted => "AUZ_TIME_UNTRUSTED",
+            Self::TokenExpired => "AUZ_TOKEN_EXPIRED",
+            Self::SessionRevoked => "AUZ_SESSION_REVOKED",
+        }
+    }
+}
+
+impl fmt::Display for ClusterRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::error::Error for ClusterRefusal {}
 
 /// Whether `rec`'s deadlines sit within §3.7's cluster bounds, measured from its authentication time: a record that
 /// claims a longer life than any issuer may grant is refused, never honoured.
@@ -190,20 +247,27 @@ fn within_bounds(rec: &ClusterSessionView, now: u64) -> bool {
 /// only after the token parsed; its answer brings the one trusted reading.
 ///
 /// # Errors
-/// `AUZ_TOKEN_INVALID`, `AUZ_DEPENDENCY_UNAVAILABLE`, `AUZ_TIME_UNTRUSTED`, `AUZ_TOKEN_EXPIRED` or
-/// `AUZ_SESSION_REVOKED`, as the module docs order them.
+/// [`ClusterRefusal`]: `AUZ_TOKEN_INVALID`, `AUZ_DEPENDENCY_UNAVAILABLE` or `MD_QUORUM_UNAVAILABLE`,
+/// `AUZ_TIME_UNTRUSTED`, `AUZ_TOKEN_EXPIRED` or `AUZ_SESSION_REVOKED`, as the module docs order them.
 pub fn verify_cluster_access(
     presented: &str,
     resolve: ResolveFn<'_>,
-) -> Result<VerifiedClusterSession, AuthError> {
-    let h = token::parse(TokenKind::Access, presented)?;
-    let answer = resolve(&h).map_err(|_| AuthError::DependencyUnavailable)?;
+) -> Result<VerifiedClusterSession, ClusterRefusal> {
+    // every parse failure is the unknown token's answer (token::parse has no other)
+    let h = token::parse(TokenKind::Access, presented).map_err(|_| ClusterRefusal::TokenInvalid)?;
+    // SEAM-20 OD-ERR-18: SEAM-14 §6, classified by the failure's cause alone, before anything the answer found: quorum
+    // loss stays MD_QUORUM_UNAVAILABLE, never an AUZ code; every other failure is AUZ_DEPENDENCY_UNAVAILABLE. Both fail
+    // closed (no session) and are 503, retryable
+    let answer = resolve(&h).map_err(|f| match f {
+        ResolveFailure::Unavailable => ClusterRefusal::DependencyUnavailable,
+        ResolveFailure::QuorumUnavailable => ClusterRefusal::QuorumUnavailable,
+    })?;
     // SEAM-14 OD-AUZ-05: cluster expiry needs trusted time, never the local wall clock (XO ruling TT-A1: storage's
     // qualified time over the SCC); judged before anything the answer found, so an untrusted clock answers every
     // token alike. This is the one reading, used for this request only
-    let now = answer.now_ms.ok_or(AuthError::TimeUntrusted)?;
+    let now = answer.now_ms.ok_or(ClusterRefusal::TimeUntrusted)?;
     let Some((found, cluster)) = answer.found else {
-        return Err(AuthError::TokenInvalid);
+        return Err(ClusterRefusal::TokenInvalid);
     };
     let rec = &found.record;
     // SEAM-14 INV-AUZ-49: the hash in constant time, then this cluster's audience and authority, before any state, so a
@@ -214,25 +278,25 @@ pub fn verify_cluster_access(
         || rec.restriction != Restriction::None
         || !within_bounds(rec, now)
     {
-        return Err(AuthError::TokenInvalid);
+        return Err(ClusterRefusal::TokenInvalid);
     }
     if now >= rec.access_expires_at_ms
         || now >= rec.idle_expires_at_ms
         || now >= rec.absolute_expires_at_ms
     {
-        return Err(AuthError::TokenExpired);
+        return Err(ClusterRefusal::TokenExpired);
     }
     match rec.state {
         SessionState::Active => {}
-        SessionState::Revoked { .. } => return Err(AuthError::SessionRevoked),
-        SessionState::Expired => return Err(AuthError::TokenExpired),
+        SessionState::Revoked { .. } => return Err(ClusterRefusal::SessionRevoked),
+        SessionState::Expired => return Err(ClusterRefusal::TokenExpired),
     }
     // SEAM-03 INV-MD-05: (SEAM-14 §3.7 L704, the principal's current state at every use; nv-stx5's ruling) an absent,
     // foreign, Suspended or Deleted principal, or one whose state generation moved since issue (nv-stx7's ruling),
     // answers exactly like an unknown token, so the answer never tells that the principal still exists
     let standing = match found.standing {
         Some(s) if s.state_generation == rec.principal_state_generation => s,
-        _ => return Err(AuthError::TokenInvalid),
+        _ => return Err(ClusterRefusal::TokenInvalid),
     };
     Ok(VerifiedClusterSession {
         session_id: rec.session_id,
