@@ -74,7 +74,8 @@
 //!
 //! (S3.9 slice 5; nv-stx5's SEAM-03 option (a) and nv-stx7's SEAM-14 condition 2 of 18 November 2026)
 //! [`ScopePurpose::JobRequestAdmin`] (purpose 43) reaches only its own namespace: its actor's Idempotency `0x0B` rows
-//! (point get, insert-if-absent) and outbox partition 0 (events inserted, the head moved by compare-and-set). Its events
+//! (point get, insert-if-absent) and outbox partition 0 (events inserted, the head moved by compare-and-set), and reads
+//! (never writes) its namespace's PluginBinding `0x80` rows and DestinationGrant `0x44` rows for the 403. Its events
 //! are `audit.required` or `job.requested` only. Under every other purpose, restricted or not, an OutboxEvent `0x70`
 //! write of class `job.requested` is refused: the job request's scope is the class's only producer.
 //!
@@ -155,6 +156,7 @@ use crate::authority::FAMILY_BUCKET_RECORD;
 use crate::authority::FAMILY_CLUSTER_BOOTSTRAP;
 use crate::authority::FAMILY_CREDENTIAL_HASH_INDEX;
 use crate::authority::FAMILY_DESTINATION;
+use crate::authority::FAMILY_DESTINATION_GRANT;
 use crate::authority::FAMILY_IDEMPOTENCY;
 use crate::authority::FAMILY_JOB;
 use crate::authority::FAMILY_JOB_IDEMPOTENCY_INDEX;
@@ -468,12 +470,16 @@ pub fn family_admitted(
         ),
         // SEAM-03 INV-MD-02: (S3.9 slice 5, nv-stx5's option (a) of 18 November 2026) a job request writes exactly its
         // own actor's idempotency record and outbox partition 0 (its T1 audit row and its one job.requested event);
-        // `ScopeGate` narrows each to the actor and partition 0, the events to insert-if-absent and their classes
+        // `ScopeGate` narrows each to the actor and partition 0, the events to insert-if-absent and their classes.
+        // Read only, for the route's 403 in the same transaction: the source bucket's binding head and rows and the
+        // DestinationGrant 0x44 row that must cover the job's output
         ScopePurpose::JobRequestAdmin => matches!(
             (family, op),
             (FAMILY_IDEMPOTENCY, Get | Put)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+                | (FAMILY_PLUGIN_BINDING, Get | Scan)
+                | (FAMILY_DESTINATION_GRANT, Get)
         ),
         // SEAM-03 INV-MD-02: S6.25 (F) ruling 2 (SEAM-14), the scan's reads, the job rows, the own cursor, and the
         // event's bucket and version read-only
@@ -880,8 +886,10 @@ impl ScopeGate {
             .get(self.header.len().saturating_add(1)..)
             .unwrap_or_default();
         let ok = match family {
-            // SEAM-03 INV-MD-02: (S3.9 slice 5) a job request never reaches a stripe
+            // SEAM-03 INV-MD-02: (S3.9 slice 5) a job request never reaches a stripe; it reads its namespace's own
+            // binding rows and grant rows (already pinned to the scope's header; `family_admitted` keeps them read-only)
             FAMILY_POLICY_STRIPE if job => false,
+            FAMILY_PLUGIN_BINDING | FAMILY_DESTINATION_GRANT => job,
             // SEAM-03 INV-MD-61: only the scope's own producer's idempotency records, never another producer's
             FAMILY_IDEMPOTENCY => self
                 .profile_idem

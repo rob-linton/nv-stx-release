@@ -1866,7 +1866,62 @@ mod jobs {
             commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
             ..committed(key, commit, 5)
         };
-        emitted(mem, P, order, class, c.encode().unwrap());
+        let data = if class == EventClass::JobRequested {
+            requested_data(c)
+        } else {
+            c.encode().unwrap()
+        };
+        emitted(mem, P, order, class, data);
+    }
+
+    /// (S3.9 slice 5) A `job.requested` event's data: the source `c` and a POST decision's binding.
+    pub(super) fn requested_data(c: Committed) -> Vec<u8> {
+        crate::exec::requested_event::RequestedEvent {
+            source: c,
+            binding: crate::exec::requested_event::JobBinding {
+                principal: nv_stx_types::id::PrincipalId::from_bytes([0x5A; 16]).unwrap(),
+                policy_generation: 1,
+                target_digest: [0x0D; 32],
+                action: "s3:GetObjectVersion".into(),
+                audit_event_id: [0xAE; 16],
+            },
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// (S3.9 slice 5; nv-stx7's SEAM-14 condition 2) DENY: a `job.requested` event whose data carries no valid binding
+    /// (the source alone, as an `object.committed` payload) is never delivered: no job, no hook call. ALLOW: the same
+    /// source with its binding is delivered once.
+    #[test]
+    fn s39_5_a_requested_event_without_its_binding_is_never_delivered() {
+        static NOW: AtomicU64 = AtomicU64::new(96_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        let plain = Committed {
+            generation: InternalGenerationId::from_bytes([0x38; 16]).unwrap(),
+            commit_id: CommitId::from_bytes([0x48; 16]).unwrap(),
+            ..committed(b"k8", 0x28, 5)
+        };
+        emitted(
+            &mem,
+            P,
+            1,
+            EventClass::JobRequested,
+            plain.encode().unwrap(),
+        );
+        shaped(&mem, 2, EventClass::JobRequested, b"k9", 0x39, 0x49);
+        let (f, s) = feed();
+        let f = f
+            .with_kind(FeedKind::REQUESTED)
+            .with_jobs(Jobs::with_holder([0xA8; 16], now));
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.failed), (1, 0, 0));
+        assert_eq!(keys(&s), vec![b"k9".to_vec()]);
+        assert_eq!(enqueued(&f).len(), 1);
     }
 
     /// (S3.9 slice 5a, the SEAM-03 owner's condition 2) DENY both ways: over one outbox holding both classes in the
@@ -2298,7 +2353,7 @@ mod derived_output {
             P,
             1,
             EventClass::JobRequested,
-            request.encode().unwrap(),
+            super::jobs::requested_data(request),
         );
         let sink = Arc::new(Sink::default());
         let (f, s) = feed();

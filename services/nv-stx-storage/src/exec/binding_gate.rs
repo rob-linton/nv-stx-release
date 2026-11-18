@@ -213,6 +213,23 @@ async fn read_bindings<T: GuardedTxn>(
     Ok(Some((bindings, full)))
 }
 
+/// (S3.9 slice 5) Whether a `job.requested` job of the bucket whose bindings are `page` (`None`: no head row; `(rows,
+/// full)` otherwise) would run under one of this process's bindings (`package`): the feed's own plan for hook
+/// [`JOB_REQUESTED`] is `Run` with its binding named. Any other plan (no records, none subscribed, a full page, a
+/// disabled or foreign-release binding) is no.
+pub(crate) fn requested_runs(
+    page: Option<&(Vec<PluginBinding>, bool)>,
+    package: Option<[u8; 32]>,
+) -> bool {
+    match page {
+        Some((bindings, false)) => matches!(
+            bound_from(JOB_REQUESTED, bindings, package),
+            (Plan::Run, Some(_))
+        ),
+        _ => false,
+    }
+}
+
 /// The plan of one page of a bucket's bindings (module doc).
 pub(crate) fn plan_from(bindings: &[PluginBinding], package: Option<[u8; 32]>) -> Plan {
     fold(PUT_ADMIT, bindings, package)
@@ -556,6 +573,65 @@ mod tests {
                 None,
                 "{e:?}"
             );
+        }
+    }
+
+    /// (S3.9 slice 5) The job request's 403 rule. ALLOW: one active binding of this release subscribed to
+    /// `job.requested`. DENY: no head row, no binding, a full page, only `put.admit` or `object.committed`
+    /// subscribers, another release, a disabled binding, no release served here.
+    #[test]
+    fn s39_5_a_job_runs_only_under_an_active_job_requested_binding_of_this_release() {
+        let requested = |n: u8, release: [u8; 32]| PluginBinding {
+            subscriptions: vec![Subscription {
+                hook: JOB_REQUESTED,
+                mode: HookMode::Async as i32,
+                required: false,
+                deadline_ms: 0,
+            }],
+            ..gate(n, release, false)
+        };
+        let page = |b: Vec<PluginBinding>, full: bool| Some((b, full));
+        assert!(requested_runs(
+            page(vec![requested(1, DEV)], false).as_ref(),
+            Some(DEV)
+        ));
+        for (p, package, why) in [
+            (None, Some(DEV), "no head row"),
+            (page(vec![], false), Some(DEV), "no binding"),
+            (
+                page(vec![requested(1, DEV)], true),
+                Some(DEV),
+                "a full page",
+            ),
+            (
+                page(vec![gate(1, DEV, false), observer(2)], false),
+                Some(DEV),
+                "no job.requested subscriber",
+            ),
+            (
+                page(vec![requested(1, OTHER)], false),
+                Some(DEV),
+                "another release",
+            ),
+            (
+                page(vec![requested(1, DEV)], false),
+                None,
+                "no release here",
+            ),
+            (
+                page(
+                    vec![state(
+                        requested(1, DEV),
+                        (DesiredState::Disabled, DisableMode::Cancel as i32),
+                        (EffectiveState::Disabled, 0),
+                    )],
+                    false,
+                ),
+                Some(DEV),
+                "a disabled binding",
+            ),
+        ] {
+            assert!(!requested_runs(p.as_ref(), package), "{why}");
         }
     }
 }

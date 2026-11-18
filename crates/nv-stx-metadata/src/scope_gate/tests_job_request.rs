@@ -202,3 +202,60 @@ fn s39_5_no_purpose_but_job_request_admin_appends_job_requested() {
         "ObjectIo plain put of job.requested",
     );
 }
+
+/// The route's 403 (no `job.requested` binding with a covering grant) is decided in the write's own transaction. ALLOW:
+/// its own namespace's PluginBinding `0x80` head and rows (point get, range read) and a DestinationGrant `0x44` row
+/// (point get). DENY: another namespace's; any write or delete of either; a range read of `0x44`.
+#[test]
+fn s39_5_job_request_admin_reads_its_own_bindings_and_grants_only() {
+    use crate::authority::{DestinationGrantKey, PluginBindingKey};
+    use crate::records::destination_grant::DestinationGrant;
+    use crate::records::plugin_binding::{BindingSetHead, PluginBinding};
+    use nv_stx_types::id::{BindingId, BucketId, DestinationGrantId};
+    let s = job_scope(2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let bucket = BucketId::from_bytes([0xB0; 16]).unwrap();
+    let head = |s: &MetadataScope| PluginBindingKey::head(bucket).encode(s).unwrap();
+    let row = |s: &MetadataScope| {
+        PluginBindingKey::binding(bucket, BindingId::from_bytes([0xB1; 16]).unwrap(), 1)
+            .unwrap()
+            .encode(s)
+            .unwrap()
+    };
+    let grant = |s: &MetadataScope| {
+        DestinationGrantKey {
+            grant: DestinationGrantId::from_bytes([0xD8; 16]).unwrap(),
+        }
+        .encode(s)
+        .unwrap()
+    };
+    // ALLOW
+    g.get::<BindingSetHead>(&head(&s)).unwrap();
+    g.get::<PluginBinding>(&row(&s)).unwrap();
+    g.scan_of::<PluginBinding>().unwrap();
+    g.get::<DestinationGrant>(&grant(&s)).unwrap();
+    // DENY: another namespace's rows
+    let other = job_scope(3);
+    scope_violation(
+        g.get::<PluginBinding>(&row(&other)),
+        "another namespace's binding",
+    );
+    scope_violation(
+        g.get::<DestinationGrant>(&grant(&other)),
+        "another namespace's grant",
+    );
+    // DENY: every write and delete; no range read of grants
+    for expected in [None, Some(None), Some(Some(7))] {
+        scope_violation(
+            g.put::<PluginBinding>(&row(&s), &PluginBinding::default(), expected),
+            "binding write",
+        );
+        scope_violation(
+            g.put::<DestinationGrant>(&grant(&s), &DestinationGrant::default(), expected),
+            "grant write",
+        );
+    }
+    scope_violation(g.delete::<PluginBinding>(&row(&s)), "binding delete");
+    scope_violation(g.delete::<DestinationGrant>(&grant(&s)), "grant delete");
+    scope_violation(g.scan(0x44), "grant range read");
+}

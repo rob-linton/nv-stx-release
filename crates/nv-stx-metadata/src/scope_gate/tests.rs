@@ -114,6 +114,9 @@ const JOB_REQUEST_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x70, Put),
     (0x71, Get),
     (0x71, Put),
+    (0x80, Get),
+    (0x80, Scan),
+    (0x44, Get),
 ];
 
 const DOMAINS: [DomainClass; 5] = [

@@ -1056,6 +1056,24 @@ pub(crate) async fn product_prestart(
                         );
                         #[cfg(all(feature = "dev-gate", not(feature = "provider-cp-018")))]
                         let h = h.with_repository_reader(e.repository_reader(), None);
+                        // (S3.9 slice 5) the job request: the switch, and the release and output grant of the worker
+                        // whose requested feed runs the job (none: every request is 403)
+                        #[cfg(all(feature = "dev-gate", feature = "data-path"))]
+                        let h = h.with_jobs(crate::scc_metadata::job_request::JobsPort {
+                            requested_events: cfg.requested_events,
+                            #[cfg(feature = "dev-worker")]
+                            package: cfg
+                                .dev_worker
+                                .as_ref()
+                                .filter(|w| w.committed)
+                                .map(|w| w.release_digest),
+                            #[cfg(not(feature = "dev-worker"))]
+                            package: None,
+                            #[cfg(feature = "dev-worker")]
+                            grant: cfg.dev_worker.as_ref().and_then(|w| w.output_grant),
+                            #[cfg(not(feature = "dev-worker"))]
+                            grant: None,
+                        });
                         h
                     },
                 );

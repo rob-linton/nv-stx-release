@@ -282,3 +282,7 @@ where
         decision,
     }))
 }
+
+#[cfg(test)]
+#[path = "lb_adapter_job_source_tests.rs"]
+mod tests;

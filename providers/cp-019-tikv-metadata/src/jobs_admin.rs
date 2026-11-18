@@ -7,6 +7,10 @@
 //! - one `job.requested` outbox event, whose `commit_id` is the request's own CommitId (never the source version's),
 //!   both events in partition 0 through one `emit_all`.
 //!
+//! Before a new request is written, the same transaction reads (only) the source bucket's PluginBinding rows and the
+//! DestinationGrant row this node publishes job outputs under, and the caller's [`JobCapability`] judges them: no
+//! `job.requested` binding with a covering grant is `EXT_CAPABILITY_DENIED`, the route's 403, with nothing written.
+//!
 //! No Job record is written here (option (a)): the requested feed enqueues the job from the event, under the ID this
 //! answer names (`JobId` = the request's CommitId bytes). The source's visibility and the caller's read decision were
 //! settled before (storage's `job_request`, the kernel's acceptance); this module trusts nothing of the request but
@@ -15,14 +19,17 @@
 //! A replay under the same key and binding digest answers the stored job and writes nothing (no second audit row, no
 //! second event); the same key with another digest is `ERR_IDEMPOTENCY_KEY_REUSED` (SEAM-20 INV-ERR-24).
 
-use nv_stx_errors::{NvStxError, err, md};
+use nv_stx_errors::{NvStxError, err, ext, md};
 use nv_stx_metadata::authority::{
-    GuardedTxn, IdempotencyRecordKey, MdError, MetadataAuthority, MetadataScope, OutboxEventDraft,
-    OutboxPosition, ScopePurpose, TxnOptions,
+    DestinationGrantKey, GuardedTxn, IdempotencyRecordKey, MAX_SCAN_READ, MdError,
+    MetadataAuthority, MetadataScope, OutboxEventDraft, OutboxPosition, PluginBindingKey,
+    ScopePurpose, ScopedRange, TxnOptions,
 };
 use nv_stx_metadata::outbox::EventClass;
+use nv_stx_metadata::records::destination_grant::DestinationGrant;
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
-use nv_stx_types::id::JobId;
+use nv_stx_metadata::records::plugin_binding::{BindingSetHead, PluginBinding};
+use nv_stx_types::id::{BucketId, DestinationGrantId, JobId};
 
 use crate::namespace_profile::ProfileIdempotency;
 
@@ -51,6 +58,25 @@ pub struct JobRequested {
     pub replayed: bool,
 }
 
+/// What the route's 403 reads in the write's own transaction (read only; the scope gate admits nothing else of them).
+#[derive(Clone, Debug, Default)]
+pub struct CapabilityRows {
+    /// The source bucket's PluginBinding `0x80` rows and whether the page was full; `None`: the bucket has no binding
+    /// head row (and no binding).
+    pub bindings: Option<(Vec<PluginBinding>, bool)>,
+    /// The DestinationGrant `0x44` row the job's output would be published under; `None`: none named, or no row.
+    pub grant: Option<DestinationGrant>,
+}
+
+/// The route's 403 check (nv-stx's ruling (A): only after the source is visible and the read accepted): the source
+/// `bucket`, the grant this node publishes job outputs under (`None`: none) and `covers`, the caller's judgement of
+/// the rows (a `job.requested` binding this node runs, and a grant that covers its output now).
+pub struct JobCapability<C> {
+    pub bucket: BucketId,
+    pub grant: Option<DestinationGrantId>,
+    pub covers: C,
+}
+
 fn violation() -> MdError {
     NvStxError::builder(md::MD_SCOPE_VIOLATION).build()
 }
@@ -59,22 +85,26 @@ fn malformed(why: &'static str) -> MdError {
     MdError::from(nv_stx_metadata::error::MdCodecError::ValueMalformed(why))
 }
 
-/// Writes one job request (module docs). `drafts` is called only for a new request, never for a replay.
+/// Writes one job request (module docs). A new request is first checked by `capability` in the same transaction;
+/// `drafts` is called only for a new request that passed it, never for a replay.
 ///
 /// # Errors
 /// - `MD_SCOPE_VIOLATION`: not a self-marked `JobRequestAdmin` scope of `idem.actor`, before anything is read.
 /// - `ERR_IDEMPOTENCY_KEY_REUSED`: the key's record holds another binding digest or operation; nothing is written.
-/// - `MD_VALUE_MALFORMED`: drafts outside the module docs' shape (another class or partition, another commit), or a
-///   stored record naming no outcome; `drafts`' own refusal; `MD_CONFLICT`, `MD_AMBIGUOUS_COMMIT` or the store's
-///   failure class. Nothing is written on any error.
-pub async fn write_job_request<A, F>(
+/// - `EXT_CAPABILITY_DENIED`: `capability.covers` refused the rows; nothing is written.
+/// - `MD_VALUE_MALFORMED`: drafts outside the module docs' shape (another class or partition, another commit), a
+///   binding row without its head, or a stored record naming no outcome; `drafts`' own refusal; `MD_CONFLICT`,
+///   `MD_AMBIGUOUS_COMMIT` or the store's failure class. Nothing is written on any error.
+pub async fn write_job_request<A, C, F>(
     authority: &A,
     scope: &MetadataScope,
     idem: &ProfileIdempotency,
+    capability: JobCapability<C>,
     drafts: F,
 ) -> Result<JobRequested, MdError>
 where
     A: MetadataAuthority,
+    C: FnOnce(&CapabilityRows) -> bool + Send,
     F: FnOnce() -> Result<JobRequestDrafts, MdError> + Send,
 {
     // SEAM-03 INV-MD-02: only the grant's purpose-43 scope, with its own reconcile identity and the dispatch's actor
@@ -88,7 +118,7 @@ where
     let mut txn = authority
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
-    let staged = stage(&mut txn, idem, commit, job, drafts).await;
+    let staged = stage(&mut txn, idem, commit, job, capability, drafts).await;
     match staged {
         Ok((w, true)) => txn.commit(None).await.map(|_| w),
         Ok((w, false)) => {
@@ -109,14 +139,52 @@ fn idem_key(idem: &ProfileIdempotency) -> IdempotencyRecordKey {
     }
 }
 
-async fn stage<T: GuardedTxn + Send, F>(
+/// The capability rows of `bucket` and `grant`, read in `txn` (the same head rule as the feed's binding plan: a binding
+/// row without its head is malformed, never read as unbound; SEAM-16 INV-EXT-18).
+async fn capability_rows<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: BucketId,
+    grant: Option<DestinationGrantId>,
+) -> Result<CapabilityRows, MdError> {
+    let head = PluginBindingKey::head(bucket);
+    let bindings = if txn.get::<BindingSetHead>(&head).await?.is_none() {
+        let stray = txn
+            .scan(&ScopedRange::<PluginBinding>::lead(&bucket), 1)
+            .await?;
+        if !stray.is_empty() {
+            return Err(malformed("binding row without its head"));
+        }
+        None
+    } else {
+        let rows = txn
+            .scan(
+                &ScopedRange::<PluginBinding>::lead(&bucket).after(head),
+                MAX_SCAN_READ,
+            )
+            .await?;
+        let full = rows.len() >= usize::try_from(MAX_SCAN_READ).unwrap_or(usize::MAX);
+        Some((rows.into_iter().map(|(_, v)| v.record).collect(), full))
+    };
+    let grant = match grant {
+        Some(grant) => txn
+            .get::<DestinationGrant>(&DestinationGrantKey { grant })
+            .await?
+            .map(|v| v.record),
+        None => None,
+    };
+    Ok(CapabilityRows { bindings, grant })
+}
+
+async fn stage<T: GuardedTxn + Send, C, F>(
     txn: &mut T,
     idem: &ProfileIdempotency,
     commit: nv_stx_types::id::CommitId,
     job: JobId,
+    capability: JobCapability<C>,
     drafts: F,
 ) -> Result<(JobRequested, bool), MdError>
 where
+    C: FnOnce(&CapabilityRows) -> bool + Send,
     F: FnOnce() -> Result<JobRequestDrafts, MdError> + Send,
 {
     if let Some(prior) = txn.get::<IdempotencyRecord>(&idem_key(idem)).await? {
@@ -147,6 +215,12 @@ where
             },
             false,
         ));
+    }
+    // SEAM-16 INV-EXT-18: (the route's 403, after the source was visible and the read accepted) a new request is
+    // written only while a job.requested binding this node runs and a covering grant exist, read in this transaction
+    let rows = capability_rows(txn, capability.bucket, capability.grant).await?;
+    if !(capability.covers)(&rows) {
+        return Err(NvStxError::builder(ext::EXT_CAPABILITY_DENIED).build());
     }
     let d = drafts()?;
     // SEAM-03 INV-MD-30: both events in partition 0, the request's own commit identity on the job.requested event
