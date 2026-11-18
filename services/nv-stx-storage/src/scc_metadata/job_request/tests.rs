@@ -28,8 +28,8 @@ use nv_stx_types::version::VersionToken;
 use super::super::allowed;
 use super::*;
 
-const RID: [u8; 16] = [0x41; 16];
-const RELEASE: [u8; 32] = [0xD1; 32];
+pub(super) const RID: [u8; 16] = [0x41; 16];
+pub(super) const RELEASE: [u8; 32] = [0xD1; 32];
 
 fn run<F: core::future::Future>(f: F) -> F::Output {
     let mut f = core::pin::pin!(f);
@@ -39,24 +39,24 @@ fn run<F: core::future::Future>(f: F) -> F::Output {
     }
 }
 
-fn bucket() -> BucketId {
+pub(super) fn bucket() -> BucketId {
     BucketId::from_bytes([BUCKET; 16]).unwrap()
 }
 
-fn versioned(g: u8) -> String {
+pub(super) fn versioned(g: u8) -> String {
     PublicVersionId::Versioned(VersionToken::of(
         InternalGenerationId::from_bytes([g; 16]).unwrap(),
     ))
     .to_string()
 }
 
-fn body(b: BucketId, key: &str, version: &str) -> Vec<u8> {
+pub(super) fn body(b: BucketId, key: &str, version: &str) -> Vec<u8> {
     serde_json::json!({"bucket_id": b.to_text(), "key": key, "version_id": version})
         .to_string()
         .into_bytes()
 }
 
-fn request(who: u8, body: Vec<u8>) -> DispatchRequest {
+pub(super) fn request(who: u8, body: Vec<u8>) -> DispatchRequest {
     let s = ns_a();
     DispatchRequest {
         request_id: RID.to_vec(),
@@ -94,7 +94,7 @@ fn request(who: u8, body: Vec<u8>) -> DispatchRequest {
     }
 }
 
-fn on() -> JobsPort {
+pub(super) fn on() -> JobsPort {
     JobsPort {
         requested_events: true,
         package: Some(RELEASE),
@@ -108,7 +108,7 @@ fn world(with_null: bool) -> MemPolicyStore {
     m
 }
 
-fn key_text() -> &'static str {
+pub(super) fn key_text() -> &'static str {
     core::str::from_utf8(JOB_KEY).unwrap()
 }
 
@@ -319,7 +319,7 @@ fn s39_5_the_drafts_carry_the_audit_row_and_the_decisions_binding() {
     );
 }
 
-fn requested_binding(release: [u8; 32]) -> PluginBinding {
+pub(super) fn requested_binding(release: [u8; 32]) -> PluginBinding {
     PluginBinding {
         binding_id: vec![1; 16],
         generation: 1,
@@ -343,7 +343,7 @@ fn requested_binding(release: [u8; 32]) -> PluginBinding {
     }
 }
 
-fn grant(bucket: BucketId, release: [u8; 32], state: GrantState) -> DestinationGrant {
+pub(super) fn grant(bucket: BucketId, release: [u8; 32], state: GrantState) -> DestinationGrant {
     DestinationGrant {
         grant_id: vec![0xD8; 16],
         bucket: bucket.as_bytes().to_vec(),

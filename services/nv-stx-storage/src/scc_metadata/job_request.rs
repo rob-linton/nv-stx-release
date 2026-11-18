@@ -556,3 +556,6 @@ impl ProductHandler {
 
 #[cfg(test)]
 mod tests;
+// S3.9 slice 5b: the handler's steps over the pinned real TiKV/PD (`#[ignore]`, run with `--ignored`)
+#[cfg(test)]
+mod e2e_tests;
