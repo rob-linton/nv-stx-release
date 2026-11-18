@@ -1680,6 +1680,7 @@ fn s623_m5a_meta_calls_follow_the_membership_and_fall_back_to_all_when_none_is_r
                 state: *state as i32,
                 instance_generation: 1,
                 protocol: 1,
+                windowless_acks: false,
                 fenced_at_generation: u64::from(*state == MemberState::Fenced),
             })
             .collect();
