@@ -473,6 +473,13 @@
       "interface_class": "public-management",
       "notes": [
         "The KMS relay (system.kms.admin_requests.create, #2233) is served on a KMS card, so the feature is implemented-unqualified.",
+        "POST /v1/system/kms/unseal-shares (system.kms.unseal_shares.create, WP-D3-14 task 5) is the officer unseal-share route of a KMS card: an unrestricted node.kms-officer session, or, as the interim ruled by the SEAM-17 owner (16 November 2026), node.admin while the node is in development mode only (no session 401;",
+        "the restricted claim session, node.operator, node.read-only, or node.admin in production 403, before the body), the raw share as application/octet-stream of at most 64 bytes (413 above it before a byte is read, 400 empty), sent to the card's own nv-stx-kms as one SubmitUnsealShare packet on the supervisor socket (only while the agent holds a launch it supervises;",
+        "else 503) and answered with the KMS's progress as UnsealProgressView JSON, never the share;",
+        "off a KMS card the route is absent (404 for an administrator).",
+        "`nv-stxctl keys unseal-share submit --share-fd N` reads exactly 33 raw bytes from the descriptor (never argv), sends them from a zeroizing buffer and prints the progress.",
+        "Audited (audit_code 116): each submission past the read writes one J1 kms.unseal.share_submitted record (principal, outcome, held and threshold;",
+        "never a share byte or its length) before the answer.",
         "PATCH /v1/namespaces/{namespace_id}/security-profile (namespaces.security_profile.update, KMS 2e (ii-a2)): the first ProductDispatch row, ProductDispatch(ProductAdmin) (CP-023) at cluster authority only.",
         "On agent.mgmt it is 421 MGT_AUTHORITY_MISMATCH before any handler;",
         "on agent.mgmt.cluster the cluster session check (S1.18: storage's internal.auz.session_resolve over the SCC, R-A clock) runs before routing (OD-MGT-27), and a verified session gets 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (a later piece).",
@@ -486,7 +493,8 @@
         "namespaces.role_bindings.create",
         "namespaces.role_bindings.revoke",
         "namespaces.security_profile.update",
-        "system.kms.admin_requests.create"
+        "system.kms.admin_requests.create",
+        "system.kms.unseal_shares.create"
       ],
       "requirement_refs": [
         "COV API-B14",
@@ -511,7 +519,18 @@
         "s47_5_the_root_revokes_once_and_nobody_else_does",
         "storage_unavailable_is_a_503_never_a_401",
         "the_security_profile_row_is_a_cluster_product_dispatch",
-        "the_served_document_has_every_served_row_and_no_reserved_one"
+        "the_served_document_has_every_served_row_and_no_reserved_one",
+        "the_unseal_share_run_sends_the_share_as_the_body_and_prints_only_the_progress",
+        "the_unseal_share_verb_takes_a_descriptor_and_refuses_a_share_on_argv",
+        "unseal_share_a_refused_or_unanswered_submission_writes_its_outcome",
+        "unseal_share_allow_a_kms_officer_in_either_mode_and_an_admin_only_in_development",
+        "unseal_share_allow_an_accepted_submission_writes_exactly_one_audit_record",
+        "unseal_share_allow_an_admin_share_reaches_the_kms_once_and_the_answer_is_its_progress",
+        "unseal_share_allow_the_supervisor_socket_receives_exactly_one_unseal_request",
+        "unseal_share_deny_operator_read_only_and_a_production_admin_sends_nothing",
+        "unseal_share_deny_the_audit_record_holds_no_byte_of_the_share",
+        "unseal_share_deny_without_a_session_or_the_admin_role_sends_nothing",
+        "unseal_share_off_a_kms_card_is_an_absent_route"
       ],
       "title": "KMS/HSM custody and lifecycle"
     },
