@@ -30,6 +30,13 @@
         "description": "SEAM-02 NodeId text form of a card the session pinned",
         "schema": {"type": "string"}
       },
+      "capture_id": {
+        "name": "capture_id",
+        "in": "path",
+        "required": true,
+        "description": "SEAM-02 CaptureId text form `cp_...` of a controlled dump on the card",
+        "schema": {"type": "string", "pattern": "^cp_[0-9a-hjkmnp-tv-z]{26}$"}
+      },
       "seq": {
         "name": "seq",
         "in": "path",
@@ -1054,7 +1061,7 @@
       "parameters": [
         {"$ref": "#/components/parameters/session_id"},
         {"$ref": "#/components/parameters/node_id"},
-        {"name": "capture_id", "in": "path", "required": true, "description": "SEAM-02 CaptureId text form", "schema": {"type": "string", "pattern": "^cp_[0-9a-hjkmnp-tv-z]{26}$"}}
+        {"$ref": "#/components/parameters/capture_id"}
       ],
       "get": {
         "operationId": "dev.sessions.cards.dumps.core.get",
