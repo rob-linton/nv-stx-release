@@ -239,8 +239,13 @@
         "required": ["artifact_digest", "artifact_kind", "target"],
         "properties": {
           "artifact_digest": {"$ref": "#/components/schemas/ArtifactDigest"},
-          "artifact_kind": {"description": "SEAM-02 §3.7c ArtifactKind; only core is served (another kind is ERR_UNSUPPORTED)", "type": "string"},
-          "target": {"description": "One of the session's pinned cards, its canonical SEAM-02 NodeId text form", "type": "string"}
+          "artifact_kind": {"description": "SEAM-02 §3.7c ArtifactKind; core, plugin and provider are served (another kind is ERR_UNSUPPORTED). A cached artifact of another kind is MGT_FIELD_INVALID", "type": "string"},
+          "target": {"description": "One of the session's pinned cards, its canonical SEAM-02 NodeId text form", "type": "string"},
+          "action": {"description": "core: absent or core_upgrade (another is MGT_FIELD_INVALID). plugin and provider: required, the /v1/system/deployment-jobs plugin-installation action (absent is MGT_FIELD_INVALID, another ERR_UNSUPPORTED)", "type": "string", "enum": ["core_upgrade", "install", "update", "set_state"]},
+          "create": {"description": "install and update only: the card's v1 InstallationCreate ({release: {artifact_digest}, target_instance, expected_generation, desired_state: active}), checked as /v1/system/deployment-jobs checks it; its artifact_digest is the request's", "type": "object"},
+          "installation_id": {"description": "set_state only: the card's installation, in_…", "type": "string"},
+          "desired_state": {"description": "set_state only: enabled or disabled", "type": "string"},
+          "expected_revision": {"description": "set_state only: the installation revision the change is pinned to (the card's If-Match)", "type": "string"}
         }
       },
       "DeploymentRolloutView": {
@@ -266,17 +271,22 @@
         }
       },
       "DeploymentView": {
-        "description": "A D/deployments deployment: the session that created it and its deployment job's view (the /v1/system/deployment-jobs job, action core_upgrade)",
+        "description": "A D/deployments deployment: the session that created it and its deployment job's view (the /v1/system/deployment-jobs job: core_upgrade for a core, install, update or set_state for a plugin or provider). drain and offline_safety are present for core_upgrade only; the plugin-installation members only for their action",
         "type": "object",
         "required": [
           "action", "artifact", "artifact_kind", "counts", "created_at", "created_by", "deployment_job_id", "desired_generation", "devices",
-          "drain", "excluded", "excluded_total", "excluded_truncated", "offline_safety", "revision", "session_id", "state", "target_warnings",
+          "excluded", "excluded_total", "excluded_truncated", "revision", "session_id", "state", "target_warnings",
           "target_warnings_total", "target_warnings_truncated", "targets"
         ],
         "properties": {
-          "action": {"type": "string", "enum": ["core_upgrade"]},
+          "action": {"type": "string", "enum": ["core_upgrade", "install", "update", "set_state"]},
           "artifact": {"$ref": "#/components/schemas/ArtifactDigest"},
-          "artifact_kind": {"description": "The cache entry's kind at create (core), empty when the digest was not cached", "type": "string"},
+          "artifact_kind": {"description": "The cache entry's kind at create (core, plugin or provider), empty when the digest was not cached", "type": "string"},
+          "target_instance": {"description": "install and update: the hosted instance the installation runs in", "type": "string"},
+          "expected_generation": {"description": "install and update: the installation generation the change starts from (0 for install)", "type": "integer", "minimum": 0},
+          "installation_id": {"description": "set_state: the card's installation, in_…", "type": "string"},
+          "desired_state": {"description": "set_state: enabled or disabled", "type": "string"},
+          "expected_revision": {"description": "set_state: the installation revision the change is pinned to", "type": "string"},
           "counts": {"description": "Rollouts per state", "type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
           "created_at": {"description": "SEAM-17 §3.4 Rfc3339Millis; null when the stored time does not convert", "type": ["string", "null"]},
           "created_by": {"description": "The creating administrator, SEAM-02 PrincipalId text form", "type": "string"},

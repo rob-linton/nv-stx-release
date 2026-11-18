@@ -32,6 +32,9 @@ nv-stx-mgmt-api = { workspace = true }
 # S4.13 slice 2: tests/admitted_artifact.rs builds a real signed nvidia-shim .nvx, verifies, records and resolves it
 # (the producer half) before CP-015 admits it (test only)
 nv-stx-package = { workspace = true }
+# `examples/card-ffi` (card row 34, CT-FFI-08/-09 real-card halves): its JSON lines and doca-kat's delegation gate
+# (`kat.rs` through `#[path]`); the artifact digest and JSON writer use aws-lc-rs and serde_json above (test only)
+serde = { workspace = true }
 
 [lints]
 workspace = true
