@@ -1475,7 +1475,20 @@ impl Reclaimer {
         let scope =
             MetadataScope::for_maintenance(ctx, Deadline::after(Instant::now(), STEP_DEADLINE));
         match nv_stx_object_io::pipeline::quota::fold_deltas(md, &scope, mint).await {
-            Ok(f) => f.folded,
+            Ok(f) => {
+                // the A/B's backlog oracle: rows folded per pass against the PUTs metered (one INFO line per pass that
+                // read a row, never per PUT)
+                if f.scanned > 0 {
+                    tracing::info!(
+                        scanned = f.scanned,
+                        folded = f.folded,
+                        bytes = f.bytes,
+                        failed = f.failed,
+                        "exec: usage deltas folded into their buckets' shard 0"
+                    );
+                }
+                f.folded
+            }
             Err(e) => {
                 tracing::warn!(code = %e.code(), "exec: a namespace's usage deltas were not folded");
                 0
