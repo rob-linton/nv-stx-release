@@ -139,7 +139,10 @@ fn valid_now(h: &rbac::HeldBinding, now: Option<&ServedTime>) -> bool {
         })
 }
 
-/// SEAM-14 `may_grant` for a super administrator's grant of `system.super-admin` to `subject` until `not_after_ns`: the
+/// SEAM-14 `may_grant` for a super administrator's grant to `subject` until `not_after_ns`. The grant is checked as one of
+/// `system.super-admin` whichever role it names (S5.8 slice 3): `system.infrastructure-admin`'s actions are not a subset
+/// of the super-admin role's, so only a delegable System `system.super-admin` binding of the granter covers it, and
+/// CP-019 has already refused every role outside its two grantable ones. The
 /// granter's own `Active` System bindings valid now (time-limited ones only on trusted time) are the sources; an expiry
 /// travels as a `NotAfter` condition on both sides, so a time-bounded granter grants only to its own expiry.
 fn may_grant(
@@ -340,7 +343,7 @@ impl GrantEvent {
                             accepted_async: false,
                         }),
                         principal_id: a.subject.as_bytes().to_vec(),
-                        role_id: nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN.to_vec(),
+                        role_id: a.role.as_bytes().to_vec(),
                         first_grant: a.first_grant,
                         not_after_ns: a.not_after_ns.unwrap_or(0),
                     },

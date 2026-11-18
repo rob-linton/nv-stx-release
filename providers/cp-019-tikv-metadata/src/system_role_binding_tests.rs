@@ -36,6 +36,9 @@ const TP: [u8; 16] = [0x7E; 16];
 const GEN: u64 = 3;
 const SUPER_ADMIN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01];
 const INFRA_ADMIN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x03];
+/// `namespace.admin` (row 11) and another system row (2): roles outside the two grantable ones.
+const NS_ADMIN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x0B];
+const OTHER_SYSTEM: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x02];
 
 fn pid(b: [u8; 16]) -> PrincipalId {
     PrincipalId::from_bytes(b).unwrap()
@@ -354,7 +357,7 @@ fn s42c_the_first_grant_takes_only_its_one_shape() {
     let mem = store();
     let before = mem.snapshot();
     let mut other_role = spec(None);
-    other_role.role = RoleId::from_bytes(INFRA_ADMIN).unwrap();
+    other_role.role = RoleId::from_bytes(NS_ADMIN).unwrap();
     let mut tenant_scope = spec(None);
     tenant_scope.scope = Some(BindingScope {
         kind: BindingScopeKind::Tenant as i32,
@@ -636,4 +639,115 @@ fn s42c_only_the_grant_scope_of_the_actor_reaches_the_write() {
     assert_eq!(code(r), err::ERR_MALFORMED_MESSAGE);
     assert_eq!((mem.begins(), asked.get()), (0, 0));
     grant(&mem, ROOT, P, 0xC1, 1).unwrap();
+}
+
+fn infra_spec(not_after_ns: Option<u64>) -> SystemGrantSpec {
+    SystemGrantSpec {
+        role: RoleId::from_bytes(INFRA_ADMIN).unwrap(),
+        ..spec(not_after_ns)
+    }
+}
+
+/// S5.8 slice 3. ALLOW: a super administrator grants another principal `system.infrastructure-admin`: the row carries
+/// that role at the System scope, granted by the actor, and the audit closure is told the role. DENY (each writes
+/// nothing, the store byte-identical): a caller with no super-admin binding (`AUZ_DENIED`), a caller naming itself
+/// and a role outside the two grantable ones (`AUZ_ESCALATION_REJECTED`, before anything is read).
+#[test]
+fn s58_a_super_admin_grants_infrastructure_admin_and_every_other_shape_is_refused() {
+    let mem = store();
+    grant(&mem, ROOT, P, 0xC1, 1).unwrap();
+    let before = mem.snapshot();
+    // DENY: Q holds no binding
+    let key = idem(Q, 2, 0xD2);
+    assert_eq!(
+        code(grant_with(&mem, Q, P, 0xC2, &key, &infra_spec(None))),
+        auz::AUZ_DENIED
+    );
+    // DENY: P names itself
+    let key = idem(P, 3, 0xD3);
+    assert_eq!(
+        code(grant_with(&mem, P, P, 0xC2, &key, &infra_spec(None))),
+        auz::AUZ_ESCALATION_REJECTED
+    );
+    // DENY: other roles
+    for (n, role) in [NS_ADMIN, OTHER_SYSTEM].into_iter().enumerate() {
+        let mut sp = infra_spec(None);
+        sp.role = RoleId::from_bytes(role).unwrap();
+        let (reads, begins) = (mem.reads(), mem.begins());
+        let key = idem(P, 4 + n as u64, 0xD4);
+        assert_eq!(
+            code(grant_with(&mem, P, Q, 0xC2, &key, &sp)),
+            auz::AUZ_ESCALATION_REJECTED,
+            "role {n}"
+        );
+        assert_eq!((mem.reads(), mem.begins()), (reads, begins), "role {n}");
+    }
+    assert_eq!(mem.snapshot(), before);
+    // ALLOW: P grants Q infrastructure-admin
+    let seen = Cell::new(None);
+    let asked = Cell::new(0);
+    let w = block_on(create_system_role_binding(
+        &mem,
+        &grant_scope(P, Q, 0xC2),
+        &infra_spec(None),
+        &idem(P, 8, 0xD8),
+        oracle(&asked),
+        |a: &SystemGrantAudit| {
+            seen.set(Some((a.role, a.first_grant)));
+            audit(a)
+        },
+    ))
+    .unwrap();
+    assert!(!w.first_grant);
+    assert_eq!(
+        seen.get(),
+        Some((RoleId::from_bytes(INFRA_ADMIN).unwrap(), false))
+    );
+    let b = binding_row(&mem, 0xC2).unwrap();
+    assert_eq!(b.role_id, INFRA_ADMIN.to_vec());
+    assert_eq!(b.subject, Some(Subject::PrincipalId(Q.to_vec())));
+    assert_eq!(b.granted_by, P.to_vec());
+    assert_eq!(b.state, RoleBindingState::Active as i32);
+    assert_eq!(
+        b.scope.and_then(|s| s.scope_kind()),
+        Some(BindingScopeKind::System)
+    );
+    // Q now holds infrastructure-admin only, which is no super-admin binding: Q grants nothing
+    let key = idem(Q, 9, 0xD9);
+    assert_eq!(
+        code(grant_with(&mem, Q, ROOT, 0xC3, &key, &spec(None))),
+        auz::AUZ_DENIED
+    );
+}
+
+/// S5.8 slice 3, the root's first grant stays pinned to `system.super-admin`. DENY: it naming infrastructure-admin
+/// is `AUZ_ESCALATION_REJECTED` with nothing written and the marker still absent; the root after its first grant is
+/// refused for either role. ALLOW: the root's first grant of super-admin still commits afterwards.
+#[test]
+fn s58_the_first_grant_is_super_admin_only_and_the_root_is_refused_after_it() {
+    let mem = store();
+    let before = mem.snapshot();
+    let key = idem(ROOT, 1, 0xD1);
+    assert_eq!(
+        code(grant_with(&mem, ROOT, P, 0xC1, &key, &infra_spec(None))),
+        auz::AUZ_ESCALATION_REJECTED
+    );
+    assert_eq!(mem.snapshot(), before);
+    assert!(marker(&mem).is_none());
+    // ALLOW: the one first grant, super-admin
+    grant(&mem, ROOT, P, 0xC1, 2).unwrap();
+    assert!(marker(&mem).is_some());
+    let after = mem.snapshot();
+    // the root holds no binding of its own, so after the first grant it is refused for either role
+    let key = idem(ROOT, 3, 0xD3);
+    assert_eq!(
+        code(grant_with(&mem, ROOT, Q, 0xC2, &key, &infra_spec(None))),
+        auz::AUZ_ESCALATION_REJECTED
+    );
+    let key = idem(ROOT, 4, 0xD4);
+    assert_eq!(
+        code(grant_with(&mem, ROOT, Q, 0xC2, &key, &spec(None))),
+        auz::AUZ_DENIED
+    );
+    assert_eq!(mem.snapshot(), after);
 }

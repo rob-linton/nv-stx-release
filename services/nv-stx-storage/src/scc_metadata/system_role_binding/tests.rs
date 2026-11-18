@@ -368,6 +368,7 @@ fn audit_of(first_grant: bool, not_after_ns: Option<u64>) -> SystemGrantAudit {
     SystemGrantAudit {
         binding: nv_stx_types::id::RoleBindingId::from_bytes([0xb9; 16]).unwrap(),
         subject: PrincipalId::from_bytes(SUBJECT).unwrap(),
+        role: RoleId::from_bytes(ROLE_SYSTEM_SUPER_ADMIN).unwrap(),
         first_grant,
         not_after_ns,
     }
@@ -459,4 +460,95 @@ fn s42c_operation_and_action_are_the_registrys() {
         .find(|r| r.operation.0 == OPERATION)
         .unwrap();
     assert_eq!(row.audit_code.map(u32::from), Some(ACTION));
+}
+
+/// S5.8 slice 3. ALLOW: a request naming `system.infrastructure-admin` passes `grant_input`; a super administrator's
+/// delegable binding is the ground for it (`SuperAdmin`); the T2 event records the role granted; and the binding as
+/// CP-019 writes it (the request's role, System scope) is USED: its holder's System evaluate allows the role's action
+/// (`mgmt:system.ingress_groups.read`) and still not the create action nor the limits change. DENY: a holder of only
+/// infrastructure-admin has no ground to grant, and the root's first-grant ground is not extended to it.
+#[test]
+fn s58_a_super_admin_binds_infrastructure_admin_and_the_binding_is_used() {
+    use nv_stx_auth::authz_evaluate::SystemAnswer;
+    use nv_stx_errors::auz;
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let mut r = request();
+    r.body = body(|b| b.role_id = ROLE_SYSTEM_INFRASTRUCTURE_ADMIN.to_vec());
+    let input = grant_input(&r, Some(cluster())).unwrap();
+    assert_eq!(
+        input.spec.role.as_bytes(),
+        &ROLE_SYSTEM_INFRASTRUCTURE_ADMIN
+    );
+    // the ground: ME holds a delegable super-admin binding and grants SUBJECT, with or without an expiry
+    let sa = [([0xb1; 16], ME, ROLE_SYSTEM_SUPER_ADMIN, true, None)];
+    assert_eq!(
+        grounds(&facts(true, 3, &sa), false, SUBJECT, None, None),
+        Ok(SystemGrantGrounds::SuperAdmin)
+    );
+    // DENY: only infrastructure-admin held, or a non-delegable super-admin source
+    let infra = [([0xb1; 16], ME, ROLE_SYSTEM_INFRASTRUCTURE_ADMIN, true, None)];
+    assert_eq!(
+        grounds(&facts(true, 3, &infra), false, SUBJECT, None, None),
+        Err(auz::AUZ_DENIED)
+    );
+    assert_eq!(
+        grounds(
+            &facts(
+                true,
+                3,
+                &[([0xb1; 16], ME, ROLE_SYSTEM_SUPER_ADMIN, false, None)]
+            ),
+            false,
+            SUBJECT,
+            None,
+            None
+        ),
+        Err(auz::AUZ_ESCALATION_REJECTED)
+    );
+    // the audit event names the role granted
+    let mut a = audit_of(false, None);
+    a.role = input.spec.role;
+    let e = grant_event().event(&a);
+    let Some(Details::MgtSystemRoleBindingCreated(d)) =
+        e.details.as_ref().unwrap().details.as_ref()
+    else {
+        panic!("details");
+    };
+    assert_eq!(d.role_id, ROLE_SYSTEM_INFRASTRUCTURE_ADMIN.to_vec());
+    // the binding is used: the bound principal (ME here) evaluates against the row CP-019 writes for this request
+    let bound = [(
+        [0xb9; 16],
+        ME,
+        *input.spec.role.as_bytes(),
+        true,
+        input.spec.not_after_ns,
+    )];
+    let evaluate = |action: &str| {
+        let rq = SystemEvaluateRequest {
+            request_id: RID,
+            principal: PrincipalId::from_bytes(ME).unwrap(),
+            principal_state_generation: nv_stx_types::generation::PrincipalStateGeneration::new(3)
+                .unwrap(),
+            action: action.parse().unwrap(),
+            cluster: cluster(),
+        };
+        crate::scc_session::evaluate_system::decide_timed(&rq, &facts(true, 3, &bound), None, None)
+            .ok()
+    };
+    assert!(matches!(
+        evaluate(nv_stx_auth::catalogue::ACTION_SYSTEM_INGRESS_GROUPS_READ),
+        Some(SystemAnswer::Allow { .. })
+    ));
+    for held_by_super_admin_only in [
+        nv_stx_auth::catalogue::ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
+        nv_stx_auth::catalogue::ACTION_TENANT_LIMITS_UPDATE,
+    ] {
+        assert!(
+            !matches!(
+                evaluate(held_by_super_admin_only),
+                Some(SystemAnswer::Allow { .. })
+            ),
+            "{held_by_super_admin_only}"
+        );
+    }
 }

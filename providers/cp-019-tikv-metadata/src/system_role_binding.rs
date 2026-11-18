@@ -54,8 +54,16 @@ use crate::role_binding_admin::BINDINGS_MAX;
 use crate::scope_limits::{locked_system_facts, system_rows_unread};
 use crate::system_authz::SystemAuthzFacts;
 
-/// The one role this route grants: the built-in `system.super-admin` (SEAM-14 §3.9 row 1).
+/// The built-in `system.super-admin` (SEAM-14 §3.9 row 1): the one role the system root's first grant may name, and the
+/// only role whose holder holds the create action.
 pub const GRANTABLE: [u8; 16] = nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN;
+
+/// The roles a super administrator's grant may name (S5.8 slice 3): `system.super-admin` and
+/// `system.infrastructure-admin` (SEAM-14 §3.9 rows 1 and 3). Every other role is `AUZ_ESCALATION_REJECTED`.
+pub const GRANTABLE_ROLES: [[u8; 16]; 2] = [
+    GRANTABLE,
+    nv_stx_auth::catalogue::ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+];
 
 /// The reason a first grant's audit event records (ruling item 3).
 pub const FIRST_GRANT_REASON: &str = "first-super-admin";
@@ -90,6 +98,8 @@ pub struct SystemGrantAudit {
     pub binding: RoleBindingId,
     /// The principal granted.
     pub subject: PrincipalId,
+    /// The role granted (one of [`GRANTABLE_ROLES`]).
+    pub role: RoleId,
     /// `true`: the root's first grant (reason [`FIRST_GRANT_REASON`]).
     pub first_grant: bool,
     /// The binding's expiry, Unix ns.
@@ -144,12 +154,13 @@ fn checked(
             && s.bucket_id.is_empty()
             && s.prefix.is_empty()
     });
-    if spec.role.as_bytes() != &GRANTABLE || !system_only || !spec.conditions.is_empty() {
+    let grantable = GRANTABLE_ROLES.contains(spec.role.as_bytes());
+    if !grantable || !system_only || !spec.conditions.is_empty() {
         tracing::info!(
-            super_admin = spec.role.as_bytes() == &GRANTABLE,
+            grantable_role = grantable,
             system_scope = system_only,
             conditions = spec.conditions.len(),
-            "system grant refused: only system.super-admin at the System scope, unconditioned, is granted here"
+            "system grant refused: only system.super-admin or system.infrastructure-admin at the System scope, unconditioned, is granted here"
         );
         return Err(refuse(auz::AUZ_ESCALATION_REJECTED));
     }
@@ -320,6 +331,13 @@ where
             tracing::info!("system first grant refused: a first grant carries no expiry");
             return Err(refuse(auz::AUZ_ESCALATION_REJECTED));
         }
+        // SEAM-14 INV-AUZ-17: the root's one first grant names system.super-admin only (S5.8 slice 3 keeps it pinned)
+        if spec.role.as_bytes() != &GRANTABLE {
+            tracing::info!(
+                "system first grant refused: a first grant names system.super-admin only"
+            );
+            return Err(refuse(auz::AUZ_ESCALATION_REJECTED));
+        }
         let at_start = txn.get::<SystemFirstGrant>(&SystemFirstGrantKey).await?;
         let locked = txn
             .get_for_update::<SystemFirstGrant>(&SystemFirstGrantKey)
@@ -371,7 +389,7 @@ where
     let row = RoleBinding {
         binding_id: binding.as_bytes().to_vec(),
         subject: Some(Subject::PrincipalId(subject.as_bytes().to_vec())),
-        role_id: GRANTABLE.to_vec(),
+        role_id: spec.role.as_bytes().to_vec(),
         scope: Some(BindingScope {
             kind: BindingScopeKind::System as i32,
             tenant_id: Vec::new(),
@@ -405,6 +423,7 @@ where
     let (draft, audit_event_id) = audit(&SystemGrantAudit {
         binding,
         subject,
+        role: spec.role,
         first_grant,
         not_after_ns: spec.not_after_ns,
     })?;
