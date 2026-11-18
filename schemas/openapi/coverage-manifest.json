@@ -1858,7 +1858,18 @@
     {
       "feature_id": "API-P04",
       "interface_class": "public-management",
-      "operations": [],
+      "notes": [
+        "POST /v1/namespaces/{namespace_id}/jobs (namespaces.jobs.create, S3.9 slice 5): ProductDispatch(ProductAdmin) (CP-023) at cluster authority only.",
+        "CP-023 forwards metadata.namespace_job.create to storage, which answers a source the caller cannot read (s3:GetObjectVersion on the exact version) with the same 404 as a missing one, then 403 without a covering job.requested binding,",
+        "and writes the idempotency record, the mgt.namespace.job_requested T1 audit row and one job.requested outbox event in one transaction; the requested feed queues the job.",
+        "Off unless storage's [jobs] requested_events is on.",
+        "The feature stays planned (a ProductDispatch row never makes its feature implemented;",
+        "the served document omits it).",
+        "Planned: workflows, schedules, job list and get."
+      ],
+      "operations": [
+        "namespaces.jobs.create"
+      ],
       "requirement_refs": [
         "COV API-P04"
       ],

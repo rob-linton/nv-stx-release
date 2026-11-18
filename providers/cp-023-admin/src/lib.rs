@@ -11,6 +11,8 @@
 pub mod billing;
 // S5.8 slice 1 part F: the ingress-group reads (`get`, `frontend_config`)
 pub mod ingress_groups;
+// S3.9 slice 5: the namespace job request (`POST /v1/namespaces/{namespace_id}/jobs`)
+pub mod jobs;
 pub mod limits;
 /// S6.23 M9-2: the cluster-membership routes' handlers (`S/membership`, GET and declare).
 pub mod membership;

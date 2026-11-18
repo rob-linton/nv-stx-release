@@ -2352,6 +2352,32 @@
       }
     },
     {
+      "operation": "namespaces.jobs.create",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/jobs",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.jobs.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 8192 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-P04",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 124,
+      "request_schema": "JobCreate",
+      "response_schema": "JobView",
+      "openapi": {
+        "summary": "Request a job.requested job over one exact object version of a bucket of this namespace (S3.9 slice 5; SEAM-16 hook job.requested; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only; the tenant comes from the session. version_id is required and names the exact version: \"null\" is the null version, never the latest. A namespace, bucket, key or version the caller cannot read (s3:GetObjectVersion on that version), a delete marker and a missing version all answer the same 404. Only then is a caller whose bucket has no job.requested binding with a covering destination grant refused 403. Off unless storage's [jobs] requested_events is on (501 ERR_FEATURE_DISABLED, nothing written). The request is recorded, audited and queued in one transaction; the job runs later. Idempotency-Key is required: the same key and body answer the same job",
+        "success": { "status": 201, "description": "The job as queued: its ID, state queued, hook job.requested and the exact source version" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503, 504]
+      }
+    },
+    {
       "operation": "namespaces.backup_policies.create",
       "method": "POST",
       "path_template": "/v1/namespaces/{namespace_id}/backup-policies",

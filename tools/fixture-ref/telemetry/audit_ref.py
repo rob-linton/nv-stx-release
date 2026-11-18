@@ -662,6 +662,15 @@ def validate_member(name, m):
             need(m.get("removed", 0) >= 1, "details.removed")
         else:
             need(False, "details.action")
+    elif name == "mgt_namespace_job_requested":
+        # S3.9 slice 5: the job, the source's bucket and public versionId (never the object key) and the request
+        # key's 8-byte fingerprint, never the key
+        common_ok(m.get("common"))
+        need(id16(m.get("job_id", b"")), "details.job_id")
+        need(id16(m.get("bucket_id", b"")), "details.bucket_id")
+        v = m.get("source_version_id", "")
+        need(v == "null" or utf8len(v) == 27, "details.source_version_id")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "tel_audit_reserve_tier_changed":
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
@@ -966,6 +975,7 @@ K_S3_ALLOWED, K_S3_DENIED = 0x00010001, 0x00010002
 K_SEAL_INTEGRITY, K_PEER_NS_MISMATCH = 0x00010003, 0x00010004  # 0.16
 C2_LOOKUP_CREDENTIAL = 0x0204  # SEAM-08 nvrpc/1: META (2) x 0x100 + LookupCredential (4)
 BUCKET = bytes.fromhex("626b0000000000000000000000000009")
+JOB = bytes.fromhex("6a620000000000000000000000000054")  # S3.9 slice 5: the requested job
 GET_OBJECT = 21  # nv_stx_s3::op::S3OperationId::GetObject
 NODE_SCOPE = {"kind": 2, "node_id": NODE}
 # 0.15
@@ -1027,6 +1037,8 @@ K_BAK_POLICY_CREATED, K_BAK_DESTINATION_GRANTED, BACKUP_POLICY_CREATE = 0x000900
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
+# S3.9 slice 5: POST /v1/namespaces/{namespace_id}/jobs's T1 record, action 124 (SEAM-17 MGT audit_code)
+K_NS_JOB_REQUESTED, NAMESPACE_JOBS_CREATE = 0x0007001C, 124
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -1772,6 +1784,19 @@ def goldens():
         "common": common("namespaces.limits.update", origin=2), "from_generation": 1, "to_generation": 2,
         "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
     g["kind-mgt-namespace-limits-updated"] = ev
+    # S3.9 slice 5: storage records a job.requested job over a bucket's versioned source in the request's own
+    # transaction, its T1 record in outbox partition 0; actor the dispatch's principal, target the job; the source by
+    # its bucket and public versionId, never the object key
+    ev = base(84, K_NS_JOB_REQUESTED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "job", "resource_id": JOB},
+              action=NAMESPACE_JOBS_CREATE, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"mgt_namespace_job_requested": {
+        "common": common("namespaces.jobs.create", origin=2), "job_id": JOB, "bucket_id": BUCKET,
+        "source_version_id": "101h00000000000000000000039", "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
+    g["kind-mgt-namespace-job-requested"] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -2219,6 +2244,14 @@ def refusals(g):
     mutate("refuse-namespace-limits-key-not-fingerprint", "kind-mgt-namespace-limits-updated",
            "Invalid(details.key_fingerprint)",
            lambda e: e["details"][nsl].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
+    # S3.9 slice 5: a job request record naming an object key for its version, or carrying the key itself
+    nsj = "mgt_namespace_job_requested"
+    mutate("refuse-namespace-job-requested-version-is-a-key", "kind-mgt-namespace-job-requested",
+           "Invalid(details.source_version_id)",
+           lambda e: e["details"][nsj].update(source_version_id="photos/a.jpg"))
+    mutate("refuse-namespace-job-requested-key-not-fingerprint", "kind-mgt-namespace-job-requested",
+           "Invalid(details.key_fingerprint)",
+           lambda e: e["details"][nsj].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
     # S2.13 PR-3: a storage-fault relay record outside its form (an unknown action, a disarm with a lifetime, an arm
     # without its request, a raw-prefix-sized length, a disarm-all naming a session or removing nothing)
     for n, pair, field, value in (

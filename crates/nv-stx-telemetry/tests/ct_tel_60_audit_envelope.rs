@@ -766,6 +766,16 @@ impl Flat {
                     f.b(&format!("{p}request_id"), &x.request_id);
                     f.u(&format!("{p}removed"), u64::from(x.removed));
                 }
+                Some(Details::MgtNamespaceJobRequested(x)) => {
+                    let p = f.m("details.mgt_namespace_job_requested");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}job_id"), &x.job_id);
+                    f.b(&format!("{p}bucket_id"), &x.bucket_id);
+                    f.s(&format!("{p}source_version_id"), &x.source_version_id);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");
                     f.e(&format!("{p}from_tier"), x.from_tier);
