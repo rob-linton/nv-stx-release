@@ -1020,3 +1020,120 @@ fn the_watch_runs_over_tls() {
     assert!(head.contains(&format!("Authorization: Bearer {TOKEN}\r\n")) && !line.contains(TOKEN));
     assert!(err.contains("verified: mgmt-tls-v1"), "{err}");
 }
+
+// ------------------------------------------------------------------------------- metrics (S4.22 task 2 slices 2-3)
+
+/// One namespace's exposition as the agent serves it (A's request-duration count lines only).
+const NS_EXPOSITION: &str = "# HELP nvstx_s3_request_duration_seconds GET/PUT/list/search latency percentiles (MVP §16 L1093)\n\
+# TYPE nvstx_s3_request_duration_seconds histogram\n\
+nvstx_s3_request_duration_seconds_count{op=\"GetObject\",outcome=\"ok\"} 3\n";
+
+fn text_response(status: u16, content_type: &str, body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// S4.22 task 2 slices 2-3, `metrics --namespace <ns_…>`.
+/// - ALLOW: at `--authority cluster` it parses to one GET of `/v1/namespaces/{ns}/observability/metrics`, json output
+///   too.
+/// - DENY: at node authority it is refused before any connection (a cluster-authority route); a missing or malformed
+///   namespace, an extra word, `--tenant`, and the racks watch's `--count` on it are usage errors.
+#[test]
+fn the_ns_metrics_verb_parses_and_is_served_only_at_cluster_authority() {
+    let cluster = |w: &[&str]| {
+        let mut v = node_argv(&["--authority", "cluster"]);
+        v.extend_from_slice(w);
+        profile::parse(&v, &no_env)
+    };
+    let Ok(Invocation::Remote(r)) = cluster(&["metrics", "--namespace", NS]) else {
+        panic!(
+            "metrics at cluster authority: {:?}",
+            cluster(&["metrics", "--namespace", NS]).err()
+        );
+    };
+    assert_eq!(
+        r.command,
+        Command::NsMetrics {
+            namespace: NS.to_owned()
+        }
+    );
+    assert_eq!(
+        crate::remote::get_target(&r.command),
+        Some(format!("/v1/namespaces/{NS}/observability/metrics"))
+    );
+    assert!(matches!(
+        cluster(&["--output", "json", "metrics", "--namespace", NS]),
+        Ok(Invocation::Remote(_))
+    ));
+    let e = profile::parse(&node_argv(&["metrics", "--namespace", NS]), &no_env)
+        .err()
+        .unwrap();
+    assert!(e.contains("is a cluster-authority route"), "{e}");
+    for bad in [
+        &["metrics"][..],
+        &["metrics", "--namespace", "tn_00000000000000000000000001"],
+        &["metrics", "--namespace", "ns_x/../../system"],
+        &["metrics", "x", "--namespace", NS],
+        &[
+            "metrics",
+            "--namespace",
+            NS,
+            "--tenant",
+            "tn_00000000000000000000000001",
+        ],
+        &["metrics", "--namespace", NS, "--count", "3"],
+    ] {
+        assert!(cluster(bad).is_err(), "{bad:?}");
+        assert!(parse_argv(&node_argv(bad)).is_err(), "{bad:?}");
+    }
+}
+
+/// ALLOW: over the pinned connection at cluster authority, `metrics` sends one GET of the namespace's path with the
+/// token in the Authorization header only; a 200 exposition goes to stdout byte for byte in table and json mode, and so
+/// does the `not recorded (recorder cap)` line. DENY: the concealed 404 and a 503 problem print and exit by their kinds
+/// (5 and 10), never as an empty exposition.
+#[test]
+fn the_ns_metrics_verb_runs_over_tls_and_prints_the_body_exactly() {
+    const TEXT: &str = "text/plain; version=0.0.4; charset=utf-8";
+    const NOT_RECORDED: &str = "not recorded (recorder cap)\n";
+    const DEP_DOWN: &str = "{\"type\":\"urn:nv-stx:problem:dependency_unavailable\",\"title\":\"Dependency \
+unavailable\",\"status\":503,\"code\":\"dependency_unavailable\",\"detail_code\":\"ERR_DEPENDENCY_UNAVAILABLE\",\
+\"detail\":\"A required dependency is unavailable.\",\"request_id\":\"rq_00000000000000000000000000\",\
+\"retry\":{\"class\":\"backoff\"},\"effect\":\"none\"}";
+    for output in ["table", "json"] {
+        let (code, out, err, head) = run_racks(
+            &["metrics", "--namespace", NS],
+            output,
+            text_response(200, TEXT, NS_EXPOSITION),
+        );
+        assert_eq!(code, 0, "{output}: {err}");
+        assert_eq!(out, NS_EXPOSITION, "{output}: byte for byte");
+        let line = head.lines().next().unwrap();
+        assert_eq!(
+            line,
+            format!("GET /v1/namespaces/{NS}/observability/metrics HTTP/1.1")
+        );
+        assert!(!line.contains(TOKEN), "a credential in the URL: {line}");
+        assert!(head.contains(&format!("Authorization: Bearer {TOKEN}\r\n")));
+        let (code, out, err, _) = run_racks(
+            &["metrics", "--namespace", NS],
+            output,
+            text_response(200, "text/plain; charset=utf-8", NOT_RECORDED),
+        );
+        assert_eq!((code, out.as_str()), (0, NOT_RECORDED), "{output}: {err}");
+    }
+    for (status, body, exit) in [(404, NOT_FOUND, 5), (503, DEP_DOWN, 10)] {
+        let (code, out, err, _) = run_racks(
+            &["metrics", "--namespace", NS],
+            "table",
+            json_response(status, body),
+        );
+        assert_eq!(code, exit, "{status}: {err}");
+        assert!(out.contains(body), "{status}: the problem prints: {out}");
+        assert!(!out.contains("nvstx_"), "{status}: no exposition: {out}");
+        assert!(err.contains(&format!("HTTP {status}")), "{err}");
+    }
+}

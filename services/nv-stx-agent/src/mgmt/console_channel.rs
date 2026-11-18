@@ -1422,6 +1422,12 @@ impl Session {
                                             mode,
                                             development_epoch: epoch,
                                             devmode: self.devmode.as_deref(),
+                                            // S2.11: the provider set the packages store drives, when it has one
+                                            providers: self
+                                                .packages
+                                                .as_deref()
+                                                .and_then(PackageHost::providers)
+                                                .map(Arc::as_ref),
                                         };
                                         dev::answer(op, &req, received, Instant::now(), &ctx)
                                     }

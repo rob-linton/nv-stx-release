@@ -128,6 +128,9 @@ pub const CODES: &[(u32, &str)] = &[
     // system.membership.members.drain and .remove
     (114, "membership.drain"),
     (115, "membership.remove"),
+    // WP-D3-14 task 5 (S4.14): POST /v1/system/kms/unseal-shares; 106-115 are taken on main or open PR branches
+    // (16 November 2026)
+    (116, "system.kms.unseal_shares.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
