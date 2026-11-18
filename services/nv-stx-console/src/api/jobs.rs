@@ -21,7 +21,10 @@
 //!   - `install` and `update`: `"create"`, the card's v1 `InstallationCreate` (SEAM-17 owner ruling of 10 November
 //!     2026: `{release: {artifact_digest}, target_instance, expected_generation, desired_state: "active"}`), checked
 //!     with the card's own `InstallationCreate::check` (a member v1 does not serve, `initial_config` among them, is
-//!     `ERR_UNSUPPORTED`), its `artifact_digest` the job's `artifact`. `expected_generation` is `"0"` for an
+//!     `ERR_UNSUPPORTED`), its `artifact_digest` the job's `artifact`. `target_instance` follows the card's two forms
+//!     (S2.7 3e B1): required for a provider release (and an uncached digest), absent for a cached `plugin` release,
+//!     which the card installs by the plugin form (a plugin naming an instance is `MGT_FIELD_INVALID`, as the card
+//!     refuses it). `expected_generation` is `"0"` for an
 //!     `install` and at least `"1"` for an `update` (the card's activation writes `n + 1`, the job's
 //!     `desired_generation`).
 //!   - `set_state`: `"installation_id"` (`in_…`), `"desired_state"` (`enabled` or `disabled`; `removed` is a later
@@ -383,7 +386,9 @@ const STAGE: &str = "stage";
 const CORE_UPGRADE: &str = super::rollout::upgrade::ACTION;
 const SERVICE_UPGRADE: &str = super::rollout::service_upgrade::ACTION;
 /// The artifact kinds `/plugin-installations` may reference (SEAM-17 §3.14.2).
-const INSTALLABLE_KINDS: [&str; 2] = ["plugin", "provider"];
+const INSTALLABLE_KINDS: [&str; 2] = [PLUGIN_KIND, "provider"];
+/// The kind the card installs by the plugin form, with no `target_instance` (S2.7 3e B1; [`plugin_spec`]).
+const PLUGIN_KIND: &str = "plugin";
 /// The actions that run on exactly one device and no group or role (nv-stx3's ruling of 10 November 2026 for the
 /// plugin-installation actions; the brief of S1.10 slice 2 for `service_upgrade`).
 const ONE_CARD_ACTIONS: [&str; 4] = [INSTALL, UPDATE, SET_STATE, SERVICE_UPGRADE];
@@ -452,9 +457,13 @@ pub(crate) struct PluginSpec {
     pub(crate) expected_revision: Option<String>,
 }
 
-/// The frozen spec of an `action` job, or why the request is refused with nothing recorded (module doc). The members
-/// of another action are refused, never ignored.
-fn plugin_spec(req: &CreateBody, action: &str) -> Result<PluginSpec, ErrorCode> {
+/// The frozen spec of an `action` job for a cached artifact of `kind` (`None`: not cached), or why the request is
+/// refused with nothing recorded (module doc). The members of another action are refused, never ignored.
+fn plugin_spec(
+    req: &CreateBody,
+    action: &str,
+    kind: Option<&str>,
+) -> Result<PluginSpec, ErrorCode> {
     let set_state_members = req.installation_id.is_some()
         || req.desired_state.is_some()
         || req.expected_revision.is_some();
@@ -478,11 +487,20 @@ fn plugin_spec(req: &CreateBody, action: &str) -> Result<PluginSpec, ErrorCode> 
             {
                 return Err(mgt::MGT_FIELD_INVALID);
             }
-            // a console install or update job names its hosted instance: the card's plugin form (no target_instance,
-            // S2.7 3e B1) is not a job this console builds, so it stays refused as before
-            let target_instance = create.target_instance.ok_or(mgt::MGT_FIELD_INVALID)?;
+            // the card's two forms (S2.7 3e B1, nv-stx3's SEAM-17 ruling of 15 November 2026; agent
+            // `mgmt/installations.rs`): a plugin release installs by the plugin form, with no target_instance, and the
+            // card refuses one that names an instance; a provider release (and an uncached digest, which is recorded
+            // failed before any call) names its hosted instance
+            let target_instance = if kind == Some(PLUGIN_KIND) {
+                if create.target_instance.is_some() {
+                    return Err(mgt::MGT_FIELD_INVALID);
+                }
+                None
+            } else {
+                Some(create.target_instance.ok_or(mgt::MGT_FIELD_INVALID)?)
+            };
             Ok(PluginSpec {
-                target_instance: Some(target_instance),
+                target_instance,
                 expected_generation: Some(n),
                 ..PluginSpec::default()
             })
@@ -1200,7 +1218,7 @@ fn build(
         return Err(Refusal::of(err::ERR_UNSUPPORTED));
     }
     // what a plugin-installation action freezes for the card's call: refused with nothing recorded and nothing sent
-    let spec = match plugin_spec(req, action) {
+    let spec = match plugin_spec(req, action, kind.as_deref()) {
         Ok(s) => s,
         Err(code) => {
             tracing::info!(

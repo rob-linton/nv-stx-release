@@ -23,6 +23,12 @@ pub const BINDING_SETTINGS_CAP: u16 = 0x0004;
 /// names it exactly when an ObjectVersion body carries field 24 `lineage_ref` (S3.5 slice 2, [`check_lineage_caps`]).
 // SEAM-03 INV-MD-39: SEAM-02 §3.12 md.lineage 0x0005 (owner ruling 14 Nov 2026, row pending in the daily docs PR)
 pub const LINEAGE_CAP: u16 = 0x0005;
+/// SEAM-02 §3.12 `compact_code` of `md.cleared_at` (minimum version 1, semantics MD): the value header's
+/// `required_caps` names it exactly when an ObjectHead body carries a non-zero field 10 `cleared_at_tso` (S6.23, the
+/// SEAM-03 owner's ruling: a reader that predates the stamp refuses the head `MD_UNKNOWN_REQUIRED_CAPABILITY`,
+/// [`check_cleared_at_caps`]).
+// SEAM-03 INV-MD-39: SEAM-02 §3.12 md.cleared_at 0x0006 (owner ruling 18 Nov 2026, row pending in the daily docs PR)
+pub const CLEARED_AT_CAP: u16 = 0x0006;
 /// The shortest settings value: `{}`.
 pub const MIN_SETTINGS_LEN: usize = 2;
 /// The longest settings value (16 KiB, inside the 64 KiB value bound).
@@ -113,6 +119,25 @@ pub fn check_lineage_caps(
         (false, None | Some(false)) | (true, Some(true)) => Ok(()),
         (true, _) => Err(bad("md.lineage required without lineage_ref")),
         (false, Some(true)) => Err(bad("lineage_ref without md.lineage")),
+    }
+}
+
+/// S6.23 (SEAM-03 INV-MD-39): the header names [`CLEARED_AT_CAP`] exactly when the body is an ObjectHead that carries
+/// a non-zero field 10 `cleared_at_tso`. `has_stamp` is `None` for a body of another schema. Both mismatches are
+/// refused: the capability without the stamp, and the stamp without the capability (a reader that predates the field
+/// would otherwise refuse the head as malformed instead of naming the capability it lacks).
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` when the capability and the stamp disagree.
+pub fn check_cleared_at_caps(
+    required_caps: &[u16],
+    has_stamp: Option<bool>,
+) -> Result<(), MdCodecError> {
+    let cap = required_caps.contains(&CLEARED_AT_CAP);
+    match (cap, has_stamp) {
+        (false, None | Some(false)) | (true, Some(true)) => Ok(()),
+        (true, _) => Err(bad("md.cleared_at required without cleared_at_tso")),
+        (false, Some(true)) => Err(bad("cleared_at_tso without md.cleared_at")),
     }
 }
 
@@ -535,6 +560,34 @@ mod tests {
         );
         assert!(
             check_lineage_caps(&[LINEAGE_CAP], None).is_err(),
+            "cap on another schema"
+        );
+    }
+
+    /// S6.23: `md.cleared_at` goes with a stamped ObjectHead and with nothing else. Both refusals: the capability
+    /// without the stamp (and on another schema), and the stamp without the capability.
+    #[test]
+    fn s623_cleared_at_capability_iff_stamp() {
+        assert_eq!(CLEARED_AT_CAP, 0x0006);
+        check_cleared_at_caps(&[], None).unwrap();
+        check_cleared_at_caps(&[], Some(false)).unwrap();
+        check_cleared_at_caps(&[CLEARED_AT_CAP], Some(true)).unwrap();
+        // another rule's capability is not this one
+        check_cleared_at_caps(&[LINEAGE_CAP], Some(false)).unwrap();
+        assert!(
+            check_cleared_at_caps(&[], Some(true)).is_err(),
+            "stamp without cap"
+        );
+        assert!(
+            check_cleared_at_caps(&[LINEAGE_CAP], Some(true)).is_err(),
+            "stamp without cap"
+        );
+        assert!(
+            check_cleared_at_caps(&[CLEARED_AT_CAP], Some(false)).is_err(),
+            "cap without stamp"
+        );
+        assert!(
+            check_cleared_at_caps(&[CLEARED_AT_CAP], None).is_err(),
             "cap on another schema"
         );
     }

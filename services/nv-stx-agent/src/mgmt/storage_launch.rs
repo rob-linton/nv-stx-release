@@ -99,14 +99,14 @@ pub(crate) static STORAGE: RoleSpec = RoleSpec {
 /// How often the relaunch ticker ([`StorageLauncher::start_relaunches`]) looks for an owed launch.
 pub(crate) const RELAUNCH_TICK: Duration = Duration::from_secs(15);
 
-/// The launcher's retry state (module doc, "Retry").
+/// The launcher's retry state (module doc, "Retry"); the lb launcher's too (`super::lb_launch`, S4.22).
 pub(crate) struct Relaunch {
     /// A launch had no helper result: the ticker owes a relaunch.
-    owed: AtomicBool,
+    pub(crate) owed: AtomicBool,
     /// Held by the start, an admission and a ticker run, so their helper requests and journal writes never interleave.
-    op: Mutex<()>,
+    pub(crate) op: Mutex<()>,
     /// The pause before a refused launch is sent once more.
-    pause: Duration,
+    pub(crate) pause: Duration,
 }
 
 impl Default for Relaunch {
@@ -126,9 +126,9 @@ impl Relaunch {
     }
 }
 
-/// Why one launch did not end with a token held.
+/// Why one launch did not end with a token held (the lb launcher's too).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Miss {
+pub(crate) enum Miss {
     /// It did: the helper ran it.
     Held,
     /// The helper refused it.
@@ -631,7 +631,7 @@ impl StorageLauncher {
         }
         self.start_relaunches(tick);
         if let Some(p) = packages {
-            super::package::service_upgrades::resume_activations(p);
+            super::package::service_upgrades::resume_activations(p, ServiceRole::Storage);
         }
         at
     }
