@@ -2394,7 +2394,7 @@ async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compacti
         source,
         source_file,
     } = mostly_dead("s44-planner", &reclaim).await;
-    let passes = |n: usize| compaction_passes(&reclaim, &md, &bed, n);
+    let passes = |n: usize| Box::pin(compaction_passes(&reclaim, &md, &bed, n));
     let held = passes(4).await;
     assert_eq!(held.relocated_records, 0, "HELD: nothing relocated");
     assert_eq!(held.unlinked_segments, 0, "HELD: nothing unlinked");
@@ -2480,7 +2480,7 @@ async fn s44_scrub_holds_a_corrupt_segment_out_of_compaction_and_off_reads_nothi
         st.seal_lanes_blocking(Duration::ZERO).unwrap();
     }
     flip_record_byte(&m.source_file, &m.objects[3].1[0]);
-    let control = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    let control = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 1)).await;
     assert!(
         control.compact_candidates >= 1,
         "CONTROL: proposed: {control:?}"
@@ -2515,7 +2515,7 @@ async fn s44_scrub_holds_a_corrupt_segment_out_of_compaction_and_off_reads_nothi
         "ON: its segment is held"
     );
     reclaim.set_compaction(CompactionPolicy::default());
-    let after = compaction_passes(&reclaim, &m.md, &m.bed, 4).await;
+    let after = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 4)).await;
     assert_eq!(
         (after.compact_candidates, after.relocated_records),
         (0, 0),
@@ -2556,7 +2556,7 @@ async fn scrub_after_unboxed(
     for (_, st) in m.bed.set.each() {
         st.seal_lanes_blocking(Duration::ZERO).unwrap();
     }
-    let control = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    let control = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 1)).await;
     assert!(control.compact_candidates >= 1, "CONTROL: {control:?}");
     damage(&m);
     let on = Scrubber::new(1 << 30, CAP);
@@ -2570,7 +2570,7 @@ async fn scrub_after_unboxed(
         tokio::task::block_in_place(|| on.run_once(pools, &reclaim, std::time::Instant::now()));
     let held = reclaim.is_held(&m.source.segment_id);
     reclaim.set_compaction(CompactionPolicy::default());
-    let after = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    let after = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 1)).await;
     (
         run.corrupt,
         on.corrupt_total(),
@@ -2583,11 +2583,11 @@ async fn scrub_after_unboxed(
 /// holds the segment, so CP-017 (which proposed it in the CONTROL) proposes 0 candidates after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_counts_and_holds_a_segment_whose_header_fails() {
-    let got = scrub_after("s44-hdr", |m| {
+    let got = Box::pin(scrub_after("s44-hdr", |m| {
         let mut b = std::fs::read(&m.source_file).unwrap();
         b[200] ^= 0x01;
         std::fs::write(&m.source_file, b).unwrap();
-    })
+    }))
     .await;
     assert_eq!(got, (1, 1, true, 0), "(corrupt, counter, held, candidates)");
 }
@@ -2597,7 +2597,7 @@ async fn s44_scrub_counts_and_holds_a_segment_whose_header_fails() {
 /// followed by zeros. Nothing is counted or held, and CP-017 still proposes the source segment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_reports_nothing_for_segments_whose_header_never_became_durable() {
-    let (corrupt, total, held, candidates) = scrub_after("s44-undurable", |m| {
+    let (corrupt, total, held, candidates) = Box::pin(scrub_after("s44-undurable", |m| {
         for (last, len) in [(0xa1u8, 100usize), (0xa2, 4096 + 8192)] {
             let mut id = m.source.segment_id;
             id[15] = last;
@@ -2609,7 +2609,7 @@ async fn s44_scrub_reports_nothing_for_segments_whose_header_never_became_durabl
             )
             .unwrap();
         }
-    })
+    }))
     .await;
     assert_eq!(
         (corrupt, total, held),
@@ -2628,9 +2628,9 @@ async fn s44_scrub_reports_nothing_for_segments_whose_header_never_became_durabl
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_counts_and_holds_a_segment_whose_payload_read_fails_eio() {
     use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
-    let got = scrub_after("s44-eio", |m| {
+    let got = Box::pin(scrub_after("s44-eio", |m| {
         failpoints::arm(m.source.segment_id, Failpoint::ScrubReadEio, 1);
-    })
+    }))
     .await;
     assert_eq!(got, (1, 1, true, 0), "(corrupt, counter, held, candidates)");
 }
@@ -2641,7 +2641,7 @@ async fn s44_scrub_counts_and_holds_a_segment_whose_payload_read_fails_eio() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_reports_nothing_for_a_segment_replaced_under_its_walk() {
     use nv_stx_cp_014_xfs_store::failpoints;
-    let (corrupt, total, held, _) = scrub_after("s44-m2", |m| {
+    let (corrupt, total, held, _) = Box::pin(scrub_after("s44-m2", |m| {
         flip_record_byte(&m.source_file, &m.objects[3].1[0]);
         let path = m.source_file.clone();
         failpoints::before_scrub_recheck(m.source.segment_id, move || {
@@ -2651,7 +2651,7 @@ async fn s44_scrub_reports_nothing_for_a_segment_replaced_under_its_walk() {
             std::fs::write(&tmp, b).unwrap();
             std::fs::rename(&tmp, &path).unwrap();
         });
-    })
+    }))
     .await;
     assert_eq!(
         (corrupt, total, held),
@@ -3136,7 +3136,7 @@ async fn ct_ext_68_b_a_stale_compaction_proposal_switches_nothing() {
     });
     let m = mostly_dead("ct68-stale", &reclaim).await;
     // one pass retires the deletes' rows; the planner (burst 0) compacts nothing
-    let control = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    let control = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 1)).await;
     assert!(control.compact_candidates >= 1, "harness: {control:?}");
     assert_eq!(control.relocated_records, 0, "harness: {control:?}");
     let ctx = ctx();

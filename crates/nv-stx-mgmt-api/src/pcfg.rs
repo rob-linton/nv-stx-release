@@ -20,8 +20,9 @@
 //! **Descriptor** (the SEAM-17 §3.16.2 packed form): at most [`MAX_DESCRIPTOR_BYTES`] bytes; an object with exactly
 //! the keys `descriptor_version` (`"1"`), `schema_version` (1-64 printable ASCII bytes), `schema_digest`
 //! (`"sha256:"` + 64 lowercase hex), `required_features` (`[]`: no descriptor feature is supported), `scopes`,
-//! `fields` (`[]`), `callbacks` (`[]`) and `configless` (a boolean), plus an optional `package_id` that must equal the
-//! artifact manifest's `name`. `release_id` and `artifact_digest` are refused (packed form). Any other key is refused.
+//! `fields` (`[]`), `callbacks` (declared `validate` callbacks, [`MAX_CALLBACKS`] at most; see `lint_callbacks`) and
+//! `configless` (a boolean), plus an optional `package_id` that must equal the artifact manifest's `name`. `release_id`
+//! and `artifact_digest` are refused (packed form). Any other key is refused.
 //!
 //! **Scopes**: 1-4 objects of exactly `{scope, schema}`; `scope` is one of `system`, `tenant_installation`,
 //! `namespace_provider`, `bucket_binding` (snake_case `ConfigScope`), listed in that order with no duplicate. With
@@ -540,6 +541,22 @@ pub struct LintedDescriptor<'a> {
 }
 
 impl LintedDescriptor<'_> {
+    /// The name of the `validate` callback declared for `scope`, if any. While the broker cannot run callbacks, a
+    /// settings write for such a scope is refused with `MGT_VALIDATION_UNAVAILABLE`: values are never accepted
+    /// without the callback the release declares (SEAM-17 INV-MGT-39).
+    #[must_use]
+    pub fn validate_callback(&self, scope: &str) -> Option<&str> {
+        self.descriptor
+            .get("callbacks")
+            .and_then(Value::as_array)?
+            .iter()
+            .find(|c| {
+                c.get("kind").and_then(Value::as_str) == Some("validate")
+                    && c.get("scope").and_then(Value::as_str) == Some(scope)
+            })
+            .and_then(|c| c.get("name").and_then(Value::as_str))
+    }
+
     /// The admitted exact-arithmetic constraint of the field at `pointer`, an RFC 6901 JSON Pointer into the `scope`
     /// schema's instance (as `FieldDescriptor.pointer`; an array element is named by its index). `Some` for an
     /// `integer` field and an `x-nv-stx-exact-number` string field; `None` when the scope or pointer names no field,
@@ -670,7 +687,7 @@ pub fn linted_descriptor<'a>(
     {
         return invalid("package_id: not the artifact manifest's name");
     }
-    for k in ["required_features", "fields", "callbacks"] {
+    for k in ["required_features", "fields"] {
         if !d
             .get(k)
             .and_then(Value::as_array)
@@ -720,7 +737,95 @@ pub fn linted_descriptor<'a>(
         }
         walk.node(schema, &format!("{at}.schema"), 1, true)?;
     }
+    lint_callbacks(d, scopes, configless)?;
     Ok(LintedDescriptor { descriptor })
+}
+
+/// The most callbacks one descriptor declares.
+pub const MAX_CALLBACKS: usize = 16;
+
+/// The members of one declared callback, every one required.
+const CALLBACK_KEYS: [&str; 6] = [
+    "name",
+    "kind",
+    "scope",
+    "input_schema_digest",
+    "output_schema_digest",
+    "dependencies",
+];
+
+/// `callbacks` (SEAM-17 §3.16.2 `CallbackDecl`, packed form; nv-stx3's SEAM-17 ruling of 14 November 2026): at most
+/// [`MAX_CALLBACKS`] objects of exactly [`CALLBACK_KEYS`]. `name` is `[a-z][a-z0-9_]{0,63}`, unique; `kind` is
+/// `validate` (`options` waits for `fields`, its only consumer being `FieldDescriptor.options_resolver`); `scope` is a
+/// scope the descriptor declares, spelled as `scopes[].scope`; both digests are `sha256:` + 64 lowercase hex;
+/// `dependencies` is `[]` (field IDs come with `fields`). A configless descriptor declares none.
+fn lint_callbacks(
+    d: &Map<String, Value>,
+    scopes: &[Value],
+    configless: bool,
+) -> Result<(), Refusal> {
+    let Some(cbs) = d
+        .get("callbacks")
+        .and_then(Value::as_array)
+        .filter(|c| c.len() <= MAX_CALLBACKS)
+    else {
+        return invalid(format!(
+            "callbacks: not an array of at most {MAX_CALLBACKS} entries"
+        ));
+    };
+    if configless && !cbs.is_empty() {
+        return invalid("callbacks: a configless descriptor declares none");
+    }
+    let declared: Vec<&str> = scopes
+        .iter()
+        .filter_map(|s| s.get("scope").and_then(Value::as_str))
+        .collect();
+    let mut names: Vec<&str> = Vec::with_capacity(cbs.len());
+    for (i, c) in cbs.iter().enumerate() {
+        let at = format!("callbacks[{i}]");
+        let Some(o) = c.as_object() else {
+            return invalid(format!("{at}: not an object"));
+        };
+        keys(o, &CALLBACK_KEYS, &CALLBACK_KEYS, &at)?;
+        let Some(name) = o.get("name").and_then(Value::as_str).filter(|n| name_ok(n)) else {
+            return invalid(format!("{at}.name: not [a-z][a-z0-9_]{{0,63}}"));
+        };
+        if names.contains(&name) {
+            return invalid(format!("{at}.name: a duplicate"));
+        }
+        names.push(name);
+        // SEAM-17 INV-MGT-39: only the validate kind is admitted until fields exist; any other value is refused here
+        if o.get("kind").and_then(Value::as_str) != Some("validate") {
+            return invalid(format!("{at}.kind: only \"validate\" is accepted"));
+        }
+        if !o
+            .get("scope")
+            .and_then(Value::as_str)
+            .is_some_and(|s| declared.contains(&s))
+        {
+            return invalid(format!("{at}.scope: not a scope this descriptor declares"));
+        }
+        for k in ["input_schema_digest", "output_schema_digest"] {
+            if !o
+                .get(k)
+                .and_then(Value::as_str)
+                .and_then(|s| s.strip_prefix("sha256:"))
+                .is_some_and(hex64)
+            {
+                return invalid(format!("{at}.{k}: not sha256: and 64 lowercase hex"));
+            }
+        }
+        if !o
+            .get("dependencies")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            return invalid(format!(
+                "{at}.dependencies: only [] is accepted by this verifier's subset"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// V9 (SEAM-16 §3.6, §3.22.6): [`lint_packed_descriptor`], then the digest check. `config_schema_sha256` is the
@@ -864,5 +969,75 @@ mod tests {
         assert_eq!(e.unwrap_err().subcode(), "schema_digest_mismatch");
         let e = admit_packed_descriptor(10, &d, "dev0-noop", &hex, |_| None);
         assert_eq!(e.unwrap_err().subcode(), "schema_digest_mismatch");
+    }
+
+    /// A settings descriptor declaring `callbacks` (SEAM-17 §3.16.2, nv-stx3's ruling of 14 November 2026).
+    fn with_callbacks(callbacks: Value) -> Value {
+        let mut d = desc(
+            json!([{"scope": "bucket_binding", "schema": {"type": "object", "additionalProperties": false,
+                    "properties": {"mode": {"type": "string", "maxLength": 8}}}}]),
+            false,
+        );
+        d["callbacks"] = callbacks;
+        d
+    }
+
+    fn validate_cb(name: &str) -> Value {
+        json!({"name": name, "kind": "validate", "scope": "bucket_binding",
+               "input_schema_digest": format!("sha256:{}", "ab".repeat(32)),
+               "output_schema_digest": format!("sha256:{}", "cd".repeat(32)), "dependencies": []})
+    }
+
+    /// ALLOW: a declared validate callback is admitted and found by its scope; a scope without one finds none.
+    #[test]
+    fn a_declared_validate_callback_is_admitted_and_found_by_scope() {
+        let d = with_callbacks(json!([validate_cb("check_mode")]));
+        let l = linted_descriptor(100, &d, "dev0-noop").unwrap();
+        assert_eq!(l.validate_callback("bucket_binding"), Some("check_mode"));
+        assert_eq!(l.validate_callback("system"), None);
+        let none = with_callbacks(json!([]));
+        let l = linted_descriptor(100, &none, "dev0-noop").unwrap();
+        assert_eq!(l.validate_callback("bucket_binding"), None);
+    }
+
+    /// DENY: every malformed declaration is refused at admission, each by its member.
+    #[test]
+    fn malformed_callbacks_are_refused() {
+        let with = |f: &dyn Fn(&mut Value)| {
+            let mut c = validate_cb("check_mode");
+            f(&mut c);
+            with_callbacks(json!([c]))
+        };
+        refused(&with(&|c| c["kind"] = json!("options")), "kind");
+        refused(&with(&|c| c["kind"] = json!("mutate")), "kind");
+        refused(&with(&|c| c["scope"] = json!("system")), "scope");
+        refused(&with(&|c| c["scope"] = json!("BucketBinding")), "scope");
+        refused(&with(&|c| c["name"] = json!("Check")), "name");
+        refused(
+            &with(&|c| c["input_schema_digest"] = json!("sha256:AB")),
+            "input_schema_digest",
+        );
+        refused(
+            &with(&|c| c["dependencies"] = json!(["mode"])),
+            "dependencies",
+        );
+        refused(&with(&|c| c["url"] = json!("http://x")), "url");
+        refused(
+            &with(&|c| {
+                c.as_object_mut().unwrap().remove("output_schema_digest");
+            }),
+            "output_schema_digest",
+        );
+        refused(
+            &with_callbacks(json!([validate_cb("a"), validate_cb("a")])),
+            "duplicate",
+        );
+        let many: Vec<Value> = (0..=MAX_CALLBACKS)
+            .map(|i| validate_cb(&format!("c{i}")))
+            .collect();
+        refused(&with_callbacks(json!(many)), "at most");
+        let mut cl = configless();
+        cl["callbacks"] = json!([validate_cb("a")]);
+        refused(&cl, "configless");
     }
 }

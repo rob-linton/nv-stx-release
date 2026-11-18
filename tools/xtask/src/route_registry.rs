@@ -516,8 +516,28 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
         if !["required", "optional", "not_applicable"].contains(&row.idempotency.as_str()) {
             err(format!("unknown idempotency {}", row.idempotency));
         }
-        if !["if_match_required", "none"].contains(&row.revision.as_str()) {
+        if !["if_match_required", "none", "create"].contains(&row.revision.as_str()) {
             err(format!("unknown revision {}", row.revision));
+        }
+        // (S2.7 task 3; SEAM-17 owners nv-stx3 and nv-stx, 14 November 2026) a create makes a new resource, so it has
+        // no revision to match: a POST to a collection (last segment a literal), with a required Idempotency-Key, so a
+        // retry returns the first result, and an audit code
+        if row.revision == "create" {
+            let collection = row
+                .path_template
+                .rsplit('/')
+                .next()
+                .is_some_and(|s| !s.is_empty() && !s.starts_with('{'));
+            if row.method != "POST"
+                || !collection
+                || row.idempotency != "required"
+                || row.audit_code.is_none()
+            {
+                err(
+                    "revision create needs method POST, a collection path, idempotency required and an audit_code"
+                        .into(),
+                );
+            }
         }
         if row
             .async_kind
@@ -755,10 +775,10 @@ fn rust_row(b: &mut String, row: &Row) -> std::fmt::Result {
         _ => "NotApplicable",
     };
     writeln!(b, "        idempotency: {p}IdempotencyRule::{idem},")?;
-    let rev = if row.revision == "if_match_required" {
-        "IfMatchRequired"
-    } else {
-        "None"
+    let rev = match row.revision.as_str() {
+        "if_match_required" => "IfMatchRequired",
+        "create" => "Create",
+        _ => "None",
     };
     writeln!(b, "        revision: {p}RevisionRule::{rev},")?;
     match &row.async_kind {
@@ -1341,6 +1361,46 @@ mod tests {
     }
 
     /// DENY: a duplicate operation, and a duplicate (method, path) even under another parameter name.
+    /// S2.7 task 3 (SEAM-17 owners, 14 November 2026): `revision: "create"` renders `RevisionRule::Create` on a POST
+    /// to a collection with a required key and an audit code (ALLOW), and is refused at load anywhere else (DENY).
+    #[test]
+    fn a_create_row_is_a_keyed_audited_post_to_a_collection() {
+        let create = |method: &str, path: &str| {
+            row("things.create", method, path)
+                .replace(
+                    "\"idempotency\":\"not_applicable\",\"revision\":\"none\"",
+                    "\"idempotency\":\"required\",\"revision\":\"create\"",
+                )
+                .replace("\"audit_code\":null", "\"audit_code\":7")
+        };
+        let mut rows = good();
+        rows.push(create("POST", "/v1/things"));
+        let out = generate_from(&reg(&rows), FRAME).unwrap();
+        assert!(
+            out[0]
+                .1
+                .contains("revision: crate::route::RevisionRule::Create,")
+        );
+        for (bad, what) in [
+            (create("GET", "/v1/things"), "a GET"),
+            (create("PUT", "/v1/things"), "a PUT"),
+            (create("POST", "/v1/things/{item_id}"), "an item path"),
+            (
+                create("POST", "/v1/things").replace("\"audit_code\":7", "\"audit_code\":null"),
+                "no audit code",
+            ),
+            (
+                create("POST", "/v1/things").replace("\"required\"", "\"optional\""),
+                "an optional key",
+            ),
+        ] {
+            assert!(
+                errs(&[bad]).contains("revision create needs"),
+                "{what} is refused"
+            );
+        }
+    }
+
     #[test]
     fn duplicates_are_refused() {
         let mut rows = good();

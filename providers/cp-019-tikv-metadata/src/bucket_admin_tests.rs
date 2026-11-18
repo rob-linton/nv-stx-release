@@ -334,7 +334,9 @@ impl MemTxn<'_> {
                             .map(|n| *n.as_bytes()),
                     ),
                     record_revision: 0,
-                    required_caps: Vec::new(),
+                    // as CP-019's writer (record_value.rs): the body's own capabilities (a binding with settings
+                    // names md.binding-settings)
+                    required_caps: v.required_caps(),
                     ext: Vec::new(),
                 };
                 Some((header, body))
@@ -2326,6 +2328,16 @@ mod encryption;
 #[cfg(test)]
 #[path = "namespace_profile_tests.rs"]
 mod namespace_profile;
+
+// S2.7 task 3 slice 1: the forwarded plugin-binding create (BindingAdmin grant scope)
+#[cfg(test)]
+#[path = "plugin_binding_tests.rs"]
+mod plugin_binding;
+
+// S2.7 task 3 slice 1: the forwarded tenant installation create (InstallationAdmin grant scope, T2 audit)
+#[cfg(test)]
+#[path = "tenant_installation_tests.rs"]
+mod tenant_installation;
 
 // S4.18 B4: the backup-policy create (0xB0 kind 0x01 + 0x0E under the grant scope); reuses the profile tests' owner rows
 #[cfg(test)]

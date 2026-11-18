@@ -1,5 +1,5 @@
 //! S5.8 slice 2 (nv-stx5's SEAM-03 rulings (A), (B), (D) and the 0x04 guard; nv-stx7's binding-lock ruling): the
-//! `IngressGroupsWrite` (45) scope and the product `AdminAudit` scope of the system's administrative stream. The table is
+//! `IngressGroupsWrite` (46) scope and the product `AdminAudit` scope of the system's administrative stream. The table is
 //! written out by hand (family codes as literals), then one deny per refused class and one allow per admitted operation:
 //! - `IngressGroupsWrite`: infrastructure IngressGroup 0x0B point get and compare-and-put of one group's exact key, and
 //!   point gets of exactly two administrative keys (the grant principal's system-home 0x04, the decided System 0x06);
@@ -68,8 +68,9 @@ fn binding_at(scope: crate::key::AdminScope, binding: [u8; 16]) -> Vec<u8> {
 
 #[test]
 fn s58w_the_write_table_is_exactly_the_ruled_set() {
-    // the number: 33-44 are held on main or by open branches (19 November 2026)
-    assert_eq!(ScopePurpose::IngressGroupsWrite as u8, 45);
+    // the number: 33-44 are held on main or by open branches (19 November 2026), 45 by nv-stx6's JobRequestMint
+    // (nv-stx5's SEAM-03 ledger)
+    assert_eq!(ScopePurpose::IngressGroupsWrite as u8, 46);
     assert!(restricts(ScopePurpose::IngressGroupsWrite));
     let mut admitted = 0usize;
     for domain in DOMAINS {

@@ -2957,6 +2957,58 @@
         "success": { "status": 200, "description": "The ticket (an S5 value: present it only in the hello on the first bidirectional stream, never in a URL), its expiry on the publisher's clock, the WebTransport URL and the endpoint certificate's SHA-256 to pin" },
         "problems": [400, 401, 403, 404, 413, 421, 422, 500, 501, 503]
       }
+    },
+    {
+      "operation": "namespaces.buckets.plugin_bindings.create",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.buckets.plugin_bindings.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 8192 },
+      "idempotency": "required",
+      "revision": "create",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 107,
+      "request_schema": "PluginBindingCreate",
+      "response_schema": "PluginBindingCreated",
+      "openapi": {
+        "summary": "Bind a tenant installation to a bucket (S2.7 task 3 slice 1; SEAM-16 §3.8 PluginBinding; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only. The bucket owner only: anyone else, an absent bucket or another tenant's is the concealed 404, with nothing written. The installation must be the caller's tenant's (another's is the concealed 404), Enabled and unfloored, pin the same release digest and allow every subscribed hook, else 422 MGT_FIELD_INVALID. A storage node with no staged release refuses 503 EXT_PROVIDER_MISSING. No config in slice 1 (422 MGT_FIELD_INVALID). If-Match is refused (412); Idempotency-Key is required, and a replay with the same body answers the first 201 (a different body is 409)",
+        "success": { "status": 201, "description": "The binding as created at generation 1" },
+        "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "tenants.plugin_installations.create",
+      "method": "POST",
+      "path_template": "/v1/tenants/{tenant_id}/plugin-installations",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.plugin_installations.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 4096 },
+      "idempotency": "required",
+      "revision": "create",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 106,
+      "request_schema": "TenantInstallationCreate",
+      "response_schema": "TenantInstallationCreated",
+      "openapi": {
+        "summary": "Install an admitted release for a tenant (S2.7 task 3 slice 1; SEAM-16 §3.7 TenantInstallation 0x07; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only. The tenant's Active root principal only: any other caller, another tenant and a system principal are the concealed 404, with nothing written. The release must be the one staged on the storage node, else 503 EXT_PROVIDER_MISSING. automatic_bucket_activation true and config are refused 422 MGT_FIELD_INVALID in slice 1. If-Match is refused (412); Idempotency-Key is required, and a replay with the same body answers the first 201 (a different body is 409)",
+        "success": { "status": 201, "description": "The tenant installation as created at generation 1" },
+        "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 500, 501, 503]
+      }
     }
   ]
 }
