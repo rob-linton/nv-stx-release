@@ -1739,6 +1739,144 @@ mod jobs {
         only_feed_records(&mem);
     }
 
+    /// S4.23 piece C: what the feed records for a delivery the observer answered after a webhook it sent was not
+    /// delivered.
+    const WEBHOOK_FAILED: (Delivery, &str) = (Delivery::Retry, EGRESS_UNDELIVERED);
+
+    /// S4.23 piece C: the undelivered-webhook outcome is a registered SEAM-20 code (the generated registry, an oracle
+    /// beside the feed), retried on backoff, and never one the automatic dead-letter replay revives.
+    #[test]
+    fn s423c_the_undelivered_webhook_outcome_is_registered_and_never_replayable() {
+        let entry = nv_stx_errors::registry::lookup(nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE)
+            .expect("registered");
+        assert_eq!(entry.name(), EGRESS_UNDELIVERED);
+        assert!(!crate::exec::jobs::REPLAYABLE.contains(&EGRESS_UNDELIVERED));
+    }
+
+    /// S4.23 piece C (the supervised worker's port, `dev-gate` builds): the session's `EXT_DEPENDENCY_UNAVAILABLE` (an
+    /// answered delivery whose webhook was not delivered) is a retry recorded as [`EGRESS_UNDELIVERED`], never a
+    /// consumed delivery or a replayable provider failure; the observer's ack and its own error stay consumed.
+    #[cfg(feature = "dev-gate")]
+    #[test]
+    fn s423c_an_undelivered_webhook_is_a_retry_and_an_ack_is_consumed() {
+        assert_eq!(
+            super::super::delivered(Err(ExtError::DependencyUnavailable)),
+            (WEBHOOK_FAILED.0, WEBHOOK_FAILED.1, None)
+        );
+        assert_eq!(
+            super::super::delivered(Ok(None)),
+            (Delivery::Delivered, ACK, None)
+        );
+        assert_eq!(
+            super::super::delivered(Err(ExtError::HookError)),
+            (Delivery::Delivered, OBSERVER_ERROR, None)
+        );
+    }
+
+    /// S4.23 piece C (T1). DENY: an event whose webhook fails on every attempt is retried on the `ext.job` backoff and,
+    /// at its fifth attempt, dead-lettered with [`EGRESS_UNDELIVERED`] as its outcome; it is never sent a sixth time.
+    /// ALLOW: the partition moves past it, and the next event is delivered in the same pass.
+    #[test]
+    fn s423c_a_failing_webhook_is_retried_then_dead_lettered_after_five_attempts() {
+        static NOW: AtomicU64 = AtomicU64::new(175_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        two_events(&mem);
+        let (f, s) = feed();
+        let f = f.with_jobs(Jobs::with_holder(A, now));
+        s.answers.lock().unwrap().extend([WEBHOOK_FAILED; 5]);
+        f.committed(&c, bucket(), P);
+        for attempt in 1..=4u32 {
+            let t = now();
+            let run = block_on(f.run_once(&mem));
+            assert_eq!(
+                (run.delivered, run.retried, run.recorded),
+                (0, 1, 0),
+                "attempt {attempt}"
+            );
+            let j = job(&mem, &c, enqueued(&f)[0]);
+            assert_eq!(
+                (j.job_state(), j.attempts, j.outcome.as_str()),
+                (Some(JobState::Retryable), attempt, EGRESS_UNDELIVERED)
+            );
+            assert!(j.next_due_ms > t, "attempt {attempt} waits its backoff");
+            NOW.store(j.next_due_ms, Ordering::SeqCst);
+        }
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.recorded), (1, 0, 1));
+        let j = job(&mem, &c, enqueued(&f)[0]);
+        assert_eq!(
+            (j.job_state(), j.attempts, j.outcome.as_str(), j.exhausted),
+            (Some(JobState::DeadLetter), 5, EGRESS_UNDELIVERED, true)
+        );
+        assert_eq!(acked(&mem, &c), 2);
+        assert_eq!(
+            keys(&s),
+            [vec![b"k1".to_vec(); 5], vec![b"k2".to_vec()]].concat(),
+            "k1 five times, never a sixth; k2 once"
+        );
+        only_feed_records(&mem);
+    }
+
+    /// S4.23 piece C (T1, the restart rule). A process dead-lettered k1 (its webhook failed five times) and delivered k2,
+    /// and its cursor commit was lost. DENY: a restarted feed (a new holder, nothing in memory) reads both events again
+    /// and settles each from its durable job without calling the observer: the delivered event is not sent again, and
+    /// the dead-letter is never replayed automatically, however long the feed runs (two days of passes past every revive
+    /// time). ALLOW: the partition moves past both.
+    #[test]
+    fn s423c_after_a_restart_a_delivered_or_dead_lettered_webhook_event_is_never_sent_again() {
+        static NOW: AtomicU64 = AtomicU64::new(176_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        two_events(&mem);
+        let (a, sa) = feed();
+        let a = a.with_jobs(Jobs::with_holder(A, now));
+        sa.answers.lock().unwrap().extend([WEBHOOK_FAILED; 5]);
+        a.committed(&c, bucket(), P);
+        for _ in 1..=4u32 {
+            assert_eq!(block_on(a.run_once(&mem)).retried, 1);
+            let j = job(&mem, &c, enqueued(&a)[0]);
+            NOW.store(j.next_due_ms, Ordering::SeqCst);
+        }
+        let run = block_on(a.run_once(&mem));
+        assert_eq!((run.delivered, run.recorded), (1, 1));
+        let jobs = enqueued(&a);
+        let (k1, k2) = (jobs[0], jobs[1]);
+        assert_eq!(job(&mem, &c, k1).job_state(), Some(JobState::DeadLetter));
+        assert_eq!(job(&mem, &c, k2).job_state(), Some(JobState::Succeeded));
+        assert_eq!(sa.seen.lock().unwrap().len(), 6);
+        drop(a);
+        // the crash lost the cursor commit: both events are read again after the restart
+        set_cursor(&mem, &c, 0);
+        let (b, sb) = feed();
+        let b = b.with_jobs(Jobs::with_holder(B, now));
+        b.committed(&c, bucket(), P);
+        let run = block_on(b.run_once(&mem));
+        assert_eq!(
+            (run.delivered, run.retried, run.recorded, run.revived),
+            (1, 0, 1, 0)
+        );
+        assert_eq!(acked(&mem, &c), 2);
+        for _ in 0..4 {
+            NOW.fetch_add(12 * 3_600_000, Ordering::SeqCst);
+            b.committed(&c, bucket(), P);
+            assert_eq!(block_on(b.run_once(&mem)).revived, 0);
+        }
+        assert!(
+            keys(&sb).is_empty(),
+            "the restarted feed never sends either event"
+        );
+        assert!(enqueued(&b).is_empty(), "no second job for either event");
+        assert_eq!(job(&mem, &c, k1).job_state(), Some(JobState::DeadLetter));
+        assert_eq!(job(&mem, &c, k2).job_state(), Some(JobState::Succeeded));
+        assert_eq!(acked(&mem, &c), 2);
+        only_feed_records(&mem);
+    }
+
     /// Slice 6 (WP-D2-04 task 5, SEAM-16 §3.18.6 `report-lag`): a namespace whose feed is held behind an undelivered
     /// event reports its backlog. ALLOW: the stopped pass counts both events left behind (the stopped one and the one
     /// after it) with the oldest publication time, and logs one `ext.feed.lag` line with that count and the namespace's ID

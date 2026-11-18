@@ -32,7 +32,10 @@
 //! lease). A `HOST_RESULT` that would not fit the worker's
 //! `max_control_body` answers `EXT_WORKER_RESOURCE_EXCEEDED` instead, never a truncated value. S4.23 slice 2 piece A
 //! adds 0x0011 `egress_request`: its allowlist target is the profile its args name (`egress:https-webhook-v1`), and an
-//! allowed call goes to the binding's [`Egress`] given by `set_egress` (without one, `EXT_UNSUPPORTED`).
+//! allowed call goes to the binding's [`Egress`] given by `set_egress` (without one, `EXT_UNSUPPORTED`). S4.23 piece C:
+//! an `object.committed` delivery whose worker called `egress_request` and got anything but a 2xx answer (a non-2xx
+//! status, no answer, or a refusal) is undelivered: `notify` and `notify_job` answer it `EXT_DEPENDENCY_UNAVAILABLE`
+//! whatever the worker answered, so the host's job retries it (Standard Webhooks v1: only a 2xx is a delivery).
 //!
 //! `InvocationContext.correlation` (slice 5) is empty or 16 non-zero bytes (a SEAM-20 `ReconcileRef` ID); `invoke` and
 //! `notify` refuse any other value before anything is sent.
@@ -213,6 +216,8 @@ pub struct BrokerSession<T: Transport> {
     egress: Option<Box<dyn Egress>>,
     /// `egress_request` calls in the invocation in flight.
     egress_calls: u32,
+    /// (S4.23 piece C) Whether an `egress_request` of the invocation in flight got anything but a 2xx answer.
+    egress_undelivered: bool,
 }
 
 /// The next session's `HandleRef` tag (never 0).
@@ -397,6 +402,7 @@ impl<T: Transport> BrokerSession<T> {
             send_until: None,
             egress: None,
             egress_calls: 0,
+            egress_undelivered: false,
         };
         let launch = proto::Launch {
             spawn_nonce: offer.spawn_nonce.to_vec(),
@@ -678,6 +684,8 @@ impl<T: Transport> BrokerSession<T> {
     /// Delivers one `object.committed` event with `deadline` (WP-D1-07 task 5). `Ok` is the worker's `Ack`; a typed
     /// author error, a decision or an empty result is `EXT_HOOK_ERROR`, and a timeout or crash fails as for a gate.
     /// SEAM-16 INV-EXT-24: the caller delivers after the PUT is acknowledged, so no outcome here can alter it.
+    /// (S4.23 piece C) A worker answer (its `Ack` or its own error) after an `egress_request` that got anything but a 2xx
+    /// answer is `EXT_DEPENDENCY_UNAVAILABLE`: the event was not delivered, and the caller retries it.
     pub fn notify(
         &mut self,
         hook: HookId,
@@ -686,7 +694,7 @@ impl<T: Transport> BrokerSession<T> {
         deadline: Duration,
     ) -> Result<(), ExtError> {
         let input = proto::hook_input::Input::Committed(input);
-        self.exchange(
+        let r = self.exchange(
             Invoked::Hook(hook),
             context,
             input,
@@ -694,7 +702,23 @@ impl<T: Transport> BrokerSession<T> {
             None,
             deadline,
             |r, _, declared| event_outcome(r, declared),
-        )
+        );
+        self.egress_outcome(r)
+    }
+
+    /// (S4.23 piece C) `r`, an event delivery's answer, with the invocation's egress outcome: an answer the worker gave
+    /// (its `Ack` or its own error) after an `egress_request` that was not delivered is `EXT_DEPENDENCY_UNAVAILABLE`;
+    /// every other failure (a timeout, a crash, a broken session) keeps its own code.
+    fn egress_outcome(&self, r: Result<(), ExtError>) -> Result<(), ExtError> {
+        match r {
+            Ok(()) | Err(ExtError::HookError) if self.egress_undelivered => {
+                tracing::warn!(
+                    "nvwk/1: a webhook of this delivery was not delivered; the delivery is answered undelivered"
+                );
+                Err(ExtError::DependencyUnavailable)
+            }
+            r => r,
+        }
     }
 
     /// As [`Self::notify`], for an event delivered as a job under `lease` (S3.4, WP-D2-04 slice 1; SEAM-16 §3.18): the
@@ -702,7 +726,8 @@ impl<T: Transport> BrokerSession<T> {
     /// 0x0009 `heartbeat` and 0x0008 `checkpoint` (with `set_host_capabilities`), which the broker answers through
     /// `lease` for that handle only. The handle dies with the invocation. A refusal the port answers
     /// (`EXT_LEASE_FENCED`) reaches the worker as the call's status; the outcome of the delivery itself is the worker's
-    /// answer, as for [`Self::notify`]. The host's coordinator still checks the lease on its own when it ends the job.
+    /// answer, as for [`Self::notify`] (an undelivered webhook included). The host's coordinator still checks the lease
+    /// on its own when it ends the job.
     pub fn notify_job(
         &mut self,
         hook: HookId,
@@ -712,7 +737,7 @@ impl<T: Transport> BrokerSession<T> {
         lease: &dyn JobLease,
     ) -> Result<(), ExtError> {
         let input = proto::hook_input::Input::Committed(input);
-        self.exchange(
+        let r = self.exchange(
             Invoked::Hook(hook),
             context,
             input,
@@ -720,7 +745,8 @@ impl<T: Transport> BrokerSession<T> {
             Some(lease),
             deadline,
             |r, _, declared| event_outcome(r, declared),
-        )
+        );
+        self.egress_outcome(r)
     }
 
     /// One `INVOKE` of the hook or callback `invoked` on a new odd stream (followed by `window`'s `INVOKE_EVENT` and
@@ -740,6 +766,8 @@ impl<T: Transport> BrokerSession<T> {
     ) -> Result<O, ExtError> {
         self.exchanges = self.exchanges.saturating_add(1);
         let invocation = self.exchanges;
+        // S4.23 piece C: before any early return, so an earlier invocation's egress never marks this one
+        self.egress_undelivered = false;
         let r = self.exchange_in(
             invocation, invoked, context, input, window, lease, deadline, map,
         );
@@ -985,6 +1013,7 @@ impl<T: Transport> BrokerSession<T> {
                             &mut self.egress_calls,
                             &mut self.gate,
                             self.send_until,
+                            &mut self.egress_undelivered,
                         ),
                         // WP-D2-02 slice 7: a name outside the approved set is a denial the gate counts
                         CallDecision::Allow if m == METHOD_READ_RANGE => {
@@ -1036,7 +1065,13 @@ impl<T: Transport> BrokerSession<T> {
                             &mut self.state_calls,
                             self.state.as_deref(),
                         )),
-                        CallDecision::Deny(e) => Answer::Reply(Err(e)),
+                        CallDecision::Deny(e) => {
+                            // S4.23 piece C: an egress the allowlist refused sent nothing
+                            if m == METHOD_EGRESS {
+                                self.egress_undelivered = true;
+                            }
+                            Answer::Reply(Err(e))
+                        }
                         CallDecision::Terminate(e) => Answer::Terminate(e),
                     }),
                 },
@@ -1714,13 +1749,20 @@ fn target_of(m: u16, args: &[u8]) -> Option<&str> {
 /// S4.23 piece B (review M1 of piece A): the egress gets half of what the invocation has left (`until`), so a slow or
 /// silent destination is an `EXT_DEPENDENCY_UNAVAILABLE` answer the worker still has time to count, never the
 /// invocation's timeout. With no time left (or no invocation deadline) nothing is dialled.
+///
+/// S4.23 piece C: `undelivered` is set unless the destination answered a 2xx (Standard Webhooks v1's only delivery):
+/// every refusal, failure and other status leaves the invocation undelivered, and a later 2xx never clears an earlier
+/// failure.
 fn host_egress(
     args: &[u8],
     egress: Option<&dyn Egress>,
     calls: &mut u32,
     gate: &mut CallGate,
     until: Option<Instant>,
+    undelivered: &mut bool,
 ) -> Answer {
+    let before = *undelivered;
+    *undelivered = true;
     let Some(egress) = egress else {
         return Answer::Reply(Err(ExtError::Unsupported));
     };
@@ -1752,11 +1794,14 @@ fn host_egress(
         a.body,
         now + left / 2,
     ) {
-        Ok(status) => Answer::Reply(Ok(proto::EgressRequestValue {
-            status: u32::from(status),
-            extensions: Default::default(),
+        Ok(status) => {
+            *undelivered = before || !(200..=299).contains(&status);
+            Answer::Reply(Ok(proto::EgressRequestValue {
+                status: u32::from(status),
+                extensions: Default::default(),
+            }
+            .encode_to_vec()))
         }
-        .encode_to_vec())),
         // SEAM-16 INV-EXT-14: a destination this binding may not use is a denial, counted toward the third
         Err(ExtError::CapabilityDenied) => match gate.deny() {
             CallDecision::Terminate(e) => Answer::Terminate(e),
@@ -2367,7 +2412,7 @@ mod egress_tests {
         gate: &mut CallGate,
     ) -> Result<u32, (ExtError, bool)> {
         let answer = match gate.check(allow, METHOD_EGRESS, target_of(METHOD_EGRESS, a)) {
-            CallDecision::Allow => host_egress(a, egress, calls, gate, Some(soon())),
+            CallDecision::Allow => host_egress(a, egress, calls, gate, Some(soon()), &mut false),
             CallDecision::Deny(e) => Answer::Reply(Err(e)),
             CallDecision::Terminate(e) => Answer::Terminate(e),
         };
@@ -2425,7 +2470,8 @@ mod egress_tests {
                 Some(&e),
                 &mut calls,
                 &mut gate,
-                Some(until)
+                Some(until),
+                &mut false
             )),
             Ok(204)
         );
@@ -2438,11 +2484,71 @@ mod egress_tests {
         for until in [Some(Instant::now()), None] {
             let mut calls = 0;
             assert_eq!(
-                decoded(host_egress(&a, Some(&e), &mut calls, &mut gate, until)),
+                decoded(host_egress(
+                    &a,
+                    Some(&e),
+                    &mut calls,
+                    &mut gate,
+                    until,
+                    &mut false
+                )),
                 Err((ExtError::DependencyUnavailable, false))
             );
         }
         assert_eq!(given.lock().unwrap().len(), 1, "no time left: never asked");
+    }
+
+    /// Answers the status its destination names (`s204`, `s500`, ...); `EXT_DEPENDENCY_UNAVAILABLE` (no answer) for
+    /// any other name.
+    struct Statuses;
+
+    impl Egress for Statuses {
+        fn request(
+            &self,
+            _: &str,
+            destination: &str,
+            _: &str,
+            _: &[u8],
+            _: Instant,
+        ) -> Result<u16, ExtError> {
+            destination
+                .strip_prefix('s')
+                .and_then(|s| s.parse().ok())
+                .ok_or(ExtError::DependencyUnavailable)
+        }
+    }
+
+    /// S4.23 piece C. ALLOW: a 2xx leaves the invocation delivered. DENY: a 3xx, 4xx or 5xx answer, no answer, no
+    /// egress and a bound refusal each mark it undelivered, and a later 2xx in the same invocation never clears an
+    /// earlier failure.
+    #[test]
+    fn an_invocation_is_undelivered_unless_every_egress_answered_2xx() {
+        let one = |dest: &str, egress: Option<&dyn Egress>, undelivered: &mut bool| {
+            let (mut calls, mut gate) = (0, CallGate::default());
+            let a = args(PROFILE_HTTPS_WEBHOOK_V1, dest, "ev-1", b"{}");
+            let _ = host_egress(&a, egress, &mut calls, &mut gate, Some(soon()), undelivered);
+        };
+        for dest in ["s200", "s204", "s299"] {
+            let mut u = false;
+            one(dest, Some(&Statuses), &mut u);
+            assert!(!u, "{dest}: delivered");
+        }
+        for dest in ["s199", "s302", "s404", "s500", "silent"] {
+            let mut u = false;
+            one(dest, Some(&Statuses), &mut u);
+            assert!(u, "{dest}: undelivered");
+        }
+        let mut u = false;
+        one("s204", None, &mut u);
+        assert!(u, "no egress: undelivered");
+        let mut u = false;
+        one("Not-A-Name", Some(&Statuses), &mut u);
+        assert!(u, "a refused name: undelivered");
+        // a failure, then a 2xx in the same invocation: still undelivered
+        let mut u = false;
+        one("s503", Some(&Statuses), &mut u);
+        one("s204", Some(&Statuses), &mut u);
+        assert!(u, "a later 2xx never clears an earlier failure");
     }
 
     #[test]
