@@ -679,6 +679,10 @@ mod tests {
                 include_str!("cluster_membership.rs"),
             ),
             ("member_lease.rs", include_str!("member_lease.rs")),
+            (
+                "node_md_capabilities.rs",
+                include_str!("node_md_capabilities.rs"),
+            ),
         ] {
             let found = src.lines().any(|l| {
                 let l = l.trim_start();

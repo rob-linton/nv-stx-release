@@ -87,11 +87,12 @@
         "failed": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
         "hook": {
           "type": ["object", "null"],
-          "required": ["hook", "package_digest", "mode", "outcome"],
+          "required": ["hook", "package_digest", "binding_generation", "mode", "outcome"],
           "additionalProperties": false,
           "properties": {
             "hook": { "type": "string" },
             "package_digest": { "type": "string" },
+            "binding_generation": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
             "mode": { "type": "string" },
             "outcome": { "type": "string" }
           }

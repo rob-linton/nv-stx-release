@@ -37,10 +37,12 @@
 //! - **Release and return** (S6.23 M6a, `super::membership::release_pass`): each renewed pass of a joined process also
 //!   observes the other members and releases one silent for T; a process whose row its release fenced re-acquires it
 //!   at a new generation ([`LeasePort::rejoin`]) only when [`WriterLease::allow_rejoin`] was set (its start replay left
-//!   no pending ack), else it stops for good as before. S6.23 M6b-2 (option R-a): the replay withdraws the acks the
-//!   fence refused, so only a failed withdrawal leaves one; the rejoin commits the release's FINAL
-//!   `top.membership.changed` record (`dropped` = what the replay dropped) in its own transaction, and a rejoin with no
-//!   FINAL to write (no PROVISIONAL of its release, or a FINAL already) writes nothing and keeps the stop for good.
+//!   no pending ack), else it stops for good as before. S6.23 (XO design B, reconcile on return; replacing M6b-2's
+//!   option R-a): the replay HOLDS the acks the fence refused (never withdrawn), so only a failed superseded withdrawal
+//!   stops the rejoin; the rejoin commits the release's FINAL `top.membership.changed` record with the replay's four
+//!   counts (`FinalCounts`: late_published, superseded, dropped, held_unresolved) in its own transaction, and the start's
+//!   second pass then publishes the held acks ([`WriterLease::acquired`] says when). A rejoin with no FINAL to write
+//!   (no PROVISIONAL of its release, or a FINAL already) writes nothing and keeps the stop for good.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -115,8 +117,8 @@ pub(crate) trait LeasePort: Send + Sync {
     ///
     /// # Errors
     /// As [`Self::acquire`].
-    /// S6.23 M6b-2: atomically with the FINAL `top.membership.changed` record of its release, `dropped` its start's
-    /// reconciled acks (CP-019 `rejoin_member_with_final`); `ERR_FAILED_PREREQUISITE` when no PROVISIONAL record
+    /// S6.23 M6b-2: atomically with the FINAL `top.membership.changed` record of its release, carrying `counts`, its
+    /// start replay's (CP-019 `rejoin_member_with_final`); `ERR_FAILED_PREREQUISITE` when no PROVISIONAL record
     /// of its release exists or a FINAL already does (nothing written: the process stops for good).
     fn rejoin(
         &self,
@@ -124,9 +126,19 @@ pub(crate) trait LeasePort: Send + Sync {
         _instance: [u8; 16],
         _ttl_ms: u32,
         _renew_ms: u32,
-        _dropped: u64,
+        _counts: super::bench_replay::FinalCounts,
     ) -> Result<LeaseCas, NvStxError> {
         Ok(LeaseCas::Fenced)
+    }
+    /// S6.23 (b2), the SEAM-03 owner's join declaration: at this process's start, before its first acquire and whether
+    /// or not its node is a member, writes `node`'s NodeMdCapabilities row at generation 0 for `instance` while the node
+    /// has no MemberLease row (CP-019 `advertise_md_capabilities`). Answers whether it was written; a port without it
+    /// writes nothing.
+    ///
+    /// # Errors
+    /// The metadata store's (the start goes on: its acquire advertises at generation ≥ 1).
+    fn advertise(&self, _node: NodeId, _instance: [u8; 16]) -> Result<bool, NvStxError> {
+        Ok(false)
     }
 }
 
@@ -195,11 +207,14 @@ pub(crate) struct WriterLease {
     releases: AtomicU64,
     /// S6.23 M6a: this process's start replay left no pending ack, so a fenced row may be re-acquired (the rejoin).
     rejoin: AtomicBool,
-    /// S6.23 M6b-2: the acks its start replay dropped (withdrawn, option R-a): the FINAL record's `dropped`.
-    rejoin_dropped: AtomicU64,
+    /// S6.23 (XO design B): its start replay's counts, the FINAL record's.
+    rejoin_counts: Mutex<super::bench_replay::FinalCounts>,
     /// S6.23 M9-2b: this process's own entry was read Draining or Drained: no new one-sync PUT is admitted
     /// ([`Self::draining`]; set only, SeqCst: `super::membership::drain_pass`'s ordering).
     draining: AtomicBool,
+    /// S6.23 (the md.cleared_at gate): the ClusterMembership record revision the lease thread read last (0: none or
+    /// unread); a change drops the DELETE stamp gate's cache (`super::cleared_at_gate`).
+    membership_revision: AtomicU64,
     /// S6.23 M6a: the last loss report this process emitted (tests).
     #[cfg(test)]
     last_release: Mutex<Option<super::membership::LossReport>>,
@@ -271,8 +286,9 @@ impl WriterLease {
             release_watch: super::membership::ReleaseWatch::default(),
             releases: AtomicU64::new(0),
             rejoin: AtomicBool::new(false),
-            rejoin_dropped: AtomicU64::new(0),
+            rejoin_counts: Mutex::new(super::bench_replay::FinalCounts::default()),
             draining: AtomicBool::new(false),
+            membership_revision: AtomicU64::new(0),
             #[cfg(test)]
             last_release: Mutex::new(None),
         }
@@ -288,6 +304,16 @@ impl WriterLease {
             0 => None,
             n => usize::try_from(n).ok(),
         }
+    }
+
+    /// S6.23 (the md.cleared_at gate): notes the ClusterMembership record revision this pass read (0: none).
+    pub(crate) fn note_membership_revision(&self, revision: u64) {
+        self.membership_revision.store(revision, Ordering::Release);
+    }
+
+    /// S6.23 (the md.cleared_at gate): the ClusterMembership record revision the lease thread read last (0: none).
+    pub(crate) fn membership_revision(&self) -> u64 {
+        self.membership_revision.load(Ordering::Acquire)
     }
 
     /// S6.23 M3: caches the ack-capable member count of `record` (`None`: unreadable or absent, stored as no snapshot).
@@ -446,10 +472,24 @@ impl WriterLease {
 
     /// S6.23 M6a: this process's start replay left no pending ack: if its row was fenced by a release, its acquire
     /// rejoins at a new generation instead of stopping for good (set before its first acquire).
-    /// S6.23 M6b-2: `dropped` is what that replay withdrew (or found withdrawn), the FINAL record's count.
-    pub(crate) fn allow_rejoin(&self, dropped: u64) {
-        self.rejoin_dropped.store(dropped, Ordering::Release);
+    /// S6.23 (XO design B): `counts` is what that replay found, the FINAL record's four counts.
+    pub(crate) fn allow_rejoin(&self, counts: super::bench_replay::FinalCounts) {
+        *self
+            .rejoin_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = counts;
         self.rejoin.store(true, Ordering::Release);
+    }
+
+    /// S6.23 (XO design B): whether this process holds a lease generation (`Some(true)`: acquired, a rejoin over its
+    /// release's fence included, so its commits pass CP-019's membership fence from now on), lost it for good
+    /// (`Some(false)`: a conflict, or a fenced row it may not rejoin), or neither yet (`None`). The start's second pass
+    /// waits on it (`ExecHost::second_pass`).
+    pub(crate) fn acquired(&self) -> Option<bool> {
+        if self.generation.load(Ordering::Acquire) != 0 {
+            return Some(true);
+        }
+        self.lost.load(Ordering::Acquire).then_some(false)
     }
 
     /// S6.23 M9-2b: this process's own entry was read Draining or Drained (one INFO line at the change). Answers whether
@@ -556,13 +596,19 @@ impl WriterLease {
             match port.acquire(self.node, self.instance, ttl_ms, renew_ms) {
                 // S6.23 M6a, the return of a released node with no pending ack: a new generation over the fence
                 Ok(LeaseCas::Fenced) if self.rejoin.load(Ordering::Acquire) => {
-                    let dropped = self.rejoin_dropped.load(Ordering::Acquire);
+                    let counts = *self
+                        .rejoin_counts
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
                     tracing::info!(
-                        dropped,
-                        "S6.23 M6a: this node was released and its start replay left no pending ack: it rejoins at a \
-                         new lease generation, with its FINAL record (M6b-2)"
+                        late_published = counts.late_published,
+                        superseded = counts.superseded,
+                        dropped = counts.dropped,
+                        held_unresolved = counts.held_unresolved,
+                        "S6.23 M6a: this node was released and its start replay left no pending ack (held ones \
+                         publish after the rejoin): it rejoins at a new lease generation, with its FINAL record"
                     );
-                    match port.rejoin(self.node, self.instance, ttl_ms, renew_ms, dropped) {
+                    match port.rejoin(self.node, self.instance, ttl_ms, renew_ms, counts) {
                         // S6.23 M6b-2 (nv-stx3's ruling): no FINAL to write (its release record is lost, or its FINAL
                         // exists): nothing was written, and the process keeps M6a's stop for good
                         Err(e) if e.code() == nv_stx_errors::err::ERR_FAILED_PREREQUISITE => {
@@ -678,6 +724,15 @@ pub(crate) fn spawn_renewals(
     std::thread::Builder::new()
         .name("writer-lease".into())
         .spawn(move || {
+            // S6.23 (b2): the join declaration, once, before the first acquire (a failure only leaves the acquire to
+            // advertise: an add under the S6.23 floor before it is refused, never admitted blind)
+            match port.advertise(lease.node(), lease.instance) {
+                Ok(written) => tracing::debug!(written, "S6.23 (b2): md capabilities advertised"),
+                Err(e) => tracing::warn!(
+                    code = %e.code(),
+                    "S6.23 (b2): this node's md capabilities could not be advertised before its first acquire"
+                ),
+            }
             loop {
                 let r = renew_and_join(&lease, &*port, join.as_ref());
                 lease.note_lapse();
@@ -743,6 +798,7 @@ pub(crate) fn renew_and_join(
         match j.port.read() {
             Ok(rec) => {
                 lease.note_members(rec.as_ref().map(|(r, _)| r));
+                lease.note_membership_revision(rec.as_ref().map_or(0, |(_, rev)| *rev));
                 if let Some((r, _)) = &rec
                     && r.protocol_floor > super::membership::MEMBERSHIP_PROTOCOL
                 {
@@ -770,9 +826,20 @@ pub(crate) fn renew_and_join(
                 if let Some(stored) = &rec {
                     super::membership::drain_pass(lease, j, stored, r == Renewal::Renewed);
                 }
+                // S6.23 (b2): a joined process holding its renewed lease writes the S6.23 floor once every member
+                // advertises md.delete-mark (never above this binary's protocol)
+                if r == Renewal::Renewed
+                    && lease.joined()
+                    && rec.as_ref().is_some_and(|(s, _)| {
+                        s.protocol_floor <= super::membership::MEMBERSHIP_PROTOCOL
+                    })
+                {
+                    super::membership::floor_pass(j);
+                }
             }
             Err(e) => {
                 lease.note_members(None);
+                lease.note_membership_revision(0);
                 if !lease.active() {
                     lease.note_serving(super::membership::Serving::Unread);
                 }
@@ -845,7 +912,7 @@ impl LeasePort for MdLease {
         instance: [u8; 16],
         ttl_ms: u32,
         renew_ms: u32,
-        dropped: u64,
+        counts: super::bench_replay::FinalCounts,
     ) -> Result<LeaseCas, NvStxError> {
         use nv_stx_kernel::ids::{self, Storage};
         use nv_stx_types::id::AuditEventKind;
@@ -859,17 +926,28 @@ impl LeasePort for MdLease {
         let (cas, seq) = self.rt.block_on(
             self.meta
                 .authority()
-                .rejoin_member_with_final(node, instance, ttl_ms, renew_ms, dropped, &ids),
+                .rejoin_member_with_final(node, instance, ttl_ms, renew_ms, counts, &ids),
         )?;
         if let Some(seq) = seq {
             tracing::warn!(
                 audit_seq = seq,
-                dropped,
-                late_published = 0,
-                "S6.23 M6b-2: this released node rejoined; its FINAL top.membership.changed record is durable on the \
-                 infrastructure audit stream (its acks pending at the release dropped, none published late)"
+                late_published = counts.late_published,
+                superseded = counts.superseded,
+                dropped = counts.dropped,
+                held_unresolved = counts.held_unresolved,
+                "S6.23: this released node rejoined; its FINAL top.membership.changed record is durable on the \
+                 infrastructure audit stream (late_published: its held acks, which the start's second pass publishes \
+                 now; at most that many, never fewer)"
             );
         }
         Ok(cas_of(cas))
+    }
+
+    fn advertise(&self, node: NodeId, instance: [u8; 16]) -> Result<bool, NvStxError> {
+        self.rt.block_on(
+            self.meta
+                .authority()
+                .advertise_md_capabilities(node, instance),
+        )
     }
 }

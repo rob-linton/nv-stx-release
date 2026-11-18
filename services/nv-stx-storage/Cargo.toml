@@ -52,7 +52,10 @@ data-path = ["provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-
 # SEAM-04 §3.10-§3.11; `src/cp011.rs`). S4.12b C3 (XO, 15 November 2026): in `default` and `generic`, so every shipped
 # build seals; linked as an rlib (software engine, no `doca`) until SEAM-16 OD-EXT-03 selects cdylib. A build without it
 # refuses every PUT to an encrypted bucket with nothing written and reads no encrypted record. No other crate names CP-011.
-provider-cp-011 = ["data-path", "dep:nv-stx-cp-011-crypto-at-rest"]
+# S4.3 PR-C slice C1 (SEAM-03 owner nv-stx5's ruling R-S43C1): `retire-census-mint`, the sealed read-only
+# RetireCensusGrant a key-retirement census reads under (`cp011::retire_census`); granted to this package in SEAM-01
+# [kernel-features]
+provider-cp-011 = ["data-path", "dep:nv-stx-cp-011-crypto-at-rest", "nv-stx-kernel/retire-census-mint"]
 # D35 item 4 (SEAM-10 §3.24; SEAM-01 §3.3 [fabric-providers]): the non-NVIDIA RDMA provider. In neither `default`
 # nor `generic`; with the null-backend fabric shim only, it cannot register on any host.
 provider-fabric = ["dep:nv-stx-fabric-transport"]
