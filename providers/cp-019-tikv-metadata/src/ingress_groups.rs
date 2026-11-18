@@ -109,6 +109,8 @@ pub struct IngressGroupWritten {
     pub revision: u64,
     /// Whether the group was created.
     pub created: bool,
+    /// The stored body's server-owned SEAM-11 `IngressRevision` (1 on create, the prior one + 1 on a replace).
+    pub ingress_revision: u64,
     /// The T2 event's head seq in the system's administrative stream.
     pub audit_seq: u64,
     /// The event's SEAM-18 event ID.
@@ -236,6 +238,7 @@ where
         prior_revision: prior,
         revision: next,
         created,
+        ingress_revision: stored.revision,
         audit_seq: at.seq,
         audit_event_id,
     })

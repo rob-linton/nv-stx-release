@@ -450,7 +450,9 @@ pub fn family_admitted(
         // pins each to one exact key); never the audit families 0x20-0x22 (the joined AdminAudit scope's), no range
         // read, no delete, nothing else
         return match domain {
-            DomainClass::Infrastructure => family == FAMILY_INGRESS_GROUP && matches!(op, Get | Put),
+            DomainClass::Infrastructure => {
+                family == FAMILY_INGRESS_GROUP && matches!(op, Get | Put)
+            }
             DomainClass::Administrative => {
                 matches!(family, FAMILY_PRINCIPAL | FAMILY_ROLE_BINDING) && op == Get
             }

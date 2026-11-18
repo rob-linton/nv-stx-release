@@ -149,7 +149,12 @@ fn drafts(
     }
 }
 
-fn write(mem: &Mem, c: u8, body: &IngressGroup, expected: u64) -> Result<IngressGroupWritten, MdError> {
+fn write(
+    mem: &Mem,
+    c: u8,
+    body: &IngressGroup,
+    expected: u64,
+) -> Result<IngressGroupWritten, MdError> {
     let scope = write_scope(c);
     let audit = MetadataScope::for_admin_audit(&scope).unwrap();
     let seen = RefCell::new(Vec::new());
@@ -171,8 +176,14 @@ fn audit_rows(mem: &Mem) -> (usize, u64) {
     let audit = MetadataScope::for_admin_audit(&write_scope(1)).unwrap();
     let events = (1..=8u64)
         .filter(|seq| {
-            mem.get::<AdminAuditEvent>(&audit, &AdminAuditEventKey { partition: 0, seq: *seq })
-                .is_some()
+            mem.get::<AdminAuditEvent>(
+                &audit,
+                &AdminAuditEventKey {
+                    partition: 0,
+                    seq: *seq,
+                },
+            )
+            .is_some()
         })
         .count();
     let head = mem
@@ -198,7 +209,14 @@ fn s58w_a_create_then_a_replace_each_commit_with_exactly_one_event() {
     assert_eq!(audit_rows(&mem), (1, 2));
     let (body, rev) = read_back(&mem).unwrap();
     assert_eq!(rev, 1);
-    assert_eq!(body.revision, 1, "the IngressRevision is server-owned, never the caller's 99");
+    assert_eq!(
+        body.revision, 1,
+        "the IngressRevision is server-owned, never the caller's 99"
+    );
+    assert_eq!(
+        w.ingress_revision, 1,
+        "the answer carries the stored IngressRevision"
+    );
     assert_eq!(body.members, group(G1, 1).members);
 
     let mut next = group(G1, 1);
@@ -226,6 +244,7 @@ fn s58w_a_create_then_a_replace_each_commit_with_exactly_one_event() {
     assert_eq!(audit_rows(&mem), (2, 3));
     let (body, rev) = read_back(&mem).unwrap();
     assert_eq!((rev, body.revision, body.slow_start_s), (2, 2, 30));
+    assert_eq!(w.ingress_revision, 2);
 }
 
 /// DENY (ruling (D), nv-stx3's 412 cases): create-only on an existing group, a stale revision, a revision on an absent
@@ -241,7 +260,10 @@ fn s58w_a_mismatched_if_match_writes_nothing() {
     assert_eq!(audit_rows(&mem), (0, 0));
     write(&mem, 0x72, &group(G1, 1), 0).unwrap();
     let before = mem.snapshot();
-    for (expected, what) in [(0, "create-only on an existing group"), (2, "a stale revision")] {
+    for (expected, what) in [
+        (0, "create-only on an existing group"),
+        (2, "a stale revision"),
+    ] {
         assert_eq!(
             code(write(&mem, 0x73, &group(G1, 1), expected)),
             err::ERR_REVISION_CONFLICT,
@@ -259,8 +281,14 @@ fn s58w_a_mismatched_if_match_writes_nothing() {
 fn s58w_a_principal_or_binding_moved_since_the_evaluation_writes_nothing() {
     let disabled: u32 = PRINCIPAL_ACTIVE + 1;
     let cases: [(&str, Box<dyn Fn(&Mem)>); 6] = [
-        ("generation moved", Box::new(|m| plant_principal(m, PRINCIPAL_ACTIVE, GEN + 1))),
-        ("principal disabled", Box::new(move |m| plant_principal(m, disabled, GEN))),
+        (
+            "generation moved",
+            Box::new(|m| plant_principal(m, PRINCIPAL_ACTIVE, GEN + 1)),
+        ),
+        (
+            "principal disabled",
+            Box::new(move |m| plant_principal(m, disabled, GEN)),
+        ),
         (
             "binding revoked",
             Box::new(|m| plant_binding(m, ACTOR, RoleBindingState::Revoked, BREV + 1)),
@@ -331,14 +359,23 @@ fn s58w_only_the_write_scope_with_its_own_audit_scope_writes() {
         CommitId::from_bytes([0x71; 16]).unwrap(),
         deadline(),
     );
-    assert_eq!(code(run(&scope, &tenant_audit, &body)), md::MD_SCOPE_VIOLATION);
+    assert_eq!(
+        code(run(&scope, &tenant_audit, &body)),
+        md::MD_SCOPE_VIOLATION
+    );
     let other_commit = MetadataScope::for_admin_audit(&write_scope(0x72)).unwrap();
-    assert_eq!(code(run(&scope, &other_commit, &body)), md::MD_SCOPE_VIOLATION);
+    assert_eq!(
+        code(run(&scope, &other_commit, &body)),
+        md::MD_SCOPE_VIOLATION
+    );
     assert_eq!(mem.begins(), begins, "refused before any transaction");
     let before = mem.snapshot();
     let mut foreign = group(G1, 1);
     foreign.group_id = vec![0x2B; 16];
-    assert!(run(&scope, &audit, &foreign).is_err(), "a body naming another group");
+    assert!(
+        run(&scope, &audit, &foreign).is_err(),
+        "a body naming another group"
+    );
     assert_eq!(mem.snapshot(), before);
     // PRESERVE
     run(&scope, &audit, &body).unwrap();
@@ -352,7 +389,8 @@ fn s58w_two_writes_at_the_same_revision_commit_exactly_once() {
     let staged = |c: u8| {
         let scope = write_scope(c);
         let audit = MetadataScope::for_admin_audit(&scope).unwrap();
-        let mut txn = block_on(mem.begin(&scope, TxnOptions::publication(scope.deadline()))).unwrap();
+        let mut txn =
+            block_on(mem.begin(&scope, TxnOptions::publication(scope.deadline()))).unwrap();
         let seen = RefCell::new(Vec::new());
         let body = group(G1, 1);
         block_on(stage_write_ingress_group(
@@ -378,5 +416,9 @@ fn s58w_two_writes_at_the_same_revision_commit_exactly_once() {
         "exactly one commits: {first:?} {second:?}"
     );
     assert_eq!(read_back(&mem).unwrap().1, 2);
-    assert_eq!(audit_rows(&mem), (2, 3), "the create's event and one replace's");
+    assert_eq!(
+        audit_rows(&mem),
+        (2, 3),
+        "the create's event and one replace's"
+    );
 }

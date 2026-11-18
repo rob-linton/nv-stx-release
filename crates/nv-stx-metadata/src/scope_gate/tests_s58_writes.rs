@@ -112,7 +112,10 @@ fn s58w_a_group_is_read_and_written_by_compare_and_put_only() {
     tail.push(0);
     scope_violation(g.get::<IngressGroup>(&tail), "a key with a trailing byte");
     let time_policy = KeyBuf::infrastructure(0x0F).finish().unwrap();
-    scope_violation(g.get::<IngressGroup>(&time_policy), "another infrastructure family");
+    scope_violation(
+        g.get::<IngressGroup>(&time_policy),
+        "another infrastructure family",
+    );
     // PRESERVE on the same gate after every refusal
     g.get::<IngressGroup>(&group_key(&s, 0x2B)).unwrap();
 }
@@ -254,10 +257,7 @@ fn s58w_the_audit_scope_never_reaches_a_group() {
     let mut g = ScopeGate::new(&audit).unwrap();
     let k = group_key(&write_scope(), 0x1B);
     scope_violation(g.get::<IngressGroup>(&k), "0x0B get");
-    scope_violation(
-        g.put(&k, &IngressGroup::default(), Some(None)),
-        "0x0B put",
-    );
+    scope_violation(g.put(&k, &IngressGroup::default(), Some(None)), "0x0B put");
     scope_violation(
         IngressGroupKey {
             group: IngressGroupId::from_bytes([0x1B; 16]).unwrap(),

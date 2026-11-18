@@ -1524,7 +1524,11 @@ impl MetadataScope {
         Self::ingress_groups_write(facts, commit, deadline)
     }
 
-    fn ingress_groups_write(facts: IngressWriteFacts, commit: CommitId, deadline: Deadline) -> Self {
+    fn ingress_groups_write(
+        facts: IngressWriteFacts,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
         Self {
             domain: DomainClass::Infrastructure,
             purpose: ScopePurpose::IngressGroupsWrite,
