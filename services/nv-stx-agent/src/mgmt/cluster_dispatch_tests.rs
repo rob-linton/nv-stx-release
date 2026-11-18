@@ -2245,3 +2245,159 @@ fn s623_m9_2b_only_a_system_principal_drains_or_removes() {
     let (r, _) = membership_run(&sys, "DELETE", &member, Some("\"r7\""), b"", no_ref);
     assert!(matches!(r.unwrap_err(), Refused::Unknown(_)));
 }
+
+/// S4.19 task 1 slice 4: the namespace list's path for `tenant`.
+fn namespaces_path(tenant: &str) -> String {
+    format!("/v1/tenants/{tenant}/namespaces")
+}
+
+/// S4.19 task 1 slice 4: the GET `path` as `session` sends it (no If-Match, no key, no body), CP-023 answering `answer`
+/// with no nested request.
+fn read_run(
+    session: &VerifiedClusterSession,
+    path: &str,
+    answer: DispatchResponse,
+) -> (Result<Routed, Refused>, Arc<Handler>) {
+    let (row, params) = nv_stx_mgmt_api::route::resolve("GET", path).unwrap();
+    let input = RouteInput {
+        row,
+        path,
+        params: &params,
+        if_match: Ok(None),
+        idempotency_key: Ok(None),
+        body: b"",
+        query: None,
+    };
+    let h = Arc::new(Handler {
+        nested: Vec::new(),
+        answer: Ok(answer),
+        relayed: Mutex::new(Vec::new()),
+        calls: Mutex::new(0),
+        roles: Mutex::new(Vec::new()),
+        method: dispatch::METHOD_METADATA_DISPATCH,
+    });
+    let s = Arc::new(Storage {
+        forwards: Mutex::new(Vec::new()),
+        answer: Ok(stored()),
+    });
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(session, no_reresolve, &input, &rid()), h)
+}
+
+/// The HTTP response bytes, status line, headers and body, the session layer writes for a routed answer
+/// (`session::respond_once`: a handler's problem is written as it is with `application/problem+json`; a refusal is
+/// rendered by `local::problem_body` for the request's ID with the same content type).
+fn http_bytes(r: Result<Routed, Refused>) -> Vec<u8> {
+    use crate::mgmt::local::{problem_body, reason, response};
+    match r {
+        Ok(Routed::Problem(st, body)) => {
+            response(st, reason(st), "application/problem+json", &body)
+        }
+        Err(Refused::Code(code)) => {
+            let (st, b) = problem_body(code, None, None, &rid().to_text(), None).unwrap();
+            response(st, reason(st), "application/problem+json", &b)
+        }
+        other => panic!("not a problem: {other:?}"),
+    }
+}
+
+/// S4.19 task 1 slice 4, ALLOW (tenancy; SEAM-03 owner nv-stx5's (a)): the namespace list targets `[the caller's home
+/// tenant]`, the tenant from the session; the get targets `[the caller's home tenant, the path's namespace]`; neither
+/// carries a path parameter, an If-Match or an idempotency binding (read rows).
+#[test]
+fn s419_t1d_namespace_reads_target_the_callers_home_tenant() {
+    let own = TenantId::from_bytes(TENANT).unwrap().to_text();
+    let n = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16]).unwrap();
+    let l = read_outer(&session(), &namespaces_path(&own)).unwrap();
+    let g = read_outer(&session(), &format!("/v1/namespaces/{}", n.to_text())).unwrap();
+    assert_eq!(l.operation, "tenants.namespaces.list");
+    assert_eq!(g.operation, "namespaces.get");
+    assert_eq!(l.target_chain.len(), 1);
+    assert_eq!(g.target_chain.len(), 2);
+    for r in [&l, &g] {
+        assert_eq!(r.target_chain[0].kind, ScopeKind::Tenant as i32);
+        assert_eq!(r.target_chain[0].id, TENANT.to_vec());
+        assert!(r.path_params.is_empty());
+        assert!(r.if_match.is_none() && r.idempotency.is_none() && r.body.is_empty());
+        assert_eq!(r.principal_state_generation, PSG);
+    }
+    assert_eq!(g.target_chain[1].kind, ScopeKind::Namespace as i32);
+    assert_eq!(g.target_chain[1].id, [0x81; 16].to_vec());
+}
+
+/// S4.19 task 1 slice 4, DENY (SEAM-14 owner nv-stx7's condition 1: byte-identical concealment). Every refused
+/// namespace read answers the very HTTP response, status line, headers and body, that a genuinely missing namespace
+/// gets: on the get, a malformed or non-canonical namespace ID (refused here) and every case storage refuses (another
+/// tenant's caller, a non-root, a stale session, an unknown namespace, another tenant's namespace: storage's one
+/// concealed problem, passed through); on the list, B on A's path, a tenant ID that names no tenant and a malformed one.
+/// The reason is only in tracing. A system principal reaching the tenant target directly is the system deny, never
+/// that 404.
+#[test]
+fn s419_t1d_every_refused_namespace_read_is_byte_identical_to_a_missing_namespace() {
+    let storage_missing =
+        dispatch::problem_response(err::ERR_CONCEALED_NOT_FOUND, &[0x41; 16]).unwrap();
+    let ns_text = nv_stx_types::id::NamespaceId::from_bytes([0x7E; 16])
+        .unwrap()
+        .to_text();
+    // the reference: the root asking for a namespace no catalog lists, as storage answers it through CP-023
+    let (missing, h) = read_run(
+        &session(),
+        &format!("/v1/namespaces/{ns_text}"),
+        storage_missing.clone(),
+    );
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        1,
+        "the missing namespace is storage's answer"
+    );
+    let want = http_bytes(missing);
+    assert!(
+        want.starts_with(b"HTTP/1.1 404 "),
+        "{}",
+        String::from_utf8_lossy(&want)
+    );
+    let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+    // the get: IDs refused here before anything is sent
+    for bad in [
+        "ns_zzzzzzzzzzzzzzzzzzzzzzzzzz".to_owned(),
+        "alice".to_owned(),
+        ns_text.to_uppercase(),
+        TenantId::from_bytes([0x7E; 16]).unwrap().to_text(),
+    ] {
+        let (r, h) = read_run(&session(), &format!("/v1/namespaces/{bad}"), stored());
+        assert_eq!(*h.calls.lock().unwrap(), 0, "{bad}: nothing sent");
+        cases.push((format!("get {bad}"), http_bytes(r)));
+    }
+    // the get: storage's refusals (foreign caller, non-root, stale, another tenant's namespace) are its one problem
+    let foreign = nv_stx_types::id::NamespaceId::from_bytes([0x82; 16])
+        .unwrap()
+        .to_text();
+    let (r, _) = read_run(
+        &session(),
+        &format!("/v1/namespaces/{foreign}"),
+        storage_missing,
+    );
+    cases.push(("get another tenant's namespace".into(), http_bytes(r)));
+    // the list: B on A's path, a tenant that does not exist, a malformed tenant ID
+    let a = TenantId::from_bytes([0x62; 16]).unwrap().to_text();
+    let nobody = TenantId::from_bytes([0x7F; 16]).unwrap().to_text();
+    for t in [a, nobody, "tn_zzzzzzzzzzzzzzzzzzzzzzzzzz".to_owned()] {
+        let (r, h) = read_run(&session(), &namespaces_path(&t), stored());
+        assert_eq!(*h.calls.lock().unwrap(), 0, "{t}: nothing sent");
+        cases.push((format!("list {t}"), http_bytes(r)));
+    }
+    for (what, got) in cases {
+        assert_eq!(got, want, "{what}: {}", String::from_utf8_lossy(&got));
+    }
+    let own = TenantId::from_bytes(TENANT).unwrap().to_text();
+    for path in [namespaces_path(&own), format!("/v1/namespaces/{ns_text}")] {
+        assert_eq!(
+            read_outer(&system_session(), &path).unwrap_err(),
+            Refused::Code(auz::AUZ_DENIED),
+            "{path}"
+        );
+    }
+}

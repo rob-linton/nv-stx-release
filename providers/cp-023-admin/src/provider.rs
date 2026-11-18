@@ -241,6 +241,10 @@ pub fn route(
         crate::tenant_users::GET_OPERATION | crate::tenant_users::LIST_OPERATION => {
             crate::tenant_users::read(&request, forward)
         }
+        // S4.19 task 1 slice 4: a tenant's namespaces, list and get (decided by CP-019, tenant_namespaces module docs)
+        crate::tenant_namespaces::LIST_OPERATION | crate::tenant_namespaces::GET_OPERATION => {
+            crate::tenant_namespaces::read(&request, forward)
+        }
         _ => return handle(family, method, body),
     };
     Ok(prost::Message::encode_to_vec(&answer))

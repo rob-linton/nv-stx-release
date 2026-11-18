@@ -1289,3 +1289,107 @@ fn s419_t1c_a_tenant_callers_user_list_is_dispatched_for_its_home_tenant() {
     assert_eq!(seen[0].target_chain[0].id, [0x61; 16].to_vec());
     assert!(seen[0].path_params.is_empty() && seen[0].idempotency.is_none());
 }
+
+/// S4.19 task 1 slice 4: the namespace list's path for `tenant` and the get's for `namespace`.
+fn namespace_paths(tenant: &str, namespace: &str) -> [(String, &'static str); 2] {
+    [
+        (
+            format!("/v1/tenants/{tenant}/namespaces"),
+            "mgmt:tenants.namespaces.list",
+        ),
+        (format!("/v1/namespaces/{namespace}"), "mgmt:namespaces.get"),
+    ]
+}
+
+/// S4.19 task 1 slice 4, DENY (SEAM-14 owner nv-stx7's condition 5): a system principal that HOLDS the action (storage's
+/// System evaluate answers `ALLOW`, stubbed here: no System role holds it today) gets `ERR_FEATURE_PLANNED` (501) on the
+/// namespace list and get, after exactly one evaluate for the row's own action, and never the concealed not-found: for
+/// a tenant or namespace that names none and for malformed IDs alike, the path's IDs are never read. Nothing is sent to
+/// CP-023.
+#[test]
+fn s419_t1d_an_authorized_system_principal_gets_planned_never_a_404_on_namespace_reads() {
+    let t = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
+    let unknown_t = TenantId::from_bytes([0x7E; 16]).unwrap().to_text();
+    let n = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16])
+        .unwrap()
+        .to_text();
+    let unknown_n = nv_stx_types::id::NamespaceId::from_bytes([0x7E; 16])
+        .unwrap()
+        .to_text();
+    let mut cases = Vec::new();
+    for (tenant, namespace) in [
+        (t.as_str(), n.as_str()),
+        (unknown_t.as_str(), unknown_n.as_str()),
+        (
+            "tn_zzzzzzzzzzzzzzzzzzzzzzzzzz",
+            "ns_zzzzzzzzzzzzzzzzzzzzzzzzzz",
+        ),
+    ] {
+        cases.extend(namespace_paths(tenant, namespace));
+    }
+    for (path, action) in cases {
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&system_session(), &i, vec![allow()], never);
+        let refused = r.unwrap_err();
+        assert_eq!(refused, Refused::Code(err::ERR_FEATURE_PLANNED), "{path}");
+        assert_ne!(refused, Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+        assert_eq!(rendered(err::ERR_FEATURE_PLANNED).0, 501);
+        assert_eq!(s.asks(), 1, "{path}");
+        assert_eq!(s.asked.lock().unwrap()[0].1.action.as_str(), action);
+        assert!(h.seen.lock().unwrap().is_empty(), "nothing sent to CP-023");
+        assert!(s.forwards.lock().unwrap().is_empty());
+    }
+}
+
+/// S4.19 task 1 slice 4, DENY (nv-stx7's condition 5): a system principal WITHOUT the action (storage answers
+/// `CONCEALED`, as it does for every system principal today) gets the system deny, the `AUZ_DENIED` 403 problem, on the
+/// namespace list and get; never a 404. Nothing is sent to CP-023.
+#[test]
+fn s419_t1d_an_unauthorized_system_principal_gets_the_system_deny_on_namespace_reads() {
+    let t = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
+    let n = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16])
+        .unwrap()
+        .to_text();
+    for (path, _) in namespace_paths(&t, &n) {
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&system_session(), &i, vec![SystemAnswer::Concealed], never);
+        let refused = r.unwrap_err();
+        assert_eq!(refused, Refused::Code(auz::AUZ_DENIED), "{path}");
+        let shown = rendered(auz::AUZ_DENIED);
+        assert_eq!(shown.0, 403);
+        assert_ne!(shown, rendered(err::ERR_CONCEALED_NOT_FOUND));
+        assert_eq!(s.asks(), 1);
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}
+
+/// S4.19 task 1 slice 4, ALLOW (tenancy): a tenant caller's namespace list and get ask storage no System evaluate and
+/// dispatch to CP-023 the list of `[its own home tenant]` and the get of `[its own home tenant, the path's namespace]`;
+/// CP-023's answer comes back.
+#[test]
+fn s419_t1d_a_tenant_callers_namespace_reads_are_dispatched_for_its_home_tenant() {
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes([0x61; 16]).unwrap());
+    let t = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
+    let n = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16])
+        .unwrap()
+        .to_text();
+    for ((path, _), (op, len)) in namespace_paths(&t, &n)
+        .into_iter()
+        .zip([("tenants.namespaces.list", 1), ("namespaces.get", 2)])
+    {
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&tenant, &i, vec![], never);
+        assert!(matches!(r.unwrap(), Routed::Ok(200, _, _)), "{path}");
+        assert_eq!(s.asks(), 0, "no System evaluate for a tenant caller");
+        let seen = h.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].operation, op);
+        assert_eq!(seen[0].target_chain.len(), len);
+        assert_eq!(seen[0].target_chain[0].id, [0x61; 16].to_vec());
+        assert!(seen[0].path_params.is_empty() && seen[0].idempotency.is_none());
+    }
+}

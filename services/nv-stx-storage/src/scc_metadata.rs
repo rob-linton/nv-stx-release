@@ -196,6 +196,18 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             tenant_users::OP_TENANT_USERS_LIST,
         ),
+        // S4.19 task 1 slice 4: the tenant root's own tenant's namespaces, list and get (read-only: CP-019's owner check
+        // under the limits reads' LimitsAdmin scope, then the verified catalog; nv-stx5's yes of 18 November 2026)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_namespaces::OP_TENANT_NAMESPACES_LIST,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_namespaces::OP_NAMESPACES_GET,
+        ),
         // S4.19 task 1 slice 2: a namespace's buckets, get and list (read-only, owner-checked by CP-019 under the
         // namespace usage read's scope; nv-stx5's yes of 18 November 2026)
         (
@@ -1713,6 +1725,9 @@ impl MetadataHandler for ProductHandler {
             tenant_users::OP_TENANT_USERS_GET | tenant_users::OP_TENANT_USERS_LIST => {
                 self.tenant_user_read(&id, request)
             }
+            tenant_namespaces::OP_TENANT_NAMESPACES_LIST | tenant_namespaces::OP_NAMESPACES_GET => {
+                self.namespace_read(&id, request)
+            }
             namespace_buckets::OP_NAMESPACE_BUCKETS_GET
             | namespace_buckets::OP_NAMESPACE_BUCKETS_LIST => {
                 self.namespace_bucket_read(&id, request)
@@ -1911,6 +1926,8 @@ mod limits;
 mod tenants;
 // S4.19 task 1 slice 3: the tenant root's own tenant's users, get and list
 mod tenant_users;
+// S4.19 task 1 slice 4: the tenant root's own tenant's namespaces, list and get
+mod tenant_namespaces;
 // S4.19 task 1 slice 2: a namespace's buckets, get and list
 mod namespace_buckets;
 // S5.8 slice 1 part E: the ingress-group read

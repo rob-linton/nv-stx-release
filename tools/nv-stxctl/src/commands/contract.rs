@@ -457,6 +457,22 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 task 1 slice 3's \
          tenant user reads landed after slice 1)",
     ),
+    allow(
+        Registry,
+        "tenants.namespaces.list",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 task 1 slice 4's \
+         namespace reads landed after slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 task 1 slice 4's \
+         namespace reads landed after slice 1)",
+    ),
     // /dev/v1: 12
     dev("dev.sessions.checkpoints.create", "slice 7"),
     dev("dev.sessions.checkpoints.list", "slice 7"),

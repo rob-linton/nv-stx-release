@@ -856,12 +856,14 @@ fn system_tenant_target(
 /// (S4.19 task 1, nv-stx7's conditions 1 and 5) The tenant get joins them for another tenant's caller only: a system
 /// principal never reaches [`tenant_target`] on it ([`TENANT_READS`]). (S4.19 task 1 slice 3) So do the tenant user
 /// get and list: their tenant is in the path, so another tenant's caller sees what a missing tenant gets on both.
-const CONCEALED_TENANT_READS: [&str; 5] = [
+/// (Slice 4) So does the tenant namespace list (SEAM-14 owner nv-stx7's condition 1: B on A's path is a missing tenant).
+const CONCEALED_TENANT_READS: [&str; 6] = [
     "tenants.plugin_installations.get",
     "tenants.plugin_installations.list",
     "tenants.get",
     "tenants.users.get",
     "tenants.users.list",
+    "tenants.namespaces.list",
 ];
 
 /// (S4.19 task 1; SEAM-14 owner nv-stx7's condition 5) The tenant reads `GET /v1/tenants/{tenant_id}` and
@@ -878,14 +880,20 @@ const CONCEALED_TENANT_READS: [&str; 5] = [
 /// (S4.19 task 1 slice 3) The tenant user reads `GET /v1/tenants/{tenant_id}/users/{user_id}` and
 /// `GET /v1/tenants/{tenant_id}/users` take the same system path (no system-scope user scan exists); a tenant
 /// principal's target is `[its home tenant]`, and another tenant's, an unknown or a malformed tenant ID and a malformed
-/// principal ID are the concealed not-found.
-pub(crate) const TENANT_READS: [&str; 6] = [
+/// principal ID are the concealed not-found. (S4.19 task 1 slice 4) The namespace reads
+/// `GET /v1/tenants/{tenant_id}/namespaces` and `GET /v1/namespaces/{namespace_id}` take the same system path (no
+/// system-scope namespace scan exists); a tenant principal's list targets `[its home tenant]` (another tenant's, an
+/// unknown or a malformed tenant ID are the concealed not-found) and its get `[its home tenant, namespace]` (a
+/// namespace of another tenant and an unknown one are refused by storage exactly as a missing one, a malformed ID here).
+pub(crate) const TENANT_READS: [&str; 8] = [
     "tenants.get",
     "tenants.list",
     "namespaces.buckets.get",
     "namespaces.buckets.list",
     "tenants.users.get",
     "tenants.users.list",
+    "tenants.namespaces.list",
+    "namespaces.get",
 ];
 
 /// A tenant or namespace row's target chain (module docs): `[home tenant, namespace]` or `[home tenant]`, and the

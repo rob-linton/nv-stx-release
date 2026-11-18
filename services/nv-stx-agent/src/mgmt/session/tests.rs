@@ -1130,6 +1130,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // byte order, as SERVED above.
     const DISPATCHED: &[&str] = &[
         "DELETE /v1/system/membership/members/{node_id}",
+        // S4.19 task 1 slice 4: the namespace get (ProductAdmin)
+        "GET /v1/namespaces/{namespace_id}",
         "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id}",
         // S4.19 task 1 slice 2: the namespace bucket list and get (ProductAdmin)
         "GET /v1/namespaces/{namespace_id}/buckets",
@@ -1147,6 +1149,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/tenants",
         "GET /v1/tenants/{tenant_id}",
         "GET /v1/tenants/{tenant_id}/limits",
+        // S4.19 task 1 slice 4: the tenant namespace list (ProductAdmin)
+        "GET /v1/tenants/{tenant_id}/namespaces",
         // S3.6 task 1: the tenant installation list and get (ProductAdmin)
         "GET /v1/tenants/{tenant_id}/plugin-installations",
         "GET /v1/tenants/{tenant_id}/plugin-installations/{installation_id}",

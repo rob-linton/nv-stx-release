@@ -338,7 +338,8 @@ impl ClusterDispatch {
     /// ([`super::TENANT_READS`]): storage's System evaluate for the row's action, then the answer; nothing is ever sent
     /// to CP-023 and the path's tenant ID is never read (so nothing says whether it exists). (S4.19 task 1 slice 2) The
     /// same for `namespaces.buckets.get` and `.list`: their namespace and bucket IDs are never read. (Slice 3) And for
-    /// `tenants.users.get` and `.list`: their tenant and principal IDs are never read.
+    /// `tenants.users.get` and `.list`: their tenant and principal IDs are never read. (Slice 4) And for
+    /// `tenants.namespaces.list` and `namespaces.get`: their tenant and namespace IDs are never read.
     ///
     /// - Storage's explicit `ALLOW` (the §3.22 super administrator, or `system.read-only`, once SEAM-14 grants either
     ///   the action): `ERR_FEATURE_PLANNED` (501), since the system-scope tenant scan does not exist yet. Today no System
@@ -375,6 +376,9 @@ impl ClusterDispatch {
             // (S4.19 task 1 slice 3) the tenant user reads: the path's tenant and principal IDs are never read
             "tenants.users.get" => nv_stx_auth::catalogue::ACTION_TENANT_USERS_GET,
             "tenants.users.list" => nv_stx_auth::catalogue::ACTION_TENANT_USERS_LIST,
+            // (S4.19 task 1 slice 4) the namespace reads: the path's tenant and namespace IDs are never read
+            "tenants.namespaces.list" => nv_stx_auth::catalogue::ACTION_TENANT_NAMESPACES_LIST,
+            "namespaces.get" => nv_stx_auth::catalogue::ACTION_NAMESPACES_GET,
             _ => return Refused::Code(err::ERR_INTERNAL),
         };
         let Ok(action) = action.parse::<ActionId>() else {

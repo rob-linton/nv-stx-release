@@ -2660,6 +2660,29 @@
           "truncated": { "type": "boolean" }
         }
       },
+      "NamespaceView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One namespace as its tenant's Active root reads it (S4.19 task 1 slice 4, WP-D3-19): exactly its namespace ID and its tenant's ID. No namespace record body exists (SEAM-03 OD-MD-36): the tenant is the verified catalog stand-in's, checked against the caller's own tenant; nothing else of the catalog row is shown (no mirror generation, owner, default bucket profile or namespace authority stand-in)",
+        "required": ["namespace_id", "tenant_id"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "NamespaceList": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A tenant's namespaces (S4.19 task 1 slice 4, WP-D3-19) as NamespaceViews in namespace ID byte order, whole: at most 256 (more is refused MD_BOUND_EXCEEDED, never truncated). Carries nothing of another tenant: no count, no continuation",
+        "required": ["namespaces"],
+        "properties": {
+          "namespaces": {
+            "type": "array",
+            "maxItems": 256,
+            "items": { "$ref": "#/components/schemas/NamespaceView" }
+          }
+        }
+      },
       "LimitsPatch": {
         "type": "object",
         "additionalProperties": false,
