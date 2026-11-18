@@ -16,7 +16,10 @@
 //!   as the typed `SystemWriteAllow` ([`crate::scc_session::evaluate_system::decide_write`]). Only
 //!   `system.infrastructure-admin` holds `mgmt:system.ingress_groups.write` (SEAM-14 ruling (a)). The refusals render
 //!   as the tenant limits write's (`super_admin_answer`): `AUZ_DENIED`, `AUZ_POLICY_CHANGED`, `AUZ_TIME_UNTRUSTED`, or
-//!   the dependency's code. The agent's own evaluate stays the edge gate.
+//!   the dependency's code. The agent's own evaluate stays the edge gate. Trust basis: storage evaluates for the
+//!   principal CP-023 relays (field 4, read once), so CP-023 is trusted for the caller's identity on this write, as on
+//!   its other forwarded 0x0101 calls. The read grant feeds only `MetadataScope::for_role_binding_read`, never the
+//!   write's transaction.
 //! - **Write.** The kernel's `mint_ingress_groups_write_grant` consumes the allow (CP-023 under 0x0101 only, this
 //!   cluster, the write action; deadline capped); the scope is `MetadataScope::for_ingress_groups_write` with the
 //!   storage-minted CommitId and its audit scope `MetadataScope::for_admin_audit`; CP-019's `write_ingress_group` locks
@@ -251,6 +254,9 @@ pub(crate) fn answer<D: SessionResolveDeps>(
         Ok(i) => i,
         Err(code) => return problem(code, id),
     };
+    // SEAM-14 INV-AUZ-22: (nv-stx7's condition 1) the relayed caller is read once; this one value is the read grant's
+    // subject, the evaluated principal (so the sealed allow's and the write's actor) and the audit event's actor
+    let principal = input.caller.principal;
     // target() checked it against this storage's verified cluster
     let Some(cluster) = deps.cluster() else {
         return problem(err::ERR_DEPENDENCY_UNAVAILABLE, id);
@@ -282,7 +288,7 @@ pub(crate) fn answer<D: SessionResolveDeps>(
         &live,
         deps.local(),
         origin_ref(origin),
-        input.caller.principal,
+        principal,
         deadline,
     ) {
         Ok(g) => g,
@@ -295,11 +301,7 @@ pub(crate) fn answer<D: SessionResolveDeps>(
         }
     };
     let read_scope = MetadataScope::for_role_binding_read(read_grant);
-    let facts = match deps.block_on(read_system_authz(
-        deps.authority(),
-        &read_scope,
-        input.caller.principal,
-    )) {
+    let facts = match deps.block_on(read_system_authz(deps.authority(), &read_scope, principal)) {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!(code = %e.code(), "SCC ingress group write: the System bindings were not read");
@@ -314,7 +316,7 @@ pub(crate) fn answer<D: SessionResolveDeps>(
     };
     let rq = nv_stx_auth::authz_evaluate::SystemEvaluateRequest {
         request_id: *id,
-        principal: input.caller.principal,
+        principal,
         principal_state_generation: generation,
         action,
         cluster,
@@ -375,7 +377,7 @@ pub(crate) fn answer<D: SessionResolveDeps>(
         node: *deps.local().issuer.node.as_bytes(),
         boot_epoch,
         group: input.group,
-        actor: *input.caller.principal.as_bytes(),
+        actor: *principal.as_bytes(),
         request_id: *id,
         occurred_unix_ns: crate::exec::audit_s1::wall_ns(),
         idempotency_digest: input.caller.actor_key_digest,

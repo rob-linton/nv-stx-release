@@ -1358,3 +1358,71 @@ fn s58w_h_deny_who_and_the_rows_own_refusals_with_nothing_sent() {
     );
     assert!(matches!(r, Ok(Routed::Ok(200, _, Some(2)))));
 }
+
+/// SEAM-14 INV-AUZ-22 DENY (nv-stx7's condition 3): the caller is the authenticated session's, never the body's. A PUT
+/// body naming another principal (as `principal`, `principal_id` and `actor`) changes nothing: CP-023's field 4, the
+/// principal storage's evaluate is asked for, field 9's actor and the relayed nested write's field 4 are all the
+/// session's; the body travels as sent, never read for identity. PRESERVE: the write is dispatched (200).
+#[test]
+fn s58w_h_deny_a_body_naming_another_principal_never_moves_the_caller() {
+    let ours = PrincipalId::from_bytes(PRINCIPAL).unwrap();
+    let other = PrincipalId::from_bytes([0x6B; 16]).unwrap();
+    let body = format!(
+        r#"{{"schema_version":1,"principal":"{o}","principal_id":"{o}","actor":"{o}","endpoints":[],"members":[],"frontends":[]}}"#,
+        o = other.to_text()
+    );
+    let (r, h, s) = put_run(
+        &system_session(),
+        Some("\"r1\""),
+        Some(KEY),
+        body.as_bytes(),
+        None,
+        vec![allow()],
+        never,
+    );
+    assert!(
+        matches!(r, Ok(Routed::Ok(200, _, Some(2)))),
+        "PRESERVE: dispatched"
+    );
+    let seen = h.seen.lock().unwrap();
+    let [o] = seen.as_slice() else {
+        panic!("{}", seen.len())
+    };
+    assert_eq!(o.body, body.as_bytes(), "the body travels as sent");
+    let p = o.principal.as_ref().unwrap().to_domain().unwrap();
+    assert_eq!((p.principal, p.home), (ours, PrincipalHome::System));
+    let binding = nv_stx_errors::idempotency::BindingTuple {
+        authority_scope: nv_stx_errors::idempotency::AuthorityScope::Cluster,
+        authority_id: CLUSTER,
+        actor_scope: nv_stx_errors::idempotency::ActorScope::System,
+        actor: PRINCIPAL,
+        operation_id: super::OP_UPDATE,
+        target: &get_path(),
+        if_match: Some(b"\"r1\"".as_slice()),
+        schema_digest: None,
+        body_digest: crate::mgmt::idempotency::body_digest(body.as_bytes()),
+    }
+    .digest_input()
+    .unwrap();
+    assert_eq!(
+        o.idempotency.as_ref().unwrap().binding_digest,
+        nv_stx_package::sha256(&binding).to_vec(),
+        "field 9 binds the session's actor"
+    );
+    let asked = s.asked.lock().unwrap();
+    let [(_, rq)] = asked.as_slice() else {
+        panic!("{}", asked.len())
+    };
+    assert_eq!(
+        rq.principal, ours,
+        "storage evaluates the session's principal"
+    );
+    let f = s.forwards.lock().unwrap();
+    let [(_, nested, _)] = f.as_slice() else {
+        panic!("{}", f.len())
+    };
+    let inner = decode_request(nested).unwrap();
+    let q = inner.principal.as_ref().unwrap().to_domain().unwrap();
+    assert_eq!(q.principal, ours, "the relayed write carries the session's");
+    assert_ne!(q.principal, other);
+}
