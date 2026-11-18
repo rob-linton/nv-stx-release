@@ -5,7 +5,7 @@
 //! parser's canonical-text rules are the oracle. ALLOW: the allow fixtures (`unit_control`, and since S1.7
 //! `install_release` and `activate_generation`) validate and parse. DENY: an unknown member (top level and in
 //! `action`), another schema string, an unknown verb, a `staged_dir`, an uppercase digest, a negative or oversize
-//! generation and a target other than a hostable installation or the `kms` or `storage` role (every other role reserved, a role
+//! generation and a target other than a hostable installation or the `kms`, `storage` or `lb` role (every other role reserved, a role
 //! beside an installation, a `null` role) are refused by both.
 #![allow(
     clippy::unwrap_used,
@@ -297,10 +297,12 @@ fn ct_dep_40_both_new_verbs_validate_and_parse() {
         v["action"]["generation"] = json!(MAX_GENERATION);
         assert_eq!(both(&v), (Ok(()), true), "{inst}");
     }
-    // the kms role target (the co-owners' Q2 lift)
-    let mut v = activate_fixture();
-    v["action"]["target"] = json!({"role": "kms"});
-    assert_eq!(both(&v), (Ok(()), true));
+    // the activated role targets: kms (the co-owners' Q2 lift), storage (the XO's q134) and lb (S4.22)
+    for role in ["kms", "storage", "lb"] {
+        let mut v = activate_fixture();
+        v["action"]["target"] = json!({ "role": role });
+        assert_eq!(both(&v), (Ok(()), true), "{role}");
+    }
 }
 
 fn install_unit_fixture() -> Value {
@@ -394,7 +396,8 @@ fn ct_dep_40_both_new_verbs_refuse_the_same_shapes_as_the_parser() {
     v["action"]["target"] = json!({"role": "nv-stx-lb"});
     cases.push(("role target", v));
     let mut v = activate_fixture();
-    v["action"]["target"] = json!({"role": "lb"});
+    // lb is activated since S4.22; the verifier is still a reserved role
+    v["action"]["target"] = json!({"role": "verifier"});
     cases.push(("reserved role", v));
     let mut v = activate_fixture();
     v["action"]["target"] = json!({"role": "kms", "installation": "cp-023"});

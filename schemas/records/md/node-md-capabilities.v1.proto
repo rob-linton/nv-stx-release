@@ -1,0 +1,31 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record body (S6.23, the SEAM-03 owner's md.cleared_at gate): the infrastructure NodeMdCapabilities
+// `0x23` row (`schema_id` 0x0346, a pilot allocation in MD's 0x03xx range; `schema_version` 1), tuple `node_id:id128`:
+// key `01 10 23 <node_id>`. One row per storage node: the SEAM-02 §3.12 metadata capabilities (`compact_code`s) its
+// binary supports, written in the SAME transaction as that node's MemberLease `0x21` acquire or rejoin, at the
+// (instance, generation) that transaction writes into the lease row. A renewal never writes it. The row counts only
+// while its (instance, generation) equal the node's CURRENT MemberLease row's: a downgraded binary's acquire bumps the
+// generation and leaves the row stale, so that node reads as not capable. A binary from before this record never reads
+// it. Decode rules R1, R2 and R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED. The value header's owner is all-zero
+// (infrastructure, INV-MD-05), and the key's node must equal `node` (R9). Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x0346, infrastructure family 0x23.
+message NodeMdCapabilities {
+  bytes node = 1;                    // the NodeId the row is stored under (SEAM-02 0x0010), 16 B, never all-zero
+  bytes instance = 2;                // the writing process's instance ID (its MemberLease `instance`), 16 B, non-zero
+  uint64 generation = 3;             // the MemberLease generation its acquire or rejoin wrote, >= 1
+  repeated uint32 caps = 4;          // SEAM-02 §3.12 compact codes the binary supports: each 1..=0xFFFF, strictly
+                                     // ascending, at most 64
+  uint64 written_tso = 5;            // the PD TSO (start_ts) of the writing transaction, non-zero
+  uint64 capable_since = 6;          // the PD TSO since which the node has run a binary listing md.cleared_at without
+                                     // a break: an acquire or rejoin keeps the stored row's value when that row was
+                                     // current for the pre-acquire lease (same node, instance, generation) and listed
+                                     // md.cleared_at, and writes its own written_tso otherwise; non-zero,
+                                     // <= written_tso. The md.cleared_at gate's all_capable_since is the max over the
+                                     // counted rows (a released node's own row left out for its own carriers)
+}

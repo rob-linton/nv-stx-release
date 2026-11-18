@@ -2191,6 +2191,7 @@ pub fn scan_segment_for_replay_quarantining(
         payload: Vec::new(),
         scratch: None,
         full: false,
+        verified: None,
     };
     let align = u64::from(header.record_alignment);
     let mut off = first_record_offset(header.record_alignment);
@@ -2383,12 +2384,15 @@ struct Prober<'a> {
     scratch: Option<DecodedPrefix>,
     /// S4.4 slice 2 (scrub): every record's payload is verified, not only a carrier's.
     full: bool,
+    /// S4.4 slice 3: the ID of the record [`Self::examine`] is reading, once its prefix verified and its owner holds.
+    verified: Option<[u8; 16]>,
 }
 
 #[cfg(feature = "object-meta")]
 impl Prober<'_> {
     /// Classifies the bytes at `off` (module rules: CRC first, then owner, span, trailer, carrier payload).
     fn examine(&mut self, off: u64) -> Result<Examined, NvStxError> {
+        self.verified = None;
         let max_prefix = u64::try_from(MAX_PREFIX_LEN).map_err(|_| overflow())?;
         let n = usize::try_from(self.len.saturating_sub(off).min(max_prefix))
             .map_err(|_| overflow())?;
@@ -2449,6 +2453,7 @@ impl Prober<'_> {
                 record_id: Some(h.record_id),
             });
         }
+        self.verified = Some(h.record_id);
         // OD-PF-16: this segment's seal index record (CRC-valid prefix, this owner) ends the log, whole or torn: the
         // sealer writes it only after a sync covering every record, so nothing after it is a record
         if h.kind == RecordKind::SegmentSealIndex {
@@ -2510,6 +2515,17 @@ impl Prober<'_> {
         // verification); an answered PUT's whole span was synced before its answer, so it always verifies. A scrub
         // verifies every record so (§3.19 step 3)
         if carrier.is_some() || self.full {
+            // `pf.scrub.read_eio` (failpoints builds): the scrub's armed payload read fails as the device would; replay
+            // (`full` false) never reaches it
+            #[cfg(feature = "failpoints")]
+            if self.full
+                && crate::failpoints::last_hit(
+                    &header.segment_id,
+                    crate::failpoints::Failpoint::ScrubReadEio,
+                )
+            {
+                return Err(err(pf::PF_IO, Errno::IO));
+            }
             let at = off
                 .checked_add(u64::try_from(d.prefix_len).map_err(|_| overflow())?)
                 .ok_or_else(overflow)?;
@@ -2649,14 +2665,18 @@ pub struct SegmentVerify {
     pub bytes_read: u64,
     /// Every record that failed, in file order.
     pub corrupt: Vec<CorruptRecord>,
+    /// S4.4 slice 3 (M2): the walk found damage, but the file under the segment's name is no longer the one it read
+    /// (gone, another inode, or other header bytes: recycled or reclaimed meanwhile), so nothing is reported and
+    /// `corrupt` is empty.
+    pub changed: bool,
 }
 
 /// One record [`verify_segment`] found corrupt.
 #[cfg(feature = "object-meta")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CorruptRecord {
-    /// From a CRC-verified prefix only: `None` for a prefix that failed (the rest of the segment is unverifiable, so
-    /// the walk stops there) and for a seal index that did not verify.
+    /// From a CRC-verified prefix only: `None` for a prefix that failed or could not be read (the rest of the segment
+    /// is unverifiable, so the walk stops there), for the segment header and for a seal that did not verify or read.
     pub record_id: Option<[u8; 16]>,
     pub offset: u64,
     pub code: nv_stx_errors::ErrorCode,
@@ -2668,9 +2688,14 @@ pub struct CorruptRecord {
 /// first record offset to the seal index; a record whose prefix verifies but whose blocks, payload CRC or trailer do
 /// not is corrupt and skipped by its verified span; after a prefix that does not verify the walk stops.
 ///
+/// S4.4 slice 3: a media or format finding inside this segment is a [`CorruptRecord`], never an `Err`: a failed read
+/// (`PF_IO`) of the header, a record or the seal, and a header that fails its codec (offset 0); the walk stops there.
+/// Before any is reported the name is re-opened: a file that is gone, another inode or other header bytes than the walk
+/// read gives [`SegmentVerify::changed`] and no finding (M2: recycled or reclaimed under the walk).
+///
 /// # Errors
 /// `PF_OWNERSHIP_MISMATCH` for a missing or symlinked segment, or a header naming another segment, allocation or
-/// owner; the header codec's errors; `PF_IO`.
+/// owner; `PF_IO` for a failed open or `fstat`.
 #[cfg(feature = "object-meta")]
 pub fn verify_segment(
     pool_root: BorrowedFd<'_>,
@@ -2679,29 +2704,84 @@ pub fn verify_segment(
     owner: (&[u8; 16], &[u8; 16]),
     reg: &dyn ReprRegistry,
 ) -> Result<SegmentVerify, NvStxError> {
-    let seg = openat2(
-        pool_root,
-        segment_path(allocation, segment_id).as_str(),
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-        Mode::empty(),
-        resolve(),
-    )
-    .map_err(open_err)?;
-    let mut image = vec![0u8; SEGMENT_HEADER_LEN];
-    read_exact_at(seg.as_fd(), &mut image, 0)?;
-    let header = decode_segment_header(&image, DecodeOptions::default())?;
-    // SEAM-04 INV-PF-09: the file is the segment its path names, of the allocation and owner the caller was granted
-    if header.segment_id != *segment_id
-        || header.allocation_id != *allocation
-        || header.tenant_id != *owner.0
-        || header.namespace_id != *owner.1
-    {
-        return Err(mismatch(
-            "segment header names another segment, allocation or owner",
-        ));
+    let path = segment_path(allocation, segment_id);
+    let open = || {
+        let fd = openat2(
+            pool_root,
+            path.as_str(),
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+            resolve(),
+        )
+        .map_err(open_err)?;
+        let st = fstat(&fd).map_err(|e| err(pf::PF_IO, e))?;
+        let len = u64::try_from(st.st_size).map_err(|_| overflow())?;
+        Ok::<_, NvStxError>((fd, (st.st_dev, st.st_ino), len))
+    };
+    let read_header = |fd: BorrowedFd<'_>| {
+        let mut image = vec![0u8; SEGMENT_HEADER_LEN];
+        read_exact_at(fd, &mut image, 0).map(|()| image)
+    };
+    let (seg, ident, len) = open()?;
+    // SEAM-04 INV-PF-13: Lane::create makes the header block durable before any record, so a file shorter than the
+    // header block, or a torn header with only zeros after it, is a create a crash cut short. It holds no record and
+    // replay settles it as absent; scrub reports nothing for it, so no restart raises a false alarm or a hold.
+    let block = u64::try_from(SEGMENT_HEADER_LEN).map_err(|_| overflow())?;
+    if len < block {
+        return Ok(SegmentVerify::default());
     }
-    let len = u64::try_from(fstat(&seg).map_err(|e| err(pf::PF_IO, e))?.st_size)
-        .map_err(|_| overflow())?;
+    let image = read_header(seg.as_fd());
+    if let Ok(img) = &image
+        && decode_segment_header(img, DecodeOptions::default())
+            .is_err_and(|e| is_torn(e.error_code()))
+        && zero_to_eof(seg.as_fd(), block, len).unwrap_or(false)
+    {
+        return Ok(SegmentVerify::default());
+    }
+    let out = match &image {
+        Ok(image) => walk_segment(seg.as_fd(), image, len, allocation, segment_id, owner, reg)?,
+        Err(e) => SegmentVerify {
+            corrupt: vec![CorruptRecord {
+                record_id: None,
+                offset: 0,
+                code: e.code(),
+            }],
+            ..SegmentVerify::default()
+        },
+    };
+    if out.corrupt.is_empty() {
+        return Ok(out);
+    }
+    #[cfg(feature = "failpoints")]
+    crate::failpoints::run_before_scrub_recheck(segment_id);
+    // SEAM-04 INV-PF-18: the name may have been recycled or reclaimed while the walk held the old file, whose old header
+    // then met a new life's bytes; report only for the same inode with the same header bytes (or the same failed read)
+    let same = open().is_ok_and(|(fd, id, _)| {
+        id == ident && read_header(fd.as_fd()).ok().as_deref() == image.as_deref().ok()
+    });
+    Ok(if same {
+        out
+    } else {
+        SegmentVerify {
+            changed: true,
+            bytes_read: out.bytes_read,
+            ..SegmentVerify::default()
+        }
+    })
+}
+
+/// [`verify_segment`]'s walk of the open segment `seg` (`len` bytes, header block `image`). `Err` only for a header
+/// naming another segment, allocation or owner; every other finding is a [`CorruptRecord`].
+#[cfg(feature = "object-meta")]
+fn walk_segment(
+    seg: BorrowedFd<'_>,
+    image: &[u8],
+    len: u64,
+    allocation: &[u8; 16],
+    segment_id: &[u8; 16],
+    owner: (&[u8; 16], &[u8; 16]),
+    reg: &dyn ReprRegistry,
+) -> Result<SegmentVerify, NvStxError> {
     let block = u64::try_from(SEGMENT_HEADER_LEN).map_err(|_| overflow())?;
     let mut out = SegmentVerify {
         bytes_read: block,
@@ -2712,7 +2792,33 @@ pub fn verify_segment(
         offset,
         code,
     };
-    let log_end = match sealed_tail(seg.as_fd(), &header, len, reg)? {
+    let header = match decode_segment_header(image, DecodeOptions::default()) {
+        Ok(h) => h,
+        Err(e) => {
+            out.corrupt.push(corrupt(None, 0, e.error_code()));
+            return Ok(out);
+        }
+    };
+    // SEAM-04 INV-PF-09: the file is the segment its path names, of the allocation and owner the caller was granted
+    if header.segment_id != *segment_id
+        || header.allocation_id != *allocation
+        || header.tenant_id != *owner.0
+        || header.namespace_id != *owner.1
+    {
+        return Err(mismatch(
+            "segment header names another segment, allocation or owner",
+        ));
+    }
+    let tail = match sealed_tail(seg, &header, len, reg) {
+        Ok(t) => t,
+        // a failed read of the seal block or index: a media finding, reported at the seal block
+        Err(e) => {
+            out.corrupt
+                .push(corrupt(None, len.saturating_sub(block), e.code()));
+            return Ok(out);
+        }
+    };
+    let log_end = match tail {
         SealedTail::Open => return Ok(out),
         SealedTail::Sealed(end) => {
             out.seal_ok = true;
@@ -2736,7 +2842,7 @@ pub fn verify_segment(
     // the seal index record and the seal block, read by `sealed_tail`
     out.bytes_read = out.bytes_read.saturating_add(len.saturating_sub(log_end));
     let mut p = Prober {
-        seg: seg.as_fd(),
+        seg,
         len: log_end,
         header: &header,
         reg,
@@ -2744,13 +2850,23 @@ pub fn verify_segment(
         payload: Vec::new(),
         scratch: None,
         full: true,
+        verified: None,
     };
     let first = first_record_offset(header.record_alignment);
     let mut off = first;
     while off < log_end {
+        // a failed read (EIO) at `off`: that record (its ID once its prefix verified) is unreadable and nothing after
+        // it is verified, so the walk stops
+        let found = match p.examine(off) {
+            Ok(f) => f,
+            Err(e) => {
+                out.corrupt.push(corrupt(p.verified, off, e.code()));
+                break;
+            }
+        };
         // SEAM-04 INV-PF-13: a record counts only verified whole; one whose span is known from a verified prefix is
         // skipped by it, anything else stops the walk (no unverified byte is ever parsed as a record)
-        let next = match p.examine(off)? {
+        let next = match found {
             Examined::Complete { end, .. } => {
                 out.records_ok = out.records_ok.saturating_add(1);
                 Some(end)

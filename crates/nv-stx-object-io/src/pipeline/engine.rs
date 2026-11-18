@@ -102,8 +102,24 @@ pub enum PutCondition {
     /// Option (A) (`object-meta`; `small-put-parity-replay.md` §3): only if no current version exists or
     /// the current one was committed before this time (`committed_at_ns`, the head summary's `last_modified_ns`), so an
     /// older answered PUT published late never replaces a newer version (last writer wins). Never built from a request.
+    /// S6.23 (XO ruling on Q4): a head with no current version that carries a DELETE's order stamp
+    /// (`ObjectHead.cleared_at_tso`) holds only when that DELETE's time is before this one, so a DELETE after the answer
+    /// wins; an emptied head with no stamp (an older binary's DELETE) holds, as before.
     #[cfg(feature = "object-meta")]
     HeadOlderThan(i64),
+    /// S6.23 (XO design B, reconcile on return): [`Self::HeadOlderThan`]`(at)` for the late publication of a released
+    /// node's held answered PUT, except that it is refused `IO_SELECTION_MOVED` (never 412, never retried, nothing
+    /// written) where it cannot be ordered against a DELETE: an emptied head with no DELETE order stamp, and (the SEAM-03
+    /// owner's md.cleared_at gate) an ABSENT head unless `at > absent_after` (`all_capable_since` plus the gate's cache
+    /// bound, in order ns: only after that does every member stamp an absent-key DELETE, so only then does "no head" mean
+    /// "no DELETE"). It is then held, never published over a DELETE. Never built from a request.
+    #[cfg(feature = "object-meta")]
+    HeadOrderedBefore {
+        /// The answered PUT's order time (`committed_at_ns`).
+        at: i64,
+        /// Above this order time an absent head publishes; at or below it the publication is held.
+        absent_after: i64,
+    },
 }
 
 /// (S4.7 folder ACL slice B, nv-stx's SEAM-05 ruling of 16 November 2026) SEAM-05 guard G3 `HeadIs(Selection)`: what

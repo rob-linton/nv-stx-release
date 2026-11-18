@@ -122,10 +122,11 @@ static FEED: FreshFeed = FreshFeed;
 fn facts(bed: &Bed) -> DestroyStandIns {
     DestroyStandIns {
         entry: bed.entry(T0),
-        clearance: Some(KeyRetentionClearanceView {
+        clearance: Ok(KeyRetentionClearanceView {
             namespace: scope_a(),
             key_version: kref(scope_a(), kid_a(), 1),
             checked_protection_generation_watermark: 17,
+            data_backups: crate::destroy::BackupDependencyRead::None,
         }),
         backup_key_dependencies: 0,
         retained_kms_backups: 0,
@@ -796,7 +797,10 @@ fn a_get_key_request_verifies_to_its_op_and_reads_and_an_assertion_for_another_o
         panic!("not a key view");
     };
     assert_eq!(
-        view.versions,
+        view.versions
+            .iter()
+            .map(|(n, s, _)| (*n, *s))
+            .collect::<Vec<_>>(),
         vec![
             (v(2), KeyVersionState::Revoked),
             (v(3), KeyVersionState::Active)

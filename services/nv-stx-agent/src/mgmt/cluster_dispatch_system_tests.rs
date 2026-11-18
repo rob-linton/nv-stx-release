@@ -16,7 +16,7 @@ use nv_stx_auth::authz_evaluate::{
     AnyRequest, SystemAnswer, SystemEvaluateRequest, Unavailable, decode_any_request,
     encode_system_result,
 };
-use nv_stx_auth::catalogue::ACTION_SYSTEM_INGRESS_GROUPS_READ;
+use nv_stx_auth::catalogue::{ACTION_SYSTEM_INGRESS_GROUPS_READ, ACTION_TENANT_LIMITS_UPDATE};
 use nv_stx_auth::cluster_session::VerifiedClusterSession;
 use nv_stx_auth::realm::Audience;
 use nv_stx_auth::session::{Assurance, Restriction};
@@ -641,4 +641,377 @@ fn s58_h_tenant_rows_keep_their_system_principal_deny() {
     assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED));
     assert_eq!(s.asks(), 0);
     assert!(h.seen.lock().unwrap().is_empty());
+}
+
+// ---- S4.2-B: the tenant limits change, a system principal's tenant row ----
+
+const TENANT: [u8; 16] = [0x61; 16];
+const KEY: &str = "ik_0123456789ABCDEFGHJKMNPQRV";
+const LIMITS_BODY: &[u8] = br#"{"set":[],"unset":["logical_total_bytes"]}"#;
+/// CP-019's 200 at generation 3, its T2 `AuditRef` (any non-empty bytes here: CP-023 checks the reference itself).
+const T2_REF: &[u8] = &[0x0a, 0x01, 0x02];
+
+fn tenant_path(tenant: [u8; 16]) -> String {
+    format!(
+        "/v1/tenants/{}/limits",
+        TenantId::from_bytes(tenant).unwrap()
+    )
+}
+
+/// CP-023's stand-in for the tenant limits change: records each dispatch, relays one nested
+/// `metadata.tenant_limits.update` carrying the open dispatch's fields 4, 9 and 14 and its request ID (as CP-023 builds
+/// it), then answers CP-019's 200 with a T2 reference.
+#[derive(Default)]
+struct TenantCp023 {
+    seen: Mutex<Vec<DispatchRequest>>,
+    relayed: Mutex<Vec<NestedAnswer>>,
+}
+
+impl RouteHandler for TenantCp023 {
+    fn dispatch(
+        &self,
+        _role: nv_stx_mgmt_api::discovery::ProviderRole,
+        request: &DispatchRequest,
+        relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
+    ) -> Result<DispatchResponse, RouteFailure> {
+        self.seen.lock().unwrap().push(request.clone());
+        let inner = DispatchRequest {
+            request_id: request.request_id.clone(),
+            operation: "metadata.tenant_limits.update".into(),
+            target_chain: request.target_chain.clone(),
+            principal: request.principal.clone(),
+            idempotency: request.idempotency.clone(),
+            if_match: request.if_match.map(|r| r.saturating_sub(1)),
+            body: request.body.clone(),
+            deadline_unix_ms: request.deadline_unix_ms,
+            principal_state_generation: request.principal_state_generation,
+            ..DispatchRequest::default()
+        }
+        .encode_to_vec();
+        let ids = DispatchIds::new(
+            nv_stx_errors::ReconcileRef::Operation { operation_id: 9 },
+            [0; 32],
+        )
+        .unwrap();
+        let a = relay(
+            &DIGEST,
+            NestedRequest {
+                family: 0,
+                method: dispatch::METHOD_METADATA_DISPATCH,
+                body: &inner,
+                deadline: Duration::from_secs(5),
+                ids,
+            },
+        );
+        self.relayed.lock().unwrap().push(a);
+        Ok(DispatchResponse {
+            status: 200,
+            body: br#"{"etag":"\"r4\""}"#.to_vec(),
+            etag_revision: Some(4),
+            audit_ref: T2_REF.to_vec(),
+        })
+    }
+}
+
+/// One `method` on `path` with `if_match` and `key` for `session` against storage answering `script`.
+fn tenant_run(
+    session: &VerifiedClusterSession,
+    method: &str,
+    path: &str,
+    if_match: Option<&str>,
+    key: Option<&str>,
+    script: Vec<SystemAnswer>,
+    reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
+) -> (Result<Routed, Refused>, Arc<TenantCp023>, Arc<Storage>) {
+    let (row, params) = nv_stx_mgmt_api::route::resolve(method, path).unwrap();
+    let i = RouteInput {
+        row,
+        path,
+        params: &params,
+        if_match: Ok(if_match),
+        idempotency_key: Ok(key),
+        body: LIMITS_BODY,
+        query: None,
+    };
+    let h = Arc::new(TenantCp023::default());
+    let s = Arc::new(Storage::new(script));
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(session, reresolve, &i, &rid()), h, s)
+}
+
+/// Field 9's binding digest for `actor_scope` (SEAM-20 §3.16), as the agent computes it for `path` and `"r4"`.
+fn binding_digest(path: &str, actor_scope: nv_stx_errors::idempotency::ActorScope) -> Vec<u8> {
+    let input = nv_stx_errors::idempotency::BindingTuple {
+        authority_scope: nv_stx_errors::idempotency::AuthorityScope::Cluster,
+        authority_id: CLUSTER,
+        actor_scope,
+        actor: PRINCIPAL,
+        operation_id: super::OP_TENANT_LIMITS_UPDATE,
+        target: path,
+        if_match: Some(b"\"r4\"".as_slice()),
+        schema_digest: None,
+        body_digest: crate::mgmt::idempotency::body_digest(LIMITS_BODY),
+    }
+    .digest_input()
+    .unwrap();
+    nv_stx_package::sha256(&input).to_vec()
+}
+
+/// The agent's name is CP-023's and the registry's; the row is a tenant row, not a System row.
+#[test]
+fn s42b_the_tenant_limits_row_is_cp023s_and_the_registrys() {
+    assert_eq!(
+        super::OP_TENANT_LIMITS_UPDATE,
+        nv_stx_cp_023_admin::limits::OP_TENANT_UPDATE
+    );
+    let path = tenant_path(TENANT);
+    let (row, params) = nv_stx_mgmt_api::route::resolve("PATCH", &path).unwrap();
+    assert!(super::is_system_tenant_row(row) && !super::is_system_row(row));
+    assert_eq!(params.len(), 1);
+    let (get, _) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+    assert!(!super::is_system_tenant_row(get));
+}
+
+/// SEAM-14 INV-AUZ-22 ALLOW: a super administrator (storage's System ALLOW for `mgmt:tenants.limits.update`) changes the
+/// path's tenant's limits: the chain `[Tenant(path)]`, If-Match "r4" as 4, field 4 the system-home principal, field 9
+/// bound to the SYSTEM actor scope (never a tenant's), field 14 the session's generation, the body as sent; the nested
+/// change is relayed and the 200 with its audit reference passes with its revision. The evaluate asked exactly that
+/// action over `[System(cluster)]`.
+#[test]
+fn s42b_allow_a_super_administrator_changes_the_paths_tenants_limits() {
+    let path = tenant_path(TENANT);
+    let (r, h, s) = tenant_run(
+        &system_session(),
+        "PATCH",
+        &path,
+        Some("\"r4\""),
+        Some(KEY),
+        vec![allow()],
+        never,
+    );
+    assert_eq!(
+        r.unwrap(),
+        Routed::Ok(200, br#"{"etag":"\"r4\""}"#.to_vec(), Some(4))
+    );
+    let seen = h.seen.lock().unwrap();
+    let [o] = seen.as_slice() else {
+        panic!("{}", seen.len())
+    };
+    assert_eq!(o.operation, super::OP_TENANT_LIMITS_UPDATE);
+    assert_eq!(o.target_chain.len(), 1);
+    assert_eq!(
+        (o.target_chain[0].kind, o.target_chain[0].id.as_slice()),
+        (ScopeKind::Tenant as i32, TENANT.as_slice())
+    );
+    assert_eq!(o.if_match, Some(4));
+    assert_eq!(o.body, LIMITS_BODY);
+    let p = o.principal.as_ref().unwrap().to_domain().unwrap();
+    assert_eq!(
+        (p.principal, p.home),
+        (
+            PrincipalId::from_bytes(PRINCIPAL).unwrap(),
+            PrincipalHome::System
+        )
+    );
+    assert_eq!(o.principal_state_generation, PSG);
+    let b = o.idempotency.as_ref().unwrap();
+    assert_eq!(
+        b.binding_digest,
+        binding_digest(&path, nv_stx_errors::idempotency::ActorScope::System)
+    );
+    assert_ne!(
+        b.binding_digest,
+        binding_digest(
+            &path,
+            nv_stx_errors::idempotency::ActorScope::Tenant(TENANT)
+        )
+    );
+    // field 9.3, the T2 event's field 15 (nv-stx3's ruling H): SHA-256 over (actor, key), never the key itself
+    let mut actor_key = PRINCIPAL.to_vec();
+    actor_key.extend_from_slice(KEY.as_bytes());
+    assert_eq!(
+        b.actor_key_digest,
+        nv_stx_package::sha256(&actor_key).to_vec()
+    );
+    assert_eq!(b.actor_key_digest.len(), 32);
+    assert!(
+        !b.actor_key_digest
+            .windows(KEY.len())
+            .any(|w| w == KEY.as_bytes())
+    );
+    assert!(dispatch::check_request(o).is_ok());
+    assert_eq!(
+        s.forwards.lock().unwrap().len(),
+        1,
+        "the nested change is relayed"
+    );
+    assert!(matches!(
+        h.relayed.lock().unwrap()[0],
+        NestedAnswer::Respond(Ok(_))
+    ));
+    let asked = s.asked.lock().unwrap();
+    let [(_, rq)] = asked.as_slice() else {
+        panic!("{}", asked.len())
+    };
+    assert_eq!(rq.action.as_str(), "mgmt:tenants.limits.update");
+    assert_eq!(rq.action.as_str(), ACTION_TENANT_LIMITS_UPDATE);
+    assert_eq!(rq.cluster, ClusterId::from_bytes(CLUSTER).unwrap());
+    assert_eq!(rq.principal, PrincipalId::from_bytes(PRINCIPAL).unwrap());
+    assert_eq!(rq.principal_state_generation.get(), PSG);
+}
+
+/// ALLOW after a `STALE`: the re-resolved session's generation is field 14.
+#[test]
+fn s42b_allow_after_a_stale_carries_the_re_resolved_generation() {
+    let path = tenant_path(TENANT);
+    let again = || {
+        let mut s = system_session();
+        s.principal_state_generation = PrincipalStateGeneration::new(PSG + 1).unwrap();
+        Ok(s)
+    };
+    let (r, h, s) = tenant_run(
+        &system_session(),
+        "PATCH",
+        &path,
+        Some("\"r4\""),
+        Some(KEY),
+        vec![SystemAnswer::Stale, allow()],
+        again,
+    );
+    assert!(matches!(r, Ok(Routed::Ok(200, _, Some(4)))));
+    assert_eq!(s.asks(), 2);
+    assert_eq!(
+        h.seen.lock().unwrap()[0].principal_state_generation,
+        PSG + 1
+    );
+}
+
+/// SEAM-14 INV-AUZ-17 / INV-AUZ-22 DENY, nothing dispatched to CP-023: a tenant-home principal (the tenant's root
+/// included) before storage is asked; a system principal storage CONCEALs (no super-admin binding), the same 403; one
+/// whose evaluate is unavailable; one twice STALE; an unparseable tenant, no If-Match and no key before storage is asked.
+#[test]
+fn s42b_deny_a_tenant_principal_an_unbound_system_principal_and_a_malformed_change() {
+    let path = tenant_path(TENANT);
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes(TENANT).unwrap());
+    let (r, h, s) = tenant_run(
+        &tenant,
+        "PATCH",
+        &path,
+        Some("\"r4\""),
+        Some(KEY),
+        vec![allow()],
+        never,
+    );
+    let denied = r.unwrap_err();
+    assert_eq!(denied, Refused::Code(auz::AUZ_DENIED));
+    assert_eq!(s.asks(), 0, "storage asked nothing");
+    assert!(h.seen.lock().unwrap().is_empty());
+    // CONCEALED: the same refusal as the tenant principal's
+    let (r, h, s) = tenant_run(
+        &system_session(),
+        "PATCH",
+        &path,
+        Some("\"r4\""),
+        Some(KEY),
+        vec![SystemAnswer::Concealed],
+        never,
+    );
+    assert_eq!(r.unwrap_err(), denied);
+    assert_eq!(s.asks(), 1);
+    assert!(h.seen.lock().unwrap().is_empty());
+    // UNAVAILABLE: the 503 of its code; quorum loss keeps its own
+    for (u, code) in [
+        (Unavailable::Dependency, auz::AUZ_DEPENDENCY_UNAVAILABLE),
+        (Unavailable::Quorum, md::MD_QUORUM_UNAVAILABLE),
+    ] {
+        let (r, h, _) = tenant_run(
+            &system_session(),
+            "PATCH",
+            &path,
+            Some("\"r4\""),
+            Some(KEY),
+            vec![SystemAnswer::Unavailable(u)],
+            never,
+        );
+        assert_eq!(r.unwrap_err(), Refused::Code(code));
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+    // STALE twice: the principal moved under the change, 409 AUZ_POLICY_CHANGED (nv-stx7's ruling F), never the 401
+    let (r, h, _) = tenant_run(
+        &system_session(),
+        "PATCH",
+        &path,
+        Some("\"r4\""),
+        Some(KEY),
+        vec![SystemAnswer::Stale, SystemAnswer::Stale],
+        || Ok(system_session()),
+    );
+    assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_POLICY_CHANGED));
+    assert!(h.seen.lock().unwrap().is_empty());
+    // the change's own refusals come before storage is asked
+    type Case<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Refused);
+    let cases: [Case<'_>; 3] = [
+        (
+            "/v1/tenants/tn_not-a-tenant/limits",
+            Some("\"r4\""),
+            Some(KEY),
+            Refused::Code(auz::AUZ_DENIED),
+        ),
+        (
+            path.as_str(),
+            None,
+            Some(KEY),
+            Refused::Code(err::ERR_PRECONDITION_REQUIRED),
+        ),
+        (
+            path.as_str(),
+            Some("\"r4\""),
+            None,
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
+        ),
+    ];
+    for (p, if_match, key, want) in cases {
+        let (r, h, s) = tenant_run(
+            &system_session(),
+            "PATCH",
+            p,
+            if_match,
+            key,
+            vec![allow()],
+            never,
+        );
+        assert_eq!(r.unwrap_err(), want, "{p} {if_match:?} {key:?}");
+        assert_eq!(s.asks(), 0, "{p}: storage asked nothing");
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}
+
+/// PRESERVE: the system principal's exception is this one row: on the tenant's GET, and on a namespace's change, a
+/// system principal is still `AUZ_DENIED` with storage asked nothing and nothing dispatched.
+#[test]
+fn s42b_deny_a_system_principal_on_every_other_tenant_or_namespace_row() {
+    let path = tenant_path(TENANT);
+    let ns = "/v1/namespaces/ns_01h00000000000000000000035/limits";
+    for (method, p) in [("GET", path.as_str()), ("PATCH", ns)] {
+        let (r, h, s) = tenant_run(
+            &system_session(),
+            method,
+            p,
+            Some("\"r4\""),
+            Some(KEY),
+            vec![allow()],
+            never,
+        );
+        assert_eq!(
+            r.unwrap_err(),
+            Refused::Code(auz::AUZ_DENIED),
+            "{method} {p}"
+        );
+        assert_eq!(s.asks(), 0);
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
 }

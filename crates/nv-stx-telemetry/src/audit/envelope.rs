@@ -311,6 +311,7 @@ const DETAILS: Shape = Shape {
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
         (kinds::IO_OBJECT_WITHDRAWN, &LEAF),
         (kinds::LK_WRITER_LOCK_BROKEN, &LEAF),
+        (kinds::TOP_MEMBERSHIP_CHANGED, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATING, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
         (kinds::EXT_INSTALLATION_FAILED, &LEAF),
@@ -364,6 +365,7 @@ const DETAILS: Shape = Shape {
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
         (kinds::TEL_OBSERVABILITY_CONFIG_CHANGED, &MGT_MEMBER),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
+        (kinds::KMS_UNSEAL_SHARE_SUBMITTED, &MGT_MEMBER),
     ],
 };
 /// `AuditEvent`: 4 stream, 6 clock, 7 source, 8 actor, 9 target, 11 outcome, 16-18 and 20 stubs, 21 mode, 23 details.
@@ -421,6 +423,7 @@ fn member_number(d: &Details) -> u32 {
         Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
         Details::IoObjectWithdrawn(_) => kinds::IO_OBJECT_WITHDRAWN,
         Details::LkWriterLockBroken(_) => kinds::LK_WRITER_LOCK_BROKEN,
+        Details::TopMembershipChanged(_) => kinds::TOP_MEMBERSHIP_CHANGED,
         Details::ExtInstallationActivating(_) => kinds::EXT_INSTALLATION_ACTIVATING,
         Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
         Details::ExtInstallationFailed(_) => kinds::EXT_INSTALLATION_FAILED,
@@ -476,6 +479,7 @@ fn member_number(d: &Details) -> u32 {
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
         Details::TelObservabilityConfigChanged(_) => kinds::TEL_OBSERVABILITY_CONFIG_CHANGED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
+        Details::KmsUnsealShareSubmitted(_) => kinds::KMS_UNSEAL_SHARE_SUBMITTED,
     }
 }
 
@@ -969,6 +973,62 @@ fn installation_revoked_ok(r: &proto::ExtInstallationRevoked) -> Result<(), Audi
     )
 }
 
+/// `top.membership.changed` (S6.23 M6b; nv-stx3's rulings of 16 November 2026): the status is PROVISIONAL, FINAL or
+/// (S6.23 M9-2) DECLARED (0 and any other value refused). PROVISIONAL and FINAL name the release in full: its cluster
+/// epoch, its TSO and the releasing member, never the member itself (M6b-2: a FINAL is written only over its release's
+/// PROVISIONAL, whose fields it repeats). A PROVISIONAL record carries no FINAL count. A DECLARED record (a cluster
+/// administrator's declare) names the member and the record's cluster epoch only: no releasing member, TSO or count;
+/// so do (S6.23 M9-2b, R28) DRAINING and REMOVED, an administrator's drain and remove.
+fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCodecError> {
+    ensure(id16(&m.member), "details.member")?;
+    let status = proto::TopMembershipStatus::try_from(m.status);
+    ensure(
+        matches!(
+            status,
+            Ok(proto::TopMembershipStatus::Provisional
+                | proto::TopMembershipStatus::Final
+                | proto::TopMembershipStatus::Declared
+                | proto::TopMembershipStatus::Draining
+                | proto::TopMembershipStatus::Removed)
+        ),
+        "details.status",
+    )?;
+    if matches!(
+        status,
+        Ok(proto::TopMembershipStatus::Declared
+            | proto::TopMembershipStatus::Draining
+            | proto::TopMembershipStatus::Removed)
+    ) {
+        // SEAM-18 INV-TEL-54: (S6.23 M9-2; M9-2b, R28: drain and remove too) an administrator's change is no release: it
+        // names the member and the record's epoch only
+        ensure(m.cluster_epoch >= 1, "details.cluster_epoch")?;
+        ensure(m.released_by.is_empty(), "details.released_by")?;
+        ensure(m.release_tso == 0, "details.release_tso")?;
+        return ensure(
+            m.pending_buckets == 0
+                && m.late_published == 0
+                && m.dropped == 0
+                && m.superseded == 0
+                && m.held_unresolved == 0,
+            "details.final_counts",
+        );
+    }
+    ensure(
+        id16(&m.released_by) && m.released_by != m.member,
+        "details.released_by",
+    )?;
+    ensure(m.cluster_epoch >= 1, "details.cluster_epoch")?;
+    ensure(m.release_tso >= 1, "details.release_tso")?;
+    if status == Ok(proto::TopMembershipStatus::Provisional) {
+        // SEAM-18 INV-TEL-54: a PROVISIONAL record carries no FINAL count
+        ensure(
+            m.late_published == 0 && m.dropped == 0 && m.superseded == 0 && m.held_unresolved == 0,
+            "details.final_counts",
+        )?;
+    }
+    Ok(())
+}
+
 fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
     let c = c.ok_or(AuditCodecError::Missing("details.common"))?;
     ensure(
@@ -1334,6 +1394,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(groups(&c.effective_groups), "details.effective_groups")
         }
         Details::ConDeviceGroupChanged(c) => ensure((1..=3).contains(&c.change), "details.change"),
+        Details::TopMembershipChanged(m) => membership_changed_ok(m),
         Details::LkWriterLockBroken(b) => {
             ensure(
                 (1..=1024).contains(&b.reason.len())
@@ -1571,7 +1632,31 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             )?;
             ensure(r.folded >= 1, "details.folded")
         }
+        Details::KmsUnsealShareSubmitted(m) => {
+            common_ok(m.common.as_ref())?;
+            unseal_share_ok(m)
+        }
     }
+}
+
+/// `kms.unseal.share_submitted`'s fields after the common block: a KMS answer (outcome 1-7) carries its counts and seal
+/// state, as `UnsealProgress` bounds them (an unsealed KMS holds no share); no answer (8, 9) carries none.
+fn unseal_share_ok(m: &proto::KmsUnsealShareSubmitted) -> Result<(), AuditCodecError> {
+    match m.outcome {
+        1..=7 => {
+            ensure((1..=16).contains(&m.threshold), "details.threshold")?;
+            ensure(m.held <= m.threshold, "details.held")?;
+            ensure(matches!(m.seal_state, 1 | 2), "details.seal_state")?;
+            ensure(m.seal_state == 1 || m.held == 0, "details.held")?;
+        }
+        8 | 9 => {
+            ensure(m.held == 0, "details.held")?;
+            ensure(m.threshold == 0, "details.threshold")?;
+            ensure(m.seal_state == 0, "details.seal_state")?;
+        }
+        _ => return Err(AuditCodecError::Invalid("details.outcome")),
+    }
+    ensure(opt_len(&m.member_id, 16), "details.member_id")
 }
 
 /// `AuditRef`: field 1 is an `AuditStreamRef`; fields 3-8 are the members of one oneof of leaf positions.

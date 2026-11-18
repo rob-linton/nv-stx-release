@@ -662,6 +662,23 @@ def validate_member(name, m):
             need(m.get("removed", 0) >= 1, "details.removed")
         else:
             need(False, "details.action")
+    elif name == "kms_unseal_share_submitted":
+        # WP-D3-14 task 5, from the proto's field comments: a KMS answer (outcome 1-7) carries its counts and seal state
+        # as UnsealProgress bounds them (an unsealed KMS holds no share); no answer (8, 9) carries none
+        common_ok(m.get("common"))
+        o, h, k, st = m.get("outcome", 0), m.get("held", 0), m.get("threshold", 0), m.get("seal_state", 0)
+        if 1 <= o <= 7:
+            need(1 <= k <= 16, "details.threshold")
+            need(h <= k, "details.held")
+            need(st in (1, 2), "details.seal_state")
+            need(st == 1 or h == 0, "details.held")
+        elif o in (8, 9):
+            need(h == 0, "details.held")
+            need(k == 0, "details.threshold")
+            need(st == 0, "details.seal_state")
+        else:
+            need(False, "details.outcome")
+        need(len(m.get("member_id", b"")) in (0, 16), "details.member_id")
     elif name == "tel_audit_reserve_tier_changed":
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
@@ -678,6 +695,29 @@ def validate_member(name, m):
         # D2-3) made the withdrawal; present, it is the DELETE's own 16-byte CommitId and never the withdrawn commit_id
         by = m.get("withdrawn_by", b"")
         need(by == b"" or (id16(by) and by != m.get("commit_id", b"")), "details.withdrawn_by")
+    elif name == "top_membership_changed":
+        # S6.23 M6b (nv-stx3's rulings of 16 November 2026): status 1 PROVISIONAL or 2 FINAL, nothing else; both name
+        # the release in full (epoch, TSO, the releasing member, never the member itself: M6b-2 writes a FINAL only
+        # over its release's PROVISIONAL); a PROVISIONAL record carries no FINAL count. pending_buckets is a count
+        # (uint32), never a list
+        member, by, st = m.get("member", b""), m.get("released_by", b""), m.get("status", 0)
+        need(id16(member), "details.member")
+        need(st in (1, 2, 3, 4, 5), "details.status")
+        if st in (3, 4, 5):
+            # S6.23 M9-2: 3 DECLARED, a cluster administrator's declare: no release, so no releasing member, TSO or count;
+            # (M9-2b, R28) 4 DRAINING and 5 REMOVED, an administrator's drain and remove, take the same rules
+            need(m.get("cluster_epoch", 0) >= 1, "details.cluster_epoch")
+            need(by == b"", "details.released_by")
+            need(m.get("release_tso", 0) == 0, "details.release_tso")
+            need(m.get("pending_buckets", 0) == 0 and m.get("late_published", 0) == 0 and m.get("dropped", 0) == 0
+                 and m.get("superseded", 0) == 0 and m.get("held_unresolved", 0) == 0, "details.final_counts")
+            return
+        need(id16(by) and by != member, "details.released_by")
+        need(m.get("cluster_epoch", 0) >= 1, "details.cluster_epoch")
+        need(m.get("release_tso", 0) >= 1, "details.release_tso")
+        if st == 1:
+            need(m.get("late_published", 0) == 0 and m.get("dropped", 0) == 0 and m.get("superseded", 0) == 0
+                 and m.get("held_unresolved", 0) == 0, "details.final_counts")
     elif name == "io_replay_record_quarantined":
         need(id16(m.get("segment_id", b"")), "details.segment_id")
         need(m.get("reason_code", 0) != 0, "details.reason_code")
@@ -953,6 +993,16 @@ SEGMENT = bytes.fromhex("7367000000000000000000000000000c")
 # S6.23 D2-2: io.object.withdrawn; 0x00020004 by the SEAM-18 owner ruling of 11 November 2026 (0x00020002 is
 # io.replay.record_quarantined, #1667; 0x00020003 is claimed by io.publication.superseded)
 K_WITHDRAWN = 0x00020004
+# S6.23 M6b-1: top.membership.changed (SEAM-11 details; nv-stx3's rulings, 16 November 2026), written by CP-019 in the
+# release transaction on the infrastructure T2 stream; MGT action 111 `membership.release` (the XO's register)
+K_MEMBERSHIP_CHANGED, MEMBERSHIP_RELEASE = 0x00060001, 111
+# S6.23 M6b-2: MGT action 112 `membership.reconcile` (the XO's register): a returning released node's FINAL record and
+# the io.object.withdrawn records of its start's reconcile (its own system actor, never a DELETE's action)
+MEMBERSHIP_RECONCILE = 112
+# S6.23 M9-2: MGT action 113 `membership.declare` (the XO's register): a cluster administrator's declare of a member
+MEMBERSHIP_DECLARE = 113
+# S6.23 M9-2b: MGT actions 114 `membership.drain` and 115 `membership.remove` (the XO's register)
+MEMBERSHIP_DRAIN, MEMBERSHIP_REMOVE = 114, 115
 DELETE_OBJECT = 23  # nv_stx_s3::op::S3OperationId::DeleteObject
 DELETE_COMMIT = bytes.fromhex("636d0000000000000000000000000010")
 PUT_OBJECT = 20  # nv_stx_s3::op::S3OperationId::PutObject
@@ -995,6 +1045,10 @@ K_BAK_POLICY_CREATED, K_BAK_DESTINATION_GRANTED, BACKUP_POLICY_CREATE = 0x000900
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
+# WP-D3-14 task 5: POST /v1/system/kms/unseal-shares's J1 record, action 116 (SEAM-17 MGT audit_code)
+K_KMS_UNSEAL_SHARE_SUBMITTED, SYSTEM_KMS_UNSEAL_SHARES_CREATE = 0x00040002, 116
+# S4.2-B: PATCH /v1/tenants/{tenant_id}/limits's T2 record, action 100 (SEAM-17 MGT audit_code); no details message
+K_TENANT_LIMITS_UPDATED, TENANT_LIMITS_UPDATE = 0x00070018, 100
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -1258,6 +1312,62 @@ def goldens():
     ev.update(event_id=eid(62), occurred_unix_ns=T0 + 62)
     ev["details"]["io_object_withdrawn"].pop("withdrawn_by")
     g["kind-io-object-withdrawn-blind"] = ev
+    # S6.23 M6b-2: the same withdrawal made by a returning released node's start (its fenced replay, option R-a): the
+    # node's own system actor and action 112 membership.reconcile, never a DELETE's; no withdrawn_by, no request
+    ev = _copy(ev)
+    ev.update(event_id=eid(63), occurred_unix_ns=T0 + 63, actor={"system": {"service": "nv-stx-storage"}},
+              action=MEMBERSHIP_RECONCILE, request_id=b"", trace_id=b"")
+    g["kind-io-object-withdrawn-reconcile"] = ev
+    # S6.23 M6b-1: top.membership.changed PROVISIONAL, a release committed by member NODE over member PEER: the
+    # infrastructure T2 stream (system scope, partition 0), storage's system actor, the member as the target, no request
+    ev = base(71, K_MEMBERSHIP_CHANGED)
+    ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 0}},
+              actor={"system": {"service": "nv-stx-storage"}},
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "node", "resource_id": PEER},
+              action=MEMBERSHIP_RELEASE, request_id=b"",
+              details={"top_membership_changed": {"member": PEER, "cluster_epoch": 4, "status": 1,
+                                                  "pending_buckets": 2, "release_tso": 463_877_204_291_158_017,
+                                                  "released_by": NODE}})
+    g["kind-top-membership-changed"] = ev
+    # the FINAL (S6.23 M6b-2), written by the member itself at its return, atomically with its rejoin: its release's
+    # PROVISIONAL fields repeated, its counts set, action 112 membership.reconcile
+    ev = _copy(ev)
+    ev.update(event_id=eid(72), occurred_unix_ns=T0 + 72, action=MEMBERSHIP_RECONCILE,
+              source={"live": {"node_id": PEER, "service": "storage", "boot_epoch": 0}})
+    ev["details"]["top_membership_changed"].update(status=2, late_published=0, dropped=3)
+    g["top-membership-changed-final"] = ev
+    # S6.23 R-a fix (nv-stx3's field 9 ruling, 17 Nov 2026): a FINAL whose return published some covered acks late,
+    # withdrew others a newer committed version superseded, and dropped none; each ack counted exactly once
+    ev = _copy(ev)
+    ev.update(event_id=eid(76), occurred_unix_ns=T0 + 76)
+    ev["details"]["top_membership_changed"].update(late_published=5, dropped=0, superseded=2)
+    g["top-membership-changed-final-superseded"] = ev
+    # S6.23 XO design B (nv-stx3's field 10 ruling, 18 Nov 2026): a FINAL whose return also held acks it could not order
+    # (their key's head emptied by a DELETE with no order stamp); each covered ack counted exactly once across the four
+    ev = _copy(ev)
+    ev.update(event_id=eid(77), occurred_unix_ns=T0 + 77)
+    ev["details"]["top_membership_changed"].update(late_published=4, dropped=1, superseded=2, held_unresolved=3)
+    g["top-membership-changed-final-held-unresolved"] = ev
+    # S6.23 M9-2: DECLARED, a cluster administrator's PUT /v1/system/membership/members/{node_id}, written by CP-019 on
+    # storage in the declare's own transaction: the system principal as the actor, the request and its idempotency
+    # digest, action 113 membership.declare (the XO's register); no release, so no releasing member, TSO or count
+    ev = _copy(ev)
+    ev.update(event_id=eid(73), occurred_unix_ns=T0 + 73, action=MEMBERSHIP_DECLARE,
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}}, request_id=REQ, idempotency_digest=IDEM)
+    ev["details"] = {"top_membership_changed": {"member": PEER, "cluster_epoch": 1, "status": 3}}
+    g["top-membership-changed-declared"] = ev
+    # S6.23 M9-2b (nv-stx3's R28): DRAINING, an administrator's POST .../members/{node_id}/drain (action 114, the epoch
+    # after the drain's bump), and REMOVED, the DELETE (action 115); as DECLARED, no release field and no count
+    ev = _copy(ev)
+    ev.update(event_id=eid(74), occurred_unix_ns=T0 + 74, action=MEMBERSHIP_DRAIN)
+    ev["details"] = {"top_membership_changed": {"member": PEER, "cluster_epoch": 2, "status": 4}}
+    g["top-membership-changed-draining"] = ev
+    ev = _copy(ev)
+    ev.update(event_id=eid(75), occurred_unix_ns=T0 + 75, action=MEMBERSHIP_REMOVE)
+    ev["details"] = {"top_membership_changed": {"member": PEER, "cluster_epoch": 2, "status": 5}}
+    g["top-membership-changed-removed"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
     ev = base(20, K_REJECTED)
     ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
@@ -1696,6 +1806,19 @@ def goldens():
         "common": common("namespaces.limits.update", origin=2), "from_generation": 1, "to_generation": 2,
         "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
     g["kind-mgt-namespace-limits-updated"] = ev
+    # S4.2-B: CP-019 commits a tenant's limits generation 2 for a super administrator's PATCH
+    # /v1/tenants/{tenant_id}/limits, its T2 record appended in the generation transaction (the tenant's stream,
+    # partition 0); actor the dispatch's principal, target the tenant, action 100, the generations in field 16 and the
+    # actor key digest in field 15, no details message
+    tenant_scope = {"kind": 3, "tenant_id": TENANT}
+    ev = base(86, K_TENANT_LIMITS_UPDATED)
+    ev.update(stream={"scope": dict(tenant_scope), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(tenant_scope), "resource_kind": "tenant", "resource_id": TENANT},
+              action=TENANT_LIMITS_UPDATE, request_id=REQ, idempotency_digest=IDEM,
+              revisions={"old_revision": 1, "new_revision": 2})
+    g["kind-mgt-tenant-limits-updated"] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -1721,6 +1844,23 @@ def goldens():
     ev["details"] = {"mgt_dev_fault": {"common": common("dev.faults.disarm_all.disable", origin=3), "action": 3,
                                        "removed": 2}}
     g["kind-mgt-dev-fault-disarm-all"] = ev
+    # WP-D3-14 task 5: an officer's unseal share at node authority, by the session's principal (with the session), the
+    # node's KMS member as the target (no member ID known): accepted (1 of 2 held), a resubmission the KMS refused
+    # (already_submitted; the KMS answered, so the envelope outcome is succeeded and the verdict is the details'), and
+    # an unreachable KMS (failed ERR_DEPENDENCY_UNAVAILABLE, no counts). Never a share byte or its length
+    for n, name, outcome, held, k, st, oc in (
+            (87, "kind-kms-unseal-share-submitted-accepted", 1, 1, 2, 1, {"succeeded": {}}),
+            (88, "kind-kms-unseal-share-submitted-already-submitted", 4, 1, 2, 1, {"succeeded": {}}),
+            (89, "kind-kms-unseal-share-submitted-unavailable", 8, 0, 0, 0,
+             {"failed": {"error_code": "ERR_DEPENDENCY_UNAVAILABLE"}})):
+        ev = base(n, K_KMS_UNSEAL_SHARE_SUBMITTED)
+        ev.update(source=agent, action=SYSTEM_KMS_UNSEAL_SHARES_CREATE, claim_class=3, outcome=oc,
+                  actor={"principal": {"principal_id": PRINCIPAL, "realm": "local", "session_id": SESSION}},
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "kms_member"})
+        ev["details"] = {"kms_unseal_share_submitted": {
+            "common": common("system.kms.unseal_shares.create", origin=1), "outcome": outcome, "held": held,
+            "threshold": k, "seal_state": st}}
+        g[name] = ev
     # S0.7 WP-M0-07 task 7: a node.admin session creates an operator and read-only account (POST /v1/system/accounts,
     # in the 0x8060 batch), then disables another holding node.read-only; the node as the target, the account in the
     # details, never its login, password or verifier
@@ -2158,6 +2298,21 @@ def refusals(g):
             ("disarm-all-removed-zero", "kind-mgt-dev-fault-disarm-all", "removed", 0)):
         mutate(f"refuse-mgt-dev-fault-{n}", pair, f"Invalid(details.{field})",
                lambda e, field=field, value=value: e["details"]["mgt_dev_fault"].update({field: value}))
+    # WP-D3-14 task 5: an unseal-share record outside its form (an unknown outcome, more held than the threshold, a
+    # threshold over 16, an unsealed KMS still holding shares, counts without an answer, a short member ID)
+    for n, pair, field, value in (
+            ("outcome-zero", "kind-kms-unseal-share-submitted-accepted", "outcome", 0),
+            ("outcome-ten", "kind-kms-unseal-share-submitted-accepted", "outcome", 10),
+            ("held-over-threshold", "kind-kms-unseal-share-submitted-accepted", "held", 3),
+            ("threshold-over", "kind-kms-unseal-share-submitted-accepted", "threshold", 17),
+            ("seal-state-three", "kind-kms-unseal-share-submitted-accepted", "seal_state", 3),
+            ("unavailable-threshold", "kind-kms-unseal-share-submitted-unavailable", "threshold", 2),
+            ("member-short", "kind-kms-unseal-share-submitted-accepted", "member_id", b"\x01" * 15)):
+        mutate(f"refuse-kms-unseal-share-{n}", pair, f"Invalid(details.{field})",
+               lambda e, field=field, value=value: e["details"]["kms_unseal_share_submitted"].update({field: value}))
+    mutate("refuse-kms-unseal-share-unsealed-holding", "kind-kms-unseal-share-submitted-accepted",
+           "Invalid(details.held)",
+           lambda e: e["details"]["kms_unseal_share_submitted"].update(seal_state=2))
     for f in ("event_id", "stream", "clock", "source", "actor", "target", "outcome", "mode"):
         mutate(f"refuse-missing-{f.replace('_', '-')}", "kind-claim-renewed", f"Missing({f})",
                lambda e, f=f: e.pop(f))
@@ -2547,6 +2702,56 @@ def refusals(g):
            lambda e: e["details"]["io_object_withdrawn"].update(withdrawn_by=bytes([1] * 15)))
     mutate("refuse-withdrawn-generation-short", "kind-io-object-withdrawn", "Invalid(details.internal_generation)",
            lambda e: e["details"]["io_object_withdrawn"].update(internal_generation=bytes([1] * 15)))
+    # S6.23 M6b-1 (nv-stx3's rulings): the status enum refuses 0 and any value it does not define; a PROVISIONAL record
+    # carries no FINAL count and names its release in full; the releasing member is never the member
+    mc, mcd = "kind-top-membership-changed", lambda e: e["details"]["top_membership_changed"]
+    mutate("refuse-membership-status-zero", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=0))
+    # (S6.23 M9-2: 3 is DECLARED; M9-2b: 4 DRAINING and 5 REMOVED, so the first value the enum does not define is 6)
+    mutate("refuse-membership-status-6", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=6))
+    # S6.23 M9-2b (R28): a DRAINING or REMOVED record names no release either
+    for st_name in ("draining", "removed"):
+        mutate(f"refuse-membership-{st_name}-released-by", f"top-membership-changed-{st_name}",
+               "Invalid(details.released_by)", lambda e: mcd(e).update(released_by=NODE))
+    # S6.23 M9-2: a DECLARED record names no release: a releasing member, a TSO or a count is refused, as is epoch 0
+    md_, mdd = "top-membership-changed-declared", lambda e: e["details"]["top_membership_changed"]
+    mutate("refuse-membership-declared-released-by", md_, "Invalid(details.released_by)",
+           lambda e: mdd(e).update(released_by=NODE))
+    mutate("refuse-membership-declared-release-tso", md_, "Invalid(details.release_tso)",
+           lambda e: mdd(e).update(release_tso=1))
+    mutate("refuse-membership-declared-pending-buckets", md_, "Invalid(details.final_counts)",
+           lambda e: mdd(e).update(pending_buckets=1))
+    mutate("refuse-membership-declared-dropped", md_, "Invalid(details.final_counts)",
+           lambda e: mdd(e).update(dropped=1))
+    mutate("refuse-membership-declared-superseded", md_, "Invalid(details.final_counts)",
+           lambda e: mdd(e).update(superseded=1))
+    mutate("refuse-membership-declared-epoch-zero", md_, "Invalid(details.cluster_epoch)",
+           lambda e: mdd(e).update(cluster_epoch=0))
+    mutate("refuse-membership-provisional-superseded", mc, "Invalid(details.final_counts)",
+           lambda e: mcd(e).update(superseded=1))
+    mutate("refuse-membership-declared-held-unresolved", md_, "Invalid(details.final_counts)",
+           lambda e: mdd(e).update(held_unresolved=1))
+    mutate("refuse-membership-provisional-held-unresolved", mc, "Invalid(details.final_counts)",
+           lambda e: mcd(e).update(held_unresolved=1))
+    mutate("refuse-membership-provisional-dropped", mc, "Invalid(details.final_counts)",
+           lambda e: mcd(e).update(dropped=1))
+    mutate("refuse-membership-provisional-late-published", mc, "Invalid(details.final_counts)",
+           lambda e: mcd(e).update(late_published=1))
+    mutate("refuse-membership-provisional-epoch-zero", mc, "Invalid(details.cluster_epoch)",
+           lambda e: mcd(e).update(cluster_epoch=0))
+    mutate("refuse-membership-provisional-no-released-by", mc, "Invalid(details.released_by)",
+           lambda e: mcd(e).pop("released_by"))
+    mutate("refuse-membership-released-by-member", mc, "Invalid(details.released_by)",
+           lambda e: mcd(e).update(released_by=PEER))
+    mutate("refuse-membership-member-short", mc, "Invalid(details.member)",
+           lambda e: mcd(e).update(member=bytes([1] * 15)))
+    # S6.23 M6b-2 (nv-stx3's ruling): a FINAL names its release in full too (epoch, TSO, releasing member)
+    mf, mfd = "top-membership-changed-final", lambda e: e["details"]["top_membership_changed"]
+    mutate("refuse-membership-final-epoch-zero", mf, "Invalid(details.cluster_epoch)",
+           lambda e: mfd(e).update(cluster_epoch=0))
+    mutate("refuse-membership-final-tso-zero", mf, "Invalid(details.release_tso)",
+           lambda e: mfd(e).update(release_tso=0))
+    mutate("refuse-membership-final-no-released-by", mf, "Invalid(details.released_by)",
+           lambda e: mfd(e).pop("released_by"))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64

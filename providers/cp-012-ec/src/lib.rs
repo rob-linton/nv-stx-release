@@ -29,6 +29,13 @@
 #[allow(unsafe_code)]
 pub mod cabi_export;
 
+// SEAM-01 INV-WS-05: the allowlisted SIMD kernels (XO GO of 17 November 2026), the crate's other `unsafe`: unaligned
+// vector loads/stores within checked bounds and target_feature calls behind runtime detection, nothing else
+#[allow(unsafe_code)]
+pub mod simd;
+
+pub use simd::Kernel;
+
 use std::fmt;
 
 /// S4.12 slice 1 (XO approval, 12 November 2026, option (a)): the provisional SEAM-04 `coding_scheme` of a stripe this
@@ -149,6 +156,9 @@ pub enum EcError {
     /// The `k × k` system for the present fragments is singular (the matrix is not MDS for this erasure pattern):
     /// refused, never answered with wrong bytes.
     Singular,
+    /// A kernel named explicitly ([`SoftwareEngine::encode_into_with`]) does not run on this CPU: refused, never
+    /// replaced by another kernel.
+    KernelUnavailable(Kernel),
 }
 
 impl fmt::Display for EcError {
@@ -170,6 +180,9 @@ impl fmt::Display for EcError {
             }
             EcError::Singular => {
                 f.write_str("the erasure pattern is not recoverable with this matrix")
+            }
+            EcError::KernelUnavailable(k) => {
+                write!(f, "the {} kernel does not run on this CPU", k.name())
             }
         }
     }
@@ -364,24 +377,35 @@ impl SoftwareEngine {
     }
 
     /// Computes the `m` parity fragments of exactly `k` equal-length data fragments into `parity`: `m` caller-owned
-    /// buffers of the fragment length, overwritten. Nothing is allocated and no data fragment is copied.
+    /// buffers of the fragment length, overwritten. Nothing is allocated and no data fragment is copied. Runs on
+    /// [`Kernel::active`].
     pub fn encode_into(
         &self,
         matrix: &ParityMatrix,
         data: &[&[u8]],
         parity: &mut [&mut [u8]],
     ) -> Result<(), EcError> {
+        self.encode_into_with(Kernel::active(), matrix, data, parity)
+    }
+
+    /// [`SoftwareEngine::encode_into`] on the named kernel; a kernel this CPU lacks is refused
+    /// ([`EcError::KernelUnavailable`]), never replaced. Every kernel writes the same bytes (SEAM-16 §3.32 R-J).
+    pub fn encode_into_with(
+        &self,
+        kernel: Kernel,
+        matrix: &ParityMatrix,
+        data: &[&[u8]],
+        parity: &mut [&mut [u8]],
+    ) -> Result<(), EcError> {
+        if !kernel.available() {
+            return Err(EcError::KernelUnavailable(kernel));
+        }
         if data.len() != usize::from(matrix.k) {
             return Err(EcError::FragmentCount);
         }
         let len = fragment_len(data.iter().copied())?;
         check_out(parity, usize::from(matrix.m), len)?;
-        for (i, p) in parity.iter_mut().enumerate() {
-            p.fill(0);
-            for (j, d) in data.iter().enumerate() {
-                mul_add(p, matrix.coefficient(i, j), d);
-            }
-        }
+        simd::dot(kernel, |i, j| matrix.coefficient(i, j), data, parity, len);
         Ok(())
     }
 
@@ -411,13 +435,29 @@ impl SoftwareEngine {
     /// Recovers the `k` data fragments into `out` (`k` caller-owned buffers of the fragment length) when a data
     /// fragment is missing, and reports [`Reconstruction::DataPresent`] without touching `out` when none is: the
     /// healthy read uses the stored fragments directly. Every count and length is checked before any write; a
-    /// singular system is refused ([`EcError::Singular`]) and `out` holds nothing the caller may use.
+    /// singular system is refused ([`EcError::Singular`]) and `out` holds nothing the caller may use. Runs on
+    /// [`Kernel::active`].
     pub fn reconstruct_into(
         &self,
         matrix: &ParityMatrix,
         fragments: &[Option<&[u8]>],
         out: &mut [&mut [u8]],
     ) -> Result<Reconstruction, EcError> {
+        self.reconstruct_into_with(Kernel::active(), matrix, fragments, out)
+    }
+
+    /// [`SoftwareEngine::reconstruct_into`] on the named kernel; a kernel this CPU lacks is refused
+    /// ([`EcError::KernelUnavailable`]), never replaced.
+    pub fn reconstruct_into_with(
+        &self,
+        kernel: Kernel,
+        matrix: &ParityMatrix,
+        fragments: &[Option<&[u8]>],
+        out: &mut [&mut [u8]],
+    ) -> Result<Reconstruction, EcError> {
+        if !kernel.available() {
+            return Err(EcError::KernelUnavailable(kernel));
+        }
         let k = usize::from(matrix.k);
         let len = check_fragments(matrix, fragments)?;
         if fragments[..k].iter().all(Option::is_some) {
@@ -436,12 +476,8 @@ impl SoftwareEngine {
             .collect();
         // SEAM-16 INV-EXT-39: an unrecoverable pattern is an explicit refusal, never guessed bytes
         let inverse = invert(system).ok_or(EcError::Singular)?;
-        for (j, o) in out.iter_mut().enumerate() {
-            o.fill(0);
-            for (t, (_, frag)) in chosen.iter().enumerate() {
-                mul_add(o, inverse[j][t], frag);
-            }
-        }
+        let frags: Vec<&[u8]> = chosen.iter().map(|(_, f)| *f).collect();
+        simd::dot(kernel, |j, t| inverse[j][t], &frags, out, len);
         Ok(Reconstruction::Rebuilt)
     }
 }

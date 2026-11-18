@@ -52,6 +52,7 @@ use super::publication::{PUBLISH_CONFLICT_RETRIES, RECORD_FORMAT_VERSION, fenced
 use super::removed_event;
 use super::versioning::{DeleteDisposition, PublicVersion, VersionPolicy, delete_disposition};
 use super::withdrawn_audit;
+pub use super::withdrawn_audit::WithdrawActor;
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.delete";
 
@@ -241,6 +242,7 @@ async fn attempt<T: GuardedTxn + Send>(
     version_key: &ObjectVersionKey,
     stage: &mut &'static str,
     events: &mut Vec<OutboxEventDraft>,
+    stamp: OrderStamp,
 ) -> Result<Attempted, NvStxError> {
     *stage = "bucket_read";
     // R2: a key DELETE removes the current version only in an unversioned bucket. A key DELETE's token is the same as a
@@ -325,6 +327,10 @@ async fn attempt<T: GuardedTxn + Send>(
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
         last_commit_id: req.commit_id.as_bytes().to_vec(),
         payload_inline: false,
+        // SEAM-05 INV-IO-45: S6.23 (XO ruling on Q4), the DELETE's order stamp, its transaction's PD TSO, so an answered
+        // one-sync PUT published late is ordered against this DELETE (G3 `HeadOlderThan`): older loses, newer publishes.
+        // Only where the md.cleared_at gate is open and still at this transaction's membership revision (C1)
+        cleared_at_tso: stamp_ts(txn, stamp).await?,
     };
     txn.put_if_revision::<ObjectHead>(head_key, &emptied, Some(head.revision))?;
     txn.delete::<ObjectVersion>(version_key)?;
@@ -515,6 +521,7 @@ async fn delete_named<T: GuardedTxn + Send>(
                 head_revision,
                 last_commit_id: req.commit_id.as_bytes().to_vec(),
                 payload_inline: !s.inline_payload.is_empty(),
+                cleared_at_tso: 0,
             },
             // the key's last version: the head stays with no current version, holding `last_version_seq` (R8)
             None => ObjectHead {
@@ -527,6 +534,8 @@ async fn delete_named<T: GuardedTxn + Send>(
                 head_revision,
                 last_commit_id: req.commit_id.as_bytes().to_vec(),
                 payload_inline: false,
+                // a version DELETE (a versioned bucket, where no one-sync PUT is answered) orders nothing
+                cleared_at_tso: 0,
             },
         }
     } else {
@@ -797,6 +806,8 @@ async fn write_marker<T: GuardedTxn + Send>(
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
         last_commit_id: req.commit_id.as_bytes().to_vec(),
         payload_inline: false,
+        // SEAM-03 INV-MD-38: a marker is a current version, so the head carries no DELETE order stamp
+        cleared_at_tso: 0,
     };
     txn.put_if_revision::<ObjectHead>(head_key, &next, Some(head.revision))?;
     // a null marker takes the key's null version out of the head: its durable handoff commits with the DELETE, and
@@ -844,6 +855,21 @@ pub async fn delete_current<Md: MetadataAuthority>(
     md: &Md,
     req: &DeleteRequest<'_>,
 ) -> Result<DeleteOutcome, NvStxError> {
+    delete_current_ordered(md, req, OrderStamp::None).await
+}
+
+/// S6.23 (the SEAM-03 owner's md.cleared_at gate): [`delete_current`], except that an unversioned DELETE that empties
+/// the head writes its order stamp (`ObjectHead.cleared_at_tso`, this transaction's start TSO) when `stamp` says the
+/// gate is open and the transaction still reads the gate's membership revision ([`OrderStamp`]); otherwise it writes
+/// the unstamped emptied head, as [`delete_current`] does.
+///
+/// # Errors
+/// As [`delete_current`]; the membership read's.
+pub async fn delete_current_ordered<Md: MetadataAuthority>(
+    md: &Md,
+    req: &DeleteRequest<'_>,
+    stamp: OrderStamp,
+) -> Result<DeleteOutcome, NvStxError> {
     // SEAM-05 INV-IO-14: the DELETE never leaves the context's bucket, so never its namespace
     match req.ctx.bucket() {
         Some(b) if b.bucket == req.bucket => {}
@@ -889,6 +915,7 @@ pub async fn delete_current<Md: MetadataAuthority>(
             &version_key,
             &mut stage,
             &mut events,
+            stamp,
         )
         .await
         {
@@ -935,6 +962,233 @@ pub async fn delete_current<Md: MetadataAuthority>(
     }
 }
 
+/// S6.23 (XO ruling on Q4; the SEAM-03 owner's ObjectHead field 10): a key DELETE that found no current version to
+/// remove (the lb resolved the key absent and sent the blind DELETE, or a concurrent DELETE won) while an answered
+/// one-sync PUT of the key may still publish late (a released cluster member's, which the caller decides from the
+/// membership record before calling).
+#[derive(Clone, Copy, Debug)]
+pub struct ClearRequest<'a> {
+    /// The kernel-minted context of the DELETE (its scope and bucket).
+    pub ctx: &'a RequestContext,
+    /// The bucket the DELETE names; must be the context's.
+    pub bucket: BucketId,
+    /// The key.
+    pub key: &'a ObjectKey,
+    /// The stamp's own commit identity, storage-minted and fresh (its `PublicationMarker`, SEAM-03 INV-MD-60).
+    pub commit_id: CommitId,
+    /// The generation the stamp's marker names (kernel-minted and fresh: it names no version).
+    pub marker_generation: InternalGenerationId,
+    /// The md.cleared_at gate's decision ([`OrderStamp`]); [`OrderStamp::None`] writes nothing at all.
+    pub stamp: OrderStamp,
+}
+
+/// S6.23 (the SEAM-03 owner's md.cleared_at gate): whether a DELETE writes its order stamp. The caller (storage's one
+/// stamp-or-not function) decides it from the gate it cached: every cluster member advertises `md.cleared_at`
+/// (SEAM-02 §3.12 0x0006) at its current lease, so every reader can read a stamped head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderStamp {
+    /// No stamp: a cluster member may run a binary that refuses a stamped head (or no gate was read).
+    None,
+    /// Stamp, provided the transaction still reads the ClusterMembership `0x22` record at `membership_revision`, the
+    /// revision the gate was decided at (condition C1: a membership change since, a join included, writes no stamp).
+    Gated {
+        /// The gate's ClusterMembership record revision.
+        membership_revision: u64,
+    },
+}
+
+/// The order stamp `txn` writes under `stamp`: its start TSO when the gate is open and the transaction reads the
+/// ClusterMembership record at the gate's revision (one plain get, `GuardedTxn::cluster_membership_revision`), else 0
+/// (the unstamped clear). A key DELETE that removes a version uses this: its emptied head with no stamp holds a late
+/// publication (`held_unresolved`), so the moved gate needs no retry there.
+///
+/// # Errors
+/// The membership read's.
+async fn stamp_ts<T: GuardedTxn + Send>(txn: &mut T, stamp: OrderStamp) -> Result<u64, NvStxError> {
+    Ok(gated_stamp_ts(txn, stamp).await?.unwrap_or(0))
+}
+
+/// [`stamp_ts`] that tells a moved gate apart: `None` when the gate was open (`Gated`) but the transaction reads another
+/// membership revision (C1), `Some(0)` when the gate is closed, `Some(start TSO)` otherwise.
+///
+/// # Errors
+/// The membership read's.
+async fn gated_stamp_ts<T: GuardedTxn + Send>(
+    txn: &mut T,
+    stamp: OrderStamp,
+) -> Result<Option<u64>, NvStxError> {
+    let OrderStamp::Gated {
+        membership_revision,
+    } = stamp
+    else {
+        return Ok(Some(0));
+    };
+    // SEAM-03 INV-MD-39: S6.23 C1, the gate is stale once the membership moved: no stamp an older binary could meet
+    if txn.cluster_membership_revision().await? != Some(membership_revision) {
+        tracing::info!(
+            "S6.23: the cluster membership changed since the md.cleared_at gate was read; this transaction writes no \
+             order stamp"
+        );
+        return Ok(None);
+    }
+    Ok(Some(txn.start_ts()))
+}
+
+/// What [`stamp_cleared`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClearOutcome {
+    /// The order stamp was written (`cleared_at_tso`, never lowered).
+    Stamped,
+    /// Nothing to stamp: the gate is closed ([`OrderStamp::None`]), the bucket is versioned, the head has a current
+    /// version, or the store gives no TSO. The 204 may be answered.
+    Unstamped,
+    /// S6.23 HIGH-1 (nv-stx5's C1 ruling: a join between the gate and the stamp aborts): the gate was open but the
+    /// membership moved since it was read, so nothing was written. The caller re-reads the gate and retries, and never
+    /// answers the 204 on this outcome alone: a late publication past the absent-head bound would resurrect the key.
+    GateMoved,
+}
+
+/// S6.23 (XO ruling on Q4): the order stamp of a DELETE that found no current version ([`ClearRequest`]). In one
+/// transaction, on an unversioned bucket only (a versioned one answers no one-sync PUT, so nothing publishes late): an
+/// absent head is written emptied (no current version, `last_version_seq` 1, revision 1), and an emptied one is
+/// rewritten, each with `cleared_at_tso` this transaction's start TSO (never lowered) and `last_commit_id` the stamp's
+/// commit. A head with a current version is left alone (a PUT landed since the lb resolved the key: this DELETE removed
+/// nothing). Nothing else is read or written, so the S3 answer stays the 204 of a key with no current version.
+/// S6.23 (the md.cleared_at gate): only under [`OrderStamp::Gated`] and while the transaction still reads the gate's
+/// membership revision; otherwise nothing is written (the unstamped clear of a head with no current version).
+///
+/// Answers what was done ([`ClearOutcome`]); [`ClearOutcome::GateMoved`] (an open gate whose membership revision moved,
+/// C1) is never a success on its own: the caller re-reads the gate and retries, or refuses retryable (HIGH-1).
+///
+/// # Errors
+/// - `ERR_CONCEALED_NOT_FOUND`: the context names another bucket, or the bucket has no record.
+/// - `IO_PUBLISH_CONFLICT`: still conflicting after [`PUBLISH_CONFLICT_RETRIES`] retries.
+/// - Any other store error, unchanged (the caller answers an error, never the 204: the late PUT could still win).
+pub async fn stamp_cleared<Md: MetadataAuthority>(
+    md: &Md,
+    req: &ClearRequest<'_>,
+) -> Result<ClearOutcome, NvStxError> {
+    use nv_stx_metadata::records::policy_state::Versioning;
+    // SEAM-05 INV-IO-14: the stamp never leaves the context's bucket, so never its namespace
+    match req.ctx.bucket() {
+        Some(b) if b.bucket == req.bucket => {}
+        _ => return Err(refuse(err::ERR_CONCEALED_NOT_FOUND)),
+    }
+    if req.stamp == OrderStamp::None {
+        return Ok(ClearOutcome::Unstamped);
+    }
+    // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
+    let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
+    let head_key = ObjectHeadKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+    };
+    // D37 K1: grouped under its object, as a DELETE's
+    let marker = MarkerPut::object_of(
+        req.bucket,
+        req.key.clone(),
+        req.commit_id,
+        PublicationMarker {
+            commit_id: Vec::new(),
+            outcome: MarkerOutcome::Committed as i32,
+            bucket_id: Vec::new(),
+            key: Vec::new(),
+            generation: req.marker_generation.as_bytes().to_vec(),
+            expires_after_ns: 0,
+        },
+    );
+    let mut retries = 0u32;
+    loop {
+        let mut txn = begin(md, &scope, req.ctx).await?;
+        let staged = async {
+            let bucket = fenced_bucket(
+                &mut txn,
+                req.ctx.fencing().namespace_epoch,
+                req.bucket,
+                req.key,
+            )
+            .await?
+            .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
+            if bucket.record.versioning != Versioning::Unversioned as i32 {
+                return Ok(ClearOutcome::Unstamped);
+            }
+            let head = txn.get_for_update::<ObjectHead>(&head_key).await?;
+            // a head with a current version: a PUT landed since the lb resolved the key, nothing to order
+            if head.as_ref().is_some_and(|h| !h.record.current.is_empty()) {
+                return Ok(ClearOutcome::Unstamped);
+            }
+            // S6.23 (the md.cleared_at gate, C1; HIGH-1): the membership moved since the open gate was read: nothing
+            // is written, and the caller never answers the 204 on that alone
+            let Some(stamp) = gated_stamp_ts(&mut txn, req.stamp).await? else {
+                return Ok(ClearOutcome::GateMoved);
+            };
+            if stamp == 0 {
+                return Ok(ClearOutcome::Unstamped);
+            }
+            let (next, revision) = match head {
+                Some(h) if !h.record.current.is_empty() => return Ok(ClearOutcome::Unstamped),
+                Some(h) => (
+                    ObjectHead {
+                        head_revision: h
+                            .revision
+                            .checked_add(1)
+                            .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+                        last_commit_id: req.commit_id.as_bytes().to_vec(),
+                        cleared_at_tso: h.record.cleared_at_tso.max(stamp),
+                        ..h.record
+                    },
+                    Some(h.revision),
+                ),
+                // R8: the validator's `last_version_seq >= 1`; no version or order row exists for it, as for a head an
+                // unversioned DELETE emptied, so the key's first PUT takes the next seq
+                None => (
+                    ObjectHead {
+                        current: Vec::new(),
+                        current_kind: 0,
+                        last_version_seq: 1,
+                        null_version: Vec::new(),
+                        manifest_root: None,
+                        summary: None,
+                        head_revision: 1,
+                        last_commit_id: req.commit_id.as_bytes().to_vec(),
+                        payload_inline: false,
+                        cleared_at_tso: stamp,
+                    },
+                    None,
+                ),
+            };
+            if next.cleared_at_tso == 0 {
+                // a store with no TSO has nothing to order by: writing the head would only add a row
+                return Ok(ClearOutcome::Unstamped);
+            }
+            txn.put_if_revision::<ObjectHead>(&head_key, &next, revision)?;
+            Ok::<_, NvStxError>(ClearOutcome::Stamped)
+        }
+        .await;
+        match staged {
+            Ok(done @ (ClearOutcome::Unstamped | ClearOutcome::GateMoved)) => {
+                let _ = txn.rollback().await;
+                return Ok(done);
+            }
+            Ok(ClearOutcome::Stamped) => match txn.commit(Some(marker.clone())).await {
+                Ok(CommitOutcome::Committed { .. }) => return Ok(ClearOutcome::Stamped),
+                Err(e) if e.code() == md::MD_CONFLICT => {}
+                Err(e) => return Err(e),
+            },
+            Err(e) => {
+                let _ = txn.rollback().await;
+                if e.code() != md::MD_CONFLICT {
+                    return Err(e);
+                }
+            }
+        }
+        if retries >= PUBLISH_CONFLICT_RETRIES {
+            return Err(refuse(io::IO_PUBLISH_CONFLICT));
+        }
+        retries += 1;
+    }
+}
+
 /// Queues one `Abandoned` marker per entry of `req.withdraw` whose marker is still absent (SEAM-03
 /// `GuardedTxn::withdraw`). A commit whose marker exists is settled already (withdrawn by an earlier DELETE, which a
 /// later start's replay re-quarantines and notes again; or published) and is skipped, so it never fails the DELETE
@@ -951,6 +1205,7 @@ async fn withdraw_given_up<T: GuardedTxn>(
         key: req.key,
         now_ns: req.now_ns,
         txn_commit: req.commit_id,
+        actor: WithdrawActor::Delete,
         withdrawn_by: Some(req.commit_id),
     };
     for p in still_absent(
@@ -1103,6 +1358,30 @@ pub async fn withdraw_given_up_only<Md: MetadataAuthority>(
     md: &Md,
     req: &WithdrawRequest<'_>,
 ) -> Result<Withdrawn, NvStxError> {
+    withdraw_as(md, req, WithdrawActor::Delete).await
+}
+
+/// S6.23 M6b-2 (option R-a): [`withdraw_given_up_only`] by a returning released node's start, which withdraws its own
+/// pending acks: the same transactions, written the same way (CP-019 admits exactly such a write set through the
+/// membership fence), with each `io.object.withdrawn` record naming the node's system principal `service` and the MGT
+/// `action` (112 `membership.reconcile`) instead of the DELETE's, no request ID and no `withdrawn_by`.
+///
+/// # Errors
+/// As [`withdraw_given_up_only`].
+pub async fn withdraw_reconciled<Md: MetadataAuthority>(
+    md: &Md,
+    req: &WithdrawRequest<'_>,
+    service: &'static str,
+    action: u32,
+) -> Result<Withdrawn, NvStxError> {
+    withdraw_as(md, req, WithdrawActor::Reconcile { service, action }).await
+}
+
+async fn withdraw_as<Md: MetadataAuthority>(
+    md: &Md,
+    req: &WithdrawRequest<'_>,
+    actor: WithdrawActor,
+) -> Result<Withdrawn, NvStxError> {
     // SEAM-05 INV-IO-14: the withdrawal never leaves the context's bucket, so never its namespace
     match req.ctx.bucket() {
         Some(b) if b.bucket == req.bucket => {}
@@ -1118,7 +1397,7 @@ pub async fn withdraw_given_up_only<Md: MetadataAuthority>(
         .chunks(WITHDRAW_BATCH)
         .zip(req.withdraw_ids.chunks(WITHDRAW_BATCH))
     {
-        withdrawn.extend(withdraw_batch(md, &scope, req, batch, ids).await?);
+        withdrawn.extend(withdraw_batch(md, &scope, req, batch, ids, actor).await?);
     }
     Ok(Withdrawn { withdrawn })
 }
@@ -1130,6 +1409,7 @@ async fn withdraw_batch<Md: MetadataAuthority>(
     req: &WithdrawRequest<'_>,
     batch: &[(CommitId, InternalGenerationId)],
     ids: &[WithdrawalIds],
+    actor: WithdrawActor,
 ) -> Result<Vec<CommitId>, NvStxError> {
     let mut retries = 0u32;
     loop {
@@ -1173,6 +1453,7 @@ async fn withdraw_batch<Md: MetadataAuthority>(
             key: req.key,
             now_ns: req.now_ns,
             txn_commit: first.commit,
+            actor,
             withdrawn_by: None,
         };
         let mut withdrawn = vec![first.commit];

@@ -27,9 +27,12 @@ use nv_stx_errors::map::rpc::{Call, DecodedStatus, decode_missing, decode_status
 use nv_stx_errors::{Deadline, ErrorCode, HopReserve, NvStxError, auz, err, md};
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
-    CredentialAnswer, LbReadPlan, ListBuckets, ListBucketsAnswer, ListObjects, ListObjectsAnswer,
-    ListParts, ListPartsAnswer, ListUploads, ListUploadsAnswer, LookupCredential,
-    PolicyStateAnswer, ReadPolicyState, ResolveRead,
+    AppendMeterCheckpoint, AppendMeterCheckpointResult, CredentialAnswer, LbReadPlan, ListBuckets,
+    ListBucketsAnswer, ListObjects, ListObjectsAnswer, ListParts, ListPartsAnswer, ListUploads,
+    ListUploadsAnswer, LookupCredential, PolicyStateAnswer, ReadPolicyState, ResolveRead,
+};
+use nv_stx_metadata::records::cluster_membership::{
+    ClusterMembership, cluster_membership_key, decode_cluster_membership,
 };
 use nv_stx_rpc::exec::service;
 use nv_stx_rpc::features::{Feature, FeatureSet};
@@ -303,6 +306,14 @@ fn refused_code(status: RpcStatus) -> ErrorCode {
 pub(crate) const LIST_VERSIONS_UNNEGOTIATED: &str =
     "a versions-mode ListObjects needs bit 21 meta.list-versions negotiated";
 
+/// (S4.20) The rule an `AppendMeterCheckpoint` is refused by on a session without bit 14 `meta.meter-checkpoint`.
+pub(crate) const METER_UNNEGOTIATED: &str =
+    "an AppendMeterCheckpoint needs bit 14 meta.meter-checkpoint negotiated";
+
+/// (S4.20) The rule an `AppendMeterCheckpoint` over one frame is refused by (OD-RPC-19 (a): never split, never sent).
+pub(crate) const METER_OVER_FRAME: &str =
+    "an AppendMeterCheckpoint request exceeds one frame (OD-RPC-19 (a))";
+
 /// (S4.7 task 3) The rule a pinned `ResolveRead` is refused by on a session without bit 24 `meta.resolve-pin` (a
 /// session to an older storage formed after the decision): never sent unpinned instead.
 pub(crate) const RESOLVE_PIN_UNNEGOTIATED: &str =
@@ -369,6 +380,19 @@ pub(crate) struct MetaClient {
     /// place of another node.
     targets: std::sync::Arc<[usize]>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// S6.23 M5a (lb owner MED-1): the membership META places are routed by, and per place its session's storage node
+    /// ([`MetaClient::with_membership`], [`MetaClient::set_node`]); `None`: no filter (every product start). CP-021
+    /// builds only: the membership view lives in the S3 front end.
+    #[cfg(feature = "provider-cp-021")]
+    routing: Option<MetaRouting>,
+}
+
+/// S6.23 M5a: a META client's membership view and each place's storage node.
+#[cfg(feature = "provider-cp-021")]
+#[derive(Clone, Debug)]
+struct MetaRouting {
+    view: std::sync::Arc<crate::membership::MembershipView>,
+    nodes: std::sync::Arc<[std::sync::RwLock<[u8; 16]>]>,
 }
 
 /// The place for turn `turn` of `n`: the turn's own place, or the next one whose session is not lost (#830 review
@@ -429,7 +453,55 @@ impl MetaClient {
                 .map(|(_, c)| std::sync::RwLock::new(c))
                 .collect(),
             next: std::sync::Arc::default(),
+            #[cfg(feature = "provider-cp-021")]
+            routing: None,
         })
+    }
+
+    /// S6.23 M5a: the client whose calls go to the places `view` routes ([`MetaClient::session_at`]), `nodes` naming each
+    /// place's storage node in place order; `None` (every product start), or a count other than the places': no filter.
+    #[cfg(feature = "provider-cp-021")]
+    pub(crate) fn with_membership(
+        mut self,
+        view: Option<std::sync::Arc<crate::membership::MembershipView>>,
+        nodes: Vec<[u8; 16]>,
+    ) -> MetaClient {
+        self.routing = view
+            .filter(|_| nodes.len() == self.sessions.len())
+            .map(|view| MetaRouting {
+                view,
+                nodes: nodes.into_iter().map(std::sync::RwLock::new).collect(),
+            });
+        self
+    }
+
+    /// S6.23 M5a: place `i`'s session is now `node`'s (a re-established session); `false` when there is no place `i` or
+    /// no membership.
+    #[cfg(feature = "provider-cp-021")]
+    pub(crate) fn set_node(&self, i: usize, node: [u8; 16]) -> bool {
+        let Some(n) = self.routing.as_ref().and_then(|r| r.nodes.get(i)) else {
+            return false;
+        };
+        *n.write().unwrap_or_else(std::sync::PoisonError::into_inner) = node;
+        true
+    }
+
+    /// S6.23 M5a: whether the membership routes place `i`'s node (always with no membership).
+    #[cfg(feature = "provider-cp-021")]
+    fn routed(&self, i: usize) -> bool {
+        let Some(r) = &self.routing else {
+            return true;
+        };
+        r.nodes.get(i).is_none_or(|n| {
+            let node = *n.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            r.view.route(&node) != crate::membership::Route::Nothing
+        })
+    }
+
+    /// Without CP-021 there is no membership: every place is routed.
+    #[cfg(not(feature = "provider-cp-021"))]
+    fn routed(&self, _i: usize) -> bool {
+        true
     }
 
     /// Marks place `i`'s session lost: calls pass it over until [`MetaClient::replace`] fills it again. `false` when
@@ -498,15 +570,21 @@ impl MetaClient {
         self.session_at().1
     }
 
-    /// [`MetaClient::session`] and its place.
+    /// [`MetaClient::session`] and its place. S6.23 M5a (lb owner MED-1): among the places whose node the membership
+    /// routes; among all only when it routes none (so the membership read itself is never starved).
     fn session_at(&self) -> (usize, Client) {
         let turn = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let i = live_place(
-            turn,
-            self.sessions.len(),
-            |p| flag(&self.lost, p),
-            |p| flag(&self.ended, p),
-        );
+        let n = self.sessions.len();
+        let i = if (0..n).any(|p| self.routed(p)) {
+            live_place(
+                turn,
+                n,
+                |p| !self.routed(p) || flag(&self.lost, p),
+                |p| !self.routed(p) || flag(&self.ended, p),
+            )
+        } else {
+            live_place(turn, n, |p| flag(&self.lost, p), |p| flag(&self.ended, p))
+        };
         (i, self.client_at(i))
     }
 
@@ -915,6 +993,88 @@ impl MetaClient {
         Ok(a)
     }
 
+    /// C2 `AppendMeterCheckpoint` (method 7, S4.20 slice 1; SEAM-03 §3.16, SEAM-25 §3.9): one sealed SEAM-25 counter
+    /// checkpoint of the envelope's namespace, sent as its sealed bytes. Only on a session that negotiated bit 14
+    /// `meta.meter-checkpoint` (declared required); never split: a request over one frame (OD-RPC-19 (a),
+    /// `nv_stx_rpc::meta::MAX_APPEND_METER_CHECKPOINT`) is refused here with [`METER_OVER_FRAME`] and never sent. The D503
+    /// resend on another node is safe: the append is idempotent on (`producer_id`, `boot_epoch`, `seq`).
+    ///
+    /// # Errors
+    /// [`MetaError`].
+    pub(crate) async fn append_meter_checkpoint(
+        &self,
+        h: &MetaHeader,
+        req: &AppendMeterCheckpoint,
+    ) -> Result<AppendMeterCheckpointResult, MetaError> {
+        // SEAM-08 INV-RPC-01: the stream binds the checkpoint's own namespace
+        if h.scope.namespace.as_slice() != req.namespace.as_bytes().as_slice() {
+            return Err(refused(
+                RpcStatus::NamespaceMismatch,
+                "the envelope scope is not the checkpoint's namespace",
+            ));
+        }
+        let body = wire::encode_append_meter_checkpoint(req).map_err(|_| {
+            refused(
+                RpcStatus::ProtocolViolation,
+                "the AppendMeterCheckpoint request is outside its SEAM-03 shape",
+            )
+        })?;
+        // SEAM-08 INV-RPC-28: OD-RPC-19 (a), one frame; the checkpoint is never split
+        if body.len() > rpc_meta::MAX_APPEND_METER_CHECKPOINT {
+            return Err(refused(RpcStatus::ProtocolViolation, METER_OVER_FRAME));
+        }
+        let bytes = self
+            .call_needing(
+                h,
+                method::APPEND_METER_CHECKPOINT,
+                proto::envelope::Body::AppendMeterCheckpoint(body),
+                FeatureSet::EMPTY.with(Feature::META_METER_CHECKPOINT),
+            )
+            .await?;
+        wire::decode_append_meter_checkpoint_answer(&bytes).map_err(|_| {
+            fail(
+                method::APPEND_METER_CHECKPOINT,
+                malformed("the AppendMeterCheckpointAnswer is outside its SEAM-03 shape"),
+            )
+        })
+    }
+
+    /// S6.23 M5a: C2 `ReadClusterMembership` (method 14, bed only): the cluster's ClusterMembership `0x22` record as
+    /// storage read it from TiKV (`None`: no record exists), decoded through SEAM-03's own codec. The envelope carries no
+    /// scope (an infrastructure read); `h.scope` is not sent.
+    ///
+    /// # Errors
+    /// [`MetaError`] (a storage that does not serve it answers `METHOD_UNSUPPORTED`).
+    pub(crate) async fn read_cluster_membership(
+        &self,
+        h: &MetaHeader,
+    ) -> Result<Option<ClusterMembership>, MetaError> {
+        let key = cluster_membership_key().map_err(|_| {
+            refused(
+                RpcStatus::ProtocolViolation,
+                "the ClusterMembership key does not encode",
+            )
+        })?;
+        let bytes = self
+            .call(
+                h,
+                method::READ_CLUSTER_MEMBERSHIP,
+                proto::envelope::Body::ReadClusterMembership(key.clone()),
+            )
+            .await?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        decode_cluster_membership(&key, &bytes)
+            .map(|(record, _revision)| Some(record))
+            .map_err(|_| {
+                fail(
+                    method::READ_CLUSTER_MEMBERSHIP,
+                    malformed("the ClusterMembership value is outside its SEAM-03 shape"),
+                )
+            })
+    }
+
     /// One unary META call: the envelope checked and sent, the answer's body handed over (module documentation, steps
     /// 2-4).
     async fn call(
@@ -981,14 +1141,14 @@ impl MetaClient {
         // S4.6 slice 3b review H2: a storage that did not negotiate a request's feature would ignore its fields and
         // answer another request (a head page for a versions page): refused before anything is sent
         if !need.is_subset_of(negotiated) {
-            return Err(refused(
-                RpcStatus::RequiredFeatureUnknown,
-                if need.contains(Feature::META_RESOLVE_PIN) {
-                    RESOLVE_PIN_UNNEGOTIATED
-                } else {
-                    LIST_VERSIONS_UNNEGOTIATED
-                },
-            ));
+            let rule = if need.contains(Feature::META_METER_CHECKPOINT) {
+                METER_UNNEGOTIATED
+            } else if need.contains(Feature::META_RESOLVE_PIN) {
+                RESOLVE_PIN_UNNEGOTIATED
+            } else {
+                LIST_VERSIONS_UNNEGOTIATED
+            };
+            return Err(refused(RpcStatus::RequiredFeatureUnknown, rule));
         }
         // SEAM-20 INV-ERR-19: (#652 review MED-1) the forwarded budget is what is left of the request's deadline after
         // this hop's reserve, sent as a relative budget; too little to forward refuses the call before anything is sent
@@ -1017,7 +1177,8 @@ impl MetaClient {
                 delegation_depth: 1,
                 commit_id: Vec::new(),
             }),
-            scope: Some(h.scope.clone()),
+            // S6.23 M5a: the membership read binds no namespace, so it carries no scope
+            scope: (method != method::READ_CLUSTER_MEMBERSHIP).then(|| h.scope.clone()),
             budget_ms: budget.millis(),
             trace: h.trace.to_vec(),
             config_generation: h.config_generation.get(),
