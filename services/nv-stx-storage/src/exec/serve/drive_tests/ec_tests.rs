@@ -2524,6 +2524,126 @@ async fn s44_scrub_holds_a_corrupt_segment_out_of_compaction_and_off_reads_nothi
     assert_eq!(on.corrupt_total(), 1);
 }
 
+/// S4.4 slice 3: the S4.3 bed's mostly dead segment, sealed; CONTROL (taken before `damage`): the reclaimer proposes
+/// it. Then `damage` and one ON scrub pass. Returns the run's corrupt records, the counter, whether the segment is held,
+/// and the reclaimer's candidates over one pass under the default policy after.
+async fn scrub_after(tag: &str, damage: impl FnOnce(&MostlyDead)) -> (usize, u64, bool, usize) {
+    use super::super::scrub::Scrubber;
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_cp_017_gc::compaction::CompactionPolicy;
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    reclaim.set_compaction(CompactionPolicy {
+        burst_bytes: 0,
+        ..CompactionPolicy::default()
+    });
+    let m = mostly_dead(tag, &reclaim).await;
+    for (_, st) in m.bed.set.each() {
+        st.seal_lanes_blocking(Duration::ZERO).unwrap();
+    }
+    let control = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    assert!(control.compact_candidates >= 1, "CONTROL: {control:?}");
+    damage(&m);
+    let on = Scrubber::new(1 << 30, CAP);
+    let pools = m
+        .bed
+        .set
+        .each()
+        .map(|(_, s)| s)
+        .zip(m.bed.pools.iter().map(|p| p.allocations.as_slice()));
+    let run =
+        tokio::task::block_in_place(|| on.run_once(pools, &reclaim, std::time::Instant::now()));
+    let held = reclaim.is_held(&m.source.segment_id);
+    reclaim.set_compaction(CompactionPolicy::default());
+    let after = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    (
+        run.corrupt,
+        on.corrupt_total(),
+        held,
+        after.compact_candidates,
+    )
+}
+
+/// S4.4 slice 3 (M1, a): one flipped segment-header byte counts as one corrupt record through the real scrub pass and
+/// holds the segment, so CP-017 (which proposed it in the CONTROL) proposes 0 candidates after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_scrub_counts_and_holds_a_segment_whose_header_fails() {
+    let got = Box::pin(scrub_after("s44-hdr", |m| {
+        let mut b = std::fs::read(&m.source_file).unwrap();
+        b[200] ^= 0x01;
+        std::fs::write(&m.source_file, b).unwrap();
+    }))
+    .await;
+    assert_eq!(got, (1, 1, true, 0), "(corrupt, counter, held, candidates)");
+}
+
+/// S4.4 slice 3 (XO, q134): two segment files a crash cut short before their header became durable sit beside the
+/// source segment when a fresh scrubber (a restart) runs: one shorter than the header block, one an all-zero header
+/// followed by zeros. Nothing is counted or held, and CP-017 still proposes the source segment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_scrub_reports_nothing_for_segments_whose_header_never_became_durable() {
+    let (corrupt, total, held, candidates) = Box::pin(scrub_after("s44-undurable", |m| {
+        for (last, len) in [(0xa1u8, 100usize), (0xa2, 4096 + 8192)] {
+            let mut id = m.source.segment_id;
+            id[15] = last;
+            let name: String = id.iter().map(|b| format!("{b:02x}")).collect();
+            let fill = if len < 4096 { 0x11 } else { 0 };
+            std::fs::write(
+                m.source_file.with_file_name(format!("{name}.seg")),
+                vec![fill; len],
+            )
+            .unwrap();
+        }
+    }))
+    .await;
+    assert_eq!(
+        (corrupt, total, held),
+        (0, 0, false),
+        "(corrupt, counter, held)"
+    );
+    assert!(
+        candidates >= 1,
+        "CP-017 still proposes the source segment: {candidates}"
+    );
+}
+
+/// S4.4 slice 3 (M1, b): CP-014's `pf.scrub.read_eio` fails the scrub's first payload read of the segment (EIO): one
+/// corrupt record counted, the segment held, CP-017 proposes 0 candidates after.
+#[cfg(feature = "failpoints-pf")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_scrub_counts_and_holds_a_segment_whose_payload_read_fails_eio() {
+    use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
+    let got = Box::pin(scrub_after("s44-eio", |m| {
+        failpoints::arm(m.source.segment_id, Failpoint::ScrubReadEio, 1);
+    }))
+    .await;
+    assert_eq!(got, (1, 1, true, 0), "(corrupt, counter, held, candidates)");
+}
+
+/// S4.4 slice 3 (M2): a surviving record's byte is flipped, and the segment file is replaced (a new inode, one header
+/// byte different) after the scrub's walk and before its re-check: no count and no hold.
+#[cfg(feature = "failpoints-pf")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_scrub_reports_nothing_for_a_segment_replaced_under_its_walk() {
+    use nv_stx_cp_014_xfs_store::failpoints;
+    let (corrupt, total, held, _) = Box::pin(scrub_after("s44-m2", |m| {
+        flip_record_byte(&m.source_file, &m.objects[3].1[0]);
+        let path = m.source_file.clone();
+        failpoints::before_scrub_recheck(m.source.segment_id, move || {
+            let mut b = std::fs::read(&path).unwrap();
+            b[200] ^= 0x01;
+            let tmp = path.with_extension("new");
+            std::fs::write(&tmp, b).unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
+        });
+    }))
+    .await;
+    assert_eq!(
+        (corrupt, total, held),
+        (0, 0, false),
+        "(corrupt, counter, held)"
+    );
+}
+
 /// S4.4 slice 3 (WP-D3-04 task 1): the reclaimer of a slice-3 test, with the repair queue and parity coder the product
 /// wires, noted for the test context.
 fn s44r_reclaimer() -> (
@@ -2805,6 +2925,166 @@ async fn s44r_c_a_corrupt_single_copy_the_scrub_finds_stays_reported_and_held() 
         assert!(queue.is_empty(), "nothing queued");
     }
     assert!(reclaim.is_held(&m.source.segment_id), "still held");
+}
+
+/// S4.4 task 4 (WP-D3-04, CT-EXT-68 (b); SEAM-16 INV-EXT-64, SEAM-05 INV-IO-33): a CP-017 compaction proposal that went
+/// stale between plan and apply switches nothing. The S4.3 bed's mostly-dead segment on pool 0 (two survivors), its
+/// deletes retired by one held-back reclaimer pass; the compaction is planned once (object-io `plan_pass_from`).
+/// - ALLOW: applying the fresh proposal switches both survivors' rows to their copies.
+/// - DENY: applying the SAME proposal again (its rows have moved on: each now names its copy, not the planned source)
+///   switches nothing and leaves every row as the first apply left it.
+/// - Oracle independent of the counts: both survivors read back exact afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ct_ext_68_b_a_stale_compaction_proposal_switches_nothing() {
+    use nv_stx_cp_017_gc::compaction::CompactionPolicy;
+    use nv_stx_metadata::authority::MetadataScope;
+    use nv_stx_object_io::pipeline::reclaim::{apply_compaction, plan_pass_from};
+
+    let reclaim = crate::exec::reclaim::Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    reclaim.set_compaction(CompactionPolicy {
+        burst_bytes: 0,
+        ..CompactionPolicy::default()
+    });
+    let m = mostly_dead("ct68-stale", &reclaim).await;
+    // one pass retires the deletes' rows; the planner (burst 0) compacts nothing
+    let control = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    assert!(control.compact_candidates >= 1, "harness: {control:?}");
+    assert_eq!(control.relocated_records, 0, "harness: {control:?}");
+    let ctx = ctx();
+    let deadline =
+        || nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(60));
+    let scope = MetadataScope::for_maintenance(&ctx, deadline());
+    let plan = plan_pass_from(
+        &m.md,
+        &*m.bed.set,
+        &scope,
+        &m.pool0,
+        u64::MAX / 2,
+        0,
+        None,
+        true,
+        0,
+    )
+    .await
+    .unwrap();
+    let proposal = plan
+        .compact
+        .iter()
+        .find(|c| c.segment.segment_id == m.source.segment_id)
+        .expect("the mostly-dead segment is proposed")
+        .clone();
+    assert_eq!(proposal.live.len(), 2, "harness: two survivors");
+    let rc = super::super::reclaim_scope(&m.bed.pools[0].allocations, &ctx, CAP).unwrap();
+    let mut n = 0u8;
+    let mut mint = || {
+        n += 1;
+        Ok(CommitId::from_bytes(id16(0x68, n)).unwrap())
+    };
+    let rows = |md: &Mem| md.rows_of::<RecordDirectoryEntry>();
+    // ALLOW: the fresh proposal
+    let switched = apply_compaction(&m.md, &*m.bed.set, &scope, &rc, &proposal, &mut mint)
+        .await
+        .unwrap();
+    assert_eq!(switched, 2, "the fresh proposal switches both survivors");
+    let after = rows(&m.md);
+    // DENY: the same proposal, now stale
+    let scope = MetadataScope::for_maintenance(&ctx, deadline());
+    let switched = apply_compaction(&m.md, &*m.bed.set, &scope, &rc, &proposal, &mut mint)
+        .await
+        .unwrap();
+    assert_eq!(switched, 0, "a stale proposal switches nothing");
+    assert_eq!(rows(&m.md), after, "and changes no row");
+    let snapshot = {
+        let s = Mem::default();
+        *s.rows.lock().unwrap() = m.md.rows.lock().unwrap().clone();
+        s
+    };
+    let get = engine(&m.bed, snapshot);
+    for i in [3usize, 4] {
+        let (got, e) = read(
+            &get,
+            &m.objects[i].0,
+            None,
+            scopes_without(&m.bed.pools, &[]),
+        )
+        .await;
+        assert!(e.is_none() && got == m.bodies[i], "survivor {i}: {e:?}");
+    }
+}
+
+/// S4.4 task 4 (WP-D3-04, CT-EXT-68 (c); SEAM-03 INV-MD-02; tenancy): CP-016's repair routing (object-io
+/// `repair::suspects`) under another namespace's scope reaches nothing of the owner's record, even naming the owner's
+/// allocation and record ID. A one-record object stored as 3 copies.
+/// - DENY: under a maintenance scope of another namespace of the same tenant, the owner's record classifies as nothing.
+/// - ALLOW: under the owner's scope it classifies as a copy, the corrupt placement being its copy in that allocation
+///   and the other two copies its sources.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ct_ext_68_c_scrub_routing_under_another_namespace_reaches_nothing() {
+    use crate::exec::audit_sealer::run_tests::{ctx_for, tid};
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_metadata::authority::MetadataScope;
+    use nv_stx_object_io::pipeline::repair::{Suspect, suspects};
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+
+    let bed = bed("ct68-foreign");
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let body = body_of(64 << 10);
+    let (_req, records) =
+        put_copied_into(&bed, &md, b"ct68-foreign", &body, 4 << 20, 0xB6, 0x46).await;
+    assert_eq!(records.len(), 1, "harness: one record");
+    let e = md
+        .rows_of::<RecordDirectoryEntry>()
+        .into_iter()
+        .find(|e| e.record_id.as_slice() == records[0].as_bytes().as_slice())
+        .expect("the record's entry");
+    let copy0 = decode_locator(&e.placements[0].locator).unwrap();
+    let owner = ctx();
+    let mut other_ns = *owner.scope();
+    other_ns.namespace = tid(0x77);
+    let other = ctx_for(
+        other_ns,
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::None,
+            security_domain: tid(0x0F),
+        },
+    );
+    let deadline =
+        || nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(60));
+    // DENY: another namespace's scope
+    let foreign = suspects(
+        &md,
+        &MetadataScope::for_maintenance(&other, deadline()),
+        copy0.allocation_id,
+        &records,
+    )
+    .await
+    .unwrap();
+    assert!(
+        foreign.is_empty(),
+        "another namespace reaches nothing: {foreign:?}"
+    );
+    // ALLOW: the owner's scope
+    let own = suspects(
+        &md,
+        &MetadataScope::for_maintenance(&owner, deadline()),
+        copy0.allocation_id,
+        &records,
+    )
+    .await
+    .unwrap();
+    assert_eq!(own.len(), 1, "{own:?}");
+    assert_eq!(own[0].0, records[0]);
+    match &own[0].1 {
+        Suspect::Copy {
+            replaces, sources, ..
+        } => {
+            assert_eq!(*replaces, copy0, "the copy in the scrubbed allocation");
+            assert_eq!(sources.len(), 2, "the other two copies");
+        }
+        s => panic!("the owner's record is a copy: {s:?}"),
+    }
 }
 
 // ---- EC-PLAIN-CASE (Rob q125): the PUTs under `ec_layout` that are not erasure-coded are m + 1 = 3 full copies ----
@@ -6711,6 +6991,7 @@ pub(in crate::exec) fn scrub_ctx() -> Arc<nv_stx_types::context::RequestContext>
             namespace_epoch: base.fencing().namespace_epoch,
         }),
         buckets: std::collections::HashMap::new(),
+        versioned: Default::default(),
     };
     mint_scrub_context(
         &live,

@@ -41,7 +41,7 @@ use nv_stx_identity::signing::{
 };
 use nv_stx_kms_proto::admin::{
     AdminScope, Body, DestroySubOp, GetKeyBody, KeyDestructionBody, RegisterSecurityDomainBody,
-    RevokeKeyBody, RotateKeyBody, decode_request,
+    RetireKeyBody, RevokeKeyBody, RotateKeyBody, decode_request,
 };
 use nv_stx_kms_proto::admin::{KEY_QUERY_GET, KEY_QUERY_LIST, REASON_BILLING, REASON_LICENSING};
 use nv_stx_kms_proto::frame::FrameError;
@@ -50,9 +50,10 @@ use nv_stx_types::id::{ClusterId, KeyAuthorityId, KmsMemberId, NodeId};
 use nv_stx_types::principal::AuthorityScope;
 
 use crate::admin::handlers::{
-    AdminAction, AdminContext, AdminRefusal, AdminRole, DestroyOp, GetKeyOp, KeyVersionTarget,
-    ListKeysOp, OP_GET_KEY, OP_KEY_DESTRUCTION, OP_REGISTER_SECURITY_DOMAIN, OP_REVOKE_KEY,
-    OP_ROTATE_KEY, RevokeOp, RotateOp, VerifiedAdminRequest,
+    AdminAction, AdminContext, AdminRefusal, AdminRole, CompleteCensus, DestroyOp, GetKeyOp,
+    KeyVersionTarget, ListKeysOp, OP_GET_KEY, OP_KEY_DESTRUCTION, OP_REGISTER_SECURITY_DOMAIN,
+    OP_RETIRE_KEY, OP_REVOKE_KEY, OP_ROTATE_KEY, RetireOp, RevokeOp, RotateOp,
+    VerifiedAdminRequest,
 };
 use crate::destroy::{ClearanceAnswer, DestroyReason};
 use crate::state::EntryContext;
@@ -239,7 +240,7 @@ pub fn verify_admin_request(
         expires_ms: expires,
         high_water_ms: replay.high_water_ms(),
     };
-    // Step 5: the body the assertion bound (the decoder carries ops 0x0225, 0x0222, 0x0220 and 0x0228 only)
+    // Step 5: the body the assertion bound (the decoder carries ops 0x0225, 0x0222, 0x0223, 0x0220 and 0x0228 only)
     let op: AdminAction = match req.op_code() {
         OP_KEY_DESTRUCTION => destroy_op(&req.op_body)?.into(),
         OP_REVOKE_KEY => {
@@ -252,6 +253,25 @@ pub fn verify_admin_request(
                     .ok()
                     .and_then(RevocationReason::from_code)
                     .ok_or(request(FrameError::Field("reason")))?,
+            }
+            .into()
+        }
+        OP_RETIRE_KEY => {
+            let body = RetireKeyBody::decode_body(&req.op_body).map_err(request)?;
+            let (key_id, version) = body.key().map_err(request)?;
+            RetireOp {
+                key: KeyVersionTarget { key_id, version },
+                // S4.3: storage's census, bound by the storage-signed assertion's op_digest (absent: not complete)
+                census: body.campaign_complete().then(|| {
+                    let c = body
+                        .census
+                        .as_ref()
+                        .map_or((0, 0), |c| (c.census_at_ms, c.oldest_open_staging_ms));
+                    CompleteCensus {
+                        census_at_ms: c.0,
+                        oldest_open_staging_ms: (c.1 != 0).then_some(c.1),
+                    }
+                }),
             }
             .into()
         }

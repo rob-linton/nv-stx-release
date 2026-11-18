@@ -13,7 +13,7 @@
 //! 4. The inner request carries the same `request_id`, chain, deadline and fields 4, 9 and 14, and the body verbatim.
 //!
 //! CP-019's 201 is answered as it is when it carries the installation's ETag and this tenant's T2 audit reference
-//! (INV-MGT-12, `check_tenant_admin_audit`); a 201 without them, CP-019's ambiguous commit and an unanswered forward are
+//! (INV-MGT-12, `check_tenant_route_audit`); a 201 without them, CP-019's ambiguous commit and an unanswered forward are
 //! `ERR_OUTCOME_UNKNOWN` reconciled by the key fingerprint; any other answer passes through.
 
 use nv_stx_errors::err;
@@ -89,7 +89,7 @@ pub fn create(request: &DispatchRequest, forward: &dyn MetadataForward) -> Dispa
         }
         Forwarded::Answered(r) => {
             // SEAM-17 INV-MGT-12: the write's T2 event, in this tenant's administrative stream, committed with it
-            if r.etag_revision.is_none() || dispatch::check_tenant_admin_audit(&r, &tenant).is_err()
+            if r.etag_revision.is_none() || dispatch::check_tenant_route_audit(&r, &tenant).is_err()
             {
                 tracing::error!(
                     "cp-023: CP-019 answered 201 without this tenant's T2 audit reference"
