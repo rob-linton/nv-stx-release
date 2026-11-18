@@ -812,6 +812,17 @@ def validate_member(name, m):
         need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", m.get("refusal_code", "")) is not None, "details.refusal_code")
         b = m.get("bucket_id", b"")
         need(b == b"" if m.get("overflow", False) else id16(b), "details.bucket_id")
+    elif name == "ext_job_replayed":
+        # S3.7, ruling R45: the job, its hook, the replays count after the replay, the kept fence, the last outcome as a
+        # code name and the binding pair; nothing of the object (CT-TEL-12)
+        need(id16(m.get("job_id", b"")), "details.job_id")
+        need(re.fullmatch(r"[a-z][a-z0-9.-]{0,63}", m.get("hook", "")) is not None, "details.hook")
+        need(m.get("replays", 0) >= 1, "details.replays")
+        need(m.get("lease_fence", 0) >= 1, "details.lease_fence")
+        need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", m.get("last_outcome_code", "")) is not None,
+             "details.last_outcome_code")
+        b, bg = m.get("binding_id", b""), m.get("binding_generation", 0)
+        need(bg == 0 if b == b"" else (id16(b) and bg >= 1), "details.binding_id")
     elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed",
                   "ext_installation_installed"):
         need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
@@ -1150,6 +1161,10 @@ K_JOB_FINISHED, JOB_FINISHED_ACTION = 0x00080014, 131
 JOB_SUCCEEDED, JOB_DEAD_LETTER, JOB_CANCELLED = 1, 2, 3  # ExtJobOutcome
 HOOK_JOB = bytes.fromhex("6a620000000000000000000000000020")
 HOOK_BINDING = bytes.fromhex("70620000000000000000000000000021")
+# S3.7, nv-stx3's SEAM-18 ruling R45 of 18 November 2026: a dead-letter hook delivery job replayed (dead_letter -->
+# queued), written by storage in the replay's own T1 transaction (outbox partition 0); action 135 (no route drives
+# it); the target is the bucket
+K_JOB_REPLAYED, JOB_REPLAYED_ACTION = 0x00080016, 135
 PLUGIN_INSTALLATIONS_REVOKE = 77
 # S2.7 3e B1: the plugin form of POST /v1/system/plugin-installations journalled a plugin's version-5 installed record
 # (ExtInstallationChange: instance "plugin", generation 1, no code); action 73, the create row's
@@ -1374,6 +1389,25 @@ def goldens():
                   actor={"system": {"service": "storage"}},
                   target={"scope": dict(ns_stream), "resource_kind": "bucket", "resource_id": BUCKET},
                   action=JOB_FINISHED_ACTION, details={"ext_job_finished": details})
+        ev.pop("request_id", None)
+        g[name] = ev
+    # S3.7, ruling R45: ext.job.replayed, the storage revive that moved the dead-lettered job above back to queued
+    # (T1, partition 0; system actor; the target is the bucket): its first replay under a binding, and a later one
+    # without a binding
+    for n, name, details in (
+            (94, "kind-ext-job-replayed", {
+                "job_id": HOOK_JOB, "hook": "object.committed", "replays": 1, "lease_fence": 6,
+                "last_outcome_code": "EXT_PROVIDER_UNAVAILABLE", "binding_id": HOOK_BINDING,
+                "binding_generation": 2}),
+            (95, "kind-ext-job-replayed-unbound", {
+                "job_id": HOOK_JOB, "hook": "object.committed", "replays": 3, "lease_fence": 17,
+                "last_outcome_code": "EXT_HOOK_TIMEOUT"})):
+        ev = base(n, K_JOB_REPLAYED)
+        ev.update(stream={"scope": dict(ns_stream), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"system": {"service": "storage"}},
+                  target={"scope": dict(ns_stream), "resource_kind": "bucket", "resource_id": BUCKET},
+                  action=JOB_REPLAYED_ACTION, details={"ext_job_replayed": details})
         ev.pop("request_id", None)
         g[name] = ev
     # S3.7 task 4b: ext.hook.denied, storage's S1 record of a metadata gate's refusals (one per (namespace, bucket,
@@ -2781,6 +2815,28 @@ def refusals(g):
            lambda e: e.pop("request_id"))
     mutate("refuse-hook-denied-lb-actor", hd, "Invalid(actor)",
            lambda e: e.update(actor={"system": {"service": "nv-stx-lb"}}))
+    # S3.7, ruling R45: ExtJobReplayed's job, hook, replays count, kept fence, last outcome code and binding pair
+    jr, jrw = "kind-ext-job-replayed", "ext_job_replayed"
+    mutate("refuse-job-replayed-id-zero", jr, "Invalid(details.job_id)",
+           lambda e: e["details"][jrw].update(job_id=bytes(16)))
+    mutate("refuse-job-replayed-id-15", jr, "Invalid(details.job_id)",
+           lambda e: e["details"][jrw].update(job_id=HOOK_JOB[:15]))
+    mutate("refuse-job-replayed-hook-key-like", jr, "Invalid(details.hook)",
+           lambda e: e["details"][jrw].update(hook="photos/2026/a.jpg"))
+    mutate("refuse-job-replayed-replays-zero", jr, "Invalid(details.replays)",
+           lambda e: e["details"][jrw].pop("replays"))
+    mutate("refuse-job-replayed-fence-zero", jr, "Invalid(details.lease_fence)",
+           lambda e: e["details"][jrw].pop("lease_fence"))
+    mutate("refuse-job-replayed-no-code", jr, "Invalid(details.last_outcome_code)",
+           lambda e: e["details"][jrw].pop("last_outcome_code"))
+    mutate("refuse-job-replayed-code-free-text", jr, "Invalid(details.last_outcome_code)",
+           lambda e: e["details"][jrw].update(last_outcome_code="provider said no"))
+    mutate("refuse-job-replayed-binding-generation-zero", jr, "Invalid(details.binding_id)",
+           lambda e: e["details"][jrw].update(binding_generation=0))
+    mutate("refuse-job-replayed-generation-without-binding", jr, "Invalid(details.binding_id)",
+           lambda e: e["details"][jrw].pop("binding_id"))
+    mutate("refuse-job-replayed-binding-zero", jr, "Invalid(details.binding_id)",
+           lambda e: e["details"][jrw].update(binding_id=bytes(16)))
     # S3.7 task 4a: ExtJobFinished's job, hook, closed outcome, code (dead-letter only) and binding pair
     jf, jfw = "kind-ext-job-finished", "ext_job_finished"
     mutate("refuse-job-finished-id-zero", jf, "Invalid(details.job_id)",

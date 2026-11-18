@@ -910,6 +910,16 @@ impl Flat {
                     f.u(&format!("{p}suppressed"), u64::from(x.suppressed));
                     f.t(&format!("{p}overflow"), x.overflow);
                 }
+                Some(Details::ExtJobReplayed(x)) => {
+                    let p = f.m("details.ext_job_replayed");
+                    f.b(&format!("{p}job_id"), &x.job_id);
+                    f.s(&format!("{p}hook"), &x.hook);
+                    f.u(&format!("{p}replays"), u64::from(x.replays));
+                    f.u(&format!("{p}lease_fence"), x.lease_fence);
+                    f.s(&format!("{p}last_outcome_code"), &x.last_outcome_code);
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.u(&format!("{p}binding_generation"), x.binding_generation);
+                }
                 Some(Details::ExtInstallationFailed(x)) => {
                     let p = f.m("details.ext_installation_failed");
                     f.s(&format!("{p}instance"), &x.instance);

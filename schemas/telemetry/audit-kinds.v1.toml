@@ -463,7 +463,7 @@ stream         = "namespace"
 requirement    = "A2"
 details_schema = "audit-event.v1.proto#ExtJobFinished"
 owner_seam     = "SEAM-16"
-arch_source    = "MKT L485 (durable job: retry/dead-letter and cancellation state); MKT §12 L622 (committed required jobs are never silently dropped; durable processing/audit events stay distinct); SEAM-16 §3.18.1 (job states)"
+arch_source    = "MKT L499 (durable job: retry/dead-letter and cancellation state); MKT §12 L622 (committed required jobs are never silently dropped; durable processing/audit events stay distinct); SEAM-16 §3.18.1 (job states)"
 
 # `denied` (S3.7 task 4b, WP-D2-07; nv-stx3's SEAM-18 allocation and ruling of 18 November 2026: "via S1 + emission
 # fold", conditions 1-6 and S1 1-5): a metadata gate refused a PUT: `put.admit`, or `object.pre-publish` (a PutObject's
@@ -486,6 +486,26 @@ requirement    = "A2"
 details_schema = "audit-event.v1.proto#ExtHookDenied"
 owner_seam     = "SEAM-16"
 arch_source    = "MKT L196 (put.admit: continue or deny); MKT L200 (object.pre-publish: bounded checks before the commit transaction); SEAM-16 §3.10.4 (failure policies); SEAM-18 §3.7 L660 (S1: denied requests not tied to an MD transaction on lb/storage)"
+
+# `replayed` (S3.7 follow-up, WP-D2-07; nv-stx3's SEAM-18 ruling R45 of 18 November 2026, conditions 1-6 as for
+# `ext.job.finished`): a dead-letter hook delivery job was replayed (SEAM-16 §3.18.1 `dead_letter --> queued`, the
+# storage feed's timed revive of a job whose attempts were spent). Written by nv-stx-storage on the namespace's T1
+# stream, outbox partition 0, in the same transaction as the replay, and only there: exactly one event per committed
+# transition; a refused replay (the job is not a replayable dead-letter, or not yet due) or a raced one (the
+# compare-and-set loser) writes none. `replays` is the job's count after the transition, so the trail of one job reads
+# `ext.job.finished` (replays r), `ext.job.replayed` (r + 1), `ext.job.finished` (r + 1). A2, as `ext.job.finished`:
+# the job record is the authority, written first in the transaction. The actor is the system service `storage`; the
+# target is the job's bucket (resource_kind "bucket"); `action` 135 (nv-stx3's allocation: no route drives it).
+# Details: the job, its hook, the replays count, the kept fence, the last outcome as a code name and the binding pair;
+# no object key, user metadata or payload (CT-TEL-12).
+[[kind]]
+code           = 0x00080016
+name           = "ext.job.replayed"
+stream         = "namespace"
+requirement    = "A2"
+details_schema = "audit-event.v1.proto#ExtJobReplayed"
+owner_seam     = "SEAM-16"
+arch_source    = "MKT L499 (durable job: retry/dead-letter state); MKT §12 L622 (committed required jobs are never silently dropped; durable processing/audit events stay distinct); SEAM-16 §3.18.1 (dead_letter --> queued)"
 
 # Management sessions (WP-D0-11 (S1.11), XO order of 7 November 2026; SEAM-14 §3.21's requested names, registered
 # code-first): the J1 records of a node management session issued by a password login (`POST /v1/auth/sessions`) and

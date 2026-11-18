@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 524308, 524309, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 524308, 524309, 524310, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -618,6 +618,9 @@ pub mod audit_details {
         /// 0x00080015 `ext.hook.denied` (SEAM-16; S3.7 task 4b).
         #[prost(message, tag = "524309")]
         ExtHookDenied(super::ExtHookDenied),
+        /// 0x00080016 `ext.job.replayed` (SEAM-16; S3.7, ruling R45).
+        #[prost(message, tag = "524310")]
+        ExtJobReplayed(super::ExtJobReplayed),
         /// 0x000A0009 `dep.upgrade.planned` (SEAM-19).
         #[prost(message, tag = "655369")]
         DepUpgradePlanned(super::DepUpgradePlanned),
@@ -2042,6 +2045,35 @@ pub struct ExtHookDenied {
     /// The hook's overflow record: refusals of keys the full fold table did not hold.
     #[prost(bool, tag = "5")]
     pub overflow: bool,
+}
+
+/// `ExtJobReplayed` (SEAM-16; S3.7, nv-stx3's SEAM-18 ruling R45): the details of `ext.job.replayed`, the replay that
+/// moved a dead-letter hook delivery job back to queued, written in that replay's transaction. `(job_id, replays)` lines
+/// up with `ext.job.finished`'s. IDs, generations, counts and closed code names only: no object key, user metadata or
+/// payload (CT-TEL-12).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtJobReplayed {
+    /// 16 bytes, the SEAM-02 `JobId`, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub job_id: Vec<u8>,
+    /// The catalogue hook the job delivers (1-64 bytes, `[a-z][a-z0-9.-]*`).
+    #[prost(string, tag = "2")]
+    pub hook: String,
+    /// The job's authorised replays after this one (at least 1).
+    #[prost(uint32, tag = "3")]
+    pub replays: u32,
+    /// The job's fence, kept by the replay (at least 1: a job whose attempts were spent was claimed).
+    #[prost(uint64, tag = "4")]
+    pub lease_fence: u64,
+    /// The SEAM-20 code name that dead-lettered the job, kept by the replay.
+    #[prost(string, tag = "5")]
+    pub last_outcome_code: String,
+    /// Empty, or 16 bytes, the SEAM-02 `PluginBindingId`.
+    #[prost(bytes = "vec", tag = "6")]
+    pub binding_id: Vec<u8>,
+    /// At least 1 with a `binding_id`, 0 exactly when it is empty.
+    #[prost(uint64, tag = "7")]
+    pub binding_generation: u64,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).

@@ -166,6 +166,9 @@ pub const EXT_JOB_FINISHED: u32 = 0x0008_0014;
 /// `ext.hook.denied` (owner SEAM-16).
 pub const EXT_HOOK_DENIED: u32 = 0x0008_0015;
 
+/// `ext.job.replayed` (owner SEAM-16).
+pub const EXT_JOB_REPLAYED: u32 = 0x0008_0016;
+
 /// `bak.policy.created` (owner SEAM-24).
 pub const BAK_POLICY_CREATED: u32 = 0x0009_0001;
 
@@ -802,6 +805,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace, Stream::Node],
         requirement: Requirement::A2,
         details_schema: "audit-event.v1.proto#ExtHookDenied",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_JOB_REPLAYED,
+        name: "ext.job.replayed",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A2,
+        details_schema: "audit-event.v1.proto#ExtJobReplayed",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-16",
     },
