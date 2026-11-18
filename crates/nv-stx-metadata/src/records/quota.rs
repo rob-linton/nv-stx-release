@@ -160,7 +160,20 @@ pub struct ShardSum {
 pub fn sum_shards<'a>(
     shards: impl IntoIterator<Item = &'a UsageCounterShard>,
 ) -> Result<ShardSum, MdCodecError> {
-    let mut committed: i128 = 0;
+    sum_usage(shards, 0)
+}
+
+/// (S4.19 metering-on follow-up) Sums the shards of one `(scope, dimension)` and `deltas`, the scope's unfolded
+/// UsageDelta `0x64` total read in the same transaction: the scope's usage. One shard, or the shards alone, may be
+/// below zero (a decrement lands on a shard, growth on a delta); the total may not.
+///
+/// # Errors
+/// As [`sum_shards`], for the total.
+pub fn sum_usage<'a>(
+    shards: impl IntoIterator<Item = &'a UsageCounterShard>,
+    deltas: u64,
+) -> Result<ShardSum, MdCodecError> {
+    let mut committed: i128 = i128::from(deltas);
     let mut reserved: u64 = 0;
     for s in shards {
         committed = committed
@@ -374,6 +387,25 @@ mod tests {
         b.committed = -101;
         assert!(sum_shards([&a, &b]).is_err());
         assert_eq!(sum_shards([]).unwrap(), ShardSum::default());
+    }
+
+    /// (S4.19 metering-on follow-up) ALLOW: shards below zero beside deltas that cover them sum to the usage; DENY: a
+    /// total below zero is refused, never clamped.
+    #[test]
+    fn the_usage_is_the_shards_and_the_deltas_and_never_below_zero() {
+        let mut s = shard();
+        s.committed = -40;
+        s.reserved = 3;
+        assert_eq!(
+            sum_usage([&s], 60).unwrap(),
+            ShardSum {
+                committed: 20,
+                reserved: 3
+            }
+        );
+        assert!(sum_usage([&s], 39).is_err());
+        assert_eq!(sum_usage([&s], 40).unwrap().committed, 0);
+        assert_eq!(sum_usage([], 7).unwrap().committed, 7);
     }
 
     /// (S4.19 PR-A, MED-3) PRESERVE: a body that needs no v2 field is written as v1, and its body bytes are the v1
