@@ -1,0 +1,229 @@
+//! The card's `dev.dumps.capture` and `dev.dumps.list` (S2.11 slice 2, WP-D1-11; the XO rulings of 17 November 2026:
+//! authority = the development session plus ownership of the target installation; key-holding units never dump).
+//!
+//! Both run after the §3.12 checks of `dev.*` (`channel.dev`, the `pdk` role, group `dev`, the request's development
+//! binding at the node's current `Development` epoch). Then, in this order, each refusal before the next step:
+//!
+//! **capture** (a mutation):
+//! 1. the body decodes, else `ERR_MALFORMED_MESSAGE`;
+//! 2. ownership: the binding's console delegate created the installation ([`installations::created_by`], read from
+//!    the journal before the installation is read), else `ERR_CONCEALED_NOT_FOUND` (another binding's, an unknown and a
+//!    removed installation answer alike, SEAM-17 INV-MGT-09);
+//! 3. under the store's hold: the node is `Development` at the request's epoch (`CON_MODE_EPOCH_STALE`); the
+//!    installation is a hosted instance's deciding record and runs (`ERR_FAILED_PREREQUISITE`); its provider unit is
+//!    dumpable by name and marker ([`dd::dumpable_unit`], CT-DEP-45: `ERR_CONCEALED_DENIED` for a key-holding one);
+//! 4. one helper `dev_dump` request bound to that record, waited for at most [`CAPTURE_WAIT`]: the helper re-checks
+//!    all of it (its module doc) and writes the core; a refusal is the helper's code, no result in time is
+//!    `ERR_OUTCOME_UNKNOWN` (the capture may still be written: `dev.dumps.list` shows it).
+//!
+//! **list** (a read): the labels in [`dd::DEV_DUMPS_DIR`]`/<capture>/` (root `nvstx-agent` 0440, sealed by the
+//! helper) of installations the binding's delegate created, at most `MAX_DEV_DUMPS`, ascending by capture ID; an
+//! unreadable or foreign label is left out silently, and the bound's cut is counted in `omitted`.
+
+use std::path::Path;
+use std::time::Duration;
+
+use aws_lc_rs::rand::SystemRandom;
+use nv_stx_config::bootstrap::HOSTABLE_PROVIDERS;
+use nv_stx_config::dev_dump::{self as dd, CaptureLabel, DumpReport, MAX_FILE_BYTES};
+use nv_stx_config::devmode::NodeMode;
+use nv_stx_config::helper::{self, HelperAction, HelperRequest, HostedInstance, Outcome};
+use nv_stx_config::provider_run;
+use nv_stx_console_proto::envelope::{
+    DevBinding, DevDump, DevDumpCapture, DevDumpCaptured, DevDumps, MAX_DEV_DUMPS,
+};
+use nv_stx_errors::{ErrorCode, con, err, registry};
+use nv_stx_types::id::{CaptureId, InstallationId, NodeId, OperationId, PrincipalId};
+
+use super::installations;
+use super::listener::OsEntropy;
+use super::package::PackageHost;
+use crate::devmode::ModeState;
+
+/// How long `dev.dumps.capture` waits for the helper's result (XO, 17 November 2026: 8.5 s, then outcome unknown).
+pub(crate) const CAPTURE_WAIT: Duration = Duration::from_millis(8500);
+
+/// `dev.dumps.capture` of `body` for the binding's console delegate `owner` (module doc). Blocking: run it off the
+/// channel's task.
+///
+/// # Errors
+/// The module doc's codes.
+pub(crate) fn capture(
+    p: &PackageHost,
+    owner: PrincipalId,
+    dev: &DevBinding,
+    body: &[u8],
+    wait: Duration,
+) -> Result<DevDumpCaptured, ErrorCode> {
+    let c = DevDumpCapture::decode(body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    let id = c.installation_id;
+    let bound = p.install_txn(|t| {
+        let (instance, seq) = decide(t.journal.frames(), t.mode, owner, dev, &id)?;
+        let node = t
+            .journal
+            .node_id()
+            .and_then(|n| NodeId::from_bytes(n).ok())
+            .ok_or(err::ERR_INTERNAL)?;
+        Ok((instance, seq, node, t.mode.epoch))
+    })?;
+    let (instance, seq, node, epoch) = bound;
+    let mut rng = OsEntropy(SystemRandom::new());
+    let capture_id = CaptureId::generate(&mut rng).map_err(|_| err::ERR_INTERNAL)?;
+    let request_id = OperationId::generate(&mut rng).map_err(|_| err::ERR_INTERNAL)?;
+    let req = HelperRequest {
+        request_id,
+        node_id: node,
+        journal_seq: seq,
+        expected_development_epoch: epoch,
+        action: HelperAction::DevDump {
+            installation_id: id,
+            instance,
+            capture_id,
+            session: dev.dev_session_id,
+        },
+    };
+    let (queue, results, _) = p.helper();
+    // 4. the helper, bounded
+    tracing::info!(f.capture_id = %capture_id, f.installation_id = %id.to_text(), f.instance = instance.as_str(),
+        f.dev_session_id = %dev.dev_session_id.to_text(), f.journal_seq = seq,
+        "dev.dumps.capture: dump requested (tel.capture.created pending its audit code)");
+    match helper::submit(queue, results, &req, wait) {
+        Ok(Some((Outcome::Executed, _, detail))) => {
+            let r = DumpReport::from_detail(&detail).ok_or(err::ERR_INTERNAL)?;
+            if r.capture_id != capture_id {
+                return Err(err::ERR_INTERNAL);
+            }
+            Ok(DevDumpCaptured {
+                capture_id,
+                size: r.size,
+                sha256: r.sha256,
+                truncated_bytes: r.truncated_bytes,
+                critical_keys: Vec::new(),
+            })
+        }
+        Ok(Some((Outcome::Refused, code, _))) => {
+            let code = code
+                .as_deref()
+                .and_then(registry::lookup_name)
+                .map_or(err::ERR_FAILED_PREREQUISITE, |e| e.code());
+            tracing::warn!(f.capture_id = %capture_id, f.code = %code, "dev.dumps.capture: the helper refused");
+            Err(code)
+        }
+        Ok(None) => {
+            tracing::warn!(f.capture_id = %capture_id, f.request_id = %request_id,
+                "dev.dumps.capture: no helper result in time; the outcome is unknown");
+            Err(err::ERR_OUTCOME_UNKNOWN)
+        }
+        Err(e) => {
+            tracing::error!(f.capture_id = %capture_id, f.error_kind = ?e.kind(),
+                "dev.dumps.capture: the helper request failed; the outcome is unknown");
+            Err(err::ERR_OUTCOME_UNKNOWN)
+        }
+    }
+}
+
+/// Steps 2 and 3 of the capture over the journal's `frames` and the node's `mode` (module doc): the instance and
+/// the deciding record's seq the helper request is bound to.
+pub(crate) fn decide(
+    frames: &[nv_stx_journal::frame::Frame],
+    mode: ModeState,
+    owner: PrincipalId,
+    dev: &DevBinding,
+    id: &InstallationId,
+) -> Result<(HostedInstance, u64), ErrorCode> {
+    // 2. ownership first, from the journal, before the installation is read
+    if !installations::created_by(frames, owner, id) {
+        return Err(err::ERR_CONCEALED_NOT_FOUND);
+    }
+    // 3. development at the request's epoch, the running deciding record, a dumpable provider
+    if mode.mode != NodeMode::Development || mode.epoch.get() != dev.development_epoch.get() {
+        return Err(con::CON_MODE_EPOCH_STALE);
+    }
+    let fold = provider_run::fold(frames.iter().map(|f| {
+        (
+            f.seq,
+            f.record_type,
+            f.payload_version,
+            f.payload.as_slice(),
+        )
+    }))
+    .map_err(|_| err::ERR_DEPENDENCY_UNAVAILABLE)?;
+    let (instance, seq) = HOSTABLE_PROVIDERS
+        .iter()
+        .find_map(|i| {
+            fold.deciding(i)
+                .filter(|(_, r)| r.installation_id == *id && provider_run::runs(r))
+                .and_then(|(s, _)| i.parse::<HostedInstance>().ok().map(|h| (h, s)))
+        })
+        .ok_or(err::ERR_FAILED_PREREQUISITE)?;
+    // CT-DEP-45: a key-holding (or unmarked) provider never dumps
+    dd::dumpable_unit(&dd::provider_service(instance)).map_err(|_| err::ERR_CONCEALED_DENIED)?;
+    Ok((instance, seq))
+}
+
+/// `dev.dumps.list` for the binding's console delegate `owner`, from the labels below `dir` (module doc).
+///
+/// # Errors
+/// `ERR_DEPENDENCY_UNAVAILABLE` if the journal cannot be read.
+pub(crate) fn list(p: &PackageHost, owner: PrincipalId, dir: &Path) -> Result<DevDumps, ErrorCode> {
+    let owned: Vec<InstallationId> =
+        p.install_txn(|t| Ok(installations::created_ids(t.journal.frames(), owner).collect()))?;
+    let mut found: Vec<DevDump> = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DevDumps {
+                dumps: Vec::new(),
+                omitted: 0,
+                critical_keys: Vec::new(),
+            });
+        }
+        Err(_) => return Err(err::ERR_DEPENDENCY_UNAVAILABLE),
+    };
+    for e in entries.flatten() {
+        let Some(capture) = e
+            .file_name()
+            .to_str()
+            .and_then(|n| CaptureId::parse_text(n).ok())
+        else {
+            continue;
+        };
+        let Some(label) = read_label(&e.path().join(dd::label_name(capture))) else {
+            continue;
+        };
+        if label.capture_id != capture || !owned.contains(&label.installation_id) {
+            continue;
+        }
+        found.push(DevDump {
+            capture_id: capture,
+            installation_id: label.installation_id,
+            instance: label.instance.as_str().to_owned(),
+            // the core is root 0400; its size is in the sealed directory's listing (root `nvstx-agent` 0750)
+            size: std::fs::symlink_metadata(e.path().join(dd::core_name(capture)))
+                .map_or(0, |m| m.len()),
+            truncated_bytes: label.truncated_bytes,
+            unreadable_segments: label.unreadable_segments,
+            development_epoch: std::num::NonZeroU64::new(label.development_epoch.get())
+                .unwrap_or(std::num::NonZeroU64::MIN),
+        });
+    }
+    found.sort_by(|a, b| a.capture_id.as_bytes().cmp(b.capture_id.as_bytes()));
+    let omitted = u64::try_from(found.len().saturating_sub(MAX_DEV_DUMPS)).unwrap_or(u64::MAX);
+    found.truncate(MAX_DEV_DUMPS);
+    Ok(DevDumps {
+        dumps: found,
+        omitted,
+        critical_keys: Vec::new(),
+    })
+}
+
+/// One label, bounded and parsed; `None` when it does not read.
+fn read_label(path: &Path) -> Option<CaptureLabel> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).ok()?;
+    let mut b = Vec::new();
+    f.take(MAX_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut b)
+        .ok()?;
+    CaptureLabel::parse(&b).ok()
+}

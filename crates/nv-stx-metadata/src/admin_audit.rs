@@ -41,12 +41,15 @@ fn violation() -> MdError {
     NvStxError::builder(md::MD_SCOPE_VIOLATION).build()
 }
 
-/// Whether `purpose` is one of the two Administrative audit purposes.
+/// Whether `purpose` reaches the T2 administrative audit rows: the two Administrative audit purposes, and (S2.7 task 3
+/// slice 1; nv-stx3's T2 ruling and nv-stx5's SEAM-03 ruling of 14 November 2026) `InstallationAdmin`, a mutator that
+/// appends its own event in its own transaction with exactly the `AdminAudit` rights
+/// ([`crate::scope_gate::admin_audit_rights`]).
 #[must_use]
 pub fn is_admin_audit(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
-        ScopePurpose::AdminAudit | ScopePurpose::AdminAuditSeal
+        ScopePurpose::AdminAudit | ScopePurpose::AdminAuditSeal | ScopePurpose::InstallationAdmin
     )
 }
 

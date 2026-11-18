@@ -163,12 +163,16 @@ pub async fn append_admin_audit<T: GuardedTxn>(
     draft: AdminAuditDraft,
 ) -> Result<AdminAuditPosition, MdError> {
     // (a) SEAM-03 INV-MD-02: (review M2) only the AdminAudit purpose appends, and only on an Administrative,
-    // namespace-free scope (a tenant's or the system's): the purpose on a namespace scope is refused too. (S4.2-B,
-    // WP-D3-02 task 5) A tenant target's LimitsAdmin scope also appends, its tenant's change's T2 event in the change's
-    // own transaction; a namespace target's LimitsAdmin scope (T1) and every other purpose stay refused. (S4.2-C) The
-    // System grant's scope also appends, the System stream's event of its one binding, in the grant's own transaction
-    if scope.purpose() != ScopePurpose::AdminAudit
-        && !is_tenant_limits_admin(scope)
+    // namespace-free scope (a tenant's or the system's): the purpose on a namespace scope is refused too. (S2.7 task 3
+    // slice 1, nv-stx3's T2 ruling) InstallationAdmin appends its own event in its own transaction, with the same rights.
+    // (S4.2-B, WP-D3-02 task 5) A tenant target's LimitsAdmin scope also appends, its tenant's change's T2 event in the
+    // change's own transaction; a namespace target's LimitsAdmin scope (T1) and every other purpose stay refused.
+    // (S4.2-C) The System grant's scope also appends, the System stream's event of its one binding, in the grant's own
+    // transaction
+    if !matches!(
+        scope.purpose(),
+        ScopePurpose::AdminAudit | ScopePurpose::InstallationAdmin
+    ) && !is_tenant_limits_admin(scope)
         && !is_system_role_binding_admin(scope)
     {
         return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());

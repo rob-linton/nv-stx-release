@@ -269,23 +269,30 @@ impl PublishSpan {
         }
     }
 
-    /// The line (no newline) of a publication `op` that started at `start_unix_ns` and took `duration_ns`.
+    /// The line (no newline) of a publication `op` that started at `start_unix_ns` and took `duration_ns`;
+    /// `version` is the committed version's InternalGenerationId (S3.7: [`SpanAttr::VersionGeneration`], the join to
+    /// its `object.committed` deliveries), `None` for a part's commit.
     pub(crate) fn line(
         &self,
         op: &'static str,
         start_unix_ns: u64,
         duration_ns: u64,
         ok: bool,
+        version: Option<[u8; 16]>,
     ) -> String {
         let request = self
             .request
             .map_or_else(|| "invalid".to_owned(), |r| r.to_text());
         let trace = self.trace.map_or_else(|| "invalid".to_owned(), |t| hex(&t));
+        let mut attr = String::new();
+        if let Some(g) = version {
+            SpanAttr::VersionGeneration(g).push_json(&mut attr);
+        }
         // every value is a catalogue name, the request ID's text, a number or hex, so none needs JSON escaping
         format!(
             "{{\"schema\":\"{SCHEMA}\",\"svc\":\"storage\",\"request_id\":\"{request}\",\"trace_id\":\"{trace}\",\
              \"parent_span_id\":\"{}\",\"op\":\"{op}\",\"start_unix_ns\":{start_unix_ns},\"duration_ns\":{duration_ns},\
-             \"calls\":1,\"failed\":{},\"status\":\"{}\"}}",
+             \"calls\":1,\"failed\":{},\"status\":\"{}\"{attr}}}",
             hex(&self.parent),
             u8::from(!ok),
             if ok { "OK" } else { "FAILED" }
@@ -293,10 +300,17 @@ impl PublishSpan {
     }
 
     /// Records the publication `op` (publisher thread): nothing is formatted when spans are off.
-    pub(crate) fn record(&self, op: &'static str, start_unix_ns: u64, duration_ns: u64, ok: bool) {
+    pub(crate) fn record(
+        &self,
+        op: &'static str,
+        start_unix_ns: u64,
+        duration_ns: u64,
+        ok: bool,
+        version: Option<[u8; 16]>,
+    ) {
         if self.sink.attached() {
             self.sink
-                .record(&self.line(op, start_unix_ns, duration_ns, ok));
+                .record(&self.line(op, start_unix_ns, duration_ns, ok, version));
         }
     }
 }
@@ -792,12 +806,19 @@ pub(crate) fn hook_line(
     duration_ns: u64,
     ok: bool,
     h: &HookSpan,
+    version: Option<[u8; 16]>,
 ) -> String {
+    // S3.7: the delivered version's InternalGenerationId, the join `development explain` uses to list a PUT's
+    // deliveries (this line names no request or trace)
+    let mut attr = String::new();
+    if let Some(g) = version {
+        SpanAttr::VersionGeneration(g).push_json(&mut attr);
+    }
     // every value is a catalogue name, a registered code name, a number or hex, so none needs JSON escaping
     format!(
         "{{\"schema\":\"{SCHEMA}\",\"svc\":\"storage\",\"span_id\":\"{}\",\"op\":\"{EXT_HOOK}\",\
          \"start_unix_ns\":{start_unix_ns},\"duration_ns\":{duration_ns},\"calls\":1,\"failed\":{},\"status\":\"{}\",\
-         \"correlation\":\"{correlation:032x}\",\"ext\":{{\"hook\":\"{}\",\"package_digest\":\"{}\",\
+         \"correlation\":\"{correlation:032x}\"{attr},\"ext\":{{\"hook\":\"{}\",\"package_digest\":\"{}\",\
          \"binding_generation\":{},\"mode\":\"{}\",\"outcome\":\"{}\"}}}}",
         hex(&span_id),
         u8::from(!ok),
@@ -1000,7 +1021,7 @@ mod tests {
         let p = publish_parent().unwrap();
         set_publish_parent(None);
         assert!(publish_parent().is_none());
-        let l = p.line("cp019.publish", 1_000, 20, true);
+        let l = p.line("cp019.publish", 1_000, 20, true, Some([0x3c; 16]));
         let v: serde_json::Value = serde_json::from_str(&l).unwrap();
         assert_eq!(v["schema"], "nv-stx.span.v1");
         assert_eq!(v["request_id"], rid().to_text());
@@ -1011,12 +1032,15 @@ mod tests {
             (v["calls"].as_u64(), v["failed"].as_u64()),
             (Some(1), Some(0))
         );
+        // S3.7: the committed version, the join to its object.committed deliveries; a part's commit names none
+        assert_eq!(v["version_generation"], "3c".repeat(16));
         let f: serde_json::Value =
-            serde_json::from_str(&p.line("cp019.publish", 1, 1, false)).unwrap();
+            serde_json::from_str(&p.line("cp019.publish", 1, 1, false, None)).unwrap();
         assert_eq!(
             (f["status"].as_str(), f["failed"].as_u64()),
             (Some("FAILED"), Some(1))
         );
+        assert!(f.get("version_generation").is_none());
     }
 
     /// WP-D1-07 task 6 (SEAM-18 §3.14): the `ext.hook` line is valid JSON naming the hook, the package's release digest,

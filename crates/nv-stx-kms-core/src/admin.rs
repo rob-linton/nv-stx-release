@@ -73,13 +73,14 @@ pub mod verify;
 
 pub use crate::state::store::{FirstKeyMaterial, Registered, SecurityDomainRegistration};
 pub use handlers::{
-    AdminAction, AdminContext, AdminOutcome, AdminRefusal, AdminRole, DestroyOp, DestroyOutcome,
-    ErasureState, GET_KEY_MAX_VERSIONS, GetKeyOp, KeyList, KeySummaryView, KeyVersionTarget,
-    KeyView, LIST_KEYS_MAX, ListKeysOp, OP_GET_KEY, OP_KEY_DESTRUCTION,
-    OP_REGISTER_SECURITY_DOMAIN, OP_REVOKE_KEY, OP_ROTATE_KEY, RevokeOp, RotateOp,
-    RotationMaterial, VerifiedAdminRequest, handle_admin, handle_admin_with, handle_destroy,
-    handle_get_key, handle_list_keys, handle_register_security_domain, handle_revoke,
-    handle_rotate,
+    AdminAction, AdminContext, AdminOutcome, AdminRefusal, AdminRole, CLOCK_RATE_SLACK_MS,
+    CompleteCensus, DestroyOp, DestroyOutcome, ErasureState, GET_KEY_MAX_VERSIONS, GetKeyOp,
+    KeyList, KeySummaryView, KeyVersionTarget, KeyView, LIST_KEYS_MAX, ListKeysOp, OP_GET_KEY,
+    OP_KEY_DESTRUCTION, OP_REGISTER_SECURITY_DOMAIN, OP_RETIRE_KEY, OP_REVOKE_KEY, OP_ROTATE_KEY,
+    RETIRE_DRIFT_MARGIN_MS, RETIRE_QUIET_AFTER_MS, RETIRE_SNAPSHOT_HOLD_MS, RetireOp, RevokeOp,
+    RotateOp, RotationMaterial, TSO_TRUSTED_SKEW_MS, VerifiedAdminRequest, handle_admin,
+    handle_admin_with, handle_destroy, handle_get_key, handle_list_keys,
+    handle_register_security_domain, handle_retire, handle_revoke, handle_rotate, issuance_stopped,
 };
 pub use nv_stx_auth::assertion::ReplayCache;
 pub use verify::{

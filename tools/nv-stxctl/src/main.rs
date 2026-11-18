@@ -38,6 +38,7 @@ mod development;
 mod explain;
 mod local;
 mod profile;
+mod traces;
 // WP-D1-18 slice 1a: `recovery policy set|show` over agent.mgmt.local
 mod recovery;
 mod remote;
@@ -72,6 +73,8 @@ enum Family {
     Core,
     /// WP-D1-10 task 4: `development explain`.
     Explain,
+    /// WP-D1-10 task 5: `development traces`.
+    Traces,
     /// S1.8 task 2: `development enable|disable|status`.
     Development,
     /// WP-D1-03: `core update`.
@@ -102,6 +105,8 @@ fn family(argv: &[&str]) -> Family {
         Family::Core
     } else if explain::is_explain(argv) {
         Family::Explain
+    } else if traces::is_traces(argv) {
+        Family::Traces
     } else if development::is_development(argv) {
         Family::Development
     } else if core_update::is_core_update(argv) {
@@ -139,6 +144,7 @@ fn dispatch(f: Family, argv: &[&str], mut out: &mut dyn Write, mut err: &mut dyn
             None => remote::EXIT_USAGE,
         },
         Family::Explain => explain::cli(argv, &mut out, &mut err),
+        Family::Traces => traces::cli(argv, &mut out, &mut err),
         Family::Development => match development::parse_argv(argv) {
             Ok(d) => development::run(&d, &mut out, &mut err),
             Err(e) => {

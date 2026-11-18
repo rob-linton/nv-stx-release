@@ -129,7 +129,8 @@ fn deploy_core_upgrade_posts_its_action_and_the_devices_read_shows_the_upgrade()
     );
     let _ = got.recv().unwrap();
 
-    for bad in ["install", "core-upgrade", "set_state"] {
+    // (a bare `install` is the plugin form since S2.6, no longer a usage error)
+    for bad in ["core-upgrade", "set_state"] {
         let (code, _, err) = f.call(
             &f.pin,
             &[
@@ -165,6 +166,30 @@ fn deploy_sent(f: &Fixture, extra: &[&str]) -> (String, serde_json::Value) {
         "{head}"
     );
     (err, serde_json::from_str(&body).unwrap())
+}
+
+/// S2.6 (XO MAJOR M2, 17 Nov). ALLOW: `--action install` without `--instance` posts the card's plugin form, a `create`
+/// with no `target_instance` member at all (never an empty one). It is the same JSON the console's
+/// `a_plugin_release_installs_by_the_plugin_form_and_a_provider_keeps_its_instance` (services/nv-stx-console
+/// `api/jobs/tests/install.rs`) drives to `active` against the card double that follows the agent's plugin form. The
+/// replay line repeats no `--instance`.
+#[test]
+fn deploy_install_without_an_instance_posts_the_plugin_form() {
+    let f = Fixture::new("jobs-plugin-form");
+    let (err, v) = deploy_sent(&f, &["--action", "install"]);
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "artifact": DIGEST, "targets": {"devices": [ND]}, "action": "install",
+            "create": {
+                "release": {"artifact_digest": DIGEST},
+                "expected_generation": "0", "desired_state": "active",
+            },
+        })
+    );
+    assert!(v["create"].get("target_instance").is_none(), "{v}");
+    assert!(err.contains("--action install --idempotency-key "), "{err}");
+    assert!(!err.contains("--instance"), "{err}");
 }
 
 /// WP-D1-14 (S2.14). ALLOW: `install`, `update` and `set_state` each post exactly the console's create body (the
@@ -319,8 +344,7 @@ fn deploy_plugin_action_flags_are_checked_before_any_connection() {
         ],
         set(&["--instance", "cp-023"]),
         set(&["--expected-generation", "2"]),
-        // a missing flag
-        vec!["--action", "install"],
+        // a missing flag (an install's --instance is optional: a plugin names none)
         vec!["--action", "update", "--instance", "cp-023"],
         vec!["--action", "update", "--expected-generation", "2"],
         vec![
@@ -530,15 +554,7 @@ fn job_arguments_are_checked_before_any_connection() {
         vec!["console", "deploy", DIGEST],
         vec!["console", "deploy", DIGEST, "--targets", "nd_x"],
         vec!["console", "deploy", DIGEST, "--targets", &two],
-        vec![
-            "console",
-            "deploy",
-            DIGEST,
-            "--targets",
-            ND,
-            "--action",
-            "install",
-        ],
+        // (a bare `--action install` is the plugin form since S2.6: deploy_install_without_an_instance_posts_the_plugin_form)
         vec![
             "console",
             "deploy",

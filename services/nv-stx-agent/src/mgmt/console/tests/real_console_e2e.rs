@@ -1716,8 +1716,11 @@ fn a_pdk_session_reads_the_real_cards_dev_capabilities_over_the_channel() {
         serde_json::json!({
             "ops": [
                 "dev.capabilities.get",
+                "dev.dumps.capture",
+                "dev.dumps.list",
                 "dev.faults.arm",
                 "dev.faults.disarm",
+                "dev.processes.list",
                 "dev.state.snapshot",
                 "dev.workspace.reseed",
                 "dev.workspace.reset"
@@ -1756,6 +1759,21 @@ fn a_pdk_session_reads_the_real_cards_dev_capabilities_over_the_channel() {
             "development_epoch": epoch.to_string(),
             "journal_high_seq": seq.to_string(),
             "loaded_core": null,
+        })
+    );
+    // S2.11: the card's hosted provider processes; this card has no packages store, so no provider set, and every
+    // hosted instance is not_installed with no release and no uptime
+    let (st, body) = send(
+        "GET",
+        &format!("/dev/v1/sessions/{ds}/cards/{nd}/processes"),
+        "",
+    );
+    assert_eq!(st, 200, "{body}; console log: {}", console.log());
+    let idle = |i: &str| serde_json::json!({"instance": i, "state": "not_installed", "running_release": null, "up_for_s": null});
+    assert_eq!(
+        json(&body),
+        serde_json::json!({
+            "processes": (["cp-005", "cp-006", "cp-020", "cp-023", "nvi-06-dts", "nvi-11-bmc"].map(idle)),
         })
     );
 }
