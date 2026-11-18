@@ -554,5 +554,8 @@ with_extensions!(
     proto::PermittedMetadata,
     proto::ReadRangeValue,
     proto::StreamWindow,
+    proto::BeginOutputValue,
+    proto::WriteOutputValue,
+    proto::FinishOutputValue,
     proto::EgressRequestValue
 );

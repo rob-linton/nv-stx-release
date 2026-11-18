@@ -1,0 +1,13 @@
+# HOST_CALL body (S3.2 output methods, WP-D2-02): method 0x0005 finish_output for invocation DE AD BE EF, args a
+# FinishOutputArgs: output_handle sixteen 0F bytes, sha256 the SHA-256 of the 12 bytes written, "hello, world"
+# (`printf 'hello, world' | sha256sum`: 09ca7e4eaa6e8ae9c7d261167129184883644d07dfba7cbfbc4c8a2e08360d5b)
+# message: HostCall
+# expect: ok
+0A 04 DE AD BE EF        # field 1 invocation_id (4 bytes)
+10 05                    # field 2 method 0x0005 finish_output
+1A 34                    # field 3 args (FinishOutputArgs), length 52
+0A 10                    #   field 1 output_handle, length 16
+0F 0F 0F 0F 0F 0F 0F 0F 0F 0F 0F 0F 0F 0F 0F 0F
+12 20                    #   field 2 sha256, length 32
+09 CA 7E 4E AA 6E 8A E9 C7 D2 61 16 71 29 18 48
+83 64 4D 07 DF BA 7C BF BC 4C 8A 2E 08 36 0D 5B

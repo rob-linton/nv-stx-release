@@ -412,6 +412,15 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
     let front = front_end_inputs(cfg, &id, start).map_err(|e| config_refused(&e))?;
     // E4b: one set of inputs per storage target (node)
     let mut targets = session::Inputs::load_targets(cfg).map_err(|e| config_refused(&e))?;
+    // SEAM-08 INV-RPC-05: (S4.20) bit 14 is offered only by an lb whose producer appends (`metering.append` with an
+    // admitted producer assignment), on every session it forms
+    #[cfg(feature = "provider-cp-021")]
+    if front.metering_append && front.metering.is_some() {
+        targets = targets
+            .into_iter()
+            .map(session::Inputs::with_meter_checkpoint)
+            .collect();
+    }
     // WP-D3-17 L2b (SEAM-13 INV-ID-10): the feed starts before any HELLO, so every session checks storage's decision
     // against it; a stale feed is an alert, never a refusal; without the table the bed's dev-* domain has the advisory
     let (feed, feed_unconfigured) = session::configure_feed(
@@ -1150,27 +1159,41 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 )
                 .await
             };
-            let stop_all = async move {
-                stop.await;
-                let _ = stop_tx.send(true);
-            };
+            // S4.20: a producer that appends sends its `final` checkpoints over the storage sessions, so on a stop it
+            // ends lb.s3 and its connections and flushes them before the sessions are stopped (GOAWAY); without one
+            // the order is unchanged (the sessions stop first and lb.s3 closes once supervision has ended)
+            let appends = metering.as_ref().is_some_and(|m| m.appends());
+            tokio::pin!(supervise);
             // the accept loop lives in this block only: its end closes lb.s3, so nothing is accepted after it
-            let h = {
-                tokio::pin!(supervise, serving, stop_all, feed_watch);
+            let ended = {
+                tokio::pin!(serving, stop, feed_watch);
                 let mut stopping = false;
                 loop {
                     tokio::select! {
-                        h = &mut supervise => break h,
+                        h = &mut supervise => break Some(h),
                         never = &mut serving => match never {},
                         never = &mut feed_watch => match never {},
-                        () = &mut stop_all, if !stopping => stopping = true,
+                        () = &mut stop, if !stopping => {
+                            if appends {
+                                break None;
+                            }
+                            stopping = true;
+                            let _ = stop_tx.send(true);
+                        }
                     }
                 }
             };
             // the producer's epoch ends gracefully with the process: every connection task ended, then one `final`
             // checkpoint per namespace seen (review HIGH: sealed while connections still ran, a late count was lost)
             let _final = serve::close(&mut connections, metering.as_deref()).await;
-            h
+            match ended {
+                Some(h) => h,
+                // §3.9 rule 3 (SEAM-25, S4.20): the final flush ran on live sessions; now they stop, as before
+                None => {
+                    let _ = stop_tx.send(true);
+                    supervise.await
+                }
+            }
         };
         #[cfg(not(feature = "provider-cp-021"))]
         let held = {
@@ -1352,6 +1375,9 @@ struct FrontInputs {
     /// counter; `None`: no producer, nothing counted (SEAM-25 owner ruling B2).
     #[cfg(feature = "bed-file-identity")]
     metering: Option<(config::MeteringConfig, std::path::PathBuf)>,
+    /// S4.20: `metering.append` (inert without `metering`).
+    #[cfg(feature = "bed-file-identity")]
+    metering_append: bool,
     /// The head-time producer: the bed clock in a bed build, the synchronised kernel clock in a product build (S1.23).
     clock: pipeline::HeadClock,
     config_generation: core::num::NonZeroU64,
@@ -1409,6 +1435,23 @@ impl FrontInputs {
             match pipeline::metering::LbMetering::open(*m, dir, Some(self.clock)) {
                 Ok(lm) => {
                     let lm = std::sync::Arc::new(lm);
+                    // S4.20: with metering.append, before the first cut, the appender over this pipeline's META
+                    // client; off, owner ruling B1 (sealed, inspected, discarded)
+                    if self.metering_append {
+                        match tokio::runtime::Handle::try_current() {
+                            Ok(handle) => {
+                                let sink = pipeline::metering::append::MetaSink {
+                                    meta: meta.clone(),
+                                    endpoints: self.endpoints.clone(),
+                                    config_generation: self.config_generation,
+                                };
+                                lm.attach(std::sync::Arc::new(sink), handle);
+                            }
+                            Err(_) => tracing::error!(
+                                "lb metering: metering.append is on but no runtime is current; checkpoints are discarded"
+                            ),
+                        }
+                    }
                     let period = std::time::Duration::from_millis(
                         u64::try_from(nv_stx_billing::producer::CHECKPOINT_PERIOD_MS).unwrap_or(60_000),
                     );
@@ -1595,6 +1638,8 @@ fn front_end_inputs(
         stage_spool,
         #[cfg(feature = "bed-file-identity")]
         metering,
+        #[cfg(feature = "bed-file-identity")]
+        metering_append: cfg.metering_append,
         clock,
         config_generation,
         cluster,

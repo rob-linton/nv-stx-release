@@ -1739,6 +1739,48 @@ fn s618_data_random_below_bytes_defaults_to_1_mib_and_is_bounded() {
     }
 }
 
+/// S6.27 read depth: `data_read_prefetch_bytes` is CP-014's architecture default when absent (4 MiB on x86_64, off
+/// elsewhere). ALLOW: 0 (off), 1 MiB and 64 MiB load as given, nothing else changing. DENY: above 64 MiB, negative or
+/// wrongly typed refuses the start (exit 78), never clamped.
+#[cfg(feature = "data-path")]
+#[test]
+fn s627_data_read_prefetch_bytes_defaults_by_architecture_and_is_bounded() {
+    let d = parse_t(&file(values("rp-default"), ROLE)).expect("the default config starts");
+    let want = if cfg!(target_arch = "x86_64") {
+        4 << 20
+    } else {
+        0
+    };
+    assert_eq!(d.data_io.read_prefetch_bytes, want);
+    for n in [0u64, 1 << 20, 64 << 20] {
+        let mut v = values("rp-set");
+        v[DATA_READ_PREFETCH_BYTES_KEY] = json!(n);
+        let c = parse_t(&file(v, ROLE)).expect("in bounds");
+        assert_eq!(c.data_io.read_prefetch_bytes, n);
+        assert_eq!(
+            nv_stx_cp_014_xfs_store::data_io::DataIo {
+                read_prefetch_bytes: d.data_io.read_prefetch_bytes,
+                ..c.data_io
+            },
+            d.data_io,
+            "{n}"
+        );
+    }
+    let mut v = values("rp-bad");
+    v[DATA_READ_PREFETCH_BYTES_KEY] = json!((64u64 << 20) + 1);
+    let e = refused(v);
+    assert_eq!(e.rule(), "DEP_CONFIG_INVALID");
+    assert_eq!(
+        e.to_string(),
+        "`data_read_prefetch_bytes`: 0 (off) to 67108864 (64 MiB)"
+    );
+    for bad in [json!(-1), json!("4MiB"), json!(true)] {
+        let mut v = values("rp-type-bad");
+        v[DATA_READ_PREFETCH_BYTES_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// D36 lane fan-out (XO, 10 Nov 2026): every build takes `[metadata] small_record_lanes`, 1 to 8; absent is `None`,
 /// each pool's media-class default (CP-014). DENY: 0 and 9 are refused (exit 78), never clamped; the old bed-only
 /// key `bed_small_record_lanes` is an unknown key.
@@ -2590,6 +2632,52 @@ fn the_dev_worker_table_is_checked_and_exclusive_with_the_dev_gate() {
         matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY),
         "both gates were accepted"
     );
+}
+
+/// S3.2 output methods, `[dev_worker] output_grant` (authz: the destination grant a job worker's outputs publish
+/// under). ALLOW: a 32-hex ID names the DestinationGrant, byte for byte; absent names none (the worker's output calls
+/// answer `EXT_UNSUPPORTED`). DENY (exit 78): an ID that is short, long, upper-case, not hex or all zero refuses the
+/// whole config at `dev_worker.output_grant`, as `[dev_gate] output_grant` does (the same validation).
+#[cfg(feature = "dev-worker")]
+#[test]
+fn dev_worker_output_grant_is_one_grant_id_or_nothing() {
+    let d = "5a".repeat(32);
+    let id = "000000000000000000000000000000d8";
+    let mut v = values("dw-grant");
+    v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d, "committed": true,
+        "output_grant": id});
+    let c = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    let mut want = [0u8; 16];
+    want[15] = 0xd8;
+    assert_eq!(c.output_grant.map(|g| *g.as_bytes()), Some(want));
+    let mut v = values("dw-no-grant");
+    v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d, "committed": true});
+    assert_eq!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .dev_worker
+            .expect("present")
+            .output_grant,
+        None
+    );
+    for bad in [
+        id[1..].to_owned(),
+        format!("{id}00"),
+        id.to_uppercase(),
+        "zz".repeat(16),
+        "0".repeat(32),
+    ] {
+        let mut v = values("dw-grant-bad");
+        v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d,
+            "output_grant": bad});
+        assert!(
+            matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_OUTPUT_GRANT_KEY),
+            "{bad} was accepted"
+        );
+    }
 }
 
 /// S4.23 piece B: `[dev_worker]`'s grant and webhook destinations. ALLOW: capabilities the worker unit implements with

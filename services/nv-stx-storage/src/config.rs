@@ -211,6 +211,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_random_below_bytes: Option<u64>,
+    /// S6.27 read depth ([`DATA_READ_PREFETCH_BYTES_KEY`]): how far a window read of a large record advises `WILLNEED`
+    /// past itself; 0 turns it off. Absent: CP-014's architecture default (4 MiB on x86_64, off elsewhere). `data-path`
+    /// builds only; above 64 MiB refuses the start (exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_read_prefetch_bytes: Option<u64>,
     /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
     /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
     /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
@@ -363,7 +369,8 @@ fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
 #[serde(deny_unknown_fields)]
 struct BillingValues {
     /// SEAM-25 §3.22.4 `metering_enabled`: `false` (the default) until CP-023 is installed. `true` writes
-    /// development-only lifecycle evidence (no consumer, no trimmer; one WARN at start).
+    /// development-only lifecycle evidence (retained for the registered `cp023.metering` consumer, which nothing reads
+    /// yet; one WARN at start).
     #[serde(default)]
     metering_enabled: bool,
 }
@@ -547,6 +554,10 @@ pub(crate) const DATA_WRITE_DIRECT_KEY: &str = "data_write_direct";
 #[cfg(feature = "data-path")]
 pub(crate) const DATA_RANDOM_BELOW_BYTES_KEY: &str = "data_random_below_bytes";
 
+/// S6.27 read depth: the key of a window read's prefetch past itself (the architecture default when absent, 0 off).
+#[cfg(feature = "data-path")]
+pub(crate) const DATA_READ_PREFETCH_BYTES_KEY: &str = "data_read_prefetch_bytes";
+
 /// q121: the key of the GET segment readers' file advice (`none`, `sequential` or `random`; the architecture default
 /// when absent).
 #[cfg(feature = "data-path")]
@@ -578,6 +589,10 @@ fn direct_min_object_bytes(n: Option<u64>) -> Result<u64, StorageConfigError> {
 /// S6.29: the data I/O the values name, each key refused at start (exit 78) outside its words or bounds, never
 /// clamped or defaulted silently.
 #[cfg(feature = "data-path")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per data I/O key, each checked on its own (S6.27 adds data_read_prefetch_bytes)"
+)]
 fn data_io(
     read_mode: Option<&str>,
     write_dontneed: Option<bool>,
@@ -586,10 +601,11 @@ fn data_io(
     zero_ahead_off: bool,
     read_advice: Option<&str>,
     random_below_bytes: Option<u64>,
+    read_prefetch_bytes: Option<u64>,
 ) -> Result<nv_stx_cp_014_xfs_store::data_io::DataIo, StorageConfigError> {
     use nv_stx_cp_014_xfs_store::data_io::{
         DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, RANDOM_BELOW_BYTES_CEILING,
-        ReadAdvice, ReadMode,
+        READ_PREFETCH_BYTES_CEILING, ReadAdvice, ReadMode,
     };
     let d = DataIo::default();
     let read_mode = match read_mode {
@@ -624,6 +640,16 @@ fn data_io(
             ));
         }
     };
+    let read_prefetch_bytes = match read_prefetch_bytes {
+        None => d.read_prefetch_bytes,
+        Some(n) if n <= READ_PREFETCH_BYTES_CEILING => n,
+        Some(_) => {
+            return Err(field(
+                DATA_READ_PREFETCH_BYTES_KEY,
+                "0 (off) to 67108864 (64 MiB)",
+            ));
+        }
+    };
     Ok(DataIo {
         read_mode,
         write_dontneed: write_dontneed.unwrap_or(d.write_dontneed),
@@ -632,6 +658,7 @@ fn data_io(
         zero_ahead: !zero_ahead_off,
         read_advice,
         random_below_bytes,
+        read_prefetch_bytes,
     })
 }
 
@@ -906,7 +933,17 @@ fn id16(hex: &str) -> Option<[u8; 16]> {
 fn output_grant(
     v: Option<&DevGateValues>,
 ) -> Result<Option<nv_stx_types::id::DestinationGrantId>, StorageConfigError> {
-    let Some(hex) = v.and_then(|v| v.output_grant.as_deref()) else {
+    destination_grant(OUTPUT_GRANT_KEY, v.and_then(|v| v.output_grant.as_deref()))
+}
+
+/// A derived-output grant at `key` (`[dev_gate] output_grant`, and S3.2's `[dev_worker] output_grant`): absent is
+/// `None`; present must be a DestinationGrant ID, 32 lower-case hex digits, not all zero.
+#[cfg(feature = "dev-gate")]
+fn destination_grant(
+    key: &'static str,
+    hex: Option<&str>,
+) -> Result<Option<nv_stx_types::id::DestinationGrantId>, StorageConfigError> {
+    let Some(hex) = hex else {
         return Ok(None);
     };
     id16(hex)
@@ -914,7 +951,7 @@ fn output_grant(
         .map(Some)
         .ok_or_else(|| {
             field(
-                OUTPUT_GRANT_KEY,
+                key,
                 "must be a DestinationGrant ID: 32 lower-case hex digits, not all zero",
             )
         })
@@ -1019,6 +1056,12 @@ struct DevWorkerValues {
     /// worker serves `put.admit` only, as before.
     #[serde(default)]
     committed: bool,
+    /// (S3.2 output methods) The DestinationGrant `0x44` the worker's derived outputs (0x0003-0x0005) are published
+    /// under, with `committed = true`: its ID, 32 lower-case hex digits, validated as `[dev_gate] output_grant`. A
+    /// pointer only, never authority: the sink reads and checks the grant record in each publication. Absent: no sink,
+    /// and the worker's output calls answer `EXT_UNSUPPORTED`.
+    #[serde(default)]
+    output_grant: Option<String>,
     /// S4.23 piece B: the capabilities the operator grants the worker's binding, each one the worker unit's session
     /// implements (`UNIT_PLATFORM_CAPABILITIES`: `log.emit`, `metric.emit`, `egress:https-webhook-v1`). Needs
     /// `slot_uid`. Absent or empty: no grant, so every host call is denied, as before.
@@ -1092,6 +1135,10 @@ pub(crate) struct DevWebhooks {
 #[cfg(feature = "dev-worker")]
 pub(crate) const DEV_WORKER_KEY: &str = "dev_worker";
 
+/// The key path of the supervised worker's derived-output grant ID.
+#[cfg(feature = "dev-worker")]
+pub(crate) const DEV_WORKER_OUTPUT_GRANT_KEY: &str = "dev_worker.output_grant";
+
 /// The validated `[dev_worker]` table.
 #[cfg(feature = "dev-worker")]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1106,6 +1153,9 @@ pub(crate) struct DevWorkerConfig {
     pub(crate) slot: Option<nv_stx_config::worker_slots::SlotUid>,
     /// S3.4: whether the committed feed delivers `object.committed` to this worker too (`[dev_worker] committed`).
     pub(crate) committed: bool,
+    /// S3.2 output methods: the DestinationGrant the worker's derived outputs are published under (`[dev_worker]
+    /// output_grant`); `None` publishes none.
+    pub(crate) output_grant: Option<nv_stx_types::id::DestinationGrantId>,
     /// S4.23 piece B: the operator's grant to the worker's binding (each in `UNIT_PLATFORM_CAPABILITIES`); empty: none.
     pub(crate) capabilities: Vec<String>,
     /// S4.23 piece B: the webhook destinations and their trust anchors; `None`: no destination, no egress.
@@ -1155,6 +1205,7 @@ fn dev_worker(
         release_digest: hex_digest(DEV_WORKER_KEY, &v.release_digest)?,
         slot,
         committed: v.committed,
+        output_grant: destination_grant(DEV_WORKER_OUTPUT_GRANT_KEY, v.output_grant.as_deref())?,
         capabilities,
         webhooks,
         pre_publish: v.pre_publish,
@@ -2684,6 +2735,7 @@ fn parse_inner(
             v.data_zero_ahead_off,
             v.data_read_advice.as_deref(),
             v.data_random_below_bytes,
+            v.data_read_prefetch_bytes,
         )?,
         #[cfg(feature = "data-path")]
         direct_min_object_bytes: direct_min_object_bytes(v.data_direct_min_object_bytes)?,
