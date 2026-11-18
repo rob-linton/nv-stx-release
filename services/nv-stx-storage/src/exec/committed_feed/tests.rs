@@ -2266,7 +2266,7 @@ mod job_lease {
         fn deliver_job(
             &self,
             _ev: &CommittedEvent,
-            lease: &dyn JobLease,
+            lease: &dyn FeedLease,
         ) -> (Delivery, &'static str, Option<DerivedOutput>) {
             *self.0.calls.lock().unwrap() += 1;
             let act = self.0.act.lock().unwrap().take();
@@ -2524,5 +2524,540 @@ mod job_lease {
             "the late attempt's checkpoint wrote nothing"
         );
         assert_eq!(acked(&mem, &c), 0);
+    }
+}
+
+/// S3.2 output methods: the worker port's `OutputLease`, the output port of the SEAM-16 owner's rulings of 16 November
+/// 2026 (authz: the destination grant). The broker half (handles, the worker key's dedupe, the bound's enforcement) is
+/// `nv-stx-extension`'s `rpc::session::output_tests`.
+#[cfg(feature = "dev-worker")]
+mod s32_output_port {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use nv_stx_extension::supervisor::{BindingConfigOffer, ObservedObject, WorkerKey};
+    use nv_stx_extension_api::hooks::HookId;
+    use nv_stx_extension_api::publication::PublishedVersion;
+    use nv_stx_metadata::authority::JobKey;
+    use nv_stx_metadata::records::destination_grant::{ACTION_DERIVED_CREATE, GrantState};
+    use nv_stx_metadata::records::job::Job;
+    use nv_stx_types::id::DestinationGrantId;
+
+    use super::*;
+
+    const DEV: [u8; 32] = [0xD1; 32];
+    const GRANT: [u8; 16] = [0xD8; 16];
+    const HOLDER: [u8; 16] = [0xA1; 16];
+
+    fn now_ms() -> u64 {
+        5_000
+    }
+
+    static NOW: AtomicU64 = AtomicU64::new(310_000_000);
+    fn job_now() -> u64 {
+        NOW.load(Ordering::SeqCst)
+    }
+
+    fn output() -> DerivedOutput {
+        DerivedOutput {
+            key: b".nvstx-derived/k1.txt".to_vec(),
+            content_type: b"text/plain".to_vec(),
+            body: b"hello".to_vec(),
+        }
+    }
+
+    /// The DestinationGrant record that covers the dev worker's outputs into `bucket()`, at `generation`.
+    fn live(generation: u64) -> DestinationGrant {
+        DestinationGrant {
+            grant_id: GRANT.to_vec(),
+            bucket: bucket().as_bytes().to_vec(),
+            release_digest: DEV.to_vec(),
+            binding_id: Vec::new(),
+            binding_generation: 0,
+            actions: vec![ACTION_DERIVED_CREATE.into()],
+            granted_by: vec![0x0A; 16],
+            created_ms: 1_000,
+            expires_at_ms: 0,
+            generation,
+            state: u32::from(GrantState::Active.code()),
+            revoked_ms: 0,
+        }
+    }
+
+    fn revoked(mut g: DestinationGrant) -> DestinationGrant {
+        g.state = u32::from(GrantState::Revoked.code());
+        g.revoked_ms = 4_000;
+        g
+    }
+
+    /// The feed's lease double: counts what reached it and answers grant reads from a script of records, one per
+    /// read (the last repeated), so a test can revoke or reissue the grant between begin and finish.
+    #[derive(Default)]
+    struct Feed {
+        steps: Mutex<Vec<String>>,
+        grants: Mutex<VecDeque<Option<DestinationGrant>>>,
+        reads: AtomicU64,
+    }
+
+    impl Feed {
+        fn with(grants: impl IntoIterator<Item = Option<DestinationGrant>>) -> Feed {
+            Feed {
+                grants: Mutex::new(grants.into_iter().collect()),
+                ..Feed::default()
+            }
+        }
+
+        fn reads(&self) -> u64 {
+            self.reads.load(Ordering::SeqCst)
+        }
+    }
+
+    impl JobLease for Feed {
+        fn heartbeat(&self) -> Result<(), ExtError> {
+            self.steps.lock().unwrap().push("heartbeat".to_owned());
+            Ok(())
+        }
+        fn checkpoint(&self, p: &[u8]) -> Result<(), ExtError> {
+            self.steps
+                .lock()
+                .unwrap()
+                .push(format!("checkpoint {}", String::from_utf8_lossy(p)));
+            Ok(())
+        }
+    }
+
+    impl FeedLease for Feed {
+        fn destination_grant(
+            &self,
+            grant: DestinationGrantId,
+        ) -> Result<Option<DestinationGrant>, ExtError> {
+            assert_eq!(
+                *grant.as_bytes(),
+                GRANT,
+                "only the port's own grant is read"
+            );
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let mut g = self.grants.lock().unwrap();
+            if g.len() > 1 {
+                Ok(g.pop_front().flatten())
+            } else {
+                Ok(g.front().cloned().flatten())
+            }
+        }
+    }
+
+    /// What the worker saw of its lease: the grant it names, `open_output`'s answer and each staging's answer.
+    type Saw = (
+        Option<[u8; 16]>,
+        Result<usize, ExtError>,
+        Vec<Result<(), ExtError>>,
+    );
+
+    /// A broker stand-in: heartbeats, checkpoints, opens its output under `GRANT` (as the broker does after matching
+    /// the grant), runs `between`, stages the output twice and answers `answer`.
+    struct Stager {
+        answer: Result<(), ExtError>,
+        saw: Mutex<Vec<Saw>>,
+        between: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Stager {
+        fn new(answer: Result<(), ExtError>) -> Arc<Stager> {
+            Arc::new(Stager {
+                answer,
+                saw: Mutex::default(),
+                between: Mutex::default(),
+            })
+        }
+    }
+
+    impl Observe for Stager {
+        fn observe(
+            &self,
+            _: HookId,
+            _: ObservedObject<'_>,
+            _: Duration,
+            lease: Option<&dyn JobLease>,
+        ) -> Result<(), ExtError> {
+            if let Some(l) = lease {
+                l.heartbeat()?;
+                l.checkpoint(b"half")?;
+                let o = output();
+                let opened = l.open_output(GRANT, &o.key, &o.content_type);
+                if let Some(f) = self.between.lock().unwrap().take() {
+                    f();
+                }
+                let staged = vec![l.stage_output(output()), l.stage_output(output())];
+                self.saw
+                    .lock()
+                    .unwrap()
+                    .push((l.output_grant(), opened, staged));
+            }
+            self.answer
+        }
+        fn observe_bound(
+            &self,
+            _: &WorkerKey,
+            _: &BindingConfigOffer,
+            hook: HookId,
+            object: ObservedObject<'_>,
+            deadline: Duration,
+            lease: Option<&dyn JobLease>,
+        ) -> Result<(), ExtError> {
+            self.observe(hook, object, deadline, lease)
+        }
+    }
+
+    fn event(size: u64) -> CommittedEvent {
+        CommittedEvent {
+            operation_id: u128::from_be_bytes([0x21; 16]),
+            bucket: hex(bucket().as_bytes()),
+            key: b"k1".to_vec(),
+            size,
+            content_type: Vec::new(),
+            user_metadata: Vec::new(),
+            generation: [0x31; 16],
+            bucket_id: bucket(),
+            binding: None,
+            namespace: [0x41; 16],
+            // (S4.7) no version row in the double: no invoking principal
+            invoker: None,
+        }
+    }
+
+    /// The port's output terms under `GRANT` with `inline_max`, the default ratio and the test clock.
+    fn terms(inline_max: u64) -> OutputPort {
+        OutputPort {
+            now_ms,
+            ..OutputPort::new(DestinationGrantId::from_bytes(GRANT).unwrap(), inline_max)
+        }
+    }
+
+    fn port(w: &Arc<Stager>, output: Option<OutputPort>) -> WorkerDeliver {
+        WorkerDeliver::new(w.clone(), DEV)
+            .unwrap()
+            .with_output(output)
+    }
+
+    /// ALLOW: with `[dev_worker] output_grant`, the job's worker sees exactly that grant, the grant's record is read at
+    /// begin and again at finish, the output's bound is answered, its heartbeat and checkpoint reach the feed's lease,
+    /// its one staged output is answered after an acknowledged observe (so the feed publishes it through its sink), and
+    /// a second staged output is refused (INV-EXT-35, [DESIGN] min(max_fanout, 1)) without another read. DENY: without
+    /// a grant the worker sees none, begin and staging are `EXT_UNSUPPORTED` and nothing is answered; an observe that
+    /// does not acknowledge answers no output, even one staged; a delivery that is not a job has no lease to stage
+    /// through.
+    #[test]
+    fn s32_the_worker_port_answers_its_staged_output_under_its_grant_only() {
+        let ev = event(5);
+        // ALLOW
+        let w = Stager::new(Ok(()));
+        let feed = Feed::with([Some(live(1))]);
+        let (d, o, out) = port(&w, Some(terms(128 * 1024))).deliver_job(&ev, &feed);
+        assert_eq!((d, o), (Delivery::Delivered, ACK));
+        assert!(out == Some(output()), "the staged output is answered");
+        assert_eq!(
+            *w.saw.lock().unwrap(),
+            vec![(
+                Some(GRANT),
+                Ok(40),
+                vec![Ok(()), Err(ExtError::WorkerResourceExceeded)]
+            )]
+        );
+        assert_eq!(feed.reads(), 2, "read at begin and once more at finish");
+        assert_eq!(
+            *feed.steps.lock().unwrap(),
+            ["heartbeat", "checkpoint half"]
+        );
+        // DENY: no grant: the worker sees none, nothing is opened, staged or answered, and no grant is read
+        let w = Stager::new(Ok(()));
+        let feed = Feed::with([Some(live(1))]);
+        let (d, o, out) = port(&w, None).deliver_job(&ev, &feed);
+        assert_eq!((d, o), (Delivery::Delivered, ACK));
+        assert!(out.is_none(), "no grant: no output");
+        assert_eq!(
+            *w.saw.lock().unwrap(),
+            vec![(
+                None,
+                Err(ExtError::Unsupported),
+                vec![Err(ExtError::Unsupported), Err(ExtError::Unsupported)]
+            )]
+        );
+        assert_eq!(feed.reads(), 0);
+        // DENY: an observe that does not acknowledge answers no output, though one was staged
+        let w = Stager::new(Err(ExtError::HookError));
+        let (d, o, out) =
+            port(&w, Some(terms(128 * 1024))).deliver_job(&ev, &Feed::with([Some(live(1))]));
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "an unacknowledged job publishes nothing");
+        let w = Stager::new(Err(ExtError::DependencyUnavailable));
+        let (d, _, out) =
+            port(&w, Some(terms(128 * 1024))).deliver_job(&ev, &Feed::with([Some(live(1))]));
+        assert_eq!(d, Delivery::Retry);
+        assert!(out.is_none());
+        // a delivery that is not a job has no lease: nothing staged, nothing answered
+        let w = Stager::new(Ok(()));
+        assert_eq!(
+            port(&w, Some(terms(128 * 1024))).deliver(&ev),
+            (Delivery::Delivered, ACK)
+        );
+        assert!(w.saw.lock().unwrap().is_empty());
+    }
+
+    /// DENY (SEAM-16 owner's ruling Q1, INV-EXT-14): the grant is live at begin and then revoked, reissued at another
+    /// generation, or rebound to another binding before finish: every staging is `EXT_CAPABILITY_DENIED` and nothing
+    /// is answered, so nothing can be published. A grant with no record, revoked, another bucket's or another
+    /// release's at begin opens nothing, and nothing is staged without begin's check. ALLOW: unchanged at finish, the
+    /// output is answered.
+    #[test]
+    fn s32_a_grant_revoked_between_begin_and_finish_stages_nothing() {
+        let ev = event(5);
+        let mut rebound = live(1);
+        rebound.binding_id = vec![0x07; 16];
+        rebound.binding_generation = 3;
+        for (why, finish) in [
+            ("revoked", Some(revoked(live(1)))),
+            ("reissued at generation 2", Some(live(2))),
+            ("rebound", Some(rebound)),
+            ("deleted", None),
+        ] {
+            let w = Stager::new(Ok(()));
+            let feed = Feed::with([Some(live(1)), finish]);
+            let (d, o, out) = port(&w, Some(terms(128 * 1024))).deliver_job(&ev, &feed);
+            assert_eq!((d, o), (Delivery::Delivered, ACK), "{why}");
+            assert!(out.is_none(), "{why}: nothing staged, nothing to publish");
+            let saw = w.saw.lock().unwrap();
+            assert_eq!(saw[0].1, Ok(40), "{why}: live at begin");
+            assert_eq!(
+                saw[0].2,
+                vec![
+                    Err(ExtError::CapabilityDenied),
+                    Err(ExtError::CapabilityDenied)
+                ],
+                "{why}"
+            );
+        }
+        let mut other_bucket = live(1);
+        other_bucket.bucket = vec![0x5B; 16];
+        let mut other_release = live(1);
+        other_release.release_digest = vec![0xD2; 32];
+        for (why, begin) in [
+            ("no record", None),
+            ("revoked", Some(revoked(live(1)))),
+            ("another bucket", Some(other_bucket)),
+            ("another release", Some(other_release)),
+        ] {
+            let w = Stager::new(Ok(()));
+            let (_, _, out) =
+                port(&w, Some(terms(128 * 1024))).deliver_job(&ev, &Feed::with([begin]));
+            assert!(out.is_none(), "{why}");
+            assert_eq!(
+                *w.saw.lock().unwrap(),
+                vec![(
+                    Some(GRANT),
+                    Err(ExtError::CapabilityDenied),
+                    vec![
+                        Err(ExtError::CapabilityDenied),
+                        Err(ExtError::CapabilityDenied)
+                    ]
+                )],
+                "{why}"
+            );
+        }
+        // ALLOW: the same grant at finish
+        let w = Stager::new(Ok(()));
+        let (_, _, out) = port(&w, Some(terms(128 * 1024)))
+            .deliver_job(&ev, &Feed::with([Some(live(1)), Some(live(1))]));
+        assert!(out == Some(output()));
+    }
+
+    /// SEAM-16 §3.12.4 (owner's ruling Q4): the output's bound is min(sink inline bound, 1 MiB, max_output_ratio ×
+    /// input), here with the default ratio 8 (8000 permille). ALLOW: within it, staged. DENY: an output past the bound
+    /// the port answered at begin is refused at staging even without the broker's check.
+    #[test]
+    fn s32_the_output_bound_is_the_least_of_inline_ratio_and_one_mib() {
+        let mib = nv_stx_extension_api::publication::MAX_OUTPUT_BODY;
+        let t = terms(128 * 1024);
+        assert_eq!(t.ratio_permille, DEFAULT_OUTPUT_RATIO_PERMILLE);
+        assert_eq!(t.bound(5), 40, "the ratio binds a small source");
+        assert_eq!(t.bound(0), 0, "an empty source allows only an empty output");
+        assert_eq!(t.bound(1_000_000), 128 * 1024, "the inline bound binds");
+        assert_eq!(terms(u64::MAX).bound(u64::MAX), mib, "1 MiB binds");
+        assert_eq!(
+            OutputPort {
+                ratio_permille: 500,
+                ..t
+            }
+            .bound(11),
+            5,
+            "rounded down"
+        );
+        // through the port: the bound answered at begin, and a 5-byte output of a 0-byte source refused at staging
+        let w = Stager::new(Ok(()));
+        let (_, _, out) =
+            port(&w, Some(terms(3))).deliver_job(&event(5), &Feed::with([Some(live(1))]));
+        assert!(out.is_none(), "5 bytes past the inline bound 3");
+        assert_eq!(w.saw.lock().unwrap()[0].1, Ok(3));
+        assert_eq!(
+            w.saw.lock().unwrap()[0].2[0],
+            Err(ExtError::WorkerResourceExceeded)
+        );
+        let w = Stager::new(Ok(()));
+        let (_, _, out) =
+            port(&w, Some(terms(128 * 1024))).deliver_job(&event(0), &Feed::with([Some(live(1))]));
+        assert!(out.is_none());
+        assert_eq!(w.saw.lock().unwrap()[0].1, Ok(0));
+    }
+
+    /// The sink's double: keeps every proposal and answers a fresh version.
+    #[derive(Default)]
+    struct Sink {
+        seen: Mutex<Vec<DerivedOutputProposal>>,
+    }
+
+    impl PublicationSink for Sink {
+        fn publish_derived<'a>(
+            &'a self,
+            _ctx: &'a RequestContext,
+            p: &'a DerivedOutputProposal,
+        ) -> nv_stx_extension_api::publication::PublishFuture<'a> {
+            self.seen.lock().unwrap().push(p.clone());
+            let answer = Ok(PublishedVersion {
+                generation: [0x44; 16],
+                length: p.output.body.len() as u64,
+                etag: "\"e\"".into(),
+                replayed: false,
+            });
+            Box::pin(async move { answer })
+        }
+    }
+
+    fn put_grant(mem: &Mem, c: &RequestContext, g: &DestinationGrant) {
+        let sc = scope(c);
+        let mut t = block_on(mem.begin(&sc, TxnOptions::publication(sc.deadline()))).unwrap();
+        t.put(
+            &DestinationGrantKey {
+                grant: DestinationGrantId::from_bytes(GRANT).unwrap(),
+            },
+            g,
+        )
+        .unwrap();
+        // the in-memory double's commit carries a marker, as CP-019's does (`set_cursor`'s pattern)
+        let marker = PublicationMarker {
+            commit_id: mint_bytes::<CommitKind>().unwrap().to_vec(),
+            outcome: MarkerOutcome::Committed as i32,
+            bucket_id: bucket().as_bytes().to_vec(),
+            key: b"s32-grant".to_vec(),
+            generation: mint_bytes::<InternalGenerationKind>().unwrap().to_vec(),
+            expires_after_ns: 0,
+        };
+        block_on(commit_placed(t, MarkerPut::standalone, marker)).unwrap();
+    }
+
+    /// The committed feed over `mem` with the dev worker's port, its jobs and `sink`.
+    fn feed_of(w: &Arc<Stager>, sink: &Arc<Sink>) -> CommittedFeed {
+        let sink: Arc<dyn PublicationSink> = sink.clone();
+        CommittedFeed::new(
+            Box::new(port(w, Some(terms(128 * 1024)))),
+            Arc::default(),
+            crate::stamp::tests::ANY,
+        )
+        .with_jobs(Jobs::with_holder(HOLDER, job_now))
+        .with_sink(sink)
+    }
+
+    /// SEAM-16 owner's ruling Q2 (INV-EXT-34), through the real feed, its job coordinator and the grant read over the
+    /// job's lease: two committed events of different source generations whose worker sends the same 32-byte key
+    /// (which the broker consumes; it never reaches the port) publish two proposals whose idempotency keys differ,
+    /// each the kernel's §3.18.3 key of its own source version, never the worker's.
+    #[test]
+    fn s32_two_events_with_one_worker_key_publish_under_different_kernel_keys() {
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        put_grant(&mem, &c, &live(1));
+        emitted(
+            &mem,
+            P,
+            1,
+            EventClass::ObjectCommitted,
+            committed(b"k1", 0x21, 5).encode().unwrap(),
+        );
+        emitted(
+            &mem,
+            P,
+            2,
+            EventClass::ObjectCommitted,
+            committed(b"k2", 0x22, 7).encode().unwrap(),
+        );
+        let (w, sink) = (Stager::new(Ok(())), Arc::new(Sink::default()));
+        let f = feed_of(&w, &sink);
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&*mem));
+        assert_eq!(run.delivered, 2);
+        let seen = sink.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "one proposal per event");
+        let ns = *c.scope().namespace.as_bytes();
+        let kernel = |generation: u8| {
+            crate::exec::jobs::idempotency_key(
+                &ns,
+                None,
+                Some(&[generation; 16]),
+                0,
+                "object.committed",
+            )
+            .unwrap()
+        };
+        assert_eq!(seen[0].idempotency, kernel(0x31));
+        assert_eq!(seen[1].idempotency, kernel(0x32));
+        assert_ne!(seen[0].idempotency, seen[1].idempotency);
+        assert!(seen.iter().all(|p| p.idempotency != [0x1D; 32]));
+        // the grant was read through the job's lease at begin and at finish of each event
+        assert!(
+            w.saw
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|s| s.1 == Ok(40) || s.1 == Ok(56))
+        );
+    }
+
+    /// DENY (SEAM-16 owner's ruling Q1), through the real feed: the grant is live when the worker begins its output
+    /// and revoked in the metadata store before it finishes: staging is `EXT_CAPABILITY_DENIED`, the sink is never
+    /// asked, and nothing is published. ALLOW: the same event with the grant left live is published.
+    #[test]
+    fn s32_a_grant_revoked_in_the_store_between_begin_and_finish_publishes_nothing() {
+        for revoke in [true, false] {
+            let (mem, c) = (Arc::new(Mem::default()), ctx());
+            put_grant(&mem, &c, &live(1));
+            emitted(
+                &mem,
+                P,
+                1,
+                EventClass::ObjectCommitted,
+                committed(b"k1", 0x21, 5).encode().unwrap(),
+            );
+            let (w, sink) = (Stager::new(Ok(())), Arc::new(Sink::default()));
+            if revoke {
+                let (mem, c) = (mem.clone(), c.clone());
+                *w.between.lock().unwrap() =
+                    Some(Box::new(move || put_grant(&mem, &c, &revoked(live(1)))));
+            }
+            let f = feed_of(&w, &sink);
+            f.committed(&c, bucket(), P);
+            let run = block_on(f.run_once(&*mem));
+            assert_eq!(run.delivered, 1, "revoke {revoke}: the worker acknowledged");
+            let saw = w.saw.lock().unwrap().clone();
+            assert_eq!(saw[0].1, Ok(40), "live at begin");
+            let seen = sink.seen.lock().unwrap().len();
+            if revoke {
+                assert_eq!(saw[0].2[0], Err(ExtError::CapabilityDenied));
+                assert_eq!(seen, 0, "nothing proposed, nothing published");
+            } else {
+                assert_eq!(saw[0].2[0], Ok(()));
+                assert_eq!(seen, 1);
+            }
+            let jid = f.jobs.as_ref().unwrap().enqueued.lock().unwrap()[0];
+            let j = mem
+                .get::<Job>(&scope(&c), &JobKey { job: jid })
+                .expect("the job row");
+            assert_eq!(j.job_state(), Some(JobState::Succeeded));
+        }
     }
 }
