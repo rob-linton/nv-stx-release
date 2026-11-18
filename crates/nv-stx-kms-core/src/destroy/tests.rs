@@ -82,6 +82,7 @@ fn clearance_for(key: KeyRef) -> KeyRetentionClearanceView {
         namespace: *key.domain().scope(),
         key_version: key,
         checked_protection_generation_watermark: 17,
+        data_backups: crate::destroy::BackupDependencyRead::None,
     }
 }
 
@@ -98,7 +99,7 @@ fn allow(phase: DestroyPhase) -> DestroyFacts {
     DestroyFacts {
         key: key(),
         state,
-        clearance: Some(clearance_for(key())),
+        clearance: Ok(clearance_for(key())),
         data_backup_dependencies: 0,
         retained_kms_backups: 0,
         tagged_descriptor_refs: None,
@@ -127,7 +128,7 @@ fn bad_state(phase: DestroyPhase) -> KeyVersionState {
 fn break_guard(f: &mut DestroyFacts, phase: DestroyPhase, n: u8) {
     match n {
         1 => f.state = bad_state(phase),
-        2 => f.clearance = None,
+        2 => f.clearance = Err(ClearanceRefusal::NotIssued),
         3 => f.data_backup_dependencies = 1,
         4 => {
             f.leases_possibly_live_until = Some(UnixMillis::from_millis(T0 + 10 * COOLING_MS));
@@ -216,7 +217,7 @@ fn guard_1_completion_needs_destroy_pending() {
 fn guard_2_needs_a_clearance_for_this_exact_key_ref() {
     for phase in PHASES {
         let mut f = allow(phase);
-        f.clearance = None;
+        f.clearance = Err(ClearanceRefusal::NotIssued);
         assert_eq!(
             refused(phase, &f, 2, "KMS_RETENTION_BLOCKED"),
             DestroyRefusal::NoClearance
@@ -237,7 +238,7 @@ fn guard_2_needs_a_clearance_for_this_exact_key_ref() {
         ];
         for c in others {
             let mut f = allow(phase);
-            f.clearance = Some(c);
+            f.clearance = Ok(c);
             assert_eq!(
                 refused(phase, &f, 2, "KMS_RETENTION_BLOCKED"),
                 DestroyRefusal::ClearanceMismatch,
@@ -264,6 +265,89 @@ fn guard_3_refuses_any_backup_dependency() {
                 }
             );
         }
+    }
+}
+
+/// SEAM-06 §3.18 (nv-stx8's ruling, 17 Nov 2026): a dependency means no clearance, and the issuer names why. Guard 2
+/// refuses every cause; a backup dependency, or one that cannot be read, keeps `KMS_BACKUP_DEPENDENCY` (CT-BAK-45, no
+/// override); retained records and `uncertain` are `KMS_RETENTION_BLOCKED`; no answer at all is `NoClearance`.
+#[test]
+fn guard_2_deny_every_clearance_refusal_cause_with_its_code() {
+    let cases = [
+        (ClearanceRefusal::BackupDependency, "KMS_BACKUP_DEPENDENCY"),
+        (
+            ClearanceRefusal::BackupCoverageUnknown,
+            "KMS_BACKUP_DEPENDENCY",
+        ),
+        (ClearanceRefusal::RetainedRecords, "KMS_RETENTION_BLOCKED"),
+        (ClearanceRefusal::Uncertain, "KMS_RETENTION_BLOCKED"),
+    ];
+    for phase in PHASES {
+        for (cause, code) in cases {
+            let mut f = allow(phase);
+            f.clearance = Err(cause);
+            assert_eq!(
+                refused(phase, &f, 2, code),
+                DestroyRefusal::ClearanceRefused(cause),
+                "{phase:?}"
+            );
+            let r = evaluate_except_approvals(phase, &f).expect_err("refused");
+            assert_eq!((r.guard(), r.as_str()), (2, code), "{phase:?} {cause:?}");
+        }
+        let mut f = allow(phase);
+        f.clearance = Err(ClearanceRefusal::NotIssued);
+        assert_eq!(
+            refused(phase, &f, 2, "KMS_RETENTION_BLOCKED"),
+            DestroyRefusal::NoClearance
+        );
+        // allow: an issued clearance with no dependency
+        assert_eq!(evaluate(phase, &allow(phase)), Ok(()), "{phase:?}");
+    }
+}
+
+/// SEAM-22 §3.20 guard 3, defence in depth: an issued clearance only ever says `data_backups: None`; any other value
+/// refuses (never passes). The clearance issuer's CP-019 read (SEAM-24 §3.12.1): deny when a `BackupKeyDependency` row
+/// names the version or the read is unknown, at every phase and on the approvals path too; allow when it found none.
+#[test]
+fn guard_3_deny_a_found_or_unknown_backup_read_allow_none() {
+    for phase in PHASES {
+        let with = |read| {
+            let mut f = allow(phase);
+            f.clearance = Ok(KeyRetentionClearanceView {
+                data_backups: read,
+                ..clearance_for(key())
+            });
+            f
+        };
+        // deny: a dependency row exists, so destroy is refused (no override)
+        let found = with(BackupDependencyRead::Found);
+        assert_eq!(
+            refused(phase, &found, 3, "KMS_BACKUP_DEPENDENCY"),
+            DestroyRefusal::BackupDependency {
+                data_backups: 1,
+                kms_backups: 0
+            }
+        );
+        assert!(
+            evaluate_except_approvals(phase, &found).is_err(),
+            "{phase:?}"
+        );
+        // deny: the read is unknown (no coverage row, or a row that does not read): refused, never passed
+        let unknown = with(BackupDependencyRead::Unknown);
+        assert_eq!(
+            refused(phase, &unknown, 3, "KMS_BACKUP_DEPENDENCY"),
+            DestroyRefusal::BackupDependencyUnknown
+        );
+        assert!(
+            evaluate_except_approvals(phase, &unknown).is_err(),
+            "{phase:?}"
+        );
+        // allow: no row, so destroy is allowed
+        assert_eq!(
+            evaluate(phase, &with(BackupDependencyRead::None)),
+            Ok(()),
+            "{phase:?}"
+        );
     }
 }
 
@@ -522,7 +606,7 @@ fn a_manifest_auth_version_is_not_destroyed_while_v2_descriptors_reference_it() 
     for phase in PHASES {
         let mut f = allow(phase);
         f.key = manifest_auth_key();
-        f.clearance = Some(clearance_for(f.key));
+        f.clearance = Ok(clearance_for(f.key));
         for refs in [None, Some(1), Some(u64::MAX)] {
             f.tagged_descriptor_refs = refs;
             let r = refused(phase, &f, 3, "KMS_RETENTION_BLOCKED");

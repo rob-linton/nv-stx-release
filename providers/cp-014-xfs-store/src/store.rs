@@ -1058,6 +1058,12 @@ impl XfsStore {
         let rid = *req.record_id.as_bytes();
         let range = match req.range {
             Some(r) => {
+                // S6.27 read depth: the drive reads ahead of this window start before it is read (advice only; the
+                // bytes returned are still the window's own read and checks)
+                if self.io.prefetches(u64::from(req.locator.span_len)) {
+                    self.io
+                        .prefetch_window(reader.fd(), req.locator.offset, r.start, r.len);
+                }
                 // SEAM-04 INV-PF-50: a range read returns its covering block window, read straight into `buf`, and the
                 // window's CRCs from the record's table (0.12 §3.17 step 4)
                 let info = reader.read_window(

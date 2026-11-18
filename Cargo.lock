@@ -2283,6 +2283,7 @@ dependencies = [
  "nv-stx-package",
  "nv-stx-transport",
  "nv-stx-types",
+ "serde",
  "serde_json",
  "tracing",
 ]
@@ -3080,6 +3081,7 @@ dependencies = [
  "nv-stx-transport",
  "nv-stx-types",
  "nv-stx-version-lifecycle-reference",
+ "object",
  "prometheus",
  "prost 0.14.4",
  "rcgen",
