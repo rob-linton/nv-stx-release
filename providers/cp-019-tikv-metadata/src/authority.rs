@@ -1307,6 +1307,16 @@ pub(crate) fn decode_record<R: Record>(key: &[u8], bytes: &[u8]) -> Result<Versi
     })
 }
 
+/// (S4.3 PR-C C1) The §3.5 header of the stored `bytes` of `key`, through `decode_value`'s checks (the value's bound,
+/// CRC, owner stamp against the key, protection and required capabilities), for a family with no registered body
+/// schema (StagingLease `0x24`, read by the retirement census). The body is never decoded or returned.
+pub(crate) fn decode_header(key: &[u8], bytes: &[u8]) -> Result<ValueHeader, MdError> {
+    // SEAM-03 INV-MD-05: decode_value refuses a value whose owner stamp differs from the key it was read under
+    // (MD_OWNERSHIP_MISMATCH), before any field is used
+    let (kh, _) = validate_key(key)?;
+    Ok(decode_value(&kh, bytes, KNOWN_CAPS)?.header)
+}
+
 /// What one TiKV batch read may answer: tikv-client refuses a response over its gRPC decoding cap (4 MiB by default;
 /// [`crate::client::client_config`] keeps the default), and a refused batch would turn a readable object into a
 /// retryable store failure. 64 KiB is left for the response's own framing (`batch_lens_keep_every_answer_under_the_
@@ -4129,8 +4139,12 @@ impl MetadataAuthority for TikvAuthority {
         at: Option<nv_stx_metadata::authority::ReadTs>,
     ) -> Result<crate::read_snapshot::ScopedSnapshot<TikvPolicySnapshot>, MdError> {
         // SEAM-03 INV-MD-62: §3.7b, one read-only snapshot at one timestamp under the caller's scope
-        // SEAM-03 INV-MD-02: S6.25 (F) D3, never under a grant scope
-        refuse_grant_scope(scope)?;
+        // SEAM-03 INV-MD-02: S6.25 (F) D3, never under a grant scope, except (S4.3 PR-C C1, R-S43C1) the read-only
+        // retirement census, whose snapshot reads `snapshot_key`, `snapshot_range` and the census ranges narrow to its
+        // own families
+        if scope.purpose() != nv_stx_metadata::authority::ScopePurpose::RetireCensus {
+            refuse_grant_scope(scope)?;
+        }
         crate::read_snapshot::open(self, scope, at).await
     }
 

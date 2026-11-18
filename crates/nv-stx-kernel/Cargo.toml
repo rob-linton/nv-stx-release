@@ -79,6 +79,11 @@ backup-policy-mint = []
 # `[kernel-features]`, enabled only by its `dev-gate` feature; check-layers refuses any other enabler and any other call
 # site (INV-WS-40)
 backup-read-mint = ["dep:nv-stx-auth"]
+# S4.3 PR-C slice C1 (SEAM-03 owner nv-stx5's ruling R-S43C1 of 16 November 2026): `authority::mint_retire_census_grant`,
+# the sealed read-only grant a key-retirement census reads one namespace's RecordDirectory 0x22, StagingLease 0x24 and
+# SupersedingEnvelope 0x26 rows under. Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`; its enabler
+# (storage's census, S4.3 PR-C) arrives with that slice, and check-layers refuses every other enabler (INV-WS-09)
+retire-census-mint = []
 # P9 9b-2 (nv-stx's SEAM-02 ruling on Q3 (a), 9 November 2026): the first-tenant bootstrap funnel [`bootstrap`], the
 # only place a TenantId 0x0001 and a NamespaceId 0x0002 are drawn (the storage marker admits the pair only under this
 # feature). Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`; check-layers refuses any other enabler and

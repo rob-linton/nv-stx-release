@@ -261,9 +261,12 @@ impl ProviderState {
 
 /// The shared view of the supervisor's state that the routes read: the state (lock-free), and while a session is up
 /// the admitted release digest its handshake was checked against (S2.2 task 5d-a: the one source the agent has for a
-/// provider process running from a release).
+/// provider process running from a release) and when that session came up (S2.11, `dev.processes.list`).
 #[derive(Clone, Debug)]
-pub(crate) struct ProviderStatus(Arc<AtomicU8>, Arc<Mutex<Option<[u8; 32]>>>);
+pub(crate) struct ProviderStatus(Arc<AtomicU8>, Arc<Mutex<Option<UpSession>>>);
+
+/// A session that is up: the admitted release digest its handshake was checked against, and when it came up.
+type UpSession = ([u8; 32], Instant);
 
 impl ProviderStatus {
     /// Nothing hosted.
@@ -286,8 +289,14 @@ impl ProviderStatus {
     /// A running session from release `digest`, for route tests.
     #[cfg(test)]
     pub(crate) fn running_from(digest: [u8; 32]) -> Self {
+        Self::running_since(digest, Instant::now())
+    }
+
+    /// A running session from release `digest` that came up at `at`, for route tests.
+    #[cfg(test)]
+    pub(crate) fn running_since(digest: [u8; 32], at: Instant) -> Self {
         let s = Self::fixed(ProviderState::Running);
-        *s.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(digest);
+        *s.1.lock().unwrap_or_else(PoisonError::into_inner) = Some((digest, at));
         s
     }
 
@@ -298,6 +307,16 @@ impl ProviderStatus {
 
     /// The admitted release digest of the session up now; `None` without one.
     pub(crate) fn running_release(&self) -> Option<[u8; 32]> {
+        self.session().map(|(d, _)| d)
+    }
+
+    /// When the session up now came up; `None` without one.
+    pub(crate) fn up_since(&self) -> Option<Instant> {
+        self.session().map(|(_, at)| at)
+    }
+
+    /// The session up now: its admitted release digest and when it came up.
+    fn session(&self) -> Option<UpSession> {
         if self.get() != ProviderState::Running {
             return None;
         }
@@ -308,9 +327,9 @@ impl ProviderStatus {
         self.0.store(state.code(), Ordering::SeqCst);
     }
 
-    /// A session came up from release `digest` (the digest first, so a reader that sees `Running` sees it).
+    /// A session came up from release `digest` now (the digest first, so a reader that sees `Running` sees it).
     fn set_running(&self, digest: [u8; 32]) {
-        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(digest);
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = Some((digest, Instant::now()));
         self.set(ProviderState::Running);
     }
 
